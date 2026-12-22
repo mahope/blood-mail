@@ -3,7 +3,7 @@
 **Question.** Can the client use Blood's own TLS 1.3 (`tls.io`) for mail, with certificate checks that
 cannot be turned off?
 
-**Answer (Blood 0.0.19, Linux x86-64, 2026-12-22): yes, technically.** All 31 cases below gave the right
+**Answer (Blood 0.0.19, Linux x86-64, 2026-12-22): yes, technically.** All 30 cases below gave the right
 verdict, and the binary links only libc. This shows that the checks work. It is not a security audit.
 
 ```sh
