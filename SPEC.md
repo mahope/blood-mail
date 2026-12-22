@@ -1,6 +1,6 @@
 # Specification
 
-Status: draft, waiting for the owner's approval. Nothing here is built except the prototypes in `spikes/`.
+Status: approved by the owner on 2026-12-23. Nothing here is built yet except the prototypes in `spikes/`.
 
 ## What it is
 
@@ -11,6 +11,9 @@ can do too. One core runs behind a desktop app, a command line, an MCP server an
 already grouped. I read, reply, archive, snooze and search without waiting. My agents sort the inbox, write
 drafts and set up filters, folders, signatures and accounts for me, on my computer or on a server without a
 screen. I can see everything they did, and undo it."*
+
+**What matters most, in this order:** reading mail, copying a message or a whole thread as Markdown, and sending.
+These three are built first and polished most. There is one inbox for all accounts, and one for each account.
 
 ### Goals
 
@@ -67,6 +70,7 @@ Undo: **yes**, **window** (can be withdrawn for a short time) or **no**.
 | Group | Actions | Undo | Access |
 |---|---|---|---|
 | Read | list accounts, folders and threads; read; search; download an attachment | - | read |
+| Copy | a message or a thread as Markdown, with sender, date, links and quoted text handled | - | read |
 | Sort | archive, move, label, mark, pin, snooze, remind me, mute, spam | yes | sort |
 | Senders | accept, block, priority, category | yes | sort |
 | Trash | move to trash, restore | yes | sort |
@@ -87,9 +91,12 @@ default for a trusted agent on an ordinary account is **manage**: every row abov
   calling, never the request.
 - **Per account.** Access is set for each agent and account. Accounts marked as holding customer data start
   with no AI access at all, for agents and built-in features alike.
-- **Sending waits for the owner** by default. The owner sees recipients, full text, links and attachments as
-  they will be sent. Approval is tied to a hash of that exact message, is given only in the app or by the owner
-  at a terminal, and is followed by an undo window. *(Open question 1.)*
+- **Sending is set for each account.** On accounts the owner opens for it, a trusted agent sends on its own, to
+  anyone. On all other accounts the owner sends with one click, after seeing recipients, full text, links and
+  attachments as they will be sent. That approval is tied to a hash of the exact message and can only be given in
+  the app or by the owner at a terminal. A new account starts closed.
+- **Every send can be taken back** during an undo window, whoever sent it, and the app shows at once that an agent
+  is sending.
 - **Passwords.** An agent that adds an account never sees the password back. It is typed by the owner or read
   from a secret the owner points to.
 - **Audit.** Each action is logged before it runs: who, what, which account, outcome. The log never holds
@@ -106,10 +113,13 @@ fooled agent can do:
 1. The model that reads untrusted mail has no tools and returns only fixed fields.
 2. The policy gate is ordinary code. It decides from the action and the account, never from message text.
 3. Text from messages is always returned in marked fields, never mixed with instructions.
-4. After an agent has read untrusted mail, actions that leave the machine need the owner: sending,
+4. Unless the account is open for sending, everything that leaves the machine needs the owner: sending,
    unsubscribing, forwarding filters, opening links and adding an outside alias.
-5. Filters that forward mail are treated as sending, because they send later without anyone looking.
-6. Many changes in a short time pause the agent and ask the owner.
+5. Opening an account for sending is a real risk, and the app says so. What limits the damage there: an agent can
+   only quote and attach mail from the account it sends from, there is a limit on sends per hour and on new
+   recipients per day, and one switch stops all agents.
+6. Filters that forward mail always need the owner, because they send later without anyone looking.
+7. Many changes in a short time pause the agent and ask the owner.
 
 The testable list is in [docs/research/prompt-injection.md](docs/research/prompt-injection.md).
 
@@ -128,8 +138,8 @@ The testable list is in [docs/research/prompt-injection.md](docs/research/prompt
 **What we are honest about.** Blood is pre-alpha. Its TLS has had no independent audit; we review it ourselves
 and say so. It does not check revocation. We report holes privately to the Blood project.
 
-**Not losing mail.** Early versions connect only to test servers. A real account is added one at a time with
-the owner's agreement, and starts read-only. The client never deletes forever by itself. A send is never
+**Not losing mail.** Early versions connect only to test servers. Real accounts are then added one at a time and
+start read-only. The client never deletes forever by itself. A send is never
 retried when it may already have gone out. Before the first write to a real account, the same operations must
 have passed a kill-the-process test on a test server.
 
@@ -146,16 +156,19 @@ A server that cannot speak TLS 1.3 is refused with an explanation.
 
 ## Design
 
-Bright and quiet. The reference is direction 4, *Daylight*, in `spikes/inbox`: accounts on the left, new mail
-grouped in cards, the message on the right, and the agent in its own card below it.
+Minimal, precise and fast. The reference is direction 5, *Line*, in `spikes/inbox`.
 
-- **Groups**: Needs a reply, People, Updates, From your agent, Seen. A person can move a message to teach it.
-- **Colour** means something: each account has one colour, on every message.
-- **Type**: Instrument Sans, two weights. Light and dark are both designed, with WCAG AA contrast.
-- **Motion** shows what changed. Archiving closes the gap, opening lifts the message, sending slides away and
-  can be pulled back. Under 300 ms, can be interrupted, and never delays the next key press. Moving with the
-  keyboard is not animated. The system's reduced-motion setting is respected.
-- **Keyboard for everything**, with a command palette (`Ctrl+K`) that takes both commands and plain language.
+- **One line per message** across the window: account mark, sender, subject, start of the text, time. Opening a
+  message folds the list aside and lets the message in.
+- **All inboxes first**, then one inbox per account. Each account has one colour, used only for its mark.
+- **Groups**: Needs a reply, People, Updates, From your agent, Seen. Moving a message teaches it.
+- **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread.
+- **The agent is one quiet line** under the message until it is needed.
+- **Keyboard for everything**, with a palette (`Ctrl+K`) that takes commands, searches and plain language.
+- **Type**: Instrument Sans, two weights. Dark and light are both designed, with WCAG AA contrast for text.
+- **Motion** shows what changed: the list folds, archiving closes the gap, the reply grows out of its line. Under
+  300 ms, can be interrupted, and never delays the next key press. Moving with the keyboard is not animated. The
+  system's reduced-motion setting is respected.
 - **Waiting, empty and failed** states say what is going on and what to do.
 
 ## Speed
@@ -179,19 +192,19 @@ and have not been measured.
 
 Each phase ends with something the owner can use.
 
-1. **Read (test server).** Core, store, JMAP, daemon, command line, and the app with a real list, plain text
-   and search. *Done when:* 100,000 generated messages meet the speed limits; killing the daemon 100 times
-   during sync loses nothing; the app and the command line give the same answers.
-2. **Act.** Archive, move, snooze, undo, folders, filters, drafts, sending with undo window, IMAP/SMTP, safe
-   HTML. *Done when:* every action is undone correctly on the test server; the hostile HTML set causes no
-   network traffic; nothing is sent twice when the process is killed while sending.
-3. **First real account.** One account the owner names, read-only for a week, then with changes.
-   *Done when:* a week without differences between client and server.
-4. **Agents.** MCP server, tokens, access levels, approvals, audit, group undo, and the server daemon.
-   *Done when:* every action passes the access test, and the injection set causes no action that leaves the
-   machine without the owner.
-5. **Built-in AI.** Groups that learn, ask your mail, summaries, drafts in your style, plain-language filters.
-6. **Google and Microsoft**, then the remaining accounts, one at a time.
+1. **Read and copy (test server).** Core, store, JMAP, daemon, command line, and the app with the real list, plain
+   text, search and Markdown. *Done when:* 100,000 generated messages meet the speed limits; killing the daemon
+   100 times during sync loses nothing; the app and the command line give the same answers.
+2. **Write and act.** Drafts, sending with an undo window, archive, move, snooze, undo, folders, filters,
+   IMAP/SMTP, safe HTML. *Done when:* every action is undone correctly on the test server; the hostile HTML set
+   causes no network traffic; nothing is sent twice when the process is killed while sending.
+3. **Real accounts.** The owner's own server first, then other IMAP accounts, one at a time. Each starts read-only
+   until its counts and a sample of messages match the server. *Done when:* a week without differences.
+4. **Agents.** MCP server, tokens, access per account, sending rules, audit, group undo, and the server daemon.
+   *Done when:* every action passes the access test, and the injection set causes nothing to leave the machine from
+   an account that is closed for sending.
+5. **Gmail and Microsoft 365**, one account at a time.
+6. **Built-in AI.** Groups that learn, ask your mail, summaries, drafts in your style, plain-language filters.
 7. **macOS**, and a review of phones.
 
 The TLS review runs alongside from phase 1, and must be finished before phase 3.
@@ -209,11 +222,11 @@ The TLS review runs alongside from phase 1, and must be finished before phase 3.
 1. **Blood changes weekly.** We pin a version and upgrade on purpose. Our fixes live in `patches/` until they
    are released.
 2. **Safe HTML** depends on the system's web view. It is being tested in a prototype before phase 2 is planned.
-3. **Storage** is the largest unknown in the core, so phase 1 starts there.
+3. **Storage** is the largest unknown in the core, so phase 1 starts there. The first candidate is `bsqlite`, the
+   SQLite engine in Blood's own library.
 4. **Google and Microsoft rules** can block an account whatever we build.
 5. **Windows builds** need a linking step on Windows today.
 
-## Open questions
+## Open question
 
-1. May an agent send without the owner's click, and to whom?
-2. The product's name.
+The product's name.
