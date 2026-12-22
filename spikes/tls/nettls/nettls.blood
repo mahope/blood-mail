@@ -1,0 +1,177 @@
+/// Client connections with mandatory certificate and hostname verification. There is deliberately
+/// no parameter that turns verification off; a self-hosted server adds its private root instead.
+namespace nettls
+
+@derive(std.Show)
+pub enum Error {
+    /// The peer's certificate was refused: name, time or trust.
+    Certificate { why: str }
+    Handshake { why: str }
+    Connect { why: str }
+    TimedOut
+    Io { why: str }
+}
+
+/// An encrypted connection whose peer has been verified.
+pub struct Conn {
+    priv stream: tls.io.Stream
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    priv timeout_ns: u64
+}
+
+priv fn tls_error(e: tls.Error) -> Error {
+    let why = std.text.show(e)
+    match e {
+        tls.Error.Cert { .. } => Error.Certificate { why }
+        _ => Error.Handshake { why }
+    }
+}
+
+/// Every address the name resolves to, in the resolver's order.
+priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    let literal: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch { _ => .None }
+    if literal is .Some(a) { return [a] }
+    try {
+        std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)?
+    } catch { _ => fail Error.Connect { why: "name lookup failed" } }
+}
+
+/// Open a plain TCP connection. Send nothing secret on it before `start_tls`.
+pub fn dial(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let limit = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: (timeout_ms % 1000 * 1000000).to_i64() }
+    let addrs = addresses(host, port)?
+    for a in addrs {
+        let r = try std.sys.Net.connect(a, .Some(limit))
+        match move r {
+            .Ok(fd) => { return fd }
+            .Err(_) => {}
+        }
+    }
+    fail Error.Connect { why: "no address answered" }
+}
+
+priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut p) ?? () }
+
+/// Wait until the socket is ready or `deadline` passes; `false` means it passed.
+priv fn wait(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, write: bool, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let want = if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    try { std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1 }, want)? } catch { e => fail Error.Io { why: std.text.show(e) } }
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        events.clear()
+        let got: u64 = try { std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? } catch {
+            e => if e.is_interrupted() { 0 } else { fail Error.Io { why: std.text.show(e) } }
+        }
+        if got > 0 { return true }
+    }
+    false
+}
+
+priv fn prepare(move fd: std.os.Fd, mut seed: [u8; 32]) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail Error.Handshake { why: "no system randomness" } }
+    let rnd = std.bytes.Bytes.from_vec(move raw)
+    defer rnd.zeroize()
+    if rnd.len() != 32 { fail Error.Handshake { why: "no system randomness" } }
+    let _ = std.slice.copy_bytes(mut seed, rnd.view_of())
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        (fd, poll)
+    } catch { e => fail Error.Io { why: std.text.show(e) } }
+}
+
+/// Encrypt the connection and verify the peer's certificate against `host`. The socket is closed
+/// when this fails.
+pub fn start_tls(move raw_fd: std.os.Fd, host: str, roots: tls.TrustStore, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let (fd, poll) = prepare(move raw_fd, mut seed)?
+    let named: Option<tls.ServerName> = try { .Some(tls.ServerName.parse(host)?) } catch { _ => .None }
+    let .Some(server_name) = named else {
+        std.sys.Net.close_quiet(move fd)
+        close_poll(mut poll)
+        fail Error.Certificate { why: "not a valid host name" }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let timeout_ns = timeout_ms * 1000000
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let cfg = tls.ClientConfig { server_name, roots: roots.clone() }
+    let first = tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())
+    loop (hs: tls.io.Handshake = first) {
+        // `advance` closes the socket itself when it fails.
+        let step: tls.io.Drive = try { hs.advance()? } catch { e => {
+            close_poll(mut poll)
+            fail tls_error(e)
+        } }
+        match step {
+            tls.io.Drive.Open { stream } => break Conn { stream, poll, events, timeout_ns }
+            tls.io.Drive.Waiting { hs: next } => {
+                let ready: bool = try { wait(next.borrow_fd(), mut poll, mut events, next.wants_write(), deadline)? } catch { e => {
+                    next.close()
+                    close_poll(mut poll)
+                    fail e
+                } }
+                if ready { continue(next) }
+                next.close()
+                close_poll(mut poll)
+                fail Error.TimedOut
+            }
+        }
+    }
+}
+
+/// Append at least one byte to `into`. 0 only after the peer's authenticated close; a bare
+/// disconnect is an error, so a truncated message can never look complete.
+pub fn read(mut c: Conn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + c.timeout_ns
+    while true {
+        let cur = move c.stream
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut into)
+        c.stream = next
+        match flow {
+            tls.io.Flow.Moved { n } => return n
+            tls.io.Flow.Ended => return 0
+            tls.io.Flow.Failed { error } => fail tls_error(error)
+            tls.io.Flow.Blocked => {
+                if !wait(c.stream.borrow_fd(), mut c.poll, mut c.events, c.stream.wants_write(), deadline)? { fail Error.TimedOut }
+            }
+        }
+    }
+    0
+}
+
+pub fn write_all(mut c: Conn, data: [u8]) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + c.timeout_ns
+    let at: u64 = 0
+    while at < data.len() || c.stream.wants_write() {
+        let blocked = if at < data.len() {
+            let end = std.num.min<u64>(at + 16384, data.len())
+            let cur = move c.stream
+            let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[at..end])
+            c.stream = next
+            match flow {
+                tls.io.Flow.Moved { n } => { at += n; false }
+                tls.io.Flow.Blocked => true
+                tls.io.Flow.Ended => fail Error.Io { why: "closed by peer" }
+                tls.io.Flow.Failed { error } => fail tls_error(error)
+            }
+        } else {
+            match c.stream.flush() {
+                tls.io.Flush.Done => false
+                tls.io.Flush.Pending => true
+                tls.io.Flush.Failed { error } => fail tls_error(error)
+            }
+        }
+        if blocked && !wait(c.stream.borrow_fd(), mut c.poll, mut c.events, true, deadline)? { fail Error.TimedOut }
+    }
+}
+
+pub fn close(move c: Conn) -> () needs { std.sys.Net, std.sys.Poll } {
+    let Conn { stream, poll, .. } = move c
+    close_poll(mut poll)
+    let _ = stream.shutdown_write().close()
+}

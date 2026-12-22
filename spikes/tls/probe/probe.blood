@@ -1,0 +1,84 @@
+/// `tlsprobe HOST PORT NAME [CA_FILE]`: connect to HOST, verify the certificate against NAME, and
+/// print one line. Port 443 sends an HTTP request, port 993 reads the IMAP greeting, port 587
+/// upgrades with STARTTLS first.
+namespace tlsprobe
+
+/// The SMTP conversation before STARTTLS. Reads byte by byte, so nothing a network attacker
+/// appends after the server's go-ahead can be carried over into the encrypted session.
+priv fn smtp_starttls(move fd: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { nettls.Error } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        smtp_reply(fd, "220")?
+        std.sys.Net.send(fd, std.bytes.of_str("EHLO probe.invalid\r\n"))?
+        smtp_reply(fd, "250")?
+        std.sys.Net.send(fd, std.bytes.of_str("STARTTLS\r\n"))?
+        smtp_reply(fd, "220")?
+    } catch {
+        std.sys.IoError { .. } => fail nettls.Error.Io { why: "SMTP conversation failed" }
+        _ => ?
+    }
+    fd
+}
+
+priv fn smtp_reply(fd: std.os.Fd, code: str) -> () needs { std.sys.Net } fails { std.sys.IoError, nettls.Error } {
+    let last = "$code "
+    let line = std.bytes.Bytes.new()
+    for _ in 0..16384 {
+        if std.sys.Net.recv_upto(fd, mut line, 1)? == 0 { break }
+        if line.view_of()[line.len() - 1] == 10u8 {
+            let s = line.to_str() ?? ""
+            if s.starts_with(last) { return }
+            if !s.starts_with(code) { break }
+            line.clear()
+        }
+    }
+    fail nettls.Error.Io { why: "unexpected SMTP reply" }
+}
+
+fn roots(ca: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { nettls.Error } {
+    try {
+        if ca.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(std.sys.Fs.read(ca)?)? }
+    } catch { _ => fail nettls.Error.Connect { why: "cannot load trust roots" } }
+}
+
+fn run(host: str, port: u16, name: str, ca: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots }
+    fails { nettls.Error } {
+    let trust = roots(ca)?
+    let tcp = nettls.dial(host, port, 8000)?
+    let fd = if port == 587 { smtp_starttls(move tcp)? } else { tcp }
+    let t0 = std.sys.Clock.now()
+    let c = nettls.start_tls(move fd, name, trust, 8000)?
+    let ms = (std.sys.Clock.now() - t0) / 1000000
+    defer nettls.close(move c)
+    if port != 443 && port != 993 { return "ACCEPT ${ms} ms" }
+    if port == 443 {
+        nettls.write_all(mut c, std.bytes.of_str("HEAD / HTTP/1.1\r\nHost: $name\r\nConnection: close\r\n\r\n"))?
+    }
+    let buf = std.bytes.Bytes.new()
+    let _ = nettls.read(mut c, mut buf)?
+    let ls = (buf.to_str() ?? "").lines()
+    let first = if ls.len() > 0 { ls[0].clone() } else { "" }
+    "ACCEPT ${ms} ms | ${first[0..first.floor_char_boundary(std.num.min<u64>(first.len(), 40))]}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 3 {
+            std.sys.Stdio.eprintln("usage: tlsprobe HOST PORT NAME [CA_FILE]")
+            return 2
+        }
+        let port = (std.num.parse_u64(a[1]) ?? 0).to_u16()
+        let ca = if a.len() > 3 { a[3].clone() } else { "" }
+        let line = try { run(a[0], port, a[2], ca)? } catch {
+            nettls.Error.Certificate { why } => "REJECT certificate: $why"
+            nettls.Error.Handshake { why } => "REJECT handshake: $why"
+            nettls.Error.Connect { why } => "FAIL connect: $why"
+            nettls.Error.TimedOut => "FAIL timed out"
+            nettls.Error.Io { why } => "FAIL io: $why"
+        }
+        try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? } catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}
