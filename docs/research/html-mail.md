@@ -14,7 +14,6 @@ Markers: statements with a link come from that source. **[Assessment]** is our o
 | Outlook classic (Windows) | Microsoft Word engine | [Mailjet](https://documentation.mailjet.com/hc/en-us/articles/38816577432475-Outlook-rendering-issues) |
 | New Outlook | WebView2 | same source |
 | Mailspring | Electron: sanitiser plus sandboxed iframe without scripts | [Sonar](https://www.sonarsource.com/blog/reply-to-calc-the-attack-chain-to-compromise-mailspring/) |
-| Spark | Electron/Chromium on some platforms **[Unconfirmed, competitor's table]** | [source](https://p.codekk.com/detail/rust/flectar/mail) |
 
 **[Assessment]** All clients we found evidence for reuse a browser (or word processor) engine. None writes its own HTML layout engine for mail.
 
@@ -138,5 +137,5 @@ A hostile-mail corpus rendered in each engine while capturing DNS and TCP on the
   `preconnect` gave no signal even unprotected, so nothing is proven for them.
 - No official memory numbers for WebView2; our own are in the prototype.
 - The CCS 2025 paper was only read through search excerpts.
-- Current Spark and new-Outlook isolation details are undocumented in what we found.
+- Current new-Outlook isolation details are undocumented in what we found.
 - Frequency of CSS features in real mail is poorly documented.

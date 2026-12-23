@@ -176,6 +176,8 @@ anything on a screen. More in [the decision about sync](docs/adr/0002-sync-and-d
 Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, only the common
 Western character sets are decoded, and labels and folders cannot be renamed yet.
 
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
+
 ## License
 
 [MIT](LICENSE)

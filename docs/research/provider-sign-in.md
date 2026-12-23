@@ -80,7 +80,7 @@ Gmail data from restricted scopes falls under [Limited Use](https://developers.g
 
 The Microsoft-managed default consent policy (also the default for new tenants) lets users consent to delegated permissions **except** a list that includes Graph `Mail.Read`, `Mail.ReadWrite`, `Mail.ReadBasic`, `MailboxSettings.*` and calendar/contact scopes, and Exchange Online `IMAP.AccessAsUser.All`, `POP.AccessAsUser.All`, `EWS.AccessAsUser.All`, `EAS.AccessAsUser.All` ([manage app consent policies](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/manage-app-consent-policies)). `Mail.Send` and `SMTP.Send` are not on the list.
 
-A separate **mail client policy**, enabled by default, lets users self-consent for Apple Mail, Spark, eM Client, Samsung Email, Android Mail and **Thunderbird** ([same page](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/manage-app-consent-policies)).
+A separate **mail client policy**, enabled by default, lets users self-consent for Apple Mail, eM Client, Samsung Email, Android Mail and **Thunderbird** ([same page](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/manage-app-consent-policies)).
 
 Timeline: the change for Exchange protocols rolled out October-November 2025 ([MC1163922](https://mc.merill.net/message/MC1163922)) and was extended to more Graph permissions in June-July 2026 ([MC1304287](https://msmessagecenter.com/MC1304287/)). Existing consents keep working; tenants with custom policies are unchanged.
 
