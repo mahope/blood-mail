@@ -455,7 +455,13 @@ extern "C" void mv_test_click(mv_view *v, int x, int y) {
     for (const wchar_t *type : {L"mousePressed", L"mouseReleased"}) {
         wchar_t j[160];
         swprintf(j, 160, L"{\"type\":\"%ls\",\"x\":%d,\"y\":%d,\"button\":\"left\",\"clickCount\":1}", type, x, y);
-        v->web->CallDevToolsProtocolMethod(L"Input.dispatchMouseEvent", j, nullptr);
+        v->web->CallDevToolsProtocolMethod(L"Input.dispatchMouseEvent", j,
+                                           Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+                                               [v](HRESULT hr, LPCWSTR) {
+                                                   emit(v, "click", FAILED(hr) ? "failed" : "ok");
+                                                   return S_OK;
+                                               })
+                                               .Get());
     }
 }
 

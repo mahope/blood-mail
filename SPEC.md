@@ -176,14 +176,17 @@ Minimal, precise and fast. The reference is direction 5, *Line*, in `spikes/inbo
 Most mail is read as text in the app's own typography. "Show original" opens the HTML version in the system's web
 view.
 
-- The sanitiser runs first and removes scripts, frames, forms and every remote address.
+- The sanitiser runs first and keeps only what is on its list. Scripts, frames, forms, `meta`, `base`, `link` and
+  everything that loads by itself from another address are gone. Ordinary links stay, and open in the browser.
 - The view then has five layers of its own: settings, every request answered by the app, a policy sent as a
   response header, cancelled navigation, and browser arguments that turn off name lookups and the network.
 - Remote images are shown only on request. The app fetches them and hands them to the view, which stays offline.
-- There is one view, created in the background after start and reused.
+- There is one view. It is created in the background when the first message with an HTML version is opened, while
+  the text is already on screen, and then reused.
 - The hostile set runs against every new version of the web view, because it updates itself.
 
-The [prototype](spikes/html) stopped all 29 hostile mails on Windows without a sanitiser. Its limits are listed there.
+The [prototype](spikes/html) let nothing out of 29 hostile mails on Windows without a sanitiser; 24 of them are
+known to leak when unprotected. Its limits are listed there.
 
 ## Speed
 
@@ -196,8 +199,8 @@ Measured on an ordinary laptop with 100,000 messages in the store. A change that
 | Scrolling | p95 within one 60 Hz frame plus 1 ms |
 | Start to a usable inbox | 500 ms |
 | New mail to screen, with push | 2 s |
-| App memory with a plain-text message open | 200 MB |
-| Extra memory once an HTML original has been shown | 200 MB |
+| App memory with a plain-text message open, before the web view exists | 200 MB |
+| Extra memory for the web view, once created | 200 MB |
 | HTML original on screen, view already created | 300 ms |
 | Daemon memory, five accounts | 150 MB |
 

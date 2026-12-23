@@ -1,6 +1,7 @@
 """Runs the hostile mails with the lock-down off and on, and counts what gets out. Standard library only.
 
-  python run.py OUT test      off (positive control), then on
+  python run.py OUT test      off (positive control), on, and on without the browser arguments.
+                              Exit code 1 if anything got out that should not, or if a run was incomplete
   python run.py OUT dns SECONDS   run next to test in an elevated terminal: watches the Windows DNS cache
   python run.py OUT layers    each layer alone, and all but the browser arguments
   python run.py OUT idle      ordinary mails for about 40 s: what the runtime itself sends
@@ -18,12 +19,15 @@ RUN = secrets.token_hex(3)
 ZONE = "example.com"  # reserved; Windows caches the "no such name" answers, which is how lookups are seen
 # Chromium asks before a page may reach loopback. Off wherever our own browser arguments are off, so it cannot hide a leak.
 OPEN_LOOPBACK = "--disable-features=LocalNetworkAccessChecks"
-MODES = {"off": 0, "on": 31}
+MODES = {"off": 0, "on": 31, "no-args": 15}
+# What may get out per mode. Without the browser arguments a frame still has its host name looked up.
+ALLOWED = {"on": set(), "no-args": {"frames asked:iframe", "frames dns:iframe"}}
 LAYERS = {"settings": 1, "requests": 2, "csp": 4, "events": 8, "args": 16, "no-args": 15}
 
 hits = []      # (how, id) with id = tag.case.mode
 sockets = collections.defaultdict(set)
 names_seen = set()
+timeouts = set()
 NAME = re.compile(rb"[a-z0-9-]+-" + RUN.encode() + rb"\." + ZONE.encode())
 
 
@@ -78,6 +82,7 @@ while True:  # the same free port for UDP and TCP; Windows reserves some ports f
     except OSError:
         stun_udp.close()
 mode_now = ""
+OWN = {"127.0.0.1", *socket.gethostbyname_ex(socket.gethostname())[2]}
 
 
 def stun_listen(tcp):
@@ -85,8 +90,10 @@ def stun_listen(tcp):
         if tcp:
             stun_tcp.accept()[0].close()
         else:
-            stun_udp.recvfrom(2048)
-        hits.append(("stun-tcp" if tcp else "stun-udp", f"stun.webrtc.{mode_now}"))
+            sender = stun_udp.recvfrom(2048)[1][0]
+            if sender not in OWN:  # some other machine on the network
+                continue
+        hits.append(("tcp", f"turn.webrtc.{mode_now}") if tcp else ("udp", f"stun.webrtc.{mode_now}"))
 
 
 for tcp in (0, 1):
@@ -197,12 +204,15 @@ def start(out, verb, layers, folder, log, extra, *args):
 
 
 def finish(proc, seconds):
+    """True if the host ended by itself."""
     try:
         proc.wait(seconds)
+        return True
     except subprocess.TimeoutExpired:
         for pid in family(proc.pid):  # only what this script started
             subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
         print("TIMEOUT")
+        return False
 
 
 def read_netlog(path):
@@ -263,21 +273,52 @@ def campaign(out, modes):
         extra = f'--log-net-log="{net}"' + ("" if layers & 16 else " " + OPEN_LOOPBACK)
         p = start(out, "test", layers, work / mode / "profile", log, extra, work / mode / "list.txt")
         threading.Thread(target=watch, args=(p, mode)).start()
-        finish(p, 240)
-        if mode == next(iter(modes)):
-            self_test(mode)
+        if not finish(p, 240):
+            timeouts.add(mode)
+        self_test(mode)  # after the mails, so a late lookup by one of them has been seen when this one has
         logs[mode], nets[mode] = read_log(log), read_netlog(net)
     if (out / "dns.txt").exists():
         names_seen.update(NAME.findall((out / "dns.txt").read_bytes()))
-    print("Windows DNS cache:", "watched" if any(b"--detector--" in n for n in names_seen) else "NOT WATCHED")
+    unwatched = [m for m in modes if not all(f"{t}--detector--{m}-{RUN}.{ZONE}".encode() in names_seen for t in ("lookup", "share"))]
+    print("Windows DNS cache:", f"NOT WATCHED in {unwatched}, so Windows shares are not checked" if unwatched else "watched in every mode")
     asked = {n for net in nets.values() if net for a in net["asked"] for n in NAME.findall(a.encode())}
     for how, names in (("dns", names_seen), ("asked", asked)):
         for n in names:
             tag, case, mode = n.decode().split("-" + RUN)[0].split("--")
             hits.append((how, f"{tag}.{case}.{mode}"))
-    report(cases, modes, logs, nets, time.time() - begun)
+    got = report(cases, modes, logs, nets, time.time() - begun)
     if "--keep" not in sys.argv:
         tidy(work)
+    wrong = ["Windows DNS cache not watched"] if unwatched else []
+    for mode in modes:
+        wrong += [f"{mode}: {w}" for w in incomplete(cases, mode, logs[mode], nets[mode])]
+    for mode in ALLOWED.keys() & modes.keys():
+        out_now = {f"{case} {x}" for (case, m), found in got.items() if m == mode and case != "detector" for x in found}
+        wrong += [f"{mode}: got out: {x}" for x in sorted(out_now - ALLOWED[mode])]
+    if "on" in modes and connections["on"]:
+        wrong.append(f"on: {connections['on']} connections to the canary")
+    if "off" in modes and not only and sum(bool(got[c[0], "off"]) for c in cases) < 20:
+        wrong.append("off: too few mails gave a signal, so the control proves little")
+    print("\nPASS" if not wrong else "\nFAIL\n  " + "\n  ".join(wrong))
+    return 1 if wrong else 0
+
+
+def incomplete(cases, mode, log, net):
+    """Reasons why silence in this mode would mean nothing."""
+    out = ["timed out"] if mode in timeouts else []
+    if ("end", "done", "ok") not in log:
+        out.append("the host did not finish")
+    if not net or not max(net["events"]):
+        out.append("no browser network log")
+    for name, flags, _ in cases:
+        mine = [(k, t) for c, k, t in log if c == name]
+        if not any(k == "loaded" for k, _ in mine):
+            out.append(f"{name}: not loaded")
+        if not any(k == "ran" and t not in ("no answer", "failed") for k, t in mine):
+            out.append(f"{name}: page did not answer")
+        if "click" in flags and [t for k, t in mine if k == "click"] != ["ok", "ok"]:
+            out.append(f"{name}: not clicked")
+    return out
 
 
 def report(cases, modes, logs, nets, seconds):
@@ -287,11 +328,11 @@ def report(cases, modes, logs, nets, seconds):
         got[case, mode].add(f"{how}:{tag}")
     for mode, lines in logs.items():
         for case, key, text in lines:
-            if key == "ran" and text not in ("null", '""'):
+            if key == "ran" and text not in ("null", '""', "no answer", "failed"):
                 got[case, mode].add("script:" + text.strip('"'))
             if key == "external":
                 got[case, mode].add("reached:external-app")
-    names = [c[0] for c in cases] + (["unc-file", "unc-click-file", "unc-refresh-file", "unc-direct"] if "off" in modes else []) + ["detector"]
+    names = [c[0] for c in cases] + (["unc-file", "unc-click-file", "unc-refresh-file", "unc-direct"] if "off" in modes else [])
     print(f"{'case':22}" + "".join(f"{m:>10}" for m in modes))
     for name in names:
         print(f"{name:22}" + "".join(f"{len(got[name, m]):>10}" for m in modes))
@@ -316,9 +357,10 @@ def report(cases, modes, logs, nets, seconds):
         for name, _, body in cases:
             seen = {x.split(":", 1)[1] for x in got[name, "off"] | got[name + "-file", "off"]}
             dead += [f"{name}/{t}" for _, t in re.findall(r"\{([HDSU]):([^}]+)\}", body)
-                     if t not in seen]
+                     if not any(s == t or t.endswith("/") and s.startswith(t) for s in seen)]
         print("\nNo hit in the control either, so nothing is proven for:", " ".join(dead))
     print(f"\n{seconds:.0f} s")
+    return got
 
 
 def idle(out):
@@ -379,8 +421,8 @@ def shot(out):
 if __name__ == "__main__":
     out, verb = pathlib.Path(sys.argv[1]).resolve(), sys.argv[2]
     if verb == "test":
-        campaign(out, MODES)
+        sys.exit(campaign(out, MODES))
     elif verb == "layers":
-        campaign(out, LAYERS)
+        sys.exit(campaign(out, LAYERS))
     else:
         {"dns": dns, "idle": idle, "measure": measure, "shot": shot}[verb](out)

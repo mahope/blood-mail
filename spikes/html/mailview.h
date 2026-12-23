@@ -36,7 +36,7 @@ void mv_show(mv_view *v, const char *html, int len);
 
 /* Copies the next event into `buf` and returns 1, or returns 0 when there is none.
  * Format "kind detail": ready, loaded, denied, nav, frame, window, permission, download,
- * external, auth, error, value. */
+ * external, auth, error, value, click. */
 int mv_event(mv_view *v, char *buf, int cap);
 
 /* For the test only. */

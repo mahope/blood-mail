@@ -40,10 +40,10 @@ The Mailspring case is the key lesson: the message view was sandboxed, but reply
 1. sanitise before loading (no `<link>`, `<meta>`, `<base>`, forms, frames, objects, or remote URLs),
 2. a CSP injected by the host: `default-src 'none'; img-src mailres:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'`,
 3. request interception with deny by default,
-4. optionally a browser argument that points DNS/proxy to nowhere **[Unconfirmed, test it]**,
+4. a browser argument that points DNS and proxy to nowhere (works in our [prototype](../../spikes/html)),
 5. verify with a packet capture, not with API events.
 
-Local files and UNC paths: load the document as a string or through your own scheme (never `file://`), strip `file:` and `\\host\share` references in the sanitiser, and cancel such navigations. Whether WebView2 can otherwise touch a UNC path from string-loaded content must be tested **[Unconfirmed]**.
+Local files and UNC paths: load the document as a string or through your own scheme (never `file://`), strip `file:` and `\\host\share` references in the sanitiser, and cancel such navigations. Whether WebView2 can otherwise touch a UNC path from string-loaded content gave no signal in our [prototype](../../spikes/html), with or without protection.
 
 ### 2.2 Memory, composition, runtime
 
@@ -134,8 +134,9 @@ A hostile-mail corpus rendered in each engine while capturing DNS and TCP on the
 
 ## 9. Gaps
 
-- Full WebView2 network coverage (prefetch, preconnect, UNC) is untested.
-- No official memory numbers for WebView2.
+- WebView2 was tested in a [prototype](../../spikes/html), but without a packet capture, and `dns-prefetch` and
+  `preconnect` gave no signal even unprotected, so nothing is proven for them.
+- No official memory numbers for WebView2; our own are in the prototype.
 - The CCS 2025 paper was only read through search excerpts.
 - Current Spark and new-Outlook isolation details are undocumented in what we found.
 - Frequency of CSS features in real mail is poorly documented.

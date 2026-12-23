@@ -5,13 +5,17 @@ and what does it cost in memory and start-up time?
 
 **Answer (WebView2 runtime 159.0.4402.72, SDK 1.0.4402.50, one Windows 11 laptop, 2026-12-23): yes, with all
 five protection layers on.** The 29 hostile mails ran no script, sent no request, looked up no name and
-opened no connection. The same mails with the lock-down off gave about 100 different signals.
-This shows that these cases are stopped. It is not a security audit.
+opened no connection. With the lock-down off, 24 of them gave about 95 different signals when opened the same way.
+The other five gave none either way, so they prove nothing. This is not a security audit.
+
+**Without the browser arguments** the other four layers still stopped every script and every request, but a frame
+had its host name looked up, and three empty connections were opened to the canary server. A name lookup is
+enough to track a reader. That is why the arguments are needed, or a sanitiser that removes frames.
 
 | Class | Signals, lock-down off | On |
 |---|---|---|
 | Images, `srcset`, backgrounds | 8 to 11 | 0 |
-| CSS: `@import`, fonts, every kind of `url()` | 10 to 17 | 0 |
+| CSS: `@import`, fonts, every kind of `url()` | 10 to 18 | 0 |
 | `<link>`: icon, prefetch, preload, modulepreload | 4 | 0 |
 | Speculation rules | 2 | 0 |
 | `meta refresh`, `base href` | 5 | 0 |
@@ -43,12 +47,12 @@ Other programs were running on the laptop.
 
 **What this means for the design**
 
-- Keep one view and reuse it. Create it in the background after start, not at the first HTML mail.
+- Keep one view and reuse it. Create it in the background, so nobody waits a second for it.
 - Show plain text without it. A second of waiting and 160 MB is a lot for "Saturday works".
 - Serve the mail from a scheme of our own (`mailview:`) with the policy as a response header. The header is in
   force before the first byte of the mail, and nothing in the mail can come ahead of it.
 - `cid:` can be registered as a real scheme, so inline images work without rewriting the mail.
-- Keep all five layers, and sanitise first as well. The browser arguments are required, but Microsoft
+- Keep all five layers, and sanitise first as well, frames above all. The browser arguments help, but Microsoft
   [advises against them in production](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/webview-features-flags)
   because they may change at any time. The runtime updates itself, so run this test against every new version.
 - With the browser arguments off, the runtime contacts its own configuration service at start. With them on,
@@ -64,9 +68,11 @@ Other programs were running on the laptop.
 - These gave no signal with the lock-down off either, so nothing is proven about them: `dns-prefetch`,
   `preconnect`, `prerender`, manifest, search and touch-icon links, `attributionsrc`, a reporting address in
   the mail's own policy, SVG `use` from another file, images inside an SVG image, SVG filters from CSS, CSS
-  cursors, video tracks, `onfocus`, and links that open another program (the click is cancelled).
+  video tracks, `onfocus`, and links that open another program (the click is cancelled).
 - Windows shares were never touched by a mail opened from memory, with or without the lock-down. Never load a
   mail from a `file:` address.
+- Memory of a view that has shown nothing, and the time for the first mail in a view that is ready, were not measured.
+- This is a throwaway host: closing it with a script answer on the way is unsafe, and paths must be plain ASCII.
 - Not tested: a policy or registry setting that adds browser arguments, touch, printing, accessibility, IPv6
   networks, long sessions, and memory with very large mails.
 
@@ -76,14 +82,15 @@ folder.
 
 ```powershell
 .\build.ps1 -Sdk C:\path\to\package -Out C:\path\to\out
-python run.py C:\path\to\out dns 90     # optional, next to the test, in an elevated terminal
-python run.py C:\path\to\out test       # about a minute
+python run.py C:\path\to\out dns 140    # next to the test, in an elevated terminal
+python run.py C:\path\to\out test       # about 90 seconds; ends with PASS or FAIL
 python run.py C:\path\to\out measure
 python run.py C:\path\to\out shot
 ```
 
-A window opens for each run. Without the `dns` line the test still reports the names the browser asked for,
-but cannot see Windows shares.
+A window opens for each run. The test fails if anything gets out, if a mail was not loaded or clicked, or if the
+DNS cache was not watched, since Windows shares cannot be seen without it. The run without browser arguments
+may show the frame's name lookup and nothing else.
 
 | File | |
 |---|---|
