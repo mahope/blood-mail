@@ -9,9 +9,9 @@ daemon, a command line and an MCP server on top of one core. *blood-mail* is a w
 
 The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP server, groups mail
 in threads, searches it, writes it as Markdown, and can archive, move, label, mark and undo. There is a command line, a
-daemon that does the syncing, and an app that reads, searches, archives and copies. So far it only takes a password for
-a server on the same computer, such as the test server, and the app cannot be open while the daemon runs. That comes
-next, then writing mail. See [SPEC.md](SPEC.md) for the plan.
+daemon that does the syncing, and an app that reads, searches, archives and copies, and syncs while it is open. So far
+it only takes a password for a server on the same computer, such as the test server. Writing mail comes next. See
+[SPEC.md](SPEC.md) for the plan.
 
 ## Try it
 
@@ -67,8 +67,13 @@ Without the copy, the last line of a paragraph can be missing, and keys do not s
 | `T` | Light or dark |
 | `Ctrl+K` or `/` | Search, or find a command |
 
-It is tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. It does not follow
-the system's dark mode or reduced-motion setting yet, and HTML mail is shown as text.
+New mail comes in while the app is open, without moving what you are looking at. An account says how it is only when there
+is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now". Accounts
+are added on the command line, also while the app is open.
+
+It was tried on Windows 11 before it became a client of the daemon, and not since. On Linux only its tests have run, and
+it has not been tried on a Mac. It does not follow the system's dark mode or reduced-motion setting yet, and HTML mail
+is shown as text.
 
 ## Accounts and the daemon
 
@@ -85,9 +90,22 @@ dev/server/server.sh stop                                       # throws the ser
 
 The daemon listens for changes on the server, and asks now and then if the server cannot tell. Changes made here show
 at once, are sent when the server can be reached, and are taken back with an explanation if the server refuses them
-(`mail status` shows it). Without the daemon the other commands use the store themselves, and `mail sync` does one
-round. Only one program can have the store open. `mail account add --read-only`, or `mail account read-only 1 on`,
-makes an account that never sends a request that changes anything.
+(`mail status` shows it).
+
+The app has a daemon in it. If one runs already for the same store, the app uses that, and if that one ends, the app goes
+on with its own. So `mail` works while the app is open, with the same answers, and there is no need to start a daemon
+for the app. Changes that have not reached the server when the app is closed are sent the next time.
+
+Without any daemon the commands use the store themselves, and `mail sync` does one round. It can give up: when the
+server cannot be reached, asks for more than five minutes, or never comes to rest. Then it prints how far it came, says
+why, and ends with exit code 1. With a daemon, which goes on trying, it does the same when there is a problem.
+
+Only one program can have the store open. Programs talk to the daemon through a socket that only you can open. Windows
+has a port on `127.0.0.1` instead, where both ends must prove that they can read a file in your folder before anything
+is said ([why](docs/adr/0003-app-and-daemon.md)). `mail daemon --loopback` does that on Linux too. It has not been
+tried on Windows yet.
+
+`mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes anything.
 
 **Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
 command line. It is kept in a file only you can read, encrypted with a key in another folder
@@ -117,30 +135,44 @@ In the app on the laptop, from a key press until the next picture is drawn, a fe
 10 ms to open, 15 to 20 ms to archive or undo. The limit is 50 ms. The window is there 0.4 to 0.7 seconds after the
 start, where the plan says 0.5, and up to 2.4 seconds the first time after a new build. It uses 95 MB.
 
+Those numbers for the app are from before it asked a daemon. What the window asks for, measured without drawing, on the
+Linux server on 2026-12-23, asked of the store itself and through the daemon in the same program:
+
+| What | The store itself | Through a socket | Through a port, as on Windows | Limit |
+|---|---|---|---|---|
+| Open a thread and mark it as read | 15 and 28 ms | 14 and 20 ms | 15 and 22 ms | 50 ms |
+| Archive | 12 and 23 ms | 11 and 16 ms | 11 and 16 ms | 50 ms |
+| The newest 50 found, every key press of six searches | 16 and 140 ms | 15 and 145 ms | 15 and 141 ms | 50 and 150 ms |
+
+The daemon costs less than the difference between two runs. One or two letters can take longer to search for than 50 ms. The
+window does not wait for it. A daemon without accounts uses 10 ms of processor time in a minute, and 50 ms with a port.
+
 Adding all of them took 105 seconds on the server and 206 on the laptop, and they fill 503 MB. Killing the program
 while it was writing, 160 times on Linux and 40 on Windows, lost nothing it had confirmed.
 
 On Windows this needs a small change to Blood's database package, which `scripts/patched-source.sh` applies. Without
 it a list takes 54 ms with only 20,000 messages. See [patches](patches).
 
-Not measured: real mail, large attachments, a cold disk, a power cut, and macOS. More in
+Not measured: the app with a daemon on a real screen, and what it uses at rest; the port on Windows; real mail, large
+attachments, a cold disk, a power cut, and macOS. More in
 [the decision about storage](docs/adr/0001-storage.md). `scripts/measure.sh` and `scripts/kill-test.sh` repeat it on
-Linux, and `scripts/kill-test.ps1` does both on Windows.
+Linux, `bench through STORE` the table about the daemon, and `scripts/kill-test.ps1` does both on Windows.
 
 ### With a server
 
 2026-12-23, on two virtual machines with 4 cores of an AMD EPYC and 8 GB of memory, one with Linux 7.0 and one with 6.8,
 with the test server on the same machine and without encryption. The second is slower: its first sync took 11 to 18
-seconds. Only the second ran the newest code. `scripts/server-test.sh` repeats it.
+seconds, and on a slower day 20 to 27, with the code before the app became a client as well as after. Only the second
+ran the newest code. `scripts/server-test.sh` repeats it.
 
 | What | Result | Limit in the plan |
 |---|---|---|
 | First 50 threads can be shown after adding an account | 146 to 638 ms | |
-| 10,000 messages | 6.2 to 17.9 s, 560 to 1,610 per second | |
+| 10,000 messages | 6.2 to 26.7 s, 374 to 1,610 per second | |
 | Most memory in the daemon: one account, 10,000 messages | 47 MB | |
 | Most memory in the daemon: five accounts, 50,000 messages | 57 MB | 150 MB |
 | Archived on the server, seen here | typically 0.3 s, and 1.0 s when much happens; at worst 1.4 s | 2 s |
-| Archived here, seen on the server | typically 3 to 19 ms, at worst 99 ms | 2 s |
+| Archived here, seen on the server | typically 3 to 19 ms, at worst 161 ms | 2 s |
 
 Afterwards every message, folder, mark and label was the same on both sides, byte for byte. The same was true after
 the daemon was killed 120 times in a row while both sides made changes, in 28 runs out of 28 with the newest code. Two

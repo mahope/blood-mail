@@ -13,32 +13,60 @@ fn fonts() -> str needs { std.os.Libc, std.sys.Fs } {
 }
 
 /// `app [STORE]`
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix } {
     let args: [str] = std.os.args()
     let path: Result<str, str> = if args.len > 0 { .Ok(args[0].clone()) } else { program.default_store() }
     let s: State = State.new()
     s.dark = std.sys.Env.var("MAIL_LOOK") is .Some("dark")
+    s.opened = today().seconds
     match path {
         .Err(why) => {
             s.broken = "It is not clear where the mail is: $why."
-            provide { ui.WindowHost } { window(mut s, { mut s => idle(mut s) }) }
+            provide { ui.WindowHost } { window(mut s, .None, { mut s => idle(mut s) }) }
         }
         .Ok(p) => {
-            let r: Result<store.Store, store.Error> = try store.Store.open(p)
-            match move r {
-                .Ok(open) => {
-                    let db: store.Store = move open
-                    provide { ui.WindowHost } { window(mut s, { mut s => work(mut s, mut db) }) }
-                    db.close()
-                }
-                .Err(e) => {
-                    s.broken = "${e.text()}."
-                    provide { ui.WindowHost } { window(mut s, { mut s => idle(mut s) }) }
-                }
+            // The same key as the command line uses.
+            let key: str = if std.sys.config_dir() is .Some(dir) { "$dir/${program.NAME}/key" } else { "" }
+            let config: daemon.Config = daemon.Config { store: p.clone(), vault: vault.Vault.at("$p.passwords", key), pace: sync.Pace {}, limits: net.Limits {}, transport: daemon.Transport.here() }
+            let (.Some(inward), .Some(outward)) = (daemon.Bell.new(), daemon.Bell.new()) else {
+                std.sys.Stdio.eprintln("${program.NAME}: cannot make a pair of sockets")
+                return 1
             }
+            provide { ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } { beside(mut s, config, inward, outward) }
+            inward.close()
+            outward.close()
         }
     }
     0
+}
+
+/// The window, and the task that talks to the daemon.
+priv fn beside(mut s: State, config: daemon.Config, inward: daemon.Bell, outward: daemon.Bell) needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost } {
+    let post: std.sync.Mutex<Post> = Post.new()
+    let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork { clerk(config, leave, post, inward, outward) }
+        window(mut s, .Some(outward), { mut s => exchange(mut s, post, inward, outward) })
+        finish(mut s, post, inward, outward)
+        leave.store(true, .Release)
+        inward.ring()
+        std.tasks.Task.join_ok(move t)
+    }
+    let _ = std.sync.Mutex.into_inner(move post)
+}
+
+/// How long the last changes can take when the window is closed.
+priv const LAST_NS: u64 = 10_000_000_000
+
+/// The window is gone. What the owner did just before is still done.
+fn finish(mut s: State, post: std.sync.Mutex<Post>, inward: daemon.Bell, outward: daemon.Bell) needs { std.sys.Clock, std.sys.Net } {
+    let end: u64 = std.sys.Clock.now() + LAST_NS
+    while s.broken.len() == 0 && std.sys.Clock.now() < end {
+        s.todo = [d.clone() for d in s.todo if d.changes()]
+        if s.is_idle() { return }
+        let _ = exchange(mut s, post, inward, outward)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
 }
 
 /// Without a store there is nothing to do.

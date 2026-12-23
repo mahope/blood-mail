@@ -56,9 +56,11 @@ once more when the daemon starts, when the owner asks for a sync, and every hour
 probably the server, so the owner is told and the time between tries grows.
 
 A server that has just accepted the password and then says 401, 403, 429 or 503 to one message says it about that
-message, so it counts as one of its failures and not as a wrong password. When it asks for time, the whole account
-waits that long, and then another message goes first. After three of these in a row, one message is finished at a time.
-The command line gives up after six in a row, or at once when the server asks for more than five minutes.
+message, so it counts as one of its failures and not as a wrong password. When it asks for time, that message waits that
+long, and others can come meanwhile, also older ones that have not been listed yet. When it says so about three in a
+row, it is the server that is busy, and no message is asked for until the time has passed. After three of these in a
+row, one message is finished at a time. The command line gives up after six in a row, or at once when the server asks
+for more than five minutes.
 
 "Too many requests at the same moment" is about neither a message nor its size. It is tried again after a second, and
 the owner is told only when that has failed three times in a row.
@@ -72,8 +74,10 @@ between tries grows until a message, a change or a whole round has come through.
 knows what has changed, lists messages it does not have, asks us to come back in zero seconds, or ends the stream of
 events at once.
 
-**Every event counts, also one that comes during a job.** News of messages says nothing about a new, empty folder, so
-an event about folders makes the folders be read again. The same goes for when the stream of events ends during a job.
+**Every event counts, also one that comes during a job.** News of messages says nothing about a new, empty folder, so an
+event about folders makes the folders be read again. When they change each time they are read, the mail goes first after
+the third time, and they are read again later, less and less often. The same goes for when the stream of events ends
+during a job.
 
 **Tasks do the network, and one loop has the store.** Each account has a task that is given a job and gives back what
 came of it. The store is never waited for by the network, or the other way round. To make an account read-only, its

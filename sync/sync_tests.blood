@@ -610,6 +610,7 @@ test "a server that asks for time before it gives a message is left alone that l
                     if p.is_idle() { break }
                     if job is .Wait { until } {
                         now = std.num.max(until, now + 1)
+                        let _ = p.apply(mut s, .Woken, Told {}, now, NOW)?
                         continue
                     }
                     let (done, told): (Done, Told) = l.perform(job)
@@ -1072,6 +1073,192 @@ test "a server that always has news of the same message is not asked all the tim
     } }
 }
 
+test "mail comes although the folders change every time they are read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_box(1, { b, url =>
+            try {
+                for n in 0..3 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, Pace {})
+                let (now, reads, row, most, rests): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+                for _ in 0..2000 {
+                    if now >= 3_600_000_000_000 { break }
+                    let job: Job = p.next(mut s, now, NOW)?
+                    if job is .Wait { until } {
+                        rests += 1
+                        now = std.num.max(until, now + 1)
+                        let _ = p.apply(mut s, .Woken, Told {}, now, NOW)?
+                        continue
+                    }
+                    let folders: bool = job is .Folders
+                    let (done, told): (Done, Told) = l.perform(job)
+                    row = if folders { row + 1 } else { 0 }
+                    most = std.num.max(most, row)
+                    if folders { reads += 1 }
+                    let _ = p.apply(mut s, done, if folders { Told { folders: true } } else { told }, now, NOW)?
+                }
+                let came: bool = s.count()? == 3 && rests > 0 && now >= 3_600_000_000_000
+                // When they stop changing, they are read once more, and then not again.
+                let left: u64 = 50
+                while left > 0 {
+                    left -= 1
+                    let job: Job = p.next(mut s, now, NOW)?
+                    if job is .Wait { until } {
+                        if !p.folders_due { break }
+                        now = std.num.max(until, now + 1)
+                        let _ = p.apply(mut s, .Woken, Told {}, now, NOW)?
+                        continue
+                    }
+                    let (done, told): (Done, Told) = l.perform(job)
+                    let _ = p.apply(mut s, done, told, now, NOW)?
+                }
+                came && most == MOST_FOLDER_READS && reads > 3 && reads < 100 && left > 0 && p.folder_reads == 0
+            }
+        })
+    } }
+}
+
+test "a program that somebody waits for gives up when the server always has news of the same message" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_box(1, { b, url =>
+            try {
+                let id: str = fake.add(b, letter(1), 900, "f0")
+                fake.spoil(b, "news $id")
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let before: u64 = l.requests()
+                let done: bool = once(mut s, a, mut l, Pace { look_ms: 1, longest_ms: 20 }, { mut _ => })?
+                !done && s.count()? == 1 && l.requests() - before < 100
+            }
+        })
+    } }
+}
+
+test "new mail comes while the server asks for an hour for other messages, and they are not asked for meanwhile" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_box(1, { b, url =>
+            try {
+                for n in 0..5 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                fake.spoil(b, "away m1 m3")
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, Pace {})
+                let minute: u64 = 60_000_000_000
+                let asked: Map<str, u64> = Map.new()
+                let (now, added, slow, often): (u64, u64, bool, bool) = (0, 0, false, false)
+                let due: u64 = 5 * minute
+                while now < 170 * minute && l.requests() < 5000 {
+                    if now >= due {
+                        if s.count()? != 3 + added.to_i64() { slow = true }
+                        let _ = fake.add(b, letter(100 + added), 2000 + added.to_i64(), "f0")
+                        added += 1
+                        due = now + 7 * minute
+                    }
+                    let job: Job = p.next(mut s, now, NOW)?
+                    if job is .Wait { until } {
+                        now = std.num.max(std.num.min(until, now + minute), now + 1)
+                        let _ = p.apply(mut s, .Woken, Told {}, now, NOW)?
+                        continue
+                    }
+                    let wanted: Vec<str> = if job is .Fetch { list, .. } { [w.remote.clone() for w in list] } else { [] }
+                    let (done, told): (Done, Told) = l.perform(job)
+                    // The one that was refused is the one after those that came.
+                    if done is .Fetched { wait: .Some(_), list } {
+                        let one: str = wanted[list.len()].clone()
+                        if asked.get_cloned(one) is .Some(at) && now < at + 60 * minute { often = true }
+                        let _ = asked.insert(one, now)
+                    }
+                    let _ = p.apply(mut s, done, told, now, NOW)?
+                }
+                added > 20 && !slow && !often && asked.len() == 2
+            }
+        })
+    } }
+}
+
+test "older mail is listed and fetched while the server asks for an hour for one message" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // One that waits, and one that has been given up, and that the server asks for time for each time.
+        for given_up in [false, true] { provide { std.sys.MemFs } {
+            assert with_box(1, { b, url =>
+                try {
+                    // Four pages, and the message is on the first.
+                    for n in 0..20 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                    fake.spoil(b, "away m19")
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                    let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                    let .Some(l) = move made else { return .Ok(false) }
+                    defer l.close()
+                    let p: Progress = Progress.new(a, Pace { first: 5, page: 5 })
+                    if given_up { let _ = p.tries.insert("m19", TRIES_EACH) }
+                    let (now, asked): (u64, u64) = (0, 0)
+                    while now < 3_000_000_000_000 && l.requests() < 2000 {
+                        let job: Job = p.next(mut s, now, NOW)?
+                        if job is .Wait { until } {
+                            now = std.num.max(until, now + 1)
+                            let _ = p.apply(mut s, .Woken, Told {}, now, NOW)?
+                            continue
+                        }
+                        let (done, told): (Done, Told) = l.perform(job)
+                        if done is .Fetched { wait: .Some(_), .. } { asked += 1 }
+                        let _ = p.apply(mut s, done, told, now, NOW)?
+                    }
+                    let ok: bool = s.count()? == 19 && asked == 1 && s.server(a)? is .Some(v) && v.listed
+                    if !ok { dbg("given up: $given_up, ${s.count()?} here, asked $asked times") }
+                    ok
+                }
+            })
+        } }
+    }
+}
+
+test "a server that asks for an hour for every message is asked a few times an hour" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_box(1, { b, url =>
+            try {
+                for n in 0..20 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                fake.spoil(b, "away")
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, Pace {})
+                let (now, asked, listed): (u64, u64, u64) = (0, 0, 0)
+                while now < 3_500_000_000_000 && l.requests() < 2000 {
+                    let job: Job = p.next(mut s, now, NOW)?
+                    if job is .Wait { until } {
+                        now = std.num.max(until, now + 1)
+                        let _ = p.apply(mut s, .Woken, Told {}, now, NOW)?
+                        continue
+                    }
+                    if job is .Fetch { .. } { asked += 1 }
+                    if job is .List { .. } { listed += 1 }
+                    let (done, told): (Done, Told) = l.perform(job)
+                    let _ = p.apply(mut s, done, told, now, NOW)?
+                }
+                now >= 3_500_000_000_000 && asked >= 1 && asked <= MOST_HELD && listed == 1
+            }
+        })
+    } }
+}
+
 test "the owner does not wait for a server that asked for time, and news does not put off what is asked again" {
     let p: Progress = Progress.new(1, Pace {})
     p.retry_at = 12
@@ -1080,7 +1267,9 @@ test "the owner does not wait for a server that asked for time, and news does no
     p.send_at = 12
     p.look_at = 12
     p.restless = 12
+    p.held_until = 12
     p.hurry()
+    assert p.held_until == 0
     assert (p.retry_at, p.rest_at, p.recall_at) == (0, 0, 0)
     assert (p.send_at, p.look_at, p.restless) == (0, 0, 0)
     // The short wait stays, because the server can say what is old until then.

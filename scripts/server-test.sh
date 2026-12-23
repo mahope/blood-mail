@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Tries the program against a real mail server in a container (dev/server/server.sh). Not in CI.
-# Usage: scripts/server-test.sh [sync] [push] [five] [kill]. Without arguments it does all four.
+# Usage: scripts/server-test.sh [sync] [port] [push] [five] [kill]. Without arguments it does all five.
 #   sync  10,000 messages: speed, memory, and that both sides have the same, byte for byte. Then the
 #         same questions through the daemon and without it.
+#   port  a daemon that answers on a port, as on Windows: it syncs, and the command line gives the same
+#         answers through it as without it
 #   push  a message archived on one side is seen on the other within 2 seconds, 20 times each way
 #   five  memory with five accounts at the same time, all of them with the same mail on the server
 #   kill  the daemon is killed with SIGKILL 120 times, while it fetches and while both sides make
@@ -10,7 +12,7 @@
 # MESSAGES, ROUNDS, KILLS and SEED change the numbers. It has a server of its own, which is thrown away.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-todo=("$@"); [ $# -gt 0 ] || todo=(sync push five kill)
+todo=("$@"); [ $# -gt 0 ] || todo=(sync port push five kill)
 export BLOOD_MAIL_SERVER=test-$$
 dir=$(mktemp -d)
 daemon=
@@ -40,9 +42,9 @@ fill() { # USER COUNT, four at a time
     for i in 0 1 2 3; do "$live" fill "$MAIL_TEST_URL" "$MAIL_TEST_PASSWORDS" "$1" $((n * i / 4)) $((n * (i + 1) / 4)) & pids+=($!); done
     for i in "${pids[@]}"; do wait "$i" || fail "the server was not filled"; done
 }
-start_daemon() {
+start_daemon() { # STORE [--loopback]
     : > "$dir/said"
-    "$mail" --store "$1" daemon > "$dir/said" 2>&1 & daemon=$!
+    "$mail" --store "$1" daemon ${2:-} > "$dir/said" 2>&1 & daemon=$!
     for _ in $(seq 1000); do
         if grep -q ready "$dir/said"; then return; fi
         kill -0 "$daemon" 2> /dev/null || { cat "$dir/said"; fail "the daemon ended by itself"; }
@@ -62,6 +64,17 @@ same_answers() {
     done
 }
 
+# Asks the daemon that runs, stops it, and asks again without it.
+same_through() { # STORE NAME
+    mkdir "$dir/answers-$2" "$dir/answers-$2-direct"
+    same_answers "$1" "$2"
+    stop_daemon
+    same_answers "$1" "$2-direct"
+    diff -r "$dir/answers-$2" "$dir/answers-$2-direct" > /dev/null || { diff -r "$dir/answers-$2" "$dir/answers-$2-direct" | head -5; fail "the daemon answers something else"; }
+    grep -q '"thread"' "$dir/answers-$2-direct/4" || fail "the questions had no answers"
+    echo "$(find "$dir/answers-$2" -type f | wc -l) answers are the same through the $2 and without the daemon"
+}
+
 do_sync() {
     fill alice "${MESSAGES:-10000}"
     start_daemon "$db"
@@ -69,13 +82,19 @@ do_sync() {
     password alice | "$mail" --store "$db" account add work "$MAIL_TEST_URL" alice@example.test > /dev/null
     timeout 300 "$live" first "$db" "$start" 50
     echo "the daemon used $(($(awk '/VmHWM/ { print $2 }' "/proc/$daemon/status") / 1024)) MB at most, and $(($(awk '/VmRSS/ { print $2 }' "/proc/$daemon/status") / 1024)) MB now"
-    mkdir "$dir/answers-daemon" "$dir/answers-direct"
-    same_answers "$db" daemon
-    stop_daemon
-    same_answers "$db" direct
-    diff -r "$dir/answers-daemon" "$dir/answers-direct" > /dev/null || { diff -r "$dir/answers-daemon" "$dir/answers-direct" | head -5; fail "the daemon answers something else"; }
-    grep -q '"thread"' "$dir/answers-direct/4" || fail "the questions had no answers"
-    echo "$(find "$dir/answers-direct" -type f | wc -l) answers are the same through the daemon and without it"
+    same_through "$db" socket
+    timeout 300 "$live" compare "$MAIL_TEST_URL" "$MAIL_TEST_PASSWORDS" alice "$db"
+}
+
+do_port() {
+    local new=
+    if [ ! -e "$db" ]; then new=1; fill alice 500; fi
+    start_daemon "$db" --loopback
+    [ -f "$db.run/port" ] && [ ! -e "$db.run/socket" ] || fail "the daemon does not answer on a port"
+    if [ -n "$new" ]; then password alice | "$mail" --store "$db" account add work "$MAIL_TEST_URL" alice@example.test > /dev/null; fi
+    timeout 60 "$mail" --store "$db" sync > "$dir/port" || { cat "$dir/port"; fail "the daemon does not sync"; }
+    same_through "$db" port
+    [ ! -e "$db.run/port" ] || fail "the port is still written down"
     timeout 300 "$live" compare "$MAIL_TEST_URL" "$MAIL_TEST_PASSWORDS" alice "$db"
 }
 
@@ -134,5 +153,5 @@ do_kill() {
 }
 
 for t in "${todo[@]}"; do
-    case $t in sync | push | five | kill) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
+    case $t in sync | port | push | five | kill) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
 done

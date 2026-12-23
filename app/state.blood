@@ -18,6 +18,10 @@ struct Item {
     files: i64
     /// The messages that a change to this line is about.
     here: Vec<i64>
+    /// It was read before something changed, so it is read again before it is shown.
+    old: bool = false
+    /// It is not in this list any more, and is only here because it is being read.
+    gone: bool = false
 }
 
 /// What the list shows.
@@ -49,7 +53,7 @@ struct Letter {
     open: bool
 }
 
-/// Work for the store. The window itself never touches it: see work.blood.
+/// Something to ask for. The window itself never touches the store: see errand.blood.
 @derive(Eq)
 enum Do {
     Places
@@ -59,10 +63,16 @@ enum Do {
     Archive { messages: Vec<i64> }
     /// `whole` is the thread when all of it should be marked, also what is in other folders.
     Seen { messages: Vec<i64>, on: bool, whole: Option<i64> }
+    /// 0 is the change that is being asked for now, which has no number yet.
     Undo { change: i64 }
     CopyMessage { message: i64 }
     CopyThread { thread: i64 }
     Find
+    /// Everything that can be different after a change somewhere else.
+    News
+    /// The page after this line.
+    Fresh { before: i64 }
+    Sync
 }
 
 /// A change that can be undone, and the line it took out of the list.
@@ -100,6 +110,22 @@ struct State {
     pick: u64 = 0
 
     todo: Vec<Do> = []
+    /// What is being asked for now.
+    doing: Option<Do> = .None
+    /// Counts the lists that were gone to.
+    visit: u64 = 0
+    /// A list has been read, so an empty one is really empty.
+    loaded: bool = false
+    /// How each account is, and what could not be done on a server.
+    health: Vec<actions.Health> = []
+    notice: Option<store.Notice> = .None
+    /// The newest notice that the owner has seen.
+    noticed: i64 = 0
+    waits: Vec<Wait> = []
+    /// When the window was opened.
+    opened: i64 = 0
+    /// Counts `waits`.
+    runs: u64 = 0
     past: Vec<Past> = []
     /// Rows glide only just after one was taken away or put back, never while scrolling.
     moving: bool = false
@@ -108,7 +134,7 @@ struct State {
     notes: u64 = 0
     /// Text on its way to the clipboard.
     clip: str = ""
-    /// Why there is no mail to show, if the store could not be opened.
+    /// Why the store cannot be reached now.
     broken: str = ""
     /// Why the list or the open message could not be read. Gone when reading works again.
     failed: str = ""
@@ -152,6 +178,13 @@ enum Msg {
     Settle
     Hush { note: u64 }
     Worked
+    /// Something came back from the store.
+    Woke
+    Sync
+    /// An account has had something to do for a while now.
+    Slow { run: u64 }
+    /// The owner has seen the notice.
+    Noticed
     Minute
     Step
     Quit
@@ -202,7 +235,20 @@ fn State.say(mut s: State, text: str) {
 
 /// Asks for older lines when the end is near.
 priv fn State.read_on(mut s: State, seen: u64) {
-    if s.more && seen + NEAR >= s.items.len() && !s.todo.contains(.More) { s.todo.push(.More) }
+    if s.more && seen + NEAR >= s.items.len() && !s.awaits(.More) { s.todo.push(.More) }
+    s.freshen()
+}
+
+/// Asks for the lines that can be seen, or soon will be, when they may be wrong.
+fn State.freshen(mut s: State) {
+    if s.items.len() == 0 || s.todo.view_of().any({ d => d is .Fresh }) || s.doing is .Some(.Fresh { .. }) { return }
+    let at: ui.ListAt = s.list.shown()
+    let from: u64 = if at.first > NEAR / 2 { at.first - NEAR / 2 } else { 0 }
+    for i in from..std.num.min(at.end + NEAR / 2, s.items.len()) {
+        if !s.items[i].old { continue }
+        if i == 0 { s.look() } else { s.todo.push(.Fresh { before: s.items[i - 1].message }) }
+        return
+    }
 }
 
 priv fn go(mut s: State, place: Place) {
@@ -213,6 +259,9 @@ priv fn go(mut s: State, place: Place) {
     // Nothing can be done to the old lines while the new ones are on their way.
     s.items = []
     s.more = false
+    s.visit += 1
+    s.loaded = false
+    s.failed = ""
     s.refit()
     let _ = s.list.scroll_to(0)
     s.todo.push(.List)
@@ -224,6 +273,10 @@ priv fn archive(mut s: State, mut cmds: ui.Cmds<Msg>) {
     let .Some(it) = s.current() else { return }
     if s.place is .Folder { id } && s.folders.view_of().any({ f => f.id == id && f.role == "archive" }) {
         s.say("This is in the archive already")
+        return
+    }
+    if it.gone {
+        s.say("This is not in the list any more")
         return
     }
     s.todo.push(.Archive { messages: it.here.clone() })
@@ -243,6 +296,9 @@ priv fn archive(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.read_on(s.sel)
 }
 
+/// A line that was only kept to be read goes when another one is selected.
+priv fn State.let_go(mut s: State) { if s.items.view_of().any({ it => it.gone }) { s.look() } }
+
 priv fn State.glide(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.moving = true
     cmds.after(std.time.millis(320), .Settle)
@@ -257,17 +313,20 @@ priv fn undo(mut s: State, mut cmds: ui.Cmds<Msg>) {
     if p.change != 0 { s.todo.push(.Undo { change: p.change }) } else {
         // The store has not been asked yet, so do not ask.
         let k: u64 = s.todo.len()
-        while k > 0 {
+        let asked: bool = true
+        while k > 0 && asked {
             k -= 1
             if s.todo[k] is .Archive | .Seen {
                 let _ = try s.todo.remove(k)
-                break
+                asked = false
             }
         }
+        // It is being asked right now.
+        if asked { s.todo.push(.Undo { change: 0 }) }
     }
     s.say("Undone")
     // A list that is on its way is read before the undoing, so then it is read again after it.
-    if p.line is .Some(it) && p.place == s.place && !s.todo.contains(.List) {
+    if p.line is .Some(it) && p.place == s.place && !s.awaits(.List) {
         // The list may have changed since, so it goes where its age puts it.
         let at: u64 = 0
         while at < s.items.len() && s.items[at].message > it.message { at += 1 }
@@ -330,6 +389,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 if to != s.sel {
                     s.sel = to
                     if s.open { s.todo.push(.Open) }
+                    s.let_go()
                 }
                 s.reveal()
                 s.read_on(to)
@@ -340,6 +400,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.sel = at
             s.open = true
             s.todo.push(.Open)
+            s.let_go()
         }
         .Open => if s.items.len() > 0 {
             s.open = true
@@ -425,11 +486,26 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Hush { note } => if note == s.notes { s.note = "" }
         // Notes and new lines from the store are in the state already. This only draws them.
         .Worked => {
+            for i in 0..s.waits.len() {
+                if s.waits[i].timed { continue }
+                s.waits[i].timed = true
+                cmds.after(std.time.millis(SLOW_MS), .Slow { run: s.waits[i].run })
+            }
             if s.waiting && s.typed == s.hits_for {
                 s.waiting = false
                 if s.palette { run(mut s, mut cmds) }
             }
             if s.note.len() > 0 { cmds.after(std.time.millis(2200), .Hush { note: s.notes }) }
+        }
+        .Woke => {}
+        .Sync => {
+            s.palette = false
+            s.todo.push(.Sync)
+        }
+        .Slow { run } => { for i in 0..s.waits.len() { if s.waits[i].run == run { s.waits[i].slow = true } } }
+        .Noticed => {
+            if s.notice is .Some(n) { s.noticed = n.id }
+            s.notice = .None
         }
         .Minute => s.minute = true
         .Step => s.step = true

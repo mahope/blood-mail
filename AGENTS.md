@@ -36,10 +36,10 @@ folder with `--db`, as `scripts/test.sh` does.
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
 | `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network) | the store, `jmap` |
 | `vault` | Passwords, encrypted in files of their own | files, randomness |
-| `daemon` | Owns the store, runs one task per account, answers clients on a socket | all of the above |
+| `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program | all of the above |
 | `cli` | The command line (package `terminal`) | the daemon, actions, files, the terminal |
 | `program` | The name of the program and where its store is | the environment, files |
-| `app` | The window. Keys and clicks change `State`; the store is asked in `work.blood` | actions, `ui` |
+| `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
 | `fake` | A scripted server that is wrong, slow, cut off or hostile; only for tests | the network |
 | `live` | The programs behind `scripts/server-test.sh` | everything |
 | `bench` | Measurements and the kill test | the store and the catalog |
@@ -56,7 +56,10 @@ folder with `--db`, as `scripts/test.sh` does.
 - `core` stays pure: no files, no network, no clock. The time is passed in.
 - No network code outside `net`, apart from the daemon's own socket. Do not use Blood's cryptography for anything
   that protects data until it has been reviewed. That is why `vault` only takes passwords for this computer.
-- Only one process opens the store. Everything else asks the daemon. The store is never held while the network works.
+- Only one process opens the store. Everything else asks the daemon, also the window.
+- The window never waits for the store or the network, and an answer never replaces what the owner did after the question.
+- Both ways to the daemon, the socket and the port, go through the same tests. Nothing is said on the port before both ends
+  have proved that they know the key, and the key is never sent. The store is never held while the network works.
 - A password is never in an argument, a message, the log or the database.
 - A released step in `store/schema.blood` is never edited. Add a new one.
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
@@ -69,7 +72,7 @@ folder with `--db`, as `scripts/test.sh` does.
 - `try` wraps exactly one kind of failure in a `Result`. With more, it gives an `Option`.
 - `let r = try f()` first, then `match r`. A linear value must be used up on every path, also when `?` leaves early.
 - `priv fn Type.method` can be used only in its own file.
-- In a test of `app`, send messages with `play_all`. It does the store's work after each, as the window does.
+- In a test of `app`, send messages with `play_all`. It answers from a store after each, as the daemon does.
 - `v.on_click` belongs to what was declared last. Write it first inside the row, never after it: then only the last
   word of the row can be clicked. `v.on_input` is the other way round: it belongs to what was closed last. Test both
   with `click` and `hand`, which press at a place in the window.
