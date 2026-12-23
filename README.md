@@ -44,8 +44,15 @@ it down. Dates are in UTC.
 
 ## The app
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/dark.png">
+  <img src="docs/pictures/light.png" alt="The app with a list of mail from three accounts on the left and an open thread on the right">
+</picture>
+
+The people and the mail in the picture are invented.
+
 ```sh
-scripts/patched-source.sh build/source   # a copy with three fixes to Blood, see patches
+scripts/patched-source.sh build/source   # a copy with four changes to Blood, see patches
 (cd build/source && blood build app --release -o ../mail-app)
 cp -r app/fonts build/fonts              # it looks for them beside itself
 build/mail-app                           # or build/mail-app STORE
@@ -63,16 +70,23 @@ Without the copy, the last line of a paragraph can be missing, and keys do not s
 | `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
 | `E`, `Z` | Archive, undo |
 | `U` | Mark as read or unread |
+| `L` | Open a link in the message, after showing where it goes |
+| `Q` | Show or hide the quoted text at the end |
 | `G` | All inboxes |
 | `T` | Light or dark |
-| `Ctrl+K` or `/` | Search, or find a command |
+| `Ctrl+K` or `/` | Search, go to a folder, or find a command |
+
+The address of a link is taken out of the text, and ↗ stands where it was. `L` lists the links with who
+each one goes to and its address. A name with letters of another alphabet is written out as `xn--`, apart from
+æ, ø, å, ä, ö and ü, and when the words before a link name another place than the address, the real one is shown beside
+them. A link with a name or a password in front of the computer is opened without them. On Linux an address is
+copied and not opened, because Blood cannot open a browser there yet. The line under the pointer can be archived without opening it.
 
 New mail comes in while the app is open, without moving what you are looking at. An account says how it is only when there
 is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now". Accounts
 are added on the command line, also while the app is open.
 
-It was tried on Windows 11 before it became a client of the daemon, and not since. On Linux only its tests have run, and
-it has not been tried on a Mac. It does not follow the system's dark mode or reduced-motion setting yet, and HTML mail
+It has been tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. It does not follow the system's dark mode or reduced-motion setting yet, and HTML mail
 is shown as text.
 
 ## Accounts and the daemon
@@ -102,8 +116,7 @@ why, and ends with exit code 1. With a daemon, which goes on trying, it does the
 
 Only one program can have the store open. Programs talk to the daemon through a socket that only you can open. Windows
 has a port on `127.0.0.1` instead, where both ends must prove that they can read a file in your folder before anything
-is said ([why](docs/adr/0003-app-and-daemon.md)). `mail daemon --loopback` does that on Linux too. It has not been
-tried on Windows yet.
+is said ([why](docs/adr/0003-app-and-daemon.md)). `mail daemon --loopback` does that on Linux too.
 
 `mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes anything.
 

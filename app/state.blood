@@ -49,6 +49,7 @@ struct Letter {
     blocks: Vec<Block>
     /// There was more text than is shown.
     cut: bool
+    links: Vec<Link>
     files: Vec<str>
     open: bool
 }
@@ -77,7 +78,13 @@ enum Do {
 
 /// A change that can be undone, and the line it took out of the list.
 @derive(Eq)
-struct Past { change: i64, line: Option<Item>, place: Place }
+struct Past {
+    change: i64
+    line: Option<Item>
+    place: Place
+    /// It was the selected line, and not one beside what was being read.
+    chosen: bool = true
+}
 
 struct State {
     accounts: Vec<store.Account> = []
@@ -99,8 +106,16 @@ struct State {
     letters: Vec<Letter> = []
     /// Messages of the thread that are not in `letters`, because there are too many.
     left_out: i64 = 0
+    /// Quoted text at the end of the messages is shown.
+    quotes: bool = false
 
     palette: bool = false
+    /// The palette shows the links of the open messages, and nothing else.
+    linking: bool = false
+    /// The links it was opened with. The messages under it can be others when an answer comes.
+    offered: Vec<Link> = []
+    /// Its lines. See [[State.relist]].
+    lines: Vec<Entry> = []
     typed: str = ""
     hits: Vec<Item> = []
     /// What `hits` were found for. Typing is faster than searching, so it can be behind `typed`.
@@ -134,6 +149,8 @@ struct State {
     notes: u64 = 0
     /// Text on its way to the clipboard.
     clip: str = ""
+    /// An address on its way to the browser.
+    browse: str = ""
     /// Why the store cannot be reached now.
     broken: str = ""
     /// Why the list or the open message could not be read. Gone when reading works again.
@@ -155,6 +172,8 @@ enum Msg {
     Open
     Back
     Archive
+    /// Archives a line that is not selected.
+    ArchiveLine { message: i64 }
     Unread
     Undo
     Copy
@@ -164,6 +183,10 @@ enum Msg {
     /// Unfolds the messages of the thread, as many as can be drawn quickly but at least one more.
     /// Folds them again when all are open.
     UnfoldAll
+    /// Shows or folds the quoted text.
+    Quotes
+    /// Shows the links, to open one.
+    Links
     Scroll { by: f32 }
     /// Scrolls the open thread by some pages. Many of them go to an end.
     Page { by: f32 }
@@ -171,7 +194,7 @@ enum Msg {
     /// A click beside the lines of the palette. Typing goes on.
     Stay
     Typed { text: str }
-    PickEntry { at: u64 }
+    PickEntry { entry: Entry }
     Run
     Theme
     Size { w: f32, h: f32 }
@@ -268,9 +291,11 @@ priv fn go(mut s: State, place: Place) {
     s.todo.push(.Places)
 }
 
-/// Takes the selected line out of the list at once. The store follows in the same turn.
-priv fn archive(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    let .Some(it) = s.current() else { return }
+/// Takes a line out of the list at once. The store follows in the same turn.
+priv fn archive(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) {
+    if at >= s.items.len() { return }
+    let it: Item = s.items[at].clone()
+    let read: bool = at == s.sel
     if s.place is .Folder { id } && s.folders.view_of().any({ f => f.id == id && f.role == "archive" }) {
         s.say("This is in the archive already")
         return
@@ -285,15 +310,15 @@ priv fn archive(mut s: State, mut cmds: ui.Cmds<Msg>) {
         s.past.push(Past { change: 0, line: .None, place: s.place })
         return
     }
-    s.past.push(Past { change: 0, line: .Some(it), place: s.place })
-    let _ = try s.items.remove(s.sel)
-    if s.sel >= s.items.len() && s.sel > 0 { s.sel -= 1 }
+    s.past.push(Past { change: 0, line: .Some(it), place: s.place, chosen: read })
+    let _ = try s.items.remove(at)
+    if at < s.sel || (s.sel >= s.items.len() && s.sel > 0) { s.sel -= 1 }
     s.refit()
-    s.reveal()
+    if read { s.reveal() }
     s.glide(mut cmds)
     if s.items.len() == 0 { s.open = false }
-    if s.open { s.todo.push(.Open) }
-    s.read_on(s.sel)
+    if s.open && read { s.todo.push(.Open) }
+    s.read_on(at)
 }
 
 /// A line that was only kept to be read goes when another one is selected.
@@ -333,16 +358,35 @@ priv fn undo(mut s: State, mut cmds: ui.Cmds<Msg>) {
         // After the last line there may be others that have not been read. Then it comes with them.
         if at == s.items.len() && s.more { return }
         let put: Option<()> = try s.items.insert(at, it.clone())
+        s.glide(mut cmds)
+        // What is being read stays, when it was another line that went.
+        if put is .Some(_) && !p.chosen && s.items.len() > 1 {
+            if at <= s.sel { s.sel += 1 }
+            s.refit()
+            return
+        }
         if put is .Some(_) { s.sel = at }
         s.refit()
         s.reveal()
-        s.glide(mut cmds)
         if s.open { s.todo.push(.Open) }
     } else { s.todo.push(.List) }
 }
 
 /// Puts the cursor in the field of the palette.
 priv fn focus_field(mut cmds: ui.Cmds<Msg>) { cmds.focus(ui.key("line").child("over").child("palette").child("ask").child("typed")) }
+
+/// Opens the palette, with everything or with the links only.
+priv fn ask(mut s: State, linking: bool, mut cmds: ui.Cmds<Msg>) {
+    s.palette = true
+    s.linking = linking
+    s.typed = ""
+    s.hits = []
+    s.hits_for = ""
+    s.waiting = false
+    s.offered = if linking { s.links() } else { [] }
+    s.relist()
+    focus_field(mut cmds)
+}
 
 priv fn unfold_all(mut s: State) {
     let drawn: u64 = 0
@@ -363,7 +407,7 @@ priv fn unfold_all(mut s: State) {
 /// Space: Space after a click on Archive would archive the next one too.
 priv fn lets_go(s: State, msg: Msg) -> bool {
     match msg {
-        .Go | .Pick | .Archive | .Unread | .Undo | .Copy | .CopyThread | .Theme => true
+        .Go | .Pick | .Archive | .ArchiveLine | .Unread | .Undo | .Copy | .CopyThread | .Quotes | .Theme => true
         .Move => !s.palette
         .Unfold { stay } => !stay
         _ => false
@@ -382,7 +426,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.palette {
                 // Tab can have given the focus to another line, and that one would be run.
                 focus_field(mut cmds)
-                let n: i64 = entries(s).len().to_i64()
+                let n: i64 = s.lines.len().to_i64()
                 if n > 0 { s.pick = within(s.pick.to_i64() + by, n - 1).to_u64() }
             } else if s.items.len() > 0 {
                 let to: u64 = within(s.sel.to_i64() + by, s.items.len().to_i64() - 1).to_u64()
@@ -411,7 +455,15 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Archive => {
             s.palette = false
-            archive(mut s, mut cmds)
+            archive(mut s, s.sel, mut cmds)
+        }
+        // The line can be gone already.
+        .ArchiveLine { message } => {
+            for i in 0..s.items.len() {
+                if s.items[i].message != message { continue }
+                archive(mut s, i, mut cmds)
+                return after(s, notes, mut cmds)
+            }
         }
         .Unread => {
             s.palette = false
@@ -438,6 +490,11 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Unfold { at, .. } => if at < s.letters.len() { s.letters[at].open = !s.letters[at].open }
         .UnfoldAll => unfold_all(mut s)
+        .Quotes => s.quotes = !s.quotes
+        .Links => {
+            s.palette = false
+            if !s.open || s.links().len() == 0 { s.say("No links in what is open") } else { ask(mut s, true, mut cmds) }
+        }
         .Scroll { by } => {
             let _ = s.list.scroll_by(by)
             s.read_on(s.list.shown().end)
@@ -445,32 +502,27 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         // A little of the old page stays in sight.
         .Page { by } => if s.open { scroll_text(mut cmds, text_id(s), by * (s.h - FRAME - BAR - 60.0)) }
         .Palette => {
-            s.palette = !s.palette
-            if s.palette {
-                s.typed = ""
-                s.hits = []
-                s.hits_for = ""
-                s.waiting = false
-                s.pick = 0
-                focus_field(mut cmds)
-            }
+            if s.palette { s.palette = false } else { ask(mut s, false, mut cmds) }
         }
         .Stay => focus_field(mut cmds)
         .Typed { text } => {
             s.typed = text
-            s.pick = 0
+            s.relist()
             s.waiting = false
-            if !s.todo.contains(.Find) { s.todo.push(.Find) }
+            if !s.linking && !s.todo.contains(.Find) { s.todo.push(.Find) }
         }
-        .PickEntry { at } => {
-            s.pick = at
-            // The line that was clicked may be from before the last letter.
-            if s.typed == s.hits_for { run(mut s, mut cmds) }
+        // The line that was clicked can be gone already, or be from before the last letter.
+        .PickEntry { entry } => {
+            for i in 0..s.lines.len() {
+                if !s.palette || s.lines[i] != entry { continue }
+                s.pick = i
+                if !(entry is .Hit | .All) || s.typed == s.hits_for { run(mut s, mut cmds) }
+                break
+            }
         }
         .Run => {
-            let list: Vec<Entry> = entries(s)
-            let command: bool = s.pick < list.len() && list[s.pick] is .Command
-            if command || s.typed == s.hits_for { run(mut s, mut cmds) } else { s.waiting = true }
+            let command: bool = s.pick < s.lines.len() && s.lines[s.pick] is .Command | .Folder
+            if command || s.linking || s.typed == s.hits_for { run(mut s, mut cmds) } else { s.waiting = true }
         }
         .Theme => {
             s.palette = false
@@ -511,5 +563,8 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Step => s.step = true
         .Quit => cmds.quit()
     }
-    if s.notes != notes { cmds.after(std.time.millis(2200), .Hush { note: s.notes }) }
+    after(s, notes, mut cmds)
 }
+
+/// A new note goes away by itself.
+priv fn after(s: State, notes: u64, mut cmds: ui.Cmds<Msg>) { if s.notes != notes { cmds.after(std.time.millis(2200), .Hush { note: s.notes }) } }

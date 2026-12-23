@@ -59,6 +59,11 @@ program cannot prove anything, and hears nothing. Proofs are compared in constan
 a word, so a web page that makes a browser send a request there learns nothing: a request does not begin like a greeting,
 and it is cut off at the first byte that is different.
 
+A daemon that was killed leaves the file behind, with a port where nobody listens. Windows takes two seconds to say so, and
+the window was empty that long. A daemon that runs is connected to by the system at once, however busy it is, so nobody
+waits for more than 0.3 seconds for that, and the window does not try the old port again while its own daemon starts. A
+program that has got the port and says nothing costs three seconds, and is then left alone.
+
 At most 32 connections can be waiting to prove themselves, each for at most ten seconds, and the oldest gives way to a new
 one. They do not count among the 64 clients.
 
@@ -89,8 +94,9 @@ four times a second whether it should stop, because a signal cannot be waited fo
 
 - A program on the same computer can connect to the port again and again, and so keep others from getting in. It learns
   nothing, and can do nothing else.
-- On Windows the file with the key is protected by what the folder allows, which for the default folder is the owner, and
-  administrators. The program does not check that, because Blood does not show it. With `--store`, choose a folder that
+- On Windows the file with the key is protected by what the folder allows. For the default folder that is the owner and
+  administrators, unless something has let others in: on one computer another program had given a group of its own the
+  right to read everything there. The program does not check that, because Blood does not show it. With `--store`, choose a folder that
   others cannot read.
 - The proof uses Blood's SHA-256, which has not been reviewed. It is checked against the published examples for
   HMAC-SHA-256 (RFC 4231). It protects a connection inside one computer, and nothing that leaves it.

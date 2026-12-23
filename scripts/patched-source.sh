@@ -44,6 +44,7 @@ done
 patch --quiet --fuzz=0 -p3 -d blood-bsqlite < "$REPO/patches/bsqlite-windows-lease.patch"
 patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-wrap-last-line.patch"
 patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-scroll-by.patch"
+patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-windows-frame.patch"
 # What the app does with the changes, and its test.
 cp "$REPO"/patches/app/*.blood app/
 

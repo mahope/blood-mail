@@ -13,6 +13,8 @@ if [ ${#packages[@]} = 0 ]; then
     checks=(check lint)
     lint=(core gen store actions fake net jmap sync vault daemon terminal bench live program app)
 fi
+# A test that hangs is stopped after this. It is much longer than any test takes, because the machine can be busy.
+export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000}
 mkdir -p build/db
 rm -f build/db/*.log build/db/*.code
 
