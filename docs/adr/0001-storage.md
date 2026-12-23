@@ -10,7 +10,7 @@ search, and `kv`, a key-value store. We may not bring in an engine written in an
 
 ## Decision
 
-Use `bsqlite`. It met every requirement, so `kv` was not measured. With `kv` we would also have to write the
+Use `bsqlite`. It met every requirement on Linux, so `kv` was not measured. With `kv` we would also have to write the
 full-text index and the secondary indexes ourselves.
 
 ## Numbers
@@ -35,15 +35,31 @@ the action catalog, so each one includes two writes to the audit log. The proces
 | Open and check every page | 0.3 s |
 | Most memory used | 89 MB |
 
-Search as a whole is within the limit, but not every search is under 50 ms: a single letter that matches nearly
+Search as a whole is within the limit here, but not every search is under 50 ms: a single letter that matches nearly
 everything takes about 60 ms, and four common words about 95 ms. The worst of 366 took 166 ms.
 
 **Killed while writing:** `scripts/kill-test.sh` killed a writing process with SIGKILL 160 times at random moments.
 After each kill every page was checked, the counters were compared with what they count, and all 5,149 changes that
 the process had confirmed were there. No step was saved in part.
 
-**Not measured:** a power cut, a slow disk, a cold file cache, Windows, macOS, real mail, and messages with large
-attachments.
+**Windows**, the same day, with 100,000 messages on a laptop with an AMD Ryzen AI 7 350, plugged in, and the change
+to `bsqlite` described below:
+
+| What | Typical (p50) | p95 |
+|---|---|---|
+| Open the store and show the first 50 threads | 18 ms | 20 ms |
+| First 50 threads of all inboxes | 4 ms | 6 ms |
+| Search, every key press while typing 15 searches | 36 ms | 209 ms |
+| Archive a message | 4 ms | 5 ms |
+| Undo that | 4 ms | 6 ms |
+| A thread as Markdown | 3 ms | 4 ms |
+
+Adding took 206 seconds, 484 per second. `scripts/kill-test.ps1` killed the writer 40 times, and none of 2,716 confirmed changes were lost.
+Search misses its limit of 150 ms at p95: single letters take about 130 ms and four common words about 230 ms. A whole
+measurement of 36 seconds used 26 in our own code and the engine, and 8 in Windows, so reading the file faster would
+not be enough. The app can show the first results before it has counted them all.
+
+**Not measured:** a power cut, a slow disk, a cold file cache, macOS, real mail, and messages with large attachments.
 
 ## How it is used
 
@@ -67,6 +83,22 @@ Two things in the engine cost time until we worked around them. A test with 100,
   tables with an index.
 - `UPDATE` and `DELETE` with two conditions use only the first column of an index. Rows are found with `SELECT` and
   written by id.
+
+## A changed `bsqlite` on Windows
+
+The released package looks up four file names for every statement on Windows, 160 to 600 µs each time. With 20,000
+messages a list took 54 ms, and only 167 messages were added per second. With the change it is 4 ms and 659.
+
+A writer on Windows holds an exclusive lock on the database until it closes, so no other program that respects the lock
+can use it, and the names need not be looked up for every statement. We checked that a second process, with `bsqlite`
+or with ordinary SQLite, is turned away while the first one writes. The lock does not stop somebody from moving or
+deleting the file. That is why every commit still looks the names up, and a program whose store is moved away stops
+instead of writing on. `scripts/kill-test.ps1` checks that too. `scripts/patched-source.sh` applies the change to a copy when we build for Windows.
+Other systems use the package as released. It is reported as
+[anomalyco/blood#1065](https://github.com/anomalyco/blood/issues/1065).
+
+Two other ways were tried first. An empty `-shm` file makes reading fast, but then nothing can be saved. A rollback
+journal instead of WAL is safe, but a list still took 38 ms.
 
 ## Consequences
 

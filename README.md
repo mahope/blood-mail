@@ -42,22 +42,29 @@ it down. Dates are in UTC.
 
 ## Speed
 
-100,000 generated messages, 2026-12-23, on a virtual machine with 4 cores of an AMD EPYC, 7 GB of memory and Linux
-6.8. The process was warm, and every action was written to the audit log.
+100,000 generated messages, 2026-12-23. The process was warm, and every action was written to the audit log. The
+laptop runs Windows 11 on an AMD Ryzen AI 7 350, plugged in. The server is a virtual machine with 4 cores of an AMD
+EPYC, 7 GB of memory and Linux 6.8. Each number is typical (p50), then p95.
 
-| What | Typical (p50) | p95 | Limit in the plan |
+| What | Windows laptop | Linux server | Limit in the plan |
 |---|---|---|---|
-| Search, every key press while typing 15 searches | 19 ms | 98 ms | 50 and 150 ms |
-| First 50 threads of all inboxes | 4 ms | 8 ms | |
-| Open the store and show them | 8 ms | 12 ms | |
-| Archive a message | 4 ms | 8 ms | 50 and 100 ms, screen included |
+| Search, every key press while typing 15 searches | 36 and **209 ms** | 19 and 98 ms | 50 and 150 ms |
+| First 50 threads of all inboxes | 4 and 6 ms | 4 and 8 ms | |
+| Open the store and show them | 18 and 20 ms | 8 and 12 ms | |
+| Archive a message | 4 and 5 ms | 4 and 8 ms | 50 and 100 ms, screen included |
 
-Adding all of them took 105 seconds, and they fill 503 MB. Single letters and searches for several very common words
-take 60 to 95 ms. Killing the program 160 times while it was writing lost nothing it had confirmed.
+**Search on the laptop is over the limit at p95.** Single letters take about 130 ms there, and four very common words
+about 230 ms. Other searches take 4 to 70 ms.
 
-Not measured: real mail, large attachments, a cold disk, a power cut, Windows, macOS, and an ordinary laptop, which is
-what the limits are for. More in [the decision about storage](docs/adr/0001-storage.md). `scripts/measure.sh` and
-`scripts/kill-test.sh` repeat it.
+Adding all of them took 105 seconds on the server and 206 on the laptop, and they fill 503 MB. Killing the program
+while it was writing, 160 times on Linux and 40 on Windows, lost nothing it had confirmed.
+
+On Windows this needs a small change to Blood's database package, which `scripts/patched-source.sh` applies. Without
+it a list takes 54 ms with only 20,000 messages. See [patches](patches).
+
+Not measured: real mail, large attachments, a cold disk, a power cut, and macOS. More in
+[the decision about storage](docs/adr/0001-storage.md). `scripts/measure.sh` and `scripts/kill-test.sh` repeat it on
+Linux, and `scripts/kill-test.ps1` does both on Windows.
 
 ## What is here
 
