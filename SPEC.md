@@ -127,7 +127,7 @@ The testable list is in [docs/research/prompt-injection.md](docs/research/prompt
 
 | Threat | Defence |
 |---|---|
-| Hostile HTML: scripts, tracking, credential leaks through remote paths | Sanitise, then show in an isolated view with scripts and all network off. Remote images only on request |
+| Hostile HTML: scripts, tracking, credential leaks through remote paths | See [Showing HTML mail](#showing-html-mail) |
 | A forged server | TLS 1.3 with full certificate and host checks and no bypass |
 | Another local program | Socket limited to the user; agents need tokens; owner actions need proof |
 | A stolen disk | Credentials in the system's credential store, or in a file encrypted with a key kept outside the data folder on a server. The mail store itself relies on disk encryption in version 1 |
@@ -171,6 +171,23 @@ Minimal, precise and fast. The reference is direction 5, *Line*, in `spikes/inbo
   system's reduced-motion setting is respected.
 - **Waiting, empty and failed** states say what is going on and what to do.
 
+### Showing HTML mail
+
+Most mail is read as text in the app's own typography. "Show original" opens the HTML version in the system's web
+view.
+
+- The sanitiser runs first and keeps only what is on its list. Scripts, frames, forms, `meta`, `base`, `link` and
+  everything that loads by itself from another address are gone. Ordinary links stay, and open in the browser.
+- The view then has five layers of its own: settings, every request answered by the app, a policy sent as a
+  response header, cancelled navigation, and browser arguments that turn off name lookups and the network.
+- Remote images are shown only on request. The app fetches them and hands them to the view, which stays offline.
+- There is one view. It is created in the background when the first message with an HTML version is opened, while
+  the text is already on screen, and then reused.
+- The hostile set runs against every new version of the web view, because it updates itself.
+
+The [prototype](spikes/html) let nothing out of 29 hostile mails on Windows without a sanitiser; 24 of them are
+known to leak when unprotected. Its limits are listed there.
+
 ## Speed
 
 Measured on an ordinary laptop with 100,000 messages in the store. A change that breaks a limit fails its check.
@@ -182,11 +199,13 @@ Measured on an ordinary laptop with 100,000 messages in the store. A change that
 | Scrolling | p95 within one 60 Hz frame plus 1 ms |
 | Start to a usable inbox | 500 ms |
 | New mail to screen, with push | 2 s |
-| App memory with a plain-text message open | 200 MB |
+| App memory with a plain-text message open, before the web view exists | 200 MB |
+| Extra memory for the web view, once created | 200 MB |
+| HTML original on screen, view already created | 300 ms |
 | Daemon memory, five accounts | 150 MB |
 
-The prototype scrolls 10,000 in-memory messages at 60 frames per second in 87 MB. The other limits are targets
-and have not been measured.
+The prototype scrolls 10,000 in-memory messages at 60 frames per second in 87 MB. The HTML
+prototype used 163 MB and showed the next mail in 185 ms. The other limits are targets and have not been measured.
 
 ## Phases
 
@@ -221,7 +240,9 @@ The TLS review runs alongside from phase 1, and must be finished before phase 3.
 
 1. **Blood changes weekly.** We pin a version and upgrade on purpose. Our fixes live in `patches/` until they
    are released.
-2. **Safe HTML** depends on the system's web view. It is being tested in a prototype before phase 2 is planned.
+2. **Safe HTML** depends on the system's web view. The Windows prototype passed, but one layer relies on browser
+   arguments that Microsoft advises against in production. The sanitiser must therefore be enough without it.
+   macOS is not tested.
 3. **Storage** is the largest unknown in the core, so phase 1 starts there. The first candidate is `bsqlite`, the
    SQLite engine in Blood's own library.
 4. **Google and Microsoft rules** can block an account whatever we build.
