@@ -1,0 +1,214 @@
+namespace core
+
+/// One header field: the name in lower case, and the value unfolded but not decoded.
+pub struct Header {
+    pub name: str
+    pub value: Vec<u8>
+}
+
+/// Reads fields from `at` until the empty line, and returns where the body starts.
+priv fn read_headers(raw: [u8], start: u64, end: u64, mut out: Vec<Header>) -> u64 {
+    let at: u64 = start
+    while at < end {
+        let nl: u64 = raw.find_byte(at, end, '\n')
+        let next: u64 = std.num.min(nl + 1, end)
+        let stop: u64 = if nl > at && nl <= end && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+        if stop == at { return next }
+        let line: [u8] = raw[at..stop]
+        if line[0] == ' ' || line[0] == '\t' {
+            let n: u64 = out.len()
+            if n > 0 && out[n - 1].value.len() + line.len() < MAX_HEADER_BYTES { out[n - 1].value.push_bytes(line) }
+        } else {
+            let colon: u64 = line.find_byte(0, line.len(), ':')
+            if colon == line.len() || !field_name(line[0..colon]) {
+                // An mbox separator is skipped. Any other line without a name is where the body
+                // starts: the empty line is missing.
+                if !(at == start && line.len() > 5 && line[0..5] == b"From ") { return at }
+            } else if out.len() < MAX_HEADERS {
+                let to: u64 = std.num.min(line.len(), colon + 1 + MAX_HEADER_BYTES)
+                out.push(Header {
+                    name: std.text.from_utf8_lossy(line[0..colon]).trim().lower(),
+                    value: line[colon + 1..to].to_vec(),
+                })
+            }
+        }
+        at = next
+    }
+    end
+}
+
+priv fn field_name(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    for i in 0..b.len() {
+        if b[i] < 33 || b[i] > 126 {
+            // "Subject : x" is wrong but common.
+            return i > 0 && blank(b[i..b.len()])
+        }
+    }
+    true
+}
+
+/// The first field called `name`, as bytes.
+priv fn header_bytes(hs: Vec<Header>, name: str) -> [u8] {
+    for i in 0..hs.len() {
+        if hs[i].name == name { return hs[i].value }
+    }
+    b""
+}
+
+/// A header value as text, before encoded words are decoded. Raw 8-bit text is read as UTF-8 when it
+/// is valid, else as Windows-1252.
+priv fn header_raw(hs: Vec<Header>, name: str) -> str { decode_charset(header_bytes(hs, name), "") }
+
+/// A header value as one clean line of text.
+priv fn header_text(hs: Vec<Header>, name: str) -> str { clean_line(decode_words(header_raw(hs, name))) }
+
+/// Every "<id>" in a field, without the brackets. A bare id is accepted when there are no brackets.
+priv fn message_ids(value: str) -> Vec<str> {
+    let b: [u8] = value
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let open: u64 = b.find_byte(at, b.len(), '<')
+        if open == b.len() { break }
+        let close: u64 = b.find_byte(open, b.len(), '>')
+        if close == b.len() { break }
+        let id: str = clean_line(std.text.from_utf8_lossy(b[open + 1..close]))
+        if id.len() > 0 && id.len() <= 998 { out.push(id) }
+        at = close + 1
+    }
+    if out.len() == 0 {
+        let whole: str = clean_line(value)
+        if whole.len() > 0 && whole.len() <= 998 && whole.contains("@") && !whole.contains(" ") && !whole.contains("<") { out.push(whole) }
+    }
+    if out.len() > MAX_REFERENCES {
+        let from: u64 = out.len() - MAX_REFERENCES + 1
+        let kept: Vec<str> = [out[0].clone()]
+        for i in from..out.len() { kept.push(out[i].clone()) }
+        return kept
+    }
+    out
+}
+
+/// A structured value such as "text/plain; charset=utf-8": the first word in lower case, and the
+/// parameters after RFC 2231 has been applied.
+priv struct Params { value: str, names: Vec<str>, values: Vec<str> }
+
+priv fn param(p: Params, name: str) -> str {
+    for i in 0..p.names.len() {
+        if p.names[i] == name { return p.values[i].clone() }
+    }
+    ""
+}
+
+/// One piece of a parameter that RFC 2231 split or encoded.
+priv struct Piece { name: str, order: u64, encoded: bool, value: str }
+
+priv const MAX_PARAMS: u64 = 200
+
+priv fn parse_params(value: str) -> Params {
+    let b: [u8] = value
+    let semi: u64 = b.find_byte(0, b.len(), ';')
+    let head: str = clean_line(std.text.from_utf8_lossy(b[0..semi])).lower()
+    let out: Params = Params { value: head, names: [], values: [] }
+    let pieces: Vec<Piece> = []
+    let at: u64 = semi
+    let count: u64 = 0
+    while at < b.len() && count < MAX_PARAMS {
+        count += 1
+        at += 1
+        while at < b.len() && is_space(b[at]) { at += 1 }
+        let from: u64 = at
+        while at < b.len() && b[at] != '=' && b[at] != ';' { at += 1 }
+        if at >= b.len() || b[at] == ';' { continue }
+        let name: str = std.text.from_utf8_lossy(b[from..at]).trim().lower()
+        at += 1
+        while at < b.len() && is_space(b[at]) { at += 1 }
+        let text: Vec<u8> = []
+        let quoted: bool = at < b.len() && b[at] == '"'
+        if quoted {
+            at += 1
+            while at < b.len() && b[at] != '"' {
+                if b[at] == '\\' && at + 1 < b.len() { at += 1 }
+                text.push(b[at])
+                at += 1
+            }
+            while at < b.len() && b[at] != ';' { at += 1 }
+        } else {
+            let start: u64 = at
+            while at < b.len() && b[at] != ';' { at += 1 }
+            text.push_bytes(b[start..at])
+        }
+        let plain: str = std.text.from_utf8_lossy(text)
+        if !quoted { plain = plain.trim().clone() }
+        let star: u64 = name.find("*") ?? name.len()
+        if star == name.len() {
+            if !out.names.contains(name) {
+                out.names.push(name)
+                out.values.push(plain)
+            }
+        } else {
+            let tail: str = name[star + 1..].clone()
+            let encoded: bool = tail.len() == 0 || tail.ends_with("*")
+            let digits: str = tail.replace("*", "")
+            let order: u64 = if digits.len() == 0 { 0 } else { std.num.parse_u64(digits) ?? 999 }
+            pieces.push(Piece { name: name[0..star].clone(), order, encoded, value: plain })
+        }
+    }
+    join_pieces(move pieces, mut out)
+    out
+}
+
+/// Puts RFC 2231 pieces together. The extended form wins over a plain parameter of the same name.
+priv fn join_pieces(move pieces: Vec<Piece>, mut out: Params) {
+    pieces.sort_by { a, b => match a.name.cmp(b.name) { .Equal => a.order.cmp(b.order), o => o } }
+    let i: u64 = 0
+    while i < pieces.len() {
+        let name: str = pieces[i].name.clone()
+        let charset: str = "utf-8"
+        let data: Vec<u8> = []
+        let first: bool = true
+        while i < pieces.len() && pieces[i].name == name {
+            let v: str = pieces[i].value.clone()
+            if pieces[i].encoded {
+                if first {
+                    let q1: u64 = v.find("'") ?? v.len()
+                    if q1 < v.len() {
+                        let q2: u64 = v.find_from("'", q1 + 1) ?? v.len()
+                        if q2 < v.len() {
+                            charset = v[0..q1].clone()
+                            v = v[q2 + 1..].clone()
+                        }
+                    }
+                }
+                push_percent(v, mut data)
+            } else {
+                data.push_bytes(v)
+            }
+            first = false
+            i += 1
+        }
+        let text: str = decode_charset(data, charset)
+        if out.names.find_index({ x => x == name }) is .Some(k) { out.values[k] = text } else {
+            out.names.push(name)
+            out.values.push(text)
+        }
+    }
+}
+
+priv fn push_percent(s: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() {
+            if std.enc.hex_nibble(s[i + 1]) is .Some(hi) {
+                if std.enc.hex_nibble(s[i + 2]) is .Some(lo) {
+                    out.push(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(s[i])
+        i += 1
+    }
+}

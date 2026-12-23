@@ -1,6 +1,7 @@
 # Specification
 
-Status: approved by the owner on 2026-12-23. Nothing here is built yet except the prototypes in `spikes/`.
+Status: approved by the owner on 2026-12-23. Built so far: the store, reading mail, search,
+Markdown, the action catalog and the command line. The rest is not, apart from the prototypes in `spikes/`.
 
 ## What it is
 

@@ -1,0 +1,113 @@
+namespace actions
+
+priv const MOST: u64 = 500
+
+/// Does the work. `accounts` are the ones the caller has access to, among those the call is about.
+fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    match call {
+        .ListAccounts => .Accounts { list: [a.clone() for a in s.accounts()? if accounts.contains(a.id)] },
+        .ListFolders => .Folders { list: [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)] },
+        .ListThreads { folder, before, limit } => {
+            let scope: store.Scope = if folder is .Some(f) { .Folder { id: f } } else { .Inboxes { accounts: accounts.clone() } }
+            .Threads { list: s.threads(scope, before, std.num.min(limit, MOST))? }
+        }
+        .Read { message } => .Mail { mail: read(mut s, message)? },
+        .Search { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST))?,
+        .MessageMarkdown { message } => {
+            let raw: Vec<u8> = s.raw(message)?
+            .Markdown { text: parsed(raw)?.markdown(raw) }
+        }
+        .ThreadMarkdown { thread } => {
+            let w: core.ThreadWriter = core.ThreadWriter.new()
+            for id in s.thread(thread)? {
+                let raw: Vec<u8> = s.raw(id)?
+                w.add(parsed(raw)?, raw)
+            }
+            .Markdown { text: w.finish() }
+        }
+        .GetAttachment { message, number } => {
+            let raw: Vec<u8> = s.raw(message)?
+            let m: core.Message = parsed(raw)?
+            let files: Vec<core.Attachment> = m.attachments(raw)
+            if number == 0 || number > files.len() { fail .NotFound { what: "attachment $number" } }
+            let f: core.Attachment = files[number - 1].clone()
+            .File { file: File { name: f.name.clone(), kind: f.kind.clone(), size: f.size }, bytes: m.parts[f.part].bytes(raw) }
+        }
+        .Mark { messages, seen, flagged } => mark(mut s, who, messages, seen, flagged, now)?,
+        .Archive { messages } => changed(mut s, who, "archive", messages, .Archive, now)?,
+        .Move { messages, folder } => changed(mut s, who, "move", messages, .Move { folder }, now)?,
+        .Label { messages, label, on } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, now)?,
+        .Undo => .Undone { messages: s.undo(undo)? },
+        .Import { account, address, files, seen } => bring_in(mut s, account, address, files, seen, now)?,
+    }
+}
+
+priv fn changed(mut s: store.Store, who: Caller, action: str, messages: Vec<i64>, what: store.Change, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    .Changed { undo: s.change(messages, what, who.actor(), action, now)? }
+}
+
+priv fn mark(mut s: store.Store, who: Caller, messages: Vec<i64>, seen: Option<bool>, flagged: Option<bool>, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    // One call is one change to undo, so it sets one thing.
+    match (seen, flagged) {
+        (.Some(on), .None) => changed(mut s, who, "mark", messages, .Seen { on }, now)?,
+        (.None, .Some(on)) => changed(mut s, who, "mark", messages, .Flagged { on }, now)?,
+        _ => fail .Invalid { why: "say either read or unread, or flagged or not" },
+    }
+}
+
+priv fn parsed(raw: Vec<u8>) -> core.Message fails { store.Error } {
+    let r: Result<core.Message, core.TooLarge> = try core.parse(raw)
+    match move r {
+        .Ok(m) => m,
+        .Err(_) => fail .Invalid { why: "the message is too large to read" },
+    }
+}
+
+priv fn read(mut s: store.Store, id: i64) -> Mail needs { std.sys.Fs } fails { store.Error } {
+    let raw: Vec<u8> = s.raw(id)?
+    let m: core.Message = parsed(raw)?
+    let to: str = ""
+    for a in m.to {
+        if to.len() > 0 { to.push(", ") }
+        to.push(a.text())
+    }
+    Mail {
+        row: s.message(id)?,
+        to,
+        text: m.text(raw),
+        files: [File { name: f.name.clone(), kind: f.kind.clone(), size: f.size } for f in m.attachments(raw)],
+        folders: s.folders_of(id)?,
+        labels: s.labels(id)?,
+    }
+}
+
+priv fn search(mut s: store.Store, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let r: Result<core.Query, core.BadQuery> = try core.parse_query(query)
+    let .Ok(q) = move r else { fail .Invalid { why: "this search is not understood: $query" } }
+    let within: Vec<i64> = accounts.clone()
+    if q.account.len() > 0 {
+        let name: str = q.account.lower()
+        within = [a.id for a in s.accounts()? if accounts.contains(a.id) && (a.name.lower() == name || a.address.lower() == name)]
+        if within.len() == 0 { fail .NotFound { what: "account ${q.account}" } }
+    }
+    let found: store.Found = s.search(q, within, before, limit)?
+    .Messages { list: found.rows.clone(), total: found.total }
+}
+
+priv fn bring_in(mut s: store.Store, account: str, address: str, files: Vec<Vec<u8>>, seen: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let id: i64 = s.add_account(account, address)?
+    let added: u64 = 0
+    let known: u64 = 0
+    let too_large: u64 = 0
+    for f in s.folders(.Some(id))? {
+        if f.role != "inbox" { continue }
+        for a in s.add(f.id, files, seen, now)? {
+            match a {
+                .Fresh => { added += 1 }
+                .Known => { known += 1 }
+                .TooLarge => { too_large += 1 }
+            }
+        }
+    }
+    .Imported { account: id, added, known, too_large }
+}

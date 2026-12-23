@@ -1,0 +1,174 @@
+namespace actions
+
+priv const NOW: i64 = 1_800_000_000
+
+priv fn mail(id: str, extra: str, body: str) -> Vec<u8> {
+    std.bytes.of_str("From: Ida <ida@example.test>\r\nTo: Me <me@example.com>\r\nSubject: $id\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <$id>\r\n$extra\r\n$body\r\n")
+}
+
+priv const WITH_FILE: str = "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n"
+priv const FILE_BODY: str = "--b\r\n\r\nSee the file\r\n--b\r\nContent-Disposition: attachment; filename=\"../a.txt\"\r\n\r\nhello\r\n--b--"
+
+@derive(Copy)
+priv struct Place { home: i64, work: i64, message: i64, other: i64, thread: i64, folder: i64 }
+
+/// Two accounts, "home" with one message and "work" with another.
+priv fn set_up(mut s: store.Store) -> Place needs { std.sys.Fs } fails { store.Error, Refusal } {
+    let me: Caller = Caller.owner()
+    let _ = run(mut s, me, .Import { account: "home", address: "me@example.com", files: [mail("one@example.test", WITH_FILE, FILE_BODY)], seen: false }, NOW)?
+    let _ = run(mut s, me, .Import { account: "work", address: "me@example.org", files: [mail("two@example.test", "", "secret plans")], seen: false }, NOW)?
+    let a: Vec<store.Account> = s.accounts()?
+    let home: Vec<store.Row> = s.messages(.Inboxes { accounts: [a[0].id] }, .None, 5)?
+    let work: Vec<store.Row> = s.messages(.Inboxes { accounts: [a[1].id] }, .None, 5)?
+    Place { home: a[0].id, work: a[1].id, message: home[0].id, other: work[0].id, thread: home[0].thread, folder: s.add_folder(a[0].id, "Trips")? }
+}
+
+/// A call of each action that would work for the owner, about the account "home".
+priv fn example(a: Action, p: Place) -> Call {
+    match a {
+        .ListAccounts => .ListAccounts,
+        .ListFolders => .ListFolders { account: .Some(p.home) },
+        .ListThreads => .ListThreads { folder: .Some(p.folder), before: .None, limit: 5 },
+        .Read => .Read { message: p.message },
+        .Search => .Search { query: "file", before: .None, limit: 5 },
+        .CopyMarkdown => .ThreadMarkdown { thread: p.thread },
+        .GetAttachment => .GetAttachment { message: p.message, number: 1 },
+        .Mark => .Mark { messages: [p.message], seen: .Some(true), flagged: .None },
+        .Archive => .Archive { messages: [p.message] },
+        .Move => .Move { messages: [p.message], folder: p.folder },
+        .Label => .Label { messages: [p.message], label: "travel", on: true },
+        .Undo => .Undo { change: .None },
+        .Import => .Import { account: "home", address: "", files: [mail("three@example.test", "", "x")], seen: false },
+    }
+}
+
+test "every action at every level: allowed exactly when the catalog says so, and always logged" {
+    for a in Action.all() {
+        let spec: Spec = a.spec()
+        assert example_action(a) == a
+        for level in Access.all() {
+            provide { std.sys.MemFs } {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let p: Place = set_up(mut s)?
+                let who: Caller = if level is .Owner { Caller.owner() } else { Caller.agent("helper", [(p.home, level)]) }
+                // Something to undo, done by the same caller when that was still allowed.
+                let _ = s.change([p.message], .Flagged { on: true }, who.actor(), "mark", NOW)?
+                let logged: u64 = s.audit(100)?.len()
+                let state: store.Row = s.message(p.message)?
+                let count: i64 = s.count()?
+                let r: Result<Output, Refusal> = try run(mut s, who, example(a, p), NOW)
+                let ok: bool = r is .Ok(_)
+                assert ok == level.allows(spec.access)
+                // Without any access, the account does not even exist.
+                if level is .Nothing { assert r is .Err(.NotFound(_)) } else if !ok { assert r is .Err(.NotAllowed { .. }) }
+                let log: Vec<store.Entry> = s.audit(100)?
+                assert log.len() == logged + 1
+                assert log[0].action == spec.name && log[0].actor == who.actor() && log[0].outcome == (if ok { "done" } else { "refused" })
+                let same: bool = s.message(p.message)? == state && s.folders_of(p.message)?.len() == 1 && s.count()? == count && s.labels(p.message)?.len() == 0
+                if !ok { assert same && !s.folders_of(p.message)?.contains(p.folder) }
+                // What the catalog calls undoable can be undone, by whoever did it.
+                if ok && spec.undo {
+                    let back: Output = run(mut s, who, .Undo { change: .None }, NOW)?
+                    assert back is .Undone(_)
+                    assert s.message(p.message)? == state && s.labels(p.message)?.len() == 0
+                }
+                assert s.check()? == []
+            }
+        }
+    }
+}
+
+priv fn example_action(a: Action) -> Action { example(a, Place { home: 1, work: 2, message: 3, other: 4, thread: 5, folder: 6 }).action() }
+
+test "nothing an agent asks for reaches an account it has no access to" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let p: Place = set_up(mut s)?
+        let who: Caller = Caller.agent("helper", [(p.home, .Manage)])
+        let work_folder: i64 = s.folders(.Some(p.work))?[0].id
+        let theirs: i64 = s.message(p.other)?.thread
+        let calls: Vec<Call> = [
+            .ListFolders { account: .Some(p.work) }, .ListThreads { folder: .Some(work_folder), before: .None, limit: 5 }, .Read { message: p.other },
+            .MessageMarkdown { message: p.other }, .ThreadMarkdown { thread: theirs }, .GetAttachment { message: p.other, number: 1 },
+            .Archive { messages: [p.message, p.other] }, .Move { messages: [p.message], folder: work_folder }, .Search { query: "account:work plans", before: .None, limit: 5 },
+            .Import { account: "work", address: "", files: [], seen: true }, .Import { account: "new", address: "", files: [], seen: true },
+        ]
+        for c in calls {
+            let r: Result<Output, Refusal> = try run(mut s, who, c, NOW)
+            assert r is .Err(.NotFound(_))
+        }
+        assert s.accounts()?.len() == 2
+        // The same words are said about a message that is not there at all.
+        let hidden: Result<Output, Refusal> = try run(mut s, who, .Read { message: p.other }, NOW)
+        let missing: Result<Output, Refusal> = try run(mut s, who, .Read { message: 77 }, NOW)
+        assert hidden is .Err(.NotFound(_)) && missing is .Err(.NotFound(_))
+        if hidden is .Err(h) { assert h.text() == "message ${p.other} was not found" }
+        if missing is .Err(m) { assert m.text() == "message 77 was not found" }
+        let found: Output = run(mut s, who, .Search { query: "plans", before: .None, limit: 5 }, NOW)?
+        assert found.json() == "{\"total\":0,\"messages\":[]}"
+        let accounts: Output = run(mut s, who, .ListAccounts, NOW)?
+        assert !accounts.json().contains("work")
+        let threads: Output = run(mut s, who, .ListThreads { folder: .None, before: .None, limit: 5 }, NOW)?
+        assert !threads.json().contains("secret")
+        // The owner's own change is not the agent's to undo, not even by number.
+        let mine: Output = run(mut s, Caller.owner(), .Archive { messages: [p.message] }, NOW)?
+        if mine is .Changed { undo } {
+            let r: Result<Output, Refusal> = try run(mut s, who, .Undo { change: undo }, NOW)
+            assert r is .Err(.NotFound(_))
+        }
+        // An agent named after the owner is still an agent, and cannot be given the owner's level.
+        let fake: Caller = Caller.agent("owner", [(p.home, .Owner)])
+        assert fake.actor() != Caller.owner().actor() && fake.access(p.home) == .Manage
+    }
+}
+
+test "the audit log is written before anything happens" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let p: Place = set_up(mut s)?
+        let who: Caller = Caller.owner()
+        let call: Call = .Archive { messages: [p.message, p.other] }
+        let t: Ticket = admit(mut s, who, call, NOW)?
+        let looked: Option<(Vec<store.Entry>, Vec<i64>)> = try { (s.audit(2)?, s.folders_of(p.message)?) }
+        let done: Result<Output, Refusal> = try act(mut s, who, call, move t, NOW)
+        let (first, folders) = looked ?? ([], [])
+        assert first[0].outcome == "started" && first[1].outcome == "started" && first[0].account != first[1].account
+        assert done is .Ok(_) && s.folders_of(p.message)? != folders
+        assert s.audit(2)?[0].outcome == "done"
+        // Something that is allowed and goes wrong is in the log too.
+        let bad: Result<Output, Refusal> = try run(mut s, who, .GetAttachment { message: p.message, number: 9 }, NOW)
+        assert bad is .Err(.NotFound(_))
+        assert s.audit(1)?[0].outcome == "failed"
+        // No address, subject or search ever gets into it.
+        let _ = try run(mut s, who, .Search { query: "ida", before: .None, limit: 5 }, NOW)
+        for e in s.audit(100)? {
+            let line: str = "${e.actor} ${e.action} ${e.outcome}"
+            assert !line.contains("ida") && !line.contains("example") && !line.contains("secret")
+        }
+    }
+}
+
+test "what a message says is only ever inside from_message" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let p: Place = set_up(mut s)?
+        let who: Caller = Caller.owner()
+        for c in [Call.Read { message: p.message }, .Search { query: "file", before: .None, limit: 5 }, .ListThreads { folder: .None, before: .None, limit: 5 }, .MessageMarkdown { message: p.message }, .GetAttachment { message: p.message, number: 1 }] {
+            let json: str = run(mut s, who, c, NOW)?.json()
+            let first: Option<u64> = try json.find("from_message")
+            assert first is .Some(_)
+            for word in ["Ida", "ida@", "one@example", "See the file", "a.txt"] {
+                let found: Option<u64> = try json.find(word)
+                if found is .Some(at) { assert at > (first ?? 0) }
+            }
+        }
+        let file: Output = run(mut s, who, .GetAttachment { message: p.message, number: 1 }, NOW)?
+        if file is .File { file, bytes } {
+            assert !file.name.contains("/") && bytes == std.bytes.of_str("hello")
+        } else { assert false }
+    }
+}
