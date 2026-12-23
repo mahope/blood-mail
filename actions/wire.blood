@@ -1,0 +1,330 @@
+namespace actions
+
+// Calls and results as JSON, for programs that ask through the daemon. The names are the ones in the
+// catalog. A call is read strictly: what is missing, unknown or of another kind is refused, so a
+// misspelled input is never quietly left out.
+
+priv fn strange(why: str) -> Refusal { .Invalid { why: why.clone() } }
+
+/// The inputs of a call while it is read. Each one that is used is taken out.
+priv struct Given { keys: Vec<str>, values: Vec<std.json.Value> }
+
+priv fn Given.take(mut g: Given, name: str) -> Option<std.json.Value> {
+    for i in 0..g.keys.len() {
+        if g.keys[i] != name { continue }
+        g.keys[i] = ""
+        let v: std.json.Value = std.mem.replace(mut g.values[i], .Null)
+        return if v is .Null { .None } else { .Some(v) }
+    }
+    .None
+}
+
+priv fn Given.id(mut g: Given, name: str) -> Option<i64> fails { Refusal } {
+    let .Some(v) = g.take(name) else { return .None }
+    .Some(whole(v) ?? fail strange("$name must be a number"))
+}
+
+priv fn Given.need_id(mut g: Given, name: str) -> i64 fails { Refusal } { g.id(name)? ?? fail strange("$name is missing") }
+
+priv fn Given.count(mut g: Given, name: str, otherwise: u64) -> u64 fails { Refusal } {
+    let .Some(n) = g.id(name)? else { return otherwise }
+    if n < 0 { fail strange("$name must not be less than 0") }
+    n.to_u64()
+}
+
+priv fn Given.text(mut g: Given, name: str) -> Option<str> fails { Refusal } {
+    match g.take(name) {
+        .None => .None,
+        .Some(.Str { value }) => .Some(value),
+        _ => fail strange("$name must be text"),
+    }
+}
+
+priv fn Given.need_text(mut g: Given, name: str) -> str fails { Refusal } { g.text(name)? ?? fail strange("$name is missing") }
+
+priv fn Given.yes(mut g: Given, name: str) -> Option<bool> fails { Refusal } {
+    match g.take(name) {
+        .None => .None,
+        .Some(.Bool { value }) => .Some(value),
+        _ => fail strange("$name must be true or false"),
+    }
+}
+
+priv fn Given.ids(mut g: Given, name: str) -> Vec<i64> fails { Refusal } {
+    let .Some(.List { items }) = g.take(name) else { fail strange("$name must be a list of numbers") }
+    let out: Vec<i64> = []
+    for i in 0..items.len() { out.push(whole(items[i]) ?? fail strange("$name must be a list of numbers")) }
+    out
+}
+
+priv fn Given.files(mut g: Given, name: str) -> Vec<Vec<u8>> fails { Refusal } {
+    let .Some(.List { items }) = g.take(name) else { fail strange("$name must be a list of files") }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..items.len() {
+        let raw: Option<Vec<u8>> = if items[i] is .Str { value } { unpacked(value) } else { .None }
+        out.push(raw ?? fail strange("a file is not base64"))
+    }
+    out
+}
+
+priv fn unpacked(s: str) -> Option<Vec<u8>> { try std.enc.base64_decode_vec(s, .Standard) }
+
+priv fn whole(v: std.json.Value) -> Option<i64> {
+    let .Number { value } = v else { return .None }
+    try std.num.parse_i64(value.text)
+}
+
+/// Reads a call. `name` is the name of the action, and `with` its inputs.
+pub fn Call.from_json(name: str, with: std.json.Value) -> Call fails { Refusal } {
+    let .Object { keys, values } = with else { fail strange("the inputs must be an object") }
+    let g: Given = Given { keys: [keys[i].clone() for i in 0..keys.len()], values: [values[i].clone() for i in 0..values.len()] }
+    let action: Option<Action> = .None
+    for a in Action.all() { if a.spec().name == name { action = .Some(a) } }
+    let .Some(a) = action else { fail strange("there is no action called $name") }
+    let c: Call = match a {
+        .ListAccounts => .ListAccounts,
+        .ListFolders => .ListFolders { account: g.id("account")? },
+        .ListThreads => .ListThreads { folder: g.id("folder")?, before: g.id("before")?, limit: g.count("limit", USUAL)? },
+        .Read => .Read { message: g.need_id("message")? },
+        .ReadThread => .ReadThread { thread: g.need_id("thread")? },
+        .Search => {
+            let (query, before, limit): (str, Option<i64>, u64) = (g.need_text("query")?, g.id("before")?, g.count("limit", USUAL)?)
+            if g.yes("count")? ?? true { .Search { query, before, limit } } else { .SearchNewest { query, before, limit } }
+        }
+        .CopyMarkdown => match (g.id("message")?, g.id("thread")?) {
+            (.Some(m), .None) => .MessageMarkdown { message: m },
+            (.None, .Some(t)) => .ThreadMarkdown { thread: t },
+            _ => fail strange("give either a message or a thread"),
+        },
+        .GetAttachment => .GetAttachment { message: g.need_id("message")?, number: g.count("number", 0)? },
+        .Mark => .Mark { messages: g.ids("messages")?, seen: g.yes("seen")?, flagged: g.yes("flagged")? },
+        .Archive => .Archive { messages: g.ids("messages")? },
+        .Move => .Move { messages: g.ids("messages")?, folder: g.need_id("folder")? },
+        .Label => .Label { messages: g.ids("messages")?, label: g.need_text("label")?, on: g.yes("on")? ?? true },
+        .Undo => .Undo { change: g.id("change")? },
+        .Import => .Import { account: g.need_text("account")?, address: g.text("address")? ?? "", files: g.files("files")?, seen: g.yes("seen")? ?? false },
+        .AddAccount => .AddAccount { name: g.need_text("name")?, address: g.need_text("address")?, url: g.need_text("url")?, user: g.need_text("user")?, read_only: g.yes("read_only")? ?? false },
+        .RemoveAccount => .RemoveAccount { account: g.need_id("account")? },
+        .SetReadOnly => .SetReadOnly { account: g.need_id("account")?, on: g.yes("on")? ?? fail strange("on is missing") },
+        .Sync => .Sync { account: g.id("account")? },
+        .Status => .Status { account: g.id("account")? },
+    }
+    // The same input two times is left over too.
+    for k in g.keys { if k.len() > 0 { fail strange("$name does not take $k") } }
+    c
+}
+
+priv const USUAL: u64 = 30
+
+/// The name of the action, and its inputs as a JSON object.
+pub fn Call.to_json(c: Call) -> (str, str) {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    match c {
+        .ListAccounts => {}
+        .ListFolders { account } | .Sync { account } | .Status { account } => w.field_opt("account", account),
+        .ListThreads { folder, before, limit } => {
+            w.field_opt("folder", folder)
+            w.field_opt("before", before)
+            w.field_u64("limit", limit)
+        }
+        .Read { message } | .MessageMarkdown { message } => w.field_i64("message", message),
+        .Search { query, before, limit } | .SearchNewest { query, before, limit } => {
+            w.field_str("query", query)
+            w.field_opt("before", before)
+            w.field_u64("limit", limit)
+            w.field_bool("count", c is .Search { .. })
+        }
+        .ThreadMarkdown { thread } | .ReadThread { thread } => w.field_i64("thread", thread),
+        .GetAttachment { message, number } => {
+            w.field_i64("message", message)
+            w.field_u64("number", number)
+        }
+        .Mark { messages, seen, flagged } => {
+            w.field("messages", messages)
+            w.field_opt("seen", seen)
+            w.field_opt("flagged", flagged)
+        }
+        .Archive { messages } => w.field("messages", messages),
+        .Move { messages, folder } => {
+            w.field("messages", messages)
+            w.field_i64("folder", folder)
+        }
+        .Label { messages, label, on } => {
+            w.field("messages", messages)
+            w.field_str("label", label)
+            w.field_bool("on", on)
+        }
+        .Undo { change } => w.field_opt("change", change),
+        .Import { account, address, files, seen } => {
+            w.field_str("account", account)
+            w.key("files")
+            w.begin_array()
+            for f in files { w.str(std.enc.base64_str(f, .Standard)) }
+            w.end_array()
+            w.field_str("address", address)
+            w.field_bool("seen", seen)
+        }
+        .AddAccount { name, address, url, user, read_only } => {
+            w.field_str("name", name)
+            w.field_str("address", address)
+            w.field_str("url", url)
+            w.field_str("user", user)
+            w.field_bool("read_only", read_only)
+        }
+        .RemoveAccount { account } => w.field_i64("account", account),
+        .SetReadOnly { account, on } => {
+            w.field_i64("account", account)
+            w.field_bool("on", on)
+        }
+    }
+    w.end_object()
+    (c.action().spec().name, w.finish())
+}
+
+pub fn Refusal.json(r: Refusal) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    match r {
+        .NotAllowed { action, needed } => {
+            w.field_str("kind", "not-allowed")
+            w.field_str("action", action)
+            w.field_str("needed", needed.name())
+        }
+        .NotFound { what } => {
+            w.field_str("kind", "not-found")
+            w.field_str("what", what)
+        }
+        .Invalid { why } => {
+            w.field_str("kind", "invalid")
+            w.field_str("why", why)
+        }
+        .Failed { why } => {
+            w.field_str("kind", "failed")
+            w.field_str("why", why)
+        }
+    }
+    w.field_str("text", r.text())
+    w.end_object()
+    w.finish()
+}
+
+pub fn Refusal.from_json(v: std.json.Value) -> Option<Refusal> {
+    let kind: str = word(v, "kind") ?? return .None
+    match kind {
+        "not-allowed" => {
+            let named: str = word(v, "needed") ?? return .None
+            for a in Access.all() { if a.name() == named { return .Some(.NotAllowed { action: word(v, "action") ?? "", needed: a }) } }
+            .None
+        }
+        "not-found" => .Some(.NotFound { what: word(v, "what") ?? return .None }),
+        "invalid" => .Some(.Invalid { why: word(v, "why") ?? return .None }),
+        "failed" => .Some(.Failed { why: word(v, "why") ?? return .None }),
+        _ => .None,
+    }
+}
+
+priv fn part(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } }
+    .None
+}
+
+priv fn word(v: std.json.Value, name: str) -> Option<str> { if part(v, name) is .Some(.Str { value }) { .Some(value.clone()) } else { .None } }
+
+// What follows reads what this program itself wrote. If it is something else, the two ends are not
+// the same version.
+
+priv fn broken() -> Refusal { .Failed { why: "the answer cannot be read. Is the daemon another version?" } }
+priv fn get(v: std.json.Value, name: str) -> std.json.Value fails { Refusal } { part(v, name) ?? fail broken() }
+priv fn int_in(v: std.json.Value, name: str) -> i64 fails { Refusal } { whole(get(v, name)?) ?? fail broken() }
+priv fn count_in(v: std.json.Value, name: str) -> u64 fails { Refusal } { std.num.max(int_in(v, name)?, 0).to_u64() }
+priv fn str_in(v: std.json.Value, name: str) -> str fails { Refusal } { word(v, name) ?? fail broken() }
+priv fn yes_in(v: std.json.Value, name: str) -> bool fails { Refusal } { if get(v, name)? is .Bool { value } { value } else { fail broken() } }
+
+priv fn list_in(v: std.json.Value, name: str) -> Vec<std.json.Value> fails { Refusal } {
+    let .List { items } = get(v, name)? else { fail broken() }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+priv fn ints_in(v: std.json.Value, name: str) -> Vec<i64> fails { Refusal } {
+    let out: Vec<i64> = []
+    for x in list_in(v, name)? { out.push(whole(x) ?? fail broken()) }
+    out
+}
+
+priv fn row_in(v: std.json.Value, preview: bool) -> store.Row fails { Refusal } {
+    let from: std.json.Value = get(v, STRANGER)?
+    store.Row {
+        id: int_in(v, "message")?, thread: int_in(v, "thread")?, account: int_in(v, "account")?, date: int_in(v, "seconds")?, zone: int_in(v, "zone")?,
+        seen: yes_in(v, "seen")?, flagged: yes_in(v, "flagged")?, files: int_in(v, "files")?, size: int_in(v, "size")?,
+        sender: str_in(from, "name")?, address: str_in(from, "address")?, subject: str_in(from, "subject")?, preview: if preview { str_in(from, "preview")? } else { "" },
+    }
+}
+
+priv fn mail_in(v: std.json.Value) -> Mail fails { Refusal } {
+    let from: std.json.Value = get(v, STRANGER)?
+    let files: Vec<File> = []
+    for x in list_in(from, "files")? { files.push(File { name: str_in(x, "name")?, kind: str_in(x, "kind")?, size: count_in(x, "size")? }) }
+    let labels: Vec<str> = []
+    for x in list_in(v, "labels")? { if x is .Str { value } { labels.push(value.clone()) } else { fail broken() } }
+    Mail { row: row_in(v, false)?, to: str_in(from, "to")?, text: str_in(from, "text")?, files, folders: ints_in(v, "folders")?, labels }
+}
+
+/// Reads the result of `a`, as [[Output.whole_json]] wrote it.
+pub fn Output.from_json(a: Action, v: std.json.Value) -> Output fails { Refusal } {
+    match a {
+        .ListAccounts => {
+            let list: Vec<store.Account> = []
+            for x in list_in(v, "accounts")? { list.push(store.Account { id: int_in(x, "account")?, name: str_in(x, "name")?, address: str_in(x, "address")? }) }
+            .Accounts { list }
+        }
+        .ListFolders => {
+            let list: Vec<store.Folder> = []
+            for x in list_in(v, "folders")? {
+                list.push(store.Folder { id: int_in(x, "folder")?, account: int_in(x, "account")?, name: str_in(x, "name")?, role: str_in(x, "role")?, total: int_in(x, "total")?, unread: int_in(x, "unread")? })
+            }
+            .Folders { list }
+        }
+        .ListThreads => {
+            let list: Vec<store.ThreadRow> = []
+            for x in list_in(v, "threads")? { list.push(store.ThreadRow { newest: row_in(x, true)?, count: int_in(x, "count")?, unread: int_in(x, "unread")?, here: ints_in(x, "here")? }) }
+            .Threads { list }
+        }
+        .Search => {
+            let list: Vec<store.Row> = []
+            for x in list_in(v, "messages")? { list.push(row_in(x, true)?) }
+            .Messages { list, total: if part(v, "total") is .Some(_) { .Some(count_in(v, "total")?) } else { .None } }
+        }
+        .Read => .Mail { mail: mail_in(v)? },
+        .ReadThread => {
+            let list: Vec<Mail> = []
+            for x in list_in(v, "messages")? { list.push(mail_in(x)?) }
+            .Thread { list, total: count_in(v, "total")? }
+        }
+        .CopyMarkdown => .Markdown { text: str_in(get(v, STRANGER)?, "markdown")? },
+        .GetAttachment => {
+            let from: std.json.Value = get(v, STRANGER)?
+            .File { file: File { name: str_in(from, "name")?, kind: str_in(from, "kind")?, size: count_in(v, "size")? }, bytes: unpacked(str_in(from, "bytes")?) ?? fail broken() }
+        }
+        .Mark | .Archive | .Move | .Label => .Changed { undo: if yes_in(v, "changed")? { .Some(int_in(v, "undo")?) } else { .None } },
+        .Undo => .Undone { messages: ints_in(v, "messages")? },
+        .Import => .Imported { account: int_in(v, "account")?, added: count_in(v, "added")?, known: count_in(v, "known")?, too_large: count_in(v, "too_large")? },
+        .AddAccount | .RemoveAccount | .SetReadOnly => .Account { account: int_in(v, "account")? },
+        .Sync => .Asked { accounts: ints_in(v, "asked")? },
+        .Status => {
+            let list: Vec<Health> = []
+            for x in list_in(v, "status")? {
+                list.push(Health {
+                    account: int_in(x, "account")?, name: str_in(x, "name")?, url: str_in(x, "url")?, user: str_in(x, "user")?, read_only: yes_in(x, "read_only")?, busy: yes_in(x, "busy")?,
+                    synced: int_in(x, "synced")?, problem: str_in(x, "problem")?, messages: int_in(x, "messages")?, wanted: int_in(x, "wanted")?, skipped: int_in(x, "skipped")?, outbox: int_in(x, "outbox")?,
+                })
+            }
+            let notices: Vec<store.Notice> = []
+            for x in list_in(v, "notices")? {
+                notices.push(store.Notice { id: int_in(x, "notice")?, at: int_in(x, "seconds")?, account: int_in(x, "account")?, message: int_in(x, "message")?, action: str_in(x, "action")?, why: str_in(x, "why")? })
+            }
+            .Status { list, notices }
+        }
+    }
+}

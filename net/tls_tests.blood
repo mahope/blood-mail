@@ -1,0 +1,104 @@
+namespace net
+
+priv const DAY: i64 = 86_400_000_000_000
+
+priv fn key(n: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[31] = n
+    out
+}
+
+priv fn serial(n: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    out[0] = 0x80
+    out[15] = n
+    out
+}
+
+/// An issuer and a certificate for `host`, made for this one test. The keys are public knowledge.
+priv struct Paper { issuer: Vec<u8>, identity: fake.Identity }
+
+priv fn paper(host: str, issuer: u8, from: i64, to: i64) -> Paper needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now: i64 = std.sys.Clock.wall().ns
+    let long: tls.CertValidity = tls.CertValidity { not_before: std.time.Timestamp { ns: now - 30 * DAY }, not_after: std.time.Timestamp { ns: now + 30 * DAY } }
+    let short: tls.CertValidity = tls.CertValidity { not_before: std.time.Timestamp { ns: now + from * DAY }, not_after: std.time.Timestamp { ns: now + to * DAY } }
+    let ca: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority { common_name: "Test issuer $issuer", key: key(issuer), serial: serial(issuer), validity: long })?
+    let leaf: Vec<u8> = tls.cert_leaf_p256(host, short, ca, key(issuer), key(100), serial(100))?
+    let pem: str = "-----BEGIN CERTIFICATE-----\n${std.enc.base64_str(leaf, .Standard)}\n-----END CERTIFICATE-----\n"
+    Paper { issuer: ca, identity: fake.Identity { chain: std.bytes.of_str(pem), key: tls.p256_pkcs8_pem(key(100))? } }
+}
+
+/// Two requests with encryption to localhost, from a client that trusts only `trusted`.
+priv fn secure(p: Paper, trusted: Vec<u8>, script: fake.Request -> Vec<fake.Act>) -> (Result<Answer, Error>, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open_tls(p.identity)
+    let .Some(s) = move made else { return (.Err(.Stopped), 0) }
+    let url: str = "https://localhost:${s.port}/"
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: Result<Answer, Error> = .Err(.Stopped)
+    let seen: u64 = 0
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, script) }
+        out = try {
+            let roots: tls.TrustStore = tls.TrustStore.new()
+            let added: Option<()> = try roots.insert_der(trusted)
+            if added is .None { fail Error.Stopped }
+            let c: Client = Client.trusting(Address.parse(url)?, "alice@example.test", "correct horse", .Full, Limits { connect_ms: 2000, total_ms: 2000 }, .None, roots)
+            defer c.close()
+            let _ = c.get(Address.parse(url)?, 100)?
+            c.call(Address.parse(url)?, "{}", 100)?
+        }
+        stop.store(true, .Release)
+        seen = std.tasks.Task.join_ok(move t).len()
+    }
+    (out, seen)
+}
+
+test "a server with a good certificate is trusted, and nobody else gets the password" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good: Paper = paper("localhost", 1, -1, 1)?
+        let (r, n): (Result<Answer, Error>, u64) = secure(good, good.issuer, { q => fake.answer(200, "", q.method) })
+        assert r is .Ok(a) && a.body == b"POST"
+        assert n == 2
+        // Another name, too old, too new, and an issuer that we do not know.
+        for (p, why) in [
+            (paper("mail.example.test", 1, -1, 1)?, "the certificate is for another name"),
+            (paper("localhost", 1, -9, -2)?, "the certificate has expired"),
+            (paper("localhost", 1, 2, 9)?, "the certificate is not valid yet"),
+            (paper("localhost", 2, -1, 1)?, "the certificate is from an unknown issuer"),
+        ] {
+            let (refused, got): (Result<Answer, Error>, u64) = secure(p, good.issuer, { _ => fake.answer(200, "", "") })
+            let .Err(e) = refused else { fail Error.Stopped }
+            assert e == Error.Certificate { host: "localhost", why: why.clone() }
+            assert got == 0
+        }
+    }
+}
+
+test "with encryption, a connection that is cut is not the end of an answer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good: Paper = paper("localhost", 1, -1, 1)?
+        let (r, _): (Result<Answer, Error>, u64) = secure(good, good.issuer, { _ => [fake.send("HTTP/1.1 200 OK\r\n\r\nhalf an ans"), fake.Act.Drop] })
+        assert r is .Err(.Broken { .. })
+    }
+}
+
+test "the trusted issuers of the computer do not include the one from the tests" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good: Paper = paper("localhost", 1, -1, 1)?
+        let s: fake.Server = fake.Server.open_tls(good.identity)?
+        let url: str = "https://localhost:${s.port}/"
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let r: Result<Answer, Error> = .Err(.Stopped)
+        scope {
+            let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, { _ => fake.answer(200, "", "") }) }
+            r = try {
+                let c: Client = Client.new(Address.parse(url)?, "alice@example.test", "correct horse", .Full, Limits { connect_ms: 2000, total_ms: 2000 }, .None)?
+                defer c.close()
+                c.get(Address.parse(url)?, 100)?
+            }
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+        assert r is .Err(.Certificate { .. })
+    }
+}

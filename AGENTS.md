@@ -8,16 +8,21 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core gen store actions terminal bench program app
+blood lint core gen store actions fake net jmap sync vault daemon terminal bench live program app
+scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
+scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
 blood build cli --dev -o build/mail
 MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
 scripts/patched-source.sh DIR                     # the source for the app and for Windows, see patches/README.md
 scripts/measure.sh                                # speed, about a minute; not in CI
 scripts/kill-test.sh                              # kills a writing process 160 times; run it after changing store/
+scripts/server-test.sh                            # against a real server; needs Docker; not in CI. Run `kill` several
+                                                  # times, with other values of SEED, after changing sync/ or store/
 ```
 
-Run one `blood` command at a time: two that use the same `.blood` folder stop each other.
+Two `blood` commands that use the same `.blood` folder stop each other. Run one at a time, or give each its own
+folder with `--db`, as `scripts/test.sh` does.
 
 ## Where things are
 
@@ -27,9 +32,16 @@ Run one `blood` command at a time: two that use the same `.blood` folder stop ea
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
 | `store` | The database: messages, search, changes, undo, queue, audit log | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store |
-| `cli` | The command line (package `terminal`) | actions, files, the terminal |
+| `net` | The one network module: HTTP, TLS, event streams, limits, the read-only lock | the network |
+| `jmap` | JMAP: session, folders, messages, changes | `net` |
+| `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network) | the store, `jmap` |
+| `vault` | Passwords, encrypted in files of their own | files, randomness |
+| `daemon` | Owns the store, runs one task per account, answers clients on a socket | all of the above |
+| `cli` | The command line (package `terminal`) | the daemon, actions, files, the terminal |
 | `program` | The name of the program and where its store is | the environment, files |
 | `app` | The window. Keys and clicks change `State`; the store is asked in `work.blood` | actions, `ui` |
+| `fake` | A scripted server that is wrong, slow, cut off or hostile; only for tests | the network |
+| `live` | The programs behind `scripts/server-test.sh` | everything |
 | `bench` | Measurements and the kill test | the store and the catalog |
 
 ## Rules
@@ -42,8 +54,10 @@ Run one `blood` command at a time: two that use the same `.blood` folder stop ea
 - Text from a message is returned only inside `from_message` in JSON.
 - The audit log never holds addresses, subjects or text.
 - `core` stays pure: no files, no network, no clock. The time is passed in.
-- No network code outside the one network module, when it exists. Do not use Blood's cryptography for anything
-  that protects data until it has been reviewed.
+- No network code outside `net`, apart from the daemon's own socket. Do not use Blood's cryptography for anything
+  that protects data until it has been reviewed. That is why `vault` only takes passwords for this computer.
+- Only one process opens the store. Everything else asks the daemon. The store is never held while the network works.
+- A password is never in an argument, a message, the log or the database.
 - A released step in `store/schema.blood` is never edited. Add a new one.
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
 - The program's name is in `program/program.blood` and nowhere else in the code.
@@ -60,6 +74,7 @@ Run one `blood` command at a time: two that use the same `.blood` folder stop ea
   word of the row can be clicked. `v.on_input` is the other way round: it belongs to what was closed last. Test both
   with `click` and `hand`, which press at a place in the window.
 - `ui` draws at most 64 lines of one text and drops the rest without a word. Split long text, as `app/text.blood` does.
-- `ui` does not build on Debian 13 (fixed upstream after 0.0.19). Ubuntu 24.04 works.
+- `ui` does not build on Debian 13 (fixed upstream after 0.0.19). Ubuntu 24.04 works, but not when `libwayland-dev` is
+  installed ([anomalyco/blood#229](https://github.com/anomalyco/blood/issues/229)). Then only `app` fails in `scripts/test.sh`.
 - In `bsqlite`, write rows by id, and do not use `WITHOUT ROWID` for something that is read with `LIMIT`. See
   [ADR 1](docs/adr/0001-storage.md). `query` takes only `SELECT`; use `returning` for `PRAGMA`.

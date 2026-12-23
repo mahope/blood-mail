@@ -35,7 +35,37 @@ priv const STEP_1: str = """
     CREATE VIRTUAL TABLE marks USING fts5(mark, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
     """
 
-priv fn steps() -> Vec<str> { [STEP_1.clone()] }
+/// What the server knows. `held` has the server's own state of each message, and `messages` has that
+/// state with the waiting changes on top. `wanted` is what is still to be fetched, in that order.
+/// `was` is the state before a change, so a change can be sent as what is different. `rest` is what the
+/// server says about a message and we do not show. `gone_folders` has numbers that are not used again.
+priv const STEP_2: str = """
+    CREATE TABLE servers(account INTEGER PRIMARY KEY, url TEXT NOT NULL, user TEXT NOT NULL, remote TEXT NOT NULL, read_only INTEGER NOT NULL, state TEXT NOT NULL, listed INTEGER NOT NULL, last TEXT NOT NULL, round INTEGER NOT NULL, synced INTEGER NOT NULL, problem TEXT NOT NULL, asked INTEGER NOT NULL);
+    CREATE TABLE folder_links(folder INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL);
+    CREATE TABLE held(message INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL, round INTEGER NOT NULL, base TEXT NOT NULL, rest TEXT NOT NULL);
+    CREATE TABLE gone_folders(id INTEGER PRIMARY KEY);
+    CREATE UNIQUE INDEX held_remote ON held(account, remote);
+    CREATE TABLE wanted(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL);
+    CREATE UNIQUE INDEX wanted_remote ON wanted(account, remote);
+    CREATE TABLE skipped(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL, why TEXT NOT NULL);
+    CREATE UNIQUE INDEX skipped_remote ON skipped(account, remote);
+    CREATE TABLE notices(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, account INTEGER NOT NULL, message INTEGER NOT NULL, action TEXT NOT NULL, why TEXT NOT NULL);
+    ALTER TABLE changes ADD COLUMN was TEXT NOT NULL DEFAULT '';
+    ALTER TABLE changes ADD COLUMN base TEXT NOT NULL DEFAULT '';
+    ALTER TABLE changes ADD COLUMN touched INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX changes_message ON changes(message);
+    """
+
+/// Messages that the server is asked about once more, because its first answer can have been old.
+/// `servers.news` counts how often its news was read, and `held.read` is that number when a message was read.
+priv const STEP_3: str = """
+    CREATE TABLE looks(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL);
+    CREATE UNIQUE INDEX looks_remote ON looks(account, remote);
+    ALTER TABLE servers ADD COLUMN news INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE held ADD COLUMN read INTEGER NOT NULL DEFAULT 1;
+    """
+
+priv fn steps() -> Vec<str> { [STEP_1.clone(), STEP_2.clone(), STEP_3.clone()] }
 
 priv fn version(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
     // `query` takes only SELECT.
@@ -57,27 +87,50 @@ priv fn migrate(mut s: Store, list: Vec<str>) needs { std.sys.Fs } fails { Error
     }
 }
 
-/// Opens the store at `path`, and makes it when it is not there.
+/// Opens the store at `path`, and makes it when it is not there. Fails with `Busy` when another
+/// program has it open.
 pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { Error } {
     // "Trusted" skips a check of every page. The file is this program's own, and a transaction cut
     // short is still rolled back.
-    opened(try bsqlite.Database.open_rw_trusted(path))?
+    let lock: std.os.Fd = take_lock(path)?
+    opened(move lock, try bsqlite.Database.open_rw_trusted(path), steps())?
 }
 
 /// Opens the store after checking every page. This reads the whole file.
 pub fn Store.open_checked(path: str) -> Store needs { std.sys.Fs } fails { Error } {
-    opened(try bsqlite.Database.open_rw(path))?
+    let lock: std.os.Fd = take_lock(path)?
+    opened(move lock, try bsqlite.Database.open_rw(path), steps())?
 }
 
-priv fn opened(move r: Result<bsqlite.Database, bsqlite.Error>) -> Store needs { std.sys.Fs } fails { Error } {
-    match move r {
-        .Err(e) => fail from_engine(e),
-        .Ok(db) => prepare(Store { db: move db })?,
+/// The engine can fail every later write in a program when a second one opens the same file
+/// (anomalyco/blood#655), so the second one must never get that far. The lock is on a file beside
+/// the store. The system lets go of it when the program ends, however it ends.
+priv fn take_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let file: std.path.OsPath = std.path.OsPath.from_str("$path.lock")
+    let made: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(file, .ReadWriteCreateNoFollow, 0o600)
+    match move made {
+        .Err(_) => fail .Database { why: "cannot make the file $path.lock" },
+        .Ok(fd) => {
+            let r: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+            if r is .Ok(_) { return move fd }
+            std.sys.Fs.close(move fd) ?? ()
+            fail .Busy
+        }
     }
 }
 
-priv fn prepare(move s: Store) -> Store needs { std.sys.Fs } fails { Error } {
-    let r: Result<(), Error> = try set_up(mut s)
+priv fn opened(move lock: std.os.Fd, move r: Result<bsqlite.Database, bsqlite.Error>, list: Vec<str>) -> Store needs { std.sys.Fs } fails { Error } {
+    match move r {
+        .Err(e) => {
+            std.sys.Fs.close(move lock) ?? ()
+            fail from_engine(e)
+        }
+        .Ok(db) => prepare(Store { db: move db, lock: move lock }, list)?,
+    }
+}
+
+priv fn prepare(move s: Store, list: Vec<str>) -> Store needs { std.sys.Fs } fails { Error } {
+    let r: Result<(), Error> = try set_up(mut s, list)
     if r is .Err(e) {
         s.close()
         fail e.clone()
@@ -85,7 +138,7 @@ priv fn prepare(move s: Store) -> Store needs { std.sys.Fs } fails { Error } {
     s
 }
 
-priv fn set_up(mut s: Store) needs { std.sys.Fs } fails { Error } {
+priv fn set_up(mut s: Store, list: Vec<str>) needs { std.sys.Fs } fails { Error } {
     script(mut s, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-32768;")?
-    migrate(mut s, steps())?
+    migrate(mut s, list)?
 }

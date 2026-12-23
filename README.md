@@ -7,9 +7,11 @@ daemon, a command line and an MCP server on top of one core. *blood-mail* is a w
 > This is an early experiment. Blood is pre-alpha, and its TLS and cryptography have had no independent
 > audit. Do not connect an account you care about.
 
-The first part works, without a network: it reads `.eml` files into a local store, groups them in threads, searches
-them, writes them as Markdown, and can archive, move, label, mark and undo. There is a command line, and an app that
-reads, searches, archives and copies. Syncing with a server and the daemon come next, then writing mail. See [SPEC.md](SPEC.md) for the plan.
+The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP server, groups mail
+in threads, searches it, writes it as Markdown, and can archive, move, label, mark and undo. There is a command line, a
+daemon that does the syncing, and an app that reads, searches, archives and copies. So far it only takes a password for
+a server on the same computer, such as the test server, and the app cannot be open while the daemon runs. That comes
+next, then writing mail. See [SPEC.md](SPEC.md) for the plan.
 
 ## Try it
 
@@ -68,6 +70,32 @@ Without the copy, the last line of a paragraph can be missing, and keys do not s
 It is tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. It does not follow
 the system's dark mode or reduced-motion setting yet, and HTML mail is shown as text.
 
+## Accounts and the daemon
+
+There is a real mail server to try it on, in a container, with two invented accounts. It needs Docker.
+
+```sh
+eval "$(dev/server/server.sh start | grep '^MAIL_TEST_')"       # its address, and the file with its passwords
+build/mail daemon                                               # in another terminal; Ctrl-C stops it
+build/mail account add work "$MAIL_TEST_URL" alice@example.test # asks for the password, and signs in once
+build/mail sync                                                 # waits until everything is the same on both sides
+build/mail status
+dev/server/server.sh stop                                       # throws the server and its mail away
+```
+
+The daemon listens for changes on the server, and asks now and then if the server cannot tell. Changes made here show
+at once, are sent when the server can be reached, and are taken back with an explanation if the server refuses them
+(`mail status` shows it). Without the daemon the other commands use the store themselves, and `mail sync` does one
+round. Only one program can have the store open. `mail account add --read-only`, or `mail account read-only 1 on`,
+makes an account that never sends a request that changes anything.
+
+**Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
+command line. It is kept in a file only you can read, encrypted with a key in another folder
+(`~/.config/mail/key`). That protects a copy of the mail folder, not against programs that run as you. Blood's
+cryptography has not been reviewed, so **the program refuses to save a password for a server that is not on this
+computer**. There is no setting for that. Everything else is checked as if it was not so: a certificate that is not
+right is always refused, and without encryption it only talks to `127.0.0.1` and `::1`.
+
 ## Speed
 
 100,000 generated messages, 2026-12-23. The process was warm, and every action was written to the audit log. The
@@ -99,6 +127,29 @@ Not measured: real mail, large attachments, a cold disk, a power cut, and macOS.
 [the decision about storage](docs/adr/0001-storage.md). `scripts/measure.sh` and `scripts/kill-test.sh` repeat it on
 Linux, and `scripts/kill-test.ps1` does both on Windows.
 
+### With a server
+
+2026-12-23, on two virtual machines with 4 cores of an AMD EPYC and 8 GB of memory, one with Linux 7.0 and one with 6.8,
+with the test server on the same machine and without encryption. The second is slower: its first sync took 11 to 18
+seconds. Only the second ran the newest code. `scripts/server-test.sh` repeats it.
+
+| What | Result | Limit in the plan |
+|---|---|---|
+| First 50 threads can be shown after adding an account | 146 to 638 ms | |
+| 10,000 messages | 6.2 to 17.9 s, 560 to 1,610 per second | |
+| Most memory in the daemon: one account, 10,000 messages | 47 MB | |
+| Most memory in the daemon: five accounts, 50,000 messages | 57 MB | 150 MB |
+| Archived on the server, seen here | typically 0.3 s, and 1.0 s when much happens; at worst 1.4 s | 2 s |
+| Archived here, seen on the server | typically 3 to 19 ms, at worst 99 ms | 2 s |
+
+Afterwards every message, folder, mark and label was the same on both sides, byte for byte. The same was true after
+the daemon was killed 120 times in a row while both sides made changes, in 28 runs out of 28 with the newest code. Two
+faults that this test finds in fewer than one run in ten were corrected before that. Adding files uses more memory: the daemon used 570 MB while it took a message of 60 MB.
+
+Not measured: a server on another computer, a slow or bad connection, the speed of TLS, other mail servers, a mailbox
+with more than 10,000 messages, a daemon that runs for days, a power cut, macOS, and how long it takes to draw
+anything on a screen. More in [the decision about sync](docs/adr/0002-sync-and-daemon.md).
+
 ## What is here
 
 | Path | What it is |
@@ -106,8 +157,14 @@ Linux, and `scripts/kill-test.ps1` does both on Windows.
 | [core](core) | Reads mail, writes text and Markdown, finds threads and search words |
 | [store](store) | The database, search, undo, the queue of changes for the server, and the audit log |
 | [actions](actions) | The catalog of actions: the one way to do anything, with access checks |
+| [net](net) | The only code that opens connections: HTTPS, limits, and the read-only lock |
+| [jmap](jmap) | The mail protocol JMAP |
+| [sync](sync) | Keeps the store and a server the same |
+| [vault](vault) | The passwords |
+| [daemon](daemon) | Has the store, runs the syncing, and answers other programs |
 | [cli](cli) | The command line |
 | [app](app) | The window |
+| [fake](fake), [live](live), [dev/server](dev/server) | A server that misbehaves on command, the tests against a real one, and that server |
 | [gen](gen), [bench](bench) | Invented mail, and the measurements |
 | [docs/adr](docs/adr) | Decisions, with numbers |
 | [docs/research](docs/research) | Protocols, provider sign-in, safe HTML mail and prompt injection, with sources |
@@ -123,5 +180,6 @@ Western character sets are decoded, and labels and folders cannot be renamed yet
 
 [MIT](LICENSE)
 
-It uses only Blood's standard library and its `bsqlite` and `ui` packages (and `md` in tests), which are MIT licensed.
-The typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt).
+It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed. The
+typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt). The test server, Stalwart, is a
+separate program under the AGPL. It is only downloaded and talked to by the tests: none of its code is here.

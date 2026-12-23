@@ -181,6 +181,8 @@ priv struct Origin {
     mail: u64
     /// It ends as a sentence does. "Ann." is an answer where the message has "Ann".
     stop: bool
+    /// It is the first line of a message, or of a message copied in it.
+    first: bool
 }
 
 /// The words of every message in the thread so far, also of the copies in them.
@@ -189,34 +191,76 @@ priv struct Known {
     text: str
     lines: Vec<Origin>
     ids: Vec<str>
+    /// The ids each message names as earlier ones.
+    earlier: Vec<Vec<str>>
+    /// Where in `ids` each id is. Two messages can say that they have the same one.
+    at: Map<str, Vec<u64>>
 }
 
-priv fn blank_known() -> Known { Known { text: " ", lines: [], ids: [] } }
+priv fn blank_known() -> Known { Known { text: " ", lines: [], ids: [], earlier: [], at: Map.new() } }
 
 priv fn ends_sentence(text: str) -> bool {
     let s: str = text.trim()
     s.ends_with(".") || s.ends_with("!") || s.ends_with("?")
 }
 
-priv fn note_words(mut t: Known, id: str, d: Doc) {
-    for l in d.lines {
-        let text: str = line_text(l)
+priv fn note_words(mut t: Known, m: Message, d: Doc) {
+    let texts: Vec<str> = [line_text(l) for l in d.lines]
+    let frame: Vec<Frame> = frames(d, texts)
+    let first: bool = true
+    for i in 0..texts.len() {
+        if frame[i] is .Head { first = true }
         let from: u64 = t.text.len()
-        t.text.push(letters(text))
-        if t.text.len() > from { t.lines.push(Origin { from, to: t.text.len(), mail: t.ids.len(), stop: ends_sentence(text) }) }
+        t.text.push(letters(texts[i]))
+        if t.text.len() == from { continue }
+        t.lines.push(Origin { from, to: t.text.len(), mail: t.ids.len(), stop: ends_sentence(texts[i]), first: first && frame[i] is .None })
+        if frame[i] is .None { first = false }
     }
     t.text.push("\n ")
-    t.ids.push(id.clone())
+    let same: Vec<u64> = t.at.get_cloned(m.message_id) ?? []
+    same.push(t.ids.len())
+    let _ = t.at.insert(m.message_id.clone(), same)
+    t.ids.push(m.message_id.clone())
+    t.earlier.push(names_of(m))
 }
 
-/// The messages a copy in `m` can be from: those it names as earlier ones, or all when it names
-/// none of them. Two people who answer the same message can give the same answer.
-priv fn copy_sources(t: Known, m: Message) -> Vec<bool> {
-    let named: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
-    for id in m.references { named.insert(id.clone(), true) }
-    for id in m.in_reply_to { named.insert(id.clone(), true) }
-    let out: Vec<bool> = [named.get_cloned(id) is .Some(_) for id in t.ids]
+/// The ids of the messages that `m` says came before it.
+priv fn names_of(m: Message) -> Vec<str> {
+    let out: Vec<str> = m.references.clone()
+    for id in m.in_reply_to { if !out.contains(id) { out.push(id.clone()) } }
+    out
+}
+
+/// The messages a copy in `m` can be from: those it names as earlier ones, those that they name, and
+/// so on, or all when it names none of them. Two people who answer the same message can give the
+/// same answer.
+priv fn copy_sources(t: Known, m: Message, mut budget: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(t.ids.len(), false)
+    let named: Set<str> = Set.new()
+    let left: Vec<str> = names_of(m)
+    let next: u64 = 0
+    while next < left.len() {
+        let id: str = left[next].clone()
+        next += 1
+        // Looking up an id costs about as much as comparing this many bytes.
+        if budget < 64 { return out }
+        budget -= 64
+        if !named.insert(id.clone()) { continue }
+        for i in t.at.get_cloned(id) ?? [] {
+            if out[i] { continue }
+            out[i] = true
+            for e in t.earlier[i] { left.push(e.clone()) }
+        }
+    }
     if out.contains(true) { out } else { Vec.filled(t.ids.len(), true) }
+}
+
+/// Whether the message that `m` answers is missing from the thread. What a copy has that the thread
+/// has not can then be from there.
+priv fn answers_missing(t: Known, m: Message) -> bool {
+    let to: Vec<str> = m.in_reply_to.clone()
+    if to.len() == 0 && m.references.len() > 0 { to.push(m.references[m.references.len() - 1].clone()) }
+    !to.view_of().all({ id => t.ids.contains(id) })
 }
 
 /// The index in `lines` of the line that has the byte `at`.
@@ -331,7 +375,8 @@ priv fn placed(ps: Vec<CopyLine>, k: u64, known: Known, sources: Vec<bool>, from
 /// Which of the lines `from..to` are copied from `known`. The copy is followed through the
 /// original from line to line, and what is between two such lines is an answer, also when it uses
 /// the words of the question. When in doubt, a line is not a copy.
-priv fn copied(d: Doc, texts: Vec<str>, words: Vec<str>, frame: Vec<Frame>, from: u64, to: u64, known: Known, sources: Vec<bool>, mut budget: u64) -> Vec<bool> {
+/// `whole` is set when the copy begins where a message begins and never leaves it.
+priv fn copied(d: Doc, texts: Vec<str>, words: Vec<str>, frame: Vec<Frame>, from: u64, to: u64, known: Known, sources: Vec<bool>, mut budget: u64, mut whole: bool) -> Vec<bool> {
     let at: Vec<u64> = [i for i in from..to if frame[i] is .None && words[i].len() > 0]
     let ps: Vec<CopyLine> = [CopyLine { word: words[i].clone(), soft: d.lines[i].join is .Soft, stop: ends_sentence(texts[i]) } for i in at]
     let out: Vec<bool> = Vec.filled(to - from, true)
@@ -340,6 +385,8 @@ priv fn copied(d: Doc, texts: Vec<str>, words: Vec<str>, frame: Vec<Frame>, from
     // No line from here on goes on at `next`.
     let lost: bool = true
     let k: u64 = 0
+    let jumps: u64 = 0
+    whole = false
     while k < ps.len() {
         if !lost && next is .Some(p) {
             let j: u64 = continued(ps, k, known, p, mut budget)
@@ -352,6 +399,8 @@ priv fn copied(d: Doc, texts: Vec<str>, words: Vec<str>, frame: Vec<Frame>, from
             lost = true
         }
         if placed(ps, k, known, sources, next, mut budget) is .Some(p) {
+            jumps += 1
+            whole = jumps == 1 && known.lines[known.line_at(p)].first
             next = .Some(p + ps[k].word.len())
             lost = false
         } else {
@@ -365,7 +414,7 @@ priv fn copied(d: Doc, texts: Vec<str>, words: Vec<str>, frame: Vec<Frame>, from
 /// Removes copies of earlier messages that `known` already has.
 /// A quote with an answer under it is kept when it is short, because the answer needs it. Answers
 /// that were written inside a copy are kept, each with the line it answers.
-priv fn drop_known(mut d: Doc, known: Known, sources: Vec<bool>, mut budget: u64) {
+priv fn drop_known(mut d: Doc, known: Known, sources: Vec<bool>, missing: bool, mut budget: u64) {
     let n: u64 = d.lines.len()
     let texts: Vec<str> = [line_text(l) for l in d.lines]
     let words: Vec<str> = [letters(t) for t in texts]
@@ -391,7 +440,7 @@ priv fn drop_known(mut d: Doc, known: Known, sources: Vec<bool>, mut budget: u64
             let to: u64 = i
             while to < end && frame[to] is .Head { to += 1 }
             while to < end && !(frame[to] is .Head) { to += 1 }
-            drop_copy(mut d, texts, words, frame, i, to, known, sources, mut budget, mut gone)
+            drop_copy(mut d, texts, words, frame, i, to, known, sources, missing, mut budget, mut gone)
             i = to
         }
     }
@@ -402,18 +451,23 @@ priv fn drop_known(mut d: Doc, known: Known, sources: Vec<bool>, mut budget: u64
     }
 }
 
-/// Marks what can go from one copied message, in the lines `from..to`. When less than 80 percent is
-/// known, it is not a copy of something in the thread, and all of it stays.
-priv fn drop_copy(mut d: Doc, texts: Vec<str>, words: Vec<str>, frame: Vec<Frame>, from: u64, to: u64, known: Known, sources: Vec<bool>, mut budget: u64, mut gone: Vec<bool>) {
-    let same: Vec<bool> = copied(d, texts, words, frame, from, to, known, sources, mut budget)
+/// Marks what can go from one copied message, in the lines `from..to`. Either nearly all of it is
+/// known, or it follows a message in the thread line by line and what is between was written by the
+/// sender. Otherwise it is not a copy of something in the thread, and all of it stays.
+priv fn drop_copy(mut d: Doc, texts: Vec<str>, words: Vec<str>, frame: Vec<Frame>, from: u64, to: u64, known: Known, sources: Vec<bool>, missing: bool, mut budget: u64, mut gone: Vec<bool>) {
+    let whole: bool = false
+    let same: Vec<bool> = copied(d, texts, words, frame, from, to, known, sources, mut budget, mut whole)
     let total: u64 = 0
     let hit: u64 = 0
     for i in from..to {
         if !(frame[i] is .None) { continue }
         total += words[i].len()
         if same[i - from] { hit += words[i].len() }
+        // A line with a quote mark was in the copy already.
+        if !same[i - from] && d.lines[i].quote > 0 { whole = false }
     }
-    if hit * 100 < total * 80 { return }
+    let followed: bool = whole && !missing && hit >= SHORT
+    if hit * 100 < total * 80 && !followed { return }
     for i in from..to { gone[i] = same[i - from] }
     for i in from..to {
         if same[i - from] { continue }

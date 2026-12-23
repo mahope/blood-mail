@@ -1,0 +1,99 @@
+namespace vault
+
+priv fn owner() -> Owner { Owner { name: "work", url: "http://127.0.0.1:8080", user: "alice" } }
+priv const SECRET: str = "correct horse æ"
+
+test "the cipher gives the bytes that RFC 8439, section 2.8.2, says it gives" {
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = (0x80 + i).to_u8() }
+    let nonce: [u8; 12] = [7u8, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+    let aad: Vec<u8> = [0x50u8, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad, "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.", mut out)?
+    let hex: str = std.enc.hex_str(out)
+    assert hex.starts_with("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6")
+    assert hex.ends_with("1ae10b594f09e26a7e902ecbd0600691")
+}
+
+test "a password comes back only for the same account, server and user" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let v: Vault = Vault.at("/data/passwords", "/config/key")
+        assert (try v.read(owner())) is .Err(.Missing(_))
+        v.save(owner(), SECRET)?
+        assert v.read(owner())? == SECRET
+        for o in [Owner { name: "work", url: "http://127.0.0.1:8081", user: "alice" }, Owner { name: "work", url: "http://127.0.0.1:8080", user: "bob" }] {
+            assert (try v.read(o)) is .Err(.Damaged(_))
+        }
+        // The file of one account in the place of another.
+        v.save(Owner { name: "other", url: "http://127.0.0.1:8080", user: "alice" }, "something else")?
+        std.sys.Fs.write(v.file("other"), std.sys.Fs.read(v.file("work"))?)?
+        assert (try v.read(Owner { name: "other", url: "http://127.0.0.1:8080", user: "alice" })) is .Err(.Damaged(_))
+        v.forget("work")?
+        v.forget("work")?
+        assert (try v.read(owner())) is .Err(.Missing(_))
+    } }
+}
+
+test "a password is never readable in its file, and one changed byte makes it useless" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let v: Vault = Vault.at("/data/passwords", "/config/key")
+        v.save(owner(), SECRET)?
+        let first: Vec<u8> = std.sys.Fs.read(v.file("work"))?
+        assert !std.text.from_utf8_lossy(first).contains("horse")
+        v.save(owner(), "x")?
+        let second: Vec<u8> = std.sys.Fs.read(v.file("work"))?
+        assert second.len() == first.len() && second[1..13] != first[1..13]
+        for i in 0..second.len() {
+            let bent: Vec<u8> = second.clone()
+            bent[i] = bent[i] ^ 1
+            std.sys.Fs.write(v.file("work"), bent)?
+            assert (try v.read(owner())) is .Err(.Damaged(_))
+        }
+        std.sys.Fs.write(v.file("work"), second)?
+        assert v.read(owner())? == "x"
+        // Another key does not open it, and neither does no key.
+        std.sys.Fs.write("/config/key", first[0..32].to_vec())?
+        assert (try v.read(owner())) is .Err(.Damaged(_))
+        std.sys.Fs.remove("/config/key")?
+        assert (try v.read(owner())) is .Err(.Damaged(_))
+        // Looking for a password does not make a new key either.
+        assert !std.sys.Fs.exists("/config/key")?
+    } }
+}
+
+test "a password for another computer is refused, and so are empty and strange ones" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let v: Vault = Vault.at("/data/passwords", "/config/key")
+        for url in ["https://mail.example.test", "https://localhost", "http://localhost", "https://127.0.0.1.example.test:80", "http://127.0.0.1:80@example.test", "http://127.0.0.1:", "nonsense"] {
+            assert (try v.save(Owner { name: "a", url: url.clone(), user: "u" }, SECRET)) is .Err(.NotHere)
+        }
+        assert !std.sys.Fs.exists("/config/key")? && !v.has("a")
+        assert takes("http://[::1]:1/jmap/session") && takes("https://127.0.0.1/") && !takes("http://127.0.0.1.example.test/")
+        for bad in ["", "a\nb", "a\u{0}b", "x".repeat(MAX_PASSWORD + 1)] { assert (try v.save(owner(), bad)) is .Err(.Invalid(_)) }
+        v.save(owner(), "x".repeat(MAX_PASSWORD))?
+        assert v.read(owner())?.len() == MAX_PASSWORD
+    } }
+}
+
+test "files and folders are for this user only, and are not used when they are not" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/vault-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let v: Vault = Vault.at("$dir/data/passwords", "$dir/config/mail/key")
+        v.save(owner(), SECRET)?
+        for (path, mode) in [("$dir/data/passwords", 0o700u16), ("$dir/config/mail", 0o700), ("$dir/config/mail/key", 0o600), (v.file("work"), 0o600)] {
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == mode
+        }
+        assert std.sys.Fs.list("$dir/data/passwords")?.len() == 1 && v.read(owner())? == SECRET
+        // The same key in a file that others can read.
+        let key: Vec<u8> = std.sys.Fs.read("$dir/config/mail/key")?
+        std.sys.Fs.remove("$dir/config/mail/key")?
+        let open: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/config/mail/key"), .CreateNew, 0o644)?
+        let wrote: Option<()> = try std.sys.Fs.write_all(open, key)
+        std.sys.Fs.close(move open)?
+        assert wrote is .Some(_) && (try v.read(owner())) is .Err(.Open(_))
+        std.sys.Fs.create_dir_mode("$dir/shared", 0o755)?
+        assert (try Vault.at("$dir/shared", "$dir/other/key").save(owner(), "new")) is .Err(.Open(_))
+    }
+}
