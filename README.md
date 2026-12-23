@@ -43,18 +43,21 @@ it down. Dates are in UTC.
 ## The app
 
 ```sh
-scripts/patched-source.sh build/source   # a copy with two fixes to Blood, see patches
+scripts/patched-source.sh build/source   # a copy with three fixes to Blood, see patches
 (cd build/source && blood build app --release -o ../mail-app)
 cp -r app/fonts build/fonts              # it looks for them beside itself
 build/mail-app                           # or build/mail-app STORE
 ```
 
-Without the copy, the last line of a paragraph can be missing. One line per message, all inboxes together or one at a time. The keys:
+Without the copy, the last line of a paragraph can be missing, and keys do not scroll a message. One line per message, all inboxes together or one at a time. The keys:
 
 | Key | Does |
 |---|---|
 | `J` `K` or the arrows | Move |
 | `Enter`, `Esc` | Open, go back |
+| `Space`, `Shift+Space` or `Page Down`, `Page Up` | Scroll the open message |
+| `Home`, `End` | The start and the end of the open message |
+| `O` | Unfold or fold the messages of a thread |
 | `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
 | `E`, `Z` | Archive, undo |
 | `U` | Mark as read or unread |
@@ -63,7 +66,7 @@ Without the copy, the last line of a paragraph can be missing. One line per mess
 | `Ctrl+K` or `/` | Search, or find a command |
 
 It is tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. It does not follow
-the system's dark mode or reduced-motion setting yet, HTML mail is shown as text, and a long message can be scrolled only with the mouse.
+the system's dark mode or reduced-motion setting yet, and HTML mail is shown as text.
 
 ## Speed
 

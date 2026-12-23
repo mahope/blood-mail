@@ -56,6 +56,9 @@ Run one `blood` command at a time: two that use the same `.blood` folder stop ea
 - `let r = try f()` first, then `match r`. A linear value must be used up on every path, also when `?` leaves early.
 - `priv fn Type.method` can be used only in its own file.
 - In a test of `app`, send messages with `play_all`. It does the store's work after each, as the window does.
+- `v.on_click` belongs to what was declared last. Write it first inside the row, never after it: then only the last
+  word of the row can be clicked. `v.on_input` is the other way round: it belongs to what was closed last. Test both
+  with `click` and `hand`, which press at a place in the window.
 - `ui` draws at most 64 lines of one text and drops the rest without a word. Split long text, as `app/text.blood` does.
 - `ui` does not build on Debian 13 (fixed upstream after 0.0.19). Ubuntu 24.04 works.
 - In `bsqlite`, write rows by id, and do not use `WITHOUT ROWID` for something that is read with `LIMIT`. See

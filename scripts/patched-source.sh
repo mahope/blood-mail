@@ -43,6 +43,9 @@ for p in blood-bsqlite blood-ui; do
 done
 patch --quiet --fuzz=0 -p3 -d blood-bsqlite < "$REPO/patches/bsqlite-windows-lease.patch"
 patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-wrap-last-line.patch"
+patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-scroll-by.patch"
+# What the app does with the changes, and its test.
+cp "$REPO"/patches/app/*.blood app/
 
 # Ours are found by name in the copy. What they use beside them still comes from the release.
 sed -i.bak -e "s/members: \[/members: [$members/" workspace.blood
