@@ -9,9 +9,9 @@ if [ "${1:-}" = -k ]; then filter=(-k "$2"); shift 2; fi
 packages=("$@")
 lint=(); checks=()
 if [ ${#packages[@]} = 0 ]; then
-    packages=(core store actions net jmap sync vault daemon terminal app)
+    packages=(core store actions net jmap sync vault daemon terminal look app)
     checks=(check lint)
-    lint=(core gen store actions fake net jmap sync vault daemon terminal bench live program app)
+    lint=(core gen store actions fake net jmap sync vault daemon terminal bench live program look app)
 fi
 # A test that hangs is stopped after this. It is much longer than any test takes, because the machine can be busy.
 export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000}

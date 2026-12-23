@@ -2,11 +2,11 @@
 # Installs the pinned Blood toolchain after checking its SHA-256. Prints the folder to add to PATH.
 set -euo pipefail
 
-VERSION=0.0.19
+VERSION=0.0.21
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64)  TARGET=linux-x86_64; SHA=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
-  Linux-aarch64) TARGET=linux-arm64;  SHA=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90 ;;
-  Darwin-arm64)  TARGET=macos-arm64;  SHA=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+  Linux-x86_64)  TARGET=linux-x86_64; SHA=d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c ;;
+  Linux-aarch64) TARGET=linux-arm64;  SHA=6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870 ;;
+  Darwin-arm64)  TARGET=macos-arm64;  SHA=6e9ab48ee402bbec2d22ac5fcf414ab01d2fe5faec5a52c6204df1d299245f5a ;;
   *) echo "install-blood: no Blood release for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 

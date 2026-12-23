@@ -33,8 +33,8 @@ Keys: `1` to `5` direction, `t` theme, `j` `k` move, arrows change lane, `Enter`
 `z` undo, `a` approve. In direction 5 also `Ctrl+K` palette, `m` copy as Markdown, `r` reply.
 
 **Found on the way.** Wrapped text could lose its last line on Windows and Linux:
-[anomalyco/blood#362](https://github.com/anomalyco/blood/issues/362). Until it is fixed upstream, apply
-[`patches/ui-wrap-last-line.patch`](../../patches/ui-wrap-last-line.patch).
+[anomalyco/blood#362](https://github.com/anomalyco/blood/issues/362). It is fixed in Blood 0.0.21, and this
+prototype still names 0.0.19.
 
 All names, addresses and messages are invented. The fonts are under the SIL Open Font License; each licence
 is next to its font.

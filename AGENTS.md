@@ -1,6 +1,6 @@
 # Working on blood-mail
 
-A mail client in [Blood](https://github.com/anomalyco/blood) 0.0.19. [SPEC.md](SPEC.md) says what it should become
+A mail client in [Blood](https://github.com/anomalyco/blood) 0.0.21. [SPEC.md](SPEC.md) says what it should become
 and [docs/adr](docs/adr) why things are as they are. The repository is public and in English.
 
 ## Commands
@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core gen store actions fake net jmap sync vault daemon terminal bench live program app
+blood lint core gen store actions fake net jmap sync vault daemon terminal bench live program look app
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
@@ -39,6 +39,7 @@ folder with `--db`, as `scripts/test.sh` does.
 | `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program | all of the above |
 | `cli` | The command line (package `terminal`) | the daemon, actions, files, the terminal |
 | `program` | The name of the program and where its store is | the environment, files |
+| `look` | Whether the system is dark, and without movement. The only C of our own; only Windows answers | the system |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
 | `fake` | A scripted server that is wrong, slow, cut off or hostile; only for tests | the network |
 | `live` | The programs behind `scripts/server-test.sh` | everything |
@@ -77,7 +78,7 @@ folder with `--db`, as `scripts/test.sh` does.
   word of the row can be clicked. `v.on_input` is the other way round: it belongs to what was closed last. Test both
   with `click` and `hand`, which press at a place in the window.
 - `ui` draws at most 64 lines of one text and drops the rest without a word. Split long text, as `app/text.blood` does.
-- `ui` does not build on Debian 13 (fixed upstream after 0.0.19). Ubuntu 24.04 works, but not when `libwayland-dev` is
-  installed ([anomalyco/blood#229](https://github.com/anomalyco/blood/issues/229)). Then only `app` fails in `scripts/test.sh`.
+- `ui` does not build on Ubuntu 24.04 when `libwayland-dev` is installed
+  ([anomalyco/blood#229](https://github.com/anomalyco/blood/issues/229)). Then only `app` fails in `scripts/test.sh`.
 - In `bsqlite`, write rows by id, and do not use `WITHOUT ROWID` for something that is read with `LIMIT`. See
   [ADR 1](docs/adr/0001-storage.md). `query` takes only `SELECT`; use `returning` for `PRAGMA`.

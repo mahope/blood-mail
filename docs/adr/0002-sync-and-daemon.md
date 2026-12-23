@@ -16,7 +16,7 @@ lock when the process dies, however it dies. The command line asks the daemon wh
 itself when there is not. The protocol is the action catalog: the same actions, access checks and audit log, as one
 JSON object per line, with a version number and a limit on size. So there is no second way to do anything.
 
-**The socket is for one user.** It is in a folder with mode 700, and the daemon also asks the system which user is at
+**The socket is for one user.** It is made with mode 600 in a folder with mode 700, and the daemon also asks the system which user is at
 the other end. An old socket is removed only by the process that has the lock, and only if it is a socket.
 
 **The server's state is kept apart from what is shown.** For each message the store has what the server last said.

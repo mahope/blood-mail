@@ -15,7 +15,7 @@ it only takes a password for a server on the same computer, such as the test ser
 
 ## Try it
 
-Needs Linux or an Apple silicon Mac, and Clang 16 or newer. The script downloads Blood 0.0.19 and checks its
+Needs Linux or an Apple silicon Mac, and Clang 16 or newer. The script downloads Blood 0.0.21 and checks its
 SHA-256. The program is called `mail` for now.
 
 ```sh
@@ -52,13 +52,13 @@ it down. Dates are in UTC.
 The people and the mail in the picture are invented.
 
 ```sh
-scripts/patched-source.sh build/source   # a copy with four changes to Blood, see patches
+scripts/patched-source.sh build/source   # a copy with two changes to Blood, see patches
 (cd build/source && blood build app --release -o ../mail-app)
 cp -r app/fonts build/fonts              # it looks for them beside itself
 build/mail-app                           # or build/mail-app STORE
 ```
 
-Without the copy, the last line of a paragraph can be missing, and keys do not scroll a message. One line per message, all inboxes together or one at a time. The keys:
+Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The keys:
 
 | Key | Does |
 |---|---|
@@ -86,7 +86,8 @@ New mail comes in while the app is open, without moving what you are looking at.
 is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now". Accounts
 are added on the command line, also while the app is open.
 
-It has been tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. It does not follow the system's dark mode or reduced-motion setting yet, and HTML mail
+It has been tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. On Windows it follows the
+system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off. HTML mail
 is shown as text.
 
 ## Accounts and the daemon
@@ -144,12 +145,13 @@ EPYC, 7 GB of memory and Linux 6.8. Each number is typical (p50), then p95.
 The app shows the newest without counting, and the command line counts. Four very common words take about 280 ms on
 the laptop.
 
-In the app on the laptop, from a key press until the next picture is drawn, a few runs of each: 1 to 6 ms to move, 7 to
-10 ms to open, 15 to 20 ms to archive or undo. The limit is 50 ms. The window is there 0.4 to 0.7 seconds after the
-start, where the plan says 0.5, and up to 2.4 seconds the first time after a new build. It uses 95 MB.
+In the app on the laptop, with 100,000 messages and the daemon, a few runs of each on 2026-12-24: what a key does is on
+the screen after 1 to 2 ms, because the window does not wait for the store. The limit for that is 50 ms. The store has archived a message or undone it
+after 45 to 80 ms, and a message is open after 15 to 40 ms. The window is there after 0.4 to 0.6 seconds, where the plan
+says 0.5. The first start of a new build took from 2 to 20 seconds. It uses 95 MB.
 
-Those numbers for the app are from before it asked a daemon. What the window asks for, measured without drawing, on the
-Linux server on 2026-12-23, asked of the store itself and through the daemon in the same program:
+What the window asks for, measured without drawing, on the Linux server on 2026-12-23, asked of the store itself and
+through the daemon in the same program:
 
 | What | The store itself | Through a socket | Through a port, as on Windows | Limit |
 |---|---|---|---|---|
@@ -163,10 +165,7 @@ window does not wait for it. A daemon without accounts uses 10 ms of processor t
 Adding all of them took 105 seconds on the server and 206 on the laptop, and they fill 503 MB. Killing the program
 while it was writing, 160 times on Linux and 40 on Windows, lost nothing it had confirmed.
 
-On Windows this needs a small change to Blood's database package, which `scripts/patched-source.sh` applies. Without
-it a list takes 54 ms with only 20,000 messages. See [patches](patches).
-
-Not measured: the app with a daemon on a real screen, and what it uses at rest; the port on Windows; real mail, large
+Not measured: what the app uses at rest, the port on Windows without the app, real mail, large
 attachments, a cold disk, a power cut, and macOS. More in
 [the decision about storage](docs/adr/0001-storage.md). `scripts/measure.sh` and `scripts/kill-test.sh` repeat it on
 Linux, `bench through STORE` the table about the daemon, and `scripts/kill-test.ps1` does both on Windows.
