@@ -1,0 +1,273 @@
+namespace app
+
+// Everything here goes through `actions.run`, as the owner. The window only asks, by putting a `Do`
+// in `State.todo`, so what a key does can be tested without a window and without a store.
+
+/// The zone here at a certain time, in minutes east of UTC.
+fn zone_at(seconds: i64) -> i64 needs { std.sys.Clock } {
+    let r: Option<i64> = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+    (r ?? 0) / 60
+}
+
+fn today() -> Today needs { std.sys.Clock } {
+    let seconds: i64 = std.time.wall_ns() / 1_000_000_000
+    Today { seconds, zone: zone_at(seconds) }
+}
+
+/// Puts the lines under the right headings when a new day has begun. True if one has.
+fn regroup(mut s: State, before: Today, t: Today) -> bool needs { std.sys.Clock } {
+    if day_of(before.seconds, before.zone) == day_of(t.seconds, t.zone) { return false }
+    for i in 0..s.items.len() {
+        let zone: i64 = zone_at(s.items[i].date)
+        s.items[i].group = group_of(s.items[i].date, zone, t)
+        s.items[i].when = short_when(s.items[i].date, zone, t)
+    }
+    s.refit()
+    true
+}
+
+/// Does everything the window has asked for. True if there was anything.
+fn work(mut s: State, mut db: store.Store) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if s.todo.len() == 0 { return false }
+    let t: Today = today()
+    let list: Vec<Do> = std.mem.take(mut s.todo)
+    for i in 0..list.len() {
+        // Holding a key down asks for many messages. Only the last one is read.
+        if list[i] is .Open && list[i + 1..list.len()].any({ d => d is .Open }) { continue }
+        let r: Result<(), actions.Refusal> = try one(mut s, mut db, list[i], t)
+        if r is .Err(e) {
+            s.say(sentence(e.text()))
+            // What was shown in advance did not happen, so read the list again.
+            if list[i] is .Archive | .Seen | .Undo {
+                if !(list[i] is .Undo) { number(mut s, .None) }
+                reload(mut s, mut db, t)
+            }
+            // These have nothing to show instead, so the reason stays.
+            if list[i] is .List | .More | .Open { s.failed = "${sentence(e.text())}." }
+            if list[i] is .Open {
+                // Never one message on the screen while the keys are about another.
+                s.letters = []
+                s.subject = ""
+                s.thread = 0
+            }
+        }
+    }
+    true
+}
+
+priv fn reload(mut s: State, mut db: store.Store, t: Today) needs { std.sys.Clock, std.sys.Fs } {
+    let r: Result<(), actions.Refusal> = try one(mut s, mut db, .List, t)
+    if r is .Err(e) { s.failed = "${sentence(e.text())}." }
+}
+
+priv fn sentence(text: str) -> str {
+    // Our own sentences start with a plain letter.
+    if text.len() == 0 || text.byte(0) > 127 { return text.clone() }
+    "${text[0..1].clone().upper()}${text[1..text.len()]}"
+}
+
+priv fn ask(mut db: store.Store, call: actions.Call, t: Today) -> actions.Output needs { std.sys.Fs } fails { actions.Refusal } {
+    actions.run(mut db, actions.Caller.owner(), call, t.seconds)?
+}
+
+priv fn one(mut s: State, mut db: store.Store, what: Do, t: Today) needs { std.sys.Clock, std.sys.Fs } fails { actions.Refusal } {
+    match what {
+        .Places => places(mut s, mut db, t)?,
+        .List => {
+            again(mut s, mut db, t)?
+            s.failed = ""
+        }
+        .More => if s.items.len() > 0 {
+            let next: Vec<Item> = page(mut s, mut db, .Some(s.items[s.items.len() - 1].message), t)?
+            for it in next { s.items.push(it.clone()) }
+            s.refit()
+        }
+        .Open => open(mut s, mut db, t)?,
+        .Archive { messages } => {
+            let out: actions.Output = ask(mut db, .Archive { messages: messages.clone() }, t)?
+            s.say(if out is .Changed { undo: .Some(_) } { "Archived. Press Z to undo" } else { "This is in the archive already" })
+            changed(mut s, out)
+            places(mut s, mut db, t)?
+        }
+        .Seen { messages, on, whole } => {
+            let all: Vec<i64> = messages.clone()
+            if whole is .Some(thread) && ask(mut db, .ReadThread { thread }, t)? is .Thread { list, .. } {
+                for m in list { if !m.row.seen && !all.contains(m.row.id) { all.push(m.row.id) } }
+            }
+            changed(mut s, ask(mut db, .Mark { messages: all, seen: .Some(on), flagged: .None }, t)?)
+            places(mut s, mut db, t)?
+        }
+        .Undo { change } => {
+            let _ = ask(mut db, .Undo { change: .Some(change) }, t)?
+            places(mut s, mut db, t)?
+        }
+        .CopyMessage { message } => {
+            if ask(mut db, .MessageMarkdown { message }, t)? is .Markdown { text } { s.clip = text.clone() }
+            s.say("Copied as Markdown")
+        }
+        .CopyThread { thread } => {
+            if ask(mut db, .ThreadMarkdown { thread }, t)? is .Markdown { text } { s.clip = text.clone() }
+            s.say("Copied the thread as Markdown")
+        }
+        .Find => find(mut s, mut db, t)?,
+    }
+}
+
+/// Reads the list again, as far down as it was read before, and finds the selected line in it.
+priv fn again(mut s: State, mut db: store.Store, t: Today) needs { std.sys.Clock, std.sys.Fs } fails { actions.Refusal } {
+    let was: Option<Item> = s.current()
+    let far: u64 = s.items.len()
+    let more: bool = s.more
+    let items: Vec<Item> = page(mut s, mut db, .None, t)?
+    while s.more && items.len() < far {
+        let next: Result<Vec<Item>, actions.Refusal> = try page(mut s, mut db, .Some(items[items.len() - 1].message), t)
+        match move next {
+            .Ok(list) => { for it in list { items.push(it.clone()) } }
+            .Err(e) => {
+                // The old lines are still there, and so is what is below them.
+                s.more = more
+                fail e
+            }
+        }
+    }
+    s.items = items
+    s.sel = 0
+    if was is .Some(old) {
+        // The same thread, which may have a newer message now, or else the line where it was.
+        let found: Option<u64> = .None
+        for i in 0..s.items.len() {
+            let it: Item = s.items[i]
+            if it.message == old.message || (!(s.place is .Found) && it.thread == old.thread) {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(i) { s.sel = i } else {
+            while s.sel + 1 < s.items.len() && s.items[s.sel].message > old.message { s.sel += 1 }
+        }
+    }
+    s.refit()
+    s.reveal()
+    if s.items.len() == 0 { s.open = false }
+    if s.open && s.current() is .Some(it) {
+        // A found line is about one message, and does not know how many the thread has.
+        let same: bool = if s.place is .Found { s.letters.view_of().any({ m => m.message == it.message }) } else { it.count == s.letters.len().to_i64() + s.left_out }
+        if it.thread != s.thread || !same { open(mut s, mut db, t)? }
+    }
+}
+
+priv fn changed(mut s: State, out: actions.Output) { if out is .Changed { undo } { number(mut s, undo) } }
+
+/// Notes the number that undoes a change. A change that failed or changed nothing is forgotten.
+priv fn number(mut s: State, undo: Option<i64>) {
+    // The oldest entry without a number is the one that was asked for first.
+    for i in 0..s.past.len() {
+        if s.past[i].change != 0 { continue }
+        if undo is .Some(n) { s.past[i].change = n } else { let _ = try s.past.remove(i) }
+        return
+    }
+}
+
+priv fn places(mut s: State, mut db: store.Store, t: Today) needs { std.sys.Fs } fails { actions.Refusal } {
+    if ask(mut db, .ListAccounts, t)? is .Accounts { list } { s.accounts = list.clone() }
+    if ask(mut db, .ListFolders { account: .None }, t)? is .Folders { list } { s.folders = list.clone() }
+}
+
+priv fn name_of(r: store.Row) -> str {
+    if r.sender.len() > 0 { short(r.sender, 120) } else if r.address.len() > 0 { short(r.address, 120) } else { "Unknown sender" }
+}
+
+priv fn line_of(r: store.Row, count: i64, unread: bool, here: Vec<i64>, t: Today) -> Item needs { std.sys.Clock } {
+    let zone: i64 = zone_at(r.date)
+    Item {
+        message: r.id, thread: r.thread, account: r.account, date: r.date,
+        group: group_of(r.date, zone, t), when: short_when(r.date, zone, t),
+        who: name_of(r),
+        subject: if r.subject.len() > 0 { short(r.subject, 300) } else { "No subject" },
+        preview: short(r.preview, 300), unread, count, files: r.files, here: here.clone(),
+    }
+}
+
+/// The lines after `before`, or the first ones.
+priv fn page(mut s: State, mut db: store.Store, before: Option<i64>, t: Today) -> Vec<Item> needs { std.sys.Clock, std.sys.Fs } fails { actions.Refusal } {
+    let call: actions.Call = match s.place {
+        .Inboxes => .ListThreads { folder: .None, before, limit: PAGE },
+        .Folder { id } => .ListThreads { folder: .Some(id), before, limit: PAGE },
+        .Found => .SearchNewest { query: s.query.clone(), before, limit: PAGE },
+    }
+    let out: Vec<Item> = []
+    match ask(mut db, call, t)? {
+        .Threads { list } => {
+            for r in list { out.push(line_of(r.newest, r.count, r.unread > 0, r.here, t)) }
+        }
+        .Messages { list, .. } => { for r in list { out.push(line_of(r, 1, !r.seen, [r.id], t)) } }
+        _ => {}
+    }
+    s.more = out.len() == PAGE
+    out
+}
+
+/// Searches for what is typed in the palette, and asks for one more than it shows.
+/// Half a word like `from:` is not a mistake yet.
+priv fn find(mut s: State, mut db: store.Store, t: Today) needs { std.sys.Clock, std.sys.Fs } fails { actions.Refusal } {
+    s.hits = []
+    s.hits_for = s.typed.clone()
+    if s.typed.trim().len() == 0 { return }
+    let r: Result<actions.Output, actions.Refusal> = try ask(mut db, .SearchNewest { query: s.typed.clone(), before: .None, limit: MOST_HITS + 1 }, t)
+    match r {
+        .Ok(.Messages { list, .. }) => { for m in list { s.hits.push(line_of(m, 1, !m.seen, [m.id], t)) } }
+        .Err(.Failed { why }) => fail .Failed { why: why.clone() },
+        _ => {}
+    }
+}
+
+/// How much of a thread is unfolded when it is opened. Everything unfolded is drawn in every frame.
+priv const MOST_OPEN: u64 = 10
+priv const MOST_DRAWN: u64 = 300
+priv const MOST_FILES: u64 = 20
+
+/// Reads the selected thread, and marks it as read.
+priv fn open(mut s: State, mut db: store.Store, t: Today) needs { std.sys.Clock, std.sys.Fs } fails { actions.Refusal } {
+    let .Some(it) = s.current() else { return }
+    let .Thread { list: newest, total } = ask(mut db, .ReadThread { thread: it.thread }, t)? else { return }
+    let list: Vec<actions.Mail> = []
+    // A search can find a message that is older than the newest ones of a long thread.
+    if !newest.view_of().any({ m => m.row.id == it.message }) {
+        if ask(mut db, .Read { message: it.message }, t)? is .Mail { mail } { list.push(mail.clone()) }
+    }
+    for m in newest { list.push(m.clone()) }
+    let letters: Vec<Letter> = []
+    let unread: Vec<i64> = if it.unread && !(s.place is .Found) { it.here.clone() } else { [] }
+    let opened: u64 = 0
+    let drawn: u64 = 0
+    for k in 0..list.len() {
+        let m: actions.Mail = list[list.len() - 1 - k].clone()
+        let zone: i64 = zone_at(m.row.date)
+        let (blocks, cut) = blocks_of(m.text)
+        if !m.row.seen && !unread.contains(m.row.id) { unread.push(m.row.id) }
+        // The one that was picked is open, and so is everything new until it gets too much.
+        let show: bool = m.row.id == it.message || (!m.row.seen && opened < MOST_OPEN && drawn + blocks.len() <= MOST_DRAWN)
+        if show {
+            opened += 1
+            drawn += blocks.len()
+        }
+        let files: Vec<str> = ["${short(m.files[f].name, 120)}, ${core.size_text(m.files[f].size)}" for f in 0..std.num.min(m.files.len(), MOST_FILES)]
+        if m.files.len() > MOST_FILES { files.push("and ${m.files.len() - MOST_FILES} more files") }
+        letters.push(Letter {
+            message: m.row.id,
+            who: name_of(m.row), address: short(m.row.address, 200), to: short(m.to, 300), when: long_when(m.row.date, zone),
+            preview: short(m.row.preview, 300), unread: !m.row.seen, blocks, cut,
+            files, open: show,
+        })
+    }
+    s.thread = it.thread
+    s.subject = it.subject.clone()
+    s.letters = letters
+    s.left_out = std.num.max(total.to_i64() - list.len().to_i64(), 0)
+    s.failed = ""
+    if unread.len() > 0 {
+        let _ = ask(mut db, .Mark { messages: unread, seen: .Some(true), flagged: .None }, t)?
+        for i in 0..s.items.len() { if s.items[i].thread == it.thread { s.items[i].unread = false } }
+        places(mut s, mut db, t)?
+    }
+}

@@ -8,11 +8,11 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core gen store actions terminal bench
+blood lint core gen store actions terminal bench program app
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
 blood build cli --dev -o build/mail
 MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
-scripts/patched-source.sh DIR                     # the source for a Windows build, see patches/README.md
+scripts/patched-source.sh DIR                     # the source for the app and for Windows, see patches/README.md
 scripts/measure.sh                                # speed, about a minute; not in CI
 scripts/kill-test.sh                              # kills a writing process 160 times; run it after changing store/
 ```
@@ -28,6 +28,8 @@ Run one `blood` command at a time: two that use the same `.blood` folder stop ea
 | `store` | The database: messages, search, changes, undo, queue, audit log | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store |
 | `cli` | The command line (package `terminal`) | actions, files, the terminal |
+| `program` | The name of the program and where its store is | the environment, files |
+| `app` | The window. Keys and clicks change `State`; the store is asked in `work.blood` | actions, `ui` |
 | `bench` | Measurements and the kill test | the store and the catalog |
 
 ## Rules
@@ -44,7 +46,7 @@ Run one `blood` command at a time: two that use the same `.blood` folder stop ea
   that protects data until it has been reviewed.
 - A released step in `store/schema.blood` is never edited. Add a new one.
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
-- The program's name is in `cli/main.blood` and nowhere else in the code.
+- The program's name is in `program/program.blood` and nowhere else in the code.
 - No code from GPL or AGPL projects, not even as a model.
 
 ## Blood, learned the hard way
@@ -53,5 +55,8 @@ Run one `blood` command at a time: two that use the same `.blood` folder stop ea
 - `try` wraps exactly one kind of failure in a `Result`. With more, it gives an `Option`.
 - `let r = try f()` first, then `match r`. A linear value must be used up on every path, also when `?` leaves early.
 - `priv fn Type.method` can be used only in its own file.
+- In a test of `app`, send messages with `play_all`. It does the store's work after each, as the window does.
+- `ui` draws at most 64 lines of one text and drops the rest without a word. Split long text, as `app/text.blood` does.
+- `ui` does not build on Debian 13 (fixed upstream after 0.0.19). Ubuntu 24.04 works.
 - In `bsqlite`, write rows by id, and do not use `WITHOUT ROWID` for something that is read with `LIMIT`. See
   [ADR 1](docs/adr/0001-storage.md). `query` takes only `SELECT`; use `returning` for `PRAGMA`.

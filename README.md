@@ -7,9 +7,9 @@ daemon, a command line and an MCP server on top of one core. *blood-mail* is a w
 > This is an early experiment. Blood is pre-alpha, and its TLS and cryptography have had no independent
 > audit. Do not connect an account you care about.
 
-The first part works, without a network and without a window: it reads `.eml` files into a local store, groups them
-in threads, searches them, writes them as Markdown, and can archive, move, label, mark and undo. Syncing with a
-server, the daemon and the app come next. See [SPEC.md](SPEC.md) for the plan.
+The first part works, without a network: it reads `.eml` files into a local store, groups them in threads, searches
+them, writes them as Markdown, and can archive, move, label, mark and undo. There is a command line, and an app that
+reads, searches, archives and copies. Syncing with a server and the daemon come next, then writing mail. See [SPEC.md](SPEC.md) for the plan.
 
 ## Try it
 
@@ -40,6 +40,31 @@ A search finds words by how they start. Put a word in quotes to find only that w
 order. `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `is:read`, `before:`, `after:` and `account:` narrow
 it down. Dates are in UTC.
 
+## The app
+
+```sh
+scripts/patched-source.sh build/source   # a copy with two fixes to Blood, see patches
+(cd build/source && blood build app --release -o ../mail-app)
+cp -r app/fonts build/fonts              # it looks for them beside itself
+build/mail-app                           # or build/mail-app STORE
+```
+
+Without the copy, the last line of a paragraph can be missing. One line per message, all inboxes together or one at a time. The keys:
+
+| Key | Does |
+|---|---|
+| `J` `K` or the arrows | Move |
+| `Enter`, `Esc` | Open, go back |
+| `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
+| `E`, `Z` | Archive, undo |
+| `U` | Mark as read or unread |
+| `G` | All inboxes |
+| `T` | Light or dark |
+| `Ctrl+K` or `/` | Search, or find a command |
+
+It is tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. It does not follow
+the system's dark mode or reduced-motion setting yet, HTML mail is shown as text, and a long message can be scrolled only with the mouse.
+
 ## Speed
 
 100,000 generated messages, 2026-12-23. The process was warm, and every action was written to the audit log. The
@@ -48,13 +73,18 @@ EPYC, 7 GB of memory and Linux 6.8. Each number is typical (p50), then p95.
 
 | What | Windows laptop | Linux server | Limit in the plan |
 |---|---|---|---|
-| Search, every key press while typing 15 searches | 36 and **209 ms** | 19 and 98 ms | 50 and 150 ms |
+| The newest 50 a search finds, every key press while typing 15 searches | 19 and 96 ms | not measured on a quiet machine | 50 and 150 ms |
+| The same, and counting everything it finds | 33 and 198 ms | 19 and 98 ms | |
 | First 50 threads of all inboxes | 4 and 6 ms | 4 and 8 ms | |
 | Open the store and show them | 18 and 20 ms | 8 and 12 ms | |
-| Archive a message | 4 and 5 ms | 4 and 8 ms | 50 and 100 ms, screen included |
+| Archive a message | 4 and 5 ms | 4 and 8 ms | |
 
-**Search on the laptop is over the limit at p95.** Single letters take about 130 ms there, and four very common words
-about 230 ms. Other searches take 4 to 70 ms.
+The app shows the newest without counting, and the command line counts. Four very common words take about 280 ms on
+the laptop.
+
+In the app on the laptop, from a key press until the next picture is drawn, a few runs of each: 1 to 6 ms to move, 7 to
+10 ms to open, 15 to 20 ms to archive or undo. The limit is 50 ms. The window is there 0.4 to 0.7 seconds after the
+start, where the plan says 0.5, and up to 2.4 seconds the first time after a new build. It uses 95 MB.
 
 Adding all of them took 105 seconds on the server and 206 on the laptop, and they fill 503 MB. Killing the program
 while it was writing, 160 times on Linux and 40 on Windows, lost nothing it had confirmed.
@@ -74,6 +104,7 @@ Linux, and `scripts/kill-test.ps1` does both on Windows.
 | [store](store) | The database, search, undo, the queue of changes for the server, and the audit log |
 | [actions](actions) | The catalog of actions: the one way to do anything, with access checks |
 | [cli](cli) | The command line |
+| [app](app) | The window |
 | [gen](gen), [bench](bench) | Invented mail, and the measurements |
 | [docs/adr](docs/adr) | Decisions, with numbers |
 | [docs/research](docs/research) | Protocols, provider sign-in, safe HTML mail and prompt injection, with sources |
@@ -89,4 +120,5 @@ Western character sets are decoded, and labels and folders cannot be renamed yet
 
 [MIT](LICENSE)
 
-It uses only Blood's standard library and its `bsqlite` package (and `md` in tests), which are MIT licensed.
+It uses only Blood's standard library and its `bsqlite` and `ui` packages (and `md` in tests), which are MIT licensed.
+The typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt).

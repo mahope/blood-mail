@@ -57,7 +57,10 @@ to `bsqlite` described below:
 Adding took 206 seconds, 484 per second. `scripts/kill-test.ps1` killed the writer 40 times, and none of 2,716 confirmed changes were lost.
 Search misses its limit of 150 ms at p95: single letters take about 130 ms and four common words about 230 ms. A whole
 measurement of 36 seconds used 26 in our own code and the engine, and 8 in Windows, so reading the file faster would
-not be enough. The app can show the first results before it has counted them all.
+not be enough. So the app asks for
+the newest matches without a count: the last two months first, and the rest only when that is not enough. That takes
+19 ms typically and 96 ms at p95. Looking back in more and smaller steps was slower for rare words, because the index
+reads the whole list of a word each time.
 
 **Not measured:** a power cut, a slow disk, a cold file cache, macOS, real mail, and messages with large attachments.
 
