@@ -31,7 +31,11 @@ is fixed.
 - A certificate that has been revoked is not detected.
 - Certificate Transparency is not checked.
 - That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.
-- Passwords for a server on another computer are only taken on Linux and Windows, and only over TLS.
+- Passwords for a server on another computer are only taken on Linux and Windows, and only over TLS. With `smtp://` the
+  connection begins in the open, and nothing but a greeting and the wish to encrypt is said before it is encrypted. A server
+  that does not offer that is refused ([ADR 9](docs/adr/0009-smtp-sending.md)).
+- With SMTP, nobody can know whether a message was sent when the last answer of the server is lost. It is not sent again by
+  itself, and the owner is told.
 - Only Linux keeps passwords out of core dumps.
 - Whoever can write in the folder with the passwords can put an older file back
   ([ADR 2](docs/adr/0002-sync-and-daemon.md)).

@@ -12,6 +12,113 @@ priv fn on_its_way(mut s: Store, due: i64) -> (i64, Leaving, Post) needs { std.s
     (a, l, s.next_post(a, due)? ?? fail .NotFound { what: "a message on its way" })
 }
 
+/// An account on an IMAP server, which has been read once.
+priv fn with_imap(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_server("post", "me@example.com", Login { url: "imaps://mail.example.test", user: "me" }, false)?
+    s.start_again(a, "s1")?
+    s.set_identities(a, false, [])?
+    a
+}
+
+priv fn why_not(mut s: Store, account: i64, address: str = "") -> str needs { std.sys.Fs } {
+    let r: Result<(), Error> = try s.can_send(account, address)
+    if r is .Err(e) { e.text() } else { "" }
+}
+
+test "an account on an IMAP server sends when it has an address for that, from its own address and those that were added" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_imap(mut s)?
+        assert why_not(mut s, a).contains("no address for sending") && s.outlet(a)? is .None
+        for bad in ["imaps://mail.example.test", "https://mail.example.test", ""] { assert (try s.set_outlet(a, Login { url: bad.clone(), user: "me" })) is .Err(.Invalid(_)) }
+        s.set_outlet(a, Login { url: "smtps://mail.example.test", user: "first" })?
+        s.set_outlet(a, Login { url: "smtps://post.example.test", user: "me2" })?
+        assert s.outlet(a)? is .Some(o) && o.url == "smtps://post.example.test" && o.user == "me2"
+        assert why_not(mut s, a) == "" && why_not(mut s, a, "Me@Example.com") == ""
+        assert why_not(mut s, a, "sales@example.org") == "this account does not send from sales@example.org"
+        s.set_sender(a, "Sales@example.org", true)?
+        // Twice, and its own, change nothing.
+        s.set_sender(a, "sales@example.org", true)?
+        s.set_sender(a, "me@example.com", true)?
+        assert s.senders(a)? == ["Sales@example.org"] && why_not(mut s, a, "sales@example.org") == ""
+        for bad in ["", "sales", "a@example.org, b@example.org", "a@example.org\nb"] { assert (try s.set_sender(a, bad, true)) is .Err(.Invalid(_)) }
+        let d: Saved = s.new_draft(a, .New, .None, Edit { to: .Some("bo@example.test"), from: .Some("sales@example.org") }, "owner", GROWS, NOW)?
+        assert s.draft(d.draft)?.from == "sales@example.org"
+        assert (try s.write_draft(d.draft, .None, Edit { from: .Some("else@example.org") }, "owner", GROWS, NOW)) is .Err(.Invalid(_))
+        let back: Saved = s.write_draft(d.draft, .None, Edit { from: .Some("me@example.com") }, "owner", "other", NOW)?
+        assert s.draft(d.draft)?.from == ""
+        let _ = s.undo(back.undo ?? 0)?
+        assert s.draft(d.draft)?.from == "sales@example.org"
+        s.set_sender(a, "SALES@example.org", false)?
+        assert s.senders(a)?.len() == 0 && (try s.set_sender(a, "sales@example.org", false)) is .Err(.NotFound(_))
+        assert (try s.send_draft(d.draft, s.draft(d.draft)?.version, Letter { key: "k", sender: "sales@example.org", to: ["bo@example.test"], raw: [1u8] }, "owner", "send-draft", NOW, NOW)) is .Err(.Invalid(_))
+        // Another account has other addresses, so the draft is sent from the one that account has.
+        s.set_sender(a, "sales@example.org", true)?
+        let b: i64 = s.add_server("other", "you@example.com", Login { url: "imaps://mail.example.test", user: "you" }, false)?
+        let _ = s.write_draft(d.draft, .None, Edit { account: .Some(b) }, "owner", GROWS, NOW)?
+        assert s.draft(d.draft)?.from == ""
+        s.set_read_only(a, true)?
+        assert why_not(mut s, a) == "this account is read-only"
+        s.remove_account(a)?
+        for t in ["outlets", "senders"] { assert ints(mut s, "SELECT count(*) FROM $t", [])? == [0] }
+    }
+}
+
+test "an account has a name on one line, and not more addresses than anybody has" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        for name in ["post\n(for sending)", "a\tb", "a\0"] { assert (try s.add_server(name, "me@example.com", Login { url: "imaps://mail.example.test", user: "me" }, false)) is .Err(.Invalid(_)) }
+        let a: i64 = with_imap(mut s)?
+        for n in 0..MOST_SENDERS { s.set_sender(a, "a$n@example.org", true)? }
+        assert (try s.set_sender(a, "more@example.org", true)) is .Err(.Invalid(_)) && s.senders(a)?.len() == MOST_SENDERS
+    }
+}
+
+test "when the way out is closed, only what has not begun waits" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, p): (i64, Leaving, Post) = on_its_way(mut s, NOW)?
+        s.posts_wait(a, NOW, NOW + 300)?
+        assert s.next_post(a, NOW)? is .None && s.next_due(a, NOW)? == .Some(NOW + 300)
+        // It was sent, and only the copy is missing. That has nothing to do with the way out.
+        s.post_sent(p.id, .Nowhere)?
+        s.post_later(p.id, NOW, true)?
+        s.posts_wait(a, NOW, NOW + 300)?
+        assert s.next_post(a, NOW)? is .Some(x) && x.id == p.id && x.stage is .Filing
+    }
+}
+
+test "an account on a JMAP server hears from the server where and from what it sends" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, _): (i64, Leaving, Post) = on_its_way(mut s, NOW)?
+        assert (try s.set_outlet(a, Login { url: "smtps://mail.example.test", user: "me" })) is .Err(.Invalid(_))
+        assert (try s.set_sender(a, "sales@example.com", true)) is .Err(.Invalid(_))
+    }
+}
+
+test "what is said about a message before it was sent is remembered, and one without a copy is told about" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, l, p): (i64, Leaving, Post) = on_its_way(mut s, NOW)?
+        s.post_at(p.id, .Placing)?
+        s.post_offered(p.id, "bo@example.test: 550 no")?
+        assert s.next_post(a, NOW)? is .Some(x) && x.stage is .Placed && x.missed == "bo@example.test: 550 no" && x.remote == "" && !x.lost
+        s.post_at(p.id, .Sending)?
+        assert (try s.undo(l.undo)) is .Err(_)
+        s.post_sent(p.id, .Nowhere)?
+        s.post_uncopied(p.id, "it is full", NOW)?
+        let said: Vec<Notice> = s.notices(9)?
+        assert said.len() == 1 && said[0].action == "sent-no-copy" && said[0].why == "it is full" && said[0].account == a
+        assert s.posts_count(a)? == 0 && s.next_post(a, NOW)? is .None && s.drafts()?.len() == 0
+    }
+}
+
 test "a copy that can be on the server is remembered until it has been looked for" {
     provide { std.sys.MemFs } {
         let s: Store = Store.open("/mail.db")?

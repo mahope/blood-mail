@@ -26,12 +26,12 @@ account:
 | Account | Commands |
 |---|---|
 | Read-only | `CAPABILITY`, `AUTHENTICATE`, `LOGIN`, `ENABLE`, `LIST`, `EXAMINE`, `UNSELECT`, `NOOP`, `IDLE`, `LOGOUT`, `UID FETCH`, `UID SEARCH` |
-| Any other | The same, and `SELECT`, `CREATE`, `UID STORE`, `UID COPY`, `UID MOVE`, `UID EXPUNGE` |
+| Any other | The same, and `SELECT`, `CREATE`, `UID STORE`, `UID COPY`, `UID MOVE`, `UID EXPUNGE`, and `APPEND` since [ADR 9](0009-smtp-sending.md) |
 
 So a read-only account cannot change anything, whatever the code above asks for, and no account can send `EXPUNGE`, `CLOSE`,
-`DELETE`, `RENAME` or `APPEND`. A `FETCH` that would mark something as read is refused for everybody. Nothing with a literal
-is sent at all: if the server says no to one, what we send as data is read as commands, and then a list of commands proves
-nothing. Names go in quotes, in UTF-8 where the server has agreed to that and else in the old coding.
+`DELETE` or `RENAME`. A `FETCH` that would mark something as read is refused for everybody. Nothing with a literal
+is sent: if the server says no to one, what we send as data is read as commands, and then a list of commands proves
+nothing. The one exception is the message in an `APPEND`, which is let through only after the server has said yes. Names go in quotes, in UTF-8 where the server has agreed to that and else in the old coding.
 
 What cannot be said without a literal is left out, and must not stop the rest:
 
@@ -113,7 +113,7 @@ change was going to. When exactly one fits, it is noted with the message, and th
 
 ### Sending
 
-This is not part of it. An account on an IMAP server cannot send yet, and says so in the same way as a JMAP server that does not send.
+This is not part of it. It is in [ADR 9](0009-smtp-sending.md).
 
 ## What the code taught us
 
@@ -136,7 +136,6 @@ This is not part of it. An account on an IMAP server cannot send yet, and says s
 
 ## Known limits
 
-- An account on an IMAP server cannot send yet.
 - A message without a Message-ID is never recognised. When the program dies between copying and removing it, or the answer to the
   copy is lost, the next try makes another copy. It is there twice, and never gone. On a server with MOVE this cannot happen. When
   such a message is moved and the answer is lost, it is a new message here: it is fetched again, and an undo does not reach it.

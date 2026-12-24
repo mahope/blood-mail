@@ -46,8 +46,10 @@ Drafts can be written, changed, deleted and put back, by you and by an agent wit
 computer. Two that write in the same draft notice each other with `--version`. Only you can send.
 
 A message is never sent twice, also when the connection is lost or the program dies in the middle. If somebody did not get
-it, you are told who and why ([how](docs/adr/0005-sending.md)). An account needs a server to send, so mail that was
-only imported cannot be answered from here.
+it, you are told who and why ([how](docs/adr/0005-sending.md)). With SMTP there is a short moment where nobody can know
+whether a message was sent, if the connection is lost just then. The program does not send it again: it is a draft once
+more, and you are told ([why](docs/adr/0009-smtp-sending.md)). An account needs a server to send, so mail that was only
+imported cannot be answered from here.
 
 Add `--json` for one JSON object. What a message says is then always inside `from_message`, apart from everything
 else. `shapes` says where in its text the headings, tables and code are, in bytes.
@@ -134,7 +136,6 @@ There is a real mail server to try it on, in a container, with two invented acco
 eval "$(dev/server/server.sh start | grep '^MAIL_TEST_')"       # its address, and the file with its passwords
 build/mail daemon                                               # in another terminal; Ctrl-C stops it
 build/mail account add work "$MAIL_TEST_URL" alice@example.test # asks for the password, and signs in once
-                                         # an address with imaps:// is for a server that speaks IMAP
 build/mail sync                                                 # waits until everything is the same on both sides
 build/mail status
 dev/server/server.sh stop                                       # throws the server and its mail away
@@ -157,7 +158,22 @@ Only one program can have the store open. Programs talk to the daemon through a 
 has a port on `127.0.0.1` instead, where both ends must prove that they can read a file in your folder before anything
 is said ([why](docs/adr/0003-app-and-daemon.md)). `mail daemon --loopback` does that on Linux too.
 
-`mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes anything.
+**An account on an IMAP server** has one address for reading, and another for sending:
+
+```sh
+build/mail account add post imaps://mail.example.com me@example.com --send-url smtps://mail.example.com
+build/mail account sending 2 smtp://mail.example.com:587   # later, or when it has changed; `--user` if the name is another
+build/mail account from 2 sales@example.com                # another address that you can send from; `--off` takes it away
+build/mail write --account 2 --from sales@example.com --to bo@example.org --subject Hello
+```
+
+`smtps://` is encrypted from the first byte. `smtp://` changes to encryption before anything else is said, and is refused if
+the server cannot do that. The password for sending is asked for on its own, also when it is the same one. When they are
+read from standard input, each is on a line of its own. Without an address for sending, such an account only reads. After a
+message is sent, a copy is put in the folder for sent mail, unless the server has done so.
+
+`mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes
+anything. It never connects to a server for sending.
 
 **Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
 command line. It is kept in a file only you can read, encrypted with a key in another folder

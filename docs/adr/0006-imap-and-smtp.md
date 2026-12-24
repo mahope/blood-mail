@@ -110,8 +110,8 @@ conversations had not:
 
 ## Known limits
 
-- `smtp` is not joined to the rest of the program yet, so an account on an IMAP server cannot send. `imap` is, see
-  [ADR 7](0007-imap-sync.md).
+- How the rest of the program uses `imap` is in [ADR 7](0007-imap-sync.md), and `smtp` in [ADR 9](0009-smtp-sending.md).
+  There a message to add to a folder always waits for the server's yes, also a small one.
 - Gmail's own words for labels and threads, and OBJECTID, are not read.
 - What a folder is for comes here only from a server with SPECIAL-USE. When there is none, `sync` guesses from the name.
 - Folders can be made, and not renamed or removed.

@@ -12,14 +12,16 @@
 #         Afterwards both sides are the same, and nothing that was confirmed is gone.
 #   send  200 messages are sent from one account to another while the daemon is killed with SIGKILL again and
 #         again. Everybody gets each of them once, also who got a hidden copy, and nobody can see who that was
-# With OVER=imap the program uses IMAP, and the other side still JMAP. Then `send` is left out: it cannot send yet.
+#         With SMTP nobody can know about a message whose last answer was lost. It is a draft again, the owner has been
+#         told that it may have been sent, and everybody gets it once or not at all. All others came once
+# With OVER=imap the program uses IMAP, and SMTP to send. The other side still uses JMAP.
 # MESSAGES, ROUNDS, KILLS, SENDS and SEED change the numbers. LONGEST is how many milliseconds the daemon in `kill` lives
 # at most: a slow machine needs more than the usual 470 before something else than its start is hit.
 # It has a server of its own, which is thrown away.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 over=${OVER:-jmap}
-todo=("$@"); [ $# -gt 0 ] || { todo=(sync port push five kill); [ "$over" = imap ] || todo+=(send); }
+todo=("$@"); [ $# -gt 0 ] || { todo=(sync port push five kill send); }
 export BLOOD_MAIL_SERVER=test-$$
 [ "$over" = jmap ] || export BLOOD_MAIL_PORTS=1
 dir=$(mktemp -d)
@@ -179,16 +181,21 @@ do_kill() {
     timeout 300 "$live" compare "$MAIL_TEST_URL" "$MAIL_TEST_PASSWORDS" bob "$db" "$dir/log"
 }
 
-# How often each subject is in what a search found, as "2 mail 7", for those that are not there once.
-not_once() { # STORE COUNT
+# How often each subject is in what a search found, as "2 times 7", for those that are not there once. Those in the file
+# may be missing.
+not_once() { # STORE COUNT FILE
     timeout 120 "$mail" --store "$1" sync > /dev/null
     "$mail" --store "$1" search "subject:numbered" --limit 500 --json > "$dir/got"
-    { grep -o '"subject":"numbered [0-9]*"' "$dir/got" | grep -o '[0-9]*' || true; seq "$2"; } | sort -n | uniq -c | awk '$1 != 2 { print $1 - 1, "times", $2 }'
+    { grep -o '"subject":"numbered [0-9]*"' "$dir/got" | grep -o '[0-9]*' || true; seq "$2"; } | sort -n | uniq -c | awk 'NR == FNR { may[$1] = 1; next } $1 != 2 && !($1 == 1 && $2 in may) { print $1 - 1, "times", $2 }' "$3" -
 }
 
 do_send() {
-    local n=${SENDS:-200} from=$dir/from.db to=$dir/to.db copy=$dir/copy.db i d kills=0 most=100 before=0 left state wrong
-    password alice | "$mail" --store "$from" account add work "$account" alice@example.test > /dev/null
+    local n=${SENDS:-200} from=$dir/from.db to=$dir/to.db copy=$dir/copy.db i d kills=0 most=100 before=0 left state wrong told unknown=0 came=0
+    if [ "$over" = imap ]; then
+        { password alice; password alice; } | "$mail" --store "$from" account add work "$account" alice@example.test --send-url "$MAIL_TEST_SEND" > /dev/null
+    else
+        password alice | "$mail" --store "$from" account add work "$account" alice@example.test > /dev/null
+    fi
     timeout 60 "$mail" --store "$from" sync > /dev/null
     for i in $(seq "$n"); do
         d=$("$mail" --store "$from" write --account 1 --to 'Bo <bob@example.test>' --bcc carol@example.test --subject "numbered $i" --body "Text $i, æøå" --json | grep -o '"draft":[0-9]*' | cut -d: -f2)
@@ -216,7 +223,18 @@ do_send() {
     done
     timeout 120 "$mail" --store "$from" sync > /dev/null
     "$mail" --store "$from" status
-    [ "$("$mail" --store "$from" drafts | wc -l)" = 0 ] || { "$mail" --store "$from" drafts | head; fail "some are drafts again"; }
+    # Over SMTP these are the ones that nobody can know about, and the owner has been told.
+    "$mail" --store "$from" drafts --json | grep -o '"subject":"numbered [0-9]*"' | grep -o '[0-9]*' > "$dir/unknown" || true
+    unknown=$(wc -l < "$dir/unknown")
+    if [ "$over" = jmap ]; then
+        [ "$unknown" = 0 ] || { "$mail" --store "$from" drafts | head; fail "some are drafts again"; }
+    else
+        told=$("$mail" --store "$from" status --json | grep -o '"action":"[a-z-]*"' || true)
+        [ -z "$(grep -v '"sent-unknown"' <<< "$told" | grep . || true)" ] || fail "the owner was told something else: $told"
+        [ "$(grep -c . <<< "$told" || true)" = "$unknown" ] || fail "$unknown are drafts again, and the owner was not told about each of them"
+        # One for each kill is the most there can be, and then nothing was tried.
+        [ $((unknown * 2)) -le "$n" ] || fail "nobody knows about $unknown messages"
+    fi
     [ $((kills * 8)) -ge "$n" ] || fail "too few kills hit something under way"
     password bob | "$mail" --store "$to" account add work "$account" bob@example.test > /dev/null
     password carol | "$mail" --store "$copy" account add work "$account" carol@example.test > /dev/null
@@ -224,16 +242,23 @@ do_send() {
     for i in $(seq 30); do
         timeout 60 "$mail" --store "$to" sync > /dev/null; timeout 60 "$mail" --store "$copy" sync > /dev/null
         [[ $("$mail" --store "$to" status --json)$("$mail" --store "$copy" status --json) != *"\"messages\":$n,"*"\"messages\":$n,"* ]] || break
+        # With some that nobody knows about there is no number to wait for.
+        [ "$unknown" = 0 ] || [ "$i" -lt 5 ] || break
         sleep 1
     done
     for i in "$to" "$copy" "$from"; do
-        wrong=$(not_once "$i" "$n")
+        wrong=$(not_once "$i" "$n" "$dir/unknown")
         [ -z "$wrong" ] || { head -5 <<< "$wrong"; fail "$(wc -l <<< "$wrong") messages are not there once in $(basename "$i")"; }
     done
     if "$mail" --store "$to" list --json --limit 500 | grep -qi carol; then fail "it can be seen who got a hidden copy"; fi
     "$mail" --store "$from" folders
     [ "$("$mail" --store "$from" folders --json | grep -o '"role":"drafts","total":[0-9]*')" = '"role":"drafts","total":0' ] || fail "there are drafts left on the server"
-    echo "$n messages came once to each of 2 people, through $kills kills"
+    if [ "$unknown" -gt 0 ]; then
+        "$mail" --store "$to" search subject:numbered --limit 500 --json > "$dir/got"
+        for i in $(cat "$dir/unknown"); do if grep -q "\"subject\":\"numbered $i\"" "$dir/got"; then came=$((came + 1)); fi; done
+        echo "nobody can know about $unknown of them, and $came of those did come, once"
+    fi
+    echo "$((n - unknown)) messages came once to each of 2 people, through $kills kills"
 }
 
 for t in "${todo[@]}"; do

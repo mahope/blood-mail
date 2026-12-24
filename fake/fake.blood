@@ -19,6 +19,8 @@ pub enum Act {
     Drop
     /// Asks the script what to do next, as if this was requested. An answer can go on like that.
     Again { target: str }
+    /// Encrypts a connection that began in the open. What has come before is still there.
+    Encrypt
 }
 
 /// A complete answer with a length.
@@ -36,7 +38,7 @@ pub struct Identity { pub chain: Vec<u8>, pub key: Vec<u8>, pub speaks: Vec<str>
 /// A server that has a port and does not answer yet.
 ///
 /// It is a plain value, so a test can give it to a task. [[Server.run]] closes it.
-pub struct Server { priv listener: i32, pub port: u16, priv secret: Option<Identity> }
+pub struct Server { priv listener: i32, pub port: u16, priv secret: Option<Identity>, priv later: bool = false }
 
 pub fn Server.open() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
     let at: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
@@ -50,6 +52,13 @@ pub fn Server.open() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
 pub fn Server.open_tls(identity: Identity) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
     let s: Server = Server.open()?
     s.secret = .Some(identity.clone())
+    s
+}
+
+/// One that begins in the open, and becomes the holder of `identity` when the script says `.Encrypt`.
+pub fn Server.open_later(identity: Identity) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let s: Server = Server.open_tls(identity)?
+    s.later = true
     s
 }
 
@@ -72,7 +81,7 @@ priv fn Server.serve(s: Server, stop: std.sync.Atomic<bool>, lines: bool, script
     while !stop.load(.Acquire) {
         let r: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
         if move r is .Some(fd) {
-            let opened: Option<Line> = open_line(move fd, holder, stop)
+            let opened: Option<Line> = if s.later { in_the_open(move fd) } else { open_line(move fd, holder, stop) }
             if move opened is .Some(line) {
                 count += 1
                 let todo: Vec<Act> = if lines { script(Request { method: "OPEN", target: "$count", head: "", body: "" }) } else { [] }
@@ -89,6 +98,14 @@ priv fn Server.serve(s: Server, stop: std.sync.Atomic<bool>, lines: bool, script
                     left.push(move p)
                 }
                 .Idle => left.push(move p),
+                .Secret => {
+                    let Peer { line, rx, todo, next, until, number } = move p
+                    let safe: Option<Line> = match move line {
+                        .Plain { fd } => open_line(move fd, holder, stop),
+                        .Secret { stream } => .Some(.Secret { stream }),
+                    }
+                    if move safe is .Some(l) { left.push(move Peer { line: l, rx, todo, next, until, number }) }
+                }
                 .Gone => p.close(),
             }
         }
@@ -110,9 +127,14 @@ priv fn holder_of(i: Identity) -> Option<tls.TlsServer> {
 
 enum Line { Plain { fd: std.os.Fd }, Secret { stream: tls.io.Stream } }
 
-priv fn open_line(move fd: std.os.Fd, secret: Option<tls.TlsServer>, stop: std.sync.Atomic<bool>) -> Option<Line> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn in_the_open(move fd: std.os.Fd) -> Option<Line> needs { std.sys.Net } {
     std.sys.Net.set_nonblocking(fd, true) ?? ()
-    let .Some(server) = secret else { return .Some(.Plain { fd: move fd }) }
+    .Some(.Plain { fd: move fd })
+}
+
+priv fn open_line(move fd: std.os.Fd, secret: Option<tls.TlsServer>, stop: std.sync.Atomic<bool>) -> Option<Line> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let .Some(server) = secret else { return in_the_open(move fd) }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
     let seed: [u8; 32] = [7u8; 32]
     let random: Vec<u8> = std.sys.Random.bytes(32) ?? []
     if random.len() == 32 { let _ = std.slice.copy_bytes(mut seed, random) }
@@ -137,7 +159,7 @@ priv fn open_line(move fd: std.os.Fd, secret: Option<tls.TlsServer>, stop: std.s
 struct Peer { line: Line, rx: std.bytes.Bytes, todo: Vec<Act>, next: u64, until: u64, number: u64 }
 
 @derive(Copy)
-enum Turn { Busy, Idle, Gone }
+enum Turn { Busy, Idle, Secret, Gone }
 
 /// Does one thing on the connection, and never waits for the client to say something.
 fn Peer.turn(mut p: Peer, stop: std.sync.Atomic<bool>, script: Request -> Vec<Act>, mut seen: Vec<Request>) -> Turn needs { std.sys.Net, std.sys.Clock } {
@@ -152,6 +174,7 @@ fn Peer.turn(mut p: Peer, stop: std.sync.Atomic<bool>, script: Request -> Vec<Ac
                 .Idle
             }
             .Drop => .Gone,
+            .Encrypt => .Secret,
             .Again { target } => {
                 // Somebody who listens on a line can say that it is enough.
                 if p.number > 0 {

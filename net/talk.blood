@@ -1,8 +1,9 @@
 namespace net
 
-/// A connection that stays open and where both sides say lines: IMAP. What the lines mean is the caller's business,
-/// apart from which may be sent ([[Talk.say]]). With `imaps`, the server has proved who it is before this exists.
-pub linear struct Talk { priv conn: Conn, priv mode: Mode, priv limits: Limits, priv said: u64 }
+/// A connection that stays open and where both sides say lines: IMAP and SMTP. What the lines mean is the caller's business,
+/// apart from which may be sent ([[Talk.say]]). With `imaps` and `smtps`, the server has proved who it is before this exists.
+/// With `smtp` to another host, only [[Talk.encrypt]] makes it possible to say more than that it must be encrypted.
+pub linear struct Talk { priv conn: Conn, priv guard: Guard, priv limits: Limits, priv said: u64, priv home: Address, priv roots: tls.TrustStore, priv bell: Option<i32> }
 
 /// What waiting for the server ended with.
 @derive(Copy, Eq, Show)
@@ -18,15 +19,19 @@ pub enum Word {
     Ended
 }
 
-/// Connects to the server at `home`, which must be an address for IMAP. `bell` is a descriptor that ends every wait when
+/// Connects to the server at `home`, which must be an address for IMAP or SMTP. An account that is read-only sends nothing, so
+/// with SMTP it gets no connection at all. `bell` is a descriptor that ends every wait when
 /// it becomes readable, and `stir` one that ends only [[Talk.listen]].
 pub fn Talk.open(home: Address, mode: Mode, limits: Limits, bell: Option<i32>, stir: Option<i32>) -> Talk needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
-    Talk.trusting(home, mode, limits, bell, stir, trusted(home)?)?
+    // Nothing is looked up for a connection that is not made.
+    let roots: tls.TrustStore = if home.is_post() && mode is .ReadOnly { tls.TrustStore.new() } else { trusted(home)? }
+    Talk.trusting(home, mode, limits, bell, stir, roots)?
 }
 
 /// The tests have their own issuer. This is not public: there is no way to change what is trusted.
 fn Talk.trusting(home: Address, mode: Mode, limits: Limits, bell: Option<i32>, stir: Option<i32>, roots: tls.TrustStore) -> Talk needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    if !home.is_mail() { fail bad("it must begin with imaps://") }
+    if !home.is_mail() && !home.is_post() { fail bad("it must begin with imaps:// or smtps://") }
+    if home.is_post() && mode is .ReadOnly { fail .ReadOnly }
     // No protocol is offered. Servers for mail mostly do not know that a protocol can be asked for by name.
     let conn: Conn = Conn.open(home, Terms { roots: roots.clone(), offer: [] }, bell, std.sys.Clock.now() + limits.connect_ms * 1_000_000)?
     if stir is .Some(fd) {
@@ -36,7 +41,32 @@ fn Talk.trusting(home: Address, mode: Mode, limits: Limits, bell: Option<i32>, s
             fail e.clone()
         }
     }
-    Talk { conn: move conn, mode, limits, said: 0 }
+    Talk { conn: move conn, guard: Guard.new(home, mode), limits, said: 0, home: home.clone(), roots: roots.clone(), bell }
+}
+
+/// Encrypts a connection that began in the open, after the server has said yes to STARTTLS. The certificate and the name are
+/// checked as for every other connection. If the server has said more than its yes, somebody can have put it there, and the
+/// connection ends.
+pub fn Talk.encrypt(move t: Talk) -> Talk needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let Talk { conn, guard, limits, said, home, roots, bell } = move t
+    if !(guard.turn is .Silent) || !conn.quiet() {
+        conn.close()
+        fail .Encryption { host: home.bare_host() }
+    }
+    let Conn { wire, poll, .. } = move conn
+    match move wire {
+        .Secure { stream } => {
+            stream.close()
+            close_poll(mut poll)
+            fail .Encryption { host: home.bare_host() }
+        }
+        .Plain { fd } => {
+            let deadline: u64 = std.sys.Clock.now() + limits.connect_ms * 1_000_000
+            let safe: Conn = encrypt(move fd, move poll, home.bare_host(), Terms { roots: roots.clone(), offer: [] }, bell, deadline)?
+            guard.is_closed()
+            Talk { conn: move safe, guard, limits, said, home, roots, bell }
+        }
+    }
 }
 
 pub fn Talk.close(move t: Talk) needs { std.sys.Net, std.sys.Poll } {
@@ -49,7 +79,7 @@ pub fn Talk.count(t: Talk) -> u64 { t.said }
 
 /// Says whole lines. What this account may not say is refused here, and nothing of it is sent.
 pub fn Talk.say(mut t: Talk, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if !may_say(data, t.mode) { fail .ReadOnly }
+    if !t.guard.lets(data) { fail .ReadOnly }
     // Many small commands may be on their way. The account can have been made read-only between two of them.
     if t.conn.rung()? is .Some(.Bell) { fail .Stopped }
     t.said += 1
@@ -96,10 +126,14 @@ priv fn Talk.wait_for(mut t: Talk, mut into: std.bytes.Bytes, deadline: u64, sti
         _ => {}
     }
     if std.sys.Clock.now() >= deadline { return .Late }
+    let had: u64 = into.len()
     while true {
         match t.conn.try_read(mut into)? {
             .Some(0) => { return .Ended }
-            .Some(_) => { return .Bytes }
+            .Some(_) => {
+                t.guard.heard(into.view_range(had, into.len()))
+                return .Bytes
+            }
             .None => match t.conn.wait(false, deadline)? {
                 .Yes => {}
                 .Late => { return .Late }

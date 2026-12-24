@@ -9,7 +9,10 @@ struct Shelf { place: str, validity: u64, next: u64, slots: Vec<Slot>, gone: Vec
 struct Slot { uid: u64, item: str, words: Vec<str>, modseq: u64 }
 
 /// One connection.
-struct Reader { number: str, known: bool, open: str, validity: u64, writes: bool, quick: bool, wide: bool, view: Vec<Slot>, idle: str }
+struct Reader { number: str, known: bool, open: str, validity: u64, writes: bool, quick: bool, wide: bool, view: Vec<Slot>, idle: str, adding: Option<Adding> }
+
+/// A message that is on its way to a folder.
+struct Adding { tag: str, place: str, words: Vec<str>, size: u64, got: str }
 
 struct Post {
     shelves: Vec<Shelf>
@@ -140,7 +143,7 @@ fn Box.out(mut i: Box, text: Vec<u8>, then: Vec<Act>) -> Vec<Act> {
 fn Box.speak(mut i: Box, r: Request) -> Vec<Act> {
     i.look()
     if r.method == "OPEN" {
-        i.post.readers.push(Reader { number: r.target.clone(), known: false, open: "", validity: 0, writes: false, quick: false, wide: false, view: [], idle: "" })
+        i.post.readers.push(Reader { number: r.target.clone(), known: false, open: "", validity: 0, writes: false, quick: false, wide: false, view: [], idle: "", adding: .None })
         if i.bad == "busy" { return i.out(std.bytes.of_str("* BYE too many connections\r\n"), [.Drop]) }
         return i.out(std.bytes.of_str("* OK [${i.abilities()}] ready\r\n"), [])
     }
@@ -151,6 +154,7 @@ fn Box.speak(mut i: Box, r: Request) -> Vec<Act> {
         i.post.readers[n].idle = ""
         return i.out(std.bytes.of_str(if r.body == "DONE" { "$tag OK done\r\n" } else { "$tag BAD only DONE\r\n" }), [])
     }
+    if i.post.readers[n].adding is .Some(_) { return i.added(n, r.body) }
     let w: Vec<str> = r.body.split(" ")
     if w.len() < 2 { return i.out(std.bytes.of_str("* BAD what\r\n"), []) }
     let name: str = w[1].upper()
@@ -161,7 +165,7 @@ fn Box.speak(mut i: Box, r: Request) -> Vec<Act> {
     }
     let rest: str = if from < r.body.len() { r.body[from..].clone() } else { "" }
     i.post.asked.push(name.clone())
-    let changes: bool = name == "UID STORE" || name == "UID COPY" || name == "UID MOVE" || name == "UID EXPUNGE" || name == "CREATE"
+    let changes: bool = name == "UID STORE" || name == "UID COPY" || name == "UID MOVE" || name == "UID EXPUNGE" || name == "CREATE" || name == "APPEND"
     if changes || name == "SELECT" { i.writes += 1 }
     i.luck = std.hash.xxh64(std.bytes.of_str("${i.luck}"), 7)
     let luck: u64 = i.luck % 100
@@ -185,12 +189,13 @@ fn Box.speak(mut i: Box, r: Request) -> Vec<Act> {
             }
         }
     }
-    if i.lose && changes && name != "CREATE" {
+    if i.lose && changes && name != "CREATE" && name != "APPEND" {
         i.lose = false
         let _ = i.answer_line(n, w[0], name, rest)
         return [.Drop]
     }
     if i.bad.starts_with("hang ") && name == "UID FETCH" && rest.contains("BODY.PEEK[]") && i.about(n, rest, i.bad[5..]) { return [.Drop] }
+    if i.bad == "append-drop" && name == "APPEND" { return [.Drop] }
     // Between saying what messages are and giving them.
     if i.bad == "renumber" && name == "UID FETCH" && rest.contains("BODY.PEEK[]") {
         i.bad = ""
@@ -332,7 +337,7 @@ fn Box.answer_line(mut i: Box, n: u64, tag: str, name: str, rest: str) -> Vec<u8
         "LIST" => {
             let lines: str = ""
             for p in i.places {
-                let use_of: str = match p.role { "archive" => "\\Archive", "trash" => "\\Trash", "sent" => "\\Sent", "all" => "\\All", _ => "" }
+                let use_of: str = match p.role { "archive" => "\\Archive", "trash" => "\\Trash", "sent" => "\\Sent", "drafts" => "\\Drafts", "all" => "\\All", _ => "" }
                 lines.push("* LIST (${if i.can("SPECIAL-USE") { use_of } else { "" }}) \"/\" \"${if p.role == "inbox" { "INBOX" } else { p.name.replace("\\", "\\\\").replace("\"", "\\\"") }}\"\r\n")
             }
             "$lines$tag OK done\r\n"
@@ -347,6 +352,7 @@ fn Box.answer_line(mut i: Box, n: u64, tag: str, name: str, rest: str) -> Vec<u8
             }
         }
         "NOOP" => "$tag OK done\r\n",
+        "APPEND" => i.adds(n, tag, rest),
         "IDLE" => if i.can("IDLE") {
             i.post.readers[n].idle = tag.clone()
             "+ idling\r\n"
@@ -367,6 +373,61 @@ fn Box.answer_line(mut i: Box, n: u64, tag: str, name: str, rest: str) -> Vec<u8
     }
     out.append_copy(std.bytes.of_str(tail))
     out
+}
+
+/// The line that announces a message.
+fn Box.adds(mut i: Box, n: u64, tag: str, rest: str) -> str {
+    let found: Option<str> = i.place_called(in_quotes(rest))
+    let .Some(place) = found else { return "$tag NO [TRYCREATE] no such folder\r\n" }
+    if i.bad == "append" || i.bad == "append-once" {
+        if i.bad == "append-once" { i.bad = "" }
+        return "$tag NO [UNAVAILABLE] not now\r\n"
+    }
+    if i.bad == "append-bad" { return "$tag BAD what\r\n" }
+    if i.bad == "no-append" { return "$tag NO [OVERQUOTA] full\r\n" }
+    let at: u64 = rest.len()
+    let b: [u8] = rest
+    while at > 0 && b[at - 1] != '{' { at -= 1 }
+    let size: Option<u64> = if at > 0 { try std.num.parse_u64(rest[at..rest.len() - 1]) } else { .None }
+    let .Some(all) = size else { return "$tag BAD how much\r\n" }
+    i.post.readers[n].adding = .Some(Adding { tag: tag.clone(), place, words: if rest.contains("\\Seen") { ["$$seen"] } else { [] }, size: all, got: "" })
+    "+ go on\r\n"
+}
+
+/// A line of a message that was announced. After the last one it is in the folder.
+fn Box.added(mut i: Box, n: u64, line: str) -> Vec<Act> {
+    let .Some(old) = i.post.readers[n].adding else { return [] }
+    let a: Adding = old.clone()
+    a.got.push("$line\r\n")
+    if a.got.len() < a.size + 2 {
+        i.post.readers[n].adding = .Some(a)
+        return []
+    }
+    i.post.readers[n].adding = .None
+    if a.got.len() != a.size + 2 { return i.out(std.bytes.of_str("${a.tag} BAD that is not what was announced\r\n"), [.Drop]) }
+    i.luck = std.hash.xxh64(std.bytes.of_str("${i.luck}"), 7)
+    let luck: u64 = i.luck % 100
+    if luck < i.faults && luck % 3 == 0 { return [.Drop] }
+    if luck < i.faults && luck % 3 == 1 { return i.out(std.bytes.of_str("${a.tag} NO [UNAVAILABLE] not now\r\n"), []) }
+    let id: str = i.puts(std.bytes.of_str(a.got[..a.size]), a.place, a.words)
+    i.look()
+    if luck < i.faults || i.lose {
+        i.lose = false
+        return [.Drop]
+    }
+    let there: Shelf = i.post.shelves[i.shelf(a.place)].clone()
+    let code: str = ""
+    for s in there.slots { if s.item == id && i.can("UIDPLUS") { code = "[APPENDUID ${there.validity} ${s.uid}] " } }
+    i.out(std.bytes.of_str("${a.tag} OK ${code}done\r\n"), [])
+}
+
+/// A new message in a folder.
+fn Box.puts(mut i: Box, raw: Vec<u8>, place: str, words: Vec<str>) -> str {
+    let id: str = "m${i.next}"
+    i.next += 1
+    i.items.push(Item { id: id.clone(), raw: raw.clone(), received: 1000, folders: [place.clone()], keywords: words.clone() })
+    i.log.push(Note { id: id.clone(), kind: MADE })
+    id
 }
 
 fn Box.opens(mut i: Box, n: u64, tag: str, write: bool, rest: str) -> Vec<u8> {
