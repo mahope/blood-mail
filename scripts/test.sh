@@ -2,6 +2,7 @@
 # Checks, lints and tests all packages, several at a time. Two `blood` commands that share a folder
 # stop each other, so each job has its own under build/db.
 # Usage: scripts/test.sh [-k TEXT] [PACKAGE...]. BLOOD_JOBS sets how many run at once (default 4).
+# BLOOD_CACHE_MB is how large the cache of one package may be when it is done (default 1500).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 filter=()
@@ -37,6 +38,10 @@ for name in "${checks[@]}" "${packages[@]}"; do
     esac
 done
 wait
+# The cache of a package grows with every change, and nothing takes the old parts out. A large one is made again next time.
+for name in "${checks[@]}" "${packages[@]}"; do
+    if [ -d "build/db/$name" ] && [ "$(du -sm "build/db/$name" | cut -f1)" -gt "${BLOOD_CACHE_MB:-1500}" ]; then rm -rf "build/db/$name"; fi
+done
 # A job that left no result did not run to its end.
 for name in "${checks[@]}" "${packages[@]}"; do
     [ "$(cat "build/db/$name.code" 2>/dev/null || echo missing)" = 0 ] || { echo "failed: $name"; exit 1; }

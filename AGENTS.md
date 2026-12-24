@@ -25,7 +25,8 @@ scripts/imap-test.sh                              # imap, smtp and compose again
 ```
 
 Two `blood` commands that use the same `.blood` folder stop each other. Run one at a time, or give each its own
-folder with `--db`, as `scripts/test.sh` does.
+folder with `--db`, as `scripts/test.sh` does. Such a folder grows to several GB. The scripts take away what they made, also
+when they are stopped. Do the same with the ones you make yourself.
 
 ## Where things are
 
