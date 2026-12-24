@@ -1,0 +1,254 @@
+namespace editor
+
+/// The longest piece of a word that is measured at once, in bytes.
+priv const PIECE: u64 = 48
+/// The most widths that are remembered, unless the text itself has more words than that.
+const MOST_WIDTHS: u64 = 20_000
+
+/// The width of a piece of text. One that is not known yet is guessed, and asked for.
+priv fn Editor.wide(mut e: Editor, piece: str, mut sure: bool) -> f32 {
+    if e.widths.lookup_str(piece) is .Some(x) {
+        if !x.known { sure = false }
+        return x.w
+    }
+    sure = false
+    let n: u64 = 0
+    for _ in piece.chars() { n += 1 }
+    let w: f32 = n.to_f32() * e.font.effective_pt() * 0.52
+    e.widths.insert(piece.clone(), Width { w, known: false })
+    e.wanted.push(piece.clone())
+    w
+}
+
+/// Where the piece that starts at `at` ends: the spaces there, or a word, or a part of a long one.
+priv fn piece_end(text: str, at: u64) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = at
+    if text.byte(at) == ' ' {
+        while i < n && text.byte(i) == ' ' && i - at < PIECE { i += 1 }
+        return i
+    }
+    while i < n && text.byte(i) != ' ' && text.byte(i) != '\n' {
+        if i - at >= PIECE {
+            let cut: u64 = whole_in(text, at, i)
+            return if cut > at { cut } else { std.text.next_grapheme(text, at) }
+        }
+        i += 1
+    }
+    i
+}
+
+/// The row that starts at `start`. Rows break after spaces. A word that is wider than a row breaks where it must.
+priv fn Editor.row_from(mut e: Editor, start: u64, mut sure: bool) -> Row {
+    let n: u64 = e.text.len()
+    let x: f32 = 0.0
+    // Where the word at hand starts.
+    let word: u64 = start
+    let i: u64 = start
+    while i < n && e.text.byte(i) != '\n' {
+        let end: u64 = piece_end(e.text, i)
+        let piece: str = e.text[i..end].clone()
+        let w: f32 = e.wide(piece, mut sure)
+        if piece.byte(0) == ' ' {
+            // Spaces may stand outside the edge.
+            x += w
+            i = end
+            word = end
+        } else if x + w <= e.width {
+            x += w
+            i = end
+        } else {
+            if word > start { return Row { start, end: word, hard: false } }
+            for g in letters(piece) {
+                let lw: f32 = e.wide(g, mut sure)
+                if x + lw > e.width && i > start { return Row { start, end: i, hard: false } }
+                x += lw
+                i += g.len()
+            }
+        }
+    }
+    Row { start, end: i, hard: true }
+}
+
+/// Breaks all of the text into rows.
+fn Editor.layout(mut e: Editor) {
+    e.rows = [Row { start: 0, end: 0, hard: true }]
+    e.vague_from = std.u64.MAX
+    e.vague_to = 0
+    e.rewrap(0, 0, e.text.len())
+}
+
+/// Breaks the text into rows again after `removed` bytes at `at` became `added`. It stops where the old rows fit again,
+/// so a letter in a long text costs little more than one in a short text.
+fn Editor.rewrap(mut e: Editor, at: u64, removed: u64, added: u64) {
+    if e.vague_to > at { e.vague_to += added }
+    if e.vague_from != std.u64.MAX && e.vague_from > at { e.vague_from = at }
+    let first: u64 = row_with(e.rows, at)
+    // A shorter word may now have room in the row above.
+    if first > 0 && !e.rows[first - 1].hard { first -= 1 }
+    let old: Vec<Row> = std.mem.take(mut e.rows)
+    let rows: Vec<Row> = Vec.with_capacity(old.len() + 2)
+    for i in 0..first { rows.push(old[i]) }
+    let pos: u64 = old[first].start
+    let j: u64 = first
+    loop {
+        let sure: bool = true
+        let row: Row = e.row_from(pos, mut sure)
+        if !sure {
+            if row.start < e.vague_from { e.vague_from = row.start }
+            if row.end > e.vague_to { e.vague_to = row.end }
+        }
+        rows.push(row)
+        if row.hard && row.end >= e.text.len() { break }
+        pos = if row.hard { row.end + 1 } else { row.end }
+        if pos < at + added { continue }
+        // The same place in the old text. What follows it is the same.
+        let was: u64 = pos - added + removed
+        while j < old.len() && old[j].start < was { j += 1 }
+        if j < old.len() && old[j].start == was {
+            for k in j..old.len() {
+                let r: Row = old[k]
+                rows.push(Row { start: r.start - removed + added, end: r.end - removed + added, hard: r.hard })
+            }
+            break
+        }
+    }
+    e.rows = move rows
+}
+
+/// The last row that starts at or before `at`.
+fn row_with(rows: Vec<Row>, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = rows.len()
+    while lo + 1 < hi {
+        let mid: u64 = (lo + hi) / 2
+        if rows[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The row the caret is on.
+pub fn Editor.row(e: Editor) -> u64 {
+    let i: u64 = row_with(e.rows, e.caret)
+    if e.tail && i > 0 && e.rows[i].start == e.caret && !e.rows[i - 1].hard { i - 1 } else { i }
+}
+
+/// Measures what was guessed, with `width`, and breaks the lines there again. Says if anything was measured.
+pub fn Editor.measure(mut e: Editor, width: |str| -> f32) -> bool {
+    if e.wanted.len() == 0 { return false }
+    if e.widths.len() > e.room {
+        // Only those that the text has now are kept.
+        let old: Map<str, Width> = std.mem.replace(mut e.widths, Map.new())
+        e.wanted = []
+        e.layout()
+        let new: Vec<str> = []
+        for piece in std.mem.take(mut e.wanted) {
+            if old.lookup_str(piece) is .Some(x) && x.known { let _ = e.widths.insert(piece.clone(), x) } else { new.push(piece.clone()) }
+        }
+        e.wanted = new
+        e.layout()
+        e.room = if e.widths.len() * 2 > MOST_WIDTHS { e.widths.len() * 2 } else { MOST_WIDTHS }
+        if e.wanted.len() == 0 { return true }
+    }
+    // Rows that break elsewhere can need pieces that no one has asked for before.
+    let sure: bool = true
+    for _ in 0..8 {
+        if e.wanted.len() == 0 { break }
+        let pieces: Vec<str> = std.mem.take(mut e.wanted)
+        for piece in pieces {
+            // Where nothing can be measured, the guess stands.
+            let guess: f32 = e.wide(piece, mut sure)
+            let w: f32 = width(piece)
+            e.widths.insert(piece.clone(), Width { w: if w > 0.0 { w } else { guess }, known: true })
+        }
+        let n: u64 = e.text.len()
+        if e.vague_from > e.vague_to { continue }
+        let from: u64 = least(e.vague_from, n)
+        let len: u64 = least(e.vague_to, n) - from
+        e.vague_from = std.u64.MAX
+        e.vague_to = 0
+        e.rewrap(from, len, len)
+    }
+    e.reveal()
+    true
+}
+
+/// How far `at` is from the left edge of its row. Inside a word the letters are measured one by one, and made to fit it.
+fn Editor.across(mut e: Editor, row: Row, at: u64) -> f32 {
+    let x: f32 = 0.0
+    let i: u64 = row.start
+    let sure: bool = true
+    while i < row.end && i < at {
+        let end: u64 = least(piece_end(e.text, i), row.end)
+        let piece: str = e.text[i..end].clone()
+        let w: f32 = e.wide(piece, mut sure)
+        if end <= at {
+            x += w
+            i = end
+            continue
+        }
+        let all: f32 = 0.0
+        let part: f32 = 0.0
+        for g in letters(piece) {
+            all += e.wide(g, mut sure)
+            i += g.len()
+            if i <= at { part = all }
+        }
+        return if all > 0.0 { x + part * w / all } else { x }
+    }
+    x
+}
+
+/// The place in the row that is nearest to `x`.
+fn Editor.place(mut e: Editor, row: Row, x: f32) -> u64 {
+    let left: f32 = 0.0
+    let i: u64 = row.start
+    let sure: bool = true
+    while i < row.end {
+        let end: u64 = least(piece_end(e.text, i), row.end)
+        let piece: str = e.text[i..end].clone()
+        let w: f32 = e.wide(piece, mut sure)
+        if left + w < x {
+            left += w
+            i = end
+            continue
+        }
+        let all: f32 = 0.0
+        for g in letters(piece) { all += e.wide(g, mut sure) }
+        for g in letters(piece) {
+            let lw: f32 = if all > 0.0 { e.wide(g, mut sure) * w / all } else { 0.0 }
+            if x < left + lw / 2.0 { return i }
+            left += lw
+            i += g.len()
+        }
+        return i
+    }
+    row.end
+}
+
+priv fn letters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let next: u64 = std.text.next_grapheme(s, i)
+        out.push(s[i..next].clone())
+        i = next
+    }
+    out
+}
+
+/// Moves what is shown so far that the caret can be seen.
+fn Editor.reveal(mut e: Editor) {
+    let r: u64 = e.row()
+    let n: u64 = e.shown()
+    if r < e.top { e.top = r }
+    if r >= e.top + n { e.top = r + 1 - n }
+    e.stop()
+}
+
+/// There is nothing to see below the last row.
+fn Editor.stop(mut e: Editor) {
+    let n: u64 = e.shown()
+    let last: u64 = if e.rows.len() > n { e.rows.len() - n } else { 0 }
+    if e.top > last { e.top = last }
+}

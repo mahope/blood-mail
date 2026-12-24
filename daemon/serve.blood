@@ -30,6 +30,9 @@ pub const MOST_UNPROVEN: u64 = 32
 /// How many bytes of unfinished lines there can be at a time, from all clients.
 priv const MOST_WAITING: u64 = 201_326_592
 
+/// How long a program that closes waits for its last messages to be sent.
+priv const LAST_POST: u64 = 20_000_000_000
+
 /// An account that is kept the same as its server.
 struct Seat { account: i64, key: u64, wires: Wires, progress: sync.Progress, waiting: bool, retired: bool }
 
@@ -184,20 +187,29 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { std.sys.Fs, std.sys.Unix,
             }
             let events: Vec<std.sys.PollEvent> = []
             let more: bool = false
+            // Set when a program with a window is closing. Then only what is to be sent is waited for.
+            let end: Option<u64> = .None
             while true {
                 events.clear()
-                let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut h.poll, mut events, if more { .Some(0) } else if h.unfinished { .Some(1_000_000_000) } else { .None })
+                let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut h.poll, mut events, if more { .Some(0) } else if end is .Some(_) { .Some(100_000_000) } else if h.unfinished { .Some(1_000_000_000) } else { .None })
                 if got is .Err(e) && !e.is_interrupted() { fail failed("cannot wait for clients") }
                 let stop: bool = false
                 for e in events {
                     match e.token.raw {
                         LISTENER => h.welcome(listener),
                         DONE => drain(told),
-                        STOP | SIGNAL => { stop = true }
+                        STOP => {
+                            drain(h.config.stop ?? told)
+                            if end is .None {
+                                end = .Some(std.sys.Clock.now() + LAST_POST)
+                                h.hurry()?
+                            }
+                        }
+                        SIGNAL => { stop = true }
                         _ => {}
                     }
                 }
-                if stop { break }
+                if stop || (end is .Some(t) && (std.sys.Clock.now() >= t || !h.is_sending()?)) { break }
                 // People first: what a client asks for never waits behind more than one batch of mail.
                 more = h.serve_peers(board, events)
                 let newer: bool = h.collect(board)?
@@ -302,6 +314,28 @@ fn Hall.stir(mut h: Hall, account: Option<i64>, hurry: bool) needs { std.sys.Net
         if hurry { h.seats[i].progress.hurry() }
         if h.seats[i].waiting { poke(h.seats[i].wires.stir_far) }
     }
+}
+
+/// Sends what waits to be sent, without the time to take it back.
+priv fn Hall.hurry(mut h: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { actions.Refusal } {
+    let r: Result<bool, store.Error> = try h.store.hurry_posts(sync.wall_seconds())
+    match r {
+        .Ok(any) => if any { h.stir(.None, false) },
+        .Err(e) => fail failed(e.text()),
+    }
+}
+
+/// Something is to be sent now, and the way to the server works. What does not get away is sent the next time.
+priv fn Hall.is_sending(mut h: Hall) -> bool needs { std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
+    for i in 0..h.seats.len() {
+        if h.seats[i].retired || h.seats[i].progress.is_in_trouble() { continue }
+        let r: Result<bool, store.Error> = try h.store.is_posting(h.seats[i].account, sync.wall_seconds())
+        match r {
+            .Ok(any) => if any { return true },
+            .Err(e) => fail failed(e.text()),
+        }
+    }
+    false
 }
 
 /// Saves what the tasks have done, one result for each account, and gives them more to do.

@@ -1,0 +1,406 @@
+namespace app
+
+// Sending from the window: what is sent is what was shown, and until it leaves it can be taken back.
+
+/// A store with one account that can send.
+priv fn connected() -> (store.Store, i64) needs { std.sys.Fs } fails { store.Error } {
+    let db: store.Store = store.Store.open("/mail.db")?
+    let r: Result<i64, store.Error> = try {
+        let a: i64 = db.add_server("far", "me@example.com", store.Login { url: "https://mail.example.test", user: "me" }, false)?
+        db.start_again(a, "s1")?
+        db.set_identities(a, true, [store.Identity { remote: "i1", name: "Me", address: "me@example.com" }])?
+        a
+    }
+    match r {
+        .Ok(a) => (move db, a),
+        .Err(e) => {
+            db.close()
+            fail e
+        }
+    }
+}
+
+priv fn on_its_way(mut db: store.Store, a: i64) -> str needs { std.sys.Fs } fails { store.Error } {
+    if db.next_post(a, NOW + 1000)? is .Some(p) { std.text.from_utf8_lossy(db.post_raw(p.id)?) } else { "" }
+}
+
+test "Ctrl+Enter sends what is shown, also the last words, and Z opens it again" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }, .Fill { which: .Subject, text: "Cake" }])
+        say_in(mut s, "One")
+        pause(mut s, mut db)
+        say_in(mut s, " two")
+        send_all(mut s, [.Send])
+        assert !s.writing && s.note == "Sending to bo@example.test. Press Z to take it back" && s.past.len() == 1
+        settle(mut s, mut db)
+        assert on_its_way(mut db, a)?.contains("One two") && every_draft(mut db)?.len() == 0 && s.closing.len() == 0 && s.past[0].change != 0
+        play_all(mut s, mut db, [.Undo])
+        assert on_its_way(mut db, a)? == "" && s.writing && s.sheet.body.value() == "One two" && s.sheet.to == "bo@example.test" && s.past.len() == 0
+        // Sent for good. Nothing can be asked for twice.
+        send_all(mut s, [.Send, .Send])
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 1 && !s.writing && s.past.len() == 1
+    }
+}
+
+test "a message that was never saved is sent, and taken back before the store heard of it" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New])
+        send_all(mut s, [.Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "Now")
+        send_all(mut s, [.Send, .Undo])
+        assert s.writing && s.sheet.body.value() == "Now" && s.past.len() == 0
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 0 && every_draft(mut db)?.len() == 1 && s.sheet.is_saved() && s.closing.len() == 0
+        // While the store is being asked.
+        send_all(mut s, [.Send])
+        meanwhile(mut s, mut db, [.Undo])
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 0 && every_draft(mut db)?.len() == 1 && s.writing && s.sheet.body.value() == "Now"
+        send_all(mut s, [.Send])
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 1
+    }
+}
+
+test "a message without anybody to go to stays open, and so does one that the store will not send" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New])
+        say_in(mut s, "Words")
+        play_all(mut s, mut db, [.Send])
+        assert s.writing && s.note == "Say who it is for first" && s.sheet.spot == .To && s.past.len() == 0
+        play_all(mut s, mut db, [.Fill { which: .To, text: "bo" }, .Send])
+        assert s.writing && s.sheet.body.value() == "Words" && s.sheet.to == "bo" && s.note.starts_with("Not sent. This is not an address")
+        assert s.past.len() == 0 && s.closing.len() == 0 && every_draft(mut db)?.len() == 1 && db.posts_count(a)? == 0
+        // Something else is being written when the answer comes.
+        send_all(mut s, [.Send, .New])
+        say_in(mut s, "Other")
+        settle(mut s, mut db)
+        assert s.writing && s.sheet.body.value() == "Other" && s.note.starts_with("Not sent, but kept under Drafts") && s.closing.len() == 0
+        play_all(mut s, mut db, [.Back])
+        assert every_draft(mut db)?.len() == 2 && db.posts_count(a)? == 0
+    }
+}
+
+test "what the store would not save is not sent as it was before" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "Old")
+        pause(mut s, mut db)
+        say_in(mut s, " and new")
+        send_all(mut s, [.Send])
+        let e: Errand = s.next() ?? fail lost()
+        assert e.what is .Keep
+        s.take(Answer { errand: e, got: [], failed: .Some(.Failed { why: "the disk is full" }) })
+        assert s.writing && s.sheet.body.value() == "Old and new" && !s.awaits_send(s.sheet.key) && s.past.len() == 0
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 0
+        play_all(mut s, mut db, [.Retry, .Send])
+        assert on_its_way(mut db, a)?.contains("Old and new")
+    }
+}
+
+test "a lost answer to sending is not a reason to send again" {
+    for done in [true, false] { provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "Once")
+        pause(mut s, mut db)
+        send_all(mut s, [.Send])
+        let e: Errand = s.next() ?? fail lost()
+        assert e.what is .Send
+        if done { let _ = ask_store(mut db, e) }
+        s.take(Answer { errand: e, got: [], failed: .Some(.Failed { why: "the connection was lost" }), unsure: true })
+        settle(mut s, mut db)
+        assert s.note.starts_with("It is not known") && s.past.len() == 0 && db.posts_count(a)? == (if done { 1 } else { 0 }) && s.drafts.len() == (if done { 0 } else { 1 })
+    } }
+}
+
+test "an answer that is sent before the store has made it goes to the one who wrote" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let _ = db.set_folders(a, [store.RemoteFolder { remote: "I", path: "Inbox", role: "inbox" }])?
+        let _ = db.listed(a, ["m1"], NOW)?
+        let seen: store.Seen = store.Seen { remote: "m1", folders: ["I"], seen: true, flagged: false, labels: [], rest: "" }
+        db.receive(a, [.Mail { seen, raw: mail("a", "Subject: Boat trip", "Tue, 1", "Shall we sail?") }], NOW)?
+        let s: State = started(mut db)
+        send_all(mut s, [.Answer { how: .One }])
+        say_in(mut s, "Yes")
+        send_all(mut s, [.Send])
+        settle(mut s, mut db)
+        let raw: str = on_its_way(mut db, a)?
+        assert raw.contains("To: Ida <ida@example.test>") && raw.contains("In-Reply-To: <a@example.test>") && raw.contains("Yes") && !s.writing
+    }
+}
+
+test "the button sends, and the keys do in the text and in the fields" {
+    for way in 0..3 { provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "Hello")
+        pause(mut s, mut db)
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 1
+        rest(mut w, mut s, mut shell, mut clock)
+        if way == 0 { click(mut w, mut s, mut db, mut shell, mut clock, sheet_id(s).child("bar").child("send")) } else {
+            hand(mut w, mut s, .Focus { id: spot_id(s, if way == 1 { .Text } else { .To }) })
+            press(mut w, mut s, .Enter, ui.Mods { ctrl: true })
+            settle(mut s, mut db)
+        }
+        assert db.posts_count(a)? == 1 && !s.writing
+    } }
+}
+
+/// The account of `connected`, with one message in its inbox.
+priv fn with_mail() -> (store.Store, i64) needs { std.sys.Fs } fails { store.Error } {
+    let (db, a): (store.Store, i64) = connected()?
+    let r: Result<(), store.Error> = try {
+        let _ = db.set_folders(a, [store.RemoteFolder { remote: "I", path: "Inbox", role: "inbox" }])?
+        let _ = db.listed(a, ["m1"], NOW)?
+        let seen: store.Seen = store.Seen { remote: "m1", folders: ["I"], seen: true, flagged: false, labels: [], rest: "" }
+        db.receive(a, [.Mail { seen, raw: mail("a", "Subject: Boat trip", "Tue, 1", "Shall we sail?") }], NOW)?
+    }
+    match r {
+        .Ok(_) => (move db, a),
+        .Err(e) => {
+            db.close()
+            fail e
+        }
+    }
+}
+
+priv fn deleted(mut db: store.Store, a: i64) needs { std.sys.Fs } fails { store.Error } { db.news(a, store.News { state: "s2", more: false, created: [], updated: [], destroyed: ["m1"] }, NOW)? }
+
+test "what is passed on is not sent as something else when the original is gone" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = with_mail()?
+        defer db.close()
+        let s: State = started(mut db)
+        deleted(mut db, a)?
+        send_all(mut s, [.Answer { how: .Forward }, .Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "Look at this")
+        send_all(mut s, [.Send])
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 0 && s.writing && s.sheet.body.value() == "Look at this" && s.note.starts_with("Not sent. ") && s.past.len() == 0
+        // The owner has seen that it is only words now.
+        assert s.sheet.files.len() == 0 && s.sheet.kind is .New
+        play_all(mut s, mut db, [.Send])
+        assert on_its_way(mut db, a)?.contains("Look at this") && every_draft(mut db)?.len() == 0
+    }
+}
+
+test "what is passed on loses its files in the window too, before it can be sent" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = with_mail()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Answer { how: .Forward }, .Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "Look")
+        pause(mut s, mut db)
+        assert s.sheet.quoted.len() > 0
+        deleted(mut db, a)?
+        send_all(mut s, [.Send])
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 0 && s.writing && s.sheet.body.value() == "Look" && s.note.starts_with("Not sent. ") && s.sheet.quoted.len() == 0
+        play_all(mut s, mut db, [.Send])
+        assert db.posts_count(a)? == 1
+        // More was written after it was gone. That is a draft of its own, and says so.
+        let t: State = started(mut db)
+        play_all(mut t, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }])
+        assert t.writing
+    }
+}
+
+test "words written after the original was deleted are kept, and are not sent as if it was there" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = with_mail()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Answer { how: .Forward }, .Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "Look")
+        pause(mut s, mut db)
+        deleted(mut db, a)?
+        say_in(mut s, " here")
+        send_all(mut s, [.Send])
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 0 && s.writing && s.sheet.body.value() == "Look here" && s.sheet.kind is .New && s.sheet.quoted.len() == 0 && s.note.contains("is gone, with its files")
+        assert every_draft(mut db)?.view_of().any({ d => d.body == "Look here" }) && s.sheet.is_saved()
+    }
+}
+
+test "what is said about a message fits what happened to it, and each notice is shown" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        for n in 1..4 {
+            play_all(mut s, mut db, [.New, .Fill { which: .To, text: "bo$n@example.test" }])
+            say_in(mut s, "Hello")
+            play_all(mut s, mut db, [.Send])
+        }
+        for n in 1..4 {
+            let p: store.Post = db.next_post(a, today().seconds + 100)? ?? fail lost()
+            match n { 1 => db.post_refused(p.id, "no", today().seconds)?, 2 => db.post_sent(p.id, .InSent, "not eva", today().seconds)?, _ => db.post_unknown(p.id, "the line was cut", today().seconds)? }
+        }
+        s.look()
+        settle(mut s, mut db)
+        for wanted in ["A message was not sent, and is under Drafts: no", "A message was sent, but not to everybody: not eva", "It is not known whether a message was sent. It is under Drafts again: the line was cut", ""] {
+            assert s.refused(a) == wanted
+            play_all(mut s, mut db, [.Noticed])
+            s.look()
+            settle(mut s, mut db)
+            // It has been read, and does not come back in the next window.
+            let next: State = started(mut db)
+            next.look()
+            settle(mut next, mut db)
+            assert next.refused(a) == s.refused(a)
+        }
+        assert every_draft(mut db)?.len() == 2
+    }
+}
+
+test "a message that cannot be sent when the window closes is told about the next time" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New, .Fill { which: .To, text: "bo" }])
+        send_all(mut s, [.Send])
+        s.ending = true
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 0 && every_draft(mut db)?.len() == 1
+        let next: State = started(mut db)
+        next.look()
+        settle(mut next, mut db)
+        assert next.refused(a).starts_with("A message was not sent, and is under Drafts: this is not an address")
+    }
+}
+
+test "a message that is being sent is not opened, not saved again, and stays sent when only the list could not be read" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "One")
+        pause(mut s, mut db)
+        let d: i64 = s.sheet.draft
+        send_all(mut s, [.Send])
+        s.open_draft(d)
+        assert !s.writing && s.note == "This is being sent"
+        s.save_again()
+        assert !s.todo.view_of().any({ x => x is .Keep }) && s.awaits_send(s.sheet.key)
+        let e: Errand = s.next() ?? fail lost()
+        s.take(Answer { errand: e, got: [.Sending { undo: 5 }], failed: .Some(.Failed { why: "the list is gone" }) })
+        assert !s.writing && !s.note.starts_with("Not sent") && s.past.len() == 1 && s.past[0].change == 5 && s.closing.len() == 0
+    }
+}
+
+test "what somebody else changed meanwhile is not overwritten, and what the owner sent is sent" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "Mine")
+        pause(mut s, mut db)
+        elsewhere(mut db, .WriteDraft { draft: .Some(s.sheet.draft), version: .None, what: store.Edit { body: .Some("Theirs") } })?
+        say_in(mut s, " and more")
+        send_all(mut s, [.Send])
+        settle(mut s, mut db)
+        assert on_its_way(mut db, a)?.contains("Mine and more") && [d.body.clone() for d in every_draft(mut db)?] == ["Theirs"] && !s.writing
+        // It is taken back while something else is written, which stays open.
+        play_all(mut s, mut db, [.New])
+        say_in(mut s, "Other")
+        play_all(mut s, mut db, [.Undo])
+        assert s.writing && s.sheet.body.value() == "Other"
+    }
+}
+
+/// As the program does when the window is gone.
+priv fn closes(mut s: State, mut db: store.Store) needs { std.sys.Clock, std.sys.Fs } {
+    s.ending = true
+    s.close_sheet()
+    settle(mut s, mut db)
+    s.close_sheet()
+    settle(mut s, mut db)
+}
+
+test "a message that is not what was shown any more is kept when the window closes, and the owner is told the next time" {
+    for part in [false, true] {
+        provide { std.sys.MemFs, Zone } {
+            let (db, a): (store.Store, i64) = with_mail()?
+            defer db.close()
+            let s: State = started(mut db)
+            if !part { deleted(mut db, a)? }
+            send_all(mut s, [.Answer { how: .Forward }, .Fill { which: .To, text: "bo@example.test" }])
+            if part { settle(mut s, mut db) }
+            say_in(mut s, "Look")
+            if part {
+                pause(mut s, mut db)
+                deleted(mut db, a)?
+                say_in(mut s, " here")
+            }
+            send_all(mut s, [.Send])
+            closes(mut s, mut db)
+            assert db.posts_count(a)? == 0 && every_draft(mut db)?.view_of().any({ d => d.body == (if part { "Look here" } else { "Look" }) && d.to == "bo@example.test" })
+            let next: State = started(mut db)
+            next.look()
+            settle(mut next, mut db)
+            assert next.refused(a) == "A message was not sent, and is under Drafts: it is not the same as you saw when you sent it. Read it before you send it again"
+        }
+    }
+}
+
+test "an answer is not sent without the words that were shown under it" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = with_mail()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Answer { how: .One }, .Fill { which: .To, text: "bo@example.test" }])
+        say_in(mut s, "Yes")
+        pause(mut s, mut db)
+        assert s.sheet.quoted.len() > 0
+        deleted(mut db, a)?
+        say_in(mut s, " please")
+        send_all(mut s, [.Send])
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 0 && s.writing && s.sheet.body.value() == "Yes please" && s.sheet.quoted.len() == 0 && s.note.contains("cannot be quoted")
+        // Now it is what is shown, so it can be sent.
+        send_all(mut s, [.Send])
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 1 && on_its_way(mut db, a)?.contains("Yes please")
+    }
+}
+
+test "what is said about an answer that is being sent is not about the next message" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = with_mail()?
+        defer db.close()
+        let s: State = started(mut db)
+        send_all(mut s, [.Answer { how: .One }])
+        say_in(mut s, "Yes")
+        send_all(mut s, [.Send, .New, .Fill { which: .To, text: "eva@example.test" }])
+        settle(mut s, mut db)
+        let .Some(p) = db.next_post(a, today().seconds + 100)? else { assert false; return }
+        assert s.note.starts_with("Sending to ") && !s.note.contains("eva") && !p.to.contains("eva@example.test")
+    }
+}

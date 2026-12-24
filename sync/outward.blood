@@ -1,0 +1,312 @@
+namespace sync
+
+// Sending mail, one step at a time. The rule is that nothing is sent twice, also when an answer is lost or the program
+// dies in the middle. So the message is put on the server as a draft first. That can be done over again, because we
+// find it by its Message-ID. Then the server is asked to send that draft. If the answer to that is lost, the server is
+// asked what it did. Only when it has not sent it, and the draft has been taken away so that it never can, is it put
+// there again.
+
+/// One step with a message that is on its way out.
+pub enum Errand {
+    /// Puts it in a folder. With `lost`, an earlier try can have worked.
+    Place { raw: Vec<u8>, key: str, folder: str, draft: bool, lost: bool }
+    /// Asks the server to send the draft `email`, and to move it from one folder to another.
+    Submit { email: str, identity: str, sender: str, to: Vec<str>, from: str, sent: str }
+    /// Finds out what became of that. It changes nothing on the server.
+    Ask { email: str, to: Vec<str> }
+    /// Takes the draft away, and then finds out whether it was sent after all.
+    Pull { email: str, to: Vec<str> }
+    /// Moves the copy of a message that was sent out of the drafts, when the server has not done that.
+    Move { email: str, from: str, sent: str }
+    /// Takes away what can be there of a message that is not to be sent.
+    Drop { email: str, key: str, folder: str }
+}
+
+pub enum Came {
+    Placed { email: str }
+    /// The server said yes to sending it. What it did is asked about next.
+    Taken
+    /// `missed` says who did not get it, or is empty.
+    Sent { copy: store.Copied, missed: str }
+    /// Nobody got it, and the server says that they can later.
+    PutOff { why: str }
+    /// The draft is still there.
+    NotSent
+    /// It is gone, and was not sent. `sure` when the server has said that nobody got it, and not only that it was not asked.
+    Pulled { sure: bool }
+    /// The message is gone without a trace, so nobody can say whether it was sent.
+    Unknown
+    Dropped
+    Moved
+    Refused { why: str }
+    Later
+}
+
+priv const UNKNOWN: str = "the connection was lost while it was being sent, and the server cannot say whether it was. Look in your sent mail before you send it again"
+priv const NO_FOLDER: str = "the server has no folder for drafts or for sent mail"
+priv const CLOSED: str = "the account is read-only now"
+priv const LEFT: str = "the copy on the server could not be taken away, so it can still be sent from there. Look in your sent mail before you send it again"
+priv const NEVER: str = "the server failed every time it was asked to send it"
+/// How many times in a row the server has to say that a message was not sent, some seconds apart, before that is
+/// believed. The time is counted from its answers and not on the clock, because a clock can be set.
+priv const MOST_ASKS: u64 = 3
+/// How many times a message is sent from the beginning when the server only fails. It takes between five and six minutes.
+priv const MOST_ROUNDS: u64 = 5
+/// After this many tries it is given up to tidy on the server.
+priv const MOST_POSTS: u64 = 8
+
+priv fn run_errand(s: jmap.Session, mut c: net.Client, e: Errand) -> Came needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { jmap.Error } {
+    match e {
+        .Place { raw, key, folder, draft, lost } => {
+            if lost {
+                let there: Vec<str> = s.own_copies(mut c, key, folder)?
+                if there.len() > 0 { return .Placed { email: there[0].clone() } }
+            }
+            came_of(s.put_email(mut c, raw, folder, draft)?)
+        }
+        .Submit { email, identity, sender, to, from, sent } => match came_of(s.submit(mut c, email, identity, sender, to, from, sent)?) {
+            .Placed => .Taken,
+            other => other,
+        },
+        .Ask { email, to } => {
+            let fate: jmap.Fate = s.fate(mut c, email, to)?
+            if is_for_nobody(fate, to) {
+                let later: bool = fate.missed.view_of().all({ m => m.later })
+                return if later { .PutOff { why: fate.missed[0].why.clone() } } else { .Refused { why: "the server did not take it for ${missed_by(fate)}" } }
+            }
+            let sure: bool = fate.asked
+            let missed: str = missed_by(fate)
+            let (there, _): (Vec<jmap.Email>, Vec<str>) = s.emails(mut c, [email.clone()])?
+            if there.len() == 0 { return if sure { .Sent { copy: .Nowhere, missed } } else { .Unknown } }
+            // Not every server moves the message by itself.
+            let draft: bool = there[0].keywords.contains("$$draft")
+            if draft && !sure { return .NotSent }
+            .Sent { copy: if draft { .AmongDrafts } else { .InSent }, missed }
+        }
+        .Pull { email, to } => {
+            s.destroy_own(mut c, [email.clone()])?
+            let fate: jmap.Fate = s.fate(mut c, email, to)?
+            if fate.asked && !is_for_nobody(fate, to) { .Sent { copy: .Nowhere, missed: missed_by(fate) } } else { .Pulled { sure: fate.asked } }
+        }
+        .Move { email, from, sent } => {
+            let (there, _): (Vec<jmap.Email>, Vec<str>) = s.emails(mut c, [email.clone()])?
+            if there.len() > 0 && there[0].keywords.contains("$$draft") { s.file_sent(mut c, email, from, sent)? }
+            .Moved
+        }
+        .Drop { email, key, folder } => {
+            let ids: Vec<str> = if email.len() > 0 { [email.clone()] } else { s.own_copies(mut c, key, folder)? }
+            if ids.len() > 0 { s.destroy_own(mut c, ids)? }
+            .Dropped
+        }
+    }
+}
+
+/// The server has said no to each of them, so it is certain that nobody got it.
+priv fn is_for_nobody(f: jmap.Fate, to: Vec<str>) -> bool { f.asked && to.len() > 0 && f.missed.len() == to.len() }
+
+/// Who did not get it, and what the server said, as "a@example.com, b@example.com: 550 No such user".
+priv fn missed_by(f: jmap.Fate) -> str {
+    if f.missed.len() == 0 { return "" }
+    let who: Vec<str> = [f.missed[i].who.clone() for i in 0..std.num.min(f.missed.len(), 5)]
+    let more: str = if f.missed.len() > who.len() { " and ${f.missed.len() - who.len()} more" } else { "" }
+    let why: str = f.missed[0].why.clone()
+    "${std.text.join(who, ", ")}$more${if why.len() > 0 { ": $why" } else { "" }}"
+}
+
+priv fn came_of(r: jmap.Said) -> Came {
+    match r {
+        .Yes { id } => .Placed { email: id.clone() },
+        .No { why } => .Refused { why: why.clone() },
+        .Later => .Later,
+    }
+}
+
+/// The next step with a message, if there is one to take now. The store has it before it is taken. An account that is
+/// read-only sends nothing, but what became of a message can still be asked about.
+fn Progress.next_errand(mut p: Progress, mut s: store.Store, read_only: bool, wall: i64) -> Option<Job> needs { std.sys.Fs } fails { store.Error } {
+    if read_only { s.posts_back(p.account, CLOSED, LEFT, wall)? }
+    let .Some(x) = s.next_post(p.account, wall, read_only)? else { return .None }
+    let drafts: Option<str> = s.folder_with(p.account, "drafts")?
+    let sent: Option<str> = s.folder_with(p.account, "sent")?
+    let to: str = if sent is .Some(f) { f.clone() } else if drafts is .Some(f) { f.clone() } else { "" }
+    let from: str = if drafts is .Some(f) { f.clone() } else { to.clone() }
+    if from.len() == 0 {
+        if x.stage is .Waiting | .Placing | .Placed {
+            s.post_refused(x.id, NO_FOLDER, wall)?
+            return .None
+        }
+        // It is sent, or not to be sent, and there is no place for a copy.
+        if x.stage is .Filing | .Moving || (x.stage is .Dropping && x.remote.len() == 0) {
+            s.post_over(x.id)?
+            return .None
+        }
+    }
+    p.post = .Some(x.id)
+    p.step = x.stage
+    p.post_tries = x.tries
+    p.post_asks = x.asks
+    p.post_rounds = x.rounds
+    p.asking = x.stage is .Sending | .Taken
+    let e: Errand = match x.stage {
+        .Waiting | .Placing => {
+            p.step = .Placing
+            .Place { raw: s.post_raw(x.id)?, key: x.key, folder: from, draft: true, lost: x.lost || x.stage is .Placing }
+        }
+        .Placed => {
+            let .Some(i) = s.identity(p.account)? else {
+                p.post = .None
+                s.post_refused(x.id, "the server does not let this account send from its own address", wall)?
+                return .None
+            }
+            p.step = .Sending
+            .Submit { email: x.remote, identity: i.remote, sender: x.sender, to: x.to, from, sent: to }
+        }
+        .Sending | .Taken => .Ask { email: x.remote, to: x.to },
+        .Pulling => .Pull { email: x.remote, to: x.to },
+        .Moving => .Move { email: x.remote, from, sent: to },
+        .Filing => .Place { raw: s.post_raw(x.id)?, key: x.key, folder: to, draft: false, lost: true },
+        .Dropping => .Drop { email: x.remote, key: x.key, folder: from },
+    }
+    if p.step != x.stage || p.step is .Placing { s.post_at(x.id, p.step)? }
+    .Some(.Errand { e })
+}
+
+/// Saves what came of a step. Gives whether something is different for the owner.
+fn Progress.came(mut p: Progress, mut s: store.Store, c: Came, wall: i64) -> bool needs { std.sys.Fs } fails { store.Error } {
+    let .Some(id) = p.post else { return false }
+    p.post = .None
+    if c is .Taken {
+        s.post_at(id, .Taken)?
+        return false
+    }
+    // The server's mail is different now, and that must be known before anything else is changed.
+    p.dirty = true
+    if !(c is .Later || c is .NotSent) { p.came_through() }
+    match c {
+        .Placed { email } => {
+            p.post_failures = 0
+            if p.step is .Filing { s.post_over(id)? } else { s.post_placed(id, email)? }
+            false
+        }
+        .Taken => false,
+        .Sent { copy, missed } => {
+            p.post_failures = 0
+            s.post_sent(id, copy, if missed.len() > 0 { "the server did not take it for $missed" } else { "" }, wall)?
+            true
+        }
+        .PutOff { why } => {
+            s.post_at(id, .Pulling)?
+            s.set_problem(p.account, "the server does not send more mail from this account now, so what waits is tried again every few minutes. It says: $why")?
+            true
+        }
+        .NotSent | .Unknown if p.step is .Taken => {
+            // It said yes, and keeps no list of that.
+            s.post_sent(id, if c is .NotSent { .AmongDrafts } else { .Nowhere }, "", wall)?
+            true
+        }
+        .NotSent => {
+            // The server can still be doing it.
+            if p.post_asks < MOST_ASKS { s.post_later(id, wall + p.pace.grace, true)? } else { s.post_at(id, .Pulling)? }
+            false
+        }
+        .Pulled { sure } => {
+            if sure {
+                p.post_failures += 1
+                s.post_again(id, wall + p.pace.put_off, false)?
+            } else if p.post_asks < MOST_ASKS { s.post_later(id, wall + p.pace.grace, true)? } else if p.post_rounds + 1 >= MOST_ROUNDS {
+                s.post_refused(id, NEVER, wall)?
+                return true
+            } else {
+                // Once is an accident. After that the server gets more and more time.
+                let rest: i64 = if p.post_rounds == 0 { 0 } else { std.num.min(p.pace.grace * 6 * p.post_rounds.to_i64(), p.pace.put_off) }
+                s.post_again(id, wall + rest, true)?
+            }
+            false
+        }
+        .Unknown => {
+            s.post_unknown(id, UNKNOWN, wall)?
+            true
+        }
+        .Dropped | .Moved => {
+            s.post_over(id)?
+            false
+        }
+        .Refused { why } => {
+            // A copy that cannot be kept is no reason to send the message again.
+            if p.step is .Filing { s.post_over(id)? } else { s.post_refused(id, why, wall)? }
+            true
+        }
+        .Later => p.not_done(mut s, id, wall)?,
+    }
+}
+
+/// A step failed. What the server may have done is asked about, and the rest is done again later.
+fn Progress.errand_failed(mut p: Progress, mut s: store.Store, e: jmap.Error, wall: i64) -> bool needs { std.sys.Fs } fails { store.Error } {
+    let .Some(id) = p.post else { return false }
+    p.post = .None
+    p.dirty = true
+    if e.maybe_done() {
+        if p.step is .Placing { s.post_waits(id, true)? }
+        p.post_later(mut s, id, wall)?
+        return false
+    }
+    // It will never be better: the server does not do this, or not this much.
+    if e is .Method { kind } && (kind is .Other || kind is .TooMuch || kind is .ReadOnly) {
+        if p.step is .Taken {
+            // It said yes, and cannot say more.
+            s.post_sent(id, .AmongDrafts, "", wall)?
+            return true
+        }
+        if p.asking {
+            s.post_unknown(id, UNKNOWN, wall)?
+            return true
+        }
+        if p.step is .Placing || p.step is .Sending {
+            if p.step is .Sending { s.post_at(id, .Placed)? }
+            s.post_refused(id, e.text(), wall)?
+            return true
+        }
+        if p.step is .Filing || p.step is .Dropping || p.step is .Moving {
+            s.post_over(id)?
+            return false
+        }
+    }
+    // The way to the server is what is wrong, and not this message.
+    if e is .Net { .. } || e is .SignIn || e is .Wait { .. } {
+        p.is_back(mut s, id)?
+        // It can be too much to ask for with this message, and not with the others.
+        if !(e is .Net { .. }) { s.post_rests(id)? }
+        p.post_failures += 1
+        return false
+    }
+    p.not_done(mut s, id, wall)?
+}
+
+/// The server certainly did not do it.
+priv fn Progress.not_done(mut p: Progress, mut s: store.Store, id: i64, wall: i64) -> bool needs { std.sys.Fs } fails { store.Error } {
+    if p.post_tries >= MOST_POSTS {
+        if p.step is .Filing || p.step is .Dropping || p.step is .Moving {
+            s.post_over(id)?
+            return false
+        }
+        if p.step is .Pulling {
+            s.post_unknown(id, LEFT, wall)?
+            return true
+        }
+    }
+    p.is_back(mut s, id)?
+    p.post_later(mut s, id, wall)?
+    false
+}
+
+/// The step was not taken, so the message is where it was before.
+priv fn Progress.is_back(mut p: Progress, mut s: store.Store, id: i64) needs { std.sys.Fs } fails { store.Error } {
+    if p.step is .Placing { s.post_waits(id, false)? }
+    if p.step is .Sending && !p.asking { s.post_at(id, .Placed)? }
+}
+
+priv fn Progress.post_later(mut p: Progress, mut s: store.Store, id: i64, wall: i64) needs { std.sys.Fs } fails { store.Error } {
+    let ms: u64 = std.num.min(p.pace.retry_ms << std.num.min(p.post_tries, 16u64), p.pace.longest_ms)
+    s.post_later(id, wall + ((ms + 999) / 1000).to_i64(), false)?
+    p.post_failures += 1
+}

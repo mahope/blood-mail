@@ -1,0 +1,198 @@
+namespace compose
+
+// A message and its bytes. Everything that comes from outside is checked or encoded before it is written,
+// so no field can become a header of its own.
+
+pub struct File {
+    pub name: str
+    /// A media type, "application/pdf".
+    pub kind: str
+    pub data: Vec<u8>
+}
+
+/// A message to send. Hidden recipients are not here, so they cannot end up in it.
+pub struct Mail {
+    pub from: core.Address
+    pub to: Vec<core.Address>
+    pub cc: Vec<core.Address>
+    pub subject: str
+    /// Everything that is shown, also the quoted text.
+    pub text: str
+    /// The Message-ID without < >.
+    pub id: str
+    /// The Message-ID of the message it answers.
+    pub answers: Option<str>
+    /// The ids before that one, oldest first.
+    pub references: Vec<str>
+    /// Seconds since 1970, UTC.
+    pub date: i64
+    /// Minutes east of UTC.
+    pub zone: i64
+    pub files: Vec<File>
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// What was written where one address should be.
+    NotAnAddress { what: str }
+    BadId
+    TooLarge
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .NotAnAddress { what } => "this is not an address that mail can be sent to: $what",
+        .BadId => "the message has no usable Message-ID",
+        .TooLarge => "the message is too large to send: at most 50 MB, 100 files and 500 recipients",
+    }
+}
+
+/// The message as it goes to the server: ASCII, with CRLF after every line.
+pub fn Mail.bytes(m: Mail) -> Vec<u8> fails { Error } { build(m, MAX_MAIL)? }
+
+priv fn build(m: Mail, most: u64) -> Vec<u8> fails { Error } {
+    if !good_id(m.id) { fail .BadId }
+    if m.to.len() + m.cc.len() > MAX_RECIPIENTS || m.files.len() > MAX_FILES { fail .TooLarge }
+    // Writing only makes it longer, so what is already too long is refused before the work.
+    let size: u64 = m.text.len() + m.subject.len()
+    for f in m.files { size += f.data.len() }
+    if size > most { fail .TooLarge }
+    check_address(m.from)?
+    for a in m.to { check_address(a)? }
+    for a in m.cc { check_address(a)? }
+
+    let out: std.text.Builder = std.text.Builder.new()
+    put_header(mut out, "Date", [date_text(m.date, m.zone)])
+    put_header(mut out, "From", address_words([m.from.clone()]))
+    put_header(mut out, "To", address_words(m.to))
+    put_header(mut out, "Cc", address_words(m.cc))
+    put_header(mut out, "Subject", text_words(core.clean_line(m.subject)))
+    put_header(mut out, "Message-ID", ["<${m.id}>"])
+    put_threading(mut out, m)
+    put_header(mut out, "MIME-Version", ["1.0"])
+    let (encoding, text): (str, str) = encoded_text(m.text)
+    if m.files.len() == 0 {
+        put_text(mut out, encoding, text)
+    } else {
+        put_parts(mut out, m, encoding, text)
+    }
+    if out.len() > most { fail .TooLarge }
+    std.bytes.of_str(out.finish())
+}
+
+/// In-Reply-To and References. An id that is not one is left out.
+priv fn put_threading(mut out: std.text.Builder, m: Mail) {
+    let ids: Vec<str> = []
+    for id in m.references {
+        if good_id(id) { ids.push("<$id>") }
+    }
+    if m.answers is .Some(id) && good_id(id) {
+        let answered: str = "<$id>"
+        put_header(mut out, "In-Reply-To", [answered.clone()])
+        ids.push(answered)
+    }
+    if ids.len() > MAX_REFERENCES {
+        let kept: Vec<str> = [ids[0].clone()]
+        for i in ids.len() - MAX_REFERENCES + 1..ids.len() { kept.push(ids[i].clone()) }
+        ids = kept
+    }
+    put_header(mut out, "References", ids)
+}
+
+priv fn good_id(id: str) -> bool {
+    let b: [u8] = id
+    let ats: u64 = 0
+    for c in b {
+        if c <= 32 || c >= 127 || c == '<' || c == '>' { return false }
+        if c == '@' { ats += 1 }
+    }
+    ats == 1 && b.len() <= MAX_ID
+}
+
+/// The headers of the text and the text itself, as a message of its own or as a part of one.
+priv fn put_text(mut out: std.text.Builder, encoding: str, text: str) {
+    put_header(mut out, "Content-Type", ["text/plain;", "charset=utf-8;", "format=flowed"])
+    put_header(mut out, "Content-Transfer-Encoding", [encoding.clone()])
+    out.push_str("\r\n")
+    out.push_str(text)
+}
+
+/// "multipart/mixed": the text first, then the files.
+priv fn put_parts(mut out: std.text.Builder, m: Mail, encoding: str, text: str) {
+    let first: std.text.Builder = std.text.Builder.new()
+    put_text(mut first, encoding, text)
+    let parts: Vec<str> = [first.finish()]
+    for f in m.files { parts.push(file_part(f)) }
+    let mark: str = boundary(m.id, parts)
+    put_header(mut out, "Content-Type", ["multipart/mixed;", "boundary=\"$mark\""])
+    out.push_str("\r\n")
+    for part in parts {
+        out.push_str("--$mark\r\n")
+        out.push_str(part)
+        // The line break before a boundary belongs to the boundary.
+        out.push_str("\r\n")
+    }
+    out.push_str("--$mark--\r\n")
+}
+
+/// Made of the id and a number, and counted up until no part has it.
+priv fn boundary(id: str, parts: Vec<str>) -> str {
+    let kept: std.text.Builder = std.text.Builder.new()
+    kept.push_str("=_")
+    let b: [u8] = id
+    for c in b {
+        if std.text.is_ascii_alnum(c) && kept.len() < 42 { kept.push_byte(c) }
+    }
+    let stem: str = kept.finish()
+    let n: u64 = 0
+    loop {
+        let mark: str = "${stem}_$n"
+        let taken: bool = parts.view_of().any({ p => p.contains(mark) })
+        if !taken { return mark }
+        n += 1
+    }
+}
+
+priv fn file_part(f: File) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    put_header(mut out, "Content-Type", [media_type(f.kind)])
+    put_header(mut out, "Content-Disposition", disposition(f.name))
+    put_header(mut out, "Content-Transfer-Encoding", ["base64"])
+    out.push_str("\r\n")
+    out.push_str(base64_lines(f.data))
+    out.finish()
+}
+
+/// "kind/name" as it is written, in lower case. Anything else is only bytes, and so is a message or a
+/// multipart: a reader would open those, and show what they hold as something else than a file.
+priv fn media_type(kind: str) -> str {
+    let low: str = kind.lower()
+    let p: Vec<str> = low.split("/")
+    if p.len() != 2 || !is_token(p[0]) || !is_token(p[1]) || low.len() > 127 || p[0] == "message" || p[0] == "multipart" { return "application/octet-stream" }
+    low
+}
+
+priv fn is_token(s: str) -> bool {
+    let b: [u8] = s
+    let special: [u8] = "()<>@,;:\\\"/[]?="
+    b.len() > 0 && b.all({ c => c > 32 && c < 127 && !special.any({ x => x == c }) })
+}
+
+/// "Thu, 24 Dec 2026 13:05:09 +0100". A time or a zone outside what a date can say is moved to the edge.
+priv fn date_text(seconds: i64, zone: i64) -> str {
+    let z: i64 = std.num.max(-1439i64, std.num.min(zone, 1439i64))
+    // A day before the end of year 9999, so that no zone leads past it.
+    let s: i64 = std.num.max(0i64, std.num.min(seconds, 253_402_214_399i64))
+    let c: core.Civil = core.civil(s, z)
+    let local: i64 = s + z * 60
+    // 1970 began on a Thursday. The day before it, which a zone can lead to, was a Wednesday.
+    let day: i64 = if local < 0 { 3 } else { (local / 86_400 + 4) % 7 }
+    let second: i64 = (local % 60 + 60) % 60
+    let days: Vec<str> = "Sun Mon Tue Wed Thu Fri Sat".split(" ")
+    let months: Vec<str> = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")
+    let off: i64 = if z < 0 { 0 - z } else { z }
+    let sign: str = if z < 0 { "-" } else { "+" }
+    "${days[day.to_u64()]}, ${two(c.day)} ${months[(c.month - 1).to_u64()]} ${c.year} ${two(c.hour)}:${two(c.minute)}:${two(second)} $sign${two(off / 60)}${two(off % 60)}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tries the program against a real mail server in a container (dev/server/server.sh). Not in CI.
-# Usage: scripts/server-test.sh [sync] [port] [push] [five] [kill]. Without arguments it does all five.
+# Usage: scripts/server-test.sh [sync] [port] [push] [five] [kill] [send]. Without arguments it does all six.
 #   sync  10,000 messages: speed, memory, and that both sides have the same, byte for byte. Then the
 #         same questions through the daemon and without it.
 #   port  a daemon that answers on a port, as on Windows: it syncs, and the command line gives the same
@@ -9,10 +9,12 @@
 #   five  memory with five accounts at the same time, all of them with the same mail on the server
 #   kill  the daemon is killed with SIGKILL 120 times, while it fetches and while both sides make
 #         changes. Afterwards both sides are the same, and nothing that was confirmed is gone.
-# MESSAGES, ROUNDS, KILLS and SEED change the numbers. It has a server of its own, which is thrown away.
+#   send  200 messages are sent from one account to another while the daemon is killed with SIGKILL again and
+#         again. Everybody gets each of them once, also who got a hidden copy, and nobody can see who that was
+# MESSAGES, ROUNDS, KILLS, SENDS and SEED change the numbers. It has a server of its own, which is thrown away.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-todo=("$@"); [ $# -gt 0 ] || todo=(sync port push five kill)
+todo=("$@"); [ $# -gt 0 ] || todo=(sync port push five kill send)
 export BLOOD_MAIL_SERVER=test-$$
 dir=$(mktemp -d)
 daemon=
@@ -152,6 +154,63 @@ do_kill() {
     timeout 300 "$live" compare "$MAIL_TEST_URL" "$MAIL_TEST_PASSWORDS" bob "$db" "$dir/log"
 }
 
+# How often each subject is in what a search found, as "2 mail 7", for those that are not there once.
+not_once() { # STORE COUNT
+    timeout 120 "$mail" --store "$1" sync > /dev/null
+    "$mail" --store "$1" search "subject:numbered" --limit 500 --json > "$dir/got"
+    { grep -o '"subject":"numbered [0-9]*"' "$dir/got" | grep -o '[0-9]*' || true; seq "$2"; } | sort -n | uniq -c | awk '$1 != 2 { print $1 - 1, "times", $2 }'
+}
+
+do_send() {
+    local n=${SENDS:-200} from=$dir/from.db to=$dir/to.db copy=$dir/copy.db i d kills=0 most=100 before=0 left state wrong
+    password alice | "$mail" --store "$from" account add work "$MAIL_TEST_URL" alice@example.test > /dev/null
+    timeout 60 "$mail" --store "$from" sync > /dev/null
+    for i in $(seq "$n"); do
+        d=$("$mail" --store "$from" write --account 1 --to 'Bo <bob@example.test>' --bcc carol@example.test --subject "numbered $i" --body "Text $i, æøå" --json | grep -o '"draft":[0-9]*' | cut -d: -f2)
+        "$mail" --store "$from" send "$d" > "$dir/said" || { cat "$dir/said"; fail "message $i cannot be sent"; }
+    done
+    # The last one can be taken back, and is then sent again.
+    "$mail" --store "$from" undo > /dev/null
+    [[ $("$mail" --store "$from" status --json) == *"\"outbox\":$((n - 1))"* ]] || fail "a message was not taken back"
+    "$mail" --store "$from" send "$d" > /dev/null
+    sleep 10
+    RANDOM=${SEED:-1}
+    while :; do
+        state=$("$mail" --store "$from" status --json)
+        left=$(grep -o '"outbox":[0-9]*' <<< "$state" | cut -d: -f2)
+        [ "$left" != 0 ] || break
+        [ "$kills" -lt 2000 ] || fail "$left messages are still here after $kills kills"
+        # Long enough to get somewhere, and not to the end, however fast the machine is.
+        if [ "$left" = "$before" ]; then most=$((most < 900 ? most + 30 : most)); elif [ $((before - left)) -gt 6 ]; then most=$((most > 60 ? most - 20 : most)); fi
+        before=$left
+        "$mail" --store "$from" daemon > "$dir/said" 2>&1 & daemon=$!
+        sleep "$(printf '0.%03d' $((RANDOM % most + 20)))"
+        kill -KILL "$daemon" 2> /dev/null || { cat "$dir/said"; fail "the daemon ended by itself"; }
+        { wait "$daemon"; } 2> /dev/null || true; daemon=
+        kills=$((kills + 1))
+    done
+    timeout 120 "$mail" --store "$from" sync > /dev/null
+    "$mail" --store "$from" status
+    [ "$("$mail" --store "$from" drafts | wc -l)" = 0 ] || { "$mail" --store "$from" drafts | head; fail "some are drafts again"; }
+    [ $((kills * 8)) -ge "$n" ] || fail "too few kills hit something under way"
+    password bob | "$mail" --store "$to" account add work "$MAIL_TEST_URL" bob@example.test > /dev/null
+    password carol | "$mail" --store "$copy" account add work "$MAIL_TEST_URL" carol@example.test > /dev/null
+    # What was sent last can take a moment.
+    for i in $(seq 30); do
+        timeout 60 "$mail" --store "$to" sync > /dev/null; timeout 60 "$mail" --store "$copy" sync > /dev/null
+        [[ $("$mail" --store "$to" status --json)$("$mail" --store "$copy" status --json) != *"\"messages\":$n,"*"\"messages\":$n,"* ]] || break
+        sleep 1
+    done
+    for i in "$to" "$copy" "$from"; do
+        wrong=$(not_once "$i" "$n")
+        [ -z "$wrong" ] || { head -5 <<< "$wrong"; fail "$(wc -l <<< "$wrong") messages are not there once in $(basename "$i")"; }
+    done
+    if "$mail" --store "$to" list --json --limit 500 | grep -qi carol; then fail "it can be seen who got a hidden copy"; fi
+    "$mail" --store "$from" folders
+    [ "$("$mail" --store "$from" folders --json | grep -o '"role":"drafts","total":[0-9]*')" = '"role":"drafts","total":0' ] || fail "there are drafts left on the server"
+    echo "$n messages came once to each of 2 people, through $kills kills"
+}
+
 for t in "${todo[@]}"; do
-    case $t in sync | port | push | five | kill) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
+    case $t in sync | port | push | five | kill | send) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
 done

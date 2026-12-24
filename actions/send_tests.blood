@@ -1,0 +1,191 @@
+namespace actions
+
+/// The account "far", which can send, with one message that has a file. Gives the account and the message.
+priv fn connected(mut s: store.Store) -> (i64, i64) needs { std.sys.Fs } fails { store.Error } {
+    let a: i64 = s.add_server("far", "me@example.com", store.Login { url: "https://mail.example.test", user: "me" }, false)?
+    s.start_again(a, "s1")?
+    s.set_identities(a, true, [store.Identity { remote: "i1", name: "Søren Me", address: "me@example.com" }])?
+    let _ = s.set_folders(a, [store.RemoteFolder { remote: "I", path: "Inbox", role: "inbox" }])?
+    let _ = s.listed(a, ["m1"], NOW)?
+    let seen: store.Seen = store.Seen { remote: "m1", folders: ["I"], seen: false, flagged: false, labels: [], rest: "" }
+    s.receive(a, [.Mail { seen, raw: std.bytes.of_str("${HEAD}References: <zero@example.test>\r\n$BODY") }], NOW)?
+    (a, s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id)
+}
+
+/// What is sent when the time is up, and to whom.
+priv fn leaves(mut s: store.Store, account: i64, now: i64) -> (core.Message, Vec<u8>, store.Post) needs { std.sys.Fs } fails { store.Error } {
+    let p: store.Post = s.next_post(account, now)? ?? fail .NotFound { what: "a message on its way" }
+    let raw: Vec<u8> = s.post_raw(p.id)?
+    (parsed(raw)?, raw, p)
+}
+
+priv fn sent(mut s: store.Store, draft: i64, version: Option<i64> = .None) -> store.Leaving needs { std.sys.Fs } fails { Refusal } {
+    let .Sending { leaving } = run(mut s, Caller.owner(), .SendDraft { draft, version, tell: false }, NOW)? else { fail .Failed { why: "not sent" } }
+    leaving
+}
+
+test "an answer is sent as it was shown, to everybody it is for, and nobody can see who got a hidden copy" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, message): (i64, i64) = connected(mut s)?
+        let d: store.Saved = saved(mut s, me, .Reply { message, all: true, body: "Yes, Ægir" })?
+        let _ = saved(mut s, me, .WriteDraft { draft: .Some(d.draft), version: .None, what: store.Edit { bcc: .Some("secret@example.test, BO@example.test") } })?
+        let l: store.Leaving = sent(mut s, d.draft)?
+        assert l.draft == d.draft && l.due == NOW + WAITS && s.drafts()?.len() == 0 && s.next_post(a, NOW + WAITS - 1)? is .None
+        let (m, raw, p): (core.Message, Vec<u8>, store.Post) = leaves(mut s, a, NOW + WAITS)?
+        assert p.sender == "me@example.com" && p.to == ["ida@example.test", "bo@example.test", "eva@example.test", "secret@example.test"]
+        assert m.from[0].addr == "me@example.com" && m.from[0].name == "Søren Me" && m.subject == "Re: Plan"
+        assert [x.addr.clone() for x in m.to] == ["ida@example.test", "bo@example.test"] && [x.addr.clone() for x in m.cc] == ["eva@example.test"]
+        assert !std.text.from_utf8_lossy(raw).lower().contains("secret") && m.bcc.len() == 0
+        // It belongs to the same thread for everybody.
+        assert m.in_reply_to == ["one@example.test"] && m.references == ["zero@example.test", "one@example.test"]
+        assert m.message_id == p.key && p.key.ends_with("@example.com") && p.key.len() == 44
+        assert m.text(raw).starts_with("Yes, Ægir\n\n") && m.text(raw).trim_end().ends_with("wrote:\n> Are you coming?")
+        assert m.date is .Some(when) && when.seconds == NOW && m.attachments(raw).len() == 0
+        // It is out of reach for a second try.
+        let twice: Result<store.Leaving, Refusal> = try sent(mut s, d.draft)
+        assert twice is .Err(.NotFound(_)) && s.posts_count(a)? == 1
+        let .Status { list, .. } = run(mut s, me, .Status { account: .Some(a) }, NOW)? else { assert false; return }
+        assert list[0].outbox == 1
+    }
+}
+
+test "what is passed on goes with its files, and is not an answer" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, message): (i64, i64) = connected(mut s)?
+        let d: store.Saved = saved(mut s, Caller.owner(), .Forward { message, to: "Bo <bo@example.test>", body: "See" })?
+        let _ = sent(mut s, d.draft, .Some(d.version))?
+        let (m, raw, p): (core.Message, Vec<u8>, store.Post) = leaves(mut s, a, NOW + WAITS)?
+        let files: Vec<core.Attachment> = m.attachments(raw)
+        assert p.to == ["bo@example.test"] && m.subject == "Fwd: SV: Plan" && m.in_reply_to.len() == 0 && m.references.len() == 0
+        assert files.len() == 1 && files[0].name == "a.txt" && std.text.from_utf8_lossy(m.parts[files[0].part].bytes(raw)) == "hello"
+        assert m.text(raw).starts_with("See\n\n---------- Forwarded message") && m.text(raw).contains("Are you coming?")
+        // Without the quoted text, the files still go.
+        let e: store.Saved = saved(mut s, Caller.owner(), .Forward { message, to: "bo@example.test", body: "Only this" })?
+        let _ = saved(mut s, Caller.owner(), .WriteDraft { draft: .Some(e.draft), version: .None, what: store.Edit { quote: .Some(false) } })?
+        let _ = sent(mut s, e.draft)?
+        s.post_over(p.id)?
+        let (n, bare, _): (core.Message, Vec<u8>, store.Post) = leaves(mut s, a, NOW + WAITS)?
+        assert n.text(bare).trim_end() == "Only this" && n.attachments(bare).len() == 1
+    }
+}
+
+test "a message that cannot be sent stays a draft, and it is said why" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _): (i64, i64) = connected(mut s)?
+        let d: i64 = saved(mut s, me, .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(a), body: .Some("Words") } })?.draft
+        for (to, why) in [("", "say who it is for"), ("bo", "not an address"), ("bo@example.test, eva", "not an address"), ("bo@example.test eva@example.test", "not an address"), ("bø@example.test", "not an address")] {
+            let _ = saved(mut s, me, .WriteDraft { draft: .Some(d), version: .None, what: store.Edit { to: .Some(to.clone()) } })?
+            let r: Result<store.Leaving, Refusal> = try sent(mut s, d)
+            assert r is .Err(.Invalid { why: said }) && said.contains(why)
+        }
+        let v: i64 = saved(mut s, me, .WriteDraft { draft: .Some(d), version: .None, what: store.Edit { to: .Some("bo@example.test") } })?.version
+        let old: Result<store.Leaving, Refusal> = try sent(mut s, d, .Some(v - 1))
+        assert old is .Err(.Stale(_))
+        for (n, why) in [(0u64, "read-only"), (1u64, "does not take mail"), (2u64, "own address")] {
+            s.set_read_only(a, n == 0)?
+            s.set_identities(a, n != 1, [store.Identity { remote: "i1", name: "", address: if n == 2 { "other@example.com" } else { "me@example.com" } }])?
+            let r: Result<store.Leaving, Refusal> = try sent(mut s, d)
+            assert r is .Err(.Invalid { why: said }) && said.contains(why)
+        }
+        assert s.posts_count(a)? == 0 && s.draft(d)?.version == v && s.draft(d)?.body == "Words"
+        // An address for the whole domain will do.
+        s.set_identities(a, true, [store.Identity { remote: "i1", name: "", address: "*@example.com" }])?
+        let _ = sent(mut s, d, .Some(v))?
+        assert s.posts_count(a)? == 1
+    }
+}
+
+test "what was sent can be taken back until it leaves" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, message): (i64, i64) = connected(mut s)?
+        let d: i64 = saved(mut s, me, .Reply { message, all: false, body: "Too soon" })?.draft
+        let l: store.Leaving = sent(mut s, d)?
+        let back: Output = run(mut s, me, .Undo { change: .None }, NOW)?
+        assert back is .Undone { draft: .Some(x), .. } && x == d && s.posts_count(a)? == 0 && s.next_post(a, NOW + 100)? is .None
+        assert s.draft(d)?.body == "Too soon"
+        let m: store.Leaving = sent(mut s, d)?
+        assert m.undo != l.undo
+        let (_, _, p): (core.Message, Vec<u8>, store.Post) = leaves(mut s, a, NOW + WAITS)?
+        s.post_at(p.id, .Sending)?
+        let late: Result<Output, Refusal> = try run(mut s, me, .Undo { change: .Some(m.undo) }, NOW)
+        assert late is .Err(_) && s.posts_count(a)? == 1
+    }
+}
+
+test "what is passed on is not sent without the files the owner saw" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, message): (i64, i64) = connected(mut s)?
+        let d: store.Saved = saved(mut s, Caller.owner(), .Forward { message, to: "bo@example.test", body: "See the file" })?
+        // The original is deleted somewhere else.
+        s.news(a, store.News { state: "s2", more: false, created: [], updated: [], destroyed: ["m1"] }, NOW)?
+        let old: Result<store.Leaving, Refusal> = try sent(mut s, d.draft, .Some(d.version))
+        let any: Result<store.Leaving, Refusal> = try sent(mut s, d.draft)
+        assert old is .Err(.Stale(_)) && any is .Err(.Invalid { why }) && why.contains("its text and files") && s.posts_count(a)? == 0
+        // One who has seen that they are gone can send the rest, and what was written can still be undone.
+        let .Draft { sheet } = run(mut s, Caller.owner(), .ReadDraft { draft: d.draft }, NOW)? else { assert false; return }
+        assert sheet.files.len() == 0 && sheet.draft.version == d.version + 1 && sheet.draft.body == "See the file"
+        let l: store.Leaving = sent(mut s, d.draft, .Some(sheet.draft.version))?
+        let _ = run(mut s, Caller.owner(), .Undo { change: .Some(l.undo) }, NOW)?
+        let _ = run(mut s, Caller.owner(), .Undo { change: d.undo }, NOW)?
+        assert s.drafts()?.len() == 0 && s.posts_count(a)? == 0
+    }
+}
+
+test "an answer to a message with only In-Reply-To belongs to the same thread" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _): (i64, i64) = connected(mut s)?
+        let _ = s.listed(a, ["m2"], NOW)?
+        let seen: store.Seen = store.Seen { remote: "m2", folders: ["I"], seen: false, flagged: false, labels: [], rest: "" }
+        s.receive(a, [.Mail { seen, raw: std.bytes.of_str("From: ida@example.test\r\nMessage-ID: <two@example.test>\r\nIn-Reply-To: <first@example.test>\r\n\r\nHi\r\n") }], NOW)?
+        let message: i64 = 0
+        for r in s.messages(.Inboxes { accounts: [a] }, .None, 9)? { message = std.num.max(message, r.id) }
+        let _ = sent(mut s, saved(mut s, Caller.owner(), .Reply { message, all: false, body: "Yes" })?.draft)?
+        let (m, _, _): (core.Message, Vec<u8>, store.Post) = leaves(mut s, a, NOW + WAITS)?
+        assert m.references == ["first@example.test", "two@example.test"]
+    }
+}
+
+test "why nothing can be sent comes before what is wrong with one message, and is kept for one who does not wait" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _): (i64, i64) = connected(mut s)?
+        s.set_read_only(a, true)?
+        let d: i64 = saved(mut s, Caller.owner(), .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(a), to: .Some("bo") } })?.draft
+        for tell in [false, true] {
+            let r: Result<Output, Refusal> = try run(mut s, Caller.owner(), .SendDraft { draft: d, version: .None, tell }, NOW)
+            assert r is .Err(.Invalid { why }) && why.contains("read-only") && s.notices(9)?.len() == (if tell { 1 } else { 0 })
+        }
+        let n: store.Notice = s.notices(9)?[0].clone()
+        assert n.account == a && n.why.contains("read-only") && headline(n) == "A message was not sent, and is under Drafts"
+    }
+}
+
+test "an account is not removed while a message waits to be sent from it" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, message): (i64, i64) = connected(mut s)?
+        let _ = sent(mut s, saved(mut s, Caller.owner(), .Reply { message, all: false, body: "Yes" })?.draft)?
+        let r: Result<Output, Refusal> = try run(mut s, Caller.owner(), .RemoveAccount { account: a }, NOW)
+        assert r is .Err(.Invalid { why }) && why.starts_with("a message has not been sent") && s.accounts()?.len() == 1
+        s.set_read_only(a, true)?
+        let _ = run(mut s, Caller.owner(), .RemoveAccount { account: a }, NOW)?
+        assert s.accounts()?.len() == 0
+    }
+}

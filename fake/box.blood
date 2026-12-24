@@ -27,7 +27,18 @@ pub struct Box {
     priv writes: u64
     priv get: u64
     priv tells: bool
+    /// Files that were put here, and have not become messages. `f` and their number is what they are called.
+    priv files: Vec<Vec<u8>>
+    /// What was sent, oldest first.
+    priv sent: Vec<Sending>
+    /// What it was asked to send, and has not done yet.
+    priv waits: Option<std.json.Value>
+    /// What it has read, and is still busy sending.
+    priv busy: Vec<Sending>
 }
+
+/// Something that the server was asked to send, and who it was for.
+pub struct Sending { pub email: str, pub from: str, pub to: Vec<str>, pub raw: Vec<u8>, pub replies: Vec<str> }
 
 /// A message on the server.
 pub struct Item { pub id: str, pub raw: Vec<u8>, pub received: i64, pub folders: Vec<str>, pub keywords: Vec<str> }
@@ -43,7 +54,7 @@ priv const GONE: u8 = 2
 /// A server with an inbox and one more folder, and no archive.
 pub fn mail_box(seed: u64) -> std.sync.Mutex<Box> {
     let places: Vec<Place> = [Place { id: "f0", name: "Inbox", role: "inbox" }, Place { id: "f1", name: "Projects", role: "" }]
-    std.sync.Mutex.new(Box { items: [], places, log: [], shifts: 0, oldest: 0, next: 0, faults: 0, luck: seed | 1, refuse: 0, lose: false, bad: "", cut: false, late: 0, before: [], writes: 0, get: 50, tells: false })
+    std.sync.Mutex.new(Box { items: [], places, log: [], shifts: 0, oldest: 0, next: 0, faults: 0, luck: seed | 1, refuse: 0, lose: false, bad: "", cut: false, late: 0, before: [], writes: 0, get: 50, tells: false, files: [], sent: [], waits: .None, busy: [] })
 }
 
 /// Out of 100 requests, about this many go wrong, in different ways.
@@ -71,6 +82,18 @@ pub fn writes(b: std.sync.Mutex<Box>) -> u64 { b.with { i => i.writes } }
 pub fn items(b: std.sync.Mutex<Box>) -> Vec<Item> { b.with { i => i.items.clone() } }
 pub fn places(b: std.sync.Mutex<Box>) -> Vec<Place> { b.with { i => i.places.clone() } }
 
+/// What was sent, oldest first.
+pub fn sent(b: std.sync.Mutex<Box>) -> Vec<Sending> { b.with { i => i.sent.clone() } }
+
+/// Who has got something, once for each time that they did.
+pub fn got(b: std.sync.Mutex<Box>) -> Vec<str> {
+    b.with { i =>
+        let out: Vec<str> = []
+        for x in i.sent { for k in 0..x.to.len() { if x.replies[k].starts_with("2") { out.push(x.to[k].clone()) } } }
+        out
+    }
+}
+
 /// What another program does on the server.
 pub fn add(b: std.sync.Mutex<Box>, raw: Vec<u8>, received: i64, folder: str) -> str {
     b.with { mut i =>
@@ -82,10 +105,10 @@ pub fn add(b: std.sync.Mutex<Box>, raw: Vec<u8>, received: i64, folder: str) -> 
     }
 }
 
-pub fn make_place(b: std.sync.Mutex<Box>, name: str) -> str {
+pub fn make_place(b: std.sync.Mutex<Box>, name: str, role: str = "") -> str {
     b.with { mut i =>
         let id: str = "f${i.places.len()}"
-        i.places.push(Place { id: id.clone(), name: name.clone(), role: "" })
+        i.places.push(Place { id: id.clone(), name: name.clone(), role: role.clone() })
         i.shifts += 1
         id
     }
@@ -139,6 +162,22 @@ pub fn reply(b: std.sync.Mutex<Box>, url: str, r: Request) -> Vec<Act> { b.with 
 /// - `get ID`: it answers 500 when asked what that message is
 /// - `mail ID`: what it says about that message cannot be read
 /// - `news ID`: it always says that this message has changed
+/// - `silent`: it sends what it is asked to, and never answers that
+/// - `mute`: it does not answer when asked to send, and does not send
+/// - `people`: it does not like the addresses that a message is for
+/// - `later`: it cannot send anything now
+/// - `unasked`: it does not say what it has sent
+/// - `later-asked`: it says that we must wait when it is asked what it has sent, for no time at all
+/// - `heavy`: it says that we must wait when the message with the subject "mail 1" is put there, for no time at all
+/// - `sick`: it answers 500 when it is asked to send
+/// - `still`: it leaves what it sent among the drafts
+/// - `quota`: it takes no more messages
+/// - `late`: it does not answer when asked to send, and does it some time after it was asked what it did, also when the
+///   message is gone by then
+/// - `everything`: it does not send and does not answer, and when asked about one message it tells about all
+/// - `canceled`: it says yes, and then somebody cancels it there
+/// - `stuck`: it refuses the message with the subject "mail 1", and never deletes anything
+/// - `full`: it answers 500 when that message is put there
 pub fn spoil(b: std.sync.Mutex<Box>, how: str) { b.with { mut i => i.bad = how.clone() } }
 
 /// The rest of a stream of events. `heard` is what the client has heard about, as `Box.now` gives it.
@@ -183,7 +222,20 @@ fn Box.reply(mut i: Box, url: str, r: Request) -> Vec<Act> {
             }
         }
     }
-    if i.lose && r.body.contains("Email/set") {
+    if (i.bad == "silent" || i.bad == "slow") && r.body.contains("EmailSubmission/set") {
+        let _ = i.right(url, r)
+        return [.Drop]
+    }
+    if i.bad == "sick" && r.body.contains("EmailSubmission/set") { return answer(500, "", "") }
+    if i.bad == "late" && r.body.contains("EmailSubmission/set") {
+        let before: u64 = i.sent.len()
+        let _ = i.right(url, r)
+        let last: Option<Sending> = if i.sent.len() > before { try i.sent.pop() } else { .None }
+        if move last is .Some(x) { i.busy.push(x) }
+        return [.Drop]
+    }
+    if (i.bad == "mute" || i.bad == "everything") && r.body.contains("EmailSubmission/set") { return [.Drop] }
+    if i.lose && (r.body.contains("Email/set") || r.body.contains("EmailSubmission/set") || r.body.contains("Email/import")) {
         i.lose = false
         let _ = i.right(url, r)
         return [.Drop]
@@ -211,10 +263,18 @@ fn Box.right(mut i: Box, url: str, r: Request) -> Vec<Act> {
         } }
         return answer(404, "", "")
     }
+    if r.target == "/upload/acc" {
+        i.writes += 1
+        if i.bad == "full" && r.body.contains("Subject: mail 1\r") { return answer(500, "", "") }
+        if i.bad == "heavy" && r.body.contains("Subject: mail 1\r") { return answer(503, "Retry-After: 0\r\n", "") }
+        i.files.push(std.bytes.of_str(r.body))
+        return answer(201, "Content-Type: application/json\r\n", "{\"accountId\":\"acc\",\"blobId\":\"u${i.files.len() - 1}\",\"type\":\"message/rfc822\",\"size\":${r.body.len()}}")
+    }
     if r.target != "/api" { return answer(404, "", "") }
     if i.bad == "api" || (i.bad == "make" && r.body.contains("Mailbox/set")) { return answer(500, "", "") }
     if i.bad.starts_with("get ") && r.body.contains("Email/get") && r.body.contains("\"${i.bad[4..]}\"") { return answer(500, "", "") }
     if i.bad == "wait" && r.body.contains("Email/set") { return answer(503, "Retry-After: 0\r\n", "") }
+    if i.bad == "later-asked" && (r.body.contains("EmailSubmission/query") || r.body.contains("EmailSubmission/get")) { return answer(503, "Retry-After: 0\r\n", "") }
     if i.bad == "busy" { return answer(429, "Retry-After: 0\r\n", "") }
     let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(r.body)
     let calls: Vec<std.json.Value> = list_at(parsed ?? std.json.Value.Null, "methodCalls")
@@ -232,8 +292,9 @@ fn Box.right(mut i: Box, url: str, r: Request) -> Vec<Act> {
 
 priv fn about(url: str, get: u64, tells: bool, closed: bool) -> str {
     let mail: str = "urn:ietf:params:jmap:mail"
+    let send: str = "urn:ietf:params:jmap:submission"
     let events: str = if tells { "\"eventSourceUrl\":\"$url/events?types={types}&closeafter={closeafter}&ping={ping}\"," } else { "" }
-    "{\"capabilities\":{\"urn:ietf:params:jmap:core\":{\"maxObjectsInGet\":$get,\"maxObjectsInSet\":$get,\"maxCallsInRequest\":4,\"maxSizeRequest\":1000000},\"$mail\":{}},\"accounts\":{\"acc\":{\"isReadOnly\":$closed}},\"primaryAccounts\":{\"$mail\":\"acc\"},$events\"apiUrl\":\"$url/api\",\"downloadUrl\":\"$url/blob/{blobId}?{accountId}\",\"state\":\"0\"}".replace("?{accountId}", "#{accountId}")
+    "{\"capabilities\":{\"urn:ietf:params:jmap:core\":{\"maxObjectsInGet\":$get,\"maxObjectsInSet\":$get,\"maxCallsInRequest\":4,\"maxSizeRequest\":1000000},\"$mail\":{},\"$send\":{}},\"accounts\":{\"acc\":{\"isReadOnly\":$closed}},\"primaryAccounts\":{\"$mail\":\"acc\",\"$send\":\"acc\"},\"uploadUrl\":\"$url/upload/{accountId}\",$events\"apiUrl\":\"$url/api\",\"downloadUrl\":\"$url/blob/{blobId}?{accountId}\",\"state\":\"0\"}".replace("?{accountId}", "#{accountId}")
 }
 
 priv fn at(v: std.json.Value, name: str) -> std.json.Value {
@@ -286,12 +347,13 @@ fn Box.method(mut i: Box, name: str, args: std.json.Value, mut updated: Vec<str>
                 }
             }
             let none: Vec<str> = [id.clone() for id in ids if !known.view_of().any({ x => x.id == id })]
-            for id in ids { for x in known { if x.id == id { list.push("{\"id\":\"${x.id}\",\"blobId\":\"${if i.bad == "mail $id" { "" } else { "b${x.id}" }}\",\"size\":${x.raw.len()},\"mailboxIds\":${trues(x.folders)},\"keywords\":${trues(x.keywords)}}") } } }
+            for id in ids { for x in known { if x.id == id { list.push("{\"id\":\"${x.id}\",\"blobId\":\"${if i.bad == "mail $id" { "" } else { "b${x.id}" }}\",\"size\":${x.raw.len()},\"messageId\":${names(key_of(x.raw))},\"mailboxIds\":${trues(x.folders)},\"keywords\":${trues(x.keywords)}}") } } }
             (name.clone(), "{\"state\":\"$state\",\"list\":[${std.text.join(list, ",")}],\"notFound\":${names(none)}}")
         }
         "Email/query" => {
             if i.bad == "list" { return (name.clone(), "{\"queryState\":\"$state\",\"position\":0,\"ids\":[\"ghost\"]}") }
-            let order: Vec<(i64, str)> = [(x.received, x.id.clone()) for x in i.items]
+            let within: str = text_at(at(args, "filter"), "inMailbox")
+            let order: Vec<(i64, str)> = [(x.received, x.id.clone()) for x in i.items if within.len() == 0 || x.folders.contains(within)]
             order.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
             let anchor: str = text_at(args, "anchor")
             let from: u64 = 0
@@ -326,8 +388,114 @@ fn Box.method(mut i: Box, name: str, args: std.json.Value, mut updated: Vec<str>
             (name.clone(), "{\"oldState\":\"$since\",\"newState\":\"$end\",\"hasMoreChanges\":${end < state},\"created\":${names(made)},\"updated\":${names(touched)},\"destroyed\":${names(gone)}}")
         }
         "Email/set" => i.set(args),
+        "Identity/get" => (name.clone(), "{\"state\":\"0\",\"list\":[{\"id\":\"i1\",\"name\":\"\",\"email\":\"other@example.test\"},{\"id\":\"i2\",\"name\":\"Alice\",\"email\":\"Alice@example.test\"}],\"notFound\":[]}"),
+        "Email/import" => i.take_in(args),
+        "EmailSubmission/query" => {
+            if i.bad == "unasked" { return error("unknownMethod") }
+            if i.bad == "forgets" { return (name.clone(), "{\"queryState\":\"0\",\"position\":0,\"ids\":[]}") }
+            let ids: Vec<str> = [if x is .Str { value } { value.clone() } else { "" } for x in list_at(at(args, "filter"), "emailIds")]
+            let found: Vec<str> = []
+            for n in 0..i.sent.len() { if i.bad == "everything" || ids.contains(i.sent[n].email) { found.push("s$n") } }
+            // It has been asked, the message is gone, and only now it is done with it.
+            let gone: bool = i.busy.len() > 0 && !i.items.view_of().any({ x => x.id == i.busy[0].email })
+            if gone {
+                for x in i.busy { i.sent.push(x.clone()) }
+                i.busy = []
+            }
+            // What it was slow with is done just after it said that it was not.
+            if std.mem.replace(mut i.waits, .None) is .Some(late) { let _ = i.send_out(late) }
+            (name.clone(), "{\"queryState\":\"0\",\"position\":0,\"ids\":${names(found)}}")
+        }
+        "EmailSubmission/get" => {
+            if i.bad == "vague" { return error("unknownMethod") }
+            let list: Vec<str> = []
+            for x in list_at(args, "ids") {
+                let .Str { value } = x else { continue }
+                let n: u64 = std.num.parse_u64(value.replace("s", "")) ?? 999
+                if n >= i.sent.len() { continue }
+                let to: Vec<str> = ["\"${i.sent[n].to[k].upper()}\":{\"smtpReply\":\"${i.sent[n].replies[k]}\",\"delivered\":\"${if i.sent[n].replies[k].starts_with("2") { "queued" } else { "no" }}\",\"displayed\":\"unknown\"}" for k in 0..i.sent[n].to.len()]
+                list.push("{\"id\":\"$value\",\"emailId\":${quoted(i.sent[n].email)},\"undoStatus\":\"${if i.bad == "canceled" { "canceled" } else { "final" }}\",\"deliveryStatus\":${if i.bad == "quiet" { "null" } else { "{${std.text.join(to, ",")}}" }}}")
+            }
+            (name.clone(), "{\"state\":\"0\",\"list\":[${std.text.join(list, ",")}],\"notFound\":[]}")
+        }
+        "EmailSubmission/set" => i.send_out(args),
         _ => error("unknownMethod"),
     }
+}
+
+fn Box.take_in(mut i: Box, args: std.json.Value) -> (str, str) {
+    i.writes += 1
+    if i.bad == "quota" { return ("Email/import", "{\"created\":null,\"notCreated\":{\"new\":{\"type\":\"overQuota\"}}}") }
+    let new: std.json.Value = at(at(args, "emails"), "new")
+    let n: u64 = std.num.parse_u64(text_at(new, "blobId").replace("u", "")) ?? 999
+    if n >= i.files.len() { return ("Email/import", "{\"created\":null,\"notCreated\":{\"new\":{\"type\":\"blobNotFound\"}}}") }
+    let id: str = "m${i.next}"
+    i.next += 1
+    i.items.push(Item { id: id.clone(), raw: i.files[n].clone(), received: 2000, folders: keys_at(new, "mailboxIds"), keywords: keys_at(new, "keywords") })
+    i.log.push(Note { id: id.clone(), kind: MADE })
+    ("Email/import", "{\"created\":{\"new\":{\"id\":\"$id\",\"blobId\":\"b$id\",\"threadId\":\"t\",\"size\":1}}}")
+}
+
+priv fn keys_at(v: std.json.Value, name: str) -> Vec<str> { if at(v, name) is .Object { keys, .. } { [keys[i].clone() for i in 0..keys.len()] } else { [] } }
+
+priv fn not_sent(kind: str) -> str { "{\"created\":null,\"notCreated\":{\"new\":{\"type\":\"$kind\"}}}" }
+
+fn Box.send_out(mut i: Box, args: std.json.Value) -> (str, str) {
+    i.writes += 1
+    if i.bad == "slow" {
+        i.bad = ""
+        i.waits = .Some(args.clone())
+        return ("EmailSubmission/set", not_sent("serverFail"))
+    }
+    let new: std.json.Value = at(at(args, "create"), "new")
+    let email: str = text_at(new, "emailId")
+    if i.bad == "stuck" { for x in i.items { if x.id == email && std.text.from_utf8_lossy(x.raw).contains("Subject: mail 1\r") { return ("EmailSubmission/set", not_sent("invalidRecipients")) } } }
+    if i.bad == "people" { return ("EmailSubmission/set", not_sent("invalidRecipients")) }
+    if i.bad == "later" { return ("EmailSubmission/set", not_sent("serverFail")) }
+    for n in 0..i.items.len() {
+        if i.items[n].id != email || text_at(new, "identityId") != "i2" { continue }
+        let envelope: std.json.Value = at(new, "envelope")
+        i.sent.push(Sending { email: email.clone(), from: text_at(at(envelope, "mailFrom"), "email"), to: [text_at(x, "email") for x in list_at(envelope, "rcptTo")], raw: i.items[n].raw.clone(), replies: [i.reply_to(k) for k in 0..list_at(envelope, "rcptTo").len()] })
+        if i.bad != "still" && i.bad != "late" { let _ = i.patch(n, at(at(args, "onSuccessUpdateEmail"), "#new")) }
+        return ("EmailSubmission/set", "{\"created\":{\"new\":{\"id\":\"s${i.sent.len() - 1}\"}}}")
+    }
+    ("EmailSubmission/set", not_sent("invalidProperties"))
+}
+
+/// What it says about the recipient at `k`.
+fn Box.reply_to(i: Box, k: u64) -> str {
+    match i.bad {
+        "limit" => "452 4.4.5 Rate limit exceeded, try again later.",
+        "nobody" => if k == 0 { "550 5.1.1 No such user" } else { "452 4.2.2 Mailbox full" },
+        "one" if k > 0 => "550 5.1.1 No such user",
+        _ => "250 2.1.5 OK",
+    }
+}
+
+/// Changes the message at `n` as it is asked to, when it can be like that.
+fn Box.patch(mut i: Box, n: u64, how: std.json.Value) -> bool {
+    let x: Item = i.items[n].clone()
+    if how is .Object { keys: what, values: to } {
+        for k in 0..what.len() {
+            if what[k] == "mailboxIds" {
+                if to[k] is .Object { keys: ids, .. } { x.folders = [ids[q].clone() for q in 0..ids.len()] }
+            } else if what[k].starts_with("mailboxIds/") {
+                let id: str = what[k][11..].clone()
+                x.folders = [f.clone() for f in x.folders if f != id]
+                if to[k] is .Bool { value: true } { x.folders.push(id) }
+            } else if what[k].starts_with("keywords/") {
+                let word: str = what[k][9..].clone().replace("~1", "/").replace("~0", "~")
+                x.keywords = [w.clone() for w in x.keywords if w != word]
+                if to[k] is .Bool { value: true } { x.keywords.push(word) }
+            }
+        }
+    }
+    let done: bool = x.folders.len() > 0 && x.folders.view_of().all({ f => i.places.view_of().any({ p => p.id == f }) })
+    if done {
+        i.log.push(Note { id: x.id.clone(), kind: TOUCHED })
+        i.items[n] = x
+    }
+    done
 }
 
 fn Box.set(mut i: Box, args: std.json.Value) -> (str, str) {
@@ -342,27 +510,26 @@ fn Box.set(mut i: Box, args: std.json.Value) -> (str, str) {
             let done: bool = false
             for m in 0..i.items.len() {
                 if i.items[m].id != keys[n] || i.refuse > 0 || i.bad == "set" { continue }
-                let x: Item = i.items[m].clone()
-                if values[n] is .Object { keys: what, values: to } {
-                    for k in 0..what.len() {
-                        if what[k] == "mailboxIds" {
-                            if to[k] is .Object { keys: ids, .. } { x.folders = [ids[q].clone() for q in 0..ids.len()] }
-                        } else if what[k].starts_with("keywords/") {
-                            let word: str = what[k][9..].clone().replace("~1", "/").replace("~0", "~")
-                            x.keywords = [w.clone() for w in x.keywords if w != word]
-                            if to[k] is .Bool { value: true } { x.keywords.push(word) }
-                        }
-                    }
-                }
-                done = x.folders.len() > 0 && x.folders.view_of().all({ f => i.places.view_of().any({ p => p.id == f }) })
-                if done {
-                    i.items[m] = x.clone()
-                    i.log.push(Note { id: keys[n].clone(), kind: TOUCHED })
-                }
+                done = i.patch(m, values[n])
             }
             if done { yes.push("\"${keys[n]}\":null") } else { no.push("\"${keys[n]}\":{\"type\":\"${if i.bad == "set" { "serverFail" } else if i.refuse > 0 { "forbidden" } else { "notFound" }}\"}") }
             if !done && i.refuse > 0 { i.refuse -= 1 }
         }
     }
-    ("Email/set", "{\"oldState\":\"$before\",\"newState\":\"${i.log.len()}\",\"updated\":{${std.text.join(yes, ",")}},\"notUpdated\":{${std.text.join(no, ",")}}}")
+    let (gone, not): (Vec<str>, Vec<str>) = ([], [])
+    for v in list_at(args, "destroy") {
+        let id: str = if v is .Str { value } { value.clone() } else { "" }
+        if i.bad == "stuck" { not.push("${quoted(id)}:{\"type\":\"forbidden\"}") } else if i.items.view_of().any({ x => x.id == id }) {
+            i.items = [x.clone() for x in i.items if x.id != id]
+            i.log.push(Note { id: id.clone(), kind: GONE })
+            gone.push(id)
+        } else { not.push("${quoted(id)}:{\"type\":\"notFound\"}") }
+    }
+    ("Email/set", "{\"destroyed\":${names(gone)},\"notDestroyed\":{${std.text.join(not, ",")}},\"oldState\":\"$before\",\"newState\":\"${i.log.len()}\",\"updated\":{${std.text.join(yes, ",")}},\"notUpdated\":{${std.text.join(no, ",")}}}")
+}
+
+/// The Message-ID of a message, without what is around it.
+priv fn key_of(raw: Vec<u8>) -> Vec<str> {
+    for line in std.text.from_utf8_lossy(raw).split("\r\n") { if line.starts_with("Message-ID: <") && line.ends_with(">") { return [line[13..line.len() - 1].clone()] } }
+    []
 }

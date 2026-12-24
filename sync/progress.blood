@@ -14,6 +14,10 @@ pub struct Pace {
     pub poll_ms: u64 = 60_000
     pub calm_ms: u64 = 900_000
     pub retry_ms: u64 = 1000
+    /// How many seconds there are between asking the server if it sent a message, when its answer was lost.
+    pub grace: i64 = 5
+    /// How many seconds a message waits after the server took it for nobody, but may do so later.
+    pub put_off: i64 = 300
     pub longest_ms: u64 = 300_000
     /// How long after the server has said something about a message it is asked again.
     pub look_ms: u64 = 100
@@ -47,6 +51,8 @@ priv const MOST_HELD: u64 = 3
 priv const MOST_LOOKS: u64 = 500
 /// When the server says this often in a row that something is new after it was asked again, it is asked less often.
 priv const MOST_RESTLESS: u64 = 10
+/// A message that leaves within so many seconds can be one that the owner is about to take back.
+priv const CAN_UNDO: i64 = 15
 
 /// Where one account has come to. It is only kept in memory: after a restart the store knows enough.
 pub struct Progress {
@@ -117,15 +123,30 @@ pub struct Progress {
     priv looks: u64
     /// How many times in a row there was news of messages after they were asked about once more.
     priv restless: u64
+    /// The message that the job is about, the step it is at, and whether it only asks what became of it.
+    priv post: Option<i64>
+    priv step: store.Stage
+    priv asking: bool
+    /// How many times this step has failed, and the server has said that the message was not sent.
+    priv post_tries: u64
+    priv post_asks: u64
+    priv post_rounds: u64
+    /// How many steps in a row have failed, with any message.
+    priv post_failures: u64
+    /// There is nothing to wait for but a message that is on its way out.
+    priv only_posts: bool
     pub stopped: bool
 }
 
 pub fn Progress.new(account: i64, pace: Pace) -> Progress {
-    Progress { account, pace: pace.clone(), signed_in: false, events: false, folders_due: true, folders_read: false, folder_reads: 0, folders_at: 0, dirty: true, retry_at: 0, failures: 0, rejected: false, restarts: 0, pages: 0, asked: false, fetching: false, making: 0, mismatches: 0, most: 500, idle: false, sending: false, poll_at: 0, stale: 0, fetched: [], single: 0, tries: Map.new(), cut: 0, holds: 0, busy: 0, busy_fetching: false, rest_at: 0, held: Set.new(), held_until: 0, held_row: 0, recall_at: 0, send_at: 0, send_failures: 0, denials: Map.new(), looking: false, look_at: 0, looks: MOST_LOOKS, restless: 0, stopped: false }
+    Progress { account, pace: pace.clone(), signed_in: false, events: false, folders_due: true, folders_read: false, folder_reads: 0, folders_at: 0, dirty: true, retry_at: 0, failures: 0, rejected: false, restarts: 0, pages: 0, asked: false, fetching: false, making: 0, mismatches: 0, most: 500, idle: false, sending: false, poll_at: 0, stale: 0, fetched: [], single: 0, tries: Map.new(), cut: 0, holds: 0, busy: 0, busy_fetching: false, rest_at: 0, held: Set.new(), held_until: 0, held_row: 0, recall_at: 0, send_at: 0, send_failures: 0, denials: Map.new(), looking: false, look_at: 0, looks: MOST_LOOKS, restless: 0, post: .None, step: .Waiting, asking: false, post_tries: 0, post_asks: 0, post_rounds: 0, post_failures: 0, only_posts: false, stopped: false }
 }
 
 /// Whether everything was done when it last looked.
 pub fn Progress.is_idle(p: Progress) -> bool { p.idle }
+
+/// The server, or the way to it, failed the last time, so waiting for it can take long.
+pub fn Progress.is_in_trouble(p: Progress) -> bool { p.rejected || p.failures > 0 || p.post_failures > 0 }
 
 /// The owner asks for it now: does not wait after an earlier failure, and asks the server for changes.
 pub fn Progress.hurry(mut p: Progress) {
@@ -140,6 +161,7 @@ pub fn Progress.hurry(mut p: Progress) {
     p.restless = 0
     p.send_at = 0
     p.send_failures = 0
+    p.post_failures = 0
     p.folders_due = true
     p.folder_reads = 0
     p.held_until = 0
@@ -157,15 +179,22 @@ pub fn Progress.next(mut p: Progress, mut s: store.Store, now: u64, wall: i64) -
     p.fetching = false
     p.looking = false
     p.making = 0
+    p.post = .None
+    p.only_posts = false
     if now < p.retry_at { return .Wait { until: p.retry_at } }
     let .Some(v) = s.server(p.account)? else { fail .NotFound { what: "account ${p.account}" } }
     if !p.signed_in { return .SignIn { read_only: v.read_only } }
     if p.folders_due && (p.folder_reads < MOST_FOLDER_READS || now >= p.folders_at) { return .Folders }
     if v.state.len() == 0 { return .Start }
     if p.dirty {
+        if p.asked { s.wake_posts(p.account, wall, wall + CAN_UNDO)? }
         p.asked = false
         return .News { since: v.state.clone(), most: p.most }
     }
+    let errand: Option<Job> = p.next_errand(mut s, v.read_only, wall)?
+    if errand is .Some(j) { return j.clone() }
+    // A message waits until it cannot be taken back any more, or until the server takes it.
+    let leaves: Option<u64> = if s.next_due(p.account, wall, v.read_only)? is .Some(due) { .Some(now + seconds_to(due, wall)) } else { .None }
     if !v.read_only && now >= p.send_at && !s.unsettled(p.account)? {
         if s.folder_to_make(p.account)? is .Some(f) {
             // It can be there: another program made it, or we did and never heard the answer.
@@ -204,7 +233,7 @@ pub fn Progress.next(mut p: Progress, mut s: store.Store, now: u64, wall: i64) -
         if now < p.rest_at { until = std.num.min(until, p.rest_at) }
         if now < p.held_until { until = std.num.min(until, p.held_until) }
         if !v.read_only && now < p.send_at && s.outbox_count(p.account)? > 0 { until = std.num.min(until, p.send_at) }
-        return .Wait { until }
+        return .Wait { until: std.num.min(until, leaves ?? until) }
     }
     // Changes whose answer was lost could not be settled while the state here could be old.
     if s.unsettled(p.account)? {
@@ -218,7 +247,11 @@ pub fn Progress.next(mut p: Progress, mut s: store.Store, now: u64, wall: i64) -
         if again.len() > 0 { return p.next(mut s, now, wall)? }
     }
     // Everything has come, but the server does not have everything.
-    if !v.read_only && now < p.send_at && s.outbox_count(p.account)? > 0 { return .Wait { until: std.num.min(p.next_look(), p.send_at) } }
+    if !v.read_only && now < p.send_at && s.outbox_count(p.account)? > 0 { return .Wait { until: std.num.min(std.num.min(p.next_look(), p.send_at), leaves ?? p.send_at) } }
+    if leaves is .Some(at) {
+        p.only_posts = at > now + MOST_PATIENCE
+        return .Wait { until: std.num.min(p.next_look(), at) }
+    }
     let _ = s.tidy(p.account)?
     s.set_synced(p.account, wall)?
     p.idle = true
@@ -230,6 +263,9 @@ pub fn Progress.next(mut p: Progress, mut s: store.Store, now: u64, wall: i64) -
     p.send_failures = 0
     .Wait { until: p.next_look() }
 }
+
+/// How long there is to a moment on the calendar, in nanoseconds. Never longer than an hour, because a clock can be set.
+priv fn seconds_to(at: i64, wall: i64) -> u64 { std.num.clamp(at - wall, 0i64, 3600i64).to_u64() * 1_000_000_000 }
 
 /// When to ask the server something although nothing was heard.
 priv fn Progress.next_look(p: Progress) -> u64 { if p.folders_due { std.num.min(p.poll_at, p.folders_at) } else { p.poll_at } }
@@ -261,7 +297,9 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
     if done is .Failed { e } { return p.failed(mut s, e, now, wall)? }
     if !(done is .Woken || done is .Changed(_)) && p.fetching == p.busy_fetching { p.busy = 0 }
     match done {
-        .SignedIn { account, read_only, events, most } => {
+        .SignedIn { account, read_only, events, most, sends, from } => {
+            // What it said last time still holds when it could not say it now.
+            if !sends { s.set_identities(a, false, [])? } else if from is .Some(list) { s.set_identities(a, true, list)? }
             p.rejected = false
             p.most = most
             s.set_remote(a, account)?
@@ -402,6 +440,7 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
             }
             certain.len() > 0
         }
+        .Came { c } => p.came(mut s, c, wall)?,
         .Changed { events } => {
             p.events = events
             p.dirty = true
@@ -442,7 +481,7 @@ priv fn look_later(mut p: Progress, now: u64) {
 }
 
 /// Something was really done, so what goes wrong after this is new.
-priv fn Progress.came_through(mut p: Progress) {
+fn Progress.came_through(mut p: Progress) {
     p.failures = 0
     p.stale = 0
 }
@@ -502,6 +541,13 @@ priv fn Progress.failed(mut p: Progress, mut s: store.Store, e: jmap.Error, now:
     let a: i64 = p.account
     // A change on its way: either the server certainly did not do it, or the next news will tell.
     let sending: bool = p.sending
+    if p.post is .Some(_) {
+        let told: bool = p.errand_failed(mut s, e, wall)?
+        if !(e is .Net { .. } || e is .SignIn || e is .Wait { .. }) {
+            if p.post_failures > MOST_BUSY { s.set_problem(a, e.text())? }
+            return told
+        }
+    }
     // A folder can have been made although we did not hear it.
     p.folders_read = false
     if sending {
@@ -606,6 +652,8 @@ priv fn Progress.failed(mut p: Progress, mut s: store.Store, e: jmap.Error, now:
 priv const MOST_TRIES: u64 = 3
 priv const MOST_LOST: u64 = 20
 priv const MOST_WAITS: u64 = 5
+/// A message that waits longer than this, because the server does not take it now, is left for the next time.
+priv const MOST_PATIENCE: u64 = 30_000_000_000
 
 /// Does everything there is to do for an account, and stops when it is done, or when the server
 /// cannot be reached or asks for a long time. `tell` hears after each step that saved something.
@@ -615,8 +663,9 @@ pub fn once(mut s: store.Store, account: i64, mut l: Link, pace: Pace, tell: (mu
         let job: Job = p.next(mut s, std.sys.Clock.now(), wall_seconds())?
         if p.is_idle() { return true }
         // Somebody is waiting for this.
+        if p.only_posts { return false }
         if p.holds > MOST_WAITS || (job is .Wait { until } && std.num.max(until, std.num.max(p.rest_at, p.held_until)) > std.sys.Clock.now() + pace.longest_ms * 1_000_000) { return false }
-        if p.rejected || p.failures > MOST_TRIES || p.cut > MOST_LOST || p.restless > MOST_RESTLESS + 5 || (job is .Wait { .. } && p.send_failures > MOST_TRIES) { return false }
+        if p.rejected || p.failures > MOST_TRIES || p.cut > MOST_LOST || p.restless > MOST_RESTLESS + 5 || (job is .Wait { .. } && (p.send_failures > MOST_TRIES || p.post_failures > MOST_TRIES)) { return false }
         let (done, told): (Done, Told) = l.perform(job)
         if p.apply(mut s, done, told, std.sys.Clock.now(), wall_seconds())? { tell(mut s) }
     }

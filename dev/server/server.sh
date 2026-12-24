@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# A mail server for tests: Stalwart in a container, with the accounts alice@example.test and
-# bob@example.test. It listens on 127.0.0.1 only, on a free port, and cannot look up names. The
+# A mail server for tests: Stalwart in a container, with the accounts alice@example.test,
+# bob@example.test and carol@example.test. It listens on 127.0.0.1 only, on a free port, and cannot look up names. The
 # server is a separate program that is only talked to: none of its code is used or stored here.
 # Usage: dev/server/server.sh start|reset|stop|env
 #   start  starts it, and makes the accounts the first time
@@ -8,6 +8,7 @@
 #   stop   removes the container and its data
 #   env    prints MAIL_TEST_URL and the name of the file with the passwords
 # Everything it makes is in build/server. BLOOD_MAIL_SERVER=NAME gives a second, separate server.
+# BLOOD_MAIL_LIMITS=1 keeps its limit for how much mail one person can get, to see what happens then.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -72,18 +73,29 @@ account() {
 make() {
     mkdir -p "$dir/config"; chmod 700 "$dir"; chmod 755 "$dir/config"
     echo '{"@type":"RocksDb","path":"/var/lib/stalwart/"}' > "$dir/config/config.json"
-    (umask 077; for who in admin alice bob; do echo "$who=$(head -c 18 /dev/urandom | base64 | tr '+/' 'xy')"; done > "$dir/passwords")
+    (umask 077; for who in admin alice bob carol; do echo "$who=$(head -c 18 /dev/urandom | base64 | tr '+/' 'xy')"; done > "$dir/passwords")
     (umask 077; printf 'STALWART_RECOVERY_MODE=1\nSTALWART_RECOVERY_ADMIN=admin:%s\n' "$(secret admin)" > "$dir/setup.env")
     # In this mode only the management part runs.
     run --env-file "$dir/setup.env"
     # A first sync is far more traffic than one person makes. These limits are for the public.
     # The web interface is switched off, because it is downloaded.
     calls "[\"x:Domain/set\",{\"create\":{\"d\":{\"name\":\"example.test\"}}},\"0\"],
-        [\"x:Account/set\",{\"create\":{$(account alice),$(account bob)}},\"1\"],
+        [\"x:Account/set\",{\"create\":{$(account alice),$(account bob),$(account carol)}},\"1\"],
         [\"x:Application/set\",{\"update\":{\"$(web_interface)\":{\"enable\":false}}},\"2\"],
         [\"x:Http/set\",{\"update\":{\"singleton\":{\"rateLimitAuthenticated\":null,\"rateLimitAnonymous\":null}}},\"3\"],
         [\"x:Jmap/set\",{\"update\":{\"singleton\":{\"uploadQuota\":1000000000,\"maxUploadCount\":100000}}},\"4\"]" | manage > /dev/null
     docker rm -f "$name" > /dev/null
+    # It makes its limits for mail when it starts the usual way: 25 an hour from one place to one person.
+    if [ -z "${BLOOD_MAIL_LIMITS:-}" ]; then
+        sed -i "/MODE/d" "$dir/setup.env"
+        run --env-file "$dir/setup.env"
+        local ids off
+        ids=$(calls "[\"x:MtaInboundThrottle/get\",{\"ids\":null},\"0\"]" | manage | grep -o "\"id\":\"[^\"]*\"" | cut -d: -f2)
+        [ -n "$ids" ] || fail "it has no limits for mail to switch off"
+        off=$(for id in $ids; do printf "%s:{\"enable\":false}," "$id"; done)
+        calls "[\"x:MtaInboundThrottle/set\",{\"update\":{${off%,}}},\"0\"]" | manage > /dev/null
+        docker rm -f "$name" > /dev/null
+    fi
     rm "$dir/setup.env"
     run
     touch "$dir/ready"

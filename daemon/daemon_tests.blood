@@ -27,8 +27,9 @@ priv fn new_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys
     dir
 }
 
-/// Runs a mail server with `mail` letters, and a daemon, until `work` is done.
-priv fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<Vec<Line>>) -> Result<bool, actions.Refusal>) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+/// Runs a mail server with `mail` letters, and a daemon, until `work` is done. False too when `sent` is not how many
+/// messages have been sent when the daemon has ended.
+priv fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<Vec<Line>>) -> Result<bool, actions.Refusal>, sent: u64 = 0) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
     let (stop_far, stop): (i32, i32) = wire(by) ?? fail .Failed { why: "no pair" }
     let made: Option<fake.Server> = try fake.Server.open()
     let .Some(server) = move made else { fail .Failed { why: "no server" } }
@@ -58,6 +59,7 @@ priv fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World
         over.store(true, .Release)
         let _ = std.tasks.Task.join_ok(move post)
     }
+    let gone: u64 = fake.sent(b).len()
     let _ = std.sync.Mutex.into_inner(move b)
     for l in std.sync.Mutex.into_inner(move lines) { cut(l.fd) }
     cut(stop_far)
@@ -65,7 +67,7 @@ priv fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World
     if ended is .Err(e) { dbg(e.text()) }
     if r is .Err(e) { dbg(e.text()) }
     ended?
-    r?
+    r? && gone == sent
 }
 
 /// Runs the daemon here, and opens some connections as soon as that is possible.
@@ -501,4 +503,101 @@ test "an account goes on by itself after a problem, also when it was made read-o
                 }
         })?
     } }
+}
+
+/// Writes a message and sends it.
+priv fn post_one(mut c: Client, account: i64, n: u64) -> store.Leaving needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let what: store.Edit = store.Edit { account: .Some(account), to: .Some("bo@example.test"), subject: .Some("mail $n") }
+    let .Saved { saved } = c.run(.WriteDraft { draft: .None, version: .None, what })? else { fail .Failed { why: "not saved" } }
+    let .Sending { leaving } = c.run(.SendDraft { draft: saved.draft, version: .Some(saved.version), tell: false })? else { fail .Failed { why: "not sent" } }
+    leaving
+}
+
+test "a program that closes sends what was waiting, but not what was taken back" {
+    for by in BOTH { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 2, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                let _ = post_one(mut c, a, 1)?
+                let l: store.Leaving = post_one(mut c, a, 2)?
+                let _ = c.run(.Undo { change: .Some(l.undo) })?
+                let _ = post_one(mut c, a, 3)?
+                // None of them has left yet.
+                up && fake.sent(b).len() == 0 && health(mut c, a)?.outbox == 2
+            }
+        }, 2)?
+    } }
+}
+
+test "a program that closes does not wait for a message that the server takes later" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let start: u64 = std.sys.Clock.now()
+        assert with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                fake.spoil(b, "limit")
+                let _ = post_one(mut c, a, 1)?
+                up
+            }
+        }, 1)?
+        assert std.sys.Clock.now() - start < 18_000_000_000
+        let s: store.Store = store.Store.open("$dir/mail.db")?
+        defer s.close()
+        assert s.posts_count(s.accounts()?[0].id)? == 1
+    }
+}
+
+test "a program that closes does not wait for an account that was made read-only" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let start: u64 = std.sys.Clock.now()
+        assert with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                let _ = post_one(mut c, a, 1)?
+                let _ = c.run(.SetReadOnly { account: a, on: true })?
+                up
+            }
+        })?
+        assert std.sys.Clock.now() - start < 15_000_000_000
+    }
+}
+
+test "a program that closes does not wait for a server that is away, and sends the next time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let start: u64 = std.sys.Clock.now()
+        assert with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                fake.spoil(b, "api")
+                let _ = post_one(mut c, a, 1)?
+                // The news is asked for first, and that is what fails.
+                let _ = c.run(.Sync { account: .None })?
+                up
+            }
+        })?
+        assert std.sys.Clock.now() - start < 18_000_000_000
+        let s: store.Store = store.Store.open("$dir/mail.db")?
+        defer s.close()
+        assert s.posts_count(s.accounts()?[0].id)? == 1
+    }
 }

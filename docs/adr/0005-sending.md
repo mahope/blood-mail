@@ -1,0 +1,94 @@
+# 5. Nothing is sent twice, and nobody is told that something was sent when it was not
+
+Date: 2026-12-24. Status: accepted.
+
+## Context
+
+To send a message, a program asks a server and waits for the answer. When the answer is lost, or the program dies, it cannot
+know whether the message was sent. A client that then tries again sends some messages twice. One that does not try again
+loses some without a word. Both are worse than any other fault a mail client can have, so this had to be right from the start.
+
+## Decisions
+
+**What the owner approved is what is sent.** The bytes of the message are made once, in the moment the owner sends the draft,
+and kept in the store. The draft goes away in the same step, so a message is a draft or on its way, never both.
+
+**It waits for ten seconds first**, and can be taken back. `undo` puts the draft back as it was. When the window is
+closed, what waits is sent at once, for at most 20 seconds. What does not get away is sent the next time.
+
+**The message is put on the server as a draft, and then the server is asked to send that draft.** The first can be done over
+again, because the copy can be found: it has a `Message-ID` that no other message has. The second is asked for once. Each
+step is written in the store before it is taken, so a program that dies knows afterwards what it does not know:
+
+| Step | When the answer is lost |
+|---|---|
+| Put the copy there | Look for it, and put it there only if it is missing |
+| Send it | Ask the server what became of it |
+| Move the copy to sent mail | Look at it, and move it if it has not been moved |
+
+**A message is sent again only when it is certain that nobody got it.** If the server says that it was never asked, it can
+still be busy with it, so it is asked four times over 15 seconds. Then the copy is deleted, so that it can never be sent
+from there, and the server is asked for another 15 seconds, because it can have read the copy just before. Only after that
+does the message go back in line. The answers are counted, and not the time on the clock, because a clock can be set. When
+the server cannot say, the draft comes back, and the owner is told to look in sent mail first. The program does not guess.
+A server that only fails gets five such rounds with more and more time between them, about five minutes in all. Then the draft
+comes back too.
+
+**Yes is written down.** When a server says yes, that is saved before anything else, and the message is never sent
+again unless the server says that nobody got it. A server is allowed to forget what it has sent.
+
+**What is sent is never less than what was shown.** A message that is passed on takes its files and its text from the
+original, and so does an answer that quotes. If the original is deleted before the draft is sent, the draft is a new version, and the version that the owner saw
+can no longer be sent. The window shows the draft without them, and the owner decides. If the window is closed by then, the
+owner is told the next time it opens.
+
+**One message never holds up the others.** Each has its own time for the next try, and one that keeps failing goes last. So
+does one that the server says it has no time for, because that can be about the size of that message.
+
+**Yes to sending is not yes to everybody.** A server can take a message and refuse each person it is for in the same answer.
+Stalwart does that when more than 25 messages an hour go to one person. So the program always reads what the server
+says about each of them:
+
+- Nobody got it, and the server says "later": it is tried again every five minutes. The account says why, and it can be
+  taken back meanwhile.
+- Nobody got it, and the server says "no": the draft comes back, with what the server said.
+- Some of them got it: it is not sent again. The owner is told who did not.
+
+The owner is told in different words that a message was not sent, that it was sent but not to everybody, and that nobody
+knows. The first words decide whether the owner sends it again.
+
+**An account that is made read-only sends nothing more.** What waited there is a draft again. What the server had already been
+asked to send is still asked about, because that changes nothing. When there is a copy that has to be taken away first, that is
+not possible any more, so the draft comes back, and the owner is told about the copy. An account cannot be removed while a message waits in it.
+
+**Recipients that are hidden stay hidden.** Those in `Bcc` are only told to the server beside the message. They are not in the
+message, also not in the copy in sent mail. The draft here had them, and the store forgets that when the message is sent.
+
+**The time is written in UTC**, so the time zone does not say where the owner is.
+
+**Agents cannot send yet.** `send-draft` is only for the owner until there are rules for each account
+([SPEC.md](../../SPEC.md)).
+
+## What we learned
+
+- The first version looked for its copy with a search for the `Message-ID`. Stalwart did not find a message that had
+  just been put there, not even after five seconds, so some messages were in sent mail twice. Now the newest
+  messages in the folder are read, which takes a few milliseconds.
+- The first version kept in memory how long it had waited. A program that was killed every second then waited forever.
+  That time is in the store now.
+- Our scripted server did none of this. A test against a real server that kills the program over and over found all three.
+- A review found what neither of them did, because both were written by those who wrote the code. The wait after a lost
+  answer was counted from before the question, which can itself take a minute, so there was no wait at all. A server that
+  forgets got the message over and over. A server that said no to moving a copy was believed to have moved it.
+
+## How it is tested
+
+`sync/outward_tests.blood` has a server where a third of all requests go wrong, in different ways, and a program that dies
+at any moment. `scripts/server-test.sh send` sends 200 messages through a real server while the program is killed
+again and again, and counts what each of two people got, one of them hidden, and what is in sent mail.
+
+## What is left out
+
+- A server that keeps no list of what it was asked to send cannot say what became of a lost answer. Then the owner has to look.
+- A message can be refused later, by the server of the person it is for. That comes back as mail, like everywhere else.
+- Sending later, and files of your own. A message that is passed on takes its files with it.

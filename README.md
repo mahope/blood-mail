@@ -9,8 +9,8 @@ daemon, a command line and an MCP server on top of one core. *blood-mail* is a w
 
 The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP server, groups mail
 in threads, searches it, writes it as Markdown, and can archive, move, label, mark and undo. There is a command line, a
-daemon that does the syncing, and an app that reads, searches, archives and copies, and syncs while it is open. So far
-it only takes a password for a server on the same computer, such as the test server. Writing mail comes next. See
+daemon that does the syncing, and an app that reads, searches, archives, copies, writes and sends, and syncs while it is
+open. So far it only takes a password for a server on the same computer, such as the test server. See
 [SPEC.md](SPEC.md) for the plan.
 
 ## Try it
@@ -33,11 +33,16 @@ build/mail undo
 build/mail reply 1885266562394960 --body "Yes, on Friday."
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
+build/mail send 1                        # leaves after ten seconds; `undo` takes it back
 build/mail actions                       # everything that can be done, and the access it needs
 ```
 
 Drafts can be written, changed, deleted and put back, by you and by an agent with that access. They are only on this
-computer, and nothing can be sent yet. Two that write in the same draft notice each other with `--version`.
+computer. Two that write in the same draft notice each other with `--version`. Only you can send.
+
+A message is never sent twice, also when the connection is lost or the program dies in the middle. If somebody did not get
+it, you are told who and why ([how](docs/adr/0005-sending.md)). An account needs a server to send, so mail that was
+only imported cannot be answered from here.
 
 Add `--json` for one JSON object. What a message says is then always inside `from_message`, apart from everything
 else. The store is `mail/mail.db` in your state folder (`~/.local/state` on Linux), or the file given with
@@ -75,6 +80,10 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `O` | Unfold or fold the messages of a thread |
 | `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
 | `E`, `Z` | Archive, undo |
+| `C` | Write a new message |
+| `R`, `A`, `F` | Reply, reply to all, forward |
+| `Ctrl+Enter` | Send. `Z` takes it back for ten seconds |
+| `D` | Drafts |
 | `U` | Mark as read or unread |
 | `L` | Open a link in the message, after showing where it goes |
 | `Q` | Show or hide the quoted text at the end |
@@ -87,6 +96,11 @@ each one goes to and its address. A name with letters of another alphabet is wri
 æ, ø, å, ä, ö and ü, and when the words before a link name another place than the address, the real one is shown beside
 them. A link with a name or a password in front of the computer is opened without them. On Linux an address is
 copied and not opened, because Blood cannot open a browser there yet. The line under the pointer can be archived without opening it.
+
+A new message or an answer is written where the open thread was. It is saved each time you pause, and `Esc` closes it
+without losing anything: it is under Drafts. `Enter` goes from one line to the next, `Ctrl+J` shows what is quoted, and
+`Ctrl+Shift+Del` deletes the draft, which `Z` takes back. What an agent writes in the draft you have open shows there. If
+you have written in it too, both are kept, as two drafts.
 
 New mail comes in while the app is open, without moving what you are looking at. An account says how it is only when there
 is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now". Accounts
@@ -115,7 +129,8 @@ at once, are sent when the server can be reached, and are taken back with an exp
 
 The app has a daemon in it. If one runs already for the same store, the app uses that, and if that one ends, the app goes
 on with its own. So `mail` works while the app is open, with the same answers, and there is no need to start a daemon
-for the app. Changes that have not reached the server when the app is closed are sent the next time.
+for the app. A message that waits to be sent when the app is closed leaves at once. Changes that have not reached the
+server are sent the next time.
 
 Without any daemon the commands use the store themselves, and `mail sync` does one round. It can give up: when the
 server cannot be reached, asks for more than five minutes, or never comes to rest. Then it prints how far it came, says
