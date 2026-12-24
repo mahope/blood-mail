@@ -1,0 +1,521 @@
+namespace sync
+
+// Sending with SMTP, for an account on an IMAP server. The server has the message when it has got the dot that ends it, and
+// says once whether it took it. So everything before the dot is one step, which can be done over again, and the dot is one of
+// its own, which cannot. When the answer to the dot is lost, sent mail is looked through, because some servers put a copy
+// there themselves. Nothing else can tell. See docs/adr/0009-smtp-sending.md.
+
+/// One step with a message that is on its way out over SMTP.
+pub enum Handover {
+    /// Gives the server everything but the dot, and keeps the connection.
+    Offer { key: str, raw: Vec<u8>, sender: str, to: Vec<str> }
+    /// Says the dot, on the connection that was kept.
+    Finish { key: str }
+    /// Looks for the copy in sent mail.
+    Look { key: str, folder: str }
+    /// Puts the copy there, unless it is there.
+    File { key: str, folder: str, raw: Vec<u8> }
+}
+
+pub enum Posted {
+    /// The server waits for the dot. `missed` says who will not get it, or is empty.
+    Offered { missed: str }
+    /// It has taken it.
+    Taken
+    /// Nobody got it, and the server says that they can later.
+    PutOff { why: str }
+    /// Nobody got it, and nobody will.
+    Refused { why: str }
+    /// The dot was not said, so nobody got it.
+    NotBegun { why: str }
+    /// The dot was said, and the answer was lost.
+    Unknown
+    Found
+    NotFound
+    /// Sent mail could not be read.
+    CannotLook
+    Filed
+    /// The copy could not be put there. With `later`, it may be possible another time.
+    NoCopy { why: str, later: bool }
+    /// The server for sending could not be reached, or did not let us in. That is not about this message.
+    Away { why: str, wrong: bool }
+}
+
+/// Where an account sends, and as whom. With `why`, there is no password, and that is the reason.
+pub struct Outlet { pub url: str, pub user: str, pub password: str, pub why: str = "" }
+
+/// What we call ourselves to the server. It tells nothing about this computer.
+priv const ME: str = "[127.0.0.1]"
+/// The server gets this many times as long to answer the dot as to answer anything else. That is ten minutes (RFC 5321,
+/// 4.5.3.2.6): one who gives up sooner makes it unknown whether the message was sent.
+priv const PATIENT: u64 = 10
+/// How long there is to hear that the server has hung up, before the dot is said.
+priv const GLANCE: u64 = 1_000_000
+/// So many of the newest messages in sent mail are looked through.
+priv const NEWEST: u64 = 200
+
+/// A connection to the server that takes mail to send.
+linear struct Postman { talk: net.Talk, s: smtp.Session, key: str }
+
+/// Why no message could be begun.
+priv struct Block { why: str, wrong: bool = false, stopped: bool = false }
+
+enum Heard { Event { e: smtp.Event }, Late, Dot }
+
+fn Postman.close(move h: Postman) needs { std.sys.Net, std.sys.Poll } {
+    let Postman { talk, .. } = move h
+    talk.close()
+}
+
+priv fn blocked(e: net.Error) -> Block { Block { why: e.text(), stopped: e is .Stopped } }
+
+priv fn said(r: smtp.Reply) -> str { "${r.code}${if r.detail.len() > 0 { " ${r.detail}" } else { "" }} ${r.text}" }
+
+/// Sends what is ready, and gives the next thing that comes of it. `Dot` when the dot is all that is left to say.
+fn Postman.next(mut h: Postman, deadline: u64) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let e: Option<smtp.Event> = h.s.next()
+        if move e is .Some(x) { return .Event { e: move x } }
+        if h.s.lacks_the_end() { return .Dot }
+        let out: Vec<u8> = h.s.take_out()
+        if out.len() > 0 {
+            let r: Result<(), net.Error> = try h.talk.say(out)
+            // It is the password, when we sign in.
+            out.zeroize()
+            if r is .Err(.Stopped) { fail .Net { e: .Stopped } }
+            if r is .Err(_) { h.s.ended() }
+            continue
+        }
+        match h.talk.hear(mut into, deadline) {
+            .Bytes => {
+                h.s.feed(into.view_range(0, into.len()))
+                into.clear()
+            }
+            .Stopped => fail .Net { e: .Stopped },
+            .Ended => {
+                if h.s.is_over() { fail .Net { e: .Broken { reached: false } } }
+                h.s.ended()
+                // Nothing more comes, and there may be no message to tell about.
+                let last: Option<smtp.Event> = h.s.next()
+                if move last is .Some(x) { return .Event { e: move x } }
+                fail .Net { e: .Broken { reached: false } }
+            }
+            _ => { return .Late }
+        }
+    }
+}
+
+/// Listens until the server is ready for a message. True when the connection has to be encrypted first.
+priv fn Postman.greet(mut h: Postman, o: Outlet) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Block } {
+    loop {
+        let r: Result<Heard, jmap.Error> = try h.next(h.talk.deadline())
+        match move r {
+            .Err(e) => fail Block { why: e.text(), stopped: e is .Net { e: .Stopped } },
+            .Ok(.Late) => fail Block { why: "the server for sending did not answer in time" },
+            .Ok(.Dot) => {}
+            .Ok(.Event { e }) => match e {
+                .Encrypt => { return true }
+                .Ready => {
+                    let asked: Result<(), smtp.Refusal> = try h.s.sign_in(.Password { user: o.user.clone(), password: o.password.clone() })
+                    if asked is .Err(x) { fail Block { why: x.text() } }
+                }
+                .SignedIn => { return false }
+                .NotSignedIn { wrong, reply } => fail Block { why: if wrong { "the server for sending did not accept the name or the password" } else { "the server for sending does not let us in now. It says: ${said(reply)}" }, wrong },
+                .Broken { fault, said: more } => fail Block { why: if more is .Some(x) { "${fault.text()}. It says: ${said(x)}" } else { fault.text() } },
+                .Closed | .Message => fail Block { why: "the connection to the server for sending was lost" },
+            },
+        }
+    }
+}
+
+/// Connects, encrypts and signs in. An account that is read-only gets no connection: `net` refuses it.
+priv fn open_post(o: Outlet, key: str, read_only: bool, limits: net.Limits, bell: Option<i32>) -> Postman needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Block } {
+    if o.why.len() > 0 { fail Block { why: o.why.clone(), wrong: true } }
+    let parsed: Result<net.Address, net.Error> = try net.Address.parse(o.url)
+    let home: net.Address = match parsed {
+        .Ok(a) => a.clone(),
+        .Err(e) => fail blocked(e),
+    }
+    if !home.is_post() { fail Block { why: "the address for sending must begin with smtps:// or smtp://" } }
+    let how: smtp.Security = match home.lock() { .First => .Encrypted, .Soon => .StartTls, .Never => .Here }
+    let begun: Option<smtp.Session> = try smtp.Session.new(ME, how)
+    let .Some(s) = move begun else { fail Block { why: "it cannot be done now" } }
+    let made: Result<net.Talk, net.Error> = try net.Talk.open(home, if read_only { .ReadOnly } else { .Full }, limits, bell, .None)
+    match move made {
+        .Err(e) => fail blocked(e),
+        .Ok(talk) => {
+            let h: Postman = Postman { talk: move talk, s: move s, key: key.clone() }
+            let first: Result<bool, Block> = try h.greet(o)
+            match first {
+                .Err(b) => {
+                    h.close()
+                    fail b.clone()
+                }
+                .Ok(false) => move h,
+                .Ok(true) => encrypted(move h, o)?,
+            }
+        }
+    }
+}
+
+priv fn encrypted(move h: Postman, o: Outlet) -> Postman needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Block } {
+    let Postman { talk, s, key } = move h
+    let made: Result<net.Talk, net.Error> = try net.Talk.encrypt(move talk)
+    match move made {
+        .Err(e) => fail blocked(e),
+        .Ok(safe) => {
+            let known: Result<(), smtp.Refusal> = try s.encrypted()
+            let w: Postman = Postman { talk: move safe, s: move s, key }
+            let r: Result<bool, Block> = if known is .Ok(_) { try w.greet(o) } else { .Err(Block { why: "it cannot be done now" }) }
+            // It has been encrypted once, so it is not asked for again.
+            if r is .Ok(false) { return move w }
+            w.close()
+            fail if r is .Err(b) { b.clone() } else { Block { why: "it cannot be done now" } }
+        }
+    }
+}
+
+/// Signs in where an account sends, and sends nothing. Gives why that does not work, if it does not. Not for an account that
+/// is read-only: it has no reason to be there.
+pub fn why_not_send(o: Outlet, limits: net.Limits) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let r: Result<Postman, Block> = try open_post(o, "", false, limits, .None)
+    match move r {
+        .Err(b) => .Some(b.why.clone()),
+        .Ok(h) => {
+            h.goodbye()
+            .None
+        }
+    }
+}
+
+/// Hangs up in the way the server likes best. Nothing depends on what it answers.
+fn Postman.goodbye(move h: Postman) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r: Option<()> = try h.s.quit()
+    if r is .Some(_) { let _ = try h.talk.say(h.s.take_out()) }
+    h.close()
+}
+
+/// Who is refused, and what the server said, as "a@example.com, b@example.com: 550 No such user".
+priv fn missed_of(list: Vec<smtp.Refused>) -> str { if list.len() == 0 { "" } else { who_missed([r.to.clone() for r in list], said(list[0].reply)) } }
+
+/// What it means that a message was not taken.
+priv fn not_taken(why: smtp.Why, refused: Vec<smtp.Refused>) -> Posted {
+    match why {
+        .Connection => .NotBegun { why: "the connection to the server for sending was lost" },
+        .Server { reply } => if reply.code < 500 { .PutOff { why: said(reply) } } else { .Refused { why: "the server did not take it: ${said(reply)}" } },
+        .Recipients => {
+            if refused.len() == 0 { return .NotBegun { why: "the server took nobody" } }
+            if refused.view_of().all({ r => r.reply.code < 500 }) { return .PutOff { why: said(refused[0].reply) } }
+            .Refused { why: "the server did not take it for ${missed_of(refused)}" }
+        }
+    }
+}
+
+/// What became of the message, once the server has said so or the connection is gone.
+priv fn Postman.fate(mut h: Postman, deadline: u64, dotted: bool) -> Posted needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    loop {
+        match h.next(if deadline > 0 { deadline } else { h.talk.deadline() })? {
+            .Dot => { return .Offered { missed: missed_of(h.s.refused()) } }
+            .Late => h.s.ended(),
+            .Event { e: .Message { fate, refused } } => {
+                return match fate {
+                    .Sent => .Taken,
+                    .Unknown => .Unknown,
+                    .NotSent { why } => not_taken(why, refused),
+                }
+            }
+            // It says what became of the message before it says this.
+            .Event { e: .Broken } | .Event { e: .Closed } => { return if dotted { .Unknown } else { .NotBegun { why: "the connection to the server for sending was lost" } } }
+            .Event => {}
+        }
+    }
+}
+
+fn Link.drop_postman(mut l: Link) needs { std.sys.Net, std.sys.Poll } {
+    let old: Option<Postman> = std.mem.replace(mut l.postman, .None)
+    if move old is .Some(h) { h.close() }
+}
+
+/// Where the account sends. Only an account on an IMAP server has this.
+pub fn Link.send_through(mut l: Link, move o: Outlet) {
+    let old: Option<Outlet> = std.mem.replace(mut l.outlet, .Some(move o))
+    if move old is .Some(x) { std.text.zeroize(mut x.password) }
+}
+
+/// The two steps that need the server for sending. It fails only when the program is closing.
+fn Link.deliver(mut l: Link, e: Handover) -> Posted needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { jmap.Error } {
+    if e is .Finish { key } {
+        let held: Option<Postman> = std.mem.replace(mut l.postman, .None)
+        let .Some(h) = move held else { return .NotBegun { why: "the connection to the server for sending was lost" } }
+        if h.key != key {
+            h.close()
+            return .NotBegun { why: "the connection to the server for sending was lost" }
+        }
+        return say_the_dot(move h)?
+    }
+    let .Offer { key, raw, sender, to } = e else { fail .Missing }
+    let .Some(o) = l.outlet else { return .Away { why: "this account has no address for sending", wrong: false } }
+    let r: Result<Postman, Block> = try open_post(o, key, l.book.read_only, l.limits, l.bell)
+    match move r {
+        .Err(b) => {
+            if b.stopped { fail .Net { e: .Stopped } }
+            .Away { why: b.why.clone(), wrong: b.wrong }
+        }
+        .Ok(h) => {
+            let asked: Result<(), smtp.Refusal> = try h.s.send(smtp.Mail { from: sender.clone(), to: to.clone(), data: raw.clone() })
+            if asked is .Err(x) {
+                h.goodbye()
+                return if x is .NotNow | .Over { .NotBegun { why: x.text() } } else { .Refused { why: x.text() } }
+            }
+            let got: Result<Posted, jmap.Error> = try h.fate(0, false)
+            if got is .Ok(.Offered) {
+                let nothing: Option<Postman> = std.mem.replace(mut l.postman, .Some(move h))
+                if move nothing is .Some(x) { x.close() }
+            } else { h.close() }
+            match got {
+                .Ok(p) => p.clone(),
+                // Without the dot, a lost connection says that nobody got it.
+                .Err(x) => if x is .Net { e: .Stopped } { fail x.clone() } else { .NotBegun { why: x.text() } },
+            }
+        }
+    }
+}
+
+/// Says the dot. From the moment that some of it has left, only the server can say that the message was not sent.
+priv fn say_the_dot(move h: Postman) -> Posted needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    // It waited for the store. If the server has said something meanwhile, it is not waiting any more.
+    let early: std.bytes.Bytes = std.bytes.Bytes.new()
+    let word: net.Word = h.talk.hear(mut early, std.sys.Clock.now() + GLANCE)
+    if word != .Late {
+        if word is .Bytes { h.s.feed(early.view_range(0, early.len())) } else { h.s.ended() }
+        let r: Result<Posted, jmap.Error> = try h.fate(0, false)
+        h.close()
+        return if r is .Ok(p) && !(p is .Offered | .Taken | .Unknown) { p.clone() } else { .NotBegun { why: "the connection to the server for sending was lost" } }
+    }
+    let gone: Result<(), net.Error> = try h.talk.say(h.s.take_out())
+    if gone is .Err(e) {
+        h.close()
+        return if e.maybe_done() { .Unknown } else { .NotBegun { why: e.text() } }
+    }
+    let r: Result<Posted, jmap.Error> = try h.fate(std.sys.Clock.now() + (h.talk.deadline() - std.sys.Clock.now()) * PATIENT, true)
+    if r is .Ok(.Taken) { h.goodbye() } else { h.close() }
+    match r {
+        .Ok(p) => p.clone(),
+        .Err(e) => if e is .Net { e: .Stopped } { fail e.clone() } else { .Unknown },
+    }
+}
+
+// ---- the copy in sent mail
+
+/// Whether the message is among the newest in the folder.
+priv fn is_there(mut w: Wire, mut b: Book, folder: str, key: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let .Some(f) = b.folder(folder) else { return false }
+    // It is opened again each time, so that what came since is seen.
+    match w.enter(f, .None, false)? {
+        .Away => false,
+        .Closed => fail .Method { kind: .Unavailable },
+        .Open { o, .. } => {
+            if o.messages == 0 { return false }
+            // They are asked for by number. A server can say that a search found nothing when it is there.
+            let next: u64 = o.uid_next ?? {
+                let all: Vec<u64> = numbers(w.there()?)
+                if all.len() == 0 { return false }
+                all[all.len() - 1] + 1
+            }
+            let from: u64 = if next > NEWEST { next - NEWEST } else { 1 }
+            let there: Map<u64, imap.Mail> = gather(w.about([imap.Range { from, to: imap.MAX_UID }], [.Envelope], .None)?)
+            for u in there.keys() { if there.get_cloned(u) is .Some(m) && m.envelope is .Some(e) && e.message_id == key { return true } }
+            false
+        }
+    }
+}
+
+/// The two steps that need the server for reading.
+priv fn look_or_file(mut w: Wire, mut b: Book, e: Handover) -> Posted needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    match e {
+        .Look { key, folder } => {
+            let there: bool = is_there(mut w, mut b, folder, key)?
+            if there { b.read_soon(folder) }
+            if there { .Found } else { .NotFound }
+        }
+        .File { key, folder, raw } => {
+            if is_there(mut w, mut b, folder, key)? {
+                b.read_soon(folder)
+                return .Filed
+            }
+            let .Some(f) = b.folder(folder) else { return .NoCopy { why: "the server does not have the folder for sent mail any more", later: false } }
+            let r: Reply = w.ask(try w.s.append(f.name, ["\\Seen"], .None, raw))?
+            b.read_soon(folder)
+            match r {
+                .Yes => .Filed,
+                .No { code, bad } => .NoCopy { why: "the server did not put the copy in sent mail", later: !bad && !(code is .Missing | .TryCreate | .ReadOnly) },
+            }
+        }
+        _ => fail .Missing,
+    }
+}
+
+/// What it means that one of those two failed, on a connection that worked when it began.
+priv fn failed_to(e: Handover, why: jmap.Error) -> Posted {
+    if e is .Look { .. } { return .CannotLook }
+    .NoCopy { why: why.text(), later: !(why is .Method { kind: .TooMuch }) }
+}
+
+// ---- what is next
+
+priv const NO_SENT: str = "the server has no folder for sent mail"
+
+/// The next step with a message that goes out over SMTP. The store has it before it is taken.
+fn Progress.next_parcel(mut p: Progress, mut s: store.Store, read_only: bool, wall: i64) -> Option<Job> needs { std.sys.Fs } fails { store.Error } {
+    if read_only { s.posts_back(p.account, CLOSED, LEFT, wall)? }
+    let .Some(x) = s.next_post(p.account, wall, read_only)? else { return .None }
+    let sent: Option<str> = s.folder_with(p.account, "sent")?
+    match x.stage {
+        .Waiting | .Placing | .Placed => {
+            let able: Result<(), store.Error> = try s.can_send(p.account, x.sender)
+            if able is .Err(e) {
+                s.post_refused(x.id, e.text(), wall)?
+                return .None
+            }
+            s.post_at(x.id, .Placing)?
+            p.has(x, .Placing)
+            .Some(.Post { e: .Offer { key: x.key, raw: s.post_raw(x.id)?, sender: x.sender, to: x.to } })
+        }
+        .Sending | .Taken => {
+            let .Some(folder) = sent else {
+                s.post_unknown(x.id, UNKNOWN, wall)?
+                return .None
+            }
+            p.has(x, .Sending)
+            .Some(.Post { e: .Look { key: x.key, folder: folder.clone() } })
+        }
+        .Filing => {
+            let .Some(folder) = sent else {
+                s.post_uncopied(x.id, NO_SENT, wall)?
+                return .None
+            }
+            p.has(x, .Filing)
+            .Some(.Post { e: .File { key: x.key, folder: folder.clone(), raw: s.post_raw(x.id)? } })
+        }
+        // A copy on the server is only made after it was sent, so there is nothing to tidy.
+        .Pulling | .Moving | .Dropping => {
+            s.post_over(x.id)?
+            .None
+        }
+    }
+}
+
+priv fn Progress.has(mut p: Progress, x: store.Post, step: store.Stage) {
+    p.post = .Some(x.id)
+    p.parcel = true
+    p.step = step
+    p.asking = step is .Sending
+    p.post_tries = x.tries
+    p.post_asks = x.asks
+}
+
+/// The dot, if the server still waits for it. Nothing else comes in between, because the server does not wait for long.
+fn Progress.last_step(mut p: Progress, mut s: store.Store) -> Option<Job> needs { std.sys.Fs } fails { store.Error } {
+    let .Some(id) = p.offered else { return .None }
+    p.offered = .None
+    if !(s.server(p.account)? is .Some(v) && !v.read_only) { return .None }
+    // It can have been taken back.
+    let .Some(x) = s.post(id)? else { return .None }
+    if !(x.stage is .Placed) { return .None }
+    s.post_at(id, .Sending)?
+    p.has(x, .Sending)
+    .Some(.Post { e: .Finish { key: x.key } })
+}
+
+/// Saves what came of a step. Gives whether something is different for the owner.
+fn Progress.posted(mut p: Progress, mut s: store.Store, r: Posted, wall: i64) -> bool needs { std.sys.Fs } fails { store.Error } {
+    let .Some(id) = p.post else { return false }
+    p.post = .None
+    let missed: str = if s.post(id)? is .Some(x) { x.missed.clone() } else { "" }
+    let partly: str = if missed.len() > 0 { "the server did not take it for $missed" } else { "" }
+    match r {
+        .Offered { missed: who } => {
+            s.post_offered(id, who)?
+            p.offered = .Some(id)
+            false
+        }
+        .Taken => {
+            p.post_failures = 0
+            s.post_sent(id, .Nowhere, partly, wall)?
+            // A server that makes the copy itself gets time to.
+            s.post_later(id, wall + p.pace.grace, true)?
+            true
+        }
+        .PutOff { why } => {
+            p.post_failures += 1
+            s.post_again(id, wall + p.pace.put_off, false)?
+            s.set_problem(p.account, "the server does not send more mail from this account now, so what waits is tried again every few minutes. It says: $why")?
+            true
+        }
+        .Refused { why } => {
+            s.post_refused(id, why, wall)?
+            true
+        }
+        .NotBegun { why } => {
+            p.back_in_line(mut s, id)?
+            p.post_later(mut s, id, wall)?
+            if p.post_failures > MOST_BUSY { s.set_problem(p.account, "a message could not be sent yet: $why")? }
+            false
+        }
+        .Away { why, wrong } => {
+            p.back_in_line(mut s, id)?
+            // The others would hear the same. A wrong password is not said again and again, because that can lock the account.
+            let ms: u64 = std.num.min(p.pace.retry_ms << std.num.min(p.post_failures, 16u64), p.pace.longest_ms)
+            s.posts_wait(p.account, wall, wall + (if wrong { p.pace.put_off } else { ((ms + 999) / 1000).to_i64() }))?
+            p.post_failures += 1
+            s.set_problem(p.account, "nothing can be sent now: $why")?
+            true
+        }
+        // The next step is to look for it.
+        .Unknown => false,
+        .Found => {
+            p.dirty = true
+            s.post_sent(id, .InSent, partly, wall)?
+            true
+        }
+        .NotFound => {
+            if p.post_asks < MOST_ASKS {
+                s.post_later(id, wall + p.pace.grace, true)?
+                return false
+            }
+            s.post_unknown(id, UNKNOWN, wall)?
+            true
+        }
+        .CannotLook => {
+            if p.post_tries < MOST_POSTS {
+                p.post_later(mut s, id, wall)?
+                return false
+            }
+            s.post_unknown(id, UNKNOWN, wall)?
+            true
+        }
+        .Filed => {
+            p.dirty = true
+            s.post_over(id)?
+            false
+        }
+        .NoCopy { why, later } => {
+            // It can be there all the same, and that is seen the next time.
+            p.dirty = true
+            if later && p.post_tries + 1 < MOST_POSTS {
+                p.post_later(mut s, id, wall)?
+                return false
+            }
+            s.post_uncopied(id, why, wall)?
+            true
+        }
+    }
+}
+
+/// The server does not have the message, so it can be taken back again until the next try.
+priv fn Progress.back_in_line(mut p: Progress, mut s: store.Store, id: i64) needs { std.sys.Fs } fails { store.Error } {
+    // Nothing could be taken back while the end was being said.
+    if p.step is .Sending { s.post_at(id, .Placed)? }
+    s.post_waits(id, false)?
+}

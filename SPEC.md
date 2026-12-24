@@ -150,7 +150,8 @@ Mac follows when the check of file permissions has been tried there. No setting 
 
 **Not losing mail.** Early versions connect only to test servers. Real accounts are then added one at a time and
 start read-only. The client never deletes forever by itself. A send is never
-retried when it may already have gone out. Before the first write to a real account, the same operations must
+retried when it may already have gone out. With SMTP nobody can always know that, and then the owner is asked
+([ADR 9](docs/adr/0009-smtp-sending.md)). Before the first write to a real account, the same operations must
 have passed a kill-the-process test on a test server.
 
 ## Accounts
@@ -158,7 +159,7 @@ have passed a kill-the-process test on a test server.
 | Order | Type | Sign-in | Note |
 |---|---|---|---|
 | 1 | JMAP | Password or token | Fastest sync, and push |
-| 2 | IMAP + SMTP | Password | Most hosting providers |
+| 2 | IMAP + SMTP | Password, one for each | Most hosting providers. Both are there: reading, changing and sending |
 | 3 | Gmail, Google Workspace | App password over IMAP first, then OAuth with the user's own client id | A client id in "testing" signs out after 7 days |
 | 4 | Microsoft 365 | OAuth through Graph with the user's own client id | Work accounts often need an administrator's consent |
 

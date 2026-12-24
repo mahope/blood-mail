@@ -9,7 +9,8 @@
 #   env    prints MAIL_TEST_URL and the name of the file with the passwords
 # Everything it makes is in build/server. BLOOD_MAIL_SERVER=NAME gives a second, separate server.
 # With BLOOD_MAIL_PORTS=1 it also listens for IMAP and SMTP on 127.0.0.1, and `env` prints those ports, the name of
-# the file with its certificate, and as MAIL_TEST_IMAP an address for IMAP without encryption, which is only for this computer.
+# the file with its certificate, and as MAIL_TEST_IMAP and MAIL_TEST_SEND addresses for reading and for sending without
+# encryption, which are only for this computer.
 # BLOOD_MAIL_LIMITS=1 keeps its limit for how much mail one person can get, to see what happens then.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -48,7 +49,7 @@ free_port() {
 run() {
     local port more=()
     port=$(free_port)
-    if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then more=(-p 127.0.0.1::993 -p 127.0.0.1::143 -p 127.0.0.1::465 -p 127.0.0.1::25); fi
+    if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then more=(-p 127.0.0.1::993 -p 127.0.0.1::143 -p 127.0.0.1::465 -p 127.0.0.1::25 -p 127.0.0.1::587); fi
     # There is no route to this address, so looking up a name fails at once instead of after 15 seconds.
     docker run -d --name "$name" --dns 2001:db8::1 --memory 1g -e "STALWART_PUBLIC_URL=http://127.0.0.1:$port" \
         -v "$name:/var/lib/stalwart" -v "$dir/config:/etc/stalwart:ro" \
@@ -102,9 +103,11 @@ make() {
         sed -i "/MODE/d" "$dir/setup.env"
         run --env-file "$dir/setup.env"
         [ -n "${BLOOD_MAIL_LIMITS:-}" ] || no_limits
-        # IMAP without encryption, which the program takes only from this computer.
+        # IMAP and SMTP without encryption, which the program takes only from this computer.
         if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
-            calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:143":true},"protocol":"imap","useTls":false,"implicitTls":false}}},"0"],
+            calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:143":true},"protocol":"imap","useTls":false,"implicitTls":false},
+                    "s":{"name":"smtp-here","bind":{"[::]:587":true},"protocol":"smtp","useTls":false,"implicitTls":false}}},"0"],
+                ["x:MtaStageAuth/set",{"update":{"singleton":{"saslMechanisms":{"match":{"0":{"if":"local_port != 25","then":"[plain, login]"}},"else":"false"}}}},"2"],
                 ["x:Imap/set",{"update":{"singleton":{"allowPlainTextAuth":true,"rateLimit":null,"maxConcurrentConnections":64}}},"1"]' | manage > /dev/null
         fi
         docker rm -f "$name" > /dev/null
@@ -147,6 +150,7 @@ case "${1:-}" in
             echo "MAIL_TEST_CERTIFICATE=$dir/certificate.der"
             echo "MAIL_TEST_IMAPS=$(port_of 993)"
             echo "MAIL_TEST_IMAP=imap://127.0.0.1:$(port_of 143)"
+            echo "MAIL_TEST_SEND=smtp://127.0.0.1:$(port_of 587)"
             echo "MAIL_TEST_SMTPS=$(port_of 465)"
             echo "MAIL_TEST_SMTP=$(port_of 25)"
         fi ;;

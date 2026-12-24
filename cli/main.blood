@@ -129,6 +129,8 @@ enum Command {
         draft: Option<i64>,
         @cli.Command(value_name: "ACCOUNT", last_wins: true, help: "the account to send it from")
         account: Option<i64>,
+        @cli.Command(value_name: "ADDRESS", last_wins: true, help: "the address to send it from, when the account has more than one")
+        from: Option<str>,
         @cli.Command(value_name: "PEOPLE", last_wins: true, help: "the recipients, with commas between them")
         to: Option<str>,
         @cli.Command(value_name: "PEOPLE", last_wins: true, help: "who gets a copy")
@@ -200,6 +202,28 @@ enum AccountCommand {
         address: str = "",
         @cli.Command(help: "never change anything on the server")
         read_only: bool,
+        @cli.Command(value_name: "URL", last_wins: true, help: "where an account on an IMAP server sends: smtps:// or smtp://. Its password is asked for too, or read from the second line")
+        send_url: str = "",
+        @cli.Command(value_name: "USER", last_wins: true, help: "the name to sign in with there (default: the same)")
+        send_user: str = "",
+    }
+    /// Say where an account on an IMAP server sends. The password is asked for, or read from standard input
+    Sending {
+        @cli.Command(positional: true, value_name: "ACCOUNT")
+        account: i64,
+        @cli.Command(positional: true, value_name: "URL", help: "smtps://host, or smtp://host when it changes to encryption with STARTTLS")
+        url: str,
+        @cli.Command(value_name: "USER", last_wins: true, help: "the name to sign in with there (default: the same as for reading)")
+        user: str = "",
+    }
+    /// Add an address that an account on an IMAP server can send from
+    From {
+        @cli.Command(positional: true, value_name: "ACCOUNT")
+        account: i64,
+        @cli.Command(positional: true, value_name: "ADDRESS")
+        address: str,
+        @cli.Command(help: "take it away instead")
+        off: bool,
     }
     /// List the accounts
     List,
@@ -280,24 +304,32 @@ struct Said { text: str, well: bool }
 fn answer(o: Options, at: Places, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } fails { actions.Refusal } {
     if o.command is .Actions { return Said { text: if o.json { "${actions.catalog_json()}\n" } else { catalog_text() }, well: true } }
     // Asked before the store is opened, so nobody else waits while someone types.
-    let password: str = if o.command is .Account { command: .Add { user, .. } } { read_password(user)? } else { "" }
-    defer std.text.zeroize(mut password)
+    let passwords: Vec<str> = match o.command {
+        .Account { command: .Add { user, send_url, send_user, .. } } => read_passwords(if send_url.len() > 0 { [user.clone(), "sending as ${if send_user.len() > 0 { send_user.clone() } else { user.clone() }}"] } else { [user.clone()] })?,
+        .Account { command: .Sending { user, .. } } => read_passwords([if user.len() > 0 { "sending as $user" } else { "sending" }])?,
+        _ => [],
+    }
+    defer { for i in 0..passwords.len() { std.text.zeroize(mut passwords[i]) } }
     let d: Door = Door.open(at.store)?
-    let r: Result<Said, actions.Refusal> = try work(mut d, o, at, password, now)
+    let r: Result<Said, actions.Refusal> = try work(mut d, o, at, passwords, now)
     d.close()
     r?
 }
 
-priv fn work(mut d: Door, o: Options, at: Places, password: str, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+priv fn work(mut d: Door, o: Options, at: Places, passwords: Vec<str>, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
     if o.command is .Import { paths, account, address, unread } {
         return Said { text: bring_in(mut d, Import { paths: paths.clone(), account: account.clone(), address: address.clone(), seen: !unread }, o.json, now)?, well: true }
     }
     let well: bool = true
     let out: actions.Output = match o.command {
-        .Account { command: .Add { name, url, user, address, read_only } } => {
-            let what: NewAccount = NewAccount { name: name.clone(), url: url.clone(), user: user.clone(), address: if address.len() > 0 { address.clone() } else { user.clone() }, read_only }
-            add_account(mut d, at, what, password, now)?
+        .Account { command: .Add { name, url, user, address, read_only, send_url, send_user } } => {
+            let what: NewAccount = NewAccount {
+                name: name.clone(), url: url.clone(), user: user.clone(), address: if address.len() > 0 { address.clone() } else { user.clone() }, read_only,
+                send_url: send_url.clone(), send_user: if send_user.len() > 0 { send_user.clone() } else { user.clone() },
+            }
+            add_account(mut d, at, what, passwords, now)?
         }
+        .Account { command: .Sending { account, url, user } } => set_sending(mut d, at, account, url, user, passwords[0], now)?,
         .Account { command: .Remove { account } } => remove_account(mut d, at, account, now)?,
         .Sync { account } => sync_now(mut d, at, account, now, mut well)?,
         c => d.run(call_of(c)?, now)?,
@@ -317,6 +349,7 @@ priv fn call_of(c: Command) -> actions.Call fails { actions.Refusal } {
             "off" => .SetReadOnly { account, on: false },
             _ => fail .Invalid { why: "read-only takes on or off" },
         },
+        .Account { command: .From { account, address, off } } => .SetSender { account, address: address.clone(), on: !off },
         .Status => .Status { account: .None },
         .Folders => .ListFolders { account: .None },
         .List { folder, before, limit } => .ListThreads { folder, before, limit },
@@ -350,8 +383,8 @@ priv fn call_of(c: Command) -> actions.Call fails { actions.Refusal } {
         .Undo { change } => .Undo { change },
         .Drafts => .ListDrafts { account: .None },
         .Draft { draft } => .ReadDraft { draft },
-        .Write { draft, account, to, cc, bcc, subject, body, version } => {
-            .WriteDraft { draft, version, what: store.Edit { account, to: to.clone(), cc: cc.clone(), bcc: bcc.clone(), subject: subject.clone(), body: body.clone() } }
+        .Write { draft, account, from, to, cc, bcc, subject, body, version } => {
+            .WriteDraft { draft, version, what: store.Edit { account, from: from.clone(), to: to.clone(), cc: cc.clone(), bcc: bcc.clone(), subject: subject.clone(), body: body.clone() } }
         }
         .Reply { message, all, body } => .Reply { message, all, body: body.clone() },
         .Forward { message, to, body } => .Forward { message, to: to.clone(), body: body.clone() },

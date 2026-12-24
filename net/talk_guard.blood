@@ -1,11 +1,183 @@
 namespace net
 
-// What may be said on an IMAP connection. It is a list of what is allowed, so what is not known counts as writing.
+// What may be said on a connection that stays open. For both protocols it is a list of what is allowed, so what is not known
+// counts as writing.
+
+/// Whose turn it is, as far as it matters for what may be sent.
+@derive(Copy, Eq)
+enum Turn {
+    /// Lines from the list.
+    Lines
+    /// IMAP: a message of so many bytes was announced. The server has to say "+" first.
+    Announced { size: u64 }
+    /// It has. Now exactly that is sent, and the end of the line.
+    Wanted { size: u64 }
+    /// SMTP: "DATA" was said. The server has to say 354 first.
+    AskedText
+    /// It has. Now come lines of text, and at last the dot.
+    Text
+    /// SMTP: "STARTTLS" was said, so nothing more is said in the open.
+    Silent
+}
+
+struct Guard {
+    priv mode: Mode
+    /// It is a server that takes mail to send, and not one that has mail to read.
+    priv post: bool
+    /// Nobody in between can hear what is said.
+    priv closed: bool
+    priv turn: Turn
+    /// The next lines can be answers while signing in.
+    priv signing: bool
+    /// How the line that the server is saying begins.
+    priv head: Vec<u8>
+}
+
+fn Guard.new(home: Address, mode: Mode) -> Guard { Guard { mode, post: home.is_post(), closed: home.lock() != .Soon, turn: .Lines, signing: false, head: [] } }
+
+/// Whether this may be sent now. What it leads to is noted, so it is asked once, just before sending.
+fn Guard.lets(mut g: Guard, data: [u8]) -> bool {
+    match g.turn {
+        .Lines => if g.post { g.post_lines(data) } else { g.mail_lines(data) },
+        .Wanted { size } => {
+            // A message whose headers have other letters than ASCII ends in a bracket.
+            let good: bool = data.len() >= size && (data[size..] == b"\r\n" || data[size..] == b")\r\n")
+            if good { g.turn = .Lines }
+            good
+        }
+        .Text => {
+            if data == b".\r\n" {
+                g.turn = .Lines
+                return true
+            }
+            is_text(data)
+        }
+        .Announced { .. } | .AskedText | .Silent => false,
+    }
+}
+
+/// What the server has said. Only a yes to what was asked lets the message go.
+fn Guard.heard(mut g: Guard, data: [u8]) {
+    if !(g.turn is .Announced { .. } | .AskedText) { return }
+    for c in data {
+        if c != '\n' {
+            if g.head.len() < 4 { g.head.push(c) }
+            continue
+        }
+        let h: Vec<u8> = std.mem.replace(mut g.head, [])
+        match g.turn {
+            .Announced { size } => {
+                // Between the two it can tell about the folder. Anything else is the answer, and it is no.
+                if h.len() > 0 && h[0] == '+' { g.turn = .Wanted { size } } else if !(h.len() > 0 && h[0] == '*') { g.turn = .Lines }
+            }
+            .AskedText => { g.turn = if h == b"354 " || h == b"354\r" { .Text } else if h == b"354-" { .AskedText } else { .Lines } }
+            _ => {}
+        }
+    }
+}
+
+/// The connection is encrypted now, and the server has proved who it is.
+fn Guard.is_closed(mut g: Guard) {
+    g.closed = true
+    g.turn = .Lines
+}
+
+/// Whole lines of a message, where none can be taken for its end.
+priv fn is_text(data: [u8]) -> bool {
+    if data.len() == 0 { return false }
+    let from: u64 = 0
+    while from < data.len() {
+        let end: u64 = data.find_byte(from, data.len(), '\n')
+        if end == data.len() || end == from || data[end - 1] != '\r' { return false }
+        let line: [u8] = data[from..end - 1]
+        if line == b"." || line.any({ c => c == '\r' || c == 0 }) { return false }
+        from = end + 1
+    }
+    true
+}
+
+/// Commands to a server that takes mail to send, when nobody else can hear them.
+priv const POSTING: str = "|EHLO|AUTH|MAIL|RCPT|DATA|RSET|QUIT|"
+
+priv fn Guard.post_lines(mut g: Guard, data: [u8]) -> bool {
+    // An account that is read-only does not come this far, see [[Talk.open]].
+    if g.mode is .ReadOnly || data.len() == 0 { return false }
+    let from: u64 = 0
+    while from < data.len() {
+        let end: u64 = data.find(from, data.len(), b"\r\n")
+        // Nothing comes after the line that has to be answered first.
+        if end == data.len() || g.turn != .Lines || !g.post_line(data[from..end]) { return false }
+        from = end + 2
+    }
+    true
+}
+
+priv fn Guard.post_line(mut g: Guard, line: [u8]) -> bool {
+    if line.any({ c => c == '\r' || c == '\n' || c == 0 }) { return false }
+    let text: Option<str> = try std.bytes.to_str(line)
+    let .Some(all) = move text else { return false }
+    // It can be the line with the password.
+    defer std.text.zeroize(mut all)
+    let cut: u64 = line.find_byte(0, line.len(), ' ')
+    let name: str = all[0..cut].upper()
+    let more: str = all[cut..].upper()
+    defer std.text.zeroize(mut more)
+    if !g.closed {
+        if name == "STARTTLS" && more.len() == 0 {
+            g.turn = .Silent
+            return true
+        }
+        return name == "EHLO"
+    }
+    let known: bool = !name.contains("|") && POSTING.contains("|$name|")
+    if g.signing && !known { return cut == line.len() && line.all({ c => std.text.is_ascii_alnum(c) || c == '+' || c == '/' || c == '=' || c == '*' }) }
+    g.signing = name == "AUTH"
+    if name == "DATA" {
+        g.turn = .AskedText
+        g.head = []
+    }
+    match name {
+        "MAIL" => more.starts_with(" FROM:<"),
+        "RCPT" => more.starts_with(" TO:<"),
+        "DATA" | "RSET" | "QUIT" => more.len() == 0,
+        _ => known,
+    }
+}
+
+// ---- IMAP
 
 /// Commands that change nothing on a server.
 priv const READING: str = "|CAPABILITY|AUTHENTICATE|LOGIN|ENABLE|LIST|EXAMINE|UNSELECT|NOOP|IDLE|LOGOUT|UID FETCH|UID SEARCH|"
 /// The rest of what this program has a use for. What removes more than it names is not here.
 priv const WRITING: str = "|SELECT|CREATE|UID STORE|UID COPY|UID MOVE|UID EXPUNGE|"
+
+priv fn Guard.mail_lines(mut g: Guard, data: [u8]) -> bool {
+    // A server that says no to a literal reads what follows as commands. So only a message to add is one, and it waits.
+    if g.mode is .Full && announced(data) is .Some(size) {
+        g.turn = .Announced { size }
+        g.head = []
+        return true
+    }
+    may_say(data, g.mode)
+}
+
+/// How many bytes there are in a message to add to a folder, when this is one line that says so and nothing else.
+priv fn announced(data: [u8]) -> Option<u64> {
+    let n: u64 = data.len()
+    if n < 4 || data[n - 3..] != b"}\r\n" || data[0..n - 2].any({ c => c == '\r' || c == '\n' || c == 0 }) { return .None }
+    let text: Option<str> = try std.bytes.to_str(data[0..n - 3])
+    let .Some(line) = text else { return .None }
+    let words: Vec<view str> = std.text.split_views(line, " ")
+    if words.len() < 4 || words[0].len() == 0 || words[1].upper() != "APPEND" { return .None }
+    let last: str = words[words.len() - 1].to_owned()
+    if last.starts_with("(~") { last = last[2..].clone() }
+    // With a "+" in it, the server would not have to say yes.
+    if !last.starts_with("{") || last.len() < 2 || last.len() > 12 { return .None }
+    let digits: [u8] = last[1..]
+    if !digits.all({ c => c >= '0' && c <= '9' }) { return .None }
+    let size: Option<u64> = try std.num.parse_u64(last[1..])
+    size
+}
 
 /// Whether these bytes are whole lines that this account may send.
 priv fn may_say(data: [u8], mode: Mode) -> bool {

@@ -1,0 +1,224 @@
+namespace fake
+
+// The same box as a server that takes mail to send, with SMTP. It is written from RFC 5321, 3207 and 4954, and hangs up when
+// somebody does what they do not allow. What it has sent is in [[sent]], also when nobody heard that it did.
+
+struct Carrier {
+    callers: Vec<Caller>
+    /// What it cannot do. They are the words that it otherwise says.
+    lacks: Vec<str>
+    /// What it says at a step, instead of yes.
+    says: Vec<(str, str)>
+    faults: u64
+    /// How many more bytes it says before it hangs up, once.
+    left: Option<u64>
+    slow: bool
+    /// Puts a copy of what it sends in the folder for sent mail.
+    copies: bool
+    /// The commands that have come, as "MAIL".
+    asked: Vec<str>
+    /// How many have connected.
+    calls: u64
+    /// Something was said in the open that should not have been, or a message had a line that is not allowed.
+    odd: Vec<str>
+}
+
+/// One connection.
+struct Caller { number: str, safe: bool, known: bool, step: str, from: str, to: Vec<str>, replies: Vec<str>, text: str }
+
+fn new_carrier() -> Carrier { Carrier { callers: [], lacks: [], says: [], faults: 0, left: .None, slow: false, copies: false, asked: [], calls: 0, odd: [] } }
+
+/// What it says at a step from now on. The steps are `open`, `ehlo`, `tls`, `auth`, `mail`, `rcpt ADDRESS`, `data`, `text`
+/// (a line in the middle of the message) and `end`. Instead of an answer it can be `drop` (it hangs up), `silent` (it never
+/// answers), `ramble` (it answers without an end), and `lose` (it does what it was asked to, and hangs up).
+pub fn says(b: std.sync.Mutex<Box>, step: str, what: str) {
+    b.with { mut i =>
+        i.carrier.says = [x.clone() for x in i.carrier.says if x.0 != step]
+        if what.len() > 0 { i.carrier.says.push((step.clone(), what.clone())) }
+    }
+}
+pub fn post_without(b: std.sync.Mutex<Box>, what: Vec<str>) { b.with { mut i => i.carrier.lacks = what.clone() } }
+/// Out of 100 commands, about this many go wrong, in different ways.
+pub fn post_goes_wrong(b: std.sync.Mutex<Box>, percent: u64) { b.with { mut i => i.carrier.faults = percent } }
+/// Hangs up after that many bytes, once.
+pub fn post_cut_after(b: std.sync.Mutex<Box>, bytes: u64) { b.with { mut i => i.carrier.left = .Some(bytes) } }
+/// Sends every answer one byte at a time.
+pub fn post_slow(b: std.sync.Mutex<Box>, on: bool) { b.with { mut i => i.carrier.slow = on } }
+pub fn post_copies(b: std.sync.Mutex<Box>, on: bool) { b.with { mut i => i.carrier.copies = on } }
+pub fn post_asked(b: std.sync.Mutex<Box>) -> Vec<str> { b.with { i => i.carrier.asked.clone() } }
+/// How many times somebody has connected to send.
+pub fn post_calls(b: std.sync.Mutex<Box>) -> u64 { b.with { i => i.carrier.calls } }
+pub fn post_odd(b: std.sync.Mutex<Box>) -> Vec<str> { b.with { i => i.carrier.odd.clone() } }
+
+/// Answers one line, for [[Server.run_lines]]. With `open`, the connection is not encrypted yet, and has to be.
+pub fn deliver(b: std.sync.Mutex<Box>, r: Request, open: bool = false) -> Vec<Act> { b.with { mut i => i.deliver(r, open) } }
+
+/// What goes out, with what can go wrong on the way.
+fn Box.reply_with(mut i: Box, text: str, then: Vec<Act>) -> Vec<Act> {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    if i.carrier.left is .Some(n) {
+        if bytes.len() >= n {
+            i.carrier.left = .None
+            return [.Send { bytes: bytes[0..n].to_vec() }, .Drop]
+        }
+        i.carrier.left = .Some(n - bytes.len())
+    }
+    let acts: Vec<Act> = []
+    if i.carrier.slow {
+        for k in 0..bytes.len() {
+            acts.push(.Send { bytes: [bytes[k]] })
+            if k % 16 == 0 { acts.push(.Wait { ms: 1 }) }
+        }
+    } else { acts.push(.Send { bytes }) }
+    for a in then { acts.push(a.clone()) }
+    acts
+}
+
+fn Box.said_at(i: Box, step: str) -> Option<str> {
+    for x in i.carrier.says { if x.0 == step { return .Some(x.1.clone()) } }
+    .None
+}
+
+/// What it does instead of saying yes, if there is anything.
+fn Box.instead(mut i: Box, step: str) -> Option<Vec<Act>> {
+    let .Some(what) = i.said_at(step) else { return .None }
+    match what {
+        "drop" | "lose" => .Some([.Drop]),
+        "silent" => .Some([]),
+        "ramble" => .Some([send("250-and\r\n"), .Again { target: "/ramble" }]),
+        _ => .Some(i.reply_with("$what\r\n", if what.starts_with("421") { [.Drop] } else { [] })),
+    }
+}
+
+fn Box.deliver(mut i: Box, r: Request, open: bool) -> Vec<Act> {
+    if r.method == "GET" { return [send("250-and\r\n"), .Wait { ms: 1 }, .Again { target: "/ramble" }] }
+    if r.method == "OPEN" {
+        i.carrier.calls += 1
+        i.carrier.callers.push(Caller { number: r.target.clone(), safe: !open, known: false, step: "", from: "", to: [], replies: [], text: "" })
+        if i.instead("open") is .Some(a) { return a }
+        return i.reply_with("220 mail.example.test\r\n", [])
+    }
+    let n: u64 = 0
+    for k in 0..i.carrier.callers.len() { if i.carrier.callers[k].number == r.target { n = k } }
+    if i.carrier.callers[n].step == "text" { return i.text_line(n, r.body) }
+    // The answers while signing in are not commands.
+    if i.carrier.callers[n].step == "user" {
+        i.carrier.callers[n].step = "password"
+        return i.reply_with("334 UGFzc3dvcmQ6\r\n", [])
+    }
+    if i.carrier.callers[n].step == "password" { return i.signs_in(n) }
+    let name: str = r.body.split(" ")[0].upper()
+    i.carrier.asked.push(name.clone())
+    if !i.carrier.callers[n].safe && name != "EHLO" && name != "STARTTLS" { i.carrier.odd.push("$name in the open") }
+    let step: str = match name {
+        "EHLO" => "ehlo", "STARTTLS" => "tls", "AUTH" => "auth", "MAIL" => "mail", "DATA" => "data",
+        "RCPT" => "rcpt ${between(r.body)}",
+        _ => "",
+    }
+    i.luck = std.hash.xxh64(std.bytes.of_str("${i.luck}"), 7)
+    let luck: u64 = i.luck % 100
+    if luck < i.carrier.faults {
+        match luck % 5 {
+            0 => { return [.Drop] }
+            1 => { return i.reply_with("421 4.3.2 going down\r\n", [.Drop]) }
+            2 => { return i.reply_with("4", [.Drop]) }
+            // Half of them hear no to one thing.
+            _ => if name == "MAIL" || name == "DATA" || name == "RCPT" {
+                if name == "RCPT" { i.named(n, between(r.body), "451 4.3.0 later") }
+                return i.reply_with("451 4.3.0 later\r\n", [])
+            },
+        }
+    }
+    if step.len() > 0 && i.instead(step) is .Some(a) {
+        if name == "RCPT" { i.named(n, between(r.body), i.said_at(step) ?? "") }
+        return a
+    }
+    match name {
+        "EHLO" => i.reply_with(i.offers(i.carrier.callers[n].safe), []),
+        "STARTTLS" => {
+            i.carrier.callers[n].safe = true
+            i.reply_with("220 go on\r\n", [.Encrypt])
+        }
+        "AUTH" => {
+            if r.body.upper() == "AUTH LOGIN" {
+                i.carrier.callers[n].step = "user"
+                return i.reply_with("334 VXNlcm5hbWU6\r\n", [])
+            }
+            i.signs_in(n)
+        }
+        "MAIL" => {
+            if !i.carrier.callers[n].known { return i.reply_with("530 5.7.0 who are you\r\n", []) }
+            i.carrier.callers[n].from = between(r.body)
+            i.carrier.callers[n].to = []
+            i.carrier.callers[n].replies = []
+            i.reply_with("250 2.1.0 ok\r\n", [])
+        }
+        "RCPT" => {
+            i.named(n, between(r.body), "250 2.1.5 ok")
+            i.reply_with("250 2.1.5 ok\r\n", [])
+        }
+        "DATA" => {
+            if !i.carrier.callers[n].replies.view_of().any({ x => x.starts_with("2") }) { return i.reply_with("554 5.5.1 for whom\r\n", []) }
+            i.carrier.callers[n].step = "text"
+            i.carrier.callers[n].text = ""
+            i.reply_with("354 go on\r\n", [])
+        }
+        "RSET" => i.reply_with("250 ok\r\n", []),
+        "QUIT" => i.reply_with("221 bye\r\n", [.Drop]),
+        _ => {
+            i.carrier.odd.push(r.body.clone())
+            i.reply_with("500 5.5.2 what\r\n", [.Drop])
+        }
+    }
+}
+
+fn Box.offers(i: Box, safe: bool) -> str {
+    let all: Vec<str> = ["mail.example.test"]
+    for x in ["PIPELINING", "8BITMIME", "SMTPUTF8", "SIZE 100000"] { if !i.carrier.lacks.contains(x.split(" ")[0]) { all.push(x.clone()) } }
+    if !safe && !i.carrier.lacks.contains("STARTTLS") { all.push("STARTTLS") }
+    if safe && !i.carrier.lacks.contains("AUTH") { all.push(if i.carrier.lacks.contains("PLAIN") { "AUTH LOGIN" } else { "AUTH PLAIN LOGIN" }) }
+    let out: str = ""
+    for k in 0..all.len() { out.push("250${if k + 1 == all.len() { " " } else { "-" }}${all[k]}\r\n") }
+    out
+}
+
+fn Box.signs_in(mut i: Box, n: u64) -> Vec<Act> {
+    i.carrier.callers[n].step = ""
+    i.carrier.callers[n].known = true
+    i.reply_with("235 2.7.0 welcome\r\n", [])
+}
+
+fn Box.named(mut i: Box, n: u64, who: str, answer: str) {
+    i.carrier.callers[n].to.push(who.clone())
+    i.carrier.callers[n].replies.push(answer.clone())
+}
+
+/// What is between "<" and ">".
+priv fn between(line: str) -> str {
+    let from: u64 = (line.find("<") ?? return "") + 1
+    let to: u64 = line.find_from(">", from) ?? return ""
+    line[from..to].clone()
+}
+
+fn Box.text_line(mut i: Box, n: u64, line: str) -> Vec<Act> {
+    if line != "." {
+        if line.contains("\n") || line.contains("\r") { i.carrier.odd.push("a line in a line") }
+        i.carrier.callers[n].text.push("${if line.starts_with(".") { line[1..].clone() } else { line.clone() }}\r\n")
+        return i.instead("text") ?? []
+    }
+    let c: Caller = i.carrier.callers[n].clone()
+    i.carrier.callers[n].step = ""
+    i.luck = std.hash.xxh64(std.bytes.of_str("${i.luck}"), 7)
+    let luck: u64 = i.luck % 100
+    let bad: bool = luck < i.carrier.faults
+    // It has got it, and says no, or nothing.
+    if bad && luck % 4 == 0 { return i.reply_with("452 4.3.1 no room now\r\n", []) }
+    if bad && luck % 4 == 1 { return [.Drop] }
+    let other: Option<str> = i.said_at("end")
+    if other is .Some(x) && x != "lose" && !x.starts_with("2") && x != "421 sent" { return i.instead("end") ?? [] }
+    let raw: Vec<u8> = std.bytes.of_str(c.text)
+    i.sent.push(Sending { email: "", from: c.from.clone(), to: c.to.clone(), raw: raw.clone(), replies: c.replies.clone() })
+    if i.carrier.copies { for p in i.places.clone() { if p.role == "sent" { let _ = i.puts(raw, p.id, ["$$seen"]) } } }
+    if bad || other is .Some(_) { return i.instead("end") ?? [.Drop] }
+    i.reply_with("250 2.0.0 taken\r\n", [])
+}

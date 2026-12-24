@@ -1,0 +1,665 @@
+namespace sync
+
+// Sending with SMTP. What can be promised is a little less than with JMAP: when the answer to the end of a message is lost,
+// nobody can know whether it was sent. Then the owner is told so, and it is never sent again by itself.
+
+priv const SHORT: net.Limits = net.Limits { connect_ms: 2000, total_ms: 2000 }
+/// For a server that never answers. The last answer has ten times as long.
+priv const HASTY: net.Limits = net.Limits { connect_ms: 1000, total_ms: 150 }
+
+/// What a test does, with a server for reading and one for sending that have the same mail.
+priv fn with_both(seed: u64, work: (std.sync.Mutex<fake.Box>, str, str) -> Result<bool, store.Error>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(server) = move made else { return false }
+    let out: str = server.url().replace("http://", "smtp://")
+    let ok: bool = false
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let ran: bool = with_way(if seed % 3 == 0 { .Oldest } else { .Imap }, seed, { b, url =>
+        let r: Result<bool, store.Error> = .Ok(false)
+        scope {
+            let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run_lines(stop, { q => fake.deliver(b, q) }) }
+            r = work(b, url, out)
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+        r
+    })
+    ok = ran
+    ok
+}
+
+/// An account that can send, with folders for drafts and sent mail.
+priv fn able(mut s: store.Store, b: std.sync.Mutex<fake.Box>, url: str, out: str) -> i64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let a: i64 = ready(mut s, b, url)?
+    s.set_outlet(a, store.Login { url: out.clone(), user: "alice" })?
+    a
+}
+
+/// How a run ended.
+@derive(Copy, Eq, Show)
+priv enum End { Idle, Waits, Cut }
+
+/// A program that starts, and stops after `steps` jobs. With `died`, it does one job more and dies before that is saved.
+priv fn work_on(mut s: store.Store, a: i64, url: str, out: str, steps: u64, died: bool = false, pace: Pace = QUICK, limits: net.Limits = SHORT) -> End needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let made: Option<Link> = try Link.new(url, "alice", "correct horse", limits, .None, .None)
+    let .Some(l) = move made else { return .Cut }
+    defer l.close()
+    l.send_through(Outlet { url: out.clone(), user: "alice", password: "battery staple" })
+    let p: Progress = Progress.new(a, pace)
+    for _ in 0..steps {
+        let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+        if p.is_idle() { return .Idle }
+        if job is .Wait { until } && until > std.sys.Clock.now() + 2_000_000_000 { return .Waits }
+        let (done, told): (Done, Told) = l.perform(job)
+        let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+    }
+    if died {
+        let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+        if !(job is .Wait { .. }) { let _ = l.perform(job) }
+    }
+    .Cut
+}
+
+/// How many times each message was sent, and how many of the drafts are of one that was.
+priv fn check_sent(mut s: store.Store, b: std.sync.Mutex<fake.Box>, count: u64) -> str needs { std.sys.Fs } fails { store.Error } {
+    let there: Vec<str> = subjects(b)
+    let back: Vec<str> = [d.subject.clone() for d in s.drafts()?]
+    let copies: Vec<str> = [(core.parse(x.raw) ?? continue).subject.clone() for x in fake.items(b) if x.folders.contains("f3")]
+    let doubt: u64 = 0
+    let unknown: u64 = 0
+    let bare: u64 = 0
+    for n in s.notices(99)? {
+        if n.action == "sent-unknown" { unknown += 1 }
+        if n.action == "sent-no-copy" { bare += 1 }
+    }
+    for n in 0..count {
+        let name: str = "mail $n"
+        let times: u64 = count_of(there, name)
+        let kept: u64 = count_of(copies, name)
+        if times > 1 { return "$name was sent $times times" }
+        if kept > 1 { return "$name has $kept copies" }
+        if times == 0 && kept > 0 { return "$name was not sent, and has a copy" }
+        let draft: bool = back.contains(name)
+        if times == 0 && !draft { return "$name was not sent, and nobody was told" }
+        if times == 1 && draft { doubt += 1 }
+        if times == 1 && !draft && kept == 0 {
+            if bare == 0 { return "$name has no copy, and nobody was told" }
+            bare -= 1
+        }
+    }
+    if doubt > unknown { return "$doubt were sent and came back, and only $unknown were told about" }
+    if s.posts_count(a_of(mut s)?)? > 0 { return "something is still on its way" }
+    if fake.post_odd(b).len() > 0 { return "the server was told something that is not allowed: ${fake.post_odd(b)[0]}" }
+    ""
+}
+
+priv fn count_of(list: Vec<str>, name: str) -> u64 {
+    let n: u64 = 0
+    for x in list { if x == name { n += 1 } }
+    n
+}
+
+priv fn a_of(mut s: store.Store) -> i64 needs { std.sys.Fs } fails { store.Error } { s.servers()?[0].account }
+
+test "whatever goes wrong, and whenever the program dies, each message is sent once over SMTP, or the owner hears that nobody knows" (seed: u64) {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(seed, { b, url, out =>
+            try {
+                let r: std.rand.Rng = std.rand.seeded(seed)
+                let a: i64 = 0
+                {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    a = able(mut s, b, url, out)?
+                }
+                fake.go_wrong(b, 20)
+                fake.post_goes_wrong(b, 25)
+                fake.post_copies(b, r.below(2) == 0)
+                if r.below(3) == 0 { fake.post_without(b, ["PIPELINING"]) }
+                for n in 0..4 {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let _ = post(mut s, a, n)?
+                    let _ = work_on(mut s, a, url, out, r.below(16), r.below(2) == 0)?
+                }
+                fake.go_wrong(b, 0)
+                fake.post_goes_wrong(b, 0)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let end: End = work_on(mut s, a, url, out, 400)?
+                let wrong: str = check_sent(mut s, b, 4)?
+                if wrong.len() > 0 || end != .Idle { dbg((seed, end, wrong.clone())) }
+                wrong.len() == 0 && end == .Idle
+            }
+        })
+    } }
+}
+
+test "a server for sending that hangs up after any byte gets each message at most once" (seed: u64) {
+    // What it says for one message is less than 400 bytes long. All places are taken with `--seeds 400`.
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(seed, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                fake.post_copies(b, seed % 2 == 0)
+                fake.post_cut_after(b, 1 + seed * 37 % 400)
+                let _ = post(mut s, a, 0)?
+                let end: End = work_on(mut s, a, url, out, 100)?
+                let wrong: str = check_sent(mut s, b, 1)?
+                if wrong.len() > 0 { dbg((seed, wrong.clone())) }
+                end == .Idle && wrong.len() == 0
+            }
+        })
+    } }
+}
+
+test "a message is sent over SMTP as it was written, to everybody it is for, and there is one copy of it" {
+    for copies in [false, true] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                fake.post_copies(b, copies)
+                let l: store.Leaving = post(mut s, a, 1, NOW + 10)?
+                let _ = work_on(mut s, a, url, out, 10)?
+                let early: u64 = fake.post_calls(b)
+                let _ = s.undo(l.undo)?
+                let back: bool = s.drafts()?.len() == 1 && s.posts_count(a)? == 0
+                let _ = post(mut s, a, 2)?
+                let end: End = work_on(mut s, a, url, out, 60)?
+                let all: Vec<fake.Sending> = fake.sent(b)
+                early == 0 && back && end == .Idle && all.len() == 1 && all[0].from == "alice@example.test" && all[0].to == ["bo@example.test", "hidden@example.test"]
+                    && std.text.from_utf8_lossy(all[0].raw).ends_with("Mail number 2.\r\n") && kept(b) == ["f3 $$seen"] && fake.items(b)[0].raw == all[0].raw
+                    && s.notices(9)?.len() == 0 && fake.post_odd(b).len() == 0 && fake.post_asked(b) == ["EHLO", "AUTH", "MAIL", "RCPT", "RCPT", "DATA", "QUIT"]
+                    && s.servers()?[0].problem == ""
+            }
+        })
+    } } }
+}
+
+/// What came of one message: how many times it was sent, how many drafts there are, how many wait, what the owner was told,
+/// and the problem of the account.
+@derive(Eq, Show)
+priv struct Outcome { sent: u64, drafts: u64, waits: i64, told: str, problem: str }
+
+priv fn came_to(sent: u64, drafts: u64, waits: i64, told: str, problem: str) -> Outcome { Outcome { sent, drafts, waits, told: told.clone(), problem: problem.clone() } }
+
+/// What comes of one message to a server that says this at that step.
+priv fn answered_with(b: std.sync.Mutex<fake.Box>, url: str, out: str, said: Vec<(str, str)>, limits: net.Limits = SHORT) -> Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let s: store.Store = store.Store.open("/mail.db")?
+    defer s.close()
+    let a: i64 = able(mut s, b, url, out)?
+    for x in said { fake.says(b, x.0, x.1) }
+    let _ = post(mut s, a, 1)?
+    // The clock stands still, so what waits for a better time is tried once.
+    let _ = work_on(mut s, a, url, out, 60, false, Pace { retry_ms: 60_000, look_ms: 0, grace: 0 }, limits)?
+    let all: Vec<store.Notice> = s.notices(9)?
+    Outcome { sent: fake.sent(b).len(), drafts: s.drafts()?.len(), waits: s.posts_count(a)?, told: if all.len() > 0 { "${all[0].action}: ${all[0].why}" } else { "" }, problem: s.servers()?[0].problem.clone() }
+}
+
+priv const BO: str = "rcpt bo@example.test"
+priv const HIDDEN: str = "rcpt hidden@example.test"
+
+test "what a server answers at each step decides whether a message waits, comes back or was sent" {
+    let later: str = "the server does not send more mail from this account now, so what waits is tried again every few minutes. It says: "
+    let away: str = "nothing can be sent now: "
+    let cases: Vec<(Vec<(str, str)>, Outcome)> = [
+        ([("open", "554 5.3.2 go away")], came_to(0, 0, 1, "", "${away}the server does not take mail from here now. It says: 554 5.3.2 go away")),
+        ([("open", "421 4.3.2 busy")], came_to(0, 0, 1, "", "${away}the server does not take mail from here now. It says: 421 4.3.2 busy")),
+        ([("open", "drop")], came_to(0, 0, 1, "", "${away}the connection to the server was lost")),
+        ([("auth", "535 5.7.8 no")], came_to(0, 0, 1, "", "${away}the server for sending did not accept the name or the password")),
+        ([("auth", "454 4.7.0 wait")], came_to(0, 0, 1, "", "${away}the server for sending does not let us in now. It says: 454 4.7.0 wait")),
+        ([("mail", "451 4.3.0 wait")], came_to(0, 0, 1, "", "${later}451 4.3.0 wait")),
+        ([("mail", "550 5.7.1 not you")], came_to(0, 1, 0, "send-draft: the server did not take it: 550 5.7.1 not you", "")),
+        ([(BO, "550 5.1.1 nobody")], came_to(1, 0, 0, "sent-partly: the server did not take it for bo@example.test: 550 5.1.1 nobody", "")),
+        ([(BO, "450 4.2.1 wait")], came_to(1, 0, 0, "sent-partly: the server did not take it for bo@example.test: 450 4.2.1 wait", "")),
+        ([(BO, "550 5.1.1 nobody"), (HIDDEN, "550 no")], came_to(0, 1, 0, "send-draft: the server did not take it for bo@example.test, hidden@example.test: 550 5.1.1 nobody", "")),
+        ([(BO, "450 4.2.1 wait"), (HIDDEN, "452 full")], came_to(0, 0, 1, "", "${later}450 4.2.1 wait")),
+        ([(BO, "450 4.2.1 wait"), (HIDDEN, "550 no")], came_to(0, 1, 0, "send-draft: the server did not take it for bo@example.test, hidden@example.test: 450 4.2.1 wait", "")),
+        ([("data", "451 4.3.0 wait")], came_to(0, 0, 1, "", "${later}451 4.3.0 wait")),
+        ([("data", "554 5.6.0 no")], came_to(0, 1, 0, "send-draft: the server did not take it: 554 5.6.0 no", "")),
+        ([("text", "drop")], came_to(0, 0, 1, "", "")),
+        ([("end", "452 4.3.1 full")], came_to(0, 0, 1, "", "${later}452 4.3.1 full")),
+        ([("end", "554 5.6.0 spam")], came_to(0, 1, 0, "send-draft: the server did not take it: 554 5.6.0 spam", "")),
+        // It has all of it, and nobody knows what it did.
+        ([("end", "lose")], came_to(1, 1, 0, "sent-unknown: $UNKNOWN", "")),
+        ([("end", "421 sent")], came_to(1, 1, 0, "sent-unknown: $UNKNOWN", "")),
+        ([("end", "drop")], came_to(0, 1, 0, "sent-unknown: $UNKNOWN", "")),
+    ]
+    for (said, wanted) in cases {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_both(1, { b, url, out =>
+                try {
+                    let got: Outcome = answered_with(b, url, out, said)?
+                    if got != wanted { dbg((said[0].0.clone(), said[0].1.clone(), got.clone())) }
+                    got == wanted
+                }
+            })
+        } }
+    }
+}
+
+test "a server for sending that never answers, or never stops, does not get the message twice" {
+    // At the end it can have been sent, and before that it certainly was not.
+    for (step, unknown) in [("open", false), ("ehlo", false), ("auth", false), ("mail", false), (BO, false), ("data", false), ("end", true)] {
+        for how in ["silent", "ramble"] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_both(1, { b, url, out =>
+                try {
+                    let o: Outcome = answered_with(b, url, out, [(step.clone(), how.clone())], HASTY)?
+                    if unknown { return .Ok(o.sent == 0 && o.drafts == 1 && o.waits == 0 && o.told == "sent-unknown: $UNKNOWN") }
+                    fake.says(b, step, "")
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    // When there is time again, it is sent.
+                    s.wake_posts(a_of(mut s)?, NOW, NOW)?
+                    let end: End = work_on(mut s, a_of(mut s)?, url, out, 60)?
+                    o.sent == 0 && o.drafts == 0 && o.waits == 1 && end == .Idle && subjects(b) == ["mail 1"]
+                }
+            })
+        } } }
+    }
+}
+
+test "when the answer is lost, a copy in sent mail tells that the message was sent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                fake.post_copies(b, true)
+                // The owner hears about the one who was refused also then.
+                let r: Outcome = answered_with(b, url, out, [("end", "lose"), (BO, "550 5.1.1 nobody")])?
+                r == came_to(1, 0, 0, "sent-partly: the server did not take it for bo@example.test: 550 5.1.1 nobody", "") && kept(b) == ["f3 $$seen"]
+            }
+        })
+    } }
+}
+
+/// Works until `last` is what comes next, and then dies: before it is done, or, with `done`, before it is saved.
+priv fn dies_at(mut s: store.Store, a: i64, url: str, out: str, done: bool, last: Handover -> bool) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+    let .Some(l) = move made else { return false }
+    defer l.close()
+    l.send_through(Outlet { url: out.clone(), user: "alice", password: "battery staple" })
+    let p: Progress = Progress.new(a, QUICK)
+    for _ in 0..60 {
+        let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+        if job is .Post { e } && last(e) {
+            if done { let _ = l.perform(job) }
+            return true
+        }
+        let (did, told): (Done, Told) = l.perform(job)
+        let _ = p.apply(mut s, did, told, std.sys.Clock.now(), NOW)?
+    }
+    false
+}
+
+test "a program that dies around the end of a message never says it again" {
+    // Before it is said, after it, and after it with a server that makes the copy.
+    for (said, copies, drafts) in [(false, false, 1u64), (true, false, 1), (true, true, 0)] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_both(1, { b, url, out =>
+                try {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let a: i64 = able(mut s, b, url, out)?
+                    fake.post_copies(b, copies)
+                    let l: store.Leaving = post(mut s, a, 1)?
+                    let died: bool = dies_at(mut s, a, url, out, said, { e => e is .Finish { .. } })?
+                    // From here on it can have been sent, so it cannot be taken back.
+                    let back: Result<Vec<i64>, store.Error> = try s.undo(l.undo)
+                    let end: End = work_on(mut s, a, url, out, 60)?
+                    let all: Vec<store.Notice> = s.notices(9)?
+                    died && back is .Err(_) && end == .Idle && fake.sent(b).len() == (if said { 1 } else { 0 }) && s.drafts()?.len() == drafts && all.len() == drafts
+                        && (drafts == 0 || all[0].action == "sent-unknown") && fake.post_calls(b) == 1
+                }
+            })
+        } }
+    }
+}
+
+test "a program that dies before the end of a message sends it the next time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let _ = post(mut s, a, 1)?
+                let died: bool = dies_at(mut s, a, url, out, true, { e => e is .Offer { .. } })?
+                let none: bool = fake.sent(b).len() == 0
+                let end: End = work_on(mut s, a, url, out, 60)?
+                died && none && end == .Idle && subjects(b) == ["mail 1"] && s.notices(9)?.len() == 0 && s.drafts()?.len() == 0 && fake.post_calls(b) == 2
+            }
+        })
+    } }
+}
+
+test "a message can be taken back until its end is said, and then the end is not said" {
+    for back in [true, false] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let sending: store.Leaving = post(mut s, a, 1)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                l.send_through(Outlet { url: out.clone(), user: "alice", password: "battery staple" })
+                let p: Progress = Progress.new(a, QUICK)
+                let offered: bool = false
+                for _ in 0..60 {
+                    let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                    if p.is_idle() { break }
+                    let (did, told): (Done, Told) = l.perform(job)
+                    let now: bool = did is .Posted { p: .Offered }
+                    let _ = p.apply(mut s, did, told, std.sys.Clock.now(), NOW)?
+                    if now {
+                        offered = true
+                        // The other way that it can be stopped is that nothing may be sent any more.
+                        if back { let _ = s.undo(sending.undo)? } else { s.set_read_only(a, true)? }
+                    }
+                }
+                offered && fake.sent(b).len() == 0 && s.drafts()?.len() == 1 && s.posts_count(a)? == 0 && s.notices(9)?.len() == (if back { 0 } else { 1 })
+            }
+        })
+    } } }
+}
+
+/// Gives what the server has said the time to get here. Nothing that the test can see says when it has.
+priv fn arrive() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(30)) }
+
+test "a server that hangs up while it waits for the end has not got the message" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                l.send_through(Outlet { url: out.clone(), user: "alice", password: "battery staple" })
+                l.book.read_only = false
+                let raw: Vec<u8> = std.bytes.of_str("Subject: x\r\n\r\nHello.\r\n")
+                // It says so in the middle of the text, and we do not hear it before we want to end it.
+                fake.says(b, "text", "421 4.3.2 going down")
+                let (one, _): (Done, Told) = l.perform(.Post { e: .Offer { key: "k", raw: raw.clone(), sender: "alice@example.test", to: ["bo@example.test"] } })
+                arrive()
+                let (two, _): (Done, Told) = l.perform(.Post { e: .Finish { key: "k" } })
+                // Nor is the end said on a connection for another message, or on none.
+                fake.says(b, "text", "")
+                let (three, _): (Done, Told) = l.perform(.Post { e: .Offer { key: "k", raw: raw.clone(), sender: "alice@example.test", to: ["bo@example.test"] } })
+                let (four, _): (Done, Told) = l.perform(.Post { e: .Finish { key: "other" } })
+                let (five, _): (Done, Told) = l.perform(.Post { e: .Finish { key: "k" } })
+                // It is not kept while something else is done either.
+                let _ = l.perform(.Post { e: .Offer { key: "k", raw: raw.clone(), sender: "alice@example.test", to: ["bo@example.test"] } })
+                let _ = l.perform(.Post { e: .Look { key: "k", folder: "f3" } })
+                let (six, _): (Done, Told) = l.perform(.Post { e: .Finish { key: "k" } })
+                six is .Posted { p: .NotBegun } && (one is .Posted { p: .Offered } | .Posted { p: .PutOff }) && (two is .Posted { p: .PutOff } | .Posted { p: .NotBegun }) && three is .Posted { p: .Offered }
+                    && four is .Posted { p: .NotBegun } && five is .Posted { p: .NotBegun } && fake.sent(b).len() == 0
+            }
+        })
+    } }
+}
+
+test "an account that is read-only never connects to send" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let _ = post(mut s, a, 1)?
+                s.set_read_only(a, true)?
+                let end: End = work_on(mut s, a, url, out, 60)?
+                let all: Vec<store.Notice> = s.notices(9)?
+                let back: bool = end == .Idle && s.drafts()?.len() == 1 && all.len() == 1 && all[0].why == CLOSED
+                // Also when whoever asks for it has forgotten that.
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                l.send_through(Outlet { url: out.clone(), user: "alice", password: "battery staple" })
+                let _ = l.perform(.SignIn { read_only: true })
+                let (done, _): (Done, Told) = l.perform(.Post { e: .Offer { key: "k", raw: std.bytes.of_str("Subject: x\r\n\r\nHello.\r\n"), sender: "alice@example.test", to: ["bo@example.test"] } })
+                back && done is .Posted { p: .Away { why, .. } } && why == net.Error.ReadOnly.text() && fake.post_calls(b) == 0 && fake.sent(b).len() == 0
+            }
+        })
+    } }
+}
+
+test "a copy is put in sent mail once, also when the program dies in between" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let _ = post(mut s, a, 1)?
+                let died: bool = dies_at(mut s, a, url, out, true, { e => e is .File { .. } })?
+                let one: bool = kept(b) == ["f3 $$seen"]
+                // Many that are newer are not in the way, and neither is one with almost the same name.
+                for n in 0..150 { let _ = fake.add(b, std.bytes.of_str("Subject: other $n\r\nMessage-ID: <k1${n}@example.test>\r\n\r\nNo.\r\n"), 3000, "f3") }
+                let end: End = work_on(mut s, a, url, out, 90)?
+                died && one && end == .Idle && fake.items(b).len() == 151 && fake.sent(b).len() == 1 && s.notices(9)?.len() == 0
+            }
+        })
+    } }
+}
+
+test "a copy that cannot be made is told about, and the message was sent all the same" {
+    // What the server may do another time is asked for more than once, and the rest is not.
+    for (bad, why, times) in [("append", "did not put the copy", MOST_POSTS), ("append-drop", "connection", MOST_POSTS), ("append-bad", "did not put the copy", 1u64), ("no-append", "did not put the copy", MOST_POSTS), ("none", NO_SENT, 0)] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_both(1, { b, url, out =>
+                try {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let a: i64 = 0
+                    if bad == "none" {
+                        a = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                        let _ = work_on(mut s, a, url, out, 100)?
+                        s.set_outlet(a, store.Login { url: out.clone(), user: "alice" })?
+                    } else {
+                        a = able(mut s, b, url, out)?
+                        fake.spoil(b, bad)
+                    }
+                    let _ = post(mut s, a, 1)?
+                    let end: End = work_on(mut s, a, url, out, 90)?
+                    let all: Vec<store.Notice> = s.notices(9)?
+                    let tried: u64 = count_of(fake.asked(b), "APPEND")
+                    if tried != times || end != .Idle || all.len() != 1 || !all[0].why.contains(why) { dbg((bad.clone(), tried, end, [n.why.clone() for n in all])) }
+                    end == .Idle && fake.sent(b).len() == 1 && s.drafts()?.len() == 0 && s.posts_count(a)? == 0 && all.len() == 1 && all[0].action == "sent-no-copy" && all[0].why.contains(why) && kept(b).len() == 0 && tried == times
+                }
+            })
+        } }
+    }
+}
+
+test "a copy that the server does not take now is made the next time, and nobody has to hear about it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                fake.spoil(b, "append-once")
+                let _ = post(mut s, a, 1)?
+                let end: End = work_on(mut s, a, url, out, 90)?
+                end == .Idle && fake.sent(b).len() == 1 && kept(b) == ["f3 $$seen"] && s.notices(9)?.len() == 0 && s.posts_count(a)? == 0
+            }
+        })
+    } }
+}
+
+test "a copy that the server makes late is waited for" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let _ = post(mut s, a, 1)?
+                let first: bool = dies_at(mut s, a, url, out, true, { e => e is .Finish { .. } })?
+                // It is not there the first time, and is put there before the last.
+                let looks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+                let second: bool = dies_at(mut s, a, url, out, false, { e => e is .Look { .. } && looks.fetch_add(1, .Relaxed) == MOST_ASKS - 1 })?
+                let _ = fake.add(b, fake.sent(b)[0].raw, 3000, "f3")
+                let end: End = work_on(mut s, a, url, out, 60)?
+                first && second && end == .Idle && fake.sent(b).len() == 1 && fake.items(b).len() == 1 && s.notices(9)?.len() == 0 && s.drafts()?.len() == 0
+            }
+        })
+    } }
+}
+
+test "a message that a server gives up before its end is sent the next time, and nobody has to hear about it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let _ = post(mut s, a, 1)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                l.send_through(Outlet { url: out.clone(), user: "alice", password: "battery staple" })
+                let p: Progress = Progress.new(a, QUICK)
+                let lost: bool = false
+                for _ in 0..90 {
+                    let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                    if p.is_idle() { break }
+                    // The connection is gone when its end is to be said, for the first time.
+                    if job is .Post { e: .Finish } && !lost {
+                        lost = true
+                        l.drop_postman()
+                    }
+                    let (did, told): (Done, Told) = l.perform(job)
+                    let _ = p.apply(mut s, did, told, std.sys.Clock.now(), NOW)?
+                }
+                lost && subjects(b) == ["mail 1"] && fake.post_calls(b) == 2 && s.notices(9)?.len() == 0 && s.drafts()?.len() == 0 && s.posts_count(a)? == 0
+            }
+        })
+    } }
+}
+
+test "a message whose end could not be said can be taken back until the next try" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let sending: store.Leaving = post(mut s, a, 1)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                l.send_through(Outlet { url: out.clone(), user: "alice", password: "battery staple" })
+                let p: Progress = Progress.new(a, QUICK)
+                let lost: bool = false
+                for _ in 0..60 {
+                    let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                    if p.is_idle() { break }
+                    if job is .Post { e: .Finish } {
+                        lost = true
+                        l.drop_postman()
+                    }
+                    let (did, told): (Done, Told) = l.perform(job)
+                    let _ = p.apply(mut s, did, told, std.sys.Clock.now(), NOW)?
+                    if lost { break }
+                }
+                let waits: bool = s.posts_count(a)? == 1
+                let _ = s.undo(sending.undo)?
+                let end: End = work_on(mut s, a, url, out, 60)?
+                lost && waits && end == .Idle && fake.sent(b).len() == 0 && s.drafts()?.len() == 1 && s.posts_count(a)? == 0
+            }
+        })
+    } }
+}
+
+test "an address that is taken away is not sent from, and the draft is there again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                s.set_sender(a, "sales@example.org", true)?
+                let d: store.Saved = s.new_draft(a, .New, .None, store.Edit { from: .Some("sales@example.org"), to: .Some("bo@example.test"), subject: .Some("mail 0") }, "owner", store.GROWS, NOW)?
+                let raw: Vec<u8> = std.bytes.of_str("Subject: mail 0\r\n\r\nHello.\r\n")
+                let _ = s.send_draft(d.draft, d.version, store.Letter { key: "k0@example.test", sender: "sales@example.org", to: ["bo@example.test"], raw }, "owner", "send-draft", NOW, NOW)?
+                s.set_sender(a, "sales@example.org", false)?
+                let end: End = work_on(mut s, a, url, out, 60)?
+                let all: Vec<store.Notice> = s.notices(9)?
+                end == .Idle && all.len() == 1 && all[0].why.contains("does not send from sales@example.org") && s.drafts()?.len() == 1 && fake.post_calls(b) == 0
+            }
+        })
+    } }
+}
+
+test "a server for sending that cannot be used does not keep new mail away, and is not asked once for each message" {
+    for way in ["password", "no server", "no password"] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_both(1, { b, url, out =>
+                try {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let at: str = if way == "no server" { "smtp://127.0.0.1:1" } else { out.clone() }
+                    let a: i64 = able(mut s, b, url, at)?
+                    if way == "password" { fake.says(b, "auth", "535 5.7.8 no") }
+                    for n in 1..4u64 { let _ = post(mut s, a, n)? }
+                    let _ = fake.add(b, letter(7), 907, "f0")
+                    let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+                    let .Some(l) = move made else { return .Ok(false) }
+                    defer l.close()
+                    l.send_through(Outlet { url: at.clone(), user: "alice", password: "battery staple", why: if way == "no password" { "it is not here" } else { "" } })
+                    let p: Progress = Progress.new(a, Pace { retry_ms: 60_000, look_ms: 0 })
+                    let tries: u64 = 0
+                    for _ in 0..60 {
+                        let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                        if job is .Wait { .. } { break }
+                        if job is .Post { .. } { tries += 1 }
+                        let (did, told): (Done, Told) = l.perform(job)
+                        let _ = p.apply(mut s, did, told, std.sys.Clock.now(), NOW)?
+                    }
+                    tries == 1 && s.count()? == 1 && s.posts_count(a)? == 3 && s.servers()?[0].problem.starts_with("nothing can be sent now: ") && s.next_due(a, NOW)? is .Some(due) && due >= NOW + (if way == "no server" { 60 } else { 300 })
+                }
+            })
+        } }
+    }
+}
+
+test "what the server cannot take is said before it is asked, and the draft is there again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let d: store.Saved = s.new_draft(a, .New, .None, store.Edit { to: .Some("bo@example.test"), subject: .Some("mail 0") }, "owner", store.GROWS, NOW)?
+                let raw: Vec<u8> = std.bytes.of_str("Subject: mail 0\r\n\r\n${"0123456789\r\n".repeat(10_000)}")
+                let _ = s.send_draft(d.draft, d.version, store.Letter { key: "k0@example.test", sender: "alice@example.test", to: ["bo@example.test"], raw }, "owner", "send-draft", NOW, NOW)?
+                let end: End = work_on(mut s, a, url, out, 60)?
+                let all: Vec<store.Notice> = s.notices(9)?
+                end == .Idle && all.len() == 1 && all[0].why == smtp.Refusal.TooLarge.text() && s.drafts()?.len() == 1 && !fake.post_asked(b).contains("MAIL")
+            }
+        })
+    } }
+}
+
+test "a slow server for sending gets the message once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                fake.post_slow(b, true)
+                fake.post_without(b, ["PIPELINING", "PLAIN"])
+                let _ = post(mut s, a, 1)?
+                work_on(mut s, a, url, out, 60)? == .Idle && subjects(b) == ["mail 1"] && kept(b) == ["f3 $$seen"] && s.notices(9)?.len() == 0
+            }
+        })
+    } }
+}

@@ -12,7 +12,7 @@ priv const BOTH: [Transport; 2] = [.Socket, .Loopback]
 priv const ACCOUNTS: [(Transport, bool); 3] = [(.Socket, false), (.Loopback, false), (.Socket, true)]
 
 /// Where a test keeps its files, and the address of its mail server.
-struct World { dir: str, url: str }
+struct World { dir: str, url: str, post: str = "" }
 fn World.config(w: World) -> Config { Config { store: "${w.dir}/mail.db", vault: vault.Vault.at("${w.dir}/passwords", "${w.dir}/config/key"), pace: PACE, limits: LIMITS } }
 
 
@@ -36,6 +36,9 @@ priv fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World
     let made: Option<fake.Server> = try fake.Server.open()
     let .Some(server) = move made else { fail .Failed { why: "no server" } }
     let w: World = World { dir: dir.clone(), url: if lines_only { server.url().replace("http://", "imap://") } else { server.url() } }
+    let second: Option<fake.Server> = try fake.Server.open()
+    let .Some(outlet) = move second else { fail .Failed { why: "no server for sending" } }
+    if lines_only { w.post = outlet.url().replace("http://", "smtp://") }
     let b: std.sync.Mutex<fake.Box> = fake.mail_box(1)
     fake.tell(b, true)
     for n in 0..mail { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
@@ -49,6 +52,7 @@ priv fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World
     let ended: Result<(), actions.Refusal> = .Ok(())
     scope {
         let post: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { if lines_only { server.run_lines(over, { q => fake.speak(b, q) }) } else { server.run(over, { q => fake.reply(b, w.url, q) }) } }
+        let out: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { outlet.run_lines(over, { q => fake.deliver(b, q) }) }
         let t: std.tasks.Task<Result<bool, actions.Refusal>, std.tasks.NoError> = fork {
             while state.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
             let done: Result<bool, actions.Refusal> = guest(w, b, lines, work)
@@ -60,6 +64,7 @@ priv fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World
         r = std.tasks.Task.join_ok(move t)
         over.store(true, .Release)
         let _ = std.tasks.Task.join_ok(move post)
+        let _ = std.tasks.Task.join_ok(move out)
     }
     let gone: u64 = fake.sent(b).len()
     let _ = std.sync.Mutex.into_inner(move b)
@@ -539,6 +544,53 @@ test "a program that closes sends what was waiting, but not what was taken back"
             }
         }, 2)?
     } }
+}
+
+test "an account on an IMAP server reads on while it cannot send, and sends when its other password is there" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, .Socket, 2, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 && h.messages == 2 })?
+                let early: Result<store.Leaving, actions.Refusal> = try post_one(mut c, a, 1)
+                let _ = c.run(.SetSending { account: a, url: w.post.clone(), user: "alice" })?
+                let _ = post_one(mut c, a, 2)?
+                let said: bool = until(mut c, a, { h => h.problem.contains("nothing can be sent now") })?
+                // The other half of the account goes on, with a new letter.
+                let _ = fake.add(b, letter(50), 3000, "f0")
+                let reads: bool = until(mut c, a, { h => h.messages == 3 })?
+                let none: bool = fake.sent(b).len() == 0 && health(mut c, a)?.outbox == 1
+                let saved: Option<()> = try w.config().vault.save(vault.Owner.for_sending("work", w.post, "alice"), "battery staple")
+                let _ = c.run(.Sync { account: .Some(a) })?
+                let sent: bool = until(mut c, a, { h => h.outbox == 0 && h.problem.len() == 0 && h.messages == 4 })?
+                up && early is .Err(_) && said && reads && none && saved is .Some(_) && sent
+            }
+        }, 1, true)?
+    }
+}
+
+test "a program that closes sends what was waiting from an account on an IMAP server" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let _ = try w.config().vault.save(vault.Owner.for_sending("work", w.post, "alice"), "battery staple")
+                let _ = c.run(.SetSending { account: a, url: w.post.clone(), user: "alice" })?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                let _ = post_one(mut c, a, 1)?
+                let l: store.Leaving = post_one(mut c, a, 2)?
+                let _ = c.run(.Undo { change: .Some(l.undo) })?
+                let _ = post_one(mut c, a, 3)?
+                up && fake.sent(b).len() == 0 && health(mut c, a)?.outbox == 2
+            }
+        }, 2, true)?
+    }
 }
 
 test "a program that closes does not wait for a message that the server takes later" {

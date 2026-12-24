@@ -97,6 +97,96 @@ test "an account is added, synced and removed, and its password is nowhere to be
     for mail in [false, true] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } { assert with_server(mail) } } }
 }
 
+priv const OTHER: str = "battery-staple-3c7"
+
+/// Adds the account, with its address for sending at once or `later`, and sends from it. Says what was wrong, or nothing.
+priv fn add_and_send(later: bool, b: std.sync.Mutex<fake.Box>, url: str, out: str) -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } {
+    let v: vault.Vault = places().vault()
+    let both: Vec<str> = ["account", "add", "work", url.clone(), "alice@example.test", "--send-url", out.clone(), "--send-user", "alice"]
+    // Nothing is kept of an account that cannot sign in to send.
+    fake.says(b, "auth", "535 5.7.8 no")
+    let wrong: str = say_with("$PASSWORD\n$OTHER\n", both)
+    if !wrong.contains("the server for sending did not accept the name or the password") || v.has("work") || say(["accounts"]).contains("work") { return "signing in: $wrong" }
+    fake.says(b, "auth", "")
+    let one: str = say_with("$PASSWORD\n", both)
+    if !one.contains("no password for sending was given") { return "one password: $one" }
+    if later {
+        let plainly: str = say_with("$PASSWORD\n", ["account", "add", "work", url.clone(), "alice@example.test"])
+        if !say(["status"]).contains("cannot send yet") { return "adding: $plainly" }
+    } else {
+        let added: str = say_with("$PASSWORD\n$OTHER\n", both)
+        if !say(["status"]).contains("sends through $out") { return "adding: $added" }
+    }
+    let id: str = number(say(["accounts", "--json"]), "account")
+    if later {
+        for (to, why) in [(url.clone(), "must begin with smtps:// or smtp://"), ("smtp://127.0.0.1:1", "cannot connect"), ("nonsense", "must begin with")] {
+            let bad: str = say_with("$OTHER\n", ["account", "sending", id.clone(), to.clone()])
+            if !bad.contains(why) || say(["status"]).contains("sends through") { return "a wrong address: $bad" }
+        }
+        let _ = say(["account", "read-only", id.clone(), "on"])
+        let calls: u64 = fake.post_calls(b)
+        let closed: str = say_with("$OTHER\n", ["account", "sending", id.clone(), out.clone()])
+        if !closed.contains("read-only") || fake.post_calls(b) != calls { return "read-only: $closed" }
+        let _ = say(["account", "read-only", id.clone(), "off"])
+        let set: str = say_with("$OTHER\n", ["account", "sending", id.clone(), out.clone(), "--user", "alice"])
+        if !say(["status"]).contains("sends through $out") { return "sending: $set" }
+    }
+    let from: str = say(["account", "from", id.clone(), "sales@example.org"])
+    if !say(["status"]).contains("also from sales@example.org") { return "from: $from" }
+    let _ = say_with("", ["sync"])
+    let written: str = say(["write", "--json", "--account", id.clone(), "--from", "sales@example.org", "--to", "bo@example.test", "--subject", "Plan", "--body", "Hello"])
+    // The time is the real one here, because the message leaves when its ten seconds are over.
+    let sent: str = say_at(["send", number(written, "draft")], sync.wall_seconds() - 60)
+    let synced: str = say_with("", ["sync"])
+    let all: Vec<fake.Sending> = fake.sent(b)
+    if all.len() != 1 || all[0].from != "sales@example.org" || fake.items(b).len() != 1 { return "sending it: $written $sent $synced ${say(["status"])}" }
+    if leaked("/") ?? true { return "a password is in a file" }
+    let off: str = say(["account", "from", id.clone(), "sales@example.org", "--off"])
+    if say(["status"]).contains("also from") { return "taking it away: $off" }
+    let _ = say_with("", ["account", "remove", id.clone()])
+    let gone: Result<str, vault.Error> = try v.read(vault.Owner.for_sending("work", out, "alice"))
+    if !(gone is .Err(.Missing(_))) { return "a password is left" }
+    for o in [wrong, one, from, written, sent, synced, off] { if o.contains(PASSWORD) || o.contains(OTHER) || o.starts_with("usage") { return "said: $o" } }
+    ""
+}
+
+/// Runs a server for reading and one for sending, which have the same mail, and uses them.
+priv fn with_two(later: bool) -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks } {
+    let (one, two): (Option<fake.Server>, Option<fake.Server>) = (try fake.Server.open(), try fake.Server.open())
+    let (.Some(reads), .Some(sends)) = (move one, move two) else { return "no server" }
+    let b: std.sync.Mutex<fake.Box> = fake.mail_box(1)
+    let _ = fake.make_place(b, "Sent", "sent")
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let r: str = ""
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { reads.run_lines(stop, { q => fake.speak(b, q) }) }
+        let u: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { sends.run_lines(stop, { q => fake.deliver(b, q) }) }
+        r = add_and_send(later, b, reads.url().replace("http://", "imap://"), sends.url().replace("http://", "smtp://"))
+        stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move t)
+        let _ = std.tasks.Task.join_ok(move u)
+    }
+    let _ = std.sync.Mutex.into_inner(move b)
+    r
+}
+
+test "an account on an IMAP server is told where it sends, when it is added or later, and then it sends" {
+    for later in [false, true] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        let r: str = with_two(later)
+        if r.len() > 0 { dbg(r.clone()) }
+        assert r == ""
+    } } }
+}
+
+test "an account on a JMAP server, or one that is read-only, takes no address for sending" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        for (args, why) in [("http://127.0.0.1:1 alice --send-url smtps://mail.example.test", "needs no other address"), ("imap://127.0.0.1:1 alice --read-only --send-url smtps://mail.example.test", "sends nothing"), ("imap://127.0.0.1:1 alice --send-url https://mail.example.test", "must begin with smtps:// or smtp://")] {
+            let said: str = say_with("$PASSWORD\n$OTHER\n", "account add work $args".split(" "))
+            assert said.contains(why) && !said.contains(PASSWORD) && !said.contains(OTHER)
+        }
+    } }
+}
+
 test "a password is one line of text, and is never part of what is refused" {
     provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
         for typed in ["", "\n", "$PASSWORD\nmore", "$PASSWORD${"x".repeat(vault.MAX_PASSWORD)}"] {
@@ -105,7 +195,7 @@ test "a password is one line of text, and is never part of what is refused" {
         }
         // Not to another computer without encryption, and not when nobody answers. A name counts as another computer.
         let far: str = if std.os.target() is .Linux | .Windows { "cannot connect" } else { "only be kept for a server on this computer" }
-        for (url, why) in [("http://mail.example.test", "must begin with https://"), ("imap://mail.example.test", "or imaps://"), ("mail.example.test", "or imaps://"), ("imap://127.0.0.1:1", "cannot connect"), ("https://localhost:1", far), ("http://127.0.0.1:1", "cannot connect")] {
+        for (url, why) in [("http://mail.example.test", "must begin with https://"), ("imap://mail.example.test", "imaps://"), ("mail.example.test", "or imaps://"), ("smtps://127.0.0.1:1", "refused: "), ("imap://127.0.0.1:1", "cannot connect"), ("https://localhost:1", far), ("http://127.0.0.1:1", "cannot connect")] {
             let said: str = say_with("$PASSWORD\n", ["account", "add", "work", url.clone(), "alice"])
             assert said.contains(why) && !said.contains(PASSWORD)
         }
