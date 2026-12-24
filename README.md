@@ -249,9 +249,12 @@ Afterwards every message, folder, mark and label was the same on both sides, byt
 the daemon was killed 120 times in a row while both sides made changes, in 28 runs out of 28 with the newest code. Two
 faults that this test finds in fewer than one run in ten were corrected before that. Adding files uses more memory: the daemon used 570 MB while it took a message of 60 MB.
 
-Not measured: a server on another computer, a slow or bad connection, the speed of TLS, other mail servers, a mailbox
-with more than 10,000 messages, a daemon that runs for days, a power cut, macOS, and how long it takes to draw
-anything on a screen. More in [the decision about sync](docs/adr/0002-sync-and-daemon.md).
+A real account on another computer, over TLS and JMAP, from the laptop on 2026-12-24: 3,042 messages in 18 folders, 256 MB,
+were here after 3 minutes and 15 seconds. It took 7 and a half minutes before several messages were fetched at the same
+time. That server needs about 0.1 seconds to find each message, and takes four requests at a time.
+
+Not measured: a slow or bad connection, a real account over IMAP, a mailbox on a server with more than 10,000 messages,
+a daemon that runs for days, a power cut and macOS. More in [the decision about sync](docs/adr/0002-sync-and-daemon.md).
 
 ## What is here
 
