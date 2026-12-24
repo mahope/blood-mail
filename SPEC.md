@@ -30,6 +30,7 @@ These three are built first and polished most. There is one inbox for all accoun
 ### Not in version 1
 
 Calendar, chat, shared team inboxes, end-to-end encryption (PGP, S/MIME), a phone app, and a hosted service.
+The last two come later, as phase 8.
 Shared OAuth credentials: each user registers their own client id with Google or Microsoft.
 
 ## Architecture
@@ -261,7 +262,10 @@ Each phase ends with something the owner can use.
    an account that is closed for sending.
 5. **Gmail and Microsoft 365**, one account at a time.
 6. **Built-in AI.** Groups that learn, ask your mail, summaries, drafts in your style, plain-language filters.
-7. **macOS**, and a review of phones.
+7. **macOS**.
+8. **Android**, and a server that keeps the accounts the same on all devices. Research and a specification of their own
+   come first. They have to settle three things: how much of Blood runs on Android, what the server may know (it must not
+   be able to read passwords or mail), and that you can run it yourself. The mail itself still comes from the mail server.
 
 Our own review of TLS had to be finished before phase 3, and is. Each new version of Blood needs a look at what changed there.
 
@@ -312,7 +316,3 @@ it is built, and is then described where it belongs.
    SQLite engine in Blood's own library.
 4. **Google and Microsoft rules** can block an account whatever we build.
 5. **Windows builds** need a linking step on Windows today.
-
-## Open question
-
-The product's name.
