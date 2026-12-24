@@ -10,7 +10,7 @@ a project of its own, and is not made by those who make Blood.
 > This is an early experiment, and Blood is still pre-alpha. We have reviewed its TLS client and cryptography
 > ourselves. There has been no independent audit. Do not connect an account you care about.
 
-The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP server, groups mail
+The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP or IMAP server, groups mail
 in threads, searches it, writes it as Markdown, and can archive, move, label, mark and undo. There is a command line, a
 daemon that does the syncing, and an app that reads, searches, archives, copies, writes and sends, and syncs while it is
 open. On Linux and Windows it can use a server on another computer, over TLS. On a Mac it only takes a password for a
@@ -134,6 +134,7 @@ There is a real mail server to try it on, in a container, with two invented acco
 eval "$(dev/server/server.sh start | grep '^MAIL_TEST_')"       # its address, and the file with its passwords
 build/mail daemon                                               # in another terminal; Ctrl-C stops it
 build/mail account add work "$MAIL_TEST_URL" alice@example.test # asks for the password, and signs in once
+                                         # an address with imaps:// is for a server that speaks IMAP
 build/mail sync                                                 # waits until everything is the same on both sides
 build/mail status
 dev/server/server.sh stop                                       # throws the server and its mail away

@@ -1,7 +1,7 @@
 # Specification
 
 Status: approved by the owner on 2026-12-23. Built so far: the store, reading mail, search, Markdown, the action
-catalog, the command line, JMAP and the daemon (against a test server only), and an app that reads, searches, archives
+catalog, the command line, JMAP, reading and changing mail over IMAP, the daemon (against a test server only), and an app that reads, searches, archives
 and copies through the daemon, and brings its own when there is none. The rest is not, apart from the prototypes in
 `spikes/`.
 

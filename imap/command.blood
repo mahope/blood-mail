@@ -68,6 +68,8 @@ pub enum Item {
 
 pub enum Look {
     All
+    /// All that are not marked with "\Deleted".
+    Kept
     /// This UID and all that came later.
     From { uid: u64 }
     Unseen
@@ -92,19 +94,45 @@ pub enum MoveWay {
 pub fn Session.move_way(s: Session) -> MoveWay { if s.can(.Move) { .Move } else if s.can(.UidPlus) { .CopyAndRemove } else { .CopyAndMark } }
 
 /// A command that is being written. Each piece but the first waits until the server says that it can come.
-priv struct Line { pieces: Vec<Vec<u8>>, now: std.bytes.Bytes, plus: bool, minus: bool }
+/// `wide` when the server reads UTF-8 in quotes (RFC 6855).
+priv struct Line { pieces: Vec<Vec<u8>>, now: std.bytes.Bytes, plus: bool, minus: bool, wide: bool }
 
 priv fn begin(s: Session, words: str) -> Line {
-    let l: Line = Line { pieces: [], now: std.bytes.Bytes.new(), plus: s.can(.LiteralPlus), minus: s.can(.LiteralMinus) }
+    let l: Line = Line { pieces: [], now: std.bytes.Bytes.new(), plus: s.can(.LiteralPlus), minus: s.can(.LiteralMinus), wide: s.agreed(.Utf8) }
     l.now.push_str(tag_of(s.last + 1))
     l.now.push_str(" ")
     l.now.push_str(words)
     l
 }
 
+/// Whether it can go in quotes. Anything else needs a literal.
+priv fn fits_in_quotes(data: [u8], wide: bool) -> bool {
+    let text: Option<str> = if wide { try std.bytes.to_str(data) } else { .None }
+    data.len() <= MAX_NAME && data.all({ c => c >= 32 && c != 127 && (c < 127 || text is .Some(_)) })
+}
+
+/// Whether the name of a folder can be sent without a literal, for a caller that never sends one.
+pub fn Session.on_one_line(s: Session, folder: Name) -> bool { fits_in_quotes(folder.wire, s.agreed(.Utf8)) }
+
+/// Whether `sign_in` with a password can do without a literal.
+pub fn Session.signs_in_on_one_line(s: Session, user: str, password: str) -> bool {
+    s.words.contains("AUTH=PLAIN") || (fits_in_quotes(user, s.agreed(.Utf8)) && fits_in_quotes(password, s.agreed(.Utf8)))
+}
+
+/// Makes room for this much and the end of the line. A line that grows leaves what was in it behind in memory, and it can be
+/// a password.
+priv fn Line.make_room(mut l: Line, more: u64) {
+    let larger: std.bytes.Bytes = std.bytes.Bytes.with_capacity(l.now.len() + more + 16)
+    larger.push_bytes(l.now)
+    l.now.zeroize()
+    l.now = move larger
+}
+
 /// A string as the server reads it back, whatever is in it.
 priv fn put_string(mut l: Line, data: [u8]) fails { Refusal } {
-    if data.len() <= MAX_NAME && data.all({ c => c >= 32 && c < 127 }) {
+    // Each byte can need another one before it.
+    l.make_room(2 * data.len())
+    if fits_in_quotes(data, l.wide) {
         l.now.push_byte('"')
         for c in data {
             if c == '"' || c == '\\' { l.now.push_byte('\\') }
@@ -122,6 +150,7 @@ priv fn put_literal(mut l: Line, data: [u8]) fails { Refusal } {
     let at_once: bool = (l.plus || l.minus) && data.len() <= SMALL
     l.now.push_str("{${data.len()}${if at_once { "+" } else { "" }}}\r\n")
     if !at_once { l.pieces.push(std.bytes.Bytes.into_vec(std.mem.replace(mut l.now, std.bytes.Bytes.new()))) }
+    l.make_room(data.len())
     l.now.push_bytes(data)
 }
 
@@ -185,39 +214,51 @@ priv fn send(mut s: Session, kind: Kind, move line: Line) -> u64 {
 
 /// Signs in, in the best way the server knows. The connection must be encrypted.
 pub fn Session.sign_in(mut s: Session, who: Credentials) -> u64 fails { Refusal } {
-    may(s, .Out)?
     match who {
-        .Password { user, password } => {
-            if user.contains("\0") || password.contains("\0") { fail .BadText }
-            if s.words.contains("AUTH=PLAIN") { return authenticate(mut s, "PLAIN", "\0$user\0$password", "*\r\n") }
-            if s.words.contains("LOGINDISABLED") { fail .NoSignIn }
-            let l: Line = begin(s, "LOGIN ")
-            put_string(mut l, user)?
-            l.now.push_str(" ")
-            put_string(mut l, password)?
-            send(mut s, .SignIn, move l)
-        }
+        .Password { user, password } => s.sign_in_with(user, password)?,
         .Token { user, token } => {
+            may(s, .Out)?
             // The parts are kept apart by a control character.
             let u: [u8] = user
             let t: [u8] = token
             if !u.all({ c => c > 32 && c != 127 }) || !t.all({ c => c > 32 && c < 127 }) { fail .BadText }
             if !s.words.contains("AUTH=XOAUTH2") { fail .NoSignIn }
             // It says why it refuses, and wants an empty line before it gives the answer.
-            authenticate(mut s, "XOAUTH2", "user=$user\u{1}auth=Bearer $token\u{1}\u{1}", "\r\n")
+            let secret: str = "user=$user\u{1}auth=Bearer $token\u{1}\u{1}"
+            defer std.text.zeroize(mut secret)
+            authenticate(mut s, "XOAUTH2", secret, "\r\n")
         }
     }
+}
+
+/// The same with a password, for a caller that does not want another copy of it.
+pub fn Session.sign_in_with(mut s: Session, user: str, password: str) -> u64 fails { Refusal } {
+    may(s, .Out)?
+    if user.contains("\0") || password.contains("\0") { fail .BadText }
+    if s.words.contains("AUTH=PLAIN") {
+        let secret: str = "\0$user\0$password"
+        defer std.text.zeroize(mut secret)
+        return authenticate(mut s, "PLAIN", secret, "*\r\n")
+    }
+    if s.words.contains("LOGINDISABLED") { fail .NoSignIn }
+    let l: Line = begin(s, "LOGIN ")
+    put_string(mut l, user)?
+    l.now.push_str(" ")
+    put_string(mut l, password)?
+    send(mut s, .SignIn, move l)
 }
 
 priv fn authenticate(mut s: Session, how: str, secret: str, more: str) -> u64 {
     let l: Line = begin(s, "AUTHENTICATE $how")
     let coded: str = std.enc.base64_str(secret, .Standard)
+    defer std.text.zeroize(mut coded)
     if s.can(.SaslIr) {
         l.now.push_str(" ")
     } else {
         l.now.push_str("\r\n")
         l.pieces.push(std.bytes.Bytes.into_vec(std.mem.replace(mut l.now, std.bytes.Bytes.new())))
     }
+    l.make_room(coded.len())
     l.now.push_str(coded)
     let n: u64 = send(mut s, .SignIn, move l)
     s.more = more.clone()
@@ -340,6 +381,7 @@ pub fn Session.search(mut s: Session, what: Look) -> u64 fails { Refusal } {
     let l: Line = begin(s, if s.can(.ESearch) { "UID SEARCH RETURN (ALL) " } else { "UID SEARCH " })
     match what {
         .All => l.now.push_str("ALL"),
+        .Kept => l.now.push_str("UNDELETED"),
         .Unseen => l.now.push_str("UNSEEN"),
         .From { uid } => {
             l.now.push_str("UID ")
@@ -443,6 +485,14 @@ priv fn date_text(w: core.When) -> str {
 }
 
 priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Makes a folder.
+pub fn Session.create(mut s: Session, folder: Name) -> u64 fails { Refusal } {
+    may(s, .In)?
+    let l: Line = begin(s, "CREATE ")
+    put_string(mut l, folder.wire)?
+    send(mut s, .Create, move l)
+}
 
 /// Asks for nothing. A server without IDLE tells what has happened when it is asked anything.
 pub fn Session.noop(mut s: Session) -> u64 fails { Refusal } {

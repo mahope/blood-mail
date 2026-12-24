@@ -110,10 +110,11 @@ conversations had not:
 
 ## Known limits
 
-- These packages are not joined to `sync` yet. Until then nothing in the program uses them.
+- `smtp` is not joined to the rest of the program yet, so an account on an IMAP server cannot send. `imap` is, see
+  [ADR 7](0007-imap-sync.md).
 - Gmail's own words for labels and threads, and OBJECTID, are not read.
-- What a folder is for comes only from a server with SPECIAL-USE. It is not guessed from the name.
-- Folders cannot be created, renamed or removed.
+- What a folder is for comes here only from a server with SPECIAL-USE. When there is none, `sync` guesses from the name.
+- Folders can be made, and not renamed or removed.
 - Compression, and signing in with SCRAM or certificates, are not there. Passwords go as they are, inside the
   encryption.
 - `compose` refuses an address with letters outside ASCII. `smtp` can send to one, where the server has SMTPUTF8.

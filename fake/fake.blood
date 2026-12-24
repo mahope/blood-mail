@@ -57,16 +57,27 @@ pub fn Server.url(s: Server) -> str { "${if s.secret is .Some(_) { "https" } els
 
 /// Answers with what `script` says until `stop` is set, to any number of connections. Then it closes
 /// and gives every request, in the order they came.
-pub fn Server.run(s: Server, stop: std.sync.Atomic<bool>, script: Request -> Vec<Act>) -> Vec<Request> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+pub fn Server.run(s: Server, stop: std.sync.Atomic<bool>, script: Request -> Vec<Act>) -> Vec<Request> needs { std.sys.Net, std.sys.Clock, std.sys.Random } { s.serve(stop, false, script) }
+
+/// The same for a protocol of lines, where the server speaks first. `script` is asked with the method "OPEN" when somebody has
+/// connected, and with "LINE" for each line, which is the body. The target is the number of the connection.
+pub fn Server.run_lines(s: Server, stop: std.sync.Atomic<bool>, script: Request -> Vec<Act>) -> Vec<Request> needs { std.sys.Net, std.sys.Clock, std.sys.Random } { s.serve(stop, true, script) }
+
+priv fn Server.serve(s: Server, stop: std.sync.Atomic<bool>, lines: bool, script: Request -> Vec<Act>) -> Vec<Request> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     let listener: std.os.Fd = std.os.from_raw(s.listener)
     let holder: Option<tls.TlsServer> = match s.secret { .Some(i) => holder_of(i), .None => .None }
     let seen: Vec<Request> = []
     let peers: Vec<Peer> = []
+    let count: u64 = 0
     while !stop.load(.Acquire) {
         let r: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
         if move r is .Some(fd) {
             let opened: Option<Line> = open_line(move fd, holder, stop)
-            if move opened is .Some(line) { peers.push(move Peer { line, rx: std.bytes.Bytes.new(), todo: [], next: 0, until: 0 }) }
+            if move opened is .Some(line) {
+                count += 1
+                let todo: Vec<Act> = if lines { script(Request { method: "OPEN", target: "$count", head: "", body: "" }) } else { [] }
+                peers.push(move Peer { line, rx: std.bytes.Bytes.new(), todo, next: 0, until: 0, number: if lines { count } else { 0 } })
+            }
         }
         let busy: bool = false
         let left: Vec<Peer> = []
@@ -122,7 +133,8 @@ priv fn open_line(move fd: std.os.Fd, secret: Option<tls.TlsServer>, stop: std.s
 }
 
 /// A connection, and what is still to be done on it.
-struct Peer { line: Line, rx: std.bytes.Bytes, todo: Vec<Act>, next: u64, until: u64 }
+/// `number` is 0 when it speaks HTTP.
+struct Peer { line: Line, rx: std.bytes.Bytes, todo: Vec<Act>, next: u64, until: u64, number: u64 }
 
 @derive(Copy)
 enum Turn { Busy, Idle, Gone }
@@ -141,13 +153,22 @@ fn Peer.turn(mut p: Peer, stop: std.sync.Atomic<bool>, script: Request -> Vec<Ac
             }
             .Drop => .Gone,
             .Again { target } => {
+                // Somebody who listens on a line can say that it is enough.
+                if p.number > 0 {
+                    if p.read() is .Some(0) { return .Gone }
+                    if whole_line(p.rx, p.number) is .Some(_) {
+                        p.todo = []
+                        p.next = 0
+                        return .Busy
+                    }
+                }
                 p.todo = script(Request { method: "GET", target, head: "", body: "" })
                 p.next = 0
                 .Idle
             }
         }
     }
-    if whole(p.rx) is .Some((r, used)) {
+    if (if p.number > 0 { whole_line(p.rx, p.number) } else { whole(p.rx) }) is .Some((r, used)) {
         p.rx.consume(used)
         if p.line is .Secret { stream } { r.protocol = stream.alpn() ?? "" }
         p.todo = script(r)
@@ -160,6 +181,12 @@ fn Peer.turn(mut p: Peer, stop: std.sync.Atomic<bool>, script: Request -> Vec<Ac
         .Some(_) => .Busy,
         .None => .Idle,
     }
+}
+
+priv fn whole_line(b: [u8], number: u64) -> Option<(Request, u64)> {
+    let end: u64 = b.find(0, b.len(), b"\r\n")
+    if end == b.len() { return .None }
+    .Some((Request { method: "LINE", target: "$number", head: "", body: std.text.from_utf8_lossy(b[0..end]) }, end + 2))
 }
 
 priv fn whole(b: [u8]) -> Option<(Request, u64)> {

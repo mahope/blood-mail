@@ -1,0 +1,205 @@
+namespace net
+
+priv const QUICK: Limits = Limits { connect_ms: 2000, total_ms: 2000 }
+
+/// A conversation with a server that answers each line with what `script` says. Gives what `work` gave, and the lines that came.
+priv fn talking(mode: Mode, script: fake.Request -> Vec<fake.Act>, work: |mut Talk| -> bool) -> (bool, Vec<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(s) = move made else { return (false, []) }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let good: bool = false
+    let lines: Vec<str> = []
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run_lines(stop, script) }
+        let r: Option<Talk> = try { Talk.trusting(at("imap://127.0.0.1:${s.port}")?, mode, QUICK, .None, .None, tls.TrustStore.new())? }
+        if move r is .Some(k) {
+            good = work(mut k)
+            k.close()
+        }
+        stop.store(true, .Release)
+        lines = [q.body.clone() for q in std.tasks.Task.join_ok(move t)]
+    }
+    (good, lines)
+}
+
+/// Everything that comes until `end` has come, or nothing more does.
+priv fn until(mut k: Talk, end: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let deadline: u64 = k.deadline()
+    while !std.text.from_utf8_lossy(b).contains(end) { if !(k.hear(mut b, deadline) is .Bytes) { break } }
+    std.text.from_utf8_lossy(b)
+}
+
+test "an address for IMAP is encrypted, or a number of this computer, and names no place" {
+    for (text, same) in [("imaps://mail.example.test", "imaps://mail.example.test"), ("IMAPS://Mail.example.test:993/", "imaps://mail.example.test"), ("imaps://mail.example.test:1993", "imaps://mail.example.test:1993"), ("imap://127.0.0.1", "imap://127.0.0.1"), ("imap://[::1]:9", "imap://[::1]:9")] {
+        let a: Address = at(text)?
+        assert a.is_mail() && a.text() == same
+    }
+    for text in ["imap://mail.example.test", "imap://localhost", "imap://127.0.0.2"] {
+        let r: Result<Address, Error> = try at(text)
+        assert r is .Err(.NotEncrypted { .. })
+    }
+    for text in ["imaps://mail.example.test/INBOX", "imaps://a@mail.example.test", "imapx://mail.example.test", "imaps://"] {
+        let r: Result<Address, Error> = try at(text)
+        assert r is .Err(.BadAddress { .. })
+    }
+    // The same place in two protocols is two places, so a password never goes from one to the other.
+    assert !at("imaps://example.test:443")?.same_origin(at("https://example.test")?)
+}
+
+test "each protocol refuses the address of the other" {
+    provide { std.sys.Host } {
+        let web: Result<Client, Error> = try Client.new(at("imap://127.0.0.1:1")?, "alice", SECRET, .Full, QUICK, .None)
+        match move web {
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(e) => { assert e is .BadAddress { .. } }
+        }
+        let mail: Result<Talk, Error> = try Talk.open(at("http://127.0.0.1:1")?, .Full, QUICK, .None, .None)
+        match move mail {
+            .Ok(k) => {
+                k.close()
+                assert false
+            }
+            .Err(e) => { assert e is .BadAddress { .. } }
+        }
+    }
+}
+
+test "a read-only account can say nothing that changes something, and nobody can remove what is not named" {
+    let read: Vec<str> = [
+        "a1 CAPABILITY", "a1 LOGIN \"alice\" \"x\"", "a1 AUTHENTICATE PLAIN", "AGFsaWNlAHg=", "*", "a1 ENABLE QRESYNC", "a1 LIST \"\" \"*\"", "a1 EXAMINE \"INBOX\" (CONDSTORE)", "a1 UNSELECT",
+        "a1 UID FETCH 1:* (UID FLAGS RFC822.SIZE ENVELOPE BODY.PEEK[] BODY.PEEK[HEADER])", "a1 uid fetch 1 (BODY.PEEK[]<0.10>)", "a1 UID SEARCH ALL", "a1 NOOP", "a1 IDLE", "DONE", "a1 LOGOUT",
+    ]
+    let write: Vec<str> = ["a1 SELECT \"INBOX\"", "a1 CREATE \"x\"", "a1 UID STORE 1 +FLAGS.SILENT (\\Seen)", "a1 UID COPY 1 \"x\"", "a1 UID MOVE 1 \"x\"", "a1 UID EXPUNGE 1", "a1 select inbox"]
+    let never: Vec<str> = [
+        "a1 EXPUNGE", "a1 CLOSE", "a1 DELETE \"x\"", "a1 RENAME \"x\" \"y\"", "a1 STORE 1 +FLAGS (\\Seen)", "a1 MOVE 1 x", "a1 COPY 1 x", "a1 APPEND \"x\" {3+}", "a1 FETCH 1 (BODY[])", "a1 FETCH 1 (FLAGS)", "a1 SETACL x",
+        "a1 UID FETCH 1 (BODY[])", "a1 UID FETCH 1 (body[HEADER])", "a1 UID FETCH 1 (RFC822)", "a1 UID FETCH 1 (RFC822.TEXT)", "a1 UID FETCH 1 (BODY.PEEK[] BODY[TEXT])", "a1 UID FETCH 1 (BINARY[1])",
+        "a1 UID", "a1 UID ", "a1 ", " EXPUNGE", "a1  EXPUNGE", "a1 UID  EXPUNGE 1", "a1 UID|NOOP", "a1 NOOP|IDLE", "a1\tEXPUNGE", "a1 NOOP\ra2 EXPUNGE", "a1 NOOP\na2 EXPUNGE", "a1 NOOP\0",
+        // A line that is allowed, with another one inside it.
+        "a1 LIST \"\" x\ra2 EXPUNGE", "a1 LIST \"\" x\na2 EXPUNGE", "a1 LIST \"\" x\0",
+        // What is meant as data is a command when the server says no to it.
+        "a1 EXAMINE {12}", "a1 EXAMINE {12+}", "a1 LOGIN {5}",
+    ]
+    for l in read { assert may_say(std.bytes.of_str("$l\r\n"), .ReadOnly) && may_say(std.bytes.of_str("$l\r\n"), .Full) }
+    for l in write { assert !may_say(std.bytes.of_str("$l\r\n"), .ReadOnly) && may_say(std.bytes.of_str("$l\r\n"), .Full) }
+    for l in never { for m in [Mode.ReadOnly, .Full] { assert !may_say(std.bytes.of_str("$l\r\n"), m) } }
+    // Every line counts, and half a line is refused.
+    for l in ["a1 NOOP\r\na2 UID MOVE 1 x\r\n", "a1 NOOP", "a1 NOOP\r\na2 NOOP", "a1 NOOP\r\nDONE\r\na2 SELECT x\r\n"] { assert !may_say(std.bytes.of_str(l), .ReadOnly) }
+    assert may_say(std.bytes.of_str("DONE\r\na2 NOOP\r\n"), .ReadOnly)
+}
+
+test "what may not be said is refused before the first byte of it is sent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (good, lines): (bool, Vec<str>) = talking(.ReadOnly, { q => if q.method == "OPEN" { fake.raw("* OK hello\r\n") } else { fake.raw("${q.body.split(" ")[0]} OK\r\n") } }, { mut k =>
+            let hello: bool = until(mut k, "hello\r\n") == "* OK hello\r\n"
+            let r: Result<(), Error> = try k.say(b"a1 NOOP\r\na2 UID STORE 1 +FLAGS (\\Seen)\r\n")
+            let said: Result<(), Error> = try k.say(b"a3 NOOP\r\n")
+            hello && r is .Err(.ReadOnly) && said is .Ok(_) && until(mut k, "a3 OK\r\n") == "a3 OK\r\n" && k.count() == 1
+        })
+        assert good && lines == ["a3 NOOP"]
+    }
+}
+
+test "a server that sends a little at a time, or nothing, is stopped by the time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // It never stops talking.
+        let (good, _): (bool, Vec<str>) = talking(.Full, { _ => [fake.send("* OK more\r\n"), fake.Act.Wait { ms: 1 }, fake.Act.Again { target: "" }] }, { mut k =>
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let start: u64 = std.sys.Clock.now()
+            let last: Word = .Bytes
+            while last is .Bytes { last = k.hear(mut b, start + 100_000_000) }
+            last is .Late && std.sys.Clock.now() < start + 1_000_000_000
+        })
+        assert good
+        let (quiet, _): (bool, Vec<str>) = talking(.Full, { _ => [] }, { mut k =>
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            k.hear(mut b, std.sys.Clock.now() + 50_000_000) is .Late
+        })
+        assert quiet
+        let (over, _): (bool, Vec<str>) = talking(.Full, { _ => [fake.Act.Drop] }, { mut k =>
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            k.hear(mut b, std.sys.Clock.now() + 2_000_000_000) is .Ended
+        })
+        assert over
+    }
+}
+
+/// Says hello to a server with this certificate, and trusts only `trusted`.
+priv fn secret_talk(p: Paper, trusted: Vec<u8>) -> (Result<str, Error>, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open_tls(p.identity)
+    let .Some(s) = move made else { return (.Err(.Stopped), 0) }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: Result<str, Error> = .Err(.Stopped)
+    let seen: u64 = 0
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run_lines(stop, { q => fake.raw(if q.method == "OPEN" { "* OK hello\r\n" } else { "a1 OK\r\n" }) }) }
+        out = try {
+            let roots: tls.TrustStore = tls.TrustStore.new()
+            let added: Option<()> = try roots.insert_der(trusted)
+            if added is .None { fail Error.Stopped }
+            let k: Talk = Talk.trusting(Address.parse("imaps://localhost:${s.port}")?, .Full, QUICK, .None, .None, roots)?
+            defer k.close()
+            k.say(b"a1 NOOP\r\n")?
+            until(mut k, "a1 OK\r\n")
+        }
+        stop.store(true, .Release)
+        seen = std.tasks.Task.join_ok(move t).len()
+    }
+    (out, seen)
+}
+
+test "with imaps the certificate and the name are checked before anything is said" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good: Paper = paper("localhost", 1, -1, 1)?
+        let (r, n): (Result<str, Error>, u64) = secret_talk(good, good.issuer)
+        assert r is .Ok(a) && a == "* OK hello\r\na1 OK\r\n" && n == 1
+        for p in [paper("mail.example.test", 1, -1, 1)?, paper("localhost", 1, -9, -2)?, paper("localhost", 2, -1, 1)?] {
+            let (refused, got): (Result<str, Error>, u64) = secret_talk(p, good.issuer)
+            assert refused is .Err(.Certificate { .. }) && got == 0
+        }
+    }
+}
+
+test "listening ends at once when there is something else to do, and an answer is still waited for" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s: fake.Server = fake.Server.open()?
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let (stir, stir_far): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move stir)
+        defer std.sys.Net.close_quiet(move stir_far)
+        let (bell, bell_far): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move bell)
+        defer std.sys.Net.close_quiet(move bell_far)
+        let heard: Vec<Word> = []
+        let took: u64 = 0
+        let more: Result<(), Error> = .Ok(())
+        let lines: u64 = 0
+        scope {
+            let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run_lines(stop, { q => if q.method == "LINE" { [fake.Act.Wait { ms: 50 }, fake.send("a1 OK\r\n")] } else { [] } }) }
+            let made: Option<Talk> = try { Talk.trusting(at("imap://127.0.0.1:${s.port}")?, .Full, QUICK, .Some(bell.borrow().raw_fd()), .Some(stir.borrow().raw_fd()), tls.TrustStore.new())? }
+            if move made is .Some(k) {
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                let start: u64 = std.sys.Clock.now()
+                heard.push(k.listen(mut b, start + 20_000_000))
+                let _ = std.sys.Net.send_vectored2(stir_far, b"!", b"") ?? 0
+                heard.push(k.listen(mut b, start + 2_000_000_000))
+                took = (std.sys.Clock.now() - start) / 1_000_000
+                k.say(b"a1 NOOP\r\n") ?? ()
+                heard.push(k.hear(mut b, start + 2_000_000_000))
+                let _ = std.sys.Net.send_vectored2(bell_far, b"!", b"") ?? 0
+                heard.push(k.hear(mut b, start + 2_000_000_000))
+                // Nor is anything more said.
+                more = try k.say(b"a2 UID STORE 1 +FLAGS.SILENT (\\Seen)\r\n")
+                k.close()
+            }
+            stop.store(true, .Release)
+            for q in std.tasks.Task.join_ok(move t) { if q.method == "LINE" { lines += 1 } }
+        }
+        assert more is .Err(.Stopped) && lines == 1
+        assert heard == [Word.Late, .Stirred, .Bytes, .Stopped]
+        assert took < 1000
+    }
+}

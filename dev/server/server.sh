@@ -8,8 +8,8 @@
 #   stop   removes the container and its data
 #   env    prints MAIL_TEST_URL and the name of the file with the passwords
 # Everything it makes is in build/server. BLOOD_MAIL_SERVER=NAME gives a second, separate server.
-# With BLOOD_MAIL_PORTS=1 it also listens for IMAP and SMTP on 127.0.0.1, and `env` prints those ports and the
-# name of the file with its certificate.
+# With BLOOD_MAIL_PORTS=1 it also listens for IMAP and SMTP on 127.0.0.1, and `env` prints those ports, the name of
+# the file with its certificate, and as MAIL_TEST_IMAP an address for IMAP without encryption, which is only for this computer.
 # BLOOD_MAIL_LIMITS=1 keeps its limit for how much mail one person can get, to see what happens then.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -48,7 +48,7 @@ free_port() {
 run() {
     local port more=()
     port=$(free_port)
-    if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then more=(-p 127.0.0.1::993 -p 127.0.0.1::465 -p 127.0.0.1::25); fi
+    if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then more=(-p 127.0.0.1::993 -p 127.0.0.1::143 -p 127.0.0.1::465 -p 127.0.0.1::25); fi
     # There is no route to this address, so looking up a name fails at once instead of after 15 seconds.
     docker run -d --name "$name" --dns 2001:db8::1 --memory 1g -e "STALWART_PUBLIC_URL=http://127.0.0.1:$port" \
         -v "$name:/var/lib/stalwart" -v "$dir/config:/etc/stalwart:ro" \
@@ -73,6 +73,15 @@ account() {
     printf '"%s":{"@type":"User","name":"%s","domainId":"#d","credentials":{"0":{"@type":"Password","secret":"%s"}}}' "$1" "$1" "$(secret "$1")"
 }
 
+# There are 25 an hour from one place to one person.
+no_limits() {
+    local ids off
+    ids=$(calls "[\"x:MtaInboundThrottle/get\",{\"ids\":null},\"0\"]" | manage | grep -o "\"id\":\"[^\"]*\"" | cut -d: -f2)
+    [ -n "$ids" ] || fail "it has no limits for mail to switch off"
+    off=$(for id in $ids; do printf "%s:{\"enable\":false}," "$id"; done)
+    calls "[\"x:MtaInboundThrottle/set\",{\"update\":{${off%,}}},\"0\"]" | manage > /dev/null
+}
+
 make() {
     mkdir -p "$dir/config"; chmod 700 "$dir"; chmod 755 "$dir/config"
     echo '{"@type":"RocksDb","path":"/var/lib/stalwart/"}' > "$dir/config/config.json"
@@ -88,15 +97,16 @@ make() {
         [\"x:Http/set\",{\"update\":{\"singleton\":{\"rateLimitAuthenticated\":null,\"rateLimitAnonymous\":null}}},\"3\"],
         [\"x:Jmap/set\",{\"update\":{\"singleton\":{\"uploadQuota\":1000000000,\"maxUploadCount\":100000}}},\"4\"]" | manage > /dev/null
     docker rm -f "$name" > /dev/null
-    # It makes its limits for mail when it starts the usual way: 25 an hour from one place to one person.
-    if [ -z "${BLOOD_MAIL_LIMITS:-}" ]; then
+    # It makes its limits for mail, and the ports it listens on, when it starts the usual way.
+    if [ -z "${BLOOD_MAIL_LIMITS:-}" ] || [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
         sed -i "/MODE/d" "$dir/setup.env"
         run --env-file "$dir/setup.env"
-        local ids off
-        ids=$(calls "[\"x:MtaInboundThrottle/get\",{\"ids\":null},\"0\"]" | manage | grep -o "\"id\":\"[^\"]*\"" | cut -d: -f2)
-        [ -n "$ids" ] || fail "it has no limits for mail to switch off"
-        off=$(for id in $ids; do printf "%s:{\"enable\":false}," "$id"; done)
-        calls "[\"x:MtaInboundThrottle/set\",{\"update\":{${off%,}}},\"0\"]" | manage > /dev/null
+        [ -n "${BLOOD_MAIL_LIMITS:-}" ] || no_limits
+        # IMAP without encryption, which the program takes only from this computer.
+        if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
+            calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:143":true},"protocol":"imap","useTls":false,"implicitTls":false}}},"0"],
+                ["x:Imap/set",{"update":{"singleton":{"allowPlainTextAuth":true,"rateLimit":null,"maxConcurrentConnections":64}}},"1"]' | manage > /dev/null
+        fi
         docker rm -f "$name" > /dev/null
     fi
     rm "$dir/setup.env"
@@ -136,6 +146,7 @@ case "${1:-}" in
             certificate
             echo "MAIL_TEST_CERTIFICATE=$dir/certificate.der"
             echo "MAIL_TEST_IMAPS=$(port_of 993)"
+            echo "MAIL_TEST_IMAP=imap://127.0.0.1:$(port_of 143)"
             echo "MAIL_TEST_SMTPS=$(port_of 465)"
             echo "MAIL_TEST_SMTP=$(port_of 25)"
         fi ;;

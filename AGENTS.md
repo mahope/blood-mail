@@ -20,6 +20,7 @@ scripts/kill-test.sh                              # kills a writing process 160 
 scripts/server-test.sh                            # against a real server; needs Docker; not in CI. Run `kill`
                                                   # and `send` several times, with other values of SEED, after
                                                   # changing sync/, jmap/ or store/
+OVER=imap scripts/server-test.sh                  # the same with an account on an IMAP server. Set LONGEST=1500 on a slow machine
 scripts/imap-test.sh                              # imap, smtp and compose against the same server; under a minute
 ```
 
@@ -38,9 +39,9 @@ folder with `--db`, as `scripts/test.sh` does.
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
 | `store` | The database: messages, search, changes, undo, queue, audit log | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store |
-| `net` | The one network module: HTTP, TLS, event streams, limits, the read-only lock | the network |
+| `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and the list of what may be said on it, limits, the read-only lock | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
-| `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network) | the store, `jmap` |
+| `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP | the store, `net`, `jmap`, `imap` |
 | `own` | Makes files and folders that only this user can use, says whether one is, and turns off core dumps. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own | `own`, files, randomness |
 | `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program | all of the above |
@@ -49,7 +50,7 @@ folder with `--db`, as `scripts/test.sh` does.
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
 | `editor` | Text of several lines to write in: cursor, selection, undo, wrapping. The field in `ui` cannot do it yet | `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
-| `fake` | A scripted server that is wrong, slow, cut off or hostile; only for tests | the network |
+| `fake` | A scripted server that is wrong, slow, cut off or hostile, for JMAP and for IMAP; only for tests | the network |
 | `live` | The programs behind `scripts/server-test.sh` and `scripts/imap-test.sh` | everything |
 | `bench` | Measurements and the kill test | the store and the catalog |
 

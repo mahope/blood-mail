@@ -1,0 +1,656 @@
+namespace sync
+
+// What only happens with IMAP. What means the same with both protocols is in sync_tests.blood.
+
+/// Two in the inbox, one in the archive, and one of the first two is archived here and marked. The names are what `mine` gives.
+priv fn some_mail(b: std.sync.Mutex<fake.Box>) {
+    let archive: str = fake.make_place(b, "Archive", "archive")
+    for n in 0..3 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), if n == 2 { archive } else { "f0" }) }
+}
+
+/// An account that has the mail in the box, and then works on after `change`. Gives whether both sides are the same.
+priv fn through(way: Way, change: std.sync.Mutex<fake.Box> -> ()) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
+    with_way(way, 1, { b, url =>
+        try {
+            some_mail(b)
+            let s: store.Store = store.Store.open("/mail.db")?
+            defer s.close()
+            let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+            change(b)
+            let _ = run(mut s, a, url, 60)?
+            let _ = s.change([s.messages(.Inboxes { accounts: [a] }, .None, 9)?[0].id], .Archive, "owner", "archive", NOW)?
+            let _ = s.change([s.messages(.Inboxes { accounts: [a] }, .None, 9)?[0].id], .Seen { on: true }, "owner", "mark", NOW)?
+            let _ = fake.add(b, letter(7), 907, "f0")
+            let idle: bool = run(mut s, a, url, 100)?
+            idle && s.outbox_count(a)? == 0 && s.notices(9)?.len() == 0 && s.count()? == 4 && s.check()?.len() == 0 && mine(mut s, a)? == theirs(b)
+        }
+    })
+}
+
+/// Further in than the last byte of `through`.
+priv const ALL_BYTES: u64 = 10_000
+
+test "a connection that is cut off after any byte does no harm" (seed: u64) {
+    // Each seed takes five places. All of them are taken with `--seeds 2000`.
+    for k in 0..5 {
+        let at: u64 = 1 + (seed * 389 + k * 2000) % ALL_BYTES
+        let way: Way = if at % 2 == 0 { .Imap } else { .Oldest }
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert through(way, { b => fake.cut_after(b, at) })
+        } }
+    }
+}
+
+test "a slow server, and one that says what nobody asked about" {
+    for way in EACH {
+        if way == .Jmap { continue }
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert through(way, { b => fake.slow(b, true) })
+        } }
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert through(way, { b => fake.chatter(b, true) })
+        } }
+    }
+}
+
+test "after new numbers in the middle, mail that is the same is not fetched again" {
+    for way in [Way.Imap, .NoMemory, .NoCount, .Oldest] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(way, 1, { b, url =>
+            try {
+                for n in 0..12 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), if n < 9 { "f0" } else { "f1" }) }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, QUICK)
+                let turned: bool = false
+                let rows: Vec<i64> = []
+                let idle: bool = false
+                for _ in 0..200 {
+                    let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                    if p.is_idle() {
+                        idle = true
+                        break
+                    }
+                    // Between two pages of the first fetch, while a folder is open.
+                    if job is .Fetch { .. } && s.count()? == 4 && !turned {
+                        turned = true
+                        rows = [m.id for m in s.messages(.Inboxes { accounts: [a] }, .None, 9)?]
+                        fake.renumber(b, "f0")
+                    }
+                    let (done, told): (Done, Told) = l.perform(job)
+                    let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+                }
+                let now: Vec<i64> = [m.id for m in s.messages(.Inboxes { accounts: [a] }, .None, 9)?]
+                // Each came once, and those that were here are still the same ones.
+                turned && idle && mine(mut s, a)? == theirs(b) && fake.bodies(b) == 12 && rows.len() == 4 && rows.view_of().all({ r => now.contains(r) })
+            }
+        })
+    } } }
+}
+
+test "a message is not mixed up with another one when the numbers change while it is fetched" {
+    for way in [Way.Imap, .Oldest] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(way, 1, { b, url =>
+            try {
+                for n in 0..4 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                // Every number is now that of the next message.
+                fake.spoil(b, "renumber")
+                run(mut s, a, url, 100)? && mine(mut s, a)? == theirs(b) && s.count()? == 4
+            }
+        })
+    } } }
+}
+
+test "a folder that begins again with the same numbers has other messages in it" {
+    for way in [Way.Imap, .NoMemory, .Oldest] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(way, 1, { b, url =>
+            try {
+                for n in 0..3 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let _ = run(mut s, a, url, 100)?
+                // The old messages get the numbers they had. Only UIDVALIDITY tells that it is another folder.
+                fake.renumber(b, "f0", 1)
+                for n in 3..6 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                let _ = run(mut s, a, url, 100)?
+                let all: Vec<store.Row> = s.messages(.Inboxes { accounts: [a] }, .None, 9)?
+                let _ = s.change([all[all.len() - 1].id], .Seen { on: true }, "owner", "mark", NOW)?
+                let idle: bool = run(mut s, a, url, 100)?
+                idle && all.len() == 6 && s.outbox_count(a)? == 0 && s.notices(9)?.len() == 0 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } } }
+}
+
+test "a message that we moved, and that somebody deleted before we read that folder again, is gone here too" {
+    for way in IMAPS { for more in [0u64, 1] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(way, 1, { b, url =>
+            try {
+                some_mail(b)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let _ = run(mut s, a, url, 100)?
+                let before: Vec<str> = [i.id.clone() for i in fake.items(b)]
+                let _ = s.change([s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id], .Archive, "owner", "archive", NOW)?
+                // The program stops as soon as the server has answered.
+                let steps: u64 = 0
+                while s.outbox_count(a)? > 0 && steps < 20 {
+                    steps += 1
+                    let _ = run(mut s, a, url, steps)?
+                }
+                // The number of the message is one that the folder did not have when we last read it.
+                for i in fake.items(b) { if !before.contains(i.id) { fake.destroy(b, i.id) } }
+                // Something else that is new there does not hide it.
+                if more == 1 { for p in fake.places(b) { if p.role == "archive" { let _ = fake.add(b, letter(8), 908, p.id) } } }
+                run(mut s, a, url, 100)? && mine(mut s, a)? == theirs(b) && s.count()? == 2 + more.to_i64()
+            }
+        })
+    } } } }
+}
+
+test "a server that says yes to a move and does not do it is not believed for ever, and the owner is told" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.Imap, 1, { b, url =>
+            try {
+                // It does not say where a message went, so only the news can tell.
+                fake.without(b, ["UIDPLUS"])
+                some_mail(b)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let _ = run(mut s, a, url, 100)?
+                fake.spoil(b, "lie")
+                let _ = s.change([s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id], .Archive, "owner", "archive", NOW)?
+                let idle: bool = run(mut s, a, url, 100)?
+                let tries: u64 = [n.clone() for n in fake.asked(b) if n == "UID MOVE"].len()
+                idle && tries > 1 && tries < 10 && s.outbox_count(a)? == 0 && s.notices(9)?.len() == 1 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "the inbox is listened to, and the other folders are asked now and then" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.Imap, 1, { b, url =>
+            try {
+                some_mail(b)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None, 1500)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, Pace {})
+                let start: u64 = std.sys.Clock.now()
+                if !until_count(mut p, mut s, mut l, 3, start + 1_400_000_000)? { return .Ok(false) }
+                // New in the inbox.
+                let _ = fake.add(b, letter(4), 904, "f0")
+                let before: u64 = std.sys.Clock.now()
+                let heard: bool = until_count(mut p, mut s, mut l, 4, before + 1_000_000_000)?
+                // New somewhere else: not at once, and not only when somebody asks.
+                let _ = fake.add(b, letter(5), 905, "f1")
+                let early: bool = until_count(mut p, mut s, mut l, 5, std.sys.Clock.now() + 100_000_000)?
+                heard && !early && until_count(mut p, mut s, mut l, 5, std.sys.Clock.now() + 4_000_000_000)?
+            }
+        })
+    } }
+}
+
+test "mail that comes just before the server is listened to is not left until later" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.Imap, 1, { b, url =>
+            try {
+                some_mail(b)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, Pace {})
+                for _ in 0..100 {
+                    let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                    // Not one of the short waits, after which it asks once more about what it has fetched.
+                    let first: bool = job is .Wait { until } && until > std.sys.Clock.now() + 10_000_000_000
+                    // The news has been read, and the server only tells about what comes after it is asked to.
+                    if first { let _ = fake.add(b, letter(4), 904, "f0") }
+                    let (done, told): (Done, Told) = l.perform(if job is .Wait { until } { .Wait { until: std.num.min(until, std.sys.Clock.now() + 2_000_000_000) } } else { job })
+                    let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+                    if first { return .Ok(until_count(mut p, mut s, mut l, 4, std.sys.Clock.now() + 2_000_000_000)?) }
+                }
+                false
+            }
+        })
+    } }
+}
+
+/// What another program does with a message: takes it out of the inbox in one step, or in two, or moves it between two others.
+@derive(Copy)
+priv enum Elsewhere { Moves, Copies, FromArchive }
+
+test "a message that another program moves is the same one here, long before the other folders are read again" {
+    // The oldest server cannot be listened to, and there all folders are read every time.
+    for way in [Way.Imap, .NoMemory, .NoCount, .NoMove] { for how in [Elsewhere.Moves, .Copies, .FromArchive] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(way, 1, { b, url =>
+            try {
+                some_mail(b)
+                let work: str = fake.make_place(b, "Work")
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, Pace {})
+                if !until_count(mut p, mut s, mut l, 3, std.sys.Clock.now() + 5_000_000_000)? { return .Ok(false) }
+                // Until it only listens.
+                let _ = until_count(mut p, mut s, mut l, 0, std.sys.Clock.now() + 400_000_000)?
+                let from: str = if how is .FromArchive { "Archive" } else { "Inbox" }
+                let row: i64 = 0
+                for f in s.folders(.Some(a))? { if f.name == from { row = s.messages(.Folder { id: f.id }, .None, 9)?[0].id } }
+                let items: Vec<fake.Item> = fake.items(b)
+                match how {
+                    .Moves => fake.touch(b, items[1].id, .Some(work), "", false),
+                    .Copies => {
+                        let _ = fake.add(b, letter(1), 901, work)
+                        fake.touch(b, items[1].id, .None, "$$deleted", true)
+                    }
+                    .FromArchive => {
+                        // The server says nothing about that folder. It is read because of what we do in it.
+                        fake.touch(b, items[2].id, .Some(work), "", false)
+                        let _ = s.change([s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id], .Archive, "owner", "archive", NOW)?
+                    }
+                }
+                let end: u64 = std.sys.Clock.now() + 4_000_000_000
+                while std.sys.Clock.now() < end && (s.outbox_count(a)? > 0 || mine(mut s, a)? != theirs(b)) {
+                    let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                    let (done, told): (Done, Told) = l.perform(if job is .Wait { until } { .Wait { until: std.num.min(until, end) } } else { job })
+                    let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+                    // It is never away, not even for a moment.
+                    let here: Result<store.Row, store.Error> = try s.message(row)
+                    if here is .Err(_) { return .Ok(false) }
+                }
+                mine(mut s, a)? == theirs(b) && fake.bodies(b) == 3
+            }
+        })
+    } } } }
+}
+
+test "a message that is gone for good does not get all folders read again and again" {
+    for way in [Way.Imap, .NoCount] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(way, 1, { b, url =>
+            try {
+                some_mail(b)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, Pace {})
+                if !until_count(mut p, mut s, mut l, 3, std.sys.Clock.now() + 5_000_000_000)? { return .Ok(false) }
+                let _ = until_count(mut p, mut s, mut l, 0, std.sys.Clock.now() + 400_000_000)?
+                let before: u64 = fake.asked(b).len()
+                fake.destroy(b, fake.items(b)[1].id)
+                let gone: bool = until_count(mut p, mut s, mut l, 2, std.sys.Clock.now() + 4_000_000_000)?
+                let _ = until_count(mut p, mut s, mut l, 0, std.sys.Clock.now() + 400_000_000)?
+                let opened: u64 = [n.clone() for n in fake.asked(b)[before..] if n == "EXAMINE"].len()
+                // The inbox for the news, each folder once to look for it, and the inbox before it listens again.
+                gone && opened <= fake.places(b).len() + 2 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } } }
+}
+
+test "each of many messages that are moved one after another is found again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.Imap, 1, { b, url =>
+            try {
+                // Each goes to a folder of its own. One where something was found a moment ago is read again anyway.
+                let to: Vec<str> = [fake.make_place(b, "Folder $n") for n in 0..8]
+                for n in 0..8 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, Pace {})
+                if !until_count(mut p, mut s, mut l, 8, std.sys.Clock.now() + 5_000_000_000)? { return .Ok(false) }
+                let rows: Vec<i64> = [m.id for m in s.messages(.Inboxes { accounts: [a] }, .None, 9)?]
+                for n in 0..8 {
+                    fake.touch(b, fake.items(b)[n].id, .Some(to[n].clone()), "", false)
+                    let end: u64 = std.sys.Clock.now() + 4_000_000_000
+                    while std.sys.Clock.now() < end && mine(mut s, a)? != theirs(b) {
+                        let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                        let (done, told): (Done, Told) = l.perform(if job is .Wait { until } { .Wait { until: std.num.min(until, end) } } else { job })
+                        let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+                    }
+                }
+                for r in rows {
+                    let here: Result<store.Row, store.Error> = try s.message(r)
+                    if here is .Err(_) { return .Ok(false) }
+                }
+                mine(mut s, a)? == theirs(b) && fake.bodies(b) == 8
+            }
+        })
+    } }
+}
+
+test "somebody who deletes message after message does not keep us searching for ever" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.Imap, 1, { b, url =>
+            try {
+                for n in 0..20 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                if !run(mut s, a, url, 100)? { return .Ok(false) }
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, QUICK)
+                for _ in 0..40 {
+                    let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                    // It comes to this while there are still messages to delete.
+                    if job is .Identify { .. } { return .Ok(fake.items(b).len() > 5) }
+                    if job is .News { .. } && fake.items(b).len() > 0 { fake.destroy(b, fake.items(b)[0].id) }
+                    let (done, told): (Done, Told) = l.perform(job)
+                    let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+                }
+                false
+            }
+        })
+    } }
+}
+
+/// Works, and listens, until there are that many messages here, or until `end`.
+priv fn until_count(mut p: Progress, mut s: store.Store, mut l: Link, n: i64, end: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { store.Error } {
+    while std.sys.Clock.now() < end {
+        if s.count()? == n && s.wanted_count(1)? == 0 && s.server(1)? is .Some(v) && v.listed { return true }
+        let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+        let (done, told): (Done, Told) = l.perform(if job is .Wait { until } { .Wait { until: std.num.min(until, end) } } else { job })
+        let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+    }
+    false
+}
+
+test "large messages come after the small ones, whole" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.Imap, 1, { b, url =>
+            try {
+                for n in 0..3 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                // The newest is of more than two pieces, and the next one is just more than large.
+                for (n, size) in [(3u64, 1_100_000u64), (4, 9_000_000)] {
+                    let raw: Vec<u8> = letter(n)
+                    let line: Vec<u8> = std.bytes.of_str("${n}abcdefghijklmnopqrstuvwxyz0123456789 0123456789\r\n")
+                    while raw.len() < size { raw.append_copy(line) }
+                    let _ = fake.add(b, raw, 900 + n.to_i64(), "f0")
+                }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, QUICK)
+                let counts: Vec<i64> = []
+                for _ in 0..60 {
+                    let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                    if p.is_idle() { break }
+                    let (done, told): (Done, Told) = l.perform(job)
+                    let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+                    let n: i64 = s.count()?
+                    if n > 0 && !counts.contains(n) { counts.push(n) }
+                }
+                // Four are asked for at a time, and two of the first four are small.
+                counts == [2, 3, 4, 5] && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "a folder that the server only lets us read is explained, and the change is taken back" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.Imap, 1, { b, url =>
+            try {
+                some_mail(b)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let _ = run(mut s, a, url, 100)?
+                let row: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id
+                fake.spoil(b, "closed")
+                let _ = s.change([row], .Seen { on: true }, "owner", "mark", NOW)?
+                let idle: bool = run(mut s, a, url, 100)?
+                // It is not even asked to, because it said so when the folder was opened.
+                let closed: bool = !fake.asked(b).contains("UID STORE") && s.notices(9)?.len() == 1 && !s.message(row)?.seen
+                // The same for a mark that it cannot keep. It can keep whether a message is read.
+                fake.spoil(b, "few")
+                let _ = s.change([row], .Flagged { on: true }, "owner", "mark", NOW)?
+                let _ = run(mut s, a, url, 100)?
+                let few: bool = s.notices(9)?.len() == 2 && !s.message(row)?.flagged
+                let _ = s.change([row], .Seen { on: true }, "owner", "mark", NOW)?
+                let _ = run(mut s, a, url, 100)?
+                idle && closed && few && s.notices(9)?.len() == 2 && s.message(row)?.seen && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "a wrong password is not tried again and again, and one that needs quotes is right" {
+    for (way, word, right) in [(Way.Imap, "correct horse", false), (Way.Oldest, "correct horse", false), (Way.Imap, "a \"b\\ c", true), (Way.Oldest, "a \"b\\ c", true)] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+            assert with_way(way, 1, { b, url =>
+                if !right { fake.spoil(b, "password") }
+                let made: Option<Link> = try Link.new(url, "alice", word, net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                let done: Done = l.perform(.SignIn { read_only: true }).0
+                l.close()
+                .Ok(if right { done is .SignedIn { sends: false, .. } } else { done is .Failed { e: .SignIn } })
+            })
+        }
+    }
+}
+
+test "a password with letters that the server cannot be sent is explained, and not called wrong" {
+    // With AUTH=PLAIN any letters can be sent.
+    for (way, user, word, right) in [(Way.Imap, "alice", "blåbær", true), (Way.Oldest, "alice", "blåbær", false), (Way.Oldest, "ålice", "x", false), (Way.Oldest, "alice", "x", true)] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+            assert with_way(way, 1, { b, url =>
+                let made: Option<Link> = try Link.new(url, user, word, net.Limits {}, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                let done: Done = l.perform(.SignIn { read_only: true }).0
+                l.close()
+                .Ok(if right { done is .SignedIn { .. } } else { done is .Failed { e: .OnlyAscii } && fake.asked(b).len() == 0 })
+            })
+        }
+    }
+}
+
+test "a folder whose name cannot be sent is left out, and everything else works" {
+    // The names are written in UTF-8, which only the first of these servers has been asked to do.
+    for way in [Way.Imap, .NoCount, .Oldest] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(way, 1, { b, url =>
+            try {
+                let odd: str = fake.make_place(b, "Entwürfe")
+                some_mail(b)
+                let _ = fake.add(b, letter(8), 908, odd)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let first: bool = run(mut s, a, url, 100)?
+                let _ = s.change([s.messages(.Inboxes { accounts: [a] }, .None, 9)?[0].id], .Archive, "owner", "archive", NOW)?
+                let idle: bool = run(mut s, a, url, 100)?
+                let there: Vec<str> = [t.clone() for t in theirs(b) if way == .Imap || !t.starts_with("Entwürfe|")]
+                let has: bool = s.folders(.Some(a))?.view_of().any({ f => f.name == "Entwürfe" })
+                first && idle && s.outbox_count(a)? == 0 && has == (way == .Imap) && mine(mut s, a)? == there
+            }
+        })
+    } } }
+}
+
+/// The marks of the message in the box that was added as number `n`.
+priv fn marks_there(b: std.sync.Mutex<fake.Box>, n: u64) -> Vec<str> { fake.items(b)[n].keywords.clone() }
+
+priv fn marking(change: i64, remote: str, seen: bool, on: Vec<str>) -> store.Outgoing {
+    store.Outgoing { change, remote: remote.clone(), seen: .Some(seen), flagged: .None, folders: .None, on: on.clone(), off: [], copy: .None }
+}
+
+test "a message that somebody changed after we looked is not marked before the news of it has been read" {
+    for way in [Way.Imap, .NoMemory] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert with_way(way, 1, { b, url =>
+            for n in 0..2 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+            let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None)
+            let .Some(l) = move made else { return .Ok(false) }
+            defer l.close()
+            let _ = l.perform(.SignIn { read_only: false })
+            let .Started { state } = l.perform(.Start).0 else { return .Ok(false) }
+            let .Listed { page } = l.perform(.List { after: "", limit: 9 }).0 else { return .Ok(false) }
+            if page.len() != 2 { return .Ok(false) }
+            // Another program marks the first one as read. The owner here has marked both as unread, before that was known.
+            let id: str = fake.items(b)[0].id.clone()
+            fake.touch(b, id, .None, "$$seen", true)
+            let .Sent { done, again, .. } = l.perform(.Send { state, list: [marking(1, page[1], false, []), marking(2, page[0], false, [])] }).0 else { return .Ok(false) }
+            let kept: bool = done == [2] && again == [1] && marks_there(b, 0) == ["$$seen"]
+            // Our own first step is not somebody else's change: marks can be put on and taken off in one go.
+            let .Started { state: now } = l.perform(.Start).0 else { return .Ok(false) }
+            let .Sent { done: both, again: none, .. } = l.perform(.Send { state: now, list: [marking(3, page[1], false, ["work"])] }).0 else { return .Ok(false) }
+            .Ok(kept && both == [3] && none.len() == 0 && marks_there(b, 0) == ["work"])
+        })
+    } }
+}
+
+test "when the answer to a copy is lost, a message without a Message-ID can be there twice, and is never gone" {
+    // Such a message is not recognised, so the copy that was made is a new message. With an ID it is found.
+    for (id, there) in [("Message-ID: <1@example.test>\r\n", 1u64), ("", 2)] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.NoMove, 1, { b, url =>
+            try {
+                let _ = fake.add(b, std.bytes.of_str("From: bo@example.test\r\nSubject: one\r\n${id}\r\nHello.\r\n"), 900, "f0")
+                let _ = fake.make_place(b, "Archive")
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let _ = run(mut s, a, url, 100)?
+                let row: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id
+                let _ = s.change([row], .Archive, "owner", "archive", NOW)?
+                fake.lose_next(b)
+                let idle: bool = run(mut s, a, url, 100)?
+                let all: Vec<fake.Item> = fake.items(b)
+                idle && all.len() == there && !all.view_of().any({ i => i.folders.contains("f0") }) && s.message(row)?.id == row && s.outbox_count(a)? == 0 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } } }
+}
+
+test "the same mail in the inbox and in a folder with all mail is one line where a list goes across folders" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.Imap, 1, { b, url =>
+            try {
+                let all: str = fake.make_place(b, "All mail", "all")
+                for f in ["f0", all] { let _ = fake.add(b, letter(1), 900, f) }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                let idle: bool = run(mut s, a, url, 100)?
+                let row: store.Row = s.messages(.Inboxes { accounts: [a] }, .None, 9)?[0].clone()
+                idle && s.count()? == 2 && s.thread(row.thread)?.len() == 1 && s.thread(row.thread)?[0] == row.id && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+// ---- without a server
+
+test "ids of messages and what is remembered about folders can be read again" {
+    for name in ["INBOX", "Arkiv/2026", "a b%c", "Entwürfe", "x\ty"] {
+        let key: str = key_of(name)
+        assert !key.contains("/") && !key.contains(" ") && !key.contains("\t")
+        let s: Spot = Spot { key: key.clone(), validity: 7, uid: 4_294_967_295 }
+        assert spot_from(s.text()) == .Some(s)
+        let list: Vec<Mark> = [Mark { key, validity: 1, next: 2, modseq: 0, count: 4 }, Mark { key: "INBOX", validity: 9, next: 8, modseq: 18_000_000_000, count: 6 }]
+        assert marks_from(marks_text(list)) == .Some(list)
+    }
+    assert key_of("a/b") != key_of("a%2fb")
+    for bad in ["", "m1", "a/1", "a/1/x", "/1/2", "a/1/2/3", "a//2"] { assert spot_from(bad) is .None }
+    for bad in ["", "17", "imap 2", "imap 1\nINBOX 1 2 3", "imap 1\nINBOX 1 2 3 x"] { assert marks_from(bad) is .None }
+}
+
+priv fn folder(name: str, mark: str = "/", role: Option<imap.Role> = .None, can_open: bool = true) -> imap.Folder {
+    let n: Option<imap.Name> = try imap.Session.new().name(name)
+    let .Some(known) = n else { return folder("not a name") }
+    imap.Folder { name: known, delimiter: mark.clone(), role, can_open }
+}
+
+priv fn roles(list: Vec<imap.Folder>) -> Vec<str> { ["${f.path}=${f.role}" for f in shown(list)] }
+
+test "what a folder is for is only guessed when the server does not say, and when one fits" {
+    let inbox: imap.Folder = folder("INBOX", "/", .Some(.Inbox))
+    assert roles([inbox.clone(), folder("Sendt post"), folder("KLADDER"), folder("Arkiv"), folder("Uønsket post"), folder("Papirkurv"), folder("Trash"), folder("Deleted Items")])
+        == ["Inbox=inbox", "Sendt post=sent", "KLADDER=drafts", "Arkiv=archive", "Uønsket post=junk", "Papirkurv=", "Trash=", "Deleted Items="]
+    // Two fit, so it is neither of them.
+    assert roles([inbox.clone(), folder("Sent"), folder("Sent Items"), folder("Archive")]) == ["Inbox=inbox", "Sent=", "Sent Items=", "Archive=archive"]
+    // The server has said something, so what it did not say is not guessed.
+    assert roles([inbox.clone(), folder("Sent"), folder("Bin", "/", .Some(.Trash))]) == ["Inbox=inbox", "Sent=", "Bin=trash"]
+    // A folder in another one is not what the name says.
+    assert roles([inbox.clone(), folder("Old/Sent")]) == ["Inbox=inbox", "Old/Sent="]
+    // One that cannot be opened is not shown.
+    assert roles([inbox.clone(), folder("Sent", "/", .None, false)]) == ["Inbox=inbox"]
+}
+
+test "folders inside the inbox, and another sign between the levels" {
+    let list: Vec<imap.Folder> = [folder("INBOX", ".", .Some(.Inbox)), folder("INBOX.Sent", "."), folder("INBOX.Work.2026", ".")]
+    assert roles(list) == ["Inbox=inbox", "Sent=sent", "Work/2026="]
+    assert name_there(list, "Work/2027") == "INBOX.Work.2027"
+    // When one is outside, the others are shown as being in the inbox.
+    list.push(folder("Public", "."))
+    assert roles(list) == ["Inbox=inbox", "INBOX/Sent=", "INBOX/Work/2026=", "Public="]
+    assert name_there(list, "Work/2027") == "Work.2027"
+    assert in_order([folder("B"), folder("All", "/", .Some(.All)), folder("a c"), folder("INBOX", "/", .Some(.Inbox))]) == ["INBOX", "B", "a%20c", "All"]
+}
+
+test "a message is recognised by its Message-ID, its size and when it came, all of them" {
+    let e: imap.Envelope = imap.Envelope { date: .None, subject: "", from: [], reply_to: [], to: [], cc: [], bcc: [], in_reply_to: "", message_id: "1@example.test" }
+    let m: imap.Mail = imap.Mail { seq: 1, uid: .Some(7), flags: .None, date: .Some(core.When { seconds: 900, zone: 60 }), size: .Some(500), modseq: .None, envelope: .Some(e.clone()), structure: .None, pieces: [] }
+    let print: str = print_from(m)
+    let later: imap.Mail = m.clone()
+    later.date = .Some(core.When { seconds: 901, zone: 60 })
+    let larger: imap.Mail = m.clone()
+    larger.size = .Some(501)
+    let other: imap.Mail = m.clone()
+    e.message_id = "2@example.test"
+    other.envelope = .Some(e.clone())
+    for x in [later, larger, other] { assert print_from(x) != print && print_from(x) != store.NO_PRINT }
+    // The same moment in another zone is the same moment, and the number is not a part of it.
+    let same: imap.Mail = m.clone()
+    same.uid = .Some(9)
+    same.date = .Some(core.When { seconds: 900, zone: 0 })
+    assert print_from(same) == print
+    // When one of them is missing, it cannot be recognised.
+    e.message_id = ""
+    let nameless: imap.Mail = m.clone()
+    nameless.envelope = .Some(e.clone())
+    let undated: imap.Mail = m.clone()
+    undated.date = .None
+    let unsized: imap.Mail = m.clone()
+    unsized.size = .None
+    for x in [nameless, undated, unsized] { assert print_from(x) == store.NO_PRINT }
+}
+
+test "which number became which" {
+    let c: imap.Copied = imap.Copied { validity: 5, from: [imap.Range { from: 3, to: 4 }, imap.Range { from: 9, to: 9 }], to: [imap.Range { from: 21, to: 23 }] }
+    let m: Map<u64, u64> = pairs(c)
+    assert m.get_cloned(3) == .Some(21) && m.get_cloned(4) == .Some(22) && m.get_cloned(9) == .Some(23)
+    // An answer that does not fit says nothing about any of them.
+    c.to = [imap.Range { from: 21, to: 22 }]
+    assert pairs(c).len() == 0
+    assert ranges([5, 1, 2, 9, 3]) == [imap.Range { from: 1, to: 3 }, imap.Range { from: 5, to: 5 }, imap.Range { from: 9, to: 9 }]
+}

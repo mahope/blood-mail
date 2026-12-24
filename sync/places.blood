@@ -1,0 +1,224 @@
+namespace sync
+
+// What a message and a folder on an IMAP server are called here, and what is remembered about each folder. Nothing in this
+// file uses the network.
+
+/// Where a message is: the key of its folder, and its number in it, which is worth nothing when `validity` changes.
+@derive(Eq, Show)
+struct Spot { key: str, validity: u64, uid: u64 }
+
+fn Spot.text(s: Spot) -> str { "${s.key}/${s.validity}/${s.uid}" }
+
+priv fn spot_from(remote: str) -> Option<Spot> {
+    let p: Vec<str> = remote.split("/")
+    if p.len() != 3 || p[0].len() == 0 { return .None }
+    let validity: Option<u64> = try std.num.parse_u64(p[1])
+    let uid: Option<u64> = try std.num.parse_u64(p[2])
+    .Some(Spot { key: p[0].clone(), validity: validity ?? return .None, uid: uid ?? return .None })
+}
+
+/// The name of a folder as one word without "/", so that it can stand in an id and on a line. It stays the same when the server
+/// begins to write names in another coding.
+priv fn key_of(name: str) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: Vec<u8> = []
+    let b: [u8] = name
+    for c in b {
+        if c > ' ' && c != 127 && c != '/' && c != '%' { out.push(c) } else {
+            out.push('%')
+            for n in [(c / 16).to_u64(), (c % 16).to_u64()] { out.push(digits.byte(n)) }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What was known about a folder when it was last read. `modseq` is 0 when the server does not remember changes.
+@derive(Eq, Show)
+struct Mark { key: str, validity: u64, next: u64, modseq: u64, count: u64 }
+
+/// All folders together are the state of the account. The first line says how the others are written.
+priv const MARKS: str = "imap 1"
+
+priv fn marks_text(list: Vec<Mark>) -> str {
+    let out: str = MARKS.clone()
+    for m in list { out.push("\n${m.key} ${m.validity} ${m.next} ${m.modseq} ${m.count}") }
+    out
+}
+
+priv fn marks_from(text: str) -> Option<Vec<Mark>> {
+    let lines: Vec<str> = text.split("\n")
+    if lines[0] != MARKS { return .None }
+    let out: Vec<Mark> = []
+    for i in 1..lines.len() {
+        let w: Vec<str> = lines[i].split(" ")
+        if w.len() != 5 { return .None }
+        let n: Vec<u64> = []
+        for k in 1..5 {
+            let v: Option<u64> = try std.num.parse_u64(w[k])
+            n.push(v ?? return .None)
+        }
+        out.push(Mark { key: w[0].clone(), validity: n[0], next: n[1], modseq: n[2], count: n[3] })
+    }
+    .Some(out)
+}
+
+priv fn mark_of(list: Vec<Mark>, key: str) -> Option<Mark> {
+    for m in list { if m.key == key { return .Some(m.clone()) } }
+    .None
+}
+
+/// Puts a mark in the place of the one for the same folder.
+priv fn set_mark(mut list: Vec<Mark>, m: Mark) {
+    for i in 0..list.len() {
+        if list[i].key == m.key {
+            list[i] = m.clone()
+            return
+        }
+    }
+    list.push(m.clone())
+}
+
+// ---- what folders are for
+
+/// Names that programs give to folders, in lower case, in English, Danish, German, French, Spanish, Swedish, Norwegian and Dutch.
+/// There is none for the bin on purpose: a guess is never used to delete.
+priv fn common_names() -> Vec<(str, Vec<str>)> {
+    [
+        ("sent", ["sent", "sent items", "sent mail", "sent messages", "sendt", "sendt post", "sendte elementer", "sendt mail", "gesendet", "gesendete elemente", "gesendete objekte", "envoyés", "messages envoyés", "éléments envoyés", "enviados", "elementos enviados", "mensajes enviados", "skickat", "skickade objekt", "sendte", "verzonden", "verzonden items"]),
+        ("drafts", ["drafts", "draft", "kladder", "udkast", "kladde", "entwürfe", "brouillons", "borradores", "utkast", "concepten"]),
+        ("junk", ["junk", "spam", "junk mail", "junk e-mail", "bulk mail", "uønsket post", "uønsket mail", "spamverdacht", "junk-e-mail", "indésirables", "courrier indésirable", "correo no deseado", "skräppost", "søppelpost", "ongewenste e-mail"]),
+        ("archive", ["archive", "archives", "arkiv", "archiv", "archivo", "archief"]),
+    ]
+}
+
+/// What the store calls it.
+priv fn role_word(r: imap.Role) -> str {
+    match r {
+        .Inbox => "inbox",
+        .Archive => "archive",
+        .Drafts => "drafts",
+        .Junk => "junk",
+        .Sent => "sent",
+        .Trash => "trash",
+        // What is in these is also in other folders.
+        .All | .Flagged => "",
+    }
+}
+
+/// Folders that can be opened, each name once. One whose name cannot be sent does not count as one that can ([[Wire.folders]]).
+priv fn usable(list: Vec<imap.Folder>) -> Vec<imap.Folder> {
+    let out: Vec<imap.Folder> = []
+    let taken: Set<str> = Set.new()
+    for f in list { if f.can_open && taken.insert(key_of(f.name.text)) { out.push(f.clone()) } }
+    out
+}
+
+/// What stands before every name but the inbox's, on a server that keeps all folders inside it.
+priv fn root_of(list: Vec<imap.Folder>) -> str {
+    let root: str = ""
+    for f in list {
+        if f.name.text == "INBOX" { continue }
+        if f.delimiter.len() == 0 { return "" }
+        root = "INBOX${f.delimiter}"
+        if !f.name.text.upper().starts_with(root) { return "" }
+    }
+    root
+}
+
+/// The folders as the store wants them, with "/" between the levels.
+priv fn shown(all: Vec<imap.Folder>) -> Vec<store.RemoteFolder> {
+    let list: Vec<imap.Folder> = usable(all)
+    let root: str = root_of(all)
+    let told: bool = all.view_of().any({ f => f.role is .Some(r) && !(r is .Inbox) })
+    let out: Vec<store.RemoteFolder> = []
+    for f in list {
+        let name: str = f.name.text
+        let path: str = if name == "INBOX" { "Inbox" } else { name[root.len()..].clone() }
+        if f.delimiter.len() > 0 && f.delimiter != "/" { path = path.replace(f.delimiter, "/") }
+        let role: str = if f.role is .Some(r) { role_word(r) } else { "" }
+        // Only one can have it.
+        if role.len() > 0 && out.view_of().any({ o => o.role == role }) { role = "" }
+        out.push(store.RemoteFolder { remote: key_of(name), path, role })
+    }
+    if told { return out }
+    for (role, names) in common_names() {
+        let fits: Vec<u64> = [i for i in 0..out.len() if out[i].role.len() == 0 && names.contains(out[i].path.lower())]
+        if fits.len() == 1 { out[fits[0]].role = role.clone() }
+    }
+    out
+}
+
+/// The name on the server of a folder that is called `path` here.
+priv fn name_there(all: Vec<imap.Folder>, path: str) -> str {
+    let mark: str = "/"
+    for f in all { if f.delimiter.len() > 0 { mark = f.delimiter.clone() } }
+    "${root_of(all)}${path.replace("/", mark)}"
+}
+
+/// The order in which folders are read: the inbox first, and last those that only have what is in others.
+priv fn in_order(list: Vec<imap.Folder>) -> Vec<str> {
+    let ranks: Vec<(u64, str)> = [(if f.name.text == "INBOX" { 0 } else if f.role is .Some(.All) || f.role is .Some(.Flagged) { 2 } else { 1 }, key_of(f.name.text)) for f in usable(list)]
+    ranks.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    [r.1.clone() for r in ranks]
+}
+
+// ---- what messages are
+
+/// What the server says about a message, for the store. Nothing when it is marked as deleted: a program has removed it, and has
+/// not cleaned up.
+priv fn seen_from(at: Spot, flags: Vec<str>, print: str = "", date: i64 = 0) -> Option<store.Seen> {
+    let out: store.Seen = store.Seen { remote: at.text(), folders: [at.key.clone()], seen: false, flagged: false, labels: [], rest: "", print: print.clone(), at: date }
+    let rest: Vec<str> = []
+    for f in flags {
+        let low: str = f.lower()
+        match low {
+            "\\deleted" => { return .None }
+            "\\seen" => { out.seen = true }
+            "\\flagged" => { out.flagged = true }
+            // It says something about us, and not about the message.
+            "\\recent" => {}
+            _ => if jmap.label(low) is .Some(l) && !low.starts_with("\\") { out.labels.push(l) } else { rest.push(low) },
+        }
+    }
+    rest.sort()
+    out.rest = std.text.join(rest, " ")
+    .Some(out)
+}
+
+/// Longer ones are not written by mail programs.
+priv const MOST_ID: u64 = 500
+
+/// What a message is recognised by when it is in another folder: only what does not change when it is copied.
+priv fn print_from(m: imap.Mail) -> str {
+    if m.envelope is .Some(e) && m.size is .Some(size) && m.date is .Some(d) && e.message_id.len() > 0 && e.message_id.len() <= MOST_ID {
+        "$size|${d.seconds}|${e.message_id}"
+    } else { store.NO_PRINT.clone() }
+}
+
+/// The numbers as ranges, as short as they can be written.
+priv fn ranges(uids: Vec<u64>) -> Vec<imap.Range> {
+    let all: Vec<u64> = uids.clone()
+    all.sort()
+    let out: Vec<imap.Range> = []
+    for u in all {
+        let last: u64 = out.len()
+        if last > 0 && u <= out[last - 1].to + 1 { out[last - 1].to = std.num.max(out[last - 1].to, u) } else { out.push(imap.Range { from: u, to: u }) }
+    }
+    out
+}
+
+priv fn numbers(list: Vec<imap.Range>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in list { for u in r.from..r.to + 1 { out.push(u) } }
+    out
+}
+
+/// Which UID each of `from` got, from a server that says which became which.
+priv fn pairs(c: imap.Copied) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    if imap.count(c.from) != imap.count(c.to) || imap.count(c.from) > imap.MAX_RANGES { return out }
+    let to: Vec<u64> = numbers(c.to)
+    let from: Vec<u64> = numbers(c.from)
+    for i in 0..from.len() { let _ = out.insert(from[i], to[i]) }
+    out
+}

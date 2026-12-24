@@ -121,7 +121,7 @@ priv fn forget(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
     let old: State = state_of(mut s, id)?
     set_state(mut s, id, old, State { seen: old.seen, flagged: old.flagged, folders: [], labels: [] })?
     for a in ints(mut s, "SELECT account FROM messages WHERE id = ?", [num(id)])? { add_to_tally(mut s, "messages", a, -1)? }
-    for sql in ["DELETE FROM words WHERE rowid = ?", "DELETE FROM marks WHERE rowid = ?", "DELETE FROM raw WHERE id = ?", "DELETE FROM held WHERE message = ?", "DELETE FROM messages WHERE id = ?"] {
+    for sql in ["DELETE FROM words WHERE rowid = ?", "DELETE FROM marks WHERE rowid = ?", "DELETE FROM raw WHERE id = ?", "DELETE FROM held WHERE message = ?", "DELETE FROM lost WHERE message = ?", "DELETE FROM copies WHERE message = ?", "DELETE FROM messages WHERE id = ?"] {
         let _ = run(mut s, sql, [num(id)])?
     }
     forget_about(mut s, id)?
@@ -296,7 +296,8 @@ pub fn Store.folder_refused(mut s: Store, account: i64, folder: i64, why: str, n
 // ---- messages from the server
 
 /// The server's state of one message. `rest` is everything else that the server has noted on it.
-pub struct Seen { pub remote: str, pub folders: Vec<str>, pub seen: bool, pub flagged: bool, pub labels: Vec<str>, pub rest: str }
+/// `print` is what it can be recognised by when its id changes, and `at` when the server got it. Both can be left out.
+pub struct Seen { pub remote: str, pub folders: Vec<str>, pub seen: bool, pub flagged: bool, pub labels: Vec<str>, pub rest: str, pub print: str = "", pub at: i64 = 0 }
 
 /// A message to fetch. `known` ones are here, and only their state is needed.
 @derive(Eq, Show)
@@ -311,6 +312,18 @@ pub enum Fetched {
     Gone { remote: str }
     /// It is on the server, but will not be copied.
     Skipped { remote: str, why: str }
+    /// It is large, and the others come first.
+    Later { remote: str }
+}
+
+pub fn Fetched.remote(f: Fetched) -> str {
+    match f {
+        .Mail { seen, .. } => seen.remote.clone(),
+        .State { seen } => seen.remote.clone(),
+        .Gone { remote } => remote.clone(),
+        .Skipped { remote, .. } => remote.clone(),
+        .Later { remote } => remote.clone(),
+    }
 }
 
 priv fn held_id(mut s: Store, account: i64, remote: str) -> i64 needs { std.sys.Fs } fails { Error } {
@@ -322,6 +335,8 @@ priv const FIRST: i64 = 1_099_511_627_776
 /// Puts a message on the list of what to fetch, last, or first when it is `new`.
 priv fn want(mut s: Store, account: i64, remote: str, new: bool) -> bool needs { std.sys.Fs } fails { Error } {
     if ints(mut s, "SELECT id FROM wanted WHERE account = ? AND remote = ?", [num(account), txt(remote)])?.len() > 0 { return false }
+    // A copy that we made is not a message of its own while its change is not done.
+    if ints(mut s, "SELECT message FROM copies WHERE account = ? AND remote = ?", [num(account), txt(remote)])?.len() > 0 { return false }
     let edge: Vec<i64> = ints(mut s, if new { "SELECT id FROM wanted ORDER BY id LIMIT 1" } else { "SELECT id FROM wanted ORDER BY id DESC LIMIT 1" }, [])?
     let id: i64 = if edge.len() == 0 { FIRST } else if new { edge[0] - 1 } else { edge[0] + 1 }
     let _ = run(mut s, "INSERT INTO wanted(id, account, remote) VALUES(?, ?, ?)", [num(id), num(account), txt(remote)])?
@@ -359,7 +374,7 @@ priv fn note_page(mut s: Store, account: i64, page: Vec<str>, now: i64) -> bool 
         let _ = run(mut s, "UPDATE servers SET last = ? WHERE account = ?", [txt(page[page.len() - 1]), num(account)])?
         return new > 0
     }
-    for id in ints(mut s, "SELECT message FROM held WHERE account = ? AND round < ?", [num(account), num(round)])? { gone(mut s, account, id, now)? }
+    for id in ints(mut s, "SELECT message FROM held WHERE account = ? AND round < ?", [num(account), num(round)])? { vanish(mut s, account, id, now)? }
     let _ = run(mut s, "UPDATE servers SET listed = 1, last = '' WHERE account = ?", [num(account)])?
     false
 }
@@ -400,7 +415,7 @@ priv fn receive_all(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) nee
     let linked: Map<str, i64> = links(mut s, account)?
     let round: i64 = ints(mut s, "SELECT round FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) ?? 0
     for f in got {
-        let remote: str = match f { .Mail { seen, .. } => seen.remote.clone(), .State { seen } => seen.remote.clone(), .Gone { remote } => remote.clone(), .Skipped { remote, .. } => remote.clone() }
+        let remote: str = f.remote()
         let id: i64 = held_id(mut s, account, remote)?
         match f {
             .Mail { seen, raw } => {
@@ -410,9 +425,9 @@ priv fn receive_all(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) nee
                     rebase(mut s, account, id, base)?
                     note_read(mut s, account, id)?
                 } else {
-                    let new: Option<i64> = save_message(mut s, account, raw, std.hash.xxh64(raw, 0).to_i64(), base, now)?
+                    let new: Option<i64> = save_message(mut s, account, raw, std.hash.xxh64(raw, 0).to_i64(), base, if seen.at > 0 { std.num.min(seen.at, now) } else { now })?
                     if new is .Some(n) {
-                        let _ = run(mut s, "INSERT INTO held(message, account, remote, round, base, rest) VALUES(?, ?, ?, ?, ?, ?)", [num(n), num(account), txt(remote), num(round), txt(base.text()), txt(rest_of(linked, seen))])?
+                        let _ = run(mut s, "INSERT INTO held(message, account, remote, round, base, rest, print) VALUES(?, ?, ?, ?, ?, ?, ?)", [num(n), num(account), txt(remote), num(round), txt(base.text()), txt(rest_of(linked, seen)), txt(seen.print)])?
                         note_read(mut s, account, n)?
                     } else { skip(mut s, account, remote, TOO_LARGE)? }
                 }
@@ -423,10 +438,12 @@ priv fn receive_all(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) nee
                 note_read(mut s, account, id)?
             },
             // The server told about it a moment ago, so this can be from before it was there.
-            .Gone => if id != 0 { gone(mut s, account, id, now)? } else { look_again(mut s, account, remote)? },
+            .Gone => if id != 0 { vanish(mut s, account, id, now)? } else { look_again(mut s, account, remote)? },
             .Skipped { why, .. } => if id == 0 { skip(mut s, account, remote, why)? },
+            .Later => {}
         }
         unwant(mut s, account, remote)?
+        if f is .Later { .. } { let _ = want(mut s, account, remote, false)? }
         if f is .Mail { .. } || f is .State { .. } { look_again(mut s, account, remote)? }
     }
 }
@@ -486,7 +503,7 @@ pub fn Store.looked(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) -> 
         let linked: Map<str, i64> = links(mut s, account)?
         let different: bool = false
         for f in got {
-            let remote: str = match f { .Mail { seen, .. } => seen.remote.clone(), .State { seen } => seen.remote.clone(), .Gone { remote } => remote.clone(), .Skipped { remote, .. } => remote.clone() }
+            let remote: str = f.remote()
             let id: i64 = held_id(mut s, account, remote)?
             match f {
                 .State { seen } => if id != 0 {
@@ -501,7 +518,7 @@ pub fn Store.looked(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) -> 
                     different = true
                 },
                 .Gone => if id != 0 {
-                    gone(mut s, account, id, now)?
+                    vanish(mut s, account, id, now)?
                     different = true
                 },
                 _ => {}
@@ -652,12 +669,19 @@ priv fn base_of(mut s: Store, id: i64) -> State needs { std.sys.Fs } fails { Err
 
 /// A message is gone from the server. A change that waited for it is explained.
 priv fn gone(mut s: Store, account: i64, id: i64, now: i64) needs { std.sys.Fs } fails { Error } {
-    for c in open_changes(mut s, account, id)? { notice(mut s, account, id, c.undo, "the message is not on the server any more", now)? }
+    let nameless: bool = print_of(mut s, id)?.len() > 0
+    for c in open_changes(mut s, account, id)? {
+        // It can very well have done what it should, and then the message comes as a new one.
+        let moved: bool = nameless && c.sending && c.was.folders != c.wanted.folders
+        notice(mut s, account, id, c.undo, if moved { "the message left its folder, and the server did not say where it went" } else { "the message is not on the server any more" }, now)?
+    }
+    let_go(mut s, account, id)?
     forget(mut s, id)?
 }
 
-/// One page of what has happened on the server since the last time.
-pub struct News { pub state: str, pub more: bool, pub created: Vec<str>, pub updated: Vec<Seen>, pub destroyed: Vec<str> }
+/// One page of what has happened on the server since the last time. `whole` are the folders where that could only be found by
+/// comparing everything.
+pub struct News { pub state: str, pub more: bool, pub created: Vec<str>, pub updated: Vec<Seen>, pub destroyed: Vec<str>, pub whole: Vec<Whole> = [] }
 
 /// Saves a page of changes, and which version of the server's mail the copy is at now. After the
 /// last page, a change whose answer was lost is settled.
@@ -671,28 +695,34 @@ priv fn take_news(mut s: Store, account: i64, n: News, now: i64) needs { std.sys
     let linked: Map<str, i64> = links(mut s, account)?
     let _ = run(mut s, "UPDATE servers SET news = news + 1 WHERE account = ?", [num(account)])?
     for i in 0..n.created.len() { let _ = want(mut s, account, n.created[n.created.len() - 1 - i], true)? }
-    for u in n.updated {
-        let id: i64 = held_id(mut s, account, u.remote)?
-        if id == 0 {
-            let _ = want(mut s, account, u.remote, true)?
-            continue
-        }
-        // When something that we do not show is different, that is why the message is in the news. It
-        // does not mean that a change of ours has arrived.
-        let other: bool = note_rest(mut s, id, linked, u)?
-        for c in open_changes(mut s, account, id)? { if c.sending && !other { let _ = run(mut s, "UPDATE changes SET touched = 1 WHERE id = ?", [num(c.id)])? } }
-        rebase(mut s, account, id, local(mut s, account, linked, u)?)?
-        note_read(mut s, account, id)?
-        look_again(mut s, account, u.remote)?
-    }
+    for u in n.updated { take_state(mut s, account, linked, u)? }
+    for w in n.whole { take_whole(mut s, account, linked, w, now)? }
     for d in n.destroyed {
         let id: i64 = held_id(mut s, account, d)?
-        if id != 0 { gone(mut s, account, id, now)? }
+        if id != 0 { vanish(mut s, account, id, now)? }
         unwant(mut s, account, d)?
+        let _ = each(mut s, "DELETE FROM copies WHERE message = ?", "SELECT message FROM copies WHERE account = ? AND remote = ?", [num(account), txt(d)])?
         for t in ["skipped", "looks"] { let _ = each(mut s, "DELETE FROM $t WHERE id = ?", "SELECT id FROM $t WHERE account = ? AND remote = ?", [num(account), txt(d)])? }
     }
     let _ = run(mut s, "UPDATE servers SET state = ? WHERE account = ?", [txt(n.state), num(account)])?
     if !n.more { settle(mut s, account, now)? }
+}
+
+/// What the news says about one message.
+priv fn take_state(mut s: Store, account: i64, linked: Map<str, i64>, u: Seen) needs { std.sys.Fs } fails { Error } {
+    let id: i64 = held_id(mut s, account, u.remote)?
+    if id == 0 {
+        let _ = want(mut s, account, u.remote, true)?
+        return
+    }
+    if is_lost(mut s, id)? { not_lost(mut s, id)? }
+    // When something that we do not show is different, that is why the message is in the news. It
+    // does not mean that a change of ours has arrived.
+    let other: bool = note_rest(mut s, id, linked, u)?
+    for c in open_changes(mut s, account, id)? { if c.sending && !other { let _ = run(mut s, "UPDATE changes SET touched = 1 WHERE id = ?", [num(c.id)])? } }
+    rebase(mut s, account, id, local(mut s, account, linked, u)?)?
+    note_read(mut s, account, id)?
+    look_again(mut s, account, u.remote)?
 }
 
 /// Decides about changes that were sent, where the answer never came. The copy now has everything
@@ -702,8 +732,10 @@ priv fn take_news(mut s: Store, account: i64, n: News, now: i64) needs { std.sys
 ///   and someone put it back afterwards. Doing it again would undo what they did.
 /// - Otherwise the server never got it, and it waits again.
 priv fn settle(mut s: Store, account: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    // A move can have made a copy that is among the new messages.
+    let hidden: Vec<i64> = if unknown(mut s, account, 1)?.len() > 0 { [c.id for c in moving(mut s, account)?] } else { [] }
     for c in open_changes(mut s, account, 0)? {
-        if !c.sending { continue }
+        if !c.sending || hidden.contains(c.id) { continue }
         // While everything is compared again, or the server is to be asked once more, the state here can
         // be old. Then it waits for the new one.
         if !compared(mut s, account, c.message)? { continue }
@@ -720,7 +752,7 @@ priv fn settle(mut s: Store, account: i64, now: i64) needs { std.sys.Fs } fails 
 priv fn compared(mut s: Store, account: i64, message: i64) -> bool needs { std.sys.Fs } fails { Error } {
     let r: bsqlite.RowSet = rows(mut s, "SELECT remote, round FROM held WHERE message = ?", [num(message)])?
     let round: i64 = ints(mut s, "SELECT round FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) ?? 0
-    int(r, 0, 1) == round && !looks_at(mut s, account, text(r, 0, 0))? && ints(mut s, "SELECT id FROM wanted WHERE account = ? AND remote = ?", [num(account), txt(text(r, 0, 0))])?.len() == 0
+    int(r, 0, 1) == round && !is_lost(mut s, message)? && !looks_at(mut s, account, text(r, 0, 0))? && ints(mut s, "SELECT id FROM wanted WHERE account = ? AND remote = ?", [num(account), txt(text(r, 0, 0))])?.len() == 0
 }
 
 priv fn close_change(mut s: Store, c: Open, state: str) needs { std.sys.Fs } fails { Error } {
@@ -739,6 +771,8 @@ pub struct Outgoing {
     pub folders: Option<Vec<str>>
     pub on: Vec<str>
     pub off: Vec<str>
+    /// The server has a copy in the folder it goes to, from a try that was cut off.
+    pub copy: Option<str>
 }
 
 /// Whether a change was sent without an answer. Then [[Store.news]] must come before anything else is sent.
@@ -766,9 +800,10 @@ priv fn take_out(mut s: Store, account: i64, limit: u64) -> Vec<Outgoing> needs 
     for remote in linked.keys() { let _ = names.insert(linked.get_cloned(remote) ?? 0, remote.clone()) }
     let out: Vec<Outgoing> = []
     let busy: Set<i64> = Set.new()
+    let_go_unused(mut s, account)?
     for c in open_changes(mut s, account, 0)? {
         if out.len() == limit { break }
-        if !busy.insert(c.message) { continue }
+        if !busy.insert(c.message) || is_lost(mut s, c.message)? { continue }
         let r: bsqlite.RowSet = rows(mut s, "SELECT remote, base FROM held WHERE message = ?", [num(c.message)])?
         if r.len() == 0 { continue }
         let base: State = parse_state(text(r, 0, 1))?
@@ -785,8 +820,11 @@ priv fn take_out(mut s: Store, account: i64, limit: u64) -> Vec<Outgoing> needs 
             if to.len() == 0 { continue }
             folders = .Some(to)
         }
+        let copy: Option<str> = .None
+        if folders is .Some(to) && copy_of(mut s, c.message)? is .Some((id, folder)) && to[0] == folder { copy = .Some(id.clone()) }
         out.push(Outgoing {
             change: c.id,
+            copy,
             remote: text(r, 0, 0),
             seen: if c.was.seen != c.wanted.seen { .Some(c.wanted.seen) } else { .None },
             flagged: if c.was.flagged != c.wanted.flagged { .Some(c.wanted.flagged) } else { .None },
@@ -810,15 +848,22 @@ priv fn label_names(mut s: Store, ids: Vec<i64>) -> Vec<str> needs { std.sys.Fs 
 /// A change that the server will not make.
 pub struct Refused { pub change: i64, pub why: str }
 
-/// Notes the server's answer. A refused change is taken back here too, and explained in [[Store.notices]].
-pub fn Store.answered(mut s: Store, account: i64, done: Vec<i64>, refused: Vec<Refused>, now: i64) needs { std.sys.Fs } fails { Error } {
+/// Notes the server's answer. A refused change is taken back here too, and explained in [[Store.notices]]. `moved` has the
+/// new ids of messages that have one, and `copied` those of copies that were made for changes that are not done.
+pub fn Store.answered(mut s: Store, account: i64, done: Vec<i64>, refused: Vec<Refused>, now: i64, moved: Vec<Moved> = [], copied: Vec<Moved> = []) needs { std.sys.Fs } fails { Error } {
     begin(mut s)?
     let r: Result<(), Error> = try {
+        let linked: Map<str, i64> = links(mut s, account)?
         for c in open_changes(mut s, account, 0)? {
             if done.contains(c.id) {
                 let base: State = c.over(base_of(mut s, c.message)?)
                 close_change(mut s, c, "sent")?
                 rebase(mut s, account, c.message, base)?
+                for m in moved { if m.change == c.id && held_id(mut s, account, m.remote)? == 0 { is_now(mut s, account, c.message, m.remote)? } }
+            }
+            for m in copied {
+                if m.change != c.id || c.wanted.folders.len() == 0 || done.contains(c.id) { continue }
+                for r in linked.keys() { if linked.get_cloned(r) == .Some(c.wanted.folders[0]) { has_copy(mut s, account, c.message, m.remote, r)? } }
             }
             for f in refused {
                 if f.change != c.id { continue }
@@ -834,11 +879,11 @@ pub fn Store.answered(mut s: Store, account: i64, done: Vec<i64>, refused: Vec<R
     finish(mut s, r)?
 }
 
-/// The server certainly did not get, or did not do, what was being sent. It waits again.
-pub fn Store.not_sent(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+/// The server certainly did not get, or did not do, what was being sent. It waits again. Nobody knows about those in `except`.
+pub fn Store.not_sent(mut s: Store, account: i64, except: Vec<i64> = []) needs { std.sys.Fs } fails { Error } {
     begin(mut s)?
     let r: Result<(), Error> = try {
-        for c in open_changes(mut s, account, 0)? { if c.sending { let _ = run(mut s, "UPDATE changes SET state = 'waiting', base = '', touched = 0 WHERE id = ?", [num(c.id)])? } }
+        for c in open_changes(mut s, account, 0)? { if c.sending && !except.contains(c.id) { let _ = run(mut s, "UPDATE changes SET state = 'waiting', base = '', touched = 0 WHERE id = ?", [num(c.id)])? } }
     }
     finish(mut s, r)?
 }

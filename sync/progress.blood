@@ -41,6 +41,8 @@ priv const MOST_PAGES: u64 = 10_000
 priv const MOST_MISMATCHES: u64 = 5
 /// "Forbidden" is believed the fifth time. The server's news is read between the tries.
 priv const MOST_DENIALS: u64 = 5
+/// How often the server may say yes to a change and nothing comes of it.
+priv const MOST_UNSURE: u64 = 5
 /// How often in a row the folders are read because they changed while they were read. After that the
 /// mail comes first, and they are read again after a while.
 priv const MOST_FOLDER_READS: u64 = 3
@@ -51,6 +53,8 @@ priv const MOST_HELD: u64 = 3
 priv const MOST_LOOKS: u64 = 500
 /// When the server says this often in a row that something is new after it was asked again, it is asked less often.
 priv const MOST_RESTLESS: u64 = 10
+/// How often in a row all folders are read to find messages that are lost, when more of them are lost meanwhile.
+priv const MOST_SEARCHES: u64 = 5
 /// A message that leaves within so many seconds can be one that the owner is about to take back.
 priv const CAN_UNDO: i64 = 15
 
@@ -117,12 +121,17 @@ pub struct Progress {
     priv send_failures: u64
     /// How many times the server has said "forbidden" to a change.
     priv denials: Map<i64, u64>
+    /// The same for changes that the server said yes to, without saying what came of it.
+    priv unsure: Map<i64, u64>
     /// The job that was given out asks about messages once more. Not before `look_at`, and `looks` at a time.
     priv looking: bool
     priv look_at: u64
     priv looks: u64
     /// How many times in a row there was news of messages after they were asked about once more.
     priv restless: u64
+    /// The lost messages that all folders have been read for, or are being read for, and how many times in a row that was.
+    priv sought: Set<i64>
+    priv searches: u64
     /// The message that the job is about, the step it is at, and whether it only asks what became of it.
     priv post: Option<i64>
     priv step: store.Stage
@@ -139,7 +148,7 @@ pub struct Progress {
 }
 
 pub fn Progress.new(account: i64, pace: Pace) -> Progress {
-    Progress { account, pace: pace.clone(), signed_in: false, events: false, folders_due: true, folders_read: false, folder_reads: 0, folders_at: 0, dirty: true, retry_at: 0, failures: 0, rejected: false, restarts: 0, pages: 0, asked: false, fetching: false, making: 0, mismatches: 0, most: 500, idle: false, sending: false, poll_at: 0, stale: 0, fetched: [], single: 0, tries: Map.new(), cut: 0, holds: 0, busy: 0, busy_fetching: false, rest_at: 0, held: Set.new(), held_until: 0, held_row: 0, recall_at: 0, send_at: 0, send_failures: 0, denials: Map.new(), looking: false, look_at: 0, looks: MOST_LOOKS, restless: 0, post: .None, step: .Waiting, asking: false, post_tries: 0, post_asks: 0, post_rounds: 0, post_failures: 0, only_posts: false, stopped: false }
+    Progress { account, pace: pace.clone(), signed_in: false, events: false, folders_due: true, folders_read: false, folder_reads: 0, folders_at: 0, dirty: true, retry_at: 0, failures: 0, rejected: false, restarts: 0, pages: 0, asked: false, fetching: false, making: 0, mismatches: 0, most: 500, idle: false, sending: false, poll_at: 0, stale: 0, fetched: [], single: 0, tries: Map.new(), cut: 0, holds: 0, busy: 0, busy_fetching: false, rest_at: 0, held: Set.new(), held_until: 0, held_row: 0, recall_at: 0, send_at: 0, send_failures: 0, denials: Map.new(), unsure: Map.new(), looking: false, look_at: 0, looks: MOST_LOOKS, restless: 0, sought: Set.new(), searches: 0, post: .None, step: .Waiting, asking: false, post_tries: 0, post_asks: 0, post_rounds: 0, post_failures: 0, only_posts: false, stopped: false }
 }
 
 /// Whether everything was done when it last looked.
@@ -187,10 +196,18 @@ pub fn Progress.next(mut p: Progress, mut s: store.Store, now: u64, wall: i64) -
     if p.folders_due && (p.folder_reads < MOST_FOLDER_READS || now >= p.folders_at) { return .Folders }
     if v.state.len() == 0 { return .Start }
     if p.dirty {
+        let all: bool = p.asked
         if p.asked { s.wake_posts(p.account, wall, wall + CAN_UNDO)? }
         p.asked = false
-        return .News { since: v.state.clone(), most: p.most }
+        return .News { since: v.state.clone(), most: p.most, all }
     }
+    // It can be in a folder that was not read this time, or that was read before it came there.
+    if p.must_search(mut s)? {
+        p.dirty = true
+        return .News { since: v.state.clone(), most: p.most, all: true }
+    }
+    // Before any of them is fetched as something new.
+    if s.to_identify(p.account, p.most)? is .Some(list) { return .Identify { list } }
     let errand: Option<Job> = p.next_errand(mut s, v.read_only, wall)?
     if errand is .Some(j) { return j.clone() }
     // A message waits until it cannot be taken back any more, or until the server takes it.
@@ -238,7 +255,7 @@ pub fn Progress.next(mut p: Progress, mut s: store.Store, now: u64, wall: i64) -
     // Changes whose answer was lost could not be settled while the state here could be old.
     if s.unsettled(p.account)? {
         p.dirty = true
-        return .News { since: v.state.clone(), most: p.most }
+        return .News { since: v.state.clone(), most: p.most, all: false }
     }
     if now >= p.recall_at {
         p.recall_at = now + RECALL
@@ -262,6 +279,15 @@ pub fn Progress.next(mut p: Progress, mut s: store.Store, now: u64, wall: i64) -
     p.restless = 0
     p.send_failures = 0
     .Wait { until: p.next_look() }
+}
+
+/// Whether a message is lost that all folders have not been read for since then.
+priv fn Progress.must_search(mut p: Progress, mut s: store.Store) -> bool needs { std.sys.Fs } fails { store.Error } {
+    let lost: Vec<i64> = s.lost(p.account)?
+    if lost.view_of().all({ id => p.sought.contains(id) }) || p.searches >= MOST_SEARCHES { return false }
+    for id in lost { let _ = p.sought.insert(id) }
+    p.searches += 1
+    true
 }
 
 /// How long there is to a moment on the calendar, in nanoseconds. Never longer than an hour, because a clock can be set.
@@ -338,7 +364,7 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
                 p.folders_read = false
                 p.poll_at = now + (if p.events { p.pace.calm_ms } else { p.pace.poll_ms }) * 1_000_000
             }
-            news.updated.len() + news.destroyed.len() > 0
+            news.updated.len() + news.destroyed.len() + news.whole.len() > 0
         }
         .Listed { page } => {
             // Pages with nothing new come after the list was read from the top again. A server that
@@ -355,6 +381,16 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
                 return p.failed(mut s, .Bad { why: "its list of messages does not end" }, now, wall)?
             }
             page.len() == 0
+        }
+        .Identified { list } => {
+            s.identified(a, list, wall)?
+            if s.lost(a)?.len() == 0 {
+                p.sought = Set.new()
+                p.searches = 0
+            }
+            // What became of a change can be known now.
+            if s.unsettled(a)? { p.dirty = true }
+            true
         }
         .Fetched { wait: .Some(seconds), list } if list.len() == 0 => {
             let e: jmap.Error = .Wait { seconds }
@@ -384,7 +420,7 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
             }
             if list.view_of().any({ f => !(f is .Gone { .. }) }) { p.came_through() }
             p.single -= std.num.min(p.single, list.len())
-            for f in list { let _ = p.tries.remove(remote_of(f)) }
+            for f in list { let _ = p.tries.remove(f.remote()) }
             let seen: Vec<store.Seen> = []
             for f in list { match f { .Mail { seen: x, .. } => seen.push(x.clone()), .State { seen: x } => seen.push(x.clone()), _ => {} } }
             if p.needs_folders(mut s, seen)? { return false }
@@ -414,28 +450,41 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
             if !(remote is .Some(id) && s.folder_made(a, folder, id)?) { s.folder_refused(a, folder, "the server will not make the folder", wall)? }
             true
         }
-        .Sent { done: ok, refused, denied, later } => {
-            let again: Vec<i64> = []
+        .Sent { done: ok, refused, denied, later, again: undone, unsure, moved, copied } => {
+            let again: Vec<i64> = undone.clone()
             for c in denied {
                 let times: u64 = (p.denials.get_cloned(c) ?? 0) + 1
                 let _ = p.denials.insert(c, times)
                 if times < MOST_DENIALS { again.push(c) }
             }
             let certain: Vec<store.Refused> = [x.clone() for x in refused if !again.contains(x.change)]
-            for c in ok { let _ = p.denials.remove(c) }
+            for c in ok {
+                let _ = p.denials.remove(c)
+                let _ = p.unsure.remove(c)
+            }
+            let open: Vec<i64> = []
+            for c in unsure {
+                let times: u64 = (p.unsure.get_cloned(c) ?? 0) + 1
+                let _ = p.unsure.insert(c, times)
+                if times < MOST_UNSURE { open.push(c) } else {
+                    let _ = p.unsure.remove(c)
+                    certain.push(store.Refused { change: c, why: "the server says yes, and does not do it" })
+                }
+            }
             for x in certain { let _ = p.denials.remove(x.change) }
             if certain.len() > 0 { look_later(mut p, now) }
-            s.answered(a, ok, certain, wall)?
-            if again.len() > 0 { s.not_sent(a)? }
+            s.answered(a, ok, certain, wall, moved, copied)?
+            if again.len() > 0 { s.not_sent(a, open)? }
             // What we changed made a new state, and it must be known before more is sent.
             p.dirty = true
-            p.mismatches = 0
+            p.mismatches = if undone.len() > 0 && !later { p.mismatches + 1 } else { 0 }
             if ok.len() > 0 {
                 p.came_through()
                 p.send_failures = 0
             }
-            if later {
-                s.not_sent(a)?
+            // When the news does not help, everything else goes on meanwhile.
+            if later || p.mismatches > MOST_MISMATCHES {
+                s.not_sent(a, open)?
                 p.send_later(mut s, "the server cannot make a change now", now)?
             }
             certain.len() > 0
@@ -493,15 +542,6 @@ priv fn Progress.later(mut p: Progress, now: u64) {
     p.retry_at = now + std.num.min(doubled, p.pace.longest_ms) * 1_000_000
 }
 
-priv fn remote_of(f: store.Fetched) -> str {
-    match f {
-        .Mail { seen, .. } => seen.remote.clone(),
-        .State { seen } => seen.remote.clone(),
-        .Gone { remote } => remote.clone(),
-        .Skipped { remote, .. } => remote.clone(),
-    }
-}
-
 /// The same for only sending. Everything else goes on.
 priv fn Progress.send_later(mut p: Progress, mut s: store.Store, why: str, now: u64) needs { std.sys.Fs } fails { store.Error } {
     let doubled: u64 = p.pace.retry_ms << std.num.min(p.send_failures, 16u64)
@@ -543,7 +583,7 @@ priv fn Progress.failed(mut p: Progress, mut s: store.Store, e: jmap.Error, now:
     let sending: bool = p.sending
     if p.post is .Some(_) {
         let told: bool = p.errand_failed(mut s, e, wall)?
-        if !(e is .Net { .. } || e is .SignIn || e is .Wait { .. }) {
+        if !(e is .Net { .. } || e is .SignIn || e is .OnlyAscii || e is .Wait { .. }) {
             if p.post_failures > MOST_BUSY { s.set_problem(a, e.text())? }
             return told
         }
@@ -618,7 +658,7 @@ priv fn Progress.failed(mut p: Progress, mut s: store.Store, e: jmap.Error, now:
             return false
         }
     }
-    if (sending || p.making != 0) && !(e is .SignIn) && !(e is .Wait { .. }) {
+    if (sending || p.making != 0) && !(e is .SignIn | .OnlyAscii) && !(e is .Wait { .. }) {
         if e is .Bad || e is .Status || e is .Missing || e is .NoJmap { p.signed_in = false }
         p.send_later(mut s, e.text(), now)?
         return false
@@ -635,7 +675,7 @@ priv fn Progress.failed(mut p: Progress, mut s: store.Store, e: jmap.Error, now:
             p.later(now)
             p.retry_at = std.num.max(p.retry_at, now + seconds * 1_000_000_000)
         }
-        .SignIn => {
+        .SignIn | .OnlyAscii => {
             p.rejected = true
             p.signed_in = false
             p.failures += 1

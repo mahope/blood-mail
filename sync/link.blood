@@ -7,11 +7,14 @@ pub enum Job {
     Folders
     /// Asks which version the server's mail is at, before everything is listed.
     Start
-    News { since: str, most: u64 }
+    /// With `all`, the owner has asked, so nothing is left out because it was read a moment ago.
+    News { since: str, most: u64, all: bool }
     List { after: str, limit: u64 }
     /// With `patient`, a message that is not complete is a failure, and is tried again later. Without
     /// it, that message is passed over, so it cannot hold up the rest for ever.
     Fetch { list: Vec<store.Wanted>, patient: bool }
+    /// Asks what new messages are, to find one that is not where it was. There can be none, and then nothing is asked.
+    Identify { list: Vec<str> }
     MakeFolder { folder: i64, name: str, role: str }
     Send { state: str, list: Vec<store.Outgoing> }
     /// A step with a message that is on its way out.
@@ -33,8 +36,10 @@ pub enum Done {
     /// or was passed over.
     Fetched { list: Vec<store.Fetched>, wait: Option<u64> }
     MadeFolder { folder: i64, remote: Option<str> }
-    /// `denied` are those of `refused` that can be worth another try.
-    Sent { done: Vec<i64>, refused: Vec<store.Refused>, denied: Vec<i64>, later: bool }
+    /// `denied` are those of `refused` that can be worth another try. The server has certainly not done those in `again`, and
+    /// may have done those in `unsure`. See [[store.Store.answered]] for the last two.
+    Sent { done: Vec<i64>, refused: Vec<store.Refused>, denied: Vec<i64>, later: bool, again: Vec<i64>, unsure: Vec<i64>, moved: Vec<store.Moved>, copied: Vec<store.Moved> }
+    Identified { list: Vec<store.Print> }
     Came { c: Came }
     /// The time is up, or this program has something to do.
     Woken
@@ -68,22 +73,29 @@ pub linear struct Link {
     priv drops: u64
     /// How many requests the earlier connections of this link have made.
     priv before: u64
+    /// The same for a server that speaks IMAP, see `listen.blood`. Then most of the others are empty.
+    priv wire: Option<Wire>
+    priv book: Book
 }
 
-/// `bell` ends everything when it becomes readable, and `stir` ends only the waiting.
-pub fn Link.new(url: str, user: str, password: str, limits: net.Limits, bell: Option<i32>, stir: Option<i32>) -> Link fails { net.Error } {
+/// How often folders are read that an IMAP server does not tell about: all but the inbox.
+pub const SWEEP_MS: u64 = 300_000
+
+/// `bell` ends everything when it becomes readable, and `stir` ends only the waiting. The address says which protocol it is.
+pub fn Link.new(url: str, user: str, password: str, limits: net.Limits, bell: Option<i32>, stir: Option<i32>, sweep_ms: u64 = SWEEP_MS) -> Link fails { net.Error } {
     let home: net.Address = net.Address.parse(url)?
-    Link { home, user: user.clone(), password: password.clone(), limits, bell, stir, client: .None, session: .None, events: .None, heard: 0, opened: 0, again: 0, drops: 0, before: 0 }
+    Link { home, user: user.clone(), password: password.clone(), limits, bell, stir, client: .None, session: .None, events: .None, heard: 0, opened: 0, again: 0, drops: 0, before: 0, wire: .None, book: new_book(sweep_ms) }
 }
 
 pub fn Link.close(move l: Link) needs { std.sys.Net, std.sys.Poll } {
-    let Link { password, client, events, .. } = move l
+    let Link { password, client, events, wire, .. } = move l
     std.text.zeroize(mut password)
+    if move wire is .Some(w) { w.close() }
     if move events is .Some(e) { e.close() }
     if move client is .Some(c) { c.close() }
 }
 
-pub fn Link.requests(l: Link) -> u64 { l.before + (if l.client is .Some(c) { c.requests() } else { 0 }) }
+pub fn Link.requests(l: Link) -> u64 { l.before + (if l.client is .Some(c) { c.requests() } else { 0 }) + (if l.wire is .Some(w) { w.talk.count() } else { 0 }) }
 
 priv fn Link.drop_events(mut l: Link) needs { std.sys.Net, std.sys.Poll } {
     let old: Option<net.Events> = std.mem.replace(mut l.events, .None)
@@ -107,6 +119,8 @@ priv fn Link.lost_events(mut l: Link) needs { std.sys.Net, std.sys.Poll, std.sys
 
 /// Does one job. The second result is what the server has told about meanwhile.
 pub fn Link.perform(mut l: Link, job: Job) -> (Done, Told) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if job is .Identify { list } && list.len() == 0 { return (.Identified { list: [] }, Told {}) }
+    if l.home.is_mail() { return l.mail(job) }
     match job {
         .Wait { until } => (l.wait(until), Told {}),
         .SignIn { read_only } => (l.sign_in(read_only), Told {}),
@@ -266,7 +280,7 @@ priv fn do_it(s: jmap.Session, mut c: net.Client, job: Job) -> Done needs { std.
     match job {
         .Folders => .Folders { list: folders(s.mailboxes(mut c)?.1) },
         .Start => .Started { state: s.email_state(mut c)? },
-        .News { since, most } => {
+        .News { since, most, .. } => {
             let (ch, list): (jmap.Changes, Vec<jmap.Email>) = s.email_changes(mut c, since, most)?
             // Those that it says nothing certain about are asked for one by one, like new ones.
             let clear: Set<str> = Set.new()
@@ -389,5 +403,5 @@ priv fn send(s: jmap.Session, mut c: net.Client, state: str, list: Vec<store.Out
     let r: jmap.Changed = s.change(mut c, state, patches)?
     let refused: Vec<store.Refused> = []
     for (id, why) in r.refused { for o in list { if o.remote == id { refused.push(store.Refused { change: o.change, why: why.clone() }) } } }
-    .Sent { done: [o.change for o in list if r.done.contains(o.remote)], refused, denied: [o.change for o in list if r.denied.contains(o.remote)], later: r.later.len() > 0 }
+    .Sent { done: [o.change for o in list if r.done.contains(o.remote)], refused, denied: [o.change for o in list if r.denied.contains(o.remote)], later: r.later.len() > 0, again: [], unsure: [], moved: [], copied: [] }
 }
