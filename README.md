@@ -47,7 +47,7 @@ it, you are told who and why ([how](docs/adr/0005-sending.md)). An account needs
 only imported cannot be answered from here.
 
 Add `--json` for one JSON object. What a message says is then always inside `from_message`, apart from everything
-else. The store is `mail/mail.db` in your state folder (`~/.local/state` on Linux), or the file given with
+else. `shapes` says where in its text the headings, tables and code are, in bytes. The store is `mail/mail.db` in your state folder (`~/.local/state` on Linux), or the file given with
 `--store`. It is not encrypted. Your state folder is closed to other users of the computer. With `--store`, choose a
 folder that is closed too: the files themselves can be read by everyone who can open the folder.
 
@@ -59,7 +59,7 @@ it down. Dates are in UTC.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/dark.png">
-  <img src="docs/pictures/light.png" alt="The app with a list of mail from three accounts on the left and an open thread on the right">
+  <img src="docs/pictures/light.png" alt="The app with a list of mail from three accounts on the left and an open message with a table and a list on the right">
 </picture>
 
 <img src="docs/pictures/write.png" alt="The same window with an answer being written where the thread was">
@@ -95,8 +95,11 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `T` | Light or dark |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
 
+HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
+headings itself. Colours, pictures and side-by-side layout are left out.
+
 The address of a link is taken out of the text, and ↗ stands where it was. `L` lists the links with who
-each one goes to and its address. A name with letters of another alphabet is written out as `xn--`, apart from
+each one goes to and its address, and a click on a paragraph lists those in it. A name with letters of another alphabet is written out as `xn--`, apart from
 æ, ø, å, ä, ö and ü, and when the words before a link name another place than the address, the real one is shown beside
 them. A link with a name or a password in front of the computer is opened without them. On Linux an address is
 copied and not opened, because Blood cannot open a browser there yet. The line under the pointer can be archived without opening it.
@@ -114,8 +117,7 @@ is something to say: how much there is to fetch, that changes wait, or what is w
 are added on the command line, also while the app is open.
 
 It has been tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. On Windows it follows the
-system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off. HTML mail
-is shown as text.
+system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
 
 ## Accounts and the daemon
 
