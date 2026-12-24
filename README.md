@@ -34,6 +34,7 @@ build/mail reply 1885266562394960 --body "Yes, on Friday."
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
 build/mail send 1                        # leaves after ten seconds; `undo` takes it back
+build/mail status                        # how the accounts are, and what went wrong; `dismiss` takes that away
 build/mail actions                       # everything that can be done, and the access it needs
 ```
 
@@ -60,7 +61,9 @@ it down. Dates are in UTC.
   <img src="docs/pictures/light.png" alt="The app with a list of mail from three accounts on the left and an open thread on the right">
 </picture>
 
-The people and the mail in the picture are invented.
+<img src="docs/pictures/write.png" alt="The same window with an answer being written where the thread was">
+
+The people and the mail in the pictures are invented.
 
 ```sh
 scripts/patched-source.sh build/source   # a copy with two changes to Blood, see patches
@@ -167,9 +170,10 @@ The app shows the newest without counting, and the command line counts. Four ver
 the laptop.
 
 In the app on the laptop, with 100,000 messages and the daemon, a few runs of each on 2026-12-24: what a key does is on
-the screen after 1 to 2 ms, because the window does not wait for the store. The limit for that is 50 ms. The store has archived a message or undone it
-after 45 to 80 ms, and a message is open after 15 to 40 ms. The window is there after 0.4 to 0.6 seconds, where the plan
-says 0.5. The first start of a new build took from 2 to 20 seconds. It uses 95 MB.
+the screen after 1 to 2 ms, because the window does not wait for the store. The limit for that is 50 ms. The store has
+archived a message or undone it after 45 to 80 ms, and a message is open after 15 to 50 ms. The window is there, with the
+mail in it, after 0.35 to 0.47 seconds in 14 starts, where the plan says 0.5. More than half of that is the graphics
+driver. The first start of a new build took from 2 to 20 seconds. It uses 95 MB.
 
 What the window asks for, measured without drawing, on the Linux server on 2026-12-23, asked of the store itself and
 through the daemon in the same program:

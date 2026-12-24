@@ -45,7 +45,7 @@ folder with `--db`, as `scripts/test.sh` does.
 | `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program | all of the above |
 | `cli` | The command line (package `terminal`) | the daemon, actions, files, the terminal |
 | `program` | The name of the program and where its store is | the environment, files |
-| `look` | Whether the system is dark, and without movement. The only C of our own; only Windows answers | the system |
+| `look` | Whether the system is dark, and without movement; opens the graphics card early. The only C of our own; only Windows answers | the system |
 | `editor` | Text of several lines to write in: cursor, selection, undo, wrapping. The field in `ui` cannot do it yet | `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
 | `fake` | A scripted server that is wrong, slow, cut off or hostile; only for tests | the network |

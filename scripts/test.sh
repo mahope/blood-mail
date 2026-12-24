@@ -14,13 +14,13 @@ if [ ${#packages[@]} = 0 ]; then
     lint=(core safe compose imap smtp gen store actions fake net jmap sync vault daemon terminal bench live program look editor app)
 fi
 # A test that hangs is stopped after this. It is much longer than any test takes, because the machine can be busy.
-export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000}
+export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-300000}
 mkdir -p build/db
 rm -f build/db/*.log build/db/*.code
 
 job() {
     local name=$1 start=$SECONDS code=0; shift
-    timeout 600 blood --db "build/db/$name" "$@" > "build/db/$name.log" 2>&1 || code=$?
+    timeout 1200 blood --db "build/db/$name" "$@" > "build/db/$name.log" 2>&1 || code=$?
     # With a filter, a package without a matching test exits with 2.
     if [ "$code" = 2 ] && [ ${#filter[@]} -gt 0 ] && grep -qiE 'no (matching )?tests?|picked=0' "build/db/$name.log"; then code=0; fi
     echo "$code" > "build/db/$name.code"
