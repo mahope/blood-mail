@@ -2,8 +2,12 @@ namespace daemon
 
 // One JSON object on each line, both ways.
 //
-//   client: {"protocol":1}
-//   daemon: {"protocol":1}
+//   client: {"protocol":2}                        the owner
+//   daemon: {"protocol":2}
+//      or
+//   client: {"protocol":2,"token":"agent-5f…"}    an agent
+//   daemon: {"protocol":2,"agent":"helper"}
+//      or:  {"protocol":2,"error":{…}}            and the connection is closed
 //   client: {"id":7,"do":"archive","with":{"messages":[12]}}
 //   daemon: {"id":7,"ok":{"changed":true,"undo":3}}
 //      or:  {"id":7,"error":{"kind":"not-found","what":"message 12","text":"message 12 was not found"}}
@@ -13,9 +17,12 @@ namespace daemon
 //
 // Requests on one connection are answered in the order they came. The greeting must come within ten
 // seconds, and a line may not stop halfway for more than a minute.
+//
+// Who is asking is decided by the greeting, once. No request can say it, and one with a field that is not
+// here is refused. An agent cannot watch: that would tell it when something happens in accounts that it cannot see.
 
 /// Raised when an older program could misunderstand a newer one.
-pub const PROTOCOL: i64 = 1
+pub const PROTOCOL: i64 = 2
 
 /// The longest line. The largest message that can be stored fits, with a third added by base64. Only
 /// `import` can be longer than [[SMALL_LINE]], and then the line must begin with the id and the name.
@@ -35,6 +42,76 @@ priv fn field(v: std.json.Value, name: str) -> Option<std.json.Value> {
     .None
 }
 
+/// Whether there is nothing else than these fields, and each at most once.
+priv fn has_only(v: std.json.Value, names: Vec<str>) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        if !names.contains(keys[i]) || seen.contains(keys[i]) { return false }
+        seen.push(keys[i].clone())
+    }
+    true
+}
+
+/// How long a token is that `token_of` makes.
+priv const BEGINS: str = "agent-"
+pub const TOKEN_BYTES: u64 = 32
+
+/// The way a token is written, from what the system made up.
+pub fn token_of(secret: [u8]) -> str { "$BEGINS${std.enc.hex_str(secret)}" }
+
+/// Whether it looks like a token, so that something else is not sent as one.
+pub fn is_token(t: str) -> bool {
+    if t.len() != BEGINS.len() + 2 * TOKEN_BYTES || !t.starts_with(BEGINS) { return false }
+    let digits: [u8] = t[BEGINS.len()..]
+    for c in digits { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+/// What is kept of a token.
+pub fn token_hash(t: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(t, mut out)
+    out
+}
+
+/// What the first line of a client says.
+enum Greeting {
+    Owner
+    Agent { token: str }
+    /// It is not for us, or for another version.
+    Wrong
+}
+
+fn read_greeting(line: [u8]) -> Greeting {
+    let .Some(v) = parsed(line) else { return .Wrong }
+    if number(v, "protocol") != .Some(PROTOCOL) || !has_only(v, ["protocol", "token"]) { return .Wrong }
+    match field(v, "token") {
+        .None => .Owner,
+        // Anything else that is called a token is a mistake, and must not be taken for the owner.
+        .Some(.Str { value }) => .Agent { token: value.clone() },
+        .Some(_) => .Wrong,
+    }
+}
+
+/// What the daemon said to a greeting.
+enum Greeted {
+    /// `agent` is empty for the owner.
+    Fine { agent: str }
+    Refused { why: actions.Refusal }
+    Other
+}
+
+/// A client with a token does not stay when it is taken for anybody else than an agent.
+fn read_greeted(line: [u8], with_token: bool) -> Greeted {
+    let .Some(v) = parsed(line) else { return .Other }
+    if number(v, "protocol") != .Some(PROTOCOL) { return .Other }
+    if field(v, "error") is .Some(e) { return if actions.Refusal.from_json(e) is .Some(why) { .Refused { why: why.clone() } } else { .Other } }
+    let agent: str = if field(v, "agent") is .Some(.Str { value }) { value.clone() } else { "" }
+    if (agent.len() > 0) != with_token { return .Other }
+    .Fine { agent }
+}
+
 fn number(v: std.json.Value, name: str) -> Option<i64> {
     let .Some(.Number { value }) = field(v, name) else { return .None }
     try std.num.parse_i64(value.text)
@@ -45,7 +122,8 @@ fn parsed(line: [u8]) -> Option<std.json.Value> { try std.json.decode_value_byte
 fn read_request(line: [u8]) -> Asked {
     let .Some(v) = parsed(line) else { return .Wrong { id: 0, why: .Invalid { why: "the request is not JSON" } } }
     let .Some(id) = number(v, "id") else { return .Wrong { id: 0, why: .Invalid { why: "the request has no id" } } }
-    if field(v, "watch") is .Some(.Bool { value: true }) { return .Watch { id } }
+    if field(v, "watch") is .Some(.Bool { value: true }) && has_only(v, ["id", "watch"]) { return .Watch { id } }
+    if !has_only(v, ["id", "do", "with"]) { return .Wrong { id, why: .Invalid { why: "a request has id, do and with, each once, and nothing else" } } }
     let .Some(.Str { value: name }) = field(v, "do") else { return .Wrong { id, why: .Invalid { why: "the request does not say what to do" } } }
     let .Some(with) = field(v, "with") else { return .Wrong { id, why: .Invalid { why: "the request has no inputs in with" } } }
     let r: Result<actions.Call, actions.Refusal> = try actions.Call.from_json(name, with)

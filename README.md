@@ -3,7 +3,7 @@
 # Blood Mail
 
 A mail client written in [Blood](https://github.com/anomalyco/blood): a desktop app, a headless daemon and a command
-line on top of one core, made so that agents can do what a person can. An MCP server for them is planned. Blood Mail is
+line on top of one core, made so that agents can do what a person can, as far as you let them. Blood Mail is
 a project of its own, and is not made by those who make Blood.
 
 > [!WARNING]
@@ -43,7 +43,8 @@ build/mail actions                       # everything that can be done, and the 
 ```
 
 Drafts can be written, changed, deleted and put back, by you and by an agent with that access. They are only on this
-computer. Two that write in the same draft notice each other with `--version`. Only you can send.
+computer. Two that write in the same draft notice each other with `--version`. Only you can send, until you
+[open an account for an agent](#agents).
 
 A message is never sent twice, also when the connection is lost or the program dies in the middle. If somebody did not get
 it, you are told who and why ([how](docs/adr/0005-sending.md)). With SMTP there is a short moment where nobody can know
@@ -99,6 +100,8 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `L` | Open a link in the message, after showing where it goes |
 | `Q` | Show or hide the quoted text at the end |
 | `G` | All inboxes |
+| `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
+| `X` | Take back what an agent is sending |
 | `T` | Light or dark |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
 
@@ -128,6 +131,60 @@ system: dark or light, until `T` chooses the other one, and no movement when ani
 
 In a small window, what is beside an open message gives way: first the places, then the list. `Esc` brings them back.
 
+## Agents
+
+An agent is a program that acts for you, such as a language model with tools. It gets a name, a token, and access to the
+accounts that you say, and to nothing else. This lets one read an account and write drafts there:
+
+```sh
+build/mail agent add helper --out ~/.config/mail/helper.token   # only you can read the file
+build/mail agent allow helper 1 draft                           # 1 is the account, from `mail account list`
+build/mail agent list
+```
+
+The levels are `read`, `sort`, `draft`, `organise` and `manage`, and each has what comes before it. An account that the agent has
+no access to does not exist for it. `mail account private 1 on` closes an account to all of them.
+
+**Connect it with MCP.** `mail mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io), versions 2026-07-28 and 2025-11-25, on
+standard input and output. It needs the daemon or the app to be running. Many programs take this:
+
+```json
+{"mcpServers": {"mail": {"command": "/path/to/mail", "args": ["mcp", "--token-file", "/home/you/.config/mail/helper.token"]}}}
+```
+
+**Sending is closed.** An agent can ask with `request-send`. You see the message as it will be sent, with `S` in the app or
+`mail agent requests` and `mail agent request 1`, and your yes is for exactly that. To let it send by itself, say yes twice:
+
+```sh
+build/mail account agents-send 1 on
+build/mail agent allow helper 1 draft --send
+build/mail agent limit helper 1 --hour 5 --day 20 --recipients 5 --new 3     # what it is at first
+```
+
+Then it has the same ten seconds as you, and the app shows who sends what to whom, and `X` takes it back. `--new` is how many people a day it can write to that
+the account never wrote to.
+
+**When something goes wrong:**
+
+```sh
+build/mail agent pause all               # at once, also what is about to be sent. `resume` lets them go on
+build/mail agent changes helper --since 2h
+build/mail agent undo helper --since 2h  # everything it did that nobody has changed since
+```
+
+An agent that changes more than 200 messages in ten minutes is paused by itself.
+
+What this does not do:
+
+- **A program that runs as you can be you.** It can use the daemon without a token and read the store. The token is a limit
+  for a program that is given it, and a name in the log. It holds back nothing that can run commands on your computer.
+  [ADR 8](docs/adr/0008-agents.md) says how an agent can run as another user on Linux, which keeps it away from your files.
+- **It does not find messages that are written to fool an agent.** What they say is marked with `from_message`, which helps a model that
+  listens. What protects you is what the agent cannot do. Do not open an account for sending to an agent that reads something it must not pass on:
+  it can carry text from one account to another.
+
+`mail agent --help` has the rest. The app cannot add agents or change their access yet.
+
 ## Accounts and the daemon
 
 There is a real mail server to try it on, in a container, with two invented accounts. It needs Docker.
@@ -147,7 +204,7 @@ at once, are sent when the server can be reached, and are taken back with an exp
 
 The app has a daemon in it. If one runs already for the same store, the app uses that, and if that one ends, the app goes
 on with its own. So `mail` works while the app is open, with the same answers, and there is no need to start a daemon
-for the app. A message that waits to be sent when the app is closed leaves at once. Changes that have not reached the
+for the app. A message that waits to be sent when the app is closed leaves at once, or is a draft again if an agent sent it. Changes that have not reached the
 server are sent the next time.
 
 Without any daemon the commands use the store themselves, and `mail sync` does one round. It can give up: when the
@@ -285,6 +342,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [vault](vault) | The passwords |
 | [own](own) | Closes files to other users, and keeps passwords out of core dumps |
 | [daemon](daemon) | Has the store, runs the syncing, and answers other programs |
+| [mcp](mcp) | The tools that agents get through the Model Context Protocol |
 | [cli](cli) | The command line |
 | [app](app) | The window |
 | [fake](fake), [live](live), [dev/server](dev/server) | A server that misbehaves on command, the tests against a real one, and that server |

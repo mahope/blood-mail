@@ -1,0 +1,415 @@
+namespace store
+
+priv fn hash(token: str) -> [u8; 32] { std.crypto.sha256(std.bytes.of_str(token)) }
+
+/// An account that can send, and is open for agents.
+priv fn open_account(mut s: Store, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_server(name, "me@$name.example.com", Login { url: "https://mail.example.test", user: "me" }, false)?
+    s.start_again(a, "s1")?
+    s.set_identities(a, true, [Identity { remote: "i1", name: "Me", address: "me@$name.example.com" }])?
+    s.set_agents_send(a, true, NOW)?
+    a
+}
+
+/// Sends a new draft from an agent, or as the owner.
+priv fn post_to(mut s: Store, agent: Option<i64>, account: i64, to: Vec<str>, now: i64) -> Leaving needs { std.sys.Fs } fails { Error } {
+    let who: str = if agent is .Some(_) { actor_of("helper") } else { ME }
+    let d: Saved = s.new_draft(account, .New, .None, Edit { to: .Some(std.text.join(to, ", ")) }, who, GROWS, now)?
+    s.send_draft(d.draft, d.version, Letter { key: s.new_key()?, sender: own_address(mut s, s.draft(d.draft)?.account)?, to: to.clone(), raw: std.bytes.of_str("x") }, who, "send-draft", now, now + 10, agent)?
+}
+
+/// Which limit stops it, if one does.
+priv fn stops(mut s: Store, agent: i64, account: i64, to: Vec<str>, now: i64) -> Option<Limit> needs { std.sys.Fs } fails { Error } {
+    let r: Result<Leaving, Error> = try post_to(mut s, .Some(agent), account, to, now)
+    match r {
+        .Ok(_) => .None,
+        .Err(.Limit { which, .. }) => .Some(which),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn says_no<T>(r: Result<T, Error>) -> bool { r is .Err(.Invalid { .. }) }
+
+test "an agent is known by the hash of its token, and a name is used once" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+        let b: i64 = s.add_agent("sorter-2", hash("two"), NOW)?
+        assert s.agent_with(hash("one"))? == .Some(a) && s.agent_with(hash("two"))? == .Some(b) && s.agent_with(hash("three"))? is .None && s.agent_with([0u8; 32])? is .None
+        for bad in ["", "Helper", "2nd", "-a", "a b", "a\nb", "æ", "all", "owner", "helper", "x".repeat(33)] {
+            let r: Result<i64, Error> = try s.add_agent(bad, hash("four"), NOW)
+            assert says_no(r)
+        }
+        assert s.add_agent("x".repeat(32), hash("five"), NOW)? > b
+        assert s.agent_called("helper")? == (Agent { id: a, name: "helper", paused: false, why: "", made: NOW, grants: [] })
+        // The hash of nothing is not the token of one that is gone.
+        s.remove_agent(a, NOW)?
+        assert s.agent_with(hash("one"))? is .None && s.agent(a)? is .None && s.agents()?.len() == 2
+        let again: Result<i64, Error> = try s.add_agent("helper", hash("six"), NOW)
+        let named: Result<Agent, Error> = try s.agent_called("helper")
+        assert says_no(again) && named is .Err(.NotFound { .. })
+    }
+}
+
+test "a private account has no agents, and does not get them back" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (home, work): (i64, i64) = (open_account(mut s, "home")?, open_account(mut s, "work")?)
+        let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+        s.allow(a, home, "draft", true, NOW)?
+        s.allow(a, work, "read", false, NOW)?
+        s.set_private(home, true, NOW)?
+        assert s.agent(a)? is .Some(now) && [g.account for g in now.grants] == [work]
+        let more: Result<(), Error> = try s.allow(a, home, "read", false, NOW)
+        let send: Result<(), Error> = try s.set_agents_send(home, true, NOW)
+        let limits: Result<Limits, Error> = try s.set_limits(a, home, .Some(9), .None, .None, .None)
+        assert says_no(more) && says_no(send) && says_no(limits)
+        s.set_private(home, false, NOW)?
+        assert s.agent(a)? is .Some(x) && x.grants.len() == 1 && s.accounts()?.view_of().all({ x => !x.private && x.agents_send == (x.id == work) })
+        let nowhere: Result<(), Error> = try s.allow(a, 77, "read", false, NOW)
+        assert nowhere is .Err(.NotFound { .. })
+        // The next account can get the number of one that is removed, and not what agents had there.
+        s.allow(a, work, "manage", true, NOW)?
+        s.remove_account(work)?
+        assert open_account(mut s, "new")? == work && s.agent(a)? is .Some(y) && y.grants.len() == 0
+    }
+}
+
+test "both the owner's yes to the account and to the agent are needed to send" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (home, work): (i64, i64) = (open_account(mut s, "home")?, open_account(mut s, "work")?)
+        let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+        let ask: Vec<str> = ["bo@example.test"]
+        let none: Result<Option<Limit>, Error> = try stops(mut s, a, home, ask, NOW)
+        s.allow(a, home, "manage", false, NOW)?
+        let level: Result<Option<Limit>, Error> = try stops(mut s, a, home, ask, NOW)
+        s.allow(a, home, "draft", true, NOW)?
+        s.set_agents_send(home, false, NOW)?
+        let closed: Result<Option<Limit>, Error> = try stops(mut s, a, home, ask, NOW)
+        s.set_agents_send(home, true, NOW)?
+        s.pause_agent(a, NOW)?
+        let paused: Result<Option<Limit>, Error> = try stops(mut s, a, home, ask, NOW)
+        s.resume_agent(a)?
+        let other: Result<Option<Limit>, Error> = try stops(mut s, a, work, ask, NOW)
+        for r in [none, level, closed, paused, other] { assert says_no(r) }
+        assert s.posts_count(home)? == 0 && s.posts_count(work)? == 0
+        assert stops(mut s, a, home, ask, NOW)? is .None
+        s.set_read_only(home, true)?
+        let fixed: Result<Option<Limit>, Error> = try stops(mut s, a, home, ask, NOW)
+        assert says_no(fixed)
+    }
+}
+
+test "the limits hold at the edge, after a restart, and for each account alone" {
+    provide { std.sys.MemFs } {
+        let (home, work, a): (i64, i64, i64) = (1, 2, 1)
+        let bo: Vec<str> = ["bo@example.test"]
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            assert (open_account(mut s, "home")?, open_account(mut s, "work")?, s.add_agent("helper", hash("one"), NOW)?) == (home, work, a)
+            for x in [home, work] { s.allow(a, x, "draft", true, NOW)? }
+            for i in 0..5i64 { assert stops(mut s, a, home, bo, NOW + i)? is .None }
+            assert stops(mut s, a, home, bo, NOW + 5)? == .Some(.Hour)
+        }
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        // It is a draft still, and what was refused is not counted.
+        assert s.drafts()?.len() == 1 && s.posts_count(home)? == 5
+        assert stops(mut s, a, home, bo, NOW + 5)? == .Some(.Hour) && stops(mut s, a, work, bo, NOW + 5)? is .None
+        // One at a time as the hour passes, and a clock that is set back opens nothing.
+        assert stops(mut s, a, home, bo, NOW + 3_599)? == .Some(.Hour) && stops(mut s, a, home, bo, NOW - 90_000)? == .Some(.Hour)
+        assert stops(mut s, a, home, bo, NOW + 3_600)? is .None && stops(mut s, a, home, bo, NOW + 3_600)? == .Some(.Hour)
+        // 14 more in the day, when there is no limit for the hour.
+        let _ = s.set_limits(a, home, .Some(100), .None, .None, .None)?
+        for i in 0..14i64 { assert stops(mut s, a, home, bo, NOW + 20_000 + i)? is .None }
+        assert stops(mut s, a, home, bo, NOW + 86_399)? == .Some(.Day) && stops(mut s, a, home, bo, NOW + 86_400)? is .None
+        // The owner has no limit.
+        for _ in 0..6 { let _ = post_to(mut s, .None, home, bo, NOW + 86_401)? }
+        // Taking access away and giving it again does not begin the count again.
+        s.deny(a, home, NOW)?
+        s.allow(a, home, "draft", true, NOW)?
+        assert stops(mut s, a, home, bo, NOW + 86_400)? == .Some(.Day)
+    }
+}
+
+test "somebody new is counted once a day, and everyone in a message is counted" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = open_account(mut s, "home")?
+        let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+        s.allow(a, home, "draft", true, NOW)?
+        let _ = s.set_limits(a, home, .Some(100), .Some(100), .None, .None)?
+        // The account has written to one of them, and has only heard from the other.
+        note_person(mut s, home, core.Address { name: "", addr: "old@example.test" }, NOW, 0)?
+        note_person(mut s, home, core.Address { name: "Eve", addr: "eve@evil.example.test" }, 0, NOW)?
+        let six: Vec<str> = ["a@example.test", "b@example.test", "c@example.test", "d@example.test", "e@example.test", "f@example.test"]
+        assert stops(mut s, a, home, six, NOW)? == .Some(.Each)
+        // Five, with one of them there twice, are not six.
+        let work: i64 = open_account(mut s, "work")?
+        s.allow(a, work, "draft", true, NOW)?
+        let _ = s.set_limits(a, work, .None, .None, .None, .Some(100))?
+        assert stops(mut s, a, work, ["a@example.test", "b@example.test", "c@example.test", "d@example.test", "e@example.test", "E@example.test"], NOW)? is .None
+        // Known, the account itself, and one that is there twice.
+        assert stops(mut s, a, home, ["OLD@example.test", "me@home.example.com", "a@example.test", "A@example.test"], NOW)? is .None
+        assert stops(mut s, a, home, ["a@example.test", "eve@evil.example.test", "b@example.test"], NOW + 1)? is .None
+        // The third new one was the last. Those before can get more, and one new among them stops it all.
+        assert stops(mut s, a, home, ["old@example.test", "c@example.test"], NOW + 2)? == .Some(.Fresh)
+        assert stops(mut s, a, home, ["a@example.test", "b@example.test", "old@example.test"], NOW + 3)? is .None
+        assert stops(mut s, a, home, ["c@example.test"], NOW + 86_399)? == .Some(.Fresh) && stops(mut s, a, home, ["c@example.test"], NOW + 86_401)? is .None
+        for n in [-1i64, 10_001] {
+            let bad: Result<Limits, Error> = try s.set_limits(a, home, .None, .None, .Some(n), .None)
+            assert says_no(bad)
+        }
+        assert s.set_limits(a, home, .None, .None, .None, .Some(0))? == (Limits { hour: 100, day: 100, each: 5, fresh: 0 })
+    }
+}
+
+test "an agent that is stopped sends nothing of what waits" {
+    provide { std.sys.MemFs } {
+        for how in 0..5 {
+            let s: Store = Store.open("/$how.db")?
+            defer s.close()
+            let home: i64 = open_account(mut s, "home")?
+            let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+            s.allow(a, home, "draft", true, NOW)?
+            let mine: Leaving = post_to(mut s, .None, home, ["bo@example.test"], NOW)?
+            let theirs: Leaving = post_to(mut s, .Some(a), home, ["bo@example.test"], NOW)?
+            assert s.on_the_way()? == [OnItsWay { agent: "helper", account: home, draft: theirs.draft, undo: theirs.undo, due: NOW + 10, to: ["bo@example.test"] }]
+            match how {
+                0 => s.pause_agent(a, NOW + 1)?,
+                1 => s.remove_agent(a, NOW + 1)?,
+                2 => s.deny(a, home, NOW + 1)?,
+                3 => s.set_agents_send(home, false, NOW + 1)?,
+                _ => s.set_private(home, true, NOW + 1)?,
+            }
+            // The owner's own goes on.
+            assert s.posts_count(home)? == 1 && s.on_the_way()? == [] && [d.id for d in s.drafts()?] == [theirs.draft]
+            assert s.notices(9)?.len() == 1 && s.undo(mine.undo)? == []
+        }
+    }
+}
+
+priv fn stop(mut s: Store, how: u64, a: i64, home: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    match how {
+        0 => s.pause_agent(a, now)?,
+        1 => s.remove_agent(a, now)?,
+        2 => s.deny(a, home, now)?,
+        3 => s.set_agents_send(home, false, now)?,
+        4 => s.allow(a, home, "draft", false, now)?,
+        _ => s.set_private(home, true, now)?,
+    }
+}
+
+test "an agent that is stopped while the server is busy with its message sends it at no later time" {
+    provide { std.sys.MemFs } {
+        for how in 0..6 { for (n, at) in [(1i64, Stage.Placing), (2, .Sending), (3, .Pulling)] {
+            let s: Store = Store.open("/$how-$n.db")?
+            defer s.close()
+            let home: i64 = open_account(mut s, "home")?
+            let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+            s.allow(a, home, "draft", true, NOW)?
+            let mine: Leaving = post_to(mut s, .None, home, ["bo@example.test"], NOW)?
+            let theirs: Leaving = post_to(mut s, .Some(a), home, ["bo@example.test"], NOW)?
+            let id: i64 = ints(mut s, "SELECT id FROM posts WHERE draft = ?", [num(theirs.draft)])?[0]
+            if at != .Placing { s.post_placed(id, "e1")? }
+            s.post_at(id, at)?
+            stop(mut s, how, a, home, NOW + 1)?
+            // It is not known yet, so the owner is not told that it is a draft.
+            assert s.drafts()? == [] && s.notices(9)? == []
+            // Going on again is not a yes to this one.
+            if how == 0 { s.resume_agent(a)? }
+            if at is .Placing { s.post_placed(id, "e1")? } else { s.post_again(id, NOW + 300, false)? }
+            assert s.next_post(home, NOW + 10)? is .Some(p) && (p.id != id || p.stage is .Dropping)
+            assert [d.id for d in s.drafts()?] == [theirs.draft] && s.notices(9)?.len() == 1 && s.notices(9)?[0].why == WAS_STOPPED
+            // Nothing is left but the owner's own, and the copy on the server that is to be taken away.
+            assert ints(mut s, "SELECT count(*) FROM posts WHERE draft = 0 AND stage = 'dropping'", [])? == [if at is .Placing { 1i64 } else { 0 }]
+            assert s.posts_count(home)? == 1 && s.undo(mine.undo)? == []
+        } }
+    }
+}
+
+test "a message that was being put on the server when the program ended is looked for there, and not sent, when its agent was stopped" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = open_account(mut s, "home")?
+        let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+        s.allow(a, home, "draft", true, NOW)?
+        let theirs: Leaving = post_to(mut s, .Some(a), home, ["bo@example.test"], NOW)?
+        let .Some(p) = s.next_post(home, NOW + 10)? else { assert false; return }
+        s.post_at(p.id, .Placing)?
+        s.pause_agent(a, NOW + 11)?
+        assert s.next_post(home, NOW + 12)? is .Some(x) && x.stage is .Dropping && x.lost && [d.id for d in s.drafts()?] == [theirs.draft]
+    }
+}
+
+test "when the program closes, what an agent sent does not leave sooner, and is a draft again" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = open_account(mut s, "home")?
+        let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+        s.allow(a, home, "draft", true, NOW)?
+        let bo: Vec<str> = ["bo@example.test"]
+        let old: Leaving = post_to(mut s, .Some(a), home, bo, NOW - 5)?
+        let new: Leaving = post_to(mut s, .Some(a), home, bo, NOW)?
+        let mine: Leaving = post_to(mut s, .None, home, bo, NOW)?
+        // The time of the first one is over.
+        assert s.hurry_posts(NOW + 6)? && [d.id for d in s.drafts()?] == [new.draft] && s.notices(9)?.len() == 1
+        assert ints(mut s, "SELECT draft FROM posts WHERE due <= ? ORDER BY draft", [num(NOW + 6)])? == [old.draft, mine.draft]
+    }
+}
+
+test "what an agent hides in a draft is not kept, and what the owner writes is" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let what: Edit = Edit { to: .Some("B\u{200B}o <bo@example.test>"), cc: .Some("A\u{E0061}l <al@example.test>"), bcc: .Some("C\u{2060}y <cy@example.test>"), subject: .Some("Pl\u{AD}an"), body: .Some("See\u{E0041}\u{E0042} you") }
+        let theirs: Draft = s.draft(s.new_draft(home, .New, .None, what, actor_of("helper"), GROWS, NOW)?.draft)?
+        assert theirs.to == "Bo <bo@example.test>" && theirs.cc == "Al <al@example.test>" && theirs.bcc == "Cy <cy@example.test>" && theirs.subject == "Plan" && theirs.body == "See you"
+        assert s.draft(s.new_draft(home, .New, .None, what, ME, GROWS, NOW)?.draft)?.body == "See\u{E0041}\u{E0042} you"
+    }
+}
+
+test "agents do not take each other's requests away, and one that can only read asks for nothing" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = open_account(mut s, "home")?
+        let (a, b): (i64, i64) = (s.add_agent("helper", hash("one"), NOW)?, s.add_agent("other", hash("two"), NOW)?)
+        for x in [a, b] { s.allow(x, home, "draft", false, NOW)? }
+        let d: Saved = s.new_draft(home, .New, .None, words("one"), actor_of("helper"), GROWS, NOW)?
+        let one: i64 = s.request(a, home, d.draft, 1, "seal", NOW)?
+        let two: i64 = s.request(b, home, d.draft, 1, "seal", NOW)?
+        assert [r.id for r in s.requests()?] == [one, two]
+        s.allow(a, home, "sort", false, NOW, false)?
+        assert [r.id for r in s.requests()?] == [two] && s.requests_of(a)?[0].state == .Over
+    }
+}
+
+priv fn flag_some(mut s: Store, ids: [i64], who: str, agent: Option<i64>, now: i64) -> Result<Option<i64>, Error> needs { std.sys.Fs } { try s.change(ids.to_vec(), .Flagged { on: true }, who, "mark", now, agent) }
+
+test "an agent can change so many messages, and then nothing of the next change is done" {
+    provide { std.sys.MemFs } {
+        let s: Store = filled(1, 700)?
+        defer s.close()
+        let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+        let ids: Vec<i64> = [id for id in ints(mut s, "SELECT id FROM messages WHERE flagged = 0 ORDER BY id", [])?]
+        assert ids.len() > 550
+
+        let me: str = actor_of("helper")
+        assert flag_some(mut s, ids[0..150], me, .Some(a), NOW) is .Ok(.Some(_)) && flag_some(mut s, ids[150..200], me, .Some(a), NOW + 100) is .Ok(.Some(_))
+        // Those that are like that already are not a change.
+        assert flag_some(mut s, ids[0..200], me, .Some(a), NOW + 101) is .Ok(.None)
+        assert flag_some(mut s, ids[200..201], me, .Some(a), NOW + 599) is .Err(.TooMany)
+        assert !s.message(ids[200])?.flagged && s.waiting(999)?.len() == 200
+        // The first 150 are ten minutes old now. Somebody else can do what they like.
+        assert flag_some(mut s, ids[200..201], me, .Some(a), NOW + 600) is .Ok(.Some(_))
+        assert flag_some(mut s, ids[201..400], actor_of("other"), .None, NOW + 600) is .Ok(.Some(_))
+        assert flag_some(mut s, ids[400..550], me, .Some(a), NOW + 601) is .Err(.TooMany)
+        // When the owner lets it go on, it begins from nothing.
+        s.pause_agent(a, NOW + 601, "wanted to change too much", 1)?
+        assert s.agent(a)? is .Some(x) && x.paused && x.why.len() > 0
+        assert s.notices(9)?.len() == 1 && s.notices(9)?[0].action == AGENT_PAUSED && s.notices(9)?[0].why == "helper wanted to change too much"
+        s.resume_agent(a)?
+        assert s.agent(a)? is .Some(y) && !y.paused && y.why == "" && s.notices(9)?.len() == 0
+        assert flag_some(mut s, ids[400..550], me, .Some(a), NOW + 602) is .Ok(.Some(_))
+    }
+}
+
+test "what an agent did is listed from a time, with what became of it" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let me: str = actor_of("helper")
+        let inbox: i64 = inbox_of(mut s, home)?
+        let id: i64 = fresh(s.add(inbox, [mail("a", "", "x")], false, NOW)?[0])
+        let first: i64 = s.change([id], .Flagged { on: true }, me, "mark", NOW)? ?? 0
+        let d: Saved = s.new_draft(home, .New, .None, words("one"), me, GROWS, NOW + 1)?
+        // Each time an agent writes is a change of its own.
+        let e: Saved = s.write_draft(d.draft, .None, words("two"), me, GROWS, NOW + 2)?
+        let _ = s.change([id], .Seen { on: true }, ME, "mark", NOW + 3)?
+        assert [x.undo for x in s.deeds(me, NOW)?] == [e.undo ?? 0, d.undo ?? 0, first] && [x.undo for x in s.deeds(me, NOW + 2)?] == [e.undo ?? 0]
+        assert s.deeds(me, NOW)?[2] == (Deed { undo: first, at: NOW, action: "mark", accounts: [home], messages: 1, draft: .None, fate: .Stands })
+        let _ = s.undo(e.undo ?? 0)?
+        assert s.deeds(me, NOW)?[0] == (Deed { undo: e.undo ?? 0, at: NOW + 2, action: GROWS, accounts: [home], messages: 0, draft: .Some(d.draft), fate: .Undone })
+        assert s.drafts()?[0].body == "one"
+    }
+}
+
+test "a request is about one version of a draft, and its number is never used again" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = open_account(mut s, "home")?
+        let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+        s.allow(a, home, "draft", false, NOW)?
+        let me: str = actor_of("helper")
+        let d: Saved = s.new_draft(home, .New, .None, words("one"), me, GROWS, NOW)?
+        let one: i64 = s.request(a, home, d.draft, 1, "seal", NOW)?
+        assert s.requests()? == [Request { id: one, agent: "helper", account: home, draft: d.draft, version: 1, seal: "seal", at: NOW, state: .Waiting }]
+        let _ = s.write_draft(d.draft, .None, words("two"), me, GROWS, NOW)?
+        let old: Result<Request, Error> = try s.request_waiting(one)
+        assert old is .Err(.NotFound { .. }) && s.requests()? == [] && s.requests_of(a)?[0].state == .Over
+        let two: i64 = s.request(a, home, d.draft, 2, "other", NOW)?
+        let three: i64 = s.request(a, home, d.draft, 2, "other", NOW)?
+        assert two > one && three > two && [r.id for r in s.requests()?] == [three]
+        s.answer_request(three, false)?
+        assert s.requests()? == [] && s.requests_of(a)?[0].state == .Refused
+        // The newest is kept however old it is.
+        let much_later: i64 = s.request(a, home, d.draft, 2, "other", NOW + 9 * KEPT)?
+        assert much_later > three && s.requests_of(a)?.len() == 1
+        s.set_private(home, true, NOW)?
+        assert s.requests()? == []
+    }
+}
+
+test "an agent can only have so many requests waiting" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = open_account(mut s, "home")?
+        let a: i64 = s.add_agent("helper", hash("one"), NOW)?
+        s.allow(a, home, "draft", false, NOW)?
+        let drafts: Vec<i64> = []
+        for i in 0..11 { drafts.push(s.new_draft(home, .New, .None, words("$i"), actor_of("helper"), GROWS, NOW)?.draft) }
+        for i in 0..10 { let _ = s.request(a, home, drafts[i], 1, "s", NOW)? }
+        let more: Result<i64, Error> = try s.request(a, home, drafts[10], 1, "s", NOW)
+        assert says_no(more) && s.requests()?.len() == 10
+        // One about a draft that has changed makes room.
+        let _ = s.write_draft(drafts[0], .None, words("new"), ME, GROWS, NOW)?
+        assert s.request(a, home, drafts[10], 1, "s", NOW)? > 0 && s.requests()?.len() == 10
+        s.deny(a, home, NOW)?
+        assert s.requests()? == []
+    }
+}
+
+test "a store from before there were agents opens with everything in it, and no agent has access" {
+    provide { std.sys.MemFs } {
+        let (home, draft): (i64, i64) = {
+            let s: Store = old_store(8)?
+            defer s.close()
+            let _ = run(mut s, "INSERT INTO accounts(id, name, address) VALUES(4, 'home', 'me@example.com')", [])?
+            let _ = run(mut s, "INSERT INTO drafts(id, account, kind, about, recipients, copies, hidden, subject, body, quote, gone, version, changed, actor) VALUES(1, 4, 'new', 0, 'bo@example.test', '', '', 'Plan', 'Words', 0, 0, 3, 5, 'owner')", [])?
+            let _ = run(mut s, "INSERT INTO posts(account, draft, undo, stage, due, message_id, sender, recipients, raw, remote, lost, tries, asks, rests, rounds) VALUES(4, 9, 9, 'waiting', 5, 'k', 'me@example.com', 'bo@example.test', x'78', '', 0, 0, 0, 0, 0)", [])?
+            let _ = run(mut s, "INSERT INTO undos(id, at, actor, action, done) VALUES(9, 5, 'owner', 'send-draft', 0)", [])?
+            (4, 1)
+        }
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        assert version(mut s)? == steps().len().to_i64() && s.accounts()? == [Account { id: home, name: "home", address: "me@example.com" }]
+        let d: Draft = s.draft(draft)?
+        assert d.body == "Words" && d.version == 3
+        // What was on its way is still, and it was the owner's.
+        assert s.posts_count(home)? == 1 && s.on_the_way()? == [] && s.next_post(home, NOW)? is .Some(p) && p.key == "k"
+        assert s.agents()? == [] && s.requests()? == [] && s.check()? == []
+    }
+}

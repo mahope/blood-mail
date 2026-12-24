@@ -8,12 +8,13 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap sync own vault daemon terminal bench live program look editor app
+blood lint core safe compose imap smtp gen store actions fake net jmap sync own vault daemon mcp terminal bench live program look editor app
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
 blood build cli --dev -o build/mail
 MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
+scripts/agent-test.py build/mail                  # an agent, a daemon and MCP over real pipes; a few seconds
 scripts/patched-source.sh DIR                     # the source for the app and for Windows, see patches/README.md
 scripts/measure.sh                                # speed, about a minute; not in CI
 scripts/kill-test.sh                              # kills a writing process 160 times; run it after changing store/
@@ -46,7 +47,8 @@ when they are stopped. Do the same with the ones you make yourself.
 | `own` | Makes files and folders that only this user can use, says whether one is, and turns off core dumps. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own | `own`, files, randomness |
 | `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program | all of the above |
-| `cli` | The command line (package `terminal`) | the daemon, actions, files, the terminal |
+| `mcp` | The Model Context Protocol without a connection: lines in, what to ask the daemon, lines out. The tools for the catalog's actions | `core`, `actions` |
+| `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
 | `program` | The name of the program and where its store is | `own`, the environment, files |
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
 | `editor` | Text of several lines to write in: cursor, selection, undo, wrapping. The field in `ui` cannot do it yet | `ui` |
@@ -63,6 +65,10 @@ when they are stopped. Do the same with the ones you make yourself.
 - **Mail is hostile.** The parser may not crash, hang or grow without limit on any input. Limits are in
   `core/limits.blood`. Text is cleaned of control characters in `core`, before anything shows or stores it.
 - Text from a message is returned only inside `from_message` in JSON.
+- Who is asking is decided by the connection, in `Hall.greet`, and nowhere else. No request may say it. An agent is read from the
+  store again for each request ([ADR 8](docs/adr/0008-agents.md)).
+- What an agent has no access to is "not found", in the same words as what does not exist. That is also so in lists, counts and errors.
+- A new action is in a tool in `mcp/tools.blood`, or in the list there of those left out.
 - The audit log never holds addresses, subjects or text.
 - A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken
   ([ADR 5](docs/adr/0005-sending.md), and [ADR 9](docs/adr/0009-smtp-sending.md) for SMTP). Do not trust a search on
@@ -81,7 +87,7 @@ when they are stopped. Do the same with the ones you make yourself.
 - The window never waits for the store or the network, and an answer never replaces what the owner did after the question.
 - Both ways to the daemon, the socket and the port, go through the same tests. Nothing is said on the port before both ends
   have proved that they know the key, and the key is never sent. The store is never held while the network works.
-- A password is never in an argument, a message, the log or the database.
+- A password is never in an argument, a message, the log or the database. Nor is the token of an agent: the database has its hash.
 - A released step in `store/schema.blood` is never edited. Add a new one.
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
 - The program's name is in `program/program.blood` and nowhere else in the code.

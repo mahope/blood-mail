@@ -90,12 +90,16 @@ Deleting forever is never offered to an agent. Deleting a folder moves its messa
 The owner wants agents to do everything with mail, including accounts, signatures, filters and folders. So the
 default for a trusted agent on an ordinary account is **manage**: every row above except *Send* and *Owner*.
 
+Names, tokens, access for each account, sending, limits, the MCP server and undoing as a group are there
+([ADR 8](docs/adr/0008-agents.md)). What is not there yet: adding agents and changing their access in the window, signatures, filters,
+and everything under *Built-in help*. A new agent has access to nothing until the owner gives it some, also *manage*.
+
 - **Identity.** An agent has a name and a token; only the token's hash is stored. The connection decides who is
   calling, never the request.
-- **Per account.** Access is set for each agent and account. Accounts marked as holding customer data start
-  with no AI access at all, for agents and built-in features alike.
-- **Sending is set for each account.** On accounts the owner opens for it, a trusted agent sends on its own, to
-  anyone. On all other accounts the owner sends with one click, after seeing recipients, full text, links and
+- **Per account.** Access is set for each agent and account. Accounts marked as private
+  have no AI access at all, for agents and built-in features alike.
+- **Sending is set for each account.** On accounts the owner opens for it, an agent that is allowed to sends on its own, to
+  anyone, within limits that only the owner changes. On all other accounts the owner sends with one click, after seeing recipients, full text, links and
   attachments as they will be sent. That approval is tied to a hash of the exact message and can only be given in
   the app or by the owner at a terminal. A new account starts closed.
 - **Every send can be taken back** during an undo window, whoever sent it, and the app shows at once that an agent
@@ -123,6 +127,9 @@ fooled agent can do:
    recipients per day, and one switch stops all agents.
 6. Filters that forward mail always need the owner, because they send later without anyone looking.
 7. Many changes in a short time pause the agent and ask the owner.
+
+The second, third and seventh are there, and the fourth and fifth for sending, which is the only way out for an agent now. The program that runs
+the model decides about the first.
 
 The testable list is in [docs/research/prompt-injection.md](docs/research/prompt-injection.md).
 

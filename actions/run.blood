@@ -1,16 +1,41 @@
 namespace actions
 
 /// Who is asking. The connection decides this, never the request.
-pub struct Caller { priv name: str, priv owner: bool, priv grants: Vec<(i64, Access)> }
+pub struct Caller {
+    priv name: str
+    priv owner: bool
+    priv grants: Vec<(i64, Access)>
+    /// Its number in the store, when it is an agent.
+    priv agent: Option<i64>
+    /// The accounts it can send from.
+    priv sends: Vec<i64>
+}
 
 priv const OWNER: str = "owner"
 
 /// The person whose mail it is, at their own machine.
-pub fn Caller.owner() -> Caller { Caller { name: OWNER, owner: true, grants: [] } }
+pub fn Caller.owner() -> Caller { Caller { name: OWNER, owner: true, grants: [], agent: .None, sends: [] } }
+
+/// An agent as the store has it now. It is asked for each time something is done, so what the owner changes counts at once. One
+/// that is paused or gone is nobody.
+pub fn Caller.agent(mut s: store.Store, id: i64) -> Caller needs { std.sys.Fs } fails { Refusal } {
+    let r: Result<Option<store.Agent>, store.Error> = try s.agent(id)
+    match r {
+        .Err(e) => fail from_store(e),
+        .Ok(.None) => fail .Stopped { why: "this agent has been removed" },
+        .Ok(.Some(a)) => {
+            if a.paused { fail .Stopped { why: if a.why.len() > 0 { "this agent is paused: it ${a.why}. The owner can let it go on" } else { "this agent is paused. The owner can let it go on" } } }
+            Caller { name: store.actor_of(a.name), owner: false, grants: [(g.account, Access.from_name(g.level)) for g in a.grants], agent: .Some(id), sends: [g.account for g in a.grants if g.send && g.open] }
+        }
+    }
+}
 
 /// An agent, and its access to each account. An account that is not in the list does not exist for it.
 /// The owner's level cannot be given away: it counts as `Manage`.
-pub fn Caller.agent(name: str, grants: Vec<(i64, Access)>) -> Caller { Caller { name: "agent:$name", owner: false, grants: grants.clone() } }
+fn Caller.with(name: str, grants: Vec<(i64, Access)>) -> Caller { Caller { name: store.actor_of(name), owner: false, grants: grants.clone(), agent: .None, sends: [] } }
+
+/// The name that the owner gave an agent. The owner has none.
+pub fn Caller.agent_name(c: Caller) -> str { if c.owner { "" } else { c.name[store.actor_of("").len()..].clone() } }
 
 /// The name in the audit log.
 pub fn Caller.actor(c: Caller) -> str { c.name.clone() }
@@ -52,6 +77,8 @@ pub enum Call {
     DeleteDraft { draft: i64, version: Option<i64> }
     /// With `tell`, the owner is told later when it cannot be sent, because nobody waits to hear it now.
     SendDraft { draft: i64, version: Option<i64>, tell: bool }
+    RequestSend { draft: i64, version: i64 }
+    ListRequests
     AddAccount { name: str, address: str, url: str, user: str, read_only: bool }
     RemoveAccount { account: i64 }
     SetReadOnly { account: i64, on: bool }
@@ -60,6 +87,19 @@ pub enum Call {
     DismissNotice { notice: i64 }
     Sync { account: Option<i64> }
     Status { account: Option<i64> }
+    ListAgents
+    AddAgent { agent: str, hash: str }
+    RemoveAgent { agent: str }
+    /// Without `agent`, all of them.
+    PauseAgent { agent: Option<str>, on: bool }
+    AllowAgent { agent: str, account: i64, level: Access, send: bool }
+    LimitAgent { agent: str, account: i64, hour: Option<i64>, day: Option<i64>, recipients: Option<i64>, new: Option<i64> }
+    SetPrivate { account: i64, on: bool }
+    SetAgentsSend { account: i64, on: bool }
+    AgentChanges { agent: str, since: i64 }
+    UndoAgent { agent: str, since: i64 }
+    ReadRequest { request: i64 }
+    AnswerRequest { request: i64, yes: bool, seal: Option<str> }
 }
 
 pub fn Call.action(c: Call) -> Action {
@@ -94,6 +134,20 @@ pub fn Call.action(c: Call) -> Action {
         .DismissNotice => .DismissNotice,
         .Sync => .Sync,
         .Status => .Status,
+        .RequestSend => .RequestSend,
+        .ListRequests => .ListRequests,
+        .ListAgents => .ListAgents,
+        .AddAgent => .AddAgent,
+        .RemoveAgent => .RemoveAgent,
+        .PauseAgent => .PauseAgent,
+        .AllowAgent => .AllowAgent,
+        .LimitAgent => .LimitAgent,
+        .SetPrivate => .SetPrivate,
+        .SetAgentsSend => .SetAgentsSend,
+        .AgentChanges => .AgentChanges,
+        .UndoAgent => .UndoAgent,
+        .ReadRequest => .ReadRequest,
+        .AnswerRequest => .AnswerRequest,
     }
 }
 
@@ -170,8 +224,20 @@ pub enum Output {
     /// An account was added, changed or removed.
     Account { account: i64 }
     Asked { accounts: Vec<i64> }
-    Status { list: Vec<Health>, notices: Vec<store.Notice> }
+    /// What agents send now and ask to send is only for the owner.
+    Status { list: Vec<Health>, notices: Vec<store.Notice>, leaving: Vec<store.OnItsWay>, requests: Vec<store.Request> }
+    Requested { request: i64 }
+    Requests { list: Vec<store.Request> }
+    /// The draft as the owner is asked to send it.
+    Request { request: store.Request, sheet: Sheet }
+    Agents { list: Vec<store.Agent> }
+    Changes { list: Vec<store.Deed> }
+    UndoneAll { undone: Vec<i64>, left: Vec<Left> }
 }
+
+/// A change that was not undone with the others, and why.
+@derive(Eq)
+pub struct Left { pub undo: i64, pub action: str, pub why: str }
 
 @derive(Eq, Show)
 pub enum Refusal {
@@ -182,6 +248,12 @@ pub enum Refusal {
     Invalid { why: str }
     /// Somebody else changed it first.
     Stale { why: str }
+    /// An agent cannot send from here. It can ask the owner to.
+    Closed { action: str }
+    /// An agent has sent as much as it may. `limit` is the name of the limit.
+    Limit { limit: str, most: i64, why: str }
+    /// The agent is paused or gone, and can do nothing.
+    Stopped { why: str }
     Failed { why: str }
 }
 
@@ -191,6 +263,9 @@ pub fn Refusal.text(r: Refusal) -> str {
         .NotFound { what } => "$what was not found",
         .Invalid { why } => why.clone(),
         .Stale { why } => why.clone(),
+        .Closed { action } => "$action is not open for you on this account. Ask the owner with ${Action.RequestSend.spec().name}",
+        .Limit { why, .. } => why.clone(),
+        .Stopped { why } => why.clone(),
         .Failed { why } => why.clone(),
     }
 }
@@ -200,6 +275,7 @@ priv fn from_store(e: store.Error) -> Refusal {
         .NotFound { what } => .NotFound { what: what.clone() },
         .Invalid { why } => .Invalid { why: why.clone() },
         .Stale { why } => .Stale { why: why.clone() },
+        .Limit { which, most } => .Limit { limit: which.name(), most, why: e.text() },
         _ => .Failed { why: e.text() },
     }
 }
@@ -230,7 +306,7 @@ fn admit(mut s: store.Store, who: Caller, call: Call, now: i64) -> Ticket needs 
 priv fn log_start(mut s: store.Store, who: Caller, spec: Spec, move t: Ticket, now: i64) -> Ticket needs { std.sys.Fs } fails { Refusal } {
     let Ticket { logs, accounts, undo } = move t
     // A change is logged for each account it touches. Looking at several accounts is one entry.
-    let about: Vec<i64> = if spec.access is .Read && accounts.len() != 1 { [0] } else { accounts.clone() }
+    let about: Vec<i64> = if spec.reads && accounts.len() != 1 { [0] } else { accounts.clone() }
     for a in about {
         let r: Result<i64, store.Error> = try s.log(who.name, spec.name, a, "started", now)
         match r {
@@ -247,14 +323,22 @@ priv fn check(mut s: store.Store, who: Caller, call: Call, spec: Spec) -> Ticket
     match move found {
         .Err(e) => fail e,
         .Ok((accounts, undo)) => {
-            // Until the owner can say which agents may send, only the owner can.
-            if spec.leaves && !who.owner { fail .NotAllowed { action: spec.name.clone(), needed: .Owner } }
             let needed: Access = if undo != 0 && is_about_draft(mut s, undo)? { .Draft } else { spec.access }
             for a in accounts {
                 if !who.access(a).allows(needed) { fail .NotAllowed { action: spec.name.clone(), needed } }
+                if spec.leaves && !who.owner && !who.sends.contains(a) { fail .Closed { action: spec.name.clone() } }
             }
+            if !who.owner { for_agents(call)? }
             Ticket { logs: [], accounts, undo }
         }
+    }
+}
+
+/// What an agent has to say, and what it cannot.
+priv fn for_agents(call: Call) fails { Refusal } {
+    if call is .SendDraft { version, tell, .. } {
+        if version is .None { fail .Invalid { why: "say which version of the draft to send" } }
+        if tell { fail .Invalid { why: "only the owner can ask for a notice" } }
     }
 }
 
@@ -279,17 +363,23 @@ priv fn touched(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i64) 
 priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i64) needs { std.sys.Fs } fails { store.Error } {
     let out: Vec<i64> = []
     match call {
-        .ListAccounts | .ListFolders { account: .None } | .ListThreads { folder: .None, .. } | .Search | .SearchNewest | .FindPeople { account: .None, .. } | .ListDrafts { account: .None } | .Sync { account: .None } | .Status { account: .None } => {
+        .ListAccounts | .ListAgents | .ListRequests | .ListFolders { account: .None } | .ListThreads { folder: .None, .. } | .Search | .SearchNewest | .FindPeople { account: .None, .. } | .ListDrafts { account: .None } | .Sync { account: .None } | .Status { account: .None } => {
             for a in s.accounts()? { if who.access(a.id).allows(.Read) { out.push(a.id) } }
             if out.len() == 0 && !who.owner { fail .NotFound { what: "any account" } }
         }
-        .AddAccount => {
-            // An account that is not there yet gives nobody access, so only the owner gets past the check.
+        .UndoAgent { agent, since } if who.owner => {
+            for d in s.deeds(store.actor_of(s.agent_called(agent)?.name), since)? {
+                if d.fate is .Stands { for a in d.accounts { if !out.contains(a) { out.push(a) } } }
+            }
+            if out.len() == 0 { out.push(0) }
+        }
+        .AddAccount | .AddAgent | .RemoveAgent | .PauseAgent | .AgentChanges | .UndoAgent => {
+            // What is about no account gives nobody access, so only the owner gets past the check.
             for a in s.accounts()? { if who.sees(a.id) { return ([0], 0) } }
             if !who.owner { fail .NotFound { what: "any account" } }
             out.push(0)
         }
-        .FindPeople { account: .Some(a), .. } | .ListFolders { account: .Some(a) } | .ListDrafts { account: .Some(a) } | .Sync { account: .Some(a) } | .Status { account: .Some(a) } | .RemoveAccount { account: a } | .SetReadOnly { account: a, .. } | .SetSending { account: a, .. } | .SetSender { account: a, .. } => {
+        .FindPeople { account: .Some(a), .. } | .ListFolders { account: .Some(a) } | .ListDrafts { account: .Some(a) } | .Sync { account: .Some(a) } | .Status { account: .Some(a) } | .RemoveAccount { account: a } | .SetReadOnly { account: a, .. } | .SetSending { account: a, .. } | .SetSender { account: a, .. } | .AllowAgent { account: a, .. } | .LimitAgent { account: a, .. } | .SetPrivate { account: a, .. } | .SetAgentsSend { account: a, .. } => {
             is_there(mut s, who, a)?
             out.push(a)
         }
@@ -297,7 +387,11 @@ priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i6
             let a: Option<i64> = s.notice_account(notice)?
             if a is .Some(x) && who.sees(x) { out.push(x) } else { fail .NotFound { what: "notice $notice" } }
         }
-        .ReadDraft { draft } | .DeleteDraft { draft, .. } | .SendDraft { draft, .. } => out.push(draft_account(mut s, who, draft)?),
+        .ReadRequest { request } | .AnswerRequest { request, .. } => {
+            let a: Option<i64> = s.request_account(request)?
+            if a is .Some(x) && who.sees(x) { out.push(x) } else { fail .NotFound { what: "request $request" } }
+        }
+        .ReadDraft { draft } | .DeleteDraft { draft, .. } | .SendDraft { draft, .. } | .RequestSend { draft, .. } => out.push(draft_account(mut s, who, draft)?),
         .WriteDraft { draft, what, .. } => {
             if draft is .Some(d) { out.push(draft_account(mut s, who, d)?) }
             if what.account is .Some(a) && !out.contains(a) {
@@ -320,7 +414,11 @@ priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i6
                 let a: i64 = message_account(mut s, who, m)?
                 if !out.contains(a) { out.push(a) }
             }
-            if call is .Move { folder, .. } { let _ = folder_account(mut s, who, folder)? }
+            if call is .Move { folder, .. } {
+                let _ = folder_account(mut s, who, folder)?
+                // Those that a message in sent mail is to are not new to the account, so an agent could make itself anybody's friend.
+                if !who.owner && s.folders(.None)?.view_of().any({ f => f.id == folder && f.role == "sent" }) { fail .Invalid { why: "an agent cannot put messages in sent mail" } }
+            }
         }
         .Undo { change } => {
             let u: store.Undoable = s.undoable(change, who.name)?
@@ -366,6 +464,13 @@ priv fn folder_account(mut s: store.Store, who: Caller, id: i64) -> i64 needs { 
 fn act(mut s: store.Store, who: Caller, call: Call, move t: Ticket, now: i64) -> Output needs { std.sys.Fs } fails { Refusal } {
     let Ticket { logs, accounts, undo } = move t
     let r: Result<Output, store.Error> = try perform(mut s, who, call, accounts, undo, now)
+    if r is .Err(.TooMany) && who.agent is .Some(id) {
+        let why: str = "wanted to change more than ${store.MOST_CHANGES} messages in ten minutes"
+        let stopped: Result<(), store.Error> = try s.pause_agent(id, now, why, accounts[0])
+        for l in logs { let _ = try s.log_outcome(l, "stopped") }
+        if stopped is .Err(e) { fail from_store(e) }
+        fail .Stopped { why: "you $why, so nothing of this was changed, and you are paused until the owner lets you go on" }
+    }
     for id in logs {
         let noted: Result<(), store.Error> = try s.log_outcome(id, if r is .Ok(_) { "done" } else { "failed" })
         // The work is done, and the log says that it started. That is not a reason to report failure.

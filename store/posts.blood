@@ -119,25 +119,28 @@ pub fn Store.can_send(mut s: Store, account: i64, address: str = "") needs { std
 pub fn Store.new_key(mut s: Store) -> str needs { std.sys.Fs } fails { Error } { text(rows(mut s, "SELECT lower(hex(randomblob(16)))", [])?, 0, 0) }
 
 /// Takes a draft away and puts the finished message in line. Both happen, or none of them. The message was made
-/// from the draft as it was at `version`.
-pub fn Store.send_draft(mut s: Store, draft: i64, version: i64, l: Letter, actor: str, action: str, now: i64, due: i64) -> Leaving needs { std.sys.Fs } fails { Error } {
+/// from the draft as it was at `version`. An `agent` can send only as much as the owner lets it.
+pub fn Store.send_draft(mut s: Store, draft: i64, version: i64, l: Letter, actor: str, action: str, now: i64, due: i64, agent: Option<i64> = .None) -> Leaving needs { std.sys.Fs } fails { Error } {
     begin(mut s)?
     let r: Result<Leaving, Error> = try {
         let account: i64 = s.draft(draft)?.account
         s.can_send(account, l.sender)?
         if l.to.len() == 0 { fail .Invalid { why: "say who it is for" } }
+        if agent is .Some(a) { count_agent_post(mut s, a, account, l.to, now)? }
         let gone: Saved = write_draft_in(mut s, draft, .Some(version), Edit {}, true, actor, action, now)?
         let undo: i64 = gone.undo ?? fail .Database { why: "the draft cannot be sent" }
-        let _ = run(mut s, "INSERT INTO posts(account, draft, undo, stage, due, message_id, sender, recipients, raw, remote, lost, tries, asks, rests, rounds) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, 0, 0)",
-            [num(account), num(draft), num(undo), txt(Stage.Waiting.name()), num(due), txt(l.key), txt(l.sender), txt(std.text.join(l.to, "\n")), bsqlite.OwnedVal.blob(l.raw)])?
+        let _ = run(mut s, "INSERT INTO posts(account, draft, undo, stage, due, message_id, sender, recipients, raw, remote, lost, tries, asks, rests, rounds, agent) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, 0, 0, ?)",
+            [num(account), num(draft), num(undo), txt(Stage.Waiting.name()), num(due), txt(l.key), txt(l.sender), txt(std.text.join(l.to, "\n")), bsqlite.OwnedVal.blob(l.raw), num(agent ?? 0)])?
         Leaving { draft, undo, due }
     }
     finish(mut s, r)?
 }
 
 /// The message to do something about now. One that keeps failing does not hold the others back, and one that has begun
-/// goes before one that waits. With `asking`, only one that the server is to be asked about.
+/// goes before one that waits. With `asking`, only one that the server is to be asked about. It is asked for between two steps
+/// with the server, and never during one.
 pub fn Store.next_post(mut s: Store, account: i64, now: i64, asking: bool = false) -> Option<Post> needs { std.sys.Fs } fails { Error } {
+    drop_stopped(mut s, account, now)?
     let r: bsqlite.RowSet = rows(mut s, "SELECT id, stage, message_id, sender, recipients, remote, lost, tries, asks, rounds, missed FROM posts WHERE account = ? AND (due <= ? OR due > ?)${only(asking)} ORDER BY tries + rests, stage = 'waiting', id LIMIT 1", [num(account), num(now), num(now + LONGEST)])?
     post_of(r)?
 }
@@ -145,6 +148,13 @@ pub fn Store.next_post(mut s: Store, account: i64, now: i64, asking: bool = fals
 /// One message, if it is still on its way.
 pub fn Store.post(mut s: Store, id: i64) -> Option<Post> needs { std.sys.Fs } fails { Error } {
     post_of(rows(mut s, "SELECT id, stage, message_id, sender, recipients, remote, lost, tries, asks, rounds, missed FROM posts WHERE id = ?", [num(id)])?)?
+}
+
+/// The same, when the server has all but the end of it and waits. One that an agent sent is a draft again if the agent was stopped
+/// meanwhile.
+pub fn Store.offered_post(mut s: Store, id: i64, account: i64, now: i64) -> Option<Post> needs { std.sys.Fs } fails { Error } {
+    drop_stopped(mut s, account, now)?
+    s.post(id)?
 }
 
 priv fn post_of(r: bsqlite.RowSet) -> Option<Post> fails { Error } {
@@ -178,9 +188,15 @@ pub fn Store.is_posting(mut s: Store, account: i64, now: i64) -> bool needs { st
     ints(mut s, "SELECT id FROM posts WHERE account = ? AND draft <> 0 AND (stage <> 'waiting' OR due <= ?) AND account IN (SELECT account FROM servers WHERE read_only = 0) LIMIT 1", [num(account), num(now)])?.len() > 0
 }
 
-/// Sends what waits without waiting any longer. The program is closing.
+/// Sends what waits without waiting any longer. The program is closing. What an agent sent, and the owner can still take back, is a
+/// draft again: nobody has said that it can go sooner, and nobody would see it go.
 pub fn Store.hurry_posts(mut s: Store, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
-    let _ = each(mut s, "UPDATE posts SET due = $now WHERE id = ?", "SELECT id FROM posts WHERE stage = 'waiting' AND due > ?", [num(now)])?
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for id in ints(mut s, "SELECT id FROM posts WHERE agent <> 0 AND draft <> 0 AND stage = 'waiting' AND due > ?", [num(now)])? { as_draft(mut s, id, "an agent sent it, and the program was closed before it left", now, "send-draft")? }
+        let _ = each(mut s, "UPDATE posts SET due = $now WHERE id = ?", "SELECT id FROM posts WHERE stage = 'waiting' AND due > ?", [num(now)])?
+    }
+    finish(mut s, r)?
     ints(mut s, "SELECT id FROM posts WHERE draft <> 0 LIMIT 1", [])?.len() > 0
 }
 
