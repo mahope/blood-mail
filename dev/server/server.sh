@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# A mail server for tests: Stalwart in a container, with the accounts alice@example.test,
+# bob@example.test and carol@example.test. It listens on 127.0.0.1 only, on a free port, and cannot look up names. The
+# server is a separate program that is only talked to: none of its code is used or stored here.
+# Usage: dev/server/server.sh start|reset|stop|env
+#   start  starts it, and makes the accounts the first time
+#   reset  throws all its data away and starts again
+#   stop   removes the container and its data
+#   env    prints MAIL_TEST_URL and the name of the file with the passwords
+# Everything it makes is in build/server. BLOOD_MAIL_SERVER=NAME gives a second, separate server.
+# With BLOOD_MAIL_PORTS=1 it also listens for IMAP and SMTP on 127.0.0.1, and `env` prints those ports, the name of
+# the file with its certificate, and as MAIL_TEST_IMAP an address for IMAP without encryption, which is only for this computer.
+# BLOOD_MAIL_LIMITS=1 keeps its limit for how much mail one person can get, to see what happens then.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+IMAGE=stalwartlabs/stalwart:v1.3.1@sha256:da0483a0799aee8ceba5233e85c89ca7aff26ad07c4b14aeab4c56a2e37d402a
+label=${BLOOD_MAIL_SERVER:-default}
+name="blood-mail-test-$(printf '%s' "$PWD/$label" | sha256sum | cut -c1-10)"
+dir=$PWD/build/server/$label
+
+fail() { echo "server: $*" >&2; exit 1; }
+port_now() { docker port "$name" 8080/tcp 2>/dev/null | sed -n 's/^127\.0\.0\.1://p'; }
+secret() { sed -n "s/^$1=//p" "$dir/passwords"; }
+
+wait_ready() {
+    local at p
+    at=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$at" ]; do
+        p=$(port_now || true)
+        if [ -n "$p" ] && curl -fs -m 2 -o /dev/null "http://127.0.0.1:$p/healthz/live"; then return 0; fi
+        sleep 0.1
+    done
+    docker logs --tail 20 "$name" >&2 || true
+    fail "it did not answer within a minute"
+}
+
+# The server writes its own address in what it answers, so the port is chosen before it starts.
+free_port() {
+    local p
+    for _ in $(seq 50); do
+        p=$((20000 + RANDOM % 12000))
+        if ! (exec 3<> "/dev/tcp/127.0.0.1/$p") 2> /dev/null; then echo "$p"; return; fi
+    done
+    fail "no free port"
+}
+
+run() {
+    local port more=()
+    port=$(free_port)
+    if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then more=(-p 127.0.0.1::993 -p 127.0.0.1::143 -p 127.0.0.1::465 -p 127.0.0.1::25); fi
+    # There is no route to this address, so looking up a name fails at once instead of after 15 seconds.
+    docker run -d --name "$name" --dns 2001:db8::1 --memory 1g -e "STALWART_PUBLIC_URL=http://127.0.0.1:$port" \
+        -v "$name:/var/lib/stalwart" -v "$dir/config:/etc/stalwart:ro" \
+        -p "127.0.0.1:$port:8080" "${more[@]}" "$@" "$IMAGE" > /dev/null
+    wait_ready
+}
+
+# One management call. The password goes through a file descriptor, not an argument.
+manage() {
+    local out
+    out=$(curl -fsS -m 20 -K <(printf 'user = "admin:%s"\n' "$(secret admin)") -H 'Content-Type: application/json' \
+        -d @- "http://127.0.0.1:$(port_now)/jmap/")
+    if grep -qE '"(notCreated|notUpdated)":\{"|"error"' <<< "$out"; then fail "setup was refused: $out"; fi
+    printf '%s' "$out"
+}
+
+calls() { printf '{"using":["urn:ietf:params:jmap:core","urn:stalwart:jmap"],"methodCalls":[%s]}' "$1"; }
+
+web_interface() { calls '["x:Application/query",{},"0"]' | manage | sed -n 's/.*"ids":\["\([^"]*\)".*/\1/p'; }
+
+account() {
+    printf '"%s":{"@type":"User","name":"%s","domainId":"#d","credentials":{"0":{"@type":"Password","secret":"%s"}}}' "$1" "$1" "$(secret "$1")"
+}
+
+# There are 25 an hour from one place to one person.
+no_limits() {
+    local ids off
+    ids=$(calls "[\"x:MtaInboundThrottle/get\",{\"ids\":null},\"0\"]" | manage | grep -o "\"id\":\"[^\"]*\"" | cut -d: -f2)
+    [ -n "$ids" ] || fail "it has no limits for mail to switch off"
+    off=$(for id in $ids; do printf "%s:{\"enable\":false}," "$id"; done)
+    calls "[\"x:MtaInboundThrottle/set\",{\"update\":{${off%,}}},\"0\"]" | manage > /dev/null
+}
+
+make() {
+    mkdir -p "$dir/config"; chmod 700 "$dir"; chmod 755 "$dir/config"
+    echo '{"@type":"RocksDb","path":"/var/lib/stalwart/"}' > "$dir/config/config.json"
+    (umask 077; for who in admin alice bob carol; do echo "$who=$(head -c 18 /dev/urandom | base64 | tr '+/' 'xy')"; done > "$dir/passwords")
+    (umask 077; printf 'STALWART_RECOVERY_MODE=1\nSTALWART_RECOVERY_ADMIN=admin:%s\n' "$(secret admin)" > "$dir/setup.env")
+    # In this mode only the management part runs.
+    run --env-file "$dir/setup.env"
+    # A first sync is far more traffic than one person makes. These limits are for the public.
+    # The web interface is switched off, because it is downloaded.
+    calls "[\"x:Domain/set\",{\"create\":{\"d\":{\"name\":\"example.test\"}}},\"0\"],
+        [\"x:Account/set\",{\"create\":{$(account alice),$(account bob),$(account carol)}},\"1\"],
+        [\"x:Application/set\",{\"update\":{\"$(web_interface)\":{\"enable\":false}}},\"2\"],
+        [\"x:Http/set\",{\"update\":{\"singleton\":{\"rateLimitAuthenticated\":null,\"rateLimitAnonymous\":null}}},\"3\"],
+        [\"x:Jmap/set\",{\"update\":{\"singleton\":{\"uploadQuota\":1000000000,\"maxUploadCount\":100000}}},\"4\"]" | manage > /dev/null
+    docker rm -f "$name" > /dev/null
+    # It makes its limits for mail, and the ports it listens on, when it starts the usual way.
+    if [ -z "${BLOOD_MAIL_LIMITS:-}" ] || [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
+        sed -i "/MODE/d" "$dir/setup.env"
+        run --env-file "$dir/setup.env"
+        [ -n "${BLOOD_MAIL_LIMITS:-}" ] || no_limits
+        # IMAP without encryption, which the program takes only from this computer.
+        if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
+            calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:143":true},"protocol":"imap","useTls":false,"implicitTls":false}}},"0"],
+                ["x:Imap/set",{"update":{"singleton":{"allowPlainTextAuth":true,"rateLimit":null,"maxConcurrentConnections":64}}},"1"]' | manage > /dev/null
+        fi
+        docker rm -f "$name" > /dev/null
+    fi
+    rm "$dir/setup.env"
+    run
+    touch "$dir/ready"
+}
+
+port_of() { docker port "$name" "$1/tcp" | sed -n 's/^127\.0\.0\.1://p'; }
+
+# The certificate is read inside the container, so nobody else can have answered.
+certificate() {
+    docker exec "$name" sh -c 'openssl s_client -connect 127.0.0.1:993 < /dev/null 2> /dev/null | openssl x509 -outform DER' > "$dir/certificate.der"
+    [ -s "$dir/certificate.der" ] || fail "it has no certificate"
+}
+
+stop() {
+    docker rm -f "$name" > /dev/null 2>&1 || true
+    docker volume rm "$name" > /dev/null 2>&1 || true
+    rm -rf "$dir"
+}
+
+case "${1:-}" in
+    start)
+        docker info > /dev/null 2>&1 || fail "Docker does not run here"
+        if [ -e "$dir/ready" ] && docker volume inspect "$name" > /dev/null 2>&1; then
+            if [ -z "$(port_now || true)" ]; then docker rm -f "$name" > /dev/null 2>&1 || true; run; fi
+            wait_ready
+        else stop; make; fi
+        "$0" env ;;
+    reset) stop; make; "$0" env ;;
+    stop) stop ;;
+    env)
+        [ -n "$(port_now || true)" ] || fail "it is not running"
+        echo "MAIL_TEST_URL=http://127.0.0.1:$(port_now)"
+        echo "MAIL_TEST_PASSWORDS=$dir/passwords"
+        if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
+            certificate
+            echo "MAIL_TEST_CERTIFICATE=$dir/certificate.der"
+            echo "MAIL_TEST_IMAPS=$(port_of 993)"
+            echo "MAIL_TEST_IMAP=imap://127.0.0.1:$(port_of 143)"
+            echo "MAIL_TEST_SMTPS=$(port_of 465)"
+            echo "MAIL_TEST_SMTP=$(port_of 25)"
+        fi ;;
+    *) sed -n '2,/^set /p' "$0" | sed '/^set /d; s/^# \{0,1\}//' >&2; exit 2 ;;
+esac

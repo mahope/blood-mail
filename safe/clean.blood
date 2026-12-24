@@ -1,0 +1,555 @@
+namespace safe
+
+/// A message that is safe to show, and what the app must know about it. `html` belongs in the body of a page:
+/// at most one `style` element, then one `div` with everything else in it.
+pub struct Safe {
+    html: str
+    /// Every link with an address, in the order they come.
+    links: Vec<Link>
+    /// Images that came with the message, by their Content-ID. In `html` they have the address `cid:NAME`.
+    inline: Vec<str>
+    /// Images on other computers. In `html`, number N is an empty box with `data-remote="N"`, or, when pictures
+    /// were asked for, an image with the address `remote:N`. The real address is only here.
+    /// A message can write such a number itself, so N may be outside this list. Then there is nothing to show.
+    remote: Vec<str>
+    /// Images that only tell the sender that the message was opened. They are gone, and only counted.
+    trackers: u64
+    /// Something was left out because there was too much of it.
+    cut: bool
+    priv coloured: bool
+}
+
+/// The message is larger than MAX_BYTES, or would be when it is written.
+@derive(Copy)
+pub struct TooLarge {}
+
+/// Does the message set colours of its own? Then it must be shown on white, or dark text can end up on a dark
+/// page. If not, it can follow the theme.
+pub fn Safe.has_own_colours(s: Safe) -> bool { s.coloured }
+
+/// Without this, a browser makes the box of an image that is not there as small as the words in it. It comes first,
+/// so the rules of the message go before it. When it is read a second time it is left out, and then written again.
+priv const BOX_RULE: str = ":where(.safe-mail) img[data-remote]{display:inline-block}\n"
+
+/// The text of a link, read in three ways. A link misleads when it does so in one of them.
+priv struct Said {
+    /// What is seen, with the words of images.
+    seen: std.text.Builder
+    /// The same without the words of images, which nobody sees once the images are there.
+    bare: std.text.Builder
+    /// Everything, also what is hidden: a rule in a `style` element can show it.
+    all: std.text.Builder
+}
+
+priv struct Walk {
+    t: Tree
+    sheet: Sheet
+    pictures: bool
+    targets: Vec<Target>
+    texts: Vec<Said>
+    inline: Vec<str>
+    remote: Vec<str>
+    trackers: u64
+    /// There is an empty box where an image can come.
+    boxes: bool
+    /// Characters of base64 that may still be kept.
+    data_left: u64
+    /// The attributes of the element around the message have been read.
+    has_root: bool
+    root: str
+    lang: str
+}
+
+/// Makes the HTML of a message safe to show. `pictures`: the reader has asked for images from other computers.
+pub fn clean(html: [u8], pictures: bool) -> Safe fails { TooLarge } {
+    if html.len() > MAX_BYTES { fail TooLarge {} }
+    let src: str = std.text.from_utf8_lossy(html)
+    let w: Walk = Walk {
+        t: new_tree(), sheet: Sheet { out: std.text.Builder.new(), selectors: 0, coloured: false }, pictures,
+        targets: [], texts: [], inline: [], remote: [], trackers: 0, boxes: false, data_left: MAX_DATA_IMAGES,
+        has_root: false, root: root_attrs([], false), lang: "",
+    }
+    read_all(mut w, src)
+    let Walk { t, sheet, targets, texts, inline, remote, trackers, boxes, root, lang, .. } = move w
+    let coloured: bool = sheet.coloured
+    let css: str = sheet.out.finish()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rule: str = if boxes { BOX_RULE.clone() } else { "" }
+    if rule.len() + css.len() > 0 { out.push_str("<style>\n$rule$css</style>") }
+    out.push_str("<div$root")
+    if lang.len() > 0 && !root.contains(" lang=") { out.push_str(" lang=\"$lang\"") }
+    out.push_byte('>')
+    if !write_tree(t, mut out) || out.len() + 6 > MAX_BYTES { fail TooLarge {} }
+    out.push_str("</div>")
+    let links: Vec<Link> = []
+    for i in 0..targets.len() {
+        let text: str = texts[i].seen.to_str()
+        let bare: str = texts[i].bare.to_str()
+        let all: str = texts[i].all.to_str()
+        let misleading: bool = is_misleading(text, targets[i]) || (bare != text && is_misleading(bare, targets[i])) || (all != text && is_misleading(all, targets[i]))
+        links.push(Link { text: shortened(text), address: targets[i].address.clone(), host: targets[i].host.clone(), misleading })
+    }
+    Safe { html: std.text.from_utf8_lossy(out.view_of()), links, inline, remote, trackers, cut: t.cut, coloured }
+}
+
+/// The text on one line, cut after MAX_LINK_TEXT bytes.
+priv fn shortened(said: str) -> str {
+    let s: str = without_marks(said)
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..b.len() {
+        if is_space(b[i]) {
+            if out.len() > 0 && !(i > 0 && is_space(b[i - 1])) { out.push_byte(' ') }
+            continue
+        }
+        if out.len() >= MAX_LINK_TEXT && b[i] & 0xC0 != 0x80 { break }
+        out.push_byte(b[i])
+    }
+    let text: str = std.text.from_utf8_lossy(out.view_of())
+    text.trim().clone()
+}
+
+priv fn read_all(mut w: Walk, src: str) {
+    let b: [u8] = src
+    let at: u64 = 0
+    // The element that is left out with everything in it, and how many of them are inside each other.
+    let gone: str = ""
+    let depth: u64 = 0
+    let after_pre: bool = false
+    loop {
+        let k: Token = next_token(src, mut at)
+        if k.kind == .End { return }
+        let first: bool = after_pre
+        after_pre = false
+        if depth > 0 {
+            let foreign: bool = gone == "svg" || gone == "math"
+            if k.kind == .Close && k.name == gone { depth -= 1 }
+            if k.kind == .Open && k.name == gone && !(foreign && b[k.to - 2] == '/') { depth += 1 }
+            if k.kind == .Open && !foreign && listed(RAW, k.name) { at = raw_end(b, at, k.name) }
+            if !(k.kind == .Open && foreign && listed(ENDS_FOREIGN, k.name)) { continue }
+            depth = 0
+        }
+        match k.kind {
+            .Text => {
+                let text: str = decode(src[k.from..k.to], false)
+                if first && text.starts_with("\n") { text = text[1..].clone() }
+                show_text(mut w, text)
+            }
+            .Close => {
+                if k.name == "br" { let _ = open(mut w.t, part("br", .Void)) } else { close(mut w.t, k.name) }
+            }
+            .Open => {
+                if k.name == "plaintext" { return }
+                if listed(RAW, k.name) {
+                    let end: u64 = raw_end(b, at, k.name)
+                    if k.name == "style" { read_sheet(mut w.sheet, src[at..end].clone(), attr(k.attrs, "media") ?? "") }
+                    at = end
+                } else if listed(GONE, k.name) {
+                    if (k.name == "svg" || k.name == "math") && b[k.to - 2] == '/' { continue }
+                    gone = k.name.clone()
+                    depth = 1
+                } else {
+                    after_pre = open_tag(mut w, k)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn show_text(mut w: Walk, move text: str) {
+    // White space before the first element is not part of the page.
+    if w.t.nodes[0].first == NONE && is_blank(text) { return }
+    let said: str = text.clone()
+    if !add_text(mut w.t, move text) { return }
+    say_ends(mut w)
+    let link: u64 = link_now(w.t)
+    if link != NONE { say(mut w.texts[link], said, !hides_text(sight_now(w.t)), true) }
+}
+
+/// Adds to the text of a link. `bare`: also to the text without images.
+priv fn say(mut to: Said, what: str, seen: bool, bare: bool) {
+    to.all.push_str(what)
+    if seen { to.seen.push_str(what) }
+    if seen && bare { to.bare.push_str(what) }
+}
+
+/// Adds an element with the attributes that are kept. True when it is a `pre`.
+priv fn open_tag(mut w: Walk, k: Token) -> bool {
+    if k.name == "html" {
+        if w.lang.len() == 0 { w.lang = attr_value("lang", "html", attr(k.attrs, "lang") ?? "") ?? "" }
+        return false
+    }
+    let ours: bool = k.name == "div" && !w.has_root && w.t.nodes[0].first == NONE && w.t.stack.len() == 0 && is_own_root(attr(k.attrs, "class") ?? "")
+    if k.name == "body" || ours {
+        if !w.has_root {
+            w.has_root = true
+            w.root = root_attrs(k.attrs, ours)
+            if sets_colour(style_decls(root_style(k.attrs))) { w.sheet.coloured = true }
+        }
+        return false
+    }
+    let name: str = if k.name == "image" { "img" } else { k.name.clone() }
+    let .Some(shape) = shape_of(name) else { return false }
+    // Most hostile floods are bare tags, and nothing is added after the limit.
+    if w.t.left == 0 || (k.attrs.len() == 0 && name != "img") {
+        let edge: (str, str) = edges(shape, name, "", false)
+        return open_said(mut w, Again { name: name.clone(), shape, data: 0, own: Sight {}, link: NONE, ends: edge.1 }, "", edge.0) && name == "pre"
+    }
+    let decls: Vec<Decl> = style_decls(attr(k.attrs, "style") ?? "")
+    if attr(k.attrs, "hidden") is .Some(_) {
+        // It counts as one of them, so that it is still there the second time.
+        decls.truncate(MAX_DECLARATIONS - 1)
+        decls.push(Decl { name: "display", value: "none" })
+    }
+    if sets_colour(decls) { w.sheet.coloured = true }
+    let own: Sight = own_sight(decls, name == "font" && attr_value("size", name, attr(k.attrs, "size") ?? "") is .Some(_))
+    let out: str = ""
+    let link: u64 = NONE
+    if name == "img" {
+        let .Some(source) = image(mut w, k.attrs, decls, hides_image(within(sight_now(w.t), own))) else { return false }
+        out.push(source)
+    }
+    if name == "a" && link_target(attr(k.attrs, "href") ?? "") is .Some(t) {
+        push_attr(mut out, "href", t.address)
+        out.push(" rel=\"noreferrer noopener\"")
+        link = w.targets.len()
+        w.targets.push(Target { address: t.address.clone(), host: t.host.clone(), named: t.named })
+        w.texts.push(Said { seen: std.text.Builder.new(), bare: std.text.Builder.new(), all: std.text.Builder.new() })
+    }
+    push_common(mut out, k.attrs, decls)
+    for key in attrs_of(name).split(" ") {
+        let .Some(raw) = attr(k.attrs, key) else { continue }
+        let .Some(v) = attr_value(key, name, raw) else { continue }
+        push_attr(mut out, key, v)
+        if key == "bgcolor" || key == "color" { w.sheet.coloured = true }
+    }
+    let data: u64 = 0
+    if out.len() > 0 {
+        data = w.t.data.len()
+        w.t.data.push(out)
+    }
+    // The words of an image without a size are never seen.
+    let alt: str = if name == "img" && !is_tiny(k.attrs, decls) { attr(k.attrs, "alt") ?? "" } else { "" }
+    let side: str = winner(decls, "float")
+    if side.len() == 0 && (name == "table" || name == "img") { side = attr_value("align", name, attr(k.attrs, "align") ?? "") ?? "" }
+    let floats: bool = listed("left right", side)
+    let edge: (str, str) = edges(shape, name, if floats { "float" } else { winner(decls, "display") }, is_spaced(decls))
+    open_said(mut w, Again { name: name.clone(), shape, data, own, link, ends: edge.1 }, alt, edge.0) && name == "pre"
+}
+
+/// Opens an element, and adds to the text of the link it is in what it parts or puts side by side, and what an image
+/// says. An element that is left out does nothing.
+priv fn open_said(mut w: Walk, e: Again, alt: str, begins: str) -> bool {
+    let before: u64 = link_now(w.t)
+    if !open(mut w.t, e) { return false }
+    say_ends(mut w)
+    let link: u64 = if before != NONE { before } else { link_now(w.t) }
+    if link == NONE { return true }
+    let sight: Sight = within(sight_now(w.t), e.own)
+    if begins.len() > 0 { say(mut w.texts[link], begins, !sight.gone, true) }
+    if alt.len() > 0 {
+        // The words of an image with `float` are in a box, as those of anything else with it.
+        let box: str = if begins == EDGE { "$ENDS$BEGINS" } else { "" }
+        say(mut w.texts[link], "$box$WORDS$alt$WORDS$box", !hides_image(sight), false)
+    }
+    true
+}
+
+/// Tells the links about the boxes in them that have ended.
+priv fn say_ends(mut w: Walk) {
+    if w.t.ended.len() == 0 { return }
+    for e in w.t.ended { say(mut w.texts[e.link], e.ends, e.seen, true) }
+    w.t.ended.truncate(0)
+}
+
+priv fn push_attr(mut out: str, name: str, value: str) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_text(mut b, value)
+    out.push(" $name=\"${std.text.from_utf8_lossy(b.view_of())}\"")
+}
+
+/// The attributes every element may have.
+priv fn push_common(mut out: str, attrs: Vec<Attr>, decls: Vec<Decl>) {
+    let names: str = own_names(attr(attrs, "class") ?? "")
+    if names.len() > 0 { push_attr(mut out, "class", names) }
+    let id: str = own_name(attr(attrs, "id") ?? "")
+    if id.len() > 0 { push_attr(mut out, "id", id) }
+    if decls.len() > 0 { push_attr(mut out, "style", write_decls(decls)) }
+    for key in ["lang", "dir", "title", "role"] {
+        if attr(attrs, key) is .Some(raw) && attr_value(key, "", raw) is .Some(v) { push_attr(mut out, key, v) }
+    }
+}
+
+priv const MAX_CLASSES: u64 = 20
+
+priv fn own_names(class: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for word in spaced_words(class) {
+        let name: str = own_name(word)
+        if name.len() == 0 || count == MAX_CLASSES { continue }
+        if out.len() > 0 { out.push(" ") }
+        out.push(name)
+        count += 1
+    }
+    out
+}
+
+priv fn spaced_words(s: str) -> Vec<str> {
+    let flat: str = s.replace("\n", " ").replace("\t", " ")
+    let out: Vec<str> = []
+    for w in flat.split(" ") { if w.len() > 0 { out.push(w.clone()) } }
+    out
+}
+
+/// Is this the element we put around a message ourselves?
+priv fn is_own_root(class: str) -> bool {
+    let list: Vec<str> = spaced_words(class)
+    list.len() > 0 && list[0] == ROOT
+}
+
+/// The old attributes of `body`, and its style, as one style.
+priv fn root_style(attrs: Vec<Attr>) -> str {
+    let out: str = ""
+    if attr(attrs, "bgcolor") is .Some(c) && attr_value("bgcolor", "body", c) is .Some(v) { out.push("background-color:$v;") }
+    if attr(attrs, "text") is .Some(c) && attr_value("color", "body", c) is .Some(v) { out.push("color:$v;") }
+    out.push(attr(attrs, "style") ?? "")
+    out
+}
+
+/// What is written on the element around the message. It never lets anything out, however it is styled.
+priv fn root_attrs(attrs: Vec<Attr>, ours: bool) -> str {
+    let list: Vec<str> = spaced_words(attr(attrs, "class") ?? "")
+    let rest: str = ""
+    let skip: u64 = if ours { 1 } else { 0 }
+    for i in skip..list.len() { rest.push(" ${list[i]}") }
+    let names: str = own_names(rest)
+    let out: str = ""
+    push_attr(mut out, "class", if names.len() > 0 { "$ROOT $names" } else { ROOT.clone() })
+    let id: str = own_name(attr(attrs, "id") ?? "")
+    if id.len() > 0 { push_attr(mut out, "id", id) }
+    let decls: Vec<Decl> = [Decl { name: "overflow", value: "auto" }]
+    for d in style_decls(root_style(attrs)) {
+        if !frees_root(d.name) && decls.len() < MAX_DECLARATIONS { decls.push(d.clone()) }
+    }
+    push_attr(mut out, "style", write_decls(decls))
+    for key in ["dir", "lang"] {
+        if attr(attrs, key) is .Some(raw) && attr_value(key, "", raw) is .Some(v) { push_attr(mut out, key, v) }
+    }
+    out
+}
+
+/// The attributes an element may have besides the common ones, in the order they are written.
+priv fn attrs_of(name: str) -> str {
+    match name {
+        "table" => "width height align border cellpadding cellspacing bgcolor",
+        "td" | "th" => "width height align valign bgcolor colspan rowspan nowrap scope",
+        "tr" => "height align valign bgcolor",
+        "thead" | "tbody" | "tfoot" => "align valign bgcolor",
+        "colgroup" | "col" => "span width align valign",
+        "caption" | "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "align",
+        "img" => "width height align border hspace vspace alt",
+        "font" => "color face size",
+        "hr" => "width size align color noshade",
+        "br" => "clear",
+        "ol" => "start type",
+        "ul" => "type",
+        "li" => "value type",
+        _ => "",
+    }
+}
+
+/// The value of an attribute as we write it, or nothing when it does not have one of the forms we know.
+priv fn attr_value(key: str, name: str, raw: str) -> Option<str> {
+    let s: str = raw.trim().clone()
+    let small: str = lower(s)
+    let good: bool = match key {
+        "width" | "height" => return size_value(small, true, 10_000),
+        "cellpadding" | "cellspacing" | "hspace" | "vspace" => return size_value(small, false, 1000),
+        "border" => return size_value(if small.len() == 0 || small == "border" { "1" } else { small }, false, 1000),
+        "colspan" | "rowspan" | "span" => {
+            let n: Option<str> = size_value(small, false, 100)
+            return if n is .Some(v) && v == "0" { .None } else { n }
+        }
+        "bgcolor" | "color" => return colour_value(small),
+        "face" => return families(css_words(s), 0),
+        "size" => {
+            if name == "hr" { return size_value(small, false, 100) }
+            listed("1 2 3 4 5 6 7 -1 -2 -3 -4 -5 -6 -7", small) || (small.starts_with("+") && listed("1 2 3 4 5 6 7", small[1..].clone()))
+        }
+        "start" | "value" => return size_value(small, false, 100_000),
+        "align" => listed("left right center justify middle top bottom", small),
+        "valign" => listed("top middle bottom baseline", small),
+        "clear" => listed("left right all none", small),
+        "dir" => listed("ltr rtl auto", small),
+        "role" => listed("presentation none", small),
+        "scope" => listed("row col rowgroup colgroup", small),
+        "type" => {
+            // Here capitals have a meaning.
+            if s == "A" || s == "I" { return .Some(s) }
+            listed("1 a i disc circle square", small)
+        }
+        "nowrap" | "noshade" => return .Some(""),
+        "lang" => is_language(small),
+        "title" | "alt" => return .Some(limited(raw, 1000)),
+        _ => false,
+    }
+    if good { .Some(small) } else { .None }
+}
+
+priv fn css_words(s: str) -> Vec<CssToken> {
+    let out: Vec<CssToken> = []
+    let at: u64 = 0
+    while out.len() < MAX_VALUE {
+        let t: CssToken = css_token(s, mut at)
+        if t.kind == .End { break }
+        out.push(t)
+    }
+    out
+}
+
+priv fn is_language(b: [u8]) -> bool {
+    if b.len() == 0 || b.len() > 35 { return false }
+    for i in 0..b.len() { if !std.text.is_ascii_alnum(b[i]) && b[i] != '-' { return false } }
+    true
+}
+
+/// The first bytes of a text, up to a whole character.
+priv fn limited(s: str, most: u64) -> str {
+    if s.len() <= most { s.clone() } else { s[0..s.floor_char_boundary(most)].clone() }
+}
+
+/// `600`, `600px` or `50%`. What comes after the digits is passed over, as browsers do.
+priv fn size_value(s: str, share: bool, most: u64) -> Option<str> {
+    let b: [u8] = s
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < b.len() && is_digit(b[i]) && n <= most {
+        n = n * 10 + (b[i] - '0').to_u64()
+        i += 1
+    }
+    if i == 0 || n > most { return .None }
+    if share && i < b.len() && b[i] == '.' {
+        i += 1
+        while i < b.len() && is_digit(b[i]) { i += 1 }
+    }
+    if share && i < b.len() && b[i] == '%' { return .Some("$n%") }
+    .Some("$n")
+}
+
+/// A colour in an attribute: a name, or digits with or without "#".
+priv fn colour_value(s: str) -> Option<str> {
+    if listed(COLOURS, s) { return .Some(s.clone()) }
+    let hex: str = if s.starts_with("#") { s[1..].clone() } else { s.clone() }
+    if (hex.len() == 3 || hex.len() == 6) && is_hex_colour(hex) { .Some("#$hex") } else { .None }
+}
+
+/// Where an image comes from, as an attribute to write. Nothing when the image is left out.
+priv fn image(mut w: Walk, attrs: Vec<Attr>, decls: Vec<Decl>, hidden: bool) -> Option<str> {
+    let s: str = squeezed(attr(attrs, "src") ?? "")
+    let colon: u64 = scheme_end(s)
+    let scheme: str = lower(s[0..colon])
+    let rest: str = if colon > 0 { s[colon + 1..].clone() } else { "" }
+    let out: str = ""
+    if scheme == "cid" {
+        let name: str = percent_decoded(rest)
+        if name.len() == 0 || name.len() > 500 || has_control(name) { return .Some("") }
+        push_attr(mut out, "src", "cid:${name_encoded(name)}")
+        w.inline.push(name)
+        return .Some(out)
+    }
+    if scheme == "data" {
+        let .Some(v) = data_image(rest) else { return .Some("") }
+        if v.len() > w.data_left {
+            w.t.cut = true
+            return .Some("")
+        }
+        w.data_left -= v.len()
+        push_attr(mut out, "src", v)
+        return .Some(out)
+    }
+    // An address without a scheme is on the net only when it begins with two slashes.
+    let far: Option<Target> = if scheme == "http" || scheme == "https" { web_target(scheme, rest) }
+        else if s.starts_with("//") { web_target("https", s) }
+        else { .None }
+    if far is .Some(t) && t.address.len() <= MAX_ADDRESS {
+        if hidden || is_tiny(attrs, decls) {
+            w.trackers += 1
+            return .None
+        }
+        push_remote(mut out, mut w, w.remote.len())
+        w.remote.push(t.address.clone())
+        return .Some(out)
+    }
+    // One of our own boxes, when a message is read a second time.
+    let mark: str = if scheme == "remote" { rest } else if s.len() == 0 { attr(attrs, "data-remote") ?? "" } else { "" }
+    let b: [u8] = mark
+    if b.len() > 0 && b.len() <= 6 && size_value(mark, false, MAX_ELEMENTS) is .Some(n) && n == mark {
+        push_remote(mut out, mut w, std.num.parse_u64(n) ?? 0)
+    }
+    .Some(out)
+}
+
+priv fn push_remote(mut out: str, mut w: Walk, n: u64) {
+    if w.pictures {
+        push_attr(mut out, "src", "remote:$n")
+        return
+    }
+    w.boxes = true
+    push_attr(mut out, "data-remote", "$n")
+}
+
+/// Nobody can see an image of two pixels or less.
+priv fn is_tiny(attrs: Vec<Attr>, decls: Vec<Decl>) -> bool {
+    let wide: u64 = image_side(attrs, decls, "width")
+    let high: u64 = image_side(attrs, decls, "height")
+    wide < PIXEL || high < PIXEL || (wide <= 2 * PIXEL && high <= 2 * PIXEL)
+}
+
+/// The width or height an image asks for, in parts of a pixel. Very large when we cannot know it.
+priv fn image_side(attrs: Vec<Attr>, decls: Vec<Decl>, side: str) -> u64 {
+    let size: str = winner(decls, side)
+    if size.len() == 0 { size = attr_value(side, "img", attr(attrs, side) ?? "") ?? "" }
+    std.num.min(pixels(size) ?? NONE, pixels(winner(decls, "max-$side")) ?? NONE)
+}
+
+priv fn name_encoded(s: str) -> str {
+    let b: [u8] = s
+    let digits: [u8] = b"0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if std.text.is_ascii_alnum(c) || c == '.' || c == '@' || c == '_' || c == '-' || c == '$' || c == '+' || c == '=' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits[(c >> 4).to_u64()])
+            out.push_byte(digits[(c & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// An image in the HTML itself: one of four kinds, in base64, that begins as a file of its kind does.
+priv fn data_image(rest: str) -> Option<str> {
+    if rest.len() > MAX_DATA_IMAGE * 2 { return .None }
+    let comma: u64 = rest.find(",") ?? rest.len()
+    if comma == rest.len() || comma > 60 { return .None }
+    let kind: str = lower(rest[0..comma])
+    let start: str = match kind {
+        "image/png;base64" => "iVBORw0KGgo",
+        "image/jpeg;base64" | "image/jpg;base64" => "/9j/",
+        "image/gif;base64" => "R0lGOD",
+        "image/webp;base64" => "UklGR",
+        _ => return .None,
+    }
+    let body: str = rest[comma + 1..].clone()
+    let bytes: str = body.replace(" ", "")
+    let b: [u8] = bytes
+    if !bytes.starts_with(start) || b.len() > MAX_DATA_IMAGE { return .None }
+    let end: u64 = b.len()
+    while end > 0 && end + 2 > b.len() && b[end - 1] == '=' { end -= 1 }
+    for i in 0..end { if !std.text.is_ascii_alnum(b[i]) && b[i] != '+' && b[i] != '/' { return .None } }
+    .Some("data:${if kind == "image/jpg;base64" { "image/jpeg;base64" } else { kind }},$bytes")
+}

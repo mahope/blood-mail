@@ -1,0 +1,377 @@
+namespace editor
+
+/// A stretch of the text that is drawn on one line. `end` is after the spaces at the end of it, and before the line break.
+/// `hard` says that a line break or the end of the text follows, and not only a lack of room.
+@derive(Copy, Eq, Show)
+pub struct Row { start: u64, end: u64, hard: bool }
+
+/// The width of a word, or a guess until the window has measured it.
+@derive(Copy)
+struct Width { w: f32, known: bool }
+
+/// What a change was, so that letters typed in a row are undone together.
+@derive(Copy, Eq)
+enum Kind { Other, Typing, Back, Forward }
+
+/// One change, and the selection there was before it.
+struct Change { at: u64, removed: str, inserted: str, anchor: u64, caret: u64, kind: Kind }
+
+/// What a press of the mouse chose. A drag then grows it by the same measure.
+@derive(Copy, Eq)
+enum Grain { Letter, Word, Paragraph }
+
+/// The text, the selection, and where the lines break. Offsets are bytes, and always lie between two whole characters.
+/// Change it with `take`, `set` and `fit`. What only the window can do is asked for here, and done by `serve`.
+pub struct Editor {
+    text: str = ""
+    /// Goes up with every change of the text, and when what an input method showed becomes certain.
+    rev: u64 = 0
+    /// The most bytes there can be. `full` says that something was left out because of it.
+    limit: u64 = std.u64.MAX
+    full: bool = false
+    anchor: u64 = 0
+    caret: u64 = 0
+    /// Between two rows of one paragraph the caret can be at the end of the first or the start of the second.
+    tail: bool = false
+    /// The place across that Up and Down keep to, or less than 0.
+    column: f32 = -1.0
+    focused: bool = false
+
+    font: ui.Font
+    /// The height of a row.
+    line: f32
+    width: f32 = 400.0
+    least: u64 = 1
+    most: u64 = 20
+    rows: Vec<Row>
+    /// The first row that is shown, and what is left of a turn of the wheel.
+    top: u64 = 0
+    rolled: f32 = 0.0
+
+    widths: Map<str, Width>
+    /// How many widths there can be before those that are not used any more are forgotten.
+    room: u64 = MOST_WIDTHS
+    wanted: Vec<str>
+    /// The part of the text whose rows rest on a guess.
+    vague_from: u64 = std.u64.MAX
+    vague_to: u64 = 0
+
+    undo: Vec<Change>
+    redo: Vec<Change>
+    /// The bytes in `undo`.
+    kept: u64 = 0
+    /// The next letter belongs to the last change.
+    joined: bool = false
+
+    /// What an input method shows before it is certain. It is in the text, but not in the history.
+    mark_at: u64 = 0
+    mark_len: u64 = 0
+
+    held: bool = false
+    grain: Grain
+    grip_from: u64 = 0
+    grip_to: u64 = 0
+
+    /// For `serve`: text for the clipboard, a wish to paste, an input method to stop, and where the editor is.
+    copied: str = ""
+    paste: bool = false
+    unmark: bool = false
+    left: f32 = 0.0
+    above: f32 = 0.0
+    ime: ui.ImeCursor
+}
+
+/// The most that is kept for undo.
+priv const MOST_UNDO: u64 = 1000
+priv const MOST_KEPT: u64 = 8_000_000
+
+/// An empty editor. `line` is the height of a row in points.
+pub fn Editor.new(font: ui.Font, line: f32) -> Editor {
+    Editor { font, line, rows: [Row { start: 0, end: 0, hard: true }], widths: Map.new(), wanted: [], undo: [], redo: [], grain: .Letter, ime: ui.ImeCursor.inactive() }
+}
+
+/// Another text, without a history. The caret is at the start, as in an answer above a quote.
+pub fn Editor.set(mut e: Editor, text: str) {
+    e.text = clean(text)
+    e.rev += 1
+    e.anchor = 0
+    e.caret = 0
+    e.tail = false
+    e.column = -1.0
+    e.top = 0
+    e.undo = []
+    e.redo = []
+    e.kept = 0
+    e.joined = false
+    e.mark_len = 0
+    e.held = false
+    e.layout()
+}
+
+/// What somebody else has made of the text. The caret and the selection stay at the same words, and it can be undone.
+pub fn Editor.replace(mut e: Editor, text: str) {
+    let next: str = clean(text)
+    e.keep_mark()
+    if next == e.text { return }
+    let (a, b): (u64, u64) = (e.text.len(), next.len())
+    let most: u64 = least(a, b)
+    let p: u64 = 0
+    while p < most && e.text.byte(p) == next.byte(p) { p += 1 }
+    p = e.text.floor_char_boundary(p)
+    let q: u64 = 0
+    while q < most - p && e.text.byte(a - 1 - q) == next.byte(b - 1 - q) { q += 1 }
+    while q > 0 && e.text.floor_char_boundary(a - q) != a - q { q -= 1 }
+    let (anchor, caret, top): (u64, u64, u64) = (e.anchor, e.caret, e.top)
+    e.joined = false
+    e.change(p, a - q - p, next[p..b - q], .Other)
+    e.anchor = whole(e.text, moved(anchor, p, a, b, q))
+    e.caret = whole(e.text, moved(caret, p, a, b, q))
+    e.tail = false
+    e.column = -1.0
+    e.top = top
+    e.reveal()
+}
+
+/// Where a place is after everything between the first `p` and the last `q` bytes was replaced. `a` and `b` are how long
+/// the text was and is.
+priv fn moved(at: u64, p: u64, a: u64, b: u64, q: u64) -> u64 { if at <= p { at } else if at >= a - q { at + b - a } else { b - q } }
+
+/// How wide the editor is, and how many rows it shows: as many as the text has, but no fewer than `least` and no more
+/// than `most`.
+pub fn Editor.fit(mut e: Editor, width: f32, least: u64, most: u64) {
+    let wide: f32 = if width > 40.0 { width } else { 40.0 }
+    let same: bool = wide == e.width
+    e.width = wide
+    e.least = if least > 0 { least } else { 1 }
+    e.most = if most > e.least { most } else { e.least }
+    if !same {
+        e.layout()
+        e.reveal()
+    } else { e.stop() }
+}
+
+/// The text, without what an input method has not finished.
+pub fn Editor.value(e: Editor) -> str {
+    if e.mark_len == 0 { return e.text.clone() }
+    "${e.text[0..e.mark_at]}${e.text[e.mark_at + e.mark_len..e.text.len()]}"
+}
+
+/// How many rows are shown.
+pub fn Editor.shown(e: Editor) -> u64 {
+    let n: u64 = e.rows.len()
+    if n < e.least { e.least } else if n > e.most { e.most } else { n }
+}
+
+pub fn Editor.height(e: Editor) -> f32 { e.shown().to_f32() * e.line }
+
+fn Editor.lo(e: Editor) -> u64 { if e.anchor < e.caret { e.anchor } else { e.caret } }
+fn Editor.hi(e: Editor) -> u64 { if e.anchor < e.caret { e.caret } else { e.anchor } }
+
+/// Line breaks become one character and tabs become spaces. Control characters are left out, and so are those that turn
+/// the direction of the text around: what is seen here is what is sent.
+fn clean(text: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, text.len())
+    let after_cr: bool = false
+    for c in text.chars() {
+        if c == '\n' && after_cr {
+            after_cr = false
+            continue
+        }
+        after_cr = c == '\r'
+        if c == '\r' || c == '\n' || c == 0x85 || c == 0x2028 || c == 0x2029 { out.push("\n") }
+        else if c == '\t' { out.push("    ") }
+        else if c >= 32 && (c < 127 || c >= 160) && !turns(c) { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn turns(c: u32) -> bool { (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f || c == 0x061c }
+
+fn before(text: str, at: u64) -> u64 { if at == 0 { 0 } else { std.text.prev_grapheme(text, at) } }
+fn after(text: str, at: u64) -> u64 { if at >= text.len() { text.len() } else { std.text.next_grapheme(text, at) } }
+
+/// How far back a word is read. No character is longer than this.
+priv const FAR_BACK: u64 = 1024
+
+/// The nearest place at or before `at` where the caret can be. Only the word around it is read.
+fn whole(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    let from: u64 = text.floor_char_boundary(at)
+    while from > 0 && at - from < FAR_BACK && text.byte(from - 1) != '\n' && text.byte(from - 1) != ' ' { from -= 1 }
+    whole_in(text, text.floor_char_boundary(from), at)
+}
+
+/// The last place between two characters at or before `at`, counted from `from`.
+fn whole_in(text: str, from: u64, at: u64) -> u64 {
+    let i: u64 = from
+    while i < at {
+        let next: u64 = std.text.next_grapheme(text, i)
+        if next > at { return i }
+        i = next
+    }
+    i
+}
+
+/// Where the paragraph with `at` in it starts and ends.
+fn paragraph(text: str, at: u64) -> (u64, u64) {
+    let from: u64 = at
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    let to: u64 = at
+    while to < text.len() && text.byte(to) != '\n' { to += 1 }
+    (from, to)
+}
+
+/// Puts `with` in place of `len` bytes at `at`, and breaks the lines there again. Knows nothing of history or selection.
+fn Editor.splice(mut e: Editor, at: u64, len: u64, with: str) {
+    let next: str = ""
+    std.text.reserve(mut next, e.text.len() - len + with.len())
+    next.push(e.text[0..at])
+    next.push(with)
+    next.push(e.text[at + len..e.text.len()])
+    e.text = move next
+    e.rev += 1
+    e.rewrap(at, len, with.len())
+}
+
+/// A change by the owner: `with` in place of what is there.
+fn Editor.change(mut e: Editor, at: u64, len: u64, with: str, kind: Kind) {
+    if len == 0 && with.len() == 0 { return }
+    if with.len() > len && e.text.len() - len + with.len() > e.limit {
+        e.full = true
+        return
+    }
+    let removed: str = e.text[at..at + len].clone()
+    let anchor: u64 = e.anchor
+    let caret: u64 = e.caret
+    e.splice(at, len, with)
+    // What was put in can join what comes after it into one character.
+    e.caret = whole(e.text, at + with.len())
+    e.anchor = e.caret
+    e.redo = []
+    e.record(Change { at, removed: move removed, inserted: with.clone(), anchor, caret, kind })
+}
+
+/// The change belongs to the last one when it goes on where that ended. A new word is a new change.
+priv fn Editor.record(mut e: Editor, move c: Change) {
+    let n: u64 = e.undo.len()
+    e.kept += c.removed.len() + c.inserted.len()
+    if e.joined && n > 0 && e.undo[n - 1].kind == c.kind {
+        let last: Change = e.undo[n - 1].clone()
+        let joins: bool = match c.kind {
+            .Typing => c.at == last.at + last.inserted.len() && !(starts_word(c.inserted) && ends_word(last.inserted))
+            .Back => c.at + c.removed.len() == last.at
+            .Forward => c.at == last.at
+            .Other => false
+        }
+        if joins {
+            match c.kind {
+                .Typing => last.inserted.push(c.inserted)
+                .Back => {
+                    last.removed = "${c.removed}${last.removed}"
+                    last.at = c.at
+                }
+                _ => last.removed.push(c.removed)
+            }
+            e.undo[n - 1] = move last
+            return
+        }
+    }
+    e.joined = !(c.kind is .Other)
+    e.undo.push(move c)
+    let drop: u64 = 0
+    while drop + 1 < e.undo.len() && (e.undo.len() - drop > MOST_UNDO || e.kept > MOST_KEPT) {
+        e.kept -= e.undo[drop].removed.len() + e.undo[drop].inserted.len()
+        drop += 1
+    }
+    if drop > 0 { e.undo.drop_front(drop) }
+}
+
+priv fn gap(c: u8) -> bool { c == ' ' || c == '\n' }
+priv fn starts_word(s: str) -> bool { s.len() > 0 && !gap(s.byte(0)) }
+priv fn ends_word(s: str) -> bool { s.len() > 0 && gap(s.byte(s.len() - 1)) }
+
+/// Takes back the last change, or with `again` does the last one that was taken back.
+fn Editor.step(mut e: Editor, again: bool) {
+    let n: u64 = if again { e.redo.len() } else { e.undo.len() }
+    if n == 0 { return }
+    e.joined = false
+    let c: Change = if again { e.redo[n - 1].clone() } else { e.undo[n - 1].clone() }
+    if again {
+        e.redo.truncate(n - 1)
+        e.splice(c.at, c.removed.len(), c.inserted)
+        e.anchor = whole(e.text, c.at + c.inserted.len())
+        e.caret = e.anchor
+        e.kept += c.removed.len() + c.inserted.len()
+        e.undo.push(move c)
+    } else {
+        e.undo.truncate(n - 1)
+        e.splice(c.at, c.inserted.len(), c.removed)
+        e.anchor = c.anchor
+        e.caret = c.caret
+        e.kept -= c.removed.len() + c.inserted.len()
+        e.redo.push(move c)
+    }
+}
+
+/// Puts text where the caret is, in place of what is chosen.
+fn Editor.insert(mut e: Editor, text: str, kind: Kind) {
+    let lo: u64 = e.lo()
+    let hi: u64 = e.hi()
+    if text.len() == 0 && lo == hi { return }
+    let was: u64 = e.rev
+    e.change(lo, hi - lo, text, if hi > lo { .Other } else { kind })
+    if hi > lo && kind is .Typing && e.rev != was {
+        // The letters after the first one still belong with it.
+        e.undo[e.undo.len() - 1].kind = .Typing
+        e.joined = true
+    }
+}
+
+/// What an input method shows for now. Empty text takes it away.
+fn Editor.mark(mut e: Editor, text: str, caret: u64) {
+    let shown: str = clean(text)
+    if e.text.len() - e.mark_len + shown.len() > e.limit {
+        e.full = true
+        return
+    }
+    if e.mark_len == 0 {
+        if shown.len() == 0 { return }
+        if e.lo() < e.hi() { e.insert("", .Other) }
+        e.mark_at = e.caret
+    }
+    e.joined = false
+    let at: u64 = e.mark_at
+    e.splice(at, e.mark_len, shown)
+    e.mark_len = shown.len()
+    e.caret = at + shown.floor_char_boundary(least(caret, shown.len()))
+    e.anchor = e.caret
+}
+
+/// The owner does something else before the input method is done. What it showed is kept, and it is told to stop.
+fn Editor.keep_mark(mut e: Editor) {
+    if e.mark_len == 0 { return }
+    let at: u64 = e.mark_at
+    let text: str = e.text[at..at + e.mark_len].clone()
+    e.mark_len = 0
+    e.rev += 1
+    e.unmark = true
+    e.caret = whole(e.text, e.caret)
+    e.anchor = e.caret
+    e.redo = []
+    e.joined = false
+    e.record(Change { at, removed: "", inserted: move text, anchor: at, caret: at, kind: .Other })
+}
+
+/// Takes away what the input method showed. The certain text comes right after.
+fn Editor.drop_mark(mut e: Editor) {
+    if e.mark_len == 0 { return }
+    let at: u64 = e.mark_at
+    let len: u64 = e.mark_len
+    e.mark_len = 0
+    e.splice(at, len, "")
+    e.caret = at
+    e.anchor = at
+}
+
+fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

@@ -1,0 +1,311 @@
+namespace app
+
+// What the window wants to know or change is an errand. It is done in another task, by asking the
+// daemon, and the window goes on meanwhile. An errand has everything with it that the answer depends
+// on, and the answer has everything that is needed to show it, so neither side looks into the other.
+
+/// One thing to ask for, and what the window showed when it was asked.
+struct Errand {
+    what: Do
+    /// Which list it is about. Another folder is another visit, and so is the same one again.
+    visit: u64
+    place: Place
+    query: str
+    typed: str
+    /// The selected line.
+    line: Option<Item>
+    /// The last line that has been read.
+    last: Option<i64>
+    /// The line above what can be seen, when that is far down.
+    above: Option<i64>
+    /// The window is closing, so nobody sees the answer.
+    ending: bool
+}
+
+/// A piece of an answer.
+enum Got {
+    Places { accounts: Vec<store.Account>, folders: Vec<store.Folder>, drafts: Vec<store.Draft> }
+    /// A draft to write in.
+    Sheet { sheet: actions.Sheet }
+    Saved { saved: store.Saved }
+    /// The lines after `before`, or the first ones. `full` when there can be more after them.
+    Page { before: Option<i64>, list: Vec<Item>, full: bool }
+    Thread { subject: str, letters: Vec<Letter>, left_out: i64 }
+    /// These lines are read now.
+    Read { thread: i64 }
+    Changed { undo: Option<i64> }
+    /// The draft is on its way, and this number takes it back.
+    Sending { undo: i64 }
+    Undone { draft: Option<i64> }
+    Clip { text: str, note: str }
+    Hits { list: Vec<Item>, query: str }
+    People { typed: str, list: Vec<store.Person> }
+    Health { list: Vec<actions.Health>, notices: Vec<store.Notice> }
+    Asked { accounts: u64 }
+}
+
+struct Answer {
+    errand: Errand
+    /// What went well, in order, also when something after it did not.
+    got: Vec<Got>
+    failed: Option<actions.Refusal>
+    /// The connection was lost after a change was asked for, so nobody knows whether it was done.
+    unsure: bool = false
+}
+
+fn Do.changes(d: Do) -> bool { d is .Archive | .Seen | .Undo | .Keep | .Drop | .Send | .Dismiss }
+
+/// Does an errand. `ask` asks for one thing, wherever the store is.
+fn fetch(e: Errand, t: Today, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Answer needs { std.sys.Clock } {
+    let got: Vec<Got> = []
+    let r: Result<(), actions.Refusal> = try each(e, t, mut got, ask)
+    Answer { errand: e.clone(), got, failed: if r is .Err(why) { .Some(why.clone()) } else { .None } }
+}
+
+priv fn each(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) needs { std.sys.Clock } fails { actions.Refusal } {
+    match e.what {
+        .Places => places(mut got, ask)?,
+        .List => {
+            got.push(page(e, .None, t, ask)?)
+            if e.above is .Some(id) { got.push(page(e, .Some(id), t, ask)?) }
+        }
+        .News => {
+            places(mut got, ask)?
+            if ask(.Status { account: .None })? is .Status { list, notices } { got.push(.Health { list: list.clone(), notices: notices.clone() }) }
+            // What was found is what matched then.
+            if e.place is .Found { return }
+            got.push(page(e, .None, t, ask)?)
+            if e.above is .Some(id) { got.push(page(e, .Some(id), t, ask)?) }
+        }
+        .More => if e.last is .Some(id) { got.push(page(e, .Some(id), t, ask)?) },
+        .Fresh { before } => got.push(page(e, .Some(before), t, ask)?),
+        .Open => open(e, t, mut got, ask)?,
+        .Archive { messages } => {
+            change(.Archive { messages: messages.clone() }, mut got, ask)?
+            places(mut got, ask)?
+        }
+        .Seen { messages, on, whole } => {
+            let all: Vec<i64> = messages.clone()
+            if whole is .Some(thread) && ask(.ReadThread { thread, near: .None })? is .Thread { list, .. } {
+                for m in list { if !m.row.seen && !all.contains(m.row.id) { all.push(m.row.id) } }
+            }
+            change(.Mark { messages: all, seen: .Some(on), flagged: .None }, mut got, ask)?
+            places(mut got, ask)?
+        }
+        .Answer { message, how, .. } => {
+            let call: actions.Call = if how is .Forward { .Forward { message, to: "", body: "" } } else { .Reply { message, all: how is .All, body: "" } }
+            if ask(call)? is .Saved { saved } { sheet_for(saved.draft, mut got, ask)? }
+            places(mut got, ask)?
+        }
+        .Write { draft, .. } | .Reread { draft, .. } => sheet_for(draft, mut got, ask)?,
+        .Keep { draft, version, what, kind, about, again, .. } => {
+            got.push(.Saved { saved: keep(draft, version, what, kind, about, again, t, ask)? })
+            places(mut got, ask)?
+        }
+        .Drop { key, draft, version, quiet } => {
+            if draft == 0 { fail .Failed { why: "the draft was never saved, and now it is gone" } }
+            if ask(.DeleteDraft { draft, version: if key == 0 { .None } else { .Some(version) } })? is .Saved { saved } && !quiet { got.push(.Changed { undo: saved.undo }) }
+            places(mut got, ask)?
+        }
+        .Send { draft, version, late, .. } => {
+            if draft == 0 { fail .Failed { why: "the store does not have it yet" } }
+            if ask(.SendDraft { draft, version: .Some(if late { 0 } else { version }), tell: e.ending })? is .Sending { leaving } { got.push(.Sending { undo: leaving.undo }) }
+            places(mut got, ask)?
+        }
+        .Undo { change, .. } => {
+            got.push(.Undone { draft: if ask(.Undo { change: .Some(change) })? is .Undone { draft, .. } { draft } else { .None } })
+            places(mut got, ask)?
+        }
+        .People { typed } => if ask(.FindPeople { query: typed.clone(), account: .None, limit: ASKED_OFFERS })? is .People { list } { got.push(.People { typed: typed.clone(), list: list.clone() }) },
+        .CopyMessage { message } => if ask(.MessageMarkdown { message })? is .Markdown { text } { got.push(.Clip { text: text.clone(), note: "Copied as Markdown" }) },
+        .CopyThread { thread } => if ask(.ThreadMarkdown { thread })? is .Markdown { text } { got.push(.Clip { text: text.clone(), note: "Copied the thread as Markdown" }) },
+        .Dismiss { notice } => {
+            let _ = ask(.DismissNotice { notice })?
+        }
+        .Find => got.push(find(e, t, ask)?),
+        .Sync => if ask(.Sync { account: .None })? is .Asked { accounts } { got.push(.Asked { accounts: accounts.len() }) },
+    }
+}
+
+priv fn change(call: actions.Call, mut got: Vec<Got>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) fails { actions.Refusal } {
+    got.push(.Changed { undo: if ask(call)? is .Changed { undo } { undo } else { .None } })
+}
+
+priv fn places(mut got: Vec<Got>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) fails { actions.Refusal } {
+    let accounts: Vec<store.Account> = if ask(.ListAccounts)? is .Accounts { list } { list.clone() } else { [] }
+    let folders: Vec<store.Folder> = if ask(.ListFolders { account: .None })? is .Folders { list } { list.clone() } else { [] }
+    let drafts: Vec<store.Draft> = if ask(.ListDrafts { account: .None })? is .Drafts { list } { list.clone() } else { [] }
+    got.push(.Places { accounts, folders, drafts })
+}
+
+priv fn sheet_for(draft: i64, mut got: Vec<Got>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) fails { actions.Refusal } {
+    if ask(.ReadDraft { draft })? is .Draft { sheet } { got.push(.Sheet { sheet: sheet.clone() }) }
+}
+
+/// How long ago a draft can have been made and still be the one that nobody heard about.
+priv const JUST_NOW: i64 = 300
+
+/// Saves a draft, and makes it when the store has none.
+priv fn keep(draft: i64, version: i64, what: store.Edit, kind: store.DraftKind, about: Option<i64>, again: bool, t: Today, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> store.Saved fails { actions.Refusal } {
+    if draft != 0 {
+        match ask(.WriteDraft { draft: .Some(draft), version: .Some(version), what: what.clone() }) {
+            .Ok(.Saved { saved }) => return saved,
+            // It can be our own change that nobody heard the answer to.
+            .Err(e) => {
+                if e is .Stale && as_saved(draft, what, ask) is .Some(done) { return done }
+                fail e.clone()
+            }
+            _ => fail odd(),
+        }
+    }
+    if again && ask(.ListDrafts { account: .None })? is .Drafts { list } {
+        for d in list {
+            if d.changed + JUST_NOW < t.seconds || (what.subject is .Some(x) && core.clean_line(x) != d.subject) { continue }
+            if as_saved(d.id, what, ask) is .Some(done) { return done }
+        }
+    }
+    if about is .Some(message) && !(kind is .New) {
+        // What it was about can be gone, and then it is a new message.
+        let r: Result<actions.Output, actions.Refusal> = ask(if kind is .Forward { .Forward { message, to: "", body: "" } } else { .Reply { message, all: false, body: "" } })
+        // Its files or its words are gone too. That is not something to leave out without a word.
+        if (kind is .Forward || what.quote == .Some(true)) && r is .Err(e) && e is .NotFound { fail e.clone() }
+        if r is .Ok(.Saved { saved }) && ask(.WriteDraft { draft: .Some(saved.draft), version: .Some(saved.version), what: what.clone() })? is .Saved { saved: whole } { return whole }
+    }
+    if ask(.WriteDraft { draft: .None, version: .None, what: what.clone() })? is .Saved { saved } { saved } else { fail odd() }
+}
+
+priv fn odd() -> actions.Refusal { .Failed { why: "the answer was not about a draft" } }
+
+/// The draft, when the store has it just as it is here.
+priv fn as_saved(draft: i64, what: store.Edit, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Option<store.Saved> {
+    let .Ok(.Draft { sheet }) = ask(.ReadDraft { draft }) else { return .None }
+    let d: store.Draft = sheet.draft
+    let same: bool = same_line(what.to, d.to) && same_line(what.cc, d.cc) && same_line(what.bcc, d.bcc) && same_line(what.subject, d.subject)
+        && (what.body is .None || core.clean_text(what.body ?? "") == d.body) && (what.account ?? d.account) == d.account
+    if same { .Some(store.Saved { draft, version: d.version, undo: .None }) } else { .None }
+}
+
+priv fn same_line(mine: Option<str>, theirs: str) -> bool { if mine is .Some(x) { core.clean_line(x) == theirs } else { true } }
+
+/// A draft as a line. Its key grows with every change, so that the newest is first, and its thread is its number below 0.
+priv fn draft_line(d: store.Draft, t: Today) -> Item needs { std.sys.Clock } {
+    let zone: i64 = zone_at(d.changed)
+    let names: Vec<str> = [short(a.label(), 60) for a in core.parse_addresses(d.to)]
+    let key: i64 = d.changed * 1_048_576 + d.id % 1_048_576
+    Item {
+        message: key, thread: 0 - d.id, account: d.account, date: d.changed,
+        group: group_of(d.changed, zone, t), when: short_when(d.changed, zone, t),
+        who: if names.len() > 0 { short(std.text.join(names, ", "), 120) } else { "Nobody yet" },
+        subject: if d.subject.len() > 0 { short(d.subject, 300) } else { "No subject" },
+        preview: short(core.clean_line(d.body), 300), unread: false, count: 1, files: 0, here: [key],
+    }
+}
+
+fn name_of(r: store.Row) -> str {
+    if r.sender.len() > 0 { short(r.sender, 120) } else if r.address.len() > 0 { short(r.address, 120) } else { "Unknown sender" }
+}
+
+priv fn line_of(r: store.Row, count: i64, unread: bool, here: Vec<i64>, t: Today) -> Item needs { std.sys.Clock } {
+    let zone: i64 = zone_at(r.date)
+    Item {
+        message: r.id, thread: r.thread, account: r.account, date: r.date,
+        group: group_of(r.date, zone, t), when: short_when(r.date, zone, t),
+        who: name_of(r),
+        subject: if r.subject.len() > 0 { short(r.subject, 300) } else { "No subject" },
+        preview: short(after_subject(r.preview, r.subject), 300), unread, count, files: r.files, here: here.clone(),
+    }
+}
+
+/// The lines after `before`, or the first ones.
+priv fn page(e: Errand, before: Option<i64>, t: Today, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Got needs { std.sys.Clock } fails { actions.Refusal } {
+    let call: actions.Call = match e.place {
+        .Inboxes => .ListThreads { folder: .None, before, limit: PAGE },
+        .Folder { id } => .ListThreads { folder: .Some(id), before, limit: PAGE },
+        .Found => .SearchNewest { query: e.query.clone(), before, limit: PAGE },
+        .Drafts => .ListDrafts { account: .None },
+    }
+    let out: Vec<Item> = []
+    match ask(call)? {
+        .Threads { list } => {
+            for r in list { out.push(line_of(r.newest, r.count, r.unread > 0, r.here, t)) }
+        }
+        .Messages { list, .. } => { for r in list { out.push(line_of(r, 1, !r.seen, [r.id], t)) } }
+        .Drafts { list } => { for d in list { out.push(draft_line(d, t)) } }
+        _ => {}
+    }
+    // All drafts come at once.
+    let full: bool = out.len() == PAGE && !(e.place is .Drafts)
+    .Page { before, list: out, full }
+}
+
+/// Searches for what is typed in the palette, and asks for one more than it shows.
+/// Half a word like `from:` is not a mistake yet.
+priv fn find(e: Errand, t: Today, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Got needs { std.sys.Clock } fails { actions.Refusal } {
+    let hits: Vec<Item> = []
+    if e.typed.trim().len() > 0 {
+        match ask(.SearchNewest { query: e.typed.clone(), before: .None, limit: MOST_HITS + 1 }) {
+            .Ok(.Messages { list, .. }) => { for m in list { hits.push(line_of(m, 1, !m.seen, [m.id], t)) } }
+            .Err(.Failed { why }) => fail .Failed { why: why.clone() },
+            _ => {}
+        }
+    }
+    .Hits { list: hits, query: e.typed.clone() }
+}
+
+/// How much of a thread is unfolded when it is opened. Everything unfolded is drawn in every frame.
+priv const MOST_OPEN: u64 = 10
+const MOST_DRAWN: u64 = MOST_COST
+priv const MOST_FILES: u64 = 20
+
+/// Reads the selected thread, and marks it as read.
+priv fn open(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) needs { std.sys.Clock } fails { actions.Refusal } {
+    let .Some(it) = e.line else { return }
+    let .Thread { list: newest, total } = ask(.ReadThread { thread: it.thread, near: .Some(it.message) })? else { return }
+    let list: Vec<actions.Mail> = []
+    // A search can find a message that is older than the newest ones of a long thread.
+    if !newest.view_of().any({ m => m.row.id == it.message }) {
+        if ask(.Read { message: it.message })? is .Mail { mail } { list.push(mail.clone()) }
+    }
+    for m in newest { list.push(m.clone()) }
+    if e.place is .Found {
+        // What was found is shown first, and not below everything newer.
+        for i in 0..list.len() { if list[i].row.id == it.message {
+            let m: Option<actions.Mail> = try list.remove(i)
+            if move m is .Some(found) { list.push(move found) }
+            break
+        } }
+    }
+    let letters: Vec<Letter> = []
+    let unread: Vec<i64> = if it.unread && !(e.place is .Found) { it.here.clone() } else { [] }
+    let opened: u64 = 0
+    let drawn: u64 = 0
+    for k in 0..list.len() {
+        let m: actions.Mail = list[list.len() - 1 - k].clone()
+        let zone: i64 = zone_at(m.row.date)
+        let links: Vec<Link> = []
+        let (blocks, cut) = blocks_of(m.text, m.shapes, mut links)
+        // The subject stands above the thread already.
+        if blocks.len() > 1 && blocks[0].look is .Heading && blocks[0].text.lower() == bare_subject(it.subject).trim().lower() { let _ = try blocks.remove(0) }
+        if !m.row.seen && !unread.contains(m.row.id) { unread.push(m.row.id) }
+        // The one that was picked is open, and so is everything new until it gets too much.
+        let show: bool = m.row.id == it.message || (!m.row.seen && opened < MOST_OPEN && drawn + cost_of(blocks) <= MOST_DRAWN)
+        if show {
+            opened += 1
+            drawn += cost_of(blocks)
+        }
+        let files: Vec<str> = ["${short(m.files[f].name, 120)}, ${core.size_text(m.files[f].size)}" for f in 0..std.num.min(m.files.len(), MOST_FILES)]
+        if m.files.len() > MOST_FILES { files.push("and ${m.files.len() - MOST_FILES} more files") }
+        letters.push(Letter {
+            message: m.row.id,
+            who: name_of(m.row), address: short(m.row.address, 200), to: short(m.to, 300), when: long_when(m.row.date, zone),
+            preview: gist(blocks), unread: !m.row.seen, blocks, cut, links,
+            files, open: show,
+        })
+    }
+    got.push(.Thread { subject: it.subject.clone(), letters, left_out: std.num.max(total.to_i64() - list.len().to_i64(), 0) })
+    if unread.len() > 0 {
+        let _ = ask(.Mark { messages: unread, seen: .Some(true), flagged: .None })?
+        got.push(.Read { thread: it.thread })
+        places(mut got, ask)?
+    }
+}

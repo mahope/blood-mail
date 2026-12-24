@@ -1,0 +1,248 @@
+namespace sync
+
+/// A connection to an IMAP server that is signed in, and what was said on it. The words are `imap`'s, the bytes are `net`'s,
+/// and what this account may not say is refused by `net`.
+linear struct Wire {
+    talk: net.Talk
+    s: imap.Session
+    /// The folder that is open, and whether it can be changed.
+    open: Option<Spot>
+    writes: bool
+    idling: bool
+    /// Nobody knows what the next answer would be about, so it is closed after this job.
+    dead: bool
+    /// When the server last said something.
+    heard: u64
+}
+
+/// What came of a command.
+enum Reply {
+    Yes { got: imap.Got, events: Vec<imap.Event> }
+    No { code: imap.Code, bad: bool }
+}
+
+/// An answer that goes on for longer than this many times the limit is stopped, however much comes.
+priv const MOST_WAITS_EACH: u64 = 20
+
+fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll } {
+    let Wire { talk, .. } = move w
+    talk.close()
+}
+
+priv fn refused(r: imap.Refusal) -> jmap.Error {
+    match r {
+        .Over | .Busy | .NotNow => .Net { e: .Broken { reached: false } },
+        .TooMuch => .Method { kind: .TooMuch },
+        _ => .Bad { why: r.text() },
+    }
+}
+
+/// What a "no" means, when nothing better is known about it.
+priv fn said_no(code: imap.Code, bad: bool) -> jmap.Error {
+    match code {
+        .SignIn => .SignIn,
+        .Unavailable => .Method { kind: .Unavailable },
+        .Limit => .Method { kind: .TooMuch },
+        _ => .Method { kind: if bad { .Other } else { .Unavailable } },
+    }
+}
+
+/// Sends what is ready, and gives the next thing that the server says. Nothing when the time is up or, if it can be stirred, when
+/// there is something else to do.
+fn Wire.next(mut w: Wire, deadline: u64, stirs: bool) -> Result<imap.Event, net.Word> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let e: Option<imap.Event> = w.s.next()
+        if move e is .Some(x) {
+            w.heard = std.sys.Clock.now()
+            if x is .Broken { fault } { fail .Bad { why: fault.text() } }
+            return .Ok(move x)
+        }
+        let out: Vec<u8> = w.s.take_out()
+        if out.len() > 0 {
+            let r: Result<(), net.Error> = try w.talk.say(out)
+            // It is the password, when we sign in.
+            out.zeroize()
+            if r is .Err(x) { fail .Net { e: x.clone() } }
+            continue
+        }
+        let word: net.Word = if stirs { w.talk.listen(mut into, deadline) } else { w.talk.hear(mut into, deadline) }
+        match word {
+            .Bytes => {
+                w.s.feed(into.view_range(0, into.len()))
+                into.clear()
+            }
+            .Ended => {
+                if w.s.phase() is .Over { fail .Net { e: .Broken { reached: false } } }
+                // A command that waits for its answer hears that it will not get one.
+                w.s.ended()
+            }
+            .Stopped => fail .Net { e: .Stopped },
+            _ => { return .Err(word) }
+        }
+    }
+}
+
+/// Waits for the answer to a command. What else came is in the order it came in.
+fn Wire.ask(mut w: Wire, asked: Result<u64, imap.Refusal>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    if asked is .Err(r) { fail refused(r) }
+    let events: Vec<imap.Event> = []
+    let deadline: u64 = w.talk.deadline()
+    let last: u64 = std.sys.Clock.now() + (deadline - std.sys.Clock.now()) * MOST_WAITS_EACH
+    loop {
+        let r: Result<imap.Event, net.Word> = w.next(deadline, false)?
+        match move r {
+            .Err(_) => fail .Net { e: .TimedOut { reached: true } },
+            .Ok(.Answer { outcome, .. }) => match outcome {
+                .Done { got } => { return .Yes { got: got.clone(), events: move events } }
+                .Refused { code, bad, .. } => { return .No { code: code.clone(), bad } }
+                .Lost { maybe } => fail .Net { e: .Broken { reached: maybe } },
+            },
+            .Ok(e) => {
+                // A large answer takes time, and each piece of it shows that the server is still at it.
+                deadline = std.num.min(w.talk.deadline(), last)
+                if e is .Renumbered { w.open = .None }
+                events.push(move e)
+            }
+        }
+    }
+}
+
+/// The same, where a "no" is a failure.
+fn Wire.must(mut w: Wire, asked: Result<u64, imap.Refusal>) -> (imap.Got, Vec<imap.Event>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let r: Reply = w.ask(asked)?
+    match move r {
+        .Yes { got, events } => (got, events),
+        .No { code, bad } => fail said_no(code, bad),
+    }
+}
+
+/// How to reach the server.
+struct Reach { home: net.Address, read_only: bool, limits: net.Limits, bell: Option<i32>, stir: Option<i32> }
+
+/// Connects, signs in, and reads which folders there are. `tried` counts what was said when that went wrong.
+priv fn connect(way: Reach, user: str, password: str, mut tried: u64) -> (Wire, Vec<imap.Folder>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { jmap.Error } {
+    let made: Result<net.Talk, net.Error> = try net.Talk.open(way.home, if way.read_only { .ReadOnly } else { .Full }, way.limits, way.bell, way.stir)
+    match move made {
+        .Err(e) => fail .Net { e: e.clone() },
+        .Ok(talk) => {
+            let w: Wire = Wire { talk: move talk, s: imap.Session.new(), open: .None, writes: false, idling: false, dead: false, heard: std.sys.Clock.now() }
+            let r: Result<Vec<imap.Folder>, jmap.Error> = try w.greet(user, password)
+            match move r {
+                .Ok(list) => (move w, list),
+                .Err(e) => {
+                    tried += w.talk.count() + 1
+                    w.close()
+                    fail e.clone()
+                }
+            }
+        }
+    }
+}
+
+fn Wire.greet(mut w: Wire, user: str, password: str) -> Vec<imap.Folder> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let deadline: u64 = w.talk.deadline()
+    let known: bool = false
+    loop {
+        let r: Result<imap.Event, net.Word> = w.next(deadline, false)?
+        match move r {
+            .Err(_) => fail .Net { e: .TimedOut { reached: false } },
+            .Ok(.Ready { signed_in }) => {
+                known = signed_in
+                break
+            }
+            // It has too much to do, or does not like us.
+            .Ok(.Bye { .. }) => fail .Method { kind: .Unavailable },
+            _ => {}
+        }
+    }
+    if !known {
+        // It would have to be a literal, and those are never sent.
+        if !w.s.signs_in_on_one_line(user, password) { fail .OnlyAscii }
+        let r: Reply = w.ask(try w.s.sign_in_with(user, password))?
+        if r is .No { code, .. } { fail if code is .Unavailable || code is .Limit { said_no(code, false) } else { jmap.Error.SignIn } }
+    }
+    // What it does not agree to is done without.
+    let agreed: Result<u64, imap.Refusal> = try w.s.enable()
+    if agreed is .Ok(_) { let _ = w.ask(agreed)? }
+    w.folders()?
+}
+
+fn Wire.folders(mut w: Wire) -> Vec<imap.Folder> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let (_, events): (imap.Got, Vec<imap.Event>) = w.must(try w.s.list())?
+    let out: Vec<imap.Folder> = []
+    for e in events {
+        if e is .Folder { folder } {
+            let f: imap.Folder = folder.clone()
+            // Its name would have to be a literal, and those are never sent. The other folders must still work.
+            if !w.s.on_one_line(f.name) { f.can_open = false }
+            out.push(f)
+        }
+    }
+    // Without it the list is not complete, and what is missing would be taken away here.
+    for e in events { if e is .Unread { fail .Bad { why: "its list of folders cannot be read" } } }
+    if !out.view_of().any({ f => f.name.text == "INBOX" }) { fail .Bad { why: "it has no inbox" } }
+    out
+}
+
+/// What came of opening a folder.
+enum Opening {
+    Open { o: imap.Opened, events: Vec<imap.Event> }
+    /// The server does not have it any more.
+    Away
+    /// It cannot be opened now, or its messages have no numbers that last.
+    Closed
+}
+
+fn Wire.enter(mut w: Wire, folder: imap.Folder, known: Option<imap.Known>, write: bool) -> Opening needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    w.open = .None
+    let r: Reply = w.ask(try w.s.open(folder.name, known, !write))?
+    match move r {
+        .No { code, .. } => {
+            if code is .Missing || code is .TryCreate { return .Away }
+            if code is .Unavailable || code is .Limit { fail said_no(code, false) }
+            .Closed
+        }
+        .Yes { got, events } => {
+            let .Some(o) = got.opened else { return .Closed }
+            let .Some(v) = o.validity else { return .Closed }
+            w.open = .Some(Spot { key: key_of(folder.name.text), validity: v, uid: 0 })
+            w.writes = write && !o.read_only
+            .Open { o: o.clone(), events }
+        }
+    }
+}
+
+/// Asks about messages in the folder that is open.
+fn Wire.about(mut w: Wire, uids: Vec<imap.Range>, items: Vec<imap.Item>, since: Option<u64>) -> Vec<imap.Event> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    if uids.len() == 0 { return [] }
+    let (_, events): (imap.Got, Vec<imap.Event>) = w.must(try w.s.fetch(uids, items, since))?
+    w.same_folder(events)?
+    events
+}
+
+/// When the folder has got new numbers in the middle of it, nothing that was said is about the messages we mean.
+fn Wire.same_folder(mut w: Wire, events: Vec<imap.Event>) fails { jmap.Error } {
+    if events.view_of().any({ e => e is .Renumbered }) {
+        w.open = .None
+        fail .Method { kind: .Unavailable }
+    }
+}
+
+/// Every message in the open folder that is not marked as deleted, oldest first.
+fn Wire.there(mut w: Wire) -> Vec<imap.Range> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let (got, events): (imap.Got, Vec<imap.Event>) = w.must(try w.s.search(.Kept))?
+    w.same_folder(events)?
+    // Half of the list would take the rest away.
+    if events.view_of().any({ e => e is .Unread }) { fail .Bad { why: "its list of messages cannot be read" } }
+    got.found.clone()
+}
+
+/// Ends listening. What it says meanwhile is found by the next question.
+fn Wire.stop_idle(mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    if !w.idling { return }
+    w.idling = false
+    let r: Result<(), imap.Refusal> = try w.s.stop_idle()
+    if r is .Err(_) { fail .Net { e: .Broken { reached: false } } }
+    let _ = w.ask(.Ok(0))?
+}

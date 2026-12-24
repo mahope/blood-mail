@@ -1,0 +1,373 @@
+namespace app
+
+// The answers come later than the keys, and the mail changes by itself. These tests decide themselves
+// when an errand is answered.
+
+priv fn ask_store(mut db: store.Store, e: Errand) -> Answer needs { std.sys.Clock, std.sys.Fs } {
+    let t: Today = today()
+    fetch(e, t, { c => try actions.run(mut db, actions.Caller.owner(), c, t.seconds) })
+}
+
+/// Sends the next errand and answers it, but gives the window the messages in between.
+priv fn meanwhile(mut s: State, mut db: store.Store, list: Vec<Msg>) needs { std.sys.Clock, std.sys.Fs } {
+    if s.next() is .Some(e) {
+        let a: Answer = ask_store(mut db, e)
+        send_all(mut s, list)
+        s.take(a)
+        send_all(mut s, [.Worked])
+    }
+}
+
+/// Something that another program does.
+priv fn elsewhere(mut db: store.Store, call: actions.Call) needs { std.sys.Fs } fails { actions.Refusal } { let _ = actions.run(mut db, actions.Caller.owner(), call, NOW)? }
+
+priv fn arrives(mut db: store.Store, id: str, head: str, day: str) needs { std.sys.Fs } fails { actions.Refusal } {
+    elsewhere(mut db, .Import { account: "home", address: "", files: [mail(id, head, day, "new")], seen: false })?
+}
+
+priv fn news(mut s: State, mut db: store.Store) needs { std.sys.Clock, std.sys.Fs } {
+    s.look()
+    settle(mut s, mut db)
+}
+
+test "an old answer never overwrites what the owner has done since" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = many(5)?
+        defer db.close()
+        let s: State = started(mut db)
+        // The news was read before the line was archived.
+        s.look()
+        meanwhile(mut s, mut db, [.Archive])
+        assert subjects(s) == "N3, N2, N1, N0" && s.past.len() == 1
+        // And while the archiving is on its way, one more.
+        meanwhile(mut s, mut db, [.Archive])
+        assert subjects(s) == "N2, N1, N0"
+        settle(mut s, mut db)
+        assert subjects(s) == "N2, N1, N0" && s.past.len() == 2 && s.past[0].change != 0 && s.past[1].change != 0
+        // Read and unread too.
+        s.look()
+        meanwhile(mut s, mut db, [.Unread])
+        assert s.items[0].unread
+        settle(mut s, mut db)
+        s.look()
+        meanwhile(mut s, mut db, [.Undo])
+        settle(mut s, mut db)
+        assert !s.items[0].unread
+        // The list as it was before an undo.
+        s.look()
+        meanwhile(mut s, mut db, [.Undo])
+        assert subjects(s) == "N3, N2, N1, N0"
+        settle(mut s, mut db)
+        assert subjects(s) == "N3, N2, N1, N0" && subjects(started(mut db)) == subjects(s)
+    }
+}
+
+test "undo right after a change, before its answer is here" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = many(4)?
+        defer db.close()
+        let s: State = started(mut db)
+        send_all(mut s, [.Archive])
+        // Archiving is being asked for when the key comes.
+        meanwhile(mut s, mut db, [.Undo])
+        settle(mut s, mut db)
+        assert subjects(s) == "N3, N2, N1, N0" && subjects(started(mut db)) == subjects(s) && s.past.len() == 0
+        // Two changes, and the second is undone while the first is asked for.
+        send_all(mut s, [.Archive])
+        meanwhile(mut s, mut db, [.Archive, .Undo])
+        settle(mut s, mut db)
+        assert subjects(s) == "N2, N1, N0" && subjects(started(mut db)) == subjects(s) && s.past.len() == 1 && s.past[0].change != 0
+        // A change that changes nothing has nothing to undo, and the line comes back as it is.
+        elsewhere(mut db, .Archive { messages: [s.items[0].message] })?
+        send_all(mut s, [.Archive])
+        meanwhile(mut s, mut db, [.Undo])
+        settle(mut s, mut db)
+        assert subjects(s) == "N1, N0" && s.past.len() == 1
+    }
+}
+
+test "an answer for another list or another line is not shown" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = filled()?
+        defer db.close()
+        let s: State = started(mut db)
+        let work_inbox: i64 = 0
+        for f in s.folders { if f.role == "inbox" && f.account == s.accounts[1].id { work_inbox = f.id } }
+        send_all(mut s, [.Go { place: .Folder { id: work_inbox } }])
+        meanwhile(mut s, mut db, [.Go { place: .Inboxes }])
+        // Nothing yet, and it does not say that there is nothing.
+        assert s.items.len() == 0 && !s.loaded
+        settle(mut s, mut db)
+        assert s.items.len() == 3 && s.loaded
+        // The thread of the first line, when the second is chosen already. It is read all the same.
+        send_all(mut s, [.Open])
+        meanwhile(mut s, mut db, [.Move { by: 1 }])
+        assert s.letters.len() == 0 && !s.items[0].unread
+        settle(mut s, mut db)
+        assert s.thread == s.items[1].thread && s.letters.len() == 2
+    }
+}
+
+test "new mail comes in by itself, and nothing that is looked at moves" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = many(300)?
+        defer db.close()
+        let s: State = started(mut db)
+        // At the top it is seen at once, and the chosen line stays chosen.
+        play_all(mut s, mut db, [.Move { by: 1 }, .Open])
+        let thread: i64 = s.thread
+        arrives(mut db, "x1", "Subject: X1", "Sat, 5")?
+        news(mut s, mut db)
+        assert s.items[0].subject == "X1" && s.items[0].unread && selected(s) == "N298" && s.sel == 2 && s.open && s.thread == thread && s.list.offset() == 0
+        // Scrolled down, the lines on the screen stay where they are.
+        play_all(mut s, mut db, [.Back, .Scroll { by: 1500.0 }])
+        let first: u64 = first_shown(s)
+        let (line, down): (str, i64) = (s.items[first].subject.clone(), s.list.rows.top(first) - s.list.offset())
+        arrives(mut db, "x2", "Subject: X2", "Sat, 5")?
+        arrives(mut db, "x3", "Subject: X3", "Tue, 15")?
+        news(mut s, mut db)
+        let now: u64 = first_shown(s)
+        assert now == first + 2 && s.items[now].subject == line && s.list.rows.top(now) - s.list.offset() == down && selected(s) == "N298"
+        // An answer in the thread that is open: it says so, and the text does not change.
+        play_all(mut s, mut db, [.Open])
+        let was: i64 = s.letters[0].message
+        elsewhere(mut db, .Import { account: "home", address: "", files: [mail("re", "Subject: Re: N298\r\nIn-Reply-To: <n298@example.test>", "Wed, 16", "hello")], seen: false })?
+        news(mut s, mut db)
+        assert s.letters.len() == 1 && s.letters[0].message == was && s.has_newer() && s.sel == 0 && selected(s) == "Re: N298" && s.items[0].unread
+        play_all(mut s, mut db, [.Open])
+        assert s.letters.len() == 2 && !s.has_newer() && !s.items[0].unread
+    }
+}
+
+priv fn first_shown(s: State) -> u64 {
+    let i: u64 = 0
+    while s.list.rows.top(i) + s.list.rows.height(i) <= s.list.offset() { i += 1 }
+    i
+}
+
+test "a long list is not read again from the start, and is right wherever it is looked at" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = many(1500)?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Move { by: 199 }, .Move { by: 200 }, .Move { by: 200 }, .Move { by: 200 }, .Move { by: 200 }, .Move { by: 200 }])
+        assert s.items.len() >= 1200 && s.sel == 1199
+        // Something in the middle, far from both what is seen and the top, and something that is seen.
+        elsewhere(mut db, .Archive { messages: [s.items[600].message, s.items[1195].message] })?
+        s.look()
+        let asked: u64 = 0
+        let lists: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+        while s.next() is .Some(e) {
+            let t: Today = today()
+            let a: Answer = fetch(e, t, { c =>
+                if c is .ListThreads { lists.with({ mut n => n += 1 }) }
+                try actions.run(mut db, actions.Caller.owner(), c, t.seconds)
+            })
+            s.take(a)
+        }
+        asked = std.sync.Mutex.into_inner(move lists)
+        assert asked <= 3 && selected(s) == "N300"
+        let all: str = subjects(s)
+        assert !all.contains("N304,") && all.contains("N305,")
+        // On the way up everything is right before it is seen.
+        while s.sel > 0 {
+            play_all(mut s, mut db, [.Move { by: -20 }])
+            for i in first_shown(s)..std.num.min(s.list.shown().end, s.items.len()) { assert !s.items[i].old && s.items[i].subject != "N899" }
+        }
+        for i in 1..s.items.len() { assert s.items[i].message < s.items[i - 1].message }
+    }
+}
+
+test "what someone else archives stays while it is read, and nothing else is archived for it" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = many(4)?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Move { by: 1 }, .Open])
+        elsewhere(mut db, .Archive { messages: [s.items[1].message] })?
+        news(mut s, mut db)
+        assert selected(s) == "N2" && s.subject == "N2" && s.open && s.items.len() == 4
+        play_all(mut s, mut db, [.Archive])
+        assert s.items.len() == 4 && s.note == "This is not in the list any more" && s.past.len() == 0
+        play_all(mut s, mut db, [.Move { by: 1 }])
+        assert subjects(s) == "N3, N1, N0" && selected(s) == "N1" && s.subject == "N1"
+        // When nothing is read, it just goes.
+        play_all(mut s, mut db, [.Back])
+        elsewhere(mut db, .Archive { messages: [s.items[1].message] })?
+        news(mut s, mut db)
+        assert subjects(s) == "N3, N0" && selected(s) == "N0"
+    }
+}
+
+test "when nobody knows whether a change was done, it is not done again, and the list is read" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = many(3)?
+        defer db.close()
+        let s: State = started(mut db)
+        // The daemon did it, and then it was gone.
+        send_all(mut s, [.Archive])
+        let writes: u64 = 0
+        if s.next() is .Some(e) {
+            let _ = ask_store(mut db, e)
+            s.take(Answer { errand: e, got: [], failed: .Some(.Failed { why: "the connection was lost" }), unsure: true })
+        }
+        assert s.note.contains("may or may not") && s.past.len() == 0 && s.todo == [Do.List]
+        while s.next() is .Some(e) {
+            if e.what.changes() { writes += 1 }
+            s.take(ask_store(mut db, e))
+        }
+        assert writes == 0 && subjects(s) == "N1, N0"
+        // And when it did not, the line is there again.
+        send_all(mut s, [.Archive])
+        if s.next() is .Some(e) { s.take(Answer { errand: e, got: [], failed: .Some(.Failed { why: "the connection was lost" }), unsure: true }) }
+        settle(mut s, mut db)
+        assert subjects(s) == "N1, N0"
+    }
+}
+
+priv fn account_state(account: i64, wanted: i64, outbox: i64, problem: str) -> actions.Health {
+    actions.Health { account, name: "home", url: "", user: "", read_only: false, busy: false, synced: 0, problem: problem.clone(), messages: 3, wanted, skipped: 0, outbox }
+}
+
+test "when the connection is lost, reading is done again, and a change is not" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = many(3)?
+        defer db.close()
+        let s: State = started(mut db)
+        let why: actions.Refusal = .Failed { why: "the connection was lost" }
+        for d in [Do.News, .List, .Places, .Open, .Find] {
+            s.todo = [d.clone()]
+            let .Some(e) = s.next() else {
+                assert false
+                return
+            }
+            assert Answer { errand: e, got: [], failed: .Some(why.clone()) }.when_lost() is .None
+            s.doing = .None
+        }
+        for d in [Do.Archive { messages: [1] }, .Seen { messages: [1], on: true, whole: .None }, .Undo { change: 1, sent: false }] {
+            s.todo = [d.clone()]
+            let .Some(e) = s.next() else {
+                assert false
+                return
+            }
+            // Nobody knows.
+            let .Some(a) = Answer { errand: e.clone(), got: [], failed: .Some(why.clone()) }.when_lost() else {
+                assert false
+                return
+            }
+            assert a.unsure && a.failed is .Some(_)
+            // It was answered, and only what came after it is missing.
+            let done: Got = if d is .Undo { .Undone { draft: .None } } else { .Changed { undo: .Some(7) } }
+            let .Some(b) = Answer { errand: e, got: [done], failed: .Some(why.clone()) }.when_lost() else {
+                assert false
+                return
+            }
+            assert !b.unsure && b.failed is .None
+            s.doing = .None
+        }
+    }
+}
+
+test "when the connection is lost while a thread is marked as read, that is not asked for twice" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = filled()?
+        defer db.close()
+        let s: State = started(mut db)
+        send_all(mut s, [.Move { by: 1 }, .Open])
+        let .Some(e) = s.next() else {
+            assert false
+            return
+        }
+        // The daemon marked it, and then it was gone, before it could say so.
+        let t: Today = today()
+        let marks: u64 = 0
+        let a: Answer = fetch(e, t, { c =>
+            try {
+                let out: actions.Output = actions.run(mut db, actions.Caller.owner(), c, t.seconds)?
+                if c is .Mark { .. } {
+                    marks += 1
+                    fail actions.Refusal.Failed { why: "the connection was lost" }
+                }
+                out
+            }
+        })
+        assert marks == 1 && a.failed is .Some(_)
+        let .Some(known) = a.when_lost() else {
+            assert false
+            return
+        }
+        // The thread is there to read, and nothing is said about it.
+        s.take(known)
+        assert s.open && s.letters.len() == 2 && s.failed == "" && !s.note.contains("may or may not") && s.is_idle()
+        // The next connection begins with news, and that has what became of it.
+        news(mut s, mut db)
+        assert s.open && s.letters.len() == 2 && !s.items[1].unread
+    }
+}
+
+test "a thread that is marked as unread while it is opened stays so when it has been opened" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = filled()?
+        defer db.close()
+        let s: State = started(mut db)
+        send_all(mut s, [.Move { by: 1 }, .Open])
+        // The first press makes it read, and the second unread again.
+        meanwhile(mut s, mut db, [.Unread, .Unread])
+        assert s.items[1].unread
+        settle(mut s, mut db)
+        assert s.items[1].unread
+    }
+}
+
+test "an account says how it is only when there is something to say" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = many(3)?
+        defer db.close()
+        let s: State = started(mut db)
+        let a: i64 = s.accounts[0].id
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        let side: ui.Id = ui.key("line").child("app").child("places").child("side")
+        health(mut s, [account_state(a, 0, 0, "")], [])
+        rest(mut w, mut s, mut shell, mut clock)
+        assert s.word_about(a) == "" && w.rect_of(side.child("state").index(0)) is .None
+        // What is over in a moment is not mentioned.
+        health(mut s, [account_state(a, 1240, 2, "")], [])
+        assert s.word_about(a) == "" && s.waits.len() == 1
+        send_all(mut s, [.Slow { run: s.waits[0].run }])
+        assert s.word_about(a) == "1,240 to fetch"
+        rest(mut w, mut s, mut shell, mut clock)
+        assert w.rect_of(side.child("state").index(0)) is .Some(_)
+        health(mut s, [account_state(a, 0, 2, "")], [])
+        assert s.word_about(a) == "2 changes wait"
+        health(mut s, [account_state(a, 0, 0, "")], [])
+        health(mut s, [account_state(a, 0, 1, "")], [])
+        assert s.word_about(a) == ""
+        // A problem is said at once.
+        health(mut s, [account_state(a, 5, 1, "the server does not answer")], [])
+        assert s.word_about(a) == "The server does not answer"
+        // Something the server refused is explained, until it has been clicked.
+        let n: store.Notice = store.Notice { id: 7, at: NOW, account: a, message: 1, action: "archive", why: "the folder is read-only" }
+        s.opened = NOW
+        health(mut s, [account_state(a, 0, 0, "")], [n.clone()])
+        assert s.refused(a) == "A message was not archived: the folder is read-only" && s.refused(a + 1) == ""
+        click(mut w, mut s, mut db, mut shell, mut clock, side.child("refused").index(0).child("t"))
+        assert s.refused(a) == ""
+        health(mut s, [account_state(a, 0, 0, "")], [n.clone()])
+        assert s.refused(a) == ""
+        // One from long ago is not news.
+        n.id = 8
+        n.at = NOW - 3 * 86_400
+        health(mut s, [account_state(a, 0, 0, "")], [n])
+        assert s.refused(a) == ""
+        assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000" && grouped(1_234_567) == "1,234,567"
+    }
+}
+
+test "the row under the pointer is weaker than the chosen one, which stays as it is" {
+    for dark in [true, false] {
+        let k: Ink = inks(dark)
+        assert k.under(true) == k.on && k.under(false) != k.on && k.under(false).a < 0.6 && k.under(false).a > 0.2
+    }
+}

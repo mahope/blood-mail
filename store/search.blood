@@ -1,0 +1,177 @@
+namespace store
+
+// The index has two tables. `words` holds the text. `marks` holds made-up words that answer what
+// `words` is slow at: the first one and two letters of every word, the account, and attachments.
+// Looking up "s*" in `words` alone reads every word that starts with "s".
+
+/// Marks for the start of words: "a" for the whole message, "f" sender, "t" recipients, "s" subject.
+priv fn start_mark(field: core.Field, start: str) -> str {
+    let kind: str = match field { .Any => "a", .From => "f", .To => "t", .Subject => "s" }
+    "$kind$start"
+}
+
+priv fn account_mark(account: i64) -> str { "x$account" }
+priv const FILES_MARK: str = "xf"
+
+/// The first letter of `word`, and the first two.
+priv fn starts(word: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let end: u64 = 0
+    while end < word.len() && out.len() < 2 {
+        end = std.num.min(end + std.text.scalar_len(word.byte(end)), word.len())
+        out.push(word[0..end].clone())
+    }
+    out
+}
+
+/// The text of a message that search looks in, as `core.compose` writes it.
+struct Searched { subject: str, sender: str, recipients: str, body: str }
+
+priv fn marks_of(account: i64, files: bool, t: Searched) -> str {
+    let done: Set<str> = Set.new()
+    let out: str = account_mark(account)
+    if files { out.push(" $FILES_MARK") }
+    let any: core.Field = .Any
+    for (field, text) in [(core.Field.Subject, t.subject.clone()), (core.Field.From, t.sender.clone()), (core.Field.To, t.recipients.clone()), (any, t.body.clone())] {
+        for w in core.words_of(text) {
+            for p in starts(w) {
+                for f in [field, any] {
+                    let m: str = start_mark(f, p)
+                    if !done.contains(m) {
+                        out.push(" ")
+                        out.push(m)
+                        let _ = done.insert(m)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a search found.
+pub struct Found {
+    /// Newest first.
+    pub rows: Vec<Row>
+    pub total: u64
+}
+
+/// Finds messages in `accounts`. `before` is the last id of the page above, or `.None`.
+pub fn Store.search(mut s: Store, q: core.Query, accounts: Vec<i64>, before: Option<i64>, limit: u64) -> Found needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = s.search_ids(q, accounts)?
+    let out: Vec<Row> = []
+    let below: i64 = before ?? std.i64.MAX
+    for id in ids {
+        if out.len() == limit { break }
+        if id < below { out.push(s.message(id)?) }
+    }
+    Found { rows: out, total: ids.len() }
+}
+
+/// How far back `search_newest` looks at first, in seconds.
+priv const FIRST_SPAN: i64 = 60 * 86_400
+
+/// The newest messages that match, without counting the rest. It looks at the last two months
+/// first, and at the rest only when that is not enough, so it is fast when nearly everything matches.
+/// Rare words are found quickly anyway, so there is no more than one step back.
+pub fn Store.search_newest(mut s: Store, q: core.Query, accounts: Vec<i64>, before: Option<i64>, limit: u64) -> Vec<Row> needs { std.sys.Fs } fails { Error } {
+    search_back(mut s, q, accounts, before, limit, FIRST_SPAN)?
+}
+
+priv fn search_back(mut s: Store, q: core.Query, accounts: Vec<i64>, before: Option<i64>, limit: u64, first: i64) -> Vec<Row> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Row> = []
+    let from: i64 = (q.after ?? 0) * SLOT
+    let to: i64 = std.num.min(before ?? std.i64.MAX, if q.before is .Some(b) { b * SLOT } else { std.i64.MAX })
+    let newest: Vec<i64> = ints(mut s, "SELECT id FROM messages WHERE id < ? ORDER BY id DESC LIMIT 1", [num(to)])?
+    if newest.len() == 0 { return out }
+    to = newest[0] + 1
+    let low: i64 = if first > to / SLOT { from } else { std.num.max(from, to - first * SLOT) }
+    while to > from && out.len() < limit {
+        // A copy of the last one on the page above is not shown on this one.
+        let above: i64 = if to > std.i64.MAX - NEAR { to } else { to + NEAR }
+        let ids: Vec<i64> = s.ids_between(q, accounts, low, above)?
+        for id in without_copies(mut s, ids)? {
+            if id >= to { continue }
+            if out.len() == limit { break }
+            out.push(s.message(id)?)
+        }
+        to = low
+        low = from
+    }
+    out
+}
+
+/// The ids of everything that matches, newest first. Of copies of the same mail only one is there.
+pub fn Store.search_ids(mut s: Store, q: core.Query, accounts: Vec<i64>) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let all: Vec<i64> = s.ids_between(q, accounts, (q.after ?? 0) * SLOT, if q.before is .Some(b) { b * SLOT } else { std.i64.MAX })?
+    without_copies(mut s, all)?
+}
+
+/// What matches of the ids in `from..to`, newest first. The dates in `q` are not looked at.
+priv fn Store.ids_between(mut s: Store, q: core.Query, accounts: Vec<i64>, from: i64, to: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let marks: Vec<str> = []
+    let have: Option<Vec<i64>> = .None
+    if q.attachment { marks.push(FILES_MARK.clone()) }
+    for t in q.terms {
+        let last: str = t.words[t.words.len() - 1].clone()
+        let short: bool = t.prefix && last.char_count() <= 2
+        if short { marks.push(start_mark(t.field, last)) }
+        // With a short last word, the words before it must be there, but not right before it.
+        let count: u64 = if short { t.words.len() - 1 } else { t.words.len() }
+        if count == 0 { continue }
+        let phrase: str = "\""
+        for i in 0..count {
+            if i > 0 { phrase.push(" ") }
+            phrase.push(t.words[i])
+        }
+        phrase.push(if t.prefix && !short { "\"*" } else { "\"" })
+        let column: str = match t.field { .Any => "words", .From => "sender", .To => "recipients", .Subject => "subject" }
+        let got: Vec<i64> = ints(mut s, "SELECT rowid FROM words WHERE $column MATCH ? AND rowid >= ? AND rowid < ? ORDER BY rowid DESC", [txt(phrase), num(from), num(to)])?
+        keep_common(mut have, move got)
+    }
+    for m in marks { keep_common(mut have, marked(mut s, m, from, to)?) }
+    if q.unread is .Some(true) {
+        keep_common(mut have, ints(mut s, "SELECT id FROM messages WHERE seen = 0 AND id >= ? AND id < ? ORDER BY id DESC", [num(from), num(to)])?)
+    }
+    let all: Vec<Account> = s.accounts()?
+    if have is .None || !all.view_of().all({ a => accounts.contains(a.id) }) {
+        let mine: Vec<i64> = []
+        for a in accounts { mine.append_copy(marked(mut s, account_mark(a), from, to)?) }
+        if accounts.len() > 1 { mine.sort_by { a, b => b.cmp(a) } }
+        keep_common(mut have, move mine)
+    }
+    let ids: Vec<i64> = have ?? []
+    if q.unread is .Some(false) && ids.len() > 0 {
+        remove_all(mut ids, ints(mut s, "SELECT id FROM messages WHERE seen = 0 AND id >= ? AND id < ? ORDER BY id DESC", [num(from), num(to)])?)
+    }
+    ids
+}
+
+priv fn marked(mut s: Store, mark: str, from: i64, to: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT rowid FROM marks WHERE marks MATCH ? AND rowid >= ? AND rowid < ? ORDER BY rowid DESC", [txt("\"$mark\""), num(from), num(to)])?
+}
+
+/// Keeps what is in both lists. Both are newest first.
+priv fn keep_common(mut have: Option<Vec<i64>>, move more: Vec<i64>) {
+    let old: Option<Vec<i64>> = std.mem.replace(mut have, .None)
+    let .Some(a) = move old else {
+        have = .Some(more)
+        return
+    }
+    let out: Vec<i64> = []
+    let j: u64 = 0
+    for x in a {
+        while j < more.len() && more[j] > x { j += 1 }
+        if j == more.len() { break }
+        if more[j] == x { out.push(x) }
+    }
+    have = .Some(out)
+}
+
+priv fn remove_all(mut from: Vec<i64>, gone: Vec<i64>) {
+    let j: u64 = 0
+    from.retain { x =>
+        while j < gone.len() && gone[j] > x { j += 1 }
+        !(j < gone.len() && gone[j] == x)
+    }
+}

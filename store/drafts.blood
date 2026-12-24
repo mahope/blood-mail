@@ -1,0 +1,239 @@
+namespace store
+
+// Mail that is being written. A draft is only here: nothing about it goes to a server before it is sent.
+
+@derive(Copy, Eq, Show)
+pub enum DraftKind { New, Reply, Forward }
+
+pub fn DraftKind.name(k: DraftKind) -> str { match k { .New => "new", .Reply => "reply", .Forward => "forward" } }
+
+pub fn DraftKind.from_name(name: str) -> Option<DraftKind> {
+    for k in [DraftKind.New, .Reply, .Forward] { if k.name() == name { return .Some(k) } }
+    .None
+}
+
+@derive(Eq)
+pub struct Draft {
+    pub id: i64
+    /// The account it is sent from.
+    pub account: i64
+    pub kind: DraftKind
+    /// The message it answers or forwards, while that is here.
+    pub about: Option<i64>
+    pub to: str
+    pub cc: str
+    pub bcc: str
+    pub subject: str
+    pub body: str
+    /// The message it is about goes under the text.
+    pub quote: bool
+    /// Counts the changes, so two that write at the same time notice each other.
+    pub version: i64
+    pub changed: i64
+    /// Who changed it last.
+    pub actor: str
+}
+
+/// What to change in a draft. The rest stays.
+@derive(Eq)
+pub struct Edit {
+    pub account: Option<i64> = .None
+    pub to: Option<str> = .None
+    pub cc: Option<str> = .None
+    pub bcc: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub body: Option<str> = .None
+    pub quote: Option<bool> = .None
+}
+
+/// A draft after a change. `undo` is empty when nothing was different.
+@derive(Copy, Eq)
+pub struct Saved { pub draft: i64, pub version: i64, pub undo: Option<i64> }
+
+/// The most bytes in the text, and in each of the other fields.
+pub const MAX_BODY: u64 = 262_144
+pub const MAX_FIELD: u64 = 65_536
+/// Writing for this many seconds is one change to undo, and not one for each time it was saved.
+priv const ONE_CHANGE: i64 = 300
+/// A deleted draft can be put back for this many seconds. Then its text is gone.
+priv const KEPT: i64 = 2_592_000
+
+priv const FIELDS: str = "account, kind, about, recipients, copies, hidden, subject, body, quote, gone, actor"
+
+priv fn draft_of(r: bsqlite.RowSet, i: u64) -> Draft {
+    Draft {
+        id: int(r, i, 0), account: int(r, i, 1), kind: DraftKind.from_name(text(r, i, 2)) ?? .New, about: if int(r, i, 3) == 0 { .None } else { .Some(int(r, i, 3)) },
+        to: text(r, i, 4), cc: text(r, i, 5), bcc: text(r, i, 6), subject: text(r, i, 7), body: text(r, i, 8), quote: int(r, i, 9) != 0,
+        version: int(r, i, 10), changed: int(r, i, 11), actor: text(r, i, 12),
+    }
+}
+
+pub fn Store.draft(mut s: Store, id: i64) -> Draft needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, kind, about, recipients, copies, hidden, subject, body, quote, version, changed, actor FROM drafts WHERE id = ? AND gone = 0", [num(id)])?
+    if r.len() == 0 { fail .NotFound { what: "draft $id" } }
+    draft_of(r, 0)
+}
+
+/// The drafts of these accounts, or all, the one changed last first. Of each text only the beginning is here.
+pub fn Store.drafts(mut s: Store, within: Option<Vec<i64>> = .None) -> Vec<Draft> needs { std.sys.Fs } fails { Error } {
+    let only: str = ""
+    if within is .Some(ids) {
+        let list: Vec<str> = ["$a" for a in ids]
+        only = "AND account IN (${std.text.join(list, ", ")}) "
+    }
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, kind, about, recipients, copies, hidden, subject, substr(body, 1, 200), quote, version, changed, actor FROM drafts WHERE gone = 0 ${only}ORDER BY changed DESC, id DESC LIMIT 500", [])?
+    [draft_of(r, i) for i in 0..r.len()]
+}
+
+priv fn known_account(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT id FROM accounts WHERE id = ?", [num(account)])?.len() == 0 { fail .NotFound { what: "account $account" } }
+}
+
+/// Starts a draft. `about` is the message that a reply or a forward is about.
+pub fn Store.new_draft(mut s: Store, account: i64, kind: DraftKind, about: Option<i64>, what: Edit, actor: str, action: str, now: i64) -> Saved needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Saved, Error> = try {
+        known_account(mut s, account)?
+        if about is .Some(m) { let _ = s.message(m)? }
+        drop_old_drafts(mut s, now)?
+        // A number is never used twice, because somebody can still be writing in a draft that is gone.
+        let id: i64 = (ints(mut s, "SELECT last FROM draft_count WHERE id = 1", [])?.get_cloned(0) ?? 0) + 1
+        let _ = run(mut s, "UPDATE draft_count SET last = ? WHERE id = 1", [num(id)])?
+        let _ = run(mut s, "INSERT INTO drafts(id, account, kind, about, recipients, copies, hidden, subject, body, quote, gone, version, changed, actor) VALUES(?, ?, ?, ?, '', '', '', '', '', ?, 1, 0, ?, ?)",
+            [num(id), num(account), txt(kind.name()), num(about ?? 0), flag(about is .Some(_)), num(now), txt(actor)])?
+        // It starts as one that is gone, so undoing the start takes it away.
+        write_draft_in(mut s, id, .None, what, false, actor, action, now)?
+    }
+    finish(mut s, r)?
+}
+
+/// Changes a draft. With `version` it is refused when somebody else changed the draft after that version.
+pub fn Store.write_draft(mut s: Store, id: i64, version: Option<i64>, what: Edit, actor: str, action: str, now: i64) -> Saved needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Saved, Error> = try {
+        let _ = s.draft(id)?
+        drop_old_drafts(mut s, now)?
+        write_draft_in(mut s, id, version, what, false, actor, action, now)?
+    }
+    finish(mut s, r)?
+}
+
+pub fn Store.delete_draft(mut s: Store, id: i64, version: Option<i64>, actor: str, action: str, now: i64) -> Saved needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Saved, Error> = try {
+        let _ = s.draft(id)?
+        drop_old_drafts(mut s, now)?
+        write_draft_in(mut s, id, version, Edit {}, true, actor, action, now)?
+    }
+    finish(mut s, r)?
+}
+
+priv fn write_draft_in(mut s: Store, id: i64, version: Option<i64>, what: Edit, gone: bool, actor: str, action: str, now: i64) -> Saved needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, kind, about, recipients, copies, hidden, subject, body, quote, version, changed, actor, gone FROM drafts WHERE id = ?", [num(id)])?
+    let old: Draft = draft_of(r, 0)
+    let was_gone: bool = int(r, 0, 13) != 0
+    if version is .Some(v) && v != old.version { fail .Stale { why: "draft $id was changed by somebody else, and is now version ${old.version}" } }
+    if what.account is .Some(a) { known_account(mut s, a)? }
+    let new: Draft = old.clone()
+    new.account = what.account ?? old.account
+    new.to = line_of("the recipients", what.to, old.to)?
+    new.cc = line_of("cc", what.cc, old.cc)?
+    new.bcc = line_of("bcc", what.bcc, old.bcc)?
+    new.subject = line_of("the subject", what.subject, old.subject)?
+    if what.body is .Some(b) {
+        if b.len() > MAX_BODY { fail .Invalid { why: "the text is too long" } }
+        new.body = core.clean_text(b)
+    }
+    new.quote = (what.quote ?? old.quote) && old.kind != .New
+    if new == old && gone == was_gone { return Saved { draft: id, version: old.version, undo: .None } }
+    let undo: i64 = note_before(mut s, id, actor, action, now)?
+    let _ = run(mut s, "UPDATE drafts SET account = ?, recipients = ?, copies = ?, hidden = ?, subject = ?, body = ?, quote = ?, gone = ?, version = ?, changed = ?, actor = ? WHERE id = ?",
+        [num(new.account), txt(new.to), txt(new.cc), txt(new.bcc), txt(new.subject), txt(new.body), flag(new.quote), flag(gone), num(old.version + 1), num(now), txt(actor), num(id)])?
+    let _ = run(mut s, "UPDATE draft_undos SET version = ? WHERE undo = ?", [num(old.version + 1), num(undo)])?
+    Saved { draft: id, version: old.version + 1, undo: .Some(undo) }
+}
+
+priv fn line_of(what: str, new: Option<str>, old: str) -> str fails { Error } {
+    let .Some(s) = new else { return old.clone() }
+    if s.len() > MAX_FIELD { fail .Invalid { why: "$what cannot be that long" } }
+    core.clean_line(s)
+}
+
+/// Keeps the draft as it is now, and gives the number to undo with. When the same one goes on writing,
+/// the newest change just grows. Starting the draft is a change of its own, so that undoing what was
+/// written does not take the whole draft away.
+priv fn note_before(mut s: Store, id: i64, actor: str, action: str, now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT u.undo, u.version, d.version, u.gone FROM draft_undos u JOIN drafts d ON d.id = u.draft WHERE u.draft = ? ORDER BY u.undo DESC LIMIT 1", [num(id)])?
+    if action == GROWS && r.len() > 0 && int(r, 0, 1) == int(r, 0, 2) && int(r, 0, 3) == 0 {
+        let same: Vec<i64> = ints(mut s, "SELECT id FROM undos WHERE id = ? AND done = 0 AND actor = ? AND action = ? AND at > ?", [num(int(r, 0, 0)), txt(actor), txt(action), num(now - ONE_CHANGE)])?
+        if same.len() > 0 { return same[0] }
+    }
+    let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
+    let undo: i64 = s.db.last_insert_rowid()
+    let _ = run(mut s, "INSERT INTO draft_undos(undo, draft, was, version, $FIELDS) SELECT $undo, id, version, version, $FIELDS FROM drafts WHERE id = ?", [num(id)])?
+    undo
+}
+
+/// The action that is done many times while one text is written.
+pub const GROWS: str = "write-draft"
+
+/// The draft that a change was about, when it was about one.
+pub fn Store.draft_changed(mut s: Store, undo: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT draft FROM draft_undos WHERE undo = ?", [num(undo)])?.get_cloned(0)
+}
+
+/// The accounts a draft was in before the change and is in now.
+priv fn draft_accounts(mut s: Store, undo: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<i64> = []
+    for sql in ["SELECT account FROM draft_undos WHERE undo = ?", "SELECT d.account FROM draft_undos u JOIN drafts d ON d.id = u.draft WHERE u.undo = ?"] {
+        for a in ints(mut s, sql, [num(undo)])? { if !out.contains(a) { out.push(a) } }
+    }
+    out
+}
+
+/// Puts a draft back as it was, unless it was changed since.
+priv fn undo_draft(mut s: Store, undo: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT u.draft, u.version, d.version, u.was FROM draft_undos u JOIN drafts d ON d.id = u.draft WHERE u.undo = ?", [num(undo)])?
+    if r.len() == 0 { return }
+    if int(r, 0, 1) != int(r, 0, 2) { fail .Invalid { why: "the draft was changed again later, so this cannot be undone" } }
+    let sets: str = ""
+    for f in FIELDS.split(", ") { sets.push("$f = (SELECT u.$f FROM draft_undos u WHERE u.undo = $undo), ") }
+    let (draft, next): (i64, i64) = (int(r, 0, 0), int(r, 0, 2) + 1)
+    let _ = run(mut s, "UPDATE drafts SET ${sets}version = ? WHERE id = ?", [num(next), num(draft)])?
+    // The draft is now as the change before left it, so that one can be undone too.
+    let _ = each(mut s, "UPDATE draft_undos SET version = $next WHERE undo = ?", "SELECT undo FROM draft_undos WHERE draft = ? AND version = ? AND undo < ?", [num(draft), num(int(r, 0, 3)), num(undo)])?
+}
+
+/// The texts of drafts that were deleted a while ago, and what could put them back.
+priv fn drop_old_drafts(mut s: Store, now: i64) needs { std.sys.Fs } fails { Error } {
+    for d in ints(mut s, "SELECT id FROM drafts WHERE gone = 1 AND changed < ? AND id NOT IN (SELECT draft FROM posts)", [num(now - KEPT)])? { drop_draft(mut s, d)? }
+}
+
+priv fn drop_draft(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    for u in ints(mut s, "SELECT undo FROM draft_undos WHERE draft = ?", [num(id)])? {
+        let _ = run(mut s, "DELETE FROM draft_undos WHERE undo = ?", [num(u)])?
+        let _ = run(mut s, "UPDATE undos SET done = 1 WHERE id = ?", [num(u)])?
+    }
+    let _ = run(mut s, "DELETE FROM drafts WHERE id = ?", [num(id)])?
+}
+
+/// Takes out what an account that is removed leaves behind.
+priv fn forget_drafts(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = ints(mut s, "SELECT id FROM drafts WHERE account = ?", [num(account)])?
+    for d in ids { drop_draft(mut s, d)? }
+    // One that was moved to another account stays there, but cannot be moved back.
+    for u in ints(mut s, "SELECT undo FROM draft_undos WHERE account = ?", [num(account)])? {
+        let _ = run(mut s, "DELETE FROM draft_undos WHERE undo = ?", [num(u)])?
+        let _ = run(mut s, "UPDATE undos SET done = 1 WHERE id = ?", [num(u)])?
+    }
+}
+
+/// A message is gone, so no draft is about it any more. What was quoted from it and its files are gone from the draft,
+/// so this is a new version: nobody can send it who has only seen the one before.
+priv fn forget_about(mut s: Store, message: i64) needs { std.sys.Fs } fails { Error } {
+    for d in ints(mut s, "SELECT id FROM drafts WHERE about = ?", [num(message)])? {
+        let _ = each(mut s, "UPDATE draft_undos SET version = version + 1 WHERE undo = ?", "SELECT u.undo FROM draft_undos u JOIN drafts d ON d.id = u.draft WHERE u.draft = ? AND u.version = d.version", [num(d)])?
+        let _ = run(mut s, "UPDATE drafts SET about = 0, version = version + 1 WHERE id = ?", [num(d)])?
+    }
+    for u in ints(mut s, "SELECT undo FROM draft_undos WHERE about = ?", [num(message)])? { let _ = run(mut s, "UPDATE draft_undos SET about = 0 WHERE undo = ?", [num(u)])? }
+}

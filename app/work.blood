@@ -1,0 +1,365 @@
+namespace app
+
+// What the window asks for is in `State.todo`. It goes out as one errand at a time, in order, and the
+// answer is taken in here. What the owner has done since is not in an answer, so it is put on top of it.
+
+/// The zone here at a certain time, in minutes east of UTC.
+fn zone_at(seconds: i64) -> i64 needs { std.sys.Clock } {
+    let r: Option<i64> = try std.sys.Clock.zone_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+    (r ?? 0) / 60
+}
+
+fn today() -> Today needs { std.sys.Clock } {
+    let seconds: i64 = std.time.wall_ns() / 1_000_000_000
+    Today { seconds, zone: zone_at(seconds) }
+}
+
+/// Puts the lines under the right headings when a new day has begun. True if one has.
+fn regroup(mut s: State, before: Today, t: Today) -> bool needs { std.sys.Clock } {
+    if day_of(before.seconds, before.zone) == day_of(t.seconds, t.zone) { return false }
+    for i in 0..s.items.len() {
+        let zone: i64 = zone_at(s.items[i].date)
+        s.items[i].group = group_of(s.items[i].date, zone, t)
+        s.items[i].when = short_when(s.items[i].date, zone, t)
+    }
+    s.refit()
+    true
+}
+
+fn State.is_idle(s: State) -> bool { s.todo.len() == 0 && s.doing is .None }
+
+/// Whether this is asked for, and has not been answered.
+fn State.awaits(s: State, d: Do) -> bool { s.todo.contains(d) || (s.doing is .Some(now) && now == d) }
+
+/// The next thing to ask for, when nothing is being asked for now.
+fn State.next(mut s: State) -> Option<Errand> {
+    if !(s.doing is .None) { return .None }
+    // What the owner did comes first. News can wait.
+    let at: u64 = 0
+    while at < s.todo.len() && s.todo[at] is .News { at += 1 }
+    if at == s.todo.len() { at = 0 }
+    // Holding a key down asks for many messages. Only the last one is read.
+    while at < s.todo.len() && s.todo[at] is .Open && s.todo[at + 1..s.todo.len()].any({ d => d is .Open }) { let _ = try s.todo.remove(at) }
+    let taken: Option<Do> = try s.todo.remove(at)
+    let .Some(what) = taken else { return .None }
+    s.doing = .Some(what.clone())
+    .Some(Errand {
+        what, visit: s.visit, place: s.place, query: s.query.clone(), typed: s.typed.clone(), line: s.current(),
+        last: if s.items.len() > 0 { .Some(s.items[s.items.len() - 1].message) } else { .None },
+        above: s.above(), ending: s.ending,
+    })
+}
+
+/// The line above what can be seen, when the first page does not reach that far.
+priv fn State.above(s: State) -> Option<i64> {
+    let at: ui.ListAt = s.list.shown()
+    if s.items.len() == 0 || at.end + NEAR <= PAGE || at.first < 2 { return .None }
+    let i: u64 = std.num.min(at.first, s.items.len()) - 1
+    .Some(s.items[if i > NEAR / 2 { i - NEAR / 2 } else { 0 }].message)
+}
+
+/// Asks for news, once.
+fn State.look(mut s: State) { if !s.todo.contains(.News) { s.todo.push(.News) } }
+
+priv fn State.list_again(mut s: State) { if !s.todo.contains(.List) { s.todo.push(.List) } }
+
+fn sentence(text: str) -> str {
+    // Our own sentences start with a plain letter.
+    if text.len() == 0 || text.byte(0) > 127 { return text.clone() }
+    "${text[0..1].clone().upper()}${text[1..text.len()]}"
+}
+
+/// Takes in an answer.
+fn State.take(mut s: State, a: Answer) {
+    s.doing = .None
+    let what: Do = a.errand.what.clone()
+    // An answer about another list than the one that is shown now has nothing for it.
+    let here: bool = a.errand.visit == s.visit
+    // Undoing puts a line back, and this was read before that. So it is read again afterwards.
+    let undoing: bool = s.todo.view_of().any({ d => d is .Undo })
+    let numbered: bool = false
+    for g in a.got {
+        match g {
+            .Places { accounts, folders, drafts } => {
+                s.accounts = accounts.clone()
+                s.folders = folders.clone()
+                s.drafts = drafts.clone()
+                s.follow_sheet()
+            }
+            .Sheet { sheet } => {
+                match what {
+                    .Answer { key, .. } => s.started_as(key, sheet),
+                    .Write { key, .. } => if key == s.opening { s.show_draft(sheet) },
+                    .Reread { key, .. } => s.show_change(key, sheet),
+                    _ => {}
+                }
+            }
+            .Saved { saved } => {
+                if what is .Keep { key, rev, .. } { s.saved(key, rev, saved) }
+                if s.place is .Drafts { s.list_again() }
+            }
+            .Page { before, list, full } => if here {
+                if undoing { s.list_again() } else { splice(mut s, what, before, list, full) }
+            },
+            .Thread { subject, letters, left_out } => if here && s.is_about(a.errand) {
+                let thread: i64 = if a.errand.line is .Some(it) { it.thread } else { 0 }
+                if thread != s.thread { s.quotes = false }
+                s.thread = thread
+                s.subject = subject.clone()
+                s.letters = letters.clone()
+                s.left_out = left_out
+                s.failed = ""
+            },
+            .Read { thread } => {
+                for i in 0..s.items.len() {
+                    if s.items[i].thread != thread { continue }
+                    s.items[i].unread = false
+                    if s.now(s.items[i]) is .Some(now) { s.items[i].unread = now.unread }
+                }
+            }
+            .Changed { undo } => {
+                numbered = true
+                number(mut s, undo)
+                if what is .Drop {
+                    s.say("Draft deleted. Press Z to undo")
+                    if s.place is .Drafts { s.list_again() }
+                }
+                if what is .Archive { s.say(if undo is .Some(_) { "Archived. Press Z to undo" } else { "This is in the archive already" }) }
+            }
+            .Sending { undo } => {
+                numbered = true
+                number(mut s, .Some(undo))
+                if what is .Send { key, .. } { s.closing = [x.clone() for x in s.closing if x.key != key] }
+                if s.place is .Drafts { s.list_again() }
+            }
+            .Undone { draft } => if what is .Undo { sent: true, .. } && draft is .Some(d) && !s.writing { s.open_draft(d) }
+            .Clip { text, note } => {
+                s.clip = text.clone()
+                s.say(note)
+            }
+            .Hits { list, query } => {
+                // It can be the answer for a palette that was closed since.
+                s.hits = if s.typed.len() == 0 { [] } else { list.clone() }
+                s.hits_for = query.clone()
+                s.show_hits()
+            }
+            .People { typed, list } => s.found_people(typed, list)
+            .Health { list, notices } => health(mut s, list, notices)
+            .Asked { accounts } => s.say(if accounts == 0 { "No account here has a server" } else if accounts == 1 { "Asking the server" } else { "Asking the servers" })
+        }
+    }
+    if a.failed is .Some(e) { went_wrong(mut s, a, e, here, numbered) }
+    if here && what is .List | .News { settle_down(mut s, what) }
+    s.freshen()
+}
+
+/// Whether the selected line is still the one that was asked about.
+priv fn State.is_about(s: State, e: Errand) -> bool {
+    let (.Some(now), .Some(then)) = (s.current(), e.line.clone()) else { return false }
+    if s.place is .Found { now.message == then.message } else { now.thread == then.thread }
+}
+
+/// Whether what is open is the selected line.
+fn State.shows_chosen(s: State) -> bool {
+    let .Some(it) = s.current() else { return false }
+    if s.place is .Found { s.letters.len() > 0 && s.letters[0].message == it.message } else { s.thread == it.thread }
+}
+
+/// Without a connection the chosen message does not come. The one before is not shown in its place, because the keys are
+/// about the chosen one.
+fn State.is_away(s: State) -> bool { s.broken.len() > 0 && !s.shows_chosen() }
+
+priv fn went_wrong(mut s: State, a: Answer, e: actions.Refusal, here: bool, numbered: bool) {
+    let what: Do = a.errand.what.clone()
+    // News is asked for again by itself, and the state of the connection is shown elsewhere.
+    // Not again at once, because that could go on for ever.
+    if what is .Fresh { for it in mut s.items { it.old = false } }
+    if what is .News | .Fresh { return }
+    if what is .Keep { key, draft, .. } {
+        // It is saved. Only the list could not be read afterwards.
+        if a.got.view_of().any({ g => g is .Saved { .. } }) { return s.look() }
+        // What would be sent now is not what the owner wrote.
+        let apart: bool = draft != 0 && e is .Stale | .NotFound
+        if !a.unsure && !apart && s.awaits_send(key) { let _ = s.holds_back(key) }
+        return s.not_saved(key, what, e, a.unsure)
+    }
+    if what is .Send { key, .. } {
+        // It is sent. Only the list could not be read afterwards.
+        if numbered { return s.look() }
+        number(mut s, .None)
+        let opened: bool = s.not_sent(key)
+        // The draft goes away in the same moment as it is sent, so it is one or the other.
+        s.say_for(if a.unsure { "It is not known whether that was sent. If it is under Drafts, it was not" } else if opened { "Not sent. ${sentence(e.text())}" } else { "Not sent, but kept under Drafts. ${sentence(e.text())}" }, 8000)
+        s.look()
+        return
+    }
+    if what is .Answer { key, how, .. } {
+        // Without what it passes on, it is not the message that the owner sent.
+        let sent: bool = how is .Forward && s.awaits_send(key)
+        s.not_started(key)
+        if sent {
+            if !s.holds_back(key) { return }
+            s.say_for("Not sent. ${sentence(e.text())}", 8000)
+            s.look()
+            return
+        }
+    }
+    if what is .Write { key, .. } && key == s.opening { s.opening = 0 }
+    if what is .Reread { .. } { return }
+    // It was only an offer.
+    if what is .People { .. } { return }
+    if what is .Drop { quiet: true, .. } { return }
+    // It is not shown again in this window anyway.
+    if what is .Dismiss { return }
+    s.say(if a.unsure { "That may or may not have been done. The list is read again" } else { sentence(e.text()) })
+    // What was shown in advance did not happen, so read the list again.
+    if what.changes() {
+        if !(what is .Undo) && !numbered { number(mut s, .None) }
+        s.list_again()
+    }
+    if what is .Find { s.hits_for = a.errand.typed.clone() }
+    // These have nothing to show instead, so the reason stays.
+    if here && what is .List | .More | .Open { s.failed = "${sentence(e.text())}." }
+    if here && what is .Open && s.is_about(a.errand) {
+        // Never one message on the screen while the keys are about another.
+        s.letters = []
+        s.subject = ""
+        s.thread = 0
+    }
+}
+
+/// Notes the number that undoes a change. A change that failed or changed nothing is forgotten.
+fn number(mut s: State, undo: Option<i64>) {
+    // Undo was pressed before the number was here, and took the entry with it.
+    for i in 0..s.todo.len() {
+        let .Undo { change: 0, sent } = s.todo[i].clone() else { continue }
+        if undo is .Some(n) { s.todo[i] = .Undo { change: n, sent } } else {
+            let _ = try s.todo.remove(i)
+            s.list_again()
+        }
+        return
+    }
+    // The oldest entry without a number is the one that was asked for first.
+    for i in 0..s.past.len() {
+        if s.past[i].change != 0 { continue }
+        if undo is .Some(n) { s.past[i].change = n } else { let _ = try s.past.remove(i) }
+        return
+    }
+}
+
+/// Puts what the owner has done since on top of a line that was read. Nothing when it is not in this
+/// list any more.
+priv fn State.now(s: State, it: Item) -> Option<Item> {
+    let out: Item = it.clone()
+    for d in s.todo {
+        match d {
+            .Archive { messages } => if !(s.place is .Found) {
+                out.here = [m for m in out.here if !messages.contains(m)]
+                if out.here.len() == 0 { return .None }
+            },
+            .Drop { draft, .. } | .Send { draft, .. } => if draft != 0 && draft == 0 - out.thread { return .None },
+            .Seen { messages, on, whole } => if whole == .Some(out.thread) || messages.contains(out.message) { out.unread = !on },
+            _ => {}
+        }
+    }
+    .Some(out)
+}
+
+/// Where the list is scrolled to: a line, and how far its lower edge is below the upper edge of the list.
+priv struct Mark { top: bool, lines: Vec<Item>, down: i64 }
+
+priv fn State.mark(s: State) -> Mark {
+    let at: i64 = s.list.offset()
+    let i: u64 = 0
+    while i < s.items.len() && s.list.rows.top(i) + s.list.rows.height(i) <= at { i += 1 }
+    if at <= 0 || i >= s.items.len() { return Mark { top: at <= 0, lines: [], down: 0 } }
+    // If it is gone, the next one that is not.
+    Mark { top: false, lines: [s.items[k].clone() for k in i..std.num.min(i + NEAR, s.items.len())], down: s.list.rows.top(i) + s.list.rows.height(i) - at }
+}
+
+priv fn State.back_to(mut s: State, m: Mark) {
+    s.refit()
+    if m.top { return }
+    for old in m.lines {
+        if s.find(old, false) is .Some(i) {
+            let _ = s.list.scroll_to(s.list.rows.top(i) + s.list.rows.height(i) - m.down)
+            return
+        }
+    }
+}
+
+/// The line that is about the same: the same message, or, where lines are threads, the same thread, which
+/// can have a newer message now.
+priv fn State.find(s: State, old: Item, thread: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.items.len() {
+        if s.items[i].message == old.message { return .Some(i) }
+        if thread && !(s.place is .Found) && s.items[i].thread == old.thread && found is .None { found = .Some(i) }
+    }
+    found
+}
+
+/// Puts a page in the place of the lines it is about. The selected line and what can be seen stay where
+/// they are.
+priv fn splice(mut s: State, what: Do, before: Option<i64>, list: Vec<Item>, full: bool) {
+    let mark: Mark = s.mark()
+    let was: Option<Item> = s.current()
+    let threads: Set<i64> = Set.new()
+    let page: Vec<Item> = []
+    for it in list {
+        let _ = threads.insert(if s.place is .Found { it.message } else { it.thread })
+        if s.now(it) is .Some(now) { page.push(now) }
+    }
+    let end: i64 = if full && list.len() > 0 { list[list.len() - 1].message } else { std.i64.MIN }
+    let (above, below): (Vec<Item>, Vec<Item>) = ([], [])
+    for it in s.items {
+        if threads.contains(if s.place is .Found { it.message } else { it.thread }) { continue }
+        if before is .Some(b) && it.message >= b { above.push(it.clone()) } else if it.message < end { below.push(it.clone()) }
+    }
+    // Lines further down can be different too. They are read again when they are about to be seen.
+    if before is .None && what is .List | .News { for it in mut below { it.old = true } }
+    if below.len() == 0 { s.more = full }
+    let gone: Option<Item> = .None
+    s.items = above
+    for it in page { s.items.push(it.clone()) }
+    for it in below { s.items.push(it.clone()) }
+    s.sel = 0
+    if was is .Some(old) {
+        if s.find(old, true) is .Some(i) { s.sel = i } else {
+            while s.sel + 1 < s.items.len() && s.items[s.sel].message > old.message { s.sel += 1 }
+            if s.sel < s.items.len() && s.items[s.sel].message > old.message { s.sel += 1 }
+            // Someone else took away what is being read. It stays until the owner goes on.
+            if what is .News && s.open && old.thread == s.thread { gone = .Some(old.clone()) } else if s.sel >= s.items.len() && s.sel > 0 { s.sel -= 1 }
+        }
+    }
+    if gone is .Some(it) {
+        let kept: Item = it.clone()
+        kept.gone = true
+        let _ = try s.items.insert(s.sel, kept)
+    }
+    s.moving = false
+    s.back_to(mark)
+}
+
+/// What a new list means for the open thread.
+priv fn settle_down(mut s: State, what: Do) {
+    if what is .List {
+        s.loaded = true
+        if s.failed.len() > 0 && !(s.awaits(.Open)) && s.items.len() > 0 { s.failed = "" }
+        s.reveal()
+    }
+    if what is .News { s.loaded = true }
+    if s.items.len() == 0 { s.open = false }
+    if !s.open || s.awaits(.Open) { return }
+    let .Some(it) = s.current() else { return }
+    // A found line is about one message, and does not know how many the thread has.
+    let same: bool = if s.place is .Found { s.letters.view_of().any({ m => m.message == it.message }) } else { it.count == s.letters.len().to_i64() + s.left_out }
+    // New mail does not move what is being read.
+    if it.thread != s.thread || (!same && what is .List) { s.todo.push(.Open) }
+}
+
+/// Whether the open thread has more messages than can be seen.
+fn State.has_newer(s: State) -> bool {
+    let .Some(it) = s.current() else { return false }
+    s.open && !(s.place is .Found) && it.thread == s.thread && !s.awaits(.Open) && s.letters.len() > 0 && it.count > s.letters.len().to_i64() + s.left_out
+}

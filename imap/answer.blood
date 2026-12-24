@@ -1,0 +1,266 @@
+namespace imap
+
+// One whole answer from the server, and what it says.
+
+/// What the server says in "[...]" in front of a text, among what we do something about.
+@derive(Eq, Show)
+pub enum Code {
+    None
+    /// The name or the password is wrong, or may not be used for this.
+    SignIn
+    /// It cannot now, and may be able to later.
+    Unavailable
+    /// The folder is not there, and could be made.
+    TryCreate
+    Missing
+    Exists
+    OverQuota
+    Limit
+    Alert
+    /// The folder that was open is closed.
+    Closed
+    ReadOnly
+    UidValidity { n: u64 }
+    UidNext { n: u64 }
+    HighestModSeq { n: u64 }
+    /// The folder does not remember when something changed.
+    NoModSeq
+    /// Its UIDs are other ones the next time.
+    UidNotSticky
+    Keeps { flags: Vec<str> }
+    Abilities { words: Vec<str> }
+    Added { validity: u64, uids: Vec<Range> }
+    Copied { validity: u64, from: Vec<Range>, to: Vec<Range> }
+    /// These were changed by somebody else, and left as they are.
+    Modified { uids: Vec<Range> }
+    Other
+}
+
+@derive(Copy, Eq, Show)
+priv enum Word { Ok, No, Bad, Bye, Welcome }
+
+priv enum Said {
+    /// "a1 OK ...".
+    Final { tag: str, word: Word, code: Code, text: str }
+    /// "* OK ...".
+    Note { word: Word, code: Code, text: str }
+    /// "+ ...".
+    GoOn
+    Abilities { words: Vec<str> }
+    Enabled { words: Vec<str> }
+    Folder { folder: Folder }
+    /// `tag` is empty in the old form, which does not say what it answers.
+    Found { tag: str, uids: Vec<Range> }
+    Count { n: u64 }
+    Gone { seq: u64 }
+    Vanished { earlier: bool, uids: Vec<Range> }
+    Mail { mail: Mail }
+    /// Something we do not use.
+    Nothing
+    /// Something we use, and could not read.
+    Unread
+}
+
+/// Reads one answer, with its last line break. What cannot be read is passed over when it is one line. With a
+/// literal in it, the next answer may be a piece of somebody's mail, and nothing after it is believed.
+priv fn read_answer(b: [u8], utf8: bool) -> Said fails { Fault } {
+    let line: [u8] = b[0..b.len() - 2]
+    if peek(line, 0) == '+' { return .GoOn }
+    let at: u64 = 0
+    let tag: Option<str> = try atom(line, mut at, true)
+    let .Some(first) = tag else { fail .NotImap }
+    if peek(line, at) != ' ' { fail .NotImap }
+    at += 1
+    if first != "*" {
+        let r: Option<(Word, Code, str)> = try status(line, at)
+        let .Some((word, code, text)) = r else { fail .NotImap }
+        if word is .Bye | .Welcome { fail .NotImap }
+        return .Final { tag: first, word, code, text }
+    }
+    let r: Option<Said> = try data(line, at, utf8)
+    if r is .None && line.find_byte(0, line.len(), '\n') < line.len() { fail .Unreadable }
+    move r ?? .Unread
+}
+
+/// "OK [CODE] text".
+priv fn status(b: [u8], start: u64) -> (Word, Code, str) fails { Odd } {
+    let at: u64 = start
+    let word: Word = match atom(b, mut at, true)?.upper() {
+        "OK" => .Ok,
+        "NO" => .No,
+        "BAD" => .Bad,
+        "BYE" => .Bye,
+        "PREAUTH" => .Welcome,
+        _ => fail Odd {},
+    }
+    if peek(b, at) == ' ' { at += 1 }
+    let c: Code = .None
+    if peek(b, at) == '[' {
+        let end: u64 = b.find_byte(at, b.len(), ']')
+        if end < b.len() {
+            let r: Option<Code> = try code(b[at + 1..end])
+            c = r ?? .Other
+            at = end + 1
+        }
+    }
+    (word, c, said(b[at..b.len()]))
+}
+
+/// A text from the server, safe to show and not long.
+priv fn said(b: [u8]) -> str {
+    let text: str = core.clean_line(std.text.from_utf8_lossy(b[0..std.num.min(b.len(), MAX_SAID)]))
+    text[0..text.floor_char_boundary(std.num.min(text.len(), MAX_SAID))].clone()
+}
+
+priv fn code(b: [u8]) -> Code fails { Odd } {
+    let at: u64 = 0
+    let name: str = atom(b, mut at, true)?.upper()
+    match name {
+        "AUTHENTICATIONFAILED" | "AUTHORIZATIONFAILED" | "EXPIRED" | "PRIVACYREQUIRED" => { return .SignIn }
+        "UNAVAILABLE" | "INUSE" | "SERVERBUG" => { return .Unavailable }
+        "TRYCREATE" => { return .TryCreate }
+        "NONEXISTENT" => { return .Missing }
+        "ALREADYEXISTS" => { return .Exists }
+        "OVERQUOTA" => { return .OverQuota }
+        "LIMIT" | "TOOBIG" => { return .Limit }
+        "ALERT" => { return .Alert }
+        "CLOSED" => { return .Closed }
+        "READ-ONLY" => { return .ReadOnly }
+        "NOMODSEQ" => { return .NoModSeq }
+        "UIDNOTSTICKY" => { return .UidNotSticky }
+        _ => {}
+    }
+    expect(b, mut at, ' ')?
+    match name {
+        "UIDVALIDITY" => .UidValidity { n: nonzero(b, mut at)? },
+        "UIDNEXT" => .UidNext { n: nonzero(b, mut at)? },
+        "HIGHESTMODSEQ" => .HighestModSeq { n: number(b, mut at, MAX_MODSEQ)? },
+        "PERMANENTFLAGS" => .Keeps { flags: words(b, mut at)? },
+        "CAPABILITY" => .Abilities { words: rest_words(b, at) },
+        "MODIFIED" => .Modified { uids: ranges(b, mut at)? },
+        "APPENDUID" => {
+            let validity: u64 = nonzero(b, mut at)?
+            expect(b, mut at, ' ')?
+            .Added { validity, uids: ranges(b, mut at)? }
+        }
+        "COPYUID" => {
+            let validity: u64 = nonzero(b, mut at)?
+            expect(b, mut at, ' ')?
+            let from: Vec<Range> = ranges(b, mut at)?
+            expect(b, mut at, ' ')?
+            let to: Vec<Range> = ranges(b, mut at)?
+            // Otherwise nobody knows which became which.
+            if count(from) != count(to) { fail Odd {} }
+            .Copied { validity, from, to }
+        }
+        _ => .Other,
+    }
+}
+
+/// The words up to the end, in capitals.
+priv fn rest_words(b: [u8], at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in std.text.from_utf8_lossy(b[at..b.len()]).upper().split_whitespace() {
+        if out.len() < MAX_WORDS { out.push(w.clone()) }
+    }
+    out
+}
+
+/// What comes after "* ".
+priv fn data(b: [u8], start: u64, utf8: bool) -> Said fails { Odd } {
+    let at: u64 = start
+    if is_digit(peek(b, at)) {
+        let n: u64 = number(b, mut at, MAX_UID)?
+        expect(b, mut at, ' ')?
+        let what: str = atom(b, mut at, true)?.upper()
+        if what == "EXISTS" { return .Count { n } }
+        if what != "EXPUNGE" && what != "FETCH" { return .Nothing }
+        if n == 0 { fail Odd {} }
+        if what == "EXPUNGE" { return .Gone { seq: n } }
+        expect(b, mut at, ' ')?
+        return .Mail { mail: read_mail(b, mut at, n)? }
+    }
+    let name: str = atom(b, mut at, true)?.upper()
+    if is_status(name) {
+        let (word, code, text): (Word, Code, str) = status(b, start)?
+        return .Note { word, code, text }
+    }
+    match name {
+        "CAPABILITY" => .Abilities { words: rest_words(b, at) },
+        "ENABLED" => .Enabled { words: rest_words(b, at) },
+        "LIST" => {
+            expect(b, mut at, ' ')?
+            .Folder { folder: read_folder(b, mut at, utf8)? }
+        }
+        "SEARCH" => .Found { tag: "", uids: read_found(b, mut at)? },
+        "ESEARCH" => read_esearch(b, mut at)?,
+        "VANISHED" => {
+            expect(b, mut at, ' ')?
+            let earlier: bool = peek(b, at) == '('
+            if earlier {
+                skip(b, mut at)?
+                expect(b, mut at, ' ')?
+            }
+            .Vanished { earlier, uids: ranges(b, mut at)? }
+        }
+        _ => .Nothing,
+    }
+}
+
+/// " 2 3 6", and perhaps "(MODSEQ 917162500)" at the end. Numbers that follow each other become one range.
+priv fn read_found(b: [u8], mut at: u64) -> Vec<Range> fails { Odd } {
+    let out: Vec<Range> = []
+    while peek(b, at) == ' ' {
+        at += 1
+        if at == b.len() { break }
+        if peek(b, at) == '(' {
+            skip(b, mut at)?
+        } else {
+            let n: u64 = nonzero(b, mut at)?
+            if !add_range(mut out, Range { from: n, to: n }) { fail Odd {} }
+        }
+    }
+    if at != b.len() { fail Odd {} }
+    out
+}
+
+/// False when there are too many.
+priv fn add_range(mut out: Vec<Range>, r: Range) -> bool {
+    let n: u64 = out.len()
+    if n > 0 && out[n - 1].to + 1 == r.from {
+        out[n - 1].to = r.to
+        return true
+    }
+    if n == MAX_RANGES { return false }
+    out.push(r)
+    true
+}
+
+/// " (TAG "a5") UID ALL 1:3,5". Without ALL nothing was found.
+priv fn read_esearch(b: [u8], mut at: u64) -> Said fails { Odd } {
+    let tag: str = ""
+    let uids: Vec<Range> = []
+    let by_uid: bool = false
+    while peek(b, at) == ' ' {
+        at += 1
+        if at == b.len() { break }
+        if peek(b, at) == '(' {
+            at += 1
+            if atom(b, mut at, true)?.upper() != "TAG" { fail Odd {} }
+            expect(b, mut at, ' ')?
+            tag = std.text.from_utf8_lossy(string(b, mut at)? ?? [])
+            expect(b, mut at, ')')?
+            continue
+        }
+        let name: str = atom(b, mut at, true)?.upper()
+        if name == "UID" {
+            by_uid = true
+            continue
+        }
+        expect(b, mut at, ' ')?
+        if name == "ALL" { uids = ranges(b, mut at)? } else { skip(b, mut at)? }
+    }
+    // Numbers of messages would be read as UIDs, and an answer to nobody cannot be used.
+    if !by_uid || tag.len() == 0 { return .Nothing }
+    .Found { tag, uids }
+}

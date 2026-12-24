@@ -1,0 +1,299 @@
+namespace net
+
+enum Wire {
+    Plain { fd: std.os.Fd }
+    Secure { stream: tls.io.Stream }
+}
+
+/// One open connection. With `https`, the server has proved who it is
+/// before this exists.
+struct Conn { wire: Wire, poll: std.sys.Poller, events: Vec<std.sys.PollEvent>, watched: Option<i32> }
+
+/// The only protocol spoken here.
+priv const HTTP: str = "http/1.1"
+
+/// What encryption needs: whom to trust, and the protocols that are offered. Only the tests offer something else.
+struct Terms { roots: tls.TrustStore, offer: Vec<str> = [HTTP] }
+
+/// What waiting for a connection ended with.
+@derive(Copy, Eq, Show)
+enum Ready { Yes, Late, Bell, Stir }
+
+priv const HERE: std.sys.Token = std.sys.Token { raw: 1 }
+priv const BELL: std.sys.Token = std.sys.Token { raw: 2 }
+priv const STIR: std.sys.Token = std.sys.Token { raw: 3 }
+
+priv fn broken() -> Error { .Broken { reached: false } }
+
+priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut p) ?? () }
+
+/// The addresses of a host, in the order the resolver gives them. `http` never gets here with a name.
+priv fn places(a: Address) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    let host: str = a.bare_host()
+    let number: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, a.port)
+    if number is .Some(n) { return [n] }
+    let found: Option<Vec<std.sys.SocketAddr>> = try { std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, a.port)? }
+    found ?? fail .Connect { host }
+}
+
+/// Connects, and with `https` checks the certificate against `terms` and the host.
+/// `bell` is a descriptor that ends every wait when it becomes readable.
+fn Conn.open(a: Address, terms: Terms, bell: Option<i32>, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let all: Vec<std.sys.SocketAddr> = places(a)?
+    for i in 0..all.len() {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { break }
+        // Each address gets its part of the time, so one that never answers does not hide the next.
+        let left: u64 = (deadline - now) / (all.len() - i)
+        let limit: std.os.Timespec = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(all[i], .Some(limit))
+        match move r {
+            .Ok(fd) => { return Conn.over(move fd, a, terms, bell, deadline)? }
+            .Err(_) => {}
+        }
+    }
+    fail .Connect { host: a.bare_host() }
+}
+
+fn Conn.over(move fd: std.os.Fd, a: Address, terms: Terms, bell: Option<i32>, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let made: Result<std.sys.Poller, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), HERE, std.sys.Interest.of(.Readable))?
+        if bell is .Some(b) { std.sys.Poll.register(mut poll, b, BELL, std.sys.Interest.of(.Readable))? }
+        poll
+    }
+    match move made {
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            fail broken()
+        }
+        .Ok(poll) => {
+            if !a.secure { return Conn { wire: .Plain { fd: move fd }, poll, events: [], watched: bell } }
+            encrypt(move fd, move poll, a.bare_host(), terms, bell, deadline)?
+        }
+    }
+}
+
+priv fn seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let r: Option<Vec<u8>> = try std.sys.Random.bytes(32)
+    let .Some(raw) = move r else { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    if raw.len() != 32 { return .None }
+    let _ = std.slice.copy_bytes(mut out, raw)
+    raw.zeroize()
+    .Some(out)
+}
+
+priv fn encrypt(move fd: std.os.Fd, move poll: std.sys.Poller, host: str, terms: Terms, bell: Option<i32>, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let name: Option<tls.ServerName> = try tls.ServerName.parse(host)
+    let random: Option<[u8; 32]> = seed()
+    let (.Some(server_name), .Some(secret)) = (name, random) else {
+        std.sys.Net.close_quiet(move fd)
+        close_poll(mut poll)
+        fail .Encryption { host: host.clone() }
+    }
+    let config: tls.ClientConfig = tls.ClientConfig { server_name, roots: terms.roots.clone(), alpn: terms.offer.clone() }
+    let events: Vec<std.sys.PollEvent> = []
+    let first: tls.io.Handshake = tls.io.Handshake.client_manual(config, move fd, secret, std.sys.Clock.wall())
+    std.mem.volatile_zero(mut secret)
+    loop (hs: tls.io.Handshake = first) {
+        // This closes the socket itself when it fails.
+        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        match move step {
+            .Err(e) => {
+                close_poll(mut poll)
+                fail refusal(e, host)
+            }
+            .Ok(.Open { stream }) => {
+                // Many servers do not say what they speak. One that says something else would misunderstand us.
+                if stream.alpn() is .Some(chosen) && chosen != HTTP {
+                    stream.close()
+                    close_poll(mut poll)
+                    fail .WrongProtocol { host: host.clone() }
+                }
+                break Conn { wire: .Secure { stream }, poll, events, watched: bell }
+            }
+            .Ok(.Waiting { hs: next }) => {
+                let fd_now: i32 = next.borrow_fd().raw_fd()
+                let ready: Result<Ready, Error> = try wait_on(mut poll, mut events, fd_now, next.wants_write(), deadline)
+                if ready is .Ok(.Yes) { continue(next) }
+                next.close()
+                close_poll(mut poll)
+                match ready {
+                    .Ok(.Bell) => fail .Stopped,
+                    .Err(e) => fail e.clone(),
+                    _ => fail .TimedOut { reached: false },
+                }
+            }
+        }
+    }
+}
+
+priv fn refusal(e: tls.Error, host: str) -> Error {
+    match e {
+        .Cert { fault, depth } => .Certificate { host: host.clone(), fault: fault_of(fault, depth) },
+        // The server has none of the protocols that were offered.
+        .Alert { code, .. } if code == tls.Alert.NoApplicationProtocol.code() => .WrongProtocol { host: host.clone() },
+        _ => .Encryption { host: host.clone() },
+    }
+}
+
+/// Waits until the socket is ready, the bell rings or the deadline has passed.
+priv fn wait_on(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, fd: i32, write: bool, deadline: u64) -> Ready needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let want: std.sys.Interest = if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let set: Option<()> = try std.sys.Poll.modify(mut poll, fd, HERE, want)
+    if set is .None { fail broken() }
+    while true {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { return .Late }
+        events.clear()
+        let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))
+        if got is .Err(e) && !e.is_interrupted() { fail broken() }
+        if events.len() == 0 { continue }
+        for e in events { if e.token == BELL { return .Bell } }
+        for e in events {
+            if e.token != HERE { continue }
+            // It has said something, and does not take more. Asking again at once would only use power.
+            if write && !e.writable { std.sys.Clock.sleep(std.time.millis(1)) }
+            return .Yes
+        }
+        return .Stir
+    }
+    .Late
+}
+
+/// Whether the bell or the other descriptor is readable now. A server that never stops talking must
+/// not keep us from hearing them.
+fn Conn.rung(mut c: Conn) -> Option<Ready> needs { std.sys.Poll } fails { Error } {
+    c.events.clear()
+    let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut c.poll, mut c.events, .Some(0))
+    if got is .Err(e) && !e.is_interrupted() { fail broken() }
+    for e in c.events { if e.token == BELL { return .Some(.Bell) } }
+    for e in c.events { if e.token == STIR { return .Some(.Stir) } }
+    .None
+}
+
+fn Conn.fd(c: Conn) -> i32 {
+    match c.wire {
+        .Plain { fd } => fd.borrow().raw_fd(),
+        .Secure { stream } => stream.borrow_fd().raw_fd(),
+    }
+}
+
+fn Conn.pending(c: Conn) -> bool { if c.wire is .Secure { stream } { stream.wants_write() } else { false } }
+
+fn Conn.wait(mut c: Conn, write: bool, deadline: u64) -> Ready needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fd: i32 = c.fd()
+    let both: bool = write || c.pending()
+    wait_on(mut c.poll, mut c.events, fd, both, deadline)?
+}
+
+/// Lets `Conn.wait` also end when `fd` becomes readable.
+fn Conn.watch(mut c: Conn, fd: i32) needs { std.sys.Poll } fails { Error } {
+    let r: Option<()> = try std.sys.Poll.register(mut c.poll, fd, STIR, std.sys.Interest.of(.Readable))
+    if r is .None { fail broken() }
+}
+
+/// One try to read. `.None` when nothing is there yet, 0 when the server has said that this is all.
+/// With encryption a connection that is cut is an error, so a cut answer cannot look complete.
+fn Conn.try_read(mut c: Conn, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    let wire: Wire = move c.wire
+    match move wire {
+        .Plain { fd } => {
+            let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, 65_536)
+            c.wire = .Plain { fd: move fd }
+            tried(r)?
+        }
+        .Secure { stream } => {
+            let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.read(mut into)
+            c.wire = .Secure { stream: next }
+            match flow {
+                .Moved { n } => .Some(n),
+                .Ended => .Some(0),
+                .Blocked => .None,
+                .Failed { .. } => fail broken(),
+            }
+        }
+    }
+}
+
+/// Whether a kept connection can be used: it is open, and nothing came that was not asked for.
+fn Conn.quiet(mut c: Conn) -> bool needs { std.sys.Net } {
+    let early: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: Result<Option<u64>, Error> = try c.try_read(mut early)
+    r is .Ok(.None)
+}
+
+priv fn tried(r: Result<u64, std.sys.IoError>) -> Option<u64> fails { Error } {
+    match r {
+        .Ok(n) => .Some(n),
+        .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { .None } else { fail broken() },
+    }
+}
+
+/// Sends all of it. After the first byte a failure says that the server may have received it.
+fn Conn.write(mut c: Conn, data: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at: u64 = 0
+    while at < data.len() || c.pending() {
+        let end: u64 = std.num.min(at + 16_384, data.len())
+        let r: Result<Option<u64>, Error> = try c.try_write(data[at..end])
+        match r {
+            .Err(_) => fail .Broken { reached: at > 0 },
+            .Ok(.Some(n)) => { at += n }
+            .Ok(.None) => match c.wait(true, deadline)? {
+                .Yes => {}
+                .Late => fail .TimedOut { reached: at > 0 },
+                _ => fail if at > 0 { Error.Broken { reached: true } } else { Error.Stopped },
+            },
+        }
+    }
+}
+
+fn Conn.try_write(mut c: Conn, data: [u8]) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    let wire: Wire = move c.wire
+    match move wire {
+        .Plain { fd } => {
+            let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(fd, data, b"")
+            c.wire = .Plain { fd: move fd }
+            tried(r)?
+        }
+        .Secure { stream } => {
+            if data.len() == 0 {
+                let f: tls.io.Flush = stream.flush()
+                c.wire = .Secure { stream }
+                return match f { .Done => .Some(0), .Pending => .None, .Failed { .. } => fail broken() }
+            }
+            let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.write(data)
+            c.wire = .Secure { stream: next }
+            match flow {
+                .Moved { n } => .Some(n),
+                .Blocked => .None,
+                _ => fail broken(),
+            }
+        }
+    }
+}
+
+fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { wire, poll, .. } = move c
+    close_poll(mut poll)
+    match move wire {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        .Secure { stream } => { let _ = stream.shutdown_write().close() }
+    }
+}
+
+/// Waits for the descriptors in `poll`, without a connection.
+priv fn watch_only(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, deadline: u64) -> Ready needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { return .Late }
+        events.clear()
+        let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))
+        if got is .Err(e) && !e.is_interrupted() { fail broken() }
+        for e in events { if e.token == BELL { return .Bell } }
+        if events.len() > 0 { return .Stir }
+    }
+    .Late
+}

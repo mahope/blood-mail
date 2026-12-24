@@ -1,0 +1,197 @@
+namespace store
+
+// Every change to the format is a new step at the end, and ends with a semicolon. A step that has been released is never edited.
+
+/// A message id is `seconds received << 20 | number`, so ids sort by date. Every list and every
+/// search result is "newest first", and gets that from the key without sorting.
+/// `placed` is a plain table with an index, not `WITHOUT ROWID`: this engine reads a whole folder for
+/// `ORDER BY message DESC LIMIT 50` in the latter, and 50 entries in the former.
+priv const STEP_1: str = """
+    CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, address TEXT NOT NULL);
+    CREATE TABLE folders(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, total INTEGER NOT NULL, unread INTEGER NOT NULL);
+    CREATE UNIQUE INDEX folders_name ON folders(account, name);
+    CREATE TABLE messages(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, thread INTEGER NOT NULL, date INTEGER NOT NULL, zone INTEGER NOT NULL, seen INTEGER NOT NULL, flagged INTEGER NOT NULL, files INTEGER NOT NULL, size INTEGER NOT NULL, hash INTEGER NOT NULL, sender TEXT NOT NULL, address TEXT NOT NULL, subject TEXT NOT NULL, preview TEXT NOT NULL);
+    CREATE INDEX messages_thread ON messages(thread);
+    CREATE INDEX messages_seen ON messages(seen);
+    CREATE INDEX messages_hash ON messages(hash);
+    CREATE TABLE raw(id INTEGER PRIMARY KEY, data BLOB NOT NULL);
+    CREATE TABLE placed(id INTEGER PRIMARY KEY, folder INTEGER NOT NULL, message INTEGER NOT NULL);
+    CREATE UNIQUE INDEX placed_folder ON placed(folder, message);
+    CREATE INDEX placed_message ON placed(message);
+    CREATE TABLE labels(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, name TEXT NOT NULL);
+    CREATE UNIQUE INDEX labels_name ON labels(account, name);
+    CREATE TABLE labelled(id INTEGER PRIMARY KEY, label INTEGER NOT NULL, message INTEGER NOT NULL);
+    CREATE UNIQUE INDEX labelled_label ON labelled(label, message);
+    CREATE INDEX labelled_message ON labelled(message);
+    CREATE TABLE thread_links(account INTEGER NOT NULL, message_id TEXT NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY(account, message_id)) WITHOUT ROWID;
+    CREATE INDEX thread_links_thread ON thread_links(thread);
+    CREATE TABLE undos(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, done INTEGER NOT NULL);
+    CREATE TABLE undo_items(undo INTEGER NOT NULL, message INTEGER NOT NULL, before TEXT NOT NULL, after TEXT NOT NULL, PRIMARY KEY(undo, message)) WITHOUT ROWID;
+    CREATE TABLE changes(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, message INTEGER NOT NULL, undo INTEGER NOT NULL, wanted TEXT NOT NULL, state TEXT NOT NULL);
+    CREATE INDEX changes_state ON changes(state);
+    CREATE INDEX changes_undo ON changes(undo);
+    CREATE TABLE audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, account INTEGER NOT NULL, outcome TEXT NOT NULL);
+    CREATE VIRTUAL TABLE words USING fts5(subject, sender, recipients, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
+    CREATE VIRTUAL TABLE marks USING fts5(mark, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
+    """
+
+/// What the server knows. `held` has the server's own state of each message, and `messages` has that
+/// state with the waiting changes on top. `wanted` is what is still to be fetched, in that order.
+/// `was` is the state before a change, so a change can be sent as what is different. `rest` is what the
+/// server says about a message and we do not show. `gone_folders` has numbers that are not used again.
+priv const STEP_2: str = """
+    CREATE TABLE servers(account INTEGER PRIMARY KEY, url TEXT NOT NULL, user TEXT NOT NULL, remote TEXT NOT NULL, read_only INTEGER NOT NULL, state TEXT NOT NULL, listed INTEGER NOT NULL, last TEXT NOT NULL, round INTEGER NOT NULL, synced INTEGER NOT NULL, problem TEXT NOT NULL, asked INTEGER NOT NULL);
+    CREATE TABLE folder_links(folder INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL);
+    CREATE TABLE held(message INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL, round INTEGER NOT NULL, base TEXT NOT NULL, rest TEXT NOT NULL);
+    CREATE TABLE gone_folders(id INTEGER PRIMARY KEY);
+    CREATE UNIQUE INDEX held_remote ON held(account, remote);
+    CREATE TABLE wanted(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL);
+    CREATE UNIQUE INDEX wanted_remote ON wanted(account, remote);
+    CREATE TABLE skipped(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL, why TEXT NOT NULL);
+    CREATE UNIQUE INDEX skipped_remote ON skipped(account, remote);
+    CREATE TABLE notices(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, account INTEGER NOT NULL, message INTEGER NOT NULL, action TEXT NOT NULL, why TEXT NOT NULL);
+    ALTER TABLE changes ADD COLUMN was TEXT NOT NULL DEFAULT '';
+    ALTER TABLE changes ADD COLUMN base TEXT NOT NULL DEFAULT '';
+    ALTER TABLE changes ADD COLUMN touched INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX changes_message ON changes(message);
+    """
+
+/// Messages that the server is asked about once more, because its first answer can have been old.
+/// `servers.news` counts how often its news was read, and `held.read` is that number when a message was read.
+priv const STEP_3: str = """
+    CREATE TABLE looks(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL);
+    CREATE UNIQUE INDEX looks_remote ON looks(account, remote);
+    ALTER TABLE servers ADD COLUMN news INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE held ADD COLUMN read INTEGER NOT NULL DEFAULT 1;
+    """
+
+/// How many messages an account has here and still wants. Counting them each time somebody asks how an account is
+/// took a quarter of a second with 100,000 messages, and the app asks after every change.
+priv const STEP_4: str = """
+    CREATE TABLE tallies(account INTEGER PRIMARY KEY, messages INTEGER NOT NULL, wanted INTEGER NOT NULL);
+    INSERT INTO tallies(account, messages, wanted) SELECT a.id, (SELECT count(*) FROM messages m WHERE m.account = a.id), (SELECT count(*) FROM wanted w WHERE w.account = a.id) FROM accounts a;
+    """
+
+/// Mail that is being written. `about` is the message it answers, or 0. `gone` ones can still be put back.
+/// `draft_undos` has the draft as it was before a change. `was` and `version` are its version before and after.
+priv const STEP_5: str = """
+    CREATE TABLE drafts(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, kind TEXT NOT NULL, about INTEGER NOT NULL, recipients TEXT NOT NULL, copies TEXT NOT NULL, hidden TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, quote INTEGER NOT NULL, gone INTEGER NOT NULL, version INTEGER NOT NULL, changed INTEGER NOT NULL, actor TEXT NOT NULL);
+    CREATE INDEX drafts_about ON drafts(about);
+    CREATE TABLE draft_undos(undo INTEGER PRIMARY KEY, draft INTEGER NOT NULL, was INTEGER NOT NULL, version INTEGER NOT NULL, account INTEGER NOT NULL, kind TEXT NOT NULL, about INTEGER NOT NULL, recipients TEXT NOT NULL, copies TEXT NOT NULL, hidden TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, quote INTEGER NOT NULL, gone INTEGER NOT NULL, actor TEXT NOT NULL);
+    CREATE TABLE draft_count(id INTEGER PRIMARY KEY, last INTEGER NOT NULL);
+    INSERT INTO draft_count(id, last) VALUES(1, 0);
+    CREATE INDEX draft_undos_draft ON draft_undos(draft);
+    CREATE INDEX draft_undos_about ON draft_undos(about);
+    """
+
+/// Mail that is on its way out, see `posts.blood`. `recipients` has one address on each line, also those that the
+/// message does not name. `draft` and `undo` are 0 when nobody waits for it any more. `identities` are the addresses
+/// that the server lets an account send from.
+priv const STEP_6: str = """
+    CREATE TABLE posts(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, draft INTEGER NOT NULL, undo INTEGER NOT NULL, stage TEXT NOT NULL, due INTEGER NOT NULL, message_id TEXT NOT NULL, sender TEXT NOT NULL, recipients TEXT NOT NULL, raw BLOB NOT NULL, remote TEXT NOT NULL, lost INTEGER NOT NULL, tries INTEGER NOT NULL, asks INTEGER NOT NULL, rests INTEGER NOT NULL, rounds INTEGER NOT NULL);
+    CREATE INDEX posts_account ON posts(account);
+    CREATE INDEX posts_undo ON posts(undo);
+    CREATE TABLE identities(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL);
+    ALTER TABLE servers ADD COLUMN sends INTEGER NOT NULL DEFAULT 0;
+    """
+
+/// Who there is to write to, see `people.blood`. `find` has the words of the name and the address, each after a space.
+/// `fill_people` puts those in it that an older store has mail from and to.
+priv const STEP_7: str = """
+    CREATE TABLE people(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, address TEXT NOT NULL, name TEXT NOT NULL, find TEXT NOT NULL, wrote INTEGER NOT NULL, got INTEGER NOT NULL);
+    CREATE UNIQUE INDEX people_address ON people(account, address);
+    """
+
+/// The step that makes the table `people`.
+priv const PEOPLE_STEP: u64 = 7
+
+/// Messages that are not where they were, see `lost.blood`. `print` is what a message is recognised by, and is empty when its
+/// server has ids that last. `copies` are those the server has made for a move that is not done.
+priv const STEP_8: str = """
+    ALTER TABLE held ADD COLUMN print TEXT NOT NULL DEFAULT '';
+    ALTER TABLE wanted ADD COLUMN print TEXT NOT NULL DEFAULT '';
+    ALTER TABLE wanted ADD COLUMN folder TEXT NOT NULL DEFAULT '';
+    CREATE TABLE lost(message INTEGER PRIMARY KEY, account INTEGER NOT NULL);
+    CREATE TABLE copies(message INTEGER PRIMARY KEY, account INTEGER NOT NULL, remote TEXT NOT NULL, folder TEXT NOT NULL);
+    """
+
+priv fn steps() -> Vec<str> { [STEP_1.clone(), STEP_2.clone(), STEP_3.clone(), STEP_4.clone(), STEP_5.clone(), STEP_6.clone(), STEP_7.clone(), STEP_8.clone()] }
+
+priv fn version(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    // `query` takes only SELECT.
+    let r: Result<bsqlite.RowSet, bsqlite.Error> = try s.db.returning("PRAGMA user_version")
+    match move r {
+        .Ok(got) => int(got, 0, 0),
+        .Err(e) => fail from_engine(e),
+    }
+}
+
+/// Brings the file to the newest format, one step at a time. A step that fails changes nothing.
+priv fn migrate(mut s: Store, list: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let have: i64 = version(mut s)?
+    if have < 0 || have > list.len().to_i64() { fail .Newer { version: have } }
+    for i in have.to_u64()..list.len() {
+        begin(mut s)?
+        let r: Result<(), Error> = try {
+            script(mut s, "${list[i]}\nPRAGMA user_version = ${i + 1};")?
+            if i + 1 == PEOPLE_STEP { fill_people(mut s)? }
+        }
+        finish(mut s, r)?
+    }
+}
+
+/// Opens the store at `path`, and makes it when it is not there. Fails with `Busy` when another
+/// program has it open.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { Error } {
+    // "Trusted" skips a check of every page. The file is this program's own, and a transaction cut
+    // short is still rolled back.
+    let lock: std.os.Fd = take_lock(path)?
+    opened(move lock, try bsqlite.Database.open_rw_trusted(path), steps())?
+}
+
+/// Opens the store after checking every page. This reads the whole file.
+pub fn Store.open_checked(path: str) -> Store needs { std.sys.Fs } fails { Error } {
+    let lock: std.os.Fd = take_lock(path)?
+    opened(move lock, try bsqlite.Database.open_rw(path), steps())?
+}
+
+/// The engine can fail every later write in a program when a second one opens the same file
+/// (anomalyco/blood#655), so the second one must never get that far. The lock is on a file beside
+/// the store. The system lets go of it when the program ends, however it ends.
+priv fn take_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    let file: std.path.OsPath = std.path.OsPath.from_str("$path.lock")
+    let made: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(file, .ReadWriteCreateNoFollow, 0o600)
+    match move made {
+        .Err(_) => fail .Database { why: "cannot make the file $path.lock" },
+        .Ok(fd) => {
+            let r: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+            if r is .Ok(_) { return move fd }
+            std.sys.Fs.close(move fd) ?? ()
+            fail .Busy
+        }
+    }
+}
+
+priv fn opened(move lock: std.os.Fd, move r: Result<bsqlite.Database, bsqlite.Error>, list: Vec<str>) -> Store needs { std.sys.Fs } fails { Error } {
+    match move r {
+        .Err(e) => {
+            std.sys.Fs.close(move lock) ?? ()
+            fail from_engine(e)
+        }
+        .Ok(db) => prepare(Store { db: move db, lock: move lock }, list)?,
+    }
+}
+
+priv fn prepare(move s: Store, list: Vec<str>) -> Store needs { std.sys.Fs } fails { Error } {
+    let r: Result<(), Error> = try set_up(mut s, list)
+    if r is .Err(e) {
+        s.close()
+        fail e.clone()
+    }
+    s
+}
+
+priv fn set_up(mut s: Store, list: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    script(mut s, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-32768;")?
+    migrate(mut s, list)?
+}

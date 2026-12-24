@@ -1,0 +1,113 @@
+namespace terminal
+
+priv const NOW: i64 = 1_800_000_000
+
+/// Where the tests have their files. The waits are short, because some of them wait for a server that is wrong.
+priv fn places() -> Places { Places { store: "/mail.db", key: "/config/key", pace: sync.Pace { retry_ms: 5, longest_ms: 50, look_ms: 5 } } }
+
+priv fn say(args: Vec<str>) -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix } {
+    let r: Result<Options, cli.Usage> = try cli.parse<Options>(args.clone())
+    match move r {
+        .Err(_) => "usage",
+        .Ok(o) => {
+            let a: Result<Said, actions.Refusal> = try answer(o, places(), NOW)
+            match move a {
+                .Ok(t) => t.text.clone(),
+                .Err(e) => "refused: ${e.text()}",
+            }
+        }
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+/// The first number after `key` in some JSON.
+priv fn number(json: str, key: str) -> str {
+    let start: Option<u64> = try json.find("\"$key\":")
+    let .Some(at) = start else { return "" }
+    let from: u64 = at + key.len() + 3
+    let end: u64 = from
+    while end < json.len() && json.byte(end) >= '0' && json.byte(end) <= '9' { end += 1 }
+    json[from..end].clone()
+}
+
+test "import, look, change and undo from the command line" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/in/deeper")?
+        put("/in/a.eml", "From: Søren <s@example.test>\nSubject: Møde\nMessage-ID: <a@example.test>\nDate: Tue, 1 Dec 2026 10:00:00 +0100\n\nVi ses kl. 10.\n")?
+        put("/in/deeper/b.EML", "From: s@example.test\nSubject: Re: Møde\nIn-Reply-To: <a@example.test>\nDate: Wed, 2 Dec 2026 10:00:00 +0100\n\nJa tak.\n")?
+        put("/in/notes.txt", "not mail")?
+        assert say(["import", "/in", "--unread"]) == "added 2\n"
+        assert say(["import", "/in/a.eml"]) == "added 0, already there 1\n"
+        put("/big.eml", "x".repeat(core.MAX_MESSAGE + 1))?
+        assert say(["import", "/big.eml"]) == "added 0, too large 1\n"
+        assert say(["import", "/nowhere"]) == "refused: /nowhere was not found"
+        let list: str = say(["list", "--json"])
+        assert number(list, "count") == "2"
+        let newest: str = number(list, "message")
+        assert say(["read", newest.clone()]).contains("Ja tak.")
+        assert say(["search", "møde", "from:søren"]).ends_with("1 message found\n")
+        let md: str = say(["markdown", "--thread", number(list, "thread")])
+        assert md.contains("Vi ses kl. 10") && md.contains("Ja tak")
+        assert say(["markdown", newest.clone()]).contains("Ja tak")
+        assert say(["markdown"]) == "refused: give either a message or --thread"
+        assert say(["archive", newest.clone()]) == "changed. Undo with: mail undo 1\n"
+        assert say(["list"]).contains("Møde")
+        assert say(["undo"]) == "put 1 message back\n"
+        assert say(["undo"]) == "refused: a change to undo was not found"
+        assert say(["reply", newest.clone(), "--body", "Fint"]) == "draft 1 is saved. Undo with: mail undo 2\n"
+        assert say(["draft", "1"]) == "To: s@example.test\nSubject: Re: Møde\n\nFint\n\nOn 2026-12-02 10:00 +0100, s@example.test wrote:\n> Ja tak.\n"
+        assert say(["write", "1", "--cc", "bo@example.test"]) == "draft 1 is saved. Undo with: mail undo 3\n"
+        assert say(["write", "1", "--version", "1", "--cc", ""]).starts_with("refused: draft 1 was changed")
+        assert say(["drafts"]).contains("s@example.test") && say(["draft", "1"]).contains("Cc: bo@example.test\n")
+        assert say(["delete-draft", "1"]) == "draft 1 is deleted. Undo with: mail undo 4\n" && say(["drafts"]) == ""
+        assert say(["undo"]) == "put draft 1 back\n"
+        assert say(["write", "--to", "x@example.test"]) == "refused: say which account the draft is sent from"
+        assert say(["forward", newest.clone(), "--to", "x@example.test"]).starts_with("draft 2 is saved")
+        assert say(["nonsense"]) == "usage"
+        assert say(["actions"]).contains("archive  (sort, can be undone)")
+    } }
+}
+
+test "a notice is shown with its number, and is gone when it is dismissed" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        put("/x.eml", "From: x@example.test\nSubject: Hi\n\nhi\n")?
+        assert say(["import", "/x.eml"]) == "added 1\n"
+        let id: str = number(say(["list", "--json"]), "message")
+        assert say(["reply", id, "--body", "Yes"]).starts_with("draft 1 is saved")
+        let s: store.Store = store.Store.open("/mail.db")?
+        let told: Result<(), store.Error> = try s.not_sendable(1, "no such person", 1_700_000_000)
+        s.close()
+        told?
+        let shown: str = say(["status"])
+        assert shown.contains("1  2023-11-14") && shown.contains(": no such person\nTake one away with: mail dismiss 1\n")
+        assert say(["dismiss", "1"]) == "the notice is gone\n" && !say(["status"]).contains("no such person")
+        assert say(["dismiss", "1"]).starts_with("refused")
+    } }
+}
+
+test "a message cannot drive the terminal, and an attachment replaces nothing" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        put("/x.eml", "From: =?utf-8?Q?=1B[31mred?= <x@example.test>\nSubject: =?utf-8?Q?a=1B]0;title=07=0Ab?=\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nhi \u{1b}[2J there\n--b\nContent-Disposition: attachment; filename=\"/mail.db\"\n\nnew\n--b--\n")?
+        assert say(["import", "/x.eml"]) == "added 1\n"
+        let id: str = number(say(["list", "--json"]), "message")
+        put("/y.eml", "From: y@example.test\nContent-Type: text/html\n\n<p>red &#27;[31m &#x9b;2J <pre>a \u{1b}]0;t\u{7} b</pre>\n")?
+        assert say(["import", "/y.eml"]) == "added 1\n"
+        let html: str = number(say(["search", "red", "from:y", "--json"]), "message")
+        for out in [
+            say(["list"]), say(["read", id.clone()]), say(["markdown", id.clone()]), say(["search", "hi"]), say(["read", html.clone()]), say(["markdown", html.clone()]),
+        ] {
+            assert !out.starts_with("refused") && out != "usage"
+            for c in out.chars() {
+                let u: u32 = c
+                assert u == 10 || (u >= 32 && !(u >= 127 && u < 160))
+            }
+        }
+        put("/keep.txt", "old")?
+        assert say(["attachment", id.clone(), "1", "--out", "/keep.txt"]).starts_with("refused:")
+        assert std.sys.Fs.read_text("/keep.txt")? == "old"
+        assert say(["attachment", id.clone(), "1", "--out", "/new.txt"]) == "saved /new.txt\n"
+        assert std.sys.Fs.read_text("/new.txt")? == "new"
+        assert !say(["attachment", id.clone(), "1", "--out", "/mail.db"]).starts_with("saved")
+    } }
+}

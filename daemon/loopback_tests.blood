@@ -1,0 +1,343 @@
+namespace daemon
+
+priv fn some_secret(port: u16) -> Secret { Secret { port, key: array("0123456789abcdef0123456789abcdef") } }
+
+test "a proof is a keyed hash, and is another one for every difference" {
+    // Test case 2 of RFC 4231, because this hash is what the port relies on.
+    assert std.enc.hex_32(std.crypto.hmac_sha256("Jefe", "what do ya want for nothing?")) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    let s: Secret = some_secret(4000)
+    let (a, b): (Vec<u8>, Vec<u8>) = (std.bytes.of_str("a".repeat(32)), std.bytes.of_str("b".repeat(32)))
+    let other: Secret = s
+    other.key[31] = 0
+    let all: Vec<str> = [
+        std.enc.hex_32(proof(s, .Client, a, b)), std.enc.hex_32(proof(s, .Daemon, a, b)), std.enc.hex_32(proof(s, .Client, b, a)), std.enc.hex_32(proof(some_secret(4001), .Client, a, b)),
+        std.enc.hex_32(proof(other, .Client, a, b)),
+    ]
+    for i in 0..all.len() { for j in 0..i { assert all[i] != all[j] } }
+}
+
+test "the file with the port is read as it was written, and nothing else is" {
+    let key: str = "ab".repeat(32)
+    assert secret_in("4000 $key\n") is .Some(s) && s.port == 4000 && s.key[0] == 0xab && s.key[31] == 0xab
+    for bad in ["", "4000", "4000 abcd", "0 $key", "65536 $key", "-1 $key", "x $key", "4000 $key more", "4000 ${key}ab", "4000 ${"zz".repeat(32)}"] { assert secret_in(bad) is .None }
+}
+
+/// Connects to the daemon of this folder as anyone on this computer can.
+priv fn stranger(s: Secret) -> std.os.Fd needs { std.sys.Net } { std.os.from_raw(dial_port(s) ?? -1) }
+
+/// Says hello, and gives the number of the daemon and its proof.
+priv fn knock(fd: std.os.Fd, mine: [u8]) -> Vec<u8> needs { std.sys.Net } {
+    std.sys.Net.send(fd, HELLO) ?? ()
+    std.sys.Net.send(fd, mine) ?? ()
+    bytes_from(fd, 2 * NUMBER)
+}
+
+/// Sends the last word, with a request after it, and gives everything that comes back.
+priv fn insist(move fd: std.os.Fd, last: [u8]) -> str needs { std.sys.Net } {
+    std.sys.Net.send(fd, last) ?? ()
+    std.sys.Net.send(fd, "{\"protocol\":1}\n{\"id\":1,\"do\":\"import\",\"with\":{\"account\":\"evil\",\"address\":\"\",\"files\":[],\"seen\":false}}\n") ?? ()
+    let got: Vec<u8> = bytes_from(fd, 100_000)
+    std.sys.Net.close_quiet(move fd)
+    std.text.from_utf8_lossy(got)
+}
+
+test "only someone who proves to know the key is answered at the port" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, .Loopback, 0, { mut c, w, _, _ =>
+                try {
+                    let path: str = "${w.dir}/mail.db"
+                    let s: Secret = read_secret(path)? ?? some_secret(1)
+                    let mode: Option<std.sys.Stat> = try std.sys.Fs.stat(port_path(path))
+                    let mine: Vec<u8> = std.bytes.of_str("m".repeat(32))
+                    // The right proof, to see that the tests below are refused for the right reason.
+                    let a: std.os.Fd = stranger(s)
+                    let first: Vec<u8> = knock(a, mine)
+                    let honest: bool = first.len() == 64 && std.crypto.ct_eq(first[32..], proof(s, .Daemon, mine, first[0..32]))
+                    let good: [u8; 32] = proof(s, .Client, mine, first[0..32])
+                    std.sys.Net.send(a, good) ?? ()
+                    std.sys.Net.send(a, "{\"protocol\":1}\n") ?? ()
+                    let hello: bool = bytes_from(a, 15).len() == 15
+                    std.sys.Net.close_quiet(move a)
+                    // One that is made up, the one that was good a moment ago, the daemon's own, and one that is short.
+                    let b: std.os.Fd = stranger(s)
+                    let _ = knock(b, mine)
+                    let wrong: str = insist(move b, "w".repeat(32))
+                    let d: std.os.Fd = stranger(s)
+                    let second: Vec<u8> = knock(d, mine)
+                    let reused: str = insist(move d, good)
+                    let e: std.os.Fd = stranger(s)
+                    let third: Vec<u8> = knock(e, mine)
+                    let echoed: str = insist(move e, third[32..])
+                    // Someone who knows the key, but speaks as the other end.
+                    let f: std.os.Fd = stranger(s)
+                    let fourth: Vec<u8> = knock(f, mine)
+                    let turned: str = insist(move f, proof(s, .Daemon, mine, fourth[0..32]))
+                    // What a page in a browser could send, and a client that does not prove anything.
+                    let said: str = ""
+                    for x in ["GET / HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 20\r\n\r\n", "", "\u{0}daemon\u{2}", "$HELLO${"x".repeat(33)}"] { said.push(insist(stranger(s), x)) }
+                    // As long as a greeting, and cut off for how it begins. It does not get a number either.
+                    let g: std.os.Fd = stranger(s)
+                    std.sys.Net.send(g, "HEAD / HTTP/1.1\r\nHost: 127.0.0.1:40000\r\n") ?? ()
+                    let page: Vec<u8> = bytes_from(g, 1)
+                    std.sys.Net.close_quiet(move g)
+                    let accounts: str = c.run(.ListAccounts)?.json()
+                    honest && hello && first[0..32] != second[0..32] && wrong == "" && reused == "" && echoed == "" && turned == "" && said == "" && page.len() == 0
+                        && accounts == "{\"accounts\":[]}" && (mode is .Some(m) && m.mode & 0o777 == 0o600)
+                }
+        })?
+        // Nothing is left behind.
+        assert !std.sys.Fs.exists(port_path("$dir/mail.db"))?
+    }
+}
+
+test "every daemon makes a new key, also when the file of the one before it is still there" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        let keys: Vec<str> = []
+        for n in 0..3 {
+            // Each daemon leaves a copy of its file, because it takes away the file itself when it stops.
+            assert with_daemon(dir, .Loopback, 0, { mut c, w, _, _ =>
+                try {
+                    let file: str = port_path("${w.dir}/mail.db")
+                    std.sys.Fs.write("${w.dir}/copy", std.sys.Fs.read(file) ?? fail lost()) ?? fail lost()
+                    c.run(.ListAccounts)? is .Accounts(_)
+                }
+            })?
+            let was: Vec<u8> = std.sys.Fs.read("$dir/copy")?
+            let .Some(s) = secret_in(std.text.from_utf8_lossy(was)) else {
+                assert false
+                return
+            }
+            keys.push(std.enc.hex_32(s.key))
+            // As a daemon that was killed leaves it.
+            if n == 1 { vault.write_private(port_path(path), was)? }
+        }
+        assert keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]
+    }
+}
+
+test "strangers who say nothing do not keep anyone out, and are cut off" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // It is about seconds, and a busy machine can lose a few. Three times in a row is not bad luck.
+        let well: bool = false
+        for _ in 0..3 { if !well { well = with_daemon(dir, .Loopback, 0, { mut c, w, _, _ =>
+                try {
+                    let s: Secret = read_secret("${w.dir}/mail.db")? ?? some_secret(1)
+                    let start: u64 = std.sys.Clock.now()
+                    let old: i32 = dial_port(s) ?? -1
+                    let all: Vec<i32> = [old]
+                    for _ in 0..200 { if dial_port(s) is .Some(fd) { all.push(fd) } }
+                    // Someone new comes in, and those who are in stay.
+                    let fresh: Line = Line { fd: dial_port(s) ?? -1, secret: .Some(s) }
+                    let let_in: bool = is_answered(fresh) is .Ok(true)
+                    let stays: bool = c.run(.ListAccounts)? is .Accounts(_)
+                    // The first one had to make room, long before the daemon lost patience.
+                    let oldest: std.os.Fd = std.os.from_raw(old)
+                    let made_room: bool = bytes_from(oldest, 1).len() == 0
+                    let _ = std.os.into_raw(move oldest)
+                    let quick: bool = std.sys.Clock.now() - start < 10_000_000_000
+                    // The last one waited for the daemon to lose patience.
+                    let last: std.os.Fd = std.os.from_raw(all[all.len() - 1])
+                    let nothing: bool = bytes_from(last, 1).len() == 0
+                    let took: u64 = std.sys.Clock.now() - start
+                    let _ = std.os.into_raw(move last)
+                    for fd in all { cut(fd) }
+                    all.len() == 201 && let_in && stays && made_room && quick && nothing && took > 5_000_000_000 && took < 40_000_000_000
+                }
+        })? } }
+        assert well
+    }
+}
+
+/// What someone does who has taken the port of a daemon that is gone.
+@derive(Copy)
+priv enum Trick { Echo, MadeUp, Close, Silent }
+
+/// Takes one client, and gives everything that it said.
+priv fn false_server(raw: i32, trick: Trick) -> Vec<u8> needs { std.sys.Net } {
+    let listener: std.os.Fd = std.os.from_raw(raw)
+    let r: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let _ = std.os.into_raw(move listener)
+    let .Some(fd) = move r else { return [] }
+    let got: Vec<u8> = bytes_from(fd, KNOCK)
+    match trick {
+        .Echo => {
+            std.sys.Net.send(fd, got[8..]) ?? ()
+            std.sys.Net.send(fd, got[8..]) ?? ()
+        }
+        .MadeUp => std.sys.Net.send(fd, "z".repeat(64)) ?? (),
+        .Close => { std.sys.Net.shutdown_write(fd) ?? () }
+        .Silent => {}
+    }
+    let more: Vec<u8> = bytes_from(fd, 100_000)
+    std.sys.Net.close_quiet(move fd)
+    for x in more { got.push(x) }
+    got
+}
+
+test "someone who has taken the port of a daemon that is gone learns nothing, and is not believed" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        vault.private_folder(socket_folder(path))?
+        for trick in [Trick.Echo, .MadeUp, .Close, .Silent] {
+            let (listener, s) = open_port(path)?
+            std.sys.Net.set_nonblocking(listener, false) ?? ()
+            let raw: i32 = std.os.into_raw(move listener)
+            let found: Option<bool> = .None
+            let heard: Vec<u8> = []
+            let start: u64 = std.sys.Clock.now()
+            scope {
+                let t: std.tasks.Task<Vec<u8>, std.tasks.NoError> = fork { false_server(raw, trick) }
+                found = try is_there(path)
+                heard = std.tasks.Task.join_ok(move t)
+            }
+            cut(raw)
+            // Nor does it keep anyone waiting.
+            assert std.sys.Clock.now() - start < 8_000_000_000
+            // The greeting and a random number, and not a byte more.
+            assert found == .Some(false) && heard.len() == KNOCK && !std.text.from_utf8_lossy(heard).contains(std.enc.hex_32(s.key)[0..16]) && !holds(heard, s.key)
+        }
+        // The file is still there, with a port where nobody is. A new daemon is not disturbed by it.
+        assert std.sys.Fs.exists(port_path(path))? && dial(path)? is .None
+        assert with_daemon(dir, .Loopback, 0, { mut c, _, _, _ => try { c.run(.ListAccounts)? is .Accounts(_) } })?
+    }
+}
+
+priv fn is_there(path: str) -> bool needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let .Some(c) = Client.connect(path)? else { return false }
+    c.close()
+    true
+}
+
+priv fn holds(all: [u8], part: [u8]) -> bool {
+    if all.len() < part.len() { return false }
+    for i in 0..all.len() - part.len() + 1 { if all[i..i + part.len()] == part { return true } }
+    false
+}
+
+test "a daemon on a socket takes away what one on a port left, and the other way round" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        vault.private_folder(socket_folder(path))?
+        for by in BOTH {
+            if by is .Socket {
+                let (l, _) = open_port(path)?
+                std.sys.Net.close_quiet(move l)
+            } else { cut(std.os.into_raw(std.sys.Unix.listen(socket_path(path), 1)?)) }
+            assert with_daemon(dir, by, 0, { mut c, _, _, _ =>
+                try {
+                    let there: (bool, bool) = (std.sys.Fs.exists(port_path(path)) ?? false, std.sys.Fs.exists(socket_path(path)) ?? false)
+                    c.run(.ListAccounts)? is .Accounts(_) && there == (by is .Loopback, by is .Socket)
+                }
+            })?
+        }
+        // Others must not be able to read the key.
+        let (l, _) = open_port(path)?
+        std.sys.Net.close_quiet(move l)
+        let was: Vec<u8> = std.sys.Fs.read(port_path(path))?.view_of().to_vec()
+        std.sys.Fs.remove(port_path(path))?
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(port_path(path)), .CreateNew, 0o644)?
+        std.sys.Fs.write_all(fd, was) ?? ()
+        std.sys.Fs.close(move fd)?
+        let r: Result<Option<Secret>, actions.Refusal> = try read_secret(path)
+        assert r is .Err(e) && e.text().contains("other users")
+        // A client says what to do about it, and a new daemon does that.
+        let met: Result<Option<Line>, actions.Refusal> = try dial(path)
+        assert met is .Err(e) && e.text().contains("other users") && e.text().contains("start it again")
+        assert with_daemon(dir, .Loopback, 0, { mut c, _, _, _ => try { c.run(.ListAccounts)? is .Accounts(_) } })?
+    }
+}
+
+/// From when there is a file at `path`, others can read it, whatever the program asked for.
+priv layer Leaky(move path: str): own.Guard needs { own.Guard, std.sys.Fs } {
+    fn no_dumps() -> i32 { own.Guard.no_dumps() }
+    fn has_no_dumps() -> i32 { own.Guard.has_no_dumps() }
+    fn make(path: [u8], folder: i32) -> i32 { own.Guard.make(path, folder) }
+    fn close(path: [u8], folder: i32) -> i32 { own.Guard.close(path, folder) }
+    fn check(path: [u8], folder: i32) -> i32 { own.Guard.check(path, folder) }
+    fn check_handle(handle: u64) -> i32 {
+        if std.sys.Fs.exists(path) ?? false { 0 } else { own.Guard.check_handle(handle) }
+    }
+}
+
+test "a daemon does not start when others can read its key" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        let config: Config = World { dir: dir.clone(), url: "http://127.0.0.1:1" }.config()
+        config.transport = .Loopback
+        // One that does start ends at once.
+        let (stop_far, stop): (i32, i32) = wire(.Loopback) ?? fail failed("no pair")
+        config.stop = .Some(stop)
+        poke(stop_far)
+        let r: Result<Daemon, actions.Refusal> = provide { own.Guard = Leaky(port_path(path)) } { try Daemon.open(config) }
+        let why: str = match move r {
+            .Err(e) => e.text(),
+            .Ok(d) => {
+                let _ = try d.run()
+                ""
+            }
+        }
+        cut(stop)
+        cut(stop_far)
+        // It says which file, and does not leave the key there.
+        assert why.contains("other users can read ${port_path(path)}") && !std.sys.Fs.exists(port_path(path))?
+        // The files of the store are for this user only, and it is not kept open.
+        for end in ["", ".lock", "-wal", "-shm"] { assert std.sys.Fs.stat("$path$end")?.mode & 0o777 == 0o600 }
+        assert with_daemon(dir, .Loopback, 0, { mut c, _, _, _ => try { c.run(.ListAccounts)? is .Accounts(_) } })?
+    }
+}
+
+test "a pair through this computer is one connection, also when strangers come first" {
+    provide { std.sys.Host } {
+        let (a, b): (i32, i32) = loopback_pair() ?? (0, 0)
+        assert a > 0 && b > 0
+        poke(a)
+        poke(b)
+        let (there, back): (Vec<u8>, Vec<u8>) = (wait_for_some(b), wait_for_some(a))
+        cut(a)
+        cut(b)
+        assert there == [33u8] && back == [33u8]
+        let made: Option<(i32, u16)> = try {
+            let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            std.sys.Net.set_nonblocking(l, true) ?? ()
+            let port: u16 = std.sys.Net.local_port(l) ?? 0
+            (std.os.into_raw(move l), port)
+        }
+        let (raw, port) = made ?? (0, 0)
+        // One is silent, and one guesses.
+        let all: Vec<i32> = [dial_port(some_secret(port)) ?? 0 for _ in 0..3]
+        let guess: std.os.Fd = std.os.from_raw(all[1])
+        std.sys.Net.send(guess, "g".repeat(32)) ?? ()
+        let _ = std.os.into_raw(move guess)
+        let l: std.os.Fd = std.os.from_raw(raw)
+        let far: i32 = far_end(l, all[2]) ?? 0
+        std.sys.Net.close_quiet(move l)
+        poke(all[2])
+        let got: Vec<u8> = wait_for_some(far)
+        for fd in all { cut(fd) }
+        cut(far)
+        assert got == [33u8]
+    }
+}
+
+priv fn wait_for_some(fd: i32) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let got: Vec<u8> = what_is_there(fd)
+        if got.len() > 0 { return got }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    []
+}

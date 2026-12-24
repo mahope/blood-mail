@@ -1,0 +1,281 @@
+namespace editor
+
+/// What the owner does in the editor.
+pub enum Act {
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    /// Certain text: a letter, or what an input method has settled on.
+    Type { text: str }
+    /// Text that an input method shows for now. `caret` is a place in it.
+    Mark { text: str, caret: u64 }
+    /// Places are from the top left corner of the editor.
+    Press { x: f32, y: f32, clicks: u32, more: bool }
+    Drag { x: f32, y: f32 }
+    Release
+    Roll { dy: f32 }
+    Focus { on: bool }
+    Paste { text: str }
+}
+
+/// One thing the owner did, and where the editor was in the window then.
+pub struct Input { act: Act, left: f32, above: f32 }
+
+/// If the editor wants this key. Tab, Escape and Ctrl+Enter, among others, belong to the window.
+pub fn wants(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    // It deletes the draft, and not the next word.
+    if key is .Delete && mods.shift && (mods.cmd || mods.ctrl) { return false }
+    if !(ui.edit_key(key, mods) is .Pass) { return true }
+    if mods.cmd || mods.ctrl || mods.opt { return false }
+    match key {
+        .Up | .Down | .PageUp | .PageDown | .Enter | .Space | .Char { .. } => true
+        _ => false
+    }
+}
+
+/// Does it. This is the only way in from the window.
+pub fn Editor.take(mut e: Editor, move it: Input) {
+    e.left = it.left
+    e.above = it.above
+    match move it.act {
+        .Key { key, mods } => {
+            e.keep_mark()
+            e.press_key(key, mods)
+            e.reveal()
+        }
+        .Type { text } => {
+            e.drop_mark()
+            e.type_in(text)
+        }
+        .Mark { text, caret } => {
+            e.mark(text, caret)
+            e.tail = false
+            e.column = -1.0
+            e.reveal()
+        }
+        .Press { x, y, clicks, more } => {
+            e.keep_mark()
+            e.press(x, y, clicks, more)
+            e.reveal()
+        }
+        .Drag { x, y } => if e.held {
+            e.drag(x, y)
+            e.reveal()
+        }
+        .Release => e.held = false
+        .Roll { dy } => e.roll(dy)
+        .Focus { on } => {
+            e.focused = on
+            if !on {
+                e.keep_mark()
+                e.held = false
+                e.joined = false
+            }
+        }
+        .Paste { text } => {
+            e.keep_mark()
+            let good: str = clean(text)
+            // There can be nothing in it that is text. Then what is chosen stays.
+            if good.len() > 0 { e.insert(good, .Other) }
+            e.settle()
+        }
+    }
+}
+
+priv fn Editor.type_in(mut e: Editor, text: str) {
+    let good: str = clean(text)
+    if good.len() > 0 { e.insert(good, .Typing) }
+    e.settle()
+}
+
+/// After a change of the text.
+priv fn Editor.settle(mut e: Editor) {
+    e.tail = false
+    e.column = -1.0
+    e.reveal()
+}
+
+/// The caret goes to `to`. With `more` the selection goes with it.
+priv fn Editor.go(mut e: Editor, to: u64, more: bool) {
+    e.caret = to
+    if !more { e.anchor = to }
+    e.tail = false
+    e.column = -1.0
+    e.joined = false
+}
+
+priv fn Editor.press_key(mut e: Editor, key: ui.KeyIn, mods: ui.Mods) {
+    if mods.cmd && !mods.opt && !mods.ctrl && key is .Home {
+        e.go(0, mods.shift)
+        return
+    }
+    if mods.cmd && !mods.opt && !mods.ctrl && key is .End {
+        e.go(e.text.len(), mods.shift)
+        return
+    }
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => e.move_by(unit, right, extend)
+        .Delete { unit, right } => {
+            if e.lo() < e.hi() { e.insert("", .Other) } else {
+                let to: u64 = e.reach(unit, right)
+                let one: bool = unit is .Grapheme
+                if right { e.change(e.caret, to - e.caret, "", if one { .Forward } else { .Other }) }
+                else { e.change(to, e.caret - to, "", if one { .Back } else { .Other }) }
+            }
+            e.settle()
+        }
+        .SelectAll => {
+            e.anchor = 0
+            e.caret = e.text.len()
+            e.tail = false
+            e.column = -1.0
+            e.joined = false
+        }
+        .Copy => e.copied = e.text[e.lo()..e.hi()].clone()
+        .Cut => if e.lo() < e.hi() {
+            e.copied = e.text[e.lo()..e.hi()].clone()
+            e.insert("", .Other)
+            e.settle()
+        }
+        .Paste => e.paste = true
+        .Undo => {
+            e.step(false)
+            e.settle()
+        }
+        .Redo => {
+            e.step(true)
+            e.settle()
+        }
+        .Pass => match key {
+            .Enter => e.type_in("\n")
+            .Space => e.type_in(" ")
+            .Char { ch } => e.type_in(std.text.from_scalar(ch))
+            .Up => e.climb(1, false, mods.shift)
+            .Down => e.climb(1, true, mods.shift)
+            .PageUp => e.climb(e.page(), false, mods.shift)
+            .PageDown => e.climb(e.page(), true, mods.shift)
+            _ => {}
+        }
+    }
+}
+
+/// One row of the page before stays in sight.
+priv fn Editor.page(e: Editor) -> u64 { if e.shown() > 2 { e.shown() - 1 } else { 1 } }
+
+/// Where a step from the caret ends. A line is a row here.
+priv fn Editor.reach(e: Editor, unit: ui.CaretUnit, right: bool) -> u64 {
+    match unit {
+        .Grapheme => if right { after(e.text, e.caret) } else { before(e.text, e.caret) }
+        .Line => {
+            let row: Row = e.rows[e.row()]
+            if right { row.end } else { row.start }
+        }
+        .Word => {
+            let bytes: Vec<u8> = std.bytes.of_str(e.text)
+            ui.edit_step(bytes.view_of(), 0, bytes.len(), e.caret, right, .Word)
+        }
+    }
+}
+
+priv fn Editor.move_by(mut e: Editor, unit: ui.CaretUnit, right: bool, more: bool) {
+    // An arrow without Shift goes to the end of what is chosen.
+    if !more && unit is .Grapheme && e.lo() < e.hi() {
+        e.go(if right { e.hi() } else { e.lo() }, false)
+        return
+    }
+    let to: u64 = e.reach(unit, right)
+    e.go(to, more)
+    e.tail = right && unit is .Line
+}
+
+/// Up or down over rows as they are seen. The first and the last row lead to the ends of the text.
+priv fn Editor.climb(mut e: Editor, by: u64, down: bool, more: bool) {
+    let from: u64 = e.row()
+    let x: f32 = if e.column >= 0.0 { e.column } else { e.across(e.rows[from], e.caret) }
+    let last: u64 = e.rows.len() - 1
+    if (down && from == last) || (!down && from == 0) {
+        e.go(if down { e.text.len() } else { 0 }, more)
+        e.column = x
+        return
+    }
+    let to: u64 = if down { least(from + by, last) } else if from > by { from - by } else { 0 }
+    if by > 1 {
+        // The page moves with the caret.
+        e.top = if down { e.top + (to - from) } else if e.top > from - to { e.top - (from - to) } else { 0 }
+    }
+    e.land(to, x, more)
+    e.column = x
+}
+
+/// The caret goes to the place in a row that is nearest to `x`.
+priv fn Editor.land(mut e: Editor, row: u64, x: f32, more: bool) {
+    let r: Row = e.rows[row]
+    let at: u64 = e.place(r, x)
+    e.go(at, more)
+    e.tail = at == r.end && !r.hard
+}
+
+/// The row at `y`. Above and below what is shown it is the next one there, so that a drag moves the text.
+priv fn Editor.row_at(e: Editor, y: f32) -> u64 {
+    if y < 0.0 { return if e.top > 0 { e.top - 1 } else { 0 } }
+    let n: u64 = e.shown()
+    let i: u64 = if y >= n.to_f32() * e.line { n } else { (y / e.line).to_u64() }
+    least(e.top + i, e.rows.len() - 1)
+}
+
+priv fn Editor.press(mut e: Editor, x: f32, y: f32, clicks: u32, more: bool) {
+    e.held = true
+    let row: u64 = e.row_at(y)
+    e.land(row, x, more)
+    e.grain = if more || clicks < 2 { .Letter } else if clicks == 2 { .Word } else { .Paragraph }
+    if e.grain is .Letter { return }
+    let (from, to) = e.around(e.caret)
+    e.grip_from = from
+    e.grip_to = to
+    e.anchor = from
+    e.caret = to
+    e.tail = false
+}
+
+/// The word or the paragraph with `at` in it.
+priv fn Editor.around(e: Editor, at: u64) -> (u64, u64) {
+    let (from, to) = paragraph(e.text, at)
+    if e.grain is .Paragraph { return (from, to) }
+    let bytes: Vec<u8> = std.bytes.of_str(e.text[from..to].clone())
+    let (a, b) = ui.edit_run(bytes.view_of(), 0, bytes.len(), at - from)
+    (from + a, from + b)
+}
+
+priv fn Editor.drag(mut e: Editor, x: f32, y: f32) {
+    e.land(e.row_at(y), x, true)
+    if e.grain is .Letter { return }
+    let (from, to) = e.around(e.caret)
+    if from < e.grip_from {
+        e.anchor = e.grip_to
+        e.caret = from
+    } else {
+        e.anchor = e.grip_from
+        e.caret = if to > e.grip_to { to } else { e.grip_to }
+    }
+    e.tail = false
+}
+
+/// The wheel moves whole rows. What is left counts next time.
+priv fn Editor.roll(mut e: Editor, dy: f32) {
+    if !std.f32.is_finite(dy) { return }
+    e.rolled += dy
+    while e.rolled >= e.line && e.top < e.rows.len() {
+        e.rolled -= e.line
+        e.top += 1
+    }
+    while e.rolled <= 0.0 - e.line && e.top > 0 {
+        e.rolled += e.line
+        e.top -= 1
+    }
+    if e.top == 0 && e.rolled < 0.0 { e.rolled = 0.0 }
+    if e.top >= e.rows.len() { e.rolled = 0.0 }
+    e.stop()
+}
+
+/// If the wheel can move the text that way. If not, it belongs to what is around the editor.
+fn Editor.rolls(e: Editor, dy: f32) -> bool {
+    if dy < 0.0 { e.top > 0 } else { e.top + e.shown() < e.rows.len() }
+}

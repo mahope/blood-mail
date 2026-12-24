@@ -1,0 +1,276 @@
+namespace fake
+
+/// A request as it came. `protocol` is what was agreed on with encryption, or "".
+pub struct Request { pub method: str, pub target: str, pub head: str, pub body: str, pub protocol: str = "" }
+
+/// The first header with this name, or "".
+pub fn Request.header(r: Request, name: str) -> str {
+    for line in r.head.lines() {
+        if line.lower().starts_with("${name.lower()}:") { return line[name.len() + 1..].trim().clone() }
+    }
+    ""
+}
+
+/// What the server does next on the connection.
+pub enum Act {
+    Send { bytes: Vec<u8> }
+    Wait { ms: u64 }
+    /// Ends the connection. With encryption this is a cut, not a proper ending.
+    Drop
+    /// Asks the script what to do next, as if this was requested. An answer can go on like that.
+    Again { target: str }
+}
+
+/// A complete answer with a length.
+pub fn answer(status: u64, headers: str, body: str) -> Vec<Act> {
+    [.Send { bytes: std.bytes.of_str("HTTP/1.1 $status X\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body") }]
+}
+pub fn json(body: str) -> Vec<Act> { answer(200, "Content-Type: application/json\r\n", body) }
+/// Bytes as they are.
+pub fn raw(text: str) -> Vec<Act> { [send(text)] }
+pub fn send(text: str) -> Act { .Send { bytes: std.bytes.of_str(text) } }
+
+/// Who a server with encryption says it is, as PEM, and which protocols it speaks. Without any, it does not say.
+pub struct Identity { pub chain: Vec<u8>, pub key: Vec<u8>, pub speaks: Vec<str> = [] }
+
+/// A server that has a port and does not answer yet.
+///
+/// It is a plain value, so a test can give it to a task. [[Server.run]] closes it.
+pub struct Server { priv listener: i32, pub port: u16, priv secret: Option<Identity> }
+
+pub fn Server.open() -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let at: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 0)
+    let listener: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    let port: u16 = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    Server { listener: std.os.into_raw(move listener), port, secret: .None }
+}
+
+/// The same with encryption, as the holder of `identity`.
+pub fn Server.open_tls(identity: Identity) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let s: Server = Server.open()?
+    s.secret = .Some(identity.clone())
+    s
+}
+
+pub fn Server.url(s: Server) -> str { "${if s.secret is .Some(_) { "https" } else { "http" }}://127.0.0.1:${s.port}" }
+
+/// Answers with what `script` says until `stop` is set, to any number of connections. Then it closes
+/// and gives every request, in the order they came.
+pub fn Server.run(s: Server, stop: std.sync.Atomic<bool>, script: Request -> Vec<Act>) -> Vec<Request> needs { std.sys.Net, std.sys.Clock, std.sys.Random } { s.serve(stop, false, script) }
+
+/// The same for a protocol of lines, where the server speaks first. `script` is asked with the method "OPEN" when somebody has
+/// connected, and with "LINE" for each line, which is the body. The target is the number of the connection.
+pub fn Server.run_lines(s: Server, stop: std.sync.Atomic<bool>, script: Request -> Vec<Act>) -> Vec<Request> needs { std.sys.Net, std.sys.Clock, std.sys.Random } { s.serve(stop, true, script) }
+
+priv fn Server.serve(s: Server, stop: std.sync.Atomic<bool>, lines: bool, script: Request -> Vec<Act>) -> Vec<Request> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let listener: std.os.Fd = std.os.from_raw(s.listener)
+    let holder: Option<tls.TlsServer> = match s.secret { .Some(i) => holder_of(i), .None => .None }
+    let seen: Vec<Request> = []
+    let peers: Vec<Peer> = []
+    let count: u64 = 0
+    while !stop.load(.Acquire) {
+        let r: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
+        if move r is .Some(fd) {
+            let opened: Option<Line> = open_line(move fd, holder, stop)
+            if move opened is .Some(line) {
+                count += 1
+                let todo: Vec<Act> = if lines { script(Request { method: "OPEN", target: "$count", head: "", body: "" }) } else { [] }
+                peers.push(move Peer { line, rx: std.bytes.Bytes.new(), todo, next: 0, until: 0, number: if lines { count } else { 0 } })
+            }
+        }
+        let busy: bool = false
+        let left: Vec<Peer> = []
+        let now: Vec<Peer> = std.mem.replace(mut peers, [])
+        for p in move now {
+            match p.turn(stop, script, mut seen) {
+                .Busy => {
+                    busy = true
+                    left.push(move p)
+                }
+                .Idle => left.push(move p),
+                .Gone => p.close(),
+            }
+        }
+        for p in move left { peers.push(move p) }
+        if !busy { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    for p in move peers { p.close() }
+    std.sys.Net.close_quiet(move listener)
+    if move holder is .Some(t) { t.close() }
+    seen
+}
+
+priv fn holder_of(i: Identity) -> Option<tls.TlsServer> {
+    let id: Option<tls.ServerIdentity> = try tls.ServerIdentity.from_pem(i.chain, i.key, [])
+    let .Some(one) = move id else { return .None }
+    let r: Option<tls.TlsServer> = try tls.TlsServer.from_config(tls.ServerConfig { identities: [move one], fallback: .Some(0), alpn: i.speaks.clone() })
+    r
+}
+
+enum Line { Plain { fd: std.os.Fd }, Secret { stream: tls.io.Stream } }
+
+priv fn open_line(move fd: std.os.Fd, secret: Option<tls.TlsServer>, stop: std.sync.Atomic<bool>) -> Option<Line> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let .Some(server) = secret else { return .Some(.Plain { fd: move fd }) }
+    let seed: [u8; 32] = [7u8; 32]
+    let random: Vec<u8> = std.sys.Random.bytes(32) ?? []
+    if random.len() == 32 { let _ = std.slice.copy_bytes(mut seed, random) }
+    let first: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, seed)
+    loop (hs: tls.io.Handshake = first) {
+        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        match move step {
+            .Err(_) => break Option.None,
+            .Ok(.Open { stream }) => break Option.Some(Line.Secret { stream }),
+            .Ok(.Waiting { hs: next }) => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                if !stop.load(.Acquire) { continue(next) }
+                next.close()
+                break Option.None
+            }
+        }
+    }
+}
+
+/// A connection, and what is still to be done on it.
+/// `number` is 0 when it speaks HTTP.
+struct Peer { line: Line, rx: std.bytes.Bytes, todo: Vec<Act>, next: u64, until: u64, number: u64 }
+
+@derive(Copy)
+enum Turn { Busy, Idle, Gone }
+
+/// Does one thing on the connection, and never waits for the client to say something.
+fn Peer.turn(mut p: Peer, stop: std.sync.Atomic<bool>, script: Request -> Vec<Act>, mut seen: Vec<Request>) -> Turn needs { std.sys.Net, std.sys.Clock } {
+    if std.sys.Clock.now() < p.until { return .Idle }
+    if p.next < p.todo.len() {
+        let act: Act = p.todo[p.next].clone()
+        p.next += 1
+        return match act {
+            .Send { bytes } => if p.send(bytes, stop) { .Busy } else { .Gone },
+            .Wait { ms } => {
+                p.until = std.sys.Clock.now() + ms * 1_000_000
+                .Idle
+            }
+            .Drop => .Gone,
+            .Again { target } => {
+                // Somebody who listens on a line can say that it is enough.
+                if p.number > 0 {
+                    if p.read() is .Some(0) { return .Gone }
+                    if whole_line(p.rx, p.number) is .Some(_) {
+                        p.todo = []
+                        p.next = 0
+                        return .Busy
+                    }
+                }
+                p.todo = script(Request { method: "GET", target, head: "", body: "" })
+                p.next = 0
+                .Idle
+            }
+        }
+    }
+    if (if p.number > 0 { whole_line(p.rx, p.number) } else { whole(p.rx) }) is .Some((r, used)) {
+        p.rx.consume(used)
+        if p.line is .Secret { stream } { r.protocol = stream.alpn() ?? "" }
+        p.todo = script(r)
+        p.next = 0
+        seen.push(r)
+        return .Busy
+    }
+    match p.read() {
+        .Some(0) => .Gone,
+        .Some(_) => .Busy,
+        .None => .Idle,
+    }
+}
+
+priv fn whole_line(b: [u8], number: u64) -> Option<(Request, u64)> {
+    let end: u64 = b.find(0, b.len(), b"\r\n")
+    if end == b.len() { return .None }
+    .Some((Request { method: "LINE", target: "$number", head: "", body: std.text.from_utf8_lossy(b[0..end]) }, end + 2))
+}
+
+priv fn whole(b: [u8]) -> Option<(Request, u64)> {
+    let end: u64 = b.find(0, b.len(), b"\r\n\r\n")
+    if end == b.len() { return .None }
+    let head: str = std.text.from_utf8_lossy(b[0..end])
+    let first: Vec<str> = [w.clone() for w in head.lines()[0].split(" ")]
+    if first.len() < 2 { return .None }
+    let r: Request = Request { method: first[0].clone(), target: first[1].clone(), head, body: "" }
+    let length: u64 = std.num.parse_u64(r.header("Content-Length")) ?? 0
+    if b.len() < end + 4 + length { return .None }
+    r.body = std.text.from_utf8_lossy(b[end + 4..end + 4 + length])
+    .Some((r, end + 4 + length))
+}
+
+/// Bytes read, 0 at the end, or `.None` when there is nothing yet.
+fn Peer.read(mut p: Peer) -> Option<u64> needs { std.sys.Net } {
+    let line: Line = move p.line
+    match move line {
+        .Plain { fd } => {
+            let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut p.rx, 65_536)
+            p.line = .Plain { fd: move fd }
+            match r {
+                .Ok(n) => .Some(n),
+                .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { .None } else { .Some(0) },
+            }
+        }
+        .Secret { stream } => {
+            let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.read(mut p.rx)
+            p.line = .Secret { stream: next }
+            match flow { .Moved { n } => .Some(n), .Blocked => .None, _ => .Some(0) }
+        }
+    }
+}
+
+/// Sends all of it, and says whether that went well.
+fn Peer.send(mut p: Peer, bytes: Vec<u8>, stop: std.sync.Atomic<bool>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let at: u64 = 0
+    while !stop.load(.Acquire) {
+        let line: Line = move p.line
+        let done: Option<u64> = .None
+        let waits: bool = false
+        match move line {
+            .Plain { fd } => {
+                if at == bytes.len() { done = .Some(0) } else {
+                    let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(fd, bytes[at..], b"")
+                    match r {
+                        .Ok(n) => { done = .Some(n) }
+                        .Err(e) => { waits = e.kind is .WouldBlock || e.is_interrupted() }
+                    }
+                }
+                p.line = .Plain { fd: move fd }
+            }
+            .Secret { stream } => {
+                if at == bytes.len() {
+                    match stream.flush() {
+                        .Done => { done = .Some(0) }
+                        .Pending => { waits = true }
+                        .Failed { .. } => {}
+                    }
+                    p.line = .Secret { stream }
+                } else {
+                    let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.write(bytes[at..std.num.min(at + 16_384, bytes.len())])
+                    p.line = .Secret { stream: next }
+                    match flow {
+                        .Moved { n } => { done = .Some(n) }
+                        .Blocked => { waits = true }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if done is .Some(n) {
+            if at == bytes.len() { return true }
+            at += n
+        } else if waits { std.sys.Clock.sleep(std.time.millis(1)) } else { return false }
+    }
+    false
+}
+
+fn Peer.close(move p: Peer) needs { std.sys.Net } {
+    let Peer { line, .. } = move p
+    match move line {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        .Secret { stream } => std.sys.Net.close_quiet(stream.into_fd()),
+    }
+}

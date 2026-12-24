@@ -1,0 +1,297 @@
+namespace live
+
+// This side: a person who uses the program through the daemon, and the comparison of the two.
+
+priv fn from(e: actions.Refusal) -> Failed { Failed { why: e.text() } }
+
+priv fn reach(path: str) -> daemon.Client needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let r: Option<Option<daemon.Client>> = try daemon.Client.connect(path)
+        if move r is .Some(o) { if move o is .Some(c) { return c } }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail no("no daemon answers")
+}
+
+/// Changes messages until the time is up or the daemon is gone. Each change is said twice: "try"
+/// before it is asked for, and "did" when the daemon has confirmed it.
+priv fn here(path: str, seed: u64, time_ms: u64) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let c: daemon.Client = reach(path)?
+    let r: Result<(), actions.Refusal> = try use_it(mut c, seed, std.sys.Clock.now() + time_ms * 1_000_000)
+    c.close()
+    if r is .Err(e) && !e.text().contains("connection") { fail from(e) }
+}
+
+priv fn tell(s: str) needs { std.sys.Stdio } fails { actions.Refusal } {
+    let r: Result<(), Failed> = try say(s)
+    if r is .Err(e) { fail actions.Refusal.Failed { why: e.why.clone() } }
+}
+
+priv fn use_it(mut c: daemon.Client, seed: u64, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { actions.Refusal } {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    while std.sys.Clock.now() < end {
+        let list: Vec<store.ThreadRow> = if c.run(.ListThreads { folder: .None, before: .None, limit: 200 })? is .Threads { list: l } { l.clone() } else { [] }
+        if list.len() == 0 {
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        for _ in 0..10 {
+            if std.sys.Clock.now() >= end { return }
+            let id: i64 = list[r.below(list.len())].newest.id
+            let on: bool = r.below(2) == 0
+            let (what, call): (str, actions.Call) = match r.below(5) {
+                0 => ("archived", .Archive { messages: [id] }),
+                1 | 2 => ("flagged $on", .Mark { messages: [id], seen: .None, flagged: .Some(on) }),
+                _ => ("mine $on", .Label { messages: [id], label: "mine", on }),
+            }
+            tell("try $id $what")?
+            let done: Result<actions.Output, actions.Refusal> = try c.run(call)
+            match done {
+                .Ok(_) => tell("did $id $what")?,
+                // The other side deleted it meanwhile.
+                .Err(.NotFound(_)) => tell("not $id $what")?,
+                .Err(e) => fail e.clone(),
+            }
+        }
+    }
+}
+
+/// Everything about a message that both sides know, as one line.
+priv fn line(folder: str, words: Vec<str>, raw: Vec<u8>) -> str {
+    let w: Vec<str> = words.clone()
+    w.sort()
+    "$folder|${std.text.join(w, ",")}|${raw.len()}|${std.enc.hex_str(std.crypto.sha256(raw))}"
+}
+
+/// Compares every message, every byte, every folder and every mark on the two sides, and what the
+/// server itself counts. Then checks that nothing that was confirmed to someone is gone.
+priv fn compare(mut f: Far, path: str, said: str) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let r: Result<store.Store, store.Error> = try store.Store.open_checked(path)
+    match move r {
+        .Err(e) => fail no(e.text()),
+        .Ok(s) => {
+            let out: Result<Vec<str>, Failed> = try compared(mut f, mut s, said)
+            s.close()
+            let bad: Vec<str> = out?
+            for i in 0..std.num.min(bad.len(), 10u64) { say("different: ${bad[i]}")? }
+            if bad.len() > 0 { fail no("${bad.len()} differences") }
+        }
+    }
+}
+
+priv fn compared(mut f: Far, mut s: store.Store, said: str) -> Vec<str> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let bad: Vec<str> = []
+    let names: Map<str, str> = Map.new()
+    let theirs: Vec<jmap.Mailbox> = f.folders()?
+    let mine: Vec<store.Folder> = ours(try s.folders(.None))?
+    for m in theirs {
+        let _ = names.insert(m.id.clone(), m.name.clone())
+        let same: u64 = 0
+        for o in mine { if o.name == m.name && o.total == m.total.to_i64() && o.unread == m.unread.to_i64() { same += 1 } }
+        if same != 1 { bad.push("folder ${m.name}: ${m.total} messages and ${m.unread} unread on the server") }
+        if m.total > 0 { say("folder ${m.name}: ${m.total} messages, ${m.unread} unread")? }
+    }
+    if theirs.len() != mine.len() { bad.push("${theirs.len()} folders on the server, ${mine.len()} here") }
+    let there: Map<str, i64> = Map.new()
+    let (count, bytes): (u64, u64) = (0, 0)
+    for e in f.all()? {
+        let raw: Vec<u8> = f.raw(e.blob)?
+        let words: Vec<str> = [if jmap.label(k) is .Some(l) { l.clone() } else { k.clone() } for k in e.keywords if k == "$$seen" || k == "$$flagged" || !k.starts_with("$$")]
+        for m in e.mailboxes {
+            let l: str = line(names.get_cloned(m) ?? "?", words, raw)
+            let _ = there.insert(l.clone(), (there.get_cloned(l) ?? 0) + 1)
+        }
+        count += 1
+        bytes += raw.len()
+    }
+    for o in mine {
+        let before: Option<i64> = .None
+        while true {
+            let page: Vec<store.Row> = rows(try s.messages(.Folder { id: o.id }, before, 500))?
+            if page.len() == 0 { break }
+            before = .Some(page[page.len() - 1].id)
+            for m in page {
+                let words: Vec<str> = strs(try s.labels(m.id))?
+                if m.seen { words.push("$$seen") }
+                if m.flagged { words.push("$$flagged") }
+                let l: str = line(o.name, words, blob(try s.raw(m.id))?)
+                let left: i64 = (there.get_cloned(l) ?? 0) - 1
+                if left < 0 { bad.push("only here, or here twice: message ${m.id} in ${o.name}") }
+                let _ = there.insert(l, left)
+            }
+        }
+    }
+    for k in there.keys() { if (there.get_cloned(k) ?? 0) > 0 { bad.push("only on the server: ${k[0..k.floor_char_boundary(std.num.min(k.len(), 60u64))]}") } }
+    let held: i64 = number_of(try s.count())?
+    if held != count.to_i64() { bad.push("$count messages on the server, $held here") }
+    for x in strs(try s.check())? { bad.push(x.clone()) }
+    say("compared $count messages, $bytes bytes")?
+    if said.len() > 0 { confirmed(mut s, said, mut bad)? }
+    bad
+}
+
+priv fn oops(e: store.Error) -> Failed { Failed { why: e.text() } }
+priv fn ours(r: Result<Vec<store.Folder>, store.Error>) -> Vec<store.Folder> fails { Failed } { match r { .Ok(v) => v.clone(), .Err(e) => fail oops(e) } }
+priv fn rows(r: Result<Vec<store.Row>, store.Error>) -> Vec<store.Row> fails { Failed } { match r { .Ok(v) => v.clone(), .Err(e) => fail oops(e) } }
+priv fn strs(r: Result<Vec<str>, store.Error>) -> Vec<str> fails { Failed } { match r { .Ok(v) => v.clone(), .Err(e) => fail oops(e) } }
+priv fn blob(r: Result<Vec<u8>, store.Error>) -> Vec<u8> fails { Failed } { match r { .Ok(v) => v.clone(), .Err(e) => fail oops(e) } }
+priv fn number_of(r: Result<i64, store.Error>) -> i64 fails { Failed } { match r { .Ok(v) => v, .Err(e) => fail oops(e) } }
+
+/// Goes through what `use` said. The last thing that was confirmed about a message must be true now.
+/// What was tried after that, and not confirmed, can have happened or not.
+priv fn confirmed(mut s: store.Store, said: str, mut bad: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let text: Option<str> = try std.sys.Fs.read_text(said)
+    let last: Map<str, str> = Map.new()
+    let heard: u64 = 0
+    for l in (text ?? fail no("cannot read $said")).lines() {
+        let w: Vec<str> = l.split(" ")
+        if w.len() < 3 { continue }
+        let key: str = "${w[1]} ${w[2]}"
+        let value: str = if w.len() > 3 { w[3].clone() } else { "true" }
+        if w[0] == "did" {
+            heard += 1
+            let _ = last.insert(key, value)
+        } else if w[0] == "try" && (last.get_cloned(key) ?? "") != value { let _ = last.insert(key, "either") }
+    }
+    let (checked, gone): (u64, u64) = (0, 0)
+    for k in last.keys() {
+        let want: str = last.get_cloned(k) ?? ""
+        if want == "either" { continue }
+        let w: Vec<str> = k.split(" ")
+        let parsed: Option<i64> = try std.num.parse_i64(w[0])
+        let id: i64 = parsed ?? 0
+        let there: Result<store.Row, store.Error> = try s.message(id)
+        let .Ok(row) = there else {
+            gone += 1
+            continue
+        }
+        let is: bool = match w[1] {
+            "flagged" => row.flagged,
+            "mine" => strs(try s.labels(id))?.contains("mine"),
+            _ => {
+                let in_archive: bool = false
+                let places: Result<Vec<i64>, store.Error> = try s.folders_of(id)
+                for o in ours(try s.folders(.None))? { if o.role == "archive" && places is .Ok(p) && p.contains(o.id) { in_archive = true } }
+                in_archive
+            }
+        }
+        checked += 1
+        if is != (want == "true") { bad.push("message $id was confirmed as ${w[1]} $want, and is not") }
+    }
+    say("$heard changes were confirmed, on $checked marks and folders that are as they were left ($gone on messages the other side deleted)")?
+}
+
+/// How long after START_NS, a moment on the clock that only goes forward, the first COUNT messages
+/// can be shown, and when everything is here.
+priv fn first(path: str, start: u64, count: u64) needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let c: daemon.Client = reach(path)?
+    let r: Result<(u64, u64, i64), actions.Refusal> = try watched(mut c, count)
+    c.close()
+    match r {
+        .Err(e) => fail from(e),
+        .Ok((shown, all, n)) => {
+            say("the first $count threads can be shown after ${(shown - start) / 1_000_000} ms")?
+            say("all $n messages are here after ${(all - start) / 1_000_000} ms, ${n.to_u64() * 1_000_000_000 / (all - start)} per second")?
+        }
+    }
+}
+
+priv fn watched(mut c: daemon.Client, count: u64) -> (u64, u64, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let _ = c.watch()?
+    let shown: u64 = 0
+    let end: u64 = std.sys.Clock.now() + 300_000_000_000
+    while std.sys.Clock.now() < end {
+        if shown == 0 && c.run(.ListThreads { folder: .None, before: .None, limit: count })? is .Threads { list } && list.len() == count { shown = std.sys.Clock.now() }
+        if c.run(.Status { account: .None })? is .Status { list, .. } && list.len() > 0 {
+            if list[0].problem.len() > 0 { fail actions.Refusal.Failed { why: list[0].problem.clone() } }
+            if shown > 0 && !list[0].busy { return (shown, std.sys.Clock.now(), list[0].messages) }
+        }
+        let _ = c.changed(std.sys.Clock.now() + 1_000_000_000)?
+    }
+    fail actions.Refusal.Failed { why: "it did not finish in five minutes" }
+}
+
+/// Archives on one side and looks at the other, both ways, and gives how long it took.
+priv fn push(mut f: Far, path: str, rounds: u64) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let c: daemon.Client = reach(path)?
+    let r: Result<(), Failed> = try pushed(mut f, mut c, rounds)
+    c.close()
+    r?
+}
+
+priv const MOST: u64 = 2_000_000_000
+
+priv fn top(mut c: daemon.Client) -> Vec<store.ThreadRow> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let r: Result<actions.Output, actions.Refusal> = try c.run(.ListThreads { folder: .None, before: .None, limit: 5 })
+    match r {
+        .Ok(.Threads { list }) => list.clone(),
+        .Err(e) => fail from(e),
+        _ => [],
+    }
+}
+
+priv fn pushed(mut f: Far, mut c: daemon.Client, rounds: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let (inbox, archive): (str, str) = (f.folder("inbox")?, f.folder("archive")?)
+    let source: gen.Source = gen.Source.new(77)
+    let w: Option<u64> = try c.watch()
+    if w is .None { fail no("the daemon does not tell") }
+    let (inwards, outwards): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..rounds {
+        // Something newer than all the rest, so it is at the top.
+        let m: gen.Fake = source.at(i * 100)
+        m.subject = "push $i ${std.sys.Clock.now()}"
+        m.in_reply_to = ""
+        m.references = []
+        m.date = 1_900_000_000 + i.to_i64()
+        f.add([Letter { raw: m.eml(), folder: inbox.clone(), words: [], date: m.date }])?
+        let _ = until_top(mut c, m.subject, true)?
+        let id: str = f.all_newest()?
+        // The daemon asks once more a moment after it has heard something. That must be over, or it is
+        // that which finds the change, and not what the server tells.
+        std.sys.Clock.sleep(std.time.millis(500))
+        // The other side archives it, and it leaves the inbox here.
+        let start: u64 = std.sys.Clock.now()
+        if !f.change(jmap.Patch { id: id.clone(), mailboxes: .Some([archive.clone()]), on: [], off: [] }) { fail no("the server did not archive it") }
+        inwards.push(until_top(mut c, m.subject, false)? - start)
+        // It is put back there. Then it is archived here, and the server has it in its archive.
+        if !f.change(jmap.Patch { id: id.clone(), mailboxes: .Some([inbox.clone()]), on: [], off: [] }) { fail no("the server did not put it back") }
+        let _ = until_top(mut c, m.subject, true)?
+        let mine: i64 = 0
+        for t in top(mut c)? { if t.newest.subject == m.subject { mine = t.newest.id } }
+        let begin: u64 = std.sys.Clock.now()
+        let done: Result<actions.Output, actions.Refusal> = try c.run(.Archive { messages: [mine] })
+        if done is .Err(e) { fail from(e) }
+        while true {
+            let now: Option<(Vec<jmap.Email>, Vec<str>)> = try f.s.emails(mut f.c, [id.clone()])
+            if now is .Some((l, _)) && l.len() == 1 && l[0].mailboxes == [archive.clone()] { break }
+            if std.sys.Clock.now() > begin + 10 * MOST { fail no("the server never got it") }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        outwards.push(std.sys.Clock.now() - begin)
+    }
+    inwards.sort()
+    outwards.sort()
+    for (name, t) in [("archived on the server, seen here", inwards), ("archived here, seen on the server", outwards)] {
+        say("$name: middle ${t[t.len() / 2] / 1_000_000} ms, worst ${t[t.len() - 1] / 1_000_000} ms, ${t.len()} times")?
+        if t[t.len() - 1] > MOST { fail no("that is more than 2 seconds") }
+    }
+}
+
+priv fn Far.all_newest(mut f: Far) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let page: Option<Vec<str>> = try f.s.list(mut f.c, "", 1)
+    let ids: Vec<str> = page ?? []
+    if ids.len() == 0 { fail no("the server lists nothing") }
+    ids[0].clone()
+}
+
+/// Waits until a subject is in the inboxes, or is not, and gives when that was.
+priv fn until_top(mut c: daemon.Client, subject: str, there: bool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let end: u64 = std.sys.Clock.now() + 10 * MOST
+    while std.sys.Clock.now() < end {
+        if top(mut c)?.view_of().any({ t => t.newest.subject == subject }) == there { return std.sys.Clock.now() }
+        let r: Result<Option<u64>, actions.Refusal> = try c.changed(end)
+        if r is .Err(e) { fail from(e) }
+    }
+    fail no("it was never seen here")
+}

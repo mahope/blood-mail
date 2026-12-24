@@ -1,0 +1,631 @@
+namespace smtp
+
+priv fn told(e: Event) -> str {
+    match e {
+        .Encrypt => "encrypt",
+        .Ready => "ready",
+        .SignedIn => "signed in",
+        .NotSignedIn { wrong, reply } => "not signed in $wrong ${reply.code}",
+        .Message { fate, refused } => {
+            let out: str = match fate {
+                .Sent { reply } => "sent ${reply.code} ${reply.text}",
+                .NotSent { why } => match why {
+                    .Server { reply } => "not sent: ${reply.code} ${reply.detail} ${reply.text}",
+                    .Recipients => "not sent: recipients",
+                    .Connection => "not sent: connection",
+                },
+                .Unknown => "unknown",
+            }
+            for r in refused { out.push(" -${r.to} ${r.reply.code} ${r.reply.detail}") }
+            out
+        }
+        .Closed => "closed",
+        .Broken { fault, said } => "broken $fault${if said is .Some(r) { " ${r.code}" } else { "" }}",
+    }
+}
+
+priv fn heard(mut s: Session, text: str) -> str {
+    s.feed(std.bytes.of_str(text.replace("\n", "\r\n")))
+    drained(mut s)
+}
+
+priv fn drained(mut s: Session) -> str {
+    let all: Vec<str> = []
+    while s.next() is .Some(e) { all.push(told(e)) }
+    std.text.join(all, "; ")
+}
+
+/// Everything there is to send, a "/" between the pieces.
+priv fn sent(mut s: Session) -> str {
+    let all: Vec<str> = []
+    loop {
+        let piece: Vec<u8> = s.take_out()
+        if piece.len() == 0 { break }
+        all.push(std.text.from_utf8_lossy(piece).replace("\r\n", "|"))
+    }
+    std.text.join(all, "/")
+}
+
+priv fn password() -> Credentials { .Password { user: "alice@example.test", password: "hus æble" } }
+
+priv const TEXT: str = "Subject: x\r\n\r\n.\r\n..a\r\nb.\r\n"
+
+priv fn letter(to: Vec<str>) -> Mail { Mail { from: "alice@example.test", to: to.clone(), data: std.bytes.of_str(TEXT) } }
+
+priv const FULL: str = "250-mail.example.test hello\n250-PIPELINING\n250-SIZE 1000\n250-8BITMIME\n250-SMTPUTF8\n250-ENHANCEDSTATUSCODES\n250 AUTH LOGIN PLAIN XOAUTH2\n"
+
+/// A connection that is encrypted, with a server that says this about itself.
+priv fn ready(able: str) -> Session fails { Refusal } {
+    let s: Session = Session.new("[127.0.0.1]", .Encrypted)?
+    let _ = heard(mut s, "220 mail.example.test ESMTP\n")
+    let _ = sent(mut s)
+    let _ = heard(mut s, able)
+    s
+}
+
+priv const PLAIN: str = "250 mail.example.test\n"
+
+// Whole conversations with three kinds of servers. Each entry is what the server says, and "" before it when
+// something is done first.
+
+priv struct Talk { s: Session, log: Vec<str>, cut: u64, heard: u64 }
+
+priv const WHOLE: u64 = 1_000_000_000
+priv const EACH: u64 = 2_000_000_000
+
+priv fn piece(mut t: Talk, b: [u8]) {
+    t.s.feed(b)
+    while t.s.next() is .Some(e) { t.log.push(told(e)) }
+}
+
+priv fn hear(mut t: Talk, text: str) {
+    let all: Vec<u8> = std.bytes.of_str(text.replace("\n", "\r\n"))
+    let b: [u8] = all
+    if t.cut == EACH {
+        for i in 0..b.len() { piece(mut t, b[i..i + 1]) }
+    } else if t.cut > t.heard && t.cut < t.heard + b.len() {
+        piece(mut t, b[0..t.cut - t.heard])
+        piece(mut t, b[t.cut - t.heard..b.len()])
+    } else { piece(mut t, b) }
+    t.heard += b.len()
+    put(mut t)
+}
+
+priv fn put(mut t: Talk) {
+    let out: str = sent(mut t.s)
+    if out.len() > 0 { t.log.push("> $out") }
+}
+
+/// Encrypted from the start, and can everything.
+priv fn new_server(cut: u64) -> Talk fails { Refusal } {
+    let t: Talk = Talk { s: Session.new("[127.0.0.1]", .Encrypted)?, log: [], cut, heard: 0 }
+    hear(mut t, "220-mail.example.test ESMTP\n220 hello\n")
+    hear(mut t, FULL)
+    t.s.sign_in(password())?
+    put(mut t)
+    hear(mut t, "235 2.7.0 ok\n")
+    t.s.send(letter(["ida@example.test", "nobody@example.test", "bo@example.test"]))?
+    put(mut t)
+    hear(mut t, "250 2.1.0 ok\n250 2.1.5 ok\n550-5.1.1 there is\n550 5.1.1 no such person\n250 2.1.5 ok\n")
+    hear(mut t, "354 go on\n")
+    hear(mut t, "250 2.0.0 taken as 77\n")
+    t.s.send(letter(["nobody@example.test"]))?
+    put(mut t)
+    hear(mut t, "550 5.7.1 not you\n503 5.5.1 no\n")
+    hear(mut t, "250 2.0.0 ok\n")
+    t.s.quit()?
+    put(mut t)
+    hear(mut t, "221 2.0.0 bye\n")
+    t
+}
+
+/// Begins in the open, and takes one question at a time.
+priv fn old_server(cut: u64) -> Talk fails { Refusal } {
+    let t: Talk = Talk { s: Session.new("localhost", .StartTls)?, log: [], cut, heard: 0 }
+    hear(mut t, "220 mail.example.test\n")
+    hear(mut t, "250-mail.example.test\n250-AUTH PLAIN\n250 STARTTLS\n")
+    hear(mut t, "220 go on\n")
+    t.s.encrypted()?
+    put(mut t)
+    hear(mut t, "250-mail.example.test\n250-SIZE 0\n250 AUTH LOGIN\n")
+    t.s.sign_in(password())?
+    put(mut t)
+    hear(mut t, "334 VXNlcm5hbWU6\n")
+    hear(mut t, "334 UGFzc3dvcmQ6\n")
+    hear(mut t, "235 ok\n")
+    t.s.send(letter(["ida@example.test", "bo@example.test"]))?
+    put(mut t)
+    hear(mut t, "250 ok\n")
+    hear(mut t, "250 ok\n")
+    hear(mut t, "251 I will send it on\n")
+    hear(mut t, "354 go on\n")
+    hear(mut t, "452 4.3.1 full\n")
+    t
+}
+
+/// Takes only tokens, and is not content.
+priv fn token_server(cut: u64) -> Talk fails { Refusal } {
+    let t: Talk = Talk { s: Session.new("localhost", .StartTls)?, log: [], cut, heard: 0 }
+    hear(mut t, "220 smtp.example.test ESMTP\n")
+    hear(mut t, "250-smtp.example.test\n250-STARTTLS\n250 PIPELINING\n")
+    hear(mut t, "220 2.0.0 ready\n")
+    t.s.encrypted()?
+    put(mut t)
+    hear(mut t, "250-smtp.example.test\n250-PIPELINING\n250 AUTH XOAUTH2\n")
+    t.s.sign_in(.Token { user: "alice@example.test", token: "old" })?
+    put(mut t)
+    hear(mut t, "334 eyJzdGF0dXMiOiI0MDAifQ==\n")
+    hear(mut t, "535 5.7.8 not accepted\n")
+    t.s.sign_in(.Token { user: "alice@example.test", token: "new" })?
+    put(mut t)
+    hear(mut t, "235 2.7.0 accepted\n")
+    t.s.send(letter(["ida@example.test"]))?
+    put(mut t)
+    hear(mut t, "250 ok\n250 ok\n")
+    hear(mut t, "354 go on\n")
+    t.s.ended()
+    hear(mut t, "250 ok\n")
+    t
+}
+
+priv fn expect_same(got: Vec<str>, want: Vec<str>) { assert std.text.join(got, "\n") == std.text.join(want, "\n") }
+
+test "a server that can everything" {
+    expect_same(new_server(WHOLE)?.log, [
+        "> EHLO [127.0.0.1]|",
+        "ready",
+        "> AUTH PLAIN AGFsaWNlQGV4YW1wbGUudGVzdABodXMgw6ZibGU=|",
+        "signed in",
+        "> MAIL FROM:<alice@example.test> SIZE=26|RCPT TO:<ida@example.test>|RCPT TO:<nobody@example.test>|RCPT TO:<bo@example.test>|",
+        "> DATA|",
+        "> Subject: x||..|...a|b.|/.|",
+        "sent 250 taken as 77 -nobody@example.test 550 5.1.1",
+        "> MAIL FROM:<alice@example.test> SIZE=26|RCPT TO:<nobody@example.test>|",
+        "not sent: 550 5.7.1 not you",
+        "> RSET|",
+        "> QUIT|",
+        "closed",
+    ])
+}
+
+test "a server that begins in the open" {
+    expect_same(old_server(WHOLE)?.log, [
+        "> EHLO localhost|",
+        "> STARTTLS|",
+        "encrypt",
+        "> EHLO localhost|",
+        "ready",
+        "> AUTH LOGIN|",
+        "> YWxpY2VAZXhhbXBsZS50ZXN0|",
+        "> aHVzIMOmYmxl|",
+        "signed in",
+        "> MAIL FROM:<alice@example.test>|",
+        "> RCPT TO:<ida@example.test>|",
+        "> RCPT TO:<bo@example.test>|",
+        "> DATA|",
+        "> Subject: x||..|...a|b.|/.|",
+        "not sent: 452 4.3.1 full",
+    ])
+}
+
+test "a server that takes only tokens, and is lost at the worst moment" {
+    expect_same(token_server(WHOLE)?.log, [
+        "> EHLO localhost|",
+        "> STARTTLS|",
+        "encrypt",
+        "> EHLO localhost|",
+        "ready",
+        "> AUTH XOAUTH2 dXNlcj1hbGljZUBleGFtcGxlLnRlc3QBYXV0aD1CZWFyZXIgb2xkAQE=|",
+        "> |",
+        "not signed in true 535",
+        "> AUTH XOAUTH2 dXNlcj1hbGljZUBleGFtcGxlLnRlc3QBYXV0aD1CZWFyZXIgbmV3AQE=|",
+        "signed in",
+        "> MAIL FROM:<alice@example.test>|RCPT TO:<ida@example.test>|",
+        "> DATA|",
+        "> Subject: x||..|...a|b.|/.|",
+        "unknown",
+    ])
+}
+
+test "every conversation reads the same wherever the bytes are cut" {
+    let whole: Vec<Talk> = [new_server(WHOLE)?, old_server(WHOLE)?, token_server(WHOLE)?]
+    for i in 0..3 {
+        assert whole[i].heard > 200
+        for at in 0..whole[i].heard {
+            let cut: u64 = if at == 0 { EACH } else { at }
+            let t: Talk = if i == 0 { new_server(cut)? } else if i == 1 { old_server(cut)? } else { token_server(cut)? }
+            expect_same(t.log, whole[i].log)
+        }
+    }
+}
+
+/// A message on its way, up to the server's "354".
+priv fn begun() -> Session fails { Refusal } {
+    let s: Session = ready(FULL)?
+    s.send(letter(["ida@example.test"]))?
+    let _ = sent(mut s)
+    let _ = heard(mut s, "250 ok\n250 ok\n")
+    s
+}
+
+test "a message is unknown exactly when all of it is sent and nothing is answered" {
+    // Lost at every step on the way there.
+    let s: Session = ready(FULL)?
+    s.send(letter(["ida@example.test"]))?
+    let steps: Vec<Session> = [s.clone()]
+    let _ = s.take_out()
+    steps.push(s.clone())
+    let _ = heard(mut s, "250 ok\n")
+    steps.push(s.clone())
+    let _ = heard(mut s, "250 ok\n")
+    steps.push(s.clone())
+    let _ = s.take_out()
+    steps.push(s.clone())
+    let _ = heard(mut s, "354 go on\n")
+    steps.push(s.clone())
+    // All of the text, but not what ends it.
+    assert std.text.from_utf8_lossy(s.take_out()).ends_with("b.\r\n")
+    steps.push(s.clone())
+    for x in mut steps {
+        x.ended()
+        assert drained(mut x) == "not sent: connection"
+        x.ended()
+        assert drained(mut x) == "" && x.take_out().len() == 0
+    }
+    assert std.text.from_utf8_lossy(s.take_out()) == ".\r\n"
+    s.ended()
+    assert drained(mut s) == "unknown"
+    // Nothing sends it again: the session is over, and has nothing left to send.
+    assert s.is_over() && s.take_out().len() == 0
+    assert (try s.send(letter(["ida@example.test"]))) is .Err(.Over)
+}
+
+test "only a real answer to the whole message says that it is sent" {
+    for (text, want) in [
+        ("250 ok\n", "sent 250 ok"), ("550 5.7.1 no\n", "not sent: 550 5.7.1 no"), ("421 4.3.2 going down\n", "unknown; broken Fault.Unwelcome 421"), ("354 more\n", "unknown; broken Fault.Unasked"),
+        ("hello\n", "unknown; broken Fault.NotSmtp"), ("250 ok\n250 ok\n", "unknown; broken Fault.Unasked"), ("25", ""), ("250-ok\n550 no\n", "unknown; broken Fault.NotSmtp"),
+    ] {
+        let s: Session = begun()?
+        let _ = sent(mut s)
+        let _ = heard(mut s, "354 go on\n")
+        let _ = sent(mut s)
+        assert heard(mut s, text) == want
+    }
+    // An answer before the end of the message has been sent is about nothing.
+    for (text, want) in [("250 ok\n", "not sent: connection; broken Fault.Unasked"), ("552 5.3.4 too large\n", "not sent: 552 5.3.4 too large; broken Fault.Unwelcome 552")] {
+        let s: Session = begun()?
+        let _ = sent(mut s)
+        let _ = heard(mut s, "354 go on\n")
+        let t: Session = s.clone()
+        assert heard(mut t, text) == want && t.take_out().len() == 0
+        let _ = s.take_out()
+        assert heard(mut s, text) == want && s.take_out().len() == 0
+        // Also when it comes together with the go-ahead.
+        let u: Session = begun()?
+        let _ = sent(mut u)
+        assert heard(mut u, "354 go on\n$text") == "not sent: connection; broken Fault.Unasked"
+    }
+}
+
+test "an answer before the question is never taken for one" {
+    let s: Session = Session.new("localhost", .Encrypted)?
+    assert heard(mut s, "220 hello\n250 ok\n") == "broken Fault.Unasked"
+    let t: Session = Session.new("localhost", .Encrypted)?
+    let _ = heard(mut t, "220 hello\n")
+    // We have not said who we are yet.
+    assert heard(mut t, "250 ok\n") == "broken Fault.Unasked"
+    let u: Session = ready(FULL)?
+    assert heard(mut u, "235 ok\n") == "broken Fault.Unasked"
+    let v: Session = ready(FULL)?
+    v.send(letter(["ida@example.test"]))?
+    let _ = sent(mut v)
+    assert heard(mut v, "250 ok\n250 ok\n354 go on\n") == "not sent: connection; broken Fault.Unasked"
+    // One answer for each question when the server takes one at a time.
+    let w: Session = ready(PLAIN)?
+    w.send(letter(["ida@example.test"]))?
+    let _ = sent(mut w)
+    assert heard(mut w, "250 ok\n250 ok\n") == "not sent: connection; broken Fault.Unasked"
+    for (early, want) in [("354 x\n", "not sent: connection; broken Fault.Unasked"), ("250 ok\n354 x\n", "not sent: connection; broken Fault.Unasked")] {
+        let x: Session = ready(FULL)?
+        x.send(letter(["ida@example.test"]))?
+        let _ = sent(mut x)
+        assert heard(mut x, early) == want
+    }
+    // The answer to DATA is a go-ahead or a refusal, and nothing else.
+    let y: Session = begun()?
+    let _ = sent(mut y)
+    assert heard(mut y, "250 ok\n") == "not sent: connection; broken Fault.Unasked"
+    let z: Session = begun()?
+    let _ = sent(mut z)
+    assert heard(mut z, "554 5.5.1 no\n") == "not sent: 554 5.5.1 no" && sent(mut z) == "RSET|"
+    assert (try z.send(letter(["ida@example.test"]))) is .Err(.NotNow)
+    assert heard(mut z, "250 ok\n") == ""
+    z.send(letter(["ida@example.test"]))?
+}
+
+test "nothing is said in the open, and nothing said there is believed" {
+    // The server cannot encrypt, or does not want to.
+    let s: Session = Session.new("localhost", .StartTls)?
+    let _ = heard(mut s, "220 x\n")
+    let _ = sent(mut s)
+    assert heard(mut s, "250-x\n250 AUTH PLAIN\n") == "broken Fault.NoEncryption" && sent(mut s) == ""
+    let open: Session = Session.new("localhost", .StartTls)?
+    let _ = heard(mut open, "220 x\n")
+    let _ = sent(mut open)
+    let _ = heard(mut open, "250-x\n250-SIZE 5\n250-AUTH PLAIN\n250 STARTTLS\n")
+    assert (try open.sign_in(password())) is .Err(.NotNow)
+    assert (try open.send(letter(["ida@example.test"]))) is .Err(.NotNow)
+    assert (try open.encrypted()) is .Err(.NotNow)
+    let no: Session = open.clone()
+    let _ = sent(mut no)
+    assert heard(mut no, "454 not now\n") == "broken Fault.NoEncryption 454"
+    // More than the answer to STARTTLS, in the same piece or in the next.
+    let more: Session = open.clone()
+    let _ = sent(mut more)
+    assert heard(mut more, "220 go on\n250 x\n") == "broken Fault.BeforeEncryption" && more.is_over()
+    let half: Session = open.clone()
+    let _ = sent(mut half)
+    assert heard(mut half, "220 go on\n2") == "broken Fault.BeforeEncryption"
+    let _ = sent(mut open)
+    assert heard(mut open, "220 go on\n") == "encrypt"
+    let late: Session = open.clone()
+    assert heard(mut late, "2") == "broken Fault.BeforeEncryption" && (try late.encrypted()) is .Err(.Over)
+    assert sent(mut open) == "" && (try open.sign_in(password())) is .Err(.NotNow)
+    // What it said before is forgotten.
+    open.encrypted()?
+    assert sent(mut open) == "EHLO localhost|" && open.abilities() == no_abilities()
+    assert heard(mut open, "250 x\n") == "ready"
+    assert open.abilities() == no_abilities() && (try open.sign_in(password())) is .Err(.NoSignIn)
+    // One that was encrypted from the start does not ask for it again.
+    let from_start: Session = ready("250-x\n250 STARTTLS\n")?
+    assert (try from_start.encrypted()) is .Err(.NotNow)
+}
+
+test "what a server says about itself" {
+    let a: Abilities = ready("250-AUTH SIZE PIPELINING\n250-size 5000 x\n250-8bitmime\n250-\n250-XSIZE 3\n250-Auth plain  Login\n250 AUTH=PLAIN OTHER\n")?.abilities()
+    assert a == Abilities { size: .Some(5000), eight_bit: true, utf8: false, pipelining: false, sign_in: ["PLAIN", "LOGIN"] }
+    for odd in ["SIZE", "SIZE x", "SIZE 0", "SIZE 99999999999999999999999"] { assert ready("250-x\n250 $odd\n")?.abilities().size is .None }
+}
+
+test "a server that does not want to talk" {
+    for (text, want) in [("554 no\n", "broken Fault.Unwelcome 554"), ("250 ok\n", "broken Fault.Unwelcome 250"), ("421 busy\n", "broken Fault.Unwelcome 421"), ("HTTP/1.1 200 OK\n", "broken Fault.NotSmtp"), ("* OK IMAP\n", "broken Fault.NotSmtp"), ("22\n", "broken Fault.NotSmtp"), ("220x\n", "broken Fault.NotSmtp"), ("120 x\n", "broken Fault.NotSmtp"), ("620 x\n", "broken Fault.NotSmtp"), ("\n", "broken Fault.NotSmtp"), ("220-a\n221 b\n", "broken Fault.NotSmtp")] {
+        let s: Session = Session.new("localhost", .Encrypted)?
+        assert heard(mut s, text) == want
+        assert s.is_over() && heard(mut s, "220 x\n") == "" && sent(mut s) == ""
+    }
+    let s: Session = Session.new("localhost", .Encrypted)?
+    s.feed(b"220 x\n")
+    assert drained(mut s) == "broken Fault.NotSmtp"
+    let t: Session = ready("500 what?\n")?
+    assert t.is_over()
+}
+
+test "an answer without an end is stopped" {
+    let s: Session = Session.new("localhost", .Encrypted)?
+    assert heard(mut s, "220 ${"a".repeat(MAX_LINE - 5)}") == ""
+    assert heard(mut s, "aaaa") == "broken Fault.TooLong"
+    let t: Session = Session.new("localhost", .Encrypted)?
+    assert heard(mut t, "220-x\n".repeat(MAX_LINES)) == ""
+    assert heard(mut t, "220-x\n") == "broken Fault.TooLong"
+    let v: Session = Session.new("localhost", .Encrypted)?
+    let line: str = "220-${"a".repeat(1018)}\n"
+    assert heard(mut v, line.repeat(MAX_REPLY / 1024)) == ""
+    assert heard(mut v, "2") == "broken Fault.TooLong"
+    let u: Session = Session.new("localhost", .Encrypted)?
+    let r: str = ""
+    u.feed(std.bytes.of_str("554-\u{1b}[31m${"æ".repeat(400)}\r\n554 ${"b".repeat(400)}\r\n"))
+    if u.next() is .Some(.Broken { said: .Some(said), .. }) { r = said.text.clone() }
+    assert r.starts_with("[31mæ") && r.len() <= MAX_SAID && r.len() > MAX_SAID - 3
+}
+
+test "signing in" {
+    let s: Session = ready(FULL)?
+    s.sign_in(password())?
+    assert (try s.sign_in(password())) is .Err(.NotNow)
+    let _ = sent(mut s)
+    let t: Session = s.clone()
+    // It is asked for more than there is, and gives up.
+    assert heard(mut s, "334 more\n") == "" && sent(mut s) == "*|"
+    assert heard(mut s, "501 5.7.0 given up\n") == "not signed in false 501"
+    s.sign_in(password())?
+    let _ = sent(mut s)
+    assert heard(mut s, "535 5.7.8 wrong\n") == "not signed in true 535"
+    s.sign_in(password())?
+    let _ = sent(mut s)
+    assert heard(mut s, "454 4.7.0 later\n") == "not signed in false 454"
+    s.sign_in(password())?
+    let _ = sent(mut s)
+    assert heard(mut s, "421 bye\n") == "not signed in false 421; broken Fault.Unwelcome 421"
+    assert heard(mut t, "235 ok\n") == "signed in" && (try t.sign_in(password())) is .Err(.NotNow)
+    // Content before it has heard the password, and with something that is no answer to it.
+    let u: Session = ready("250-x\n250 AUTH LOGIN\n")?
+    u.sign_in(password())?
+    let _ = sent(mut u)
+    let v: Session = u.clone()
+    assert heard(mut u, "235 ok\n") == "broken Fault.Unasked"
+    assert heard(mut v, "250 ok\n") == "broken Fault.Unasked"
+}
+
+test "recipients are answered for one by one" {
+    let all: Vec<str> = ["a@example.test", "b@example.test"]
+    for able in [FULL, PLAIN] {
+        let s: Session = ready(able)?
+        s.send(letter(all))?
+        let _ = sent(mut s)
+        let several: bool = able == FULL
+        if several { assert heard(mut s, "250 ok\n550 5.1.1 a\n450 4.2.1 b\n") == "not sent: recipients -a@example.test 550 5.1.1 -b@example.test 450 4.2.1" } else {
+            for (text, next) in [("250 ok\n", "RCPT TO:<a@example.test>|"), ("550 5.1.1 a\n", "RCPT TO:<b@example.test>|")] { assert heard(mut s, text) == "" && sent(mut s) == next }
+            assert heard(mut s, "450 4.2.1 b\n") == "not sent: recipients -a@example.test 550 5.1.1 -b@example.test 450 4.2.1"
+        }
+        assert sent(mut s) == "RSET|"
+        // The next message is not told about those.
+        let _ = heard(mut s, "250 ok\n")
+        let m: Mail = letter(all)
+        m.all_or_nobody = true
+        s.send(m)?
+        let _ = sent(mut s)
+        let _ = heard(mut s, "250 ok\n")
+        let _ = sent(mut s)
+        let _ = heard(mut s, "250 ok\n")
+        let _ = sent(mut s)
+        assert heard(mut s, "550 5.1.1 b\n") == "not sent: recipients -b@example.test 550 5.1.1" && sent(mut s) == "RSET|"
+    }
+    // Those who were named together with a refused sender are answered, and those answers are nobody else's.
+    let s: Session = ready(FULL)?
+    s.send(letter(all))?
+    let _ = sent(mut s)
+    assert heard(mut s, "550 no\n250 ok\n") == "not sent: 550  no" && sent(mut s) == ""
+    assert heard(mut s, "250 ok\n") == "" && sent(mut s) == "RSET|"
+    assert (try s.send(letter(all))) is .Err(.NotNow)
+    assert heard(mut s, "250 ok\n") == ""
+    s.send(letter(all))?
+    assert (try s.quit()) is .Err(.NotNow)
+    let t: Session = ready(FULL)?
+    t.send(letter(all))?
+    let _ = sent(mut t)
+    let _ = heard(mut t, "550 no\n250 ok\n250 ok\n")
+    let _ = sent(mut t)
+    assert heard(mut t, "500 no\n") == "broken Fault.Unasked"
+}
+
+test "a message is not begun when the server could misunderstand it" {
+    let s: Session = ready(FULL)?
+    let bad: Vec<str> = ["", "a@example.test>\r\nRCPT TO:<b@example.test", "a@example.test> SIZE=1", "a b@example.test", "a", "a@", "@b", "a@b@c", "a@example.test\n", "a\u{0}@example.test", "a@example.test,b@example.test", "<a@example.test>", "\u{202e}a@example.test", "${"a".repeat(250)}@b.dk"]
+    for a in bad {
+        assert (try s.send(letter(["ida@example.test", a.clone()]))) is .Err(.BadAddress)
+        let m: Mail = letter(["ida@example.test"])
+        m.from = a.clone()
+        assert (try s.send(m)) is .Err(.BadAddress)
+    }
+    assert (try s.send(letter([]))) is .Err(.BadAddress)
+    let long: str = "a".repeat(MAX_TEXT_LINE)
+    for (text, want) in [
+        ("a\n.\nb\r\n", Refusal.BadLines), ("a\r.\r\n", .BadLines), ("a\n.\r\n", .BadLines), ("\n", .BadLines), ("a\r\r\n", .BadLines), ("a", .BadLines), ("a\r", .BadLines), ("a\r\nb", .BadLines),
+        ("x\r\n${long}a\r\n", .BadLines), ("a\u{0}\r\n", .BadText), ("", .BadText), ("${"a\r\n".repeat(334)}", .TooLarge),
+    ] {
+        let m: Mail = letter(["ida@example.test"])
+        m.data = std.bytes.of_str(text)
+        let r: Result<(), Refusal> = try s.send(m)
+        assert r is .Err(e) && e == want
+    }
+    assert sent(mut s) == ""
+    let m: Mail = letter(["ida@example.test"])
+    m.data = std.bytes.of_str("$long\r\n")
+    s.send(m)?
+    let many: Session = ready(PLAIN)?
+    let crowd: Vec<str> = ["a$i@example.test" for i in 0..MAX_RECIPIENTS + 1]
+    assert (try many.send(letter(crowd))) is .Err(.TooManyRecipients)
+    for host in ["", "a b", "a\r\nQUIT", "æ", "a".repeat(256)] { assert (try Session.new(host, .Encrypted)) is .Err(.BadText) }
+}
+
+test "letters outside ASCII go only where they can" {
+    for (from, to, text, able, want) in [
+        ("a@example.test", "b@example.test", "S: x\r\n\r\næ\r\n", FULL, "MAIL FROM:<a@example.test> SIZE=12 BODY=8BITMIME|RCPT TO:<b@example.test>|"),
+        ("a@example.test", "b@example.test", "S: æ\r\n\r\nx\r\n", FULL, "MAIL FROM:<a@example.test> SIZE=12 BODY=8BITMIME SMTPUTF8|RCPT TO:<b@example.test>|"),
+        ("a@example.test", "bø@example.test", "S: x\r\n\r\nx\r\n", FULL, "MAIL FROM:<a@example.test> SIZE=11 SMTPUTF8|RCPT TO:<bø@example.test>|"),
+        ("ø@example.test", "b@example.test", "S: x\r\n\r\nx\r\n", FULL, "MAIL FROM:<ø@example.test> SIZE=11 SMTPUTF8|RCPT TO:<b@example.test>|"),
+        ("a@example.test", "b@example.test", "S: x\r\n\r\næ\r\n", PLAIN, ""),
+        ("a@example.test", "b@example.test", "S: æ\r\n\r\nx\r\n", "250-x\n250 8BITMIME\n", ""),
+        ("a@example.test", "bø@example.test", "S: x\r\n\r\nx\r\n", "250-x\n250 8BITMIME\n", ""),
+        ("ø@example.test", "b@example.test", "S: x\r\n\r\nx\r\n", PLAIN, ""),
+    ] {
+        let s: Session = ready(able)?
+        let r: Result<(), Refusal> = try s.send(Mail { from: from.clone(), to: [to.clone()], data: std.bytes.of_str(text) })
+        assert (r is .Err(.NeedsAscii)) == (want == "")
+        assert sent(mut s) == want
+    }
+}
+
+test "names and passwords never become commands" {
+    for text in ["a\r\nQUIT", "a\u{0}b", "a\nb", "a\u{1}auth=Bearer x", "æ b", ""] {
+        for able in ["250-x\n250 AUTH PLAIN\n", "250-x\n250 AUTH LOGIN\n", "250-x\n250 AUTH XOAUTH2\n"] {
+            for (user, word) in [(text.clone(), "x"), ("x", text.clone())] {
+                let s: Session = ready(able)?
+                let token: bool = able.contains("XOAUTH2")
+                let r: Result<(), Refusal> = try s.sign_in(if token { .Token { user: user.clone(), token: word.clone() } } else { .Password { user: user.clone(), password: word.clone() } })
+                if text.contains("\u{0}") || (token && text.len() > 0 && text != "æ b") { assert r is .Err(.BadText) }
+                let out: str = sent(mut s)
+                assert out.count("|") == (if r is .Ok(_) { 1u64 } else { 0 })
+                let _ = heard(mut s, "334 x\n")
+                assert sent(mut s).count("|") <= 1
+            }
+        }
+    }
+}
+
+test "every dot at the start of a line is doubled, and the message is as it was when they are taken away" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let bits: Vec<str> = [".", ".", "\r\n", "\r\n", "a", "\r\n.\r\n", "QUIT", " "]
+    for _ in 0..50 {
+        let text: str = ""
+        for _ in 0..r.below(20) { text.push(bits[r.below(bits.len())]) }
+        text.push("\r\n")
+        let s: Session = ready(PLAIN)?
+        s.send(Mail { from: "a@example.test", to: ["b@example.test"], data: std.bytes.of_str(text) })?
+        for line in ["250 ok\n", "250 ok\n", "354 ok\n"] {
+            let _ = sent(mut s)
+            let _ = heard(mut s, line)
+        }
+        let body: str = std.text.from_utf8_lossy(s.take_out())
+        assert std.text.from_utf8_lossy(s.take_out()) == ".\r\n"
+        // What a server does: a line with one dot ends it, and any other loses the first.
+        let back: str = ""
+        let shown: str = body[0..body.len() - 2].clone()
+        for line in shown.split("\r\n") {
+            assert line != "."
+            back.push(if line.starts_with(".") { line[1..].clone() } else { line.clone() })
+            back.push("\r\n")
+        }
+        assert back == text
+    }
+}
+
+test "fuzz: whatever comes, there is one fate for each message, and it is sent only when the server says so" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let bits: Vec<str> = ["250 ok\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "354 go\r\n", "250-x\r\n", "550 5.1.1 no\r\n", "421 x\r\n", "235 ok\r\n", "334 \r\n", "220 x\r\n", "2", "\r\n", "\n", "\u{0}", "æ", "- ", "999 x\r\n"]
+    for _ in 0..200 {
+        let s: Session = ready(if r.below(2) == 0 { FULL } else { PLAIN })?
+        s.send(letter(["a@example.test", "b@example.test"]))?
+        let (fates, whole): (u64, bool) = (0, false)
+        for _ in 0..12 {
+            for _ in 0..r.below(3) {
+                if std.text.from_utf8_lossy(s.take_out()) == ".\r\n" { whole = true }
+            }
+            s.feed(std.bytes.of_str(bits[r.below(bits.len())]))
+            while s.next() is .Some(e) {
+                if e is .Message { fate, .. } {
+                    fates += 1
+                    if fate is .Sent { .. } | .Unknown { assert whole }
+                }
+            }
+        }
+        s.ended()
+        while s.next() is .Some(e) {
+            if e is .Message { fate, .. } {
+                fates += 1
+                assert (fate is .Unknown) == whole
+            }
+        }
+        assert fates == 1 && s.is_over()
+    }
+}
+
+test "more answers than questions, about the last recipient" {
+    let s: Session = ready(FULL)?
+    s.send(letter(["ida@example.test"]))?
+    let _ = sent(mut s)
+    assert heard(mut s, "250 ok\n550 no\n250 more\n") == "not sent: connection; broken Fault.Unasked"
+}
+
+test "a detail that says something else than the number is a part of the text" {
+    let s: Session = ready(FULL)?
+    s.send(letter(["ida@example.test"]))?
+    let _ = sent(mut s)
+    assert heard(mut s, "550 2.1.0 no\n") == "not sent: 550  2.1.0 no"
+}
+
+test "a token is given only to a server that takes them" {
+    let s: Session = ready("250-x\n250 AUTH PLAIN\n")?
+    assert (try s.sign_in(.Token { user: "a", token: "b" })) is .Err(.NoSignIn)
+    assert sent(mut s) == ""
+}

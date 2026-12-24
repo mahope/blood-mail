@@ -1,0 +1,105 @@
+# Working on Blood Mail
+
+A mail client in [Blood](https://github.com/anomalyco/blood) 0.0.21. [SPEC.md](SPEC.md) says what it should become
+and [docs/adr](docs/adr) why things are as they are. The repository is public and in English.
+
+## Commands
+
+```sh
+export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
+blood check                                       # types, ownership and access, about a second
+blood lint core safe compose imap smtp gen store actions fake net jmap sync own vault daemon terminal bench live program look editor app
+scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
+scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
+blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
+blood build cli --dev -o build/mail
+MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
+scripts/patched-source.sh DIR                     # the source for the app and for Windows, see patches/README.md
+scripts/measure.sh                                # speed, about a minute; not in CI
+scripts/kill-test.sh                              # kills a writing process 160 times; run it after changing store/
+scripts/server-test.sh                            # against a real server; needs Docker; not in CI. Run `kill`
+                                                  # and `send` several times, with other values of SEED, after
+                                                  # changing sync/, jmap/ or store/
+OVER=imap scripts/server-test.sh                  # the same with an account on an IMAP server. Set LONGEST=1500 on a slow machine
+scripts/imap-test.sh                              # imap, smtp and compose against the same server; under a minute
+```
+
+Two `blood` commands that use the same `.blood` folder stop each other. Run one at a time, or give each its own
+folder with `--db`, as `scripts/test.sh` does.
+
+## Where things are
+
+| Folder | What it does | May use |
+|---|---|---|
+| `core` | Reads mail; writes text and Markdown; threads; search words | nothing outside itself |
+| `safe` | Makes the HTML of a hostile mail safe to show | nothing outside itself |
+| `compose` | Writes the bytes of a message to send, with HTML from the same text. Answers, forwards, and reads the lists of recipients | `core` |
+| `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
+| `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
+| `gen` | Invented mail for tests and measurements | nothing outside itself |
+| `store` | The database: messages, search, changes, undo, queue, audit log | files |
+| `actions` | The catalog: every action, its access check and its log entry | the store |
+| `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and the list of what may be said on it, limits, the read-only lock | the network |
+| `jmap` | JMAP: session, folders, messages, changes | `net` |
+| `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP | the store, `net`, `jmap`, `imap` |
+| `own` | Makes files and folders that only this user can use, says whether one is, and turns off core dumps. In C, one file for Windows and one for the rest | the system, files |
+| `vault` | Passwords, encrypted in files of their own | `own`, files, randomness |
+| `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program | all of the above |
+| `cli` | The command line (package `terminal`) | the daemon, actions, files, the terminal |
+| `program` | The name of the program and where its store is | `own`, the environment, files |
+| `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
+| `editor` | Text of several lines to write in: cursor, selection, undo, wrapping. The field in `ui` cannot do it yet | `ui` |
+| `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
+| `fake` | A scripted server that is wrong, slow, cut off or hostile, for JMAP and for IMAP; only for tests | the network |
+| `live` | The programs behind `scripts/server-test.sh` and `scripts/imap-test.sh` | everything |
+| `bench` | Measurements and the kill test | the store and the catalog |
+
+## Rules
+
+- **Everything a user or an agent does goes through `actions.run`.** It checks access and writes the audit log
+  before the action runs. A new action goes in `actions/catalog.blood`; the test that runs every action at every
+  access level then covers it.
+- **Mail is hostile.** The parser may not crash, hang or grow without limit on any input. Limits are in
+  `core/limits.blood`. Text is cleaned of control characters in `core`, before anything shows or stores it.
+- Text from a message is returned only inside `from_message` in JSON.
+- The audit log never holds addresses, subjects or text.
+- A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken
+  ([ADR 5](docs/adr/0005-sending.md), and [ADR 6](docs/adr/0006-imap-and-smtp.md) for SMTP). Do not trust a search on
+  the server for something that was just put there.
+- `core`, `compose`, `imap` and `smtp` stay pure: no files, no network, no clock. The time, ids and names are passed in.
+- No network code outside `net`, apart from the daemon's own socket and the test programs in `live`. No setting turns off a check of TLS.
+- We have reviewed Blood's TLS client and cryptography ourselves, and nobody independent has. Say it like that. `vault` takes a
+  password for a server on another computer only on Linux and Windows, and only over TLS. Do not lift that for a system where the check
+  of file permissions has not been tried.
+- Released builds are never made with `--dev`.
+- A file with a secret is made with `own.make_file` and read with `vault.read_private`, which looks at the file that was opened.
+  Secrets are moved and not cloned, and their buffers wiped.
+- Only one process opens the store. Everything else asks the daemon, also the window.
+- The window never waits for the store or the network, and an answer never replaces what the owner did after the question.
+- Both ways to the daemon, the socket and the port, go through the same tests. Nothing is said on the port before both ends
+  have proved that they know the key, and the key is never sent. The store is never held while the network works.
+- A password is never in an argument, a message, the log or the database.
+- A released step in `store/schema.blood` is never edited. Add a new one.
+- Test data is invented: only `example.com`, `example.org` and `example.test`.
+- The program's name is in `program/program.blood` and nowhere else in the code.
+- No code from GPL or AGPL projects, not even as a model.
+
+## Blood, learned the hard way
+
+- A slice of a `str` borrows it. Write `.clone()` when it is returned or kept.
+- `try` wraps exactly one kind of failure in a `Result`. With more, it gives an `Option`.
+- `let r = try f()` first, then `match r`. A linear value must be used up on every path, also when `?` leaves early.
+- `priv fn Type.method` can be used only in its own file.
+- A package that uses `own` through another one also needs `allow_ffi: true` on that one, in every `package.blood` on the way.
+  Otherwise the error names a package that is right: "does not declare capability `.Ffi`".
+- In a test of `app`, send messages with `play_all`. It answers from a store after each, as the daemon does.
+- `v.on_click` belongs to what was declared last. Write it first inside the row, never after it: then only the last
+  word of the row can be clicked. `v.on_input` is the other way round: it belongs to what was closed last. Test both
+  with `click` and `hand`, which press at a place in the window.
+- `Cmds.focus` on something new works only when it has been drawn and some of it can be seen. Set `State.aim`, and see
+  `FIRST_SEEN` in `app/view.blood`.
+- `ui` draws at most 64 lines of one text and drops the rest without a word. Split long text, as `app/text.blood` does.
+- `ui` does not build on Ubuntu 24.04 when `libwayland-dev` is installed
+  ([anomalyco/blood#229](https://github.com/anomalyco/blood/issues/229)). Then only `app` fails in `scripts/test.sh`.
+- In `bsqlite`, write rows by id, and do not use `WITHOUT ROWID` for something that is read with `LIMIT`. See
+  [ADR 1](docs/adr/0001-storage.md). `query` takes only `SELECT`; use `returning` for `PRAGMA`.

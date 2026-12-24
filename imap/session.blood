@@ -1,0 +1,436 @@
+namespace imap
+
+// One connection, as far as its words go. The caller owns the real one, which must be encrypted from its first
+// byte. It gives what comes in to `feed`, takes every `next` until there are no more, and sends `take_out`.
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// The server has not said hello, or what it can do.
+    Start
+    /// It does not know who we are.
+    Out
+    In
+    /// A folder is open.
+    Open
+    /// Nothing more can be said.
+    Over
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { None, Abilities, SignIn, Enable, List, Select, Fetch, Search, Store, Copy, Move, Expunge, Append, Create, Noop, Idle, Unselect, Logout }
+
+/// What the server says about the folder that was opened.
+@derive(Eq, Show)
+pub struct Opened {
+    /// When this is another number than before, every UID that was known is worth nothing. Nothing when the
+    /// server does not give one, and then no UID can be kept until the next time.
+    pub validity: Option<u64>
+    pub uid_next: Option<u64>
+    pub messages: u64
+    /// Nothing when the folder does not remember changes.
+    pub modseq: Option<u64>
+    pub read_only: bool
+    /// Flags that stay. Empty when the server did not say.
+    pub keeps: Vec<str>
+    /// The server has told, or tells now, everything that has happened since the moment we named. When this is
+    /// false, everything must be compared.
+    pub caught_up: bool
+}
+
+@derive(Eq, Show)
+pub struct Copied { pub validity: u64, pub from: Vec<Range>, pub to: Vec<Range> }
+
+/// What a command gave. Which of it is there depends on the command.
+@derive(Eq, Show)
+pub struct Got {
+    pub opened: Option<Opened>
+    pub found: Vec<Range>
+    /// Where the copies are, from a server that says so.
+    pub copied: Option<Copied>
+    /// The UIDVALIDITY of the folder and the UID of the message that was added.
+    pub added: Option<(u64, u64)>
+    /// Not changed, because somebody else had changed them.
+    pub skipped: Vec<Range>
+}
+
+/// A folder that nothing has been said about yet.
+fn unopened() -> Opened { Opened { validity: .None, uid_next: .None, messages: 0, modseq: .None, read_only: false, keeps: [], caught_up: false } }
+
+priv fn nothing() -> Got { Got { opened: .None, found: [], copied: .None, added: .None, skipped: [] } }
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Done { got: Got }
+    /// The server did not do it, or not all of it. `bad` when it says that we asked in the wrong way.
+    Refused { code: Code, bad: bool, text: str }
+    /// The connection ended first. `maybe` when the server can have done it.
+    Lost { maybe: bool }
+}
+
+pub enum Event {
+    /// The server has said hello and what it can do. `signed_in` when it knows already who we are.
+    Ready { signed_in: bool }
+    /// The answer to a command, by the number it got when it was given.
+    Answer { command: u64, kind: Kind, outcome: Outcome }
+    Folder { folder: Folder }
+    Mail { mail: Mail }
+    /// How many messages there are in the open folder now.
+    Count { n: u64 }
+    /// The message with this number is gone, and all after it have moved one down.
+    Gone { seq: u64 }
+    /// These UIDs are gone. `earlier` when it happened before the folder was opened. A range can be longer than
+    /// what was ever there.
+    Vanished { earlier: bool, uids: Vec<Range> }
+    /// The server listens, and tells when something happens.
+    Idling
+    /// The open folder has got new UIDs. Nothing known about it is worth anything, and it must be opened again.
+    Renumbered
+    /// The server wants the owner to see this.
+    Alert { text: str }
+    /// The server is about to close the connection.
+    Bye { text: str }
+    /// Something about mail came that could not be read, and was passed over.
+    Unread
+    /// Nothing more can be done on this connection.
+    Broken { fault: Fault }
+}
+
+pub struct Session {
+    priv rx: std.bytes.Bytes
+    /// What is before this in `rx` has been used.
+    priv from: u64
+    priv scan: Scan
+    priv phase: Phase
+    /// Events that are ready, in order.
+    priv ready: Vec<Event>
+    /// To send now, and to send one at a time when the server says that we can go on.
+    priv out: Vec<u8>
+    priv later: Vec<Vec<u8>>
+    priv words: Vec<str>
+    /// What the server said about itself is about who we are now.
+    priv knows: bool
+    priv enabled: Vec<str>
+    /// The number of the last command, and what it is while its answer has not come.
+    priv last: u64
+    priv kind: Kind
+    /// A command nobody asked for, and the event that waits for it.
+    priv own: bool
+    priv held: Vec<Event>
+    priv got: Got
+    /// The UIDs that were asked for, when some of their bytes were. Empty again with the answer.
+    priv asked: Vec<Range>
+    /// What was known about the folder that is being opened.
+    priv known: Option<Known>
+    /// Something about it was said that was not used, so it cannot be caught up.
+    priv missed: bool
+    /// The server will not keep the UIDs of it.
+    priv loose: bool
+    priv validity: Option<u64>
+    /// While signing in: what to say when the server asks for more, once.
+    priv more: str
+    priv idling: bool
+    priv stopping: bool
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        rx: std.bytes.Bytes.new(), from: 0, scan: new_scan(), phase: .Start, ready: [], out: [], later: [], words: [], knows: false, enabled: [],
+        last: 0, kind: .None, own: false, held: [], got: nothing(), asked: [], known: .None, missed: false, loose: false, validity: .None, more: "", idling: false, stopping: false,
+    }
+}
+
+pub fn Session.phase(s: Session) -> Phase { s.phase }
+
+/// Whether a command waits for its answer. Only one can.
+pub fn Session.busy(s: Session) -> bool { !(s.kind is .None) }
+
+pub fn Session.can(s: Session, a: Ability) -> bool { has(s.words, a) }
+
+/// What this server lacks, so that the caller can go another way. It is known from `Ready`, and can become less
+/// after signing in.
+pub fn Session.missing(s: Session) -> Vec<Ability> { [a for a in ABILITIES if !has(s.words, a)] }
+
+/// An ability that only works after both sides have agreed to it.
+pub fn Session.agreed(s: Session, a: Ability) -> bool { has(s.enabled, a) }
+
+/// Bytes from the server. Take every `next` before more is fed, so that no more than one answer is kept.
+pub fn Session.feed(mut s: Session, data: [u8]) {
+    if s.phase is .Over { return }
+    if s.from > 0 {
+        s.rx.consume(s.from)
+        s.from = 0
+    }
+    s.rx.push_bytes(data)
+}
+
+/// What to send now. Everything in it must be sent before more is fed. It can have a password in it, so wipe it afterwards.
+pub fn Session.take_out(mut s: Session) -> Vec<u8> { std.mem.replace(mut s.out, []) }
+
+/// The connection has ended, or cannot be used. A command without an answer gets one here.
+pub fn Session.ended(mut s: Session) {
+    if s.phase is .Over { return }
+    // Only a command that the server has all of can have been done.
+    let maybe: bool = s.out.len() == 0 && s.later.len() == 0
+    s.phase = .Over
+    // It can be a password that was never sent.
+    s.out.zeroize()
+    for i in 0..s.later.len() { s.later[i].zeroize() }
+    s.later = []
+    s.rx.clear()
+    s.from = 0
+    // The answer to signing in may have waited for what the server can do. A hello that waited is worth nothing now.
+    let held: Vec<Event> = std.mem.replace(mut s.held, [])
+    if (try held.remove(0)).ok() is .Some(e) && e is .Answer { .. } { s.ready.push(move e) }
+    if !(s.kind is .None) && !s.own { s.ready.push(.Answer { command: s.last, kind: s.kind, outcome: .Lost { maybe } }) }
+    s.kind = .None
+}
+
+/// What has happened, one thing at a time.
+pub fn Session.next(mut s: Session) -> Option<Event> {
+    loop {
+        if s.ready.len() > 0 { return first_ready(mut s) }
+        if s.phase is .Over { return .None }
+        let r: Result<Option<Said>, Fault> = try read_one(mut s)
+        match move r {
+            .Err(f) => broken(mut s, f),
+            .Ok(.None) => { return .None }
+            .Ok(.Some(a)) => {
+                let done: Result<(), Fault> = try take(mut s, move a)
+                if done is .Err(f) { broken(mut s, f) }
+            }
+        }
+    }
+}
+
+/// There are never more than a few.
+priv fn first_ready(mut s: Session) -> Option<Event> { (try s.ready.remove(0)).ok() }
+
+priv fn read_one(mut s: Session) -> Option<Said> fails { Fault } {
+    if s.from == s.rx.len() {
+        s.rx.clear()
+        s.from = 0
+    }
+    let b: [u8] = s.rx.view_range(s.from, s.rx.len())
+    let end: u64 = scan(b, mut s.scan)? ?? return .None
+    let a: Said = read_answer(b[0..end], has(s.enabled, .Utf8))?
+    s.from += end
+    s.scan = new_scan()
+    .Some(move a)
+}
+
+priv fn broken(mut s: Session, f: Fault) {
+    s.ended()
+    s.ready.push(.Broken { fault: f })
+}
+
+priv fn take(mut s: Session, move a: Said) fails { Fault } {
+    if s.phase is .Start && s.kind is .None { return hello(mut s, move a)? }
+    match move a {
+        .Final { tag, word, code, text } => final(mut s, tag, word, code, text)?,
+        .Note { word, code, text } => note(mut s, word, code, text)?,
+        .GoOn => go_on(mut s)?,
+        .Abilities { words } => learn(mut s, words),
+        .Enabled { words } => {
+            // Something that was never asked for does not change how names are read.
+            if s.kind is .Enable { for w in words { s.enabled.push(w.clone()) } }
+        }
+        .Folder { folder } => { if s.kind is .List { s.ready.push(.Folder { folder: folder.clone() }) } }
+        .Found { tag, uids } => {
+            if s.kind is .Search && (tag.len() == 0 || tag == tag_of(s.last)) {
+                for r in uids { if !add_range(mut s.got.found, r) { fail .TooLong } }
+            }
+        }
+        .Count { n } => {
+            if s.got.opened is .Some(o) {
+                let now: Opened = o.clone()
+                now.messages = n
+                s.got.opened = .Some(now)
+            } else if s.phase is .Open { s.ready.push(.Count { n }) }
+        }
+        .Gone { seq } => { if s.kind is .Select { s.missed = true } else if s.phase is .Open { s.ready.push(.Gone { seq }) } }
+        .Vanished { earlier, uids } => {
+            if s.phase is .Open && !(s.kind is .Select) || catching_up(s) { s.ready.push(.Vanished { earlier, uids: uids.clone() }) } else { s.missed = true }
+        }
+        .Mail { mail } => take_mail(mut s, move mail),
+        .Nothing => {}
+        .Unread => {
+            s.missed = s.missed || s.kind is .Select
+            s.ready.push(.Unread)
+        }
+    }
+}
+
+/// Whether what comes while a folder is opened is about the UIDs we know.
+priv fn catching_up(s: Session) -> bool { s.kind is .Select && s.got.opened is .Some(o) && o.caught_up }
+
+priv fn take_mail(mut s: Session, move mail: Mail) {
+    if s.kind is .Select && !catching_up(s) { s.missed = true }
+    if s.kind is .Select && !catching_up(s) || !(s.phase is .Open) && !(s.kind is .Select) { return }
+    let m: Mail = mail
+    // Bytes that were not asked for do not become somebody's message.
+    let wanted: bool = m.uid is .Some(u) && holds(s.asked, u)
+    if !wanted { m.pieces = [] }
+    s.ready.push(.Mail { mail: move m })
+}
+
+priv fn learn(mut s: Session, words: Vec<str>) {
+    s.words = words.clone()
+    s.knows = true
+}
+
+/// The first thing the server says.
+priv fn hello(mut s: Session, move a: Said) fails { Fault } {
+    let .Note { word, code, text } = move a else { fail .NotImap }
+    match word {
+        .Bye => {
+            s.ready.push(.Bye { text })
+            s.phase = .Over
+        }
+        .Ok | .Welcome => {
+            s.phase = if word is .Welcome { .In } else { .Out }
+            if code is .Abilities { words } { learn(mut s, words) }
+            after_learning(mut s, .Ready { signed_in: word is .Welcome })
+        }
+        _ => fail .NotImap,
+    }
+}
+
+/// Gives the event when we know what the server can do, and asks it first when we do not.
+priv fn after_learning(mut s: Session, move e: Event) {
+    if s.knows {
+        s.ready.push(move e)
+        return
+    }
+    s.held.push(move e)
+    s.last += 1
+    s.kind = .Abilities
+    s.own = true
+    s.out.push_bytes("${tag_of(s.last)} CAPABILITY\r\n")
+}
+
+priv fn tag_of(n: u64) -> str { "a$n" }
+
+/// "+": the server wants the next piece.
+priv fn go_on(mut s: Session) fails { Fault } {
+    // What it asks for has not been offered yet.
+    if s.out.len() > 0 { fail .Unasked }
+    if s.later.len() > 0 {
+        let piece: Vec<u8> = (try s.later.remove(0)).ok() ?? []
+        s.out = piece
+        return
+    }
+    if s.kind is .Idle && !s.idling {
+        s.idling = true
+        s.ready.push(.Idling)
+        if s.stopping { s.out.push_bytes("DONE\r\n") }
+        return
+    }
+    if s.kind is .SignIn && s.more.len() > 0 {
+        s.out.push_bytes(s.more)
+        s.more = ""
+        return
+    }
+    fail .Unasked
+}
+
+/// "* OK [CODE] text", and its relatives.
+priv fn note(mut s: Session, word: Word, code: Code, text: str) fails { Fault } {
+    match word {
+        .Welcome => fail .Unasked,
+        .Bye => {
+            if !(s.kind is .Logout) { s.ready.push(.Bye { text: text.clone() }) }
+            return
+        }
+        _ => {}
+    }
+    if code is .Alert { s.ready.push(.Alert { text: text.clone() }) }
+    if code is .Abilities { words } { learn(mut s, words) }
+    if s.kind is .Move && code is .Copied { validity, from, to } { s.got.copied = .Some(Copied { validity, from: from.clone(), to: to.clone() }) }
+    if s.got.opened is .Some(was) {
+        let o: Opened = was.clone()
+        match code {
+            // Without UIDs that last, the number says nothing, whichever of the two comes first.
+            .UidValidity { n } => if !s.loose {
+                o.validity = .Some(n)
+                o.caught_up = s.known is .Some(k) && k.validity == n
+            }
+            .UidNext { n } => { o.uid_next = .Some(n) }
+            .HighestModSeq { n } => { o.modseq = if n == 0 { .None } else { .Some(n) } }
+            .NoModSeq => { o.modseq = .None }
+            .UidNotSticky => {
+                s.loose = true
+                o.validity = .None
+                o.caught_up = false
+            }
+            .Keeps { flags } => { o.keeps = flags.clone() }
+            // What came before this was about the folder that was open until now.
+            .Closed => {
+                o = unopened()
+                s.missed = false
+                s.loose = false
+            }
+            _ => {}
+        }
+        s.got.opened = .Some(o)
+        return
+    }
+    if s.phase is .Open && code is .UidValidity { n } && s.validity != .Some(n) {
+        s.phase = .In
+        s.ready.push(.Renumbered)
+    }
+}
+
+/// "a5 OK": the answer to the command.
+priv fn final(mut s: Session, tag: str, word: Word, code: Code, text: str) fails { Fault } {
+    // An answer to something that has not been sent can only be a guess, or somebody else's.
+    if s.kind is .None || tag != tag_of(s.last) || s.out.len() > 0 { fail .Unasked }
+    let kind: Kind = s.kind
+    let ok: bool = word is .Ok
+    if ok && (s.later.len() > 0 || kind is .Idle && !s.stopping) { fail .Unasked }
+    // A server can refuse before it has asked for the password.
+    for i in 0..s.later.len() { s.later[i].zeroize() }
+    s.later = []
+    s.more = ""
+    s.kind = .None
+    s.asked = []
+    if s.own {
+        s.own = false
+        // Then the oldest IMAP is all it can do.
+        s.knows = true
+        s.ready.append_move(std.mem.replace(mut s.held, []))
+        return
+    }
+    let got: Got = std.mem.replace(mut s.got, nothing())
+    if code is .Alert { s.ready.push(.Alert { text: text.clone() }) }
+    if kind is .Select {
+        s.phase = if ok { .Open } else { .In }
+        if ok && got.opened is .Some(was) {
+            let o: Opened = was.clone()
+            o.read_only = code is .ReadOnly
+            // A folder that remembers nothing, or less than we do, has forgotten something it cannot tell.
+            let remembers: bool = s.known is .Some(k) && o.modseq is .Some(n) && n >= k.modseq
+            o.caught_up = o.caught_up && remembers && !s.missed
+            s.validity = o.validity
+            got.opened = .Some(o)
+        }
+        s.known = .None
+    }
+    if kind is .Unselect && ok { s.phase = .In }
+    if code is .Added { validity, uids } && uids.len() == 1 && count(uids) == 1 { got.added = .Some((validity, uids[0].from)) }
+    if code is .Copied { validity, from, to } { got.copied = .Some(Copied { validity, from: from.clone(), to: to.clone() }) }
+    if code is .Modified { uids } { got.skipped = uids.clone() }
+    let outcome: Outcome = if ok { .Done { got } } else { .Refused { code: code.clone(), bad: word is .Bad, text: text.clone() } }
+    let e: Event = .Answer { command: s.last, kind, outcome }
+    if kind is .Logout && ok {
+        s.phase = .Over
+        s.rx.clear()
+        s.from = 0
+    }
+    if kind is .SignIn && ok {
+        s.phase = .In
+        if code is .Abilities { words } { learn(mut s, words) }
+        after_learning(mut s, move e)
+        return
+    }
+    s.ready.push(move e)
+}

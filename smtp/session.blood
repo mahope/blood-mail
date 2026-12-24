@@ -1,0 +1,536 @@
+namespace smtp
+
+// One connection, as far as its words go. The caller owns the real one. It gives what comes in to `feed`, takes
+// every `next` until there are no more, and sends `take_out` again and again until that is empty.
+
+/// How the connection is kept secret. There is no third way.
+@derive(Copy, Eq, Show)
+pub enum Security {
+    /// It was encrypted before the first byte (port 465).
+    Encrypted
+    /// It begins in the open (port 587). Nothing is said before it is encrypted but that it must be.
+    StartTls
+}
+
+pub enum Credentials {
+    Password { user: str, password: str }
+    /// A token from the provider's own sign-in (XOAUTH2).
+    Token { user: str, token: str }
+}
+
+/// What the server can do.
+@derive(Eq, Show)
+pub struct Abilities {
+    /// The largest message, when it says so.
+    pub size: Option<u64>
+    /// Bytes above 127 in the text.
+    pub eight_bit: bool
+    /// Letters outside ASCII in addresses and headers.
+    pub utf8: bool
+    /// Takes several questions at a time.
+    pub pipelining: bool
+    /// Ways to sign in, in capitals.
+    pub sign_in: Vec<str>
+}
+
+priv fn no_abilities() -> Abilities { Abilities { size: .None, eight_bit: false, utf8: false, pipelining: false, sign_in: [] } }
+
+/// A message, and who gets it. The bytes come from `compose`, and say nothing about hidden recipients.
+pub struct Mail {
+    /// Where the server tells when it could not be delivered.
+    pub from: str
+    pub to: Vec<str>
+    pub data: Vec<u8>
+    /// Send it to nobody when the server refuses one of them.
+    pub all_or_nobody: bool = false
+}
+
+/// What the server answered about one recipient.
+@derive(Eq)
+pub struct Refused { pub to: str, pub reply: Reply }
+
+@derive(Eq)
+pub enum Why {
+    /// The server did not take the message.
+    Server { reply: Reply }
+    /// It did not take the recipients, or not all of them when it had to.
+    Recipients
+    /// The connection ended before the message did.
+    Connection
+}
+
+/// What became of a message. There is no fourth answer.
+@derive(Eq)
+pub enum Fate {
+    /// Nobody gets it. It can be sent again.
+    NotSent { why: Why }
+    /// The server has taken it, for everybody but those who are refused.
+    Sent { reply: Reply }
+    /// The server got all of it, and the connection ended before it answered. It may have been sent. Nothing here
+    /// ever sends it again, and only the owner can decide to.
+    Unknown
+}
+
+pub enum Event {
+    /// Encrypt the connection now, check who the server is, and say so with `encrypted`.
+    Encrypt
+    /// The server has said what it can do. The connection is encrypted.
+    Ready
+    SignedIn
+    /// `wrong` when the name or the password is; otherwise it can be tried again later.
+    NotSignedIn { wrong: bool, reply: Reply }
+    /// The answer for a message, once for each. `refused` are those who do not get it whatever the fate is.
+    Message { fate: Fate, refused: Vec<Refused> }
+    /// The server has said goodbye.
+    Closed
+    Broken { fault: Fault, said: Option<Reply> }
+}
+
+/// Why something was not begun. Nothing has been sent.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// Something else is going on, or it has not come so far.
+    NotNow
+    Over
+    /// The server takes no password in a way that we know.
+    NoSignIn
+    /// This is not one address, or none at all.
+    BadAddress
+    /// Something in it cannot be sent, such as a byte that is 0.
+    BadText
+    /// A line in the message ends in another way than CRLF, or has more than 998 bytes. A server could read
+    /// such a message as two.
+    BadLines
+    TooLarge
+    TooManyRecipients
+    /// The server takes only ASCII. `compose` can write that.
+    NeedsAscii
+}
+
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .NotNow => "it cannot be done now",
+        .Over => "the connection is closed",
+        .NoSignIn => "the server does not take a name and a password in a way that we know",
+        .BadAddress => "an address is not one that mail can be sent to",
+        .BadText => "it has something in it that cannot be sent",
+        .BadLines => "the message has lines that a server can misunderstand",
+        .TooLarge => "the message is larger than the server takes",
+        .TooManyRecipients => "there are too many recipients",
+        .NeedsAscii => "the server takes only the letters A to Z",
+    }
+}
+
+pub const MAX_RECIPIENTS: u64 = 500
+/// Bytes in one line, without its end.
+pub const MAX_TEXT_LINE: u64 = 998
+
+/// What the next answer is to.
+@derive(Copy, Eq, Show)
+priv enum Step { Hello, Greet, AskTls, WaitTls, Ready, SignIn, From, To, Data, Body, End, Reset, Quit, Over }
+
+pub struct Session {
+    priv rx: std.bytes.Bytes
+    priv from: u64
+    priv step: Step
+    priv secure: bool
+    /// Our name, as the server is told it.
+    priv host: str
+    priv ready: Vec<Event>
+    /// To send, each when the one before has been.
+    priv out: Vec<Vec<u8>>
+    priv able: Abilities
+    priv signed_in: bool
+    /// What to say when the server asks for more while signing in.
+    priv more: Vec<str>
+    priv mail: Option<Mail>
+    /// Recipients the server has been asked about, and has answered.
+    priv asked: u64
+    priv answered: u64
+    /// Answers still to come about recipients of a message that was refused.
+    priv passed: u64
+    priv refused: Vec<Refused>
+}
+
+/// `host` is what we call ourselves. "[127.0.0.1]" tells least about the owner's computer. Some servers refuse
+/// "localhost" and other names without a dot.
+pub fn Session.new(host: str, how: Security) -> Session fails { Refusal } {
+    let b: [u8] = host
+    if b.len() == 0 || b.len() > 255 || !b.all({ c => c > 32 && c < 127 }) { fail .BadText }
+    Session {
+        rx: std.bytes.Bytes.new(), from: 0, step: .Hello, secure: how is .Encrypted, host: host.clone(), ready: [], out: [], able: no_abilities(), signed_in: false,
+        more: [], mail: .None, asked: 0, answered: 0, passed: 0, refused: [],
+    }
+}
+
+pub fn Session.abilities(s: Session) -> Abilities { s.able.clone() }
+
+pub fn Session.is_over(s: Session) -> bool { s.step is .Over }
+
+/// Bytes from the server. What it says in the open is never kept for after.
+pub fn Session.feed(mut s: Session, data: [u8]) {
+    if s.step is .Over || data.len() == 0 { return }
+    if s.step is .WaitTls {
+        broken(mut s, .BeforeEncryption, .None)
+        return
+    }
+    if s.from > 0 {
+        s.rx.consume(s.from)
+        s.from = 0
+    }
+    s.rx.push_bytes(data)
+}
+
+/// The next bytes to send. Ask for more only when all of these have been sent: the last piece of a message is what
+/// makes it a message, and from then on nobody can say that it was not sent.
+pub fn Session.take_out(mut s: Session) -> Vec<u8> {
+    if s.out.len() == 0 { return [] }
+    let piece: Vec<u8> = first_out(mut s)
+    if s.step is .Body && s.out.len() == 0 { s.step = .End }
+    piece
+}
+
+priv fn first_out(mut s: Session) -> Vec<u8> { (try s.out.remove(0)).ok() ?? [] }
+
+/// The connection is encrypted now, and the server is who it should be.
+pub fn Session.encrypted(mut s: Session) fails { Refusal } {
+    if s.step is .Over { fail .Over }
+    if !(s.step is .WaitTls) { fail .NotNow }
+    s.secure = true
+    greet(mut s)
+}
+
+/// The connection has ended, or cannot be used. A message without an answer gets one here.
+pub fn Session.ended(mut s: Session) {
+    if s.step is .Over { return }
+    let sent: bool = s.step is .End
+    s.step = .Over
+    s.out = []
+    s.more = []
+    s.rx.clear()
+    s.from = 0
+    if s.mail is .Some(_) { close_mail(mut s, move if sent { .Unknown } else { .NotSent { why: .Connection } }) }
+}
+
+pub fn Session.next(mut s: Session) -> Option<Event> {
+    loop {
+        if s.ready.len() > 0 { return first_ready(mut s) }
+        if s.step is .Over { return .None }
+        let r: Result<Option<Said>, Fault> = try read_reply(s.rx, mut s.from)
+        match move r {
+            .Err(f) => broken(mut s, f, .None),
+            .Ok(.None) => { return .None }
+            .Ok(.Some(a)) => take_reply(mut s, move a),
+        }
+    }
+}
+
+priv fn first_ready(mut s: Session) -> Option<Event> { (try s.ready.remove(0)).ok() }
+
+priv fn broken(mut s: Session, f: Fault, said: Option<Reply>) {
+    s.ended()
+    s.ready.push(.Broken { fault: f, said: said.clone() })
+}
+
+priv fn say(mut s: Session, line: str) { s.out.push(std.bytes.of_str("$line\r\n")) }
+
+priv fn greet(mut s: Session) {
+    say(mut s, "EHLO ${s.host}")
+    s.step = .Greet
+}
+
+priv fn close_mail(mut s: Session, move fate: Fate) {
+    s.mail = .None
+    let refused: Vec<Refused> = std.mem.replace(mut s.refused, [])
+    s.ready.push(.Message { fate: move fate, refused })
+}
+
+priv fn take_reply(mut s: Session, move a: Said) {
+    let Said { reply, lines } = move a
+    let left: bool = s.from < s.rx.len()
+    // Only the answers to MAIL and RCPT come several at a time. Anything else that is here already was sent
+    // before the server knew what it answers.
+    let more: u64 = match s.step {
+        .From => s.asked,
+        .To => s.asked - s.answered - 1,
+        .Reset => if s.passed > 0 { s.passed - 1 } else { 0 },
+        _ => 0,
+    }
+    if s.step is .AskTls && left {
+        broken(mut s, .BeforeEncryption, .None)
+        return
+    }
+    // A server that hangs up may say so at any time.
+    if reply.code == 421 {
+        goodbye(mut s, reply)
+        return
+    }
+    let odd: bool = reply.code >= 300 && reply.code < 400 && !(s.step is .SignIn | .Data)
+    if odd || left && more == 0 || s.out.len() > 0 && !(s.step is .Body) {
+        broken(mut s, .Unasked, .None)
+        return
+    }
+    let good: bool = reply.code < 300
+    match s.step {
+        .Hello => {
+            if reply.code != 220 { broken(mut s, .Unwelcome, .Some(reply)) } else { greet(mut s) }
+        }
+        .Greet => {
+            if reply.code != 250 { broken(mut s, .Unwelcome, .Some(reply)) } else { greeted(mut s, lines) }
+        }
+        .AskTls => {
+            if reply.code != 220 { broken(mut s, .NoEncryption, .Some(reply)) } else {
+                s.step = .WaitTls
+                s.ready.push(.Encrypt)
+            }
+        }
+        .SignIn => signing_in(mut s, reply),
+        .From => {
+            if good {
+                s.step = .To
+                if !s.able.pipelining { ask_next(mut s) }
+            } else { give_up(mut s, .Server { reply }) }
+        }
+        .To => answered(mut s, reply),
+        .Data => {
+            if reply.code == 354 { send_body(mut s) } else if reply.code >= 400 { give_up(mut s, .Server { reply }) } else { broken(mut s, .Unasked, .None) }
+        }
+        // The server gives up in the middle. The end is never sent, so it has no message.
+        .Body => {
+            if good { broken(mut s, .Unasked, .None) } else { goodbye(mut s, reply) }
+        }
+        .End => {
+            s.step = .Ready
+            close_mail(mut s, move if good { .Sent { reply } } else { .NotSent { why: .Server { reply } } })
+        }
+        .Reset => {
+            if s.passed > 0 {
+                s.passed -= 1
+                if s.passed == 0 { say(mut s, "RSET") }
+            } else if good { s.step = .Ready } else { broken(mut s, .Unasked, .None) }
+        }
+        .Quit => {
+            s.step = .Over
+            s.ready.push(.Closed)
+        }
+        .WaitTls | .Ready | .Over => broken(mut s, .Unasked, .None),
+    }
+}
+
+/// 421: the server closes the connection. After the end of a message it says nothing about whether that was taken.
+priv fn goodbye(mut s: Session, reply: Reply) {
+    if s.step is .SignIn { s.ready.push(.NotSignedIn { wrong: false, reply: reply.clone() }) }
+    if s.mail is .Some(_) && !(s.step is .End) { close_mail(mut s, move .NotSent { why: .Server { reply: reply.clone() } }) }
+    broken(mut s, .Unwelcome, .Some(reply.clone()))
+}
+
+/// The answer to EHLO. The first line is only a name.
+priv fn greeted(mut s: Session, lines: Vec<str>) {
+    let able: Abilities = no_abilities()
+    let tls: bool = false
+    for i in 1..lines.len() {
+        let w: Vec<str> = core.clean_line(lines[i]).upper().split_whitespace()
+        if w.len() == 0 { continue }
+        match w[0] {
+            "STARTTLS" => { tls = true }
+            "8BITMIME" => { able.eight_bit = true }
+            "SMTPUTF8" => { able.utf8 = true }
+            "PIPELINING" => { able.pipelining = true }
+            "SIZE" => {
+                let n: Option<u64> = if w.len() > 1 { try std.num.parse_u64(w[1]) } else { .None }
+                able.size = if n is .Some(0) { .None } else { n }
+            }
+            "AUTH" => { for j in 1..w.len() { able.sign_in.push(w[j].clone()) } }
+            _ => {}
+        }
+    }
+    if s.secure {
+        s.able = able
+        s.step = .Ready
+        s.ready.push(.Ready)
+        return
+    }
+    // What it can do is not kept: it was said in the open.
+    if !tls {
+        broken(mut s, .NoEncryption, .None)
+        return
+    }
+    say(mut s, "STARTTLS")
+    s.step = .AskTls
+}
+
+/// Signs in, in the best way the server knows.
+pub fn Session.sign_in(mut s: Session, who: Credentials) fails { Refusal } {
+    if s.step is .Over { fail .Over }
+    if !(s.step is .Ready) || !s.secure || s.signed_in { fail .NotNow }
+    let line: str = match who {
+        .Password { user, password } => {
+            if user.contains("\0") || password.contains("\0") || user.len() == 0 { fail .BadText }
+            if s.able.sign_in.contains("PLAIN") {
+                "AUTH PLAIN ${coded("\0$user\0$password")}"
+            } else if s.able.sign_in.contains("LOGIN") {
+                s.more = [coded(user), coded(password)]
+                "AUTH LOGIN"
+            } else { fail .NoSignIn }
+        }
+        .Token { user, token } => {
+            // The parts are kept apart by a control character.
+            let u: [u8] = user
+            let t: [u8] = token
+            if !u.all({ c => c > 32 && c != 127 }) || !t.all({ c => c > 32 && c < 127 }) { fail .BadText }
+            if !s.able.sign_in.contains("XOAUTH2") { fail .NoSignIn }
+            // It says why it refuses, and wants an empty line before it gives the answer.
+            s.more = [""]
+            "AUTH XOAUTH2 ${coded("user=$user\u{1}auth=Bearer $token\u{1}\u{1}")}"
+        }
+    }
+    say(mut s, line)
+    s.step = .SignIn
+}
+
+priv fn coded(text: str) -> str { std.enc.base64_str(text, .Standard) }
+
+priv fn signing_in(mut s: Session, reply: Reply) {
+    if reply.code == 334 {
+        if s.more.len() > 0 {
+            let line: str = (try s.more.remove(0)).ok() ?? ""
+            say(mut s, line)
+        } else {
+            // It has all there is. The answer to this is that it was given up.
+            say(mut s, "*")
+        }
+        return
+    }
+    // A server that is content before it has heard the password has not asked who we are.
+    if reply.code != 235 && reply.code < 400 || reply.code == 235 && s.more.len() > 0 && s.more[0].len() > 0 {
+        broken(mut s, .Unasked, .None)
+        return
+    }
+    s.more = []
+    s.step = .Ready
+    if reply.code == 235 {
+        s.signed_in = true
+        s.ready.push(.SignedIn)
+    } else { s.ready.push(.NotSignedIn { wrong: reply.code == 535 || reply.code == 534 || reply.code == 538, reply: reply.clone() }) }
+}
+
+/// Begins to send a message. Its fate comes as one `Message`. Every message is new to the server, so whoever calls
+/// this makes sure that one whose fate is unknown does not come here again.
+pub fn Session.send(mut s: Session, move m: Mail) fails { Refusal } {
+    if s.step is .Over { fail .Over }
+    if !(s.step is .Ready) || !s.secure { fail .NotNow }
+    if m.to.len() > MAX_RECIPIENTS { fail .TooManyRecipients }
+    let wide: bool = !good_address(m.from)?
+    if m.to.len() == 0 { fail .BadAddress }
+    for a in m.to { if !good_address(a)? { wide = true } }
+    let (high, high_head): (bool, bool) = check_lines(m.data)?
+    if s.able.size is .Some(most) && m.data.len() > most { fail .TooLarge }
+    if (wide || high_head) && !s.able.utf8 || high && !s.able.eight_bit { fail .NeedsAscii }
+    let line: str = "MAIL FROM:<${m.from}>"
+    if s.able.size is .Some(_) { line.push(" SIZE=${m.data.len()}") }
+    if high { line.push(" BODY=8BITMIME") }
+    if wide || high_head { line.push(" SMTPUTF8") }
+    s.asked = 0
+    s.answered = 0
+    s.refused = []
+    if s.able.pipelining {
+        let all: str = "$line\r\n"
+        for a in m.to { all.push("RCPT TO:<$a>\r\n") }
+        s.asked = m.to.len()
+        s.out.push(std.bytes.of_str(all))
+    } else { say(mut s, line) }
+    s.mail = .Some(move m)
+    s.step = .From
+}
+
+/// True for one in ASCII. Quoted names and lists are not taken: `compose` does not write them.
+priv fn good_address(a: str) -> bool fails { Refusal } {
+    if !core.is_one_address(a) || core.clean_line(a) != a || a.len() > 254 { fail .BadAddress }
+    std.text.is_ascii(a)
+}
+
+/// Checks that every line ends as it should, and tells whether there are bytes above 127, at all and in the headers.
+priv fn check_lines(b: [u8]) -> (bool, bool) fails { Refusal } {
+    if b.len() == 0 { fail .BadText }
+    let high: bool = false
+    let high_head: bool = false
+    let head: bool = true
+    let start: u64 = 0
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == 0 { fail .BadText }
+        if c >= 128 {
+            high = true
+            if head { high_head = true }
+        }
+        if c == '\n' {
+            if i == 0 || b[i - 1] != '\r' { fail .BadLines }
+            if i - 1 - start > MAX_TEXT_LINE { fail .BadLines }
+            if i - 1 == start { head = false }
+            start = i + 1
+        } else if i > 0 && b[i - 1] == '\r' { fail .BadLines }
+    }
+    if b[b.len() - 1] != '\n' { fail .BadLines }
+    (high, high_head)
+}
+
+priv fn recipients(s: Session) -> Vec<str> { if s.mail is .Some(m) { m.to.clone() } else { [] } }
+
+priv fn ask_next(mut s: Session) {
+    let to: Vec<str> = recipients(s)
+    say(mut s, "RCPT TO:<${to[s.asked]}>")
+    s.asked += 1
+}
+
+/// The answer about one recipient. After the last it is decided whether the message is sent.
+priv fn answered(mut s: Session, reply: Reply) {
+    let to: Vec<str> = recipients(s)
+    if reply.code >= 300 { s.refused.push(Refused { to: to[s.answered].clone(), reply: reply.clone() }) }
+    s.answered += 1
+    if s.answered < to.len() {
+        if !s.able.pipelining { ask_next(mut s) }
+        return
+    }
+    let all: bool = s.mail is .Some(m) && m.all_or_nobody
+    if s.refused.len() == to.len() || all && s.refused.len() > 0 {
+        give_up(mut s, .Recipients)
+        return
+    }
+    say(mut s, "DATA")
+    s.step = .Data
+}
+
+/// Nothing has been sent of the message. The server forgets what it has heard before the next one begins.
+priv fn give_up(mut s: Session, why: Why) {
+    // A refused MAIL is followed by an answer for each recipient that was named together with it.
+    s.passed = if s.step is .From { s.asked } else { 0 }
+    if s.passed == 0 { say(mut s, "RSET") }
+    s.step = .Reset
+    close_mail(mut s, .NotSent { why: why.clone() })
+}
+
+/// The message with every dot at the start of a line doubled, and then what ends it, on its own.
+priv fn send_body(mut s: Session) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if s.mail is .Some(m) {
+        let b: [u8] = m.data
+        let at: u64 = 0
+        while at < b.len() {
+            let end: u64 = b.find_byte(at, b.len(), '\n') + 1
+            if b[at] == '.' { out.push_byte('.') }
+            out.push_bytes(b[at..end])
+            at = end
+        }
+    }
+    s.out.push(std.bytes.Bytes.into_vec(move out))
+    s.out.push(std.bytes.of_str(".\r\n"))
+    s.step = .Body
+}
+
+/// Says goodbye. Not while a message is on its way.
+pub fn Session.quit(mut s: Session) fails { Refusal } {
+    if s.step is .Over { fail .Over }
+    if !(s.step is .Ready) { fail .NotNow }
+    say(mut s, "QUIT")
+    s.step = .Quit
+}

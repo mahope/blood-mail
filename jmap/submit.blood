@@ -1,0 +1,259 @@
+namespace jmap
+
+// Sending mail (RFC 8621, chapters 6 and 7). A message is put on the server as a draft first, which can be done over
+// again, and then the server is asked to send that draft.
+
+pub struct Identity { pub id: str, pub name: str, pub email: str }
+
+/// The addresses that this account can send from.
+pub fn Session.identities(s: Session, mut c: net.Client) -> Vec<Identity> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    w.key("ids")
+    w.null()
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Identity/get", args: done(move w) }])?
+    let out: Vec<Identity> = []
+    for i in list_of(r[0], "list")? {
+        if out.len() == MAX_IDENTITIES { break }
+        out.push(Identity { id: id_of(i, "id")?, name: core.clean_line(text_or(i, "name")), email: core.clean_line(text_of(i, "email")?) })
+    }
+    out
+}
+
+priv const MAX_IDENTITIES: u64 = 1000
+
+/// What came of something that the server can say no to.
+pub enum Said {
+    /// The id of what was made.
+    Yes { id: str }
+    /// Why not, in our words.
+    No { why: str }
+    /// Not now. Nothing was done.
+    Later
+}
+
+/// Puts a finished message in a folder. It is marked as read, and as a draft when it is not sent yet.
+pub fn Session.put_email(s: Session, mut c: net.Client, raw: [u8], folder: str, draft: bool) -> Said needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let .Some(at) = s.upload else { fail .Method { kind: .Other } }
+    let up: Result<net.Answer, net.Error> = try c.upload(at, "message/rfc822", raw, MAX_SESSION)
+    // Creating something is answered with 201, and a refusal because of its size with 413.
+    let blob: str = match up {
+        .Ok(a) if a.status == 200 || a.status == 201 => id_of(decode(a.body)?, "blobId")?,
+        .Ok(a) if a.status == 413 => { return .No { why: "the server says that it is too large" } }
+        r => id_of(decode(good(r)?.body)?, "blobId")?,
+    }
+    let w: std.json.Writer = arguments(s)
+    w.key("emails")
+    w.begin_object()
+    w.key("new")
+    w.begin_object()
+    w.field_str("blobId", blob)
+    w.key("mailboxIds")
+    w.begin_object()
+    w.field_bool(folder, true)
+    w.end_object()
+    w.key("keywords")
+    w.begin_object()
+    w.field_bool("$$seen", true)
+    if draft { w.field_bool("$$draft", true) }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Email/import", args: done(move w) }])?
+    said(r[0])?
+}
+
+/// What the server says about the one thing that we asked it to make, which we called "new".
+priv fn said(v: std.json.Value) -> Said fails { Error } {
+    if field(v, "created") is .Some(made) && field(made, "new") is .Some(one) { return .Yes { id: id_of(one, "id")? } }
+    let .Some(no) = field(v, "notCreated") else { fail bad("it does not say what came of a message") }
+    let .Some(one) = field(no, "new") else { fail bad("it does not say what came of a message") }
+    let kind: str = text_or(one, "type")
+    match kind {
+        "rateLimit" | "serverUnavailable" | "serverFail" => .Later,
+        // RFC 8621, section 7.5.
+        "invalidRecipients" => .No { why: "the server does not accept one of the addresses" },
+        "noRecipients" => .No { why: "the server says that it is for nobody" },
+        "tooManyRecipients" => .No { why: "it is for more people than the server allows" },
+        "forbiddenFrom" | "forbiddenMailFrom" => .No { why: "the server does not let this account send from its address" },
+        "forbiddenToSend" => .No { why: "the server does not let this account send mail now" },
+        "invalidEmail" => .No { why: "the server says that the message is not valid" },
+        _ => .No { why: refusal(kind) ?? "the server refused it" },
+    }
+}
+
+/// Asks the server to send a draft that it has. When it has, the draft goes to the folder `sent`, if there is one.
+/// Everybody in `to` gets it, also those that the message does not name.
+pub fn Session.submit(s: Session, mut c: net.Client, email: str, identity: str, sender: str, to: Vec<str>, from: str, sent: str) -> Said needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    w.key("create")
+    w.begin_object()
+    w.key("new")
+    w.begin_object()
+    w.field_str("emailId", email)
+    w.field_str("identityId", identity)
+    w.key("envelope")
+    w.begin_object()
+    w.key("mailFrom")
+    put_address(mut w, sender)
+    w.key("rcptTo")
+    w.begin_array()
+    for a in to { put_address(mut w, a) }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.key("onSuccessUpdateEmail")
+    w.begin_object()
+    w.key("#new")
+    put_filed(mut w, from, sent)
+    w.end_object()
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: SUBMIT, args: done(move w) }])?
+    said(r[0])?
+}
+
+priv fn put_address(mut w: std.json.Writer, a: str) {
+    w.begin_object()
+    w.field_str("email", a)
+    w.end_object()
+}
+
+/// What is different about a message when it is not a draft any more.
+priv fn put_filed(mut w: std.json.Writer, from: str, sent: str) {
+    w.begin_object()
+    w.key("keywords/$$draft")
+    w.null()
+    if from != sent {
+        w.key("mailboxIds/${pointer(from)}")
+        w.null()
+        w.field_bool("mailboxIds/${pointer(sent)}", true)
+    }
+    w.end_object()
+}
+
+/// Moves a message that was sent out of the drafts, when the server did not do it itself.
+pub fn Session.file_sent(s: Session, mut c: net.Client, email: str, from: str, sent: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    w.key("update")
+    w.begin_object()
+    w.key(email)
+    put_filed(mut w, from, sent)
+    w.end_object()
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Email/set", args: done(move w) }])?
+    // One that is gone has been moved or deleted by somebody else.
+    if field(field(r[0], "notUpdated") ?? std.json.Value.Null, email) is .Some(e) && text_or(e, "type") != "notFound" { fail .Method { kind: .Unavailable } }
+}
+
+/// Somebody that the server did not take a message for.
+@derive(Eq, Show)
+pub struct Missed {
+    pub who: str
+    /// What the server said about it.
+    pub why: str
+    /// It can be different if it is tried again later.
+    pub later: bool
+}
+
+/// What became of a message. `asked` is true when the server has been asked to send it, by us or by anybody.
+pub struct Fate { pub asked: bool, pub missed: Vec<Missed> }
+
+/// What the server did with a message for the people in `to`. It can say yes to sending and then no to each of them.
+pub fn Session.fate(s: Session, mut c: net.Client, email: str, to: Vec<str>) -> Fate needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    w.key("filter")
+    w.begin_object()
+    let ids: Vec<str> = [email.clone()]
+    w.field("emailIds", ids)
+    w.end_object()
+    w.field_u64("limit", 10)
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "EmailSubmission/query", args: done(move w) }])?
+    let found: Vec<str> = ids_of(r[0], "ids")?
+    if found.len() == 0 { return Fate { asked: false, missed: [] } }
+    let g: std.json.Writer = arguments(s)
+    g.field("ids", found)
+    let wanted: Vec<str> = ["emailId", "undoStatus", "deliveryStatus"]
+    g.field("properties", wanted)
+    let got: Result<Vec<std.json.Value>, Error> = try s.ask(mut c, [Method { name: "EmailSubmission/get", args: done(move g) }])
+    match got {
+        .Ok(all) => {
+            let list: Vec<std.json.Value> = list_of(all[0], "list")?
+            let ours: Vec<std.json.Value> = [x.clone() for x in list if !is_about_another(x, email)]
+            // A server that does not look at what we asked about cannot say that ours is not there.
+            if ours.len() == 0 && list.len() > 0 { fail .Method { kind: .Other } }
+            let sent: Vec<std.json.Value> = [x.clone() for x in ours if text_or(x, "undoStatus") != "canceled"]
+            if ours.len() > 0 && sent.len() == 0 { return Fate { asked: true, missed: [Missed { who: who.clone(), why: "it was canceled on the server", later: false } for who in to] } }
+            Fate { asked: true, missed: missed_in(sent, to) }
+        }
+        // It was sent, and the server cannot say more than that.
+        .Err(.Method { kind: .Other }) => Fate { asked: true, missed: [] },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn is_about_another(x: std.json.Value, email: str) -> bool { field(x, "emailId") is .Some(.Str { value }) && value != email }
+
+/// Those that no submission was taken for. A server that says nothing about somebody has not said no.
+priv fn missed_in(list: Vec<std.json.Value>, to: Vec<str>) -> Vec<Missed> {
+    let out: Vec<Missed> = []
+    for who in to {
+        let no: Option<Missed> = .None
+        let taken: bool = false
+        for x in list {
+            let said: std.json.Value = field(x, "deliveryStatus") ?? std.json.Value.Null
+            let one: Option<std.json.Value> = .None
+            if said is .Object { keys, values } { for i in 0..keys.len() { if keys[i].lower() == who.lower() { one = .Some(values[i].clone()) } } }
+            if one is .Some(d) && text_or(d, "delivered") == "no" {
+                let reply: str = core.clean_line(text_or(d, "smtpReply"))
+                no = .Some(Missed { who: who.clone(), why: reply[0..reply.floor_char_boundary(std.num.min(reply.len(), MAX_REPLY))].clone(), later: reply.starts_with("4") })
+            } else { taken = true }
+        }
+        if !taken && no is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+/// The most of what a server says that is shown.
+priv const MAX_REPLY: u64 = 200
+
+/// The copies of one of our own messages in a folder, among the newest there. The folder is read, because a server can
+/// be far behind with what it can search for, and then the message would be put there once more.
+pub fn Session.own_copies(s: Session, mut c: net.Client, key: str, folder: str) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let limit: u64 = std.num.min(NEWEST, s.limits.get)
+    let w: std.json.Writer = arguments(s)
+    w.key("filter")
+    w.begin_object()
+    w.field_str("inMailbox", folder)
+    w.end_object()
+    newest_first(mut w)
+    w.field_u64("limit", limit)
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Email/query", args: done(move w) }])?
+    let ids: Vec<str> = ids_of(r[0], "ids")?
+    if ids.len() == 0 { return [] }
+    let g: std.json.Writer = arguments(s)
+    g.field("ids", ids)
+    let wanted: Vec<str> = ["messageId"]
+    g.field("properties", wanted)
+    let all: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Email/get", args: done(move g) }])?
+    let out: Vec<str> = []
+    for x in list_of(all[0], "list")? {
+        let .Some(.List { items }) = field(x, "messageId") else { continue }
+        for k in 0..items.len() { if items[k] is .Str { value } && value == key { out.push(id_of(x, "id")?) } }
+    }
+    out
+}
+
+/// How many messages of a folder are looked through. Ours was put there a moment ago.
+priv const NEWEST: u64 = 100
+
+/// Deletes messages for good. Only for copies that this program has made itself. One that is not there is deleted already.
+pub fn Session.destroy_own(s: Session, mut c: net.Client, ids: Vec<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    w.field("destroy", ids)
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Email/set", args: done(move w) }])?
+    let gone: Vec<str> = if field(r[0], "destroyed") is .Some(.List { .. }) { ids_of(r[0], "destroyed")? } else { [] }
+    let no: std.json.Value = field(r[0], "notDestroyed") ?? std.json.Value.Null
+    for i in ids {
+        if gone.contains(i) { continue }
+        let .Some(e) = field(no, i) else { fail bad("it does not say what came of a message") }
+        if text_or(e, "type") != "notFound" { fail .Method { kind: .Unavailable } }
+    }
+}

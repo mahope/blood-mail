@@ -1,0 +1,527 @@
+namespace imap
+
+// Everything we can ask for. Each gives the number that its answer has. Nothing that comes from outside is
+// written as it is: it goes in quotes or in a literal, or it is refused.
+
+/// Why a command was not sent. Nothing has happened.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// Another command waits for its answer.
+    Busy
+    /// Not in this phase: before signing in, or without an open folder.
+    NotNow
+    Over
+    /// The server cannot do this.
+    Missing { ability: Ability }
+    /// It does not take a password in any way we know.
+    NoSignIn
+    BadName
+    BadFlag
+    /// No numbers, or numbers that are not UIDs.
+    BadNumbers
+    /// Something that cannot be sent at all, such as a byte that is 0.
+    BadText
+    TooMuch
+}
+
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .Busy => "the server has not answered the last question",
+        .NotNow => "it cannot be asked for now",
+        .Over => "the connection is closed",
+        .Missing { ability } => "the server cannot do this: ${ability.word()}",
+        .NoSignIn => "the server does not take a name and a password in a way that we know",
+        .BadName => "a folder cannot have that name",
+        .BadFlag => "a label cannot be called that",
+        .BadNumbers => "there is no message to do this with",
+        .BadText => "it has something in it that cannot be sent",
+        .TooMuch => "it is too much at a time",
+    }
+}
+
+/// How to show who we are.
+pub enum Credentials {
+    Password { user: str, password: str }
+    /// A token from the provider's own sign-in (XOAUTH2).
+    Token { user: str, token: str }
+}
+
+/// What is known about a folder from the last time.
+@derive(Copy, Eq, Show)
+pub struct Known { pub validity: u64, pub modseq: u64 }
+
+pub enum Item {
+    Flags
+    /// When the server got it.
+    Date
+    Size
+    Envelope
+    Structure
+    /// The headers of the message, whole.
+    Headers
+    /// The whole message, or `most` bytes of it from `from`. Nothing in this marks it as read.
+    Whole
+    Slice { from: u64, most: u64 }
+    /// A part, as `Part.section` names it.
+    Section { name: str }
+}
+
+pub enum Look {
+    All
+    /// All that are not marked with "\Deleted".
+    Kept
+    /// This UID and all that came later.
+    From { uid: u64 }
+    Unseen
+    /// Some servers never search in this header and say that nothing was found. So a UID that is found is right, and
+    /// nothing found is no proof: then the envelopes must be read.
+    MessageId { id: str }
+}
+
+/// How messages can get from one folder to another on this server.
+@derive(Copy, Eq, Show)
+pub enum MoveWay {
+    /// `move_to`, in one step.
+    Move
+    /// `copy_to`, then mark with "\Deleted", then `expunge` those UIDs. After a break the copies must be looked for
+    /// before it is done again.
+    CopyAndRemove
+    /// `copy_to`, and mark with "\Deleted". They cannot be removed: this server would remove everything that anybody
+    /// has marked.
+    CopyAndMark
+}
+
+pub fn Session.move_way(s: Session) -> MoveWay { if s.can(.Move) { .Move } else if s.can(.UidPlus) { .CopyAndRemove } else { .CopyAndMark } }
+
+/// A command that is being written. Each piece but the first waits until the server says that it can come.
+/// `wide` when the server reads UTF-8 in quotes (RFC 6855).
+priv struct Line { pieces: Vec<Vec<u8>>, now: std.bytes.Bytes, plus: bool, minus: bool, wide: bool }
+
+priv fn begin(s: Session, words: str) -> Line {
+    let l: Line = Line { pieces: [], now: std.bytes.Bytes.new(), plus: s.can(.LiteralPlus), minus: s.can(.LiteralMinus), wide: s.agreed(.Utf8) }
+    l.now.push_str(tag_of(s.last + 1))
+    l.now.push_str(" ")
+    l.now.push_str(words)
+    l
+}
+
+/// Whether it can go in quotes. Anything else needs a literal.
+priv fn fits_in_quotes(data: [u8], wide: bool) -> bool {
+    let text: Option<str> = if wide { try std.bytes.to_str(data) } else { .None }
+    data.len() <= MAX_NAME && data.all({ c => c >= 32 && c != 127 && (c < 127 || text is .Some(_)) })
+}
+
+/// Whether the name of a folder can be sent without a literal, for a caller that never sends one.
+pub fn Session.on_one_line(s: Session, folder: Name) -> bool { fits_in_quotes(folder.wire, s.agreed(.Utf8)) }
+
+/// Whether `sign_in` with a password can do without a literal.
+pub fn Session.signs_in_on_one_line(s: Session, user: str, password: str) -> bool {
+    s.words.contains("AUTH=PLAIN") || (fits_in_quotes(user, s.agreed(.Utf8)) && fits_in_quotes(password, s.agreed(.Utf8)))
+}
+
+/// Makes room for this much and the end of the line. A line that grows leaves what was in it behind in memory, and it can be
+/// a password.
+priv fn Line.make_room(mut l: Line, more: u64) {
+    let larger: std.bytes.Bytes = std.bytes.Bytes.with_capacity(l.now.len() + more + 16)
+    larger.push_bytes(l.now)
+    l.now.zeroize()
+    l.now = move larger
+}
+
+/// A string as the server reads it back, whatever is in it.
+priv fn put_string(mut l: Line, data: [u8]) fails { Refusal } {
+    // Each byte can need another one before it.
+    l.make_room(2 * data.len())
+    if fits_in_quotes(data, l.wide) {
+        l.now.push_byte('"')
+        for c in data {
+            if c == '"' || c == '\\' { l.now.push_byte('\\') }
+            l.now.push_byte(c)
+        }
+        l.now.push_byte('"')
+        return
+    }
+    put_literal(mut l, data)?
+}
+
+priv fn put_literal(mut l: Line, data: [u8]) fails { Refusal } {
+    if data.any({ c => c == 0 }) { fail .BadText }
+    if data.len() > MAX_LITERAL { fail .TooMuch }
+    let at_once: bool = (l.plus || l.minus) && data.len() <= SMALL
+    l.now.push_str("{${data.len()}${if at_once { "+" } else { "" }}}\r\n")
+    if !at_once { l.pieces.push(std.bytes.Bytes.into_vec(std.mem.replace(mut l.now, std.bytes.Bytes.new()))) }
+    l.make_room(data.len())
+    l.now.push_bytes(data)
+}
+
+/// "1:3,5".
+priv fn put_ranges(mut l: Line, list: Vec<Range>) fails { Refusal } {
+    if list.len() == 0 { fail .BadNumbers }
+    let start: u64 = l.now.len()
+    for i in 0..list.len() {
+        let r: Range = list[i]
+        if r.from == 0 || r.to < r.from || r.to > MAX_UID { fail .BadNumbers }
+        if i > 0 { l.now.push_str(",") }
+        l.now.push_u64(r.from)
+        if r.to > r.from {
+            l.now.push_str(":")
+            l.now.push_u64(r.to)
+        }
+        if l.now.len() - start > MAX_SET { fail .TooMuch }
+    }
+}
+
+/// Flags of the system, "\Seen", and words of our own. "\Recent" is the server's to give.
+priv fn put_flags(mut l: Line, flags: Vec<str>) fails { Refusal } {
+    l.now.push_str("(")
+    for i in 0..flags.len() {
+        let f: [u8] = flags[i]
+        let low: str = flags[i].lower()
+        let known: bool = low == "\\seen" || low == "\\answered" || low == "\\flagged" || low == "\\deleted" || low == "\\draft"
+        let odd: [u8] = "(){%*\"\\]"
+        if !known && !(f.len() > 0 && f.len() <= 200 && f.all({ c => c > 32 && c < 127 && !odd.any({ o => o == c }) })) { fail .BadFlag }
+        if i > 0 { l.now.push_str(" ") }
+        l.now.push_str(flags[i])
+    }
+    l.now.push_str(")")
+}
+
+/// Whether something can be asked for now.
+priv fn may(s: Session, phase: Phase) fails { Refusal } {
+    if s.phase is .Over { fail .Over }
+    if !(s.kind is .None) { fail .Busy }
+    let good: bool = s.phase == phase || (phase is .In && s.phase is .Open)
+    if !good { fail .NotNow }
+}
+
+priv fn needs_ability(s: Session, a: Ability) fails { Refusal } { if !s.can(a) { fail .Missing { ability: a } } }
+
+/// Puts the command in line, and gives its number.
+priv fn send(mut s: Session, kind: Kind, move line: Line) -> u64 {
+    let Line { pieces, now, .. } = move line
+    let all: Vec<Vec<u8>> = move pieces
+    now.push_str("\r\n")
+    all.push(std.bytes.Bytes.into_vec(move now))
+    s.out = (try all.remove(0)).ok() ?? []
+    s.later = move all
+    s.last += 1
+    s.kind = kind
+    // It can do other things for somebody it knows. What it said before was for anybody.
+    if kind is .SignIn { s.knows = false }
+    s.got = nothing()
+    s.last
+}
+
+/// Signs in, in the best way the server knows. The connection must be encrypted.
+pub fn Session.sign_in(mut s: Session, who: Credentials) -> u64 fails { Refusal } {
+    match who {
+        .Password { user, password } => s.sign_in_with(user, password)?,
+        .Token { user, token } => {
+            may(s, .Out)?
+            // The parts are kept apart by a control character.
+            let u: [u8] = user
+            let t: [u8] = token
+            if !u.all({ c => c > 32 && c != 127 }) || !t.all({ c => c > 32 && c < 127 }) { fail .BadText }
+            if !s.words.contains("AUTH=XOAUTH2") { fail .NoSignIn }
+            // It says why it refuses, and wants an empty line before it gives the answer.
+            let secret: str = "user=$user\u{1}auth=Bearer $token\u{1}\u{1}"
+            defer std.text.zeroize(mut secret)
+            authenticate(mut s, "XOAUTH2", secret, "\r\n")
+        }
+    }
+}
+
+/// The same with a password, for a caller that does not want another copy of it.
+pub fn Session.sign_in_with(mut s: Session, user: str, password: str) -> u64 fails { Refusal } {
+    may(s, .Out)?
+    if user.contains("\0") || password.contains("\0") { fail .BadText }
+    if s.words.contains("AUTH=PLAIN") {
+        let secret: str = "\0$user\0$password"
+        defer std.text.zeroize(mut secret)
+        return authenticate(mut s, "PLAIN", secret, "*\r\n")
+    }
+    if s.words.contains("LOGINDISABLED") { fail .NoSignIn }
+    let l: Line = begin(s, "LOGIN ")
+    put_string(mut l, user)?
+    l.now.push_str(" ")
+    put_string(mut l, password)?
+    send(mut s, .SignIn, move l)
+}
+
+priv fn authenticate(mut s: Session, how: str, secret: str, more: str) -> u64 {
+    let l: Line = begin(s, "AUTHENTICATE $how")
+    let coded: str = std.enc.base64_str(secret, .Standard)
+    defer std.text.zeroize(mut coded)
+    if s.can(.SaslIr) {
+        l.now.push_str(" ")
+    } else {
+        l.now.push_str("\r\n")
+        l.pieces.push(std.bytes.Bytes.into_vec(std.mem.replace(mut l.now, std.bytes.Bytes.new())))
+    }
+    l.make_room(coded.len())
+    l.now.push_str(coded)
+    let n: u64 = send(mut s, .SignIn, move l)
+    s.more = more.clone()
+    n
+}
+
+/// Agrees to remember changes and to write names in UTF-8, as far as the server can. Before a folder is opened.
+/// `agreed` tells afterwards what came of it.
+pub fn Session.enable(mut s: Session) -> u64 fails { Refusal } {
+    may(s, .In)?
+    if s.phase is .Open { fail .NotNow }
+    needs_ability(s, .Enable)?
+    let l: Line = begin(s, "ENABLE")
+    let some: bool = false
+    for a in [Ability.QResync, .CondStore, .Utf8] {
+        if !s.can(a) || (a is .CondStore && s.can(.QResync)) { continue }
+        l.now.push_str(" ")
+        l.now.push_str(a.word())
+        some = true
+    }
+    if !some { fail .Missing { ability: .QResync } }
+    send(mut s, .Enable, move l)
+}
+
+/// Every folder, one event for each. What each is for comes only from a server that can say it.
+pub fn Session.list(mut s: Session) -> u64 fails { Refusal } {
+    may(s, .In)?
+    let l: Line = begin(s, "LIST \"\" \"*\"")
+    if s.can(.SpecialUse) && s.can(.ListExtended) { l.now.push_str(" RETURN (SPECIAL-USE)") }
+    send(mut s, .List, move l)
+}
+
+/// A folder by the name a person gave it.
+pub fn Session.name(s: Session, text: str) -> Name fails { Refusal } { name_for(text, s.agreed(.Utf8)) ?? fail .BadName }
+
+/// Opens a folder. With what was `known`, a server that can tells what has happened since. `read_only` opens it so
+/// that nothing in it can be changed.
+pub fn Session.open(mut s: Session, folder: Name, known: Option<Known>, read_only: bool) -> u64 fails { Refusal } {
+    may(s, .In)?
+    let l: Line = begin(s, if read_only { "EXAMINE " } else { "SELECT " })
+    put_string(mut l, folder.wire)?
+    let quick: bool = false
+    if s.agreed(.QResync) && known is .Some(k) {
+        if k.validity == 0 || k.validity > MAX_UID || k.modseq == 0 || k.modseq > MAX_MODSEQ { fail .BadNumbers }
+        l.now.push_str(" (QRESYNC (${k.validity} ${k.modseq}))")
+        quick = true
+    } else if s.can(.CondStore) { l.now.push_str(" (CONDSTORE)") }
+    let n: u64 = send(mut s, .Select, move l)
+    s.known = if quick { known } else { .None }
+    s.missed = false
+    s.loose = false
+    s.validity = .None
+    s.got.opened = .Some(unopened())
+    n
+}
+
+/// Closes the folder and removes nothing. Opening another one does that too.
+pub fn Session.close_folder(mut s: Session) -> u64 fails { Refusal } {
+    may(s, .Open)?
+    needs_ability(s, .Unselect)?
+    send(mut s, .Unselect, begin(s, "UNSELECT"))
+}
+
+/// Asks about messages. `changed_since` gives only those that have changed after a moment, from a server that
+/// remembers it. To get all from one UID on, let the range end at `MAX_UID`.
+pub fn Session.fetch(mut s: Session, uids: Vec<Range>, items: Vec<Item>, changed_since: Option<u64>) -> u64 fails { Refusal } {
+    may(s, .Open)?
+    let l: Line = begin(s, "UID FETCH ")
+    put_ranges(mut l, uids)?
+    l.now.push_str(" (UID")
+    let bytes: bool = false
+    for i in items {
+        l.now.push_str(" ")
+        match i {
+            .Flags => l.now.push_str("FLAGS"),
+            .Date => l.now.push_str("INTERNALDATE"),
+            .Size => l.now.push_str("RFC822.SIZE"),
+            .Envelope => l.now.push_str("ENVELOPE"),
+            .Structure => l.now.push_str("BODYSTRUCTURE"),
+            _ => {
+                bytes = true
+                match i {
+                    .Headers => l.now.push_str("BODY.PEEK[HEADER]"),
+                    .Slice { from, most } => {
+                        if most == 0 || most > MAX_LITERAL || from > MAX_UID { fail .BadNumbers }
+                        l.now.push_str("BODY.PEEK[]<$from.$most>")
+                    }
+                    .Section { name } => {
+                        if !good_section(name) { fail .BadText }
+                        l.now.push_str("BODY.PEEK[$name]")
+                    }
+                    _ => l.now.push_str("BODY.PEEK[]"),
+                }
+            }
+        }
+    }
+    l.now.push_str(")")
+    if changed_since is .Some(m) {
+        needs_ability(s, .CondStore)?
+        if m > MAX_MODSEQ { fail .BadNumbers }
+        l.now.push_str(" (CHANGEDSINCE $m${if s.agreed(.QResync) { " VANISHED" } else { "" }})")
+    }
+    let n: u64 = send(mut s, .Fetch, move l)
+    s.asked = if bytes { uids.clone() } else { [] }
+    n
+}
+
+/// "1.2", and nothing but numbers with a dot between them.
+priv fn good_section(name: str) -> bool {
+    if name.len() > 100 { return false }
+    for p in name.split(".") {
+        let b: [u8] = p
+        if b.len() == 0 || b.len() > 4 || b[0] == '0' || !b.all({ c => is_digit(c) }) { return false }
+    }
+    true
+}
+
+pub fn Session.search(mut s: Session, what: Look) -> u64 fails { Refusal } {
+    may(s, .Open)?
+    let l: Line = begin(s, if s.can(.ESearch) { "UID SEARCH RETURN (ALL) " } else { "UID SEARCH " })
+    match what {
+        .All => l.now.push_str("ALL"),
+        .Kept => l.now.push_str("UNDELETED"),
+        .Unseen => l.now.push_str("UNSEEN"),
+        .From { uid } => {
+            l.now.push_str("UID ")
+            put_ranges(mut l, [Range { from: uid, to: MAX_UID }])?
+        }
+        .MessageId { id } => {
+            let b: [u8] = id
+            if b.len() == 0 || b.len() > 998 || !b.all({ c => c > 32 && c < 127 }) { fail .BadText }
+            l.now.push_str("HEADER Message-ID ")
+            put_string(mut l, id)?
+        }
+    }
+    send(mut s, .Search, move l)
+}
+
+/// Puts flags on messages, or takes them off. With `unchanged_since` those that somebody else has changed since
+/// then are left alone, and named in `Got.skipped`.
+pub fn Session.mark(mut s: Session, uids: Vec<Range>, flags: Vec<str>, on: bool, unchanged_since: Option<u64>) -> u64 fails { Refusal } {
+    may(s, .Open)?
+    if flags.len() == 0 { fail .BadFlag }
+    let l: Line = begin(s, "UID STORE ")
+    put_ranges(mut l, uids)?
+    if unchanged_since is .Some(m) {
+        needs_ability(s, .CondStore)?
+        if m > MAX_MODSEQ { fail .BadNumbers }
+        l.now.push_str(" (UNCHANGEDSINCE $m)")
+    }
+    l.now.push_str(if on { " +FLAGS.SILENT " } else { " -FLAGS.SILENT " })
+    put_flags(mut l, flags)?
+    send(mut s, .Store, move l)
+}
+
+pub fn Session.copy_to(mut s: Session, uids: Vec<Range>, to: Name) -> u64 fails { Refusal } { carry(mut s, "UID COPY ", .Copy, uids, to)? }
+
+/// See `move_way` for a server that cannot.
+pub fn Session.move_to(mut s: Session, uids: Vec<Range>, to: Name) -> u64 fails { Refusal } {
+    may(s, .Open)?
+    needs_ability(s, .Move)?
+    carry(mut s, "UID MOVE ", .Move, uids, to)?
+}
+
+priv fn carry(mut s: Session, words: str, kind: Kind, uids: Vec<Range>, to: Name) -> u64 fails { Refusal } {
+    may(s, .Open)?
+    let l: Line = begin(s, words)
+    put_ranges(mut l, uids)?
+    l.now.push_str(" ")
+    put_string(mut l, to.wire)?
+    send(mut s, kind, move l)
+}
+
+/// Removes those of the messages that are marked with "\Deleted", and no others. Without UIDPLUS there is no way
+/// to say which, so then it is not done.
+pub fn Session.expunge(mut s: Session, uids: Vec<Range>) -> u64 fails { Refusal } {
+    may(s, .Open)?
+    needs_ability(s, .UidPlus)?
+    let l: Line = begin(s, "UID EXPUNGE ")
+    put_ranges(mut l, uids)?
+    send(mut s, .Expunge, move l)
+}
+
+/// Adds a message to a folder. `Got.added` says where, from a server with UIDPLUS.
+pub fn Session.append(mut s: Session, to: Name, flags: Vec<str>, date: Option<core.When>, message: Vec<u8>) -> u64 fails { Refusal } {
+    may(s, .In)?
+    if message.len() == 0 { fail .BadText }
+    if most_added(s.words) is .Some(most) && message.len() > most { fail .TooMuch }
+    let l: Line = begin(s, "APPEND ")
+    put_string(mut l, to.wire)?
+    l.now.push_str(" ")
+    put_flags(mut l, flags)?
+    if date is .Some(w) { l.now.push_str(" \"${date_text(w)}\"") }
+    l.now.push_str(" ")
+    // Letters outside ASCII in the headers must be told about (RFC 6855).
+    let head: u64 = message.view_of().find(0, message.len(), b"\r\n\r\n")
+    let wide: bool = s.agreed(.Utf8) && message.view_of()[0..head].any({ c => c >= 128 })
+    if wide { l.now.push_str("UTF8 (~") }
+    put_literal(mut l, message)?
+    if wide { l.now.push_str(")") }
+    send(mut s, .Append, move l)
+}
+
+/// The largest message the server says that it takes (RFC 7889).
+priv fn most_added(words: Vec<str>) -> Option<u64> {
+    for w in words {
+        if w.starts_with("APPENDLIMIT=") {
+            let n: Option<u64> = try std.num.parse_u64(w[12..])
+            return n
+        }
+    }
+    .None
+}
+
+/// "24-Dec-2026 13:05:09 +0100".
+priv fn date_text(w: core.When) -> str {
+    let z: i64 = std.num.max(-1439i64, std.num.min(w.zone, 1439i64))
+    // A day before the end of year 9999, so that no zone leads past it.
+    let seconds: i64 = std.num.max(86_400i64, std.num.min(w.seconds, 253_402_214_399i64))
+    let c: core.Civil = core.civil(seconds, z)
+    let months: Vec<str> = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")
+    let off: i64 = if z < 0 { 0 - z } else { z }
+    "${two(c.day)}-${months[(c.month - 1).to_u64()]}-${c.year} ${two(c.hour)}:${two(c.minute)}:${two(seconds % 60)} ${if z < 0 { "-" } else { "+" }}${two(off / 60)}${two(off % 60)}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Makes a folder.
+pub fn Session.create(mut s: Session, folder: Name) -> u64 fails { Refusal } {
+    may(s, .In)?
+    let l: Line = begin(s, "CREATE ")
+    put_string(mut l, folder.wire)?
+    send(mut s, .Create, move l)
+}
+
+/// Asks for nothing. A server without IDLE tells what has happened when it is asked anything.
+pub fn Session.noop(mut s: Session) -> u64 fails { Refusal } {
+    may(s, .In)?
+    send(mut s, .Noop, begin(s, "NOOP"))
+}
+
+/// Waits for news. `Idling` comes when the server listens, and the answer after `stop_idle`. A server may hang up
+/// after half an hour, so stop and begin again before that.
+pub fn Session.idle(mut s: Session) -> u64 fails { Refusal } {
+    may(s, .In)?
+    needs_ability(s, .Idle)?
+    let n: u64 = send(mut s, .Idle, begin(s, "IDLE"))
+    s.idling = false
+    s.stopping = false
+    n
+}
+
+pub fn Session.stop_idle(mut s: Session) fails { Refusal } {
+    if s.phase is .Over { fail .Over }
+    if !(s.kind is .Idle) || s.stopping { fail .NotNow }
+    s.stopping = true
+    // It is not sent before the server has begun, or it would be read as something else.
+    if s.idling { s.out.push_bytes("DONE\r\n") }
+}
+
+pub fn Session.logout(mut s: Session) -> u64 fails { Refusal } {
+    if s.phase is .Over { fail .Over }
+    if s.phase is .Start { fail .NotNow }
+    if s.busy() { fail .Busy }
+    send(mut s, .Logout, begin(s, "LOGOUT"))
+}

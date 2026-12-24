@@ -1,0 +1,267 @@
+namespace jmap
+
+priv const HOST: str = "http://127.0.0.1:PORT"
+
+priv fn session_json(url: str, extra: str) -> str {
+    "{\"capabilities\":{\"$CORE\":{\"maxObjectsInGet\":3,\"maxObjectsInSet\":2,\"maxCallsInRequest\":4,\"maxSizeRequest\":100000$extra},\"$MAIL\":{}},\"accounts\":{\"acc\":{\"name\":\"x\",\"isReadOnly\":false}},\"primaryAccounts\":{\"$MAIL\":\"acc\"},\"username\":\"x\",\"apiUrl\":\"$url/api\",\"downloadUrl\":\"$url/get/{accountId}/{blobId}/{name}?t={type}\",\"uploadUrl\":\"$url/put/{accountId}\",\"eventSourceUrl\":\"$url/events?types={types}&closeafter={closeafter}&ping={ping}\",\"state\":\"0\"}"
+}
+
+/// Signs in to a scripted server and does `work` there. The script answers everything but the session.
+priv fn with_server<T>(script: fake.Request -> Vec<fake.Act>, work: (Session, mut net.Client) -> Result<T, Error>) -> (Result<T, Error>, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(s) = move made else { return (.Err(.Missing), []) }
+    let url: str = s.url()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: Result<T, Error> = .Err(.Missing)
+    let seen: Vec<fake.Request> = []
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork {
+            s.run(stop, { r => if r.target == "/.well-known/jmap" { fake.answer(307, "Location: /session\r\n", "") } else if r.target == "/session" { fake.json(session_json(url, "")) } else { script(r) } })
+        }
+        out = try {
+            let c: net.Client = client(url)?
+            defer c.close()
+            let one: Session = Session.open(mut c)?
+            let r: Result<T, Error> = work(one, mut c)
+            r?
+        }
+        stop.store(true, .Release)
+        seen = std.tasks.Task.join_ok(move t)
+    }
+    (out, seen)
+}
+
+priv fn client(url: str) -> net.Client needs { std.sys.TlsRoots } fails { Error } {
+    let r: Result<net.Client, net.Error> = try { net.Client.new(net.Address.parse(url)?, "alice@example.test", "correct horse", .Full, net.Limits { connect_ms: 1000, total_ms: 1000 }, .None)? }
+    match move r {
+        .Ok(c) => c,
+        .Err(e) => fail .Net { e: e.clone() },
+    }
+}
+
+/// The answer to one method.
+priv fn one(name: str, args: str) -> Vec<fake.Act> { fake.json("{\"methodResponses\":[[\"$name\",$args,\"0\"]],\"sessionState\":\"0\"}") }
+
+test "a session is found from the name of the server, and its limits are kept" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (r, seen): (Result<Limits, Error>, Vec<fake.Request>) = with_server({ _ => [] }, { s, mut _ => .Ok(s.limits) })
+        assert r is .Ok(l) && l == Limits { get: 3, set: 2, calls: 4, request: 100_000 }
+        assert seen.len() == 2
+    }
+}
+
+test "an address without JMAP is said to be that" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s: fake.Server = fake.Server.open()?
+        let url: str = s.url()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let r: Result<Session, Error> = .Err(.Missing)
+        scope {
+            let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, { _ => fake.answer(404, "", "") }) }
+            r = try {
+                let c: net.Client = client(url)?
+                defer c.close()
+                Session.open(mut c)?
+            }
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+        assert r is .Err(.NoJmap) && Error.NoJmap.text().contains("no mail server with JMAP")
+    }
+}
+
+test "a session that points to another server is refused" {
+    let home: net.Address = net.Address.parse("http://127.0.0.1:5/")?
+    let good: str = session_json("http://127.0.0.1:5", "")
+    let r: Result<Session, Error> = try read_session(decode(std.bytes.of_str(good))?, home)
+    assert r is .Ok(_)
+    for (from, to) in [
+        ("5/api", "6/api"), ("5/get", "6/get"), ("5/events", "6/events"), ("http://127.0.0.1:5/api", "https://evil.example.test/api"),
+        ("\"acc\"}", "\"../x\"}"), ("{blobId}", "x"), ("\"$MAIL\":{}", "\"y\":{}"), ("\"accounts\":{\"acc\"", "\"accounts\":{\"other\""),
+    ] {
+        let text: str = good.replace(from, to)
+        assert text != good
+        let bad: Result<Session, Error> = try read_session(decode(std.bytes.of_str(text))?, home)
+        assert bad is .Err(_)
+    }
+}
+
+test "folders are read, and their names cannot drive a terminal" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let list: str = "{\"accountId\":\"acc\",\"state\":\"s1\",\"list\":[{\"id\":\"a\",\"name\":\"In\\u001b[31mbox\\n\",\"role\":\"inbox\",\"parentId\":null,\"totalEmails\":3,\"unreadEmails\":1},{\"id\":\"b\",\"name\":\"Sub\",\"parentId\":\"a\"}],\"notFound\":[]}"
+        let (r, _): (Result<(str, Vec<Mailbox>), Error>, Vec<fake.Request>) = with_server({ _ => one("Mailbox/get", list) }, { s, mut c => try s.mailboxes(mut c) })
+        let .Ok((state, got)) = r else { fail Error.Missing }
+        assert state == "s1" && got.len() == 2
+        assert got[0].role == "inbox" && got[0].total == 3 && got[0].unread == 1
+        assert !got[0].name.contains("\u{1b}") && !got[0].name.contains("\n")
+        assert got[1].parent == "a" && got[1].role == ""
+    }
+}
+
+priv fn list_with(text: str) -> Result<Vec<str>, Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let (r, _): (Result<Vec<str>, Error>, Vec<fake.Request>) = with_server({ _ => fake.json(text) }, { s, mut c => try s.list(mut c, "", 2) })
+    r
+}
+
+test "answers that are wrong, for something else, or too much are refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good: str = "{\"methodResponses\":[[\"Email/query\",{\"ids\":[\"a\",\"b\"]},\"0\"]]}"
+        assert list_with(good) is .Ok(l) && l == ["a", "b"]
+        let deep: str = "[".repeat(5000)
+        for odd in [
+            "", "null", "[]", "{}", "{\"methodResponses\":[]}", "{\"methodResponses\":7}", deep,
+            good.replace("Email/query", "Email/get"), good.replace("\"0\"", "\"1\""), good.replace("\"a\"", "\"../a\""), good.replace("\"a\"", "\"\""), good.replace("\"a\"", "7"),
+            good.replace("\"b\"", "\"b\",\"c\""), good.replace("\"0\"]]", "\"0\"],[\"Email/query\",{},\"1\"]]"), "$good$good",
+        ] {
+            let r: Result<Vec<str>, Error> = list_with(odd)
+            assert r is .Err(.Bad { .. })
+        }
+        for (name, kind) in [("anchorNotFound", Kind.AnchorNotFound), ("cannotCalculateChanges", Kind.CannotCalculate), ("serverFail", Kind.Unavailable), ("x\\u001b[31m", Kind.Other)] {
+            let r: Result<Vec<str>, Error> = list_with("{\"methodResponses\":[[\"error\",{\"type\":\"$name\"},\"0\"]]}")
+            assert r is .Err(.Method { kind: k }) && k == kind
+        }
+    }
+}
+
+test "what an HTTP error means" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (status, extra, wanted) in [
+            (401u64, "", Error.SignIn), (429, "Retry-After: 9\r\n", Error.Wait { seconds: 9 }), (503, "", Error.Wait { seconds: 30 }), (500, "", Error.Status { code: 500 }),
+            (404, "", Error.Missing), (413, "", Error.Method { kind: .TooMuch }), (307, "Location: http://127.0.0.1:1/\r\n", Error.Status { code: 307 }),
+        ] {
+            let (r, _): (Result<Vec<str>, Error>, Vec<fake.Request>) = with_server({ _ => fake.answer(status, extra, "") }, { s, mut c => try s.list(mut c, "", 2) })
+            assert r is .Err(e) && e == wanted
+        }
+        for (limit, wanted) in [("maxSizeRequest", Kind.TooMuch), ("maxCallsInRequest", .TooMuch), ("maxConcurrentRequests", .Busy)] {
+            let body: str = "{\"type\":\"urn:ietf:params:jmap:error:limit\",\"limit\":\"$limit\"}"
+            let (r, _): (Result<Vec<str>, Error>, Vec<fake.Request>) = with_server({ _ => fake.answer(400, "", body) }, { s, mut c => try s.list(mut c, "", 2) })
+            assert r is .Err(.Method { kind: k }) && k == wanted
+        }
+    }
+}
+
+priv fn email(id: str, box: str, keywords: str) -> str { "{\"id\":\"$id\",\"blobId\":\"b$id\",\"size\":5,\"mailboxIds\":{\"$box\":true},\"keywords\":{$keywords}}" }
+
+test "messages we did not ask for are not used, and neither is the same one twice" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let list: str = "{\"state\":\"s\",\"list\":[${email("a", "I", "\"$$Seen\":true,\"old\":false")},${email("a", "X", "")},${email("z", "I", "")}],\"notFound\":[\"b\"]}"
+        let (r, seen): (Result<(Vec<Email>, Vec<str>), Error>, Vec<fake.Request>) = with_server({ _ => one("Email/get", list) }, { s, mut c => try s.emails(mut c, ["a", "b"]) })
+        let .Ok((got, gone)) = r else { fail Error.Missing }
+        assert gone == ["b"]
+        assert got.len() == 1
+        assert got[0].mailboxes == ["I"] && got[0].keywords == ["$$seen"] && got[0].blob == "ba"
+        assert seen[2].body.contains("\"accountId\":\"acc\"")
+        // An answer that says nothing about a message does not mean that it was deleted.
+        let (short, _): (Result<(Vec<Email>, Vec<str>), Error>, Vec<fake.Request>) = with_server({ _ => one("Email/get", list) }, { s, mut c => try s.emails(mut c, ["a", "b", "c"]) })
+        assert short is .Err(.Bad { .. })
+    }
+}
+
+test "changes come with how the changed messages are now, and a server cannot keep us asking" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let two: str = "{\"methodResponses\":[[\"Email/changes\",{\"oldState\":\"s1\",\"newState\":\"s2\",\"hasMoreChanges\":true,\"created\":[\"n\"],\"updated\":[\"a\",\"gone\"],\"destroyed\":[\"d\"]},\"0\"],[\"Email/get\",{\"state\":\"s3\",\"list\":[${email("a", "I", "")}],\"notFound\":[\"gone\"]},\"1\"]]}"
+        let (r, _): (Result<(Changes, Vec<Email>), Error>, Vec<fake.Request>) = with_server({ _ => fake.json(two) }, { s, mut c => try s.email_changes(mut c, "s1", 50) })
+        let .Ok((ch, list)) = r else { fail Error.Missing }
+        assert ch.state == "s2" && ch.more && ch.created == ["n"] && ch.destroyed == ["d"]
+        assert list.len() == 1
+        let (again, _): (Result<(Changes, Vec<Email>), Error>, Vec<fake.Request>) = with_server({ _ => fake.json(two) }, { s, mut c => try s.email_changes(mut c, "s2", 50) })
+        assert again is .Err(.Bad { .. })
+    }
+}
+
+test "a change that the server did in part is told message by message" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let some: str = "{\"oldState\":\"s1\",\"newState\":\"s2\",\"updated\":{\"a\":null},\"notUpdated\":{\"b\":{\"type\":\"forbidden\",\"description\":\"\\u001b[31mhaha\"},\"c\":{\"type\":\"rateLimit\"}}}"
+        let list: Vec<Patch> = [
+            Patch { id: "a", mailboxes: .Some(["A"]), on: ["$$seen"], off: ["x/y"] },
+            Patch { id: "b", mailboxes: .None, on: [], off: ["$$flagged"] },
+            Patch { id: "c", mailboxes: .None, on: ["k"], off: [] },
+        ]
+        let (r, seen): (Result<Changed, Error>, Vec<fake.Request>) = with_server({ _ => one("Email/set", some) }, { s, mut c => try s.change(mut c, "s1", list) })
+        let .Ok(got) = r else { fail Error.Missing }
+        assert got.done == ["a"] && got.later == ["c"]
+        assert got.refused.len() == 1 && got.refused[0].0 == "b" && !got.refused[0].1.contains("haha")
+        assert seen[2].body.contains("\"ifInState\":\"s1\",\"update\":{\"a\":{\"keywords/$$seen\":true,\"keywords/x~1y\":null,\"mailboxIds\":{\"A\":true}},\"b\":{\"keywords/$$flagged\":null}")
+        // An answer that forgets one is not an answer.
+        let (short, _): (Result<Changed, Error>, Vec<fake.Request>) = with_server({ _ => one("Email/set", "{\"updated\":{\"a\":null}}") }, { s, mut c => try s.change(mut c, "s1", list) })
+        assert short is .Err(e) && e.maybe_done()
+    }
+}
+
+test "a message comes as it is, up to a size" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (r, seen): (Result<Vec<u8>, Error>, Vec<fake.Request>) = with_server({ _ => fake.answer(200, "", "raw\u{0}æ") }, { s, mut c => try s.raw(mut c, "blob1", 100) })
+        assert r is .Ok(b) && b == std.bytes.of_str("raw\u{0}æ")
+        assert seen[2].target == "/get/acc/blob1/message.eml?t=application%2Foctet-stream"
+        let (big, _): (Result<Vec<u8>, Error>, Vec<fake.Request>) = with_server({ _ => fake.answer(200, "", "123456") }, { s, mut c => try s.raw(mut c, "blob1", 5) })
+        assert big is .Err(.Net { e: .TooLarge { .. } })
+    }
+}
+
+test "events are only about our own account" {
+    let s: Session = read_session(decode(std.bytes.of_str(session_json("http://127.0.0.1:5", "")))?, net.Address.parse("http://127.0.0.1:5/")?)?
+    assert s.about_mail("state", "{\"changed\":{\"acc\":{\"Email\":\"x\"}}}")
+    assert !s.about_mail("state", "{\"changed\":{\"other\":{\"Email\":\"x\"}}}")
+    assert !s.about_mail("state", "{\"changed\":{\"acc\":{\"Contact\":\"x\"}}}")
+    assert !s.about_mail("ping", "{\"interval\":30}")
+    assert !s.about_mail("state", "nonsense")
+    let folders: str = "{\"changed\":{\"acc\":{\"Mailbox\":\"x\"}}}"
+    assert s.about_mail("state", folders) && s.about_folders("state", folders)
+    assert !s.about_folders("state", "{\"changed\":{\"acc\":{\"Email\":\"x\"}}}")
+    assert !s.about_folders("state", "{\"changed\":{\"other\":{\"Mailbox\":\"x\"}}}")
+}
+
+test "a label comes back as it was, whatever it is" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let parts: [str; 12] = ["a", "Z", " ", "æ", "=", "$", "/", "~", "\\", "\u{1b}", "漢", "9"]
+    let words: str = ""
+    for _ in 0..r.below(12) { words.push(parts[r.below(12)]) }
+    let k: str = keyword(words)
+    let b: [u8] = k
+    assert b.all({ c => c > ' ' && c < 127 && !(c >= 'A' && c <= 'Z') })
+    let clean: str = core.clean_line(words)
+    if clean == words && words.len() > 0 && k.len() < 256 { assert label(k) == .Some(words.clone()) }
+}
+
+test "keywords that programs use are not labels" {
+    assert keyword("Vigtig kunde") == "=56igtig=20kunde"
+    assert keyword("$$seen") == "=24seen"
+    for k in ["$$seen", "$$draft", "", "a=1b", "a=61"] { assert label(k) is .None }
+    assert label("work") == .Some("work")
+}
+
+test "threads are read, and an answer about others or too few is refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good: str = "{\"state\":\"s1\",\"list\":[{\"id\":\"t1\",\"emailIds\":[\"a\",\"b\"]},{\"id\":\"t2\",\"emailIds\":[\"c\"]}],\"notFound\":[\"t3\"]}"
+        let (r, seen): (Result<(str, Vec<(str, Vec<str>)>), Error>, Vec<fake.Request>) = with_server({ _ => one("Thread/get", good) }, { s, mut c => try s.threads(mut c, ["t1", "t2", "t3"]) })
+        assert r is .Ok((state, list)) && state == "s1" && list == [("t1", ["a", "b"]), ("t2", ["c"])]
+        assert seen[2].body.contains("[\"Thread/get\",{\"accountId\":\"acc\",\"ids\":[\"t1\",\"t2\",\"t3\"]},\"0\"]")
+        for odd in [good.replace("\"t2\"", "\"t9\""), good.replace("\"t2\"", "\"t1\""), good.replace("[\"t3\"]", "[]"), good.replace("\"c\"", "\"../c\""), good.replace("[\"c\"]", "7"), good.replace("\"state\":\"s1\",", "")] {
+            assert odd != good
+            let (bad, _): (Result<(str, Vec<(str, Vec<str>)>), Error>, Vec<fake.Request>) = with_server({ _ => one("Thread/get", odd) }, { s, mut c => try s.threads(mut c, ["t1", "t2", "t3"]) })
+            assert bad is .Err(.Bad { .. })
+        }
+    }
+}
+
+/// Asks for changes of folders or of threads since "s1".
+priv fn changes_of(kind: str, script: fake.Request -> Vec<fake.Act>) -> (Result<Changes, Error>, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    with_server(script, { s, mut c => if kind == "Mailbox" { try s.mailbox_changes(mut c, "s1") } else { try s.thread_changes(mut c, "s1") } })
+}
+
+test "changes of folders and threads are asked for from a state, a page at a time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for kind in ["Mailbox", "Thread"] {
+            let good: str = "{\"oldState\":\"s1\",\"newState\":\"s2\",\"hasMoreChanges\":true,\"created\":[\"n\"],\"updated\":[\"u\"],\"destroyed\":[\"d\"]}"
+            let (r, seen): (Result<Changes, Error>, Vec<fake.Request>) = changes_of(kind, { _ => one("$kind/changes", good) })
+            let .Ok(ch) = r else { fail Error.Missing }
+            assert ch.state == "s2" && ch.more && ch.created == ["n"] && ch.updated == ["u"] && ch.destroyed == ["d"]
+            // Not more than the server gives at a time.
+            assert seen[2].body.contains("[\"$kind/changes\",{\"accountId\":\"acc\",\"sinceState\":\"s1\",\"maxChanges\":3},\"0\"]")
+            let (stuck, _): (Result<Changes, Error>, Vec<fake.Request>) = changes_of(kind, { _ => one("$kind/changes", good.replace("s2", "s1")) })
+            assert stuck is .Err(.Bad { .. })
+            let (old, _): (Result<Changes, Error>, Vec<fake.Request>) = changes_of(kind, { _ => one("error", "{\"type\":\"cannotCalculateChanges\"}") })
+            assert old is .Err(.Method { kind: .CannotCalculate })
+        }
+    }
+}

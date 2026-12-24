@@ -1,0 +1,544 @@
+namespace fake
+
+/// A mail server in memory that speaks enough JMAP for tests, and that can go wrong on purpose. It
+/// also speaks IMAP, see `imap.blood`. It is written from RFC 8620 and RFC 8621, and says no to what they do not allow. It lives in a
+/// `Mutex`, which is given to the task that runs the server and to the one that plays the other side.
+pub struct Box {
+    priv items: Vec<Item>
+    priv places: Vec<Place>
+    /// What happened to messages, oldest first. The state is how many there are.
+    priv log: Vec<Note>
+    /// How many times the folders have changed.
+    priv shifts: u64
+    /// States before this one are forgotten.
+    priv oldest: u64
+    priv next: u64
+    priv faults: u64
+    priv luck: u64
+    /// How many changes it will still say no to.
+    priv refuse: u64
+    priv lose: bool
+    /// Something that it does wrong every time.
+    priv bad: str
+    priv cut: bool
+    /// How many more times it answers with what was true before, and what that was, newest last.
+    priv late: u64
+    priv before: Vec<Item>
+    priv writes: u64
+    priv get: u64
+    priv tells: bool
+    /// Files that were put here, and have not become messages. `f` and their number is what they are called.
+    priv files: Vec<Vec<u8>>
+    /// What was sent, oldest first.
+    priv sent: Vec<Sending>
+    /// What it was asked to send, and has not done yet.
+    priv waits: Option<std.json.Value>
+    /// What it has read, and is still busy sending.
+    priv busy: Vec<Sending>
+    priv post: Post
+}
+
+/// Something that the server was asked to send, and who it was for.
+pub struct Sending { pub email: str, pub from: str, pub to: Vec<str>, pub raw: Vec<u8>, pub replies: Vec<str> }
+
+/// A message on the server.
+pub struct Item { pub id: str, pub raw: Vec<u8>, pub received: i64, pub folders: Vec<str>, pub keywords: Vec<str> }
+
+pub struct Place { pub id: str, pub name: str, pub role: str }
+
+priv struct Note { id: str, kind: u8 }
+
+priv const MADE: u8 = 0
+priv const TOUCHED: u8 = 1
+priv const GONE: u8 = 2
+
+/// A server with an inbox and one more folder, and no archive.
+pub fn mail_box(seed: u64) -> std.sync.Mutex<Box> {
+    let places: Vec<Place> = [Place { id: "f0", name: "Inbox", role: "inbox" }, Place { id: "f1", name: "Projects", role: "" }]
+    std.sync.Mutex.new(Box { items: [], places, log: [], shifts: 0, oldest: 0, next: 0, faults: 0, luck: seed | 1, refuse: 0, lose: false, bad: "", cut: false, late: 0, before: [], writes: 0, get: 50, tells: false, files: [], sent: [], waits: .None, busy: [], post: new_post() })
+}
+
+/// Out of 100 requests, about this many go wrong, in different ways.
+pub fn go_wrong(b: std.sync.Mutex<Box>, percent: u64) { b.with { mut i => i.faults = percent } }
+/// Says no to every change of a message.
+pub fn refuse(b: std.sync.Mutex<Box>, times: u64) { b.with { mut i => i.refuse = times } }
+/// Tells about changes with server-sent events.
+pub fn tell(b: std.sync.Mutex<Box>, on: bool) { b.with { mut i => i.tells = on } }
+/// Does the next change, and loses the answer.
+pub fn lose_next(b: std.sync.Mutex<Box>) { b.with { mut i => i.lose = true } }
+/// Gives only half of every message.
+pub fn cut(b: std.sync.Mutex<Box>, on: bool) { b.with { mut i => i.cut = on } }
+/// The next `times` that it is asked what messages are, it says what was true before the changes
+/// that come after this. A real server does that for some milliseconds, after it has told about the change.
+pub fn answer_late(b: std.sync.Mutex<Box>, times: u64) {
+    b.with { mut i =>
+        i.late = times
+        i.before = []
+    }
+}
+/// Forgets what has changed until now. With IMAP, all messages get new numbers.
+pub fn forget(b: std.sync.Mutex<Box>) {
+    b.with { mut i =>
+        i.oldest = i.log.len()
+        for p in i.places.clone() { i.new_numbers(p.id) }
+    }
+}
+/// How many requests that could change something have come.
+pub fn writes(b: std.sync.Mutex<Box>) -> u64 { b.with { i => i.writes } }
+pub fn items(b: std.sync.Mutex<Box>) -> Vec<Item> { b.with { i => i.items.clone() } }
+pub fn places(b: std.sync.Mutex<Box>) -> Vec<Place> { b.with { i => i.places.clone() } }
+
+/// What was sent, oldest first.
+pub fn sent(b: std.sync.Mutex<Box>) -> Vec<Sending> { b.with { i => i.sent.clone() } }
+
+/// Who has got something, once for each time that they did.
+pub fn got(b: std.sync.Mutex<Box>) -> Vec<str> {
+    b.with { i =>
+        let out: Vec<str> = []
+        for x in i.sent { for k in 0..x.to.len() { if x.replies[k].starts_with("2") { out.push(x.to[k].clone()) } } }
+        out
+    }
+}
+
+/// What another program does on the server.
+pub fn add(b: std.sync.Mutex<Box>, raw: Vec<u8>, received: i64, folder: str) -> str {
+    b.with { mut i =>
+        let id: str = "m${i.next}"
+        i.next += 1
+        i.items.push(Item { id: id.clone(), raw: raw.clone(), received, folders: [folder.clone()], keywords: [] })
+        i.log.push(Note { id: id.clone(), kind: MADE })
+        id
+    }
+}
+
+pub fn make_place(b: std.sync.Mutex<Box>, name: str, role: str = "") -> str {
+    b.with { mut i =>
+        let id: str = "f${i.places.len()}"
+        i.places.push(Place { id: id.clone(), name: name.clone(), role: role.clone() })
+        i.shifts += 1
+        id
+    }
+}
+
+pub fn touch(b: std.sync.Mutex<Box>, id: str, folder: Option<str>, keyword: str, on: bool) {
+    b.with { mut i =>
+        for n in 0..i.items.len() {
+            if i.items[n].id != id { continue }
+            i.before.push(i.items[n].clone())
+            if folder is .Some(f) { i.items[n].folders = [f.clone()] }
+            if keyword.len() > 0 {
+                i.items[n].keywords = [k.clone() for k in i.items[n].keywords if k != keyword]
+                if on { i.items[n].keywords.push(keyword.clone()) }
+            }
+            i.log.push(Note { id: id.clone(), kind: TOUCHED })
+        }
+    }
+}
+
+pub fn destroy(b: std.sync.Mutex<Box>, id: str) {
+    b.with { mut i =>
+        for x in i.items { if x.id == id { i.before.push(x.clone()) } }
+        i.items = [x.clone() for x in i.items if x.id != id]
+        i.log.push(Note { id: id.clone(), kind: GONE })
+    }
+}
+
+/// Answers one request, for the server at `url`.
+pub fn reply(b: std.sync.Mutex<Box>, url: str, r: Request) -> Vec<Act> { b.with { mut i => i.reply(url, r) } }
+
+/// Makes the server do one thing wrong every time:
+/// - `api`: it answers 500 to everything but signing in
+/// - `changes`: it never knows what has changed
+/// - `list`: its list always has a message that it does not have
+/// - `events`: its stream of events ends at once
+/// - `state`: it always says that something else has changed
+/// - `folder`: it does not make folders
+/// - `busy`: it says that we must wait, for no time at all
+/// - `wait`: it says that when asked to make a change
+/// - `make`: it answers 500 when asked to make a folder
+/// - `set`: it can never make a change now
+/// - `raw IDS`: it answers 500 when asked for one of those messages, or for any when there are no IDs
+/// - `deny IDS`: the same with 403
+/// - `hold IDS`: the same with 503, for no time at all, or for a minute when there are no IDs
+/// - `away IDS`: the same as `hold`, for an hour
+/// - `crowd`: it says that there are too many requests at the same moment
+/// - `crowd-set`: the same, only when asked to change something
+/// - `password`: it does not accept the password
+/// - `hang IDS`: it hangs up when asked for one of those messages, only over IMAP
+/// - `few`: it can only keep whether a message is read, only over IMAP
+/// - `keep`: it can not mark a message as deleted now, only over IMAP
+/// - `closed`: it says that the account is read-only
+/// - `get ID`: it answers 500 when asked what that message is
+/// - `mail ID`: what it says about that message cannot be read
+/// - `news ID`: it always says that this message has changed
+/// - `silent`: it sends what it is asked to, and never answers that
+/// - `mute`: it does not answer when asked to send, and does not send
+/// - `people`: it does not like the addresses that a message is for
+/// - `later`: it cannot send anything now
+/// - `unasked`: it does not say what it has sent
+/// - `later-asked`: it says that we must wait when it is asked what it has sent, for no time at all
+/// - `heavy`: it says that we must wait when the message with the subject "mail 1" is put there, for no time at all
+/// - `sick`: it answers 500 when it is asked to send
+/// - `still`: it leaves what it sent among the drafts
+/// - `quota`: it takes no more messages
+/// - `late`: it does not answer when asked to send, and does it some time after it was asked what it did, also when the
+///   message is gone by then
+/// - `everything`: it does not send and does not answer, and when asked about one message it tells about all
+/// - `canceled`: it says yes, and then somebody cancels it there
+/// - `stuck`: it refuses the message with the subject "mail 1", and never deletes anything
+/// - `full`: it answers 500 when that message is put there
+pub fn spoil(b: std.sync.Mutex<Box>, how: str) { b.with { mut i => i.bad = how.clone() } }
+
+/// The rest of a stream of events. `heard` is what the client has heard about, as `Box.now` gives it.
+fn Box.events(i: Box, heard: str) -> Vec<Act> {
+    let more: Act = .Again { target: "/more/${i.now()}" }
+    if heard == i.now() { return [.Wait { ms: 2 }, more] }
+    let parts: Vec<str> = []
+    if !heard.starts_with("${i.log.len()}.") { parts.push("\"Email\":\"${i.log.len()}\"") }
+    if !heard.ends_with(".${i.shifts}") { parts.push("\"Mailbox\":\"${i.shifts}\"") }
+    [send("event: state\ndata: {\"changed\":{\"acc\":{${std.text.join(parts, ",")}}}}\n\n"), more]
+}
+
+/// How far the messages and the folders have come.
+fn Box.now(i: Box) -> str { "${i.log.len()}.${i.shifts}" }
+
+fn Box.reply(mut i: Box, url: str, r: Request) -> Vec<Act> {
+    if r.target.starts_with("/more/") { return i.events(r.target[6..]) }
+    if r.target.starts_with("/events") && i.tells {
+        if i.bad == "events" { return [send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: hello\n\n"), .Drop] }
+        return [send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: hello\n\n"), .Again { target: "/more/${i.now()}" }]
+    }
+    i.luck = std.hash.xxh64(std.bytes.of_str("${i.luck}"), 7)
+    let luck: u64 = i.luck % 100
+    if luck < i.faults {
+        match luck % 6 {
+            // Nothing was done, and nobody hears about it.
+            0 => { return [.Drop] }
+            1 => { return answer(429, "Retry-After: 0\r\n", "") }
+            2 => { return answer(500, "", "broken") }
+            // It was done, and the answer is lost, or cut, or nonsense.
+            3 => {
+                let _ = i.right(url, r)
+                return [.Drop]
+            }
+            4 => {
+                let _ = i.right(url, r)
+                return [send("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"method"), .Drop]
+            }
+            _ => {
+                let _ = i.right(url, r)
+                return json("{\"methodResponses\":[]}")
+            }
+        }
+    }
+    if (i.bad == "silent" || i.bad == "slow") && r.body.contains("EmailSubmission/set") {
+        let _ = i.right(url, r)
+        return [.Drop]
+    }
+    if i.bad == "sick" && r.body.contains("EmailSubmission/set") { return answer(500, "", "") }
+    if i.bad == "late" && r.body.contains("EmailSubmission/set") {
+        let before: u64 = i.sent.len()
+        let _ = i.right(url, r)
+        let last: Option<Sending> = if i.sent.len() > before { try i.sent.pop() } else { .None }
+        if move last is .Some(x) { i.busy.push(x) }
+        return [.Drop]
+    }
+    if (i.bad == "mute" || i.bad == "everything") && r.body.contains("EmailSubmission/set") { return [.Drop] }
+    if i.lose && (r.body.contains("Email/set") || r.body.contains("EmailSubmission/set") || r.body.contains("Email/import")) {
+        i.lose = false
+        let _ = i.right(url, r)
+        return [.Drop]
+    }
+    i.right(url, r)
+}
+
+fn Box.right(mut i: Box, url: str, r: Request) -> Vec<Act> {
+    if r.header("Authorization").len() == 0 || i.bad == "password" { return answer(401, "", "") }
+    if r.target == "/" || r.target == "/.well-known/jmap" { return json(about(url, i.get, i.tells, i.bad == "closed")) }
+    if i.bad == "crowd" || (i.bad == "crowd-set" && (r.body.contains("Email/set") || r.body.contains("Mailbox/set"))) { return answer(400, "", "{\"type\":\"urn:ietf:params:jmap:error:limit\",\"limit\":\"maxConcurrentRequests\"}") }
+    if r.target.starts_with("/blob/") {
+        if i.bad == "away" || (i.bad.starts_with("away ") && "${i.bad} ".contains(" ${r.target[7..]} ")) { return answer(503, "Retry-After: 3600\r\n", "") }
+        let id: str = r.target[6..].clone()
+        for (how, status) in [("raw", 500u64), ("deny", 403), ("hold", 503)] {
+            if i.bad == how { return answer(status, if how == "hold" { "Retry-After: 60\r\n" } else { "" }, "") }
+            if i.bad.starts_with("$how ") && "${i.bad} ".contains(" ${id[1..]} ") { return answer(status, if how == "hold" { "Retry-After: 0\r\n" } else { "" }, "") }
+        }
+        // The bytes of a message can be there after the message is gone.
+        let known: Vec<Item> = i.items.clone()
+        for x in i.before { if !known.view_of().any({ k => k.id == x.id }) { known.push(x.clone()) } }
+        for x in known { if "b${x.id}" == id {
+            if i.cut { return answer(200, "", std.text.from_utf8_lossy(x.raw[0..x.raw.len() / 2])) }
+            return [.Send { bytes: std.bytes.of_str("HTTP/1.1 200 X\r\nContent-Length: ${x.raw.len()}\r\n\r\n") }, .Send { bytes: x.raw.clone() }]
+        } }
+        return answer(404, "", "")
+    }
+    if r.target == "/upload/acc" {
+        i.writes += 1
+        if i.bad == "full" && r.body.contains("Subject: mail 1\r") { return answer(500, "", "") }
+        if i.bad == "heavy" && r.body.contains("Subject: mail 1\r") { return answer(503, "Retry-After: 0\r\n", "") }
+        i.files.push(std.bytes.of_str(r.body))
+        return answer(201, "Content-Type: application/json\r\n", "{\"accountId\":\"acc\",\"blobId\":\"u${i.files.len() - 1}\",\"type\":\"message/rfc822\",\"size\":${r.body.len()}}")
+    }
+    if r.target != "/api" { return answer(404, "", "") }
+    if i.bad == "api" || (i.bad == "make" && r.body.contains("Mailbox/set")) { return answer(500, "", "") }
+    if i.bad.starts_with("get ") && r.body.contains("Email/get") && r.body.contains("\"${i.bad[4..]}\"") { return answer(500, "", "") }
+    if i.bad == "wait" && r.body.contains("Email/set") { return answer(503, "Retry-After: 0\r\n", "") }
+    if i.bad == "later-asked" && (r.body.contains("EmailSubmission/query") || r.body.contains("EmailSubmission/get")) { return answer(503, "Retry-After: 0\r\n", "") }
+    if i.bad == "busy" { return answer(429, "Retry-After: 0\r\n", "") }
+    let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(r.body)
+    let calls: Vec<std.json.Value> = list_at(parsed ?? std.json.Value.Null, "methodCalls")
+    let updated: Vec<str> = []
+    let out: str = "{\"methodResponses\":["
+    for n in 0..calls.len() {
+        let .List { items: p } = calls[n] else { return answer(400, "", "") }
+        let name: str = if p[0] is .Str { value } { value.clone() } else { "" }
+        let (said, args): (str, str) = i.method(name, p[1], mut updated)
+        if n > 0 { out.push(",") }
+        out.push("[\"$said\",$args,\"$n\"]")
+    }
+    json("$out],\"sessionState\":\"0\"}")
+}
+
+priv fn about(url: str, get: u64, tells: bool, closed: bool) -> str {
+    let mail: str = "urn:ietf:params:jmap:mail"
+    let send: str = "urn:ietf:params:jmap:submission"
+    let events: str = if tells { "\"eventSourceUrl\":\"$url/events?types={types}&closeafter={closeafter}&ping={ping}\"," } else { "" }
+    "{\"capabilities\":{\"urn:ietf:params:jmap:core\":{\"maxObjectsInGet\":$get,\"maxObjectsInSet\":$get,\"maxCallsInRequest\":4,\"maxSizeRequest\":1000000},\"$mail\":{},\"$send\":{}},\"accounts\":{\"acc\":{\"isReadOnly\":$closed}},\"primaryAccounts\":{\"$mail\":\"acc\",\"$send\":\"acc\"},\"uploadUrl\":\"$url/upload/{accountId}\",$events\"apiUrl\":\"$url/api\",\"downloadUrl\":\"$url/blob/{blobId}?{accountId}\",\"state\":\"0\"}".replace("?{accountId}", "#{accountId}")
+}
+
+priv fn at(v: std.json.Value, name: str) -> std.json.Value {
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] == name { return values[i].clone() } } }
+    std.json.Value.Null
+}
+priv fn list_at(v: std.json.Value, name: str) -> Vec<std.json.Value> {
+    if at(v, name) is .List { items } { return [items[i].clone() for i in 0..items.len()] }
+    []
+}
+priv fn text_at(v: std.json.Value, name: str) -> str { if at(v, name) is .Str { value } { value.clone() } else { "" } }
+priv fn number_at(v: std.json.Value, name: str) -> u64 {
+    if at(v, name) is .Number { value } { return std.num.parse_u64(value.text) ?? 0 }
+    0
+}
+priv fn names(list: Vec<str>) -> str { "[${std.text.join([quoted(x) for x in list], ",")}]" }
+priv fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+priv fn trues(list: Vec<str>) -> str { "{${std.text.join(["${quoted(x)}:true" for x in list], ",")}}" }
+priv fn error(kind: str) -> (str, str) { ("error", "{\"type\":\"$kind\"}") }
+
+fn Box.method(mut i: Box, name: str, args: std.json.Value, mut updated: Vec<str>) -> (str, str) {
+    if text_at(args, "accountId") != "acc" { return error("accountNotFound") }
+    let state: u64 = i.log.len()
+    match name {
+        "Mailbox/get" => {
+            let list: Vec<str> = ["{\"id\":${quoted(p.id)},\"name\":${quoted(p.name)},\"role\":${if p.role.len() > 0 { quoted(p.role) } else { "null" }},\"parentId\":null}" for p in i.places]
+            ("Mailbox/get", "{\"state\":\"${i.shifts}\",\"list\":[${std.text.join(list, ",")}],\"notFound\":[]}")
+        }
+        "Mailbox/set" => {
+            i.writes += 1
+            if i.bad == "folder" { return error("forbidden") }
+            let new: std.json.Value = at(at(args, "create"), "new")
+            for p in i.places { if p.name == text_at(new, "name") { return (name.clone(), "{\"created\":null,\"notCreated\":{\"new\":{\"type\":\"invalidProperties\"}}}") } }
+            let id: str = "f${i.places.len()}"
+            i.places.push(Place { id: id.clone(), name: text_at(new, "name"), role: text_at(new, "role") })
+            i.shifts += 1
+            (name.clone(), "{\"created\":{\"new\":{\"id\":\"$id\"}}}")
+        }
+        "Email/get" => {
+            let ids: Vec<str> = [if x is .Str { value } { value.clone() } else { "" } for x in list_at(args, "ids")]
+            if at(args, "#ids") is .Object { .. } { ids = updated.clone() }
+            if ids.len() > i.get { return error("requestTooLarge") }
+            let list: Vec<str> = []
+            let known: Vec<Item> = i.items.clone()
+            if i.late > 0 && ids.len() > 0 {
+                i.late -= 1
+                for x in i.before {
+                    known = [k.clone() for k in known if k.id != x.id]
+                    known.push(x.clone())
+                }
+            }
+            let none: Vec<str> = [id.clone() for id in ids if !known.view_of().any({ x => x.id == id })]
+            for id in ids { for x in known { if x.id == id { list.push("{\"id\":\"${x.id}\",\"blobId\":\"${if i.bad == "mail $id" { "" } else { "b${x.id}" }}\",\"size\":${x.raw.len()},\"messageId\":${names(key_of(x.raw))},\"mailboxIds\":${trues(x.folders)},\"keywords\":${trues(x.keywords)}}") } } }
+            (name.clone(), "{\"state\":\"$state\",\"list\":[${std.text.join(list, ",")}],\"notFound\":${names(none)}}")
+        }
+        "Email/query" => {
+            if i.bad == "list" { return (name.clone(), "{\"queryState\":\"$state\",\"position\":0,\"ids\":[\"ghost\"]}") }
+            let within: str = text_at(at(args, "filter"), "inMailbox")
+            let order: Vec<(i64, str)> = [(x.received, x.id.clone()) for x in i.items if within.len() == 0 || x.folders.contains(within)]
+            order.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
+            let anchor: str = text_at(args, "anchor")
+            let from: u64 = 0
+            if anchor.len() > 0 {
+                from = order.len() + 1
+                for n in 0..order.len() { if order[n].1 == anchor { from = n + 1 } }
+                if from > order.len() { return error("anchorNotFound") }
+            }
+            let end: u64 = std.num.min(order.len(), from + std.num.min(number_at(args, "limit"), 40u64))
+            (name.clone(), "{\"queryState\":\"$state\",\"position\":$from,\"ids\":${names([order[n].1.clone() for n in from..end])}}")
+        }
+        "Email/changes" => {
+            let since: u64 = std.num.parse_u64(text_at(args, "sinceState")) ?? 0
+            if i.bad == "changes" || since < i.oldest || since > state { return error("cannotCalculateChanges") }
+            let most: u64 = number_at(args, "maxChanges")
+            let end: u64 = since
+            let (made, touched, gone): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+            while end < state && made.len() + touched.len() + gone.len() < most {
+                let e: Note = i.log[end].clone()
+                end += 1
+                let new: bool = made.contains(e.id)
+                if e.kind == MADE { made.push(e.id) } else if e.kind == TOUCHED {
+                    if !new && !touched.contains(e.id) { touched.push(e.id) }
+                } else {
+                    touched = [t.clone() for t in touched if t != e.id]
+                    made = [t.clone() for t in made if t != e.id]
+                    if !new { gone.push(e.id) }
+                }
+            }
+            if i.bad.starts_with("news ") { touched = [i.bad[5..].clone()] }
+            updated = touched.clone()
+            (name.clone(), "{\"oldState\":\"$since\",\"newState\":\"$end\",\"hasMoreChanges\":${end < state},\"created\":${names(made)},\"updated\":${names(touched)},\"destroyed\":${names(gone)}}")
+        }
+        "Email/set" => i.set(args),
+        "Identity/get" => (name.clone(), "{\"state\":\"0\",\"list\":[{\"id\":\"i1\",\"name\":\"\",\"email\":\"other@example.test\"},{\"id\":\"i2\",\"name\":\"Alice\",\"email\":\"Alice@example.test\"}],\"notFound\":[]}"),
+        "Email/import" => i.take_in(args),
+        "EmailSubmission/query" => {
+            if i.bad == "unasked" { return error("unknownMethod") }
+            if i.bad == "forgets" { return (name.clone(), "{\"queryState\":\"0\",\"position\":0,\"ids\":[]}") }
+            let ids: Vec<str> = [if x is .Str { value } { value.clone() } else { "" } for x in list_at(at(args, "filter"), "emailIds")]
+            let found: Vec<str> = []
+            for n in 0..i.sent.len() { if i.bad == "everything" || ids.contains(i.sent[n].email) { found.push("s$n") } }
+            // It has been asked, the message is gone, and only now it is done with it.
+            let gone: bool = i.busy.len() > 0 && !i.items.view_of().any({ x => x.id == i.busy[0].email })
+            if gone {
+                for x in i.busy { i.sent.push(x.clone()) }
+                i.busy = []
+            }
+            // What it was slow with is done just after it said that it was not.
+            if std.mem.replace(mut i.waits, .None) is .Some(late) { let _ = i.send_out(late) }
+            (name.clone(), "{\"queryState\":\"0\",\"position\":0,\"ids\":${names(found)}}")
+        }
+        "EmailSubmission/get" => {
+            if i.bad == "vague" { return error("unknownMethod") }
+            let list: Vec<str> = []
+            for x in list_at(args, "ids") {
+                let .Str { value } = x else { continue }
+                let n: u64 = std.num.parse_u64(value.replace("s", "")) ?? 999
+                if n >= i.sent.len() { continue }
+                let to: Vec<str> = ["\"${i.sent[n].to[k].upper()}\":{\"smtpReply\":\"${i.sent[n].replies[k]}\",\"delivered\":\"${if i.sent[n].replies[k].starts_with("2") { "queued" } else { "no" }}\",\"displayed\":\"unknown\"}" for k in 0..i.sent[n].to.len()]
+                list.push("{\"id\":\"$value\",\"emailId\":${quoted(i.sent[n].email)},\"undoStatus\":\"${if i.bad == "canceled" { "canceled" } else { "final" }}\",\"deliveryStatus\":${if i.bad == "quiet" { "null" } else { "{${std.text.join(to, ",")}}" }}}")
+            }
+            (name.clone(), "{\"state\":\"0\",\"list\":[${std.text.join(list, ",")}],\"notFound\":[]}")
+        }
+        "EmailSubmission/set" => i.send_out(args),
+        _ => error("unknownMethod"),
+    }
+}
+
+fn Box.take_in(mut i: Box, args: std.json.Value) -> (str, str) {
+    i.writes += 1
+    if i.bad == "quota" { return ("Email/import", "{\"created\":null,\"notCreated\":{\"new\":{\"type\":\"overQuota\"}}}") }
+    let new: std.json.Value = at(at(args, "emails"), "new")
+    let n: u64 = std.num.parse_u64(text_at(new, "blobId").replace("u", "")) ?? 999
+    if n >= i.files.len() { return ("Email/import", "{\"created\":null,\"notCreated\":{\"new\":{\"type\":\"blobNotFound\"}}}") }
+    let id: str = "m${i.next}"
+    i.next += 1
+    i.items.push(Item { id: id.clone(), raw: i.files[n].clone(), received: 2000, folders: keys_at(new, "mailboxIds"), keywords: keys_at(new, "keywords") })
+    i.log.push(Note { id: id.clone(), kind: MADE })
+    ("Email/import", "{\"created\":{\"new\":{\"id\":\"$id\",\"blobId\":\"b$id\",\"threadId\":\"t\",\"size\":1}}}")
+}
+
+priv fn keys_at(v: std.json.Value, name: str) -> Vec<str> { if at(v, name) is .Object { keys, .. } { [keys[i].clone() for i in 0..keys.len()] } else { [] } }
+
+priv fn not_sent(kind: str) -> str { "{\"created\":null,\"notCreated\":{\"new\":{\"type\":\"$kind\"}}}" }
+
+fn Box.send_out(mut i: Box, args: std.json.Value) -> (str, str) {
+    i.writes += 1
+    if i.bad == "slow" {
+        i.bad = ""
+        i.waits = .Some(args.clone())
+        return ("EmailSubmission/set", not_sent("serverFail"))
+    }
+    let new: std.json.Value = at(at(args, "create"), "new")
+    let email: str = text_at(new, "emailId")
+    if i.bad == "stuck" { for x in i.items { if x.id == email && std.text.from_utf8_lossy(x.raw).contains("Subject: mail 1\r") { return ("EmailSubmission/set", not_sent("invalidRecipients")) } } }
+    if i.bad == "people" { return ("EmailSubmission/set", not_sent("invalidRecipients")) }
+    if i.bad == "later" { return ("EmailSubmission/set", not_sent("serverFail")) }
+    for n in 0..i.items.len() {
+        if i.items[n].id != email || text_at(new, "identityId") != "i2" { continue }
+        let envelope: std.json.Value = at(new, "envelope")
+        i.sent.push(Sending { email: email.clone(), from: text_at(at(envelope, "mailFrom"), "email"), to: [text_at(x, "email") for x in list_at(envelope, "rcptTo")], raw: i.items[n].raw.clone(), replies: [i.reply_to(k) for k in 0..list_at(envelope, "rcptTo").len()] })
+        if i.bad != "still" && i.bad != "late" { let _ = i.patch(n, at(at(args, "onSuccessUpdateEmail"), "#new")) }
+        return ("EmailSubmission/set", "{\"created\":{\"new\":{\"id\":\"s${i.sent.len() - 1}\"}}}")
+    }
+    ("EmailSubmission/set", not_sent("invalidProperties"))
+}
+
+/// What it says about the recipient at `k`.
+fn Box.reply_to(i: Box, k: u64) -> str {
+    match i.bad {
+        "limit" => "452 4.4.5 Rate limit exceeded, try again later.",
+        "nobody" => if k == 0 { "550 5.1.1 No such user" } else { "452 4.2.2 Mailbox full" },
+        "one" if k > 0 => "550 5.1.1 No such user",
+        _ => "250 2.1.5 OK",
+    }
+}
+
+/// Changes the message at `n` as it is asked to, when it can be like that.
+fn Box.patch(mut i: Box, n: u64, how: std.json.Value) -> bool {
+    let x: Item = i.items[n].clone()
+    if how is .Object { keys: what, values: to } {
+        for k in 0..what.len() {
+            if what[k] == "mailboxIds" {
+                if to[k] is .Object { keys: ids, .. } { x.folders = [ids[q].clone() for q in 0..ids.len()] }
+            } else if what[k].starts_with("mailboxIds/") {
+                let id: str = what[k][11..].clone()
+                x.folders = [f.clone() for f in x.folders if f != id]
+                if to[k] is .Bool { value: true } { x.folders.push(id) }
+            } else if what[k].starts_with("keywords/") {
+                let word: str = what[k][9..].clone().replace("~1", "/").replace("~0", "~")
+                x.keywords = [w.clone() for w in x.keywords if w != word]
+                if to[k] is .Bool { value: true } { x.keywords.push(word) }
+            }
+        }
+    }
+    let done: bool = x.folders.len() > 0 && x.folders.view_of().all({ f => i.places.view_of().any({ p => p.id == f }) })
+    if done {
+        i.log.push(Note { id: x.id.clone(), kind: TOUCHED })
+        i.items[n] = x
+    }
+    done
+}
+
+fn Box.set(mut i: Box, args: std.json.Value) -> (str, str) {
+    i.writes += 1
+    let before: u64 = i.log.len()
+    let given: str = text_at(args, "ifInState")
+    if i.bad == "state" || (given.len() > 0 && given != "$before") { return error("stateMismatch") }
+    let (yes, no): (Vec<str>, Vec<str>) = ([], [])
+    if at(args, "update") is .Object { keys, values } {
+        if keys.len() > i.get { return error("requestTooLarge") }
+        for n in 0..keys.len() {
+            let done: bool = false
+            for m in 0..i.items.len() {
+                if i.items[m].id != keys[n] || i.refuse > 0 || i.bad == "set" { continue }
+                done = i.patch(m, values[n])
+            }
+            if done { yes.push("\"${keys[n]}\":null") } else { no.push("\"${keys[n]}\":{\"type\":\"${if i.bad == "set" { "serverFail" } else if i.refuse > 0 { "forbidden" } else { "notFound" }}\"}") }
+            if !done && i.refuse > 0 { i.refuse -= 1 }
+        }
+    }
+    let (gone, not): (Vec<str>, Vec<str>) = ([], [])
+    for v in list_at(args, "destroy") {
+        let id: str = if v is .Str { value } { value.clone() } else { "" }
+        if i.bad == "stuck" { not.push("${quoted(id)}:{\"type\":\"forbidden\"}") } else if i.items.view_of().any({ x => x.id == id }) {
+            i.items = [x.clone() for x in i.items if x.id != id]
+            i.log.push(Note { id: id.clone(), kind: GONE })
+            gone.push(id)
+        } else { not.push("${quoted(id)}:{\"type\":\"notFound\"}") }
+    }
+    ("Email/set", "{\"destroyed\":${names(gone)},\"notDestroyed\":{${std.text.join(not, ",")}},\"oldState\":\"$before\",\"newState\":\"${i.log.len()}\",\"updated\":{${std.text.join(yes, ",")}},\"notUpdated\":{${std.text.join(no, ",")}}}")
+}
+
+/// The Message-ID of a message, without what is around it.
+priv fn key_of(raw: Vec<u8>) -> Vec<str> {
+    for line in std.text.from_utf8_lossy(raw).split("\r\n") { if line.starts_with("Message-ID: <") && line.ends_with(">") { return [line[13..line.len() - 1].clone()] } }
+    []
+}

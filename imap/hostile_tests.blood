@@ -1,0 +1,729 @@
+namespace imap
+
+// Servers that lie, never stop, or say what they were not asked. And text from outside that wants to be a command.
+
+/// A session with a server that can everything, signed in.
+priv fn signed_in() -> Session {
+    let s: Session = Session.new()
+    heard(mut s, "* PREAUTH [CAPABILITY IMAP4rev1 IDLE MOVE UIDPLUS CONDSTORE QRESYNC ESEARCH ENABLE] hello\r\n")
+    s
+}
+
+/// One with a folder open, whose UIDVALIDITY is 7.
+priv fn opened() -> Session fails { Refusal } {
+    let s: Session = signed_in()
+    let _ = s.open(s.name("INBOX")?, .None, false)?
+    let _ = s.take_out()
+    heard(mut s, "* 9 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\na1 OK open\r\n")
+    s
+}
+
+/// Feeds it, and gives what happened, one thing after the other.
+priv fn heard(mut s: Session, text: str) -> str { heard_bytes(mut s, std.bytes.of_str(text)) }
+
+priv fn heard_bytes(mut s: Session, b: Vec<u8>) -> str {
+    s.feed(b)
+    let all: Vec<str> = []
+    while s.next() is .Some(e) { all.push(told(e)) }
+    std.text.join(all, "; ")
+}
+
+priv fn nine() -> Vec<Range> { [Range { from: 1, to: 9 }] }
+
+priv fn sent(mut s: Session) -> str { std.text.from_utf8_lossy(s.take_out()) }
+
+test "what does not begin as IMAP is not listened to" {
+    for text in ["HTTP/1.1 400 Bad\r\n", "* NO go away\r\n", "* 3 EXISTS\r\n", "+ yes\r\n", "a1 OK\r\n", "\r\n", "* OK hello\n", "SSH-2.0\r\n", "\u{0}\r\n", "* \r\n"] {
+        let s: Session = Session.new()
+        assert heard(mut s, text) == "broken Fault.NotImap"
+        assert s.phase() is .Over && s.take_out().len() == 0
+        // It stays so.
+        assert heard(mut s, "* OK hello\r\n") == ""
+    }
+    let s: Session = Session.new()
+    assert heard(mut s, "* BYE full\r\n") == "bye full" && s.phase() is .Over
+}
+
+test "a line without an end, and a literal without one, are stopped" {
+    let line: Vec<u8> = std.bytes.of_str("a".repeat(100_000))
+    let s: Session = Session.new()
+    let fed: u64 = 0
+    while !(s.phase() is .Over) {
+        fed += 100_000
+        assert fed <= MAX_LINE + 200_000
+        let _ = heard_bytes(mut s, line)
+    }
+    assert fed > MAX_LINE && s.rx.len() == 0
+    // The line can also be long because of what comes between literals.
+    let t: Session = opened()?
+    let part: Vec<u8> = std.bytes.of_str("{0}\r\n${"(".repeat(1_000_000)}")
+    let _ = heard(mut t, "* 1 FETCH (X ")
+    for _ in 0..4 { assert heard_bytes(mut t, part) == "" }
+    assert heard_bytes(mut t, part) == "broken Fault.TooLong"
+    let u: Session = opened()?
+    let last: str = ""
+    for _ in 0..20 { last.push(heard(mut u, "* 1 FETCH (BODY[] {${MAX_LITERAL}}\r\n")) }
+    // Only what has come is kept, however large it says that it is.
+    assert last == "" && u.rx.len() < 2000
+    let v: Session = opened()?
+    assert heard(mut v, "* 1 FETCH (BODY[] {${MAX_LITERAL + 1}}\r\n") == "broken Fault.TooLarge"
+    let w: Session = opened()?
+    assert heard(mut w, "* 1 FETCH (A {1}\r\nx B {${MAX_LITERAL}}\r\n") == "broken Fault.TooLarge"
+    let x: Session = opened()?
+    assert heard(mut x, "* 1 FETCH (BODY[] {99999999999999999999999}\r\n") == "broken Fault.BadSize"
+}
+
+test "a literal that lies about its size gives no message, and nothing after it is believed" {
+    // It is shorter than it says, longer than it says, and nothing.
+    for (size, body) in [(3u64, "abcdef)\r\n"), (3, "abc\r\n* 1 EXPUNGE\r\n"), (0, "abc)\r\n"), (9, "abc)\r\na2 OK done\r\n")] {
+        let s: Session = opened()?
+        let _ = s.fetch(nine(), [.Whole], .None)?
+        let _ = s.take_out()
+        let r: str = heard(mut s, "* 1 FETCH (UID 1 BODY[] {$size}\r\n$body")
+        assert !r.contains("mail") && !r.contains("gone") && !r.contains("done")
+        assert r == "" || r == "2 Kind.Fetch lost true; broken Fault.Unreadable"
+    }
+}
+
+test "lists in lists without an end cost nothing" {
+    let s: Session = opened()?
+    let deep: str = "(".repeat(500_000)
+    let shut: str = ")".repeat(500_000)
+    assert heard(mut s, "* 1 FETCH (UID 1 X $deep$shut FLAGS ())\r\n") == "mail 1 uid=1 flags="
+    assert heard(mut s, "* 1 FETCH (UID 1 X $deep)\r\n") == "unread"
+    assert heard(mut s, "* 1 FETCH (UID 1 BODYSTRUCTURE $deep)\r\n") == "unread"
+    let text: str = "(\"text\" \"plain\" NIL NIL NIL \"7bit\" 1 1)"
+    let r: str = heard(mut s, "* 1 FETCH (BODYSTRUCTURE ${"(".repeat(30)}$text${" \"mixed\")".repeat(30)})\r\n")
+    assert r == "mail 1 cut"
+    let wide: str = heard(mut s, "* 1 FETCH (BODYSTRUCTURE (${text.repeat(MAX_PARTS + 5)} \"mixed\"))\r\n")
+    assert wide.count("text/plain") == MAX_PARTS && wide.ends_with(" cut")
+}
+
+test "a structure is told by the same rules as when the message is read" {
+    let s: Session = opened()?
+    let inner: str = "(\"message\" \"rfc822\" NIL NIL \"a letter\" \"7bit\" 300 (NIL \"x\" NIL NIL NIL NIL NIL NIL NIL NIL) (\"text\" \"plain\" NIL NIL NIL \"7bit\" 9 1) 12 NIL (\"attachment\" (\"filename\" \"../a\\\"b.eml\")))"
+    let r: str = heard(mut s, "* 1 FETCH (BODYSTRUCTURE (((\"TEXT\" \"HTML\" (\"CHARSET\" \"iso-8859-1\") NIL NIL \"BASE64\" 5 1) (\"image\" \"png\" (\"name\" {5}\r\na\r\nb;) \"<p@x>\" NIL \"base64\" 7 NIL (\"inline\" NIL)) \"related\")$inner \"mixed\"))\r\n")
+    assert r == "mail 1 {1.1 text/html iso-8859-1 base64 ''  false 5} {1.2 image/png  base64 'a b;' p@x true 7} {2 message/rfc822  7bit 'a_b.eml'  true 300}"
+    // One part alone, in the short form and without anything.
+    assert heard(mut s, "* 1 FETCH (BODY (\"text\" \"plain\" NIL NIL NIL NIL 0 0))\r\n") == "mail 1 {1 text/plain   ''  false 0}"
+}
+
+test "numbers that are too large are not made into others" {
+    for line in ["99999999999999999999 EXISTS", "4294967296 EXISTS", "0 EXPUNGE", "0 FETCH (UID 1)", "1 FETCH (UID 0)", "1 FETCH (UID 4294967296)", "1 FETCH (UID 18446744073709551617)", "1 FETCH (MODSEQ (9223372036854775808))", "1 FETCH (UID -1)", "VANISHED 0:5", "VANISHED 1:*", "VANISHED"] {
+        let s: Session = opened()?
+        assert heard(mut s, "* $line\r\n") == "unread"
+        // The next one is read as if nothing was wrong.
+        assert heard(mut s, "* 4294967295 EXISTS\r\n") == "count 4294967295"
+    }
+    let s: Session = signed_in()
+    let _ = s.open(s.name("INBOX")?, .None, false)?
+    let _ = s.take_out()
+    assert heard(mut s, "* OK [UIDVALIDITY 4294967297] x\r\n* OK [UIDNEXT 0] x\r\n* OK [HIGHESTMODSEQ 0] x\r\na1 OK\r\n") == "1 Kind.Select done validity=none next=none messages=0 modseq=none read_only=false keeps= caught_up=false"
+}
+
+test "an answer to something that was never asked ends the connection" {
+    for line in ["a1 OK done", "a3 OK done", "A2 OK done", "b OK done", "+ go on", "* PREAUTH hello"] {
+        let s: Session = opened()?
+        assert heard(mut s, "$line\r\n") == "broken Fault.Unasked"
+    }
+    // Before the question has been sent it is a guess.
+    let s: Session = opened()?
+    let _ = s.noop()?
+    assert heard(mut s, "a2 OK done\r\n") == "2 Kind.Noop lost false; broken Fault.Unasked"
+    let t: Session = opened()?
+    let _ = t.noop()?
+    let _ = t.take_out()
+    assert heard(mut t, "a2 OK done\r\na2 OK done\r\n") == "2 Kind.Noop done; broken Fault.Unasked"
+    // It cannot be done with a message it does not have, or with listening before we have stopped.
+    let u: Session = opened()?
+    let _ = u.append(u.name("INBOX")?, [], .None, std.bytes.of_str("x"))?
+    let _ = u.take_out()
+    assert heard(mut u, "a2 OK done\r\n") == "2 Kind.Append lost false; broken Fault.Unasked"
+    let v: Session = opened()?
+    let _ = v.idle()?
+    let _ = v.take_out()
+    assert heard(mut v, "+ x\r\na2 OK done\r\n") == "idling; 2 Kind.Idle lost true; broken Fault.Unasked"
+    for line in ["a2 BYE x", "a2 PREAUTH x", "a2 DONE", "a2"] {
+        let w: Session = opened()?
+        let _ = w.noop()?
+        let _ = w.take_out()
+        assert heard(mut w, "$line\r\n") == "2 Kind.Noop lost true; broken Fault.NotImap"
+    }
+}
+
+test "more is asked for once and no more while signing in" {
+    let s: Session = Session.new()
+    let _ = heard(mut s, "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] x\r\n")
+    let _ = s.sign_in(password())?
+    assert sent(mut s) == "a1 AUTHENTICATE PLAIN\r\n"
+    assert heard(mut s, "+ \r\n") == "" && sent(mut s) == "AGFsaWNlQGV4YW1wbGUudGVzdABodXMgIsOmYmxlIg==\r\n"
+    // It has all there is, so this gives up.
+    assert heard(mut s, "+ more\r\n") == "" && sent(mut s) == "*\r\n"
+    assert heard(mut s, "+ more\r\n") == "1 Kind.SignIn lost true; broken Fault.Unasked"
+}
+
+test "bytes of a message that was not asked for are not kept" {
+    let s: Session = opened()?
+    let _ = s.fetch([Range { from: 5, to: 6 }], [.Whole], .None)?
+    let _ = s.take_out()
+    assert heard(mut s, "* 1 FETCH (UID 5 BODY[] \"a\")\r\n* 2 FETCH (UID 7 BODY[] \"b\")\r\n* 3 FETCH (BODY[] \"c\")\r\n") == "mail 1 uid=5 <@0=a>; mail 2 uid=7; mail 3"
+    assert heard(mut s, "a2 OK\r\n* 1 FETCH (UID 5 BODY[] \"a\")\r\n") == "2 Kind.Fetch done; mail 1 uid=5"
+    let t: Session = opened()?
+    let _ = t.fetch([Range { from: 5, to: 6 }], [.Flags], .None)?
+    let _ = t.take_out()
+    assert heard(mut t, "* 1 FETCH (UID 5 BODY[] \"a\")\r\n") == "mail 1 uid=5"
+}
+
+test "news can come at any time, and other things only when they were asked for" {
+    let s: Session = opened()?
+    assert heard(mut s, "* 3 EXISTS\r\n* 2 EXPUNGE\r\n* VANISHED 5\r\n* 1 FETCH (FLAGS (\\Seen))\r\n* OK [ALERT] x\r\n") == "count 3; gone 2; vanished false 5; mail 1 flags=\\Seen; alert x"
+    assert heard(mut s, "* LIST () \"/\" a\r\n* SEARCH 1 2\r\n* ESEARCH (TAG \"a2\") UID ALL 1\r\n* ENABLED UTF8=ACCEPT\r\n* XYZZY {3}\r\nabc 5\r\n* 7 XYZZY\r\n* OK [XYZZY 5] x\r\n* OK [] x\r\n* OK [ x\r\n") == ""
+    assert !s.agreed(.Utf8)
+    let _ = s.search(.All)?
+    let _ = s.take_out()
+    // Another command's answer, numbers of messages instead of UIDs, and an answer to nobody.
+    assert heard(mut s, "* ESEARCH (TAG \"a1\") UID ALL 1\r\n* ESEARCH (TAG \"a2\") ALL 2\r\n* ESEARCH UID ALL 3\r\n* ESEARCH (TAG \"a2\") UID COUNT 1 ALL 4\r\na2 OK\r\n") == "2 Kind.Search done found=4"
+    // Without an open folder nothing is about messages.
+    let t: Session = signed_in()
+    assert heard(mut t, "* 3 EXISTS\r\n* 2 EXPUNGE\r\n* VANISHED 5\r\n* 1 FETCH (UID 5 FLAGS (\\Seen))\r\n") == ""
+}
+
+test "new UIDs are noticed, and the old ones cannot be used" {
+    let s: Session = opened()?
+    assert heard(mut s, "* OK [UIDVALIDITY 7] same\r\n") == ""
+    assert heard(mut s, "* OK [UIDVALIDITY 8] other\r\n") == "renumbered"
+    assert (try s.fetch(nine(), [.Flags], .None)) is .Err(.NotNow)
+    assert heard(mut s, "* 1 EXPUNGE\r\n") == ""
+    // When it is opened again the server may tell what has happened since, but to other messages.
+    let t: Session = signed_in()
+    let _ = t.enable()?
+    let _ = t.take_out()
+    let _ = heard(mut t, "* ENABLED QRESYNC\r\na1 OK\r\n")
+    let _ = t.open(t.name("INBOX")?, .Some(Known { validity: 7, modseq: 5 }), false)?
+    let _ = t.take_out()
+    let r: str = heard(mut t, "* VANISHED (EARLIER) 1\r\n* OK [UIDVALIDITY 8] x\r\n* VANISHED (EARLIER) 2\r\n* 1 FETCH (UID 3 FLAGS ())\r\n* OK [HIGHESTMODSEQ 9] x\r\na2 OK\r\n")
+    assert r == "2 Kind.Select done validity=8 next=none messages=0 modseq=9 read_only=false keeps= caught_up=false"
+    // What was said before the last folder was closed is not about this one.
+    let _ = t.open(t.name("INBOX")?, .Some(Known { validity: 8, modseq: 9 }), false)?
+    let _ = t.take_out()
+    let again: str = heard(mut t, "* 50 EXISTS\r\n* 4 EXPUNGE\r\n* OK [CLOSED] x\r\n* OK [UIDVALIDITY 8] x\r\n* OK [UIDNOTSTICKY] x\r\n* VANISHED (EARLIER) 2\r\na3 OK\r\n")
+    assert again == "3 Kind.Select done validity=none next=none messages=0 modseq=none read_only=false keeps= caught_up=false"
+}
+
+/// Opens a folder that was known until change 5, and gives how the server's answer is understood.
+priv fn reopened(text: str) -> str fails { Refusal } {
+    let s: Session = signed_in()
+    let _ = s.enable()?
+    let _ = s.take_out()
+    let _ = heard(mut s, "* ENABLED QRESYNC\r\na1 OK\r\n")
+    let _ = s.open(s.name("INBOX")?, .Some(Known { validity: 7, modseq: 5 }), false)?
+    let _ = s.take_out()
+    s.feed(std.bytes.of_str("${text.replace("|", "\r\n")}\r\na2 OK\r\n"))
+    let r: str = ""
+    while s.next() is .Some(e) {
+        if e is .Answer { outcome: .Done { got }, .. } && got.opened is .Some(o) { r.push("${o.caught_up} ${num(o.modseq)}") } else { r.push("${told(e)}; ") }
+    }
+    r
+}
+
+test "a server has told everything only when it remembers, and all of it was used" {
+    let v: str = "* OK [UIDVALIDITY 7] x"
+    let m: str = "* OK [HIGHESTMODSEQ 9] x"
+    assert reopened("$v|$m")? == "true 9" && reopened("$m|$v")? == "true 9"
+    assert reopened("$v|* OK [HIGHESTMODSEQ 5] x")? == "true 5"
+    // It remembers nothing, or less than we do: then it is not the folder we knew, whatever its number is.
+    for none in ["* OK [NOMODSEQ] x", "* OK [HIGHESTMODSEQ 0] x"] {
+        assert reopened("$v|$none")? == "false none" && reopened("$none|$v")? == "false none"
+    }
+    assert reopened(v)? == "false none"
+    assert reopened("$v|* OK [HIGHESTMODSEQ 4] x")? == "false 4"
+    // Another number, or none, is another folder.
+    assert reopened("* OK [UIDVALIDITY 8] x|$m")? == "false 9" && reopened(m)? == "false 9"
+    // What came before the number of the folder was not used, and what cannot be read was not either.
+    for early in ["* VANISHED (EARLIER) 5", "* 1 FETCH (UID 3 FLAGS ())", "* 4 EXPUNGE"] {
+        assert reopened("$early|$v|$m")? == "false 9"
+        // Unless it was about the folder that was open until then.
+        assert reopened("$early|* OK [CLOSED] x|$v|$m")? == "true 9"
+    }
+    assert reopened("$v|* VANISHED (EARLIER) x|$m")? == "unread; false 9"
+    assert reopened("$v|* VANISHED (EARLIER) 5|$m")? == "vanished true 5; true 9"
+    // UIDs that the server does not keep are worth nothing, whichever it says first.
+    let loose: str = "* OK [UIDNOTSTICKY] x"
+    assert reopened("$v|$loose|$m")? == "false 9" && reopened("$loose|$v|$m")? == "false 9"
+    // What was said about the folder that was open until then is not about this one.
+    assert reopened("$loose|* OK [CLOSED] x|$v|$m")? == "true 9"
+    assert reopened("$v|$m|* OK [CLOSED] x")? == "false none" && reopened("$v|$m|* OK [CLOSED] x|$m")? == "false 9"
+    // What was missed the last time is not missed the next.
+    let s: Session = signed_in()
+    let _ = s.enable()?
+    let _ = s.take_out()
+    let _ = heard(mut s, "* ENABLED QRESYNC\r\na1 OK\r\n")
+    for (n, early, want) in [(2u64, "* VANISHED (EARLIER) 5\r\n", "false"), (3, "", "true")] {
+        let _ = s.open(s.name("INBOX")?, .Some(Known { validity: 7, modseq: 5 }), false)?
+        let _ = s.take_out()
+        assert heard(mut s, "$early$v\r\n$m\r\na$n OK\r\n").ends_with("caught_up=$want")
+    }
+}
+
+test "a folder that does not open closes the one that was" {
+    let s: Session = opened()?
+    let _ = s.open(s.name("x")?, .None, false)?
+    assert sent(mut s) == "a2 SELECT \"x\" (CONDSTORE)\r\n"
+    assert heard(mut s, "a2 NO [NONEXISTENT] none\r\n") == "2 Kind.Select refused Code.Missing false 'none'"
+    assert s.phase() is .In
+    assert heard(mut s, "* 4 EXISTS\r\n") == ""
+}
+
+test "the end of the connection says whether it can have been done" {
+    let s: Session = opened()?
+    let _ = s.append(s.name("INBOX")?, [], .None, std.bytes.of_str("x"))?
+    let _ = s.take_out()
+    let t: Session = s.clone()
+    s.ended()
+    assert heard(mut s, "") == "2 Kind.Append lost false"
+    let _ = heard(mut t, "+ go\r\n")
+    let u: Session = t.clone()
+    // The message is ready to be sent, and has not been.
+    t.ended()
+    assert heard(mut t, "") == "2 Kind.Append lost false"
+    assert sent(mut t) == ""
+    assert sent(mut u) == "x\r\n"
+    u.ended()
+    assert heard(mut u, "") == "2 Kind.Append lost true"
+    u.ended()
+    assert heard(mut u, "") == ""
+    let v: Session = opened()?
+    v.ended()
+    assert heard(mut v, "") == "" && v.phase() is .Over
+    assert (try v.stop_idle()) is .Err(.Over) && (try v.logout()) is .Err(.Over)
+}
+
+test "signing in has its answer also when the connection ends before the server has said what it can do" {
+    let s: Session = Session.new()
+    let _ = heard(mut s, "* OK [CAPABILITY IMAP4rev1] x\r\n")
+    let _ = s.sign_in(password())?
+    let _ = all_sent(mut s)
+    assert heard(mut s, "a1 OK x\r\n") == "" && s.busy()
+    let t: Session = s.clone()
+    s.ended()
+    assert heard(mut s, "") == "1 Kind.SignIn done" && !s.busy()
+    s.ended()
+    assert heard(mut s, "") == ""
+    let _ = t.take_out()
+    assert heard(mut t, "a9 OK x\r\n") == "1 Kind.SignIn done; broken Fault.Unasked"
+    // Nobody asked for the hello, and the connection is not ready.
+    let u: Session = Session.new()
+    assert heard(mut u, "* OK x\r\n") == ""
+    u.ended()
+    assert heard(mut u, "") == ""
+}
+
+test "one command at a time, and each in its place" {
+    let s: Session = Session.new()
+    assert (try s.logout()) is .Err(.NotNow) && (try s.sign_in(password())) is .Err(.NotNow)
+    let _ = heard(mut s, "* OK [CAPABILITY IMAP4rev1 IDLE LOGINDISABLED AUTH=PLAINER] x\r\n")
+    assert (try s.sign_in(password())) is .Err(.NoSignIn)
+    assert (try s.sign_in(.Token { user: "a", token: "b" })) is .Err(.NoSignIn)
+    assert (try s.list()) is .Err(.NotNow)
+    let t: Session = signed_in()
+    assert (try t.sign_in(password())) is .Err(.NotNow)
+    assert (try t.fetch(nine(), [.Flags], .None)) is .Err(.NotNow)
+    assert (try t.stop_idle()) is .Err(.NotNow)
+    let _ = t.idle()?
+    assert t.busy() && (try t.noop()) is .Err(.Busy) && (try t.logout()) is .Err(.Busy)
+    t.stop_idle()?
+    // It listens to nothing before it has begun.
+    assert sent(mut t) == "a1 IDLE\r\n" && (try t.stop_idle()) is .Err(.NotNow)
+    assert heard(mut t, "+ x\r\n") == "idling" && sent(mut t) == "DONE\r\n"
+    assert heard(mut t, "a1 OK\r\n") == "1 Kind.Idle done" && !t.busy()
+    // The answer to the second is not mixed up with the first.
+    let _ = t.idle()?
+    assert sent(mut t) == "a2 IDLE\r\n" && heard(mut t, "+ x\r\n") == "idling" && sent(mut t) == ""
+    let u: Session = opened()?
+    let _ = u.open(u.name("x")?, .None, false)?
+    let _ = u.take_out()
+    let _ = heard(mut u, "a2 OK\r\n")
+    assert (try u.enable()) is .Err(.NotNow)
+}
+
+test "what the server says to people is short and clean" {
+    let s: Session = opened()?
+    let long: str = heard(mut s, "* OK [ALERT] \u{1b}[31m${"æ".repeat(5000)}\r\n")
+    assert long.starts_with("alert [31mæ") && long.len() < MAX_SAID + 20 && !long.contains("\u{1b}")
+}
+
+/// Ways a text could try to be more than one word.
+priv const TRICKS: [str; 14] = ["a\r\na9 LOGOUT", "a\na9 LOGOUT", "a\ra9 LOGOUT", "a\u{0}b", "a\" \"b", "a\\", "a\\\" x", "{3}", "a {3}\r\nabc", "(a)", "a b", "*", "æ\r\n", "a\u{7f}"]
+
+/// What a server would read as separate lines, with the literals taken out as it takes them.
+priv fn lines_of(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let end: u64 = b.find(at, b.len(), b"\r\n")
+        let size: Option<u64> = (try size_at_end(b[at..end])).ok() ?? .None
+        if size is .Some(k) { at = end + 2 + k } else {
+            n += 1
+            at = end + 2
+        }
+    }
+    n
+}
+
+/// Everything a command sends, with a server that agrees to each piece.
+priv fn all_sent(mut s: Session) -> str {
+    let out: str = sent(mut s)
+    while s.busy() && s.later.len() > 0 {
+        let _ = heard(mut s, "+ ok\r\n")
+        out.push(sent(mut s))
+    }
+    out
+}
+
+test "text from outside never becomes a command" {
+    for text in TRICKS {
+        // A name a person gives.
+        let s: Session = opened()?
+        let named: Result<Name, Refusal> = try s.name(text)
+        if named is .Ok(n) {
+            let _ = s.copy_to(nine(), n)?
+            let out: str = all_sent(mut s)
+            assert lines_of(out) == 1 && out.starts_with("a2 UID COPY 1:9 ")
+        }
+        assert (named is .Ok(_)) == (core.clean_line(text) == text)
+        // A name the server gave, which can have anything in it.
+        let t: Session = opened()?
+        let theirs: Name = name_from(std.bytes.of_str(text), false)
+        assert core.clean_line(theirs.text) == theirs.text
+        let r: Result<u64, Refusal> = try t.copy_to(nine(), theirs)
+        assert (r is .Err(.BadText)) == text.contains("\u{0}")
+        if r is .Ok(_) { assert lines_of(all_sent(mut t)) == 1 }
+        // Who we are.
+        for (user, word) in [(text.clone(), "x"), ("x", text.clone())] {
+            let u: Session = Session.new()
+            let _ = heard(mut u, "* OK [CAPABILITY IMAP4rev1] x\r\n")
+            let l: Result<u64, Refusal> = try u.sign_in(.Password { user: user.clone(), password: word.clone() })
+            assert (l is .Err(.BadText)) == text.contains("\u{0}")
+            if l is .Ok(_) { assert lines_of(all_sent(mut u)) == 1 }
+            let v: Session = Session.new()
+            let _ = heard(mut v, "* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2 AUTH=PLAIN SASL-IR] x\r\n")
+            let w: Session = v.clone()
+            let k: Result<u64, Refusal> = try v.sign_in(.Token { user: user.clone(), token: word.clone() })
+            if k is .Ok(_) { assert lines_of(all_sent(mut v)) == 1 && core.clean_line(text) == text }
+            if (try w.sign_in(.Password { user: user.clone(), password: word.clone() })) is .Ok(_) { assert lines_of(all_sent(mut w)) == 1 }
+        }
+        // Flags, sections and ids.
+        let x: Session = opened()?
+        if (try x.mark(nine(), [text.clone()], true, .None)) is .Ok(_) { assert false }
+        assert (try x.fetch(nine(), [.Section { name: text.clone() }], .None)) is .Err(.BadText)
+        let y: Result<u64, Refusal> = try x.search(.MessageId { id: text.clone() })
+        if y is .Ok(_) { assert lines_of(all_sent(mut x)) == 1 }
+    }
+}
+
+test "a control character cannot add to a token" {
+    let s: Session = Session.new()
+    let _ = heard(mut s, "* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR] x\r\n")
+    for (user, token) in [("a\u{1}auth=Bearer x", "t"), ("a", "t\u{1}x=y"), ("a b", "t"), ("a", "t\n")] { assert (try s.sign_in(.Token { user: user.clone(), token: token.clone() })) is .Err(.BadText) }
+}
+
+test "flags, numbers and sections are checked" {
+    let s: Session = opened()?
+    for f in ["", "\\Recent", "\\*", "a b", "a(b", "a)b", "a%b", "a\"b", "a\\b", "a]b", "æ", "\\seen x"] { assert (try s.mark(nine(), [f.clone()], true, .None)) is .Err(.BadFlag) }
+    assert (try s.mark(nine(), [], true, .None)) is .Err(.BadFlag)
+    for r in [Range { from: 0, to: 1 }, Range { from: 2, to: 1 }, Range { from: 1, to: MAX_UID + 1 }] { assert (try s.expunge([r])) is .Err(.BadNumbers) }
+    assert (try s.expunge([])) is .Err(.BadNumbers)
+    let many: Vec<Range> = [Range { from: i * 2 + 1, to: i * 2 + 1 } for i in 0..5000]
+    assert (try s.expunge(many)) is .Err(.TooMuch)
+    for name in ["", "0", "1.", ".1", "1..2", "01", "1.HEADER", "12345", "1]"] { assert (try s.fetch(nine(), [.Section { name: name.clone() }], .None)) is .Err(.BadText) }
+    for (from, most) in [(0u64, 0u64), (0, MAX_LITERAL + 1), (MAX_UID + 1, 1)] { assert (try s.fetch(nine(), [.Slice { from, most }], .None)) is .Err(.BadNumbers) }
+    assert (try s.fetch(nine(), [.Flags], .Some(MAX_MODSEQ + 1))) is .Err(.BadNumbers)
+    assert (try s.mark(nine(), ["x"], true, .Some(MAX_MODSEQ + 1))) is .Err(.BadNumbers)
+    // Nothing of it was sent, and the next has the next number.
+    assert sent(mut s) == "" && s.mark(nine(), ["\\SEEN", "$$junk"], false, .None)? == 2
+    assert sent(mut s) == "a2 UID STORE 1:9 -FLAGS.SILENT (\\SEEN $$junk)\r\n"
+}
+
+test "a message is added only when it can be" {
+    let s: Session = Session.new()
+    let _ = heard(mut s, "* PREAUTH [CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL- APPENDLIMIT=5000] x\r\n")
+    let box: Name = s.name("INBOX")?
+    let text: str = "a".repeat(5001)
+    assert (try s.append(box, [], .None, std.bytes.of_str(text))) is .Err(.TooMuch)
+    assert (try s.append(box, [], .None, [])) is .Err(.BadText)
+    assert (try s.append(box, [], .None, [65, 0, 66])) is .Err(.BadText)
+    // A small one comes at once, and a large one when the server has said yes.
+    let t: Session = s.clone()
+    let _ = s.append(box, [], .None, std.bytes.of_str(text[0..SMALL]))?
+    assert sent(mut s).starts_with("a1 APPEND \"INBOX\" () {4096+}\r\naaa")
+    let _ = t.append(box, [], .None, std.bytes.of_str(text[0..SMALL + 1]))?
+    let u: Session = t.clone()
+    assert sent(mut t) == "a1 APPEND \"INBOX\" () {4097}\r\n"
+    assert heard(mut t, "a1 NO [OVERQUOTA] full\r\n") == "1 Kind.Append refused Code.OverQuota false 'full'"
+    assert sent(mut t) == "" && !t.busy()
+    let _ = sent(mut u)
+    assert heard(mut u, "+ yes\r\n") == "" && sent(mut u).len() == SMALL + 3
+    // Letters in the headers are told about, once that is agreed.
+    let _ = t.enable()?
+    assert sent(mut t) == "a2 ENABLE UTF8=ACCEPT\r\n"
+    let _ = heard(mut t, "* ENABLED UTF8=ACCEPT\r\na2 OK\r\n")
+    let _ = t.append(t.name("Køkken")?, [], .None, std.bytes.of_str("Subject: æ\r\n\r\nx"))?
+    assert sent(mut t) == "a3 APPEND \"Køkken\" () UTF8 (~{16+}\r\nSubject: æ\r\n\r\nx)\r\n"
+    let _ = heard(mut t, "a3 OK\r\n")
+    let _ = t.append(t.name("INBOX")?, [], .Some(core.When { seconds: 0 - 5, zone: 5000 }), std.bytes.of_str("Subject: x\r\n\r\næ"))?
+    assert sent(mut t) == "a4 APPEND \"INBOX\" () \"02-Jan-1970 23:59:00 +2359\" {16+}\r\nSubject: x\r\n\r\næ\r\n"
+}
+
+test "a folder is made, and its name is in quotes in the coding that the server reads" {
+    let s: Session = Session.new()
+    let _ = heard(mut s, "* PREAUTH [CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+] x\r\n")
+    let _ = s.create(s.name("Køkken")?)?
+    assert sent(mut s) == "a1 CREATE \"K&APg-kken\"\r\n"
+    assert heard(mut s, "a1 NO [ALREADYEXISTS] it is there\r\n").starts_with("1 Kind.Create refused")
+    let _ = s.enable()?
+    let _ = sent(mut s)
+    let _ = heard(mut s, "* ENABLED UTF8=ACCEPT\r\na2 OK\r\n")
+    let _ = s.create(s.name("Køk\"ken")?)?
+    assert sent(mut s) == "a3 CREATE \"Køk\\\"ken\"\r\n"
+    assert heard(mut s, "a3 OK\r\n") == "3 Kind.Create done"
+    // Bytes that are not UTF-8 are never put in quotes, whatever was agreed.
+    let _ = s.create(name_from([65, 200, 66], true))?
+    assert sent(mut s) == "a4 CREATE {3+}\r\nA\u{fffd}B\r\n"
+}
+
+test "what needs a literal is known before it is sent" {
+    let s: Session = Session.new()
+    let _ = heard(mut s, "* PREAUTH [CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT] x\r\n")
+    let wide: Name = name_from(std.bytes.of_str("Køkken"), true)
+    let odd: Vec<Vec<u8>> = [[65, 127], [65, 10], [65, 200, 66]]
+    assert s.on_one_line(s.name("Køkken")?) && s.on_one_line(s.name("a \"b\\ c")?) && !s.on_one_line(wide)
+    for o in odd { assert !s.on_one_line(name_from(o, false)) }
+    let _ = s.enable()?
+    let _ = heard(mut s, "* ENABLED UTF8=ACCEPT\r\na1 OK\r\n")
+    assert s.on_one_line(wide)
+    for o in odd { assert !s.on_one_line(Name { text: "x", wire: o.clone() }) }
+}
+
+test "what is marked as deleted can be left out of a search" {
+    let s: Session = opened()?
+    let _ = s.search(.Kept)?
+    let out: str = sent(mut s)
+    assert out.starts_with("a2 UID SEARCH") && out.ends_with(" UNDELETED\r\n")
+}
+
+test "names of folders, there and back" {
+    for (text, wire) in [("Køkken", "K&APg-kken"), ("R&D", "R&-D"), ("日本語", "&ZeVnLIqe-"), ("a😀b", "a&2D3eAA-b"), ("æøå", "&AOYA+ADl-"), ("&", "&-"), ("a/b", "a/b"), ("ÿÿÿ", "&AP8A,wD,-")] {
+        assert to_utf7(text) == wire
+        assert from_utf7(wire) == .Some(text.clone())
+        assert name_from(std.bytes.of_str(wire), false).text == text
+        assert name_from(std.bytes.of_str(text), true).text == text
+    }
+    // What cannot be read is shown as it is, and sent back as it is.
+    for odd in ["&", "&AO", "&A-", "&2D3-", "&3gA-", "&2D0AYQ-", "&A!-", "&AOYA-"] {
+        let n: Name = name_from(std.bytes.of_str(odd), false)
+        assert n.text == odd && n.wire == std.bytes.of_str(odd)
+    }
+    let clean: Name = name_from(std.bytes.of_str("&AAo-x"), false)
+    assert clean.text == "x" && clean.wire == std.bytes.of_str("&AAo-x")
+    // In UTF-8 an "&" is only that.
+    assert name_from(std.bytes.of_str("&AOY-"), true).text == "&AOY-"
+    assert name_from(std.bytes.of_str("InBox"), false).text == "INBOX"
+    assert name_for("", true) is .None && name_for("a".repeat(MAX_NAME + 1), true) is .None && name_for("a".repeat(MAX_NAME), true) is .Some(_)
+}
+
+test "what a server can" {
+    let v2: Vec<str> = ["IMAP4REV2"]
+    let lacks: Vec<Ability> = [a for a in ABILITIES if !has(v2, a)]
+    assert lacks == [Ability.CondStore, .QResync, .Utf8, .LiteralPlus]
+    assert has(["QRESYNC"], .CondStore) && !has(["CONDSTORE"], .QResync) && has(["UTF8=ONLY"], .Utf8)
+    let s: Session = Session.new()
+    let _ = heard(mut s, "* OK [CAPABILITY imap4rev1 idle Move] x\r\n")
+    assert s.can(.Idle) && s.can(.Move) && !s.can(.UidPlus) && s.move_way() == .Move
+    let t: Session = Session.new()
+    let _ = heard(mut t, "* PREAUTH [CAPABILITY UIDPLUS] x\r\n")
+    assert t.move_way() == .CopyAndRemove
+    // A server that does not want to say what it can is taken as the oldest.
+    let u: Session = Session.new()
+    let _ = heard(mut u, "* OK x\r\n")
+    let _ = u.take_out()
+    assert heard(mut u, "a1 BAD what?\r\n") == "ready false" && u.missing().len() == ABILITIES.len()
+}
+
+test "what is found has a largest size" {
+    let s: Session = opened()?
+    let _ = s.search(.All)?
+    let _ = s.take_out()
+    let r: str = ""
+    for i in 0..4 {
+        let line: str = "* SEARCH"
+        for n in 0..150_000 { line.push(" ${(i * 150_000 + n) * 2 + 1}") }
+        line.push("\r\n")
+        r = heard(mut s, line)
+    }
+    assert r == "2 Kind.Search lost true; broken Fault.TooLong"
+    assert count([Range { from: 1, to: MAX_UID }, Range { from: 5, to: 5 }]) == MAX_UID + 1
+}
+
+test "a copy that does not add up is not told" {
+    for code in ["COPYUID 8 1:3 30:31", "COPYUID 0 1 30", "COPYUID 8 1:4294967295 1", "COPYUID 8 1"] {
+        let s: Session = opened()?
+        let _ = s.copy_to(nine(), s.name("x")?)?
+        let _ = s.take_out()
+        assert heard(mut s, "a2 OK [$code] x\r\n") == "2 Kind.Copy done"
+    }
+}
+
+/// Bytes that look like IMAP often enough to get far in.
+priv fn noise(mut r: std.rand.Rng, most: u64) -> Vec<u8> {
+    let bits: Vec<str> = [
+        "* ", "OK ", "NO ", "BYE ", "a1 ", "a2 ", "+ ", "\r\n", "\r\n", "\r\n", "\n", " ", " ", "(", ")", "(", ")", "\"", "\"", "\\", "NIL", "{3}\r\n", "{0}\r\n", "{12}\r\n", "~{1}\r\n", "abc", "1", "4294967295", "99999999999999999999", ":", ",", "FETCH (", "UID 5",
+        "FLAGS (", "BODY[]", "BODY[HEADER]<3>", "BODYSTRUCTURE ", "BODYSTRUCTURE ((\"a\" \"b\" NIL NIL NIL NIL 1)", "ENVELOPE (", "ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL)", "((NIL NIL \"a\" \"b\"))", "INTERNALDATE \"1-Dec-2026 10:00:00 +0100\"", "MODSEQ (", "EXISTS", "EXPUNGE",
+        "VANISHED (EARLIER) ", "LIST () \"/\" ", "&AOY-", "SEARCH", "ESEARCH (TAG \"a2\") UID ALL ", "[UIDVALIDITY ", "[COPYUID ", "[CAPABILITY ", "]", "CAPABILITY ", "\u{0}", "æ",
+    ]
+    let out: Vec<u8> = []
+    for _ in 0..r.below(most) {
+        if r.below(12) == 0 { out.push(r.below(256).to_u8()) } else { out.push_bytes(bits[r.below(bits.len())]) }
+    }
+    out
+}
+
+test "fuzz: whatever comes, it ends, keeps no more than it got, and reads the same in pieces" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0..60 {
+        let s: Session = if r.below(4) == 0 { Session.new() } else { opened()? }
+        if s.phase() is .Open {
+            match r.below(6) {
+                0 => { let _ = s.fetch(nine(), [.Whole, .Structure], .None)? }
+                1 => { let _ = s.search(.All)? }
+                2 => { let _ = s.idle()? }
+                3 => { let _ = s.open(s.name("x")?, .None, false)? }
+                4 => { let _ = s.append(s.name("x")?, [], .None, [65])? }
+                _ => {}
+            }
+            let _ = s.take_out()
+        }
+        let t: Session = s.clone()
+        let b: Vec<u8> = noise(mut r, 60)
+        let whole: str = heard_bytes(mut s, b)
+        let pieces: Vec<str> = []
+        let at: u64 = 0
+        while at < b.len() {
+            let to: u64 = std.num.min(at + 1 + r.below(9), b.len())
+            let p: str = heard_bytes(mut t, b.slice(at, to))
+            if p.len() > 0 { pieces.push(p) }
+            at = to
+        }
+        assert std.text.join(pieces, "; ") == whole
+        assert t.rx.len() <= b.len() && s.phase() == t.phase() && s.take_out() == t.take_out()
+        s.ended()
+        while s.next() is .Some(_) {}
+        assert !s.busy() && s.phase() is .Over
+    }
+}
+
+test "a text that looks like a literal does not wait for one, and a literal in the other form does" {
+    let s: Session = opened()?
+    for word in ["OK", "NO", "BAD"] { assert heard(mut s, "* $word full {5}\r\n* 3 EXISTS\r\n") == "count 3" }
+    // Only we write "+". From a server it is still bytes, and not an answer.
+    assert heard(mut s, "* 1 FETCH (X {12+}\r\n* 1 EXPUNGE\r\n FLAGS ())\r\n* BYE x {5}\r\n") != ""
+    let t: Session = opened()?
+    assert heard(mut t, "* 1 FETCH (X {13+}\r\n* 1 EXPUNGE\r\n FLAGS ())\r\n") == "mail 1 flags="
+    let at: u64 = 0
+    assert (try literal(std.bytes.of_str("{9}\r\nabc"), mut at)) is .Err(_)
+}
+
+test "lists have limits" {
+    let s: Session = opened()?
+    assert heard(mut s, "* VANISHED 9:5\r\n") == "vanished false 5:9"
+    assert heard(mut s, "* VANISHED ${"1,".repeat(MAX_RANGES)}1\r\n") == "unread"
+    assert heard(mut s, "* 1 FETCH (FLAGS (${"a ".repeat(MAX_WORDS + 9)}))\r\n").count("a") == MAX_WORDS + 2
+    let people: str = "(${"(NIL NIL \"a\" \"b\")".repeat(MAX_PEOPLE + 9)})"
+    let at: u64 = 0
+    let all: Vec<core.Address> = (try read_people(std.bytes.of_str(people), mut at)).ok() ?? []
+    assert all.len() == MAX_PEOPLE && at == people.len()
+    let _ = s.list()?
+    let _ = s.take_out()
+    assert heard(mut s, "* LIST () \"/\" ${"a".repeat(MAX_NAME + 1)}\r\n* LIST () \"/\" \"\"\r\n* LIST (\\NonExistent) \"/\" b\r\n") == "unread; unread; folder 'b' '/' none false"
+}
+
+test "a parameter cannot become another one, and a long one hides nothing" {
+    let s: Session = opened()?
+    let part: str = "\"application\" \"pdf\" (\"a; name\" \"evil.exe\" \"b\" \"${"x".repeat(core.MAX_HEADER_BYTES)}\" \"name\" \"good.pdf\") NIL NIL \"base64\" 9"
+    assert heard(mut s, "* 1 FETCH (BODYSTRUCTURE ($part))\r\n") == "mail 1 {1 application/pdf  base64 'good.pdf'  true 9}"
+}
+
+test "an answer belongs to one question" {
+    let s: Session = opened()?
+    let _ = s.noop()?
+    let _ = s.take_out()
+    assert heard(mut s, "* SEARCH 5\r\na2 OK\r\n") == "2 Kind.Noop done"
+    let _ = s.noop()?
+    let _ = s.take_out()
+    assert heard(mut s, "a2 OK\r\n") == "3 Kind.Noop lost true; broken Fault.Unasked"
+    // One message has one UID.
+    let t: Session = opened()?
+    let _ = t.append(t.name("INBOX")?, [], .None, [65])?
+    let _ = t.take_out()
+    let u: Session = t.clone()
+    let _ = heard(mut t, "+ x\r\n")
+    let _ = t.take_out()
+    assert heard(mut t, "a2 OK [APPENDUID 12 5:9] x\r\n") == "2 Kind.Append done"
+    // The go-ahead comes before the size has been told.
+    let v: Session = opened()?
+    let _ = v.append(v.name("INBOX")?, [], .None, [65])?
+    assert heard(mut v, "+ x\r\n") == "2 Kind.Append lost false; broken Fault.Unasked"
+    assert heard(mut u, "+ x\r\n") == ""
+    // Another way to ask for bytes than ours.
+    let w: Session = opened()?
+    let _ = w.fetch(nine(), [.Whole], .None)?
+    let _ = w.take_out()
+    assert heard(mut w, "* 1 FETCH (UID 5 BINARY[] \"a\")\r\n") == "mail 1 uid=5"
+}
+
+test "what a server could do before it knew us does not count after" {
+    let s: Session = Session.new()
+    let _ = heard(mut s, "* OK [CAPABILITY IMAP4rev1 IDLE] x\r\n")
+    let _ = s.sign_in(password())?
+    let _ = all_sent(mut s)
+    assert heard(mut s, "a1 OK [CAPABILITY IMAP4rev1 MOVE] x\r\n") == "1 Kind.SignIn done"
+    assert !s.can(.Idle) && s.can(.Move)
+}
+
+test "quotes and what cannot be sent" {
+    let s: Session = opened()?
+    let _ = s.copy_to(nine(), s.name("a\"b\\c")?)?
+    assert sent(mut s) == "a2 UID COPY 1:9 \"a\\\"b\\\\c\"\r\n"
+    for able in ["", " AUTH=PLAIN"] {
+        let t: Session = Session.new()
+        let _ = heard(mut t, "* OK [CAPABILITY IMAP4rev1$able] x\r\n")
+        assert (try t.sign_in(.Password { user: "a\u{0}b", password: "c" })) is .Err(.BadText)
+        assert (try t.sign_in(.Password { user: "a", password: "c\u{0}" })) is .Err(.BadText)
+    }
+    let u: Session = opened()?
+    for id in ["", "a b", "a\r\nb", "\u{e6}", "a".repeat(999)] { assert (try u.search(.MessageId { id: id.clone() })) is .Err(.BadText) }
+    // Without an agreement about UTF-8 it is only bytes.
+    let _ = u.append(u.name("INBOX")?, [], .None, std.bytes.of_str("Subject: \u{e6}\r\n\r\nx"))?
+    assert sent(mut u) == "a2 APPEND \"INBOX\" () {16}\r\n"
+    let v: Session = signed_in()
+    let _ = v.enable()?
+    let _ = v.take_out()
+    let _ = heard(mut v, "* ENABLED QRESYNC\r\na1 OK\r\n")
+    for (validity, modseq) in [(0u64, 5u64), (MAX_UID + 1, 5), (5, 0), (5, MAX_MODSEQ + 1)] {
+        assert (try v.open(v.name("INBOX")?, .Some(Known { validity, modseq }), false)) is .Err(.BadNumbers)
+    }
+}
+
+test "a file name that a server gives twice" {
+    // It has read "filename*" and calls it "filename" too. The one with all its letters counts, wherever it stands.
+    let s: Session = opened()?
+    let long: str = "\"=?utf-8?B?YsOmci5wbmc=?=\""
+    for (names, want) in [
+        ("\"filename\" \"b_r.png\" \"FILENAME\" $long", "b\u{e6}r.png"),
+        ("\"filename\" $long \"filename\" \"b_r.png\"", "b\u{e6}r.png"),
+        ("\"filename\" \"b_r.png\" \"filename\" \"b\u{e6}r.png\"", "b\u{e6}r.png"),
+        ("\"filename\" \"a.png\" \"filename\" \"b.png\"", "a.png"),
+    ] {
+        assert heard(mut s, "* 1 FETCH (BODYSTRUCTURE (\"image\" \"png\" NIL NIL NIL \"7bit\" 1 NIL (\"attachment\" ($names)) NIL NIL))\r\n") == "mail 1 {1 image/png  7bit '$want'  true 1}"
+    }
+}

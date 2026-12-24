@@ -1,0 +1,153 @@
+namespace jmap
+
+/// The most the server takes at a time. Ours are used when they are smaller.
+@derive(Copy, Eq, Show)
+pub struct Limits { pub get: u64, pub set: u64, pub calls: u64, pub request: u64 }
+
+/// What a server says about itself and the account. All addresses are on the server that was asked:
+/// one that is not is refused, because the password must not go there.
+pub struct Session {
+    priv api: net.Address
+    priv download: str
+    priv events: Option<str>
+    /// Where messages are put before they are sent. It is there when the server sends mail for this account.
+    priv upload: Option<net.Address>
+    priv home: net.Address
+    pub account: str
+    pub read_only: bool
+    pub limits: Limits
+}
+
+priv const MAIL: str = "urn:ietf:params:jmap:mail"
+priv const CORE: str = "urn:ietf:params:jmap:core"
+priv const SUBMISSION: str = "urn:ietf:params:jmap:submission"
+priv const MAX_SESSION: u64 = 1_048_576
+
+/// Signs in. `home` is the address of the session, or only of the server.
+pub fn Session.open(mut c: net.Client) -> Session needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let home: net.Address = c.home()
+    let at: net.Address = if home.is_root() { join(home, "/.well-known/jmap")? } else { home.clone() }
+    let r: Result<net.Answer, net.Error> = try c.get(at, MAX_SESSION)
+    if r is .Ok(a) && a.status == 404 { fail .NoJmap }
+    let v: std.json.Value = decode(good(r)?.body)?
+    read_session(v, home)?
+}
+
+priv fn join(a: net.Address, link: str) -> net.Address fails { Error } {
+    let r: Result<net.Address, net.Error> = try a.join(link)
+    match r {
+        .Ok(x) => if x.same_origin(a) { x.clone() } else { fail .Net { e: .Elsewhere { to: x.origin() } } },
+        .Err(e) => fail .Net { e: e.clone() },
+    }
+}
+
+priv fn read_session(v: std.json.Value, home: net.Address) -> Session fails { Error } {
+    let caps: std.json.Value = field(v, "capabilities") ?? fail bad("it is not a JMAP session")
+    let core: std.json.Value = field(caps, CORE) ?? fail bad("it is not a JMAP session")
+    if field(caps, MAIL) is .None { fail bad("the server has no mail") }
+    let account: str = id_of(field(v, "primaryAccounts") ?? fail bad("there is no mail account"), MAIL)?
+    let about: std.json.Value = field(field(v, "accounts") ?? fail bad("there is no mail account"), account) ?? fail bad("there is no mail account")
+    let events: str = text_or(v, "eventSourceUrl")
+    let download: str = text_of(v, "downloadUrl")?
+    if !download.contains("{blobId}") || !download.contains("{accountId}") { fail bad("the address for messages is not valid") }
+    let upload: Option<net.Address> = .None
+    if text_or(field(v, "primaryAccounts") ?? .Null, SUBMISSION) == account && field(caps, SUBMISSION) is .Some(_) && text_or(v, "uploadUrl").contains("{accountId}") {
+        upload = .Some(join(home, filled(text_or(v, "uploadUrl"), [("accountId", account.clone())]))?)
+    }
+    let s: Session = Session {
+        upload,
+        api: join(home, text_of(v, "apiUrl")?)?,
+        download,
+        events: if events.len() > 0 { .Some(events) } else { .None },
+        home: home.clone(),
+        account: account.clone(),
+        read_only: yes(about, "isReadOnly"),
+        limits: Limits {
+            get: at_least_one(number_or(core, "maxObjectsInGet", 500), 500),
+            set: at_least_one(number_or(core, "maxObjectsInSet", 500), 500),
+            calls: at_least_one(number_or(core, "maxCallsInRequest", 4), 16),
+            request: number_or(core, "maxSizeRequest", 1_000_000),
+        },
+    }
+    let _ = s.blob_address("x")?
+    if s.events is .Some(_) { let _ = s.events_address()? }
+    s
+}
+
+priv fn at_least_one(n: u64, most: u64) -> u64 { std.num.max(1u64, std.num.min(n, most)) }
+
+/// Fills in an address from the session. The values are ids and our own words, so they need no escaping.
+priv fn filled(template: str, values: Vec<(str, str)>) -> str {
+    let out: str = template.clone()
+    for (name, value) in values { out = out.replace("{$name}", value) }
+    out
+}
+
+fn Session.blob_address(s: Session, blob: str) -> net.Address fails { Error } {
+    join(s.home, filled(s.download, [("accountId", s.account.clone()), ("blobId", blob.clone()), ("name", "message.eml"), ("type", "application%2Foctet-stream")]))?
+}
+
+priv const PING_SECONDS: u64 = 30
+
+priv fn Session.events_address(s: Session) -> net.Address fails { Error } {
+    let .Some(t) = s.events else { fail bad("the server does not tell about changes") }
+    join(s.home, filled(t, [("types", "Email,Mailbox"), ("closeafter", "no"), ("ping", "$PING_SECONDS")]))?
+}
+
+/// How many messages the server takes at a time, both to give and to change.
+pub fn Session.most(s: Session) -> u64 { std.num.min(s.limits.get, s.limits.set) }
+pub fn Session.has_events(s: Session) -> bool { s.events is .Some(_) }
+/// Whether the server sends mail for this account.
+pub fn Session.sends(s: Session) -> bool { s.upload is .Some(_) }
+
+/// What an HTTP answer means, before its body is read.
+priv fn good(r: Result<net.Answer, net.Error>) -> net.Answer fails { Error } {
+    match r {
+        .Err(e) => fail .Net { e: e.clone() },
+        .Ok(a) => {
+            if a.status == 200 { return a.clone() }
+            if a.status == 401 || a.status == 403 { fail .SignIn }
+            if a.status == 429 || a.status == 503 { fail .Wait { seconds: a.retry_after() ?? 30 } }
+            if a.status == 404 { fail .Missing }
+            if a.status == 413 { fail .Method { kind: .TooMuch } }
+            if a.status == 400 && over_limit(a.body) is .Some(k) { fail .Method { kind: k } }
+            fail .Status { code: a.status }
+        }
+    }
+}
+
+/// RFC 8620, section 3.6.1: over a limit is told as a "problem" with this type, and with the name of
+/// the limit. Too many at the same moment is not cured by asking for less.
+priv fn over_limit(body: Vec<u8>) -> Option<Kind> {
+    let r: Option<std.json.Value> = try decode(body)
+    let .Some(v) = r else { return .None }
+    if text_or(v, "type") != "urn:ietf:params:jmap:error:limit" { return .None }
+    if text_or(v, "limit").starts_with("maxConcurrent") { .Some(.Busy) } else { .Some(.TooMuch) }
+}
+
+/// Opens the stream where the server tells that something has changed.
+pub fn Session.listen(s: Session, mut c: net.Client, stir: Option<i32>) -> net.Events needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r: Result<net.Events, net.Error> = try c.listen(s.events_address()?, stir)
+    match move r {
+        .Ok(e) => e,
+        .Err(e) => fail .Net { e: e.clone() },
+    }
+}
+
+/// The longest silence on a stream of events before it counts as dead. The server is asked to say
+/// something more often than this.
+pub const SILENCE_SECONDS: u64 = 95
+
+/// Whether an event says that the mail of this account has changed.
+pub fn Session.about_mail(s: Session, name: str, data: str) -> bool { s.tells_of(name, data, "Email") || s.about_folders(name, data) }
+
+/// Whether an event says that the folders of this account have changed. That can also be how much is in them.
+pub fn Session.about_folders(s: Session, name: str, data: str) -> bool { s.tells_of(name, data, "Mailbox") }
+
+priv fn Session.tells_of(s: Session, name: str, data: str, kind: str) -> bool {
+    if name != "state" { return false }
+    let r: Option<std.json.Value> = try decode(std.bytes.of_str(data))
+    let .Some(v) = r else { return false }
+    let mine: std.json.Value = field(field(v, "changed") ?? return false, s.account) ?? return false
+    field(mine, kind) is .Some(_)
+}

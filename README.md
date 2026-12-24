@@ -1,0 +1,291 @@
+<img src="app/icon/app.svg" alt="" width="96" height="96">
+
+# Blood Mail
+
+A mail client written in [Blood](https://github.com/anomalyco/blood): a desktop app, a headless daemon and a command
+line on top of one core, made so that agents can do what a person can. An MCP server for them is planned. Blood Mail is
+a project of its own, and is not made by those who make Blood.
+
+> [!WARNING]
+> This is an early experiment, and Blood is still pre-alpha. We have reviewed its TLS client and cryptography
+> ourselves. There has been no independent audit. Do not connect an account you care about.
+
+The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP or IMAP server, groups mail
+in threads, searches it, writes it as Markdown, and can archive, move, label, mark and undo. There is a command line, a
+daemon that does the syncing, and an app that reads, searches, archives, copies, writes and sends, and syncs while it is
+open. On Linux and Windows it can use a server on another computer, over TLS. On a Mac it only takes a password for a
+server on the same computer, such as the test server. See [SPEC.md](SPEC.md) for the plan.
+
+## Try it
+
+Needs Linux or an Apple silicon Mac, and Clang 16 or newer. The script downloads Blood 0.0.21 and checks its
+SHA-256. The program is called `mail` for now.
+
+```sh
+export PATH="$(scripts/install-blood.sh):$PATH"
+blood pkg fetch                          # the packages in package.lock, once
+blood build cli --release -o build/mail
+
+build/mail import some-folder            # .eml files; the same message is added only once
+build/mail list
+build/mail search "from:anna invoice has:attachment after:2026-01-01"
+build/mail people anna                   # the addresses of those you write with
+build/mail read 1885266562394960
+build/mail markdown --thread 1885266562394960
+build/mail archive 1885266562394960
+build/mail undo
+build/mail reply 1885266562394960 --body "Yes, on Friday."
+build/mail draft 1                       # as it will be sent, with what it quotes
+build/mail write 1 --cc bo@example.com
+build/mail send 1                        # leaves after ten seconds; `undo` takes it back
+build/mail status                        # how the accounts are, and what went wrong; `dismiss` takes that away
+build/mail actions                       # everything that can be done, and the access it needs
+```
+
+Drafts can be written, changed, deleted and put back, by you and by an agent with that access. They are only on this
+computer. Two that write in the same draft notice each other with `--version`. Only you can send.
+
+A message is never sent twice, also when the connection is lost or the program dies in the middle. If somebody did not get
+it, you are told who and why ([how](docs/adr/0005-sending.md)). An account needs a server to send, so mail that was
+only imported cannot be answered from here.
+
+Add `--json` for one JSON object. What a message says is then always inside `from_message`, apart from everything
+else. `shapes` says where in its text the headings, tables and code are, in bytes.
+
+The store is `mail/mail.db` in your state folder (`~/.local/state` on Linux), or the file given with `--store`. It is
+not encrypted. The files of the store, and the folder it makes for them, are closed to other users of the computer. A
+store that an earlier version made on Linux keeps the files as they were, so its folder must be closed.
+
+A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
+order. `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `is:read`, `before:`, `after:` and `account:` narrow
+it down. Dates are in UTC.
+
+## The app
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/dark.png">
+  <img src="docs/pictures/light.png" alt="The app with a list of mail from three accounts on the left and an open message with a table and a list on the right">
+</picture>
+
+<img src="docs/pictures/write.png" alt="The same window with an answer being written where the thread was">
+
+The people and the mail in the pictures are invented.
+
+```sh
+scripts/patched-source.sh build/source   # a copy with two changes to Blood, see patches
+(cd build/source && blood build app --release -o ../mail-app)
+cp -r app/fonts build/fonts              # it looks for them beside itself
+build/mail-app                           # or build/mail-app STORE
+```
+
+Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The keys:
+
+| Key | Does |
+|---|---|
+| `J` `K` or the arrows | Move |
+| `Enter`, `Esc` | Open, go back |
+| `Space`, `Shift+Space` or `Page Down`, `Page Up` | Scroll the open message |
+| `Home`, `End` | The start and the end of the open message |
+| `O` | Unfold or fold the messages of a thread |
+| `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
+| `E`, `Z` | Archive, undo |
+| `C` | Write a new message |
+| `R`, `A`, `F` | Reply, reply to all, forward |
+| `Ctrl+Enter` | Send. `Z` takes it back for ten seconds |
+| `D` | Drafts |
+| `U` | Mark as read or unread |
+| `L` | Open a link in the message, after showing where it goes |
+| `Q` | Show or hide the quoted text at the end |
+| `G` | All inboxes |
+| `T` | Light or dark |
+| `Ctrl+K` or `/` | Search, go to a folder, or find a command |
+
+HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
+headings itself. Colours, pictures and side-by-side layout are left out.
+
+The address of a link is taken out of the text, and ↗ stands where it was. `L` lists the links with who
+each one goes to and its address, and a click on a paragraph lists those in it. A name with letters of another alphabet is written out as `xn--`, apart from
+æ, ø, å, ä, ö and ü, and when the words before a link name another place than the address, the real one is shown beside
+them. A link with a name or a password in front of the computer is opened without them. On Linux an address is
+copied and not opened, because Blood cannot open a browser there yet. The line under the pointer can be archived without opening it.
+
+A new message or an answer is written where the open thread was. It is saved each time you pause, and `Esc` closes it
+without losing anything: it is under Drafts. A few letters of a name are enough: people you have written to come first,
+then those who have written to you. `Enter` or `Tab` takes the one that is marked, and the arrows mark another. A whole
+address that you type stays as it is, and somebody you have never written to is marked by the first `Enter` and taken by
+the next. `Enter` also goes from one line to the next, `Ctrl+J` shows what is quoted, and `Ctrl+Shift+Del` deletes the
+draft, which `Z` takes back. What an agent writes in the draft you have open shows there. If you have written in it too,
+both are kept, as two drafts.
+
+New mail comes in while the app is open, without moving what you are looking at. An account says how it is only when there
+is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now". Accounts
+are added on the command line, also while the app is open.
+
+It has been tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. On Windows it follows the
+system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
+
+In a small window, what is beside an open message gives way: first the places, then the list. `Esc` brings them back.
+
+## Accounts and the daemon
+
+There is a real mail server to try it on, in a container, with two invented accounts. It needs Docker.
+
+```sh
+eval "$(dev/server/server.sh start | grep '^MAIL_TEST_')"       # its address, and the file with its passwords
+build/mail daemon                                               # in another terminal; Ctrl-C stops it
+build/mail account add work "$MAIL_TEST_URL" alice@example.test # asks for the password, and signs in once
+                                         # an address with imaps:// is for a server that speaks IMAP
+build/mail sync                                                 # waits until everything is the same on both sides
+build/mail status
+dev/server/server.sh stop                                       # throws the server and its mail away
+```
+
+The daemon listens for changes on the server, and asks now and then if the server cannot tell. Changes made here show
+at once, are sent when the server can be reached, and are taken back with an explanation if the server refuses them
+(`mail status` shows it).
+
+The app has a daemon in it. If one runs already for the same store, the app uses that, and if that one ends, the app goes
+on with its own. So `mail` works while the app is open, with the same answers, and there is no need to start a daemon
+for the app. A message that waits to be sent when the app is closed leaves at once. Changes that have not reached the
+server are sent the next time.
+
+Without any daemon the commands use the store themselves, and `mail sync` does one round. It can give up: when the
+server cannot be reached, asks for more than five minutes, or never comes to rest. Then it prints how far it came, says
+why, and ends with exit code 1. With a daemon, which goes on trying, it does the same when there is a problem.
+
+Only one program can have the store open. Programs talk to the daemon through a socket that only you can open. Windows
+has a port on `127.0.0.1` instead, where both ends must prove that they can read a file in your folder before anything
+is said ([why](docs/adr/0003-app-and-daemon.md)). `mail daemon --loopback` does that on Linux too.
+
+`mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes anything.
+
+**Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
+command line. It is kept in a file only you can read, encrypted with a key in another folder
+(`~/.config/mail/key`). That protects a copy of the mail folder, not against programs that run as you. A file that
+others can read, or that belongs to somebody else, is not used.
+
+**A server on another computer.** Only over TLS 1.3, and for now only on Linux and Windows. On a Mac the program refuses to
+save the password, because the check that others cannot read the files has not been tried there. Without encryption it
+only talks to `127.0.0.1` and `::1`. No setting changes any of this. A certificate that is not right is always refused, and
+the program says what is wrong with it and what to do. A server with a certificate of its own needs one that is not
+marked as an issuer (CA), signed by an issuer that your computer trusts.
+
+What you should know before you use it:
+
+- The review of Blood's TLS client and cryptography was our own, and not an independent audit. It was of version
+  0.0.19, and then of what changed in them up to 0.0.21, which the program is built with.
+- A certificate that has been revoked is not detected.
+- Certificate Transparency is not checked.
+- That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.
+
+**Core dumps.** On Linux the command line, the daemon and the app keep their memory out of core dumps from the start. On
+Windows and a Mac they do not: a crash report there can have a password in it.
+
+**Building.** What you use, and what is released, is built with `--release`. A build with `--dev` is only for working on the
+code.
+
+## Speed
+
+100,000 generated messages, 2026-12-23. The process was warm, and every action was written to the audit log. The
+laptop runs Windows 11 on an AMD Ryzen AI 7 350, plugged in. The server is a virtual machine with 4 cores of an AMD
+EPYC, 7 GB of memory and Linux 6.8. Each number is typical (p50), then p95.
+
+| What | Windows laptop | Linux server | Limit in the plan |
+|---|---|---|---|
+| The newest 50 a search finds, every key press while typing 15 searches | 19 and 96 ms | not measured on a quiet machine | 50 and 150 ms |
+| The same, and counting everything it finds | 33 and 198 ms | 19 and 98 ms | |
+| First 50 threads of all inboxes | 4 and 6 ms | 4 and 8 ms | |
+| Open the store and show them | 18 and 20 ms | 8 and 12 ms | |
+| Archive a message | 4 and 5 ms | 4 and 8 ms | |
+| Find somebody to write to | 5 and 7 ms | not measured | |
+
+The app shows the newest without counting, and the command line counts. Four very common words take about 280 ms on
+the laptop.
+
+In the app on the laptop, with 100,000 messages and the daemon, a few runs of each on 2026-12-24: what a key does is on
+the screen after 1 to 2 ms, because the window does not wait for the store. The limit for that is 50 ms. The store has
+archived a message or undone it after 45 to 80 ms, and a message is open after 15 to 50 ms. The window is there, with
+the mail in it, after 0.35 to 0.51 seconds in 26 of 29 starts and 0.6 in the others, where the plan says 0.5. More than
+half of that is the graphics driver. The first start of a new build took from 2 to 20 seconds. It uses 95 MB.
+
+What the window asks for, measured without drawing, on the Linux server on 2026-12-23, asked of the store itself and
+through the daemon in the same program:
+
+| What | The store itself | Through a socket | Through a port, as on Windows | Limit |
+|---|---|---|---|---|
+| Open a thread and mark it as read | 15 and 28 ms | 14 and 20 ms | 15 and 22 ms | 50 ms |
+| Archive | 12 and 23 ms | 11 and 16 ms | 11 and 16 ms | 50 ms |
+| The newest 50 found, every key press of six searches | 16 and 140 ms | 15 and 145 ms | 15 and 141 ms | 50 and 150 ms |
+
+The daemon costs less than the difference between two runs. One or two letters can take longer to search for than 50 ms. The
+window does not wait for it. A daemon without accounts uses 10 ms of processor time in a minute, and 50 ms with a port.
+
+Adding all of them took 105 seconds on the server and 206 on the laptop, and they fill 503 MB. It takes about a tenth
+longer since the store also notes who there is to write to. Killing the program
+while it was writing, 160 times on Linux and 40 on Windows, lost nothing it had confirmed.
+
+Not measured: what the app uses at rest, the port on Windows without the app, real mail, large
+attachments, a cold disk, a power cut, and macOS. More in
+[the decision about storage](docs/adr/0001-storage.md). `scripts/measure.sh` and `scripts/kill-test.sh` repeat it on
+Linux, `bench through STORE` the table about the daemon, and `scripts/kill-test.ps1` does both on Windows.
+
+### With a server
+
+2026-12-23, on two virtual machines with 4 cores of an AMD EPYC and 8 GB of memory, one with Linux 7.0 and one with 6.8,
+with the test server on the same machine and without encryption. The second is slower: its first sync took 11 to 18
+seconds, and on a slower day 20 to 27, with the code before the app became a client as well as after. Only the second
+ran the newest code. `scripts/server-test.sh` repeats it.
+
+| What | Result | Limit in the plan |
+|---|---|---|
+| First 50 threads can be shown after adding an account | 146 to 638 ms | |
+| 10,000 messages | 6.2 to 26.7 s, 374 to 1,610 per second | |
+| Most memory in the daemon: one account, 10,000 messages | 47 MB | |
+| Most memory in the daemon: five accounts, 50,000 messages | 57 MB | 150 MB |
+| Archived on the server, seen here | typically 0.3 s, and 1.0 s when much happens; at worst 1.4 s | 2 s |
+| Archived here, seen on the server | typically 3 to 19 ms, at worst 161 ms | 2 s |
+
+Afterwards every message, folder, mark and label was the same on both sides, byte for byte. The same was true after
+the daemon was killed 120 times in a row while both sides made changes, in 28 runs out of 28 with the newest code. Two
+faults that this test finds in fewer than one run in ten were corrected before that. Adding files uses more memory: the daemon used 570 MB while it took a message of 60 MB.
+
+Not measured: a server on another computer, a slow or bad connection, the speed of TLS, other mail servers, a mailbox
+with more than 10,000 messages, a daemon that runs for days, a power cut, macOS, and how long it takes to draw
+anything on a screen. More in [the decision about sync](docs/adr/0002-sync-and-daemon.md).
+
+## What is here
+
+| Path | What it is |
+|---|---|
+| [core](core) | Reads mail, writes text and Markdown, finds threads and search words |
+| [store](store) | The database, search, undo, the queue of changes for the server, and the audit log |
+| [actions](actions) | The catalog of actions: the one way to do anything, with access checks |
+| [net](net) | The only code that opens connections: HTTPS, limits, and the read-only lock |
+| [jmap](jmap) | The mail protocol JMAP |
+| [sync](sync) | Keeps the store and a server the same |
+| [vault](vault) | The passwords |
+| [own](own) | Closes files to other users, and keeps passwords out of core dumps |
+| [daemon](daemon) | Has the store, runs the syncing, and answers other programs |
+| [cli](cli) | The command line |
+| [app](app) | The window |
+| [fake](fake), [live](live), [dev/server](dev/server) | A server that misbehaves on command, the tests against a real one, and that server |
+| [gen](gen), [bench](bench) | Invented mail, and the measurements |
+| [docs/adr](docs/adr) | Decisions, with numbers |
+| [docs/research](docs/research) | Protocols, provider sign-in, safe HTML mail and prompt injection, with sources |
+| [spikes/tls](spikes/tls) | Does Blood's own TLS reject bad certificates and talk to real mail servers? |
+| [spikes/inbox](spikes/inbox) | A 10,000-message inbox in five visual directions, with speed measurements |
+| [spikes/html](spikes/html) | Can Windows' web view show hostile HTML mail without scripts or network traffic? |
+| [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
+
+Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, only the common
+Western character sets are decoded, and labels and folders cannot be renamed yet.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
+
+## License
+
+[MIT](LICENSE)
+
+It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed. The
+typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt). The test server, Stalwart, is a
+separate program under the AGPL. It is only downloaded and talked to by the tests: none of its code is here.

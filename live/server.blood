@@ -1,0 +1,131 @@
+namespace live
+
+// The server's side: puts mail on it, changes mail there, and reads everything it has.
+
+struct Failed { why: str }
+
+priv fn no(why: str) -> Failed { Failed { why: why.clone() } }
+
+linear struct Far { c: net.Client, s: jmap.Session, api: net.Address, upload: str, account: str }
+
+/// Signs in as `user`, with the password that dev/server/server.sh wrote in `file`.
+fn Far.open(url: str, file: str, user: str) -> Far needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    if !url.starts_with("http://127.0.0.1:") { fail no("only a server on 127.0.0.1 is used") }
+    let password: str = ""
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    for line in (text ?? "").lines() { if line.starts_with("$user=") { password = line[user.len() + 1..].clone() } }
+    let made: Option<net.Client> = try { net.Client.new(net.Address.parse(url)?, "$user@example.test", password, .Full, net.Limits {}, .None)? }
+    let .Some(c) = move made else { fail no("cannot make a client") }
+    let r: Option<(jmap.Session, net.Address, str)> = try {
+        let s: jmap.Session = jmap.Session.open(mut c)?
+        let raw: net.Answer = c.get(net.Address.parse("$url/.well-known/jmap")?, 1_000_000)?
+        let v: std.json.Value = std.json.decode_value_bytes(raw.body, 32)?
+        (s, net.Address.parse(word(v, "apiUrl"))?, word(v, "uploadUrl"))
+    }
+    let .Some((s, api, upload)) = r else {
+        c.close()
+        fail no("cannot sign in")
+    }
+    let account: str = s.account.clone()
+    Far { c, s, api, upload: upload.replace("{accountId}", account), account }
+}
+
+fn Far.close(move f: Far) needs { std.sys.Net, std.sys.Poll } {
+    let Far { c, .. } = move f
+    c.close()
+}
+
+priv fn field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } }
+    .None
+}
+priv fn word(v: std.json.Value, name: str) -> str { if field(v, name) is .Some(.Str { value }) { value.clone() } else { "" } }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+struct Letter { raw: Vec<u8>, folder: str, words: Vec<str>, date: i64 }
+
+/// Adds messages, as other programs or the mail server itself would.
+fn Far.add(mut f: Far, list: Vec<Letter>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("accountId", f.account)
+    w.key("emails")
+    w.begin_object()
+    for i in 0..list.len() {
+        let l: Letter = list[i].clone()
+        let blob: Option<str> = try {
+            let a: net.Answer = f.c.upload(net.Address.parse(f.upload)?, "message/rfc822", l.raw, 100_000)?
+            word(std.json.decode_value_bytes(a.body, 32)?, "blobId")
+        }
+        w.key("m$i")
+        w.begin_object()
+        w.field_str("blobId", blob ?? fail no("a message was not uploaded"))
+        w.key("mailboxIds")
+        w.begin_object()
+        w.field_bool(l.folder, true)
+        w.end_object()
+        w.key("keywords")
+        w.begin_object()
+        for k in l.words { w.field_bool(k, true) }
+        w.end_object()
+        let when: str = core.When { seconds: l.date, zone: 0 }.text()
+        w.field_str("receivedAt", "${when[0..10]}T${when[11..16]}:${two(l.date % 60)}Z")
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    let body: str = "{\"using\":[\"urn:ietf:params:jmap:core\",\"urn:ietf:params:jmap:mail\"],\"methodCalls\":[[\"Email/import\",${w.finish()},\"0\"]]}"
+    let r: Option<net.Answer> = try f.c.call(f.api, body, 10_000_000)
+    let .Some(a) = r else { fail no("the messages were not added") }
+    let said: str = std.text.from_utf8_lossy(a.body)
+    if a.status != 200 || said.contains("\"notCreated\":{\"") || !said.contains("\"created\"") { fail no("the server refused some messages: ${said[0..said.floor_char_boundary(std.num.min(said.len(), 400u64))]}") }
+}
+
+fn Far.folders(mut f: Far) -> Vec<jmap.Mailbox> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let r: Option<(str, Vec<jmap.Mailbox>)> = try f.s.mailboxes(mut f.c)
+    let .Some((_, list)) = r else { fail no("the server does not give its folders") }
+    list
+}
+
+fn Far.folder(mut f: Far, role: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    for m in f.folders()? { if m.role == role || m.name == role { return m.id.clone() } }
+    let made: Option<Option<str>> = try f.s.make_mailbox(mut f.c, role, "")
+    (made ?? .None) ?? fail no("cannot make the folder $role")
+}
+
+/// Every message on the server, without its bytes.
+fn Far.all(mut f: Far) -> Vec<jmap.Email> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let out: Vec<jmap.Email> = []
+    let after: str = ""
+    while true {
+        let page: Option<Vec<str>> = try f.s.list(mut f.c, after, 5000)
+        let .Some(ids) = page else { fail no("the server does not list its mail") }
+        if ids.len() == 0 { break }
+        after = ids[ids.len() - 1].clone()
+        let at: u64 = 0
+        while at < ids.len() {
+            let end: u64 = std.num.min(at + 500, ids.len())
+            let r: Option<(Vec<jmap.Email>, Vec<str>)> = try f.s.emails(mut f.c, [ids[i].clone() for i in at..end])
+            for e in (r ?? fail no("the server does not give its mail")).0 { out.push(e.clone()) }
+            at = end
+        }
+    }
+    out
+}
+
+fn Far.change(mut f: Far, p: jmap.Patch) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let r: Option<jmap.Changed> = try f.s.change(mut f.c, "", [p.clone()])
+    if r is .Some(c) { c.done.len() == 1 } else { false }
+}
+
+fn Far.destroy(mut f: Far, id: str) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let r: Option<net.Answer> = try f.c.call(f.api, "{\"using\":[\"urn:ietf:params:jmap:core\",\"urn:ietf:params:jmap:mail\"],\"methodCalls\":[[\"Email/set\",{\"accountId\":\"${f.account}\",\"destroy\":[\"$id\"]},\"0\"]]}", 100_000)
+    if r is .Some(a) { a.status == 200 } else { false }
+}
+
+fn Far.raw(mut f: Far, blob: str) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let r: Option<Vec<u8>> = try f.s.raw(mut f.c, blob, core.MAX_MESSAGE)
+    r ?? fail no("the server does not give a message")
+}

@@ -1,0 +1,88 @@
+namespace daemon
+
+// One task for each account talks to its server, so a slow server holds up nothing else. It never
+// sees the store: the daemon puts a job on the account's desk, and the task puts back what came of
+// it. Each side wakes the other with a byte through a pair of sockets.
+
+struct Desk {
+    key: u64
+    url: str
+    user: str
+    password: str
+    job: Option<sync.Job>
+    done: Option<(sync.Done, sync.Told)>
+    /// The task has ended, and touches nothing more.
+    gone: bool
+}
+
+/// The ends of the two pairs. The task waits for `stir` (there is something to do) and `bell` (stop
+/// everything, also in the middle of a request).
+@derive(Copy)
+struct Wires { stir: i32, stir_far: i32, bell: i32, bell_far: i32 }
+
+fn wire(by: Transport) -> Option<(i32, i32)> needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if by is .Loopback { return loopback_pair() }
+    let r: Option<(std.os.Fd, std.os.Fd)> = try std.sys.Unix.pair_nonblocking()
+    let .Some((a, b)) = move r else { return .None }
+    .Some((std.os.into_raw(move a), std.os.into_raw(move b)))
+}
+
+fn cut(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// A full pipe already wakes the other side, so a failure does not matter.
+fn poke(fd: i32) needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let _ = std.sys.Net.send_vectored2(f, b"!", b"") ?? 0
+    let _ = std.os.into_raw(move f)
+}
+
+fn drain(fd: i32) needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while true {
+        b.clear()
+        let r: Option<u64> = try std.sys.Net.recv_upto(f, mut b, 4096)
+        if (r ?? 0) == 0 { break }
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+const HOUR: u64 = 3_600_000_000_000
+
+/// Does the jobs of one account until the bell rings.
+fn toil(board: std.sync.Mutex<Vec<Desk>>, key: u64, stir: i32, bell: i32, tell: i32, limits: net.Limits) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let (url, user, password): (str, str, str) = ("", "", "")
+    board.with({ mut desks => for i in 0..desks.len() {
+        if desks[i].key != key { continue }
+        url = desks[i].url.clone()
+        user = desks[i].user.clone()
+        password = std.mem.replace(mut desks[i].password, "")
+    } })
+    let made: Result<sync.Link, net.Error> = try sync.Link.new(url, user, password, limits, .Some(bell), .Some(stir))
+    std.text.zeroize(mut password)
+    if move made is .Ok(link) {
+        while true {
+            let job: Option<sync.Job> = board.with({ mut desks =>
+                let got: Option<sync.Job> = .None
+                for i in 0..desks.len() { if desks[i].key == key { got = std.mem.replace(mut desks[i].job, .None) } }
+                got
+            })
+            let .Some(j) = job else {
+                let r: Option<net.Heard> = try net.pause(.Some(bell), .Some(stir), std.sys.Clock.now() + HOUR)
+                drain(stir)
+                if r is .None || r is .Some(.Stopped) { break }
+                continue
+            }
+            let done: (sync.Done, sync.Told) = link.perform(j)
+            // What stirred it until now is answered by this. The next job is given after it.
+            drain(stir)
+            let stopped: bool = done.0 is .Stopped
+            board.with({ mut desks => for i in 0..desks.len() { if desks[i].key == key { desks[i].done = .Some(done.clone()) } } })
+            poke(tell)
+            if stopped { break }
+        }
+        link.close()
+    }
+    board.with({ mut desks => for i in 0..desks.len() { if desks[i].key == key { desks[i].gone = true } } })
+    poke(tell)
+}

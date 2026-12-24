@@ -1,0 +1,357 @@
+namespace imap
+
+// Whole conversations with three kinds of servers, invented for this. Each is written down as it goes, and must
+// read the same however the bytes from the server are cut.
+
+/// A session, what was said, and where the bytes from the server are cut: `EACH` for one at a time.
+priv struct Talk { s: Session, log: Vec<str>, cut: u64, heard: u64 }
+
+priv const WHOLE: u64 = 1_000_000_000
+priv const EACH: u64 = 2_000_000_000
+
+priv fn talk(cut: u64) -> Talk { Talk { s: Session.new(), log: [], cut, heard: 0 } }
+
+priv fn hear_piece(mut t: Talk, b: [u8]) {
+    t.s.feed(b)
+    while t.s.next() is .Some(e) { t.log.push(told(e)) }
+}
+
+/// The server says this. Line breaks are written as "\n".
+priv fn hear(mut t: Talk, text: str) {
+    let all: Vec<u8> = std.bytes.of_str(text.replace("\n", "\r\n"))
+    let b: [u8] = all
+    if t.cut == EACH {
+        for i in 0..b.len() { hear_piece(mut t, b[i..i + 1]) }
+    } else if t.cut > t.heard && t.cut < t.heard + b.len() {
+        hear_piece(mut t, b[0..t.cut - t.heard])
+        hear_piece(mut t, b[t.cut - t.heard..b.len()])
+    } else {
+        hear_piece(mut t, b)
+    }
+    t.heard += b.len()
+    say(mut t)
+}
+
+/// Writes down what is sent now.
+priv fn say(mut t: Talk) {
+    let out: Vec<u8> = t.s.take_out()
+    if out.len() > 0 { t.log.push("> ${std.text.from_utf8_lossy(out).replace("\r\n", "|")}") }
+}
+
+priv fn spans(list: Vec<Range>) -> str {
+    let all: Vec<str> = [if r.from == r.to { "${r.from}" } else { "${r.from}:${r.to}" } for r in list]
+    std.text.join(all, ",")
+}
+
+priv fn told(e: Event) -> str {
+    match e {
+        .Ready { signed_in } => "ready $signed_in",
+        .Answer { command, kind, outcome } => match outcome {
+            .Done { got } => "$command $kind done${told_got(got)}",
+            .Refused { code, bad, text } => "$command $kind refused $code $bad '$text'",
+            .Lost { maybe } => "$command $kind lost $maybe",
+        },
+        .Folder { folder } => "folder '${folder.name.text}' '${folder.delimiter}' ${if folder.role is .Some(r) { "$r" } else { "none" }} ${folder.can_open}",
+        .Mail { mail } => told_mail(mail),
+        .Count { n } => "count $n",
+        .Gone { seq } => "gone $seq",
+        .Vanished { earlier, uids } => "vanished $earlier ${spans(uids)}",
+        .Idling => "idling",
+        .Renumbered => "renumbered",
+        .Alert { text } => "alert $text",
+        .Bye { text } => "bye $text",
+        .Unread => "unread",
+        .Broken { fault } => "broken $fault",
+    }
+}
+
+priv fn num(n: Option<u64>) -> str { if n is .Some(v) { "$v" } else { "none" } }
+
+priv fn told_got(g: Got) -> str {
+    let out: str = ""
+    if g.opened is .Some(o) { out.push(" validity=${num(o.validity)} next=${num(o.uid_next)} messages=${o.messages} modseq=${num(o.modseq)} read_only=${o.read_only} keeps=${std.text.join(o.keeps, " ")} caught_up=${o.caught_up}") }
+    if g.found.len() > 0 { out.push(" found=${spans(g.found)}") }
+    if g.copied is .Some(c) { out.push(" copied=${c.validity} ${spans(c.from)} to ${spans(c.to)}") }
+    if g.added is .Some((v, u)) { out.push(" added=$v $u") }
+    if g.skipped.len() > 0 { out.push(" skipped=${spans(g.skipped)}") }
+    out
+}
+
+priv fn told_people(list: Vec<core.Address>) -> str {
+    let all: Vec<str> = [a.text() for a in list]
+    std.text.join(all, ", ")
+}
+
+priv fn told_mail(m: Mail) -> str {
+    let out: str = "mail ${m.seq}"
+    if m.uid is .Some(u) { out.push(" uid=$u") }
+    if m.flags is .Some(f) { out.push(" flags=${std.text.join(f, " ")}") }
+    if m.date is .Some(d) { out.push(" date=${d.text()}") }
+    if m.size is .Some(n) { out.push(" size=$n") }
+    if m.modseq is .Some(n) { out.push(" modseq=$n") }
+    if m.envelope is .Some(e) { out.push(" [${e.subject} | ${told_people(e.from)} | ${told_people(e.to)} | ${told_people(e.cc)} | ${e.message_id} | ${e.in_reply_to}]") }
+    if m.structure is .Some(s) {
+        for p in s.parts { out.push(" {${p.section} ${p.kind} ${p.charset} ${p.encoding} '${p.filename}' ${p.content_id} ${p.attached} ${p.size}}") }
+        if s.cut { out.push(" cut") }
+    }
+    for p in m.pieces { out.push(" <${p.name}@${p.from}=${if p.data is .Some(d) { std.text.from_utf8_lossy(d).replace("\r\n", "|") } else { "nothing" }}>") }
+    out
+}
+
+priv fn password() -> Credentials { .Password { user: "alice@example.test", password: "hus \"æble\"" } }
+
+/// One that can everything: it remembers, tells, and answers with ranges.
+priv fn new_server(cut: u64) -> Talk fails { Refusal } {
+    let t: Talk = talk(cut)
+    hear(mut t, "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 AUTH=PLAIN SASL-IR LITERAL+ ENABLE] mail.example.test at your service\n")
+    let _ = t.s.sign_in(password())?
+    say(mut t)
+    hear(mut t, "a1 OK [CAPABILITY IMAP4rev2 IMAP4rev1 IDLE MOVE UIDPLUS CONDSTORE QRESYNC SPECIAL-USE LIST-EXTENDED ESEARCH SASL-IR ENABLE LITERAL+ UNSELECT UTF8=ACCEPT] hello\n")
+    let _ = t.s.enable()?
+    say(mut t)
+    hear(mut t, "* ENABLED QRESYNC UTF8=ACCEPT\na2 OK done\n")
+    let _ = t.s.list()?
+    say(mut t)
+    hear(mut t, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\n* LIST (\\HasNoChildren \\Sent) \"/\" \"Sendt post\"\n* LIST (\\Noselect) \"/\" {7}\nKøkken\na3 OK done\n")
+    let _ = t.s.open(t.s.name("inbox")?, .Some(Known { validity: 77, modseq: 900 }), false)?
+    say(mut t)
+    hear(mut t, "* 5 EXISTS\n* 0 RECENT\n* FLAGS (\\Seen \\Flagged \\Deleted)\n* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted \\*)] all\n* OK [UIDVALIDITY 77] ok\n* OK [UIDNEXT 120] next\n* OK [HIGHESTMODSEQ 950] highest\n* VANISHED (EARLIER) 41,43:116\n* 5 FETCH (UID 117 FLAGS (\\Seen) MODSEQ (948))\na4 OK [READ-WRITE] open\n")
+    let _ = t.s.fetch([Range { from: 118, to: MAX_UID }], [.Flags, .Date, .Size, .Envelope, .Structure], .None)?
+    say(mut t)
+    hear(mut t, "* 6 FETCH (UID 118 FLAGS () INTERNALDATE \" 1-Dec-2026 10:00:00 +0100\" RFC822.SIZE 4000 MODSEQ (951) ENVELOPE (\"Tue, 1 Dec 2026 10:00:00 +0100\" \"=?utf-8?q?Bl=C3=A5b=C3=A6r?=\" ((\"Ida\" NIL \"ida\" \"example.test\")) ((\"Ida\" NIL \"ida\" \"example.test\")) NIL ((NIL NIL \"alice\" \"example.test\")(NIL NIL \"team\" NIL)(NIL NIL \"bo\" \"example.test\")(NIL NIL NIL NIL)) NIL NIL \"<a@example.test>\" \"<b@example.test>\") BODYSTRUCTURE ((\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"quoted-printable\" 120 6 NIL NIL NIL NIL)(\"application\" \"pdf\" NIL \"<c@example.test>\" NIL \"base64\" 3000 NIL (\"attachment\" (\"filename*0*\" \"utf-8''r%C3%A6\" \"filename*1\" \"v.pdf\")) NIL NIL) \"mixed\" (\"boundary\" \"x\") NIL NIL NIL))\na5 OK done\n")
+    let _ = t.s.fetch([Range { from: 118, to: 118 }], [.Whole], .None)?
+    say(mut t)
+    hear(mut t, "* 7 EXISTS\n* 6 FETCH (UID 118 BODY[] {38}\nSubject: x\n\n* 1 EXPUNGE\na6 OK (]\"\n)\na6 OK done\n")
+    let _ = t.s.idle()?
+    say(mut t)
+    hear(mut t, "+ idling\n* 8 EXISTS\n* VANISHED 118\n* 2 FETCH (UID 40 FLAGS (\\Flagged))\n")
+    t.s.stop_idle()?
+    say(mut t)
+    hear(mut t, "a7 OK done\n")
+    let _ = t.s.move_to([Range { from: 40, to: 42 }, Range { from: 117, to: 117 }], t.s.name("Køkken")?)?
+    say(mut t)
+    hear(mut t, "* OK [COPYUID 9 40,42,117 1:3] moved\n* VANISHED 40,42,117\na8 OK done\n")
+    let _ = t.s.append(t.s.name("Sendt post")?, ["\\Seen"], .Some(core.When { seconds: 1_798_113_909, zone: 60 }), std.bytes.of_str("Subject: y\r\n\r\nhej\r\n"))?
+    say(mut t)
+    hear(mut t, "a9 OK [APPENDUID 12 55] added\n")
+    let _ = t.s.search(.MessageId { id: "y@example.test" })?
+    say(mut t)
+    hear(mut t, "* ESEARCH (TAG \"a10\") UID ALL 7,9:4294967295\na10 OK done\n")
+    let _ = t.s.logout()?
+    say(mut t)
+    hear(mut t, "* BYE bye\na11 OK done\n")
+    t
+}
+
+test "a server that can everything" {
+    let t: Talk = new_server(WHOLE)?
+    let want: Vec<str> = [
+        "ready false",
+        "> a1 AUTHENTICATE PLAIN AGFsaWNlQGV4YW1wbGUudGVzdABodXMgIsOmYmxlIg==|",
+        "1 Kind.SignIn done",
+        "> a2 ENABLE QRESYNC UTF8=ACCEPT|",
+        "2 Kind.Enable done",
+        "> a3 LIST \"\" \"*\" RETURN (SPECIAL-USE)|",
+        "folder 'INBOX' '/' Role.Inbox true",
+        "folder 'Sendt post' '/' Role.Sent true",
+        "folder 'Køkken' '/' none false",
+        "3 Kind.List done",
+        "> a4 SELECT \"INBOX\" (QRESYNC (77 900))|",
+        "vanished true 41,43:116",
+        "mail 5 uid=117 flags=\\Seen modseq=948",
+        "4 Kind.Select done validity=77 next=120 messages=5 modseq=950 read_only=false keeps=\\Seen \\Flagged \\Deleted \\* caught_up=true",
+        "> a5 UID FETCH 118:4294967295 (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE)|",
+        "mail 6 uid=118 flags= date=2026-12-01 10:00 +0100 size=4000 modseq=951 [Blåbær | Ida <ida@example.test> | alice@example.test, bo@example.test |  | b@example.test | a@example.test] {1 text/plain utf-8 quoted-printable ''  false 120} {2 application/pdf  base64 'ræv.pdf' c@example.test true 3000}",
+        "5 Kind.Fetch done",
+        "> a6 UID FETCH 118 (UID BODY.PEEK[])|",
+        "count 7",
+        "mail 6 uid=118 <@0=Subject: x||* 1 EXPUNGE|a6 OK (]\"|>",
+        "6 Kind.Fetch done",
+        "> a7 IDLE|",
+        "idling",
+        "count 8",
+        "vanished false 118",
+        "mail 2 uid=40 flags=\\Flagged",
+        "> DONE|",
+        "7 Kind.Idle done",
+        "> a8 UID MOVE 40:42,117 \"Køkken\"|",
+        "vanished false 40,42,117",
+        "8 Kind.Move done copied=9 40,42,117 to 1:3",
+        "> a9 APPEND \"Sendt post\" (\\Seen) \"24-Dec-2026 13:05:09 +0100\" {19+}|Subject: y||hej||",
+        "9 Kind.Append done added=12 55",
+        "> a10 UID SEARCH RETURN (ALL) HEADER Message-ID \"y@example.test\"|",
+        "10 Kind.Search done found=7,9:4294967295",
+        "> a11 LOGOUT|",
+        "11 Kind.Logout done",
+    ]
+    expect_same(t.log, want)
+    assert t.s.phase() is .Over
+}
+
+priv fn expect_same(got: Vec<str>, want: Vec<str>) {
+    assert std.text.join(got, "\n") == std.text.join(want, "\n")
+}
+
+/// The oldest there is: it can nothing that is not in RFC 3501, and says so only when it is asked.
+priv fn old_server(cut: u64) -> Talk fails { Refusal } {
+    let t: Talk = talk(cut)
+    hear(mut t, "* OK IMAP4 ready {5}\n")
+    hear(mut t, "* CAPABILITY IMAP4rev1\na1 OK done\n")
+    let _ = t.s.sign_in(password())?
+    say(mut t)
+    hear(mut t, "+ go on\n")
+    hear(mut t, "a2 OK signed in\n")
+    hear(mut t, "* CAPABILITY IMAP4 IMAP4rev1\na3 OK done\n")
+    let _ = t.s.list()?
+    say(mut t)
+    hear(mut t, "* LIST () \".\" INBOX\n* LIST (\\Marked) \".\" INBOX.K&APg-kken\n* LIST () \".\" \"R&D\"\n* LIST () NIL \"a \\\"b\\\\\"\na4 OK done\n")
+    let _ = t.s.open(t.s.name("INBOX.Køkken")?, .Some(Known { validity: 1, modseq: 5 }), true)?
+    say(mut t)
+    hear(mut t, "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\n* 3 EXISTS\n* 1 RECENT\n* OK [UNSEEN 2] first\n* OK [UIDVALIDITY 1] ok\na5 OK [READ-ONLY] open\n")
+    let _ = t.s.search(.All)?
+    say(mut t)
+    hear(mut t, "* SEARCH 4 5 6 9\n* SEARCH\na6 OK done\n")
+    let _ = t.s.fetch([Range { from: 4, to: 9 }], [.Flags, .Headers], .None)?
+    say(mut t)
+    hear(mut t, "* 1 FETCH (FLAGS (\\Seen) UID 4 BODY[HEADER] {14}\nSubject: x\n\n)\n* 2 FETCH (UID 5 FLAGS (\\Recent) BODY[HEADER] NIL)\n* 3 EXPUNGE\na7 OK done\n")
+    let _ = t.s.noop()?
+    say(mut t)
+    hear(mut t, "* 4 EXISTS\na8 OK done\n")
+    let _ = t.s.append(t.s.name("INBOX")?, [], .None, std.bytes.of_str("a\r\n"))?
+    say(mut t)
+    hear(mut t, "+ ready\n")
+    hear(mut t, "a9 NO [TRYCREATE] no such folder\n")
+    t
+}
+
+test "a server that can almost nothing" {
+    let t: Talk = old_server(WHOLE)?
+    expect_same(t.log, [
+        "> a1 CAPABILITY|",
+        "ready false",
+        "> a2 LOGIN \"alice@example.test\" {11}|",
+        "> hus \"æble\"|",
+        "> a3 CAPABILITY|",
+        "2 Kind.SignIn done",
+        "> a4 LIST \"\" \"*\"|",
+        "folder 'INBOX' '.' Role.Inbox true",
+        "folder 'INBOX.Køkken' '.' none true",
+        "folder 'R&D' '.' none true",
+        "folder 'a \"b\\' '' none true",
+        "4 Kind.List done",
+        "> a5 EXAMINE \"INBOX.K&APg-kken\"|",
+        "5 Kind.Select done validity=1 next=none messages=3 modseq=none read_only=true keeps= caught_up=false",
+        "> a6 UID SEARCH ALL|",
+        "6 Kind.Search done found=4:6,9",
+        "> a7 UID FETCH 4:9 (UID FLAGS BODY.PEEK[HEADER])|",
+        "mail 1 uid=4 flags=\\Seen <HEADER@0=Subject: x||>",
+        "mail 2 uid=5 flags=\\Recent <HEADER@0=nothing>",
+        "gone 3",
+        "7 Kind.Fetch done",
+        "> a8 NOOP|",
+        "count 4",
+        "8 Kind.Noop done",
+        "> a9 APPEND \"INBOX\" () {3}|",
+        "> a||",
+        "9 Kind.Append refused Code.TryCreate false 'no such folder'",
+    ])
+    // Everything it lacks can be read, and what needs it is not sent.
+    let s: Session = t.s
+    assert s.missing().len() == ABILITIES.len()
+    assert s.move_way() == .CopyAndMark
+    let one: Vec<Range> = [Range { from: 4, to: 4 }]
+    let box: Name = s.name("INBOX")?
+    assert (try s.idle()) is .Err(.Missing { ability: .Idle })
+    assert (try s.move_to(one, box)) is .Err(.Missing { ability: .Move })
+    assert (try s.expunge(one)) is .Err(.Missing { ability: .UidPlus })
+    assert (try s.enable()) is .Err(.NotNow)
+    assert (try s.close_folder()) is .Err(.Missing { ability: .Unselect })
+    assert (try s.fetch(one, [.Flags], .Some(5))) is .Err(.Missing { ability: .CondStore })
+    assert (try s.mark(one, ["\\Seen"], true, .Some(5))) is .Err(.Missing { ability: .CondStore })
+    assert s.take_out().len() == 0 && !s.busy()
+}
+
+/// A large provider: only tokens, its own names for folders, and no memory of what is gone.
+priv fn token_server(cut: u64) -> Talk fails { Refusal } {
+    let t: Talk = talk(cut)
+    hear(mut t, "* OK Gimap ready\n")
+    hear(mut t, "* CAPABILITY IMAP4rev1 LOGINDISABLED AUTH=XOAUTH2 SASL-IR ID\na1 OK done\n")
+    let _ = t.s.sign_in(.Token { user: "alice@example.test", token: "old" })?
+    say(mut t)
+    hear(mut t, "+ eyJzdGF0dXMiOiI0MDAifQ==\n")
+    hear(mut t, "a2 NO [AUTHENTICATIONFAILED] Invalid credentials\n")
+    let _ = t.s.sign_in(.Token { user: "alice@example.test", token: "new" })?
+    say(mut t)
+    hear(mut t, "* CAPABILITY IMAP4rev1 IDLE UIDPLUS MOVE CONDSTORE SPECIAL-USE ENABLE ESEARCH LITERAL- APPENDLIMIT=100\na3 OK signed in\n")
+    let _ = t.s.list()?
+    say(mut t)
+    hear(mut t, "* LIST (\\HasChildren \\Noselect) \"/\" \"[Provider]\"\n* LIST (\\All \\HasNoChildren) \"/\" [Provider]/All\n* LIST (\\Trash) \"/\" \"[Provider]/Papirkurv\"\na4 OK done\n")
+    let _ = t.s.open(t.s.name("[Provider]/All")?, .Some(Known { validity: 3, modseq: 5 }), false)?
+    say(mut t)
+    hear(mut t, "* 2 EXISTS\n* OK [UIDVALIDITY 4] ok\n* OK [NOMODSEQ] none\na5 OK [READ-WRITE] open\n")
+    let _ = t.s.mark([Range { from: 1, to: 2 }], ["\\Seen", "work"], true, .Some(12))?
+    say(mut t)
+    hear(mut t, "* 1 FETCH (MODSEQ (13) UID 1)\n* 2 FETCH (FLAGS (work \\Seen))\na6 OK [MODIFIED 2] some\n")
+    let _ = t.s.fetch([Range { from: 1, to: 2 }], [.Section { name: "1.2" }, .Slice { from: 10, most: 5 }], .Some(12))?
+    say(mut t)
+    hear(mut t, "* 1 FETCH (X-GM-LABELS (\"\\\\Important\" {3}\nabc) X-GM-MSGID 1278455344230334865 UID 1 BODY[1.2] \"part\" BODY[]<10> {5}\n12345)\na7 OK done\n")
+    let _ = t.s.copy_to([Range { from: 1, to: 1 }], t.s.name("[Provider]/Papirkurv")?)?
+    say(mut t)
+    hear(mut t, "a8 OK [COPYUID 8 1 30] copied\n")
+    let _ = t.s.expunge([Range { from: 1, to: 1 }])?
+    say(mut t)
+    hear(mut t, "* 1 EXPUNGE\na9 OK done\n* OK [ALERT] Storage is almost full\n* BYE too long\n")
+    t.s.ended()
+    hear(mut t, "* 9 EXISTS\n")
+    t
+}
+
+test "a server that takes only tokens" {
+    let t: Talk = token_server(WHOLE)?
+    expect_same(t.log, [
+        "> a1 CAPABILITY|",
+        "ready false",
+        "> a2 AUTHENTICATE XOAUTH2 dXNlcj1hbGljZUBleGFtcGxlLnRlc3QBYXV0aD1CZWFyZXIgb2xkAQE=|",
+        "> |",
+        "2 Kind.SignIn refused Code.SignIn false 'Invalid credentials'",
+        "> a3 AUTHENTICATE XOAUTH2 dXNlcj1hbGljZUBleGFtcGxlLnRlc3QBYXV0aD1CZWFyZXIgbmV3AQE=|",
+        "3 Kind.SignIn done",
+        "> a4 LIST \"\" \"*\"|",
+        "folder '[Provider]' '/' none false",
+        "folder '[Provider]/All' '/' Role.All true",
+        "folder '[Provider]/Papirkurv' '/' Role.Trash true",
+        "4 Kind.List done",
+        "> a5 SELECT \"[Provider]/All\" (CONDSTORE)|",
+        "5 Kind.Select done validity=4 next=none messages=2 modseq=none read_only=false keeps= caught_up=false",
+        "> a6 UID STORE 1:2 (UNCHANGEDSINCE 12) +FLAGS.SILENT (\\Seen work)|",
+        "mail 1 uid=1 modseq=13",
+        "mail 2 flags=work \\Seen",
+        "6 Kind.Store done skipped=2",
+        "> a7 UID FETCH 1:2 (UID BODY.PEEK[1.2] BODY.PEEK[]<10.5>) (CHANGEDSINCE 12)|",
+        "mail 1 uid=1 <1.2@0=part> <@10=12345>",
+        "7 Kind.Fetch done",
+        "> a8 UID COPY 1 \"[Provider]/Papirkurv\"|",
+        "8 Kind.Copy done copied=8 1 to 30",
+        "> a9 UID EXPUNGE 1|",
+        "gone 1",
+        "9 Kind.Expunge done",
+        "alert Storage is almost full",
+        "bye too long",
+    ])
+    let s: Session = t.s
+    assert s.phase() is .Over
+    assert (try s.noop()) is .Err(.Over)
+}
+
+test "every conversation reads the same wherever the bytes are cut" {
+    let whole: Vec<Talk> = [new_server(WHOLE)?, old_server(WHOLE)?, token_server(WHOLE)?]
+    for i in 0..3 {
+        let bytes: u64 = whole[i].heard
+        assert bytes > 500
+        for at in 0..bytes {
+            let cut: u64 = if at == 0 { EACH } else { at }
+            let t: Talk = if i == 0 { new_server(cut)? } else if i == 1 { old_server(cut)? } else { token_server(cut)? }
+            expect_same(t.log, whole[i].log)
+        }
+    }
+}

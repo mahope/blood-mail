@@ -1,0 +1,378 @@
+namespace safe
+
+// Addresses, read as a browser reads them and written in one plain form: a host in ASCII, no name or password,
+// and nothing that has a meaning in HTML. So what we say about an address is true of the one that is opened.
+
+/// An address that may be opened. `host` is where it leads, in ASCII. It is empty for a telephone number, and for
+/// mail to more than one place.
+priv struct Target {
+    address: str
+    host: str
+    /// It had the form `https://name@host/`, which is only ever used to fool people. Or one of several places it
+    /// sends mail to is written with letters that look like others.
+    named: bool = false
+}
+
+priv fn link_target(raw: str) -> Option<Target> {
+    let s: str = squeezed(raw)
+    let at: u64 = scheme_end(s)
+    if at == 0 { return .None }
+    let scheme: str = lower(s[0..at])
+    let rest: str = s[at + 1..].clone()
+    let t: Option<Target> = if scheme == "https" || scheme == "http" { web_target(scheme, rest) }
+        else if scheme == "mailto" { mail_target(rest) }
+        else if scheme == "tel" { phone_target(rest) }
+        else { .None }
+    if t is .Some(v) && v.address.len() > MAX_ADDRESS { return .None }
+    t
+}
+
+/// White space around an address, and line breaks and tabs anywhere in it, do not count.
+priv fn squeezed(raw: str) -> str {
+    let b: [u8] = raw
+    let from: u64 = 0
+    let to: u64 = b.len()
+    while from < to && b[from] <= 32 { from += 1 }
+    while to > from && b[to - 1] <= 32 { to -= 1 }
+    let s: str = raw[from..to].clone()
+    s.replace("\n", "").replace("\t", "").replace("\r", "")
+}
+
+/// Where the ":" after the scheme is, or 0 when there is no scheme.
+priv fn scheme_end(b: [u8]) -> u64 {
+    for i in 0..b.len() {
+        if b[i] == ':' { return i }
+        let ok: bool = is_letter(b[i]) || (i > 0 && (is_digit(b[i]) || b[i] == '+' || b[i] == '-' || b[i] == '.'))
+        if !ok { return 0 }
+    }
+    0
+}
+
+priv fn web_target(scheme: str, rest: str) -> Option<Target> {
+    let b: [u8] = rest
+    let n: u64 = b.len()
+    let from: u64 = 0
+    while from < n && (b[from] == '/' || b[from] == '\\') { from += 1 }
+    let to: u64 = from
+    while to < n && b[to] != '/' && b[to] != '\\' && b[to] != '?' && b[to] != '#' { to += 1 }
+    // The last "@" counts. What is before it is a name, however much it looks like a host.
+    let named: bool = false
+    for i in from..to {
+        if b[i] == '@' {
+            named = true
+            from = i + 1
+        }
+    }
+    let colon: u64 = to
+    for i in from..to {
+        if b[i] == ':' { colon = i }
+        if b[i] == ']' { colon = to }
+    }
+    let port: str = ""
+    if colon < to {
+        let p: u64 = 0
+        for i in colon + 1..to {
+            if !is_digit(b[i]) || p > 65_535 { return .None }
+            p = p * 10 + (b[i] - '0').to_u64()
+        }
+        if p > 65_535 { return .None }
+        if to > colon + 1 { port = ":$p" }
+    }
+    let .Some(host) = host_ascii(rest[from..colon].clone()) else { return .None }
+    let address: str = "$scheme://$host$port"
+    let slash: bool = true
+    let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in to..n {
+        if b[i] == '?' || b[i] == '#' { slash = false }
+        if b[i] == '\\' && slash { tail.push_byte('/') } else { push_encoded(mut tail, b[i]) }
+    }
+    address.push(std.text.from_utf8_lossy(tail.view_of()))
+    .Some(Target { address, host, named })
+}
+
+/// Everything but plain letters, digits and signs that have no meaning in HTML or CSS is written as %XX.
+priv fn push_encoded(mut out: std.bytes.Bytes, c: u8) {
+    let plain: bool = c > 32 && c < 127 && c != '"' && c != '\'' && c != '<' && c != '>' && c != '`' && c != '{' && c != '}' && c != '|' && c != '^' && c != '\\'
+    if plain {
+        out.push_byte(c)
+        return
+    }
+    let digits: [u8] = b"0123456789ABCDEF"
+    out.push_byte('%')
+    out.push_byte(digits[(c >> 4).to_u64()])
+    out.push_byte(digits[(c & 15).to_u64()])
+}
+
+priv fn encoded(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..b.len() { push_encoded(mut out, b[i]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn percent_decoded(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && std.enc.hex_nibble(b[i + 1]) is .Some(hi) && std.enc.hex_nibble(b[i + 2]) is .Some(lo) {
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The fields a mail link may fill in. Never `bcc`, which the sender would not see, and never `attach`.
+priv const MAIL_FIELDS: str = "to cc subject body"
+
+priv fn mail_target(rest: str) -> Option<Target> {
+    let mark: u64 = rest.find("?") ?? rest.len()
+    let whole: str = rest[0..mark].clone()
+    let to: str = whole.replace("#", "%23")
+    let plain: str = percent_decoded(to)
+    if has_control(plain) { return .None }
+    let out: str = "mailto:${encoded(to)}"
+    let sep: str = "?"
+    let everyone: str = plain.clone()
+    if mark < rest.len() {
+        let fields: str = rest[mark + 1..].clone()
+        for part in fields.split("&") {
+            let eq: u64 = part.find("=") ?? part.len()
+            let key: str = lower(part[0..eq])
+            if eq == part.len() || !listed(MAIL_FIELDS, key) { continue }
+            if key != "body" && has_control(percent_decoded(part)) { continue }
+            let raw: str = part[eq + 1..].clone()
+            let value: str = encoded(raw.replace("#", "%23"))
+            out.push("$sep$key=$value")
+            sep = "&"
+            if key == "to" || key == "cc" { everyone.push(",${percent_decoded(raw)}") }
+        }
+    }
+    // Every one of them gets the mail, so there is a host only when they all have it.
+    let host: str = ""
+    let count: u64 = 0
+    let several: bool = false
+    let fools: bool = false
+    for one in everyone.replace(";", ",").split(",") {
+        if is_blank(one) { continue }
+        let at: u64 = one.rfind("@") ?? one.len()
+        let h: str = if at < one.len() { host_ascii(one[at + 1..].trim().clone()) ?? "" } else { "" }
+        count += 1
+        if is_lookalike(h) { fools = true }
+        if count == 1 { host = h } else if !related(h, host) { several = true }
+    }
+    .Some(Target { address: out, host: if several { "" } else { host }, named: several && fools })
+}
+
+priv fn has_control(b: [u8]) -> bool {
+    for i in 0..b.len() { if b[i] < 32 || b[i] == 127 { return true } }
+    false
+}
+
+/// Only digits and the signs people write between them. "*" and "#" can start a service on a telephone.
+priv fn phone_target(rest: str) -> Option<Target> {
+    let digits: str = percent_decoded(rest).replace(" ", "")
+    let b: [u8] = digits
+    if b.len() == 0 || b.len() > 40 { return .None }
+    for i in 0..b.len() {
+        if !is_digit(b[i]) && b[i] != '+' && b[i] != '-' && b[i] != '.' && b[i] != '(' && b[i] != ')' { return .None }
+    }
+    .Some(Target { address: "tel:$digits", host: "" })
+}
+
+/// Is `word` one of the words in `list`, which has one space between them? A word with anything but small
+/// letters, digits and "-" is on no list.
+priv fn listed(list: str, word: str) -> bool {
+    let b: [u8] = list
+    let w: [u8] = word
+    if w.len() == 0 { return false }
+    for i in 0..w.len() { if !(w[i] >= 'a' && w[i] <= 'z') && !is_digit(w[i]) && w[i] != '-' { return false } }
+    let at: u64 = 0
+    loop {
+        at = b.find(at, b.len(), w)
+        if at >= b.len() { return false }
+        let end: u64 = at + w.len()
+        if (at == 0 || b[at - 1] == ' ') && (end == b.len() || b[end] == ' ') { return true }
+        at = end
+    }
+}
+
+/// A host as a browser would look it up: decoded, in small letters, and other alphabets as `xn--`.
+priv fn host_ascii(raw: str) -> Option<str> {
+    if raw.starts_with("[") { return ip6(raw) }
+    let plain: str = std.text.lower(host_letters(percent_decoded(raw)))
+    let out: str = ""
+    let labels: Vec<str> = plain.split(".")
+    for i in 0..labels.len() {
+        let l: str = labels[i].clone()
+        if i > 0 { out.push(".") }
+        // One dot at the end is allowed. Two dots in a row are not.
+        if l.len() == 0 {
+            if i == 0 || i + 1 < labels.len() { return .None }
+            continue
+        }
+        let ascii: str = if is_ascii(l) { l.clone() } else { "xn--${puny(l) ?? ""}" }
+        let b: [u8] = ascii
+        if b.len() > 63 || ascii == "xn--" { return .None }
+        for k in 0..b.len() { if !std.text.is_ascii_alnum(b[k]) && b[k] != '-' && b[k] != '_' { return .None } }
+        out.push(ascii)
+    }
+    if out.len() == 0 || out.len() > 253 || is_odd_number(out) { return .None }
+    .Some(out)
+}
+
+/// A host that ends in a number is the address of a computer. `3221226113` is one too, and so is `0xC0.0.2.01`.
+/// Only the form that people know is let through, as the others are only used to hide where a link leads.
+priv fn is_odd_number(host: str) -> bool {
+    let labels: Vec<str> = host.split(".")
+    if labels[labels.len() - 1].len() == 0 { labels.truncate(labels.len() - 1) }
+    let last: str = labels[labels.len() - 1].clone()
+    if !is_digit(last.byte(0)) || !(is_number(last) || last.starts_with("0x")) { return false }
+    if labels.len() != 4 { return true }
+    for l in labels { if !is_number(l) || l.len() > 3 || (l.len() > 1 && l.starts_with("0")) || (std.num.parse_u64(l) ?? 256) > 255 { return true } }
+    false
+}
+
+priv fn is_number(b: [u8]) -> bool {
+    for i in 0..b.len() { if !is_digit(b[i]) { return false } }
+    b.len() > 0
+}
+
+priv fn ip6(raw: str) -> Option<str> {
+    let b: [u8] = raw
+    if b.len() < 4 || b.len() > 47 || b[b.len() - 1] != ']' { return .None }
+    for i in 1..b.len() - 1 { if std.enc.hex_nibble(b[i]) is .None && b[i] != ':' && b[i] != '.' { return .None } }
+    .Some(lower(raw))
+}
+
+priv fn is_ascii(b: [u8]) -> bool {
+    for i in 0..b.len() { if b[i] >= 128 { return false } }
+    true
+}
+
+/// Wide letters are plain letters, and four signs are a dot. Characters nobody can see do not count.
+priv fn host_letters(s: str) -> str {
+    if is_ascii(s) { return s.clone() }
+    let out: str = ""
+    for c in s.chars() {
+        if unseen(c) { continue }
+        if c == 0x3002 || c == 0xFF61 { out.push(".") }
+            else if c >= 0xFF01 && c <= 0xFF5E { out.push(std.text.from_scalar(c - 0xFEE0)) }
+            else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+/// Characters that take no room: joiners, marks for direction, soft hyphens.
+priv fn unseen(c: u32) -> bool {
+    c == 0xAD || c == 0x34F || c == 0x61C || c == 0xFEFF || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || (c >= 0xFE00 && c <= 0xFE0F)
+}
+
+// Punycode, RFC 3492.
+
+priv fn adapt(delta: u64, count: u64, first: bool) -> u64 {
+    let d: u64 = if first { delta / 700 } else { delta / 2 }
+    d += d / count
+    let k: u64 = 0
+    while d > 455 {
+        d = d / 35
+        k += 36
+    }
+    k + 36 * d / (d + 38)
+}
+
+priv fn threshold(k: u64, bias: u64) -> u64 { if k <= bias { 1 } else { std.num.min(k - bias, 26) } }
+
+priv fn code_points(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.chars() { out.push(c.to_u64()) }
+    out
+}
+
+/// One label, without the `xn--`.
+priv fn puny(label: str) -> Option<str> {
+    let all: Vec<u64> = code_points(label)
+    if all.len() > 63 { return .None }
+    let digits: [u8] = b"abcdefghijklmnopqrstuvwxyz0123456789"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in all { if c < 128 { out.push_byte(c.to_u8()) } }
+    let basic: u64 = out.len()
+    let done: u64 = basic
+    if basic > 0 { out.push_byte('-') }
+    let n: u64 = 128
+    let delta: u64 = 0
+    let bias: u64 = 72
+    while done < all.len() {
+        let next: u64 = 0x110000
+        for c in all { if c >= n && c < next { next = c } }
+        delta += (next - n) * (done + 1)
+        n = next
+        for c in all {
+            if c < n { delta += 1 }
+            if c == n {
+                let q: u64 = delta
+                let k: u64 = 36
+                loop {
+                    let t: u64 = threshold(k, bias)
+                    if q < t { break }
+                    out.push_byte(digits[t + (q - t) % (36 - t)])
+                    q = (q - t) / (36 - t)
+                    k += 36
+                }
+                out.push_byte(digits[q])
+                bias = adapt(delta, done + 1, done == basic)
+                delta = 0
+                done += 1
+            }
+        }
+        delta += 1
+        n += 1
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Reads a label without its `xn--` back into the letters it stands for.
+priv fn unpuny(label: str) -> Option<str> {
+    let b: [u8] = label
+    if b.len() > 63 { return .None }
+    let basic: u64 = 0
+    for i in 0..b.len() { if b[i] == '-' { basic = i } }
+    let all: Vec<u32> = []
+    for i in 0..basic { all.push(b[i].to_u32()) }
+    let at: u64 = if basic > 0 { basic + 1 } else { 0 }
+    let n: u64 = 128
+    let i: u64 = 0
+    let bias: u64 = 72
+    while at < b.len() {
+        let old: u64 = i
+        let w: u64 = 1
+        let k: u64 = 36
+        loop {
+            if at >= b.len() { return .None }
+            let c: u8 = std.text.ascii_lower(b[at])
+            at += 1
+            let digit: u64 = if is_letter(c) { (c - 'a').to_u64() } else if is_digit(c) { (c - '0').to_u64() + 26 } else { return .None }
+            i += digit * w
+            if i > 0x7FFF_FFFF { return .None }
+            let t: u64 = threshold(k, bias)
+            if digit < t { break }
+            w = w * (36 - t)
+            if w > 0x7FFF_FFFF { return .None }
+            k += 36
+        }
+        let count: u64 = all.len() + 1
+        bias = adapt(i - old, count, old == 0)
+        n += i / count
+        i = i % count
+        if n > 0x10FFFF || (n >= 0xD800 && n < 0xE000) { return .None }
+        if (try all.insert(i, n.to_u32())) is .Err(_) { return .None }
+        i += 1
+    }
+    let out: str = ""
+    for c in all { out.push(std.text.from_scalar(c)) }
+    .Some(out)
+}

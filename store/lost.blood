@@ -1,0 +1,256 @@
+namespace store
+
+// Where the id of a message says which folder it is in, a message that is moved gets another id. These are the ways to
+// see that it is the same one, so that it keeps its row, its undo and its place in the window.
+//
+// A server that has ids that last gives no print, and nothing in this file happens to its messages.
+
+/// What a message can be recognised by, in another place: `print` is the same for two messages only when they are the same.
+@derive(Eq, Show)
+pub struct Print { pub remote: str, pub folder: str, pub print: str }
+
+/// The print of a message that cannot be recognised.
+pub const NO_PRINT: str = "-"
+
+/// The new id of a message that a change has moved, or of a copy that it has made.
+@derive(Eq, Show)
+pub struct Moved { pub change: i64, pub remote: str }
+
+priv fn print_of(mut s: Store, id: i64) -> str needs { std.sys.Fs } fails { Error } {
+    text(rows(mut s, "SELECT print FROM held WHERE message = ?", [num(id)])?, 0, 0)
+}
+
+/// A message is not where it was. When it can be recognised it is kept, until everything that is new has been looked at.
+priv fn vanish(mut s: Store, account: i64, id: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    if print_of(mut s, id)?.len() == 0 {
+        gone(mut s, account, id, now)?
+        return
+    }
+    if !is_lost(mut s, id)? { let _ = run(mut s, "INSERT INTO lost(message, account) VALUES(?, ?)", [num(id), num(account)])? }
+}
+
+priv fn is_lost(mut s: Store, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT message FROM lost WHERE message = ?", [num(id)])?.len() > 0
+}
+
+priv fn not_lost(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } { let _ = run(mut s, "DELETE FROM lost WHERE message = ?", [num(id)])? }
+
+/// New messages that nobody has asked about yet.
+priv fn unknown(mut s: Store, account: i64, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT remote FROM wanted WHERE account = ? AND print = '' ORDER BY id", [num(account)])?
+    let out: Vec<str> = []
+    for i in 0..r.len() {
+        if out.len() == limit { break }
+        if held_id(mut s, account, text(r, i, 0))? == 0 { out.push(text(r, i, 0)) }
+    }
+    out
+}
+
+/// Changes that move a message that can be recognised, where the answer was lost. The server can have made the copy and
+/// not removed the message.
+priv fn moving(mut s: Store, account: i64) -> Vec<Open> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Open> = []
+    if !s.unsettled(account)? { return out }
+    for c in open_changes(mut s, account, 0)? {
+        if !c.sending || c.was.folders == c.wanted.folders { continue }
+        let print: str = print_of(mut s, c.message)?
+        if print.len() > 0 && print != NO_PRINT { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Messages that are not where they were, and that nobody has found yet.
+pub fn Store.lost(mut s: Store, account: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT message FROM lost WHERE account = ?", [num(account)])?
+}
+
+/// The next new messages that the server must say what are, before it is known where something went. It can be none, and then
+/// [[Store.identified]] can tell. Nothing when nobody is looking for a message.
+pub fn Store.to_identify(mut s: Store, account: i64, limit: u64) -> Option<Vec<str>> needs { std.sys.Fs } fails { Error } {
+    let lost: bool = ints(mut s, "SELECT message FROM lost WHERE account = ? LIMIT 1", [num(account)])?.len() > 0
+    if !lost && moving(mut s, account)?.len() == 0 { return .None }
+    let list: Vec<str> = unknown(mut s, account, limit)?
+    if !lost && list.len() == 0 { return .None }
+    .Some(list)
+}
+
+/// Saves what those messages are. When all of them are known, each message that was lost is found again or is gone.
+pub fn Store.identified(mut s: Store, account: i64, list: Vec<Print>, now: i64) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for p in list {
+            for id in ints(mut s, "SELECT id FROM wanted WHERE account = ? AND remote = ?", [num(account), txt(p.remote)])? {
+                let _ = run(mut s, "UPDATE wanted SET print = ?, folder = ? WHERE id = ?", [txt(if p.print.len() == 0 { NO_PRINT } else { p.print }), txt(p.folder), num(id)])?
+            }
+        }
+        if unknown(mut s, account, 1)?.len() == 0 { find_lost(mut s, account, now)? }
+    }
+    finish(mut s, r)?
+}
+
+priv fn find_lost(mut s: Store, account: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT remote, folder, print FROM wanted WHERE account = ?", [num(account)])?
+    let new: Vec<Print> = []
+    let at: Map<str, u64> = Map.new()
+    let times: Map<str, u64> = Map.new()
+    for i in 0..r.len() {
+        let p: Print = Print { remote: text(r, i, 0), folder: text(r, i, 1), print: text(r, i, 2) }
+        if p.print.len() == 0 || p.print == NO_PRINT || held_id(mut s, account, p.remote)? != 0 { continue }
+        let _ = at.insert(p.print.clone(), new.len())
+        let _ = times.insert(p.print.clone(), (times.get_cloned(p.print) ?? 0) + 1)
+        new.push(p)
+    }
+    // Two that look the same are not told apart, whichever side they are on.
+    let lost: Vec<i64> = ints(mut s, "SELECT message FROM lost WHERE account = ?", [num(account)])?
+    let left: Vec<Open> = [c.clone() for c in moving(mut s, account)? if !lost.contains(c.message)]
+    let same: Map<str, u64> = Map.new()
+    let known: Vec<i64> = lost.clone()
+    for c in left { if !known.contains(c.message) { known.push(c.message) } }
+    for id in known {
+        let print: str = print_of(mut s, id)?
+        let _ = same.insert(print.clone(), (same.get_cloned(print) ?? 0) + 1)
+    }
+    for id in lost {
+        let print: str = print_of(mut s, id)?
+        // The server has said what our own copy of it is called, so nothing has to be guessed.
+        if copy_of(mut s, id)? is .Some((copy, folder)) {
+            goes_on_as(mut s, account, id, Print { remote: copy.clone(), folder, print })?
+            let _ = want(mut s, account, copy, true)?
+            continue
+        }
+        if times.get_cloned(print) == .Some(1) && same.get_cloned(print) == .Some(1) {
+            let p: Print = new[at.get_cloned(print) ?? 0].clone()
+            goes_on_as(mut s, account, id, p)?
+        } else { gone(mut s, account, id, now)? }
+    }
+    let linked: Map<str, i64> = links(mut s, account)?
+    for c in left {
+        let print: str = print_of(mut s, c.message)?
+        if times.get_cloned(print) != .Some(1) || same.get_cloned(print) != .Some(1) { continue }
+        let p: Print = new[at.get_cloned(print) ?? 0].clone()
+        if linked.get_cloned(p.folder) is .Some(f) && c.wanted.folders.contains(f) {
+            has_copy(mut s, account, c.message, p.remote, p.folder)?
+            unwant(mut s, account, p.remote)?
+        }
+    }
+}
+
+/// An id without the number of the message.
+priv fn shelf_of(remote: str) -> str {
+    remote[0..remote.rfind("/") ?? 0].clone()
+}
+
+/// The message is in another place now. It stays on the list of what to fetch, so its marks are read.
+priv fn goes_on_as(mut s: Store, account: i64, id: i64, p: Print) needs { std.sys.Fs } fails { Error } {
+    let old: str = text(rows(mut s, "SELECT remote FROM held WHERE message = ?", [num(id)])?, 0, 0)
+    not_lost(mut s, id)?
+    if copy_of(mut s, id)? is .Some((copy, _)) && copy == p.remote { let _ = run(mut s, "DELETE FROM copies WHERE message = ?", [num(id)])? }
+    seen_again(mut s, account, old)?
+    // With another number in the same folder it has been away and was put back. If we were moving it, that was done.
+    let back: bool = shelf_of(old) == shelf_of(p.remote)
+    for c in open_changes(mut s, account, id)? {
+        if back && c.sending && c.was.folders != c.wanted.folders { let _ = run(mut s, "UPDATE changes SET touched = 1 WHERE id = ?", [num(c.id)])? }
+    }
+    let _ = run(mut s, "UPDATE held SET remote = ?, round = (SELECT round FROM servers WHERE account = ?) WHERE message = ?", [txt(p.remote), num(account), num(id)])?
+    let base: State = base_of(mut s, id)?
+    base.folders = []
+    if links(mut s, account)?.get_cloned(p.folder) is .Some(f) { base.folders.push(f) }
+    rebase(mut s, account, id, base)?
+}
+
+/// The server has moved it, and has said what it is called now.
+priv fn is_now(mut s: Store, account: i64, id: i64, remote: str) needs { std.sys.Fs } fails { Error } {
+    let old: str = text(rows(mut s, "SELECT remote FROM held WHERE message = ?", [num(id)])?, 0, 0)
+    seen_again(mut s, account, old)?
+    if copy_of(mut s, id)? is .Some((copy, _)) && copy == remote { let _ = run(mut s, "DELETE FROM copies WHERE message = ?", [num(id)])? }
+    let _ = run(mut s, "UPDATE held SET remote = ? WHERE message = ?", [txt(remote), num(id)])?
+    // Its marks were to be read, and still are.
+    if ints(mut s, "SELECT id FROM wanted WHERE account = ? AND remote = ?", [num(account), txt(old)])?.len() > 0 {
+        unwant(mut s, account, old)?
+        let _ = want(mut s, account, remote, true)?
+    }
+}
+
+/// Notes that the server has a copy of a message in the folder it is on its way to.
+priv fn has_copy(mut s: Store, account: i64, id: i64, remote: str, folder: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "DELETE FROM copies WHERE message = ?", [num(id)])?
+    let _ = run(mut s, "INSERT INTO copies(message, account, remote, folder) VALUES(?, ?, ?, ?)", [num(id), num(account), txt(remote), txt(folder)])?
+}
+
+priv fn copy_of(mut s: Store, id: i64) -> Option<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT remote, folder FROM copies WHERE message = ?", [num(id)])?
+    if r.len() == 0 { .None } else { .Some((text(r, 0, 0), text(r, 0, 1))) }
+}
+
+/// The copy is not needed for the change any more, so it is a message like any other.
+priv fn let_go(mut s: Store, account: i64, id: i64) needs { std.sys.Fs } fails { Error } {
+    let .Some((remote, _)) = copy_of(mut s, id)? else { return }
+    let _ = run(mut s, "DELETE FROM copies WHERE message = ?", [num(id)])?
+    if held_id(mut s, account, remote)? == 0 { let _ = want(mut s, account, remote, true)? }
+}
+
+/// The same for every copy whose message is not on its way to that folder any more.
+priv fn let_go_unused(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT message, folder FROM copies WHERE account = ?", [num(account)])?
+    if r.len() == 0 { return }
+    let linked: Map<str, i64> = links(mut s, account)?
+    for i in 0..r.len() {
+        let id: i64 = int(r, i, 0)
+        let to: i64 = linked.get_cloned(text(r, i, 1)) ?? 0
+        let open: Vec<Open> = open_changes(mut s, account, id)?
+        if !open.view_of().any({ c => c.was.folders != c.wanted.folders && c.wanted.folders.contains(to) }) { let_go(mut s, account, id)? }
+    }
+}
+
+/// A folder where everything was compared: `there` is every message in it now, and `states` how some of them are. Its messages
+/// are those with an id that begins with `prefix`, which ends with "/". With `from` it is only about those where a number follows
+/// after `prefix`, and it is this one or a later one.
+pub struct Whole { pub prefix: str, pub there: Vec<str>, pub states: Vec<Seen>, pub from: u64 = 0 }
+
+/// Which ids it is about, for a query.
+priv fn Whole.covers(w: Whole, account: i64) -> (str, Vec<bsqlite.OwnedVal>) {
+    // "0" is the character after "/".
+    let end: str = "${w.prefix[0..w.prefix.len() - 1]}0"
+    let all: str = "account = ? AND remote >= ? AND remote < ?"
+    if w.from == 0 { return (all, [num(account), txt(w.prefix), txt(end)]) }
+    ("$all AND CAST(substr(remote, length(?) + 1) AS INTEGER) >= ?", [num(account), txt(w.prefix), txt(end), txt(w.prefix), num(w.from.to_i64())])
+}
+
+priv fn take_whole(mut s: Store, account: i64, linked: Map<str, i64>, w: Whole, now: i64) needs { std.sys.Fs } fails { Error } {
+    let there: Set<str> = Set.new()
+    for t in w.there { let _ = there.insert(t.clone()) }
+    let said: Map<str, u64> = Map.new()
+    for i in 0..w.states.len() { let _ = said.insert(w.states[i].remote.clone(), i) }
+    let (which, params): (str, Vec<bsqlite.OwnedVal>) = w.covers(account)
+    let r: bsqlite.RowSet = rows(mut s, "SELECT message, remote, base, rest FROM held WHERE $which", params)?
+    let here: Set<str> = Set.new()
+    for i in 0..r.len() {
+        let id: i64 = int(r, i, 0)
+        let remote: str = text(r, i, 1)
+        let _ = here.insert(remote.clone())
+        if !there.contains(remote) {
+            vanish(mut s, account, id, now)?
+            continue
+        }
+        if is_lost(mut s, id)? { not_lost(mut s, id)? }
+        let .Some(n) = said.get_cloned(remote) else { continue }
+        let u: Seen = w.states[n].clone()
+        if rest_of(linked, u) != text(r, i, 3) || local(mut s, account, linked, u)?.text() != text(r, i, 2) { take_state(mut s, account, linked, u)? }
+    }
+    // What was waiting under other ids is not there either, and neither are copies.
+    let copies: bsqlite.RowSet = rows(mut s, "SELECT message, remote FROM copies WHERE $which", params)?
+    for i in 0..copies.len() { if !there.contains(text(copies, i, 1)) { let _ = run(mut s, "DELETE FROM copies WHERE message = ?", [num(int(copies, i, 0))])? } }
+    for t in ["wanted", "skipped", "looks"] {
+        let waiting: bsqlite.RowSet = rows(mut s, "SELECT id, remote FROM $t WHERE $which", params)?
+        for i in 0..waiting.len() {
+            if there.contains(text(waiting, i, 1)) { continue }
+            if t == "wanted" { unwant(mut s, account, text(waiting, i, 1))? } else { let _ = run(mut s, "DELETE FROM $t WHERE id = ?", [num(int(waiting, i, 0))])? }
+        }
+    }
+    // Until the first list is complete, what is missing comes with that, in its order.
+    if ints(mut s, "SELECT listed FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) != .Some(1) { return }
+    for t in w.there {
+        if here.contains(t) || ints(mut s, "SELECT id FROM skipped WHERE account = ? AND remote = ?", [num(account), txt(t)])?.len() > 0 { continue }
+        let _ = want(mut s, account, t, true)?
+    }
+}

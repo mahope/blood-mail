@@ -1,0 +1,304 @@
+namespace imap
+
+// What a server tells about one message. Everything it did not tell is left empty.
+
+/// The headers a list needs, read by the same rules as when `core` reads the whole message.
+pub struct Envelope {
+    pub date: Option<core.When>
+    pub subject: str
+    pub from: Vec<core.Address>
+    pub reply_to: Vec<core.Address>
+    pub to: Vec<core.Address>
+    pub cc: Vec<core.Address>
+    pub bcc: Vec<core.Address>
+    pub in_reply_to: str
+    /// Without < >.
+    pub message_id: str
+}
+
+/// One part of a message, told without fetching it.
+@derive(Eq, Show)
+pub struct Part {
+    /// What to ask for to get it: "1.2".
+    pub section: str
+    /// "text/plain", in lower case.
+    pub kind: str
+    pub charset: str
+    /// "base64", in lower case.
+    pub encoding: str
+    pub filename: str
+    pub content_id: str
+    pub attached: bool
+    /// Bytes as they are sent, still encoded.
+    pub size: u64
+}
+
+pub struct Structure {
+    pub parts: Vec<Part>
+    /// A limit was reached, so `parts` does not show everything.
+    pub cut: bool
+}
+
+/// The bytes of a piece that was asked for. `name` is what stands between [ and ]; empty for the whole message.
+pub struct Piece {
+    pub name: str
+    /// Where in it the bytes start, when only some of them were asked for.
+    pub from: u64
+    /// Nothing when the message has no such piece.
+    pub data: Option<Vec<u8>>
+}
+
+pub struct Mail {
+    /// Its number in the folder now. It changes when others are removed.
+    pub seq: u64
+    pub uid: Option<u64>
+    pub flags: Option<Vec<str>>
+    /// When the server got it.
+    pub date: Option<core.When>
+    pub size: Option<u64>
+    pub modseq: Option<u64>
+    pub envelope: Option<Envelope>
+    pub structure: Option<Structure>
+    pub pieces: Vec<Piece>
+}
+
+/// What comes after "* 12 FETCH ".
+priv fn read_mail(b: [u8], mut at: u64, seq: u64) -> Mail fails { Odd } {
+    let m: Mail = Mail { seq, uid: .None, flags: .None, date: .None, size: .None, modseq: .None, envelope: .None, structure: .None, pieces: [] }
+    expect(b, mut at, '(')?
+    loop {
+        while peek(b, at) == ' ' { at += 1 }
+        if peek(b, at) == ')' {
+            at += 1
+            return m
+        }
+        let item: str = atom(b, mut at, false)?.upper()
+        if peek(b, at) == '[' {
+            let (name, from): (str, u64) = section(b, mut at)?
+            expect(b, mut at, ' ')?
+            if item == "BODY" {
+                let data: Option<Vec<u8>> = string(b, mut at)?
+                if m.pieces.len() < MAX_PARTS { m.pieces.push(Piece { name, from, data }) }
+            } else { skip(b, mut at)? }
+            continue
+        }
+        expect(b, mut at, ' ')?
+        match item {
+            "UID" => { m.uid = .Some(nonzero(b, mut at)?) }
+            "FLAGS" => { m.flags = .Some(words(b, mut at)?) }
+            "RFC822.SIZE" => { m.size = .Some(number(b, mut at, MAX_MODSEQ)?) }
+            "MODSEQ" => {
+                expect(b, mut at, '(')?
+                m.modseq = .Some(number(b, mut at, MAX_MODSEQ)?)
+                expect(b, mut at, ')')?
+            }
+            "INTERNALDATE" => { m.date = internal_date(string(b, mut at)? ?? []) }
+            "ENVELOPE" => { m.envelope = .Some(read_envelope(b, mut at)?) }
+            "BODYSTRUCTURE" | "BODY" => {
+                let s: Structure = Structure { parts: [], cut: false }
+                read_part(b, mut at, "", 0, mut s)?
+                m.structure = .Some(s)
+            }
+            _ => skip(b, mut at)?,
+        }
+    }
+}
+
+/// "[HEADER.FIELDS (SUBJECT)]<0>": the name in capitals, and where the bytes start.
+priv fn section(b: [u8], mut at: u64) -> (str, u64) fails { Odd } {
+    expect(b, mut at, '[')?
+    let start: u64 = at
+    while peek(b, at) != ']' {
+        let c: u8 = peek(b, at)
+        if c == '"' || c == '{' { let _ = string(b, mut at)? } else if c < 32 { fail Odd {} } else { at += 1 }
+    }
+    let name: str = std.text.from_utf8_lossy(b[start..at]).upper()
+    at += 1
+    let from: u64 = 0
+    if peek(b, at) == '<' {
+        at += 1
+        from = number(b, mut at, MAX_UID)?
+        expect(b, mut at, '>')?
+    }
+    (name, from)
+}
+
+/// " 1-Dec-2026 10:00:00 +0100".
+priv fn internal_date(raw: Vec<u8>) -> Option<core.When> {
+    let text: str = std.text.from_utf8_lossy(raw).trim()
+    let p: Vec<str> = text.split("-")
+    if p.len() < 3 { return .None }
+    let rest: str = text[p[0].len() + p[1].len() + 2..].clone()
+    core.parse_date("${p[0]} ${p[1]} $rest")
+}
+
+/// The bytes of a header as text on one line: UTF-8 when it is that, else Windows-1252, as in `core`.
+priv fn header_line(raw: Option<Vec<u8>>) -> str {
+    if raw is .Some(v) { core.clean_line(core.decode_charset(v, "")) } else { "" }
+}
+
+priv fn header_words(raw: Option<Vec<u8>>) -> str { core.clean_line(core.decode_words(header_line(raw))) }
+
+priv fn next_string(b: [u8], mut at: u64) -> Option<Vec<u8>> fails { Odd } {
+    let s: Option<Vec<u8>> = string(b, mut at)?
+    expect(b, mut at, ' ')?
+    s
+}
+
+priv fn read_envelope(b: [u8], mut at: u64) -> Envelope fails { Odd } {
+    expect(b, mut at, '(')?
+    let date: Option<core.When> = core.parse_date(header_line(next_string(b, mut at)?))
+    let subject: str = header_words(next_string(b, mut at)?)
+    let people: Vec<Vec<core.Address>> = []
+    // From, Sender, Reply-To, To, Cc and Bcc.
+    for _ in 0..6 {
+        people.push(read_people(b, mut at)?)
+        expect(b, mut at, ' ')?
+    }
+    let in_reply_to: str = bare_id(header_line(next_string(b, mut at)?))
+    let message_id: str = bare_id(header_line(string(b, mut at)?))
+    expect(b, mut at, ')')?
+    Envelope { date, subject, from: people[0].clone(), reply_to: people[2].clone(), to: people[3].clone(), cc: people[4].clone(), bcc: people[5].clone(), in_reply_to, message_id }
+}
+
+/// The first "<id>" without its marks.
+priv fn bare_id(s: str) -> str {
+    let from: u64 = s.find("<") ?? return s.clone()
+    let to: u64 = s.find_from(">", from) ?? return ""
+    s[from + 1..to].trim()
+}
+
+/// NIL, or a list of (name route user host). The start and the end of a group have no host, and are left out.
+priv fn read_people(b: [u8], mut at: u64) -> Vec<core.Address> fails { Odd } {
+    let out: Vec<core.Address> = []
+    if peek(b, at) != '(' {
+        if string(b, mut at)? is .Some(_) { fail Odd {} }
+        return out
+    }
+    at += 1
+    while peek(b, at) != ')' {
+        while peek(b, at) == ' ' { at += 1 }
+        expect(b, mut at, '(')?
+        let name: str = header_words(next_string(b, mut at)?)
+        let _ = next_string(b, mut at)?
+        let user: str = header_line(next_string(b, mut at)?).replace(" ", "")
+        let host: Option<Vec<u8>> = string(b, mut at)?
+        expect(b, mut at, ')')?
+        if host is .Some(_) && user.len() > 0 && out.len() < MAX_PEOPLE {
+            out.push(core.Address { name, addr: "$user@${header_line(host).replace(" ", "")}" })
+        }
+    }
+    at += 1
+    out
+}
+
+/// One "(...)" of a body structure, and those in it. `section` is where it stands: "" for the whole message.
+priv fn read_part(b: [u8], mut at: u64, section: str, depth: u64, mut s: Structure) fails { Odd } {
+    if depth > MAX_DEPTH || s.parts.len() >= MAX_PARTS {
+        s.cut = true
+        skip(b, mut at)?
+        return
+    }
+    expect(b, mut at, '(')?
+    if peek(b, at) == '(' {
+        let n: u64 = 0
+        while peek(b, at) == '(' {
+            n += 1
+            read_part(b, mut at, if section.len() == 0 { "$n" } else { "$section.$n" }, depth + 1, mut s)?
+            // Some servers put a space between the parts.
+            while peek(b, at) == ' ' { at += 1 }
+        }
+        // The kind of multipart, and more that is not used.
+        rest_of_list(b, mut at)?
+        return
+    }
+    let kind: str = "${header_line(next_string(b, mut at)?)}/${header_line(string(b, mut at)?)}".lower()
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head.push_str("Content-Type: x/x")
+    put_params(b, mut at, mut head)?
+    expect(b, mut at, ' ')?
+    let content_id: str = bare_id(header_line(next_string(b, mut at)?))
+    let _ = next_string(b, mut at)?
+    let encoding: str = header_line(next_string(b, mut at)?).lower()
+    let size: u64 = number(b, mut at, MAX_MODSEQ)?
+    // The number of lines, and for a message in a message also what is in it. Then come the MD5 sum and the disposition.
+    let before: u64 = if kind == "message/rfc822" { 4 } else if kind.starts_with("text/") { 2 } else { 1 }
+    for _ in 0..before {
+        if peek(b, at) == ' ' {
+            at += 1
+            skip(b, mut at)?
+        }
+    }
+    head.push_str("\r\nContent-Disposition: ")
+    if peek(b, at) == ' ' && peek(b, at + 1) == '(' {
+        at += 2
+        put_clean(mut head, string(b, mut at)? ?? [], false)
+        put_params(b, mut at, mut head)?
+        expect(b, mut at, ')')?
+    }
+    rest_of_list(b, mut at)?
+    head.push_str("\r\n\r\n")
+    // `core` puts the parameters together, so the file has the same name now and when the message is here.
+    let read: Result<core.Message, core.TooLarge> = try core.parse(head)
+    let .Ok(m) = read else { fail Odd {} }
+    let attached: bool = m.parts[0].attached || (m.parts[0].filename.len() > 0 && !kind.starts_with("text/")) || kind == "message/rfc822"
+    s.parts.push(Part { section: if section.len() == 0 { "1" } else { section.clone() }, kind, charset: m.parts[0].charset.clone(), encoding, filename: m.parts[0].filename.clone(), content_id, attached, size })
+}
+
+/// Goes to the end of the list that has been opened.
+priv fn rest_of_list(b: [u8], mut at: u64) fails { Odd } {
+    while peek(b, at) != ')' {
+        if peek(b, at) == ' ' { at += 1 } else { skip(b, mut at)? }
+    }
+    at += 1
+}
+
+/// " NIL" or " (name value ...)" as the parameters of a header. Some servers read "filename*" themselves and give it
+/// as one more "filename", with encoded words or in UTF-8. That one has all the letters, so it takes the place of the other.
+priv fn put_params(b: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { Odd } {
+    expect(b, mut at, ' ')?
+    if peek(b, at) != '(' {
+        if string(b, mut at)? is .Some(_) { fail Odd {} }
+        return
+    }
+    at += 1
+    let all: Vec<(Vec<u8>, Vec<u8>)> = []
+    let known: Map<str, u64> = Map.new()
+    let size: u64 = out.len()
+    while peek(b, at) != ')' {
+        while peek(b, at) == ' ' { at += 1 }
+        let name: Vec<u8> = next_string(b, mut at)? ?? []
+        let value: Vec<u8> = string(b, mut at)? ?? []
+        // What a header holds has a limit, so what is never read is not written.
+        if size + name.len() + value.len() > core.MAX_HEADER_BYTES { continue }
+        size += name.len() + value.len()
+        let low: str = std.text.from_utf8_lossy(name).lower()
+        if known.get_cloned(low) is .Some(i) {
+            if is_wide(value) && !is_wide(all[i].1) { all[i].1 = value }
+            continue
+        }
+        let _ = known.insert(low, all.len())
+        all.push((name, value))
+    }
+    at += 1
+    for (name, value) in all {
+        out.push_str("; ")
+        put_clean(mut out, name, false)
+        out.push_str("=\"")
+        put_clean(mut out, value, true)
+        out.push_str("\"")
+    }
+}
+
+/// Whether there are letters outside ASCII in it, as they are or in an encoded word.
+priv fn is_wide(value: Vec<u8>) -> bool { value.view_of().any({ c => c >= 128 }) || value.view_of().find(0, value.len(), b"=?") < value.len() }
+
+/// Bytes that cannot end the line, and in quotes cannot end those either.
+priv fn put_clean(mut out: std.bytes.Bytes, raw: Vec<u8>, quoted: bool) {
+    for c in raw {
+        if c < 32 || c == 127 || (!quoted && (c == ';' || c == '=' || c == '"')) { out.push_byte(' ') } else {
+            if quoted && (c == '"' || c == '\\') { out.push_byte('\\') }
+            out.push_byte(c)
+        }
+    }
+}

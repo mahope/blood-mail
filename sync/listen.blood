@@ -1,0 +1,168 @@
+namespace sync
+
+// The side of [[Link]] that speaks IMAP. There is one connection. It is made again when it is lost, by the next job.
+
+/// A connection that has been quiet for this long is tried before it is used, so that a job does not fail because of it.
+priv const QUIET: u64 = 30_000_000_000
+/// A server may hang up after half an hour of listening.
+priv const LISTEN: u64 = 1_500_000_000_000
+
+fn Link.drop_wire(mut l: Link) needs { std.sys.Net, std.sys.Poll } {
+    let old: Option<Wire> = std.mem.replace(mut l.wire, .None)
+    if move old is .Some(w) {
+        l.before += w.talk.count()
+        w.close()
+    }
+    // What would have been told is not heard.
+    l.book.sweep = true
+}
+
+fn Link.put_wire(mut l: Link, move w: Wire) needs { std.sys.Net, std.sys.Poll } {
+    let nothing: Option<Wire> = std.mem.replace(mut l.wire, .Some(move w))
+    if move nothing is .Some(x) { x.close() }
+}
+
+/// Makes sure that there is a connection that can be asked something.
+fn Link.ready(mut l: Link) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { jmap.Error } {
+    let held: Option<Wire> = std.mem.replace(mut l.wire, .None)
+    if move held is .Some(w) {
+        let quiet: bool = std.sys.Clock.now() > w.heard + QUIET
+        let r: Result<(), jmap.Error> = try w.wake(quiet)
+        l.put_wire(move w)
+        if r is .Ok(_) { return }
+        l.drop_wire()
+        if r is .Err(e) && e is .Net { e: .Stopped } { fail e.clone() }
+    }
+    let way: Reach = Reach { home: l.home.clone(), read_only: l.book.read_only, limits: l.limits, bell: l.bell, stir: l.stir }
+    let made: Result<(Wire, Vec<imap.Folder>), jmap.Error> = try connect(way, l.user, l.password, mut l.before)
+    match move made {
+        .Err(e) => fail e.clone(),
+        .Ok((w, list)) => {
+            l.put_wire(move w)
+            l.book.know(list)
+            l.book.sweep = true
+        }
+    }
+}
+
+fn Wire.wake(mut w: Wire, quiet: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    if w.idling { w.stop_idle()? } else if quiet { let _ = w.must(try w.s.noop())? }
+}
+
+fn Link.mail(mut l: Link, job: Job) -> (Done, Told) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let r: Result<Done, jmap.Error> = try { if job is .Wait { until } { l.listen(until)? } else { l.do_mail(job)? } }
+    let done: Done = match r {
+        .Ok(d) => d.clone(),
+        .Err(e) => if e is .Net { e: .Stopped } { .Stopped } else { .Failed { e: e.clone() } },
+    }
+    (done, Told { mail: false, folders: std.mem.replace(mut l.book.stale, false) })
+}
+
+fn Link.do_mail(mut l: Link, job: Job) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { jmap.Error } {
+    if job is .SignIn { read_only } {
+        l.book.read_only = read_only
+        l.drop_wire()
+        l.ready()?
+        l.book.deaf = false
+        return .SignedIn { account: "imap:${l.user}", read_only: false, events: l.hears(), most: 500, sends: false, from: .None }
+    }
+    l.ready()?
+    let held: Option<Wire> = std.mem.replace(mut l.wire, .None)
+    let .Some(w) = move held else { fail .Missing }
+    let r: Result<Done, jmap.Error> = try work_mail(mut w, mut l.book, job)
+    // After a "no" it can go on. After anything else nobody knows what the next answer is about.
+    let dead: bool = w.dead || (r is .Err(e) && !(e is .Method { .. }))
+    l.put_wire(move w)
+    if dead { l.drop_wire() } else if r is .Err(_) && job is .News { .. } { l.book.sweep = true }
+    r?
+}
+
+/// Whether the server tells when something happens.
+fn Link.hears(l: Link) -> bool { !l.book.deaf && l.wire is .Some(w) && w.s.can(.Idle) }
+
+/// It was cut off. A server, or something on the way, can do that every time.
+fn Link.cut_off(mut l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    l.drop_wire()
+    let now: u64 = std.sys.Clock.now()
+    if l.book.opened > 0 && now - l.book.opened > STEADY { l.book.drops = 0 }
+    l.book.opened = 0
+    l.book.again = now + (FIRST_TRY << l.book.drops)
+    l.book.drops = std.num.min(l.book.drops + 1, MOST_DROPS)
+}
+
+/// Waits until the server or this program says something, or until it is time to read the other folders.
+fn Link.listen(mut l: Link, until: u64) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { jmap.Error } {
+    let now: u64 = std.sys.Clock.now()
+    let lost: bool = l.wire is .None
+    if (lost && now < l.book.again) || (!lost && !l.hears()) {
+        let r: Option<net.Heard> = try net.pause(l.bell, l.stir, if lost { std.num.min(until, l.book.again) } else { until })
+        return if r is .Some(.Stopped) { .Stopped } else { .Woken }
+    }
+    if lost {
+        let r: Result<(), jmap.Error> = try l.ready()
+        if r is .Err(e) {
+            if e is .Net { e: .Stopped } { fail e.clone() }
+            l.cut_off()
+            return .Changed { events: false }
+        }
+        return .Changed { events: l.hears() }
+    }
+    if now >= l.book.sweep_at {
+        l.book.sweep = true
+        return .Changed { events: true }
+    }
+    let held: Option<Wire> = std.mem.replace(mut l.wire, .None)
+    let .Some(w) = move held else { fail .Missing }
+    let r: Result<Done, jmap.Error> = try listen_on(mut w, mut l.book, until)
+    l.put_wire(move w)
+    match r {
+        .Ok(d) => d.clone(),
+        .Err(e) => {
+            if e is .Net { e: .Stopped } { fail e.clone() }
+            l.cut_off()
+            .Changed { events: false }
+        }
+    }
+}
+
+priv fn listen_on(mut w: Wire, mut b: Book, until: u64) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let .Some(inbox) = b.folder("INBOX") else { fail .Missing }
+    if !w.idling {
+        // Something can have happened since the inbox was read, and the server only tells what comes from now on.
+        let opening: Opening = w.enter(inbox, .None, false)?
+        let same: bool = false
+        if opening is .Open { o, .. } && mark_of(b.marks, "INBOX") is .Some(m) { same = mark_from("INBOX", o, m.next - 1) == m }
+        if !same {
+            b.read_soon("INBOX")
+            return .Changed { events: true }
+        }
+        let r: Result<u64, imap.Refusal> = try w.s.idle()
+        if r is .Err(x) { fail refused(x) }
+        w.idling = true
+        b.opened = std.sys.Clock.now()
+    }
+    let stop: u64 = std.num.min(b.sweep_at, b.opened + LISTEN)
+    loop {
+        let r: Result<imap.Event, net.Word> = w.next(std.num.min(until, stop), true)?
+        match move r {
+            .Err(.Stirred) => { return .Woken }
+            .Err(_) => {
+                if std.sys.Clock.now() < stop { return .Woken }
+                if std.sys.Clock.now() >= b.sweep_at { b.sweep = true }
+                b.read_soon("INBOX")
+                return .Changed { events: true }
+            }
+            .Ok(.Count { .. }) | .Ok(.Gone { .. }) | .Ok(.Vanished { .. }) | .Ok(.Mail { .. }) | .Ok(.Renumbered) => {
+                b.read_soon("INBOX")
+                return .Changed { events: true }
+            }
+            .Ok(.Answer { outcome, .. }) => {
+                // It did not want to, or has had enough.
+                w.idling = false
+                if outcome is .Refused { .. } { b.deaf = true }
+                return .Changed { events: false }
+            }
+            .Ok(_) => {}
+        }
+    }
+}

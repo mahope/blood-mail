@@ -1,0 +1,127 @@
+namespace daemon
+
+/// The connection of one client.
+linear struct Peer {
+    fd: std.os.Fd
+    token: u64
+    rx: std.bytes.Bytes
+    /// How far `rx` was searched for the end of a line.
+    looked: u64
+    tx: std.bytes.Bytes
+    /// Only a client that has nothing more to prove is listened to.
+    proving: Proving
+    greeted: bool
+    /// The newest version it was told about, when it wants to be.
+    watching: Option<u64>
+    /// An answer that is given when this seat has ended.
+    held: Option<(u64, str)>
+    /// Nothing more is read, and it is closed when everything is sent.
+    ending: bool
+    /// The poller waits for it to take more, and not for it to say something.
+    writing: bool
+    /// When it was connected, or last said something.
+    since: u64
+}
+
+/// Long lines are only for adding mail. They begin with the number and the name of the action.
+pub const SMALL_LINE: u64 = 1_048_576
+priv const GREETING: u64 = 256
+priv const GREETING_NS: u64 = 10_000_000_000
+priv const LINE_NS: u64 = 60_000_000_000
+/// How much more memory a long line can take than its own length depends on how many values it has.
+priv const MOST_VALUES: u64 = 10_000
+
+fn Peer.is_proven(p: Peer) -> bool { p.proving is .Done }
+
+/// Whether a whole line is here.
+fn Peer.has_line(mut p: Peer) -> bool {
+    if !p.is_proven() { return false }
+    p.looked = p.rx.view_of().find_byte(p.looked, p.rx.len(), '\n')
+    p.looked < p.rx.len()
+}
+
+/// Whether it waits for the rest of something.
+fn Peer.is_unfinished(mut p: Peer) -> bool { !p.ending && (!p.is_proven() || !p.greeted || p.rx.len() > 0) && !p.has_line() }
+
+/// Whether it has sent more without an end than anyone needs to, or takes too long.
+fn Peer.is_too_much(mut p: Peer, now: u64) -> bool {
+    if !p.is_unfinished() { return false }
+    let most: u64 = if !p.greeted { GREETING } else if adds_mail(p.rx) { MAX_LINE } else { SMALL_LINE }
+    p.rx.len() > most || p.is_too_late(now)
+}
+
+fn Peer.is_too_late(p: Peer, now: u64) -> bool { now - p.since > (if p.greeted { LINE_NS } else { GREETING_NS }) }
+
+priv fn adds_mail(line: [u8]) -> bool { std.text.from_utf8_lossy(line[0..std.num.min(line.len(), 64u64)]).contains("\"do\":\"import\"") }
+
+/// Whether a whole line can be read without using much more memory than it has itself.
+fn is_reasonable(line: [u8]) -> bool {
+    if line.len() <= SMALL_LINE { return true }
+    let commas: u64 = 0
+    for c in line { if c == ',' { commas += 1 } }
+    adds_mail(line) && commas <= MOST_VALUES
+}
+
+fn Peer.say(mut p: Peer, text: str) { p.tx.push_str(text) }
+
+/// Sends what it can. False when the client is gone.
+fn Peer.flush(mut p: Peer) -> bool needs { std.sys.Net } {
+    while p.tx.len() > 0 {
+        let end: u64 = std.num.min(p.tx.len(), 262_144)
+        let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(p.fd, p.tx.view_of()[0..end], b"")
+        match r {
+            .Ok(n) => p.tx.consume(n),
+            .Err(e) => { return e.kind is .WouldBlock || e.is_interrupted() }
+        }
+    }
+    // The room for a large answer is not kept.
+    p.tx = std.bytes.Bytes.new()
+    true
+}
+
+/// Reads what is there. False when the client is gone.
+fn Peer.fill(mut p: Peer) -> bool needs { std.sys.Net } {
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(p.fd, mut p.rx, 262_144)
+    match r {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .WouldBlock || e.is_interrupted(),
+    }
+}
+
+/// The next whole line, without its end.
+fn Peer.line(mut p: Peer) -> Option<std.bytes.Bytes> { if !p.is_proven() { .None } else { next_line(mut p.rx, mut p.looked) } }
+
+fn next_line(mut rx: std.bytes.Bytes, mut looked: u64) -> Option<std.bytes.Bytes> {
+    let end: u64 = rx.view_of().find_byte(looked, rx.len(), '\n')
+    if end == rx.len() {
+        looked = end
+        return .None
+    }
+    let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    line.push_bytes(rx.view_of()[0..end])
+    rx.consume(end + 1)
+    looked = 0
+    if rx.len() == 0 { rx = std.bytes.Bytes.new() }
+    .Some(line)
+}
+
+fn Peer.close(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// This process's own user, as the system sees it.
+fn own_user() -> Option<u32> needs { std.sys.Unix, std.sys.Net } {
+    let r: Option<(std.os.Fd, std.os.Fd)> = try std.sys.Unix.pair()
+    let .Some((a, b)) = move r else { return .None }
+    let who: Option<std.os.UnixPeer> = try std.sys.Unix.peer(a)
+    std.sys.Net.close_quiet(move a)
+    std.sys.Net.close_quiet(move b)
+    if who is .Some(w) { .Some(w.uid()) } else { .None }
+}
+
+/// Whether the program at the other end belongs to `user`. When the system does not say, it does not.
+fn is_same_user(fd: std.os.Fd, user: u32) -> bool needs { std.sys.Unix } {
+    let who: Option<std.os.UnixPeer> = try std.sys.Unix.peer(fd)
+    if who is .Some(w) { w.uid() == user } else { false }
+}

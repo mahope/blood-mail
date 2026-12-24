@@ -1,0 +1,140 @@
+namespace actions
+
+priv const HEAD: str = "From: \"Holm, Ida\" <ida@example.test>\r\nTo: me@example.com, bo@example.test\r\nCc: eva@example.test\r\nSubject: SV: Plan\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <one@example.test>\r\n"
+priv const BODY: str = "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nAre you coming?\r\n--b\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\nhello\r\n--b--\r\n"
+
+/// The accounts "home" and "work", with one message in "home". Gives both accounts and the message.
+priv fn one_mail(mut s: store.Store) -> (i64, i64, i64) needs { std.sys.Fs } fails { store.Error } {
+    let home: i64 = s.add_account("home", "me@example.com")?
+    let work: i64 = s.add_account("work", "me@example.org")?
+    for f in s.folders(.Some(home))? { if f.role == "inbox" { let _ = s.add(f.id, [std.bytes.of_str("$HEAD$BODY")], false, NOW)? } }
+    (home, work, s.messages(.Inboxes { accounts: [home] }, .None, 1)?[0].id)
+}
+
+priv fn saved(mut s: store.Store, who: Caller, call: Call) -> store.Saved needs { std.sys.Fs } fails { Refusal } {
+    let .Saved { saved } = run(mut s, who, call, NOW)? else { fail .Failed { why: "not a draft" } }
+    saved
+}
+
+priv fn sheet(mut s: store.Store, who: Caller, draft: i64) -> Sheet needs { std.sys.Fs } fails { Refusal } {
+    let .Draft { sheet } = run(mut s, who, .ReadDraft { draft }, NOW)? else { fail .Failed { why: "not a draft" } }
+    sheet
+}
+
+test "an answer is ready to write in, and shows all that will be sent" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (home, _, message): (i64, i64, i64) = one_mail(mut s)?
+        let me: Caller = Caller.owner()
+        let one: Sheet = sheet(mut s, me, saved(mut s, me, .Reply { message, all: false, body: "Yes" })?.draft)?
+        assert one.from == "me@example.com" && one.draft.account == home && one.draft.kind == .Reply && one.draft.about is .Some(m) && m == message
+        assert one.draft.to == "\"Holm, Ida\" <ida@example.test>" && one.draft.cc == "" && one.draft.subject == "Re: Plan" && one.draft.body == "Yes"
+        assert one.quoted.ends_with("Holm, Ida <ida@example.test> wrote:\n> Are you coming?\n") && one.files.len() == 0
+        let all: Sheet = sheet(mut s, me, saved(mut s, me, .Reply { message, all: true, body: "" })?.draft)?
+        assert all.draft.to == "\"Holm, Ida\" <ida@example.test>, bo@example.test" && all.draft.cc == "eva@example.test"
+        let on: Sheet = sheet(mut s, me, saved(mut s, me, .Forward { message, to: "x@example.test", body: "See" })?.draft)?
+        assert on.draft.to == "x@example.test" && on.draft.cc == "" && on.draft.subject == "Fwd: SV: Plan" && on.draft.kind == .Forward
+        assert on.quoted.starts_with("---------- Forwarded message") && on.files.len() == 1 && on.files[0].name == "a.txt"
+        // The owner can leave the quote out, but the files of a forward are still sent.
+        let _ = saved(mut s, me, .WriteDraft { draft: .Some(on.draft.id), version: .None, what: store.Edit { quote: .Some(false) } })?
+        let bare: Sheet = sheet(mut s, me, on.draft.id)?
+        assert bare.quoted == "" && bare.files.len() == 1
+    }
+}
+
+test "a draft that was moved does not show the message to one that may not see it" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (_, work, message): (i64, i64, i64) = one_mail(mut s)?
+        let me: Caller = Caller.owner()
+        let d: i64 = saved(mut s, me, .Forward { message, to: "", body: "See" })?.draft
+        let agent: Caller = Caller.agent("helper", [(work, .Draft)])
+        let before: Result<Output, Refusal> = try run(mut s, agent, .ReadDraft { draft: d }, NOW)
+        assert before is .Err(.NotFound(_))
+        let moved: store.Saved = saved(mut s, me, .WriteDraft { draft: .Some(d), version: .None, what: store.Edit { account: .Some(work) } })?
+        let seen: Sheet = sheet(mut s, agent, d)?
+        let listed: Output = run(mut s, agent, .ListDrafts { account: .None }, NOW)?
+        assert listed is .Drafts { list } && list.len() == 1 && list[0].about is .None
+        assert seen.draft.body == "See" && seen.draft.about is .None && seen.quoted == "" && seen.files.len() == 0
+        assert sheet(mut s, me, d)?.quoted != ""
+        // It is not the agent's to put back either.
+        let back: Result<Output, Refusal> = try run(mut s, agent, .Undo { change: moved.undo }, NOW)
+        assert back is .Err(.NotFound(_))
+    }
+}
+
+test "to undo in a draft takes the access that writing takes" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (home, _, message): (i64, i64, i64) = one_mail(mut s)?
+        let made: store.Saved = saved(mut s, Caller.agent("helper", [(home, .Draft)]), .Reply { message, all: false, body: "Yes" })?
+        let less: Result<Output, Refusal> = try run(mut s, Caller.agent("helper", [(home, .Sort)]), .Undo { change: made.undo }, NOW)
+        assert less is .Err(.NotAllowed { needed: .Draft, .. }) && s.drafts()?.len() == 1
+        let same: Output = run(mut s, Caller.agent("helper", [(home, .Draft)]), .Undo { change: .None }, NOW)?
+        assert same is .Undone { draft: .Some(d), .. } && d == made.draft && s.drafts()?.len() == 0
+    }
+}
+
+/// The texts inside `from_message`, and all the others.
+priv fn by_place(v: std.json.Value, within: bool) -> (str, str) {
+    let (inside, outside): (str, str) = ("", "")
+    if v is .Str { value } { if within { inside = value.clone() } else { outside = value.clone() } }
+    if v is .List { items } {
+        for n in 0..items.len() {
+            let (i, o): (str, str) = by_place(items[n], within)
+            inside.push("$i ")
+            outside.push("$o ")
+        }
+    }
+    if v is .Object { keys, values } {
+        for n in 0..keys.len() {
+            let (i, o): (str, str) = by_place(values[n], within || keys[n] == "from_message")
+            inside.push("$i ")
+            outside.push("$o ")
+        }
+    }
+    (inside, outside)
+}
+
+test "an agent cannot carry a message to another account in a draft" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (home, work, message): (i64, i64, i64) = one_mail(mut s)?
+        let agent: Caller = Caller.agent("helper", [(home, .Draft), (work, .Draft)])
+        let away: store.Edit = store.Edit { account: .Some(work) }
+        for call in [Call.Reply { message, all: false, body: "" }, .Forward { message, to: "", body: "" }] {
+            let d: i64 = saved(mut s, agent, call)?.draft
+            let r: Result<Output, Refusal> = try run(mut s, agent, .WriteDraft { draft: .Some(d), version: .None, what: away.clone() }, NOW)
+            assert r is .Err(.Invalid(_)) && s.draft(d)?.account == home
+            // The owner can, and then the agent can put it back.
+            let _ = saved(mut s, Caller.owner(), .WriteDraft { draft: .Some(d), version: .None, what: away.clone() })?
+            let _ = saved(mut s, agent, .WriteDraft { draft: .Some(d), version: .None, what: store.Edit { account: .Some(home) } })?
+        }
+        // One that is about nothing can be sent from anywhere the agent may write.
+        let new: i64 = saved(mut s, agent, .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(home) } })?.draft
+        assert saved(mut s, agent, .WriteDraft { draft: .Some(new), version: .None, what: away.clone() })?.version == 2
+    }
+}
+
+test "what a draft says is only ever inside from_message" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (_, _, message): (i64, i64, i64) = one_mail(mut s)?
+        let me: Caller = Caller.owner()
+        let d: i64 = saved(mut s, me, .Forward { message, to: "ida@example.test", body: "words" })?.draft
+        for c in [Call.ReadDraft { draft: d }, .ListDrafts { account: .None }] {
+            let json: str = run(mut s, me, c, NOW)?.json()
+            let whole: std.json.Value = std.json.decode_value_bytes(json, 32)?
+            let (inside, outside): (str, str) = by_place(whole, false)
+            for word in ["ida@", "Plan", "words"] { assert inside.contains(word) }
+            for word in ["ida@", "Plan", "words", "coming", "a.txt"] { assert !outside.contains(word) }
+        }
+        // And the log knows nothing about it.
+        for e in s.audit(100)? { assert !"${e.actor} ${e.action} ${e.outcome}".contains("ida") }
+    }
+}

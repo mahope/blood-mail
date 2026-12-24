@@ -1,0 +1,441 @@
+namespace store
+
+priv const NOW: i64 = 1_800_000_000
+
+/// A store with `count` generated messages, in batches, the way an import adds them.
+priv fn filled(seed: u64, count: u64) -> Store needs { std.sys.Fs } fails { Error } {
+    let s: Store = Store.open("/mail.db")?
+    let r: Result<(), Error> = try fill(mut s, seed, count)
+    if r is .Err(e) {
+        s.close()
+        fail e.clone()
+    }
+    s
+}
+
+priv fn fill(mut s: Store, seed: u64, count: u64) needs { std.sys.Fs } fails { Error } {
+    let source: gen.Source = gen.Source.new(seed)
+    let inbox: Vec<i64> = []
+    for a in 0..5 {
+        let account: i64 = s.add_account("account$a", "me$a@example.com")?
+        inbox.push(inbox_of(mut s, account)?)
+    }
+    for i in 0..count {
+        let f: gen.Fake = source.at(i)
+        let _ = s.add(inbox[f.account], [f.eml()], !f.unread, NOW)?
+    }
+}
+
+priv fn role_of(mut s: Store, account: i64, role: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    for f in s.folders(.Some(account))? {
+        if f.role == role { return f.id }
+    }
+    0
+}
+
+priv fn inbox_of(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } { role_of(mut s, account, "inbox")? }
+
+priv fn mail(id: str, extra: str, body: str) -> Vec<u8> {
+    let t: str = "From: Åse Østergård <aase@example.test>\r\nTo: me@example.com\r\nSubject: $id\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <$id>\r\nContent-Type: text/plain; charset=utf-8\r\n$extra\r\n$body\r\n"
+    std.bytes.of_str(t)
+}
+
+priv fn fresh(a: Added) -> i64 { if a is .Fresh { id } { id } else { 0 } }
+
+test "a new store has the newest format, and opening it again changes nothing" {
+    provide { std.sys.MemFs } {
+        let a: i64 = 0
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            assert version(mut s)? == steps().len().to_i64()
+            a = s.add_account("home", "me@example.com")?
+            assert s.add_account("home", "me@example.com")? == a
+        }
+        let t: Store = Store.open("/mail.db")?
+        defer t.close()
+        assert t.accounts()?.len() == 1
+        assert t.folders(.Some(a))?.len() == 2
+        assert t.check()? == []
+    }
+}
+
+test "a store from a newer program is refused, and left alone" {
+    provide { std.sys.MemFs } {
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            script(mut s, "PRAGMA user_version = 99")?
+        }
+        for _ in 0..2 {
+            let r: Result<Store, Error> = try Store.open("/mail.db")
+            match move r {
+                .Ok(t) => { t.close(); assert false }
+                .Err(e) => { assert e == .Newer { version: 99 } }
+            }
+        }
+    }
+}
+
+test "a migration keeps what is there, and one that fails changes nothing" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let _ = s.add_account("home", "me@example.com")?
+        let bad: Vec<str> = steps()
+        bad.push("CREATE TABLE extra(a INTEGER); INSERT INTO nowhere VALUES(1);")
+        let r: Result<(), Error> = try migrate(mut s, bad)
+        assert r is .Err(_)
+        assert version(mut s)? == steps().len().to_i64()
+        assert ints(mut s, "SELECT count(*) FROM sqlite_schema WHERE name = 'extra'", [])? == [0]
+        let good: Vec<str> = steps()
+        good.push("ALTER TABLE accounts ADD COLUMN colour INTEGER NOT NULL DEFAULT 7;")
+        migrate(mut s, good)?
+        assert ints(mut s, "SELECT colour FROM accounts", [])? == [7]
+        assert version(mut s)? == good.len().to_i64()
+    }
+}
+
+test "adding: the bytes come back, the same message is kept once, the future is not believed" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let b: i64 = s.add_account("work", "me@example.org")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let raw: Vec<u8> = mail("one@example.test", "", "Hej Søren")
+        let id: i64 = fresh(s.add(inbox, [raw.clone()], false, NOW)?[0])
+        assert s.raw(id)? == raw
+        assert s.add(inbox, [raw.clone()], false, NOW)? == [Added.Known { id }]
+        assert s.add(inbox_of(mut s, b)?, [raw.clone()], false, NOW)?[0] is .Fresh(_)
+        let row: Row = s.message(id)?
+        assert row.sender == "Åse Østergård" && row.address == "aase@example.test" && row.preview == "Hej Søren" && !row.seen
+        // Before its own date, a message counts as received now.
+        let early: i64 = fresh(s.add(inbox, [mail("two@example.test", "", "x")], true, 1000)?[0])
+        assert s.message(early)?.date == 1000
+        let huge: Vec<u8> = Vec.filled(core.MAX_MESSAGE + 1, 'a')
+        assert s.add(inbox, [huge], true, NOW)? == [Added.TooLarge]
+        assert s.check()? == []
+        let r: Result<Vec<Added>, Error> = try s.add(999, [raw.clone()], true, NOW)
+        assert r is .Err(.NotFound(_))
+    }
+}
+
+test "threads: the store agrees with the plain rules, in any order" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let source: gen.Source = gen.Source.new(seed)
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let inbox: i64 = inbox_of(mut s, s.add_account("home", "me@example.com")?)?
+        let plain: core.Threads = core.Threads.new()
+        let ids: Vec<i64> = []
+        let places: Vec<u64> = []
+        for i in 0..40 {
+            // 40 and 7 have no common factor, so this visits each once.
+            let raw: Vec<u8> = source.at((i * 7 + seed % 40) % 40).eml()
+            ids.push(fresh(s.add(inbox, [raw.clone()], true, NOW)?[0]))
+            places.push(plain.add(core.parse(raw)?.thread_ids()))
+        }
+        for i in 0..40 {
+            for j in 0..i {
+                assert (s.message(ids[i])?.thread == s.message(ids[j])?.thread) == (plain.find(places[i]) == plain.find(places[j]))
+            }
+        }
+    }
+}
+
+test "lists: newest first, in pages, each thread once" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s: Store = filled(seed, 60)?
+        defer s.close()
+        let everyone: Vec<i64> = [a.id for a in s.accounts()?]
+        let all: Vec<i64> = []
+        let threads: Vec<i64> = []
+        let before: Option<i64> = .None
+        while true {
+            let page: Vec<Row> = s.messages(.Inboxes { accounts: everyone.clone() }, before, 7)?
+            if page.len() == 0 { break }
+            for r in page {
+                if all.len() > 0 { assert r.id < all[all.len() - 1] }
+                all.push(r.id)
+                if !threads.contains(r.thread) { threads.push(r.thread) }
+            }
+            before = .Some(all[all.len() - 1])
+        }
+        assert all.len() == 60
+        let seen: Vec<i64> = []
+        before = .None
+        while true {
+            let page: Vec<ThreadRow> = s.threads(.Inboxes { accounts: everyone.clone() }, before, 5)?
+            if page.len() == 0 { break }
+            for t in page {
+                seen.push(t.newest.thread)
+                assert t.count == s.thread(t.newest.thread)?.len().to_i64()
+                before = .Some(t.newest.id)
+            }
+        }
+        assert seen == threads
+    }
+}
+
+/// A message as a plain list of words, to work out what a search should find without the index.
+priv struct Plain { row: Row, files: bool, from: Vec<str>, to: Vec<str>, subject: Vec<str>, body: Vec<str> }
+
+priv fn plain_of(mut s: Store) -> Vec<Plain> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Plain> = []
+    for id in ints(mut s, "SELECT id FROM messages ORDER BY id DESC", [])? {
+        let raw: Vec<u8> = s.raw(id)?
+        let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+        let .Ok(m) = move parsed else { continue }
+        let d: core.Digest = m.digest(raw)
+        out.push(Plain {
+            row: s.message(id)?,
+            files: d.files > 0,
+            from: core.words_of(people(m.from)),
+            to: core.words_of("${people(m.to)} ${people(m.cc)} ${people(m.bcc)}"),
+            subject: core.words_of(m.subject),
+            body: core.words_of(d.search),
+        })
+    }
+    out
+}
+
+priv fn slowly(all: Vec<Plain>, q: core.Query, accounts: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for m in all {
+        let ok: bool = accounts.contains(m.row.account)
+        if q.attachment && !m.files { ok = false }
+        if q.unread is .Some(u) && u == m.row.seen { ok = false }
+        if q.after is .Some(t) && m.row.date < t { ok = false }
+        if q.before is .Some(t) && m.row.date >= t { ok = false }
+        for t in q.terms {
+            let hit: bool = match t.field {
+                .From => has_words(m.from, t),
+                .To => has_words(m.to, t),
+                .Subject => has_words(m.subject, t),
+                .Any => has_words(m.from, t) || has_words(m.to, t) || has_words(m.subject, t) || has_words(m.body, t),
+            }
+            if !hit { ok = false }
+        }
+        if ok { out.push(m.row.id) }
+    }
+    out
+}
+
+priv fn has_words(all: Vec<str>, t: core.Term) -> bool {
+    let n: u64 = t.words.len()
+    if all.len() < n { return false }
+    for at in 0..all.len() - n + 1 {
+        let same: bool = true
+        for i in 0..n {
+            let last: bool = i + 1 == n && t.prefix
+            if !(if last { all[at + i].starts_with(t.words[i]) } else { all[at + i] == t.words[i] }) { same = false }
+        }
+        if same { return true }
+    }
+    false
+}
+
+test "search: the same as reading everything" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s: Store = filled(seed, 80)?
+        defer s.close()
+        let everyone: Vec<i64> = [a.id for a in s.accounts()?]
+        let r: std.rand.Rng = std.rand.seeded(seed)
+        let source: gen.Source = gen.Source.new(seed)
+        let all: Vec<Plain> = plain_of(mut s)?
+        let hits: u64 = 0
+        for _ in 0..40 {
+            // Words are taken from the mail itself, so that there is something to find.
+            let f: gen.Fake = source.at(r.below(80))
+            let parts: Vec<str> = []
+            for _ in 0..1 + r.below(3) {
+                let (name, from) = match r.below(8) {
+                    0 => ("from:", f.from_name.clone()),
+                    1 => ("to:", f.to_name.clone()),
+                    2 => ("subject:", f.subject.clone()),
+                    _ => ("", f.text.clone()),
+                }
+                let words: Vec<str> = core.words_of(from)
+                if words.len() == 0 { continue }
+                let w: str = words[r.below(words.len())].clone()
+                let cut: u64 = w.floor_char_boundary(1 + r.below(w.len()))
+                if r.below(4) == 0 { parts.push("$name\"$w\"") } else if cut > 0 { parts.push("$name${w[0..cut]}") }
+            }
+            match r.below(8) {
+                0 => parts.push("has:attachment"),
+                1 => parts.push("is:unread"),
+                2 => parts.push("is:read"),
+                3 => parts.push("after:${core.date_text(f.date, 0)}"),
+                4 => parts.push("before:${core.date_text(f.date, 0)}"),
+                _ => {}
+            }
+            let text: str = ""
+            for p in parts {
+                text.push(p)
+                text.push(" ")
+            }
+            let q: core.Query = core.parse_query(text)?
+            let accounts: Vec<i64> = if r.below(3) == 0 { [everyone[r.below(5)], everyone[0]] } else { everyone.clone() }
+            accounts.sort()
+            accounts.dedup()
+            let want: Vec<i64> = slowly(all, q, accounts)
+            let got: Vec<i64> = s.search_ids(q, accounts)?
+            assert got == want
+            // The quick search gives the same, a page at a time, however far back it has to look.
+            let span: i64 = 1 + r.below(200_000).to_i64()
+            let limit: u64 = 1 + r.below(9)
+            let paged: Vec<i64> = []
+            loop {
+                let below: Option<i64> = if paged.len() == 0 { .None } else { .Some(paged[paged.len() - 1]) }
+                let page: Vec<Row> = search_back(mut s, q, accounts, below, limit, span)?
+                for row in page { paged.push(row.id) }
+                if page.len() < limit { break }
+            }
+            assert paged == want
+            hits += want.len()
+        }
+        assert hits > 0
+    }
+}
+
+test "search: Danish letters, accents, case and short words" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let one: i64 = fresh(s.add(inbox, [mail("a@example.test", "", "Rødgrød med fløde på Ærø, café")], false, NOW)?[0])
+        let two: i64 = fresh(s.add(inbox, [mail("b@example.test", "", "Rodgrod med flode, blå ål")], false, NOW)?[0])
+        for (q, which) in [
+            ("RØDGRØD", "1"), ("rodgrod", "2"), ("rø", "1"), ("ro", "2"), ("æ", "1"), ("ærø", "1"), ("Å", "12"),
+            ("ål", "2"), ("al", ""), ("CAFÉ", "1"), ("cafe", ""), ("from:østerg", "12"), ("from:rø", ""), ("from:aase@example", "12"),
+            ("med fl", "12"), ("med flø", "1"), ("subject:a@example.test", "1"), ("\"rødgrød med\"", "1"), ("\"med rødgrød\"", ""), ("\"rø\"", ""),
+        ] {
+            let got: Vec<i64> = s.search_ids(core.parse_query(q)?, [a])?
+            got.sort()
+            let want: Vec<i64> = []
+            if which.contains("1") { want.push(one) }
+            if which.contains("2") { want.push(two) }
+            want.sort()
+            assert got == want
+        }
+        assert s.search_ids(core.parse_query("rødgrød")?, [])? == []
+        let page: Found = s.search(core.parse_query("med")?, [a], .None, 1)?
+        assert page.total == 2 && page.rows.len() == 1
+    }
+}
+
+test "changes: undo puts back exactly what was there" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s: Store = filled(seed, 30)?
+        defer s.close()
+        let r: std.rand.Rng = std.rand.seeded(seed)
+        let ids: Vec<i64> = ints(mut s, "SELECT id FROM messages ORDER BY id", [])?
+        let undos: Vec<i64> = []
+        let states: Vec<Vec<str>> = [states_of(mut s, ids)?]
+        for _ in 0..25 {
+            let some: Vec<i64> = [ids[r.below(ids.len())] for _ in 0..1 + r.below(4)]
+            let what: Change = match r.below(5) {
+                0 => .Seen { on: r.below(2) == 0 },
+                1 => .Flagged { on: r.below(2) == 0 },
+                2 => .Archive,
+                3 => .Label { name: "label${r.below(3)}", on: r.below(3) > 0 },
+                _ => {
+                    let account: i64 = s.message(some[0])?.account
+                    some.truncate(1)
+                    .Move { folder: s.add_folder(account, "Folder ${r.below(2)}")? }
+                }
+            }
+            if s.change(some, what, "me", "test", NOW)? is .Some(u) {
+                undos.push(u)
+                states.push(states_of(mut s, ids)?)
+            }
+        }
+        assert s.check()? == []
+        while undos.len() > 0 {
+            assert states_of(mut s, ids)? == states[undos.len()]
+            let _ = s.undo(undos.pop()?)?
+            let _ = states.pop()?
+        }
+        assert states_of(mut s, ids)? == states[0]
+        assert s.check()? == []
+        // Nothing had been sent, so there is nothing left to tell the server.
+        assert s.waiting(100)?.len() == 0
+    }
+}
+
+priv fn states_of(mut s: Store, ids: Vec<i64>) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for id in ids { out.push(state_text(mut s, id)?) }
+    out
+}
+
+test "changes: what cannot be undone, and what the server is told" {
+    provide { std.sys.MemFs } {
+        let s: Store = filled(1, 10)?
+        defer s.close()
+        let id: i64 = ints(mut s, "SELECT id FROM messages ORDER BY id", [])?[0]
+        let account: i64 = s.message(id)?.account
+        let archive: i64 = role_of(mut s, account, "archive")?
+        let first: Option<i64> = s.change([id, id], .Archive, "me", "archive", NOW)?
+        assert first is .Some(_)
+        assert s.change([id], .Archive, "me", "archive", NOW)? is .None
+        assert s.folders_of(id)? == [archive]
+        // A later change stands in the way, until it is undone itself.
+        let second: i64 = s.change([id], .Flagged { on: true }, "agent", "flag", NOW)? ?? 0
+        let r: Result<Vec<i64>, Error> = try s.undo(first ?? 0)
+        assert r is .Err(.Changed)
+        assert s.undoable(.None, "me")?.id == (first ?? 0)
+        assert s.undoable(.None, "agent")?.id == second
+        // Once the server has a change, undoing it is a new change.
+        let w: Vec<Waiting> = s.waiting(10)?
+        assert w.len() == 2 && w[0].folders == [archive] && !w[0].flagged && w[1].flagged
+        s.sent(w[1].id)?
+        assert s.undo(second)? == [id]
+        let left: Vec<Waiting> = s.waiting(10)?
+        assert left.len() == 2 && !left[1].flagged && left[1].folders == [archive]
+        let again: Result<Vec<i64>, Error> = try s.undo(second)
+        assert again is .Err(.NotFound(_))
+        // Another account's folder is refused, and nothing is half done.
+        let other: i64 = 0
+        for f in s.folders(.None)? { if f.account != account { other = f.id } }
+        let moved: Result<Option<i64>, Error> = try s.change([id], .Move { folder: other }, "me", "move", NOW)
+        assert moved is .Err(.Invalid(_))
+        let missing: Result<Option<i64>, Error> = try s.change([id, 5], .Flagged { on: true }, "me", "flag", NOW)
+        assert missing is .Err(.NotFound(_))
+        assert !s.message(id)?.flagged
+        assert s.check()? == []
+    }
+}
+
+test "the audit log: newest first" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.log("me", "list", 0, "started", 5)?
+        let _ = s.log("agent", "archive", 1, "refused", 6)?
+        s.log_outcome(a, "done")?
+        let log: Vec<Entry> = s.audit(10)?
+        assert [e.outcome.clone() for e in log] == ["refused", "done"]
+        assert log[1] == Entry { id: a, at: 5, actor: "me", action: "list", account: 0, outcome: "done" }
+    }
+}
+
+test "threads: a row knows which of its messages are in the list" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, home)?
+        let first: i64 = fresh(s.add(inbox, [std.bytes.of_str("Message-ID: <a@example.test>\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\n\r\na")], true, NOW)?[0])
+        let sent: i64 = fresh(s.add(inbox, [std.bytes.of_str("Message-ID: <b@example.test>\r\nIn-Reply-To: <a@example.test>\r\nDate: Tue, 1 Dec 2026 11:00:00 +0000\r\n\r\nb")], true, NOW)?[0])
+        let last: i64 = fresh(s.add(inbox, [std.bytes.of_str("Message-ID: <c@example.test>\r\nIn-Reply-To: <b@example.test>\r\nDate: Tue, 1 Dec 2026 12:00:00 +0000\r\n\r\nc")], false, NOW)?[0])
+        let other: i64 = s.add_folder(home, "Sent")?
+        let _ = s.change([sent], .Move { folder: other }, "test", "move", NOW)?
+        let all: Vec<ThreadRow> = s.threads(.Inboxes { accounts: [home] }, .None, 5)?
+        assert all.len() == 1 && all[0].count == 3 && all[0].unread == 1
+        assert all[0].here == [last, first]
+        assert s.threads(.Folder { id: other }, .None, 5)?[0].here == [sent]
+    }
+}

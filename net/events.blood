@@ -1,0 +1,150 @@
+namespace net
+
+/// A connection where the server tells about changes as they happen (server-sent events).
+pub linear struct Events { priv conn: Conn, priv reader: Reader, priv line: std.bytes.Bytes, priv name: str, priv data: str, priv ended: bool, priv calls: u64 }
+
+/// What waiting for the server ended with.
+@derive(Eq, Show)
+pub enum Heard {
+    Event { name: str, data: str }
+    /// The time was up.
+    Late
+    /// The second descriptor became readable: there is something else to do.
+    Stirred
+    Stopped
+    /// The connection is gone, and must be made again.
+    Ended
+}
+
+/// Longer lines and events are not something a JMAP server sends.
+priv const MAX_EVENT: u64 = 1_048_576
+
+/// Opens a stream of events. `stir` is a descriptor that ends [[Events.next]] when it becomes readable.
+pub fn Client.listen(mut c: Client, a: Address, stir: Option<i32>) -> Events needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let head: str = c.request("GET", a, "text/event-stream", "", 0)?
+    defer std.text.zeroize(mut head)
+    let deadline: u64 = std.sys.Clock.now() + c.limits.connect_ms * 1_000_000
+    let conn: Conn = Conn.open(a, c.terms, c.bell, deadline)?
+    let reader: Reader = Reader.new(MAX_EVENT)
+    c.sent += 1
+    let r: Result<(), Error> = try {
+        conn.write(std.bytes.of_str(head), deadline)?
+        while !reader.head()? {
+            match conn.try_read(mut reader.rx)? {
+                .Some(0) => fail broken(),
+                .Some(_) => {}
+                .None => match conn.wait(false, deadline)? {
+                    .Yes => {}
+                    .Late => fail .TimedOut { reached: true },
+                    _ => fail .Stopped,
+                },
+            }
+        }
+        let kind: str = Answer { status: reader.status, headers: reader.headers.clone(), body: [] }.header("content-type") ?? ""
+        if reader.status != 200 || !kind.lower().starts_with("text/event-stream") { fail wrong("it does not send events") }
+        if stir is .Some(fd) { conn.watch(fd)? }
+    }
+    if r is .Err(e) {
+        conn.close()
+        fail e.clone()
+    }
+    Events { conn: move conn, reader, line: std.bytes.Bytes.new(), name: "", data: "", ended: false, calls: 0 }
+}
+
+/// The next event, or why there was none before `deadline`.
+pub fn Events.next(mut e: Events, deadline: u64) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r: Result<Heard, Error> = try e.wait_next(deadline)
+    match r {
+        .Ok(h) => h.clone(),
+        .Err(_) => .Ended,
+    }
+}
+
+/// Whether there is something else to do now, or the time is up.
+priv fn Events.called(mut e: Events, deadline: u64) -> Option<Heard> needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    match e.conn.rung()? {
+        .Some(.Bell) => .Some(.Stopped),
+        .Some(_) => .Some(.Stirred),
+        .None => if std.sys.Clock.now() >= deadline { .Some(.Late) } else { .None },
+    }
+}
+
+priv fn Events.wait_next(mut e: Events, deadline: u64) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    // Events can also come faster than they are taken.
+    e.calls += 1
+    let read: bool = e.calls % 64 == 0
+    if read && e.called(deadline)? is .Some(h) { return h }
+    while true {
+        // The length limit is on what is waiting, so a stream can go on for as long as it likes.
+        let last: bool = e.reader.step()?
+        e.line.push_bytes(e.reader.body)
+        // `Length` counts what it has given, so only the other two can go on.
+        if e.reader.until is .Some(.Length { .. }) { fail wrong("it does not send events") }
+        e.reader.body.clear()
+        if e.take()? is .Some(h) { return h }
+        if last || e.ended { return .Ended }
+        if read && e.called(deadline)? is .Some(h) { return h }
+        match e.conn.try_read(mut e.reader.rx)? {
+            .Some(0) => { e.ended = true }
+            .Some(_) => { read = true }
+            .None => match e.conn.wait(false, deadline)? {
+                .Yes => {}
+                .Late => { return .Late }
+                .Stir => { return .Stirred }
+                .Bell => { return .Stopped }
+            },
+        }
+    }
+    .Ended
+}
+
+/// Reads whole lines until one of them ends an event. Lines end with LF or CR LF.
+priv fn Events.take(mut e: Events) -> Option<Heard> fails { Error } {
+    while true {
+        let b: [u8] = e.line
+        let end: u64 = b.find_byte(0, b.len(), '\n')
+        if end == b.len() {
+            if b.len() > MAX_EVENT { fail .TooLarge { limit: MAX_EVENT } }
+            return .None
+        }
+        let stop: u64 = if end > 0 && b[end - 1] == '\r' { end - 1 } else { end }
+        let line: str = std.text.from_utf8_lossy(b[0..stop])
+        e.line.consume(end + 1)
+        if line.len() == 0 {
+            let name: str = std.mem.replace(mut e.name, "")
+            let data: str = std.mem.replace(mut e.data, "")
+            if data.len() == 0 { continue }
+            return .Some(.Event { name: if name.len() == 0 { "message" } else { name }, data })
+        }
+        if line.starts_with("event:") { e.name = line[6..].trim().clone() }
+        if line.starts_with("data:") {
+            if e.data.len() > 0 { e.data.push("\n") }
+            e.data.push(line[5..].trim_start())
+            if e.data.len() > MAX_EVENT { fail .TooLarge { limit: MAX_EVENT } }
+        }
+    }
+    .None
+}
+
+pub fn Events.close(move e: Events) needs { std.sys.Net, std.sys.Poll } {
+    let Events { conn, .. } = move e
+    conn.close()
+}
+
+/// Waits without a connection, until one of the descriptors becomes readable or `deadline` passes.
+pub fn pause(bell: Option<i32>, stir: Option<i32>, deadline: u64) -> Heard needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let made: Option<std.sys.Poller> = try std.sys.Poll.open()
+    let .Some(poll) = move made else { fail broken() }
+    defer close_poll(mut poll)
+    let set: Option<()> = try {
+        if bell is .Some(b) { std.sys.Poll.register(mut poll, b, BELL, std.sys.Interest.of(.Readable))? }
+        if stir is .Some(s) { std.sys.Poll.register(mut poll, s, STIR, std.sys.Interest.of(.Readable))? }
+    }
+    if set is .None { fail broken() }
+    let events: Vec<std.sys.PollEvent> = []
+    match watch_only(mut poll, mut events, deadline)? {
+        .Bell => .Stopped,
+        .Stir => .Stirred,
+        _ => .Late,
+    }
+}

@@ -1,0 +1,135 @@
+namespace store
+
+/// For a test that adds mail to a store from before this table.
+priv const PEOPLE_AS_IT_IS: str = "CREATE TABLE people(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, address TEXT NOT NULL, name TEXT NOT NULL, find TEXT NOT NULL, wrote INTEGER NOT NULL, got INTEGER NOT NULL);"
+
+priv fn letter(from: str, to: str, more: str, day: u64) -> Vec<u8> {
+    std.bytes.of_str("From: $from\r\nTo: $to\r\n${more}Subject: s$day\r\nDate: ${if day < 10 { "0" } else { "" }}$day Dec 2026 10:00:00 +0000\r\nMessage-ID: <$day.${std.hash.xxh64(std.bytes.of_str("$from$to$more"), 0)}@example.test>\r\n\r\nWords\r\n")
+}
+
+priv fn put(mut s: Store, account: i64, role: str, move raw: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let folder: i64 = 0
+    for f in s.folders(.Some(account))? { if f.role == role { folder = f.id } }
+    if folder == 0 { folder = new_folder(mut s, account, role, role)? }
+    let _ = s.add(folder, [raw], true, NOW)?
+}
+
+priv fn found(mut s: Store, accounts: Vec<i64>, typed: str) -> Vec<str> needs { std.sys.Fs } fails { Error } { [p.address.clone() for p in s.people(accounts, typed, 9)?] }
+
+test "people: those the owner wrote to come first, the latest first, and a word can start anywhere" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        put(mut s, a, "inbox", letter("Ida Vinther <IDA@studio.example.test>", "me@example.com", "", 9))?
+        put(mut s, a, "inbox", letter("Idun <idun@example.test>", "me@example.com", "", 10))?
+        put(mut s, a, "sent", letter("me@example.com", "Ada Idzik <ada@example.test>, me+shop@example.com", "Cc: Bo Ide <bo@example.test>\r\nBcc: ido@example.org\r\n", 2))?
+        put(mut s, a, "sent", letter("me@example.com", "bo@example.test", "", 3))?
+        assert found(mut s, [a], "id")? == ["bo@example.test", "ada@example.test", "ido@example.org", "idun@example.test", "ida@studio.example.test"]
+        assert found(mut s, [a], "IDA V")? == ["ida@studio.example.test"] && found(mut s, [a], "vin ida")? == ["ida@studio.example.test"]
+        assert found(mut s, [a], "studio")? == ["ida@studio.example.test"] && found(mut s, [a], "ida@studio.ex")? == ["ida@studio.example.test"]
+        // After the "@" it takes three letters, or the "@" itself.
+        assert found(mut s, [a], "st")? == [] && found(mut s, [a], "@st")? == ["ida@studio.example.test"] && found(mut s, [a], "bo@e")? == ["bo@example.test"]
+        // Not in the middle of a word, not the owner, and nothing for nothing.
+        for none in ["da", "inther", "me@", "shop", "", " ", "%", "_", "'"] { assert found(mut s, [a], none)? == [] }
+        assert s.people([a], "id", 2)?.len() == 2
+        for p in s.people([a], "id", 9)? { assert p.matches("id") && !p.matches("x") && !p.matches("") }
+        // The name that came with the latest message to somebody, and one without a name does not take it away.
+        assert s.people([a], "bo", 9)?[0] == (Person { address: "bo@example.test", name: "Bo Ide", wrote: 1_796_292_000, got: 0 })
+    }
+}
+
+test "people: what strangers send does not make them somebody the owner wrote to" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        put(mut s, a, "sent", letter("me@example.com", "Ida Vinther <ida@example.test>", "", 2))?
+        // It says that it is from the owner, and it is not.
+        put(mut s, a, "inbox", letter("Me <me@example.com>", "Ida Vinther <ida@evil.example.test>", "", 20))?
+        // Another name on an address that is known, and a new address with a name that is known.
+        put(mut s, a, "inbox", letter("Your Bank <ida@example.test>", "me@example.com", "", 21))?
+        put(mut s, a, "inbox", letter("Ida Vinther <vinther@evil.example.test>", "me@example.com", "", 22))?
+        let list: Vec<Person> = s.people([a], "ida", 9)?
+        assert [p.address.clone() for p in list] == ["ida@example.test", "vinther@evil.example.test"]
+        assert list[0].name == "Ida Vinther" && list[0].wrote > 0 && list[0].got > 0 && list[1].wrote == 0
+        // Somebody the owner wrote to without a name does not get to choose one.
+        put(mut s, a, "sent", letter("me@example.com", "x@evil.example.test", "", 23))?
+        put(mut s, a, "inbox", letter("Ida Vinther <x@evil.example.test>", "me@example.com", "", 24))?
+        assert found(mut s, [a], "ida")?.len() == 2 && s.people([a], "x@evil", 9)?[0].name == ""
+        // Junk, and addresses that nobody reads or that are not one address.
+        put(mut s, a, "junk", letter("Idle Riches <idle@example.org>", "me@example.com", "", 23))?
+        put(mut s, a, "inbox", letter("Ida's shop <no-reply@example.org>", "me@example.com", "", 23))?
+        put(mut s, a, "inbox", letter("Idiom <\"a,b@c\"@example.org>", "me@example.com", "", 23))?
+        assert s.people([a], "id", 9)?.len() == 2
+        assert s.check()? == []
+    }
+}
+
+test "people: a message that is moved says something new about who it is from or to" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        // Another program saves a draft, and then sends it.
+        put(mut s, a, "drafts", letter("me@example.com", "Ida <ida@example.test>", "", 2))?
+        put(mut s, a, "sent", letter("me@example.com", "Bo <bo@example.test>", "", 2))?
+        put(mut s, a, "junk", letter("Shop <offers@example.test>", "me@example.com", "", 3))?
+        put(mut s, a, "inbox", letter("Bo <bo@example.test>", "me@example.com", "", 4))?
+        let folder: Map<str, i64> = Map.new()
+        for f in s.folders(.Some(a))? { let _ = folder.insert(f.role.clone(), f.id) }
+        let ids: Vec<i64> = ints(mut s, "SELECT id FROM messages ORDER BY id", [])?
+        assert found(mut s, [a], "ida")? == [] && found(mut s, [a], "shop")? == []
+        for (role, typed, wanted) in [("sent", "ida", 1u64), ("inbox", "shop", 1), ("junk", "shop", 0), ("archive", "shop", 1), ("trash", "shop", 1), ("junk", "bo", 1)] {
+            for id in ids {
+                let who: str = s.message(id)?.address
+                let draft: bool = s.folders_of(id)?.contains(folder.get_cloned("drafts") ?? 0)
+                if if typed == "ida" { !draft } else { !who.starts_with(if typed == "bo" { "bo" } else { "offers" }) } { continue }
+                let _ = s.change([id], .Move { folder: folder.get_cloned(role) ?? new_folder(mut s, a, role, role)? }, "owner", "move", NOW)?
+            }
+            assert found(mut s, [a], typed)?.len() == wanted
+        }
+        assert s.people([a], "ida", 9)?[0].wrote > 0
+    }
+}
+
+test "people: each account has its own, and somebody in two of them is there once" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let b: i64 = s.add_account("work", "me@example.org")?
+        put(mut s, a, "inbox", letter("Ida <ida@example.test>", "me@example.com", "", 3))?
+        put(mut s, b, "sent", letter("me@example.org", "Ida V <ida@example.test>, Ib <ib@example.test>", "", 2))?
+        assert found(mut s, [a, b], "i")? == ["ida@example.test", "ib@example.test"] && s.people([a, b], "ida", 9)?[0].name == "Ida V"
+        assert found(mut s, [a], "i")? == ["ida@example.test"] && found(mut s, [], "i")? == []
+        s.remove_account(a)?
+        assert ints(mut s, "SELECT count(*) FROM people WHERE account = ?", [num(a)])? == [0] && found(mut s, [b], "ib")? == ["ib@example.test"]
+    }
+}
+
+test "people: a store from before has those who have written, and those who were written to" {
+    provide { std.sys.MemFs } {
+        {
+            let s: Store = old_store(6)?
+            defer s.close()
+            script(mut s, PEOPLE_AS_IT_IS)?
+            let a: i64 = s.add_account("home", "me@example.com")?
+            put(mut s, a, "inbox", letter("Ida <Ida@studio.example.test>", "me@example.com", "", 3))?
+            put(mut s, a, "inbox", letter("Ida Vinther <ida@studio.example.test>", "me@example.com", "", 4))?
+            put(mut s, a, "junk", letter("Idle <idle@example.org>", "me@example.com", "", 5))?
+            put(mut s, a, "inbox", letter("Åse-Marie <aase@example.test>", "me@example.com", "", 6))?
+            put(mut s, a, "inbox", letter("Me <me@example.com>", "me@example.com", "", 6))?
+            put(mut s, a, "inbox", letter("Shop <no-reply@example.org>", "me@example.com", "", 6))?
+            put(mut s, a, "sent", letter("me@example.com", "Ib <ib@example.test>", "Cc: ida@studio.example.test\r\n", 2))?
+            script(mut s, "DROP TABLE people")?
+        }
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.accounts()?[0].id
+        assert found(mut s, [a], "vin")? == ["ida@studio.example.test"] && found(mut s, [a], "stu")?.len() == 1 && found(mut s, [a], "idl")? == []
+        assert found(mut s, [a], "i")? == ["ida@studio.example.test", "ib@example.test"] && s.people([a], "ida", 9)?[0].wrote > 0
+        assert found(mut s, [a], "å")? == ["aase@example.test"] && found(mut s, [a], "marie")? == ["aase@example.test"]
+        assert ints(mut s, "SELECT count(*) FROM people", [])? == [3]
+    }
+}

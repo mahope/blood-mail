@@ -1,0 +1,482 @@
+namespace core
+
+// Which lines are the sender's own, which are a signature, and which come from an earlier message.
+
+priv const FROM_WORDS: str = "|from|fra|von|de|från|"
+priv const SENT_WORDS: str = "|sent|date|sendt|dato|gesendet|datum|envoyé|skickat|"
+priv const TO_WORDS: str = "|to|til|an|à|till|subject|emne|betreff|objet|ämne|cc|bcc|importance|prioritet|attachments|vedhæftede filer|"
+
+/// "From: " and its translations. 1 for the sender, 2 for the date, 3 for the others, else 0.
+priv fn header_label(text: str) -> u64 {
+    let colon: u64 = text.find(":") ?? 0
+    if colon == 0 || colon > 20 { return 0 }
+    let word: str = "|${text[0..colon].trim().lower()}|"
+    if FROM_WORDS.contains(word) { return 1 }
+    if SENT_WORDS.contains(word) { return 2 }
+    if TO_WORDS.contains(word) { return 3 }
+    0
+}
+
+/// "-----Original Message-----" and its relatives.
+priv fn is_divider(text: str) -> bool {
+    if !text.starts_with("--") { return false }
+    let s: str = text.lower()
+    s.contains("original message") || s.contains("oprindelig meddelelse") || s.contains("oprindelig besked") || s.contains("forwarded message") || s.contains("videresendt meddelelse") || s.contains("videresendt besked") || s.contains("ursprüngliche nachricht") || s.contains("message d'origine")
+}
+
+/// "On Monday, Ann wrote:" and its translations.
+priv fn is_attribution(text: str) -> bool {
+    if !text.ends_with(":") || text.len() > 400 { return false }
+    let s: str = text.lower()
+    s.contains(" wrote") || s.contains(" skrev") || s.contains(" schrieb") || s.contains(" a écrit") || s.contains(" escribió")
+}
+
+priv fn starts_attribution(text: str) -> bool {
+    let s: str = text.lower()
+    s.starts_with("on ") || s.starts_with("den ") || s.starts_with("am ") || s.starts_with("le ") || s.starts_with("el ") || s.starts_with("man.") || s.starts_with("tir") || s.starts_with("ons") || s.starts_with("tor") || s.starts_with("fre") || s.starts_with("lør") || s.starts_with("søn") || s.starts_with("man")
+}
+
+/// The first line of the "On Monday, Ann wrote:" that ends on line `at`.
+priv fn attribution_start(d: Doc, texts: Vec<str>, at: u64) -> u64 {
+    let k: u64 = at
+    while k > 0 && at - k < 2 && !starts_attribution(texts[k]) && d.lines[k].join < .Block { k -= 1 }
+    if starts_attribution(texts[k]) { k } else { at }
+}
+
+/// Marks what the sender's program copied from an earlier message.
+priv fn find_history(mut d: Doc) {
+    let n: u64 = d.lines.len()
+    let texts: Vec<str> = [line_text(l) for l in d.lines]
+    for i in 0..n {
+        if d.lines[i].quote > 0 { continue }
+        // Outlook copies the earlier message without marks, after a few of its headers.
+        let headers: bool = header_label(texts[i]) == 1 && i + 2 < n && header_label(texts[i + 1]) > 1 && header_label(texts[i + 2]) > 1
+        if headers || is_divider(texts[i]) {
+            for k in i..n { d.lines[k].history = true }
+            if i > 0 && d.lines[i - 1].kind is .Rule { d.lines[i - 1].history = true }
+            break
+        }
+    }
+    for i in 1..n {
+        if !is_old(d.lines[i]) || is_old(d.lines[i - 1]) { continue }
+        // "On Monday, Ann wrote:" belongs to the quote after it. Long ones are on two or three lines.
+        if is_attribution(texts[i - 1]) {
+            for j in attribution_start(d, texts, i - 1)..i { d.lines[j].history = true }
+        }
+    }
+}
+
+/// Signatures longer than this are kept: text after "-- " can also be a message.
+priv const MAX_SIGNATURE_LINES: u64 = 25
+priv const MAX_SIGNATURE_BYTES: u64 = 1500
+
+priv fn is_footer(text: str) -> bool {
+    if text.len() > 80 { return false }
+    for s in ["Sent from my ", "Sendt fra min ", "Sent from Outlook", "Sendt fra Outlook", "Get Outlook for", "Hent Outlook ", "Sent from Mail for ", "Sendt fra Mail til ", "Sent via "] {
+        if text.starts_with(s) { return true }
+    }
+    false
+}
+
+/// Removes signatures and "Sent from my phone". A message that would be empty without them is kept
+/// as it is.
+priv fn drop_signature(mut d: Doc) {
+    let n: u64 = d.lines.len()
+    let inside: bool = false
+    for i in 0..n {
+        let text: str = line_text(d.lines[i])
+        if is_old(d.lines[i]) {
+            inside = false
+        } else if text == "--" {
+            inside = true
+        } else if is_footer(text) && (i + 1 == n || is_old(d.lines[i + 1]) || d.lines[i + 1].signature) {
+            d.lines[i].signature = true
+        }
+        if inside { d.lines[i].signature = true }
+    }
+    let count: u64 = 0
+    let size: u64 = 0
+    let own: u64 = 0
+    for l in d.lines {
+        if is_old(l) { continue }
+        if l.signature {
+            count += 1
+            size += line_text(l).len()
+        } else {
+            own += 1
+        }
+    }
+    if own == 0 || count > MAX_SIGNATURE_LINES || size > MAX_SIGNATURE_BYTES { return }
+    d.lines.retain { l => is_old(l) || !l.signature }
+}
+
+/// Only the words (letters, digits and emoji) in lower case, with a space after each, so that the
+/// same text matches however it was wrapped.
+priv fn letters(s: str) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(s.len() + 1)
+    let open: bool = false
+    for c in s.chars() {
+        let u: u32 = c
+        if std.text.is_alphanumeric(c) || u >= 0x2600 {
+            out.push_char(std.text.lower_char(c))
+            open = true
+        } else if open {
+            out.push_byte(' ')
+            open = false
+        }
+    }
+    if open { out.push_byte(' ') }
+    out.finish()
+}
+
+/// What a mail program wrote around a copied message.
+@derive(Copy, Eq)
+priv enum Frame { None, Head, Footer }
+
+/// Finds the headers and the "On Monday, Ann wrote:" above each copy, and "Sent from my phone".
+/// "Date: Friday works" alone is an answer and not a header.
+priv fn frames(d: Doc, texts: Vec<str>) -> Vec<Frame> {
+    let n: u64 = texts.len()
+    let out: Vec<Frame> = Vec.filled(n, Frame.None)
+    for i in 0..n {
+        if !(out[i] is .None) || !is_old(d.lines[i]) { continue }
+        if is_divider(texts[i]) {
+            out[i] = .Head
+        } else if is_footer(texts[i]) {
+            out[i] = .Footer
+        } else if header_label(texts[i]) == 1 && i + 1 < n && header_label(texts[i + 1]) > 1 {
+            let k: u64 = i
+            // A long list of people goes on over more lines.
+            while k < n && (header_label(texts[k]) > 0 || (d.lines[k].join is .Soft && (texts[k].contains("@") || texts[k].contains(";")))) {
+                out[k] = .Head
+                k += 1
+            }
+        } else if is_attribution(texts[i]) {
+            let k: u64 = attribution_start(d, texts, i)
+            if starts_attribution(texts[k]) || (i + 1 < n && d.lines[i + 1].quote > d.lines[i].quote) {
+                for j in k..i + 1 { out[j] = .Head }
+            }
+        }
+    }
+    out
+}
+
+/// Bytes that are searched for copies in one thread. This is far more than real mail needs.
+priv const SEARCH_BUDGET: u64 = 1_073_741_824
+/// Text with fewer bytes than this, such as "Yes.", can be in another message by chance.
+priv const SHORT: u64 = 20
+/// Searching for more bytes than this at once is slow in text that repeats itself.
+priv const MAX_NEEDLE: u64 = 40
+/// Places in a thread where one line is looked for.
+priv const MAX_PLACES: u64 = 50
+
+priv fn head(s: str) -> str { s[0..s.floor_char_boundary(std.num.min(MAX_NEEDLE, s.len()))].clone() }
+
+/// One line of a message in the thread, as a range of `Known.text`.
+@derive(Copy)
+priv struct Origin {
+    from: u64
+    to: u64
+    /// Which message it is in.
+    mail: u64
+    /// It ends as a sentence does. "Ann." is an answer where the message has "Ann".
+    stop: bool
+    /// It is the first line of a message, or of a message copied in it.
+    first: bool
+}
+
+/// The words of every message in the thread so far, also of the copies in them.
+priv struct Known {
+    /// The `letters` of all lines. A line feed ends each message, so nothing matches across it.
+    text: str
+    lines: Vec<Origin>
+    ids: Vec<str>
+    /// The ids each message names as earlier ones.
+    earlier: Vec<Vec<str>>
+    /// Where in `ids` each id is. Two messages can say that they have the same one.
+    at: Map<str, Vec<u64>>
+}
+
+priv fn blank_known() -> Known { Known { text: " ", lines: [], ids: [], earlier: [], at: Map.new() } }
+
+priv fn ends_sentence(text: str) -> bool {
+    let s: str = text.trim()
+    s.ends_with(".") || s.ends_with("!") || s.ends_with("?")
+}
+
+priv fn note_words(mut t: Known, m: Message, d: Doc) {
+    let texts: Vec<str> = [line_text(l) for l in d.lines]
+    let frame: Vec<Frame> = frames(d, texts)
+    let first: bool = true
+    for i in 0..texts.len() {
+        if frame[i] is .Head { first = true }
+        let from: u64 = t.text.len()
+        t.text.push(letters(texts[i]))
+        if t.text.len() == from { continue }
+        t.lines.push(Origin { from, to: t.text.len(), mail: t.ids.len(), stop: ends_sentence(texts[i]), first: first && frame[i] is .None })
+        if frame[i] is .None { first = false }
+    }
+    t.text.push("\n ")
+    let same: Vec<u64> = t.at.get_cloned(m.message_id) ?? []
+    same.push(t.ids.len())
+    let _ = t.at.insert(m.message_id.clone(), same)
+    t.ids.push(m.message_id.clone())
+    t.earlier.push(names_of(m))
+}
+
+/// The ids of the messages that `m` says came before it.
+priv fn names_of(m: Message) -> Vec<str> {
+    let out: Vec<str> = m.references.clone()
+    for id in m.in_reply_to { if !out.contains(id) { out.push(id.clone()) } }
+    out
+}
+
+/// The messages a copy in `m` can be from: those it names as earlier ones, those that they name, and
+/// so on, or all when it names none of them. Two people who answer the same message can give the
+/// same answer.
+priv fn copy_sources(t: Known, m: Message, mut budget: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(t.ids.len(), false)
+    let named: Set<str> = Set.new()
+    let left: Vec<str> = names_of(m)
+    let next: u64 = 0
+    while next < left.len() {
+        let id: str = left[next].clone()
+        next += 1
+        // Looking up an id costs about as much as comparing this many bytes.
+        if budget < 64 { return out }
+        budget -= 64
+        if !named.insert(id.clone()) { continue }
+        for i in t.at.get_cloned(id) ?? [] {
+            if out[i] { continue }
+            out[i] = true
+            for e in t.earlier[i] { left.push(e.clone()) }
+        }
+    }
+    if out.contains(true) { out } else { Vec.filled(t.ids.len(), true) }
+}
+
+/// Whether the message that `m` answers is missing from the thread. What a copy has that the thread
+/// has not can then be from there.
+priv fn answers_missing(t: Known, m: Message) -> bool {
+    let to: Vec<str> = m.in_reply_to.clone()
+    if to.len() == 0 && m.references.len() > 0 { to.push(m.references[m.references.len() - 1].clone()) }
+    !to.view_of().all({ id => t.ids.contains(id) })
+}
+
+/// The index in `lines` of the line that has the byte `at`.
+priv fn Known.line_at(t: Known, at: u64) -> u64 {
+    let low: u64 = 0
+    let high: u64 = t.lines.len()
+    while low + 1 < high {
+        let mid: u64 = (low + high) / 2
+        if t.lines[mid].from <= at { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// A line with words in the copy that is looked at.
+priv struct CopyLine { word: str, soft: bool, stop: bool }
+
+/// Whether `word` is at `at` in `known`. Uses the budget, and is false when there is none left.
+priv fn has_at(known: str, at: u64, word: str, mut budget: u64) -> bool {
+    let k: [u8] = known
+    let w: [u8] = word
+    let cost: u64 = w.len() + 8
+    if budget < cost { return false }
+    budget -= cost
+    at + w.len() <= k.len() && k[at..at + w.len()] == w
+}
+
+/// The first piece from `k` on that is at `at`, or the number of pieces.
+priv fn next_at(ps: Vec<CopyLine>, k: u64, known: str, at: u64, mut budget: u64) -> u64 {
+    let j: u64 = k
+    while j < ps.len() && !has_at(known, at, ps[j].word, mut budget) { j += 1 }
+    j
+}
+
+/// Whether piece `k` at `at` ends where a line of the original ends, and looks the same there.
+priv fn ends_line(p: CopyLine, known: Known, at: u64) -> bool {
+    let l: Origin = known.lines[known.line_at(at + p.word.len() - 1)]
+    l.to == at + p.word.len() && (p.word.len() >= SHORT || l.stop || !p.stop)
+}
+
+/// The copy has come to `at`. Finds the piece from `k` on that goes on there, or gives the number
+/// of pieces. What is before that piece was written by the sender.
+priv fn continued(ps: Vec<CopyLine>, k: u64, known: Known, at: u64, mut budget: u64) -> u64 {
+    let n: u64 = ps.len()
+    let j: u64 = next_at(ps, k, known.text, at, mut budget)
+    let part: u64 = n
+    let line: u64 = n
+    while j < n {
+        let end: u64 = at + ps[j].word.len()
+        let whole: bool = ends_line(ps[j], known, at)
+        if j + 1 < n && has_at(known.text, end, ps[j + 1].word, mut budget) { return j }
+        // An answer can begin as the next line of the copy does: "Now" above "Now is a good time".
+        // So the start of a line is only used when all of it does not come later.
+        if whole {
+            if j + 1 == n || part < n || (line == n && next_at(ps, j + 1, known.text, end, mut budget) < n) { return j }
+            if line == n { line = j }
+        } else if line == n && part == n && next_at(ps, j + 1, known.text, end, mut budget) < n {
+            part = j
+        }
+        j = next_at(ps, j + 1, known.text, at, mut budget)
+    }
+    if line < n { line } else { part }
+}
+
+/// Looks for piece `k` as a line of the original, not before `from`, when the text before it did
+/// not lead there. Of several places, the one where most of the copy goes on is right.
+priv fn placed(ps: Vec<CopyLine>, k: u64, known: Known, sources: Vec<bool>, from: Option<u64>, mut budget: u64) -> Option<u64> {
+    let p: CopyLine = ps[k]
+    let start: str = " ${head(p.word)}"
+    let at: u64 = (from ?? 1) - 1
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    // Text that starts the same way many times is not looked through to the end.
+    for _ in 0..MAX_PLACES {
+        if budget == 0 { break }
+        let found: Option<u64> = try known.text.find_from(start, at)
+        let to: u64 = found ?? known.text.len()
+        budget -= std.num.min(budget, to - at + 1)
+        if found is .None { break }
+        at = to + 1
+        if !has_at(known.text, at, p.word, mut budget) { continue }
+        let line: Origin = known.lines[known.line_at(at)]
+        if !sources[line.mail] { continue }
+        let end: u64 = at + p.word.len()
+        let run: u64 = 1
+        while k + run < ps.len() && has_at(known.text, end, ps[k + run].word, mut budget) {
+            end += ps[k + run].word.len()
+            run += 1
+        }
+        let first_end: u64 = at + p.word.len()
+        let good: bool = if line.from != at {
+            // Words from the middle of a line are a copy only when that line is broken anew here.
+            // Otherwise they are an answer that repeats them.
+            from is .Some(_) && p.soft && p.word.len() >= SHORT && run > 1 && ps[k + 1].soft && known.lines[known.line_at(first_end - 1)].to != first_end
+        } else if run > 1 {
+            true
+        } else {
+            let near: bool = match from {
+                .Some(f) => known.lines[known.line_at(f - 1)].mail == line.mail,
+                .None => true,
+            }
+            let sure: bool = near && (p.word.len() >= SHORT || (k == 0 && ps.len() == 1))
+            (sure && ends_line(p, known, at)) || next_at(ps, k + 1, known.text, first_end, mut budget) < ps.len()
+        }
+        if good && run > longest {
+            best = .Some(at)
+            longest = run
+        }
+    }
+    best
+}
+
+/// Which of the lines `from..to` are copied from `known`. The copy is followed through the
+/// original from line to line, and what is between two such lines is an answer, also when it uses
+/// the words of the question. When in doubt, a line is not a copy.
+/// `whole` is set when the copy begins where a message begins and never leaves it.
+priv fn copied(d: Doc, texts: Vec<str>, words: Vec<str>, frame: Vec<Frame>, from: u64, to: u64, known: Known, sources: Vec<bool>, mut budget: u64, mut whole: bool) -> Vec<bool> {
+    let at: Vec<u64> = [i for i in from..to if frame[i] is .None && words[i].len() > 0]
+    let ps: Vec<CopyLine> = [CopyLine { word: words[i].clone(), soft: d.lines[i].join is .Soft, stop: ends_sentence(texts[i]) } for i in at]
+    let out: Vec<bool> = Vec.filled(to - from, true)
+    // Where the copy goes on in `known`.
+    let next: Option<u64> = .None
+    // No line from here on goes on at `next`.
+    let lost: bool = true
+    let k: u64 = 0
+    let jumps: u64 = 0
+    whole = false
+    while k < ps.len() {
+        if !lost && next is .Some(p) {
+            let j: u64 = continued(ps, k, known, p, mut budget)
+            if j < ps.len() {
+                for i in k..j { out[at[i] - from] = false }
+                next = .Some(p + ps[j].word.len())
+                k = j + 1
+                continue
+            }
+            lost = true
+        }
+        if placed(ps, k, known, sources, next, mut budget) is .Some(p) {
+            jumps += 1
+            whole = jumps == 1 && known.lines[known.line_at(p)].first
+            next = .Some(p + ps[k].word.len())
+            lost = false
+        } else {
+            out[at[k] - from] = false
+        }
+        k += 1
+    }
+    out
+}
+
+/// Removes copies of earlier messages that `known` already has.
+/// A quote with an answer under it is kept when it is short, because the answer needs it. Answers
+/// that were written inside a copy are kept, each with the line it answers.
+priv fn drop_known(mut d: Doc, known: Known, sources: Vec<bool>, missing: bool, mut budget: u64) {
+    let n: u64 = d.lines.len()
+    let texts: Vec<str> = [line_text(l) for l in d.lines]
+    let words: Vec<str> = [letters(t) for t in texts]
+    let frame: Vec<Frame> = frames(d, texts)
+    let i: u64 = 0
+    let own_before: bool = false
+    let gone: Vec<bool> = Vec.filled(n, false)
+    while i < n {
+        if !is_old(d.lines[i]) {
+            own_before = true
+            i += 1
+            continue
+        }
+        let end: u64 = i
+        while end < n && is_old(d.lines[end]) { end += 1 }
+        let answered: bool = end < n
+        if answered && (own_before || end - i <= 6) {
+            i = end
+            continue
+        }
+        // Each copied message is looked at alone: one of them may be missing from the thread.
+        while i < end {
+            let to: u64 = i
+            while to < end && frame[to] is .Head { to += 1 }
+            while to < end && !(frame[to] is .Head) { to += 1 }
+            drop_copy(mut d, texts, words, frame, i, to, known, sources, missing, mut budget, mut gone)
+            i = to
+        }
+    }
+    let k: u64 = 0
+    d.lines.retain { _ =>
+        k += 1
+        !gone[k - 1]
+    }
+}
+
+/// Marks what can go from one copied message, in the lines `from..to`. Either nearly all of it is
+/// known, or it follows a message in the thread line by line and what is between was written by the
+/// sender. Otherwise it is not a copy of something in the thread, and all of it stays.
+priv fn drop_copy(mut d: Doc, texts: Vec<str>, words: Vec<str>, frame: Vec<Frame>, from: u64, to: u64, known: Known, sources: Vec<bool>, missing: bool, mut budget: u64, mut gone: Vec<bool>) {
+    let whole: bool = false
+    let same: Vec<bool> = copied(d, texts, words, frame, from, to, known, sources, mut budget, mut whole)
+    let total: u64 = 0
+    let hit: u64 = 0
+    for i in from..to {
+        if !(frame[i] is .None) { continue }
+        total += words[i].len()
+        if same[i - from] { hit += words[i].len() }
+        // A line with a quote mark was in the copy already.
+        if !same[i - from] && d.lines[i].quote > 0 { whole = false }
+    }
+    let followed: bool = whole && !missing && hit >= SHORT
+    if hit * 100 < total * 80 && !followed { return }
+    for i in from..to { gone[i] = same[i - from] }
+    for i in from..to {
+        if same[i - from] { continue }
+        // The sender wrote this line, so it is not shown as part of the copy.
+        d.lines[i].history = false
+        let k: u64 = i
+        while k > from && same[k - 1 - from] && frame[k - 1] is .None && words[k - 1].len() > 0 && (k == i || d.lines[k].join is .Soft) {
+            k -= 1
+            gone[k] = false
+        }
+    }
+}

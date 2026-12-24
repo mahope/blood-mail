@@ -1,0 +1,309 @@
+namespace vault
+
+priv fn owner() -> Owner { Owner { name: "work", url: "http://127.0.0.1:8080", user: "alice" } }
+priv const SECRET: str = "correct horse æ"
+
+test "the cipher gives the bytes that RFC 8439, section 2.8.2, says it gives" {
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32 { key[i] = (0x80 + i).to_u8() }
+    let nonce: [u8; 12] = [7u8, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+    let aad: Vec<u8> = [0x50u8, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad, "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.", mut out)?
+    let hex: str = std.enc.hex_str(out)
+    assert hex.starts_with("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6")
+    assert hex.ends_with("1ae10b594f09e26a7e902ecbd0600691")
+}
+
+test "a password comes back only for the same account, server and user" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let v: Vault = Vault.at("/data/passwords", "/config/key")
+        assert (try v.read(owner())) is .Err(.Missing(_))
+        v.save(owner(), SECRET)?
+        assert v.read(owner())? == SECRET
+        for o in [Owner { name: "work", url: "http://127.0.0.1:8081", user: "alice" }, Owner { name: "work", url: "http://127.0.0.1:8080", user: "bob" }] {
+            assert (try v.read(o)) is .Err(.Damaged(_))
+        }
+        // The file of one account in the place of another.
+        v.save(Owner { name: "other", url: "http://127.0.0.1:8080", user: "alice" }, "something else")?
+        std.sys.Fs.write(v.file("other"), std.sys.Fs.read(v.file("work"))?)?
+        assert (try v.read(Owner { name: "other", url: "http://127.0.0.1:8080", user: "alice" })) is .Err(.Damaged(_))
+        v.forget("work")?
+        v.forget("work")?
+        assert (try v.read(owner())) is .Err(.Missing(_))
+    } }
+}
+
+test "a password is never readable in its file, and one changed byte makes it useless" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let v: Vault = Vault.at("/data/passwords", "/config/key")
+        v.save(owner(), SECRET)?
+        let first: Vec<u8> = std.sys.Fs.read(v.file("work"))?
+        assert !std.text.from_utf8_lossy(first).contains("horse")
+        v.save(owner(), "x")?
+        let second: Vec<u8> = std.sys.Fs.read(v.file("work"))?
+        assert second.len() == first.len() && second[1..13] != first[1..13]
+        for i in 0..second.len() {
+            let bent: Vec<u8> = second.clone()
+            bent[i] = bent[i] ^ 1
+            std.sys.Fs.write(v.file("work"), bent)?
+            assert (try v.read(owner())) is .Err(.Damaged(_))
+        }
+        std.sys.Fs.write(v.file("work"), second)?
+        assert v.read(owner())? == "x"
+        // Another key does not open it, and neither does no key.
+        std.sys.Fs.write("/config/key", first[0..32].to_vec())?
+        assert (try v.read(owner())) is .Err(.Damaged(_))
+        std.sys.Fs.remove("/config/key")?
+        assert (try v.read(owner())) is .Err(.Damaged(_))
+        // Looking for a password does not make a new key either.
+        assert !std.sys.Fs.exists("/config/key")?
+    } }
+}
+
+test "a password without encryption to another computer is refused, and so are empty and strange ones" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let v: Vault = Vault.at("/data/passwords", "/config/key")
+        for url in ["http://mail.example.test", "http://localhost", "http://127.0.0.1.example.test/", "http://127.0.0.1:80@example.test", "http://127.0.0.1:", "https://", "https:///x", "HTTPS", "nonsense", "imap://mail.example.test", "imap://localhost", "imaps://", "imaps:///x", "imapx://a"] {
+            for system in [std.os.Os.Linux, .Windows, .MacOs] { assert refused_on(system, url) is .Some(.NotEncrypted) }
+            assert (try v.save(Owner { name: "a", url: url.clone(), user: "u" }, SECRET)) is .Err(.NotEncrypted)
+        }
+        assert !std.sys.Fs.exists("/config/key")? && !v.has("a")
+        for bad in ["", "a\nb", "a\u{0}b", "x".repeat(MAX_PASSWORD + 1)] { assert (try v.save(owner(), bad)) is .Err(.Invalid(_)) }
+        v.save(owner(), "x".repeat(MAX_PASSWORD))?
+        assert v.read(owner())?.len() == MAX_PASSWORD
+    } }
+}
+
+test "files and folders are for this user only, and are not used when they are not" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = "/tmp/vault-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let v: Vault = Vault.at("$dir/data/passwords", "$dir/config/mail/key")
+        v.save(owner(), SECRET)?
+        for (path, mode) in [("$dir/data/passwords", 0o700u16), ("$dir/config/mail", 0o700), ("$dir/config/mail/key", 0o600), (v.file("work"), 0o600)] {
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == mode
+        }
+        assert std.sys.Fs.list("$dir/data/passwords")?.len() == 1 && v.read(owner())? == SECRET
+        // The same key in a file that others can read.
+        let key: Vec<u8> = std.sys.Fs.read("$dir/config/mail/key")?
+        std.sys.Fs.remove("$dir/config/mail/key")?
+        let open: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/config/mail/key"), .CreateNew, 0o644)?
+        let wrote: Option<()> = try std.sys.Fs.write_all(open, key)
+        std.sys.Fs.close(move open)?
+        assert wrote is .Some(_) && (try v.read(owner())) is .Err(.Open(_))
+        std.sys.Fs.create_dir_mode("$dir/shared", 0o755)?
+        assert (try Vault.at("$dir/shared", "$dir/other/key").save(owner(), "new")) is .Err(.Open(_))
+    }
+}
+
+test "a password for another computer is taken on Linux and Windows, and elsewhere it is refused with the reason" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        for url in ["https://mail.example.test", "https://localhost", "https://127.0.0.1.example.test:80", "https://192.0.2.1/jmap", "imaps://mail.example.test", "imaps://localhost:993"] {
+            for system in [std.os.Os.Linux, .Windows] { assert refused_on(system, url) is .None }
+            let .Some(why) = refused_on(.MacOs, url) else { fail Error.NotEncrypted }
+            assert why is .NotHere(_) && why.text().contains("has not been tried there")
+            // What is built is asked the same.
+            assert refuses(url) == refused_on(std.os.target(), url)
+        }
+        for url in ["http://[::1]:1/jmap/session", "https://127.0.0.1/", "http://127.0.0.1", "imap://127.0.0.1:143", "imaps://[::1]"] {
+            for system in [std.os.Os.Linux, .Windows, .MacOs] { assert refused_on(system, url) is .None }
+        }
+        if std.os.target() is .Linux | .Windows {
+            let v: Vault = Vault.at("/data/passwords", "/config/key")
+            let far: Owner = Owner { name: "far", url: "https://mail.example.test/", user: "alice" }
+            v.save(far, SECRET)?
+            assert v.read(far)? == SECRET
+        }
+    } }
+}
+
+priv fn new_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir: str = "/tmp/vault-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+priv fn put(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let wrote: Option<()> = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    assert wrote is .Some(_)
+}
+
+/// As soon as a file has been opened, before anyone has looked at it, somebody puts another one in its place.
+priv layer Swap(move from: str, move to: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Fs.open(path, how)?
+        if path == to { std.sys.Fs.rename(from, to) ?? () }
+        fd
+    }
+    ..
+}
+
+test "the file that is looked at is the one that was opened, also when another one takes its place" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // One that others can read gets one that they cannot read in its place.
+        put("$dir/a", b"open", 0o644)?
+        put("$dir/a2", b"closed", 0o600)?
+        let first: Result<std.bytes.Bytes, Error> = provide { std.sys.Fs = Swap("$dir/a2", "$dir/a") } { try read_private("$dir/a") }
+        assert first is .Err(.Open(_)) && std.sys.Fs.read("$dir/a")? == b"closed"
+        // And the other way round.
+        put("$dir/b", b"closed", 0o600)?
+        put("$dir/b2", b"open", 0o644)?
+        let second: Result<std.bytes.Bytes, Error> = provide { std.sys.Fs = Swap("$dir/b2", "$dir/b") } { try read_private("$dir/b") }
+        assert second is .Ok(b) && b == b"closed"
+        assert (try read_private("$dir/b")) is .Err(.Open(_))
+    }
+}
+
+test "a link, a folder, a file of somebody else and one that is too large are not read" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        put("$dir/a", b"x", 0o600)?
+        std.sys.Fs.symlink("$dir/a", "$dir/link")?
+        assert (try read_private("$dir/link")) is .Err(.Files(_)) && (try read_private(dir)) is .Err(.Files(_))
+        put("$dir/full", "x".repeat(4096), 0o600)?
+        put("$dir/large", "x".repeat(4097), 0o600)?
+        assert read_private("$dir/full")?.len() == 4096 && (try read_private("$dir/large")) is .Err(.Files(_))
+        // It belongs to the system, unless the system runs the tests.
+        let root: bool = std.os.current_euid() == .Some(0)
+        let file: Result<std.bytes.Bytes, Error> = try read_private("/etc/passwd")
+        let folder: Result<(), Error> = try private_folder("/etc")
+        assert if root { file is .Err(.Open(_)) && folder is .Err(.Open(_)) } else { file is .Err(.Theirs(_)) && folder is .Err(.Theirs(_)) }
+    }
+}
+
+priv const TOGETHER: u64 = 4
+
+test "programs that start for the first time together end with the same key" {
+    provide { std.sys.Host, own.Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for round in 0..25 {
+            let v: Vault = Vault.at("$dir/$round/data", "$dir/$round/config/key")
+            let ready: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            let saved: Vec<bool> = []
+            scope {
+                let all: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+                for n in 0..TOGETHER {
+                    all.push(fork {
+                        let _ = ready.fetch_add(1, .AcqRel)
+                        let end: u64 = std.sys.Clock.now() + 200_000_000
+                        while ready.load(.Acquire) < TOGETHER && std.sys.Clock.now() < end {}
+                        let r: Result<(), Error> = try v.save(Owner { name: "a$n", url: "http://127.0.0.1", user: "u" }, "secret $n")
+                        r is .Ok(_)
+                    })
+                }
+                for t in move all { saved.push(std.tasks.Task.join_ok(move t)) }
+            }
+            assert saved.view_of().all({ x => x })
+            for n in 0..TOGETHER { assert v.read(Owner { name: "a$n", url: "http://127.0.0.1", user: "u" })? == "secret $n" }
+        }
+    }
+}
+
+/// Only on Linux can a program look through its own memory like this. What is on a stack is not looked at. What is freed
+/// is, and only its first bytes are written over by the system, so it is the end of each secret that is looked for.
+test "neither the key nor a password is left in the memory after it was used" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let v: Vault = Vault.at("$dir/data", "$dir/config/key")
+        // Turned around, so that the test does not find its own copy.
+        let (key, password): (Vec<u8>, Vec<u8>) = ([], [])
+        for i in 0..32 { key.push((i * 7 + 129).to_u8()) }
+        for i in 0..96 { password.push(('a' + (i * 5 % 26).to_u8()) ^ 0xff) }
+        own.make_folder("$dir/config")
+        let plain: std.bytes.Bytes = turned(key)
+        let made: Result<(), Error> = try write_private("$dir/config/key", plain)
+        assert made is .Ok(_) && in_memory(key[16..])? > 0
+        plain.zeroize()
+        assert in_memory(key[16..])? == 0
+        let typed: std.bytes.Bytes = turned(password)
+        let text: str = std.bytes.to_str(typed)?
+        typed.zeroize()
+        let saved: Result<(), Error> = try v.save(owner(), text)
+        std.text.zeroize(mut text)
+        assert saved is .Ok(_)
+        assert in_memory(key[16..])? == 0 && in_memory(password[48..])? == 0
+        let back: str = v.read(owner())?
+        assert back.len() == 96 && in_memory(password[48..])? > 0
+        std.text.zeroize(mut back)
+        assert in_memory(key[16..])? == 0 && in_memory(password[48..])? == 0
+        // So little of a key is soon written over by something else. Of one that is too long, more would be left.
+        for size in [3000u64, 6000] {
+            let long: Vec<u8> = []
+            for i in 0..size { long.push((i * i / 7 + i).to_u8()) }
+            let folder: str = "$dir/long$size"
+            own.make_folder(folder)
+            let text: std.bytes.Bytes = turned(long)
+            write_private("$folder/key", text)?
+            text.zeroize()
+            let r: Result<(), Error> = try Vault.at("$dir/data", "$folder/key").save(owner(), "short")
+            assert r is .Err(_) && in_memory(long[2900..2964])? == 0
+        }
+        // And a key that is made here.
+        let new: Vault = Vault.at("$dir/new", "$dir/new-config/key")
+        new.save(owner(), "short")?
+        let there: std.bytes.Bytes = read_private("$dir/new-config/key")?
+        let hidden: std.bytes.Bytes = turned(there)
+        there.zeroize()
+        assert hidden.len() == 32 && in_memory(hidden.view_of()[16..])? == 0
+    }
+}
+
+priv fn turned(b: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    for x in b { out.push_bytes([x ^ 0xff]) }
+    out
+}
+
+/// How many times `wanted`, turned around so that it does not find itself, is in the memory that is not a stack.
+priv fn in_memory(wanted: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // So large that the system gives them memory of their own, and they do not write over what is looked for.
+    let maps: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_048_576)
+    let list: std.os.Fd = std.sys.Fs.open("/proc/self/maps", .Read)?
+    while (std.sys.Fs.read_some(list, mut maps) ?? 0) > 0 {}
+    std.sys.Fs.close(move list)?
+    let mem: std.os.Fd = std.sys.Fs.open("/proc/self/mem", .Read)?
+    let found: u64 = 0
+    let page: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_048_576 + 64)
+    defer page.zeroize()
+    for line in std.text.from_utf8_lossy(maps).lines() {
+        if !line.contains(" rw-p ") || line.contains("[stack") { continue }
+        let (from, to): (u64, u64) = range_of(line)
+        let at: u64 = from
+        while at < to {
+            page.clear()
+            let _ = std.sys.Fs.read_at(mem, at, std.num.min(to - at, 1_048_576), mut page) ?? 0
+            let p: [u8] = page
+            for i in 0..p.len() {
+                if p[i] != wanted[0] ^ 0xff || i + wanted.len() > p.len() { continue }
+                let same: bool = true
+                for k in 1..wanted.len() { if p[i + k] != wanted[k] ^ 0xff { same = false; break } }
+                if same { found += 1 }
+            }
+            at += 1_048_576
+        }
+    }
+    std.sys.Fs.close(move mem)?
+    found
+}
+
+priv fn range_of(line: str) -> (u64, u64) {
+    let b: [u8] = line
+    let (from, to, second): (u64, u64, bool) = (0, 0, false)
+    for c in b {
+        if c == ' ' { break }
+        if c == '-' { second = true; continue }
+        let d: u64 = if c >= 'a' { (c - 'a').to_u64() + 10 } else { (c - '0').to_u64() }
+        if second { to = to * 16 + d } else { from = from * 16 + d }
+    }
+    (from, to)
+}

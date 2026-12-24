@@ -1,0 +1,232 @@
+namespace daemon
+
+// Where there are no Unix sockets, as on Windows, the daemon listens on a port of this computer
+// that the system chooses. Every user of the computer can connect to a port, and anyone can take
+// it when the daemon is gone. So both ends prove that they have read a file that only this user
+// can read, before either says anything else:
+//
+//   client: HELLO, 32 random bytes
+//   daemon: 32 random bytes, proof
+//   client: proof
+//
+// A proof is a keyed hash of which end it is from, the port, and both random numbers. The key is
+// new each time a daemon starts, and is never sent. Whoever is wrong is cut off without a word.
+
+/// How other programs of the same user reach the daemon.
+@derive(Copy, Eq, Show)
+pub enum Transport { Socket, Loopback }
+
+/// What this system has.
+pub fn Transport.here() -> Transport { if std.os.target() is .Windows { .Loopback } else { .Socket } }
+
+/// What is in the file.
+@derive(Copy)
+struct Secret { port: u16, key: [u8; 32] }
+
+/// Begins with a zero byte, which nothing that a browser can be made to send does.
+priv const HELLO: str = "\u{0}daemon\u{1}"
+priv const NUMBER: u64 = 32
+priv const KNOCK: u64 = 40
+
+/// How long a client waits for the other end to prove itself. Another program can have the port of a daemon that was
+/// killed, and say nothing.
+priv const PROOF_NS: u64 = 3_000_000_000
+
+@derive(Copy)
+enum End { Client, Daemon }
+
+/// Where a connection to the daemon is with its proof.
+@derive(Copy)
+enum Proving {
+    /// Nothing more to prove.
+    Done
+    Hello
+    /// This has to come next.
+    Proof { due: [u8; 32] }
+}
+
+fn port_path(store: str) -> str { "${socket_folder(store)}/port" }
+
+fn proof(s: Secret, from: End, client: [u8], daemon: [u8]) -> [u8; 32] {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("loopback 1 ")
+    b.push_str(match from { .Client => "client", .Daemon => "daemon" })
+    b.push_str(" ${s.port} ")
+    b.push_bytes(client)
+    b.push_bytes(daemon)
+    std.crypto.hmac_sha256(s.key, b)
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { actions.Refusal } {
+    let r: Option<Vec<u8>> = try std.sys.Random.bytes(n)
+    if move r is .Some(b) { if b.len() == n { return move b } }
+    fail .Failed { why: "the system gives no random numbers" }
+}
+
+fn array(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, b[0..std.num.min(b.len(), NUMBER)])
+    out
+}
+
+/// Listens on a port of this computer, and writes which one, with a new key, where only this user can
+/// read it. Nobody is answered before that.
+fn open_port(store: str) -> (std.os.Fd, Secret) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Random } fails { actions.Refusal } {
+    let fresh: Vec<u8> = random(32)?
+    defer fresh.zeroize()
+    let key: [u8; 32] = array(fresh)
+    let r: Option<std.os.Fd> = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let .Some(fd) = move r else { fail .Failed { why: "cannot listen on this computer" } }
+    let port: Option<u16> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    let s: Secret = Secret { port: port ?? 0, key }
+    // Whoever can read the key can give orders, so it is read back the way a client reads it, which refuses a file that
+    // others can read. Then there is no daemon.
+    let saved: Result<Option<Secret>, actions.Refusal> = try {
+        let hex: str = std.enc.hex_32(key)
+        defer std.text.zeroize(mut hex)
+        let text: str = "${s.port} $hex\n"
+        defer std.text.zeroize(mut text)
+        let r: Result<(), vault.Error> = try vault.write_private(port_path(store), text)
+        if s.port == 0 || r is .Err(_) { .None } else { read_secret(store)? }
+    }
+    if !(saved is .Ok(.Some(back)) && back.port == s.port && std.crypto.ct_eq(back.key, key)) {
+        std.sys.Fs.remove(port_path(store)) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        if saved is .Err(e) { fail e.clone() }
+        fail .Failed { why: "cannot write ${port_path(store)}" }
+    }
+    (move fd, s)
+}
+
+/// What a daemon has written about its port, if there is one.
+fn read_secret(store: str) -> Option<Secret> needs { own.Guard, std.sys.Fs } fails { actions.Refusal } {
+    if !(std.sys.Fs.exists(port_path(store)) ?? false) { return .None }
+    let r: Result<std.bytes.Bytes, vault.Error> = try vault.read_private(port_path(store))
+    match move r {
+        .Err(.Open { path }) => fail .Failed { why: vault.Error.Open { path: path.clone() }.text() },
+        .Err(.Theirs { path }) => fail .Failed { why: vault.Error.Theirs { path: path.clone() }.text() },
+        // It ended meanwhile.
+        .Err(_) => .None,
+        .Ok(b) => {
+            defer b.zeroize()
+            let text: str = std.text.from_utf8_lossy(b)
+            defer std.text.zeroize(mut text)
+            secret_in(text)
+        }
+    }
+}
+
+fn secret_in(text: str) -> Option<Secret> {
+    // Read where it is, so there are no more copies of the key to wipe.
+    let line: view str = std.text.trim_view(text)
+    let b: [u8] = line
+    let end: u64 = b.find_byte(0, b.len(), ' ')
+    if b.len() != end + 65 { return .None }
+    let port: Option<i64> = try std.num.parse_i64(line[0..end])
+    let key: Option<Vec<u8>> = try std.enc.hex_decode_vec(line[end + 1..])
+    let (.Some(n), .Some(k)) = (port, move key) else { return .None }
+    defer k.zeroize()
+    if n < 1 || n > 65_535 { return .None }
+    .Some(Secret { port: n.to_u16(), key: array(k) })
+}
+
+/// How long to knock. The system answers for a program that listens, however busy it is, so a daemon that
+/// runs is there at once. Windows takes two seconds to say that nobody listens, and the file of a daemon
+/// that was killed is still there.
+priv const KNOCK_NS: i64 = 300_000_000
+
+fn dial_port(s: Secret) -> Option<i32> needs { std.sys.Net } {
+    let r: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port), .Some(std.os.Timespec { sec: 0, nsec: KNOCK_NS }))
+    let .Some(fd) = move r else { return .None }
+    .Some(std.os.into_raw(move fd))
+}
+
+/// Takes the next step with a client that has not proven itself. False when it has to go.
+fn Peer.prove(mut p: Peer, s: Secret) -> bool needs { std.sys.Random } {
+    let got: [u8] = p.rx.view_of()
+    match p.proving {
+        .Done => true,
+        .Hello => {
+            let hello: [u8] = HELLO
+            let n: u64 = std.num.min(got.len(), hello.len())
+            if got[0..n] != hello[0..n] || got.len() > KNOCK { return false }
+            if got.len() < KNOCK { return true }
+            let fresh: Option<Vec<u8>> = try random(NUMBER)
+            let .Some(mine) = fresh else { return false }
+            let theirs: Vec<u8> = got[hello.len()..].to_vec()
+            p.rx.consume(KNOCK)
+            p.tx.push_bytes(mine)
+            p.tx.push_bytes(proof(s, .Daemon, theirs, mine))
+            p.proving = .Proof { due: proof(s, .Client, theirs, mine) }
+            true
+        }
+        .Proof { due } => {
+            if got.len() < due.len { return true }
+            if !std.crypto.ct_eq(got[0..due.len], due) { return false }
+            p.rx.consume(NUMBER)
+            p.proving = .Done
+            true
+        }
+    }
+}
+
+/// Two ends of one connection through this computer, where the system has no pairs of sockets.
+fn loopback_pair() -> Option<(i32, i32)> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let r: Option<(std.os.Fd, u16)> = try {
+        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port: Option<u16> = try {
+            std.sys.Net.set_nonblocking(l, true)?
+            std.sys.Net.local_port(l)?
+        }
+        (move l, port ?? 0)
+    }
+    let .Some((listener, port)) = move r else { return .None }
+    let near: Option<i32> = dial_port(Secret { port, key: [0u8; 32] })
+    let far: Option<i32> = if near is .Some(n) { far_end(listener, n) } else { .None }
+    std.sys.Net.close_quiet(move listener)
+    if near is .Some(n) {
+        if far is .Some(f) { return .Some((n, f)) }
+        cut(n)
+    }
+    .None
+}
+
+/// Anyone can connect to the port while it is open. The other end is the one that says the number
+/// that was sent from this one.
+priv fn far_end(listener: std.os.Fd, near: i32) -> Option<i32> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let made: Option<Vec<u8>> = try random(NUMBER)
+    let .Some(secret) = made else { return .None }
+    let fd: std.os.Fd = std.os.from_raw(near)
+    let sent: Option<()> = try {
+        std.sys.Net.send(fd, secret)?
+        std.sys.Net.set_nonblocking(fd, true)?
+    }
+    let _ = std.os.into_raw(move fd)
+    if sent is .None { return .None }
+    let callers: Vec<(i32, Vec<u8>)> = []
+    let found: Option<i32> = .None
+    let end: u64 = std.sys.Clock.now() + PROOF_NS
+    while found is .None && std.sys.Clock.now() < end {
+        let r: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
+        let quiet: bool = r is .None
+        if move r is .Some(c) { callers.push((std.os.into_raw(move c), [])) }
+        for i in 0..callers.len() {
+            for x in what_is_there(callers[i].0) { callers[i].1.push(x) }
+            if callers[i].1.len() == NUMBER && std.crypto.ct_eq(callers[i].1, secret) { found = .Some(callers[i].0) }
+        }
+        if found is .None && quiet { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    for c in callers { if found != .Some(c.0) { cut(c.0) } }
+    found
+}
+
+priv fn what_is_there(raw: i32) -> Vec<u8> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut b, NUMBER) ?? 0
+    let _ = std.os.into_raw(move fd)
+    b.view_of().to_vec()
+}

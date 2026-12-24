@@ -1,0 +1,198 @@
+namespace app
+
+// While a recipient is being typed, the people it can be are offered under the field.
+
+/// The recipient that is being typed: which part of which field.
+@derive(Copy, Eq, Show)
+struct Naming { which: Field, from: u64, to: u64 }
+
+priv const MOST_OFFERS: u64 = 6
+/// Some of those that the store finds are left out, because they are recipients already.
+const ASKED_OFFERS: u64 = 12
+/// How long Enter waits for the store to find somebody.
+const NAME_WAITS_MS: i64 = 400
+priv const OFFER: f32 = 34.0
+
+/// The part between two commas that was changed last. A comma in a quoted name does not count.
+fn changed_part(old: str, new: str) -> (u64, u64) {
+    let a: [u8] = old
+    let b: [u8] = new
+    let most: u64 = std.num.min(a.len(), b.len())
+    let head: u64 = 0
+    while head < most && a[head] == b[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < most - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    let at: u64 = b.len() - tail
+    let from: u64 = 0
+    let quoted: bool = false
+    let escaped: bool = false
+    for i in 0..b.len() {
+        if escaped {
+            escaped = false
+            continue
+        }
+        escaped = quoted && b[i] == '\\'
+        if b[i] == '"' { quoted = !quoted }
+        if quoted || !(b[i] == ',' || b[i] == ';') { continue }
+        if i >= at { return (from, i) }
+        from = i + 1
+    }
+    (from, b.len())
+}
+
+fn Sheet.field(x: Sheet, which: Field) -> str { match which { .To => x.to.clone(), .Cc => x.cc.clone(), .Bcc => x.bcc.clone(), .Subject => x.subject.clone() } }
+
+/// What is typed of the recipient, or nothing.
+priv fn State.half_name(s: State) -> str {
+    let .Some(n) = s.naming else { return "" }
+    let whole: str = s.sheet.field(n.which)
+    if n.to > whole.len() { return "" }
+    whole[n.from..n.to].trim().clone()
+}
+
+/// Something was typed in a field. Asks who it can be.
+fn State.name_who(mut s: State, which: Field, old: str) {
+    s.stop_naming()
+    if which is .Subject { return }
+    let (from, to): (u64, u64) = changed_part(old, s.sheet.field(which))
+    s.naming = .Some(Naming { which, from, to })
+    let typed: str = s.half_name()
+    // With its address in place, there is nothing to find.
+    if typed.contains("<") || core.words_of(typed).len() == 0 { return s.stop_naming() }
+    s.offer()
+    s.todo = [d.clone() for d in s.todo if !(d is .People)]
+    s.todo.push(.People { typed })
+}
+
+fn State.stop_naming(mut s: State) {
+    s.naming = .None
+    s.offers = []
+    s.chosen_offer = .None
+    s.picked = false
+    s.takes_first = false
+}
+
+/// The store found these for what was typed then.
+fn State.found_people(mut s: State, typed: str, list: Vec<store.Person>) {
+    s.people = list.clone()
+    s.people_for = typed.clone()
+    s.offer()
+}
+
+/// Works out who is offered: those that fit what is typed now, also when the store has not answered that yet. The first
+/// one is chosen already when the owner has written to them before, and there is no doubt that they are first. Mail to
+/// the wrong person cannot be taken back, so a stranger and an address that is typed in full take one key more.
+priv fn State.offer(mut s: State) {
+    let was: Option<str> = if s.picked && s.chosen_offer is .Some(i) { .Some(s.offers[i].address.clone()) } else { .None }
+    s.offers = []
+    s.chosen_offer = .None
+    s.picked = false
+    let typed: str = s.half_name()
+    if typed.len() == 0 { return }
+    let there: Vec<str> = []
+    for a in core.parse_addresses("${s.sheet.to}, ${s.sheet.cc}, ${s.sheet.bcc}") { there.push(a.addr.lower()) }
+    for p in s.people {
+        if s.offers.len() == MOST_OFFERS { break }
+        // What is typed in full is among the recipients too, and then it needs no help.
+        if !p.matches(typed) || there.contains(p.address) { continue }
+        if was == .Some(p.address.clone()) {
+            s.chosen_offer = .Some(s.offers.len())
+            s.picked = true
+        }
+        s.offers.push(p.clone())
+    }
+    // Those who were found for "id" are in the right order for "ida" too, but not for anything else.
+    let sure: bool = s.people_for.len() > 0 && typed.lower().starts_with(s.people_for.lower())
+    if !s.picked && sure && s.offers.len() > 0 && s.offers[0].wrote > 0 && !is_whole(typed) { s.chosen_offer = .Some(0) }
+}
+
+/// Whether this can be an address with nothing missing.
+priv fn is_whole(typed: str) -> bool { core.is_one_address(typed) && typed[(typed.find("@") ?? 0) + 1..].contains(".") && !typed.ends_with(".") }
+
+fn State.awaits_people(s: State) -> bool { s.todo.view_of().any({ d => d is .People }) || s.doing is .Some(.People { .. }) }
+
+fn Field.spot(f: Field) -> Spot { match f { .To => .To, .Cc => .Cc, .Bcc => .Bcc, .Subject => .Subject } }
+
+fn State.choose_offer(mut s: State, by: i64) {
+    if s.offers.len() == 0 { return }
+    s.chosen_offer = .Some(if s.chosen_offer is .Some(i) { within(i.to_i64() + by, s.offers.len().to_i64() - 1).to_u64() } else { 0 })
+    s.picked = true
+}
+
+/// Puts somebody who is offered in the place of what was typed. True when that was done.
+fn State.take_offer(mut s: State, address: str) -> bool {
+    let .Some(n) = s.naming else { return false }
+    let one: Option<store.Person> = .None
+    for p in s.offers { if p.address == address { one = .Some(p.clone()) } }
+    let .Some(p) = one else { return false }
+    let old: str = s.sheet.field(n.which)
+    let before: str = old[0..n.from].trim().clone()
+    let after: str = old[n.to..].trim().clone()
+    let who: str = (core.Address { name: p.name.clone(), addr: p.address.clone() }).written()
+    let new: str = "$before${if before.len() > 0 { " " } else { "" }}$who${if after.len() > 0 { after } else { ", " }}"
+    if new.len() > store.MAX_FIELD {
+        s.say("There is no room for more here")
+        return false
+    }
+    match n.which { .To => s.sheet.to = new, .Cc => s.sheet.cc = new, .Bcc => s.sheet.bcc = new, .Subject => {} }
+    s.stop_naming()
+    true
+}
+
+/// Enter in a field with recipients. True when that was about a name: the chosen one is taken, or it will be when the
+/// store has answered. When nobody is chosen, the first one is chosen now, and the next Enter takes them.
+fn State.enter_name(mut s: State, which: Field) -> bool {
+    if s.naming is .Some(n) && n.which != which { s.stop_naming() }
+    if s.chosen_offer is .Some(i) {
+        let address: str = s.offers[i].address.clone()
+        return s.take_offer(address)
+    }
+    if s.naming is .None || is_whole(s.half_name()) { return false }
+    if s.awaits_people() {
+        s.takes_first = true
+        s.name_turn += 1
+        return true
+    }
+    s.choose_offer(0)
+    s.offers.len() > 0
+}
+
+/// The keys of a field with recipients. They are the field's own, so in another field they mean what they always do.
+fn name_keys(s: State, mut v: ui.View<Msg>, which: Field) {
+    if which is .Subject { return }
+    let none: ui.Mods = ui.Mods {}
+    v.on_key(.Enter, none, .EnterName { which })
+    let .Some(n) = s.naming else { return }
+    if n.which != which || s.offers.len() == 0 { return }
+    v.on_key(.Down, none, .ChooseOffer { by: 1 })
+    v.on_key(.Up, none, .ChooseOffer { by: -1 })
+    v.on_key(.Tab, none, .EnterName { which })
+    v.on_key(.Escape, none, .NoOffer)
+}
+
+/// The people who are offered, just under the field that is written in.
+fn offers(s: State, mut v: ui.View<Msg>, below: Ink) {
+    let .Some(n) = s.naming else { return }
+    if !s.writing || s.offers.len() == 0 { return }
+    let k: Ink = below.above(s.dark)
+    let down: f32 = match n.which { .Cc => 2.0, .Bcc => 3.0, _ => 1.0 }
+    let shape: Shape = shape_of(s.w)
+    let left: f32 = shape.side + shape.list + 98.0
+    let place: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left, top: FRAME / 2.0 + BAR + FIELD * down + 3.0, right: 0.0, bottom: 0.0 } })
+    v.col("offers", ui.Box { h: .Fill, style: place }) { mut v =>
+        let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.raise), border: .Some(k.edge), border_w: 1.0, radius: 10.0, squircle: true, shadow_blur: 36.0, shadow_dy: 12.0, shadow_alpha: 0.22, fade_enter: !s.system.still, pad: ui.Insets.all(5.0) })
+        v.col("card", ui.Box { w: .Fixed(std.num.min(470.0, s.w - left - 24.0)), gap: 1.0, style: st }) { mut v =>
+            for i in 0..s.offers.len() {
+                let p: store.Person = s.offers[i]
+                let on: bool = s.chosen_offer == .Some(i)
+                let rs: ui.StyleId = v.style(ui.Style { bg: if on { .Some(k.on) } else { .None }, hover_bg: .Some(k.under(on)), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+                v.row_at("one", i, ui.Box { h: .Fixed(OFFER), gap: 12.0, align: .Center, style: rs }) { mut v =>
+                    does(mut v, .TakeOffer { address: p.address.clone() })
+                    if p.name.len() > 0 { word(mut v, "name", short(p.name, 34), 13.5, STRONG, k.ink) }
+                    // The end says who runs the address, so a long one loses its start.
+                    line(mut v, "address", end_of(p.address, 52), 13.0, REGULAR, if p.name.len() > 0 { k.ink3 } else { k.ink })
+                }
+            }
+        }
+    }
+}

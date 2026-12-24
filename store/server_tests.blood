@@ -1,0 +1,449 @@
+namespace store
+
+priv fn remote_folder(id: str, path: str, role: str) -> RemoteFolder { RemoteFolder { remote: id.clone(), path: path.clone(), role: role.clone() } }
+
+priv fn on_server(remote: str, folder: str, seen: bool) -> Seen { Seen { remote: remote.clone(), folders: [folder.clone()], seen, flagged: false, labels: [], rest: "" } }
+
+priv fn arrives(remote: str, folder: str) -> Fetched { .Mail { seen: on_server(remote, folder, false), raw: mail(remote, "", "body of $remote") } }
+
+/// An account with three messages in the inbox, the way a first fetch leaves it.
+priv fn copied(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_server("work", "alice@example.test", Login { url: "http://127.0.0.1/", user: "alice" }, false)?
+    let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("P", "Projects", "")])?
+    s.start_again(a, "s1")?
+    let _ = s.listed(a, ["m3", "m2", "m1"], NOW)?
+    s.receive(a, [arrives("m3", "I"), arrives("m2", "I")], NOW)?
+    s.receive(a, [arrives("m1", "I")], NOW)?
+    let _ = s.listed(a, [], NOW)?
+    a
+}
+
+priv fn local_id(mut s: Store, account: i64, remote: str) -> i64 needs { std.sys.Fs } fails { Error } { held_id(mut s, account, remote)? }
+
+priv fn in_folder(mut s: Store, account: i64, name: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for f in s.folders(.Some(account))? {
+        if f.name != name { continue }
+        for m in ints(mut s, "SELECT message FROM placed WHERE folder = ?", [num(f.id)])? { out.push(text(rows(mut s, "SELECT remote FROM held WHERE message = ?", [num(m)])?, 0, 0)) }
+    }
+    out.sort()
+    out
+}
+
+priv fn nothing_new(state: str) -> News { News { state: state.clone(), more: false, created: [], updated: [], destroyed: [] } }
+
+test "a first fetch can stop anywhere, and goes on from there" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        assert s.server(a)? is .Some(v) && v.listed && v.state == "s1"
+        assert s.wanted_count(a)? == 0
+        assert in_folder(mut s, a, "Inbox")? == ["m1", "m2", "m3"]
+        // A new message goes first, and one that could not be read is remembered.
+        s.news(a, News { state: "s2", more: false, created: ["m5", "m4"], updated: [], destroyed: [] }, NOW)?
+        assert s.wanted(a, 10)? == [Wanted { remote: "m5", known: false }, Wanted { remote: "m4", known: false }]
+        s.receive(a, [arrives("m4", "I"), .Skipped { remote: "m5", why: "too large" }], NOW)?
+        assert s.wanted_count(a)? == 0
+        assert s.skipped_count(a)? == 1
+        assert s.check()? == []
+    }
+}
+
+test "starting again finds what has gone and what has moved, and keeps the rest" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        s.start_again(a, "s9")?
+        let _ = s.listed(a, ["m4", "m3"], NOW)?
+        assert in_folder(mut s, a, "Inbox")? == ["m1", "m2", "m3"]
+        let _ = s.listed(a, ["m1"], NOW)?
+        assert s.wanted(a, 10)? == [Wanted { remote: "m4", known: false }, Wanted { remote: "m3", known: true }, Wanted { remote: "m1", known: true }]
+        s.receive(a, [arrives("m4", "I"), .State { seen: on_server("m3", "P", true) }, .State { seen: on_server("m1", "I", false) }], NOW)?
+        let _ = s.listed(a, [], NOW)?
+        assert in_folder(mut s, a, "Inbox")? == ["m1", "m4"]
+        assert in_folder(mut s, a, "Projects")? == ["m3"]
+        assert s.count()? == 3
+        assert s.check()? == []
+    }
+}
+
+test "a change is shown at once, and what the server says meanwhile is kept under it" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let m: i64 = local_id(mut s, a, "m1")?
+        let _ = s.change([m], .Label { name: "Work", on: true }, "owner", "label", NOW)?
+        s.news(a, News { state: "s2", more: false, created: [], updated: [on_server("m1", "P", true)], destroyed: [] }, NOW)?
+        assert s.message(m)?.seen
+        assert s.labels(m)? == ["Work"]
+        assert in_folder(mut s, a, "Projects")? == ["m1"]
+        let out: Vec<Outgoing> = s.send_next(a, 10)?
+        assert out.len() == 1
+        assert out[0].on == ["Work"] && out[0].seen is .None && out[0].folders is .None
+        s.answered(a, [out[0].change], [], NOW)?
+        // The server now has the label too, so its next word does not take it away.
+        assert base_of(mut s, m)?.labels.len() == 1
+        assert s.outbox_count(a)? == 0
+    }
+}
+
+test "a refused change is taken back and explained, and what came after it stays" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let m: i64 = local_id(mut s, a, "m1")?
+        let p: i64 = 0
+        for f in s.folders(.Some(a))? { if f.name == "Projects" { p = f.id } }
+        let undo: Option<i64> = s.change([m], .Move { folder: p }, "owner", "move", NOW)?
+        let out: Vec<Outgoing> = s.send_next(a, 10)?
+        for w in s.to_look_at(a, 9)? { s.do_not_look(a, w.remote)? }
+        assert out[0].folders is .Some(f) && f == ["P"]
+        let _ = s.change([m], .Flagged { on: true }, "owner", "mark", NOW)?
+        s.answered(a, [], [Refused { change: out[0].change, why: "the server says no" }], NOW)?
+        assert in_folder(mut s, a, "Inbox")? == ["m1", "m2", "m3"]
+        assert s.message(m)?.flagged
+        assert s.notices(9)?.len() == 1 && s.notices(9)?[0].action == "move"
+        assert s.to_look_at(a, 9)? == [Wanted { remote: "m1", known: true }]
+        let r: Result<Undoable, Error> = try s.undoable(undo, "owner")
+        assert r is .Err(.NotFound { .. })
+        assert s.check()? == []
+    }
+}
+
+/// An archive that was sent, where the answer was lost. Then the server says `updated`, and `truth` when
+/// it is asked once more. When `known`, there was news without the message before it was sent.
+priv fn after_lost(known: bool, updated: Vec<Seen>, truth: Seen) -> (Vec<str>, i64, u64, bool) needs { std.sys.Fs } fails { Error } {
+    let s: Store = Store.open("/mail.db")?
+    defer s.close()
+    let a: i64 = copied(mut s)?
+    let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("P", "Projects", ""), remote_folder("A", "Archive", "archive")])?
+    let m: i64 = local_id(mut s, a, "m1")?
+    if known {
+        let _ = s.looked(a, [.State { seen: on_server("m1", "I", false) }], NOW)?
+        s.news(a, nothing_new("s1"), NOW)?
+    }
+    let _ = s.change([m], .Archive, "owner", "archive", NOW)?
+    let sent: bool = s.send_next(a, 10)?.len() == 1 && s.unsettled(a)?
+    s.news(a, News { state: "s2", more: false, created: [], updated: updated.clone(), destroyed: [] }, NOW)?
+    // What it said first can be old, so nothing is decided before it was asked again.
+    let asks: bool = s.to_look_at(a, 9)?.contains(Wanted { remote: "m1", known: true })
+    let waits: bool = asks == s.unsettled(a)? && (asks || updated.len() == 0)
+    let _ = s.looked(a, [.State { seen: truth.clone() }], NOW)?
+    s.news(a, nothing_new("s2"), NOW)?
+    let sound: bool = sent && waits && !s.unsettled(a)? && s.check()?.len() == 0
+    (in_folder(mut s, a, "Archive")?, s.outbox_count(a)?, s.notices(9)?.len(), sound)
+}
+
+test "a lost answer: done, never received, and done but put back by someone else" {
+    let (there, back): (Seen, Seen) = (on_server("m1", "A", false), on_server("m1", "I", false))
+    let flagged: Seen = on_server("m1", "I", false)
+    flagged.flagged = true
+    provide { std.sys.MemFs } { assert after_lost(true, [there.clone()], there)? == (["m1"], 0, 0, true) }
+    provide { std.sys.MemFs } { assert after_lost(true, [], back)? == (["m1"], 1, 0, true) }
+    provide { std.sys.MemFs } { assert after_lost(true, [flagged.clone()], flagged)? == (["m1"], 1, 0, true) }
+    provide { std.sys.MemFs } { assert after_lost(true, [back.clone()], back)? == ([], 0, 1, true) }
+    // What we had can be newer than the state it was sent against, so this can be older news.
+    provide { std.sys.MemFs } { assert after_lost(false, [back.clone()], back)? == (["m1"], 1, 0, true) }
+    // It was done, and the server said for a moment what was true before.
+    provide { std.sys.MemFs } { assert after_lost(true, [back.clone()], there)? == (["m1"], 0, 0, true) }
+}
+
+test "folders follow the server, and an archive is made when it is needed" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        assert s.folder_to_make(a)? is .None
+        let m: i64 = local_id(mut s, a, "m2")?
+        let _ = s.change([m], .Archive, "owner", "archive", NOW)?
+        let .Some(f) = s.folder_to_make(a)? else { fail Error.Changed }
+        assert f.role == "archive"
+        assert s.send_next(a, 10)?.len() == 0
+        s.folder_made(a, f.id, "A")?
+        assert s.folder_to_make(a)? is .None
+        assert s.send_next(a, 10)?.len() == 1
+        // The same name twice, a new name, and one that is gone.
+        let _ = s.set_folders(a, [remote_folder("I", "Post", "inbox"), remote_folder("A", "Archive", "archive"), remote_folder("X", "Archive", "")])?
+        let _ = s.tidy(a)?
+        let names: Vec<str> = [x.name.clone() for x in s.folders(.Some(a))?]
+        names.sort()
+        assert names == ["Archive", "Archive (2)", "Post"]
+        assert !s.set_folders(a, [remote_folder("I", "Post", "inbox"), remote_folder("A", "Archive", "archive"), remote_folder("X", "Archive", "")])?
+    }
+}
+
+test "a read-only account cannot be changed here, and mail is not added to a server's account" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        s.set_read_only(a, true)?
+        let m: i64 = local_id(mut s, a, "m1")?
+        let r: Result<Option<i64>, Error> = try s.change([m], .Archive, "owner", "archive", NOW)
+        assert r is .Err(.Invalid { .. })
+        assert s.outbox_count(a)? == 0
+        let i: Result<Vec<Added>, Error> = try s.add(inbox_of(mut s, a)?, [mail("x", "", "x")], true, NOW)
+        assert i is .Err(.Invalid { .. })
+    }
+}
+
+test "undo on a read-only account only takes back what the server has not been told" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let (m, n): (i64, i64) = (local_id(mut s, a, "m1")?, local_id(mut s, a, "m2")?)
+        let sent: i64 = s.change([m], .Seen { on: true }, "owner", "mark", NOW)? ?? 0
+        let out: Vec<Outgoing> = s.send_next(a, 9)?
+        s.answered(a, [out[0].change], [], NOW)?
+        let waits: i64 = s.change([n], .Seen { on: true }, "owner", "mark", NOW)? ?? 0
+        s.set_read_only(a, true)?
+        // The server has this one, so undoing it would have to be sent. Nothing is changed here either.
+        let r: Result<Vec<i64>, Error> = try s.undo(sent)
+        assert r is .Err(.Invalid { why }) && why == "this account is read-only"
+        assert s.message(m)?.seen && s.outbox_count(a)? == 1
+        assert s.undo(waits)? == [n]
+        assert !s.message(n)?.seen && s.outbox_count(a)? == 0
+        // It can still be undone when the account can be changed again.
+        s.set_read_only(a, false)?
+        assert s.undo(sent)? == [m] && s.outbox_count(a)? == 1
+    }
+}
+
+test "removing an account leaves nothing of it, and nothing else is touched" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let other: i64 = s.add_account("home", "me@example.com")?
+        let _ = s.add(inbox_of(mut s, other)?, [mail("keep", "", "keep this")], true, NOW)?
+        let m: i64 = local_id(mut s, a, "m1")?
+        let _ = s.change([m], .Label { name: "Work", on: true }, "owner", "label", NOW)?
+        s.remove_account(a)?
+        assert s.accounts()?.len() == 1
+        assert s.count()? == 1
+        for t in ["servers", "folder_links", "held", "wanted", "changes", "labels", "labelled", "undo_items"] { assert ints(mut s, "SELECT count(*) FROM $t", [])? == [0] }
+        assert ints(mut s, "SELECT account FROM people", [])? == [other]
+        assert s.check()? == []
+        assert s.search(core.parse_query("body")?, [a, other], .None, 9)?.total == 0
+    }
+}
+
+test "only one program at a time has a store open" {
+    provide { std.sys.Host } {
+        let dir: str = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/store-lock-${std.sys.Clock.wall().ns}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        let path: str = "$dir/mail.db"
+        {
+            let s: Store = Store.open(path)?
+            defer s.close()
+            let r: Result<Store, Error> = try Store.open(path)
+            match move r {
+                .Ok(t) => { t.close(); assert false }
+                .Err(e) => { assert e == .Busy }
+            }
+            // The one that has it can still write.
+            let _ = s.add_account("home", "me@example.com")?
+        }
+        let s: Store = Store.open_checked(path)?
+        defer s.close()
+        assert s.accounts()?.len() == 1
+    }
+}
+
+test "a folder that is gone is never mistaken for a new one, also not by undo" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let m: i64 = local_id(mut s, a, "m1")?
+        s.receive(a, [.State { seen: on_server("m1", "P", false) }], NOW)?
+        let old: i64 = s.folders_of(m)?[0]
+        let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("P", "Projects", ""), remote_folder("A", "Archive", "archive")])?
+        let undo: i64 = s.change([m], .Archive, "owner", "archive", NOW)? ?? 0
+        for o in s.send_next(a, 9)? { s.answered(a, [o.change], [], NOW)? }
+        // The server has deleted the folder that the message was in, and made another one.
+        let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("A", "Archive", "archive")])?
+        s.receive(a, [.State { seen: on_server("m1", "A", false) }], NOW)?
+        let _ = s.tidy(a)?
+        let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("A", "Archive", "archive"), remote_folder("Y", "Secret", "")])?
+        for f in s.folders(.Some(a))? { assert f.id != old }
+        let r: Result<Vec<i64>, Error> = try s.undo(undo)
+        assert r is .Err(.Invalid { .. })
+        assert in_folder(mut s, a, "Archive")? == ["m1"]
+        assert s.outbox_count(a)? == 0
+        assert s.check()? == []
+    }
+}
+
+test "undoing a change that waits also undoes it when someone else made the same change" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let m: i64 = local_id(mut s, a, "m1")?
+        let undo: i64 = s.change([m], .Seen { on: true }, "owner", "mark", NOW)? ?? 0
+        s.news(a, News { state: "s2", more: false, created: [], updated: [on_server("m1", "I", true)], destroyed: [] }, NOW)?
+        let _ = s.undo(undo)?
+        assert !s.message(m)?.seen
+        let out: Vec<Outgoing> = s.send_next(a, 9)?
+        assert out.len() == 1 && out[0].seen == .Some(false)
+    }
+}
+
+test "a waiting change is explained when starting again shows that its message is gone" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let _ = s.change([local_id(mut s, a, "m1")?], .Seen { on: true }, "owner", "mark", NOW)?
+        s.start_again(a, "s9")?
+        let _ = s.listed(a, ["m3", "m2"], NOW)?
+        let _ = s.listed(a, [], NOW)?
+        assert s.count()? == 2
+        let why: Vec<Notice> = s.notices(9)?
+        assert why.len() == 1 && why[0].action == "mark"
+    }
+}
+
+test "a lost change is sent again when what happened to the message was something else" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let _ = s.change([local_id(mut s, a, "m1")?], .Seen { on: true }, "owner", "mark", NOW)?
+        assert s.send_next(a, 9)?.len() == 1
+        // The server never got it. Another program noted there that the message is answered.
+        let answered: Seen = on_server("m1", "I", false)
+        answered.rest = "$$answered"
+        s.news(a, News { state: "s2", more: false, created: [], updated: [answered], destroyed: [] }, NOW)?
+        assert s.notices(9)?.len() == 0
+        assert s.send_next(a, 9)?.len() == 1
+    }
+}
+
+test "a thousand folders are read in a moment, and again when nothing is new" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_server("work", "alice@example.test", Login { url: "http://127.0.0.1/", user: "alice" }, false)?
+        let list: Vec<RemoteFolder> = [remote_folder("f$n", "Folder ${n / 2}", "") for n in 0..2000]
+        let start: u64 = std.sys.Clock.now()
+        assert s.set_folders(a, list)?
+        assert !s.set_folders(a, list)?
+        assert (std.sys.Clock.now() - start) / 1_000_000 < 5000
+        assert s.folders(.Some(a))?.len() >= 2000
+    } }
+}
+
+/// A new store as it was after the first `count` steps.
+priv fn old_store(count: u64) -> Store needs { std.sys.Fs } fails { Error } {
+    let list: Vec<str> = steps()
+    opened(take_lock("/mail.db")?, try bsqlite.Database.open_rw_trusted("/mail.db"), [list[i].clone() for i in 0..count])?
+}
+
+/// A store as the first version left it, with a message that was marked and not sent anywhere.
+priv fn first_version() -> i64 needs { std.sys.Fs } fails { Error } {
+    let s: Store = old_store(1)?
+    defer s.close()
+    let (account, inbox): (i64, i64) = (3, 4)
+    for sql in ["INSERT INTO accounts(id, name, address) VALUES($account, 'old', 'old@example.test')",
+        "INSERT INTO folders(id, account, name, role, total, unread) VALUES($inbox, $account, 'Inbox', 'inbox', 0, 0)"] { let _ = run(mut s, sql, [])? }
+    // Later steps make these, and nothing can be added without them.
+    script(mut s, "CREATE TABLE tallies(account INTEGER PRIMARY KEY, messages INTEGER NOT NULL, wanted INTEGER NOT NULL); $PEOPLE_AS_IT_IS")?
+    let _ = add_one(mut s, account, inbox, mail("old", "", "from before"), true, NOW)?
+    script(mut s, "DROP TABLE tallies; DROP TABLE people;")?
+    let id: i64 = ints(mut s, "SELECT id FROM messages", [])?[0]
+    for sql in ["INSERT INTO undos(id, at, actor, action, done) VALUES(7, 1, 'owner', 'mark', 0)",
+        "INSERT INTO undo_items(undo, message, before, after) VALUES(7, $id, '0;0;$inbox;', '1;0;$inbox;')",
+        "INSERT INTO changes(account, message, undo, wanted, state) VALUES($account, $id, 7, '1;0;$inbox;', 'waiting')"] { let _ = run(mut s, sql, [])? }
+    id
+}
+
+test "a store from before there were servers is brought up to date with everything in it" {
+    provide { std.sys.MemFs } {
+        let id: i64 = first_version()?
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        assert version(mut s)? == steps().len().to_i64() && s.count_in(3)? == 1
+        assert s.message(id)?.seen
+        assert s.raw(id)? == mail("old", "", "from before")
+        assert s.waiting(9)?.len() == 1
+        assert s.undo(7)? == [id]
+        assert !s.message(id)?.seen
+        assert s.waiting(9)?.len() == 0
+        assert s.check()? == []
+    }
+}
+
+test "a new message that the server does not know yet is asked for again" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        for w in s.to_look_at(a, 9)? { s.do_not_look(a, w.remote)? }
+        s.news(a, News { state: "s2", more: false, created: ["m5", "m4"], updated: [], destroyed: [] }, NOW)?
+        s.receive(a, [.Gone { remote: "m5" }, .Gone { remote: "m4" }], NOW)?
+        assert s.wanted_count(a)? == 0 && s.to_look_at(a, 9)?.len() == 2
+        assert s.looked(a, [.State { seen: on_server("m5", "I", false) }, .Gone { remote: "m4" }], NOW)?
+        assert s.wanted(a, 9)? == [Wanted { remote: "m5", known: false }]
+        assert s.to_look_at(a, 9)?.len() == 0
+        assert s.check()? == []
+    }
+}
+
+test "an undo is sent, also when the server says for a moment what was true before" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("P", "Projects", ""), remote_folder("A", "Archive", "archive")])?
+        let undo: Option<i64> = s.change([local_id(mut s, a, "m1")?], .Archive, "owner", "archive", NOW)?
+        let out: Vec<Outgoing> = s.send_next(a, 10)?
+        let _ = s.undo(undo ?? 0)?
+        s.answered(a, [out[0].change], [], NOW)?
+        // The change is known, and what is said about the message is from before it.
+        s.news(a, News { state: "s2", more: false, created: [], updated: [on_server("m1", "I", false)], destroyed: [] }, NOW)?
+        let back: Vec<Outgoing> = s.send_next(a, 10)?
+        assert back.len() == 1 && back[0].folders is .Some(f) && f == ["I"]
+        assert s.check()? == []
+    }
+}
+
+test "a message that the server deletes before it is fetched is not waited for" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        s.news(a, News { state: "s2", more: false, created: ["m5", "m4"], updated: [], destroyed: [] }, NOW)?
+        s.news(a, News { state: "s3", more: false, created: [], updated: [], destroyed: ["m5"] }, NOW)?
+        assert s.wanted(a, 9)? == [Wanted { remote: "m4", known: false }]
+        assert s.wanted_count(a)? == 1
+        assert s.check()? == []
+    }
+}
+
+/// Three accounts that wait for two messages, one and none.
+priv fn before_counting() needs { std.sys.Fs } fails { Error } {
+    let s: Store = old_store(3)?
+    defer s.close()
+    for (id, wants) in [(3i64, 2i64), (5i64, 1i64), (8i64, 0i64)] {
+        let _ = run(mut s, "INSERT INTO accounts(id, name, address) VALUES(?, ?, ?)", [num(id), txt("a$id"), txt("a$id@example.test")])?
+        for i in 0..wants { let _ = run(mut s, "INSERT INTO wanted(account, remote) VALUES(?, ?)", [num(id), txt("m$i")])? }
+    }
+}
+
+test "a store from before messages were counted counts those of each account" {
+    provide { std.sys.MemFs } {
+        before_counting()?
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        assert s.wanted_count(3)? == 2 && s.wanted_count(5)? == 1 && s.wanted_count(8)? == 0
+        assert s.check()? == []
+    }
+}

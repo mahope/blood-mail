@@ -1,0 +1,110 @@
+namespace store
+
+@derive(Copy, Eq, Show)
+pub enum Added {
+    Fresh { id: i64 }
+    /// The account already has exactly this message.
+    Known { id: i64 }
+    /// The message is larger than the program reads.
+    TooLarge
+}
+
+priv const SLOT: i64 = 1_048_576
+
+/// Adds messages to a folder, all or none of them. `now` limits dates in the future, so a wrong or
+/// forged date cannot keep a message at the top.
+pub fn Store.add(mut s: Store, folder: i64, raws: Vec<Vec<u8>>, seen: bool, now: i64) -> Vec<Added> needs { std.sys.Fs } fails { Error } {
+    let account: Vec<i64> = ints(mut s, "SELECT account FROM folders WHERE id = ?", [num(folder)])?
+    if account.len() == 0 { fail .NotFound { what: "folder $folder" } }
+    if s.server(account[0])? is .Some(_) { fail .Invalid { why: "this account belongs to a server, so mail cannot be added to it here" } }
+    begin(mut s)?
+    let r: Result<Vec<Added>, Error> = try add_all(mut s, account[0], folder, raws, seen, now)
+    finish(mut s, r)?
+}
+
+priv fn add_all(mut s: Store, account: i64, folder: i64, raws: Vec<Vec<u8>>, seen: bool, now: i64) -> Vec<Added> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Added> = []
+    for raw in raws { out.push(add_one(mut s, account, folder, raw, seen, now)?) }
+    out
+}
+
+priv fn add_one(mut s: Store, account: i64, folder: i64, raw: Vec<u8>, seen: bool, now: i64) -> Added needs { std.sys.Fs } fails { Error } {
+    let hash: i64 = std.hash.xxh64(raw, 0).to_i64()
+    for id in ints(mut s, "SELECT id FROM messages WHERE hash = ? AND account = ?", [num(hash), num(account)])? {
+        // Equal hashes are only a hint: anyone can make two messages with the same one.
+        if s.raw(id)? == raw { return .Known { id } }
+    }
+    let id: Option<i64> = save_message(mut s, account, raw, hash, State { seen, flagged: false, folders: [folder], labels: [] }, now)?
+    if id is .Some(n) { .Fresh { id: n } } else { .TooLarge }
+}
+
+/// Writes a message that is not in the store, and gives its id, or `.None` when it is too large to read.
+priv fn save_message(mut s: Store, account: i64, raw: Vec<u8>, hash: i64, state: State, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+    let .Ok(m) = move parsed else { return .None }
+    let when: core.When = m.date ?? core.When { seconds: now, zone: 0 }
+    let date: i64 = std.num.max(0i64, std.num.min(when.seconds, now))
+    let id: i64 = date * SLOT + (hash & (SLOT - 1))
+    while ints(mut s, "SELECT id FROM messages WHERE id = ?", [num(id)])?.len() > 0 { id += 1 }
+    let thread: i64 = join_thread(mut s, account, id, m.thread_ids())?
+    let d: core.Digest = m.digest(raw)
+    let from: core.Address = if m.from.len() > 0 { m.from[0].clone() } else { core.Address { name: "", addr: "" } }
+    let _ = run(mut s, "INSERT INTO messages($COLUMNS, hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        num(id), num(account), num(thread), num(date), num(when.zone), flag(state.seen), flag(state.flagged), num(d.files.to_i64()), num(raw.len().to_i64()),
+        txt(from.name), txt(from.addr), txt(m.subject), txt(d.preview), num(hash),
+    ])?
+    add_to_tally(mut s, "messages", account, 1)?
+    let _ = run(mut s, "INSERT INTO raw(id, data) VALUES(?, ?)", [num(id), bsqlite.OwnedVal.blob(raw)])?
+    for f in state.folders { place(mut s, f, id, state.seen)? }
+    note_people(mut s, account, m, date, state.folders)?
+    for l in state.labels { let _ = run(mut s, "INSERT INTO labelled(label, message) VALUES(?, ?)", [num(l), num(id)])? }
+    let t: Searched = Searched {
+        subject: core.compose(m.subject),
+        sender: core.compose(people(m.from)),
+        recipients: core.compose("${people(m.to)} ${people(m.cc)} ${people(m.bcc)}"),
+        body: d.search.clone(),
+    }
+    let _ = run(mut s, "INSERT INTO words(rowid, subject, sender, recipients, body) VALUES(?, ?, ?, ?, ?)", [num(id), txt(t.subject), txt(t.sender), txt(t.recipients), txt(t.body)])?
+    let _ = run(mut s, "INSERT INTO marks(rowid, mark) VALUES(?, ?)", [num(id), txt(marks_of(account, d.files > 0, t))])?
+    .Some(id)
+}
+
+priv fn people(list: Vec<core.Address>) -> str {
+    let out: str = ""
+    for a in list {
+        out.push(a.name)
+        out.push(" ")
+        out.push(a.addr)
+        out.push(" ")
+    }
+    out
+}
+
+/// Finds the thread of a message by the ids it mentions, and joins threads that turn out to be one.
+priv fn join_thread(mut s: Store, account: i64, id: i64, ids: Vec<str>) -> i64 needs { std.sys.Fs } fails { Error } {
+    let found: Vec<i64> = []
+    let missing: Vec<str> = []
+    for m in ids {
+        let t: Vec<i64> = ints(mut s, "SELECT thread FROM thread_links WHERE account = ? AND message_id = ?", [num(account), txt(m)])?
+        if t.len() == 0 { missing.push(m.clone()) } else if !found.contains(t[0]) { found.push(t[0]) }
+    }
+    found.sort()
+    let thread: i64 = found.get_cloned(0) ?? id
+    for i in 1..std.num.max(found.len(), 1u64) {
+        let _ = run(mut s, "UPDATE messages SET thread = ? WHERE thread = ?", [num(thread), num(found[i])])?
+        let _ = run(mut s, "UPDATE thread_links SET thread = ? WHERE thread = ?", [num(thread), num(found[i])])?
+    }
+    for m in missing {
+        let _ = run(mut s, "INSERT INTO thread_links(account, message_id, thread) VALUES(?, ?, ?)", [num(account), txt(m), num(thread)])?
+    }
+    thread
+}
+
+priv fn place(mut s: Store, folder: i64, id: i64, seen: bool) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "INSERT INTO placed(folder, message) VALUES(?, ?)", [num(folder), num(id)])?
+    count_change(mut s, folder, 1, if seen { 0 } else { 1 })?
+}
+
+priv fn count_change(mut s: Store, folder: i64, total: i64, unread: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE folders SET total = total + ?, unread = unread + ? WHERE id = ?", [num(total), num(unread), num(folder)])?
+}

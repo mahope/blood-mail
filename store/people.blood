@@ -1,0 +1,149 @@
+namespace store
+
+// Who there is to write to. Those that the owner has written to come first, and what counts is that such a message is among
+// the sent mail of the account: a sender can call itself anything, also the owner.
+
+/// Somebody the owner has written to or heard from.
+@derive(Eq, Show)
+pub struct Person {
+    pub address: str
+    pub name: str
+    /// When the owner last wrote to them, or 0.
+    pub wrote: i64
+    /// When they last wrote, or 0.
+    pub got: i64
+}
+
+/// The most words of what is typed that are looked at.
+priv const MOST_WORDS: u64 = 4
+priv const LONGEST_ADDRESS: u64 = 254
+priv const LONGEST_PERSON: u64 = 120
+
+/// The words of a name and an address, each with a space before it, so that the start of a word can be found. Those after the
+/// "@" have one too.
+priv fn findable(name: str, address: str) -> str {
+    let at: u64 = address.find("@") ?? address.len()
+    let out: str = ""
+    for w in core.words_of("$name ${address[0..at]}") { out.push(" $w") }
+    for w in core.words_of(address[at..]) { out.push(" @$w") }
+    out
+}
+
+/// The words that are looked for, and for each whether it can be from the place after the "@". Half of the world has the
+/// same few of those, so one or two letters are about the person.
+priv fn wanted_words(typed: str) -> Vec<(str, bool)> {
+    let words: Vec<str> = core.words_of(typed)
+    [(words[i].clone(), typed.contains("@") || words[i].char_count() > 2) for i in 0..std.num.min(words.len(), MOST_WORDS)]
+}
+
+/// Whether every word that is typed is the start of a word in the name or the address.
+pub fn Person.matches(p: Person, typed: str) -> bool {
+    let all: str = findable(p.name, p.address)
+    let words: Vec<(str, bool)> = wanted_words(typed)
+    for (w, anywhere) in words { if !all.contains(" $w") && !(anywhere && all.contains(" @$w")) { return false } }
+    words.len() > 0
+}
+
+/// Addresses that nobody reads, so there is no use in offering them.
+priv fn is_a_machine(address: str) -> bool {
+    let who: str = address[0..address.find("@") ?? address.len()].lower().replace("-", "").replace("_", "").replace(".", "")
+    for w in ["noreply", "donotreply", "mailerdaemon", "postmaster", "bounce"] { if who.contains(w) { return true } }
+    false
+}
+
+/// What the folders of a message say about who it is from: "sent", "junk", "trash", "drafts", or "" for all others.
+priv fn telling_role(mut s: Store, folders: Vec<i64>) -> str needs { std.sys.Fs } fails { Error } {
+    for f in folders {
+        let role: str = text(rows(mut s, "SELECT role FROM folders WHERE id = ?", [num(f)])?, 0, 0)
+        if role == "sent" || role == "junk" || role == "trash" || role == "drafts" { return role }
+    }
+    ""
+}
+
+/// Notes who a message that was just added is from, or who it was sent to.
+priv fn note_people(mut s: Store, account: i64, m: core.Message, date: i64, folders: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    let role: str = telling_role(mut s, folders)?
+    if role == "sent" { note_written_to(mut s, account, m, date)? }
+    if role == "" && m.from.len() > 0 { note_sender(mut s, account, m.from[0], date)? }
+}
+
+priv fn note_written_to(mut s: Store, account: i64, m: core.Message, date: i64) needs { std.sys.Fs } fails { Error } {
+    for list in [m.to.clone(), m.cc.clone(), m.bcc.clone()] { for a in list { note_person(mut s, account, a, date, 0)? } }
+}
+
+priv fn note_sender(mut s: Store, account: i64, from: core.Address, date: i64) needs { std.sys.Fs } fails { Error } {
+    if !is_a_machine(from.addr) { note_person(mut s, account, from, 0, date)? }
+}
+
+/// A message is in other folders now. Mail that is sent from another program is often a draft first, and what the owner
+/// calls junk is from somebody who is not to be offered.
+priv fn note_move(mut s: Store, id: i64, old: Vec<i64>, new: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    if new.len() == 0 || old == new { return }
+    let role: str = telling_role(mut s, new)?
+    if role == telling_role(mut s, old)? { return }
+    let row: Row = s.message(id)?
+    if role == "sent" {
+        let parsed: Result<core.Message, core.TooLarge> = try core.parse(s.raw(id)?)
+        if parsed is .Ok(m) { note_written_to(mut s, row.account, m, row.date)? }
+    } else if role == "junk" {
+        let _ = run(mut s, "DELETE FROM people WHERE account = ? AND address = ? AND wrote = 0", [num(row.account), txt(row.address.lower())])?
+    } else if role == "" { note_sender(mut s, row.account, core.Address { name: row.sender, addr: row.address }, row.date)? }
+}
+
+priv fn note_person(mut s: Store, account: i64, a: core.Address, wrote: i64, got: i64) needs { std.sys.Fs } fails { Error } {
+    if a.addr.len() > LONGEST_ADDRESS || !core.is_one_address(a.addr) { return }
+    let address: str = a.addr.lower()
+    let name: str = a.name[0..a.name.floor_char_boundary(LONGEST_PERSON)].trim().clone()
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, name, wrote, got FROM people WHERE account = ? AND address = ?", [num(account), txt(address)])?
+    if r.len() == 0 {
+        let own: bsqlite.RowSet = rows(mut s, "SELECT address FROM accounts WHERE id = ?", [num(account)])?
+        if own.len() > 0 && core.same_person(address, text(own, 0, 0)) { return }
+        let _ = run(mut s, "INSERT INTO people(account, address, name, find, wrote, got) VALUES(?, ?, ?, ?, ?, ?)", [num(account), txt(address), txt(name), txt(findable(name, address)), num(wrote), num(got)])?
+        return
+    }
+    let (id, before, had_wrote, had_got): (i64, str, i64, i64) = (int(r, 0, 0), text(r, 0, 1), int(r, 0, 2), int(r, 0, 3))
+    // Once the owner has written to them, only the owner gives them a name, or none. Anyone can send a message with
+    // another name on the same address.
+    let newest: bool = if wrote > 0 { wrote >= had_wrote || before.len() == 0 } else { had_wrote == 0 && (got >= had_got || before.len() == 0) }
+    let now: str = if name.len() > 0 && newest { name } else { before.clone() }
+    if now == before && wrote <= had_wrote && got <= had_got { return }
+    let _ = run(mut s, "UPDATE people SET name = ?, find = ?, wrote = ?, got = ? WHERE id = ?", [txt(now), txt(findable(now, address)), num(std.num.max(wrote, had_wrote)), num(std.num.max(got, had_got)), num(id)])?
+}
+
+/// Notes everybody in the mail that is here already, oldest first. Only sent mail has to be read again for it.
+fn fill_people(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    let other: str = "id NOT IN (SELECT p.message FROM placed p JOIN folders f ON f.id = p.folder WHERE f.role IN ('sent', 'junk', 'trash', 'drafts'))"
+    // With max(), the other columns are from the row that has it.
+    let r: bsqlite.RowSet = rows(mut s, "SELECT account, address, sender, max(date) FROM messages WHERE $other GROUP BY account, address", [])?
+    for i in 0..r.len() {
+        note_sender(mut s, int(r, i, 0), core.Address { name: text(r, i, 2), addr: text(r, i, 1) }, int(r, i, 3))?
+    }
+    let sent: bsqlite.RowSet = rows(mut s, "SELECT DISTINCT m.id, m.account, m.date FROM messages m JOIN placed p ON p.message = m.id JOIN folders f ON f.id = p.folder WHERE f.role = 'sent' ORDER BY m.id", [])?
+    for i in 0..sent.len() {
+        let parsed: Result<core.Message, core.TooLarge> = try core.parse(s.raw(int(sent, i, 0))?)
+        if parsed is .Ok(m) { note_written_to(mut s, int(sent, i, 1), m, int(sent, i, 2))? }
+    }
+}
+
+/// The people whose name or address has words that start with those in `typed`. First those the owner wrote to, the latest
+/// first, and then those who only wrote. Somebody who is known in several accounts is there once.
+pub fn Store.people(mut s: Store, accounts: Vec<i64>, typed: str, limit: u64) -> Vec<Person> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Person> = []
+    let words: Vec<(str, bool)> = wanted_words(typed)
+    if words.len() == 0 || accounts.len() == 0 || limit == 0 { return out }
+    let sql: str = "SELECT address, name, wrote, got FROM people WHERE account IN (${std.text.join(["?" for _ in accounts], ", ")})"
+    let given: Vec<bsqlite.OwnedVal> = [num(a) for a in accounts]
+    for (w, anywhere) in words {
+        sql.push(if anywhere { " AND (instr(find, ?) > 0 OR instr(find, ?) > 0)" } else { " AND instr(find, ?) > 0" })
+        given.push(txt(" $w"))
+        if anywhere { given.push(txt(" @$w")) }
+    }
+    let r: bsqlite.RowSet = rows(mut s, "$sql ORDER BY wrote DESC, got DESC, id LIMIT ${limit * accounts.len()}", given)?
+    let done: Set<str> = Set.new()
+    for i in 0..r.len() {
+        if out.len() == limit { break }
+        let p: Person = Person { address: text(r, i, 0), name: text(r, i, 1), wrote: int(r, i, 2), got: int(r, i, 3) }
+        if done.insert(p.address.clone()) { out.push(p) }
+    }
+    out
+}

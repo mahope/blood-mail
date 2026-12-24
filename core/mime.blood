@@ -1,0 +1,265 @@
+namespace core
+
+/// One part of a message. `from..to` is its body in the raw message, still encoded.
+pub struct Part {
+    /// "text/plain", in lower case.
+    pub kind: str
+    pub charset: str
+    pub encoding: Encoding
+    /// True when the sender marked the part as an attachment, or it has a name and is not text.
+    pub attached: bool
+    pub filename: str
+    pub content_id: str
+    /// The multipart this part is in, as an index in `Message.parts`, or its own index for the root.
+    pub parent: u64
+    pub flowed: bool
+    pub from: u64
+    pub to: u64
+}
+
+/// A parsed message. It refers to the raw bytes, which the caller keeps: nothing is changed or lost.
+pub struct Message {
+    pub headers: Vec<Header>
+    pub subject: str
+    pub from: Vec<Address>
+    pub to: Vec<Address>
+    pub cc: Vec<Address>
+    pub bcc: Vec<Address>
+    pub reply_to: Vec<Address>
+    pub date: Option<When>
+    pub message_id: str
+    pub in_reply_to: Vec<str>
+    pub references: Vec<str>
+    pub parts: Vec<Part>
+    /// A limit was reached, so `parts` does not show everything in the message.
+    pub cut: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct TooLarge { pub size: u64 }
+
+/// A file in a message.
+pub struct Attachment {
+    /// Index in `Message.parts`.
+    pub part: u64
+    pub name: str
+    pub kind: str
+    /// Bytes after decoding.
+    pub size: u64
+}
+
+/// Parses a message. Broken mail is read as far as it goes; only size is refused.
+pub fn parse(raw: [u8]) -> Message fails { TooLarge } {
+    if raw.len() > MAX_MESSAGE { fail TooLarge { size: raw.len() } }
+    let hs: Vec<Header> = []
+    let body: u64 = read_headers(raw, 0, raw.len(), mut hs)
+    let parts: Vec<Part> = []
+    let cut: bool = false
+    read_part(raw, hs, body, raw.len(), 0, 0, "text/plain", mut parts, mut cut)
+    let ids: Vec<str> = message_ids(header_raw(hs, "message-id"))
+    Message {
+        subject: header_text(hs, "subject"),
+        from: header_addresses(hs, "from"),
+        to: header_addresses(hs, "to"),
+        cc: header_addresses(hs, "cc"),
+        bcc: header_addresses(hs, "bcc"),
+        reply_to: header_addresses(hs, "reply-to"),
+        date: parse_date(header_raw(hs, "date")),
+        message_id: if ids.len() > 0 { ids[0].clone() } else { "" },
+        in_reply_to: message_ids(header_raw(hs, "in-reply-to")),
+        references: message_ids(header_raw(hs, "references")),
+        parts,
+        cut,
+        headers: hs,
+    }
+}
+
+priv fn header_addresses(hs: Vec<Header>, name: str) -> Vec<Address> { parse_addresses(header_raw(hs, name)) }
+
+priv fn read_part(raw: [u8], hs: Vec<Header>, from: u64, to: u64, parent: u64, depth: u64, fallback: str, mut parts: Vec<Part>, mut cut: bool) {
+    if parts.len() >= MAX_PARTS {
+        cut = true
+        return
+    }
+    let ct: Params = parse_params(header_raw(hs, "content-type"))
+    let cd: Params = parse_params(header_raw(hs, "content-disposition"))
+    let kind: str = if ct.value.contains("/") { ct.value.clone() } else { fallback.clone() }
+    let name: str = param(cd, "filename")
+    if name.len() == 0 { name = param(ct, "name") }
+    let ids: Vec<str> = message_ids(header_raw(hs, "content-id"))
+    let index: u64 = parts.len()
+    let multipart: bool = kind.starts_with("multipart/")
+    let boundary: str = param(ct, "boundary")
+    parts.push(Part {
+        kind: kind.clone(),
+        charset: param(ct, "charset"),
+        encoding: if multipart { .Plain } else { encoding_named(header_raw(hs, "content-transfer-encoding")) },
+        attached: cd.value == "attachment" || (name.len() > 0 && !kind.starts_with("text/")) || kind == "message/rfc822",
+        filename: safe_filename(decode_words(name)),
+        content_id: if ids.len() > 0 { ids[0].clone() } else { "" },
+        parent,
+        flowed: param(ct, "format").lower() == "flowed",
+        from,
+        to,
+    })
+    if !multipart || boundary.len() == 0 { return }
+    if depth >= MAX_DEPTH {
+        cut = true
+        parts[index].attached = true
+        return
+    }
+    let inner: str = if kind == "multipart/digest" { "message/rfc822" } else { "text/plain" }
+    let at: u64 = from
+    let start: Option<u64> = .None
+    while at < to {
+        let nl: u64 = raw.find_byte(at, to, '\n')
+        let next: u64 = std.num.min(nl + 1, to)
+        let mark: u64 = boundary_at(raw[at..nl], boundary)
+        if mark > 0 {
+            if start is .Some(s) {
+                let hs2: Vec<Header> = []
+                let body: u64 = read_headers(raw, s, at, mut hs2)
+                read_part(raw, hs2, body, before_break(raw, body, at), index, depth + 1, inner, mut parts, mut cut)
+            }
+            start = .Some(next)
+            if mark == 2 { return }
+            if parts.len() >= MAX_PARTS {
+                cut = true
+                return
+            }
+        }
+        at = next
+    }
+    // The closing boundary is missing: the message was cut off on its way.
+    if start is .Some(s) && s < to {
+        let hs2: Vec<Header> = []
+        let body: u64 = read_headers(raw, s, to, mut hs2)
+        read_part(raw, hs2, body, to, index, depth + 1, inner, mut parts, mut cut)
+    }
+}
+
+/// 1 when `line` is the boundary, 2 when it is the closing one, else 0.
+priv fn boundary_at(line: [u8], boundary: [u8]) -> u64 {
+    let n: u64 = boundary.len()
+    if line.len() < n + 2 || line[0] != '-' || line[1] != '-' { return 0 }
+    if line[2..n + 2] != boundary { return 0 }
+    let rest: [u8] = line[n + 2..line.len()]
+    if rest.len() >= 2 && rest[0] == '-' && rest[1] == '-' { return 2 }
+    if blank(rest) { 1 } else { 0 }
+}
+
+/// The line break before a boundary belongs to the boundary.
+priv fn before_break(raw: [u8], from: u64, to: u64) -> u64 {
+    let end: u64 = to
+    if end > from && raw[end - 1] == '\n' { end -= 1 }
+    if end > from && raw[end - 1] == '\r' { end -= 1 }
+    end
+}
+
+/// The decoded bytes of a part.
+pub fn Part.bytes(p: Part, raw: [u8]) -> Vec<u8> { decode_body(raw[p.from..p.to], p.encoding, MAX_MESSAGE) }
+
+priv fn part_text(p: Part, raw: [u8], limit: u64) -> str {
+    let data: Vec<u8> = decode_body(raw[p.from..p.to], p.encoding, limit)
+    decode_charset(data, p.charset)
+}
+
+/// A name that is safe to use for a file: no folders, no control characters, no leading dot.
+pub fn safe_filename(name: str) -> str {
+    let line: str = clean_line(name)
+    let b: [u8] = line
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '/' || b[i] == '\\' { from = i + 1 }
+    }
+    while from < b.len() && (b[from] == '.' || b[from] == ' ') { from += 1 }
+    let out: str = ""
+    for c in line[from..].chars() {
+        if c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { out.push("_") } else { out.push_char(c) }
+    }
+    if out.len() <= MAX_FILENAME { return out }
+    // Keep the extension of a long name.
+    let dot: u64 = out.rfind(".") ?? out.len()
+    let ext: str = if out.len() - dot <= 12 { out[dot..].clone() } else { "" }
+    "${out[0..out.floor_char_boundary(MAX_FILENAME - ext.len())]}$ext"
+}
+
+/// The parts to read: one for each piece of the message, and the richest form where the sender gave
+/// alternatives. `html` chooses HTML over plain text.
+pub fn Message.body_parts(m: Message, html: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if m.parts.len() > 0 { pick_body(m, 0, html, mut out) }
+    out
+}
+
+priv fn pick_body(m: Message, at: u64, html: bool, mut out: Vec<u64>) {
+    let p: view Part = m.parts[at]
+    if p.attached { return }
+    if !p.kind.starts_with("multipart/") {
+        if p.kind == "text/plain" || p.kind == "text/html" { out.push(at) }
+        return
+    }
+    let children: Vec<u64> = [i for i in at + 1..m.parts.len() if m.parts[i].parent == at]
+    if p.kind == "multipart/alternative" {
+        let plain: Vec<u64> = []
+        let rich: Vec<u64> = []
+        for c in children {
+            let got: Vec<u64> = []
+            pick_body(m, c, html, mut got)
+            if got.len() == 0 { continue }
+            let is_html: bool = got.view_of().any({ i => m.parts[i].kind == "text/html" })
+            if is_html { rich = got } else { plain = got }
+        }
+        out.append_copy(if (html && rich.len() > 0) || plain.len() == 0 { rich } else { plain })
+        return
+    }
+    for c in children { pick_body(m, c, html, mut out) }
+}
+
+/// Files in the message, in order. Pictures that the HTML shows inline are included, and so is every
+/// other part that the text does not show.
+pub fn Message.attachments(m: Message, raw: [u8]) -> Vec<Attachment> {
+    let shown: Vec<u64> = m.body_parts(true)
+    shown.append_copy(m.body_parts(false))
+    let out: Vec<Attachment> = []
+    for i in 0..m.parts.len() {
+        let p: view Part = m.parts[i]
+        // A multipart without parts is broken. As a file, what it holds can still be seen.
+        if p.kind.starts_with("multipart/") && !p.attached && i + 1 < m.parts.len() && m.parts[i + 1].parent == i { continue }
+        if !p.attached && (shown.contains(i) || (shown.len() > 0 && other_form(m, p))) { continue }
+        out.push(Attachment {
+            part: i,
+            name: attachment_name(p, i),
+            kind: p.kind.clone(),
+            size: decoded_size(raw[p.from..p.to], p.encoding),
+        })
+    }
+    out
+}
+
+/// True for one more way to write the text, such as "text/x-amp-html". An invitation is more than that.
+priv fn other_form(m: Message, p: Part) -> bool {
+    m.parts[p.parent].kind == "multipart/alternative" && p.filename.len() == 0 && p.kind.starts_with("text/") && p.kind != "text/plain" && p.kind != "text/html" && p.kind != "text/calendar"
+}
+
+priv fn attachment_name(p: Part, index: u64) -> str {
+    if p.filename.len() > 0 { return p.filename.clone() }
+    if p.kind == "message/rfc822" { return "message-$index.eml" }
+    if p.kind == "text/calendar" { return "invite-$index.ics" }
+    let slash: u64 = p.kind.find("/") ?? 0
+    "attachment-$index.${safe_filename(p.kind[slash + 1..].clone())}"
+}
+
+priv fn decoded_size(data: [u8], enc: Encoding) -> u64 {
+    match enc {
+        .Plain => data.len(),
+        .QuotedPrintable => decode_quoted(data, false, MAX_MESSAGE).len(),
+        .Base64 => {
+            let n: u64 = 0
+            for b in data {
+                if base64_value(b) != NOT_BASE64 { n += 1 }
+            }
+            n * 3 / 4
+        }
+    }
+}

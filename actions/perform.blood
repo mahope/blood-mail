@@ -1,0 +1,244 @@
+namespace actions
+
+priv const MOST: u64 = 500
+priv const MOST_READ: u64 = 100
+
+/// Does the work. `accounts` are the ones the caller has access to, among those the call is about.
+fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    match call {
+        .ListAccounts => .Accounts { list: [a.clone() for a in s.accounts()? if accounts.contains(a.id)] },
+        .ListFolders => .Folders { list: [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)] },
+        .ListThreads { folder, before, limit } => {
+            let scope: store.Scope = if folder is .Some(f) { .Folder { id: f } } else { .Inboxes { accounts: accounts.clone() } }
+            .Threads { list: s.threads(scope, before, std.num.min(limit, MOST))? }
+        }
+        .Read { message } => .Mail { mail: read(mut s, message)? },
+        .ReadThread { thread, near } => {
+            let ids: Vec<i64> = s.thread(thread, near)?
+            let list: Vec<Mail> = []
+            for i in ids.len() - std.num.min(ids.len(), MOST_READ)..ids.len() { list.push(read(mut s, ids[i])?) }
+            .Thread { list, total: ids.len() }
+        }
+        .Search { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), true)?,
+        .SearchNewest { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), false)?,
+        .FindPeople { query, limit, .. } => .People { list: s.people(accounts, query, std.num.min(limit, MOST))? },
+        .MessageMarkdown { message } => {
+            let raw: Vec<u8> = s.raw(message)?
+            .Markdown { text: parsed(raw)?.markdown(raw) }
+        }
+        .ThreadMarkdown { thread } => {
+            let w: core.ThreadWriter = core.ThreadWriter.new()
+            for id in s.thread(thread)? {
+                let raw: Vec<u8> = s.raw(id)?
+                w.add(parsed(raw)?, raw)
+            }
+            .Markdown { text: w.finish() }
+        }
+        .GetAttachment { message, number } => {
+            let raw: Vec<u8> = s.raw(message)?
+            let m: core.Message = parsed(raw)?
+            let files: Vec<core.Attachment> = m.attachments(raw)
+            if number == 0 || number > files.len() { fail .NotFound { what: "attachment $number" } }
+            let f: core.Attachment = files[number - 1].clone()
+            .File { file: File { name: f.name.clone(), kind: f.kind.clone(), size: f.size }, bytes: m.parts[f.part].bytes(raw) }
+        }
+        .Mark { messages, seen, flagged } => mark(mut s, who, messages, seen, flagged, now)?,
+        .Archive { messages } => changed(mut s, who, "archive", messages, .Archive, now)?,
+        .Move { messages, folder } => changed(mut s, who, "move", messages, .Move { folder }, now)?,
+        .Label { messages, label, on } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, now)?,
+        .Undo => {
+            let messages: Vec<i64> = s.undo(undo)?
+            .Undone { messages, draft: s.draft_changed(undo)? }
+        }
+        .Import { account, address, files, seen } => bring_in(mut s, account, address, files, seen, now)?,
+        .ListDrafts => {
+            let list: Vec<store.Draft> = []
+            for d in s.drafts(.Some(accounts.clone()))? { list.push(shown_to(mut s, who, d)?) }
+            .Drafts { list }
+        }
+        .ReadDraft { draft } => .Draft { sheet: sheet_of(mut s, who, s.draft(draft)?)? },
+        .WriteDraft { draft: .Some(d), version, what } => {
+            // Text from one account may not leave through another, unless the owner wants it to.
+            if !who.owner && what.account is .Some(to) && s.draft(d)?.about is .Some(about) && s.message(about)?.account != to {
+                fail .Invalid { why: "an answer stays in the account of the message it is about" }
+            }
+            .Saved { saved: s.write_draft(d, version, what, who.actor(), store.GROWS, now)? }
+        }
+        .WriteDraft { draft: .None, what, .. } => .Saved { saved: s.new_draft(accounts[0], .New, .None, what, who.actor(), store.GROWS, now)? },
+        .Reply { message, all, body } => {
+            let m: core.Message = parsed(s.raw(message)?)?
+            let a: core.Answer = m.answer(if all { .All } else { .One }, address_of(mut s, accounts[0])?)
+            let what: store.Edit = store.Edit { to: .Some(a.to), cc: .Some(a.cc), subject: .Some(a.subject), body: .Some(body.clone()) }
+            .Saved { saved: s.new_draft(accounts[0], .Reply, .Some(message), what, who.actor(), "reply", now)? }
+        }
+        .Forward { message, to, body } => {
+            let m: core.Message = parsed(s.raw(message)?)?
+            let what: store.Edit = store.Edit { to: .Some(to.clone()), subject: .Some(m.answer(.Forward, "").subject), body: .Some(body.clone()) }
+            .Saved { saved: s.new_draft(accounts[0], .Forward, .Some(message), what, who.actor(), "forward", now)? }
+        }
+        .DeleteDraft { draft, version } => .Saved { saved: s.delete_draft(draft, version, who.actor(), "delete-draft", now)? },
+        .SendDraft { draft, version, tell } => {
+            let r: Result<store.Leaving, store.Error> = try send(mut s, who, s.draft(draft)?, version, now)
+            // Nobody is there to look at it once more.
+            if r is .Err(e) && tell { s.not_sendable(draft, if e is .Stale { CHANGED.clone() } else { e.text() }, now)? }
+            .Sending { leaving: r? }
+        }
+        .AddAccount { name, address, url, user, read_only } => .Account { account: s.add_server(name, address, store.Login { url: url.clone(), user: user.clone() }, read_only)? },
+        .RemoveAccount { account } => {
+            s.remove_account(account)?
+            .Account { account }
+        }
+        .SetReadOnly { account, on } => {
+            s.set_read_only(account, on)?
+            .Account { account }
+        }
+        .DismissNotice { notice } => {
+            s.dismiss(notice)?
+            .Account { account: accounts[0] }
+        }
+        .Sync { account } => {
+            let asked: Vec<i64> = [v.account for v in s.servers()? if accounts.contains(v.account)]
+            if account is .Some(a) && asked.len() == 0 { fail .NotFound { what: "a server for account $a" } }
+            for a in asked { s.ask(a)? }
+            .Asked { accounts: asked }
+        }
+        .Status => status(mut s, accounts)?,
+    }
+}
+
+priv const CHANGED: str = "it is not the same as you saw when you sent it. Read it before you send it again"
+
+priv fn address_of(mut s: store.Store, account: i64) -> str needs { std.sys.Fs } fails { store.Error } {
+    for a in s.accounts()? { if a.id == account { return a.address.clone() } }
+    ""
+}
+
+/// A draft can have been moved to an account that the caller sees, from one that it does not see. Then
+/// the message it is about is left out.
+priv fn shown_to(mut s: store.Store, who: Caller, draft: store.Draft) -> store.Draft needs { std.sys.Fs } fails { store.Error } {
+    let out: store.Draft = draft.clone()
+    if !who.owner && draft.about is .Some(about) && !who.sees(s.message(about)?.account) { out.about = .None }
+    out
+}
+
+priv fn sheet_of(mut s: store.Store, who: Caller, draft: store.Draft) -> Sheet needs { std.sys.Fs } fails { store.Error } {
+    let out: Sheet = Sheet { draft: shown_to(mut s, who, draft)?, from: address_of(mut s, draft.account)?, quoted: "", files: [] }
+    let .Some(about) = out.draft.about else { return out }
+    let raw: Vec<u8> = s.raw(about)?
+    let m: core.Message = parsed(raw)?
+    if draft.quote { out.quoted = m.quoted(raw, if draft.kind is .Forward { .Forward } else { .One }) }
+    if draft.kind is .Forward { out.files = files_of(m, raw) }
+    out
+}
+
+priv fn files_of(m: core.Message, raw: Vec<u8>) -> Vec<File> { [File { name: f.name.clone(), kind: f.kind.clone(), size: f.size } for f in m.attachments(raw)] }
+
+priv fn status(mut s: store.Store, accounts: Vec<i64>) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let list: Vec<Health> = []
+    let servers: Vec<store.Server> = s.servers()?
+    for a in s.accounts()? {
+        if !accounts.contains(a.id) { continue }
+        let h: Health = Health { account: a.id, name: a.name.clone(), url: "", user: "", read_only: false, busy: false, synced: 0, problem: "", messages: s.count_in(a.id)?, wanted: s.wanted_count(a.id)?, skipped: s.skipped_count(a.id)?, outbox: 0 }
+        for v in servers {
+            if v.account != a.id { continue }
+            h.url = v.url.clone()
+            h.user = v.user.clone()
+            h.read_only = v.read_only
+            h.busy = v.asked
+            h.synced = v.synced
+            h.problem = v.problem.clone()
+            // Without a server there is nobody to send a change to.
+            h.outbox = s.outbox_count(a.id)? + s.posts_count(a.id)?
+        }
+        list.push(h)
+    }
+    .Status { list, notices: [n.clone() for n in s.notices(MOST)? if accounts.contains(n.account)] }
+}
+
+/// The first words about a notice. Why comes after it.
+pub fn headline(n: store.Notice) -> str {
+    match n.action {
+        "archive" => "A message was not archived"
+        "move" => "A message was not moved"
+        "mark" => "A message was not marked"
+        "label" => "A message was not labelled"
+        "send-draft" => "A message was not sent, and is under Drafts"
+        "sent-partly" => "A message was sent, but not to everybody"
+        "sent-unknown" => "It is not known whether a message was sent. It is under Drafts again"
+        "undo" => "Something was not undone"
+        _ => "A change did not come through"
+    }
+}
+
+priv fn changed(mut s: store.Store, who: Caller, action: str, messages: Vec<i64>, what: store.Change, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    .Changed { undo: s.change(messages, what, who.actor(), action, now)? }
+}
+
+priv fn mark(mut s: store.Store, who: Caller, messages: Vec<i64>, seen: Option<bool>, flagged: Option<bool>, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    // One call is one change to undo, so it sets one thing.
+    match (seen, flagged) {
+        (.Some(on), .None) => changed(mut s, who, "mark", messages, .Seen { on }, now)?,
+        (.None, .Some(on)) => changed(mut s, who, "mark", messages, .Flagged { on }, now)?,
+        _ => fail .Invalid { why: "say either read or unread, or flagged or not" },
+    }
+}
+
+priv fn parsed(raw: Vec<u8>) -> core.Message fails { store.Error } {
+    let r: Result<core.Message, core.TooLarge> = try core.parse(raw)
+    match move r {
+        .Ok(m) => m,
+        .Err(_) => fail .Invalid { why: "the message is too large to read" },
+    }
+}
+
+priv fn read(mut s: store.Store, id: i64) -> Mail needs { std.sys.Fs } fails { store.Error } {
+    let raw: Vec<u8> = s.raw(id)?
+    let m: core.Message = parsed(raw)?
+    let to: str = ""
+    for a in m.to {
+        if to.len() > 0 { to.push(", ") }
+        to.push(a.text())
+    }
+    let body: core.Body = m.body(raw)
+    Mail {
+        row: s.message(id)?,
+        to,
+        text: body.text,
+        shapes: body.shapes,
+        files: files_of(m, raw),
+        folders: s.folders_of(id)?,
+        labels: s.labels(id)?,
+    }
+}
+
+priv fn search(mut s: store.Store, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let r: Result<core.Query, core.BadQuery> = try core.parse_query(query)
+    let .Ok(q) = move r else { fail .Invalid { why: "this search is not understood: $query" } }
+    let within: Vec<i64> = accounts.clone()
+    if q.account.len() > 0 {
+        let name: str = q.account.lower()
+        within = [a.id for a in s.accounts()? if accounts.contains(a.id) && (a.name.lower() == name || a.address.lower() == name)]
+        if within.len() == 0 { fail .NotFound { what: "account ${q.account}" } }
+    }
+    if !count { return .Messages { list: s.search_newest(q, within, before, limit)?, total: .None } }
+    let found: store.Found = s.search(q, within, before, limit)?
+    .Messages { list: found.rows.clone(), total: .Some(found.total) }
+}
+
+priv fn bring_in(mut s: store.Store, account: str, address: str, files: Vec<Vec<u8>>, seen: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let id: i64 = s.add_account(account, address)?
+    let added: u64 = 0
+    let known: u64 = 0
+    let too_large: u64 = 0
+    for f in s.folders(.Some(id))? {
+        if f.role != "inbox" { continue }
+        for a in s.add(f.id, files, seen, now)? {
+            match a {
+                .Fresh => { added += 1 }
+                .Known => { known += 1 }
+                .TooLarge => { too_large += 1 }
+            }
+        }
+    }
+    .Imported { account: id, added, known, too_large }
+}

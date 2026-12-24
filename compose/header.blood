@@ -1,0 +1,205 @@
+namespace compose
+
+// Header lines: folded between words, with names, subjects and file names encoded where they must be.
+
+/// Writes one header, broken between words so that a line stays short. Without words there is no header.
+priv fn put_header(mut out: std.text.Builder, name: str, words: Vec<str>) {
+    if words.len() == 0 { return }
+    out.push_str(name)
+    out.push_str(":")
+    let used: u64 = name.len() + 1
+    for w in words {
+        if used + 1 + w.len() > LINE {
+            out.push_str("\r\n")
+            used = 0
+        }
+        out.push_str(" ")
+        out.push_str(w)
+        used += 1 + w.len()
+    }
+    out.push_str("\r\n")
+}
+
+/// Words that can be written as they are: ASCII, nothing that reads as an encoded word, and none too long for a line.
+priv fn can_stand(s: str) -> bool {
+    if !std.text.is_ascii(s) || s.contains("=?") { return false }
+    let words: Vec<str> = s.split(" ")
+    words.view_of().all({ w => w.len() <= LINE - 2 })
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") { out.push(w.clone()) }
+    out
+}
+
+/// A subject, already one clean line.
+priv fn text_words(s: str) -> Vec<str> {
+    if s.len() == 0 { return [] }
+    if can_stand(s) { split_words(s) } else { encoded_words(s) }
+}
+
+/// A person's name: plain words, a quoted string, or encoded words.
+priv fn name_words(name: str) -> Vec<str> {
+    if name.len() == 0 { return [] }
+    let b: [u8] = name
+    let marks: [u8] = " !#$%&'*+-/=?^_`{|}~"
+    let plain: bool = b.all({ c => std.text.is_ascii_alnum(c) || marks.any({ x => x == c }) })
+    let written: str = if plain { name.clone() } else { "\"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+    if can_stand(written) { split_words(written) } else { encoded_words(name) }
+}
+
+/// The people of a To, Cc or From, with a comma after all but the last.
+priv fn address_words(list: Vec<core.Address>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let name: str = core.clean_line(list[i].name)
+        // Alone, something that looks like an encoded word would be decoded. Between < > it is not.
+        if name.len() == 0 && !list[i].addr.contains("=?") {
+            out.push(list[i].addr.clone())
+        } else {
+            for w in name_words(name) { out.push(w.clone()) }
+            out.push("<${list[i].addr}>")
+        }
+        if i + 1 < list.len() {
+            let n: u64 = out.len()
+            out[n - 1].push(",")
+        }
+    }
+    out
+}
+
+priv fn push_hex(mut out: std.text.Builder, c: u8) {
+    let digits: str = "0123456789ABCDEF"
+    let high: u64 = (c / 16).to_u64()
+    let low: u64 = (c % 16).to_u64()
+    out.push_str(digits[high..high + 1])
+    out.push_str(digits[low..low + 1])
+}
+
+/// Characters one byte takes in a "Q" word.
+priv fn q_size(c: u8) -> u64 {
+    let marks: [u8] = " !*+-/"
+    if std.text.is_ascii_alnum(c) || marks.any({ x => x == c }) { 1 } else { 3 }
+}
+
+/// RFC 2047 words in UTF-8, as "B" or "Q", whichever is shorter. A character is never in two of them.
+priv fn encoded_words(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let total: u64 = 0
+    for c in b { total += q_size(c) }
+    let q: bool = total <= (b.len() + 2) / 3 * 4
+    // "=?utf-8?B?" and "?=" take twelve characters.
+    let room: u64 = ENCODED_WORD - 12
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < b.len() {
+        let end: u64 = start
+        let used: u64 = 0
+        while end < b.len() {
+            let next: u64 = end + 1
+            while next < b.len() && (b[next] & 0xC0) == 0x80 { next += 1 }
+            let cost: u64 = if q {
+                let more: u64 = used
+                for i in end..next { more += q_size(b[i]) }
+                more
+            } else {
+                (next - start + 2) / 3 * 4
+            }
+            if cost > room { break }
+            used = cost
+            end = next
+        }
+        out.push(encoded_word(b[start..end], q))
+        start = end
+    }
+    out
+}
+
+priv fn encoded_word(data: [u8], q: bool) -> str {
+    if !q { return "=?utf-8?B?${std.enc.base64_str(data, .Standard)}?=" }
+    let out: std.text.Builder = std.text.Builder.new()
+    out.push_str("=?utf-8?Q?")
+    for c in data {
+        if c == ' ' {
+            out.push_byte('_')
+        } else if q_size(c) == 1 {
+            out.push_byte(c)
+        } else {
+            out.push_byte('=')
+            push_hex(mut out, c)
+        }
+    }
+    out.push_str("?=")
+    out.finish()
+}
+
+/// The words of Content-Disposition: `how` is "attachment" or "inline". A name that is not short ASCII is written twice: a simple one for
+/// old readers, and the whole one as RFC 2231 says, in pieces when it is long. Only the last step of a
+/// path is used.
+priv fn disposition(how: str, name: str) -> Vec<str> {
+    let safe: str = core.safe_filename(name)
+    if safe.len() == 0 { safe = "attachment" }
+    if std.text.is_ascii(safe) && safe.len() <= MAX_PLAIN_NAME { return ["$how;", "filename=\"$safe\""] }
+    let out: Vec<str> = ["$how;", "filename=\"${simple_name(safe)}\";"]
+    // Each character encoded on its own, so that a piece never ends inside one.
+    let coded: Vec<str> = []
+    let total: u64 = 0
+    for c in safe.chars() {
+        let one: str = ""
+        one.push_char(c)
+        let piece: str = percent(one)
+        total += piece.len()
+        coded.push(piece)
+    }
+    let whole: str = "filename*=UTF-8''"
+    if whole.len() + total < LINE - 1 {
+        for piece in coded { whole.push(piece) }
+        out.push(whole)
+        return out
+    }
+    let n: u64 = 0
+    let line: str = "filename*0*=UTF-8''"
+    let empty: bool = true
+    for piece in coded {
+        // A space goes before it and a ";" after it.
+        if !empty && line.len() + piece.len() + 2 > LINE {
+            line.push(";")
+            out.push(line.clone())
+            n += 1
+            line = "filename*$n*="
+        }
+        line.push(piece)
+        empty = false
+    }
+    out.push(line)
+    out
+}
+
+priv fn percent(s: str) -> str {
+    let marks: [u8] = "!#$&+-.^_`|~"
+    let out: std.text.Builder = std.text.Builder.new()
+    let b: [u8] = s
+    for c in b {
+        if std.text.is_ascii_alnum(c) || marks.any({ x => x == c }) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            push_hex(mut out, c)
+        }
+    }
+    out.finish()
+}
+
+/// ASCII, short, and with its extension.
+priv fn simple_name(name: str) -> str {
+    let out: str = ""
+    for c in name.chars() {
+        let u: u32 = c
+        if u < 128 { out.push_char(c) } else { out.push("_") }
+    }
+    if out.len() <= MAX_PLAIN_NAME { return out }
+    let dot: u64 = out.rfind(".") ?? out.len()
+    let ext: str = if out.len() - dot <= 12 { out[dot..out.len()].clone() } else { "" }
+    "${out[0..MAX_PLAIN_NAME - ext.len()]}$ext"
+}

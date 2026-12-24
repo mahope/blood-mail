@@ -1,0 +1,213 @@
+namespace core
+
+/// The body as lines. HTML is used when there is any, because it knows about links and lists.
+priv fn read_doc(m: Message, raw: [u8]) -> Doc {
+    let d: Doc = read_parts(m, raw, true)
+    if d.lines.len() == 0 { d = read_parts(m, raw, false) }
+    find_bullets(mut d)
+    find_history(mut d)
+    d
+}
+
+priv fn read_parts(m: Message, raw: [u8], html: bool) -> Doc {
+    let d: Doc = blank_doc()
+    let left: u64 = MAX_TEXT
+    for i in m.body_parts(html) {
+        if left == 0 { break }
+        let text: str = part_text(m.parts[i], raw, left)
+        left -= std.num.min(left, text.len())
+        append_doc(mut d, if m.parts[i].kind == "text/html" { from_html(text) } else { from_text(text, m.parts[i].flowed) })
+    }
+    d
+}
+
+/// The whole body as plain text, with quotes and signature. Text the sender hid is left out.
+pub fn Message.text(m: Message, raw: [u8]) -> str { write_text(read_doc(m, raw)) }
+
+/// The same text, with where its headings, tables and so on are.
+pub fn Message.body(m: Message, raw: [u8]) -> Body { write_body(read_doc(m, raw)) }
+
+priv fn push_people(mut out: std.text.Builder, label: str, people: Vec<Address>) {
+    if people.len() == 0 { return }
+    out.push_str("- **")
+    out.push_str(label)
+    out.push_str(":** ")
+    for i in 0..people.len() {
+        if i > 0 { out.push_str(", ") }
+        push_person(mut out, people[i])
+    }
+    out.push_byte('\n')
+}
+
+priv fn push_person(mut out: std.text.Builder, a: Address) {
+    push_escaped(mut out, a.name, false, false)
+    if a.addr.len() == 0 { return }
+    if a.name.len() > 0 { out.push_byte(' ') }
+    if plain_address(a.addr) {
+        out.push_byte('<')
+        out.push_str(a.addr)
+        out.push_byte('>')
+    } else {
+        push_escaped(mut out, a.addr, false, false)
+    }
+}
+
+/// An address that Markdown reads as a link when it is between "<" and ">".
+priv fn plain_address(addr: str) -> bool {
+    let b: [u8] = addr
+    let at: u64 = b.find_byte(0, b.len(), '@')
+    if at == 0 || at + 1 >= b.len() { return false }
+    b.all({ c => std.text.is_ascii_alnum(c) || c == '@' || c == '.' || c == '-' || c == '_' || c == '+' }) &&
+        b.find_byte(at + 1, b.len(), '@') == b.len() && std.text.is_ascii_alnum(b[at + 1]) && std.text.is_ascii_alnum(b[b.len() - 1])
+}
+
+priv fn title(m: Message) -> str { if m.subject.len() > 0 { m.subject.clone() } else { "(no subject)" } }
+
+/// A line of plain text, for headings.
+priv fn escaped(s: str) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    push_escaped(mut out, s, false, false)
+    out.finish()
+}
+
+priv fn push_files(mut out: std.text.Builder, m: Message, raw: [u8]) {
+    let files: Vec<Attachment> = m.attachments(raw)
+    if files.len() == 0 { return }
+    out.push_str("\n**Attachments**\n\n")
+    for f in files {
+        out.push_str("- ")
+        out.push_str(guard_start(escaped(f.name)))
+        out.push_str(" (")
+        push_escaped(mut out, f.kind, false, false)
+        out.push_str(", ")
+        out.push_str(size_text(f.size))
+        out.push_str(")\n")
+    }
+}
+
+/// "900 B", "12 KB" or "3.4 MB".
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return "$n B" }
+    if n < 999_500 { return "${(n + 500) / 1000} KB" }
+    let tenths: u64 = (n + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// One message as Markdown. Quoted history stays; signature, tracking pixels and hidden text go.
+pub fn Message.markdown(m: Message, raw: [u8]) -> str {
+    let d: Doc = read_doc(m, raw)
+    drop_signature(mut d)
+    let out: std.text.Builder = std.text.Builder.new()
+    out.push_str("# ")
+    out.push_str(guard_end(escaped(title(m))))
+    out.push_str("\n\n")
+    push_people(mut out, "From", m.from)
+    push_people(mut out, "To", m.to)
+    push_people(mut out, "Cc", m.cc)
+    if m.date is .Some(w) {
+        out.push_str("- **Date:** ")
+        out.push_str(w.text())
+        out.push_byte('\n')
+    }
+    if d.lines.len() > 0 && !out.view_of().ends_with(b"\n\n") { out.push_byte('\n') }
+    write_markdown(mut out, d, 1)
+    push_files(mut out, m, raw)
+    out.finish()
+}
+
+/// Builds the Markdown of a thread one message at a time, oldest first, so only one raw message is
+/// needed at once.
+pub struct ThreadWriter {
+    priv out: std.text.Builder
+    priv known: Known
+    /// Bytes of the earlier messages that may still be searched. When they are used up, copies are kept.
+    priv budget: u64
+    priv count: u64
+}
+
+pub fn ThreadWriter.new() -> ThreadWriter { ThreadWriter { out: std.text.Builder.new(), known: blank_known(), budget: SEARCH_BUDGET, count: 0 } }
+
+/// Adds the next message. Text that is already in the thread is not repeated.
+pub fn ThreadWriter.add(mut t: ThreadWriter, m: Message, raw: [u8]) {
+    let d: Doc = read_doc(m, raw)
+    let whole: Doc = d.clone()
+    drop_signature(mut d)
+    if t.count > 0 { drop_known(mut d, t.known, copy_sources(t.known, m, mut t.budget), answers_missing(t.known, m), mut t.budget) }
+    // The text is noted with its quotes: a quote from outside the thread is then written once.
+    note_words(mut t.known, m, whole)
+    t.count += 1
+    if t.count == 1 {
+        t.out.push_str("# ")
+        t.out.push_str(guard_end(escaped(title(m))))
+        t.out.push_byte('\n')
+    }
+    t.out.push_str("\n## ")
+    t.out.push_u64(t.count)
+    t.out.push_str(". ")
+    t.out.push_str(guard_end(escaped(if m.from.len() > 0 { m.from[0].label() } else { "(no sender)" })))
+    if m.date is .Some(w) {
+        t.out.push_str(", ")
+        t.out.push_str(w.text())
+    }
+    t.out.push_str("\n\n")
+    push_people(mut t.out, "From", m.from)
+    push_people(mut t.out, "To", m.to)
+    push_people(mut t.out, "Cc", m.cc)
+    if d.lines.len() > 0 && !t.out.view_of().ends_with(b"\n\n") { t.out.push_byte('\n') }
+    write_markdown(mut t.out, d, 2)
+    push_files(mut t.out, m, raw)
+}
+
+pub fn ThreadWriter.finish(move t: ThreadWriter) -> str {
+    let ThreadWriter { out, .. } = move t
+    out.finish()
+}
+
+/// A whole thread as Markdown, oldest message first.
+pub fn thread_markdown(messages: Vec<Message>, raws: Vec<Vec<u8>>) -> str {
+    let t: ThreadWriter = ThreadWriter.new()
+    for i in 0..messages.len() { t.add(messages[i], raws[i]) }
+    t.finish()
+}
+
+/// What the store keeps next to a message, so lists and search do not read it again.
+pub struct Digest {
+    /// The text without link targets, and the names of attached files.
+    pub search: str
+    /// The start of the sender's own text, on one line.
+    pub preview: str
+    pub files: u64
+}
+
+priv const PREVIEW: u64 = 160
+/// Text beyond this is not searched.
+priv const MAX_SEARCH: u64 = 262_144
+
+pub fn Message.digest(m: Message, raw: [u8]) -> Digest {
+    let d: Doc = read_doc(m, raw)
+    let all: std.text.Builder = std.text.Builder.new()
+    let own: str = ""
+    for l in d.lines {
+        if all.len() > MAX_SEARCH { break }
+        let text: str = line_text(l)
+        all.push_str(text)
+        all.push_byte('\n')
+        if !is_old(l) && own.len() < PREVIEW * 4 && !(l.kind is .Rule) {
+            if own.len() > 0 { own.push(" ") }
+            own.push(text)
+        }
+    }
+    let files: Vec<Attachment> = m.attachments(raw)
+    for f in files {
+        all.push_str(f.name)
+        all.push_byte('\n')
+    }
+    let line: str = clean_line(own)
+    let search: str = all.finish()
+    let end: u64 = search.floor_char_boundary(std.num.min(MAX_SEARCH, search.len()))
+    Digest {
+        search: compose(search[0..end].clone()),
+        preview: line[0..line.floor_char_boundary(std.num.min(PREVIEW, line.len()))].clone(),
+        files: files.len(),
+    }
+}

@@ -1,0 +1,210 @@
+namespace daemon
+
+/// A connection to the daemon, from another program of the same user.
+pub linear struct Client { priv fd: std.os.Fd, priv poll: std.sys.Poller, priv rx: std.bytes.Bytes, priv looked: u64, priv next: i64, priv version: u64, priv told: u64, priv gone: bool, priv stir: Option<i32>, priv rung: bool }
+
+priv const ME: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// How long a request can take. Putting a large mailbox in order can hold up the others for a moment.
+priv const PATIENCE: u64 = 120_000_000_000
+
+/// Where the socket of the daemon for this store is.
+pub fn socket_folder(store: str) -> str { "$store.run" }
+fn socket_path(store: str) -> str { "${socket_folder(store)}/socket" }
+
+fn lost() -> actions.Refusal { .Failed { why: "the connection to the daemon was lost. What was asked for may have been done" } }
+
+/// Connects to the daemon that has `store` open, or gives nothing when none runs.
+pub fn Client.connect(store: str) -> Option<Client> needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let .Some(line) = dial(store)? else { return .None }
+    greet(line)?
+}
+
+/// An open connection where nothing has been said, and what it takes to prove who we are.
+@derive(Copy)
+struct Line { fd: i32, secret: Option<Secret> }
+
+/// Opens the port that the daemon wrote down, or the socket, when it belongs to this user.
+fn dial(store: str) -> Option<Line> needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net } fails { actions.Refusal } {
+    let read: Result<Option<Secret>, actions.Refusal> = try read_secret(store)
+    // One from an earlier version, or from a daemon that was killed, stays until there is a new daemon.
+    if read is .Err(e) { fail .Failed { why: "${e.text()}. Close the daemon if it runs, and start it again. It makes a new file" } }
+    if read is .Ok(.Some(s)) {
+        let .Some(fd) = dial_port(s) else { return .None }
+        return .Some(Line { fd, secret: .Some(s) })
+    }
+    let r: Option<std.os.Fd> = try std.sys.Unix.connect(socket_path(store))
+    let .Some(fd) = move r else { return .None }
+    let user: Option<u32> = own_user()
+    if user is .None || !(user is .Some(u) && is_same_user(fd, u)) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Failed { why: "the socket beside the store belongs to another user" }
+    }
+    .Some(Line { fd: std.os.into_raw(move fd), secret: .None })
+}
+
+/// Agrees on the version. Gives nothing when the daemon ended meanwhile, or when it is not our daemon.
+fn greet(line: Line) -> Option<Client> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let fd: std.os.Fd = std.os.from_raw(line.fd)
+    let made: Option<std.sys.Poller> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, fd.borrow(), ME, std.sys.Interest.of(.Readable))?
+        p
+    }
+    let .Some(poll) = move made else {
+        std.sys.Net.close_quiet(move fd)
+        fail lost()
+    }
+    let c: Client = Client { fd: move fd, poll, rx: std.bytes.Bytes.new(), looked: 0, next: 1, version: 0, told: 0, gone: false, stir: .None, rung: false }
+    let hello: Result<bool, actions.Refusal> = try {
+        if line.secret is .Some(s) { c.prove(s)? }
+        c.send("{\"protocol\":$PROTOCOL}\n")?
+        let said: std.bytes.Bytes = c.line(std.sys.Clock.now() + PATIENCE)? ?? fail lost()
+        let v: Option<std.json.Value> = parsed(said)
+        v is .Some(x) && number(x, "protocol") == .Some(PROTOCOL)
+    }
+    if hello is .Ok(true) { return .Some(c) }
+    c.close()
+    if hello is .Err(_) { return .None }
+    fail .Failed { why: "the daemon is another version of this program. Stop it and start it again" }
+}
+
+/// Proves to each other that both have read the same file. Nothing else is sent before the daemon has
+/// done it: another user can have taken the port of one that is gone.
+priv fn Client.prove(mut c: Client, s: Secret) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let mine: Vec<u8> = random(NUMBER)?
+    c.send(HELLO)?
+    c.send(mine)?
+    let end: u64 = std.sys.Clock.now() + PROOF_NS
+    while c.rx.len() < 2 * NUMBER { if !c.more(end)? { fail lost() } }
+    let got: [u8] = c.rx.view_of()
+    let theirs: Vec<u8> = got[0..NUMBER].to_vec()
+    if !std.crypto.ct_eq(got[NUMBER..2 * NUMBER], proof(s, .Daemon, mine, theirs)) { fail lost() }
+    c.rx.consume(2 * NUMBER)
+    c.send(proof(s, .Client, mine, theirs))?
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { fd, poll, .. } = move c
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Whether the connection was lost during something that was asked for. Then nobody knows whether it was
+/// done.
+pub fn Client.is_lost(c: Client) -> bool { c.gone }
+
+/// Does one thing, exactly as [[actions.run]] would have done it here.
+pub fn Client.run(mut c: Client, call: actions.Call) -> actions.Output needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let id: i64 = c.next
+    c.next += 1
+    let line: str = request(id, call)
+    if line.len() > MAX_LINE { fail .Invalid { why: "that is too much at a time" } }
+    // Until the answer is here.
+    c.gone = true
+    c.send(line)?
+    let said: std.bytes.Bytes = c.answer()?
+    c.gone = false
+    read_reply(said, id, call.action())?
+}
+
+/// Asks to be told when something has changed. Gives the version now.
+pub fn Client.watch(mut c: Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let id: i64 = c.next
+    c.next += 1
+    c.send("{\"id\":$id,\"watch\":true}\n")?
+    let v: std.json.Value = parsed(c.answer()?) ?? fail lost()
+    let n: i64 = number(field(v, "ok") ?? fail lost(), "version") ?? fail lost()
+    c.version = n.to_u64()
+    c.told = c.version
+    c.version
+}
+
+/// The next version, or nothing when `deadline` passes first.
+pub fn Client.changed(mut c: Client, deadline: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let before: u64 = c.version
+    while c.version == before {
+        let .Some(line) = c.line(deadline)? else { return .None }
+        let _ = c.notice(line)
+    }
+    .Some(c.version)
+}
+
+/// Takes a line that tells about a version, and says whether it was one.
+fn Client.notice(mut c: Client, line: [u8]) -> bool {
+    let .Some(v) = parsed(line) else { return false }
+    if number(v, "id") is .Some(_) { return false }
+    let .Some(n) = number(v, "version") else { return false }
+    c.version = n.to_u64()
+    true
+}
+
+/// The next line that is an answer. News in between is remembered.
+priv fn Client.answer(mut c: Client) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let deadline: u64 = std.sys.Clock.now() + PATIENCE
+    while true {
+        let line: std.bytes.Bytes = c.line(deadline)? ?? fail .Failed { why: "the daemon does not answer. What was asked for may have been done" }
+        // Nearly every line is an answer, and those can be large, so only short ones are looked into.
+        if line.len() > 64 || !c.notice(line) { return line }
+    }
+    fail lost()
+}
+
+priv fn Client.send(mut c: Client, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let deadline: u64 = std.sys.Clock.now() + PATIENCE
+    let at: u64 = 0
+    while at < data.len() {
+        let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(c.fd, data[at..std.num.min(at + 262_144, data.len())], b"")
+        match r {
+            .Ok(n) => { at += n }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock || e.is_interrupted()) { fail lost() }
+                if !c.wait(true, deadline)? { fail lost() }
+            }
+        }
+    }
+}
+
+fn Client.next_line(mut c: Client) -> Option<std.bytes.Bytes> { daemon.next_line(mut c.rx, mut c.looked) }
+
+priv fn Client.line(mut c: Client, deadline: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    while true {
+        if c.next_line() is .Some(l) { return .Some(l) }
+        if !c.more(deadline)? { return .None }
+    }
+    .None
+}
+
+/// Reads what there is, or waits for it. False when the deadline passes first.
+fn Client.more(mut c: Client, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut c.rx, 262_144)
+    match r {
+        .Ok(n) => {
+            if n == 0 { fail lost() }
+            true
+        }
+        .Err(e) => {
+            if !(e.kind is .WouldBlock || e.is_interrupted()) { fail lost() }
+            c.wait(false, deadline)?
+        }
+    }
+}
+
+/// Waits until the socket can be used. False when the deadline passes first.
+priv fn Client.wait(mut c: Client, write: bool, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let r: Result<u64, std.sys.IoError> = try {
+        std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), ME, std.sys.Interest.of(if write { .Writable } else { .Readable }))?
+        std.sys.Poll.wait(mut c.poll, mut events, .Some(deadline - now))?
+    }
+    if r is .Err(e) && !e.is_interrupted() { fail lost() }
+    // It would wake every wait after this one too.
+    if c.stir is .Some(fd) && events.view_of().any({ e => e.token.raw == 2 }) {
+        drain(fd)
+        c.rung = true
+    }
+    true
+}

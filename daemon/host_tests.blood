@@ -1,0 +1,197 @@
+namespace daemon
+
+/// What a test sees of a program with a window.
+priv struct Seen { connected: u64, lost: u64, said: Vec<str>, accounts: i64 }
+
+/// The program: it asks for the accounts each time it is connected, and each time something is new.
+priv fn program_here(config: Config, leave: std.sync.Atomic<bool>, bell: Bell, seen: std.sync.Mutex<Seen>) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    attend(config, leave, { mut c => visit(mut c, leave, bell, seen) }, { why => note(seen, why) })
+}
+
+priv fn visit(mut c: Client, leave: std.sync.Atomic<bool>, bell: Bell, seen: std.sync.Mutex<Seen>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r: Result<(), actions.Refusal> = try {
+        let _ = c.watch()?
+        while !leave.load(.Acquire) {
+            let n: i64 = if c.run(.ListAccounts)? is .Accounts { list } { list.len().to_i64() } else { -1 }
+            seen.with({ mut s =>
+                s.accounts = n
+                if s.connected == s.lost { s.connected += 1 }
+            })
+            let _ = c.idle(bell, std.sys.Clock.now() + 60_000_000_000)?
+        }
+    }
+    if r is .Err(_) { seen.with({ mut s => s.lost += 1 }) }
+}
+
+priv fn wait_until(seen: std.sync.Mutex<Seen>, ready: Seen -> bool) -> bool needs { std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < end {
+        if seen.with({ mut s => ready(s) }) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn config_at(dir: str) -> Config {
+    let w: World = World { dir: dir.clone(), url: "" }
+    w.config()
+}
+
+priv fn note(seen: std.sync.Mutex<Seen>, why: str) { if why.len() > 0 { seen.with({ mut s => s.said.push(why.clone()) }) } }
+
+priv fn nothing_seen() -> std.sync.Mutex<Seen> { std.sync.Mutex.new<Seen>(Seen { connected: 0, lost: 0, said: [], accounts: -1 }) }
+
+priv fn leave_now(leave: std.sync.Atomic<bool>, bell: Bell) needs { std.sys.Net } {
+    leave.store(true, .Release)
+    bell.ring()
+}
+
+test "a program without a daemon runs one itself, and others use the store meanwhile" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let config: Config = config_at(dir)
+        config.transport = by
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let seen: std.sync.Mutex<Seen> = nothing_seen()
+        let bell: Bell = Bell.new() ?? Bell { near: 0, far: 0 }
+        let (up, told): (bool, bool) = (false, false)
+        let other: Result<bool, actions.Refusal> = .Ok(false)
+        let took: u64 = 0
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { program_here(config, leave, bell, seen) }
+            up = wait_until(seen, { s => s.accounts == 0 })
+            other = try {
+                let found: Option<Client> = Client.connect(config.store)?
+                let .Some(c) = move found else { fail actions.Refusal.Failed { why: "nobody answers" } }
+                let r: Result<actions.Output, actions.Refusal> = try c.run(.Import { account: "home", address: "", files: [letter(1)], seen: true })
+                c.close()
+                r is .Ok(_)
+            }
+            // The program is told about what someone else did.
+            told = wait_until(seen, { s => s.accounts == 1 })
+            let before: u64 = std.sys.Clock.now()
+            leave_now(leave, bell)
+            std.tasks.Task.join_ok(move t)
+            took = std.sys.Clock.now() - before
+        }
+        bell.close()
+        let all: Seen = std.sync.Mutex.into_inner(move seen)
+        assert up && told && all.lost == 0 && other is .Ok(true) && took < 10_000_000_000
+        // The store is free, everything is in it, and nobody seems to be there.
+        let s: store.Store = store.Store.open(config.store)?
+        let n: i64 = s.count() ?? 0
+        s.close()
+        assert n == 1 && dial(config.store)? is .None && !std.sys.Fs.exists(port_path(config.store))? && !std.sys.Fs.exists(socket_path(config.store))?
+    } }
+}
+
+test "what is left of a daemon that was killed does not keep the window waiting" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let config: Config = config_at(dir)
+        config.transport = .Loopback
+        // The port belongs to somebody now who takes connections and says nothing.
+        vault.private_folder(socket_folder(config.store))?
+        let (silent, _): (std.os.Fd, Secret) = open_port(config.store)?
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let seen: std.sync.Mutex<Seen> = nothing_seen()
+        let bell: Bell = Bell.new() ?? Bell { near: 0, far: 0 }
+        let took: u64 = 0
+        scope {
+            let before: u64 = std.sys.Clock.now()
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { program_here(config, leave, bell, seen) }
+            let _ = wait_until(seen, { s => s.accounts == 0 })
+            took = std.sys.Clock.now() - before
+            leave_now(leave, bell)
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sys.Net.close_quiet(move silent)
+        bell.close()
+        let all: Seen = std.sync.Mutex.into_inner(move seen)
+        assert all.connected == 1 && took < PROOF_NS
+    }
+}
+
+/// Another program that is the daemon.
+priv fn other_daemon(config: Config) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let own: std.sync.Mutex<Own> = std.sync.Mutex.new<Own>(Own { runs: true, up: false, why: "" })
+    host(config, own)
+    let _ = std.sync.Mutex.into_inner(move own)
+}
+
+/// Waits until a daemon can be connected to.
+priv fn wait_for_daemon(store: str) needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..2000 {
+        if (std.sys.Fs.exists(port_path(store)) ?? false) || (std.sys.Fs.exists(socket_path(store)) ?? false) { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn is_said_within(ms: i64, seen: std.sync.Mutex<Seen>) -> bool needs { std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    while std.sys.Clock.now() < end {
+        if seen.with({ mut x => x.said.len() > 0 }) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "a program goes on with a daemon of its own when the one it used ends" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let seen: std.sync.Mutex<Seen> = nothing_seen()
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let bell: Bell = Bell.new() ?? Bell { near: 0, far: 0 }
+        let (stop_far, stop): (i32, i32) = wire(by) ?? (0, 0)
+        let mine: Config = config_at(dir)
+        mine.transport = by
+        let first: Config = mine.clone()
+        first.stop = .Some(stop)
+        let (up, again): (bool, bool) = (false, false)
+        scope {
+            let d: std.tasks.Task<(), std.tasks.NoError> = fork { other_daemon(first) }
+            wait_for_daemon(mine.store)
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { program_here(mine, leave, bell, seen) }
+            up = wait_until(seen, { s => s.accounts == 0 })
+            poke(stop_far)
+            std.tasks.Task.join_ok(move d)
+            again = wait_until(seen, { s => s.lost == 1 && s.connected == 2 })
+            leave_now(leave, bell)
+            std.tasks.Task.join_ok(move t)
+        }
+        bell.close()
+        cut(stop_far)
+        cut(stop)
+        let all: Seen = std.sync.Mutex.into_inner(move seen)
+        assert up && again && all.said.len() == 0
+    } }
+}
+
+test "a store that another program holds is explained, and used as soon as it is free" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let config: Config = config_at(dir)
+        let s: store.Store = store.Store.open(config.store)?
+        let seen: std.sync.Mutex<Seen> = nothing_seen()
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let bell: Bell = Bell.new() ?? Bell { near: 0, far: 0 }
+        let (early, said, up): (bool, bool, bool) = (true, false, false)
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { program_here(config, leave, bell, seen) }
+            // A command that has it for a moment is nothing to talk about.
+            early = is_said_within(1000, seen)
+            said = wait_until(seen, { x => x.said.len() > 0 && x.said[0].contains("does not answer") && x.said[0].contains("mail.db") })
+            s.close()
+            up = wait_until(seen, { x => x.accounts == 0 })
+            leave_now(leave, bell)
+            std.tasks.Task.join_ok(move t)
+        }
+        bell.close()
+        let _ = std.sync.Mutex.into_inner(move seen)
+        assert !early && said && up
+    }
+}

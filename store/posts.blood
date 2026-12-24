@@ -1,0 +1,317 @@
+namespace store
+
+// Mail that is on its way out. The message is made once, when the owner sends the draft, and never again: what the
+// owner approved is what is sent. Each step is written here before it is taken, so that a program that dies knows
+// afterwards what it cannot know. Nothing goes back in line unless it is certain that it was not sent.
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// It can still be taken back. Nothing is on the server, unless `lost` is true.
+    Waiting
+    /// It is being put on the server as a draft.
+    Placing
+    /// It is there as a draft, and has been sent to nobody.
+    Placed
+    /// The server has been asked to send it, and has not answered.
+    Sending
+    /// The server said yes to sending it, so it is never sent again unless the server says that nobody got it. How it
+    /// went is not known yet.
+    Taken
+    /// The server says that it was not sent, and the copy there is taken away, so that it never can be. The server can
+    /// have read it just before, so it is asked again for a while.
+    Pulling
+    /// It was sent, and the copy is still among the drafts.
+    Moving
+    /// It was sent, but the server has no copy.
+    Filing
+    /// It is not to be sent, and the copy on the server is taken away.
+    Dropping
+}
+
+priv fn Stage.all() -> Vec<Stage> { [.Waiting, .Placing, .Placed, .Sending, .Taken, .Pulling, .Moving, .Filing, .Dropping] }
+
+priv fn Stage.name(s: Stage) -> str {
+    match s { .Waiting => "waiting", .Placing => "placing", .Placed => "placed", .Sending => "sending", .Taken => "taken", .Pulling => "pulling", .Moving => "moving", .Filing => "filing", .Dropping => "dropping" }
+}
+
+priv fn stage_of(name: str) -> Stage fails { Error } {
+    for s in Stage.all() { if s.name() == name { return s } }
+    fail .Database { why: "a message on its way cannot be read" }
+}
+
+/// A finished message, and who the server gets it for.
+pub struct Letter { pub key: str, pub sender: str, pub to: Vec<str>, pub raw: Vec<u8> }
+
+pub struct Post {
+    pub id: i64
+    pub stage: Stage
+    /// The Message-ID, which finds it on the server.
+    pub key: str
+    pub sender: str
+    pub to: Vec<str>
+    /// The id of the copy on the server, or empty.
+    pub remote: str
+    /// An earlier try to put it there can have worked.
+    pub lost: bool
+    /// How many times in a row this step has failed.
+    pub tries: u64
+    /// How many times the server has said that it was not sent.
+    pub asks: u64
+    /// How many times it has been done from the beginning, and was not sent.
+    pub rounds: u64
+}
+
+/// Where the copy of a message that was sent is.
+@derive(Copy, Eq)
+pub enum Copied { InSent, AmongDrafts, Nowhere }
+
+/// No message waits longer than this for anything. A time that is further away was written before the clock was set back.
+priv const LONGEST: i64 = 600
+
+/// A draft that is on its way. `undo` takes it back until `due`, and longer while the server is away.
+@derive(Copy, Eq)
+pub struct Leaving { pub draft: i64, pub undo: i64, pub due: i64 }
+
+/// What a server calls an address that mail can be sent from.
+@derive(Eq)
+pub struct Identity { pub remote: str, pub name: str, pub address: str }
+
+/// The addresses that the server lets this account send from. `sends` is false when it takes no mail to send.
+pub fn Store.set_identities(mut s: Store, account: i64, sends: bool, list: Vec<Identity>) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let _ = run(mut s, "UPDATE servers SET sends = ? WHERE account = ?", [flag(sends), num(account)])?
+        let _ = run(mut s, "DELETE FROM identities WHERE account = ?", [num(account)])?
+        for i in list { let _ = run(mut s, "INSERT INTO identities(account, remote, name, address) VALUES(?, ?, ?, ?)", [num(account), txt(i.remote), txt(i.name), txt(i.address)])? }
+    }
+    finish(mut s, r)?
+}
+
+/// The identity for the address of the account, or for every address at its domain.
+pub fn Store.identity(mut s: Store, account: i64) -> Option<Identity> needs { std.sys.Fs } fails { Error } {
+    let own: str = text(rows(mut s, "SELECT address FROM accounts WHERE id = ?", [num(account)])?, 0, 0).lower()
+    let r: bsqlite.RowSet = rows(mut s, "SELECT remote, name, address FROM identities WHERE account = ? ORDER BY id", [num(account)])?
+    let wide: Option<Identity> = .None
+    for i in 0..r.len() {
+        let one: Identity = Identity { remote: text(r, i, 0), name: text(r, i, 1), address: text(r, i, 2).lower() }
+        if one.address == own { return .Some(one) }
+        if wide is .None && one.address.starts_with("*@") && own.ends_with(one.address[1..]) { wide = .Some(one) }
+    }
+    wide
+}
+
+/// Says why nothing can be sent from an account, if that is so.
+pub fn Store.can_send(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT read_only, sends, state FROM servers WHERE account = ?", [num(account)])?
+    if r.len() == 0 { fail .Invalid { why: "this account has no server to send through" } }
+    if int(r, 0, 0) != 0 { fail .Invalid { why: "this account is read-only" } }
+    if text(r, 0, 2).len() == 0 { fail .Invalid { why: "this account has not been connected yet" } }
+    if int(r, 0, 1) == 0 { fail .Invalid { why: "the server of this account does not take mail to send" } }
+    if s.identity(account)? is .None { fail .Invalid { why: "the server does not let this account send from its own address" } }
+}
+
+/// Something that no other message has, for a Message-ID.
+pub fn Store.new_key(mut s: Store) -> str needs { std.sys.Fs } fails { Error } { text(rows(mut s, "SELECT lower(hex(randomblob(16)))", [])?, 0, 0) }
+
+/// Takes a draft away and puts the finished message in line. Both happen, or none of them. The message was made
+/// from the draft as it was at `version`.
+pub fn Store.send_draft(mut s: Store, draft: i64, version: i64, l: Letter, actor: str, action: str, now: i64, due: i64) -> Leaving needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Leaving, Error> = try {
+        let account: i64 = s.draft(draft)?.account
+        s.can_send(account)?
+        if l.to.len() == 0 { fail .Invalid { why: "say who it is for" } }
+        let gone: Saved = write_draft_in(mut s, draft, .Some(version), Edit {}, true, actor, action, now)?
+        let undo: i64 = gone.undo ?? fail .Database { why: "the draft cannot be sent" }
+        let _ = run(mut s, "INSERT INTO posts(account, draft, undo, stage, due, message_id, sender, recipients, raw, remote, lost, tries, asks, rests, rounds) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0, 0, 0, 0)",
+            [num(account), num(draft), num(undo), txt(Stage.Waiting.name()), num(due), txt(l.key), txt(l.sender), txt(std.text.join(l.to, "\n")), bsqlite.OwnedVal.blob(l.raw)])?
+        Leaving { draft, undo, due }
+    }
+    finish(mut s, r)?
+}
+
+/// The message to do something about now. One that keeps failing does not hold the others back, and one that has begun
+/// goes before one that waits. With `asking`, only one that the server is to be asked about.
+pub fn Store.next_post(mut s: Store, account: i64, now: i64, asking: bool = false) -> Option<Post> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, stage, message_id, sender, recipients, remote, lost, tries, asks, rounds FROM posts WHERE account = ? AND (due <= ? OR due > ?)${only(asking)} ORDER BY tries + rests, stage = 'waiting', id LIMIT 1", [num(account), num(now), num(now + LONGEST)])?
+    if r.len() == 0 { return .None }
+    .Some(Post {
+        id: int(r, 0, 0), stage: stage_of(text(r, 0, 1))?, key: text(r, 0, 2), sender: text(r, 0, 3),
+        to: [x.clone() for x in text(r, 0, 4).split("\n")], remote: text(r, 0, 5), lost: int(r, 0, 6) != 0, tries: int(r, 0, 7).to_u64(), asks: int(r, 0, 8).to_u64(), rounds: int(r, 0, 9).to_u64(),
+    })
+}
+
+priv fn only(asking: bool) -> str { if asking { " AND stage IN ('sending', 'taken')" } else { "" } }
+
+/// When the next message is due, if one waits.
+pub fn Store.next_due(mut s: Store, account: i64, now: i64, asking: bool = false) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let first: Option<i64> = .None
+    for due in ints(mut s, "SELECT due FROM posts WHERE account = ?${only(asking)}", [num(account)])? {
+        let at: i64 = if due > now + LONGEST { now } else { due }
+        if at < (first ?? at + 1) { first = .Some(at) }
+    }
+    first
+}
+
+/// Messages that somebody still counts on being sent.
+pub fn Store.posts_count(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT count(*) FROM posts WHERE account = ? AND draft <> 0", [num(account)])?[0]
+}
+
+/// Whether something is on its way at `now`, and does not wait for a later time. Nothing is sent from an account that is
+/// read-only.
+pub fn Store.is_posting(mut s: Store, account: i64, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT id FROM posts WHERE account = ? AND draft <> 0 AND (stage <> 'waiting' OR due <= ?) AND account IN (SELECT account FROM servers WHERE read_only = 0) LIMIT 1", [num(account), num(now)])?.len() > 0
+}
+
+/// Sends what waits without waiting any longer. The program is closing.
+pub fn Store.hurry_posts(mut s: Store, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let _ = each(mut s, "UPDATE posts SET due = $now WHERE id = ?", "SELECT id FROM posts WHERE stage = 'waiting' AND due > ?", [num(now)])?
+    ints(mut s, "SELECT id FROM posts WHERE draft <> 0 LIMIT 1", [])?.len() > 0
+}
+
+pub fn Store.post_raw(mut s: Store, id: i64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT raw FROM posts WHERE id = ?", [num(id)])?
+    if r.cell(0, 0) is .Some(v) && v.as_blob() is .Some(b) { return b.to_vec() }
+    fail .NotFound { what: "message $id on its way" }
+}
+
+/// Notes the next step before it is taken.
+pub fn Store.post_at(mut s: Store, id: i64, to: Stage) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try step(mut s, id, to)
+    finish(mut s, r)?
+}
+
+priv fn step(mut s: Store, id: i64, to: Stage) needs { std.sys.Fs } fails { Error } {
+    // It was being put on the server when the program ended, so it can be there.
+    if to is .Placing { let _ = each(mut s, "UPDATE posts SET lost = 1 WHERE id = ?", "SELECT id FROM posts WHERE id = ? AND stage = 'placing'", [num(id)])? }
+    let _ = run(mut s, "UPDATE posts SET stage = ? WHERE id = ?", [txt(to.name()), num(id)])?
+    // Something came of the step before.
+    if to is .Taken | .Pulling { let _ = run(mut s, "UPDATE posts SET due = 0, tries = 0, rests = 0, asks = 0 WHERE id = ?", [num(id)])? }
+    // The server has said that it did not send it, so it can be taken back again.
+    if to is .Placed { for u in ints(mut s, "SELECT undo FROM posts WHERE id = ? AND draft <> 0", [num(id)])? { let _ = run(mut s, "UPDATE undos SET done = 0 WHERE id = ?", [num(u)])? } }
+    if !(to is .Sending) { return }
+    // From here on it cannot be taken back, so `undo` finds the change before this one.
+    for u in ints(mut s, "SELECT undo FROM posts WHERE id = ?", [num(id)])? { let _ = run(mut s, "UPDATE undos SET done = 1 WHERE id = ?", [num(u)])? }
+}
+
+/// The step is taken again at `due`. It failed, or the server was `asked` and says that the message was not sent.
+pub fn Store.post_later(mut s: Store, id: i64, due: i64, asked: bool) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, if asked { "UPDATE posts SET due = ?, asks = asks + 1 WHERE id = ?" } else { "UPDATE posts SET due = ?, tries = tries + 1 WHERE id = ?" }, [num(due), num(id)])?
+}
+
+/// The server had no time for this one, which says nothing about the message. The others go first, because they can be
+/// smaller.
+pub fn Store.post_rests(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } { let _ = run(mut s, "UPDATE posts SET rests = rests + 1 WHERE id = ?", [num(id)])? }
+
+/// The owner asks for it now, so what waits for a better time does not. What is due before `soon` can still be taken back.
+pub fn Store.wake_posts(mut s: Store, account: i64, now: i64, soon: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE posts SET due = ? WHERE account = ? AND stage = 'waiting' AND due > ?", [num(now), num(account), num(soon)])?
+}
+
+/// It is on the server as a draft, with this id.
+pub fn Store.post_placed(mut s: Store, id: i64, remote: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE posts SET stage = 'placed', remote = ?, lost = 0, tries = 0, rests = 0 WHERE id = ?", [txt(remote), num(id)])?
+}
+
+/// It waits again, because it could not be put on the server. With `lost`, it can be there all the same.
+pub fn Store.post_waits(mut s: Store, id: i64, lost: bool) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, if lost { "UPDATE posts SET stage = 'waiting', remote = '', lost = 1 WHERE id = ?" } else { "UPDATE posts SET stage = 'waiting', remote = '' WHERE id = ?" }, [num(id)])?
+}
+
+/// Nobody got it, and there is no copy on the server that anybody could get it from. It is sent from the beginning
+/// at `due`. Until then it can be taken back. With `failed`, that counts as a round.
+pub fn Store.post_again(mut s: Store, id: i64, due: i64, failed: bool) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let _ = run(mut s, "UPDATE posts SET stage = 'waiting', due = ?, remote = '', lost = 0, tries = 0, rests = 0, asks = 0, rounds = rounds + ? WHERE id = ?", [num(due), num(if failed { 1 } else { 0 }), num(id)])?
+        for u in ints(mut s, "SELECT undo FROM posts WHERE id = ?", [num(id)])? { let _ = run(mut s, "UPDATE undos SET done = 0 WHERE id = ?", [num(u)])? }
+    }
+    finish(mut s, r)?
+}
+
+/// It was sent. The draft is not needed any more. With `why`, the owner is told that somebody did not get it.
+pub fn Store.post_sent(mut s: Store, id: i64, copy: Copied, why: str = "", now: i64 = 0) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        if why.len() > 0 { for u in ints(mut s, "SELECT undo FROM posts WHERE id = ?", [num(id)])? { notice(mut s, ints(mut s, "SELECT account FROM posts WHERE id = ?", [num(id)])?[0], 0, u, why, now, SENT_PARTLY)? } }
+        for d in ints(mut s, "SELECT draft FROM posts WHERE id = ? AND draft <> 0", [num(id)])? { drop_draft(mut s, d)? }
+        let _ = run(mut s, match copy {
+            .InSent => "DELETE FROM posts WHERE id = ?",
+            .AmongDrafts => "UPDATE posts SET stage = 'moving', draft = 0, undo = 0, due = 0, tries = 0, rests = 0 WHERE id = ?",
+            .Nowhere => "UPDATE posts SET stage = 'filing', draft = 0, undo = 0, due = 0, tries = 0, rests = 0, remote = '', lost = 0 WHERE id = ?",
+        }, [num(id)])?
+    }
+    finish(mut s, r)?
+}
+
+/// Everything about it is done.
+pub fn Store.post_over(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } { let _ = run(mut s, "DELETE FROM posts WHERE id = ?", [num(id)])? }
+
+/// What a notice is about, when it is not about a change that did not come through.
+priv const SENT_PARTLY: str = "sent-partly"
+priv const SENT_UNKNOWN: str = "sent-unknown"
+
+/// It is not sent, and will not be by itself. The draft is there again, and the owner is told why.
+pub fn Store.post_refused(mut s: Store, id: i64, why: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try as_draft(mut s, id, why, now, "")
+    finish(mut s, r)?
+}
+
+/// Nobody can say whether it was sent. The draft is there again, and what is on the server is left alone.
+pub fn Store.post_unknown(mut s: Store, id: i64, why: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let _ = run(mut s, "UPDATE posts SET remote = '', lost = 0 WHERE id = ?", [num(id)])?
+        as_draft(mut s, id, why, now, SENT_UNKNOWN)?
+    }
+    finish(mut s, r)?
+}
+
+priv fn as_draft(mut s: Store, id: i64, why: str, now: i64, about: str) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT account, undo, draft FROM posts WHERE id = ?", [num(id)])?
+    if r.len() > 0 && int(r, 0, 2) != 0 {
+        notice(mut s, int(r, 0, 0), 0, int(r, 0, 1), why, now, about)?
+        undo_draft(mut s, int(r, 0, 1))?
+        let _ = run(mut s, "UPDATE undos SET done = 1 WHERE id = ?", [num(int(r, 0, 1))])?
+    }
+    drop_post(mut s, id)?
+}
+
+/// Makes everything that is not sent from an account a draft again. Nothing more will be done with it there. With a copy
+/// that was to be taken away on the server, `left` is why nobody can be sure.
+pub fn Store.posts_back(mut s: Store, account: i64, why: str, left: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    // It was being put there when that stopped.
+    let _ = each(mut s, "UPDATE posts SET lost = 1 WHERE id = ?", "SELECT id FROM posts WHERE account = ? AND stage = 'placing'", [num(account)])?
+    for id in ints(mut s, "SELECT id FROM posts WHERE account = ? AND draft <> 0 AND stage IN ('waiting', 'placing', 'placed')", [num(account)])? { s.post_refused(id, why, now)? }
+    for id in ints(mut s, "SELECT id FROM posts WHERE account = ? AND draft <> 0 AND stage = 'pulling'", [num(account)])? { s.post_unknown(id, left, now)? }
+}
+
+/// The owner sent a draft and did not wait to hear that it could not be sent.
+pub fn Store.not_sendable(mut s: Store, draft: i64, why: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    let account: i64 = s.draft(draft)?.account
+    notice(mut s, account, 0, 0, why, now, "send-draft")?
+}
+
+/// A copy that can be on the server is taken away there first.
+priv fn drop_post(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    if each(mut s, "UPDATE posts SET stage = 'dropping', draft = 0, undo = 0, due = 0, tries = 0, rests = 0 WHERE id = ?", "SELECT id FROM posts WHERE id = ? AND (lost <> 0 OR remote <> '')", [num(id)])? == 0 { let _ = run(mut s, "DELETE FROM posts WHERE id = ?", [num(id)])? }
+}
+
+/// What the server calls the folder with this role.
+pub fn Store.folder_with(mut s: Store, account: i64, role: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT l.remote FROM folders f JOIN folder_links l ON l.folder = f.id WHERE f.account = ? AND f.role = ? LIMIT 1", [num(account), txt(role)])?
+    if r.len() == 0 { .None } else { .Some(text(r, 0, 0)) }
+}
+
+/// Takes a message out of the line when the change that sent it is undone.
+priv fn take_back(mut s: Store, undo: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, stage FROM posts WHERE undo = ?", [num(undo)])?
+    if r.len() == 0 { return }
+    match stage_of(text(r, 0, 1))? {
+        .Waiting | .Placed => drop_post(mut s, int(r, 0, 0))?,
+        _ => fail .Invalid { why: "it is being sent, so it cannot be taken back" },
+    }
+}

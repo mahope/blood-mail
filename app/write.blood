@@ -1,0 +1,748 @@
+namespace app
+
+// Writing a mail. What is written is a draft in the store, saved while the owner writes, so there is nothing to
+// lose and no button for it. The text here is the owner's: an answer from the store never replaces what was not saved.
+
+/// The draft in the window.
+struct Sheet {
+    /// Which one it is here, also before the store has given it a number.
+    key: u64 = 0
+    /// Its number and version in the store, or 0.
+    draft: i64 = 0
+    version: i64 = 0
+    account: i64 = 0
+    kind: store.DraftKind = .New
+    about: Option<i64> = .None
+    to: str = ""
+    cc: str = ""
+    bcc: str = ""
+    subject: str = ""
+    body: editor.Editor
+    /// The message it answers or passes on goes under the text.
+    quote: bool = false
+    quoted: Vec<Block> = []
+    /// There is more of it than is shown.
+    cut: bool = false
+    files: Vec<str> = []
+    /// The quoted text is shown.
+    unfolded: bool = false
+    /// The fields for copies are shown.
+    copies: bool = false
+    /// Counts what the owner changed, and how much of that the store has.
+    rev: u64 = 0
+    kept: u64 = 0
+    /// How far the text was when it was counted in `rev`. A paste changes it without a word from the owner.
+    body_rev: u64 = 0
+    /// The store is making the answer. Until then the fields are empty, but the owner can write.
+    starting: bool = false
+    /// Nothing has been written in this answer. It goes away when it is closed.
+    untouched: bool = false
+    /// Why the store would not take it, or empty.
+    trouble: str = ""
+    /// It is offered again after a while.
+    timed: bool = false
+    /// It is closed because it is being sent.
+    sending: bool = false
+    /// Where the owner wrote last.
+    spot: Spot = .To
+}
+
+/// The places of a sheet that can have the cursor.
+@derive(Copy, Eq, Show)
+enum Spot { To, Cc, Bcc, Subject, Text }
+
+@derive(Copy, Eq, Show)
+enum Field { To, Cc, Bcc, Subject }
+
+const WRITING_PT: f32 = 15.0
+const WRITING_LINE: f32 = 23.0
+/// Saves this long after the last letter, or after so many changes without a pause.
+priv const PAUSE_MS: i64 = 900
+priv const MOST_UNSAVED: u64 = 120
+/// The most that is kept of what is typed before the sheet is there.
+const MOST_EARLY: u64 = 1000
+/// What the store would not take is offered again this long after.
+const RETRY_MS: i64 = 5000
+
+fn Sheet.blank() -> Sheet {
+    let body: editor.Editor = editor.Editor.new(ui.Font.sized(WRITING_PT, READING), WRITING_LINE)
+    body.limit = store.MAX_BODY
+    Sheet { body }
+}
+
+/// The text has changed, and that is not counted yet.
+fn Sheet.is_behind(x: Sheet) -> bool { x.body.rev != x.body_rev }
+
+fn Sheet.is_saved(x: Sheet) -> bool { x.rev == x.kept && !x.is_behind() }
+
+/// Counts a change of anything.
+priv fn Sheet.count(mut x: Sheet) {
+    x.rev += 1
+    x.body_rev = x.body.rev
+    x.untouched = false
+}
+
+fn Sheet.is_empty(x: Sheet) -> bool { x.to.trim().len() + x.cc.trim().len() + x.bcc.trim().len() + x.subject.trim().len() + x.body.value().trim().len() == 0 }
+
+priv fn given(t: str) -> Option<str> { if t.len() == 0 { .None } else { .Some(t.clone()) } }
+
+/// Everything the owner can change. What is still empty in an answer that is being made is left to the store.
+priv fn Sheet.edit(x: Sheet) -> store.Edit {
+    if x.starting {
+        return store.Edit { account: .Some(x.account), to: given(x.to), cc: given(x.cc), bcc: given(x.bcc), subject: given(x.subject), body: given(x.body.value()), quote: .None }
+    }
+    store.Edit { account: .Some(x.account), to: .Some(x.to.clone()), cc: .Some(x.cc.clone()), bcc: .Some(x.bcc.clone()), subject: .Some(x.subject.clone()), body: .Some(x.body.value()), quote: .Some(x.quote) }
+}
+
+/// How wide the text is, and the room there is for it under the fields.
+fn State.fit_sheet(mut s: State) {
+    if !s.writing { return }
+    let wide: f32 = std.num.min(680.0, shape_of(s.w).sheet - 44.0 - 36.0)
+    let above: f32 = FRAME + BAR + FIELD * (if s.sheet.copies { 4.0 } else { 2.0 }) + 34.0
+    let below: f32 = 56.0 + (if s.sheet.files.len() > 0 { 40.0 } else { 0.0 })
+    let room: f32 = s.h - above - below - s.wrong_height()
+    if s.sheet.unfolded { room = room * 0.45 }
+    let rows: u64 = if room > WRITING_LINE * 3.0 { (room / WRITING_LINE).to_u64() } else { 3 }
+    s.sheet.body.fit(wide, rows, rows)
+}
+
+/// The account a new mail is sent from: the one whose folder is open, or the first.
+priv fn State.home(s: State) -> i64 {
+    if s.place is .Folder { id } && s.folder(id) is .Some(f) { return f.account }
+    if s.accounts.len() > 0 { s.accounts[0].id } else { 0 }
+}
+
+fn spot_id(s: State, at: Spot) -> ui.Id {
+    let whole: ui.Id = sheet_id(s)
+    match at {
+        .To => whole.child("to").child("in").child("field"),
+        .Cc => whole.child("cc").child("in").child("field"),
+        .Bcc => whole.child("bcc").child("in").child("field"),
+        .Subject => whole.child("subject").child("in").child("field"),
+        .Text => whole.child("text").child("body"),
+    }
+}
+
+/// Puts the cursor there when the next picture has been drawn.
+fn State.aim_at(mut s: State, at: Spot) { s.aim = .Some(spot_id(s, at)) }
+
+/// A sheet with a key of its own, in the place of the one that is open.
+priv fn State.new_sheet(mut s: State, account: i64, at: Spot) {
+    s.close_sheet()
+    s.drafted += 1
+    s.stop_naming()
+    s.sheet = Sheet.blank()
+    s.sheet.key = s.drafted
+    s.sheet.account = account
+    s.sheet.spot = at
+    s.writing = true
+    s.fresh = true
+    s.fit_sheet()
+    s.aim_at(at)
+}
+
+/// Whether the letters are for a sheet that cannot have them yet.
+fn State.is_opening(s: State) -> bool { s.opening != 0 || (s.writing && s.fresh) }
+
+/// The sheet can have the cursor now. What was typed before that goes where it was meant to. True when there was any.
+fn State.land(mut s: State) -> bool {
+    let text: str = s.early.clone()
+    s.early = ""
+    s.fresh = false
+    if text.len() == 0 { return false }
+    match s.sheet.spot {
+        .To => s.sheet.to = "${s.sheet.to}$text"
+        .Cc => s.sheet.cc = "${s.sheet.cc}$text"
+        .Bcc => s.sheet.bcc = "${s.sheet.bcc}$text"
+        .Subject => s.sheet.subject = "${s.sheet.subject}$text"
+        .Text => s.sheet.body.take(editor.Input { act: .Type { text }, left: s.sheet.body.left, above: s.sheet.body.above })
+    }
+    s.sheet.count()
+    true
+}
+
+fn State.write_new(mut s: State) {
+    let from: i64 = s.home()
+    if from == 0 { return s.say("There is no account to write from yet") }
+    s.new_sheet(from, .To)
+    s.early = ""
+}
+
+/// Opens an answer at once. The store fills in the rest, and what is written meanwhile stays.
+fn State.write_answer(mut s: State, message: i64, account: i64, how: core.AnswerKind) {
+    s.new_sheet(account, if how is .Forward { .To } else { .Text })
+    s.early = ""
+    s.sheet.kind = if how is .Forward { .Forward } else { .Reply }
+    s.sheet.about = .Some(message)
+    s.sheet.starting = true
+    s.sheet.untouched = true
+    s.todo.push(.Answer { key: s.sheet.key, message, how })
+}
+
+/// Opens a draft that the store has.
+fn State.open_draft(mut s: State, draft: i64) {
+    // It is here still, with words that the store does not have.
+    for i in 0..s.closing.len() {
+        if s.closing[i].draft != draft { continue }
+        if s.closing[i].sending { return s.say("This is being sent") }
+        return s.reopen(i)
+    }
+    // Of several that are asked for quickly, the last one opens.
+    s.todo = [d.clone() for d in s.todo if !(d is .Write)]
+    s.drafted += 1
+    s.opening = s.drafted
+    if s.writing && s.fresh { let _ = s.land() }
+    s.early = ""
+    s.todo.push(.Write { key: s.opening, draft })
+}
+
+/// What the store has besides what the owner writes.
+priv fn Sheet.fill(mut x: Sheet, from: actions.Sheet) {
+    let d: store.Draft = from.draft
+    x.draft = d.id
+    x.version = d.version
+    x.kind = d.kind
+    x.about = d.about
+    x.quote = d.quote
+    let links: Vec<Link> = []
+    let (blocks, cut) = blocks_of(from.quoted, [], mut links)
+    x.quoted = blocks
+    x.cut = cut
+    x.files = ["${short_file(f.name, 120)}, ${core.size_text(f.size)}" for f in from.files]
+}
+
+priv fn Sheet.fill_fields(mut x: Sheet, d: store.Draft) {
+    x.account = d.account
+    x.to = d.to.clone()
+    x.cc = d.cc.clone()
+    x.bcc = d.bcc.clone()
+    x.subject = d.subject.clone()
+    // Somebody who gets a copy is never out of sight.
+    x.copies = x.copies || d.cc.len() + d.bcc.len() > 0
+}
+
+/// Shows the draft that was asked for.
+fn State.show_draft(mut s: State, from: actions.Sheet) {
+    let key: u64 = s.opening
+    let d: store.Draft = from.draft
+    s.new_sheet(d.account, if d.to.len() == 0 { .To } else { .Text })
+    s.sheet.key = key
+    s.sheet.fill(from)
+    s.sheet.fill_fields(d)
+    s.sheet.body.set(d.body)
+    s.sheet.body_rev = s.sheet.body.rev
+    s.fit_sheet()
+    s.aim_at(s.sheet.spot)
+}
+
+/// Somebody else wrote in the draft that is open. What the owner has not saved yet is never replaced.
+fn State.show_change(mut s: State, key: u64, from: actions.Sheet) {
+    if !s.writing || s.sheet.key != key || !s.sheet.is_saved() || s.sheet.body.mark_len > 0 || from.draft.version <= s.sheet.version { return }
+    s.stop_naming()
+    s.sheet.fill(from)
+    s.sheet.fill_fields(from.draft)
+    s.sheet.body.replace(from.draft.body)
+    s.sheet.body_rev = s.sheet.body.rev
+    // Now there is something in it that nobody has asked to throw away.
+    s.sheet.untouched = false
+    s.fit_sheet()
+}
+
+/// The store has made the answer. What the owner wrote before that stays.
+fn State.started_as(mut s: State, key: u64, from: actions.Sheet) {
+    let d: store.Draft = from.draft
+    if s.sheet.key == key { s.sheet.start(from) }
+    for x in mut s.closing { if x.key == key { x.start(from) } }
+    for i in 0..s.todo.len() {
+        match s.todo[i].clone() {
+            .Keep { key: k, rev, what, again, .. } => if k == key { s.todo[i] = .Keep { key, draft: d.id, version: d.version, rev, what, kind: d.kind, about: d.about, again } },
+            .Drop { key: k, quiet, .. } => if k == key { s.todo[i] = .Drop { key, draft: d.id, version: d.version, quiet } },
+            .Send { key: k, late, .. } => if k == key { s.todo[i] = .Send { key, draft: d.id, version: d.version, late } },
+            _ => {}
+        }
+    }
+    if s.sheet.key == key && s.writing { s.fit_sheet() }
+    if s.awaits_send(key) { for x in s.closing { if x.key == key { s.say_sending(x) } } }
+}
+
+priv fn Sheet.start(mut x: Sheet, from: actions.Sheet) {
+    let mine: Sheet = x.clone()
+    x.fill(from)
+    x.fill_fields(from.draft)
+    x.starting = false
+    x.account = mine.account
+    if mine.to.len() > 0 { x.to = mine.to.clone() }
+    if mine.cc.len() > 0 { x.cc = mine.cc.clone() }
+    if mine.bcc.len() > 0 { x.bcc = mine.bcc.clone() }
+    if mine.subject.len() > 0 { x.subject = mine.subject.clone() }
+}
+
+/// The answer could not be made. What was written in it goes on as a new message.
+fn State.not_started(mut s: State, key: u64) {
+    s.todo = [d.clone() for d in s.todo if !(d is .Drop { key: k, quiet: true, .. } && k == key)]
+    s.stands_alone(key)
+    if s.sheet.key == key && s.sheet.untouched && s.writing { s.writing = false }
+}
+
+/// It is not about another message any more, also where it waits to be saved.
+priv fn State.stands_alone(mut s: State, key: u64) {
+    if s.sheet.key == key { s.sheet.stand_alone() }
+    for x in mut s.closing { if x.key == key { x.stand_alone() } }
+    for i in 0..s.todo.len() {
+        if s.todo[i].clone() is .Keep { key: k, draft, version, rev, what, again, .. } && k == key { s.todo[i] = .Keep { key, draft, version, rev, what, kind: .New, about: .None, again } }
+    }
+}
+
+priv fn Sheet.stand_alone(mut x: Sheet) {
+    x.starting = false
+    x.kind = .New
+    x.about = .None
+    x.quoted = []
+    x.files = []
+    x.cut = false
+}
+
+/// The owner changed something. It is saved after a pause.
+fn State.wrote(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.sheet.count()
+    if s.sheet.rev >= s.sheet.kept + MOST_UNSAVED && !s.saving() { s.save() } else { cmds.after(std.time.millis(PAUSE_MS), .Save { rev: s.sheet.rev }) }
+}
+
+/// Whether this draft is on its way to the store.
+fn State.saving(s: State) -> bool {
+    let key: u64 = s.sheet.key
+    s.todo.view_of().any({ d => d is .Keep { key: k, .. } && k == key }) || (s.doing is .Some(.Keep { key: k, .. }) && k == key)
+}
+
+/// There is nothing in it, and the store does not have it and is not about to.
+priv fn State.is_nothing(s: State) -> bool { s.sheet.draft == 0 && !s.sheet.starting && s.sheet.is_empty() && !s.saving() }
+
+/// Asks the store to save what is written.
+fn State.save(mut s: State) {
+    if s.sheet.is_behind() { s.sheet.count() }
+    if s.sheet.rev == s.sheet.kept || s.is_nothing() { return }
+    s.keep(s.sheet)
+}
+
+/// Only the newest of several that wait is asked for, but one whose answer was lost comes first.
+priv fn State.keep(mut s: State, x: Sheet) {
+    let key: u64 = x.key
+    s.todo = [d.clone() for d in s.todo if !(d is .Keep { key: k, again: false, .. } && k == key)]
+    s.todo.push(.Keep { key, draft: x.draft, version: x.version, rev: x.rev, what: x.edit(), kind: x.kind, about: x.about, again: false })
+}
+
+/// Stops writing. The draft is in the store, or on its way there, and until it is, it is kept here.
+fn State.close_sheet(mut s: State) {
+    s.opening = 0
+    s.stop_naming()
+    if !s.writing { return }
+    if s.fresh { let _ = s.land() }
+    if s.sheet.is_behind() { s.sheet.count() }
+    s.writing = false
+    s.aim = .None
+    if s.sheet.untouched {
+        if s.sheet.starting || s.sheet.draft != 0 { s.todo.push(.Drop { key: s.sheet.key, draft: s.sheet.draft, version: s.sheet.version, quiet: true }) }
+        return
+    }
+    s.sheet.trouble = ""
+    s.save()
+    if s.sheet.is_saved() || s.is_nothing() { return }
+    s.closing.push(s.sheet.clone())
+}
+
+/// Opens a sheet again that the store does not have all of.
+priv fn State.reopen(mut s: State, at: u64) {
+    let x: Sheet = s.closing[at].clone()
+    s.close_sheet()
+    s.closing = [y.clone() for y in s.closing if y.key != x.key]
+    s.sheet = x
+    s.stop_naming()
+    s.writing = true
+    s.fit_sheet()
+    s.aim_at(s.sheet.spot)
+}
+
+/// Sends the draft that is open. It is saved first, so what is sent is what is shown.
+fn State.send_sheet(mut s: State) {
+    if !s.writing { return }
+    if s.fresh { let _ = s.land() }
+    if s.sheet.is_behind() { s.sheet.count() }
+    // Who an answer is for can still be on its way here.
+    if !s.sheet.starting && s.sheet.to.trim().len() + s.sheet.cc.trim().len() + s.sheet.bcc.trim().len() == 0 {
+        s.sheet.spot = .To
+        s.aim_at(.To)
+        return s.say("Say who it is for first")
+    }
+    s.sheet.untouched = false
+    s.sheet.trouble = ""
+    s.save()
+    let x: Sheet = s.sheet.clone()
+    x.sending = true
+    s.closing.push(x)
+    s.writing = false
+    s.opening = 0
+    s.aim = .None
+    s.past.push(Past { change: 0, line: .None, place: s.place, sent: true })
+    s.todo.push(.Send { key: s.sheet.key, draft: s.sheet.draft, version: s.sheet.version })
+    s.say_sending(s.sheet)
+}
+
+/// Says who it goes to, because that can have been filled in by the message that it answers.
+priv fn State.say_sending(mut s: State, x: Sheet) {
+    let who: Vec<core.Address> = core.parse_addresses("${x.to}, ${x.cc}, ${x.bcc}")
+    let whom: str = if who.len() == 0 { "" } else if who.len() == 1 { " to ${short(who[0].label(), 60)}" } else { " to ${short(who[0].label(), 60)} and ${who.len() - 1} more" }
+    s.say_for("Sending$whom. Press Z to take it back", actions.WAITS * 1000)
+}
+
+/// What waits to be sent is not what the owner saw. The window opens it again and says so, and when that is gone too, the
+/// owner is told the next time. True when it is opened here.
+fn State.holds_back(mut s: State, key: u64) -> bool {
+    if s.ending {
+        for i in 0..s.todo.len() { if s.todo[i].clone() is .Send { key: k, draft, version, .. } && k == key { s.todo[i] = .Send { key, draft, version, late: true } } }
+        return false
+    }
+    s.todo = [d.clone() for d in s.todo if !(d is .Send { key: k, .. } && k == key)]
+    number(mut s, .None)
+    let _ = s.not_sent(key)
+    true
+}
+
+fn State.awaits_send(s: State, key: u64) -> bool { s.todo.view_of().any({ d => d is .Send { key: k, .. } && k == key }) }
+
+/// It was not sent after all. Its sheet opens again, unless something else is being written. Says whether it did.
+fn State.not_sent(mut s: State, key: u64) -> bool {
+    let opened: bool = false
+    for i in 0..s.closing.len() {
+        if s.closing[i].key != key { continue }
+        s.closing[i].sending = false
+        if !s.writing {
+            s.reopen(i)
+            opened = true
+        }
+        break
+    }
+    s.closing = [x.clone() for x in s.closing if !x.is_saved() || x.sending]
+    opened
+}
+
+/// Deletes the draft that is open.
+fn State.discard(mut s: State) {
+    if !s.writing { return }
+    if s.sheet.is_behind() { s.sheet.count() }
+    if s.sheet.untouched || s.is_nothing() { return s.close_sheet() }
+    // It is saved first, so that undoing brings back all of it.
+    s.save()
+    s.writing = false
+    s.aim = .None
+    s.past.push(Past { change: 0, line: .None, place: s.place })
+    s.todo.push(.Drop { key: s.sheet.key, draft: s.sheet.draft, version: s.sheet.version, quiet: false })
+}
+
+/// Deletes a draft from the list. When it is open, it is closed.
+fn State.drop_draft(mut s: State, draft: i64) {
+    if s.writing && s.sheet.draft == draft {
+        s.save()
+        s.writing = false
+        s.aim = .None
+        s.todo.push(.Drop { key: s.sheet.key, draft, version: s.sheet.version, quiet: false })
+        return
+    }
+    s.todo.push(.Drop { key: 0, draft, version: 0, quiet: false })
+}
+
+/// The store has saved a draft. What waits for it is about the version there is now.
+fn State.saved(mut s: State, key: u64, rev: u64, now: store.Saved) {
+    if s.sheet.key == key { s.sheet.store_has(rev, now) }
+    for x in mut s.closing { if x.key == key { x.store_has(rev, now) } }
+    s.closing = [x.clone() for x in s.closing if !x.is_saved() || x.sending]
+    for i in 0..s.todo.len() {
+        match s.todo[i].clone() {
+            .Keep { key: k, rev: r, what, kind, about, again, .. } => if k == key { s.todo[i] = .Keep { key, draft: now.draft, version: now.version, rev: r, what, kind, about, again } },
+            .Drop { key: k, quiet, .. } => if k == key { s.todo[i] = .Drop { key, draft: now.draft, version: now.version, quiet } },
+            .Send { key: k, late, .. } => if k == key { s.todo[i] = .Send { key, draft: now.draft, version: now.version, late } },
+            _ => {}
+        }
+    }
+}
+
+priv fn Sheet.store_has(mut x: Sheet, rev: u64, now: store.Saved) {
+    x.draft = now.draft
+    x.version = now.version
+    x.kept = std.num.max(x.kept, rev)
+    x.trouble = ""
+}
+
+/// Saving went wrong. The text is still here, so it is saved another way where there is one.
+fn State.not_saved(mut s: State, key: u64, what: Do, e: actions.Refusal, unsure: bool) {
+    let .Keep { draft, version, rev, what: text, kind, about, .. } = what else { return }
+    if unsure {
+        // It may have been done. It is asked for again before anything newer, and the store is looked in first.
+        let _ = try s.todo.insert(0, .Keep { key, draft, version, rev, what: text.clone(), kind, about, again: true })
+        return
+    }
+    if draft != 0 && e is .Stale | .NotFound {
+        // Somebody else changed or deleted it. Both texts are kept, and the owner decides.
+        if s.sheet.key == key { s.sheet.draft = 0 }
+        for x in mut s.closing { if x.key == key { x.draft = 0 } }
+        let newer: bool = false
+        for i in 0..s.todo.len() {
+            if s.todo[i].clone() is .Keep { key: k, rev: r, what: more, .. } && k == key {
+                s.todo[i] = .Keep { key, draft: 0, version: 0, rev: r, what: more, kind, about, again: false }
+                newer = true
+            }
+        }
+        if !newer { let _ = try s.todo.insert(0, .Keep { key, draft: 0, version: 0, rev, what: text.clone(), kind, about, again: false }) }
+        s.say("This draft was changed somewhere else. What you wrote is now a draft of its own")
+        return
+    }
+    if draft == 0 && !(kind is .New) && about is .Some(_) && e is .NotFound {
+        s.stands_alone(key)
+        if !s.todo.view_of().any({ d => d is .Keep { key: k, .. } && k == key }) { let _ = try s.todo.insert(0, .Keep { key, draft: 0, version: 0, rev, what: text.clone(), kind: .New, about: .None, again: false }) }
+        s.say_for(if kind is .Forward { "The message that you were passing on is gone, with its files. What you wrote is still here" } else { "The message that you were answering is gone, so it cannot be quoted. What you wrote is still here" }, 8000)
+        return
+    }
+    // A newer one waits, and says the same if that is refused too. One that is to be deleted is let go.
+    if s.todo.view_of().any({ d => (d is .Keep { key: k, .. } && k == key) || (d is .Drop { key: k, .. } && k == key) }) { return }
+    let why: str = "The draft is not saved. ${sentence(e.text())}"
+    if s.writing && s.sheet.key == key {
+        s.in_trouble(why)
+        return
+    }
+    for i in 0..s.closing.len() {
+        if s.closing[i].key != key { continue }
+        if s.writing {
+            // It opens when the one that is open is closed.
+            if s.closing[i].trouble != why { s.say(why) }
+            s.closing[i].trouble = why.clone()
+            s.closing[i].timed = false
+        } else {
+            s.reopen(i)
+            s.in_trouble(why)
+        }
+        return
+    }
+}
+
+priv fn State.in_trouble(mut s: State, why: str) {
+    if s.sheet.trouble != why { s.say(why) }
+    s.sheet.trouble = why.clone()
+    s.sheet.timed = false
+}
+
+/// True once for each time that the store would not take something.
+fn State.is_in_trouble(mut s: State) -> bool {
+    let any: bool = false
+    if s.writing && s.sheet.trouble.len() > 0 && !s.sheet.timed {
+        s.sheet.timed = true
+        any = true
+    }
+    for x in mut s.closing {
+        if x.trouble.len() == 0 || x.timed { continue }
+        x.timed = true
+        any = true
+    }
+    any
+}
+
+/// Offers the store everything once more that it has not got.
+fn State.save_again(mut s: State) {
+    if s.writing && s.sheet.trouble.len() > 0 && !s.saving() { s.save() }
+    let list: Vec<Sheet> = s.closing.clone()
+    for x in list {
+        if x.sending { continue }
+        let key: u64 = x.key
+        if !s.todo.view_of().any({ d => d is .Keep { key: k, .. } && k == key }) && !(s.doing is .Some(.Keep { key: k, .. }) && k == key) { s.keep(x) }
+    }
+}
+
+/// Reads the open draft again when somebody else has written in it.
+fn State.follow_sheet(mut s: State) {
+    if !s.writing || s.sheet.draft == 0 || !s.sheet.is_saved() || s.saving() { return }
+    for d in s.drafts {
+        if d.id == s.sheet.draft && d.version > s.sheet.version && !s.awaits(.Reread { key: s.sheet.key, draft: d.id }) { s.todo.push(.Reread { key: s.sheet.key, draft: d.id }) }
+    }
+}
+
+/// Says so when something was left out because there is no room for it.
+fn State.tell_full(mut s: State) {
+    if !s.sheet.body.full { return }
+    s.sheet.body.full = false
+    if s.writing { s.say("There is no room for more text in this message") }
+}
+
+fn State.set_field(mut s: State, which: Field, text: str, mut cmds: ui.Cmds<Msg>) {
+    s.sheet.spot = which.spot()
+    let old: str = s.sheet.field(which)
+    if text.len() > store.MAX_FIELD { return s.say("There is no room for more here") }
+    match which {
+        .To => s.sheet.to = text.clone(),
+        .Cc => s.sheet.cc = text.clone(),
+        .Bcc => s.sheet.bcc = text.clone(),
+        .Subject => s.sheet.subject = text.clone(),
+    }
+    s.name_who(which, old)
+    s.wrote(mut cmds)
+}
+
+/// The next account becomes the sender.
+fn State.next_sender(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.accounts.len() < 2 { return }
+    for i in 0..s.accounts.len() {
+        if s.accounts[i].id != s.sheet.account { continue }
+        s.sheet.account = s.accounts[(i + 1) % s.accounts.len()].id
+        s.aim_at(s.sheet.spot)
+        return s.wrote(mut cmds)
+    }
+}
+
+/// What the owner does in the text.
+fn State.type_in(mut s: State, move it: editor.Input, mut cmds: ui.Cmds<Msg>) {
+    s.sheet.body.take(move it)
+    if s.sheet.body.focused { s.sheet.spot = .Text }
+    if s.sheet.is_behind() { s.wrote(mut cmds) }
+    s.tell_full()
+}
+
+const FIELD: f32 = 38.0
+
+fn sheet_id(s: State) -> ui.Id { ui.key("line").child("app").child("hold").child("panel").child("write").index(s.sheet.key) }
+
+/// Where the open thread is otherwise.
+fn sheet(s: State, mut v: ui.View<Msg>, shape: Shape, fold: f32, k: Ink) {
+    let w: f32 = shape.sheet
+    let x: Sheet = s.sheet
+    divider(mut v, shape, k)
+    v.key(.Enter, ui.Mods {}, .Onward)
+    v.key(char("j"), ui.Mods { cmd: true }, .Quoted)
+    v.key(char("j"), ui.Mods { ctrl: true }, .Quoted)
+    v.key(.Enter, ui.Mods { cmd: true }, .Send)
+    v.key(.Enter, ui.Mods { ctrl: true }, .Send)
+    v.key(.Delete, ui.Mods { cmd: true, shift: true }, .Discard)
+    v.key(.Delete, ui.Mods { ctrl: true, shift: true }, .Discard)
+    let st: ui.StyleId = v.style(ui.Style { opacity: fold })
+    v.col("write", ui.Box { w: .Fixed(w), h: .Fill, style: st }) { mut v =>
+        v.col_ix(x.key, ui.Box { h: .Fill }) { mut v =>
+            let bs: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: 36.0, top: 14.0, right: 28.0, bottom: 6.0 } })
+            v.row("bar", ui.Box { h: .Fixed(BAR), gap: 6.0, align: .Center, style: bs }) { mut v =>
+                let a: Tools = tools_in(w - 36.0 - 28.0, s.sender_name())
+                sender(s, mut v, k)
+                v.space()
+                let lost: bool = !x.is_saved() && (x.trouble.len() > 0 || s.broken.len() > 0)
+                word(mut v, "state", if lost { "Not saved" } else if x.is_saved() && x.draft != 0 { "Saved" } else { "" }, 12.5, if lost { STRONG } else { REGULAR }, if lost { k.ink } else { k.ink3 })
+                tool(mut v, "drop", if a.drop { "Delete draft" } else { "Delete" }, if a.drop { "Ctrl Shift Del" } else { "" }, k, .Discard)
+                tool(mut v, "done", "Close", if a.close { "Esc" } else { "" }, k, .Back)
+                first(mut v, "send", "Send", if a.send { "Ctrl Enter" } else { "" }, k, .Send)
+            }
+            field(s, mut v, "to", "To", x.to, .To, k) { mut v => if !x.copies { quiet(mut v, "more", "Cc", k, .Copies) } }
+            if x.copies {
+                field(s, mut v, "cc", "Cc", x.cc, .Cc, k) { mut _v => }
+                field(s, mut v, "bcc", "Bcc", x.bcc, .Bcc, k) { mut _v => }
+            }
+            field(s, mut v, "subject", "Subject", x.subject, .Subject, k) { mut _v => }
+            let ps: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: 44.0, top: 18.0, right: 28.0, bottom: 0.0 } })
+            v.col("text", ui.Box { style: ps }) { mut v =>
+                let face: editor.Look = editor.Look { ink: k.ink, faint: k.ink3, chosen: ui.Color { a: 0.28, ..s.colour(x.account) }, caret: s.colour(x.account) }
+                editor.view(x.body, mut v, "body", "Write your message", face, { move it => .Type { it } })
+            }
+            under(s, mut v, k)
+            wrong(s, mut v, shape, k)
+        }
+    }
+}
+
+/// Which actions above the sheet show their keys.
+@derive(Eq, Show)
+struct Tools { send: bool, close: bool, drop: bool }
+
+/// Who it is from comes first, then the keys, the most needed first. What is left of a long address ends in dots.
+fn tools_in(room: f32, sender: str) -> Tools {
+    let left: f32 = room - takes("Not saved", "") - takes("Delete", "") - takes("Close", "") - takes("Send", "") - 20.0
+    // The square is before the address, and a strong letter is wide.
+    let most: u64 = std.num.min(sender.len(), 60)
+    let some: f32 = left - 40.0 - std.num.min(most, 24).to_f32() * 7.5
+    let all: f32 = left - 40.0 - most.to_f32() * 7.5
+    let drop: f32 = takes("Delete draft", "Ctrl Shift Del") - takes("Delete", "")
+    Tools { send: some >= 80.0, close: some >= 124.0, drop: all >= 124.0 + drop }
+}
+
+fn State.sender_name(s: State) -> str {
+    for a in s.accounts { if a.id == s.sheet.account && a.address.len() > 0 { return a.address.clone() } }
+    s.account_name(s.sheet.account)
+}
+
+/// The account it is sent from. A click takes the next one.
+priv fn sender(s: State, mut v: ui.View<Msg>, k: Ink) {
+    let many: bool = s.accounts.len() > 1
+    let st: ui.StyleId = v.style(ui.Style { hover_bg: if many { .Some(k.hover) } else { .None }, radius: 7.0, pad: ui.Insets.xy(8.0, 5.0) })
+    v.row("from", ui.Box { w: .Hug, gap: 9.0, align: .Center, style: st }) { mut v =>
+        if many { does(mut v, .Sender) }
+        square(mut v, "c", 8.0, s.colour(s.sheet.account))
+        word(mut v, "t", short(s.sender_name(), 60), 13.0, STRONG, k.ink2)
+    }
+}
+
+/// A line to write in, with its name in front and a thin line under it.
+priv fn field(s: State, mut v: ui.View<Msg>, key: str, name: str, value: str, which: Field, k: Ink, after: |mut ui.View<Msg>|) {
+    let ps: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: 44.0, top: 0.0, right: 36.0, bottom: 0.0 } })
+    v.col(key, ui.Box { h: .Fixed(FIELD), style: ps }) { mut v =>
+        v.row("in", ui.Box { h: .Fill, gap: 0.0, align: .Center }) { mut v =>
+            let ns: ui.StyleId = v.style(ui.Style { font: ui.Font.sized(13.5, REGULAR), color: .Some(k.ink3) })
+            v.text_box("name", name, .Fixed(64.0), .Fixed(20.0), ns)
+            let fs: ui.StyleId = v.style(ui.Style { font: ui.Font.sized(14.0, if which is .Subject { STRONG } else { REGULAR }), color: .Some(k.ink), bg: .Some(k.bg), border: .Some(k.bg), pad: ui.Insets.xy(0.0, 7.5) })
+            v.field("field", "", value, ui.FieldSpec { style: fs }, { move text => .Fill { which, text } })
+            name_keys(s, mut v, which)
+            after(mut v)
+        }
+        let edge: ui.StyleId = v.style(ui.Style { bg: .Some(k.edge) })
+        v.rect("edge", ui.Box { w: .Fill, h: .Fixed(1.0), style: edge })
+    }
+}
+
+/// The action that the sheet is there for.
+priv fn first(mut v: ui.View<Msg>, key: str, label: str, letter: str, k: Ink, move msg: Msg) {
+    let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.act), hover_bg: .Some(ui.Color { a: 0.86, ..k.act }), radius: 7.0, pad: ui.Insets.xy(12.0, 6.0) })
+    v.row(key, ui.Box { w: .Hug, gap: 9.0, align: .Center, style: st }) { mut v =>
+        does(mut v, move msg)
+        word(mut v, "t", label, 13.0, STRONG, k.on_act)
+        if letter.len() > 0 { word(mut v, "k", letter, 11.5, REGULAR, ui.Color { a: 0.66, ..k.on_act }) }
+    }
+}
+
+/// An action without a key.
+priv fn quiet(mut v: ui.View<Msg>, key: str, label: str, k: Ink, move msg: Msg) {
+    let st: ui.StyleId = v.style(ui.Style { hover_bg: .Some(k.hover), radius: 7.0, pad: ui.Insets.xy(8.0, 4.0) })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: st }) { mut v =>
+        does(mut v, move msg)
+        word(mut v, "t", label, 13.0, REGULAR, k.ink3)
+    }
+}
+
+/// What is sent after the text: the files that go with it, and the message it is about.
+priv fn under(s: State, mut v: ui.View<Msg>, k: Ink) {
+    let x: Sheet = s.sheet
+    let ps: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: 36.0, top: 10.0, right: 28.0, bottom: 8.0 } })
+    v.col("under", ui.Box { h: .Fill, gap: 8.0, style: ps }) { mut v =>
+        if x.files.len() > 0 {
+            v.row("files", ui.Box { gap: 8.0, h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                for f in 0..std.num.min(x.files.len(), 4) {
+                    let fs: ui.StyleId = v.style(ui.Style { border: .Some(k.edge), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(12.0, 6.0) })
+                    v.row_at("file", f, ui.Box { w: .Hug, align: .Center, style: fs }) { mut v => word(mut v, "t", short_file(x.files[f], 40), 13.0, REGULAR, k.ink2) }
+                }
+                if x.files.len() > 4 { word(mut v, "rest", "and ${x.files.len() - 4} more", 13.0, REGULAR, k.ink3) }
+            }
+        }
+        if x.kind is .New || x.starting { return }
+        v.row("about", ui.Box { gap: 6.0, h: .Fixed(30.0), align: .Center }) { mut v =>
+            if x.quote && x.quoted.len() > 0 { tool(mut v, "show", if x.unfolded { "Hide quoted text" } else { "Show quoted text" }, "Ctrl J", k, .Quoted) }
+            quiet(mut v, "quote", if x.quote { "Leave it out" } else { "Quote the message" }, k, .Quoting)
+        }
+        if x.unfolded && x.quote {
+            v.scroll("quoted", ui.Box { h: .Fill }) { mut v =>
+                v.col("in", ui.Box { max_w: 680.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    for b in 0..x.quoted.len() { block(mut v, x.quoted, b, 0, 0.0, k) }
+                    if x.cut { word(mut v, "cut", "There is more, which is not shown here but goes with it.", 13.0, REGULAR, k.ink3) }
+                }
+            }
+        }
+    }
+}

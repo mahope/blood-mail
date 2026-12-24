@@ -1,0 +1,429 @@
+namespace store
+
+// Messages whose ids change when they are moved. The ids here are "folder/number".
+
+priv fn placed_at(remote: str, print: str, seen: bool = false) -> Seen {
+    Seen { remote: remote.clone(), folders: [remote[0..1].clone()], seen, flagged: false, labels: [], rest: "", print: print.clone(), at: NOW - 50 }
+}
+
+priv fn comes(remote: str, print: str) -> Fetched { .Mail { seen: placed_at(remote, print), raw: mail(print, "", "body of $print") } }
+
+/// An inbox with I/1, I/2 and I/3, whose prints are p1, p2 and p3, and two empty folders.
+priv fn with_places(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_server("work", "alice@example.test", Login { url: "imap://127.0.0.1", user: "alice" }, false)?
+    let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("P", "Projects", ""), remote_folder("A", "Archive", "archive")])?
+    s.start_again(a, "s1")?
+    let _ = s.listed(a, ["I/3", "I/2", "I/1"], NOW)?
+    s.receive(a, [comes("I/3", "p3"), comes("I/2", "p2"), comes("I/1", "p1")], NOW)?
+    let _ = s.listed(a, [], NOW)?
+    settled(mut s, a)?
+    a
+}
+
+/// The server is asked once more about everything, and says the same.
+priv fn settled(mut s: Store, a: i64) needs { std.sys.Fs } fails { Error } {
+    for w in s.to_look_at(a, 99)? { s.do_not_look(a, w.remote)? }
+    s.news(a, nothing_new("s1"), NOW)?
+}
+
+priv fn told(created: Vec<str>, destroyed: Vec<str>) -> News { News { state: "s2", more: false, created: created.clone(), updated: [], destroyed: destroyed.clone() } }
+
+priv fn folder_id(mut s: Store, a: i64, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    for f in s.folders(.Some(a))? { if f.name == name { return f.id } }
+    0
+}
+
+priv fn print(remote: str, print: str) -> Print { Print { remote: remote.clone(), folder: remote[0..1].clone(), print: print.clone() } }
+
+test "a message that was moved somewhere else keeps its row, and is not fetched again" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        let m: i64 = local_id(mut s, a, "I/2")?
+        let _ = s.change([m], .Flagged { on: true }, "owner", "mark", NOW)?
+        assert s.to_identify(a, 9)? is .None
+        s.news(a, told(["P/7", "I/4"], ["I/2"]), NOW)?
+        // It is still here until the new ones are known, and nothing is sent about it.
+        assert in_folder(mut s, a, "Inbox")? == ["I/1", "I/2", "I/3"]
+        assert s.send_next(a, 9)?.len() == 0
+        assert s.to_identify(a, 1)? is .Some(l) && l == ["P/7"]
+        s.identified(a, [print("P/7", "p2")], NOW)?
+        assert in_folder(mut s, a, "Projects")? == []
+        assert s.to_identify(a, 9)? is .Some(l) && l == ["I/4"]
+        s.identified(a, [print("I/4", "")], NOW)?
+        assert s.to_identify(a, 9)? is .None
+        assert local_id(mut s, a, "P/7")? == m
+        assert in_folder(mut s, a, "Projects")? == ["P/7"] && in_folder(mut s, a, "Inbox")? == ["I/1", "I/3"]
+        // Only its marks are asked for, and the change goes to where it is now.
+        assert s.wanted(a, 9)? == [Wanted { remote: "P/7", known: true }, Wanted { remote: "I/4", known: false }]
+        let out: Vec<Outgoing> = s.send_next(a, 9)?
+        assert out.len() == 1 && out[0].remote == "P/7" && out[0].flagged == .Some(true)
+        assert s.notices(9)?.len() == 0 && s.check()? == []
+    }
+}
+
+/// What is left of I/2 when it is gone, and these are new.
+priv fn after_leaving(new: Vec<Print>, also: Vec<str>) -> (bool, Vec<Wanted>) needs { std.sys.Fs } fails { Error } {
+    let s: Store = Store.open("/mail.db")?
+    defer s.close()
+    let a: i64 = with_places(mut s)?
+    let m: i64 = local_id(mut s, a, "I/2")?
+    let gone: Vec<str> = ["I/2"]
+    for x in also { gone.push(x.clone()) }
+    s.news(a, told([p.remote.clone() for p in new], gone), NOW)?
+    s.identified(a, new, NOW)?
+    assert s.to_identify(a, 9)? is .None && s.check()? == []
+    let here: Result<Row, Error> = try s.message(m)
+    (here is .Ok(_), s.wanted(a, 9)?)
+}
+
+test "a message is only the same when exactly one fits" {
+    provide { std.sys.MemFs } {
+        let (one, wanted): (bool, Vec<Wanted>) = after_leaving([print("P/1", "p2")], [])?
+        assert one && wanted[0].known
+    }
+    provide { std.sys.MemFs } {
+        let (two, wanted): (bool, Vec<Wanted>) = after_leaving([print("P/1", "p2"), print("P/2", "p2")], [])?
+        assert !two && !wanted[0].known && !wanted[1].known
+    }
+    provide { std.sys.MemFs } {
+        let (none, _): (bool, Vec<Wanted>) = after_leaving([print("P/1", "p9")], [])?
+        assert !none
+    }
+    provide { std.sys.MemFs } {
+        // Something that cannot be recognised is never the same as something else that cannot.
+        let (odd, _): (bool, Vec<Wanted>) = after_leaving([print("P/1", "-")], [])?
+        assert !odd
+    }
+}
+
+test "two messages that look the same are not told apart" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        s.receive(a, [.Mail { seen: placed_at("I/9", "p2"), raw: mail("other", "", "text") }], NOW)?
+        s.news(a, told(["P/1"], ["I/2", "I/9"]), NOW)?
+        s.identified(a, [print("P/1", "p2")], NOW)?
+        assert in_folder(mut s, a, "Inbox")? == ["I/1", "I/3"]
+        assert s.wanted(a, 9)? == [Wanted { remote: "P/1", known: false }]
+    }
+}
+
+test "a message that comes back where it was is not lost any more" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        s.news(a, told([], ["I/2"]), NOW)?
+        s.news(a, News { state: "s3", more: false, created: [], updated: [placed_at("I/2", "", true)], destroyed: [] }, NOW)?
+        assert s.to_identify(a, 9)? is .None
+        assert s.message(local_id(mut s, a, "I/2")?)?.seen
+    }
+}
+
+test "when the server says where a message went, the row follows, and undo moves it back" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        let m: i64 = local_id(mut s, a, "I/2")?
+        let undo: Option<i64> = s.change([m], .Archive, "owner", "archive", NOW)?
+        let out: Vec<Outgoing> = s.send_next(a, 9)?
+        s.answered(a, [out[0].change], [], NOW, [Moved { change: out[0].change, remote: "A/5" }])?
+        // The news has the new one, and the old one is gone.
+        s.news(a, told(["A/5"], ["I/2"]), NOW)?
+        assert local_id(mut s, a, "A/5")? == m && s.to_identify(a, 9)? is .None
+        assert s.wanted(a, 9)? == [Wanted { remote: "A/5", known: true }]
+        s.receive(a, [.State { seen: placed_at("A/5", "p2") }], NOW)?
+        assert s.undo(undo ?? 0)? == [m]
+        assert in_folder(mut s, a, "Inbox")?.len() == 3
+        let back: Vec<Outgoing> = s.send_next(a, 9)?
+        assert back[0].remote == "A/5" && back[0].folders is .Some(f) && f == ["I"]
+        assert s.check()? == []
+    }
+}
+
+test "a move without an answer is settled when the message is found" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        let m: i64 = local_id(mut s, a, "I/2")?
+        let _ = s.change([m], .Archive, "owner", "archive", NOW)?
+        assert s.send_next(a, 9)?.len() == 1
+        s.news(a, told(["A/5"], ["I/2"]), NOW)?
+        assert s.unsettled(a)?
+        s.identified(a, [print("A/5", "p2")], NOW)?
+        // Its marks have not been read yet.
+        s.news(a, nothing_new("s3"), NOW)?
+        assert s.unsettled(a)?
+        s.receive(a, [.State { seen: placed_at("A/5", "p2") }], NOW)?
+        settled(mut s, a)?
+        assert !s.unsettled(a)? && s.outbox_count(a)? == 0 && s.notices(9)?.len() == 0
+        assert local_id(mut s, a, "A/5")? == m
+    }
+}
+
+/// An archive of I/2 that was cut off after the server made the copy A/5.
+priv fn half_moved(mut s: Store) -> (i64, i64, i64) needs { std.sys.Fs } fails { Error } {
+    let a: i64 = with_places(mut s)?
+    let m: i64 = local_id(mut s, a, "I/2")?
+    let undo: i64 = s.change([m], .Archive, "owner", "archive", NOW)? ?? 0
+    assert s.send_next(a, 9)?.len() == 1
+    s.news(a, told(["A/5"], []), NOW)?
+    // It is not sent again before it is known what the new one is.
+    assert s.unsettled(a)? && s.to_identify(a, 9)? is .Some(l) && l == ["A/5"]
+    s.identified(a, [print("A/5", "p2")], NOW)?
+    s.news(a, nothing_new("s3"), NOW)?
+    assert !s.unsettled(a)? && s.outbox_count(a)? == 1 && s.wanted_count(a)? == 0
+    (a, m, undo)
+}
+
+test "a move without an answer is not done again when somebody has put the message back" {
+    for (back, sent, told_of) in [("I/4", 0u64, 1u64), ("P/9", 1u64, 0u64)] {
+        provide { std.sys.MemFs } {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            let a: i64 = with_places(mut s)?
+            let m: i64 = local_id(mut s, a, "I/2")?
+            let _ = s.change([m], .Archive, "owner", "archive", NOW)?
+            assert s.send_next(a, 9)?.len() == 1
+            s.news(a, told([back.clone()], ["I/2"]), NOW)?
+            s.identified(a, [print(back, "p2")], NOW)?
+            s.receive(a, [.State { seen: placed_at(back, "") }], NOW)?
+            s.news(a, nothing_new("s3"), NOW)?
+            settled(mut s, a)?
+            // From another folder it is still moved to where the owner wants it.
+            assert s.send_next(a, 9)?.len() == sent && s.notices(9)?.len() == told_of
+        }
+    }
+}
+
+test "a copy that was made before a move was cut off is used, and not made again" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, m, _): (i64, i64, i64) = half_moved(mut s)?
+        let out: Vec<Outgoing> = s.send_next(a, 9)?
+        assert out.len() == 1 && out[0].copy == .Some("A/5")
+        s.answered(a, [out[0].change], [], NOW, [Moved { change: out[0].change, remote: "A/5" }])?
+        assert local_id(mut s, a, "A/5")? == m && s.wanted_count(a)? == 0
+        assert copy_of(mut s, m)? is .None && s.check()? == []
+    }
+}
+
+test "a message that looks the same in another folder than the one we move to is not our copy" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        let m: i64 = local_id(mut s, a, "I/2")?
+        let _ = s.change([m], .Archive, "owner", "archive", NOW)?
+        assert s.send_next(a, 9)?.len() == 1
+        // The answer was lost. Somebody else has copied the message to a third folder.
+        s.news(a, told(["P/7"], []), NOW)?
+        s.identified(a, [print("P/7", "p2")], NOW)?
+        assert copy_of(mut s, m)? is .None && s.wanted(a, 9)? == [Wanted { remote: "P/7", known: false }]
+        s.news(a, nothing_new("s3"), NOW)?
+        let again: Vec<Outgoing> = s.send_next(a, 9)?
+        assert again.len() == 1 && again[0].copy is .None
+    }
+}
+
+test "a message that is gone after we copied it goes on as the copy" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, m, _): (i64, i64, i64) = half_moved(mut s)?
+        assert s.send_next(a, 9)?.len() == 1
+        // It was removed this time, and nobody heard it. One that looks the same comes at the same moment.
+        s.news(a, told(["P/3"], ["I/2"]), NOW)?
+        s.identified(a, [print("P/3", "p2")], NOW)?
+        assert local_id(mut s, a, "A/5")? == m && in_folder(mut s, a, "Archive")? == ["A/5"]
+        assert s.wanted(a, 9)? == [Wanted { remote: "A/5", known: true }, Wanted { remote: "P/3", known: false }]
+        s.receive(a, [.State { seen: placed_at("A/5", "p2") }], NOW)?
+        settled(mut s, a)?
+        assert !s.unsettled(a)? && s.outbox_count(a)? == 0 && s.notices(9)?.len() == 0 && s.check()? == []
+    }
+}
+
+test "a copy that is not there any more is not used" {
+    for (also, whole) in [("A/5", Whole { prefix: "P/", there: [], states: [] }), ("I/2", Whole { prefix: "A/", there: ["A/w/1"], states: [] })] {
+        provide { std.sys.MemFs } {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            let (a, m, _): (i64, i64, i64) = half_moved(mut s)?
+            let gone: Vec<str> = ["I/2"]
+            if also != "I/2" { gone.push(also.clone()) }
+            s.news(a, News { state: "s4", more: false, created: ["A/w/1"], updated: [], destroyed: gone, whole: [whole.clone()] }, NOW)?
+            s.identified(a, [print("A/w/1", "p2")], NOW)?
+            assert local_id(mut s, a, "A/w/1")? == m && s.check()? == []
+        }
+    }
+}
+
+test "the marks of a message are read in the folder that it was moved to" {
+    // The server made the copy in the same step, and then it says that there is something new in the folder.
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        let _ = s.change([local_id(mut s, a, "I/2")?], .Archive, "owner", "archive", NOW)?
+        let c: i64 = s.send_next(a, 9)?[0].change
+        s.answered(a, [c], [], NOW, [Moved { change: c, remote: "A/5" }], [Moved { change: c, remote: "A/5" }])?
+        s.news(a, told(["A/5"], ["I/2"]), NOW)?
+        assert s.wanted(a, 9)? == [Wanted { remote: "A/5", known: true }]
+    }
+    // They had not been read when it was moved.
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        s.news(a, told(["P/7"], ["I/2"]), NOW)?
+        s.identified(a, [print("P/7", "p2")], NOW)?
+        let _ = s.change([local_id(mut s, a, "P/7")?], .Archive, "owner", "archive", NOW)?
+        let c: i64 = s.send_next(a, 9)?[0].change
+        s.answered(a, [c], [], NOW, [Moved { change: c, remote: "A/5" }])?
+        assert s.wanted(a, 9)? == [Wanted { remote: "A/5", known: true }] && s.check()? == []
+    }
+}
+
+test "a copy that is not needed after all is a message like any other" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, m, undo): (i64, i64, i64) = half_moved(mut s)?
+        assert s.undo(undo)? == [m]
+        assert s.send_next(a, 9)?.len() == 0
+        assert s.wanted(a, 9)? == [Wanted { remote: "A/5", known: false }]
+        assert s.check()? == []
+    }
+}
+
+test "a copy that the server told about is remembered with the change" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        let m: i64 = local_id(mut s, a, "I/2")?
+        let _ = s.change([m], .Move { folder: folder_id(mut s, a, "Projects")? }, "owner", "move", NOW)?
+        let first: Vec<Outgoing> = s.send_next(a, 9)?
+        s.answered(a, [], [], NOW, [], [Moved { change: first[0].change, remote: "P/8" }])?
+        // Nobody knows about the change in `except`, so only the news can settle it.
+        s.not_sent(a, [first[0].change])?
+        assert s.unsettled(a)?
+        s.not_sent(a)?
+        assert s.send_next(a, 9)?[0].copy == .Some("P/8")
+    }
+}
+
+test "a folder where everything is compared" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        s.receive(a, [comes("P/1", "p5")], NOW)?
+        settled(mut s, a)?
+        let w: Whole = Whole { prefix: "I/", there: ["I/1", "I/3", "I/4", "I/5"], states: [placed_at("I/1", "", true), placed_at("I/3", "")] }
+        s.news(a, News { state: "s2", more: false, created: [], updated: [], destroyed: [], whole: [w] }, NOW)?
+        assert s.message(local_id(mut s, a, "I/1")?)?.seen
+        // Only the one that was different is asked about once more.
+        assert s.to_look_at(a, 9)? == [Wanted { remote: "I/1", known: true }]
+        assert s.wanted(a, 9)? == [Wanted { remote: "I/5", known: false }, Wanted { remote: "I/4", known: false }]
+        s.identified(a, [print("I/4", "x"), print("I/5", "y")], NOW)?
+        // What is in another folder is not touched.
+        assert in_folder(mut s, a, "Inbox")? == ["I/1", "I/3"] && in_folder(mut s, a, "Projects")? == ["P/1"]
+        // While the first list is not complete, new ones come with that.
+        s.start_again(a, "s5")?
+        s.news(a, News { state: "s6", more: false, created: [], updated: [], destroyed: [], whole: [Whole { prefix: "P/", there: ["P/1", "P/2"], states: [] }] }, NOW)?
+        assert s.wanted_count(a)? == 2
+    }
+}
+
+test "the end of a folder is compared, and the rest of it is left alone" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        // As numbers: "10" is after "9", and before it as text. "I0/9" is in another folder.
+        s.news(a, told(["I/10", "I/9", "I/11", "I0/12"], []), NOW)?
+        s.receive(a, [comes("I/10", "p10"), comes("I/9", "p9")], NOW)?
+        s.news(a, News { state: "s3", more: false, created: [], updated: [], destroyed: [], whole: [Whole { prefix: "I/", there: ["I/12"], states: [], from: 10 }] }, NOW)?
+        s.identified(a, [print("I/12", "p12"), print("I0/12", "p13")], NOW)?
+        assert in_folder(mut s, a, "Inbox")? == ["I/1", "I/2", "I/3", "I/9"]
+        assert [w.remote.clone() for w in s.wanted(a, 9)?] == ["I/12", "I0/12"]
+    }
+}
+
+test "what was waiting under ids that are not true any more is forgotten" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        s.news(a, told(["I/v/4", "I/v/5", "P/8"], []), NOW)?
+        s.receive(a, [.Skipped { remote: "I/v/4", why: "large" }], NOW)?
+        // The folder has other numbers now, and I/2 is one that the server had said something about.
+        s.news(a, News { state: "s3", more: false, created: ["I/w/1"], updated: [], destroyed: [], whole: [Whole { prefix: "I/", there: ["I/w/1"], states: [] }] }, NOW)?
+        assert s.wanted(a, 9)? == [Wanted { remote: "I/w/1", known: false }, Wanted { remote: "P/8", known: false }]
+        assert s.skipped_count(a)? == 0
+        assert s.check()? == []
+        // So a message cannot go on as one of them.
+        assert s.to_identify(a, 9)? is .Some(l) && l == ["I/w/1", "P/8"]
+    }
+}
+
+test "a large message goes behind the others" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        s.news(a, told(["I/6", "I/5", "I/4"], []), NOW)?
+        s.receive(a, [.Later { remote: "I/6" }, comes("I/5", "p5")], NOW)?
+        assert [w.remote.clone() for w in s.wanted(a, 9)?] == ["I/4", "I/6"]
+        assert s.to_look_at(a, 9)?.view_of().all({ w => w.remote != "I/6" }) && s.check()? == []
+    }
+}
+
+test "the same mail in two folders is one line where a list goes across folders" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_places(mut s)?
+        // Without a date of its own, copies have the date when the server got them.
+        for n in 1..3 {
+            let raw: Vec<u8> = if n == 1 { mail("twin", "", "zebra") } else { std.bytes.of_str("Message-ID: <undated@example.test>\r\nSubject: zebra\r\n\r\nzebra") }
+            s.receive(a, [.Mail { seen: placed_at("P/$n", "q$n"), raw: raw.clone() }], NOW)?
+            s.receive(a, [.Mail { seen: placed_at("I/1$n", "q$n"), raw: raw.clone() }], NOW + 70)?
+        }
+        let q: core.Query = core.parse_query("zebra")?
+        let inbox: Vec<i64> = [local_id(mut s, a, "I/11")?, local_id(mut s, a, "I/12")?]
+        inbox.sort_by { x, y => y.cmp(x) }
+        assert s.search_ids(q, [a])? == inbox
+        let found: Found = s.search(q, [a], .None, 9)?
+        assert found.total == 2
+        // Page by page, none comes twice.
+        let before: Option<i64> = .None
+        for want in inbox {
+            let page: Vec<Row> = s.search_newest(q, [a], before, 1)?
+            assert page.len() == 1 && page[0].id == want
+            before = .Some(page[0].id)
+        }
+        assert s.search_newest(q, [a], before, 1)?.len() == 0
+        for id in inbox {
+            let thread: i64 = s.message(id)?.thread
+            assert s.thread(thread)? == [id]
+            for copy in ints(mut s, "SELECT id FROM messages WHERE thread = ?", [num(thread)])? { assert s.thread(thread, .Some(copy))? == [copy] }
+            // Each folder still shows what is in it.
+            for f in ["Inbox", "Projects"] {
+                let list: Vec<ThreadRow> = [t.clone() for t in s.threads(.Folder { id: folder_id(mut s, a, f)? }, .None, 20)? if t.newest.thread == thread]
+                assert list.len() == 1 && list[0].count == 1 && list[0].unread == 1 && list[0].here.len() == 1
+            }
+            // One of them is read, and the folder says what is true there.
+            let _ = s.change([id], .Seen { on: true }, "owner", "mark", NOW)?
+            let list: Vec<ThreadRow> = [t.clone() for t in s.threads(.Folder { id: folder_id(mut s, a, "Projects")? }, .None, 20)? if t.newest.thread == thread]
+            assert list[0].unread == 1 && !list[0].newest.seen
+        }
+    }
+}

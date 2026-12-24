@@ -1,0 +1,928 @@
+namespace store
+
+// What the server knows about an account, and the changes that travel between the two.
+//
+// The server is the truth. `held.base` is what it last said about a message, and what the store
+// shows is that with the waiting changes on top. So nothing has to be "rolled back" in a special
+// way: a change that is refused is taken out, and the message is worked out again.
+
+/// The server of an account, and how far the copy has come.
+pub struct Server {
+    pub account: i64
+    pub url: str
+    pub user: str
+    /// The server's own name for the account.
+    pub remote: str
+    pub read_only: bool
+    /// Which version of the server's mail the copy is at. Empty before the first time.
+    pub state: str
+    /// Every message on the server is known, and is held or in the list of what to fetch.
+    pub listed: bool
+    /// The last message that was listed, when `listed` is false.
+    pub last: str
+    /// When the copy last was the same as the server.
+    pub synced: i64
+    /// Why it does not work now, or empty.
+    pub problem: str
+    /// The owner has asked for it to be the same as the server, and that has not come true yet.
+    pub asked: bool
+}
+
+priv const SERVER: str = "SELECT account, url, user, remote, read_only, state, listed, last, synced, problem, asked FROM servers"
+
+priv fn server_at(r: bsqlite.RowSet, i: u64) -> Server {
+    Server {
+        account: int(r, i, 0), url: text(r, i, 1), user: text(r, i, 2), remote: text(r, i, 3), read_only: int(r, i, 4) != 0,
+        state: text(r, i, 5), listed: int(r, i, 6) != 0, last: text(r, i, 7), synced: int(r, i, 8), problem: text(r, i, 9), asked: int(r, i, 10) != 0,
+    }
+}
+
+pub fn Store.server(mut s: Store, account: i64) -> Option<Server> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "$SERVER WHERE account = ?", [num(account)])?
+    if r.len() == 0 { .None } else { .Some(server_at(r, 0)) }
+}
+
+pub fn Store.servers(mut s: Store) -> Vec<Server> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "$SERVER ORDER BY account", [])?
+    [server_at(r, i) for i in 0..r.len()]
+}
+
+/// Where to sign in, and as whom.
+pub struct Login { pub url: str, pub user: str }
+
+/// Makes an account that is a copy of one on a server.
+pub fn Store.add_server(mut s: Store, name: str, address: str, at: Login, read_only: bool) -> i64 needs { std.sys.Fs } fails { Error } {
+    if name.trim().len() == 0 { fail .Invalid { why: "an account needs a name" } }
+    if ints(mut s, "SELECT id FROM accounts WHERE name = ?", [txt(name)])?.len() > 0 { fail .Invalid { why: "there is an account called $name already" } }
+    begin(mut s)?
+    let r: Result<i64, Error> = try {
+        let id: i64 = new_account(mut s, name, address)?
+        let _ = run(mut s, "INSERT INTO servers(account, url, user, remote, read_only, state, listed, last, round, synced, problem, asked) VALUES(?, ?, ?, '', ?, '', 0, '', 1, 0, '', 1)", [num(id), txt(at.url), txt(at.user), flag(read_only)])?
+        id
+    }
+    finish(mut s, r)?
+}
+
+pub fn Store.set_read_only(mut s: Store, account: i64, on: bool) needs { std.sys.Fs } fails { Error } {
+    if run(mut s, "UPDATE servers SET read_only = ? WHERE account = ?", [flag(on), num(account)])? == 0 { fail .NotFound { what: "account $account" } }
+}
+
+/// Notes the server's name for the account. When it is another one than before, everything is
+/// compared again.
+pub fn Store.set_remote(mut s: Store, account: i64, remote: str) needs { std.sys.Fs } fails { Error } {
+    let .Some(have) = s.server(account)? else { fail .NotFound { what: "account $account" } }
+    if have.remote == remote { return }
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let _ = run(mut s, "UPDATE servers SET remote = ? WHERE account = ?", [txt(remote), num(account)])?
+        if have.remote.len() > 0 { again(mut s, account, "")? }
+    }
+    finish(mut s, r)?
+}
+
+pub fn Store.set_problem(mut s: Store, account: i64, why: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE servers SET problem = ? WHERE account = ?", [txt(why), num(account)])?
+}
+
+/// Notes that the owner is waiting for the copy to be the same as the server. What went wrong before
+/// is forgotten, so a problem after this is a new one.
+pub fn Store.ask(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    if run(mut s, "UPDATE servers SET asked = 1, problem = '' WHERE account = ?", [num(account)])? == 0 { fail .NotFound { what: "a server for account $account" } }
+}
+
+/// Notes that the copy is the same as the server now.
+pub fn Store.set_synced(mut s: Store, account: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE servers SET synced = ?, problem = '', asked = 0 WHERE account = ?", [num(now), num(account)])?
+}
+
+/// Takes an account and all its mail out of the store. The server keeps its own.
+pub fn Store.remove_account(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT id FROM accounts WHERE id = ?", [num(account)])?.len() == 0 { fail .NotFound { what: "account $account" } }
+    // An account that is read-only sends nothing, so what waited there is a draft again.
+    let waits: i64 = s.posts_count(account)?
+    if waits > 0 && ints(mut s, "SELECT read_only FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) == .Some(0) {
+        fail .Invalid { why: "${if waits == 1 { "a message has" } else { "$waits messages have" }} not been sent from this account yet. Wait for that, or make the account read-only first" }
+    }
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for m in ints(mut s, "SELECT id FROM messages WHERE account = ?", [num(account)])? { forget(mut s, m)? }
+        for f in ints(mut s, "SELECT id FROM folders WHERE account = ?", [num(account)])? { let _ = run(mut s, "INSERT INTO gone_folders(id) VALUES(?)", [num(f)])? }
+        for t in ["folder_links", "folders", "labels", "thread_links", "wanted", "skipped", "looks", "notices", "changes", "servers", "tallies", "posts", "identities", "people"] {
+            let _ = run(mut s, "DELETE FROM $t WHERE account = ?", [num(account)])?
+        }
+        forget_drafts(mut s, account)?
+        let _ = run(mut s, "DELETE FROM accounts WHERE id = ?", [num(account)])?
+    }
+    finish(mut s, r)?
+}
+
+/// Takes one message out of every table.
+priv fn forget(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    let old: State = state_of(mut s, id)?
+    set_state(mut s, id, old, State { seen: old.seen, flagged: old.flagged, folders: [], labels: [] })?
+    for a in ints(mut s, "SELECT account FROM messages WHERE id = ?", [num(id)])? { add_to_tally(mut s, "messages", a, -1)? }
+    for sql in ["DELETE FROM words WHERE rowid = ?", "DELETE FROM marks WHERE rowid = ?", "DELETE FROM raw WHERE id = ?", "DELETE FROM held WHERE message = ?", "DELETE FROM lost WHERE message = ?", "DELETE FROM copies WHERE message = ?", "DELETE FROM messages WHERE id = ?"] {
+        let _ = run(mut s, sql, [num(id)])?
+    }
+    forget_about(mut s, id)?
+    let _ = run(mut s, "DELETE FROM changes WHERE message = ?", [num(id)])?
+    for u in ints(mut s, "SELECT undo FROM undo_items WHERE message = ?", [num(id)])? { drop_undo(mut s, u, id)? }
+}
+
+/// Undoing a change skips a message that is gone, or where the change never came through.
+priv fn drop_undo(mut s: Store, undo: i64, message: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "DELETE FROM undo_items WHERE undo = ? AND message = ?", [num(undo), num(message)])?
+    if ints(mut s, "SELECT message FROM undo_items WHERE undo = ? LIMIT 1", [num(undo)])?.len() == 0 {
+        let _ = run(mut s, "UPDATE undos SET done = 1 WHERE id = ?", [num(undo)])?
+    }
+}
+
+/// Starts from the beginning: lists every message again, and compares. `state` is the version of
+/// the server's mail when that starts. What is here stays until the list shows that it is gone.
+pub fn Store.start_again(mut s: Store, account: i64, state: str) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try again(mut s, account, state)
+    finish(mut s, r)?
+}
+
+priv fn again(mut s: Store, account: i64, state: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE servers SET state = ?, listed = 0, last = '', round = round + 1 WHERE account = ?", [txt(state), num(account)])?
+    let _ = run(mut s, "DELETE FROM skipped WHERE account = ?", [num(account)])?
+}
+
+// ---- folders
+
+/// A folder on the server. `path` has the names of the folders it is in.
+@derive(Eq)
+pub struct RemoteFolder { pub remote: str, pub path: str, pub role: str }
+
+/// Makes the folders like the server's. Gives whether anything was different.
+pub fn Store.set_folders(mut s: Store, account: i64, list: Vec<RemoteFolder>) -> bool needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<bool, Error> = try match_folders(mut s, account, list)
+    finish(mut s, r)?
+}
+
+priv fn links(mut s: Store, account: i64) -> Map<str, i64> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT remote, folder FROM folder_links WHERE account = ?", [num(account)])?
+    let out: Map<str, i64> = Map.new()
+    for i in 0..r.len() { let _ = out.insert(text(r, i, 0), int(r, i, 1)) }
+    out
+}
+
+priv fn match_folders(mut s: Store, account: i64, given: Vec<RemoteFolder>) -> bool needs { std.sys.Fs } fails { Error } {
+    // A server can have an archive without saying so. Then the folder with that name is it.
+    let list: Vec<RemoteFolder> = given.clone()
+    if !list.view_of().any({ f => f.role == "archive" }) {
+        for i in 0..list.len() {
+            if list[i].role.len() == 0 && list[i].path.lower() == "archive" {
+                list[i].role = "archive"
+                break
+            }
+        }
+    }
+    let linked: Map<str, i64> = links(mut s, account)?
+    let changed: bool = false
+    let present: Set<str> = Set.new()
+    for f in list { let _ = present.insert(f.remote.clone()) }
+    // Links go first, so a folder that was deleted and made again on the server is found by its name.
+    for remote in linked.keys() {
+        let folder: i64 = linked.get_cloned(remote) ?? 0
+        if present.contains(remote) { continue }
+        let _ = run(mut s, "DELETE FROM folder_links WHERE folder = ?", [num(folder)])?
+        changed = true
+    }
+    // Known folders keep their row. New ones take a local folder with the same role or name.
+    let have: Vec<Folder> = s.folders(.Some(account))?
+    let at: Map<i64, u64> = Map.new()
+    let names: Map<str, i64> = Map.new()
+    for i in 0..have.len() {
+        let _ = at.insert(have[i].id, i)
+        let _ = names.insert(have[i].name.clone(), have[i].id)
+    }
+    let taken: Set<i64> = Set.new()
+    for id in ints(mut s, "SELECT folder FROM folder_links WHERE account = ?", [num(account)])? { let _ = taken.insert(id) }
+    for f in list {
+        let id: i64 = linked.get_cloned(f.remote) ?? 0
+        if id == 0 {
+            if f.role.len() > 0 { for h in have { if h.role == f.role && !taken.contains(h.id) { id = h.id } } }
+            if id == 0 && names.get_cloned(f.path) is .Some(same) && !taken.contains(same) && have[at.get_cloned(same) ?? 0].role.len() == 0 { id = same }
+            if id == 0 {
+                let name: str = free_name(names, f.path, 0)
+                id = new_folder(mut s, account, name, f.role)?
+                let _ = at.insert(id, have.len())
+                let _ = names.insert(name.clone(), id)
+                have.push(Folder { id, account, name, role: f.role.clone(), total: 0, unread: 0 })
+            }
+            let _ = run(mut s, "INSERT INTO folder_links(folder, account, remote) VALUES(?, ?, ?)", [num(id), num(account), txt(f.remote)])?
+            let _ = taken.insert(id)
+            changed = true
+        }
+        let .Some(i) = at.get_cloned(id) else { continue }
+        let name: str = free_name(names, f.path, id)
+        if have[i].name == name && have[i].role == f.role { continue }
+        let _ = run(mut s, "UPDATE folders SET name = ?, role = ? WHERE id = ?", [txt(name), txt(f.role), num(id)])?
+        if have[i].name != name {
+            let _ = names.remove(have[i].name)
+            let _ = names.insert(name.clone(), id)
+        }
+        have[i].name = name.clone()
+        have[i].role = f.role.clone()
+        changed = true
+    }
+    changed
+}
+
+/// The name, or the name with a number when another folder has it.
+priv fn free_name(names: Map<str, i64>, wanted: str, own: i64) -> str {
+    let first: str = if wanted.trim().len() == 0 { "(no name)" } else { wanted.clone() }
+    let name: str = first.clone()
+    let n: u64 = 2
+    while names.get_cloned(name) is .Some(id) && id != own {
+        name = "$first ($n)"
+        n += 1
+    }
+    name
+}
+
+/// Takes away empty folders that the server does not have any more. An archive stays: it is made on
+/// the server when something is moved to it.
+priv fn drop_gone(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let linked: Vec<i64> = ints(mut s, "SELECT folder FROM folder_links WHERE account = ?", [num(account)])?
+    if linked.len() == 0 { return false }
+    let any: bool = false
+    for f in s.folders(.Some(account))? {
+        if linked.contains(f.id) || f.role == "archive" || f.role == "inbox" || f.total > 0 { continue }
+        if pending_into(mut s, account, f.id)? { continue }
+        let _ = run(mut s, "DELETE FROM folders WHERE id = ?", [num(f.id)])?
+        let _ = run(mut s, "INSERT INTO gone_folders(id) VALUES(?)", [num(f.id)])?
+        any = true
+    }
+    any
+}
+
+priv fn pending_into(mut s: Store, account: i64, folder: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    for p in open_changes(mut s, account, 0)? { if p.wanted.folders.contains(folder) || p.was.folders.contains(folder) { return true } }
+    false
+}
+
+/// A local folder that something is waiting to be moved to, and that the server does not have.
+pub fn Store.folder_to_make(mut s: Store, account: i64) -> Option<Folder> needs { std.sys.Fs } fails { Error } {
+    let linked: Vec<i64> = ints(mut s, "SELECT folder FROM folder_links WHERE account = ?", [num(account)])?
+    for p in open_changes(mut s, account, 0)? {
+        for id in p.wanted.folders {
+            if linked.contains(id) || p.was.folders == p.wanted.folders { continue }
+            for f in s.folders(.Some(account))? { if f.id == id { return .Some(f.clone()) } }
+        }
+    }
+    .None
+}
+
+/// Notes that the server has made a folder. False when it gave a folder that we know as another one.
+pub fn Store.folder_made(mut s: Store, account: i64, folder: i64, remote: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if links(mut s, account)?.contains(remote) { return false }
+    let _ = run(mut s, "DELETE FROM folder_links WHERE folder = ?", [num(folder)])?
+    let _ = run(mut s, "INSERT INTO folder_links(folder, account, remote) VALUES(?, ?, ?)", [num(folder), num(account), txt(remote)])?
+    true
+}
+
+/// The server will not make a folder: every change that needs it is taken back.
+pub fn Store.folder_refused(mut s: Store, account: i64, folder: i64, why: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Refused> = []
+    for p in open_changes(mut s, account, 0)? { if p.wanted.folders.contains(folder) && p.was.folders != p.wanted.folders { out.push(Refused { change: p.id, why: why.clone() }) } }
+    s.answered(account, [], out, now)?
+}
+
+// ---- messages from the server
+
+/// The server's state of one message. `rest` is everything else that the server has noted on it.
+/// `print` is what it can be recognised by when its id changes, and `at` when the server got it. Both can be left out.
+pub struct Seen { pub remote: str, pub folders: Vec<str>, pub seen: bool, pub flagged: bool, pub labels: Vec<str>, pub rest: str, pub print: str = "", pub at: i64 = 0 }
+
+/// A message to fetch. `known` ones are here, and only their state is needed.
+@derive(Eq, Show)
+pub struct Wanted { pub remote: str, pub known: bool }
+
+/// What fetching gave.
+pub enum Fetched {
+    Mail { seen: Seen, raw: Vec<u8> }
+    /// The message was here, and this is its state.
+    State { seen: Seen }
+    /// Not on the server any more.
+    Gone { remote: str }
+    /// It is on the server, but will not be copied.
+    Skipped { remote: str, why: str }
+    /// It is large, and the others come first.
+    Later { remote: str }
+}
+
+pub fn Fetched.remote(f: Fetched) -> str {
+    match f {
+        .Mail { seen, .. } => seen.remote.clone(),
+        .State { seen } => seen.remote.clone(),
+        .Gone { remote } => remote.clone(),
+        .Skipped { remote, .. } => remote.clone(),
+        .Later { remote } => remote.clone(),
+    }
+}
+
+priv fn held_id(mut s: Store, account: i64, remote: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT message FROM held WHERE account = ? AND remote = ?", [num(account), txt(remote)])?.get_cloned(0) ?? 0
+}
+
+priv const FIRST: i64 = 1_099_511_627_776
+
+/// Puts a message on the list of what to fetch, last, or first when it is `new`.
+priv fn want(mut s: Store, account: i64, remote: str, new: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT id FROM wanted WHERE account = ? AND remote = ?", [num(account), txt(remote)])?.len() > 0 { return false }
+    // A copy that we made is not a message of its own while its change is not done.
+    if ints(mut s, "SELECT message FROM copies WHERE account = ? AND remote = ?", [num(account), txt(remote)])?.len() > 0 { return false }
+    let edge: Vec<i64> = ints(mut s, if new { "SELECT id FROM wanted ORDER BY id LIMIT 1" } else { "SELECT id FROM wanted ORDER BY id DESC LIMIT 1" }, [])?
+    let id: i64 = if edge.len() == 0 { FIRST } else if new { edge[0] - 1 } else { edge[0] + 1 }
+    let _ = run(mut s, "INSERT INTO wanted(id, account, remote) VALUES(?, ?, ?)", [num(id), num(account), txt(remote)])?
+    add_to_tally(mut s, "wanted", account, 1)?
+    true
+}
+
+/// Takes a message off that list.
+priv fn unwant(mut s: Store, account: i64, remote: str) needs { std.sys.Fs } fails { Error } {
+    let n: u64 = each(mut s, "DELETE FROM wanted WHERE id = ?", "SELECT id FROM wanted WHERE account = ? AND remote = ?", [num(account), txt(remote)])?
+    add_to_tally(mut s, "wanted", account, -n.to_i64())?
+}
+
+/// Notes one page of the server's list of messages, newest first. After an empty page the list is
+/// complete, and what it did not have is gone. Gives whether there was anything new on the page.
+pub fn Store.listed(mut s: Store, account: i64, page: Vec<str>, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<bool, Error> = try note_page(mut s, account, page, now)
+    finish(mut s, r)?
+}
+
+priv fn note_page(mut s: Store, account: i64, page: Vec<str>, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let round: i64 = ints(mut s, "SELECT round FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) ?? 0
+    let new: u64 = 0
+    for remote in page {
+        let id: i64 = held_id(mut s, account, remote)?
+        if id != 0 {
+            let r: bsqlite.RowSet = rows(mut s, "SELECT round FROM held WHERE message = ?", [num(id)])?
+            if int(r, 0, 0) == round { continue }
+            let _ = run(mut s, "UPDATE held SET round = ? WHERE message = ?", [num(round), num(id)])?
+        } else if ints(mut s, "SELECT id FROM skipped WHERE account = ? AND remote = ?", [num(account), txt(remote)])?.len() > 0 { continue }
+        if want(mut s, account, remote, false)? { new += 1 }
+    }
+    if page.len() > 0 {
+        let _ = run(mut s, "UPDATE servers SET last = ? WHERE account = ?", [txt(page[page.len() - 1]), num(account)])?
+        return new > 0
+    }
+    for id in ints(mut s, "SELECT message FROM held WHERE account = ? AND round < ?", [num(account), num(round)])? { vanish(mut s, account, id, now)? }
+    let _ = run(mut s, "UPDATE servers SET listed = 1, last = '' WHERE account = ?", [num(account)])?
+    false
+}
+
+/// The list has to be read from the top again, because the message it had come to is gone.
+pub fn Store.list_from_top(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE servers SET last = '' WHERE account = ?", [num(account)])?
+}
+
+/// The next messages to fetch, in order.
+pub fn Store.wanted(mut s: Store, account: i64, limit: u64) -> Vec<Wanted> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT remote FROM wanted WHERE account = ? ORDER BY id LIMIT ?", [num(account), num(limit.to_i64())])?
+    let out: Vec<Wanted> = []
+    for i in 0..r.len() {
+        let remote: str = text(r, i, 0)
+        out.push(Wanted { remote: remote.clone(), known: held_id(mut s, account, remote)? != 0 })
+    }
+    out
+}
+
+pub fn Store.wanted_count(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    tally(mut s, "wanted", account)?
+}
+
+/// How many messages are on the server and not here, because they cannot be read.
+pub fn Store.skipped_count(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT count(*) FROM skipped WHERE account = ?", [num(account)])?[0]
+}
+
+/// Saves what was fetched, all of it or nothing.
+pub fn Store.receive(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try receive_all(mut s, account, got, now)
+    finish(mut s, r)?
+}
+
+priv fn receive_all(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) needs { std.sys.Fs } fails { Error } {
+    let linked: Map<str, i64> = links(mut s, account)?
+    let round: i64 = ints(mut s, "SELECT round FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) ?? 0
+    for f in got {
+        let remote: str = f.remote()
+        let id: i64 = held_id(mut s, account, remote)?
+        match f {
+            .Mail { seen, raw } => {
+                let base: State = local(mut s, account, linked, seen)?
+                if id != 0 {
+                    note_rest(mut s, id, linked, seen)?
+                    rebase(mut s, account, id, base)?
+                    note_read(mut s, account, id)?
+                } else {
+                    let new: Option<i64> = save_message(mut s, account, raw, std.hash.xxh64(raw, 0).to_i64(), base, if seen.at > 0 { std.num.min(seen.at, now) } else { now })?
+                    if new is .Some(n) {
+                        let _ = run(mut s, "INSERT INTO held(message, account, remote, round, base, rest, print) VALUES(?, ?, ?, ?, ?, ?, ?)", [num(n), num(account), txt(remote), num(round), txt(base.text()), txt(rest_of(linked, seen)), txt(seen.print)])?
+                        note_read(mut s, account, n)?
+                    } else { skip(mut s, account, remote, TOO_LARGE)? }
+                }
+            }
+            .State { seen } => if id != 0 {
+                note_rest(mut s, id, linked, seen)?
+                rebase(mut s, account, id, local(mut s, account, linked, seen)?)?
+                note_read(mut s, account, id)?
+            },
+            // The server told about it a moment ago, so this can be from before it was there.
+            .Gone => if id != 0 { vanish(mut s, account, id, now)? } else { look_again(mut s, account, remote)? },
+            .Skipped { why, .. } => if id == 0 { skip(mut s, account, remote, why)? },
+            .Later => {}
+        }
+        unwant(mut s, account, remote)?
+        if f is .Later { .. } { let _ = want(mut s, account, remote, false)? }
+        if f is .Mail { .. } || f is .State { .. } { look_again(mut s, account, remote)? }
+    }
+}
+
+/// Notes that the server has just said how a message is.
+priv fn note_read(mut s: Store, account: i64, id: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE held SET read = ? WHERE message = ?", [num(news_read(mut s, account)?), num(id)])?
+}
+
+priv fn news_read(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT news FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) ?? 0
+}
+
+/// Whether the message was as we have it when the server's mail was at the state that we know. What was
+/// read can be newer than that state. Then the next news has the message, and it proves nothing about a
+/// change of ours. Once there was news without it, it is certain.
+priv fn certain(mut s: Store, account: i64, id: i64, remote: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let read: i64 = ints(mut s, "SELECT read FROM held WHERE message = ?", [num(id)])?[0]
+    read < news_read(mut s, account)? && !looks_at(mut s, account, remote)?
+}
+
+/// Notes that the server is to be asked about a message once more. For some milliseconds after a
+/// change a server can still say what was true before, and nothing in the answer shows it. It has
+/// told about the change by then, so without this it would stay wrong here for ever.
+priv fn look_again(mut s: Store, account: i64, remote: str) needs { std.sys.Fs } fails { Error } {
+    if !looks_at(mut s, account, remote)? { let _ = run(mut s, "INSERT INTO looks(account, remote) VALUES(?, ?)", [num(account), txt(remote)])? }
+}
+
+priv fn looks_at(mut s: Store, account: i64, remote: str) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT id FROM looks WHERE account = ? AND remote = ?", [num(account), txt(remote)])?.len() > 0
+}
+
+priv fn seen_again(mut s: Store, account: i64, remote: str) needs { std.sys.Fs } fails { Error } {
+    let _ = each(mut s, "DELETE FROM looks WHERE id = ?", "SELECT id FROM looks WHERE account = ? AND remote = ?", [num(account), txt(remote)])?
+}
+
+/// The next messages that the server is to be asked about once more.
+pub fn Store.to_look_at(mut s: Store, account: i64, limit: u64) -> Vec<Wanted> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT remote FROM looks WHERE account = ? ORDER BY id LIMIT ?", [num(account), num(limit.to_i64())])?
+    [Wanted { remote: text(r, i, 0), known: true } for i in 0..r.len()]
+}
+
+/// Those of them with a change whose answer was lost. Nothing more is sent before that is settled.
+pub fn Store.to_settle(mut s: Store, account: i64, limit: u64) -> Vec<Wanted> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Wanted> = []
+    for id in ints(mut s, "SELECT message FROM changes WHERE state = 'sending' AND account = ? LIMIT ?", [num(account), num(limit.to_i64())])? {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT remote FROM held WHERE message = ?", [num(id)])?
+        if r.len() > 0 && looks_at(mut s, account, text(r, 0, 0))? { out.push(Wanted { remote: text(r, 0, 0), known: true }) }
+    }
+    out
+}
+
+/// Saves what the server said the second time. Gives whether that was something else than the first time.
+pub fn Store.looked(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<bool, Error> = try {
+        let linked: Map<str, i64> = links(mut s, account)?
+        let different: bool = false
+        for f in got {
+            let remote: str = f.remote()
+            let id: i64 = held_id(mut s, account, remote)?
+            match f {
+                .State { seen } => if id != 0 {
+                    let base: State = local(mut s, account, linked, seen)?
+                    if note_rest(mut s, id, linked, seen)? || base_of(mut s, id)? != base {
+                        rebase(mut s, account, id, base)?
+                        different = true
+                    }
+                    note_read(mut s, account, id)?
+                } else {
+                    let _ = want(mut s, account, remote, true)?
+                    different = true
+                },
+                .Gone => if id != 0 {
+                    vanish(mut s, account, id, now)?
+                    different = true
+                },
+                _ => {}
+            }
+            seen_again(mut s, account, remote)?
+        }
+        different
+    }
+    finish(mut s, r)?
+}
+
+/// The server cannot say what this message is, so what it said the first time stands.
+pub fn Store.do_not_look(mut s: Store, account: i64, remote: str) needs { std.sys.Fs } fails { Error } { seen_again(mut s, account, remote)? }
+
+/// Moves a message to the end of what is to be fetched, so that the others come first.
+pub fn Store.put_last(mut s: Store, account: i64, remote: str) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        unwant(mut s, account, remote)?
+        let _ = want(mut s, account, remote, false)?
+    }
+    finish(mut s, r)?
+}
+
+/// Puts messages that the server could not give back on the list of what to fetch, and gives them.
+/// One that is too large stays where it is.
+pub fn Store.retry_skipped(mut s: Store, account: i64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Vec<str>, Error> = try {
+        let found: bsqlite.RowSet = rows(mut s, "SELECT id, remote FROM skipped WHERE account = ? AND why <> ?", [num(account), txt(TOO_LARGE)])?
+        let out: Vec<str> = []
+        for i in 0..found.len() {
+            let _ = run(mut s, "DELETE FROM skipped WHERE id = ?", [num(int(found, i, 0))])?
+            let _ = want(mut s, account, text(found, i, 1), false)?
+            out.push(text(found, i, 1))
+        }
+        out
+    }
+    finish(mut s, r)?
+}
+
+/// Why a message is not copied, when that will not change.
+pub const TOO_LARGE: str = "it is too large"
+
+priv fn skip(mut s: Store, account: i64, remote: str, why: str) needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT id FROM skipped WHERE account = ? AND remote = ?", [num(account), txt(remote)])?.len() > 0 { return }
+    let _ = run(mut s, "INSERT INTO skipped(account, remote, why) VALUES(?, ?, ?)", [num(account), txt(remote), txt(why)])?
+}
+
+/// The server's words for a state, as rows here. A folder that is not known is left out.
+priv fn local(mut s: Store, account: i64, linked: Map<str, i64>, seen: Seen) -> State needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<i64> = []
+    for f in seen.folders { if linked.get_cloned(f) is .Some(id) && !folders.contains(id) { folders.push(id) } }
+    folders.sort()
+    let labels: Vec<i64> = []
+    for l in seen.labels {
+        if l.trim().len() == 0 { continue }
+        let id: i64 = label_id(mut s, account, l)?
+        if !labels.contains(id) { labels.push(id) }
+    }
+    labels.sort()
+    State { seen: seen.seen, flagged: seen.flagged, folders, labels }
+}
+
+/// What the server says about a message and we do not show: other marks, and folders we do not know.
+priv fn rest_of(linked: Map<str, i64>, seen: Seen) -> str {
+    let out: Vec<str> = [f.clone() for f in seen.folders if !linked.contains(f)]
+    out.sort()
+    out.push(seen.rest.clone())
+    std.text.join(out, " ")
+}
+
+/// Saves that, and gives whether it was different before.
+priv fn note_rest(mut s: Store, id: i64, linked: Map<str, i64>, seen: Seen) -> bool needs { std.sys.Fs } fails { Error } {
+    let new: str = rest_of(linked, seen)
+    if text(rows(mut s, "SELECT rest FROM held WHERE message = ?", [num(id)])?, 0, 0) == new { return false }
+    let _ = run(mut s, "UPDATE held SET rest = ? WHERE message = ?", [txt(new), num(id)])?
+    true
+}
+
+/// Whether the server has a folder that is not known here, so that the folders must be read again.
+pub fn Store.knows_folders(mut s: Store, account: i64, list: Vec<Seen>) -> bool needs { std.sys.Fs } fails { Error } {
+    let linked: Map<str, i64> = links(mut s, account)?
+    for m in list { for f in m.folders { if !linked.contains(f) { return false } } }
+    true
+}
+
+/// A change that the server does not have for certain.
+priv struct Open { id: i64, message: i64, undo: i64, sending: bool, was: State, wanted: State, base: str, touched: bool }
+
+/// Those of one message, or of the whole account when `message` is 0. Oldest first.
+priv fn open_changes(mut s: Store, account: i64, message: i64) -> Vec<Open> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Open> = []
+    let columns: str = "SELECT id, message, undo, state, was, wanted, base, touched, account FROM changes"
+    let found: Vec<bsqlite.RowSet> = if message != 0 { [rows(mut s, "$columns WHERE message = ?", [num(message)])?] } else {
+        [rows(mut s, "$columns WHERE state = 'sending' AND account = ?", [num(account)])?, rows(mut s, "$columns WHERE state = 'waiting' AND account = ?", [num(account)])?]
+    }
+    for r in found {
+        for i in 0..r.len() {
+            let state: str = text(r, i, 3)
+            // A change from before the store knew servers has no `was`, and no server.
+            if (state != "waiting" && state != "sending") || int(r, i, 8) != account || text(r, i, 4).len() == 0 { continue }
+            out.push(Open {
+                id: int(r, i, 0), message: int(r, i, 1), undo: int(r, i, 2), sending: state == "sending",
+                was: parse_state(text(r, i, 4))?, wanted: parse_state(text(r, i, 5))?, base: text(r, i, 6), touched: int(r, i, 7) != 0,
+            })
+        }
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+/// What `on` becomes with a change. Moving says where the message ends, and the rest only says what
+/// is different.
+priv fn Open.over(c: Open, on: State) -> State {
+    let out: State = on.clone()
+    if c.was.seen != c.wanted.seen { out.seen = c.wanted.seen }
+    if c.was.flagged != c.wanted.flagged { out.flagged = c.wanted.flagged }
+    if c.was.folders != c.wanted.folders { out.folders = c.wanted.folders.clone() }
+    for l in c.was.labels { if !c.wanted.labels.contains(l) { out.labels = [k for k in out.labels if k != l] } }
+    for l in c.wanted.labels { if !c.was.labels.contains(l) && !out.labels.contains(l) { out.labels.push(l) } }
+    out.labels.sort()
+    out
+}
+
+/// Takes the server's state, and shows it with the waiting changes on top.
+priv fn rebase(mut s: Store, account: i64, id: i64, base: State) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE held SET base = ? WHERE message = ?", [txt(base.text()), num(id)])?
+    let new: State = base.clone()
+    for c in open_changes(mut s, account, id)? { new = c.over(new) }
+    let old: State = state_of(mut s, id)?
+    if old != new { set_state(mut s, id, old, new)? }
+}
+
+/// What a message would look like with only the server's state and the changes that are left, if it
+/// is on a server.
+priv fn underneath(mut s: Store, account: i64, id: i64) -> Option<State> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT base FROM held WHERE message = ?", [num(id)])?
+    if r.len() == 0 { return .None }
+    let out: State = parse_state(text(r, 0, 0))?
+    for c in open_changes(mut s, account, id)? { out = c.over(out) }
+    .Some(out)
+}
+
+priv fn base_of(mut s: Store, id: i64) -> State needs { std.sys.Fs } fails { Error } {
+    parse_state(text(rows(mut s, "SELECT base FROM held WHERE message = ?", [num(id)])?, 0, 0))?
+}
+
+/// A message is gone from the server. A change that waited for it is explained.
+priv fn gone(mut s: Store, account: i64, id: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    let nameless: bool = print_of(mut s, id)?.len() > 0
+    for c in open_changes(mut s, account, id)? {
+        // It can very well have done what it should, and then the message comes as a new one.
+        let moved: bool = nameless && c.sending && c.was.folders != c.wanted.folders
+        notice(mut s, account, id, c.undo, if moved { "the message left its folder, and the server did not say where it went" } else { "the message is not on the server any more" }, now)?
+    }
+    let_go(mut s, account, id)?
+    forget(mut s, id)?
+}
+
+/// One page of what has happened on the server since the last time. `whole` are the folders where that could only be found by
+/// comparing everything.
+pub struct News { pub state: str, pub more: bool, pub created: Vec<str>, pub updated: Vec<Seen>, pub destroyed: Vec<str>, pub whole: Vec<Whole> = [] }
+
+/// Saves a page of changes, and which version of the server's mail the copy is at now. After the
+/// last page, a change whose answer was lost is settled.
+pub fn Store.news(mut s: Store, account: i64, n: News, now: i64) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try take_news(mut s, account, n, now)
+    finish(mut s, r)?
+}
+
+priv fn take_news(mut s: Store, account: i64, n: News, now: i64) needs { std.sys.Fs } fails { Error } {
+    let linked: Map<str, i64> = links(mut s, account)?
+    let _ = run(mut s, "UPDATE servers SET news = news + 1 WHERE account = ?", [num(account)])?
+    for i in 0..n.created.len() { let _ = want(mut s, account, n.created[n.created.len() - 1 - i], true)? }
+    for u in n.updated { take_state(mut s, account, linked, u)? }
+    for w in n.whole { take_whole(mut s, account, linked, w, now)? }
+    for d in n.destroyed {
+        let id: i64 = held_id(mut s, account, d)?
+        if id != 0 { vanish(mut s, account, id, now)? }
+        unwant(mut s, account, d)?
+        let _ = each(mut s, "DELETE FROM copies WHERE message = ?", "SELECT message FROM copies WHERE account = ? AND remote = ?", [num(account), txt(d)])?
+        for t in ["skipped", "looks"] { let _ = each(mut s, "DELETE FROM $t WHERE id = ?", "SELECT id FROM $t WHERE account = ? AND remote = ?", [num(account), txt(d)])? }
+    }
+    let _ = run(mut s, "UPDATE servers SET state = ? WHERE account = ?", [txt(n.state), num(account)])?
+    if !n.more { settle(mut s, account, now)? }
+}
+
+/// What the news says about one message.
+priv fn take_state(mut s: Store, account: i64, linked: Map<str, i64>, u: Seen) needs { std.sys.Fs } fails { Error } {
+    let id: i64 = held_id(mut s, account, u.remote)?
+    if id == 0 {
+        let _ = want(mut s, account, u.remote, true)?
+        return
+    }
+    if is_lost(mut s, id)? { not_lost(mut s, id)? }
+    // When something that we do not show is different, that is why the message is in the news. It
+    // does not mean that a change of ours has arrived.
+    let other: bool = note_rest(mut s, id, linked, u)?
+    for c in open_changes(mut s, account, id)? { if c.sending && !other { let _ = run(mut s, "UPDATE changes SET touched = 1 WHERE id = ?", [num(c.id)])? } }
+    rebase(mut s, account, id, local(mut s, account, linked, u)?)?
+    note_read(mut s, account, id)?
+    look_again(mut s, account, u.remote)?
+}
+
+/// Decides about changes that were sent, where the answer never came. The copy now has everything
+/// that happened on the server since they were sent:
+/// - The message is as the change wanted it: the server did it.
+/// - The message was changed, and is exactly as it certainly was before we sent it. The server did it,
+///   and someone put it back afterwards. Doing it again would undo what they did.
+/// - Otherwise the server never got it, and it waits again.
+priv fn settle(mut s: Store, account: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    // A move can have made a copy that is among the new messages.
+    let hidden: Vec<i64> = if unknown(mut s, account, 1)?.len() > 0 { [c.id for c in moving(mut s, account)?] } else { [] }
+    for c in open_changes(mut s, account, 0)? {
+        if !c.sending || hidden.contains(c.id) { continue }
+        // While everything is compared again, or the server is to be asked once more, the state here can
+        // be old. Then it waits for the new one.
+        if !compared(mut s, account, c.message)? { continue }
+        let base: State = base_of(mut s, c.message)?
+        if c.over(base) == base { close_change(mut s, c, "sent")? } else if c.touched && base.text() == c.base {
+            close_change(mut s, c, "overtaken")?
+            drop_undo(mut s, c.undo, c.message)?
+            notice(mut s, account, c.message, c.undo, "the message was changed back somewhere else", now)?
+        } else { let _ = run(mut s, "UPDATE changes SET state = 'waiting', base = '', touched = 0 WHERE id = ?", [num(c.id)])? }
+        rebase(mut s, account, c.message, base)?
+    }
+}
+
+priv fn compared(mut s: Store, account: i64, message: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT remote, round FROM held WHERE message = ?", [num(message)])?
+    let round: i64 = ints(mut s, "SELECT round FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) ?? 0
+    int(r, 0, 1) == round && !is_lost(mut s, message)? && !looks_at(mut s, account, text(r, 0, 0))? && ints(mut s, "SELECT id FROM wanted WHERE account = ? AND remote = ?", [num(account), txt(text(r, 0, 0))])?.len() == 0
+}
+
+priv fn close_change(mut s: Store, c: Open, state: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE changes SET state = ? WHERE id = ?", [txt(state), num(c.id)])?
+}
+
+// ---- changes for the server
+
+/// A change to send: only what is different.
+pub struct Outgoing {
+    pub change: i64
+    pub remote: str
+    pub seen: Option<bool>
+    pub flagged: Option<bool>
+    /// The folders it ends in, if it is moved.
+    pub folders: Option<Vec<str>>
+    pub on: Vec<str>
+    pub off: Vec<str>
+    /// The server has a copy in the folder it goes to, from a try that was cut off.
+    pub copy: Option<str>
+}
+
+/// Whether a change was sent without an answer. Then [[Store.news]] must come before anything else is sent.
+pub fn Store.unsettled(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT id FROM changes WHERE state = 'sending' AND account = ? LIMIT 1", [num(account)])?.len() > 0
+}
+
+/// How many changes the server does not have for certain.
+pub fn Store.outbox_count(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    open_changes(mut s, account, 0)?.len().to_i64()
+}
+
+/// Takes the next changes to send, and notes that they are being sent before this returns. If the
+/// program dies now, it knows that it cannot know whether the server got them. At most one for each
+/// message, so they are done in order.
+pub fn Store.send_next(mut s: Store, account: i64, limit: u64) -> Vec<Outgoing> needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Vec<Outgoing>, Error> = try take_out(mut s, account, limit)
+    finish(mut s, r)?
+}
+
+priv fn take_out(mut s: Store, account: i64, limit: u64) -> Vec<Outgoing> needs { std.sys.Fs } fails { Error } {
+    let names: Map<i64, str> = Map.new()
+    let linked: Map<str, i64> = links(mut s, account)?
+    for remote in linked.keys() { let _ = names.insert(linked.get_cloned(remote) ?? 0, remote.clone()) }
+    let out: Vec<Outgoing> = []
+    let busy: Set<i64> = Set.new()
+    let_go_unused(mut s, account)?
+    for c in open_changes(mut s, account, 0)? {
+        if out.len() == limit { break }
+        if !busy.insert(c.message) || is_lost(mut s, c.message)? { continue }
+        let r: bsqlite.RowSet = rows(mut s, "SELECT remote, base FROM held WHERE message = ?", [num(c.message)])?
+        if r.len() == 0 { continue }
+        let base: State = parse_state(text(r, 0, 1))?
+        // The server already has it like that. Then there is nothing to say. When that can be old, it is
+        // sent anyway, which does no harm.
+        if c.over(base) == base && !looks_at(mut s, account, text(r, 0, 0))? {
+            close_change(mut s, c, "sent")?
+            continue
+        }
+        let folders: Option<Vec<str>> = .None
+        if c.was.folders != c.wanted.folders {
+            let to: Vec<str> = known(names, c.wanted.folders)
+            // It cannot be sent yet: the folder is not on the server.
+            if to.len() == 0 { continue }
+            folders = .Some(to)
+        }
+        let copy: Option<str> = .None
+        if folders is .Some(to) && copy_of(mut s, c.message)? is .Some((id, folder)) && to[0] == folder { copy = .Some(id.clone()) }
+        out.push(Outgoing {
+            change: c.id,
+            copy,
+            remote: text(r, 0, 0),
+            seen: if c.was.seen != c.wanted.seen { .Some(c.wanted.seen) } else { .None },
+            flagged: if c.was.flagged != c.wanted.flagged { .Some(c.wanted.flagged) } else { .None },
+            folders,
+            on: label_names(mut s, [l for l in c.wanted.labels if !c.was.labels.contains(l)])?,
+            off: label_names(mut s, [l for l in c.was.labels if !c.wanted.labels.contains(l)])?,
+        })
+        // Empty is never the same as a state, so then nobody can have put it back.
+        let known: str = if certain(mut s, account, c.message, text(r, 0, 0))? { text(r, 0, 1) } else { "" }
+        let _ = run(mut s, "UPDATE changes SET state = 'sending', base = ?, touched = 0 WHERE id = ?", [txt(known), num(c.id)])?
+    }
+    out
+}
+
+priv fn label_names(mut s: Store, ids: Vec<i64>) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for l in ids { out.push(text(rows(mut s, "SELECT name FROM labels WHERE id = ?", [num(l)])?, 0, 0)) }
+    out
+}
+
+/// A change that the server will not make.
+pub struct Refused { pub change: i64, pub why: str }
+
+/// Notes the server's answer. A refused change is taken back here too, and explained in [[Store.notices]]. `moved` has the
+/// new ids of messages that have one, and `copied` those of copies that were made for changes that are not done.
+pub fn Store.answered(mut s: Store, account: i64, done: Vec<i64>, refused: Vec<Refused>, now: i64, moved: Vec<Moved> = [], copied: Vec<Moved> = []) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let linked: Map<str, i64> = links(mut s, account)?
+        for c in open_changes(mut s, account, 0)? {
+            if done.contains(c.id) {
+                let base: State = c.over(base_of(mut s, c.message)?)
+                close_change(mut s, c, "sent")?
+                rebase(mut s, account, c.message, base)?
+                for m in moved { if m.change == c.id && held_id(mut s, account, m.remote)? == 0 { is_now(mut s, account, c.message, m.remote)? } }
+            }
+            for m in copied {
+                if m.change != c.id || c.wanted.folders.len() == 0 || done.contains(c.id) { continue }
+                for r in linked.keys() { if linked.get_cloned(r) == .Some(c.wanted.folders[0]) { has_copy(mut s, account, c.message, m.remote, r)? } }
+            }
+            for f in refused {
+                if f.change != c.id { continue }
+                close_change(mut s, c, "refused")?
+                drop_undo(mut s, c.undo, c.message)?
+                notice(mut s, account, c.message, c.undo, f.why, now)?
+                // It can be because the message is not what we think, or not there.
+                look_again(mut s, account, text(rows(mut s, "SELECT remote FROM held WHERE message = ?", [num(c.message)])?, 0, 0))?
+                rebase(mut s, account, c.message, base_of(mut s, c.message)?)?
+            }
+        }
+    }
+    finish(mut s, r)?
+}
+
+/// The server certainly did not get, or did not do, what was being sent. It waits again. Nobody knows about those in `except`.
+pub fn Store.not_sent(mut s: Store, account: i64, except: Vec<i64> = []) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for c in open_changes(mut s, account, 0)? { if c.sending && !except.contains(c.id) { let _ = run(mut s, "UPDATE changes SET state = 'waiting', base = '', touched = 0 WHERE id = ?", [num(c.id)])? } }
+    }
+    finish(mut s, r)?
+}
+
+/// Ends a round: takes away folders that the server deleted. Gives whether there were any.
+pub fn Store.tidy(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<bool, Error> = try drop_gone(mut s, account)
+    finish(mut s, r)?
+}
+
+/// The server's names of folders, without those it does not have yet.
+priv fn known(names: Map<i64, str>, folders: Vec<i64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in folders { if names.get_cloned(f) is .Some(n) { out.push(n) } }
+    out
+}
+
+/// Something the owner should know about a change that did not come through.
+@derive(Eq)
+pub struct Notice { pub id: i64, pub at: i64, pub account: i64, pub message: i64, pub action: str, pub why: str }
+
+/// `about` is what it is about, when that is not the change that `undo` takes back.
+priv fn notice(mut s: Store, account: i64, message: i64, undo: i64, why: str, now: i64, about: str = "") needs { std.sys.Fs } fails { Error } {
+    let action: str = if about.len() > 0 { about.clone() } else { text(rows(mut s, "SELECT action FROM undos WHERE id = ?", [num(undo)])?, 0, 0) }
+    let _ = run(mut s, "INSERT INTO notices(at, account, message, action, why) VALUES(?, ?, ?, ?, ?)", [num(now), num(account), num(message), txt(action), txt(why)])?
+}
+
+/// Which account a notice is about, if it is there.
+pub fn Store.notice_account(mut s: Store, id: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let r: Vec<i64> = ints(mut s, "SELECT account FROM notices WHERE id = ?", [num(id)])?
+    if r.len() > 0 { .Some(r[0]) } else { .None }
+}
+
+/// The owner has read it.
+pub fn Store.dismiss(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } { let _ = run(mut s, "DELETE FROM notices WHERE id = ?", [num(id)])? }
+
+/// The newest notices, newest first.
+pub fn Store.notices(mut s: Store, limit: u64) -> Vec<Notice> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, at, account, message, action, why FROM notices ORDER BY id DESC LIMIT ?", [num(limit.to_i64())])?
+    [Notice { id: int(r, i, 0), at: int(r, i, 1), account: int(r, i, 2), message: int(r, i, 3), action: text(r, i, 4), why: text(r, i, 5) } for i in 0..r.len()]
+}

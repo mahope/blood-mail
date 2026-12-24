@@ -1,0 +1,555 @@
+namespace fake
+
+// The same box as a server that speaks IMAP. It is written from RFC 9051, 7162, 6851 and 4315, and says no to what they do not
+// allow. What the other side does with the box is seen by comparing it with what each folder had the last time.
+
+/// A folder as IMAP sees it.
+struct Shelf { place: str, validity: u64, next: u64, slots: Vec<Slot>, gone: Vec<(u64, u64)> }
+
+struct Slot { uid: u64, item: str, words: Vec<str>, modseq: u64 }
+
+/// One connection.
+struct Reader { number: str, known: bool, open: str, validity: u64, writes: bool, quick: bool, wide: bool, view: Vec<Slot>, idle: str }
+
+struct Post {
+    shelves: Vec<Shelf>
+    readers: Vec<Reader>
+    modseq: u64
+    validity: u64
+    lacks: Vec<str>
+    /// How many more bytes it sends before it hangs up.
+    left: Option<u64>
+    chatter: bool
+    slow: bool
+    /// The lines it has got, without what they were about.
+    asked: Vec<str>
+    /// How many whole messages it has given.
+    bodies: u64
+}
+
+fn new_post() -> Post { Post { shelves: [], readers: [], modseq: 10, validity: 700, lacks: [], left: .None, chatter: false, slow: false, asked: [], bodies: 0 } }
+
+/// It cannot do these. They are the words that it otherwise says.
+pub fn without(b: std.sync.Mutex<Box>, what: Vec<str>) { b.with { mut i => i.post.lacks = what.clone() } }
+/// Hangs up after that many bytes, once.
+pub fn cut_after(b: std.sync.Mutex<Box>, bytes: u64) { b.with { mut i => i.post.left = .Some(bytes) } }
+/// Says things that nobody asked about with every answer.
+pub fn chatter(b: std.sync.Mutex<Box>, on: bool) { b.with { mut i => i.post.chatter = on } }
+/// Sends every answer in small pieces, with time between them.
+pub fn slow(b: std.sync.Mutex<Box>, on: bool) { b.with { mut i => i.post.slow = on } }
+/// Gives new numbers to everything in a folder, from `first` or from one that is not the same by chance.
+pub fn renumber(b: std.sync.Mutex<Box>, place: str, first: u64 = 0) { b.with { mut i => i.new_numbers(place, first) } }
+/// The commands that have come, as "UID FETCH".
+pub fn asked(b: std.sync.Mutex<Box>) -> Vec<str> { b.with { i => i.post.asked.clone() } }
+
+/// How many times it has given a whole message, or the first piece of one.
+pub fn bodies(b: std.sync.Mutex<Box>) -> u64 { b.with { i => i.post.bodies } }
+
+/// Answers one line, for [[Server.run_lines]].
+pub fn speak(b: std.sync.Mutex<Box>, r: Request) -> Vec<Act> { b.with { mut i => i.speak(r) } }
+
+fn Box.new_numbers(mut i: Box, place: str, first: u64 = 0) {
+    i.look()
+    i.post.validity += 1
+    for n in 0..i.post.shelves.len() {
+        if i.post.shelves[n].place != place { continue }
+        i.post.shelves[n].validity = i.post.validity
+        i.post.shelves[n].next = if first > 0 { first } else { 1 + i.post.validity % 5 }
+        i.post.shelves[n].gone = []
+        for k in 0..i.post.shelves[n].slots.len() {
+            i.post.shelves[n].slots[k].uid = i.post.shelves[n].next
+            i.post.shelves[n].next += 1
+        }
+    }
+}
+
+/// Sees what has happened to the messages since the last time.
+fn Box.look(mut i: Box) {
+    for p in i.places {
+        if !i.post.shelves.view_of().any({ s => s.place == p.id }) {
+            i.post.validity += 1
+            i.post.shelves.push(Shelf { place: p.id.clone(), validity: i.post.validity, next: 1, slots: [], gone: [] })
+        }
+    }
+    for n in 0..i.post.shelves.len() {
+        let place: str = i.post.shelves[n].place.clone()
+        let left: Vec<Slot> = []
+        let have: Set<str> = Set.new()
+        for s in i.post.shelves[n].slots.clone() {
+            let now: Option<Vec<str>> = .None
+            for x in i.items { if x.id == s.item && x.folders.contains(place) { now = .Some(x.keywords.clone()) } }
+            if now is .Some(words) {
+                let slot: Slot = s.clone()
+                if words != slot.words {
+                    i.post.modseq += 1
+                    slot.words = words.clone()
+                    slot.modseq = i.post.modseq
+                }
+                let _ = have.insert(s.item.clone())
+                left.push(slot)
+            } else {
+                i.post.modseq += 1
+                i.post.shelves[n].gone.push((s.uid, i.post.modseq))
+            }
+        }
+        for x in i.items {
+            if !x.folders.contains(place) || have.contains(x.id) { continue }
+            i.post.modseq += 1
+            left.push(Slot { uid: i.post.shelves[n].next, item: x.id.clone(), words: x.keywords.clone(), modseq: i.post.modseq })
+            i.post.shelves[n].next += 1
+        }
+        i.post.shelves[n].slots = left
+    }
+}
+
+priv const ABLE: [str; 13] = ["IDLE", "MOVE", "UIDPLUS", "CONDSTORE", "QRESYNC", "SPECIAL-USE", "LIST-EXTENDED", "ESEARCH", "SASL-IR", "AUTH=PLAIN", "ENABLE", "UNSELECT", "UTF8=ACCEPT"]
+
+fn Box.can(i: Box, what: str) -> bool { !i.post.lacks.contains(what) && !(what == "QRESYNC" && i.post.lacks.contains("CONDSTORE")) }
+
+fn Box.abilities(i: Box) -> str { "CAPABILITY IMAP4rev1 ${std.text.join([a.clone() for a in ABLE if i.can(a)], " ")}" }
+
+fn Box.reader(i: Box, number: str) -> u64 {
+    for n in 0..i.post.readers.len() { if i.post.readers[n].number == number { return n } }
+    0
+}
+
+/// What goes out, with what can go wrong on the way.
+fn Box.out(mut i: Box, text: Vec<u8>, then: Vec<Act>) -> Vec<Act> {
+    let bytes: Vec<u8> = text.clone()
+    if i.post.left is .Some(n) {
+        if bytes.len() >= n {
+            i.post.left = .None
+            return [.Send { bytes: bytes[0..n].to_vec() }, .Drop]
+        }
+        i.post.left = .Some(n - bytes.len())
+    }
+    let acts: Vec<Act> = []
+    if i.post.slow {
+        let at: u64 = 0
+        let size: u64 = std.num.max(bytes.len() / 8, 7u64)
+        while at < bytes.len() {
+            acts.push(.Send { bytes: bytes[at..std.num.min(at + size, bytes.len())].to_vec() })
+            acts.push(.Wait { ms: 1 })
+            at += size
+        }
+    } else { acts.push(.Send { bytes }) }
+    for a in then { acts.push(a.clone()) }
+    acts
+}
+
+fn Box.speak(mut i: Box, r: Request) -> Vec<Act> {
+    i.look()
+    if r.method == "OPEN" {
+        i.post.readers.push(Reader { number: r.target.clone(), known: false, open: "", validity: 0, writes: false, quick: false, wide: false, view: [], idle: "" })
+        if i.bad == "busy" { return i.out(std.bytes.of_str("* BYE too many connections\r\n"), [.Drop]) }
+        return i.out(std.bytes.of_str("* OK [${i.abilities()}] ready\r\n"), [])
+    }
+    if r.method == "GET" { return i.listen(i.reader(r.target[6..])) }
+    let n: u64 = i.reader(r.target)
+    if i.post.readers[n].idle.len() > 0 {
+        let tag: str = i.post.readers[n].idle.clone()
+        i.post.readers[n].idle = ""
+        return i.out(std.bytes.of_str(if r.body == "DONE" { "$tag OK done\r\n" } else { "$tag BAD only DONE\r\n" }), [])
+    }
+    let w: Vec<str> = r.body.split(" ")
+    if w.len() < 2 { return i.out(std.bytes.of_str("* BAD what\r\n"), []) }
+    let name: str = w[1].upper()
+    let from: u64 = w[0].len() + w[1].len() + 2
+    if name == "UID" && w.len() > 2 {
+        name = "UID ${w[2].upper()}"
+        from += w[2].len() + 1
+    }
+    let rest: str = if from < r.body.len() { r.body[from..].clone() } else { "" }
+    i.post.asked.push(name.clone())
+    let changes: bool = name == "UID STORE" || name == "UID COPY" || name == "UID MOVE" || name == "UID EXPUNGE" || name == "CREATE"
+    if changes || name == "SELECT" { i.writes += 1 }
+    i.luck = std.hash.xxh64(std.bytes.of_str("${i.luck}"), 7)
+    let luck: u64 = i.luck % 100
+    if luck < i.faults {
+        match luck % 6 {
+            0 => { return [.Drop] }
+            1 => { return i.out(std.bytes.of_str("${w[0]} NO [UNAVAILABLE] not now\r\n"), []) }
+            2 => { return i.out(std.bytes.of_str("* BYE going down\r\n"), [.Drop]) }
+            3 => {
+                let _ = i.answer_line(n, w[0], name, rest)
+                return [.Drop]
+            }
+            4 => {
+                let all: Vec<u8> = i.answer_line(n, w[0], name, rest)
+                return [.Send { bytes: all[0..all.len() / 2].to_vec() }, .Drop]
+            }
+            _ => {
+                let all: Vec<u8> = std.bytes.of_str("* OK [ALERT] tired\r\n* 3 XYZZY (1 2)\r\n")
+                all.append_copy(i.answer_line(n, w[0], name, rest))
+                return i.out(all, [])
+            }
+        }
+    }
+    if i.lose && changes && name != "CREATE" {
+        i.lose = false
+        let _ = i.answer_line(n, w[0], name, rest)
+        return [.Drop]
+    }
+    if i.bad.starts_with("hang ") && name == "UID FETCH" && rest.contains("BODY.PEEK[]") && i.about(n, rest, i.bad[5..]) { return [.Drop] }
+    // Between saying what messages are and giving them.
+    if i.bad == "renumber" && name == "UID FETCH" && rest.contains("BODY.PEEK[]") {
+        i.bad = ""
+        i.new_numbers(i.post.readers[n].open.clone(), 2)
+    }
+    let all: Vec<u8> = i.answer_line(n, w[0], name, rest)
+    if i.post.chatter {
+        let more: Vec<u8> = std.bytes.of_str("* SEARCH 1 2 3\r\n* LIST () \"/\" \"Nobody asked\"\r\n* OK [COPYUID 1 1 1] no\r\n* CAPABILITY ${i.abilities()[11..]}\r\n")
+        more.append_copy(all)
+        all = move more
+    }
+    if name == "IDLE" && i.post.readers[n].idle.len() > 0 { return i.out(all, if i.bad == "events" { [.Drop] } else { [.Again { target: "/idle/${r.target}" }] }) }
+    i.out(all, if name == "LOGOUT" { [.Drop] } else { [] })
+}
+
+/// While somebody listens: what is new, and then the same again.
+fn Box.listen(mut i: Box, n: u64) -> Vec<Act> {
+    // It has said DONE, and that was answered.
+    if i.post.readers[n].idle.len() == 0 { return [] }
+    let news: Vec<u8> = i.updates(n)
+    let again: Act = .Again { target: "/idle/${i.post.readers[n].number}" }
+    if news.len() == 0 { return [.Wait { ms: 2 }, again] }
+    i.out(news, [again])
+}
+
+fn Box.shelf(i: Box, place: str) -> u64 {
+    for n in 0..i.post.shelves.len() { if i.post.shelves[n].place == place { return n } }
+    0
+}
+
+/// What has happened in the folder that is open, since this reader heard about it.
+fn Box.updates(mut i: Box, n: u64) -> Vec<u8> {
+    let out: str = ""
+    let open: str = i.post.readers[n].open.clone()
+    if open.len() == 0 { return [] }
+    let s: Shelf = i.post.shelves[i.shelf(open)].clone()
+    // The folder got new numbers while it was open.
+    if s.validity != i.post.readers[n].validity {
+        i.post.readers[n].validity = s.validity
+        out.push("* OK [UIDVALIDITY ${s.validity}] new numbers\r\n")
+    }
+    let view: Vec<Slot> = i.post.readers[n].view.clone()
+    let now: Map<str, u64> = Map.new()
+    for k in 0..s.slots.len() { let _ = now.insert("${s.slots[k].uid} ${s.slots[k].item}", k) }
+    let left: Vec<Slot> = []
+    let vanished: Vec<str> = []
+    // From the end, so that the numbers before are still the same.
+    for k in 0..view.len() {
+        let at: u64 = view.len() - 1 - k
+        if now.get_cloned("${view[at].uid} ${view[at].item}") is .Some(_) { continue }
+        if i.post.readers[n].quick { vanished.push("${view[at].uid}") } else { out.push("* ${at + 1} EXPUNGE\r\n") }
+    }
+    if vanished.len() > 0 { out.push("* VANISHED ${std.text.join(vanished, ",")}\r\n") }
+    for v in view { if now.get_cloned("${v.uid} ${v.item}") is .Some(k) { left.push(s.slots[k].clone()) } }
+    if s.slots.len() > left.len() { out.push("* ${s.slots.len()} EXISTS\r\n") }
+    for k in 0..s.slots.len() {
+        for v in view { if v.uid == s.slots[k].uid && v.item == s.slots[k].item && v.words != s.slots[k].words { out.push("* ${k + 1} FETCH (UID ${v.uid} FLAGS (${flags_of(s.slots[k].words)}))\r\n") } }
+    }
+    i.post.readers[n].view = s.slots.clone()
+    std.bytes.of_str(out)
+}
+
+/// JMAP writes "$seen" where IMAP writes "\Seen".
+priv fn flags_of(words: Vec<str>) -> str {
+    std.text.join([match w { "$$seen" => "\\Seen", "$$flagged" => "\\Flagged", "$$deleted" => "\\Deleted", _ => w.clone() } for w in words], " ")
+}
+
+priv fn word_of(flag: str) -> str {
+    match flag.lower() { "\\seen" => "$$seen", "\\flagged" => "$$flagged", "\\deleted" => "$$deleted", _ => flag.lower() }
+}
+
+/// The numbers in "1:4,7", among those that there are.
+priv fn chosen(set: str, slots: Vec<Slot>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let last: u64 = if slots.len() > 0 { slots[slots.len() - 1].uid } else { 0 }
+    for p in set.split(",") {
+        let e: Vec<str> = p.split(":")
+        let a: u64 = if e[0] == "*" { last } else { std.num.parse_u64(e[0]) ?? 0 }
+        let z: u64 = if e.len() == 1 { a } else if e[1] == "*" { last } else { std.num.parse_u64(e[1]) ?? 0 }
+        for k in 0..slots.len() {
+            let u: u64 = slots[k].uid
+            // "9:*" always has the last one in it.
+            if (u >= std.num.min(a, z) && u <= std.num.max(a, z)) && !out.contains(k) { out.push(k) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Whether a command is about one of the messages in `ids`.
+fn Box.about(i: Box, n: u64, rest: str, ids: str) -> bool {
+    let slots: Vec<Slot> = i.post.shelves[i.shelf(i.post.readers[n].open)].slots.clone()
+    for k in chosen(rest.split(" ")[0], slots) { if " $ids ".contains(" ${slots[k].item} ") { return true } }
+    false
+}
+
+/// What is between the first quotes.
+priv fn in_quotes(text: str) -> str {
+    let out: str = ""
+    let from: u64 = (text.find("\"") ?? return text.clone()) + 1
+    let off: bool = false
+    for c in text[from..].chars() {
+        if off {
+            out.push_char(c)
+            off = false
+        } else if c == '\\' { off = true } else if c == '"' { return out } else { out.push_char(c) }
+    }
+    out
+}
+
+fn Box.place_called(i: Box, name: str) -> Option<str> {
+    for p in i.places { if p.name == name || (p.role == "inbox" && name.upper() == "INBOX") { return .Some(p.id.clone()) } }
+    .None
+}
+
+fn Box.answer_line(mut i: Box, n: u64, tag: str, name: str, rest: str) -> Vec<u8> {
+    let simple: Option<str> = .None
+    match name {
+        "CAPABILITY" => { simple = .Some("* ${i.abilities()}\r\n$tag OK done\r\n") }
+        "LOGOUT" => { simple = .Some("* BYE bye\r\n$tag OK done\r\n") }
+        "AUTHENTICATE" | "LOGIN" => {
+            let good: bool = i.bad != "password" && (name == "LOGIN" || (rest.starts_with("PLAIN ") && i.can("AUTH=PLAIN")))
+            if good { i.post.readers[n].known = true }
+            simple = .Some(if good { "$tag OK [${i.abilities()}] welcome\r\n" } else { "$tag NO [AUTHENTICATIONFAILED] no\r\n" })
+        }
+        _ => if !i.post.readers[n].known { simple = .Some("$tag BAD who are you\r\n") },
+    }
+    if simple is .Some(text) { return std.bytes.of_str(text) }
+    if i.bad == "api" || i.bad == "crowd" { return std.bytes.of_str("$tag NO [UNAVAILABLE] not now\r\n") }
+    if name == "SELECT" || name == "EXAMINE" { return i.opens(n, tag, name == "SELECT", rest) }
+    let out: Vec<u8> = i.updates(n)
+    let tail: str = match name {
+        "ENABLE" => {
+            let on: Vec<str> = [a.clone() for a in ["QRESYNC", "CONDSTORE", "UTF8=ACCEPT"] if i.can(a) && " $rest ".contains(" $a ")]
+            i.post.readers[n].quick = on.contains("QRESYNC")
+            i.post.readers[n].wide = on.contains("UTF8=ACCEPT")
+            "* ENABLED ${std.text.join(on, " ")}\r\n$tag OK done\r\n"
+        }
+        "LIST" => {
+            let lines: str = ""
+            for p in i.places {
+                let use_of: str = match p.role { "archive" => "\\Archive", "trash" => "\\Trash", "sent" => "\\Sent", "all" => "\\All", _ => "" }
+                lines.push("* LIST (${if i.can("SPECIAL-USE") { use_of } else { "" }}) \"/\" \"${if p.role == "inbox" { "INBOX" } else { p.name.replace("\\", "\\\\").replace("\"", "\\\"") }}\"\r\n")
+            }
+            "$lines$tag OK done\r\n"
+        }
+        "CREATE" => {
+            let new: str = in_quotes(rest)
+            if i.bad == "folder" { "$tag NO not here\r\n" } else if i.bad == "make" { "$tag NO [UNAVAILABLE] not now\r\n" } else if i.place_called(new) is .Some(_) { "$tag NO [ALREADYEXISTS] it is there\r\n" } else {
+                i.places.push(Place { id: "f${i.places.len()}", name: new, role: "" })
+                i.shifts += 1
+                i.look()
+                "$tag OK done\r\n"
+            }
+        }
+        "NOOP" => "$tag OK done\r\n",
+        "IDLE" => if i.can("IDLE") {
+            i.post.readers[n].idle = tag.clone()
+            "+ idling\r\n"
+        } else { "$tag BAD what\r\n" },
+        _ => {
+            if i.post.readers[n].open.len() == 0 { "$tag BAD no folder is open\r\n" } else if name == "UNSELECT" {
+                i.post.readers[n].open = ""
+                "$tag OK done\r\n"
+            } else if name == "UID SEARCH" { i.finds(n, tag, rest) } else if name == "UID FETCH" {
+                out.append_copy(i.fetches(n, tag, rest))
+                ""
+            } else {
+                let made: str = i.changes(n, tag, name, rest)
+                out.append_copy(i.updates(n))
+                made
+            }
+        }
+    }
+    out.append_copy(std.bytes.of_str(tail))
+    out
+}
+
+fn Box.opens(mut i: Box, n: u64, tag: str, write: bool, rest: str) -> Vec<u8> {
+    i.post.readers[n].open = ""
+    if i.bad == "changes" { for p in i.places.clone() { i.new_numbers(p.id) } }
+    let found: Option<str> = i.place_called(in_quotes(rest))
+    let .Some(place) = found else { return std.bytes.of_str("$tag NO [NONEXISTENT] no such folder\r\n") }
+    let s: Shelf = i.post.shelves[i.shelf(place)].clone()
+    i.post.readers[n].open = place.clone()
+    i.post.readers[n].validity = s.validity
+    i.post.readers[n].writes = write && i.bad != "closed"
+    i.post.readers[n].view = s.slots.clone()
+    let out: str = "* ${s.slots.len()} EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen \\Flagged \\Deleted)\r\n* OK [PERMANENTFLAGS (${if i.bad == "few" { "\\Seen \\Deleted" } else { "\\Seen \\Flagged \\Deleted \\*" }})] kept\r\n* OK [UIDVALIDITY ${s.validity}] ok\r\n* OK [UIDNEXT ${s.next}] ok\r\n"
+    if i.can("CONDSTORE") { out.push("* OK [HIGHESTMODSEQ ${i.post.modseq}] ok\r\n") }
+    if (try rest.find("(QRESYNC (")).ok() is .Some(at) && i.post.readers[n].quick {
+        let w: Vec<str> = rest[at + 10..].clone().replace(")", "").split(" ")
+        let since: u64 = std.num.parse_u64(w[1]) ?? 0
+        if w[0] == "${s.validity}" {
+            let gone: Vec<str> = ["${g.0}" for g in s.gone if g.1 > since]
+            if gone.len() > 0 { out.push("* VANISHED (EARLIER) ${std.text.join(gone, ",")}\r\n") }
+            for k in 0..s.slots.len() { if s.slots[k].modseq > since { out.push("* ${k + 1} FETCH (UID ${s.slots[k].uid} FLAGS (${flags_of(s.slots[k].words)}) MODSEQ (${s.slots[k].modseq}))\r\n") } }
+        }
+    }
+    std.bytes.of_str("$out$tag OK [${if i.post.readers[n].writes { "READ-WRITE" } else { "READ-ONLY" }}] open\r\n")
+}
+
+fn Box.finds(i: Box, n: u64, tag: str, rest: str) -> str {
+    let slots: Vec<Slot> = i.post.readers[n].view.clone()
+    let kept: bool = rest.contains("UNDELETED")
+    let found: Vec<str> = ["${s.uid}" for s in slots if !(kept && s.words.contains("$$deleted"))]
+    if rest.starts_with("RETURN") && i.can("ESEARCH") {
+        return "* ESEARCH (TAG \"$tag\") UID${if found.len() > 0 { " ALL ${std.text.join(found, ",")}" } else { "" }}\r\n$tag OK done\r\n"
+    }
+    "* SEARCH${if found.len() > 0 { " " } else { "" }}${std.text.join(found, " ")}\r\n$tag OK done\r\n"
+}
+
+fn Box.fetches(mut i: Box, n: u64, tag: str, rest: str) -> Vec<u8> {
+    let slots: Vec<Slot> = i.post.readers[n].view.clone()
+    let since: u64 = 0
+    let quick: bool = rest.contains(" VANISHED)")
+    if (try rest.find("(CHANGEDSINCE ")).ok() is .Some(at) {
+        if !i.can("CONDSTORE") { return std.bytes.of_str("$tag BAD what\r\n") }
+        since = std.num.parse_u64(rest[at + 14..].clone().replace(" VANISHED", "").replace(")", "")) ?? 0
+    }
+    for (how, code) in [("raw", ""), ("away", "[LIMIT] "), ("hold", "[UNAVAILABLE] ")] {
+        if rest.contains("BODY.PEEK[") && (i.bad == how || (i.bad.starts_with("$how ") && i.about(n, rest, i.bad[how.len() + 1..]))) { return std.bytes.of_str("$tag NO ${code}cannot\r\n") }
+    }
+    if i.bad.starts_with("get ") && rest.contains("ENVELOPE") && i.about(n, rest, i.bad[4..]) { return std.bytes.of_str("$tag NO cannot\r\n") }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if quick {
+        let gone: Vec<str> = ["${g.0}" for g in i.post.shelves[i.shelf(i.post.readers[n].open)].gone if g.1 > since]
+        if gone.len() > 0 { out.push_str("* VANISHED (EARLIER) ${std.text.join(gone, ",")}\r\n") }
+    }
+    for k in chosen(rest.split(" ")[0], slots) {
+        let s: Slot = slots[k].clone()
+        if since > 0 && s.modseq <= since { continue }
+        for x in i.items {
+            if x.id != s.item { continue }
+            if i.bad == "mail ${x.id}" && rest.contains("ENVELOPE") {
+                out.push_str("* ${k + 1} FETCH (UID ${s.uid} FLAGS )( ENVELOPE)\r\n")
+                break
+            }
+            out.push_str("* ${k + 1} FETCH (UID ${s.uid}")
+            if rest.contains("FLAGS") { out.push_str(" FLAGS (${flags_of(s.words)})") }
+            if since > 0 { out.push_str(" MODSEQ (${s.modseq})") }
+            if rest.contains("RFC822.SIZE") { out.push_str(" RFC822.SIZE ${x.raw.len()}") }
+            if rest.contains("INTERNALDATE") { out.push_str(" INTERNALDATE \"${date_of(x.received)}\"") }
+            if rest.contains("ENVELOPE") {
+                let ids: Vec<str> = key_of(x.raw)
+                out.push_str(" ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL ${if ids.len() > 0 { "\"<${ids[0]}>\"" } else { "NIL" }})")
+            }
+            if (try rest.find("BODY.PEEK[]")).ok() is .Some(at) {
+                let (from, most): (u64, u64) = (0, x.raw.len())
+                if rest[at + 11..].starts_with("<") {
+                    let end: u64 = rest.find_from(">", at) ?? 0
+                    let p: Vec<str> = rest[at + 12..end].clone().split(".")
+                    from = std.num.min(std.num.parse_u64(p[0]) ?? 0, x.raw.len())
+                    most = std.num.min(std.num.parse_u64(p[1]) ?? 0, x.raw.len() - from)
+                    out.push_str(" BODY[]<${p[0]}>")
+                } else { out.push_str(" BODY[]") }
+                if from == 0 { i.post.bodies += 1 }
+                if i.cut { out.push_str(" NIL") } else {
+                    out.push_str(" {$most}\r\n")
+                    out.push_bytes(x.raw[from..from + most])
+                }
+            }
+            out.push_str(")\r\n")
+        }
+    }
+    out.push_str("$tag OK done\r\n")
+    out.view_range(0, out.len()).to_vec()
+}
+
+/// STORE, COPY, MOVE and EXPUNGE.
+fn Box.changes(mut i: Box, n: u64, tag: str, name: str, rest: str) -> str {
+    if !i.post.readers[n].writes { return "$tag NO [READ-ONLY] only reading\r\n" }
+    if (name == "UID MOVE" && !i.can("MOVE")) || (name == "UID EXPUNGE" && !i.can("UIDPLUS")) { return "$tag BAD what\r\n" }
+    if i.bad == "wait" || i.bad == "set" || i.bad == "crowd-set" { return "$tag NO [UNAVAILABLE] not now\r\n" }
+    if i.refuse > 0 {
+        i.refuse -= 1
+        return "$tag NO not allowed\r\n"
+    }
+    // It says yes, and does nothing.
+    if i.bad == "lie" && name == "UID MOVE" { return "$tag OK done\r\n" }
+    let shelf: Shelf = i.post.shelves[i.shelf(i.post.readers[n].open)].clone()
+    let picked: Vec<Slot> = [shelf.slots[k].clone() for k in chosen(rest.split(" ")[0], shelf.slots)]
+    match name {
+        "UID STORE" => {
+            let since: Option<u64> = .None
+            if (try rest.find("(UNCHANGEDSINCE ")).ok() is .Some(at) {
+                let end: u64 = rest.find_from(")", at) ?? 0
+                since = try std.num.parse_u64(rest[at + 16..end])
+            }
+            let on: bool = rest.contains("+FLAGS")
+            if i.bad == "keep" && rest.contains("Deleted") { return "$tag NO [UNAVAILABLE] not now\r\n" }
+            let from: u64 = (rest.find("FLAGS.SILENT (") ?? return "$tag BAD what\r\n") + 14
+            let words: Vec<str> = [word_of(x) for x in rest[from..rest.len() - 1].clone().split(" ")]
+            let left: Vec<str> = []
+            for s in picked {
+                if i.bad == "state" && since is .Some(_) || since is .Some(m) && s.modseq > m {
+                    left.push("${s.uid}")
+                    continue
+                }
+                for x in 0..i.items.len() {
+                    if i.items[x].id != s.item { continue }
+                    let now: Vec<str> = [k.clone() for k in i.items[x].keywords if !words.contains(k)]
+                    if on { for w in words { now.push(w.clone()) } }
+                    i.items[x].keywords = now
+                    i.log.push(Note { id: s.item.clone(), kind: TOUCHED })
+                }
+            }
+            i.look()
+            "$tag OK ${if left.len() > 0 { "[MODIFIED ${std.text.join(left, ",")}] " } else { "" }}done\r\n"
+        }
+        "UID EXPUNGE" => {
+            let gone: Vec<str> = [s.item.clone() for s in picked if s.words.contains("$$deleted")]
+            i.items = [x.clone() for x in i.items if !gone.contains(x.id)]
+            i.look()
+            "$tag OK done\r\n"
+        }
+        _ => {
+            let to: Option<str> = i.place_called(in_quotes(rest))
+            let .Some(place) = to else { return "$tag NO [TRYCREATE] no such folder\r\n" }
+            let new: Vec<str> = []
+            for s in picked {
+                for x in 0..i.items.len() {
+                    if i.items[x].id != s.item { continue }
+                    let copy: Item = i.items[x].clone()
+                    copy.id = "m${i.next}"
+                    copy.folders = [place.clone()]
+                    i.next += 1
+                    new.push(copy.id.clone())
+                    if name == "UID MOVE" { i.items[x] = copy } else { i.items.push(copy) }
+                    break
+                }
+            }
+            i.look()
+            let there: Shelf = i.post.shelves[i.shelf(place)].clone()
+            let uids: Vec<str> = []
+            for id in new { for s in there.slots { if s.item == id { uids.push("${s.uid}") } } }
+            let code: str = if i.can("UIDPLUS") && uids.len() > 0 { "[COPYUID ${there.validity} ${std.text.join(["${s.uid}" for s in picked], ",")} ${std.text.join(uids, ",")}] " } else { "" }
+            if name == "UID MOVE" { "* OK ${code}moved\r\n$tag OK done\r\n" } else { "$tag OK ${code}done\r\n" }
+        }
+    }
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "01-Dec-2026 10:00:00 +0000".
+priv fn date_of(seconds: i64) -> str {
+    let days: i64 = seconds / 86_400
+    let left: i64 = seconds % 86_400
+    // Counted from March, so that the day that is not in every year is the last one.
+    let z: i64 = days + 719_468
+    let era: i64 = z / 146_097
+    let doe: i64 = z % 146_097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let day: i64 = doy - (153 * mp + 2) / 5 + 1
+    let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "${two(day)}-${MONTHS[(month - 1).to_u64()]}-$year ${two(left / 3600)}:${two(left / 60 % 60)}:${two(left % 60)} +0000"
+}

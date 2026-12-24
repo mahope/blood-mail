@@ -1,0 +1,610 @@
+namespace daemon
+
+const PACE: sync.Pace = sync.Pace { first: 5, page: 7, batch: 4, send: 3, poll_ms: 200, calm_ms: 60_000, retry_ms: 5, longest_ms: 50, look_ms: 5 }
+const LIMITS: net.Limits = net.Limits { connect_ms: 3000, total_ms: 3000 }
+
+priv fn letter(n: u64) -> Vec<u8> {
+    std.bytes.of_str("From: Bo <bo@example.test>\r\nTo: alice@example.test\r\nSubject: letter $n\r\nDate: Tue, 1 Dec 2026 10:00:${n % 60} +0100\r\nMessage-ID: <$n@example.test>\r\n\r\nLetter number $n.\r\n")
+}
+
+priv const BOTH: [Transport; 2] = [.Socket, .Loopback]
+/// Each way to the daemon with an account at a JMAP server, and one with an account at an IMAP server.
+priv const ACCOUNTS: [(Transport, bool); 3] = [(.Socket, false), (.Loopback, false), (.Socket, true)]
+
+/// Where a test keeps its files, and the address of its mail server.
+struct World { dir: str, url: str }
+fn World.config(w: World) -> Config { Config { store: "${w.dir}/mail.db", vault: vault.Vault.at("${w.dir}/passwords", "${w.dir}/config/key"), pace: PACE, limits: LIMITS } }
+
+
+/// Connections to the daemon that nobody has said anything on yet. Only the main task can open them,
+/// because `std.sys.Unix` cannot be handed to another task.
+priv fn take(lines: std.sync.Mutex<Vec<Line>>) -> Line fails { actions.Refusal } {
+    let got: Option<Line> = lines.with({ mut l => try l.pop() })
+    got ?? fail .Failed { why: "no more connections" }
+}
+
+priv fn new_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir: str = "/tmp/daemon-test-${std.enc.hex_str(std.sys.Random.bytes(6)?)}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+/// Runs a mail server with `mail` letters, and a daemon, until `work` is done. False too when `sent` is not how many
+/// messages have been sent when the daemon has ended. With `lines_only` the server speaks IMAP.
+priv fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<Vec<Line>>) -> Result<bool, actions.Refusal>, sent: u64 = 0, lines_only: bool = false) -> bool needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+    let (stop_far, stop): (i32, i32) = wire(by) ?? fail .Failed { why: "no pair" }
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(server) = move made else { fail .Failed { why: "no server" } }
+    let w: World = World { dir: dir.clone(), url: if lines_only { server.url().replace("http://", "imap://") } else { server.url() } }
+    let b: std.sync.Mutex<fake.Box> = fake.mail_box(1)
+    fake.tell(b, true)
+    for n in 0..mail { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+    let config: Config = w.config()
+    config.stop = .Some(stop)
+    config.transport = by
+    let state: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let lines: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new<Vec<Line>>([])
+    let r: Result<bool, actions.Refusal> = .Ok(false)
+    let ended: Result<(), actions.Refusal> = .Ok(())
+    scope {
+        let post: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { if lines_only { server.run_lines(over, { q => fake.speak(b, q) }) } else { server.run(over, { q => fake.reply(b, w.url, q) }) } }
+        let t: std.tasks.Task<Result<bool, actions.Refusal>, std.tasks.NoError> = fork {
+            while state.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let done: Result<bool, actions.Refusal> = guest(w, b, lines, work)
+            poke(stop_far)
+            done
+        }
+        ended = run_daemon(config, lines, state)
+        state.store(2, .Release)
+        r = std.tasks.Task.join_ok(move t)
+        over.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move post)
+    }
+    let gone: u64 = fake.sent(b).len()
+    let _ = std.sync.Mutex.into_inner(move b)
+    for l in std.sync.Mutex.into_inner(move lines) { cut(l.fd) }
+    cut(stop_far)
+    cut(stop)
+    if ended is .Err(e) { dbg(e.text()) }
+    if r is .Err(e) { dbg(e.text()) }
+    ended?
+    r? && gone == sent
+}
+
+/// Runs the daemon here, and opens some connections as soon as that is possible.
+priv fn run_daemon(config: Config, lines: std.sync.Mutex<Vec<Line>>, state: std.sync.Atomic<u32>) -> Result<(), actions.Refusal> needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    try {
+        let d: Daemon = Daemon.open(config)?
+        for _ in 0..5 {
+            let line: Result<Option<Line>, actions.Refusal> = try dial(config.store)
+            if line is .Ok(.Some(fd)) { lines.with({ mut l => l.push(fd) }) }
+        }
+        state.store(1, .Release)
+        d.run()?
+    }
+}
+
+priv fn guest(w: World, b: std.sync.Mutex<fake.Box>, lines: std.sync.Mutex<Vec<Line>>, work: (mut Client, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<Vec<Line>>) -> Result<bool, actions.Refusal>) -> Result<bool, actions.Refusal> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let found: Option<Client> = greet(take(lines)?)?
+        let .Some(c) = move found else { fail actions.Refusal.Failed { why: "nobody answers" } }
+        let x: Result<bool, actions.Refusal> = work(mut c, w, b, lines)
+        c.close()
+        x?
+    }
+}
+
+priv fn add(mut c: Client, w: World, name: str, read_only: bool) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let saved: Option<()> = try w.config().vault.save(vault.Owner { name: name.clone(), url: w.url.clone(), user: "alice" }, "correct horse")
+    if saved is .None { fail .Failed { why: "not saved" } }
+    if c.run(.AddAccount { name: name.clone(), address: "alice@example.test", url: w.url.clone(), user: "alice", read_only })? is .Account { account } { account } else { 0 }
+}
+
+priv fn health(mut c: Client, account: i64) -> actions.Health needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if c.run(.Status { account: .Some(account) })? is .Status { list, .. } { return list[0].clone() }
+    fail .Failed { why: "no status" }
+}
+
+/// Waits until `ready` says so, for at most twenty seconds.
+priv fn until(mut c: Client, account: i64, ready: actions.Health -> bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let end: u64 = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < end {
+        if ready(health(mut c, account)?) { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn inbox(mut c: Client) -> Vec<store.ThreadRow> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if c.run(.ListThreads { folder: .None, before: .None, limit: 100 })? is .Threads { list } { list.clone() } else { [] }
+}
+
+/// Questions about a message and its thread, and about everything.
+priv fn questions(message: i64, thread: i64) -> Vec<actions.Call> {
+    [
+        .ListAccounts, .ListFolders { account: .None }, .ListThreads { folder: .None, before: .None, limit: 50 }, .Search { query: "letter", before: .None, limit: 5 }, .Read { message },
+        .Read { message: 999 }, .MessageMarkdown { message }, .ThreadMarkdown { thread }, .GetAttachment { message, number: 1 }, .Status { account: .None }, .ReadThread { thread, near: .Some(message) },
+        .SearchNewest { query: "letter", before: .None, limit: 5 },
+    ]
+}
+
+priv fn keep(list: std.sync.Mutex<Vec<str>>, text: str) { list.with({ mut l => l.push(text.clone()) }) }
+
+test "an account is fetched, a change reaches the server, and the answers are the same without the daemon" {
+    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let picked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+        let through: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+        let ok: Result<bool, actions.Refusal> = try with_daemon(dir, by, 12, { mut c, w, b, _ =>
+            try {
+                let a: i64 = add(mut c, w, "work", false)?
+                let fetched: bool = until(mut c, a, { h => !h.busy && h.messages == 12 })?
+                let first: i64 = inbox(mut c)?[0].newest.id
+                let _ = c.run(.Archive { messages: [first] })?
+                let sent: bool = until(mut c, a, { h => h.outbox == 0 })?
+                let there: bool = fake.items(b).view_of().any({ i => i.folders != ["f0"] })
+                let calm: bool = until(mut c, a, { h => !h.busy && h.outbox == 0 })?
+                let row: store.Row = inbox(mut c)?[0].newest.clone()
+                keep(picked, "${row.id}")
+                keep(picked, "${row.thread}")
+                for x in questions(row.id, row.thread) {
+                    let r: Result<actions.Output, actions.Refusal> = try c.run(x)
+                    let text: str = match r { .Ok(o) => o.whole_json(), .Err(e) => e.json() }
+                    keep(through, text)
+                }
+                fetched && sent && there && calm
+            }
+        }, 0, mail)
+        let said: Vec<str> = std.sync.Mutex.into_inner(move through)
+        let ids: Vec<str> = std.sync.Mutex.into_inner(move picked)
+        assert ok is .Ok(true) && ids.len() == 2
+        let s: store.Store = store.Store.open("$dir/mail.db")?
+        defer s.close()
+        let direct: Vec<str> = []
+        for x in questions(std.num.parse_i64(ids[0])?, std.num.parse_i64(ids[1])?) {
+            let r: Result<actions.Output, actions.Refusal> = try actions.run(mut s, actions.Caller.owner(), x, 1_800_000_000)
+            direct.push(match r { .Ok(o) => o.whole_json(), .Err(e) => e.json() })
+        }
+        assert direct == said && direct[0].contains("work") && direct[4].contains("Letter number") && direct[7].contains("Letter number") && direct[5].contains("not-found")
+    } }
+}
+
+test "only one daemon has a store, and what one that was killed left behind is no hindrance" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        // The name of a socket that nobody listens to any more.
+        vault.private_folder(socket_folder(path))?
+        cut(std.os.into_raw(std.sys.Unix.listen(socket_path(path), 1)?))
+        assert dial(path)? is .None && std.sys.Fs.exists(socket_path(path))?
+        let one: bool = with_daemon(dir, by, 0, { mut c, _, _, _ =>
+            try {
+                let second: Result<store.Store, store.Error> = try store.Store.open(path)
+                let busy: bool = second is .Err(.Busy)
+                if move second is .Ok(s) { s.close() }
+                let mode: Option<std.sys.Stat> = try std.sys.Fs.stat(socket_folder(path))
+                let own: Option<std.sys.Stat> = try std.sys.Fs.stat(socket_path(path))
+                busy && (by is .Loopback || (own is .Some(o) && o.mode & 0o777 == 0o600)) && (mode is .Some(m) && m.mode & 0o777 == 0o700) && c.run(.ListAccounts)? is .Accounts(_)
+            }
+        })?
+        // It cleans up after itself, and can start again.
+        assert one && !std.sys.Fs.exists(socket_path(path))?
+        assert with_daemon(dir, by, 0, { mut c, _, _, _ => try { c.run(.ListAccounts)? is .Accounts(_) } })?
+        // Something that is not a socket is not removed.
+        std.sys.Fs.write(socket_path(path), std.bytes.of_str("mine"))?
+        let r: Result<bool, actions.Refusal> = try with_daemon(dir, by, 0, { mut _, _, _, _ => .Ok(true) })
+        assert r is .Err(_) && std.sys.Fs.read_text(socket_path(path))? == "mine"
+    } }
+}
+
+/// The same sockets, but the system does not say who is at the other end.
+priv layer Stranger: std.sys.Unix needs { std.sys.Unix } {
+    fn listen(path: str, backlog: i32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Unix.listen(path, backlog)? }
+    fn listen_with_mode(path: str, backlog: i32, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Unix.listen_with_mode(path, backlog, mode)? }
+    fn connect(path: str) -> std.os.Fd fails { std.sys.IoError } { std.sys.Unix.connect(path)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Unix.accept(listener)? }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { std.sys.Unix.pair()? }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { std.sys.Unix.pair_nonblocking()? }
+    fn peer(fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(1, "") }
+}
+
+test "a program that is not known to be of the same user is not answered" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (a, b) = std.sys.Unix.pair()?
+        let me: Option<u32> = own_user()
+        let same: bool = is_same_user(a, me ?? 0)
+        let other: bool = is_same_user(a, (me ?? 0) + 1)
+        std.sys.Net.close_quiet(move a)
+        std.sys.Net.close_quiet(move b)
+        assert me is .Some(_) && same && !other
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (stop_far, stop) = wire(.Socket) ?? (0, 0)
+        let config: Config = World { dir: dir.clone(), url: "" }.config()
+        config.stop = .Some(stop)
+        let d: Daemon = Daemon.open(config)?
+        let line: Option<Line> = dial(config.store) ?? .None
+        let answered: Result<bool, actions.Refusal> = .Ok(true)
+        scope {
+            let t: std.tasks.Task<Result<bool, actions.Refusal>, std.tasks.NoError> = fork {
+                let r: Result<bool, actions.Refusal> = is_answered(line ?? Line { fd: 0, secret: .None })
+                poke(stop_far)
+                r
+            }
+            provide { std.sys.Unix = Stranger } { d.run() ?? () }
+            answered = std.tasks.Task.join_ok(move t)
+        }
+        cut(stop_far)
+        cut(stop)
+        assert line is .Some(_) && answered is .Ok(false)
+    }
+}
+
+priv fn is_answered(line: Line) -> Result<bool, actions.Refusal> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let c: Option<Client> = greet(line)?
+        let yes: bool = c is .Some(_)
+        if move c is .Some(x) { x.close() }
+        yes
+    }
+}
+
+/// Does the client's part of proving who it is, one step at a time, when the connection needs it.
+priv fn show_key(fd: std.os.Fd, line: Line) needs { std.sys.Net, std.sys.Random } {
+    let .Some(s) = line.secret else { return }
+    let mine: Vec<u8> = random(NUMBER) ?? []
+    std.sys.Net.send(fd, HELLO) ?? ()
+    std.sys.Net.send(fd, mine) ?? ()
+    let theirs: Vec<u8> = bytes_from(fd, 2 * NUMBER)
+    if theirs.len() == 2 * NUMBER { std.sys.Net.send(fd, proof(s, .Client, mine, theirs[0..NUMBER])) ?? () }
+}
+
+/// The next `n` bytes, or fewer when the other end closes first.
+priv fn bytes_from(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    while rx.len() < n {
+        let r: Option<u64> = try std.sys.Net.recv_upto(fd, mut rx, n - rx.len())
+        if (r ?? 0) == 0 { break }
+    }
+    rx.view_of().to_vec()
+}
+
+/// Sends lines as they are, and gives the lines that come back until the daemon closes, or `most`.
+priv fn raw_talk(line: Line, lines: Vec<str>, most: u64) -> Vec<str> needs { std.sys.Net, std.sys.Random } {
+    let fd: std.os.Fd = std.os.from_raw(line.fd)
+    show_key(fd, line)
+    let all: str = ""
+    for l in lines { all.push("$l\n") }
+    let data: [u8] = all
+    let at: u64 = 0
+    while at < data.len() {
+        let r: Option<u64> = try std.sys.Net.send_vectored2(fd, data[at..std.num.min(at + 1_000_000, data.len())], b"")
+        let .Some(n) = r else { break }
+        at += n
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let looked: u64 = 0
+    let out: Vec<str> = []
+    while out.len() < most {
+        if next_line(mut rx, mut looked) is .Some(l) {
+            out.push(std.text.from_utf8_lossy(l))
+            continue
+        }
+        let r: Option<u64> = try std.sys.Net.recv_upto(fd, mut rx, 65_536)
+        if (r ?? 0) == 0 {
+            out.push("closed")
+            break
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    out
+}
+
+test "what a client says wrong is answered, and never ends the daemon" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
+                try {
+                    let hello: str = "{\"protocol\":1}"
+                    let old: Vec<str> = raw_talk(take(lines)?, ["{\"protocol\":2}", "{\"id\":1,\"do\":\"list-accounts\",\"with\":{}}"], 9)
+                    let none: Vec<str> = raw_talk(take(lines)?, ["{\"id\":1,\"do\":\"list-accounts\",\"with\":{}}"], 9)
+                    let r: Vec<str> = raw_talk(take(lines)?, [hello.clone(), "nonsense", "{\"id\":2}", "{\"id\":3,\"do\":\"send\",\"with\":{}}", "{\"id\":4,\"do\":\"read\",\"with\":{\"message\":1,\"x\":1}}", "\u{0}", "{\"id\":5,\"do\":\"list-accounts\",\"with\":{}}"], 7)
+                    let long: str = "x".repeat(MAX_LINE + 5)
+                    let big: Vec<str> = raw_talk(take(lines)?, [hello.clone(), long], 9)
+                    old == ["{\"protocol\":1}", "closed"] && none == old
+                        && r[1].starts_with("{\"id\":0,\"error\":{\"kind\":\"invalid\"") && r[2].starts_with("{\"id\":2,\"error\"") && r[3].contains("no action called send") && r[4].contains("does not take x")
+                        && r[5].starts_with("{\"id\":0") && r[6] == "{\"id\":5,\"ok\":{\"accounts\":[]}}"
+                        && (big.len() == 3 && big[1].contains("too much at a time") || big == [hello, "closed"])
+                        && c.run(.ListAccounts)? is .Accounts(_)
+                }
+        })?
+    } }
+}
+
+test "someone who watches is told about news from the server at once, and about changes by others" {
+    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 3, { mut c, w, b, lines =>
+                try {
+                    let found: Option<Client> = greet(take(lines)?)?
+                    let .Some(other) = move found else { fail actions.Refusal.Failed { why: "nobody answers" } }
+                    let r: Result<bool, actions.Refusal> = try {
+                        let _ = other.watch()?
+                        let a: i64 = add(mut c, w, "work", false)?
+                        let _ = until(mut c, a, { h => !h.busy })?
+                        while other.changed(std.sys.Clock.now() + 300_000_000)? is .Some(_) {}
+                        let _ = fake.add(b, letter(50), 2000, "f0")
+                        // It would be a minute before the daemon asked by itself.
+                        let told: bool = other.changed(std.sys.Clock.now() + 3_000_000_000)? is .Some(_)
+                        while other.changed(std.sys.Clock.now() + 300_000_000)? is .Some(_) {}
+                        let row: store.Row = inbox(mut other)?[0].newest.clone()
+                        let new: bool = row.subject == "letter 50"
+                        let _ = c.run(.Mark { messages: [row.id], seen: .Some(true), flagged: .None })?
+                        told && new && other.changed(std.sys.Clock.now() + 1_000_000_000)? is .Some(_)
+                    }
+                    other.close()
+                    r?
+                }
+        }, 0, mail)?
+    } }
+}
+
+test "nothing is written to a server after its account was made read-only, and a removed one is left alone" {
+    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 30, { mut c, w, b, _ =>
+                try {
+                    let a: i64 = add(mut c, w, "work", false)?
+                    let _ = until(mut c, a, { h => !h.busy })?
+                    let ids: Vec<i64> = [t.newest.id for t in inbox(mut c)?]
+                    for id in ids { let _ = c.run(.Mark { messages: [id], seen: .Some(true), flagged: .None })? }
+                    let _ = c.run(.SetReadOnly { account: a, on: true })?
+                    let writes: u64 = fake.writes(b)
+                    let waiting: i64 = health(mut c, a)?.outbox
+                    let refused: Result<actions.Output, actions.Refusal> = try c.run(.Archive { messages: [ids[0]] })
+                    let _ = c.run(.Sync { account: .None })?
+                    let _ = fake.add(b, letter(77), 3000, "f0")
+                    let reads: bool = until(mut c, a, { h => h.messages == 31 })?
+                    // What was on its way at that moment, and nothing after it.
+                    let late: u64 = fake.writes(b)
+                    let _ = fake.add(b, letter(78), 3001, "f0")
+                    let _ = c.run(.Sync { account: .None })?
+                    let again: bool = until(mut c, a, { h => h.messages == 32 })?
+                    let quiet: bool = again && late <= writes + PACE.send && fake.writes(b) == late
+                    let _ = c.run(.SetReadOnly { account: a, on: false })?
+                    let sent: bool = until(mut c, a, { h => h.outbox == 0 })?
+                    let _ = c.run(.RemoveAccount { account: a })?
+                    let last: u64 = fake.items(b).len()
+                    let gone: bool = c.run(.ListAccounts)?.json() == "{\"accounts\":[]}"
+                    waiting > 0 && refused is .Err(_) && reads && quiet && sent && gone && last == 32
+                        // The password went with it.
+                        && !w.config().vault.has("work")
+                }
+        }, 0, mail)?
+    } }
+}
+
+test "an account without its password says so, and works when it is there" {
+    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 2, { mut c, w, _, _ =>
+                try {
+                    let a: i64 = add(mut c, w, "work", false)?
+                    let _ = until(mut c, a, { h => !h.busy })?
+                    let b: i64 = if c.run(.AddAccount { name: "other", address: "", url: w.url.clone(), user: "alice", read_only: false })? is .Account { account } { account } else { 0 }
+                    let said: bool = until(mut c, b, { h => h.problem.contains("no password") })?
+                    let _ = try w.config().vault.save(vault.Owner { name: "other", url: w.url.clone(), user: "alice" }, "correct horse")
+                    let _ = c.run(.Sync { account: .Some(b) })?
+                    said && until(mut c, b, { h => !h.busy && h.messages == 2 })?
+                }
+        }, 0, mail)?
+    } }
+}
+
+test "ten accounts are followed at the same time, by asking when the server does not tell" {
+    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 3, { mut c, w, b, _ =>
+                try {
+                    fake.tell(b, false)
+                    let all: Vec<i64> = []
+                    for n in 0..10 { all.push(add(mut c, w, "account $n", false)?) }
+                    let fine: bool = true
+                    for a in all { fine = until(mut c, a, { h => !h.busy && h.messages == 3 })? && fine }
+                    let _ = fake.add(b, letter(9), 3000, "f0")
+                    for a in all { fine = until(mut c, a, { h => h.messages == 4 })? && fine }
+                    fine
+                }
+        }, 0, mail)?
+    } }
+}
+
+/// Sends some bytes, and keeps the connection.
+priv fn push_only(line: Line, data: str) needs { std.sys.Net, std.sys.Random } {
+    let fd: std.os.Fd = std.os.from_raw(line.fd)
+    show_key(fd, line)
+    let b: [u8] = data
+    let at: u64 = 0
+    while at < b.len() {
+        let r: Option<u64> = try std.sys.Net.send_vectored2(fd, b[at..std.num.min(at + 1_000_000, b.len())], b"")
+        let .Some(n) = r else { break }
+        at += n
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+test "one client cannot use up what the others need" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
+                try {
+                    let hello: str = "{\"protocol\":1}"
+                    // No greeting, and too much for one.
+                    let rude: Vec<str> = raw_talk(take(lines)?, ["x".repeat(300)], 9)
+                    // A long line that is not for adding mail, and one that is, with far too many values.
+                    let long: Vec<str> = raw_talk(take(lines)?, [hello.clone(), "{\"id\":1,\"do\":\"archive\",\"with\":{\"messages\":[${"0,".repeat(700_000)}0]}}"], 9)
+                    let many: Vec<str> = raw_talk(take(lines)?, [hello.clone(), "{\"id\":1,\"do\":\"import\",\"with\":{\"files\":[${"0,".repeat(700_000)}0]}}"], 2)
+                    // Half of a line that is allowed to be long. Everybody else goes on.
+                    let half: Line = take(lines)?
+                    push_only(half, "$hello\n{\"id\":1,\"do\":\"import\",\"with\":{\"files\":[\"${"A".repeat(3_000_000)}")
+                    let fine: bool = c.run(.ListAccounts)? is .Accounts(_)
+                    cut(half.fd)
+                    rude.len() > 0 && rude[rude.len() - 1] == "closed" && (long.len() < 2 || long[1].contains("too")) && many.len() == 2 && many[1].contains("too long") && fine
+                }
+        })?
+    } }
+}
+
+test "every request on a connection is answered, also after a large answer" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
+                try {
+                    let big: Vec<u8> = std.bytes.of_str("Subject: big\r\n\r\n${"0123456789 ".repeat(300_000)}")
+                    let _ = c.run(.Import { account: "a", address: "a@example.test", files: [big], seen: false })?
+                    let id: i64 = inbox(mut c)?[0].newest.id
+                    // How long one large answer takes here, so that a busy computer does not fail this. Nothing
+                    // else waits on that connection, so a daemon that forgets what waits is not slow here too.
+                    let before: u64 = std.sys.Clock.now()
+                    let _ = c.run(.Read { message: id })?
+                    let one: u64 = (std.sys.Clock.now() - before) / 1_000_000
+                    // Four times, because something else can wake the daemon now and then.
+                    let ask: Vec<str> = ["{\"protocol\":1}"]
+                    for n in 0..4 {
+                        ask.push("{\"id\":${2 * n + 1},\"do\":\"read\",\"with\":{\"message\":$id}}")
+                        ask.push("{\"id\":${2 * n + 2},\"do\":\"list-accounts\",\"with\":{}}")
+                    }
+                    let start: u64 = std.sys.Clock.now()
+                    let r: Vec<str> = raw_talk(take(lines)?, ask, 9)
+                    let took: u64 = (std.sys.Clock.now() - start) / 1_000_000
+                    r.len() == 9 && r[1].len() > 3_000_000 && r[8].starts_with("{\"id\":8,\"ok\"") && took < 6 * one + 2000
+                }
+        })?
+    } }
+}
+
+test "an account goes on by itself after a problem, also when it was made read-only meanwhile" {
+    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 2, { mut c, w, b, _ =>
+                try {
+                    let a: i64 = add(mut c, w, "work", false)?
+                    let _ = until(mut c, a, { h => !h.busy })?
+                    fake.spoil(b, "api")
+                    let _ = fake.add(b, letter(50), 3000, "f0")
+                    let said: bool = until(mut c, a, { h => h.problem.len() > 0 })?
+                    let _ = c.run(.SetReadOnly { account: a, on: true })?
+                    fake.spoil(b, "")
+                    said && until(mut c, a, { h => h.messages == 3 && h.problem.len() == 0 })?
+                }
+        }, 0, mail)?
+    } }
+}
+
+/// Writes a message and sends it.
+priv fn post_one(mut c: Client, account: i64, n: u64) -> store.Leaving needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let what: store.Edit = store.Edit { account: .Some(account), to: .Some("bo@example.test"), subject: .Some("mail $n") }
+    let .Saved { saved } = c.run(.WriteDraft { draft: .None, version: .None, what })? else { fail .Failed { why: "not saved" } }
+    let .Sending { leaving } = c.run(.SendDraft { draft: saved.draft, version: .Some(saved.version), tell: false })? else { fail .Failed { why: "not sent" } }
+    leaving
+}
+
+test "a program that closes sends what was waiting, but not what was taken back" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 2, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                let _ = post_one(mut c, a, 1)?
+                let l: store.Leaving = post_one(mut c, a, 2)?
+                let _ = c.run(.Undo { change: .Some(l.undo) })?
+                let _ = post_one(mut c, a, 3)?
+                // None of them has left yet.
+                up && fake.sent(b).len() == 0 && health(mut c, a)?.outbox == 2
+            }
+        }, 2)?
+    } }
+}
+
+test "a program that closes does not wait for a message that the server takes later" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let start: u64 = std.sys.Clock.now()
+        assert with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                fake.spoil(b, "limit")
+                let _ = post_one(mut c, a, 1)?
+                up
+            }
+        }, 1)?
+        assert std.sys.Clock.now() - start < 18_000_000_000
+        let s: store.Store = store.Store.open("$dir/mail.db")?
+        defer s.close()
+        assert s.posts_count(s.accounts()?[0].id)? == 1
+    }
+}
+
+test "a program that closes does not wait for an account that was made read-only" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let start: u64 = std.sys.Clock.now()
+        assert with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                let _ = post_one(mut c, a, 1)?
+                let _ = c.run(.SetReadOnly { account: a, on: true })?
+                up
+            }
+        })?
+        assert std.sys.Clock.now() - start < 15_000_000_000
+    }
+}
+
+test "a program that closes does not wait for a server that is away, and sends the next time" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let start: u64 = std.sys.Clock.now()
+        assert with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                fake.spoil(b, "api")
+                let _ = post_one(mut c, a, 1)?
+                // The news is asked for first, and that is what fails.
+                let _ = c.run(.Sync { account: .None })?
+                up
+            }
+        })?
+        assert std.sys.Clock.now() - start < 18_000_000_000
+        let s: store.Store = store.Store.open("$dir/mail.db")?
+        defer s.close()
+        assert s.posts_count(s.accounts()?[0].id)? == 1
+    }
+}

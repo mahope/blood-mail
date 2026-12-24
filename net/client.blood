@@ -1,0 +1,181 @@
+namespace net
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Nothing that could change something on the server is ever sent.
+    ReadOnly
+    Full
+}
+
+/// Limits on one request, all of it: connecting, sending, and the whole answer.
+@derive(Copy)
+pub struct Limits { pub connect_ms: u64 = 15_000, pub total_ms: u64 = 60_000 }
+
+/// A signed-in connection to one server. The password is sent to that server's origin (scheme, host
+/// and port) and to no other.
+pub linear struct Client {
+    priv home: Address
+    priv login: str
+    priv mode: Mode
+    priv limits: Limits
+    priv terms: Terms
+    priv conn: Option<Conn>
+    priv bell: Option<i32>
+    priv sent: u64
+}
+
+priv const MAX_REDIRECTS: u64 = 5
+
+/// A client for the server at `home`, which trusts the issuers that the computer trusts.
+/// `bell` is a descriptor that ends every wait when it becomes readable, so the program can close.
+pub fn Client.new(home: Address, user: str, password: str, mode: Mode, limits: Limits, bell: Option<i32>) -> Client needs { std.sys.TlsRoots } fails { Error } {
+    if home.is_mail() { fail bad("it must begin with https://") }
+    Client.trusting(home, user, password, mode, limits, bell, Terms { roots: trusted(home)? })
+}
+
+/// The issuers that the computer trusts.
+priv fn trusted(home: Address) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    if !home.secure { return tls.TrustStore.new() }
+    let r: Option<tls.TrustStore> = try tls.TrustStore.system()
+    r ?? fail .Certificate { host: home.bare_host(), fault: .NoIssuers }
+}
+
+/// The tests have their own issuer. This is not public: there is no way to change what is trusted.
+fn Client.trusting(home: Address, user: str, password: str, mode: Mode, limits: Limits, bell: Option<i32>, terms: Terms) -> Client {
+    let pair: str = "$user:$password"
+    defer std.text.zeroize(mut pair)
+    let coded: str = std.enc.base64_str(pair, .Standard)
+    defer std.text.zeroize(mut coded)
+    Client { home: home.clone(), login: "Basic $coded", mode, limits, terms: terms.clone(), conn: .None, bell, sent: 0 }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { login, conn, .. } = move c
+    std.text.zeroize(mut login)
+    if move conn is .Some(open) { open.close() }
+}
+
+pub fn Client.home(c: Client) -> Address { c.home.clone() }
+
+/// How many requests have been sent to the server, for tests and `status`.
+pub fn Client.requests(c: Client) -> u64 { c.sent }
+
+priv fn is_redirect(status: u64) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+/// Fetches something. Follows the server when it points to another address of its own.
+pub fn Client.get(mut c: Client, a: Address, limit: u64) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline: u64 = std.sys.Clock.now() + c.limits.total_ms * 1_000_000
+    let at: Address = a.clone()
+    for _ in 0..MAX_REDIRECTS + 1 {
+        let got: Answer = c.exchange("GET", at, "", "", limit, deadline)?
+        if !is_redirect(got.status) { return got }
+        at = at.join(got.header("location") ?? fail wrong("it points to nowhere"))?
+    }
+    fail .TooManyRedirects
+}
+
+/// Sends a JMAP request. With a read-only account it is refused here unless it can only read.
+/// A redirect is not followed: the answer is given as it is.
+pub fn Client.call(mut c: Client, a: Address, json: str, limit: u64) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if c.mode is .ReadOnly && !only_reads(json) { fail .ReadOnly }
+    let deadline: u64 = std.sys.Clock.now() + c.limits.total_ms * 1_000_000
+    c.exchange("POST", a, "application/json", json, limit, deadline)?
+}
+
+/// Sends a file to the server.
+pub fn Client.upload(mut c: Client, a: Address, kind: str, bytes: [u8], limit: u64) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if c.mode is .ReadOnly { fail .ReadOnly }
+    let name: [u8] = kind
+    if !name.all({ b => b > ' ' && b < 127 }) { fail bad("the type of a file is not valid") }
+    let deadline: u64 = std.sys.Clock.now() + c.limits.total_ms * 1_000_000
+    c.exchange("POST", a, kind, bytes, limit, deadline)?
+}
+
+/// The head of a request. The password is only in it for the client's own server.
+fn Client.request(c: Client, method: str, a: Address, accept: str, kind: str, length: u64) -> str fails { Error } {
+    if !a.same_origin(c.home) { fail .Elsewhere { to: a.origin() } }
+    let out: str = "$method ${a.target} HTTP/1.1\r\nHost: ${a.host}:${a.port}\r\nAuthorization: ${c.login}\r\nAccept: $accept\r\n"
+    if method != "GET" { out.push("Content-Type: $kind\r\nContent-Length: $length\r\n") }
+    out.push("\r\n")
+    out
+}
+
+/// One request and its answer. A connection that was kept open can have been closed by the server
+/// meanwhile. The request is then sent again on a new one, but only when it is certain that the
+/// server did not get it, or when it is a GET.
+priv fn Client.exchange(mut c: Client, method: str, a: Address, kind: str, body: [u8], limit: u64, deadline: u64) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let head: str = c.request(method, a, "*/*", kind, body.len())?
+    defer std.text.zeroize(mut head)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    defer bytes.zeroize()
+    bytes.push_str(head)
+    bytes.push_bytes(body)
+    if c.kept() is .Some(open) {
+        let r: Result<Answer, Error> = try c.over(move open, bytes, limit, deadline)
+        let again: bool = if r is .Err(.Broken { reached }) { !reached || method == "GET" } else { false }
+        if !again { return r? }
+    }
+    let soon: u64 = std.num.min(deadline, std.sys.Clock.now() + c.limits.connect_ms * 1_000_000)
+    let fresh: Conn = Conn.open(a, c.terms, c.bell, soon)?
+    c.over(move fresh, bytes, limit, deadline)?
+}
+
+/// The connection from last time, if it can still be used.
+priv fn Client.kept(mut c: Client) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+    let old: Option<Conn> = std.mem.replace(mut c.conn, .None)
+    let .Some(open) = move old else { return .None }
+    if open.quiet() { return .Some(move open) }
+    open.close()
+    .None
+}
+
+/// Sends `bytes` on a connection and reads the answer. The connection is kept when it can be used again.
+priv fn Client.over(mut c: Client, move conn: Conn, bytes: [u8], limit: u64, deadline: u64) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let r: Reader = Reader.new(limit)
+    let done: Result<bool, Error> = try {
+        c.sent += 1
+        conn.write(bytes, deadline)?
+        read_answer(mut conn, mut r, deadline)?
+    }
+    match done {
+        .Ok(true) => {
+            let old: Option<Conn> = std.mem.replace(mut c.conn, .Some(move conn))
+            if move old is .Some(o) { o.close() }
+        }
+        _ => conn.close(),
+    }
+    if done is .Err(e) { fail e.clone() }
+    Answer { status: r.status, headers: r.headers, body: r.body.into_vec() }
+}
+
+/// Reads until the answer is complete. Gives whether the connection can be used again.
+priv fn read_answer(mut conn: Conn, mut r: Reader, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let any: bool = false
+    while true {
+        let got: Result<Option<u64>, Error> = try conn.try_read(mut r.rx)
+        match got {
+            // A connection that ends before the first byte of an answer is a kept one that the server
+            // had closed, or a server that stopped while it was working. We cannot know which.
+            .Err(_) => fail .Broken { reached: true },
+            .Ok(.Some(0)) => {
+                if r.until is .Some(.Close) { return false }
+                fail .Broken { reached: true }
+            }
+            .Ok(.Some(_)) => {
+                any = true
+                if r.head()? && r.step()? { return r.keep && r.rx.len() == 0 }
+                let rung: Result<Option<Ready>, Error> = try conn.rung()
+                if rung is .Err(_) || rung is .Ok(.Some(.Bell)) { fail .Broken { reached: true } }
+            }
+            // The request is sent, so also a wait that goes wrong says nothing about what the server did.
+            .Ok(.None) => match try conn.wait(false, deadline) {
+                .Ok(.Yes) => {}
+                .Ok(.Late) => fail .TimedOut { reached: true },
+                _ => fail .Broken { reached: true },
+            },
+        }
+        // A server that sends a little at a time is also stopped by the deadline.
+        if std.sys.Clock.now() >= deadline { fail .TimedOut { reached: true } }
+    }
+    any
+}

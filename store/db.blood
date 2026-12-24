@@ -1,0 +1,116 @@
+namespace store
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The file could not be read or written, or is damaged. The text comes from the engine.
+    Database { why: str }
+    /// Another program has the store open.
+    Busy
+    NotFound { what: str }
+    Invalid { why: str }
+    /// Somebody else changed it since the caller read it.
+    Stale { why: str }
+    /// A newer version of the program made this store.
+    Newer { version: i64 }
+    /// The messages were changed again after the action that should be undone.
+    Changed
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Database { why } => "the mail store failed: $why",
+        .Busy => "another program is using the mail store",
+        .NotFound { what } => "$what was not found",
+        .Invalid { why } => why.clone(),
+        .Stale { why } => why.clone(),
+        .Newer { version } => "the mail store was made by a newer version of this program (format $version)",
+        .Changed => "the messages were changed again later, so this cannot be undone",
+    }
+}
+
+priv fn from_engine(e: bsqlite.Error) -> Error {
+    if e is .Busy { .Busy } else { .Database { why: bsqlite.error_text(e) } }
+}
+
+/// One open store. Only one process may write to a file at a time.
+pub linear struct Store { priv db: bsqlite.Database, priv lock: std.os.Fd }
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, lock } = move s
+    bsqlite.Database.close(move db)
+    std.sys.Fs.close(move lock) ?? ()
+}
+
+priv fn script(mut s: Store, sql: str) needs { std.sys.Fs } fails { Error } {
+    let r: Result<bsqlite.Outcome, bsqlite.Error> = try s.db.exec(sql)
+    if r is .Err(e) { fail from_engine(e) }
+}
+
+/// Runs one statement and returns how many rows it changed.
+priv fn run(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    let r: Result<i64, bsqlite.Error> = try s.db.exec_params(sql, params)
+    match r {
+        .Ok(n) => n,
+        .Err(e) => fail from_engine(e),
+    }
+}
+
+priv fn rows(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    let r: Result<bsqlite.RowSet, bsqlite.Error> = try s.db.query_params(sql, params)
+    match move r {
+        .Ok(got) => got,
+        .Err(e) => fail from_engine(e),
+    }
+}
+
+priv fn int(r: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    if r.cell(row, column) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+priv fn text(r: bsqlite.RowSet, row: u64, column: u64) -> str {
+    if r.cell(row, column) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// Runs a statement that ends in `WHERE id = ?` for each row that `find` finds, and returns how many.
+/// This engine reads the whole table for `UPDATE` and `DELETE` with two conditions, but not for
+/// `SELECT`, so rows are looked up first and written by id.
+priv fn each(mut s: Store, sql: str, find: str, params: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = ints(mut s, find, params)?
+    for id in ids { let _ = run(mut s, sql, [num(id)])? }
+    ids.len()
+}
+
+/// The first column of every row.
+priv fn ints(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, sql, params)?
+    [int(r, i, 0) for i in 0..r.len()]
+}
+
+priv fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn num(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+priv fn flag(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.bool(b) }
+
+priv fn begin(mut s: Store) needs { std.sys.Fs } fails { Error } { script(mut s, "BEGIN IMMEDIATE")? }
+
+/// Drops the work of a transaction that went wrong, and gives the failure to report. If this fails
+/// too, the work is still not saved: opening the file again drops it.
+priv fn roll_back(mut s: Store, why: Error) -> Error needs { std.sys.Fs } {
+    let r: Result<(), Error> = try script(mut s, "ROLLBACK")
+    if r is .Ok(_) { why.clone() } else { .Database { why: "${why.text()}, and the store must be opened again" } }
+}
+
+/// Ends a transaction: keeps the work when it went well, and undoes all of it when it did not.
+priv fn finish<T>(mut s: Store, move r: Result<T, Error>) -> T needs { std.sys.Fs } fails { Error } {
+    match move r {
+        .Ok(v) => {
+            let done: Result<(), Error> = try script(mut s, "COMMIT")
+            if done is .Err(e) {
+                fail roll_back(mut s, e)
+            }
+            v
+        }
+        .Err(e) => {
+            fail roll_back(mut s, e)
+        }
+    }
+}

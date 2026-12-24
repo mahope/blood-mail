@@ -1,0 +1,118 @@
+namespace app
+
+// The whole way: the window's state, a daemon in the same program, and a mail server that is scripted.
+
+priv const PACE: sync.Pace = sync.Pace { first: 5, page: 7, batch: 4, send: 3, poll_ms: 200, calm_ms: 60_000, retry_ms: 5, longest_ms: 50, look_ms: 5 }
+
+priv fn sent(n: u64) -> Vec<u8> {
+    std.bytes.of_str("From: Bo <bo@example.test>\r\nTo: alice@example.test\r\nSubject: letter $n\r\nDate: Tue, 1 Dec 2026 10:00:${10 + n} +0100\r\nMessage-ID: <$n@example.test>\r\n\r\nLetter number $n.\r\n")
+}
+
+/// Goes on as the window does, until `ready` says so. False after half a minute.
+priv fn go_on(mut s: State, post: std.sync.Mutex<Post>, inward: daemon.Bell, outward: daemon.Bell, ready: State -> bool) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let end: u64 = std.sys.Clock.now() + 30_000_000_000
+    while std.sys.Clock.now() < end {
+        if exchange(mut s, post, inward, outward) { send_all(mut s, [.Worked]) }
+        if ready(s) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+priv fn another(path: str, call: actions.Call) -> Result<actions.Output, actions.Refusal> needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let found: Option<daemon.Client> = daemon.Client.connect(path)?
+        let .Some(c) = move found else { fail actions.Refusal.Failed { why: "nobody answers" } }
+        let r: Result<actions.Output, actions.Refusal> = try c.run(call)
+        c.close()
+        r?
+    }
+}
+
+priv fn new_place() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir: str = "/tmp/app-test-${std.enc.hex_str(std.sys.Random.bytes(6)?)}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+test "the whole way: the server, a daemon in this program, the window, and another program" {
+    for (by, mail) in [(daemon.Transport.Socket, false), (.Loopback, false), (.Socket, true)] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_place()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        let (.Some(inward), .Some(outward)) = (daemon.Bell.new(), daemon.Bell.new()) else { assert false }
+        let server: fake.Server = fake.Server.open()?
+        let home: str = server.url()
+        let url: str = if mail { home.replace("http://", "imap://") } else { home.clone() }
+        let b: std.sync.Mutex<fake.Box> = fake.mail_box(1)
+        fake.tell(b, true)
+        for n in 0..12 { let _ = fake.add(b, sent(n), 900 + n.to_i64(), "f0") }
+        let config: daemon.Config = daemon.Config { store: path.clone(), vault: vault.Vault.at("$path.passwords", "$dir/config/key"), pace: PACE, limits: net.Limits { connect_ms: 3000, total_ms: 3000 }, transport: by }
+        let post: std.sync.Mutex<Post> = Post.new()
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let steps: Vec<str> = []
+        let s: State = State.new()
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        scope {
+            let far: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { if mail { server.run_lines(over, { q => fake.speak(b, q) }) } else { server.run(over, { q => fake.reply(b, home, q) }) } }
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { clerk(config, leave, post, inward, outward) }
+            s.todo = [.Places, .List]
+            if !go_on(mut s, post, inward, outward, { s => s.loaded && s.is_idle() }) { steps.push("the daemon answers") }
+            // The command line adds an account. Its mail comes into the window by itself.
+            let _ = try config.vault.save(vault.Owner { name: "work", url: url.clone(), user: "alice" }, "correct horse")
+            if another(path, .AddAccount { name: "work", address: "alice@example.test", url: url.clone(), user: "alice", read_only: false }) is .Err(_) { steps.push("an account is added") }
+            if !go_on(mut s, post, inward, outward, { s => s.items.len() == 12 && s.is_idle() }) { steps.push("the mail is there") }
+            // New mail on the server.
+            let _ = fake.add(b, sent(40), 2000, "f0")
+            if !go_on(mut s, post, inward, outward, { s => s.items.len() == 13 && s.items[0].subject == "letter 40" }) { steps.push("new mail comes") }
+            // The owner reads it, and archives it with the key.
+            rest(mut w, mut s, mut shell, mut clock)
+            press(mut w, mut s, .Home, ui.Mods {})
+            press(mut w, mut s, .Enter, ui.Mods {})
+            if !go_on(mut s, post, inward, outward, { s => s.subject == "letter 40" && s.letters.len() == 1 && s.is_idle() }) { steps.push("it opens") }
+            rest(mut w, mut s, mut shell, mut clock)
+            press(mut w, mut s, char("e"), ui.Mods {})
+            if s.items.len() != 12 { steps.push("it is gone at once") }
+            let back: bool = false
+            if !go_on(mut s, post, inward, outward, { s =>
+                if s.items.len() > 12 { back = true }
+                fake.items(b).view_of().any({ i => i.folders != ["f0"] && std.text.from_utf8_lossy(i.raw).contains("letter 40") })
+            }) { steps.push("the server gets the change") }
+            if back { steps.push("it does not come back") }
+            // Another program archives one more.
+            let first: i64 = if s.items.len() > 0 { s.items[s.items.len() - 1].message } else { 0 }
+            if another(path, .Archive { messages: [first] }) is .Err(_) { steps.push("another program") }
+            if !go_on(mut s, post, inward, outward, { s => s.items.len() == 11 && !s.items.view_of().any({ it => it.message == first }) }) { steps.push("a change by others is seen") }
+            // The last key before the window is closed counts too.
+            rest(mut w, mut s, mut shell, mut clock)
+            press(mut w, mut s, char("e"), ui.Mods {})
+            // So do the last words of an answer that the store has not even begun.
+            send_all(mut s, [.Answer { how: .One }])
+            say_in(mut s, "last words")
+            assert s.todo.view_of().any({ d => d is .Answer { .. } })
+            finish(mut s, post, inward, outward)
+            if s.closing.len() > 0 || s.writing { steps.push("everything is saved at the end") }
+            leave.store(true, .Release)
+            inward.ring()
+            std.tasks.Task.join_ok(move t)
+            over.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move far)
+        }
+        inward.close()
+        outward.close()
+        let _ = std.sync.Mutex.into_inner(move post)
+        let _ = std.sync.Mutex.into_inner(move b)
+        for x in steps { dbg("$by, IMAP $mail: not so: $x") }
+        assert steps.len() == 0
+        // The store is free again, and nothing is lost.
+        let db: store.Store = store.Store.open(path)?
+        let left: Result<actions.Output, actions.Refusal> = try actions.run(mut db, actions.Caller.owner(), .ListThreads { folder: .None, before: .None, limit: 50 }, NOW)
+        let drafts: Result<Vec<store.Draft>, store.Error> = try db.drafts()
+        db.close()
+        assert left is .Ok(.Threads { list }) && list.len() == 10
+        assert drafts is .Ok(all) && all.len() == 1 && all[0].body == "last words" && all[0].kind == .Reply && all[0].to.len() > 0
+    } }
+}

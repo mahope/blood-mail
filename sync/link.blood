@@ -1,0 +1,407 @@
+namespace sync
+
+/// One thing to do over the network. It has everything that is needed, so the store is not.
+pub enum Job {
+    /// Signs in, and starts listening for changes.
+    SignIn { read_only: bool }
+    Folders
+    /// Asks which version the server's mail is at, before everything is listed.
+    Start
+    /// With `all`, the owner has asked, so nothing is left out because it was read a moment ago.
+    News { since: str, most: u64, all: bool }
+    List { after: str, limit: u64 }
+    /// With `patient`, a message that is not complete is a failure, and is tried again later. Without
+    /// it, that message is passed over, so it cannot hold up the rest for ever.
+    Fetch { list: Vec<store.Wanted>, patient: bool }
+    /// Asks what new messages are, to find one that is not where it was. There can be none, and then nothing is asked.
+    Identify { list: Vec<str> }
+    MakeFolder { folder: i64, name: str, role: str }
+    Send { state: str, list: Vec<store.Outgoing> }
+    /// A step with a message that is on its way out.
+    Errand { e: Errand }
+    /// Nothing to do. Waits until the server or this program says something, or until a moment on the clock.
+    Wait { until: u64 }
+}
+
+/// What came of a job.
+pub enum Done {
+    /// `most` is how many messages the server takes at a time.
+    /// `sends` says whether the server sends mail, and `from` which addresses it can be sent from, when it could say so.
+    SignedIn { account: str, read_only: bool, events: bool, most: u64, sends: bool, from: Option<Vec<store.Identity>> }
+    Folders { list: Vec<store.RemoteFolder> }
+    Started { state: str }
+    News { news: store.News }
+    Listed { page: Vec<str> }
+    /// `wait` is how many seconds the server asks for before it gives the first message that is missing,
+    /// or was passed over.
+    Fetched { list: Vec<store.Fetched>, wait: Option<u64> }
+    MadeFolder { folder: i64, remote: Option<str> }
+    /// `denied` are those of `refused` that can be worth another try. The server has certainly not done those in `again`, and
+    /// may have done those in `unsure`. See [[store.Store.answered]] for the last two.
+    Sent { done: Vec<i64>, refused: Vec<store.Refused>, denied: Vec<i64>, later: bool, again: Vec<i64>, unsure: Vec<i64>, moved: Vec<store.Moved>, copied: Vec<store.Moved> }
+    Identified { list: Vec<store.Print> }
+    Came { c: Came }
+    /// The time is up, or this program has something to do.
+    Woken
+    /// The server says that something has changed, or could have changed without us hearing it.
+    Changed { events: bool }
+    /// The program is closing.
+    Stopped
+    Failed { e: jmap.Error }
+}
+
+/// What the server has told about while a job was done. `mail` is true for anything that has changed.
+@derive(Copy)
+pub struct Told { pub mail: bool = false, pub folders: bool = false }
+
+/// The network side of one account.
+pub linear struct Link {
+    priv home: net.Address
+    priv user: str
+    priv password: str
+    priv limits: net.Limits
+    priv bell: Option<i32>
+    priv stir: Option<i32>
+    priv client: Option<net.Client>
+    priv session: Option<jmap.Session>
+    priv events: Option<net.Events>
+    priv heard: u64
+    /// When the stream of events was opened, when to try again after it ended, and how many times in a
+    /// row it ended soon.
+    priv opened: u64
+    priv again: u64
+    priv drops: u64
+    /// How many requests the earlier connections of this link have made.
+    priv before: u64
+    /// The same for a server that speaks IMAP, see `listen.blood`. Then most of the others are empty.
+    priv wire: Option<Wire>
+    priv book: Book
+}
+
+/// How often folders are read that an IMAP server does not tell about: all but the inbox.
+pub const SWEEP_MS: u64 = 300_000
+
+/// `bell` ends everything when it becomes readable, and `stir` ends only the waiting. The address says which protocol it is.
+pub fn Link.new(url: str, user: str, password: str, limits: net.Limits, bell: Option<i32>, stir: Option<i32>, sweep_ms: u64 = SWEEP_MS) -> Link fails { net.Error } {
+    let home: net.Address = net.Address.parse(url)?
+    Link { home, user: user.clone(), password: password.clone(), limits, bell, stir, client: .None, session: .None, events: .None, heard: 0, opened: 0, again: 0, drops: 0, before: 0, wire: .None, book: new_book(sweep_ms) }
+}
+
+pub fn Link.close(move l: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { password, client, events, wire, .. } = move l
+    std.text.zeroize(mut password)
+    if move wire is .Some(w) { w.close() }
+    if move events is .Some(e) { e.close() }
+    if move client is .Some(c) { c.close() }
+}
+
+pub fn Link.requests(l: Link) -> u64 { l.before + (if l.client is .Some(c) { c.requests() } else { 0 }) + (if l.wire is .Some(w) { w.talk.count() } else { 0 }) }
+
+priv fn Link.drop_events(mut l: Link) needs { std.sys.Net, std.sys.Poll } {
+    let old: Option<net.Events> = std.mem.replace(mut l.events, .None)
+    if move old is .Some(e) { e.close() }
+}
+
+/// Streams that end sooner than this are counted. The next try waits longer each time.
+priv const STEADY: u64 = 60_000_000_000
+priv const FIRST_TRY: u64 = 1_000_000_000
+priv const MOST_DROPS: u64 = 9
+
+/// The stream has ended by itself. Some things between us and a server end it at once, every time.
+priv fn Link.lost_events(mut l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    l.drop_events()
+    let now: u64 = std.sys.Clock.now()
+    if l.opened > 0 && now - l.opened > STEADY { l.drops = 0 }
+    l.opened = 0
+    l.again = now + (FIRST_TRY << l.drops)
+    l.drops = std.num.min(l.drops + 1, MOST_DROPS)
+}
+
+/// Does one job. The second result is what the server has told about meanwhile.
+pub fn Link.perform(mut l: Link, job: Job) -> (Done, Told) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if job is .Identify { list } && list.len() == 0 { return (.Identified { list: [] }, Told {}) }
+    if l.home.is_mail() { return l.mail(job) }
+    match job {
+        .Wait { until } => (l.wait(until), Told {}),
+        .SignIn { read_only } => (l.sign_in(read_only), Told {}),
+        _ => {
+            let r: Result<Done, jmap.Error> = try l.work(job)
+            let done: Done = match r {
+                .Ok(d) => d.clone(),
+                // One message that cannot be used says nothing about the session.
+                .Err(e) => if job is .Fetch { .. } && about_one(e) { .Failed { e: e.clone() } } else { l.failed(e) },
+            }
+            (done, l.peek())
+        }
+    }
+}
+
+priv fn Link.failed(mut l: Link, e: jmap.Error) -> Done {
+    // A new session is asked for, because it can be the old one that is wrong.
+    if e is .Bad || e is .Status || e is .Missing || e is .NoJmap || e is .SignIn { l.session = .None }
+    if e is .Net { e: .Stopped } { .Stopped } else { .Failed { e: e.clone() } }
+}
+
+priv fn Link.sign_in(mut l: Link, read_only: bool) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    l.drop_events()
+    let old: Option<net.Client> = std.mem.replace(mut l.client, .None)
+    if move old is .Some(c) {
+        l.before += c.requests()
+        c.close()
+    }
+    let r: Result<net.Client, net.Error> = try net.Client.new(l.home, l.user, l.password, if read_only { .ReadOnly } else { .Full }, l.limits, l.bell)
+    match move r {
+        .Err(e) => l.failed(.Net { e: e.clone() }),
+        .Ok(c) => {
+            let s: Result<jmap.Session, jmap.Error> = try jmap.Session.open(mut c)
+            // A server that cannot say this still has mail to read. It is asked more than once, because nothing can be
+            // sent before it has said it.
+            let from: Option<Vec<jmap.Identity>> = .None
+            if s is .Ok(one) && one.sends() { for _ in 0..3 { if from is .None { from = try one.identities(mut c) } } }
+            let nothing: Option<net.Client> = std.mem.replace(mut l.client, .Some(move c))
+            if move nothing is .Some(x) { x.close() }
+            match s {
+                .Err(e) => l.failed(e),
+                .Ok(one) => {
+                    l.session = .Some(one.clone())
+                    let events: bool = l.open_events()
+                    .SignedIn { account: one.account.clone(), read_only: one.read_only, events, most: one.most(), sends: one.sends(), from: if from is .Some(l) { .Some([store.Identity { remote: i.id.clone(), name: i.name.clone(), address: i.email.clone() } for i in l]) } else { .None } }
+                }
+            }
+        }
+    }
+}
+
+/// Starts listening, and says whether that worked. When it does not, changes are asked for now and then.
+priv fn Link.open_events(mut l: Link) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Some(s) = l.session else { return false }
+    if !s.has_events() { return false }
+    let session: jmap.Session = s.clone()
+    let client: Option<net.Client> = std.mem.replace(mut l.client, .None)
+    let .Some(c) = move client else { return false }
+    let r: Result<net.Events, jmap.Error> = try session.listen(mut c, l.stir)
+    let nothing: Option<net.Client> = std.mem.replace(mut l.client, .Some(move c))
+    if move nothing is .Some(x) { x.close() }
+    match move r {
+        .Err(_) => false,
+        .Ok(e) => {
+            let old: Option<net.Events> = std.mem.replace(mut l.events, .Some(move e))
+            if move old is .Some(x) { x.close() }
+            l.heard = std.sys.Clock.now()
+            l.opened = l.heard
+            true
+        }
+    }
+}
+
+priv const MOST_EVENTS: u64 = 1000
+
+/// Reads what the server has said, without waiting for more.
+priv fn Link.peek(mut l: Link) -> Told needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let told: Told = Told {}
+    // A server that never stops talking does not keep the next job waiting.
+    for _ in 0..MOST_EVENTS {
+        if l.events is .None { break }
+        match l.next_event(std.sys.Clock.now()) {
+            .Event { name, data } => {
+                if l.about_mail(name, data) { told.mail = true }
+                if l.session is .Some(s) && s.about_folders(name, data) { told.folders = true }
+            }
+            .Ended => {
+                // What would have been told after this is not heard, so it can be anything.
+                l.lost_events()
+                return Told { mail: true, folders: true }
+            }
+            _ => { return told }
+        }
+    }
+    told
+}
+
+priv fn Link.next_event(mut l: Link, deadline: u64) -> net.Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let held: Option<net.Events> = std.mem.replace(mut l.events, .None)
+    let .Some(e) = move held else { return .Ended }
+    let h: net.Heard = e.next(deadline)
+    let nothing: Option<net.Events> = std.mem.replace(mut l.events, .Some(move e))
+    if move nothing is .Some(x) { x.close() }
+    if h is .Event { .. } { l.heard = std.sys.Clock.now() }
+    h
+}
+
+priv fn Link.about_mail(l: Link, name: str, data: str) -> bool { if l.session is .Some(s) { s.about_mail(name, data) } else { false } }
+
+priv fn Link.wait(mut l: Link, until: u64) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if l.events is .None {
+        // Something can have happened before we listened, so that counts as a change.
+        let now: u64 = std.sys.Clock.now()
+        if now >= l.again {
+            if l.open_events() { return .Changed { events: true } }
+            l.lost_events()
+        }
+        let tells: bool = l.session is .Some(s) && s.has_events()
+        let r: Option<net.Heard> = try net.pause(l.bell, l.stir, if tells { std.num.min(until, l.again) } else { until })
+        return if r is .Some(.Stopped) { .Stopped } else { .Woken }
+    }
+    while true {
+        let silent: u64 = l.heard + jmap.SILENCE_SECONDS * 1_000_000_000
+        match l.next_event(std.num.min(until, silent)) {
+            .Event { name, data } => { if l.about_mail(name, data) { return .Changed { events: true } } }
+            .Stirred => { return .Woken }
+            .Stopped => { return .Stopped }
+            .Late => {
+                if silent > until { return .Woken }
+                l.lost_events()
+                return .Changed { events: false }
+            }
+            .Ended => {
+                l.lost_events()
+                return .Changed { events: false }
+            }
+        }
+    }
+    .Woken
+}
+
+/// Bodies of messages that are in memory at a time.
+priv const MAX_BATCH: u64 = 16_777_216
+
+priv fn Link.work(mut l: Link, job: Job) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { jmap.Error } {
+    let .Some(open) = l.session else { fail .Missing }
+    let s: jmap.Session = open.clone()
+    let held: Option<net.Client> = std.mem.replace(mut l.client, .None)
+    let .Some(c) = move held else { fail .Missing }
+    let r: Result<Done, jmap.Error> = try do_it(s, mut c, job)
+    let nothing: Option<net.Client> = std.mem.replace(mut l.client, .Some(move c))
+    if move nothing is .Some(x) { x.close() }
+    r?
+}
+
+priv fn do_it(s: jmap.Session, mut c: net.Client, job: Job) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { jmap.Error } {
+    match job {
+        .Folders => .Folders { list: folders(s.mailboxes(mut c)?.1) },
+        .Start => .Started { state: s.email_state(mut c)? },
+        .News { since, most, .. } => {
+            let (ch, list): (jmap.Changes, Vec<jmap.Email>) = s.email_changes(mut c, since, most)?
+            // Those that it says nothing certain about are asked for one by one, like new ones.
+            let clear: Set<str> = Set.new()
+            for e in list { let _ = clear.insert(e.id.clone()) }
+            let ask: Vec<str> = ch.created.clone()
+            for i in ch.updated { if !clear.contains(i) { ask.push(i.clone()) } }
+            .News { news: store.News { state: ch.state.clone(), more: ch.more, created: ask, updated: [seen_of(e) for e in list], destroyed: ch.destroyed.clone() } }
+        }
+        .List { after, limit } => .Listed { page: s.list(mut c, after, limit)? },
+        .Fetch { list, patient } => fetch(s, mut c, list, patient)?,
+        .MakeFolder { folder, name, role } => .MadeFolder { folder, remote: s.make_mailbox(mut c, name, role)? },
+        .Send { state, list } => send(s, mut c, state, list)?,
+        .Errand { e } => .Came { c: run_errand(s, mut c, e)? },
+        _ => .Woken,
+    }
+}
+
+priv const ROLES: [str; 6] = ["inbox", "archive", "drafts", "sent", "trash", "junk"]
+priv const DEEPEST: u64 = 20
+
+/// Folders with their whole path as the name.
+priv fn folders(list: Vec<jmap.Mailbox>) -> Vec<store.RemoteFolder> {
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..list.len() { let _ = by_id.insert(list[i].id.clone(), i) }
+    let out: Vec<store.RemoteFolder> = []
+    for m in list {
+        let path: str = m.name.clone()
+        let up: str = m.parent.clone()
+        // A server could say that two folders are inside each other.
+        for _ in 0..DEEPEST {
+            let .Some(i) = by_id.get_cloned(up) else { break }
+            path = "${list[i].name}/$path"
+            up = list[i].parent.clone()
+        }
+        let role: str = ""
+        for r in ROLES { if m.role == r && !out.view_of().any({ o => o.role == r }) { role = r.clone() } }
+        out.push(store.RemoteFolder { remote: m.id.clone(), path, role })
+    }
+    out
+}
+
+priv fn seen_of(e: jmap.Email) -> store.Seen {
+    let labels: Vec<str> = []
+    let rest: Vec<str> = []
+    for k in e.keywords { if jmap.label(k) is .Some(l) { labels.push(l) } else if k != "$$seen" && k != "$$flagged" { rest.push(k.clone()) } }
+    rest.sort()
+    store.Seen { remote: e.id.clone(), folders: e.mailboxes.clone(), seen: e.keywords.contains("$$seen"), flagged: e.keywords.contains("$$flagged"), labels, rest: std.text.join(rest, " ") }
+}
+
+/// Whether a failure can be about one message, and not about the connection or the whole server.
+priv fn about_one(e: jmap.Error) -> bool {
+    match e {
+        .Method { kind: .Busy } => false,
+        .Bad | .Status | .Method | .Net { e: .TimedOut { .. } } | .Net { e: .BadAnswer { .. } } | .Net { e: .Elsewhere { .. } } => true,
+        _ => false,
+    }
+}
+
+/// Gets messages, or only their state when they are here. It can give fewer than it was asked for.
+/// When it is not patient, it takes only the first, and passes over it if that is what is wrong.
+priv fn fetch(s: jmap.Session, mut c: net.Client, all: Vec<store.Wanted>, patient: bool) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { jmap.Error } {
+    let out: Vec<store.Fetched> = []
+    let list: Vec<store.Wanted> = if patient { all.clone() } else { [all[0].clone()] }
+    let asked: Result<(Vec<jmap.Email>, Vec<str>), jmap.Error> = try s.emails(mut c, [w.remote.clone() for w in list])
+    if asked is .Err(e) && about_one(e) && !patient { return .Fetched { list: [.Skipped { remote: list[0].remote.clone(), why: "what the server says about it cannot be used" }], wait: .None } }
+    let there: Vec<jmap.Email> = asked?.0
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..there.len() { let _ = by_id.insert(there[i].id.clone(), i) }
+    let size: u64 = 0
+    for w in list {
+        let .Some(i) = by_id.get_cloned(w.remote) else {
+            out.push(.Gone { remote: w.remote.clone() })
+            continue
+        }
+        if w.known {
+            out.push(.State { seen: seen_of(there[i]) })
+            continue
+        }
+        if there[i].size > core.MAX_MESSAGE {
+            out.push(.Skipped { remote: w.remote.clone(), why: store.TOO_LARGE.clone() })
+            continue
+        }
+        if size > 0 && size + there[i].size > MAX_BATCH { break }
+        let raw: Result<Vec<u8>, jmap.Error> = try s.raw(mut c, there[i].blob, core.MAX_MESSAGE)
+        match raw {
+            // The server has said how many bytes there are. Another number is a page from something
+            // between us, or a message that was cut.
+            .Ok(bytes) if bytes.len() != there[i].size => {
+                if !patient { out.push(.Skipped { remote: w.remote.clone(), why: "the server does not give all of it" }) } else if out.len() > 0 { break } else { fail .Bad { why: "a message is not complete" } }
+            }
+            .Ok(bytes) => {
+                size += bytes.len()
+                out.push(.Mail { seen: seen_of(there[i]), raw: bytes.clone() })
+            }
+            .Err(.Missing) => out.push(.Skipped { remote: w.remote.clone(), why: "the server does not give it" }),
+            .Err(.Net { e: .TooLarge { .. } }) => out.push(.Skipped { remote: w.remote.clone(), why: store.TOO_LARGE.clone() }),
+            // What came before it is kept.
+            .Err(e) => {
+                if out.len() > 0 { break }
+                // The server has just told what the message is, so this can be about that message only.
+                if patient && e is .Wait { seconds } { return .Fetched { list: [], wait: .Some(seconds) } }
+                if patient || !(about_one(e) || e is .Wait { .. }) { fail e.clone() }
+                out.push(.Skipped { remote: w.remote.clone(), why: "the server does not give it" })
+                if e is .Wait { seconds } { return .Fetched { list: out, wait: .Some(seconds) } }
+            }
+        }
+    }
+    .Fetched { list: out, wait: .None }
+}
+
+priv fn send(s: jmap.Session, mut c: net.Client, state: str, list: Vec<store.Outgoing>) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { jmap.Error } {
+    let patches: Vec<jmap.Patch> = []
+    for o in list {
+        let on: Vec<str> = [jmap.keyword(l) for l in o.on]
+        let off: Vec<str> = [jmap.keyword(l) for l in o.off]
+        if o.seen is .Some(b) { if b { on.push("$$seen") } else { off.push("$$seen") } }
+        if o.flagged is .Some(b) { if b { on.push("$$flagged") } else { off.push("$$flagged") } }
+        patches.push(jmap.Patch { id: o.remote.clone(), mailboxes: o.folders.clone(), on, off })
+    }
+    let r: jmap.Changed = s.change(mut c, state, patches)?
+    let refused: Vec<store.Refused> = []
+    for (id, why) in r.refused { for o in list { if o.remote == id { refused.push(store.Refused { change: o.change, why: why.clone() }) } } }
+    .Sent { done: [o.change for o in list if r.done.contains(o.remote)], refused, denied: [o.change for o in list if r.denied.contains(o.remote)], later: r.later.len() > 0, again: [], unsure: [], moved: [], copied: [] }
+}

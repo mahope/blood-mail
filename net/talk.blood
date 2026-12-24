@@ -1,0 +1,116 @@
+namespace net
+
+/// A connection that stays open and where both sides say lines: IMAP. What the lines mean is the caller's business,
+/// apart from which may be sent ([[Talk.say]]). With `imaps`, the server has proved who it is before this exists.
+pub linear struct Talk { priv conn: Conn, priv mode: Mode, priv limits: Limits, priv said: u64 }
+
+/// What waiting for the server ended with.
+@derive(Copy, Eq, Show)
+pub enum Word {
+    /// It has said something.
+    Bytes
+    /// The time was up.
+    Late
+    /// The second descriptor became readable: there is something else to do.
+    Stirred
+    Stopped
+    /// The connection is gone.
+    Ended
+}
+
+/// Connects to the server at `home`, which must be an address for IMAP. `bell` is a descriptor that ends every wait when
+/// it becomes readable, and `stir` one that ends only [[Talk.listen]].
+pub fn Talk.open(home: Address, mode: Mode, limits: Limits, bell: Option<i32>, stir: Option<i32>) -> Talk needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    Talk.trusting(home, mode, limits, bell, stir, trusted(home)?)?
+}
+
+/// The tests have their own issuer. This is not public: there is no way to change what is trusted.
+fn Talk.trusting(home: Address, mode: Mode, limits: Limits, bell: Option<i32>, stir: Option<i32>, roots: tls.TrustStore) -> Talk needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !home.is_mail() { fail bad("it must begin with imaps://") }
+    // No protocol is offered. Servers for mail mostly do not know that a protocol can be asked for by name.
+    let conn: Conn = Conn.open(home, Terms { roots: roots.clone(), offer: [] }, bell, std.sys.Clock.now() + limits.connect_ms * 1_000_000)?
+    if stir is .Some(fd) {
+        let r: Result<(), Error> = try conn.watch(fd)
+        if r is .Err(e) {
+            conn.close()
+            fail e.clone()
+        }
+    }
+    Talk { conn: move conn, mode, limits, said: 0 }
+}
+
+pub fn Talk.close(move t: Talk) needs { std.sys.Net, std.sys.Poll } {
+    let Talk { conn, .. } = move t
+    conn.close()
+}
+
+/// How many times something was said, for tests and `status`.
+pub fn Talk.count(t: Talk) -> u64 { t.said }
+
+/// Says whole lines. What this account may not say is refused here, and nothing of it is sent.
+pub fn Talk.say(mut t: Talk, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !may_say(data, t.mode) { fail .ReadOnly }
+    // Many small commands may be on their way. The account can have been made read-only between two of them.
+    if t.conn.rung()? is .Some(.Bell) { fail .Stopped }
+    t.said += 1
+    let deadline: u64 = std.sys.Clock.now() + t.limits.total_ms * 1_000_000
+    // Something else to do does not stop half a line.
+    let at: u64 = 0
+    while at < data.len() || t.conn.pending() {
+        let end: u64 = std.num.min(at + 16_384, data.len())
+        let r: Result<Option<u64>, Error> = try t.conn.try_write(data[at..end])
+        match r {
+            .Err(_) => fail .Broken { reached: at > 0 },
+            .Ok(.Some(n)) => { at += n }
+            .Ok(.None) => match t.conn.wait(true, deadline)? {
+                .Yes => {}
+                .Late => fail .TimedOut { reached: at > 0 },
+                .Bell => fail if at > 0 { Error.Broken { reached: true } } else { Error.Stopped },
+                .Stir => std.sys.Clock.sleep(std.time.millis(1)),
+            },
+        }
+    }
+}
+
+/// The answer to something: waits until the server has said more, and puts it in `into`. A server that sends a little at a time
+/// is stopped by `deadline`. Being stirred is no reason to leave an answer.
+pub fn Talk.hear(mut t: Talk, mut into: std.bytes.Bytes, deadline: u64) -> Word needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r: Option<Word> = try t.wait_for(mut into, deadline, false)
+    r ?? .Ended
+}
+
+/// The same, while there is nothing to wait for but news. It ends at once when there is something else to do.
+pub fn Talk.listen(mut t: Talk, mut into: std.bytes.Bytes, deadline: u64) -> Word needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r: Option<Word> = try t.wait_for(mut into, deadline, true)
+    r ?? .Ended
+}
+
+/// When the answer to something that is asked now must be here.
+pub fn Talk.deadline(t: Talk) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + t.limits.total_ms * 1_000_000 }
+
+priv fn Talk.wait_for(mut t: Talk, mut into: std.bytes.Bytes, deadline: u64, stirs: bool) -> Word needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    // A server that never stops talking does not keep us from the time or from being called.
+    match t.conn.rung()? {
+        .Some(.Bell) => { return .Stopped }
+        .Some(.Stir) if stirs => { return .Stirred }
+        _ => {}
+    }
+    if std.sys.Clock.now() >= deadline { return .Late }
+    while true {
+        match t.conn.try_read(mut into)? {
+            .Some(0) => { return .Ended }
+            .Some(_) => { return .Bytes }
+            .None => match t.conn.wait(false, deadline)? {
+                .Yes => {}
+                .Late => { return .Late }
+                .Bell => { return .Stopped }
+                .Stir => {
+                    if stirs { return .Stirred }
+                    // It stays readable until the caller has read it, so waiting must not go round and round.
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+            },
+        }
+    }
+    .Ended
+}

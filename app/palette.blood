@@ -1,0 +1,238 @@
+namespace app
+
+/// What a line in the palette does.
+@derive(Copy, Eq, Show)
+enum Entry {
+    Command { at: u64 }
+    /// A message that was found.
+    Hit { message: i64 }
+    /// Show everything that was found in the list.
+    All
+    /// Go to a folder.
+    Folder { id: i64 }
+    /// One of `State.offered`.
+    Link { at: u64 }
+}
+
+@derive(Copy, Eq)
+enum Verb { Write, Send, Reply, ReplyAll, Forward, Drafts, Delete, CopyMail, CopyThread, Unfold, Quotes, Links, Archive, Unread, Undo, Inboxes, Sync, Theme, Quit }
+
+struct Command { name: str, key: str, verb: Verb }
+
+fn commands() -> Vec<Command> {
+    [
+        Command { name: "Write a new message", key: "C", verb: .Write },
+        Command { name: "Send this message", key: "Ctrl Enter", verb: .Send },
+        Command { name: "Reply", key: "R", verb: .Reply },
+        Command { name: "Reply to all", key: "A", verb: .ReplyAll },
+        Command { name: "Forward", key: "F", verb: .Forward },
+        Command { name: "Delete this draft", key: "", verb: .Delete },
+        Command { name: "Copy message as Markdown", key: "M", verb: .CopyMail },
+        Command { name: "Copy thread as Markdown", key: "Shift M", verb: .CopyThread },
+        Command { name: "Unfold or fold the thread", key: "O", verb: .Unfold },
+        Command { name: "Open a link", key: "L", verb: .Links },
+        Command { name: "Show or hide quoted text", key: "Q", verb: .Quotes },
+        Command { name: "Archive", key: "E", verb: .Archive },
+        Command { name: "Mark as read or unread", key: "U", verb: .Unread },
+        Command { name: "Undo", key: "Z", verb: .Undo },
+        Command { name: "Go to all inboxes", key: "G", verb: .Inboxes },
+        Command { name: "Go to drafts", key: "D", verb: .Drafts },
+        Command { name: "Sync now", key: "", verb: .Sync },
+        Command { name: "Switch between light and dark", key: "T", verb: .Theme },
+        Command { name: "Quit", key: "", verb: .Quit },
+    ]
+}
+
+/// Whether there is something to do it to.
+priv fn fits(s: State, v: Verb) -> bool {
+    match v {
+        .Write => s.accounts.len() > 0,
+        .Send | .Delete => s.writing,
+        .Drafts => !(s.place is .Drafts) && s.drafts.len() > 0,
+        // While a draft is open, the keys are not about the list.
+        .Reply | .ReplyAll | .Forward | .CopyMail | .Archive | .Unread => s.mail() is .Some(_) && !s.writing,
+        .CopyThread => s.mail() is .Some(it) && it.count > 1 && !s.writing,
+        .Unfold => s.open && !s.writing && s.letters.len() > 1,
+        .Quotes => s.open && !s.writing && s.letters.view_of().any({ m => quoted_from(m.blocks) < m.blocks.len() }),
+        .Links => s.open && !s.writing && s.links().len() > 0,
+        .Undo => s.past.len() > 0,
+        .Inboxes => !(s.place is .Inboxes),
+        .Sync | .Theme | .Quit => true,
+    }
+}
+
+/// What a command is called now.
+fn State.title(s: State, c: Command) -> str {
+    match c.verb {
+        .Unread => if s.current() is .Some(it) && it.unread { "Mark as read" } else { "Mark as unread" },
+        .Theme => if s.dark { "Switch to light" } else { "Switch to dark" },
+        .Quotes => if s.quotes { "Hide quoted text" } else { "Show quoted text" },
+        .Unfold => if s.letters.view_of().all({ m => m.open }) { "Fold the thread" } else { "Unfold the thread" },
+        _ => c.name.clone(),
+    }
+}
+
+const MOST_HITS: u64 = 7
+/// How many folders are offered. There can be hundreds.
+priv const MOST_FOLDERS: u64 = 4
+/// How many links there is room for. Typing narrows them down.
+priv const MOST_SHOWN: u64 = 10
+
+/// Whether every typed word starts a word of `name`.
+priv fn has(name: str, words: Vec<str>) -> bool {
+    let low: str = name.lower()
+    words.view_of().all({ w => low.starts_with(w) || low.contains(" $w") })
+}
+
+fn State.folder(s: State, id: i64) -> Option<store.Folder> {
+    for f in s.folders { if f.id == id { return .Some(f.clone()) } }
+    .None
+}
+
+fn State.account_name(s: State, id: i64) -> str {
+    for a in s.accounts { if a.id == id { return a.name.clone() } }
+    ""
+}
+
+/// Works out the lines of the palette: what can be done now, then folders, then mail. They stay as they are until
+/// something else is typed, so a line never becomes another one just before it is chosen.
+fn State.relist(mut s: State) {
+    s.lines = lines_for(s)
+    s.pick = 0
+}
+
+const ASK_LINE: f32 = 46.0
+const ENTRY_LINE: f32 = 38.0
+const LINK_LINE: f32 = 52.0
+const MORE: f32 = 26.0
+
+fn State.above_palette(s: State) -> f32 { std.num.min(90.0, s.h * 0.1) }
+
+/// The lines there is room for. The chosen one is always among them, because Enter does what it says.
+fn State.in_sight(s: State) -> (u64, u64) {
+    let each: f32 = 1.0 + (if s.linking { LINK_LINE } else { ENTRY_LINE })
+    let room: f32 = s.h - s.above_palette() - 16.0 - ASK_LINE - 24.0
+    let all: u64 = s.lines.len()
+    if all.to_f32() * each <= room { return (0, all) }
+    let some: u64 = std.num.max(((room - MORE) / each).to_u64(), 1)
+    let first: u64 = if s.pick < some { 0 } else { s.pick + 1 - some }
+    (first, std.num.min(first + some, all))
+}
+
+/// Puts what was found just now under the other lines. The chosen line stays the chosen one if it is still there.
+fn State.show_hits(mut s: State) {
+    if s.linking { return }
+    let chosen: Option<Entry> = if s.pick < s.lines.len() { .Some(s.lines[s.pick]) } else { .None }
+    let lines: Vec<Entry> = [e for e in s.lines if !(e is .Hit | .All)]
+    let first: u64 = lines.len()
+    add_hits(s, mut lines)
+    if s.pick >= first {
+        let at: u64 = first
+        let there: bool = s.pick == first
+        for i in first..lines.len() {
+            if chosen is .Some(e) && e == lines[i] {
+                at = i
+                there = true
+            }
+        }
+        s.pick = at
+        // Enter was about a line that is gone, and not about the one that is there now.
+        if !there { s.waiting = false }
+    }
+    s.lines = lines
+}
+
+priv fn add_hits(s: State, mut out: Vec<Entry>) {
+    for i in 0..std.num.min(s.hits.len(), MOST_HITS) { out.push(.Hit { message: s.hits[i].message }) }
+    if s.hits.len() > MOST_HITS { out.push(.All) }
+}
+
+priv fn lines_for(s: State) -> Vec<Entry> {
+    let words: Vec<str> = [w.lower() for w in s.typed.split(" ") if w.len() > 0]
+    let out: Vec<Entry> = []
+    if s.linking {
+        for i in 0..s.offered.len() {
+            let about: str = "${s.offered[i].text} ${s.offered[i].url}".lower()
+            if out.len() < MOST_SHOWN && words.view_of().all({ w => about.contains(w) }) { out.push(.Link { at: i }) }
+        }
+        return out
+    }
+    let all: Vec<Command> = commands()
+    for i in 0..all.len() {
+        if fits(s, all[i].verb) && has(s.title(all[i]), words) { out.push(.Command { at: i }) }
+    }
+    let folders: u64 = 0
+    if words.len() > 0 {
+        for i in 0..s.folders.len() {
+            if folders == MOST_FOLDERS { break }
+            if !has("Go to ${s.folders[i].name} ${s.account_name(s.folders[i].account)}", words) { continue }
+            folders += 1
+            out.push(.Folder { id: s.folders[i].id })
+        }
+    }
+    add_hits(s, mut out)
+    out
+}
+
+/// Does what the chosen line says.
+fn run(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.pick >= s.lines.len() { return }
+    match s.lines[s.pick] {
+        .Command { at } => {
+            s.palette = false
+            cmds.send(match commands()[at].verb {
+                .Write => .New,
+                .Send => .Send,
+                .Reply => .Answer { how: .One },
+                .ReplyAll => .Answer { how: .All },
+                .Forward => .Answer { how: .Forward },
+                .Drafts => .Go { place: .Drafts },
+                .Delete => .Discard,
+                .CopyMail => .Copy,
+                .CopyThread => .CopyThread,
+                .Unfold => .UnfoldAll,
+                .Quotes => .Quotes,
+                .Links => .Links,
+                .Archive => .Archive,
+                .Unread => .Unread,
+                .Undo => .Undo,
+                .Inboxes => .Go { place: .Inboxes },
+                .Sync => .Sync,
+                .Theme => .Theme,
+                .Quit => .Quit,
+            })
+        }
+        .Folder { id } => {
+            s.palette = false
+            if s.folder(id) is .None { return s.say("This folder is gone") }
+            cmds.send(.Go { place: .Folder { id } })
+        }
+        .Hit { message } => { for i in 0..s.hits.len() { if s.hits[i].message == message { return found(mut s, i, true) } } }
+        .All => found(mut s, 0, false),
+        .Link { at } => {
+            s.palette = false
+            s.browse = s.offered[at].url.clone()
+        }
+    }
+}
+
+/// Shows what was found in the list. The palette had read the first of it, and the rest follows.
+priv fn found(mut s: State, at: u64, open: bool) {
+    s.palette = false
+    s.close_sheet()
+    s.place = .Found
+    s.visit += 1
+    s.loaded = true
+    s.failed = ""
+    s.query = s.hits_for.clone()
+    s.items = s.hits.clone()
+    s.more = s.hits.len() > MOST_HITS
+    if s.more { s.todo.push(.More) }
+    s.sel = at
+    s.moving = false
+    s.refit()
+    let _ = s.list.scroll_to(0)
+    s.reveal()
+    s.open = open
+    if open { s.todo.push(.Open) }
+}

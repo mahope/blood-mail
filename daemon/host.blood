@@ -1,0 +1,202 @@
+namespace daemon
+
+// A program with a window is always a client. When no daemon runs for its store, it runs one itself,
+// as a task beside the window, and connects to it like everyone else. So the command line and other
+// programs can use the store while the window is open, and there is one way to everything.
+
+/// Wakes a task that waits for something else at the same time.
+@derive(Copy)
+pub struct Bell { priv near: i32, priv far: i32 }
+
+pub fn Bell.new() -> Option<Bell> needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let .Some((near, far)) = wire(Transport.here()) else { return .None }
+    .Some(Bell { near, far })
+}
+pub fn Bell.ring(b: Bell) needs { std.sys.Net } { poke(b.far) }
+/// Becomes readable when the bell rings, and stays so until [[Bell.hush]].
+pub fn Bell.fd(b: Bell) -> i32 { b.near }
+pub fn Bell.hush(b: Bell) needs { std.sys.Net } { drain(b.near) }
+pub fn Bell.close(b: Bell) needs { std.sys.Net } {
+    cut(b.near)
+    cut(b.far)
+}
+
+priv const STIR: std.sys.Token = std.sys.Token { raw: 2 }
+
+/// Why [[Client.idle]] came back.
+@derive(Copy, Eq, Show)
+pub enum Woke { News, Rung, Late }
+
+/// Waits for news, for the bell, or until `deadline`. Fails when the daemon is gone. The bell can also
+/// have rung during a request, so look for what it is about before waiting here.
+pub fn Client.idle(mut c: Client, bell: Bell, deadline: u64) -> Woke needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if c.stir is .None {
+        let r: Option<()> = try std.sys.Poll.register(mut c.poll, bell.near, STIR, std.sys.Interest.of(.Readable))
+        if r is .None { fail lost() }
+        c.stir = .Some(bell.near)
+    }
+    while true {
+        if c.told != c.version {
+            c.told = c.version
+            return .News
+        }
+        c.rung = false
+        // It ends when there is something to read, when the bell rings, or when it is time.
+        let here: bool = c.more(deadline)?
+        while c.next_line() is .Some(l) { let _ = c.notice(l) }
+        if c.told != c.version { continue }
+        if c.rung { return .Rung }
+        if !here && std.sys.Clock.now() >= deadline { return .Late }
+    }
+    .Late
+}
+
+/// Whether the daemon is still there. When this says no, nothing that is asked for next can have been
+/// done by it.
+pub fn Client.is_there(mut c: Client) -> bool needs { std.sys.Net } {
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut c.rx, 262_144)
+    match r {
+        .Ok(n) => {
+            if n == 0 { return false }
+            while c.next_line() is .Some(l) { let _ = c.notice(l) }
+            true
+        }
+        .Err(e) => e.kind is .WouldBlock || e.is_interrupted(),
+    }
+}
+
+/// How the daemon in this program is.
+struct Own { runs: bool, up: bool, why: str }
+
+/// How long nobody may answer before that is said.
+priv const SILENCE: u64 = 5_000_000_000
+
+/// Keeps a connection to the daemon for this store until `leave` is set, and runs that daemon here when
+/// there is no other. `work` gets each connection, and comes back when it is lost or it is time to
+/// leave. `say` gets what is wrong when there is none, and nothing when there is one again.
+pub fn attend(config: Config, leave: std.sync.Atomic<bool>, work: |mut Client| -> (), say: |str| -> ()) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { std.sys.Unix = std.sys.Unix.Live } {
+        let (.Some((stop_far, stop)), .Some((want_far, want))) = (wire(config.transport), wire(config.transport)) else {
+            say("cannot make a pair of sockets")
+            return
+        }
+        let mine: Config = config.clone()
+        mine.stop = .Some(stop)
+        mine.patience_ms = 0
+        let own: std.sync.Mutex<Own> = std.sync.Mutex.new<Own>(Own { runs: false, up: false, why: "" })
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { stand_in(mine, own, leave, want) }
+            tend(config.store, leave, own, want_far, work, say)
+            poke(stop_far)
+            poke(want_far)
+            std.tasks.Task.join_ok(move t)
+        }
+        let _ = std.sync.Mutex.into_inner(move own)
+        for fd in [stop_far, stop, want_far, want] { cut(fd) }
+    }
+}
+
+/// Runs a daemon each time one is needed, and is asleep otherwise.
+priv fn stand_in(config: Config, own: std.sync.Mutex<Own>, leave: std.sync.Atomic<bool>, want: i32) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    while !leave.load(.Acquire) {
+        if own.with({ mut o => o.runs }) { host(config, own) } else {
+            let r: Option<net.Heard> = try net.pause(.None, .Some(want), std.sys.Clock.now() + HOUR)
+            drain(want)
+            if r is .None { std.sys.Clock.sleep(std.time.millis(250)) }
+        }
+    }
+}
+
+priv fn tend(path: str, leave: std.sync.Atomic<bool>, own: std.sync.Mutex<Own>, want: i32, work: |mut Client| -> (), say: |str| -> ()) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let silent: u64 = std.sys.Clock.now()
+    // Ours first: it gives up at once when another has the store. To ask for the other first takes long when it was killed,
+    // because Windows is slow to say that nobody listens any more.
+    start(own, leave, want)
+    while !leave.load(.Acquire) {
+        let met: Result<bool, actions.Refusal> = try meet(path, work, say)
+        if met is .Ok(true) {
+            silent = std.sys.Clock.now()
+            continue
+        }
+        let ended: str = own.with({ mut o => o.why.clone() })
+        start(own, leave, want)
+        let late: bool = std.sys.Clock.now() - silent > SILENCE
+        let why: str = trouble(path, met, ended, late)
+        if why.len() > 0 { say(why) }
+        // Our own answers in a few milliseconds. For others there is no hurry.
+        std.sys.Clock.sleep(std.time.millis(if late || why.len() > 0 { 250 } else if ended.len() > 0 { 50 } else { 2 }))
+    }
+}
+
+/// Begins to run a daemon here, and comes back when it listens or has given up. Until then the file beside the store is from
+/// someone who is gone.
+priv fn start(own: std.sync.Mutex<Own>, leave: std.sync.Atomic<bool>, want: i32) needs { std.sys.Net, std.sys.Clock } {
+    own.with({ mut o => o.runs = true })
+    poke(want)
+    // While it opens the store, no other daemon can have it, so there is nobody else to ask.
+    let give_up: u64 = std.sys.Clock.now() + SILENCE
+    while own.with({ mut o => o.runs && !o.up }) && !leave.load(.Acquire) && std.sys.Clock.now() < give_up { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// Connects, and gives the connection to `work`. False when nobody is there.
+priv fn meet(path: str, work: |mut Client| -> (), say: |str| -> ()) -> bool needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let .Some(c) = Client.connect(path)? else { return false }
+    say("")
+    work(mut c)
+    c.close()
+    true
+}
+
+/// What to say when there is no connection, if anything.
+priv fn trouble(path: str, met: Result<bool, actions.Refusal>, ended: str, late: bool) -> str {
+    if met is .Err(e) { return e.text() }
+    // Someone can have the store for a moment, or be starting or ending.
+    if ended != in_use() { return ended.clone() }
+    if late { "another program has $path open, and does not answer. This goes on by itself when that program is closed" } else { "" }
+}
+
+/// Runs a daemon in this task, until it is told to stop. Signals are left to the window.
+priv fn host(config: Config, own: std.sync.Mutex<Own>) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { std.sys.Unix = std.sys.Unix.Live } {
+        let r: Result<(), actions.Refusal> = try {
+            let d: Daemon = Daemon.open(config)?
+            own.with({ mut o => o.up = true })
+            d.run()?
+        }
+        let why: str = if r is .Err(e) { e.text() } else { "" }
+        own.with({ mut o =>
+            o.runs = false
+            o.up = false
+            o.why = why.clone()
+        })
+    }
+}
+
+/// How often to look for a signal, where that cannot be waited for.
+priv const ASK_MS: i64 = 250
+
+/// Runs a daemon in a task, and asks now and then whether it should end. For a system where a signal
+/// cannot be waited for together with everything else, as Windows.
+fn beside(config: Config, ready: || -> (), signals: std.sys.SignalWatcher) needs { own.Guard, std.sys.Signals, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+    let (stop_far, stop): (i32, i32) = wire(config.transport) ?? fail .Failed { why: "cannot make a pair of sockets" }
+    let c: Config = config.clone()
+    c.stop = .Some(stop)
+    let own: std.sync.Mutex<Own> = std.sync.Mutex.new<Own>(Own { runs: true, up: false, why: "" })
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork { host(c, own) }
+        let said: bool = false
+        while own.with({ mut o => o.runs }) && !is_signalled(signals) {
+            if !said && own.with({ mut o => o.up }) {
+                said = true
+                ready()
+            }
+            std.sys.Clock.sleep(std.time.millis(if said { ASK_MS } else { 5 }))
+        }
+        poke(stop_far)
+        std.tasks.Task.join_ok(move t)
+    }
+    cut(stop_far)
+    cut(stop)
+    let why: str = std.sync.Mutex.into_inner(move own).why
+    if why.len() > 0 { fail .Failed { why } }
+}

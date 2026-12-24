@@ -1,0 +1,112 @@
+namespace app
+
+/// The folder with the fonts: beside the program, or in this package when it is run from here.
+fn fonts() -> str needs { std.os.Libc, std.sys.Fs } {
+    let own: Option<str> = try std.os.self_path()
+    let beside: Option<str> = if own is .Some(p) { try std.path.parent_in(std.path.host_flavor(), p) } else { .None }
+    if beside is .Some(dir) {
+        let folder: str = "$dir/fonts"
+        let there: Option<bool> = try std.sys.Fs.exists(folder)
+        if there ?? false { return folder }
+    }
+    "app/fonts"
+}
+
+/// Whether the owner chose dark or light. The choice is kept beside the store, and without one the system decides.
+fn kept_look(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let kept: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let word: str = if kept is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    if word == "dark" { .Some(true) } else if word == "light" { .Some(false) } else { .None }
+}
+
+/// Not being able to keep it is not worth a word.
+fn keep_look(path: str, chosen: Option<bool>) needs { std.sys.Fs } {
+    let word: str = if chosen is .Some(dark) { if dark { "dark" } else { "light" } } else { "" }
+    std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str(word))) ?? ()
+}
+
+/// `app [STORE]`
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix } {
+    // Before there is a password in the memory.
+    if !(provide { own.Real } { own.no_dumps() }) {
+        std.sys.Stdio.eprintln("${program.NAME}: cannot keep passwords out of core dumps")
+        return 1
+    }
+    provide { look.Sys } { look.warm() }
+    let args: [str] = std.os.args()
+    let path: Result<str, str> = if args.len > 0 { .Ok(args[0].clone()) } else { provide { own.Real } { program.default_store() } }
+    let s: State = State.new()
+    let looks: str = if path is .Ok(p) { "$p.look" } else { "" }
+    s.chosen = if std.sys.Env.var("MAIL_LOOK") is .Some(name) { .Some(name == "dark") } else { kept_look(looks) }
+    let _ = s.follow(provide { look.Sys } { look.now() })
+    s.opened = today().seconds
+    match path {
+        .Err(why) => {
+            s.broken = "It is not clear where the mail is: $why."
+            provide { look.Sys, ui.WindowHost, ui.desktop.Host.Live } { window(mut s, looks, .None, { mut s => idle(mut s) }) }
+        }
+        .Ok(p) => {
+            // The same key as the command line uses.
+            let key: str = if std.sys.config_dir() is .Some(dir) { "$dir/${program.NAME}/key" } else { "" }
+            let config: daemon.Config = daemon.Config { store: p.clone(), vault: vault.Vault.at("$p.passwords", key), pace: sync.Pace {}, limits: net.Limits {}, transport: daemon.Transport.here() }
+            let (.Some(inward), .Some(outward)) = (daemon.Bell.new(), daemon.Bell.new()) else {
+                std.sys.Stdio.eprintln("${program.NAME}: cannot make a pair of sockets")
+                return 1
+            }
+            provide { look.Sys, ui.WindowHost, ui.desktop.Host.Live, own.Real, std.tasks.Tasks = std.tasks.PoolTasks } { beside(mut s, looks, config, inward, outward) }
+            inward.close()
+            outward.close()
+        }
+    }
+    0
+}
+
+/// The window, and the task that talks to the daemon.
+priv fn beside(mut s: State, looks: str, config: daemon.Config, inward: daemon.Bell, outward: daemon.Bell) needs { own.Guard, look.Sys, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+    let post: std.sync.Mutex<Post> = Post.new()
+    let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork { clerk(config, leave, post, inward, outward) }
+        window(mut s, looks, .Some(outward), { mut s => exchange(mut s, post, inward, outward) })
+        finish(mut s, post, inward, outward)
+        leave.store(true, .Release)
+        inward.ring()
+        std.tasks.Task.join_ok(move t)
+    }
+    let _ = std.sync.Mutex.into_inner(move post)
+}
+
+/// How long the last changes can take when the window is closed.
+priv const LAST_NS: u64 = 10_000_000_000
+
+/// How long after a refusal the last words are offered to the store again.
+priv const AGAIN_NS: u64 = 500_000_000
+
+/// The window is gone. What the owner did just before is still done, also when the connection has to be made again.
+fn finish(mut s: State, post: std.sync.Mutex<Post>, inward: daemon.Bell, outward: daemon.Bell) needs { std.sys.Clock, std.sys.Net } {
+    let end: u64 = std.sys.Clock.now() + LAST_NS
+    let again: u64 = 0
+    s.ending = true
+    s.close_sheet()
+    while std.sys.Clock.now() < end {
+        // An answer that was just begun is needed by what was written in it.
+        s.todo = [d.clone() for d in s.todo if d.changes() || d is .Answer]
+        if s.todo.len() == 0 && !(s.doing is .Some(now) && (now.changes() || now is .Answer)) {
+            // What was refused is open again.
+            s.close_sheet()
+            if s.closing.len() == 0 && s.todo.len() == 0 { return }
+            if std.sys.Clock.now() >= again {
+                again = std.sys.Clock.now() + AGAIN_NS
+                s.save_again()
+            }
+        }
+        let _ = exchange(mut s, post, inward, outward)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Without a store there is nothing to do.
+priv fn idle(mut s: State) -> bool {
+    s.todo = []
+    false
+}

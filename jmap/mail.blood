@@ -1,0 +1,277 @@
+namespace jmap
+
+// Mailbox, Email and Thread (RFC 8621).
+
+pub struct Mailbox { pub id: str, pub name: str, pub parent: str, pub role: str, pub total: u64, pub unread: u64 }
+
+/// What we use of an Email object. The message itself is fetched as it was received.
+pub struct Email { pub id: str, pub blob: str, pub size: u64, pub mailboxes: Vec<str>, pub keywords: Vec<str> }
+
+/// More folders than this on one server is not something a person has.
+priv const MAX_MAILBOXES: u64 = 10_000
+priv const MAX_KEYWORDS: u64 = 1000
+
+/// All folders, and which state that is.
+pub fn Session.mailboxes(s: Session, mut c: net.Client) -> (str, Vec<Mailbox>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    w.key("ids")
+    w.null()
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Mailbox/get", args: done(move w) }])?
+    let out: Vec<Mailbox> = []
+    for m in list_of(r[0], "list")? {
+        if out.len() == MAX_MAILBOXES { fail bad("it has too many folders") }
+        let parent: str = text_or(m, "parentId")
+        if parent.len() > 0 && !is_id(parent) { fail bad("an id is not valid") }
+        out.push(Mailbox { id: id_of(m, "id")?, name: core.clean_line(text_of(m, "name")?), parent, role: core.clean_line(text_or(m, "role")).lower(), total: number_or(m, "totalEmails", 0), unread: number_or(m, "unreadEmails", 0) })
+    }
+    (state_of(r[0], "state")?, out)
+}
+
+/// Makes a folder at the top. Gives its id, or `.None` when the server will not make it.
+pub fn Session.make_mailbox(s: Session, mut c: net.Client, name: str, role: str) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    w.key("create")
+    w.begin_object()
+    w.key("new")
+    w.begin_object()
+    w.field_str("name", name)
+    if role.len() > 0 { w.field_str("role", role) }
+    w.end_object()
+    w.end_object()
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Mailbox/set", args: done(move w) }])?
+    if field(r[0], "created") is .Some(made) {
+        if field(made, "new") is .Some(one) { return .Some(id_of(one, "id")?) }
+    }
+    .None
+}
+
+/// Which version the server's mail is at now.
+pub fn Session.email_state(s: Session, mut c: net.Client) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r: Vec<std.json.Value> = s.ask(mut c, [s.get_method([])])?
+    state_of(r[0], "state")?
+}
+
+priv const PROPERTIES: [str; 5] = ["id", "blobId", "size", "mailboxIds", "keywords"]
+
+priv fn put_properties(mut w: std.json.Writer) {
+    w.key("properties")
+    w.begin_array()
+    for p in PROPERTIES { w.str(p) }
+    w.end_array()
+}
+
+priv fn Session.get_method(s: Session, ids: Vec<str>) -> Method {
+    let w: std.json.Writer = arguments(s)
+    w.field("ids", ids)
+    put_properties(mut w)
+    Method { name: "Email/get", args: done(move w) }
+}
+
+/// The messages with these ids, and the ids that are not on the server.
+pub fn Session.emails(s: Session, mut c: net.Client, ids: Vec<str>) -> (Vec<Email>, Vec<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r: Vec<std.json.Value> = s.ask(mut c, [s.get_method(ids)])?
+    let asked: Set<str> = Set.new()
+    for i in ids { let _ = asked.insert(i.clone()) }
+    let out: Vec<Email> = []
+    // Something we did not ask for, or the same twice, is not used.
+    for m in list_of(r[0], "list")? {
+        let e: Email = read_email(m)?
+        if asked.remove(e.id) { out.push(e) }
+    }
+    // Only when the server says that a message is gone, it is. An answer can also be too short.
+    let gone: Vec<str> = [i.clone() for i in ids_of(r[0], "notFound")? if asked.remove(i)]
+    if asked.len() > 0 { fail bad("it does not say what became of a message") }
+    (out, gone)
+}
+
+priv fn read_email(m: std.json.Value) -> Email fails { Error } {
+    let mailboxes: Vec<str> = set_of(m, "mailboxIds")?
+    if !mailboxes.view_of().all({ x => is_id(x) }) || mailboxes.len() > MAX_MAILBOXES { fail bad("an id is not valid") }
+    let keywords: Vec<str> = set_of(m, "keywords")?
+    if keywords.len() > MAX_KEYWORDS { fail bad("a message has too many labels") }
+    Email { id: id_of(m, "id")?, blob: id_of(m, "blobId")?, size: number_or(m, "size", 0), mailboxes, keywords: [k.lower() for k in keywords] }
+}
+
+priv fn newest_first(mut w: std.json.Writer) {
+    w.key("sort")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("property", "receivedAt")
+    w.field_bool("isAscending", false)
+    w.end_object()
+    w.end_array()
+}
+
+/// Ids of messages, newest first: from the top, or those after `after`.
+pub fn Session.list(s: Session, mut c: net.Client, after: str, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    newest_first(mut w)
+    if after.len() > 0 {
+        w.field_str("anchor", after)
+        w.field_u64("anchorOffset", 1)
+    }
+    w.field_u64("limit", limit)
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Email/query", args: done(move w) }])?
+    let ids: Vec<str> = ids_of(r[0], "ids")?
+    if ids.len() > limit { fail bad("it has more than we asked for") }
+    ids
+}
+
+/// What has happened to messages since `since`, and how those that were changed are now. One that
+/// cannot be read, or that is gone meanwhile, is left out of the list.
+pub fn Session.email_changes(s: Session, mut c: net.Client, since: str, most: u64) -> (Changes, Vec<Email>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let first: Method = changes_method(s, "Email", since, std.num.min(most, s.limits.get))
+    let list: Vec<Email> = []
+    if s.limits.calls < 2 {
+        let one: Vec<std.json.Value> = s.ask(mut c, [first])?
+        let alone: Changes = read_changes(one[0], since)?
+        if alone.updated.len() > 0 { list = s.emails(mut c, alone.updated)?.0 }
+        return (alone, list)
+    }
+    let w: std.json.Writer = arguments(s)
+    w.key("#ids")
+    w.begin_object()
+    w.field_str("resultOf", "0")
+    w.field_str("name", "Email/changes")
+    w.field_str("path", "/updated")
+    w.end_object()
+    put_properties(mut w)
+    let r: Vec<std.json.Value> = s.ask(mut c, [first, Method { name: "Email/get", args: done(move w) }])?
+    let ch: Changes = read_changes(r[0], since)?
+    let asked: Set<str> = Set.new()
+    for i in ch.updated { let _ = asked.insert(i.clone()) }
+    for m in list_of(r[1], "list")? {
+        let r: Result<Email, Error> = try read_email(m)
+        if r is .Ok(e) && asked.remove(e.id) { list.push(e.clone()) }
+    }
+    (ch, list)
+}
+
+pub fn Session.mailbox_changes(s: Session, mut c: net.Client, since: str) -> Changes needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    read_changes(s.ask(mut c, [changes_method(s, "Mailbox", since, s.limits.get)])?[0], since)?
+}
+
+pub fn Session.thread_changes(s: Session, mut c: net.Client, since: str) -> Changes needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    read_changes(s.ask(mut c, [changes_method(s, "Thread", since, s.limits.get)])?[0], since)?
+}
+
+/// The messages in each of these threads that the server has, and which state that is.
+pub fn Session.threads(s: Session, mut c: net.Client, ids: Vec<str>) -> (str, Vec<(str, Vec<str>)>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    w.field("ids", ids)
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Thread/get", args: done(move w) }])?
+    let asked: Set<str> = Set.new()
+    for i in ids { let _ = asked.insert(i.clone()) }
+    let out: Vec<(str, Vec<str>)> = []
+    for t in list_of(r[0], "list")? {
+        let id: str = id_of(t, "id")?
+        if asked.remove(id) { out.push((id, ids_of(t, "emailIds")?)) }
+    }
+    for i in ids_of(r[0], "notFound")? { let _ = asked.remove(i) }
+    if asked.len() > 0 { fail bad("it does not say what became of a thread") }
+    (state_of(r[0], "state")?, out)
+}
+
+/// The message exactly as the server has it. A server that accepts the password elsewhere, and says
+/// no here, says it about this message, so that is never `SignIn`.
+pub fn Session.raw(s: Session, mut c: net.Client, blob: str, limit: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r: Result<net.Answer, net.Error> = try c.get(s.blob_address(blob)?, limit)
+    if r is .Ok(a) && (a.status == 401 || a.status == 403) { fail .Status { code: a.status } }
+    good(r)?.body
+}
+
+/// What to change about one message.
+pub struct Patch { pub id: str, pub mailboxes: Option<Vec<str>>, pub on: Vec<str>, pub off: Vec<str> }
+
+/// What came of changing messages. `later` are those that can be tried again. `denied` are those of
+/// `refused` where the server said "forbidden": some servers say that when two programs change the
+/// same message at the same moment, so it is not certain that it means it.
+pub struct Changed { pub done: Vec<str>, pub refused: Vec<(str, str)>, pub later: Vec<str>, pub denied: Vec<str> }
+
+/// Changes messages, but only when the server's mail is still at `state`. If it is not, nothing is
+/// done, and the failure is `StateMismatch`. An empty `state` changes them in any case.
+pub fn Session.change(s: Session, mut c: net.Client, state: str, list: Vec<Patch>) -> Changed needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    if state.len() > 0 { w.field_str("ifInState", state) }
+    w.key("update")
+    w.begin_object()
+    for p in list {
+        w.key(p.id)
+        w.begin_object()
+        for k in p.on { w.field_bool("keywords/${pointer(k)}", true) }
+        for k in p.off {
+            w.key("keywords/${pointer(k)}")
+            w.null()
+        }
+        if p.mailboxes is .Some(to) {
+            w.key("mailboxIds")
+            w.begin_object()
+            for m in to { w.field_bool(m, true) }
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Email/set", args: done(move w) }])?
+    let out: Changed = Changed { done: [], refused: [], later: [], denied: [] }
+    let yes: Vec<str> = if field(r[0], "updated") is .Some(.Object { keys, .. }) { [keys[i].clone() for i in 0..keys.len()] } else { [] }
+    let no: std.json.Value = field(r[0], "notUpdated") ?? std.json.Value.Null
+    for p in list {
+        if field(no, p.id) is .Some(e) {
+            if text_or(e, "type") == "forbidden" { out.denied.push(p.id.clone()) }
+            if refusal(text_or(e, "type")) is .Some(why) { out.refused.push((p.id.clone(), why)) } else { out.later.push(p.id.clone()) }
+        } else if yes.contains(p.id) { out.done.push(p.id.clone()) } else { fail bad("it does not say what came of a change") }
+    }
+    out
+}
+
+/// A name as one step of a JSON pointer (RFC 6901).
+priv fn pointer(s: str) -> str { s.replace("~", "~0").replace("/", "~1") }
+
+// ---- labels
+
+// A keyword is lower case ASCII without some characters (RFC 8621, section 4.1.1). A label can be
+// anything, so the rest is written as =xx, byte by byte.
+
+/// The keyword for a label.
+pub fn keyword(label: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = label
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        let plain: bool = c > ' ' && c < 127 && !(c >= 'A' && c <= 'Z') && c != '=' && c != '(' && c != ')' && c != '{' && c != ']' && c != '%' && c != '*' && c != '"' && c != '\\' && !(i == 0 && c == '$')
+        if plain { out.push(std.text.from_utf8_lossy(bytes[i..i + 1])) } else { out.push("=${digit(c / 16)}${digit(c % 16)}") }
+    }
+    out
+}
+
+priv fn digit(n: u8) -> str {
+    let all: str = "0123456789abcdef"
+    all[n.to_u64()..n.to_u64() + 1].clone()
+}
+
+/// The label for the keyword `source`, or `.None` for one that means something to programs, such as $draft.
+pub fn label(source: str) -> Option<str> {
+    if source.starts_with("$") || source.len() == 0 || source.len() > 255 { return .None }
+    let bytes: [u8] = source
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '=' && i + 2 < bytes.len() && hex(bytes[i + 1]) is .Some(a) && hex(bytes[i + 2]) is .Some(b) {
+            out.push(a * 16 + b)
+            i += 3
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    let name: str = core.clean_line(std.text.from_utf8_lossy(out))
+    // One that would not come back the same could not be taken off again, so it is not shown.
+    if name.len() == 0 || keyword(name) != source { .None } else { .Some(name) }
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    .None
+}

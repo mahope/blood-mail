@@ -1,0 +1,523 @@
+namespace core
+
+/// What applies to text at one place in the HTML.
+@derive(Copy)
+priv struct Look {
+    bold: bool = false
+    italic: bool = false
+    code: bool = false
+    strike: bool = false
+    link: u64 = 0
+    quote: u64 = 0
+    history: bool = false
+    signature: bool = false
+    hidden: bool = false
+    /// Font size zero hides text until something inside sets a size again.
+    tiny: bool = false
+    pre: bool = false
+    heading: u64 = 0
+    lists: u64 = 0
+}
+
+/// An open element, and the look to go back to when it closes.
+priv struct Open { name: str, block: bool, after: Join, before: Look }
+
+@derive(Copy)
+priv struct List { ordered: bool, next: u64 }
+
+priv struct Walk {
+    doc: Doc
+    look: Look
+    stack: Vec<Open>
+    lists: Vec<List>
+    runs: Vec<Run>
+    join: Join
+    mark: Mark
+    /// White space was read but not written yet.
+    space: bool
+    /// Only a non-breaking space has been read since the last line: an empty paragraph.
+    gap: bool
+    /// The table that is being read as a table, by its depth in the stack. 0 for none.
+    table: u64
+    row: u64
+    cells: Vec<Cell>
+    /// What the open cell is, without its text.
+    cell: Cell
+    /// How many empty cells were put beside and under those that cover more than one place.
+    added: u64
+}
+
+priv const MAX_OPEN: u64 = 250
+
+priv fn from_html(html: str) -> Doc {
+    let b: [u8] = html
+    let w: Walk = Walk {
+        doc: blank_doc(), look: Look {}, stack: [], lists: [], runs: [], join: .Block, mark: .None,
+        space: false, gap: false, table: 0, row: 0, cells: [], cell: empty_cell(0), added: 0,
+    }
+    let at: u64 = 0
+    // Elements that turned out to have no closing tag are not searched for again.
+    let unclosed: Vec<str> = []
+    loop {
+        let t: Tag = next_tag(b, mut at)
+        match t.kind {
+            .End => break,
+            .Skip => {}
+            .Text => add_text(mut w, decode_entities(html[t.from..t.to].clone()))
+            .Close => close_tag(mut w, t.name)
+            .Open => {
+                if raw_text(t.name) {
+                    at = find_close(b, at, t.name)
+                } else if not_shown(t.name) {
+                    if !unclosed.contains(t.name) {
+                        let end: u64 = find_close(b, at, t.name)
+                        if end == b.len() { unclosed.push(t.name.clone()) } else { at = end }
+                    }
+                } else {
+                    let data: bool = t.name == "table" && w.table == 0 && is_data_table(b, at)
+                    open_tag(mut w, t, data)
+                }
+            }
+        }
+    }
+    end_line(mut w)
+    let Walk { doc, .. } = move w
+    let uses: Vec<u64> = Vec.filled(doc.links.len() + 1, 0u64)
+    for l in mut doc.lines {
+        limit_links(mut l.runs, mut uses)
+        for c in mut l.cells { limit_links(mut c.runs, mut uses) }
+    }
+    doc
+}
+
+/// A link around many lines is written on each of them, so a long target could fill the memory.
+/// After `MAX_LINK_USES` the text goes on without it.
+priv fn limit_links(mut runs: Vec<Run>, mut uses: Vec<u64>) {
+    let last: u64 = 0
+    for r in mut runs {
+        let link: u64 = r.link
+        if link > 0 && link != last { uses[link] += 1 }
+        last = link
+        if uses[link] > MAX_LINK_USES { r.link = 0 }
+    }
+}
+
+/// Elements whose content is not markup.
+priv fn raw_text(name: str) -> bool {
+    name == "script" || name == "style" || name == "title" || name == "textarea" || name == "xmp"
+}
+
+priv fn not_shown(name: str) -> bool {
+    name == "noscript" || name == "iframe" || name == "object" || name == "svg" || name == "math" || name == "template" || name == "select" || name == "video" || name == "audio" || name == "canvas"
+}
+
+priv fn is_void(name: str) -> bool {
+    name == "br" || name == "img" || name == "hr" || name == "meta" || name == "link" || name == "input" || name == "wbr" || name == "col" || name == "base" || name == "area" || name == "source" || name == "embed"
+}
+
+/// The gap a block makes before and after itself, or nothing for an inline element.
+priv fn block_join(name: str) -> Option<Join> {
+    if name == "div" || name == "li" || name == "tr" || name == "td" || name == "th" || name == "dt" || name == "dd" || name == "section" || name == "article" || name == "header" || name == "footer" || name == "center" || name == "address" || name == "body" || name == "caption" || name == "main" || name == "nav" || name == "form" || name == "figure" { return .Some(.Hard) }
+    if name == "p" || name == "ul" || name == "ol" || name == "dl" || name == "table" || name == "blockquote" || name == "pre" || heading_level(name) > 0 { return .Some(.Block) }
+    .None
+}
+
+priv fn heading_level(name: str) -> u64 {
+    let b: [u8] = name
+    if b.len() == 2 && b[0] == 'h' && b[1] >= '1' && b[1] <= '6' { (b[1] - '0').to_u64() } else { 0 }
+}
+
+/// Mail uses tables for layout, so a table counts as data only when it has header cells and no table
+/// inside it.
+priv fn is_data_table(b: [u8], from: u64) -> bool {
+    let at: u64 = from
+    let headers: bool = false
+    // A look ahead of 64 KB keeps the total work linear in practice; larger tables become lines.
+    let end: u64 = std.num.min(b.len(), from + 65_536)
+    let part: [u8] = b[0..end]
+    loop {
+        let t: Tag = next_tag(part, mut at)
+        match t.kind {
+            .End => return false,
+            .Open => {
+                if t.name == "table" || t.name == "ul" || t.name == "ol" || t.name == "pre" || t.name == "blockquote" { return false }
+                if t.name == "th" { headers = true }
+            }
+            .Close => { if t.name == "table" { return headers } }
+            _ => {}
+        }
+    }
+}
+
+priv fn raise_join(mut w: Walk, j: Join) {
+    if w.join < j { w.join = j }
+}
+
+/// Finishes the line that is being written, if there is anything on it.
+priv fn end_line(mut w: Walk) {
+    w.space = false
+    if w.table > 0 { return }
+    trim_runs(mut w.runs)
+    if w.runs.len() == 0 { return }
+    let runs: Vec<Run> = std.mem.take(mut w.runs)
+    let l: Look = w.look
+    w.doc.lines.push(Line {
+        join: w.join, kind: if l.pre { .Code } else if l.heading > 0 { .Heading { level: l.heading } } else { .Text },
+        mark: w.mark, indent: std.num.min(l.lists, MAX_LEVEL), quote: l.quote, history: l.history, signature: l.signature, runs, cells: [],
+    })
+    w.join = .Soft
+    w.mark = .None
+    w.gap = false
+}
+
+priv fn trim_runs(mut runs: Vec<Run>) {
+    while runs.len() > 0 && runs[runs.len() - 1].text.trim().len() == 0 { runs.truncate(runs.len() - 1) }
+    if runs.len() > 0 {
+        let k: u64 = runs.len() - 1
+        runs[k].text = runs[k].text.trim_end().clone()
+    }
+}
+
+priv fn add_run(mut w: Walk, text: str) {
+    let l: Look = w.look
+    let n: u64 = w.runs.len()
+    if n > 0 {
+        let last: view Run = w.runs[n - 1]
+        if last.bold == l.bold && last.italic == l.italic && last.code == l.code && last.strike == l.strike && last.link == l.link {
+            w.runs[n - 1].text.push(text)
+            return
+        }
+    }
+    w.runs.push(Run { text: text.clone(), bold: l.bold, italic: l.italic, code: l.code, strike: l.strike, link: l.link })
+}
+
+priv fn add_text(mut w: Walk, text: str) {
+    if w.look.hidden || w.look.tiny { return }
+    if w.look.pre && w.table == 0 {
+        add_run(mut w, clean_text(text))
+        return
+    }
+    let word: std.text.Builder = std.text.Builder.new()
+    let lead: bool = w.space
+    for c in text.chars() {
+        let u: u32 = c
+        if u == 0xA0 && w.runs.len() == 0 && word.is_empty() { w.gap = true }
+        if u <= 32 || u == 0xA0 || (u >= 127 && u < 160) {
+            lead = true
+        } else if u != 0x200B && u != 0x200C && u != 0x200D && u != 0xFEFF && u != 0xAD && u != 0x34F && !is_bidi_control(u) {
+            if lead && (w.runs.len() > 0 || !word.is_empty()) { word.push_byte(' ') }
+            lead = false
+            let _ = word.push_scalar(u)
+        }
+    }
+    w.space = lead
+    if !word.is_empty() { add_run(mut w, word.finish()) }
+}
+
+priv fn squeeze(s: str) -> str { s.replace(" ", "").lower() }
+
+/// True when `style` sets `name` to zero: "font-size:0px" but not "font-size:0.9em".
+priv fn is_zero(style: str, name: str) -> bool {
+    let at: u64 = style.find("$name:0") ?? style.len()
+    if at == style.len() { return false }
+    let rest: [u8] = style[at + name.len() + 2..]
+    rest.len() == 0 || !(rest[0] == '.' || std.text.is_ascii_digit(rest[0]))
+}
+
+priv fn hides(t: Tag, style: str) -> bool {
+    has_attr(t, "hidden") || style.contains("display:none") || style.contains("visibility:hidden") || style.contains("mso-hide:all") || is_zero(style, "opacity") || is_zero(style, "max-height")
+}
+
+priv fn open_tag(mut w: Walk, t: Tag, data: bool) {
+    let name: str = t.name.clone()
+    if is_void(name) {
+        void_tag(mut w, t)
+        return
+    }
+    let join: Option<Join> = block_join(name)
+    let class: str = attr(t, "class")
+    let after: Join = .Soft
+    if join is .Some(j) {
+        close_implied(mut w, name)
+        end_line(mut w)
+        // Outlook writes every line as a paragraph without space around it.
+        if name == "p" && class.starts_with("Mso") { after = .Hard } else { after = j }
+        // A list inside a list is not a new paragraph.
+        if (name == "ul" || name == "ol") && w.look.lists > 0 { after = .Hard }
+        raise_join(mut w, after)
+    }
+    let before: Look = w.look
+    let style: str = squeeze(attr(t, "style"))
+    let id: str = attr(t, "id")
+    let l: Look = w.look
+    if name == "b" || name == "strong" || style.contains("font-weight:bold") || style.contains("font-weight:700") { l.bold = true }
+    if style.contains("font-weight:normal") || style.contains("font-weight:400") { l.bold = false }
+    if name == "i" || name == "em" || style.contains("font-style:italic") { l.italic = true }
+    if name == "s" || name == "strike" || name == "del" { l.strike = true }
+    if name == "code" || name == "tt" || name == "kbd" || name == "samp" { l.code = true }
+    if name == "pre" { l.pre = true }
+    if heading_level(name) > 0 { l.heading = heading_level(name) }
+    if hides(t, style) { l.hidden = true }
+    if style.contains("font-size:") { l.tiny = is_zero(style, "font-size") }
+    if name == "blockquote" && !style.contains("border:none") { l.quote += 1 }
+    if class.contains("gmail_quote") || class.contains("yahoo_quoted") || class.contains("protonmail_quote") || class.contains("moz-cite-prefix") || id == "divRplyFwdMsg" { l.history = true }
+    if class.contains("gmail_signature") || class.contains("moz-signature") || class.contains("protonmail_signature") || id.lower() == "signature" || id == "ms-outlook-mobile-signature" { l.signature = true }
+    if name == "a" {
+        let url: str = safe_url(attr(t, "href"))
+        l.link = 0
+        if url.len() > 0 {
+            w.doc.links.push(url)
+            l.link = w.doc.links.len()
+        }
+    }
+    if name == "ul" || name == "ol" {
+        l.lists += 1
+        w.lists.push(List { ordered: name == "ol", next: std.num.parse_u64(attr(t, "start")) ?? 1 })
+    }
+    if name == "li" && w.table == 0 {
+        let k: u64 = w.lists.len()
+        w.mark = .Bullet
+        if k > 0 && w.lists[k - 1].ordered {
+            w.mark = .Number { n: w.lists[k - 1].next }
+            w.lists[k - 1].next = std.num.min(w.lists[k - 1].next, 99_999_999u64) + 1
+        }
+        if l.lists == 0 { l.lists = 1 }
+    }
+    if w.table > 0 && (name == "td" || name == "th") { w.cell = Cell { row: 0, runs: [], head: name == "th", wide: span(t, "colspan"), tall: span(t, "rowspan") } }
+    if w.stack.len() < MAX_OPEN {
+        w.stack.push(Open { name: name.clone(), block: join is .Some(_), after, before })
+        w.look = l
+        if data {
+            w.table = w.stack.len()
+            w.row = 0
+        }
+    }
+}
+
+priv fn void_tag(mut w: Walk, t: Tag) {
+    if w.look.hidden { return }
+    if t.name == "br" {
+        if w.table > 0 {
+            w.space = true
+        } else if w.look.pre {
+            add_run(mut w, "\n")
+        } else if w.runs.len() == 0 {
+            // The break ends an empty line, unless it is the line a block just started.
+            raise_join(mut w, if w.join is .Soft { .Hard } else { .Block })
+        } else {
+            end_line(mut w)
+            raise_join(mut w, .Hard)
+        }
+    } else if t.name == "hr" && w.table == 0 {
+        end_line(mut w)
+        w.doc.lines.push(Line {
+            join: .Block, kind: .Rule, mark: .None, indent: 0, quote: w.look.quote, history: w.look.history,
+            signature: w.look.signature, runs: [], cells: [],
+        })
+        w.join = .Block
+    } else if t.name == "img" {
+        let alt: str = clean_line(attr(t, "alt"))
+        if alt.len() > 0 && !is_pixel(t) && !hides(t, squeeze(attr(t, "style"))) { add_text(mut w, "(image: $alt)") }
+    }
+}
+
+/// A picture nobody can see is there to report that the mail was opened.
+priv fn is_pixel(t: Tag) -> bool {
+    let style: str = squeeze(attr(t, "style"))
+    for name in ["width", "height"] {
+        let v: str = attr(t, name).trim().replace("px", "")
+        if v == "0" || v == "1" { return true }
+        if style.contains(";$name:1px") || style.starts_with("$name:1px") || style.contains(";$name:0") || style.starts_with("$name:0") { return true }
+    }
+    false
+}
+
+/// Closes elements that HTML closes by itself when `name` starts.
+priv fn close_implied(mut w: Walk, name: str) {
+    let k: u64 = w.stack.len()
+    while k > 0 {
+        k -= 1
+        let open: str = w.stack[k].name.clone()
+        if open == "p" || (name == "li" && open == "li") || ((name == "td" || name == "th") && (open == "td" || open == "th")) || (name == "tr" && (open == "tr" || open == "td" || open == "th")) {
+            close_at(mut w, k)
+            if open == "p" || name != "tr" { return }
+            continue
+        }
+        if w.stack[k].block && !(name == "li" && open != "ul" && open != "ol") { return }
+    }
+}
+
+priv fn close_tag(mut w: Walk, name: str) {
+    if name == "br" || name == "p" && !w.stack.view_of().any({ o => o.name == "p" }) {
+        end_line(mut w)
+        raise_join(mut w, .Hard)
+        return
+    }
+    let k: u64 = w.stack.len()
+    while k > 0 {
+        k -= 1
+        if w.stack[k].name == name {
+            close_at(mut w, k)
+            return
+        }
+        // A stray inline closing tag does not close the block around it.
+        if w.stack[k].block && block_join(name) is .None { return }
+    }
+}
+
+/// Closes the element at `k` and everything inside it.
+priv fn close_at(mut w: Walk, k: u64) {
+    while w.stack.len() > k {
+        let i: u64 = w.stack.len() - 1
+        let name: str = w.stack[i].name.clone()
+        let block: bool = w.stack[i].block
+        if w.table == i + 1 { end_table(mut w) }
+        if (name == "td" || name == "th") && w.table > 0 { end_cell(mut w) }
+        if name == "tr" && w.table > 0 { w.row += 1 }
+        if block {
+            let empty: bool = w.runs.len() == 0
+            end_line(mut w)
+            raise_join(mut w, if empty && w.gap { .Block } else { w.stack[i].after })
+        }
+        if name == "ul" || name == "ol" { let _ = w.lists.try_pop() }
+        if name == "li" { w.mark = .None }
+        w.look = w.stack[i].before
+        w.stack.truncate(i)
+    }
+}
+
+/// A table with a wider or taller cell is not one that is read. Browsers have such limits too.
+priv const MOST_SPAN: u64 = 1000
+/// So many empty cells in one message are enough to keep things under their headings.
+priv const MOST_ADDED: u64 = 20_000
+
+priv fn empty_cell(row: u64) -> Cell { Cell { row, runs: [] } }
+
+priv fn span(t: Tag, name: str) -> u64 { std.num.clamp(std.num.parse_u64(attr(t, name)) ?? 1, 1u64, MOST_SPAN) }
+
+priv fn end_cell(mut w: Walk) {
+    trim_runs(mut w.runs)
+    w.space = false
+    w.cells.push(Cell { row: w.row, runs: std.mem.take(mut w.runs), head: w.cell.head, wide: w.cell.wide, tall: w.cell.tall })
+    w.cell = empty_cell(0)
+}
+
+priv fn add_empty(mut w: Walk, mut out: Vec<Cell>, row: u64) {
+    if w.added == MOST_ADDED { return }
+    w.added += 1
+    out.push(empty_cell(row))
+}
+
+/// Puts empty cells where a wide or tall one reaches, so that all the others stand under their own headings.
+priv fn lay_out(mut w: Walk, move cells: Vec<Cell>) -> Vec<Cell> {
+    if !cells.view_of().any({ c => c.wide > 1 || c.tall > 1 }) { return cells }
+    // A cell is not wider than the rows that are written out.
+    let most: u64 = 0
+    let col: u64 = 0
+    for i in 0..cells.len() {
+        col = if i > 0 && cells[i].row == cells[i - 1].row { col + 1 } else { 1 }
+        most = std.num.max(most, col)
+    }
+    let out: Vec<Cell> = []
+    // How many rows more each column is taken by a cell above.
+    let down: Vec<u64> = Vec.filled(most, 0u64)
+    let row: u64 = cells[0].row
+    col = 0
+    for c in move cells {
+        let cell: Cell = c
+        if cell.row != row {
+            end_row(mut w, mut out, mut down, col, row)
+            row = cell.row
+            col = 0
+        }
+        while col < most && down[col] > 0 {
+            down[col] -= 1
+            add_empty(mut w, mut out, row)
+            col += 1
+        }
+        let wide: u64 = if col < most { std.num.min(cell.wide, most - col) } else { 1 }
+        let tall: u64 = cell.tall
+        out.push(cell)
+        for k in 0..wide {
+            if k > 0 { add_empty(mut w, mut out, row) }
+            if col < most { down[col] = tall - 1 }
+            col += 1
+        }
+    }
+    end_row(mut w, mut out, mut down, col, row)
+    out
+}
+
+priv fn end_row(mut w: Walk, mut out: Vec<Cell>, mut down: Vec<u64>, col: u64, row: u64) {
+    // An empty cell after a gap would be in the wrong place.
+    let next: bool = true
+    for i in col..down.len() {
+        if down[i] == 0 { next = false } else {
+            down[i] -= 1
+            if next { add_empty(mut w, mut out, row) }
+        }
+    }
+}
+
+priv fn end_table(mut w: Walk) {
+    w.table = 0
+    w.runs.clear()
+    let cells: Vec<Cell> = std.mem.take(mut w.cells)
+    if cells.len() == 0 { return }
+    if sparse(cells) {
+        push_rows(mut w, move cells)
+        return
+    }
+    let cells: Vec<Cell> = lay_out(mut w, move cells)
+    w.doc.lines.push(Line {
+        join: .Block, kind: .Table, mark: .None, indent: 0, quote: w.look.quote, history: w.look.history,
+        signature: w.look.signature, runs: [], cells,
+    })
+    w.join = .Block
+}
+
+/// True when a table would be mostly empty cells. Markdown fills every row up to the widest one, so
+/// one long row and many short ones could fill the memory.
+priv fn sparse(cells: Vec<Cell>) -> bool {
+    let rows: u64 = 0
+    let widest: u64 = 0
+    let here: u64 = 0
+    for i in 0..cells.len() {
+        if i == 0 || cells[i].row != cells[i - 1].row {
+            rows += 1
+            here = 0
+        }
+        here += 1
+        widest = std.num.max(widest, here)
+    }
+    rows * widest > cells.len() * 4 + 100
+}
+
+/// Writes a table as one line for each row.
+priv fn push_rows(mut w: Walk, move cells: Vec<Cell>) {
+    let runs: Vec<Run> = []
+    let row: u64 = cells[0].row
+    let join: Join = .Block
+    for c in move cells {
+        let Cell { row: at, runs: more } = move c
+        if at != row {
+            push_row(mut w, std.mem.take(mut runs), join)
+            join = .Hard
+            row = at
+        } else if runs.len() > 0 {
+            runs.push(text_run(" | "))
+        }
+        for r in move more { runs.push(r) }
+    }
+    push_row(mut w, move runs, join)
+    w.join = .Block
+}
+
+priv fn push_row(mut w: Walk, move runs: Vec<Run>, join: Join) {
+    trim_runs(mut runs)
+    if runs.len() == 0 { return }
+    w.doc.lines.push(Line {
+        join, kind: .Text, mark: .None, indent: 0, quote: w.look.quote, history: w.look.history,
+        signature: w.look.signature, runs, cells: [],
+    })
+}

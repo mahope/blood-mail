@@ -1,0 +1,235 @@
+namespace net
+
+/// What a server answered.
+pub struct Answer {
+    pub status: u64
+    priv headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// The first header with this name, which is written in lower case.
+pub fn Answer.header(a: Answer, name: str) -> Option<str> {
+    for (k, v) in a.headers { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+/// How long the server asks us to wait, in seconds. A date instead of a number counts as a minute.
+pub fn Answer.retry_after(a: Answer) -> Option<u64> {
+    let .Some(text) = a.header("retry-after") else { return .None }
+    let n: Option<u64> = try std.num.parse_u64(text.trim())
+    .Some(std.num.min(n ?? 60, 3600))
+}
+
+priv const MAX_HEAD: u64 = 65_536
+priv const MAX_FIELDS: u64 = 200
+/// "100 Continue" and its relatives before the answer.
+priv const MAX_EARLY: u64 = 5
+/// The longest line with the size of a chunk.
+priv const MAX_SIZE_LINE: u64 = 256
+
+/// How the end of the body is found.
+@derive(Copy, Eq, Show)
+enum Until { Length { n: u64 }, Chunks, Close }
+
+@derive(Copy, Eq, Show)
+enum Chunk { Size, Data { left: u64 }, DataEnd, Trailer, Done }
+
+/// Reads one answer from the bytes as they come. `rx` holds what has not been used.
+struct Reader {
+    rx: std.bytes.Bytes
+    body: std.bytes.Bytes
+    limit: u64
+    status: u64
+    headers: Vec<(str, str)>
+    until: Option<Until>
+    chunk: Chunk
+    early: u64
+    trailers: u64
+    keep: bool
+}
+
+fn Reader.new(limit: u64) -> Reader {
+    Reader { rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), limit, status: 0, headers: [], until: .None, chunk: .Size, early: 0, trailers: 0, keep: false }
+}
+
+priv fn wrong(why: str) -> Error { .BadAnswer { why: why.clone() } }
+
+/// Where the line that starts at `from` ends, and where the next one starts. Lines end with CR LF.
+priv fn line_end(b: [u8], from: u64) -> Option<u64> {
+    let at: u64 = b.find_byte(from, b.len(), '\n')
+    if at == b.len() { .None } else { .Some(at) }
+}
+
+priv fn line_text(b: [u8], from: u64, end: u64) -> str fails { Error } {
+    let stop: u64 = if end > from && b[end - 1] == '\r' { end - 1 } else { fail wrong("a line ends in the wrong way") }
+    let line: [u8] = b[from..stop]
+    // Bytes above 126 can be in a header. Nothing we use has them.
+    if !line.all({ c => c >= ' ' && c != 127 || c == '\t' }) { fail wrong("it has control characters") }
+    std.text.from_utf8_lossy(line)
+}
+
+/// Uses what is in `rx`. True when the head is complete.
+fn Reader.head(mut r: Reader) -> bool fails { Error } {
+    while r.until is .None {
+        let b: [u8] = r.rx
+        let end: u64 = b.find(0, b.len(), b"\r\n\r\n")
+        if end == b.len() {
+            if b.len() > MAX_HEAD { fail wrong("its headers are too long") }
+            return false
+        }
+        if end > MAX_HEAD { fail wrong("its headers are too long") }
+        let status: u64 = 0
+        let old: bool = false
+        let headers: Vec<(str, str)> = []
+        let at: u64 = 0
+        while at < end + 2 {
+            let .Some(stop) = line_end(b, at) else { break }
+            let line: str = line_text(b, at, stop)?
+            if at == 0 {
+                let l: [u8] = line
+                if l.len() < 12 || !(line.starts_with("HTTP/1.1 ") || line.starts_with("HTTP/1.0 ")) || (l.len() > 12 && l[12] != ' ') { fail wrong("it is not HTTP") }
+                let n: Option<u64> = try std.num.parse_u64(line[9..12])
+                status = n ?? 0
+                if status < 100 || status > 599 { fail wrong("it is not HTTP") }
+                old = line.starts_with("HTTP/1.0")
+            } else {
+                let l: [u8] = line
+                let colon: u64 = l.find_byte(0, l.len(), ':')
+                if colon == 0 || colon == l.len() || !l[0..colon].all({ c => c > ' ' && c < 127 }) { fail wrong("a header is not valid") }
+                if headers.len() == MAX_FIELDS { fail wrong("it has too many headers") }
+                headers.push((line[0..colon].lower(), line[colon + 1..].trim().clone()))
+            }
+            at = stop + 1
+        }
+        r.rx.consume(end + 4)
+        if status < 200 {
+            // We never ask for another protocol.
+            if status == 101 || r.early == MAX_EARLY { fail wrong("it did not come to an answer") }
+            r.early += 1
+            continue
+        }
+        let until: Until = framing(status, headers)?
+        r.keep = !old && !(until is .Close) && !tokens(headers, "connection").contains("close")
+        r.status = status
+        r.headers = headers
+        r.until = .Some(until)
+    }
+    true
+}
+
+/// The comma-separated words of every header with this name.
+priv fn tokens(headers: Vec<(str, str)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in headers {
+        if k != name { continue }
+        for p in v.split(",") { out.push(p.trim().lower()) }
+    }
+    out
+}
+
+/// An answer that states its length in two ways is refused: guessing would let one answer hide
+/// the start of the next.
+priv fn framing(status: u64, headers: Vec<(str, str)>) -> Until fails { Error } {
+    if status == 204 || status == 304 { return .Length { n: 0 } }
+    let coding: Vec<str> = tokens(headers, "transfer-encoding")
+    let lengths: Vec<str> = tokens(headers, "content-length")
+    if coding.len() > 0 {
+        if coding.len() > 1 || coding[0] != "chunked" || lengths.len() > 0 { fail wrong("its length is not clear") }
+        return .Chunks
+    }
+    if lengths.len() == 0 { return .Close }
+    let digits: [u8] = lengths[0]
+    let n: Option<u64> = try std.num.parse_u64(lengths[0])
+    let .Some(length) = n else { fail wrong("its length is not clear") }
+    if !digits.all({ c => c >= '0' && c <= '9' }) || !lengths.view_of().all({ x => x == lengths[0] }) { fail wrong("its length is not clear") }
+    .Length { n: length }
+}
+
+/// Moves what has come of the body from `rx` to `body`. True when that was the end of it.
+fn Reader.step(mut r: Reader) -> bool fails { Error } {
+    let .Some(until) = r.until else { return false }
+    match until {
+        .Length { n } => {
+            if n > r.limit { fail .TooLarge { limit: r.limit } }
+            r.take(n - r.body.len())?
+            r.body.len() == n
+        }
+        .Close => {
+            r.take(std.u64.MAX)?
+            false
+        }
+        .Chunks => {
+            while r.chunked()? {}
+            r.chunk is .Done
+        }
+    }
+}
+
+fn Reader.take(mut r: Reader, most: u64) fails { Error } {
+    let n: u64 = std.num.min(most, r.rx.len())
+    if n == 0 { return }
+    if r.body.len() + n > r.limit { fail .TooLarge { limit: r.limit } }
+    r.body.push_bytes(r.rx.view_range(0, n))
+    r.rx.consume(n)
+}
+
+/// One step through a chunked body. False when more bytes are needed, or it has ended.
+fn Reader.chunked(mut r: Reader) -> bool fails { Error } {
+    match r.chunk {
+        .Done => false,
+        .Data { left } => {
+            let before: u64 = r.body.len()
+            r.take(left)?
+            let rest: u64 = left - (r.body.len() - before)
+            r.chunk = if rest == 0 { .DataEnd } else { .Data { left: rest } }
+            rest == 0
+        }
+        .DataEnd => {
+            if r.rx.len() < 2 { return false }
+            if r.rx.view_range(0, 2) != b"\r\n" { fail wrong("a part has another length than it says") }
+            r.rx.consume(2)
+            r.chunk = .Size
+            true
+        }
+        .Size => {
+            let b: [u8] = r.rx
+            let .Some(end) = line_end(b, 0) else {
+                if b.len() > MAX_SIZE_LINE { fail wrong("the length of a part is not clear") }
+                return false
+            }
+            if end > MAX_SIZE_LINE { fail wrong("the length of a part is not clear") }
+            let line: str = line_text(b, 0, end)?
+            let n: u64 = hex(line)?
+            if n > r.limit { fail .TooLarge { limit: r.limit } }
+            r.rx.consume(end + 1)
+            r.chunk = if n == 0 { .Trailer } else { .Data { left: n } }
+            true
+        }
+        .Trailer => {
+            let b: [u8] = r.rx
+            let .Some(end) = line_end(b, 0) else {
+                if b.len() > MAX_HEAD { fail wrong("its headers are too long") }
+                return false
+            }
+            let line: str = line_text(b, 0, end)?
+            r.trailers += end + 1
+            if r.trailers > MAX_HEAD { fail wrong("its headers are too long") }
+            r.rx.consume(end + 1)
+            if line.len() == 0 { r.chunk = .Done }
+            line.len() > 0
+        }
+    }
+}
+
+priv fn hex(line: str) -> u64 fails { Error } {
+    let b: [u8] = line
+    let end: u64 = b.find_byte(0, b.len(), ';')
+    while end > 0 && b[end - 1] == ' ' { end -= 1 }
+    if end == 0 || end > 15 { fail wrong("the length of a part is not clear") }
+    let n: u64 = 0
+    for c in b[0..end] {
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail wrong("the length of a part is not clear") }
+        n = n * 16 + d.to_u64()
+    }
+    n
+}

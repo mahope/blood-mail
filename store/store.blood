@@ -1,0 +1,294 @@
+namespace store
+
+@derive(Eq)
+pub struct Account { pub id: i64, pub name: str, pub address: str }
+
+@derive(Eq)
+pub struct Folder {
+    pub id: i64
+    pub account: i64
+    pub name: str
+    /// "inbox", "archive", or empty for an ordinary folder.
+    pub role: str
+    pub total: i64
+    pub unread: i64
+}
+
+/// A message as a list shows it.
+@derive(Eq)
+pub struct Row {
+    pub id: i64
+    pub account: i64
+    pub thread: i64
+    /// Seconds since 1970, UTC, and the sender's zone in minutes.
+    pub date: i64
+    pub zone: i64
+    pub seen: bool
+    pub flagged: bool
+    pub files: i64
+    pub size: i64
+    pub sender: str
+    pub address: str
+    pub subject: str
+    pub preview: str
+}
+
+/// A thread, shown by its newest message in the list.
+@derive(Eq)
+pub struct ThreadRow {
+    pub newest: Row
+    pub count: i64
+    pub unread: i64
+    /// The messages of the thread that are in the list, newest first. The others are in other
+    /// folders, such as the answers you sent, and a change to the thread should leave them there.
+    pub here: Vec<i64>
+}
+
+pub fn Store.accounts(mut s: Store) -> Vec<Account> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, name, address FROM accounts ORDER BY id", [])?
+    [Account { id: int(r, i, 0), name: text(r, i, 1), address: text(r, i, 2) } for i in 0..r.len()]
+}
+
+/// The account called `name`, which is made with an inbox and an archive when it is new.
+pub fn Store.add_account(mut s: Store, name: str, address: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    if name.trim().len() == 0 { fail .Invalid { why: "an account needs a name" } }
+    let have: Vec<i64> = ints(mut s, "SELECT id FROM accounts WHERE name = ?", [txt(name)])?
+    if have.len() > 0 { return have[0] }
+    begin(mut s)?
+    let r: Result<i64, Error> = try new_account(mut s, name, address)
+    finish(mut s, r)?
+}
+
+priv fn new_account(mut s: Store, name: str, address: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "INSERT INTO accounts(name, address) VALUES(?, ?)", [txt(name), txt(address)])?
+    let id: i64 = s.db.last_insert_rowid()
+    let _ = run(mut s, "INSERT INTO tallies(account, messages, wanted) VALUES(?, 0, 0)", [num(id)])?
+    let _ = new_folder(mut s, id, "Inbox", "inbox")?
+    let _ = new_folder(mut s, id, "Archive", "archive")?
+    id
+}
+
+// A number is never used twice, because an undo can still have the number of a folder that is gone.
+priv fn new_folder(mut s: Store, account: i64, name: str, role: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let id: i64 = 0
+    for t in ["folders", "gone_folders"] { id = std.num.max(id, ints(mut s, "SELECT id FROM $t ORDER BY id DESC LIMIT 1", [])?.get_cloned(0) ?? 0) }
+    id += 1
+    let _ = run(mut s, "INSERT INTO folders(id, account, name, role, total, unread) VALUES(?, ?, ?, ?, 0, 0)", [num(id), num(account), txt(name), txt(role)])?
+    id
+}
+
+/// The folder called `name`, which is made when it is new.
+pub fn Store.add_folder(mut s: Store, account: i64, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    if name.trim().len() == 0 { fail .Invalid { why: "a folder needs a name" } }
+    let have: Vec<i64> = ints(mut s, "SELECT id FROM folders WHERE account = ? AND name = ?", [num(account), txt(name)])?
+    if have.len() > 0 { return have[0] }
+    if ints(mut s, "SELECT id FROM accounts WHERE id = ?", [num(account)])?.len() == 0 { fail .NotFound { what: "account $account" } }
+    new_folder(mut s, account, name, "")?
+}
+
+/// Every folder, or those of one account.
+pub fn Store.folders(mut s: Store, account: Option<i64>) -> Vec<Folder> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, name, role, total, unread FROM folders ORDER BY account, id", [])?
+    let out: Vec<Folder> = []
+    for i in 0..r.len() {
+        if account is .Some(a) && a != int(r, i, 1) { continue }
+        out.push(Folder { id: int(r, i, 0), account: int(r, i, 1), name: text(r, i, 2), role: text(r, i, 3), total: int(r, i, 4), unread: int(r, i, 5) })
+    }
+    out
+}
+
+priv const COLUMNS: str = "id, account, thread, date, zone, seen, flagged, files, size, sender, address, subject, preview"
+
+priv fn row_at(r: bsqlite.RowSet, i: u64) -> Row {
+    Row {
+        id: int(r, i, 0), account: int(r, i, 1), thread: int(r, i, 2), date: int(r, i, 3), zone: int(r, i, 4),
+        seen: int(r, i, 5) != 0, flagged: int(r, i, 6) != 0, files: int(r, i, 7), size: int(r, i, 8),
+        sender: text(r, i, 9), address: text(r, i, 10), subject: text(r, i, 11), preview: text(r, i, 12),
+    }
+}
+
+pub fn Store.message(mut s: Store, id: i64) -> Row needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT $COLUMNS FROM messages WHERE id = ?", [num(id)])?
+    if r.len() == 0 { fail .NotFound { what: "message $id" } }
+    row_at(r, 0)
+}
+
+/// The message exactly as it was received.
+pub fn Store.raw(mut s: Store, id: i64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT data FROM raw WHERE id = ?", [num(id)])?
+    if r.cell(0, 0) is .Some(v) {
+        if v.as_blob() is .Some(b) { return b.to_vec() }
+    }
+    fail .NotFound { what: "message $id" }
+}
+
+/// The ids in a thread, oldest first. Of copies of the same mail only one is there: `near`, when it is one of them.
+pub fn Store.thread(mut s: Store, thread: i64, near: Option<i64> = .None) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = ints(mut s, "SELECT id FROM messages WHERE thread = ? ORDER BY id", [num(thread)])?
+    if ids.len() == 0 { fail .NotFound { what: "thread $thread" } }
+    without_copies(mut s, ids, near)?
+}
+
+/// A server can have the same mail in several folders, and each is a message with marks of its own. Copies have the same date and
+/// the same hash, so their numbers are as close as this.
+priv const NEAR: i64 = 64
+
+/// Leaves one of each group of copies in one account: `near`, else the one in the inbox, else the first that came. The ids are in
+/// order, and stay in it.
+priv fn without_copies(mut s: Store, ids: Vec<i64>, near: Option<i64> = .None) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<i64> = []
+    for id in ids {
+        let twin: Option<u64> = .None
+        let at: u64 = out.len()
+        while at > 0 && (out[at - 1] - id).abs() < NEAR {
+            at -= 1
+            if same_mail(mut s, out[at], id)? { twin = .Some(at) }
+        }
+        let .Some(i) = twin else {
+            out.push(id)
+            continue
+        }
+        let (a, b): (i64, i64) = (standing(mut s, out[i], near)?, standing(mut s, id, near)?)
+        if b > a || (a == b && id < out[i]) {
+            // It is put where it belongs.
+            let _ = try out.remove(i)
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn same_mail(mut s: Store, a: i64, b: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT account, hash FROM messages WHERE id = ? OR id = ?", [num(a), num(b)])?
+    // Equal hashes are only a hint.
+    r.len() == 2 && int(r, 0, 0) == int(r, 1, 0) && int(r, 0, 1) == int(r, 1, 1) && s.raw(a)? == s.raw(b)?
+}
+
+/// Which of several copies is shown: the one with the most.
+priv fn standing(mut s: Store, id: i64, near: Option<i64>) -> i64 needs { std.sys.Fs } fails { Error } {
+    if near == .Some(id) { return 2 }
+    let inbox: bool = ints(mut s, "SELECT f.id FROM placed p JOIN folders f ON f.id = p.folder WHERE p.message = ? AND f.role = 'inbox'", [num(id)])?.len() > 0
+    if inbox { 1 } else { 0 }
+}
+
+/// Where a list comes from.
+pub enum Scope {
+    Folder { id: i64 }
+    /// The inboxes of these accounts, as one list.
+    Inboxes { accounts: Vec<i64> }
+}
+
+priv fn scope_folders(mut s: Store, scope: Scope) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    match scope {
+        .Folder { id } => [id],
+        .Inboxes { accounts } => {
+            let all: Vec<Folder> = s.folders(.None)?
+            [f.id for f in all if f.role == "inbox" && accounts.contains(f.account)]
+        }
+    }
+}
+
+/// Ids in the scope that are older than `before`, newest first.
+priv fn ids_before(mut s: Store, folders: Vec<i64>, before: i64, limit: u64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<i64> = []
+    for f in folders {
+        out.append_copy(ints(mut s, "SELECT message FROM placed WHERE folder = ? AND message < ? ORDER BY message DESC LIMIT ?", [num(f), num(before), num(limit.to_i64())])?)
+    }
+    if folders.len() > 1 {
+        out.sort_by { a, b => b.cmp(a) }
+        out.dedup()
+        out.truncate(limit)
+    }
+    out
+}
+
+/// Messages in a scope, newest first. `before` is the last id of the page above, or `.None`.
+pub fn Store.messages(mut s: Store, scope: Scope, before: Option<i64>, limit: u64) -> Vec<Row> needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<i64> = scope_folders(mut s, scope)?
+    let out: Vec<Row> = []
+    for id in ids_before(mut s, folders, before ?? std.i64.MAX, limit)? { out.push(s.message(id)?) }
+    out
+}
+
+/// Threads in a scope, the one with the newest message first. `before` is the newest message of the
+/// last thread on the page above.
+pub fn Store.threads(mut s: Store, scope: Scope, before: Option<i64>, limit: u64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<i64> = scope_folders(mut s, scope)?
+    let out: Vec<ThreadRow> = []
+    let done: Set<i64> = Set.new()
+    let at: i64 = before ?? std.i64.MAX
+    while out.len() < limit {
+        let page: Vec<i64> = ids_before(mut s, folders, at, limit)?
+        if page.len() == 0 { break }
+        for id in page {
+            at = id
+            if out.len() == limit { break }
+            let row: Row = s.message(id)?
+            if !done.insert(row.thread) { continue }
+            let r: bsqlite.RowSet = rows(mut s, "SELECT id, seen FROM messages WHERE thread = ? ORDER BY id DESC", [num(row.thread)])?
+            // A thread with a newer message in this list was on an earlier page.
+            if before is .Some(_) && listed_above(mut s, r, id, folders)? { continue }
+            let unread: i64 = 0
+            let here: Vec<i64> = []
+            let once: Vec<i64> = without_copies(mut s, [int(r, i, 0) for i in 0..r.len()], .Some(id))?
+            for i in 0..r.len() {
+                let other: i64 = int(r, i, 0)
+                if int(r, i, 1) == 0 && once.contains(other) { unread += 1 }
+                if other == id || listed(mut s, other, folders)? { here.push(other) }
+            }
+            out.push(ThreadRow { newest: row, count: once.len().to_i64(), unread, here })
+        }
+    }
+    out
+}
+
+priv fn listed_above(mut s: Store, thread: bsqlite.RowSet, id: i64, folders: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
+    for i in 0..thread.len() {
+        let other: i64 = int(thread, i, 0)
+        if other <= id { return false }
+        if listed(mut s, other, folders)? { return true }
+    }
+    false
+}
+
+priv fn listed(mut s: Store, message: i64, folders: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
+    for f in ints(mut s, "SELECT folder FROM placed WHERE message = ?", [num(message)])? {
+        if folders.contains(f) { return true }
+    }
+    false
+}
+
+/// Counts everything twice. An empty list means that the tables agree with each other. Damage to
+/// the file itself is found by `Store.open_checked`.
+pub fn Store.check(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    let n: i64 = ints(mut s, "SELECT count(*) FROM messages", [])?[0]
+    for t in ["raw", "words", "marks"] {
+        let k: i64 = ints(mut s, "SELECT count(*) FROM $t", [])?[0]
+        if k != n { out.push("$t has $k rows for $n messages") }
+    }
+    for a in s.accounts()? {
+        for t in ["messages", "wanted"] {
+            let k: i64 = ints(mut s, "SELECT count(*) FROM $t WHERE account = ?", [num(a.id)])?[0]
+            let said: i64 = tally(mut s, t, a.id)?
+            if said != k { out.push("account ${a.id} says $said $t, and has $k") }
+        }
+    }
+    for f in s.folders(.None)? {
+        let total: i64 = ints(mut s, "SELECT count(*) FROM placed WHERE folder = ?", [num(f.id)])?[0]
+        let unread: i64 = ints(mut s, "SELECT count(*) FROM placed p JOIN messages m ON m.id = p.message WHERE p.folder = ? AND m.seen = 0", [num(f.id)])?[0]
+        if total != f.total || unread != f.unread { out.push("folder ${f.id} says ${f.total}/${f.unread}, and holds $total/$unread") }
+    }
+    out
+}
+
+pub fn Store.count_in(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } { tally(mut s, "messages", account)? }
+
+/// `what` is "messages" or "wanted".
+priv fn tally(mut s: Store, what: str, account: i64) -> i64 needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT $what FROM tallies WHERE account = ?", [num(account)])?.get_cloned(0) ?? 0 }
+
+priv fn add_to_tally(mut s: Store, what: str, account: i64, n: i64) needs { std.sys.Fs } fails { Error } {
+    if n != 0 { let _ = run(mut s, "UPDATE tallies SET $what = $what + ? WHERE account = ?", [num(n), num(account)])? }
+}
+
+pub fn Store.count(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT count(*) FROM messages", [])?[0] }

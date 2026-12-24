@@ -1,0 +1,183 @@
+namespace app
+
+/// Where nothing can wake the window but its own events, as on Windows, it looks for answers this often:
+/// while it waits for one, and otherwise.
+priv const SOON_MS: u64 = 8
+priv const SELDOM_MS: u64 = 250
+/// How often the settings of the system are looked at.
+priv const LOOK_NS: u64 = 1_000_000_000
+
+/// The window waits this long at most for the mail before it opens without it. Only Windows opens the graphics card
+/// meanwhile, so elsewhere the wait is shorter.
+priv const PATIENCE_NS: u64 = 150_000_000
+priv const SHORT_PATIENCE_NS: u64 = 40_000_000
+
+priv fn answered(mut s: State, turn: |mut State| -> bool) -> bool {
+    let _ = turn(mut s)
+    s.is_idle() || s.broken.len() > 0
+}
+
+/// Shows the window until it is closed. `turn` takes in what has come back from the store and asks for more,
+/// and says if anything can look different. It never waits. `bell` rings when something has come.
+fn window(mut s: State, looks: str, bell: Option<daemon.Bell>, turn: |mut State| -> bool) needs { look.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+    let rings: Option<i32> = if std.os.target() is .Windows { .None } else if bell is .Some(b) { .Some(b.fd()) } else { .None }
+    let script: Vec<Step> = steps(std.sys.Env.var("MAIL_PLAY") ?? "")
+    let timed: bool = std.sys.Env.var("MAIL_TIMES") is .Some(_)
+    let began: u64 = std.sys.Clock.now()
+    s.playing = script.len() > 0
+    s.todo = [.Places, .List]
+    // So the first picture has the mail in it.
+    let patience: u64 = if std.os.target() is .Windows { PATIENCE_NS } else { SHORT_PATIENCE_NS }
+    while !answered(mut s, turn) && std.sys.Clock.now() < began + patience { std.sys.Clock.sleep(std.time.millis(1)) }
+    let folder: str = fonts()
+    let f: ui.app.FontSet = ui.app.FontSet.new()
+    f.add(REGULAR, "$folder/InstrumentSans-400.ttf")
+    f.add(STRONG, "$folder/InstrumentSans-600.ttf", 2)
+    f.add(READING, "$folder/InstrumentSans-Reading.ttf")
+    let r: ui.app.Runner<ui.app.Main, Msg> = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let opened: u64 = std.sys.Clock.now()
+    r.set_fonts(move f)
+    let first: bool = timed
+    let t: Today = today()
+    let next: u64 = 0
+    let chosen: Option<bool> = s.chosen
+    let looked: u64 = std.sys.Clock.now()
+    // When the last step began, and when its work was done.
+    let pressed: i64 = 0
+    let asked: i64 = 0
+    let drawn: bool = false
+    while r.next(mut s, { s, mut sh =>
+        sh.window_with(ui.app.MAIN, program.TITLE, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(1280.0, 800.0), min: .Some(ui.app.Size.new(LEAST_W, LEAST_H)) }
+            theme: if s.dark { .Dark } else { .Light }
+        })
+        sh.on_change({ info => .Size { w: info.w, h: info.h } })
+        // The headings and times follow the clock.
+        sh.every("clock", std.time.millis(60_000), .Minute)
+        if s.playing { sh.every("play", std.time.millis(400), .Step) }
+        if rings is .Some(fd) { sh.fd(fd, .Woke) }
+    }, { _, s, mut v => draw(s, t, mut v) }, { mut s, move m, mut k => on(mut s, move m, mut k) }) {
+        if first && s.items.len() > 0 {
+            // The turn that has just ended drew the list.
+            first = false
+            std.sys.Stdio.eprintln("start: ${(opened - began) / 1_000_000} ms to open the window, ${(std.sys.Clock.now() - began) / 1_000_000} ms until the mail is seen")
+        }
+        if asked != 0 {
+            // The turn that has just ended drew what the step changed.
+            if timed { std.sys.Stdio.eprintln("${script[next - 1].name()}: answered after ${(asked - pressed) / 1000} us, drawn after ${(std.time.wall_ns() - pressed) / 1000} us") }
+            pressed = 0
+            asked = 0
+        }
+        if s.aim is .Some(_) && !s.palette {
+            // One whole turn later, when it has been drawn for certain.
+            if drawn { let _ = r.send(mut s, ui.app.MAIN, .Aim, { mut s, move m, mut k => on(mut s, move m, mut k) }) }
+            // The cursor is drawn the turn after it was given.
+            r.wake_now()
+            drawn = !drawn
+        }
+        // New words are measured, and the clipboard is read, where only the window can.
+        let changed: bool = s.writing && s.sheet.body.serve(r.window_handle(ui.app.MAIN))
+        if std.sys.Clock.now() - looked > LOOK_NS {
+            looked = std.sys.Clock.now()
+            changed = s.follow(look.now()) || changed
+        }
+        if s.minute {
+            s.minute = false
+            let now: Today = today()
+            changed = regroup(mut s, t, now) || changed
+            t = now
+        }
+        // One step at a time, when what it asked for has been answered.
+        if s.step && pressed == 0 {
+            s.step = false
+            if next < script.len() {
+                pressed = std.time.wall_ns()
+                play(mut s, mut r, script[next])
+                next += 1
+            } else { s.playing = false }
+        }
+        // A search that Enter was waiting for asks for more when it is done.
+        if turn(mut s) {
+            changed = false
+            let _ = r.send(mut s, ui.app.MAIN, .Worked, { mut s, move m, mut k => on(mut s, move m, mut k) })
+            let _ = turn(mut s)
+        }
+        if rings is .None { r.set_idle_wait_ms(if s.is_idle() { SELDOM_MS } else { SOON_MS }) }
+        if pressed != 0 && s.is_idle() {
+            asked = std.time.wall_ns()
+            // Else the next turn waits for an event after it has drawn.
+            r.wake_now()
+        }
+        if s.clip.len() > 0 {
+            if !ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), s.clip) {
+                s.say("The clipboard is in use by another program")
+                changed = true
+            }
+            s.clip = ""
+        }
+        if s.browse.len() > 0 {
+            let opened: Option<()> = try ui.desktop.open_url(s.browse)
+            if opened is .None {
+                let _ = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), s.browse)
+                s.say("The browser could not be opened. The address is copied")
+                changed = true
+            }
+            s.browse = ""
+        }
+        if s.chosen != chosen {
+            chosen = s.chosen
+            keep_look(looks, chosen)
+        }
+        if changed { let _ = r.send(mut s, ui.app.MAIN, .Worked, { mut s, move m, mut k => on(mut s, move m, mut k) }) }
+    }
+}
+
+/// One step of a script, for pictures and measurements: `MAIL_PLAY="down down open type:invoice"`.
+enum Step { Does { name: str, msg: Msg }, Types { text: str } }
+
+fn Step.name(s: Step) -> str { match s { .Does { name, msg: _ } => name.clone(), .Types { text: _ } => "type" } }
+
+fn steps(script: str) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for w in script.split(" ") {
+        let msg: Msg = match w {
+            "down" => .Move { by: 1 },
+            "up" => .Move { by: -1 },
+            "open" => .Open,
+            "back" => .Back,
+            "archive" => .Archive,
+            "undo" => .Undo,
+            "unread" => .Unread,
+            "palette" => .Palette,
+            "run" => .Run,
+            "theme" => .Theme,
+            "page" => .Page { by: 1.0 },
+            "unfold" => .UnfoldAll,
+            "quotes" => .Quotes,
+            "links" => .Links,
+            "end" => .Page { by: 1.0e6 },
+            "new" => .New,
+            "reply" => .Answer { how: .One },
+            "forward" => .Answer { how: .Forward },
+            "drafts" => .Go { place: .Drafts },
+            "quoted" => .Quoted,
+            "quit" => .Quit,
+            _ => {
+                if w.starts_with("type:") { out.push(.Types { text: w[5..w.len()].clone().replace("_", " ") }) }
+                if w.starts_with("folder:") { out.push(.Does { name: "folder", msg: .Go { place: .Folder { id: std.num.parse_i64(w[7..w.len()]) ?? 0 } } }) }
+                continue
+            }
+        }
+        out.push(.Does { name: w.clone(), msg })
+    }
+    out
+}
+
+priv fn play(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, step: Step) needs { ui.WindowHost } {
+    let msg: Msg = match step {
+        .Does { name: _, msg } => msg.clone(),
+        .Types { text } => .Typed { text: text.clone() },
+    }
+    let _ = r.send(mut s, ui.app.MAIN, move msg, { mut s, move m, mut k => on(mut s, move m, mut k) })
+}

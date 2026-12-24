@@ -1,0 +1,120 @@
+namespace app
+
+// Between the window and the task that talks to the daemon. The window puts one errand here and goes
+// on. The task does it, and puts the answer here. Each wakes the other with a bell, and neither ever
+// waits for the other while it has the lock.
+
+struct Post {
+    errand: Option<Errand>
+    answer: Option<Answer>
+    /// Something is different since the list was read.
+    news: bool
+    /// Why there is no connection, or empty.
+    why: str
+    /// `why` is new.
+    said: bool
+}
+
+fn Post.new() -> std.sync.Mutex<Post> { std.sync.Mutex.new<Post>(Post { errand: .None, answer: .None, news: false, why: "", said: false }) }
+
+/// News is told at most this often. While much is fetched, there is some all the time.
+priv const CALM_NS: u64 = 300_000_000
+priv const HOUR_NS: u64 = 3_600_000_000_000
+
+/// Takes in what has come, and sends the next errand. This is all that the window does with the store,
+/// and it never waits. True when something can look different.
+fn exchange(mut s: State, post: std.sync.Mutex<Post>, inward: daemon.Bell, outward: daemon.Bell) -> bool needs { std.sys.Net } {
+    outward.hush()
+    let (answer, news, why): (Option<Answer>, bool, Option<str>) = post.with({ mut p =>
+        let a: Option<Answer> = std.mem.replace(mut p.answer, .None)
+        let n: bool = std.mem.replace(mut p.news, false)
+        let w: Option<str> = if std.mem.replace(mut p.said, false) { .Some(p.why.clone()) } else { .None }
+        (a, n, w)
+    })
+    let any: bool = false
+    if why is .Some(text) {
+        s.broken = if text.len() > 0 { "${sentence(text)}." } else { "" }
+        s.fit_sheet()
+        any = true
+    }
+    if answer is .Some(a) {
+        s.take(a.clone())
+        any = true
+    }
+    if news { s.look() }
+    if s.next() is .Some(e) {
+        post.with({ mut p => p.errand = .Some(e.clone()) })
+        inward.ring()
+    }
+    any
+}
+
+/// The other side: connects to the daemon, or runs it, and does the errands until it is time to leave.
+fn clerk(config: daemon.Config, leave: std.sync.Atomic<bool>, post: std.sync.Mutex<Post>, inward: daemon.Bell, outward: daemon.Bell) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    daemon.attend(config, leave, { mut c => attend_to(mut c, leave, post, inward, outward) }, { why => tell(post, outward, why) })
+}
+
+priv fn tell(post: std.sync.Mutex<Post>, outward: daemon.Bell, why: str) needs { std.sys.Net } {
+    let new: bool = post.with({ mut p =>
+        let other: bool = p.why != why
+        p.why = why.clone()
+        p.said = p.said || other
+        other
+    })
+    if new { outward.ring() }
+}
+
+/// What is known when the connection was lost during an errand, or nothing when it can be done again.
+/// Reading again does no harm. A change is never asked for twice.
+fn Answer.when_lost(a: Answer) -> Option<Answer> {
+    // After the thread was read, it was marked as read. The news over the next connection tells whether that was done.
+    if a.got.view_of().any({ g => g is .Thread { .. } }) {
+        let read: Answer = a.clone()
+        read.failed = .None
+        return .Some(read)
+    }
+    if !a.errand.what.changes() { return .None }
+    let out: Answer = a.clone()
+    out.unsure = !a.got.view_of().any({ g => g is .Changed | .Undone | .Sending | .Saved { .. } })
+    if !out.unsure { out.failed = .None }
+    .Some(out)
+}
+
+/// Does errands over one connection, until it is lost.
+priv fn attend_to(mut c: daemon.Client, leave: std.sync.Atomic<bool>, post: std.sync.Mutex<Post>, inward: daemon.Bell, outward: daemon.Bell) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    // Nobody told about changes while there was no connection.
+    let due: bool = true
+    let told_at: u64 = 0
+    let r: Result<(), actions.Refusal> = try {
+        let _ = c.watch()?
+        while !leave.load(.Acquire) {
+            let now: u64 = std.sys.Clock.now()
+            if due && now >= told_at + CALM_NS {
+                due = false
+                told_at = now
+                post.with({ mut p => p.news = true })
+                outward.ring()
+            }
+            let waits: Option<Errand> = post.with({ mut p => p.errand.clone() })
+            let .Some(e) = waits else {
+                if c.idle(inward, if due { told_at + CALM_NS } else { now + HOUR_NS })? is .News { due = true }
+                continue
+            }
+            // When it is gone already, the errand waits for the next one.
+            if !c.is_there() { return }
+            let a: Answer = fetch(e, today(), { call => try c.run(call) })
+            if c.is_lost() {
+                // Without an answer the errand stays, and is done over the next connection.
+                let .Some(known) = a.when_lost() else { return }
+                a = known
+            }
+            post.with({ mut p =>
+                p.errand = .None
+                p.answer = .Some(a.clone())
+            })
+            outward.ring()
+        }
+    }
+    // The next connection begins with news, whatever happened to this one.
+    let _ = r is .Ok(_)
+}

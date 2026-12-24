@@ -1,0 +1,218 @@
+namespace bench
+
+priv const NOW: i64 = 1_800_000_000
+priv const BATCH: u64 = 500
+
+/// Prints one line. The kill test relies on it: what cannot be said is not confirmed.
+priv fn say(s: str) needs { std.sys.Stdio } fails { store.Error } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Stdio.write_out_or_broken_pipe("$s\n")
+    if !(r is .Ok(true)) { fail .Invalid { why: "cannot write to standard output" } }
+}
+
+/// "12.34 ms".
+priv fn ms(ns: u64) -> str {
+    let us: u64 = ns / 1000
+    let part: u64 = us % 1000 / 10
+    "${us / 1000}.${if part < 10 { "0" } else { "" }}$part ms"
+}
+
+/// Prints the middle, the 95th percentile and the worst of some times.
+priv fn report(name: str, times: Vec<u64>) needs { std.sys.Stdio } fails { store.Error } {
+    let t: Vec<u64> = times.clone()
+    t.sort()
+    say("$name: p50 ${ms(t[t.len() / 2])}, p95 ${ms(t[std.num.min(t.len() * 95 / 100, t.len() - 1)])}, worst ${ms(t[t.len() - 1])} (${t.len()} runs)")?
+}
+
+priv fn inboxes(mut s: store.Store) -> Vec<i64> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<i64> = []
+    for a in 0..5 {
+        let account: i64 = s.add_account("account$a", "me$a@example.com")?
+        for f in s.folders(.Some(account))? { if f.role == "inbox" { out.push(f.id) } }
+    }
+    out
+}
+
+/// Adds `count` generated messages, `BATCH` per transaction.
+priv fn fill(mut s: store.Store, count: u64) needs { std.sys.Fs, std.sys.Stdio } fails { store.Error } {
+    let source: gen.Source = gen.Source.new(1)
+    let folders: Vec<i64> = inboxes(mut s)?
+    let took: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        // One transaction holds the messages of one account, so messages wait in five piles.
+        let piles: Vec<Vec<Vec<u8>>> = [[] for _ in 0..10]
+        let end: u64 = std.num.min(i + BATCH * 5, count)
+        while i < end {
+            let f: gen.Fake = source.at(i)
+            piles[f.account * 2 + if f.unread { 1 } else { 0 }].push(f.eml())
+            i += 1
+        }
+        let start: u64 = std.perf.now_ns()
+        for p in 0..10 { let _ = s.add(folders[p / 2], piles[p], p % 2 == 0, NOW)? }
+        took += std.perf.now_ns() - start
+    }
+    say("add: $count messages in ${took / 1_000_000} ms, ${count * 1_000_000_000 / std.num.max(took, 1u64)} per second")?
+}
+
+/// Searches a person could type. Each is run for every prefix from its first letter, like typing it.
+priv const TYPED: str = "faktura|møde|søren|from:bjørn|subject:faktura|has:attachment|is:unread|thanks for the project|a|e|s|to:åse|after:2020-03-01 before:2020-04-01 re|meeting with søren|\"next week\""
+
+priv fn measure(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { store.Error } {
+    let opened: Vec<u64> = []
+    for _ in 0..20 {
+        let start: u64 = std.perf.now_ns()
+        let s: store.Store = store.Store.open(path)?
+        let r: Result<(), store.Error> = try first_page(mut s)
+        s.close()
+        if r is .Err(e) { fail e.clone() }
+        opened.push(std.perf.now_ns() - start)
+    }
+    report("open the store and show the first 50 threads", opened)?
+    let checked: u64 = std.perf.now_ns()
+    store.Store.open_checked(path)?.close()
+    say("open after checking every page: ${ms(std.perf.now_ns() - checked)}")?
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    let lists: Vec<u64> = []
+    for _ in 0..200 {
+        let start: u64 = std.perf.now_ns()
+        let _ = first_page(mut s)?
+        lists.push(std.perf.now_ns() - start)
+    }
+    report("list the first 50 threads of all inboxes", lists)?
+    changes(mut s)?
+    let all: Vec<u64> = []
+    let first: Vec<u64> = []
+    for typed in TYPED.split("|") {
+        let whole: Vec<u64> = []
+        let hits: u64 = 0
+        for _ in 0..10 {
+            let start: u64 = std.perf.now_ns()
+            let found: u64 = search(mut s, typed)?
+            whole.push(std.perf.now_ns() - start)
+            hits = found
+        }
+        report("search $typed, $hits hits", whole)?
+        let quick: Vec<u64> = []
+        for _ in 0..10 {
+            let start: u64 = std.perf.now_ns()
+            let _ = newest(mut s, typed)?
+            quick.push(std.perf.now_ns() - start)
+        }
+        report("  only the newest 50 of them", quick)?
+        let end: u64 = 0
+        while end < typed.len() {
+            end += std.text.scalar_len(typed.byte(end))
+            // A half-typed operator such as "from:" is not a search yet.
+            let q: Result<core.Query, core.BadQuery> = try core.parse_query(typed[0..end])
+            if q is .Err(_) { continue }
+            for _ in 0..3 {
+                let start: u64 = std.perf.now_ns()
+                let _ = search(mut s, typed[0..end].clone())?
+                all.push(std.perf.now_ns() - start)
+            }
+            for _ in 0..3 {
+                let start: u64 = std.perf.now_ns()
+                let _ = newest(mut s, typed[0..end].clone())?
+                first.push(std.perf.now_ns() - start)
+            }
+        }
+    }
+    report("search, every keystroke of all of the above", all)?
+    let names: Vec<u64> = []
+    for typed in ["s", "sø", "søren", "bjørn", "example", "zz"] {
+        for _ in 0..30 {
+            let start: u64 = std.perf.now_ns()
+            let _ = ask(mut s, .FindPeople { query: typed.clone(), account: .None, limit: 12 })?
+            names.push(std.perf.now_ns() - start)
+        }
+    }
+    report("find somebody to write to", names)?
+    report("the newest 50, every keystroke of all of the above", first)?
+    memory()?
+}
+
+/// Archives and puts back the newest messages, one at a time, and writes their threads as Markdown.
+priv fn changes(mut s: store.Store) needs { std.sys.Fs, std.sys.Stdio } fails { store.Error } {
+    let archive: Vec<u64> = []
+    let undo: Vec<u64> = []
+    let markdown: Vec<u64> = []
+    let out: actions.Output = ask(mut s, .ListThreads { folder: .None, before: .None, limit: 100 })?
+    let .Threads { list } = move out else { return }
+    for t in list {
+        let start: u64 = std.perf.now_ns()
+        let _ = ask(mut s, .Archive { messages: [t.newest.id] })?
+        let changed: u64 = std.perf.now_ns()
+        let _ = ask(mut s, .Undo { change: .None })?
+        let back: u64 = std.perf.now_ns()
+        let _ = ask(mut s, .ThreadMarkdown { thread: t.newest.thread })?
+        archive.push(changed - start)
+        undo.push(back - changed)
+        markdown.push(std.perf.now_ns() - back)
+    }
+    report("archive a message", archive)?
+    report("undo that", undo)?
+    report("a thread as Markdown", markdown)?
+}
+
+/// The most memory this process has used, where the system says so.
+priv fn memory() needs { std.sys.Fs, std.sys.Stdio } fails { store.Error } {
+    let status: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    for line in (status ?? "").split("\n") {
+        if line.starts_with("VmHWM:") { say("most memory used: ${line[6..line.len()].trim()}")? }
+    }
+}
+
+// Lists and searches go the way a person's do: through the catalog, with an entry in the audit log on
+// disk before the work, and its outcome after.
+
+priv fn ask(mut s: store.Store, call: actions.Call) -> actions.Output needs { std.sys.Fs } fails { store.Error } {
+    let r: Result<actions.Output, actions.Refusal> = try actions.run(mut s, actions.Caller.owner(), call, NOW)
+    match move r {
+        .Ok(out) => out,
+        .Err(e) => fail .Invalid { why: e.text() },
+    }
+}
+
+priv fn search(mut s: store.Store, query: str) -> u64 needs { std.sys.Fs } fails { store.Error } {
+    if ask(mut s, .Search { query: query.clone(), before: .None, limit: 50 })? is .Messages { total: .Some(n), .. } { n } else { 0 }
+}
+
+priv fn newest(mut s: store.Store, query: str) -> u64 needs { std.sys.Fs } fails { store.Error } {
+    if ask(mut s, .SearchNewest { query: query.clone(), before: .None, limit: 50 })? is .Messages { list, .. } { list.len() } else { 0 }
+}
+
+priv fn first_page(mut s: store.Store) needs { std.sys.Fs } fails { store.Error } {
+    let _ = ask(mut s, .ListThreads { folder: .None, before: .None, limit: 50 })?
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let r: Result<(), store.Error> = provide { own.Real, std.tasks.Tasks = std.tasks.PoolTasks } { try go() }
+    match r {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.text())
+            1
+        }
+    }
+}
+
+priv fn go() needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let a: Vec<str> = std.os.args()
+    if a.len() < 2 || (a.len() < 3 && (a[0] == "fill" || a[0] == "verify")) {
+        fail .Invalid { why: "usage: bench fill STORE COUNT | measure STORE | through STORE | write STORE | verify STORE FILE" }
+    }
+    match a[0] {
+        "fill" => {
+            let s: store.Store = store.Store.open(a[1])?
+            defer s.close()
+            let n: Option<u64> = try std.num.parse_u64(a[2])
+            fill(mut s, n ?? 1000)?
+        }
+        "measure" => measure(a[1])?,
+        "through" => through(a[1])?
+        "write" => write(a[1])?,
+        "verify" => verify(a[1], a[2])?,
+        _ => fail .Invalid { why: "unknown command" },
+    }
+}

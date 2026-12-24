@@ -1,0 +1,256 @@
+namespace store
+
+/// One change to a set of messages.
+pub enum Change {
+    Seen { on: bool }
+    Flagged { on: bool }
+    Move { folder: i64 }
+    /// Move to the archive of the account the message belongs to.
+    Archive
+    /// Put a label on, or take it off. A new label is made when it is needed.
+    Label { name: str, on: bool }
+}
+
+/// Everything about a message that can be changed. It is kept as text before and after each change.
+@derive(Eq)
+struct State { seen: bool, flagged: bool, folders: Vec<i64>, labels: Vec<i64> }
+
+priv fn list_text(ids: Vec<i64>) -> str {
+    let out: str = ""
+    for id in ids {
+        if out.len() > 0 { out.push(",") }
+        out.push("$id")
+    }
+    out
+}
+
+priv fn bit(b: bool) -> i64 { if b { 1 } else { 0 } }
+
+fn State.text(s: State) -> str {
+    "${bit(s.seen)};${bit(s.flagged)};${list_text(s.folders)};${list_text(s.labels)}"
+}
+
+priv fn parse_list(s: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for p in s.split(",") {
+        let n: Option<i64> = try std.text.parse_i64(p)
+        if n is .Some(k) { out.push(k) }
+    }
+    out
+}
+
+priv fn parse_state(s: str) -> State fails { Error } {
+    let p: Vec<str> = [x.clone() for x in s.split(";")]
+    if p.len() != 4 { fail .Database { why: "a saved change cannot be read" } }
+    State { seen: p[0] == "1", flagged: p[1] == "1", folders: parse_list(p[2]), labels: parse_list(p[3]) }
+}
+
+priv fn state_of(mut s: Store, id: i64) -> State needs { std.sys.Fs } fails { Error } {
+    let row: Row = s.message(id)?
+    State {
+        seen: row.seen,
+        flagged: row.flagged,
+        folders: ints(mut s, "SELECT folder FROM placed WHERE message = ? ORDER BY folder", [num(id)])?,
+        labels: ints(mut s, "SELECT label FROM labelled WHERE message = ? ORDER BY label", [num(id)])?,
+    }
+}
+
+priv fn state_text(mut s: Store, id: i64) -> str needs { std.sys.Fs } fails { Error } { state_of(mut s, id)?.text() }
+
+priv fn set_state(mut s: Store, id: i64, old: State, new: State) needs { std.sys.Fs } fails { Error } {
+    if old.seen != new.seen || old.flagged != new.flagged {
+        let _ = run(mut s, "UPDATE messages SET seen = ?, flagged = ? WHERE id = ?", [flag(new.seen), flag(new.flagged), num(id)])?
+    }
+    let _ = run(mut s, "DELETE FROM placed WHERE message = ?", [num(id)])?
+    for f in old.folders {
+        count_change(mut s, f, -1, if old.seen { 0 } else { -1 })?
+    }
+    for f in new.folders { place(mut s, f, id, new.seen)? }
+    for l in old.labels {
+        if !new.labels.contains(l) { let _ = each(mut s, "DELETE FROM labelled WHERE id = ?", "SELECT id FROM labelled WHERE label = ? AND message = ?", [num(l), num(id)])? }
+    }
+    for l in new.labels {
+        if !old.labels.contains(l) { let _ = run(mut s, "INSERT INTO labelled(label, message) VALUES(?, ?)", [num(l), num(id)])? }
+    }
+    note_move(mut s, id, old.folders, new.folders)?
+}
+
+/// Changes messages, all or none of them. The change is queued for the server in the same
+/// transaction. Gives the number to undo it with, or `.None` when nothing was different.
+pub fn Store.change(mut s: Store, ids: Vec<i64>, what: Change, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try change_all(mut s, ids, what, actor, action, now)
+    finish(mut s, r)?
+}
+
+priv fn change_all(mut s: Store, ids: Vec<i64>, what: Change, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let undo: Option<i64> = .None
+    let done: Set<i64> = Set.new()
+    for id in ids {
+        if !done.insert(id) { continue }
+        let row: Row = s.message(id)?
+        let old: State = state_of(mut s, id)?
+        let new: State = changed(mut s, row, old, what)?
+        if new == old { continue }
+        let number: i64 = 0
+        if undo is .Some(n) { number = n } else {
+            let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
+            number = s.db.last_insert_rowid()
+            undo = .Some(number)
+        }
+        set_state(mut s, id, old, new)?
+        let _ = run(mut s, "INSERT INTO undo_items(undo, message, before, after) VALUES(?, ?, ?, ?)", [num(number), num(id), txt(old.text()), txt(new.text())])?
+        queue(mut s, row.account, id, number, old, new)?
+    }
+    undo
+}
+
+/// Every change that the server is to be told about comes through here, so a read-only account has none.
+priv fn queue(mut s: Store, account: i64, id: i64, undo: i64, was: State, wanted: State) needs { std.sys.Fs } fails { Error } {
+    if s.server(account)? is .Some(v) && v.read_only { fail .Invalid { why: "this account is read-only" } }
+    let _ = run(mut s, "INSERT INTO changes(account, message, undo, wanted, state, was) VALUES(?, ?, ?, ?, 'waiting', ?)", [num(account), num(id), num(undo), txt(wanted.text()), txt(was.text())])?
+}
+
+priv fn changed(mut s: Store, row: Row, old: State, what: Change) -> State needs { std.sys.Fs } fails { Error } {
+    let new: State = old.clone()
+    match what {
+        .Seen { on } => { new.seen = on }
+        .Flagged { on } => { new.flagged = on }
+        .Move { folder } => {
+            let own: Vec<i64> = ints(mut s, "SELECT account FROM folders WHERE id = ?", [num(folder)])?
+            if own.len() == 0 { fail .NotFound { what: "folder $folder" } }
+            if own[0] != row.account { fail .Invalid { why: "a message can only move to a folder in its own account" } }
+            new.folders = [folder]
+        }
+        .Archive => {
+            let to: Vec<i64> = ints(mut s, "SELECT id FROM folders WHERE account = ? AND role = 'archive'", [num(row.account)])?
+            if to.len() == 0 { fail .NotFound { what: "the archive" } }
+            new.folders = [to[0]]
+        }
+        .Label { name, on } => {
+            let label: i64 = label_id(mut s, row.account, name)?
+            new.labels = [l for l in old.labels if l != label]
+            if on {
+                new.labels.push(label)
+                new.labels.sort()
+            }
+        }
+    }
+    new
+}
+
+priv fn label_id(mut s: Store, account: i64, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    if name.trim().len() == 0 { fail .Invalid { why: "a label needs a name" } }
+    let have: Vec<i64> = ints(mut s, "SELECT id FROM labels WHERE account = ? AND name = ?", [num(account), txt(name)])?
+    if have.len() > 0 { return have[0] }
+    let _ = run(mut s, "INSERT INTO labels(account, name) VALUES(?, ?)", [num(account), txt(name)])?
+    s.db.last_insert_rowid()
+}
+
+pub fn Store.labels(mut s: Store, id: i64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for l in ints(mut s, "SELECT label FROM labelled WHERE message = ? ORDER BY label", [num(id)])? {
+        out.push(text(rows(mut s, "SELECT name FROM labels WHERE id = ?", [num(l)])?, 0, 0))
+    }
+    out
+}
+
+/// The folders a message is in.
+pub fn Store.folders_of(mut s: Store, id: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT folder FROM placed WHERE message = ? ORDER BY folder", [num(id)])?
+}
+
+pub struct Undoable { pub id: i64, pub actor: str, pub action: str, pub accounts: Vec<i64> }
+
+/// The change with this number, or the actor's newest one, if it has not been undone.
+pub fn Store.undoable(mut s: Store, id: Option<i64>, actor: str) -> Undoable needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = if id is .Some(n) {
+        rows(mut s, "SELECT id, actor, action FROM undos WHERE id = ? AND done = 0", [num(n)])?
+    } else {
+        rows(mut s, "SELECT id, actor, action FROM undos WHERE actor = ? AND done = 0 ORDER BY id DESC LIMIT 1", [txt(actor)])?
+    }
+    if r.len() == 0 { fail .NotFound { what: "a change to undo" } }
+    let accounts: Vec<i64> = ints(mut s, "SELECT DISTINCT account FROM changes WHERE undo = ?", [num(int(r, 0, 0))])?
+    if accounts.len() == 0 { accounts = draft_accounts(mut s, int(r, 0, 0))? }
+    Undoable { id: int(r, 0, 0), actor: text(r, 0, 1), action: text(r, 0, 2), accounts }
+}
+
+/// Puts the messages, or the draft, back as they were. Refuses when any of them has been changed since.
+pub fn Store.undo(mut s: Store, id: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Vec<i64>, Error> = try undo_all(mut s, id)
+    finish(mut s, r)?
+}
+
+priv fn undo_all(mut s: Store, id: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    if each(mut s, "UPDATE undos SET done = 1 WHERE id = ?", "SELECT id FROM undos WHERE id = ? AND done = 0", [num(id)])? == 0 { fail .NotFound { what: "a change to undo" } }
+    take_back(mut s, id)?
+    undo_draft(mut s, id)?
+    let r: bsqlite.RowSet = rows(mut s, "SELECT message, before, after FROM undo_items WHERE undo = ?", [num(id)])?
+    let out: Vec<i64> = []
+    for i in 0..r.len() {
+        let message: i64 = int(r, i, 0)
+        let now: State = state_of(mut s, message)?
+        if now.text() != text(r, i, 2) { fail .Changed }
+        let back: State = parse_state(text(r, i, 1))?
+        for f in back.folders { if ints(mut s, "SELECT id FROM folders WHERE id = ?", [num(f)])?.len() == 0 { fail .Invalid { why: "the folder that the message was in is gone" } } }
+        set_state(mut s, message, now, back)?
+        // A change the server has not seen is taken out of the queue. Otherwise it gets a new one.
+        if each(mut s, "UPDATE changes SET state = 'cancelled' WHERE id = ?", "SELECT id FROM changes WHERE undo = ? AND message = ? AND state = 'waiting'", [num(id), num(message)])? == 0 {
+            queue(mut s, s.message(message)?.account, message, id, now, back)?
+        } else if underneath(mut s, s.message(message)?.account, message)? is .Some(server) && server != back {
+            // Someone made the same change on the server meanwhile, and there it must be undone too.
+            queue(mut s, s.message(message)?.account, message, id, server, back)?
+        }
+        out.push(message)
+    }
+    out
+}
+
+/// A change the server has not been told about.
+pub struct Waiting {
+    pub id: i64
+    pub account: i64
+    pub message: i64
+    pub seen: bool
+    pub flagged: bool
+    pub folders: Vec<i64>
+    pub labels: Vec<i64>
+}
+
+/// The queue for the server, oldest first. Each entry says how the message should end up, so
+/// sending one twice does no harm.
+pub fn Store.waiting(mut s: Store, limit: u64) -> Vec<Waiting> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, message, wanted FROM changes WHERE state = 'waiting' ORDER BY id LIMIT ?", [num(limit.to_i64())])?
+    let out: Vec<Waiting> = []
+    for i in 0..r.len() {
+        let w: State = parse_state(text(r, i, 3))?
+        out.push(Waiting { id: int(r, i, 0), account: int(r, i, 1), message: int(r, i, 2), seen: w.seen, flagged: w.flagged, folders: w.folders.clone(), labels: w.labels.clone() })
+    }
+    out
+}
+
+/// Notes that the server has a change.
+pub fn Store.sent(mut s: Store, change: i64) needs { std.sys.Fs } fails { Error } {
+    if each(mut s, "UPDATE changes SET state = 'sent' WHERE id = ?", "SELECT id FROM changes WHERE id = ? AND state = 'waiting'", [num(change)])? == 0 { fail .NotFound { what: "waiting change $change" } }
+}
+
+@derive(Eq)
+pub struct Entry { pub id: i64, pub at: i64, pub actor: str, pub action: str, pub account: i64, pub outcome: str }
+
+/// Writes that an action is about to run. It is on disk when this returns. The log holds no
+/// addresses, subjects or text. `account` is 0 when the action is about more than one.
+pub fn Store.log(mut s: Store, actor: str, action: str, account: i64, outcome: str, now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "INSERT INTO audit(at, actor, action, account, outcome) VALUES(?, ?, ?, ?, ?)", [num(now), txt(actor), txt(action), num(account), txt(outcome)])?
+    s.db.last_insert_rowid()
+}
+
+pub fn Store.log_outcome(mut s: Store, id: i64, outcome: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE audit SET outcome = ? WHERE id = ?", [txt(outcome), num(id)])?
+}
+
+/// The newest entries of the audit log, newest first.
+pub fn Store.audit(mut s: Store, limit: u64) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, at, actor, action, account, outcome FROM audit ORDER BY id DESC LIMIT ?", [num(limit.to_i64())])?
+    [Entry { id: int(r, i, 0), at: int(r, i, 1), actor: text(r, i, 2), action: text(r, i, 3), account: int(r, i, 4), outcome: text(r, i, 5) } for i in 0..r.len()]
+}

@@ -1,0 +1,526 @@
+namespace safe
+
+// Reads CSS into tokens, as the standard says, and writes rules again from what `values.blood` accepted.
+// Escapes and comments are gone before anything is compared with a list, so they cannot hide a word.
+
+@derive(Copy, Eq)
+priv enum CssKind { Ident, Function, At, Hash, Text, Number, Sign, Bad, End }
+
+/// `text` is the word, or the number in its shortest form. `sign` is the character of a `Sign`.
+priv struct CssToken { kind: CssKind, text: str, unit: str = "", sign: u8 = 0, spaced: bool = false }
+
+priv fn is_name(b: u8) -> bool { is_letter(b) || is_digit(b) || b == '-' || b == '_' || b >= 128 }
+
+priv fn is_escape(b: [u8], at: u64) -> bool { at + 1 < b.len() && b[at] == '\\' && b[at + 1] != '\n' }
+
+priv fn starts_name(b: [u8], at: u64) -> bool {
+    if at >= b.len() { return false }
+    let i: u64 = if b[at] == '-' { at + 1 } else { at }
+    if i >= b.len() { return false }
+    is_letter(b[i]) || b[i] == '_' || b[i] >= 128 || is_escape(b, i) || (b[i] == '-' && i > at)
+}
+
+/// Reads an escape and moves `at` past it.
+priv fn css_escape(b: [u8], mut at: u64, mut out: std.bytes.Bytes) {
+    at += 1
+    let v: u32 = 0
+    let from: u64 = at
+    while at < b.len() && at < from + 6 && std.enc.hex_nibble(b[at]) is .Some(d) {
+        v = v * 16 + d.to_u32()
+        at += 1
+    }
+    if at == from {
+        out.push_byte(b[at])
+        at += 1
+        return
+    }
+    if at < b.len() && is_space(b[at]) { at += 1 }
+    if v == 0 || v > 0x10FFFF || (v >= 0xD800 && v < 0xE000) { v = 0xFFFD }
+    out.push_str(std.text.from_scalar(v))
+}
+
+priv fn css_name(b: [u8], mut at: u64) -> str {
+    let from: u64 = at
+    while at < b.len() && is_name(b[at]) { at += 1 }
+    if !is_escape(b, at) { return std.text.from_utf8_lossy(b[from..at]) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(b[from..at])
+    while at < b.len() {
+        if is_name(b[at]) {
+            out.push_byte(b[at])
+            at += 1
+        } else if is_escape(b, at) {
+            css_escape(b, mut at, mut out)
+        } else {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads the next token and moves `at` past it. Every call moves forward.
+priv fn css_token(b: [u8], mut at: u64) -> CssToken {
+    let n: u64 = b.len()
+    let spaced: bool = false
+    loop {
+        while at < n && is_space(b[at]) {
+            at += 1
+            spaced = true
+        }
+        if at + 1 < n && b[at] == '/' && b[at + 1] == '*' {
+            at = std.num.min(b.find(at + 2, n, b"*/") + 2, n)
+        } else {
+            break
+        }
+    }
+    if at >= n { return CssToken { kind: .End, text: "", spaced } }
+    let c: u8 = b[at]
+    if c == '"' || c == '\'' { return css_string(b, mut at, spaced) }
+    if starts_number(b, at) { return css_number(b, mut at, spaced) }
+    if c == '#' && at + 1 < n && (is_name(b[at + 1]) || is_escape(b, at + 1)) {
+        at += 1
+        return CssToken { kind: .Hash, text: css_name(b, mut at), spaced }
+    }
+    if c == '@' && starts_name(b, at + 1) {
+        at += 1
+        return CssToken { kind: .At, text: lower(css_name(b, mut at)), spaced }
+    }
+    if starts_name(b, at) {
+        let name: str = css_name(b, mut at)
+        if at >= n || b[at] != '(' { return CssToken { kind: .Ident, text: name, spaced } }
+        at += 1
+        let small: str = lower(name)
+        if small == "url" {
+            let i: u64 = at
+            while i < n && is_space(b[i]) { i += 1 }
+            if i >= n || (b[i] != '"' && b[i] != '\'') {
+                // An address without quotes goes on to the next ")", whatever is in it.
+                while i < n && b[i] != ')' { i += if b[i] == '\\' { 2 } else { 1 } }
+                at = std.num.min(i + 1, n)
+                return CssToken { kind: .Bad, text: "url", spaced }
+            }
+        }
+        return CssToken { kind: .Function, text: small, spaced }
+    }
+    at += 1
+    CssToken { kind: .Sign, text: "", sign: c, spaced }
+}
+
+priv fn css_string(b: [u8], mut at: u64, spaced: bool) -> CssToken {
+    let quote: u8 = b[at]
+    at += 1
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while at < b.len() && b[at] != quote {
+        // A line break ends a string that was not closed.
+        if b[at] == '\n' { return CssToken { kind: .Bad, text: "string", spaced } }
+        if b[at] == '\\' {
+            if is_escape(b, at) { css_escape(b, mut at, mut out) } else { at += 2 }
+        } else {
+            out.push_byte(b[at])
+            at += 1
+        }
+    }
+    at = std.num.min(at + 1, b.len())
+    CssToken { kind: .Text, text: std.text.from_utf8_lossy(out.view_of()), spaced }
+}
+
+priv fn starts_number(b: [u8], at: u64) -> bool {
+    let i: u64 = at
+    if i < b.len() && (b[i] == '+' || b[i] == '-') { i += 1 }
+    if i < b.len() && b[i] == '.' { i += 1 }
+    i < b.len() && is_digit(b[i])
+}
+
+/// A number in its shortest form, with at most four digits after the point. One above 99999, or with an
+/// exponent, is bad.
+priv fn css_number(b: [u8], mut at: u64, spaced: bool) -> CssToken {
+    let n: u64 = b.len()
+    let minus: bool = b[at] == '-'
+    if b[at] == '-' || b[at] == '+' { at += 1 }
+    let whole: u64 = 0
+    while at < n && is_digit(b[at]) {
+        whole = std.num.min(whole * 10 + (b[at] - '0').to_u64(), 100_000)
+        at += 1
+    }
+    let part: str = ""
+    if at + 1 < n && b[at] == '.' && is_digit(b[at + 1]) {
+        at += 1
+        let from: u64 = at
+        while at < n && is_digit(b[at]) { at += 1 }
+        let to: u64 = std.num.min(at, from + 4)
+        while to > from && b[to - 1] == '0' { to -= 1 }
+        part = std.text.from_utf8_lossy(b[from..to])
+    }
+    let bad: bool = whole >= 100_000
+    if at + 1 < n && (b[at] == 'e' || b[at] == 'E') && (is_digit(b[at + 1]) || (at + 2 < n && (b[at + 1] == '-' || b[at + 1] == '+') && is_digit(b[at + 2]))) {
+        bad = true
+    }
+    let unit: str = ""
+    if at < n && b[at] == '%' {
+        at += 1
+        unit = "%"
+    } else if starts_name(b, at) {
+        unit = lower(css_name(b, mut at))
+    }
+    let text: str = if minus && (whole > 0 || part.len() > 0) { "-$whole" } else { "$whole" }
+    if part.len() > 0 { text.push(".$part") }
+    CssToken { kind: if bad { .Bad } else { .Number }, text, unit, spaced }
+}
+
+priv fn is_sign(t: CssToken, c: u8) -> bool { t.kind == .Sign && t.sign == c }
+
+/// Skips to the end of the block that was just opened.
+priv fn skip_block(b: [u8], mut at: u64) {
+    let depth: u64 = 1
+    while depth > 0 {
+        let t: CssToken = css_token(b, mut at)
+        if t.kind == .End { return }
+        if is_sign(t, '{') { depth += 1 }
+        if is_sign(t, '}') { depth -= 1 }
+    }
+}
+
+/// One accepted declaration, ready to be written.
+priv struct Decl { name: str, value: str, important: bool = false }
+
+priv const MAX_VALUE: u64 = 60
+
+/// Reads declarations. In a rule they end at "}", which is read too.
+priv fn read_decls(b: [u8], mut at: u64, in_rule: bool) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    loop {
+        let t: CssToken = css_token(b, mut at)
+        if t.kind == .End || (in_rule && is_sign(t, '}')) { return out }
+        if is_sign(t, ';') { continue }
+        if is_sign(t, '{') { skip_block(b, mut at) }
+        let good: bool = t.kind == .Ident
+        let name: str = lower(t.text)
+        if good {
+            good = is_sign(css_peek(b, at), ':')
+            if good { let _ = css_token(b, mut at) }
+        }
+        let value: Vec<CssToken> = []
+        let depth: u64 = 0
+        loop {
+            let before: u64 = at
+            let v: CssToken = css_token(b, mut at)
+            if v.kind == .End || (depth == 0 && is_sign(v, ';')) { break }
+            if in_rule && depth == 0 && is_sign(v, '}') {
+                at = before
+                break
+            }
+            if v.kind == .Function || is_sign(v, '(') || is_sign(v, '[') { depth += 1 }
+            if (is_sign(v, ')') || is_sign(v, ']')) && depth > 0 { depth -= 1 }
+            if v.kind == .Bad && v.text != "url" { good = false }
+            if is_sign(v, '{') {
+                good = false
+                skip_block(b, mut at)
+                break
+            }
+            if value.len() >= MAX_VALUE { good = false } else { value.push(v) }
+        }
+        if !good || out.len() >= MAX_DECLARATIONS { continue }
+        let n: u64 = value.len()
+        let important: bool = n >= 2 && is_sign(value[n - 2], '!') && value[n - 1].kind == .Ident && lower(value[n - 1].text) == "important"
+        if important { value.truncate(n - 2) }
+        if value_of(name, value) is .Some(v) { out.push(Decl { name: v.0.clone(), value: v.1.clone(), important }) }
+    }
+}
+
+priv fn css_peek(b: [u8], at: u64) -> CssToken {
+    let i: u64 = at
+    css_token(b, mut i)
+}
+
+priv fn style_decls(style: str) -> Vec<Decl> {
+    let at: u64 = 0
+    read_decls(style, mut at, false)
+}
+
+priv fn write_decls(decls: Vec<Decl>) -> str {
+    let out: str = ""
+    for d in decls {
+        if out.len() > 0 { out.push(";") }
+        out.push("${d.name}:${d.value}")
+        if d.important { out.push("!important") }
+    }
+    out
+}
+
+/// Does it set a colour for text or for what is behind it?
+priv fn sets_colour(decls: Vec<Decl>) -> bool {
+    decls.view_of().any({ d => (d.name == "color" || d.name == "background-color") && !listed("inherit initial transparent currentcolor", d.value) })
+}
+
+/// The class of the element around the message. Everything in a style sheet is limited to what is in it.
+priv const ROOT: str = "safe-mail"
+
+/// A declaration that could let the message out of the element around it. That one has `overflow:auto`, which
+/// works only when it is a block.
+priv fn frees_root(name: str) -> bool { name == "overflow" || name == "display" }
+
+/// Classes and ids get a name of their own, so that no rule of the page around the message is about them.
+/// Nothing when it is not a plain name.
+priv fn own_name(name: str) -> str {
+    let plain: str = if name.starts_with("x-") { name[2..].clone() } else { name.clone() }
+    let b: [u8] = plain
+    if b.len() == 0 || b.len() > 60 { return "" }
+    for i in 0..b.len() { if !is_name(b[i]) || b[i] >= 128 { return "" } }
+    "x-$plain"
+}
+
+priv struct Sheet {
+    out: std.text.Builder
+    selectors: u64
+    coloured: bool
+}
+
+/// Blocks of `@media` inside each other.
+priv const MAX_MEDIA: u64 = 3
+
+/// Reads one `style` element. `media` is its attribute.
+priv fn read_sheet(mut s: Sheet, css: str, media: str) {
+    let b: [u8] = css
+    let open: Vec<str> = []
+    let outer: u64 = 0
+    if media.trim().len() > 0 {
+        let at: u64 = 0
+        let words: Vec<CssToken> = []
+        while words.len() <= MAX_VALUE {
+            let t: CssToken = css_token(media, mut at)
+            if t.kind == .End { break }
+            words.push(t)
+        }
+        let .Some(q) = media_query(words, 0) else { return }
+        if q.len() > 0 {
+            open.push(q)
+            outer = 1
+        }
+    }
+    // An "@media" is written when the first rule in it is.
+    let written: u64 = 0
+    let at: u64 = 0
+    loop {
+        let words: Vec<CssToken> = []
+        let end: u8 = 0
+        let long: bool = false
+        let depth: u64 = 0
+        loop {
+            let t: CssToken = css_token(b, mut at)
+            if t.kind == .End { break }
+            if words.len() == 0 && (is_sign(t, ';') || is_comment_mark(b, mut at, t)) { continue }
+            if is_sign(t, '{') || (depth == 0 && is_sign(t, ';') && words.len() > 0 && words[0].kind == .At) || (is_sign(t, '}') && words.len() == 0) {
+                end = t.sign
+                break
+            }
+            if t.kind == .Function || is_sign(t, '(') { depth += 1 }
+            if is_sign(t, ')') && depth > 0 { depth -= 1 }
+            if words.len() < 1000 { words.push(t) } else { long = true }
+        }
+        if end == 0 { break }
+        if end == ';' { continue }
+        if end == '}' {
+            if open.len() > outer {
+                open.truncate(open.len() - 1)
+                if written > open.len() {
+                    s.out.push_str("}\n")
+                    written = open.len()
+                }
+            }
+            continue
+        }
+        if words.len() > 0 && words[0].kind == .At {
+            let q: Option<str> = .None
+            if words[0].text == "media" && !long && open.len() < MAX_MEDIA {
+                q = media_query(words, 1)
+            }
+            if q is .Some(v) { open.push(if v.len() > 0 { v.clone() } else { "all" }) } else { skip_block(b, mut at) }
+            continue
+        }
+        let decls: Vec<Decl> = read_decls(b, mut at, true)
+        if long || decls.len() == 0 { continue }
+        let inner: str = ""
+        let root: str = ""
+        for sel in selectors(words) {
+            if s.selectors >= MAX_SELECTORS { break }
+            s.selectors += 1
+            if sel.root {
+                if root.len() > 0 { root.push(",") }
+                root.push(sel.text)
+            } else {
+                if inner.len() > 0 { inner.push(",") }
+                inner.push(sel.text)
+            }
+        }
+        let kept: Vec<Decl> = []
+        for d in decls { if !frees_root(d.name) { kept.push(d.clone()) } }
+        if root.len() == 0 && inner.len() == 0 { continue }
+        if inner.len() == 0 && kept.len() == 0 { continue }
+        while written < open.len() {
+            s.out.push_str("@media ${open[written]}{\n")
+            written += 1
+        }
+        if sets_colour(decls) { s.coloured = true }
+        if inner.len() > 0 { s.out.push_str("$inner{${write_decls(decls)}}\n") }
+        if root.len() > 0 && kept.len() > 0 { s.out.push_str("$root{${write_decls(kept)}}\n") }
+    }
+    while written > 0 {
+        s.out.push_str("}\n")
+        written -= 1
+    }
+}
+
+/// `<!--` and `-->` mean nothing in a style sheet.
+priv fn is_comment_mark(b: [u8], mut at: u64, t: CssToken) -> bool {
+    if is_sign(t, '<') && b[at..].starts_with(b"!--") {
+        at += 3
+        return true
+    }
+    if t.kind == .Ident && t.text == "--" && at < b.len() && b[at] == '>' {
+        at += 1
+        return true
+    }
+    false
+}
+
+/// The queries of an `@media` that we know, in one plain form, or nothing when none of them can match. An empty
+/// answer means "always". The query begins at `start`.
+priv fn media_query(words: Vec<CssToken>, start: u64) -> Option<str> {
+    if words.len() == start { return .Some("") }
+    let out: str = ""
+    let from: u64 = start
+    for i in start..words.len() + 1 {
+        if i < words.len() && !is_sign(words[i], ',') { continue }
+        if one_query(words, from, i) is .Some(q) {
+            if out.len() > 0 { out.push(",") }
+            out.push(q)
+        }
+        from = i + 1
+    }
+    if out.len() == 0 { return .None }
+    .Some(out)
+}
+
+priv fn one_query(w: Vec<CssToken>, from: u64, to: u64) -> Option<str> {
+    let i: u64 = from
+    if i < to && is_word(w[i], "only") { i += 1 }
+    if i >= to { return .None }
+    let out: str = ""
+    if is_word(w[i], "screen") || is_word(w[i], "all") {
+        out = lower(w[i].text)
+        i += 1
+        if i == to { return .Some(out) }
+        if !is_word(w[i], "and") { return .None }
+        i += 1
+    }
+    loop {
+        if i + 5 > to || !is_sign(w[i], '(') || w[i + 1].kind != .Ident || !is_sign(w[i + 2], ':') || !is_sign(w[i + 4], ')') { return .None }
+        let what: str = lower(w[i + 1].text)
+        if !listed("max-width min-width max-device-width min-device-width", what) { return .None }
+        let .Some(size) = length(w[i + 3], false) else { return .None }
+        if out.len() > 0 { out.push(" and ") }
+        out.push("($what:$size)")
+        i += 5
+        if i == to { return .Some(out) }
+        if !is_word(w[i], "and") { return .None }
+        i += 1
+    }
+}
+
+priv fn is_word(t: CssToken, word: str) -> bool { t.kind == .Ident && lower(t.text) == word }
+
+/// A selector that is limited to the message. `root` when it is about the element around it.
+priv struct Selector { text: str, root: bool }
+
+priv const PSEUDO: str = "link visited hover active first-child last-child"
+priv const MAX_COMPOUNDS: u64 = 12
+
+/// The selectors in a list that we can write. The others are left out one by one.
+priv fn selectors(w: Vec<CssToken>) -> Vec<Selector> {
+    let out: Vec<Selector> = []
+    let from: u64 = 0
+    for i in 0..w.len() + 1 {
+        if i < w.len() && !is_sign(w[i], ',') { continue }
+        if one_selector(w, from, i) is .Some(s) { out.push(s.clone()) }
+        from = i + 1
+    }
+    out
+}
+
+priv fn one_selector(w: Vec<CssToken>, from: u64, to: u64) -> Option<Selector> {
+    if from >= to { return .None }
+    // Is the part being read the element around the message? `body`, `html` and `:root` mean that one.
+    let root: bool = false
+    let part: str = ""
+    let done: str = ""
+    let done_root: bool = false
+    let parts: u64 = 0
+    let link: u8 = 0
+    let i: u64 = from
+    loop {
+        // One part: a name, classes, an id and states, with nothing between them.
+        let first: u64 = i
+        while i < to && (i == first || !w[i].spaced) {
+            let t: view CssToken = w[i]
+            if t.kind == .Ident && i == first {
+                let name: str = lower(t.text)
+                if name == "body" || name == "html" { root = true }
+                    else if shape_of(name) is .Some(_) { part.push(name) }
+                    else { return .None }
+            } else if is_sign(t, '*') && i == first {
+                part.push("*")
+            } else if t.kind == .Hash {
+                let name: str = own_name(t.text)
+                if name.len() == 0 { return .None }
+                part.push("#$name")
+            } else if is_sign(t, '.') && i + 1 < to && w[i + 1].kind == .Ident && !w[i + 1].spaced {
+                i += 1
+                if i == first + 1 && parts == 0 && w[i].text == ROOT {
+                    root = true
+                } else {
+                    let name: str = own_name(w[i].text)
+                    if name.len() == 0 { return .None }
+                    part.push(".$name")
+                }
+            } else if is_sign(t, ':') && i + 1 < to && w[i + 1].kind == .Ident && !w[i + 1].spaced {
+                i += 1
+                let name: str = lower(w[i].text)
+                if name == "root" && i == first + 1 { root = true }
+                    else if listed(PSEUDO, name) { part.push(":$name") }
+                    else { return .None }
+            } else {
+                break
+            }
+            i += 1
+        }
+        if i == first { return .None }
+        parts += 1
+        if parts > MAX_COMPOUNDS { return .None }
+        if parts == 1 {
+            done = part.clone()
+            done_root = root
+        } else if root {
+            // `html body` is one element here. Any other element around `body` is not in the message.
+            if !done_root || (link != ' ' && link != '>') || done.contains(" ") || done.contains(">") { return .None }
+            done = part.clone()
+        } else {
+            // Nothing beside the element around the message is ours.
+            if done_root && !done.contains(" ") && !done.contains(">") && link != ' ' && link != '>' { return .None }
+            done.push(std.text.from_scalar(link.to_u32()))
+            done.push(part)
+        }
+        if i == to { break }
+        link = ' '
+        if is_sign(w[i], '>') || is_sign(w[i], '+') || is_sign(w[i], '~') {
+            link = w[i].sign
+            i += 1
+        } else if !w[i].spaced {
+            return .None
+        }
+        root = false
+        part = ""
+    }
+    if !done_root { return .Some(Selector { text: ".$ROOT $done", root: false }) }
+    let alone: bool = !done.contains(" ") && !done.contains(">")
+    .Some(Selector { text: ".$ROOT$done", root: alone })
+}

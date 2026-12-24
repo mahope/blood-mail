@@ -1,0 +1,728 @@
+namespace sync
+
+// The jobs on an IMAP server. A folder is always opened to be read, and to be changed only while changes are sent. What the
+// store is told is what was true when the folder was opened, so what happens after that comes with the next news.
+
+/// What is remembered about an account between its jobs. All of it can be forgotten: then every folder is read again.
+struct Book {
+    read_only: bool
+    folders: Vec<imap.Folder>
+    /// The keys of the folders that can be opened, in the order they are read.
+    order: Vec<str>
+    /// Folders to read before the news is complete.
+    due: Vec<str>
+    /// All of them are, because something can have happened without us hearing it.
+    sweep: bool
+    sweep_at: u64
+    sweep_ns: u64
+    /// The state that was given last, and what it says.
+    said: str
+    marks: Vec<Mark>
+    /// The folders on the server are not the ones we know.
+    stale: bool
+    /// It said that it can listen, and then it did not want to.
+    deaf: bool
+    /// When listening began, when to try again after it was cut off, and how many times in a row that was soon.
+    opened: u64
+    again: u64
+    drops: u64
+    /// The UIDVALIDITY of each folder when its news was last read, and how many times in a row it was another one.
+    seen: Map<str, (u64, u64)>
+}
+
+priv fn new_book(sweep_ms: u64) -> Book {
+    Book { read_only: true, folders: [], order: [], due: [], sweep: true, sweep_at: 0, sweep_ns: sweep_ms * 1_000_000, said: "", marks: [], stale: false, deaf: false, opened: 0, again: 0, drops: 0, seen: Map.new() }
+}
+
+fn Book.know(mut b: Book, list: Vec<imap.Folder>) {
+    b.folders = list.clone()
+    b.order = in_order(list)
+    b.stale = false
+}
+
+fn Book.folder(b: Book, key: str) -> Option<imap.Folder> {
+    for f in usable(b.folders) { if key_of(f.name.text) == key { return .Some(f.clone()) } }
+    .None
+}
+
+fn Book.read_soon(mut b: Book, key: str) { if !b.due.contains(key) { b.due.push(key.clone()) } }
+
+/// A folder can get new numbers once in a while. When it does every time, nothing that is saved about it is worth anything.
+priv const MOST_RENUMBERED: u64 = 5
+
+fn Book.saw(mut b: Book, key: str, validity: u64) fails { jmap.Error } {
+    let (last, times): (u64, u64) = b.seen.get_cloned(key) ?? (validity, 0)
+    let now: u64 = if last == validity { 0 } else { times + 1 }
+    let _ = b.seen.insert(key.clone(), (validity, now))
+    if now > MOST_RENUMBERED { fail .Bad { why: "it gives the messages in a folder new numbers every time" } }
+}
+
+priv fn work_mail(mut w: Wire, mut b: Book, job: Job) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    match job {
+        .Folders => {
+            b.know(w.folders()?)
+            .Folders { list: shown(b.folders) }
+        }
+        .Start => start(mut w, mut b)?,
+        .News { since, all, .. } => .News { news: read_news(mut w, mut b, since, all)? },
+        .List { after, limit } => .Listed { page: read_list(mut w, mut b, after, limit)? },
+        .Identify { list } => .Identified { list: identify(mut w, mut b, list)? },
+        .Fetch { list, patient } => .Fetched { list: read_mail(mut w, mut b, if patient { list.clone() } else { [list[0].clone()] }, patient)?, wait: .None },
+        .MakeFolder { folder, name, .. } => .MadeFolder { folder, remote: make_folder(mut w, mut b, name)? },
+        .Send { state, list } => carry_out(mut w, mut b, state, list)?,
+        .Errand { .. } => fail .Method { kind: .Other },
+        _ => .Woken,
+    }
+}
+
+// ---- news
+
+/// Folders in one page of news, and messages after which a page ends.
+priv const FOLDERS_EACH: u64 = 20
+priv const ENOUGH: u64 = 20_000
+/// When more than this are said to be gone, it is quicker to ask what is left.
+priv const MOST_GONE: u64 = 2000
+
+/// The mark of a folder that is open now.
+priv fn mark_from(key: str, o: imap.Opened, last: u64) -> Mark {
+    Mark { key: key.clone(), validity: o.validity ?? 0, next: o.uid_next ?? last + 1, modseq: o.modseq ?? 0, count: o.messages }
+}
+
+priv fn start(mut w: Wire, mut b: Book) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let marks: Vec<Mark> = []
+    for key in b.order.clone() {
+        let .Some(f) = b.folder(key) else { continue }
+        if w.enter(f, .None, false)? is .Open { o, .. } {
+            let last: u64 = 0
+            if o.uid_next is .None { for r in w.there()? { last = std.num.max(last, r.to) } }
+            marks.push(mark_from(key, o, last))
+        }
+    }
+    b.marks = marks
+    b.said = marks_text(b.marks)
+    b.due = []
+    b.sweep = false
+    b.sweep_at = std.sys.Clock.now() + b.sweep_ns
+    .Started { state: b.said.clone() }
+}
+
+priv fn read_news(mut w: Wire, mut b: Book, since: str, all: bool) -> store.News needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let marks: Vec<Mark> = marks_from(since) ?? fail .Method { kind: .CannotCalculate }
+    // When the store has another state than the one we gave, it did not save what we said.
+    if all || b.sweep || b.due.len() == 0 || since != b.said {
+        b.due = b.order.clone()
+        for m in marks { b.read_soon(m.key) }
+        b.sweep = false
+        b.sweep_at = std.sys.Clock.now() + b.sweep_ns
+    }
+    let n: store.News = store.News { state: "", more: false, created: [], updated: [], destroyed: [] }
+    let size: u64 = 0
+    for _ in 0..FOLDERS_EACH {
+        if b.due.len() == 0 || size > ENOUGH { break }
+        let key: str = b.due[0].clone()
+        let found: Option<imap.Folder> = b.folder(key)
+        let old: Option<Mark> = mark_of(marks, key)
+        let away: bool = found is .None
+        if found is .Some(f) {
+            match read_one_folder(mut w, mut b, f, key, old, mut n)? {
+                .Now { m } => set_mark(mut marks, m),
+                .Same => {}
+                .Away => {
+                    away = true
+                    b.stale = true
+                }
+            }
+        }
+        if away {
+            marks = [m.clone() for m in marks if m.key != key]
+            if old is .Some(_) { n.whole.push(store.Whole { prefix: "$key/", there: [], states: [] }) }
+        }
+        let _ = try b.due.remove(0)
+        size = n.created.len() + n.updated.len() + n.destroyed.len()
+        for x in n.whole { size += x.there.len() }
+    }
+    b.marks = marks
+    b.said = marks_text(b.marks)
+    n.state = b.said.clone()
+    n.more = b.due.len() > 0
+    n
+}
+
+enum Reading { Now { m: Mark }, Same, Away }
+
+/// Finds what is different in one folder since `old`, with the best way that the server has.
+priv fn read_one_folder(mut w: Wire, mut b: Book, f: imap.Folder, key: str, old: Option<Mark>, mut n: store.News) -> Reading needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let known: Option<imap.Known> = if old is .Some(m) && m.modseq > 0 { .Some(imap.Known { validity: m.validity, modseq: m.modseq }) } else { .None }
+    let opening: Opening = w.enter(f, known, false)?
+    match opening {
+        .Away => { return .Away }
+        .Closed => { return .Same }
+        .Open { o, events } => {
+            let validity: u64 = o.validity ?? 0
+            b.saw(key, validity)?
+            let spot: Spot = Spot { key: key.clone(), validity, uid: 0 }
+            let same: Option<Mark> = if old is .Some(m) && m.validity == validity { .Some(m.clone()) } else { .None }
+            let .Some(m) = same else {
+                // Everything in it is new, and nothing that was known about it is true.
+                let uids: Vec<u64> = numbers(w.there()?)
+                let there: Vec<str> = [Spot { key: key.clone(), validity, uid: u }.text() for u in uids]
+                for i in 0..there.len() { n.created.push(there[there.len() - 1 - i].clone()) }
+                // Also when the folder was not read before: a message that we moved to it has an id in it.
+                n.whole.push(store.Whole { prefix: "$key/", there, states: [] })
+                return .Now { m: mark_from(key, o, if uids.len() > 0 { uids[uids.len() - 1] } else { 0 }) }
+            }
+            let next: u64 = o.uid_next ?? 0
+            let odd: bool = events.view_of().any({ e => e is .Unread })
+            if m.modseq == 0 || (o.modseq ?? 0) < m.modseq || next < m.next || odd { return .Now { m: compare(mut w, spot, o, m, mut n)? } }
+            let said: Vec<imap.Event> = events.clone()
+            if !o.caught_up && m.next > 1 && (o.modseq != .Some(m.modseq)) { said = w.about([imap.Range { from: 1, to: m.next - 1 }], [.Flags], .Some(m.modseq))? }
+            if next > m.next { for e in w.about([imap.Range { from: m.next, to: imap.MAX_UID }], [.Flags], .None)? { said.push(e.clone()) } }
+            if said.view_of().any({ e => e is .Unread }) { return .Now { m: compare(mut w, spot, o, m, mut n)? } }
+            let flags: Map<u64, Vec<str>> = Map.new()
+            let left: Vec<imap.Range> = []
+            for e in said {
+                match e {
+                    .Mail { mail } => if mail.uid is .Some(u) && mail.flags is .Some(l) { let _ = flags.insert(u, l.clone()) },
+                    .Vanished { uids, .. } => { for r in uids { if r.from < m.next { left.push(imap.Range { from: r.from, to: std.num.min(r.to, m.next - 1) }) } } }
+                    _ => {}
+                }
+            }
+            let seen: Vec<u64> = [u for u in flags.keys()]
+            seen.sort()
+            seen.reverse()
+            let new: u64 = 0
+            let later: Vec<str> = []
+            for u in seen {
+                let at: Spot = Spot { key: key.clone(), validity, uid: u }
+                let s: Option<store.Seen> = seen_from(at, flags.get_cloned(u) ?? [])
+                if u >= m.next {
+                    if u < next { new += 1 }
+                    if s is .Some(_) {
+                        n.created.push(at.text())
+                        later.push(at.text())
+                    }
+                } else if s is .Some(x) { n.updated.push(x.clone()) } else { n.destroyed.push(at.text()) }
+            }
+            // A server that does not tell what is gone still tells how many there are.
+            let unsaid: bool = !o.caught_up && o.messages != m.count + new
+            if unsaid || imap.count(left) > MOST_GONE {
+                n.whole.push(store.Whole { prefix: "$key/", there: [Spot { key: key.clone(), validity, uid: u }.text() for u in numbers(w.there()?)], states: [] })
+            } else {
+                for u in numbers(left) { n.destroyed.push(Spot { key: key.clone(), validity, uid: u }.text()) }
+                // We can know a message that came after the last time: one that we moved here. It can be gone again by now.
+                if next > m.next { n.whole.push(store.Whole { prefix: "$key/$validity/", there: later, states: [], from: m.next }) }
+            }
+            .Now { m: mark_from(key, o, 0) }
+        }
+    }
+}
+
+/// Reads the marks of everything in the folder that is open.
+priv fn compare(mut w: Wire, at: Spot, o: imap.Opened, old: Mark, mut n: store.News) -> Mark needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let flags: Map<u64, Vec<str>> = Map.new()
+    if o.messages > 0 {
+        for e in w.about([imap.Range { from: 1, to: imap.MAX_UID }], [.Flags], .None)? {
+            match e {
+                .Mail { mail } => if mail.uid is .Some(u) && mail.flags is .Some(l) { let _ = flags.insert(u, l.clone()) },
+                // Then we do not know everything that is there.
+                .Unread => fail .Bad { why: "its list of messages cannot be read" },
+                _ => {}
+            }
+        }
+    }
+    let uids: Vec<u64> = [u for u in flags.keys()]
+    uids.sort()
+    let whole: store.Whole = store.Whole { prefix: "${at.key}/", there: [], states: [] }
+    for u in uids {
+        if seen_from(Spot { key: at.key.clone(), validity: at.validity, uid: u }, flags.get_cloned(u) ?? []) is .Some(s) {
+            whole.there.push(s.remote.clone())
+            whole.states.push(s.clone())
+        }
+    }
+    // One that it did not mention is not gone because of that.
+    if uids.len() < o.messages { whole.there = [Spot { key: at.key.clone(), validity: at.validity, uid: u }.text() for u in numbers(w.there()?)] }
+    for i in 0..uids.len() {
+        let u: u64 = uids[uids.len() - 1 - i]
+        if u < old.next { break }
+        let id: str = Spot { key: at.key.clone(), validity: at.validity, uid: u }.text()
+        if whole.there.contains(id) { n.created.push(id) }
+    }
+    n.whole.push(whole)
+    mark_from(at.key, o, if uids.len() > 0 { uids[uids.len() - 1] } else { old.next - 1 })
+}
+
+// ---- the first list
+
+/// The messages that come after `after`: those of the inbox, newest first, and then those of the other folders.
+priv fn read_list(mut w: Wire, mut b: Book, after: str, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let from: u64 = 0
+    let last: Option<Spot> = .None
+    if after.len() > 0 {
+        let .Some(s) = spot_from(after) else { fail .Method { kind: .AnchorNotFound } }
+        let at: Option<u64> = .None
+        for i in 0..b.order.len() { if b.order[i] == s.key { at = .Some(i) } }
+        from = at ?? fail .Method { kind: .AnchorNotFound }
+        last = .Some(s)
+    }
+    let out: Vec<str> = []
+    for i in from..b.order.len() {
+        if out.len() >= limit { break }
+        let key: str = b.order[i].clone()
+        let .Some(f) = b.folder(key) else { continue }
+        let .Open { o, .. } = w.enter(f, .None, false)? else { continue }
+        let validity: u64 = o.validity ?? 0
+        let below: u64 = imap.MAX_UID + 1
+        if last is .Some(s) && s.key == key {
+            if s.validity != validity { fail .Method { kind: .AnchorNotFound } }
+            below = s.uid
+        }
+        let some: bool = false
+        let there: Vec<imap.Range> = w.there()?
+        for k in 0..there.len() {
+            let r: imap.Range = there[there.len() - 1 - k]
+            let u: u64 = std.num.min(r.to + 1, below)
+            while u > r.from && out.len() < limit {
+                u -= 1
+                out.push(Spot { key: key.clone(), validity, uid: u }.text())
+                some = true
+            }
+        }
+        if some { b.read_soon(key) }
+    }
+    out
+}
+
+// ---- messages
+
+/// What was asked for in one folder.
+struct Group { key: str, spots: Vec<Spot> }
+
+priv fn grouped(list: Vec<str>) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for r in list {
+        let .Some(s) = spot_from(r) else { continue }
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if out[i].key == s.key { at = .Some(i) } }
+        if at is .Some(i) { out[i].spots.push(s) } else { out.push(Group { key: s.key.clone(), spots: [s] }) }
+    }
+    out
+}
+
+/// Opens a folder to read messages in it, if it is not open. Nothing when it is not there.
+priv fn enter_to_read(mut w: Wire, mut b: Book, key: str) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    if w.open is .Some(s) && s.key == key { return .Some(s.validity) }
+    let .Some(f) = b.folder(key) else { return .None }
+    match w.enter(f, .None, false)? {
+        .Open { o, .. } => o.validity,
+        .Away => {
+            b.stale = true
+            .None
+        }
+        .Closed => fail .Method { kind: .Unavailable },
+    }
+}
+
+/// Everything that was said about each message, together.
+priv fn gather(events: Vec<imap.Event>) -> Map<u64, imap.Mail> {
+    let out: Map<u64, imap.Mail> = Map.new()
+    for e in events {
+        let .Mail { mail } = e else { continue }
+        let .Some(u) = mail.uid else { continue }
+        let m: imap.Mail = mail.clone()
+        if out.get_cloned(u) is .Some(had) {
+            if m.flags is .None { m.flags = had.flags.clone() }
+            if m.size is .None { m.size = had.size }
+            if m.date is .None { m.date = had.date }
+            if m.envelope is .None { m.envelope = had.envelope.clone() }
+            if m.pieces.len() == 0 { m.pieces = had.pieces.clone() }
+        }
+        let _ = out.insert(u, m)
+    }
+    out
+}
+
+/// What messages are, so that one that was moved can be found again. Everything that is asked about is answered.
+priv fn identify(mut w: Wire, mut b: Book, list: Vec<str>) -> Vec<store.Print> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let out: Vec<store.Print> = []
+    for r in list { if spot_from(r) is .None { out.push(store.Print { remote: r.clone(), folder: "", print: store.NO_PRINT.clone() }) } }
+    for g in grouped(list) {
+        let validity: Option<u64> = enter_to_read(mut w, mut b, g.key)?
+        let uids: Vec<u64> = [s.uid for s in g.spots if validity == .Some(s.validity)]
+        let there: Map<u64, imap.Mail> = gather(w.about(ranges(uids), [.Flags, .Size, .Date, .Envelope], .None)?)
+        for s in g.spots {
+            let print: str = store.NO_PRINT.clone()
+            if validity == .Some(s.validity) && there.get_cloned(s.uid) is .Some(m) { print = print_from(m) }
+            out.push(store.Print { remote: s.text(), folder: g.key.clone(), print })
+        }
+    }
+    out
+}
+
+/// A message of more than this comes after the others.
+priv const LARGE: u64 = 1_048_576
+/// Bytes of a large one that are asked for at a time. Each has the time limit for itself.
+priv const SLICE: u64 = 4_194_304
+
+/// Gets messages, or only their state when they are here. It can give fewer than it was asked for.
+priv fn read_mail(mut w: Wire, mut b: Book, list: Vec<store.Wanted>, patient: bool) -> Vec<store.Fetched> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let out: Vec<store.Fetched> = []
+    let known: Set<str> = Set.new()
+    for x in list {
+        if x.known { let _ = known.insert(x.remote.clone()) }
+        if spot_from(x.remote) is .None { out.push(.Gone { remote: x.remote.clone() }) }
+    }
+    let large: Vec<(Spot, store.Seen)> = []
+    let bytes: u64 = 0
+    let small: bool = false
+    for g in grouped([x.remote.clone() for x in list]) {
+        if bytes >= MAX_BATCH { break }
+        let r: Result<(Vec<store.Fetched>, Vec<(Spot, store.Seen)>, u64), jmap.Error> = try read_group(mut w, mut b, g, known, MAX_BATCH - bytes, patient)
+        match r {
+            .Ok((got, big, size)) => {
+                if size > 0 { small = true }
+                bytes += size
+                for f in got { out.push(f.clone()) }
+                for l in big { large.push(l.clone()) }
+            }
+            .Err(e) => {
+                // What came before it is kept.
+                if out.len() > 0 && !(e is .Net { e: .Stopped }) {
+                    if !(e is .Method { .. }) { w.dead = true }
+                    return out
+                }
+                if patient || !about_one(e) { fail e.clone() }
+                w.dead = !(e is .Method { .. })
+                return [.Skipped { remote: list[0].remote.clone(), why: "the server does not give it" }]
+            }
+        }
+    }
+    if small { for (at, _) in large { out.push(.Later { remote: at.text() }) } } else if out.len() == 0 && large.len() > 0 {
+        let (at, seen): (Spot, store.Seen) = large[0].clone()
+        let _ = enter_to_read(mut w, mut b, at.key)?
+        let r: Result<Vec<u8>, jmap.Error> = try in_slices(mut w, at.uid)
+        match r {
+            .Ok(raw) => out.push(.Mail { seen, raw: raw.clone() }),
+            .Err(e) => {
+                let one: jmap.Error = about_bytes(e)
+                if patient || !about_one(one) { fail one }
+                w.dead = !(e is .Method { .. })
+                out.push(.Skipped { remote: at.text(), why: if e is .Net { e: .TooLarge { .. } } { store.TOO_LARGE.clone() } else { "the server does not give it" } })
+            }
+        }
+    }
+    out
+}
+
+/// When the connection ends in the middle of a message, it can be because of the message. Then the others must be able to come.
+priv fn about_bytes(e: jmap.Error) -> jmap.Error { if e is .Net { e: .Broken { .. } } { .Bad { why: "a message is not complete" } } else { e.clone() } }
+
+/// Those in one folder: the small ones, what the large ones are, and how many bytes came.
+priv fn read_group(mut w: Wire, mut b: Book, g: Group, known: Set<str>, room: u64, patient: bool) -> (Vec<store.Fetched>, Vec<(Spot, store.Seen)>, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let out: Vec<store.Fetched> = []
+    let large: Vec<(Spot, store.Seen)> = []
+    let validity: Option<u64> = enter_to_read(mut w, mut b, g.key)?
+    b.read_soon(g.key)
+    let new: Vec<u64> = []
+    let old: Vec<u64> = []
+    for s in g.spots { if validity == .Some(s.validity) { if known.contains(s.text()) { old.push(s.uid) } else { new.push(s.uid) } } }
+    let events: Vec<imap.Event> = w.about(ranges(old), [.Flags], .None)?
+    for e in w.about(ranges(new), [.Flags, .Size, .Date, .Envelope], .None)? { events.push(e.clone()) }
+    let odd: bool = events.view_of().any({ e => e is .Unread })
+    let there: Map<u64, imap.Mail> = gather(events)
+    let small: Vec<(Spot, store.Seen)> = []
+    let size: u64 = 0
+    for s in g.spots {
+        let found: Option<imap.Mail> = if validity == .Some(s.validity) { there.get_cloned(s.uid) } else { .None }
+        let .Some(m) = found else {
+            if odd && patient { fail .Bad { why: "what it says about a message cannot be read" } }
+            out.push(if odd { .Skipped { remote: s.text(), why: "what the server says about it cannot be used" } } else { .Gone { remote: s.text() } })
+            continue
+        }
+        let print: str = if known.contains(s.text()) { "" } else { print_from(m) }
+        let .Some(seen) = seen_from(s, m.flags ?? [], print, if m.date is .Some(d) { d.seconds } else { 0 }) else {
+            out.push(.Gone { remote: s.text() })
+            continue
+        }
+        let n: u64 = m.size ?? 0
+        if known.contains(s.text()) { out.push(.State { seen }) } else if n > core.MAX_MESSAGE { out.push(.Skipped { remote: s.text(), why: store.TOO_LARGE.clone() }) } else if n > LARGE { large.push((s.clone(), seen)) } else if size == 0 || size + n <= room {
+            size += std.num.max(n, 1u64)
+            small.push((s.clone(), seen))
+        }
+    }
+    if small.len() == 0 { return (out, large, 0) }
+    let asked: Result<Vec<imap.Event>, jmap.Error> = try w.about(ranges([s.0.uid for s in small]), [.Whole], .None)
+    if asked is .Err(e) { fail about_bytes(e) }
+    let raws: Map<u64, imap.Mail> = gather(asked?)
+    let came: u64 = 0
+    for (s, seen) in small {
+        let whole: Option<Vec<u8>> = .None
+        if raws.get_cloned(s.uid) is .Some(m) { for p in m.pieces { if p.name.len() == 0 && p.from == 0 { whole = p.data.clone() } } }
+        if whole is .Some(raw) && raw.len() > 0 {
+            came += raw.len()
+            out.push(.Mail { seen: seen.clone(), raw: raw.clone() })
+        } else if !patient { out.push(.Skipped { remote: s.text(), why: "the server does not give all of it" }) }
+        // Otherwise it stays on the list, and is asked for once more.
+    }
+    if out.len() == 0 { fail .Bad { why: "a message is not complete" } }
+    (out, large, std.num.max(came, 1u64))
+}
+
+/// A large message, a piece at a time. Its size is where the server has no more, whatever it said before.
+priv fn in_slices(mut w: Wire, uid: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let out: Vec<u8> = []
+    loop {
+        let from: u64 = out.len()
+        let got: Map<u64, imap.Mail> = gather(w.about([imap.Range { from: uid, to: uid }], [.Slice { from, most: SLICE }], .None)?)
+        let piece: Option<Vec<u8>> = .None
+        if got.get_cloned(uid) is .Some(m) { for p in m.pieces { if p.name.len() == 0 && p.from == from { piece = p.data.clone() } } }
+        // Nothing is what comes after the end, but not all there is.
+        let .Some(more) = piece else {
+            if from == 0 || !got.contains(uid) { fail .Bad { why: "a message is not complete" } }
+            return out
+        }
+        out.append_copy(more)
+        if out.len() > core.MAX_MESSAGE { fail .Net { e: .TooLarge { limit: core.MAX_MESSAGE } } }
+        if more.len() < SLICE {
+            if out.len() == 0 { fail .Bad { why: "a message is not complete" } }
+            return out
+        }
+    }
+}
+
+// ---- changes
+
+/// Makes a folder. Nothing when the server will not.
+priv fn make_folder(mut w: Wire, mut b: Book, path: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let name: Result<imap.Name, imap.Refusal> = try w.s.name(name_there(b.folders, path))
+    let .Ok(n) = name else { return .None }
+    if w.ask(try w.s.create(n))? is .No { code, .. } {
+        if code is .Unavailable || code is .Limit { fail said_no(code, false) }
+        if !(code is .Exists) { return .None }
+    }
+    b.know(w.folders()?)
+    let key: str = key_of(n.text)
+    if b.folder(key) is .Some(_) { .Some(key) } else { .None }
+}
+
+/// What came of each change.
+struct Outcomes {
+    done: Vec<i64>
+    refused: Vec<store.Refused>
+    denied: Vec<i64>
+    /// The server certainly has not done these.
+    again: Vec<i64>
+    /// Only the news can tell.
+    unsure: Vec<i64>
+    moved: Vec<store.Moved>
+    copied: Vec<store.Moved>
+    later: bool
+}
+
+/// Changes that are the same, for messages in one folder.
+struct Bundle { from: str, to: str, on: Vec<str>, off: Vec<str>, all: Vec<(store.Outgoing, Spot)> }
+
+priv fn bundles(list: Vec<store.Outgoing>, mut t: Outcomes) -> Vec<Bundle> {
+    let out: Vec<Bundle> = []
+    let at: Map<str, u64> = Map.new()
+    for o in list {
+        let .Some(s) = spot_from(o.remote) else {
+            t.refused.push(store.Refused { change: o.change, why: "the message is not on the server any more" })
+            continue
+        }
+        let on: Vec<str> = [jmap.keyword(l) for l in o.on]
+        let off: Vec<str> = [jmap.keyword(l) for l in o.off]
+        if o.seen is .Some(x) { if x { on.push("\\Seen") } else { off.push("\\Seen") } }
+        if o.flagged is .Some(x) { if x { on.push("\\Flagged") } else { off.push("\\Flagged") } }
+        let to: str = if o.folders is .Some(f) && f.len() > 0 && f[0] != s.key { f[0].clone() } else { "" }
+        let like: str = "${s.key} ${s.validity} $to +${std.text.join(on, " ")} -${std.text.join(off, " ")}"
+        if at.get_cloned(like) is .Some(i) { out[i].all.push((o.clone(), s)) } else {
+            let _ = at.insert(like, out.len())
+            out.push(Bundle { from: s.key.clone(), to, on, off, all: [(o.clone(), s)] })
+        }
+    }
+    out
+}
+
+priv fn carry_out(mut w: Wire, mut b: Book, state: str, list: Vec<store.Outgoing>) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let t: Outcomes = Outcomes { done: [], refused: [], denied: [], again: [], unsure: [], moved: [], copied: [], later: false }
+    let marks: Vec<Mark> = marks_from(state) ?? []
+    for g in bundles(list, mut t) {
+        if w.dead {
+            for (o, _) in g.all { t.again.push(o.change) }
+            continue
+        }
+        b.read_soon(g.from)
+        if g.to.len() > 0 { b.read_soon(g.to) }
+        let r: Result<(), jmap.Error> = try one_bundle(mut w, mut b, marks, g, mut t)
+        if r is .Err(e) {
+            if e is .Net { e: .Stopped } { fail e.clone() }
+            t.later = true
+            w.dead = !(e is .Method { .. })
+            for (o, _) in g.all {
+                if t.done.contains(o.change) || t.unsure.contains(o.change) || t.again.contains(o.change) || t.refused.view_of().any({ x => x.change == o.change }) { continue }
+                if e.maybe_done() { t.unsure.push(o.change) } else { t.again.push(o.change) }
+            }
+        }
+    }
+    .Sent { done: t.done, refused: t.refused, denied: t.denied, later: t.later, again: t.again, unsure: t.unsure, moved: t.moved, copied: t.copied }
+}
+
+/// The server said no to a change of all of these, and did none of it.
+fn Outcomes.no(mut t: Outcomes, mut b: Book, all: Vec<store.Outgoing>, code: imap.Code, bad: bool) {
+    for o in all {
+        match code {
+            .Unavailable | .Limit => {
+                t.again.push(o.change)
+                t.later = true
+            }
+            // The folder it goes to is not there any more. When that is known here, it is made again.
+            .TryCreate | .Missing => {
+                b.stale = true
+                t.again.push(o.change)
+                t.later = true
+            }
+            .OverQuota => t.refused.push(store.Refused { change: o.change, why: "the account on the server is full" }),
+            _ => {
+                t.refused.push(store.Refused { change: o.change, why: if bad { "the server refused it" } else { "the server does not allow it" } })
+                if !bad { t.denied.push(o.change) }
+            }
+        }
+    }
+}
+
+priv fn one_bundle(mut w: Wire, mut b: Book, marks: Vec<Mark>, g: Bundle, mut t: Outcomes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let all: Vec<store.Outgoing> = [x.0.clone() for x in g.all]
+    let validity: u64 = g.all[0].1.validity
+    let to: Option<imap.Folder> = if g.to.len() > 0 { b.folder(g.to) } else { .None }
+    if g.to.len() > 0 && to is .None {
+        t.no(mut b, all, .Missing, false)
+        return
+    }
+    // Copies from an earlier try, if they are still there.
+    let copies: Map<i64, Spot> = Map.new()
+    if to is .Some(f) {
+        let have: Vec<(i64, Spot)> = []
+        for o in all { if o.copy is .Some(c) && spot_from(c) is .Some(s) && s.key == g.to { have.push((o.change, s)) } }
+        if have.len() > 0 && w.enter(f, .None, false)? is .Open { o, .. } {
+            let there: Map<u64, imap.Mail> = gather(w.about(ranges([h.1.uid for h in have]), [.Flags], .None)?)
+            for (change, s) in have {
+                if o.validity == .Some(s.validity) && there.get_cloned(s.uid) is .Some(m) && m.flags is .Some(l) && seen_from(s, l) is .Some(_) { let _ = copies.insert(change, s.clone()) }
+            }
+        }
+    }
+    let source: Option<imap.Folder> = b.folder(g.from)
+    let .Some(f) = source else {
+        t.no(mut b, all, .Missing, false)
+        return
+    }
+    let opening: Opening = w.enter(f, .None, true)?
+    let .Open { o, .. } = opening else {
+        t.no(mut b, all, if opening is .Away { .Missing } else { .Unavailable }, false)
+        return
+    }
+    if o.validity != .Some(validity) {
+        // The news will find out which they are now.
+        for x in all { t.again.push(x.change) }
+        return
+    }
+    if !w.writes {
+        for x in all { t.refused.push(store.Refused { change: x.change, why: "the server only lets us read this folder" }) }
+        return
+    }
+    let flags: Vec<str> = g.on.clone()
+    for x in g.off { flags.push(x.clone()) }
+    if !flags.view_of().all({ x => keeps(o, x) }) {
+        for x in all { t.refused.push(store.Refused { change: x.change, why: "the server cannot keep that mark" }) }
+        return
+    }
+    let left: Vec<(store.Outgoing, Spot)> = g.all.clone()
+    // Only what nobody else has changed since we looked.
+    let since: Option<u64> = .None
+    if mark_of(marks, g.from) is .Some(m) && m.validity == validity && m.modseq > 0 && o.modseq is .Some(_) && w.s.can(.CondStore) { since = .Some(m.modseq) }
+    for (words, on) in [(g.on.clone(), true), (g.off.clone(), false)] {
+        if words.len() == 0 || left.len() == 0 { continue }
+        match w.ask(try w.s.mark(ranges([x.1.uid for x in left]), words, on, since))? {
+            .No { code, bad } => {
+                t.no(mut b, [x.0.clone() for x in left], code, bad)
+                return
+            }
+            .Yes { got, .. } => {
+                let skipped: Vec<u64> = if imap.count(got.skipped) <= imap.MAX_RANGES { numbers(got.skipped) } else { [x.1.uid for x in left] }
+                for x in left { if skipped.contains(x.1.uid) { t.again.push(x.0.change) } }
+                left = [x.clone() for x in left if !skipped.contains(x.1.uid)]
+            }
+        }
+        // What we just did is a change too.
+        since = .None
+    }
+    let .Some(target) = to else {
+        for x in left { t.done.push(x.0.change) }
+        return
+    }
+    let ready: Vec<(store.Outgoing, Spot)> = [x.clone() for x in left if copies.contains(x.0.change)]
+    let rest: Vec<(store.Outgoing, Spot)> = [x.clone() for x in left if !copies.contains(x.0.change)]
+    if ready.len() > 0 { take_away(mut w, mut b, ready, copies, mut t)? }
+    if rest.len() == 0 { return }
+    let uids: Vec<imap.Range> = ranges([x.1.uid for x in rest])
+    let moves: bool = w.s.move_way() is .Move
+    let r: Reply = if moves { w.ask(try w.s.move_to(uids, target.name))? } else { w.ask(try w.s.copy_to(uids, target.name))? }
+    match r {
+        .No { code, bad } => {
+            // It can have moved some of them first.
+            if moves && rest.len() > 1 && !(code is .TryCreate) {
+                for x in rest { t.unsure.push(x.0.change) }
+            } else { t.no(mut b, [x.0.clone() for x in rest], code, bad) }
+        }
+        .Yes { got, .. } => {
+            let new: Map<i64, Spot> = Map.new()
+            if got.copied is .Some(c) {
+                let to_uid: Map<u64, u64> = pairs(c)
+                for x in rest { if to_uid.get_cloned(x.1.uid) is .Some(u) { let _ = new.insert(x.0.change, Spot { key: g.to.clone(), validity: c.validity, uid: u }) } }
+            }
+            if moves { went(rest, new, mut t) } else {
+                for x in rest { if new.get_cloned(x.0.change) is .Some(s) { t.copied.push(store.Moved { change: x.0.change, remote: s.text() }) } }
+                take_away(mut w, mut b, rest, new, mut t)?
+            }
+        }
+    }
+}
+
+/// Whether a mark is still there the next time. A server that does not say is believed to keep it.
+priv fn keeps(o: imap.Opened, flag: str) -> bool {
+    if o.keeps.len() == 0 { return true }
+    let low: str = flag.lower()
+    o.keeps.view_of().any({ k => k.lower() == low || (k == "\\*" && !low.starts_with("\\")) })
+}
+
+/// These are not where they were. Of those that the server said nothing about, only the news can tell what came of them.
+priv fn went(list: Vec<(store.Outgoing, Spot)>, new: Map<i64, Spot>, mut t: Outcomes) {
+    for (o, _) in list {
+        if new.get_cloned(o.change) is .Some(s) {
+            t.done.push(o.change)
+            t.moved.push(store.Moved { change: o.change, remote: s.text() })
+        } else { t.unsure.push(o.change) }
+    }
+}
+
+/// Removes messages that have been copied, and nothing else. When the server can only remove everything that is marked, by
+/// anybody, they are left with the mark.
+priv fn take_away(mut w: Wire, mut b: Book, list: Vec<(store.Outgoing, Spot)>, new: Map<i64, Spot>, mut t: Outcomes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let uids: Vec<imap.Range> = ranges([x.1.uid for x in list])
+    let r: Result<Reply, jmap.Error> = try w.ask(try w.s.mark(uids, ["\\Deleted"], true, .None))
+    if !(r is .Ok(.Yes { .. })) {
+        // There is a copy, and where nobody has said what it is called, the news must find it before anything is tried again.
+        for x in list { if !new.contains(x.0.change) { t.unsure.push(x.0.change) } }
+    }
+    match move r {
+        .Err(e) => fail e.clone(),
+        .Ok(.No { code, bad }) => {
+            t.no(mut b, [x.0.clone() for x in list if new.contains(x.0.change)], code, bad)
+            if code is .Unavailable || code is .Limit { t.later = true }
+            return
+        }
+        .Ok(.Yes { .. }) => {}
+    }
+    // If it says no to this, they are marked, and that counts as gone.
+    if w.s.can(.UidPlus) { let _ = w.ask(try w.s.expunge(uids))? }
+    went(list, new, mut t)
+}

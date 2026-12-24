@@ -1,0 +1,187 @@
+namespace store
+
+priv const ME: str = "owner"
+
+priv fn words(body: str) -> Edit { Edit { body: .Some(body.clone()) } }
+
+priv fn write(mut s: Store, d: i64, body: str, now: i64) -> Saved needs { std.sys.Fs } fails { Error } { s.write_draft(d, .None, words(body), ME, GROWS, now)? }
+
+test "a draft keeps what it is given, and nothing else changes" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let a: Saved = s.new_draft(home, .New, .None, Edit { to: .Some("Ida <ida@example.test>\r\nBcc: eve@example.test"), subject: .Some(" Plan \t B "), body: .Some("One\r\nTwo\u{202E}\u{1B}[2J") }, ME, GROWS, NOW)?
+        let d: Draft = s.draft(a.draft)?
+        // A line break in a field would be a header of its own in the message that is sent.
+        assert d.to == "Ida <ida@example.test> Bcc: eve@example.test" && d.subject == "Plan B" && d.body == "One\nTwo[2J"
+        assert d.cc == "" && d.bcc == "" && d.kind == .New && d.about is .None && !d.quote && d.version == 1 && a.version == 1 && d.actor == ME
+        let b: Saved = s.write_draft(a.draft, .Some(1), Edit { cc: .Some("bo@example.test"), quote: .Some(true) }, "agent:x", GROWS, NOW + 1)?
+        let e: Draft = s.draft(a.draft)?
+        assert e.cc == "bo@example.test" && e.to == d.to && e.body == d.body && e.version == 2 && b.version == 2 && e.changed == NOW + 1 && e.actor == "agent:x"
+        // There is nothing to quote in a new message.
+        assert !e.quote
+        // Saving the same again is not a change.
+        assert s.write_draft(a.draft, .Some(2), Edit { cc: .Some("bo@example.test") }, ME, GROWS, NOW + 2)? == Saved { draft: a.draft, version: 2, undo: .None }
+        assert s.drafts()? == [e.clone()]
+        let long: Result<Saved, Error> = try write(mut s, a.draft, "x".repeat(MAX_BODY + 1), NOW)
+        let wide: Result<Saved, Error> = try s.write_draft(a.draft, .None, Edit { bcc: .Some("x".repeat(MAX_FIELD + 1)) }, ME, GROWS, NOW)
+        let lost: Result<Saved, Error> = try s.write_draft(77, .None, Edit {}, ME, GROWS, NOW)
+        let nowhere: Result<Saved, Error> = try s.write_draft(a.draft, .None, Edit { account: .Some(77) }, ME, GROWS, NOW)
+        assert long is .Err(.Invalid(_)) && wide is .Err(.Invalid(_)) && lost is .Err(.NotFound(_)) && nowhere is .Err(.NotFound(_))
+        assert s.draft(a.draft)? == e
+    }
+}
+
+test "two that write in the same draft notice each other" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let d: i64 = s.new_draft(home, .New, .None, words("one"), ME, GROWS, NOW)?.draft
+        let _ = s.write_draft(d, .Some(1), words("two"), "agent:x", GROWS, NOW)?
+        let late: Result<Saved, Error> = try s.write_draft(d, .Some(1), words("mine"), ME, GROWS, NOW)
+        let gone: Result<Saved, Error> = try s.delete_draft(d, .Some(1), ME, "delete-draft", NOW)
+        assert late is .Err(.Stale(_)) && gone is .Err(.Stale(_)) && s.draft(d)?.body == "two"
+    }
+}
+
+test "drafts: undo goes back one change at a time, all the way" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let start: Saved = s.new_draft(home, .New, .None, words(""), ME, GROWS, NOW)?
+        let d: i64 = start.draft
+        // What is saved many times while one writes is one change.
+        let one: Saved = write(mut s, d, "Dear", NOW + 1)?
+        assert one.undo != start.undo
+        assert write(mut s, d, "Dear Ida", NOW + 2)?.undo == one.undo
+        // After a while, and after somebody else wrote, it is a new one.
+        let two: Saved = write(mut s, d, "Dear Ida, hello", NOW + 2 + ONE_CHANGE)?
+        assert two.undo != one.undo
+        let other: Saved = s.write_draft(d, .None, words("Hi"), "agent:x", GROWS, NOW + 400)?
+        let mine: Saved = write(mut s, d, "Hi there", NOW + 401)?
+        assert other.undo != two.undo && mine.undo != other.undo
+        let gone: Saved = s.delete_draft(d, .None, ME, "delete-draft", NOW + 402)?
+        assert s.drafts()? == []
+        let read: Result<Draft, Error> = try s.draft(d)
+        let again: Result<Saved, Error> = try write(mut s, d, "x", NOW + 403)
+        assert read is .Err(.NotFound(_)) && again is .Err(.NotFound(_))
+        // An older change waits until the newer ones are undone.
+        let early: Result<Vec<i64>, Error> = try s.undo(two.undo ?? 0)
+        assert early is .Err(.Invalid(_))
+        let want: Vec<(Option<i64>, str)> = [(gone.undo, "Hi there"), (mine.undo, "Hi"), (other.undo, "Dear Ida, hello"), (two.undo, "Dear Ida"), (one.undo, "")]
+        for (undo, body) in want {
+            let id: i64 = undo ?? 0
+            assert s.undoable(.Some(id), ME)?.accounts == [home] && s.draft_changed(id)? is .Some(x) && x == d
+            assert s.undo(id)? == []
+            assert s.draft(d)?.body == body
+        }
+        let _ = s.undo(start.undo ?? 0)?
+        assert s.drafts()? == []
+        let twice: Result<Vec<i64>, Error> = try s.undo(start.undo ?? 0)
+        assert twice is .Err(.NotFound(_))
+    }
+}
+
+test "a draft written on after an undo does not go back to what was undone" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let d: i64 = s.new_draft(home, .New, .None, words("a"), ME, GROWS, NOW)?.draft
+        let b: Saved = write(mut s, d, "b", NOW)?
+        let _ = s.undo(b.undo ?? 0)?
+        let c: Saved = write(mut s, d, "c", NOW + 1)?
+        assert c.undo != b.undo
+        let _ = s.undo(c.undo ?? 0)?
+        assert s.draft(d)?.body == "a"
+    }
+}
+
+test "a draft moves to another account, and stays when the first one is removed" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let work: i64 = s.add_account("work", "me@example.org")?
+        let moved: i64 = s.new_draft(home, .New, .None, words("a"), ME, GROWS, NOW)?.draft
+        let left: i64 = s.new_draft(home, .New, .None, words("b"), ME, GROWS, NOW)?.draft
+        let to: Saved = s.write_draft(moved, .None, Edit { account: .Some(work) }, ME, GROWS, NOW)?
+        assert s.undoable(to.undo, ME)?.accounts == [home, work]
+        s.remove_account(home)?
+        assert [d.id for d in s.drafts()?] == [moved]
+        let gone: Result<Draft, Error> = try s.draft(left)
+        // Undoing would put it in an account that is not there.
+        let back: Result<Vec<i64>, Error> = try s.undo(to.undo ?? 0)
+        assert gone is .Err(_) && back is .Err(.NotFound(_))
+        assert ints(mut s, "SELECT count(*) FROM draft_undos", [])?[0] == 0
+    }
+}
+
+test "an answer outlives the message it is about" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let work: i64 = s.add_account("work", "me@example.org")?
+        let id: i64 = fresh(s.add(inbox_of(mut s, home)?, [mail("one", "", "hello")], false, NOW)?[0])
+        let d: Saved = s.new_draft(work, .Reply, .Some(id), Edit { to: .Some("aase@example.test") }, ME, "reply", NOW)?
+        assert s.draft(d.draft)?.about is .Some(m) && m == id
+        assert s.draft(d.draft)?.quote && s.draft(d.draft)?.kind == .Reply
+        let gone: Saved = s.delete_draft(d.draft, .None, ME, "delete-draft", NOW)?
+        s.remove_account(home)?
+        let _ = s.undo(gone.undo ?? 0)?
+        assert s.draft(d.draft)?.about is .None && s.draft(d.draft)?.to == "aase@example.test"
+        let bad: Result<Saved, Error> = try s.new_draft(work, .Reply, .Some(id), Edit {}, ME, "reply", NOW)
+        assert bad is .Err(.NotFound(_)) && s.drafts()?.len() == 1
+    }
+}
+
+test "the text of a deleted draft does not stay for ever" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let old: i64 = s.new_draft(home, .New, .None, words("a"), ME, GROWS, NOW)?.draft
+        let kept: i64 = s.new_draft(home, .New, .None, words("b"), ME, GROWS, NOW)?.draft
+        let gone: Saved = s.delete_draft(old, .None, ME, "delete-draft", NOW)?
+        let _ = s.new_draft(home, .New, .None, Edit {}, ME, GROWS, NOW + KEPT)?
+        assert ints(mut s, "SELECT count(*) FROM drafts", [])?[0] == 3
+        let _ = s.new_draft(home, .New, .None, Edit {}, ME, GROWS, NOW + KEPT + 1)?
+        assert ints(mut s, "SELECT count(*) FROM drafts WHERE id = ?", [num(old)])?[0] == 0 && s.draft(kept)?.body == "b"
+        let back: Result<Vec<i64>, Error> = try s.undo(gone.undo ?? 0)
+        assert back is .Err(.NotFound(_))
+    }
+}
+
+test "the drafts of one account are found among many others, and no number is used again" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let work: i64 = s.add_account("work", "me@example.org")?
+        let old: i64 = s.new_draft(work, .New, .None, words("old"), ME, GROWS, NOW)?.draft
+        for i in 0..501 { let _ = s.new_draft(home, .New, .None, words("new"), ME, GROWS, NOW + 1 + i.to_i64())? }
+        assert s.drafts()?.len() == 500
+        assert [d.id for d in s.drafts(.Some([work]))?] == [old]
+        assert s.drafts(.Some([]))?.len() == 0
+        s.remove_account(home)?
+        let next: i64 = s.new_draft(work, .New, .None, words("next"), ME, GROWS, NOW)?.draft
+        assert next == 503
+    }
+}
+
+test "after an undo it says who wrote what is there now" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let d: i64 = s.new_draft(home, .New, .None, words("mine"), ME, GROWS, NOW)?.draft
+        let theirs: Saved = s.write_draft(d, .None, words("theirs"), "agent:x", GROWS, NOW + 1)?
+        assert s.draft(d)?.actor == "agent:x"
+        let _ = s.undo(theirs.undo ?? 0)?
+        assert s.draft(d)?.actor == ME && s.draft(d)?.body == "mine"
+    }
+}

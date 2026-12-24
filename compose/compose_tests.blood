@@ -1,0 +1,568 @@
+namespace compose
+
+priv fn who(name: str, addr: str) -> core.Address { core.Address { name: name.clone(), addr: addr.clone() } }
+
+priv fn file(name: str, kind: str, data: str) -> File { File { name: name.clone(), kind: kind.clone(), data: std.bytes.of_str(data) } }
+
+priv fn sample() -> Mail {
+    Mail {
+        from: who("Ida", "ida@example.test"),
+        to: [who("Bo", "bo@example.test")],
+        cc: [],
+        subject: "Plan",
+        text: "hello\n",
+        id: "one@example.test",
+        answers: .None,
+        references: [],
+        date: 1_798_114_209,
+        zone: 60,
+        files: [],
+    }
+}
+
+priv fn written(m: Mail) -> str fails { Error } { std.text.from_utf8_lossy(m.bytes()?) }
+
+/// The reason a message is refused, or "" when it is written.
+priv fn refusal(m: Mail) -> str {
+    let made: Result<Vec<u8>, Error> = try m.bytes()
+    match made {
+        .Ok(_) => "",
+        .Err(e) => e.text(),
+    }
+}
+
+/// The header lines, folded lines put together.
+priv fn headers(raw: str) -> Vec<str> {
+    let end: u64 = raw.find("\r\n\r\n") ?? raw.len()
+    let out: Vec<str> = []
+    let head: str = raw[0..end].clone()
+    let joined: str = head.replace("\r\n ", " ").clone()
+    for line in joined.split("\r\n") { out.push(line.clone()) }
+    out
+}
+
+/// One header as it is read back, unfolded, or "<none>".
+priv fn header(raw: str, name: str) -> str {
+    for line in headers(raw) {
+        if line.starts_with("$name: ") { return line[name.len() + 2..line.len()].clone() }
+    }
+    "<none>"
+}
+
+priv fn body(raw: str) -> str {
+    let at: u64 = raw.find("\r\n\r\n") ?? raw.len()
+    raw[std.num.min(at + 4, raw.len())..raw.len()].clone()
+}
+
+/// ASCII only, CRLF only, and no line that a server may refuse.
+priv fn clean_bytes(raw: [u8]) -> bool {
+    let column: u64 = 0
+    for i in 0..raw.len() {
+        let c: u8 = raw[i]
+        if c >= 127 || (c < 32 && c != '\r' && c != '\n' && c != '\t') { return false }
+        if c == '\r' && (i + 1 >= raw.len() || raw[i + 1] != '\n') { return false }
+        if c == '\n' && (i == 0 || raw[i - 1] != '\r') { return false }
+        if c == '\n' { column = 0 } else if c != '\r' { column += 1 }
+        if column > 998 { return false }
+    }
+    true
+}
+
+priv fn longest_line(s: str) -> u64 {
+    let most: u64 = 0
+    for line in s.split("\r\n") { most = std.num.max(most, line.len()) }
+    most
+}
+
+/// Puts "format=flowed" text together again, as RFC 3676 says. A line that flows into another depth is marked.
+priv fn unflow(text: str) -> str {
+    let out: str = ""
+    let open: bool = false
+    let last: u64 = 0
+    for line in text.replace("\r\n", "\n").split("\n") {
+        let b: [u8] = line
+        let depth: u64 = 0
+        while depth < b.len() && b[depth] == '>' { depth += 1 }
+        let rest: str = line[depth..line.len()].clone()
+        if rest.starts_with(" ") { rest = rest[1..rest.len()].clone() }
+        if open && depth != last { out.push("<FLOWED INTO ANOTHER DEPTH>") }
+        if !open {
+            out.push(line[0..depth])
+            if depth > 0 && rest.len() > 0 { out.push(" ") }
+        }
+        out.push(rest)
+        open = rest.ends_with(" ") && rest != "-- "
+        last = depth
+        if !open { out.push("\n") }
+    }
+    while out.ends_with("\n") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// What a reader makes of the text of a message.
+priv fn text_of(m: core.Message, raw: [u8]) -> str {
+    let at: u64 = m.body_parts(false)[0]
+    assert m.parts[at].flowed
+    unflow(std.text.from_utf8_lossy(m.parts[at].bytes(raw)))
+}
+
+priv fn trimmed(text: str) -> str {
+    let s: str = text.clone()
+    while s.ends_with("\n") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+priv fn same_people(got: Vec<core.Address>, want: Vec<core.Address>) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i].addr != want[i].addr || got[i].name != want[i].name { return false }
+    }
+    true
+}
+
+/// Writes a message, reads it with `core`, and compares everything.
+priv fn round_trip(m: Mail) -> bool {
+    let made: Result<Vec<u8>, Error> = try m.bytes()
+    let raw: Vec<u8> = match made {
+        .Ok(x) => x,
+        .Err(e) => {
+            dbg(e.text())
+            return false
+        }
+    }
+    let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+    let .Ok(r) = parsed else { return false }
+    let ok: bool = clean_bytes(raw)
+    if r.subject != m.subject { dbg("subject: ${r.subject}"); ok = false }
+    if r.from.len() != 1 || r.from[0].name != m.from.name || r.from[0].addr != m.from.addr { dbg("from"); ok = false }
+    if !same_people(r.to, m.to) || !same_people(r.cc, m.cc) { dbg("to or cc: ${header(std.text.from_utf8_lossy(raw), "To")}"); ok = false }
+    if r.message_id != m.id { dbg("id: ${r.message_id}"); ok = false }
+    if !(r.date is .Some(w) && w.seconds == m.date && w.zone == m.zone) { dbg("date"); ok = false }
+    let text: str = text_of(r, raw)
+    if text != trimmed(m.text) { dbg("got [${text}]\nwant [${trimmed(m.text)}]"); ok = false }
+    let files: Vec<core.Attachment> = r.attachments(raw)
+    if files.len() != m.files.len() {
+        dbg("files: ${files.len()}")
+        return false
+    }
+    for i in 0..files.len() {
+        if files[i].name != m.files[i].name { dbg("name: ${files[i].name}"); ok = false }
+        if files[i].kind != m.files[i].kind { dbg("kind: ${files[i].kind}"); ok = false }
+        if r.parts[files[i].part].bytes(raw) != m.files[i].data { dbg("data of ${m.files[i].name}"); ok = false }
+    }
+    ok
+}
+
+test "a message is read back as it was written" {
+    let m: Mail = sample()
+    m.to = [who("Bo", "bo@example.test"), who("", "cy@example.org")]
+    m.cc = [who("Eva Berg", "eva@example.test")]
+    m.answers = .Some("b@example.test")
+    m.references = ["a@example.test"]
+    m.files = [file("a.pdf", "application/pdf", "%PDF-1.4\n\r\n\u{1}\u{0}"), file("empty", "text/plain", "")]
+    assert round_trip(m)
+    let raw: str = written(m)?
+    let r: core.Message = core.parse(std.bytes.of_str(raw))?
+    assert r.in_reply_to == ["b@example.test"] && r.references == ["a@example.test", "b@example.test"]
+    let names: Vec<str> = []
+    for line in headers(raw) { names.push(line[0..line.find(":") ?? 0].clone()) }
+    assert names == ["Date", "From", "To", "Cc", "Subject", "Message-ID", "In-Reply-To", "References", "MIME-Version", "Content-Type"]
+}
+
+test "empty headers are left out, and nothing tells about the sender's machine" {
+    let m: Mail = sample()
+    m.to = []
+    m.subject = ""
+    let names: Vec<str> = []
+    for line in headers(written(m)?) { names.push(line[0..line.find(":") ?? 0].clone()) }
+    assert names == ["Date", "From", "Message-ID", "MIME-Version", "Content-Type", "Content-Transfer-Encoding"]
+}
+
+test "letters, pictures and names with marks in them come back" {
+    let m: Mail = sample()
+    m.from = who("Åse Ærø", "aase@example.test")
+    m.to = [who("Dahl, Bjørn", "bjorn@example.test"), who("Dahl, Bo", "bo@example.test"), who("The \"best\" one\\two", "best@example.test"), who("x@example.org", "real@example.test")]
+    m.cc = [who("=?utf-8?q?eve?=", "cy@example.test"), who("", "=?utf-8?q?odd?=@example.test"), who("A. B: (C) <D>;", "d@example.test"), who("Ø".repeat(90), "o@example.test"), who("word ".repeat(30).trim(), "w@example.test"), who("y".repeat(200), "y@example.test")]
+    m.subject = "Blåbærgrød 👨‍👩‍👧‍👦 🇩🇰 — ${"rødgrød med fløde ".repeat(8)}slut"
+    m.text = "Hej Åse 👩🏽‍💻\n\nrødgrød\n${"æøå ".repeat(80)}ja\n"
+    m.files = [file("Årsrapport 2026 – endelig udgave med alle bilag og noter til bestyrelsen.pdf", "application/pdf", "x"), file("a;b 'c' %d.txt", "text/plain", "y"), file("${"long".repeat(40)}.tar.gz", "application/gzip", "z"), file("💾".repeat(40), "application/octet-stream", "q")]
+    assert round_trip(m)
+    assert longest_line(written(m)?) <= 78
+}
+
+test "nothing, and a great deal on one line" {
+    let m: Mail = sample()
+    m.subject = ""
+    m.text = ""
+    assert round_trip(m)
+    assert body(written(m)?) == "\r\n"
+    m.text = "a".repeat(100_000)
+    assert round_trip(m)
+    m.text = "ord ".repeat(25_000).trim().clone()
+    assert round_trip(m)
+    m.text = "å".repeat(50_000)
+    m.subject = "x".repeat(3000)
+    assert round_trip(m)
+}
+
+test "lines that mean something to a reader mean the same afterwards" {
+    let m: Mail = sample()
+    m.text = "From me to you\n indented\n  twice\n\ttab\n> quoted ${"words ".repeat(30)}end\n>> deeper\n>\n>\n> -- \n-- \nIda\n--\n${"a".repeat(70)} >b\n${"a".repeat(70)} From here\n${"a".repeat(70)}  two spaces\n-- ${"b".repeat(90)} c\n${"a".repeat(60)} -- ${"c".repeat(90)}\n"
+    assert round_trip(m)
+}
+
+test "text flows at 72, and only where it was not broken by the writer" {
+    let m: Mail = sample()
+    m.text = "${"abcd ".repeat(20)}end\nshort   \n> ${"abcd ".repeat(20)}end\nnext"
+    let lines: Vec<str> = []
+    for line in body(written(m)?).split("\r\n") { lines.push(line.clone()) }
+    assert lines == ["${"abcd ".repeat(14)}", "${"abcd ".repeat(6)}end", "short", "> ${"abcd ".repeat(14)}", "> ${"abcd ".repeat(6)}end", "next", ""]
+    m.text = "${"a".repeat(72)} b"
+    assert body(written(m)?) == "${"a".repeat(72)} b\r\n" || body(written(m)?) == "${"a".repeat(72)} \r\nb\r\n"
+    m.text = "see ${"x".repeat(75)} there"
+    assert body(written(m)?) == "see \r\n${"x".repeat(75)} \r\nthere\r\n"
+}
+
+test "a line that could be taken for a quote, a mail box or the signature is protected" {
+    let m: Mail = sample()
+    m.text = " a\nFrom b\n${"c".repeat(70)} >d\n-- \n> -- \n>e\nf  \t\n"
+    assert body(written(m)?) == "  a\r\n From b\r\n${"c".repeat(70)} \r\n >d\r\n-- \r\n> -- \r\n> e\r\nf\r\n"
+    m.text = "-- ${"b".repeat(90)} c"
+    assert body(written(m)?).replace("=\r\n", "").starts_with("-- ${"b".repeat(90)}=20\r\nc")
+}
+
+test "the width of a line counts the marks, the protecting space and characters, not bytes" {
+    let m: Mail = sample()
+    m.text = "> ${"a ".repeat(60)}z"
+    assert body(written(m)?).starts_with("> ${"a ".repeat(35)}\r\n> a ")
+    m.text = "  ${"a ".repeat(50)}z"
+    assert body(written(m)?).starts_with("   ${"a ".repeat(34)}\r\na ")
+    m.text = "> From ${"a ".repeat(3)}z"
+    assert body(written(m)?) == "> From a a a z\r\n"
+    m.text = "ø ".repeat(60)
+    let raw: Vec<u8> = m.bytes()?
+    let r: core.Message = core.parse(raw)?
+    let text: str = std.text.from_utf8_lossy(r.parts[0].bytes(raw))
+    assert text[0..text.find("\r\n") ?? 0].char_count() == 72
+}
+
+test "a very deep quote is not written again and again" {
+    let m: Mail = sample()
+    m.text = "${">".repeat(2000)} ${"word ".repeat(2000)}end"
+    assert m.bytes()?.len() < 20_000
+}
+
+test "7bit when it can be, quoted-printable when it must, base64 when that is shorter" {
+    let m: Mail = sample()
+    m.text = "plain\ttext"
+    let raw: str = written(m)?
+    assert header(raw, "Content-Type") == "text/plain; charset=utf-8; format=flowed"
+    assert header(raw, "Content-Transfer-Encoding") == "7bit" && body(raw) == "plain\ttext\r\n"
+    m.text = "a=b blåbær, and a tab at the end of the flowed line\t"
+    assert header(written(m)?, "Content-Transfer-Encoding") == "quoted-printable"
+    assert body(written(m)?) == "a=3Db bl=C3=A5b=C3=A6r, and a tab at the end of the flowed line\r\n"
+    m.text = "x".repeat(79)
+    assert header(written(m)?, "Content-Transfer-Encoding") == "quoted-printable"
+    assert body(written(m)?) == "${"x".repeat(75)}=\r\nxxxx\r\n"
+    m.text = "x".repeat(78)
+    assert header(written(m)?, "Content-Transfer-Encoding") == "7bit"
+    m.text = "åøæ".repeat(10)
+    let dense: str = written(m)?
+    assert header(dense, "Content-Transfer-Encoding") == "base64" && longest_line(body(dense)) == 76
+    assert round_trip(m)
+}
+
+test "a space at the end of a line survives quoted-printable" {
+    let m: Mail = sample()
+    m.text = "blåbær is a long word and ${"then some more ".repeat(6)}end"
+    assert body(written(m)?).contains("=20\r\n")
+    assert round_trip(m)
+}
+
+test "the date" {
+    let cases: Vec<(i64, i64, str)> = [
+        (1_798_114_209, 60, "Thu, 24 Dec 2026 13:10:09 +0100"), (0, 0, "Thu, 01 Jan 1970 00:00:00 +0000"), (0, -90, "Wed, 31 Dec 1969 22:30:00 -0130"),
+        (951_868_799, 0, "Tue, 29 Feb 2000 23:59:59 +0000"), (1_799_000_000, 330, "Sun, 03 Jan 2027 23:43:20 +0530"),
+        (5, -60, "Wed, 31 Dec 1969 23:00:05 -0100"), (-5, 100_000, "Thu, 01 Jan 1970 23:59:00 +2359"), (999_999_999_999_999, -100_000, "Thu, 30 Dec 9999 00:00:59 -2359"),
+    ]
+    for (seconds, zone, want) in cases {
+        let m: Mail = sample()
+        m.date = seconds
+        m.zone = zone
+        assert header(written(m)?, "Date") == want
+    }
+}
+
+test "a subject is folded between words and encoded only when it must be" {
+    let m: Mail = sample()
+    m.subject = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
+    assert written(m)?.contains("\r\nSubject: one two three four five six seven eight nine ten eleven twelve\r\n thirteen fourteen fifteen\r\n")
+    m.subject = "${"a".repeat(69)} b"
+    assert written(m)?.contains("\r\nSubject: ${"a".repeat(69)}\r\n b\r\n")
+    m.subject = "Blåbær"
+    assert header(written(m)?, "Subject") == "=?utf-8?B?QmzDpWLDpnI=?="
+    m.subject = "A plan for the café"
+    assert header(written(m)?, "Subject") == "=?utf-8?Q?A_plan_for_the_caf=C3=A9?="
+    m.subject = "What =?utf-8?q?is?= this"
+    assert header(written(m)?, "Subject").starts_with("=?utf-8?")
+    assert round_trip(m)
+    m.subject = "Æ ${"ø".repeat(100)}"
+    let raw: str = written(m)?
+    for word in header(raw, "Subject").split(" ") {
+        assert word.len() <= 75
+        // Every word can be read by itself: no character is in two of them.
+        assert !core.decode_words(word).contains("\u{FFFD}")
+    }
+    assert longest_line(raw) <= 78 && round_trip(m)
+}
+
+test "names are atoms, quoted or encoded" {
+    let m: Mail = sample()
+    m.from = who("Ida O'Hara", "ida@example.test")
+    assert header(written(m)?, "From") == "Ida O'Hara <ida@example.test>"
+    m.from = who("Berg, Ida \"I\"", "ida@example.test")
+    assert header(written(m)?, "From") == "\"Berg, Ida \\\"I\\\"\" <ida@example.test>"
+    m.from = who("", "ida@example.test")
+    assert header(written(m)?, "From") == "ida@example.test"
+    m.to = [who("Bo", "bo@example.test"), who("", "cy@example.test")]
+    assert header(written(m)?, "To") == "Bo <bo@example.test>, cy@example.test"
+}
+
+test "ids are checked" {
+    let good: str = "${"a".repeat(887)}@example.test"
+    for bad in ["", "a", "a@b@c", "a b@c", "<a@b>", "a>@b", "a<@b", "a@b\r\nBcc: eve@example.org", "å@b", "a@b\t", "a@b\u{7F}", "x$good"] {
+        let m: Mail = sample()
+        m.id = bad.clone()
+        assert refusal(m) == Error.BadId.text()
+        // One that somebody else made is only kept out when it cannot stand in a header.
+        if bad == "a" || bad == "a@b@c" { continue }
+        let n: Mail = sample()
+        n.answers = .Some(bad.clone())
+        n.references = [bad.clone(), "ok@example.test"]
+        let raw: str = written(n)?
+        assert header(raw, "In-Reply-To") == "<none>" && header(raw, "References") == "<ok@example.test>"
+    }
+    let m: Mail = sample()
+    m.id = good.clone()
+    assert header(written(m)?, "Message-ID") == "<$good>"
+    for odd in ["abc123", "a@b@c"] {
+        let n: Mail = sample()
+        n.answers = .Some(odd.clone())
+        n.references = ["x$odd"]
+        let raw: str = written(n)?
+        assert header(raw, "In-Reply-To") == "<$odd>" && header(raw, "References") == "<x$odd> <$odd>"
+    }
+}
+
+test "at most fifty references: the oldest, and the newest with the answered one last" {
+    let m: Mail = sample()
+    for i in 0..60 { m.references.push("$i@example.test") }
+    m.answers = .Some("last@example.test")
+    let r: core.Message = core.parse(m.bytes()?)?
+    assert r.references.len() == 50
+    assert r.references[0] == "0@example.test" && r.references[1] == "12@example.test" && r.references[48] == "59@example.test" && r.references[49] == "last@example.test"
+}
+
+test "nothing from outside becomes a header" {
+    let m: Mail = sample()
+    let attack: str = "x\r\nBcc: eve@example.org\u{0}\n."
+    m.from = who(attack, "ida@example.test")
+    m.to = [who(attack, "bo@example.test")]
+    m.subject = attack.clone()
+    m.files = [file(attack, attack, "data")]
+    let raw: str = written(m)?
+    assert !raw.contains("\nBcc:") && !raw.contains("\u{0}") && clean_bytes(raw)
+    for addr in ["a@b\r\nBcc: eve@example.org", "a@b\n", "a@b\u{0}", "a b@example.test", "a@example.test,eve@example.org", "å@example.test", "a@ærø.example.test", "a@b\u{7F}", "<a@b>", "", "@b", "a@", "${"a".repeat(250)}@example.test"] {
+        for place in 0..3 {
+            let n: Mail = sample()
+            if place == 0 { n.from = who("", addr) } else if place == 1 { n.to = [who("", addr)] } else { n.cc = [who("", addr)] }
+            assert refusal(n).starts_with("this is not an address")
+        }
+    }
+}
+
+priv const NASTY: str = "a|B| |  |\t|\r|\n|\r\n|\u{0}|\u{1}|\u{7F}|\u{85}|\u{2028}|\"|\\|,|;|:|<|>|(|)|@|.|/|=|?|*|'|%|æ|ø|👨‍👩‍👧|=?utf-8?q?|?=|\r\nBcc: x@example.org|\r\n\r\n|--|From |> |-- |x@example.test|message/rfc822|text/plain|--=_oneexampletest_0|abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+
+priv fn nasty(mut r: std.rand.Rng, bits: Vec<str>, most: u64) -> str {
+    let s: str = ""
+    let n: u64 = r.below(most)
+    for _ in 0..n { s.push(bits[r.below(bits.len())]) }
+    s
+}
+
+test "fuzz: the headers are the expected ones, whatever the fields are" (seed: u64) {
+    let bits: Vec<str> = NASTY.split("|")
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    for _ in 0..60 {
+        let m: Mail = sample()
+        m.from = who(nasty(mut r, bits, 30), "ida@example.test")
+        m.to = [who(nasty(mut r, bits, 30), "bo@example.test"), who(nasty(mut r, bits, 8), "cy@example.test")]
+        m.cc = [who(nasty(mut r, bits, 8), "eva@example.test")]
+        m.subject = nasty(mut r, bits, 80)
+        m.text = nasty(mut r, bits, 200)
+        let odd_id: str = if r.below(2) == 0 { "a@example.test" } else { nasty(mut r, bits, 4) }
+        m.answers = .Some(odd_id.clone())
+        m.references = [nasty(mut r, bits, 3), "old@example.test"]
+        m.date = r.below(2_000_000_000).to_i64()
+        m.zone = r.below(3000).to_i64() - 1500
+        let count: u64 = r.below(3)
+        for _ in 0..count { m.files.push(file(nasty(mut r, bits, 40), nasty(mut r, bits, 4), nasty(mut r, bits, 40))) }
+        let raw: Vec<u8> = m.bytes()?
+        assert clean_bytes(raw)
+        let got: Vec<str> = []
+        for line in headers(std.text.from_utf8_lossy(raw)) { got.push(line[0..line.find(":") ?? 0].clone()) }
+        let want: Vec<str> = ["Date", "From", "To", "Cc"]
+        if core.clean_line(m.subject).len() > 0 { want.push("Subject") }
+        want.push("Message-ID")
+        if clean_id(odd_id) { want.push("In-Reply-To") }
+        want.push("References")
+        want.push("MIME-Version")
+        want.push("Content-Type")
+        if count == 0 { want.push("Content-Transfer-Encoding") }
+        if got != want { dbg(std.text.from_utf8_lossy(raw)) }
+        assert got == want
+        let back: core.Message = core.parse(raw)?
+        assert back.from.len() == 1 && back.to.len() == 2 && back.cc.len() == 1 && back.bcc.len() == 0
+        assert back.subject == core.clean_line(m.subject)
+        assert back.from[0].name == core.clean_line(m.from.name)
+        assert back.to[0].name == core.clean_line(m.to[0].name)
+        assert back.attachments(raw).len() == count
+        for i in 0..count { assert back.parts[back.attachments(raw)[i].part].bytes(raw) == m.files[i].data }
+    }
+}
+
+test "the owner's three lists" {
+    let p: People = people("Bo <bo@example.test>, cy@example.test", "BO@Example.test, eva@example.test", "hidden@example.org")?
+    assert p.to.len() == 2 && p.to[0].name == "Bo" && p.to[1].addr == "cy@example.test"
+    assert p.cc.len() == 2 && p.cc[0].addr == "BO@Example.test"
+    assert p.all == ["bo@example.test", "cy@example.test", "eva@example.test", "hidden@example.org"]
+    let none: People = people("", " ", "")?
+    assert none.to.len() == 0 && none.cc.len() == 0 && none.all.len() == 0
+}
+
+test "a hidden recipient is not in the message" {
+    let p: People = people("bo@example.test", "", "Hidden One <hidden@example.org>")?
+    let m: Mail = sample()
+    m.to = p.to.clone()
+    m.cc = p.cc.clone()
+    let raw: str = written(m)?
+    assert p.all.contains("hidden@example.org")
+    assert !raw.contains("hidden") && !raw.contains("Hidden") && !raw.contains("Bcc")
+}
+
+priv fn why_not(to: str, cc: str, bcc: str) -> str {
+    let found: Result<People, Error> = try people(to, cc, bcc)
+    match found {
+        .Ok(_) => "",
+        .Err(e) => e.text(),
+    }
+}
+
+test "what is not exactly one address is named" {
+    let start: str = "this is not an address that mail can be sent to: "
+    assert why_not("just a name", "", "") == "${start}just a name"
+    assert why_not("", "a@b@c", "") == "${start}a@b@c"
+    assert why_not("", "", "Bo <å@example.test>") == "${start}Bo <å@example.test>"
+    assert why_not("a@ærø.example.test", "", "") == "${start}a@ærø.example.test"
+    assert why_not("<a@example.test,eve@example.org>", "", "") == "${start}a@example.test,eve@example.org"
+}
+
+test "nobody who was written there is left out without a word" {
+    for odd in ["<a@example.test> <b@example.test>", "Bo <bo@example.test> cy@example.test", "cy@example.test Bo <bo@example.test>", "a@example.test b@example.test", "Bo <bo@example.test> Cy <cy@example.test>, eva@example.test", "bo@example.test (or cy@example.test)", "bo@example.test, (cy@example.test)"] {
+        assert why_not(odd, "", "").ends_with(": $odd") || why_not(odd, "", "").contains(odd)
+        assert why_not("", odd, "").len() > 0 && why_not("", "", odd).len() > 0
+    }
+    // In quotes it is only a word, and a group is its people.
+    let p: People = people("\"x@example.org\" <real@example.test>, bo@example.test (Bo), \"a \\\" @ b\" <q@example.test>", "Team: a@example.test, b@example.test;", "")?
+    assert p.to.len() == 3 && p.cc.len() == 2 && p.all == ["real@example.test", "bo@example.test", "q@example.test", "a@example.test", "b@example.test"]
+}
+
+priv fn numbered(n: u64) -> Vec<core.Address> { [who("", "$i@example.test") for i in 0..n] }
+
+priv fn listed_numbers(from: u64, to: u64) -> str {
+    let all: Vec<str> = ["$i@example.test" for i in from..to]
+    std.text.join(all, ",")
+}
+
+test "at most 500 recipients and 100 files" {
+    let m: Mail = sample()
+    m.to = numbered(300)
+    m.cc = numbered(200)
+    assert refusal(m) == ""
+    m.cc = numbered(201)
+    assert refusal(m) == Error.TooLarge.text()
+    assert why_not(listed_numbers(0, 200), listed_numbers(200, 400), listed_numbers(400, 500)) == ""
+    assert why_not(listed_numbers(0, 200), listed_numbers(200, 400), listed_numbers(400, 501)) == Error.TooLarge.text()
+    assert why_not(listed_numbers(0, 501), "", "") == Error.TooLarge.text()
+    // One list that long is refused, also when it is the same address over and over.
+    assert why_not("a@example.test,".repeat(501), "", "") == Error.TooLarge.text()
+    let f: Mail = sample()
+    for _ in 0..100 { f.files.push(file("a", "a/b", "")) }
+    assert refusal(f) == ""
+    f.files.push(file("a", "a/b", ""))
+    assert refusal(f) == Error.TooLarge.text()
+}
+
+test "a message over the limit is not written" {
+    assert MAX_MAIL == 50 * 1024 * 1024
+    let m: Mail = sample()
+    let size: u64 = m.bytes()?.len()
+    let fits: Result<Vec<u8>, Error> = try build(m, size)
+    assert fits is .Ok(_)
+    let over: Result<Vec<u8>, Error> = try build(m, size - 1)
+    assert over is .Err(.TooLarge)
+    // What is too long before it is written is refused before any work: the address here is never looked at.
+    let early: Mail = sample()
+    early.from = who("", "nobody")
+    let big: Result<Vec<u8>, Error> = try build(early, 3)
+    assert big is .Err(.TooLarge)
+}
+
+test "a file name is written as it is, or twice" {
+    let m: Mail = sample()
+    m.files = [file("report 1.pdf", "application/pdf", "hi")]
+    assert written(m)?.contains("\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"report 1.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n")
+    m.files = [file("/home/x\\docs/.blåbær 1.pdf", "application/pdf", "hi")]
+    assert written(m)?.contains("\r\nContent-Disposition: attachment; filename=\"bl_b_r 1.pdf\";\r\n filename*=UTF-8''bl%C3%A5b%C3%A6r%201.pdf\r\n")
+    m.files = [file("${"ø".repeat(30)}.txt", "text/plain", "hi")]
+    assert written(m)?.contains("\r\n filename=\"${"_".repeat(30)}.txt\";\r\n filename*0*=UTF-8''${"%C3%B8".repeat(9)};\r\n filename*1*=${"%C3%B8".repeat(10)};\r\n filename*2*=${"%C3%B8".repeat(10)};\r\n filename*3*=%C3%B8.txt\r\n")
+    assert longest_line(written(m)?) <= 78
+    m.files = [file("${"n".repeat(90)}.pdf", "application/pdf", "hi")]
+    assert written(m)?.contains(" filename=\"${"n".repeat(56)}.pdf\";\r\n")
+    assert longest_line(written(m)?) <= 78 && round_trip(m)
+    m.files = [file("..", "application/pdf", "hi")]
+    assert written(m)?.contains("filename=\"attachment\"")
+}
+
+test "a media type that is not one is only bytes, and nothing passes for a message" {
+    for kind in ["", "pdf", "a/", "/b", "a/b/c", "a b/c", "a/b;c", "a(b)/c", "text/plain; charset=x", "a/b\r\nX: y", "æ/b", "message/rfc822", "Message/External-Body", "multipart/mixed", "MULTIPART/x", "a/${"b".repeat(200)}"] {
+        let m: Mail = sample()
+        m.files = [file("x", kind, "hi")]
+        assert written(m)?.contains("\r\nContent-Type: application/octet-stream\r\nContent-Disposition:")
+    }
+    let m: Mail = sample()
+    m.files = [file("x", "Application/VND.ms-excel+x", "hi")]
+    assert written(m)?.contains("\r\nContent-Type: application/vnd.ms-excel+x\r\n")
+}
+
+test "files are in lines of 76, and come back byte for byte" {
+    let data: Vec<u8> = []
+    for i in 0..1000u64 { data.push((i * 7 % 256).to_u8()) }
+    let m: Mail = sample()
+    m.files = [File { name: "bytes", kind: "application/octet-stream", data }]
+    assert longest_line(written(m)?) == 76
+    assert round_trip(m)
+}
+
+test "the boundary is not in anything it separates" {
+    let m: Mail = sample()
+    m.files = [file("a", "a/b", "hi")]
+    assert header(written(m)?, "Content-Type") == "multipart/mixed; boundary=\"=_oneexampletest_0\""
+    m.text = "--=_oneexampletest_0--\n=_oneexampletest_1"
+    assert header(written(m)?, "Content-Type") == "multipart/mixed; boundary=\"=_oneexampletest_2\""
+    assert round_trip(m)
+    // A boundary has at most 70 characters, whatever the id is.
+    m.id = "${"a".repeat(200)}@example.test"
+    assert header(written(m)?, "Content-Type") == "multipart/mixed; boundary=\"=_${"a".repeat(40)}_0\""
+    assert round_trip(m)
+}
