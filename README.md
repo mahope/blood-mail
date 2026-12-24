@@ -121,6 +121,8 @@ are added on the command line, also while the app is open.
 It has been tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. On Windows it follows the
 system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
 
+In a small window, what is beside an open message gives way: first the places, then the list. `Esc` brings them back.
+
 ## Accounts and the daemon
 
 There is a real mail server to try it on, in a container, with two invented accounts. It needs Docker.
@@ -167,7 +169,7 @@ marked as an issuer (CA), signed by an issuer that your computer trusts.
 What you should know before you use it:
 
 - The review of Blood's TLS client and cryptography was our own, and not an independent audit. It was of version
-  0.0.19, and the program is built with 0.0.21.
+  0.0.19, and then of what changed in them up to 0.0.21, which the program is built with.
 - A certificate that has been revoked is not detected.
 - Certificate Transparency is not checked.
 - That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.

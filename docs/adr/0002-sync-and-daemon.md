@@ -101,7 +101,10 @@ is only one key.
 
 **A server on another computer, from Linux and Windows, over TLS** (2026-12-24). Until then `vault` refused a password for any address
 that is not on this computer. We have now reviewed the TLS client and the cryptography of Blood 0.0.19 ourselves. That was not an
-independent audit, and Blood is still pre-alpha. The program is built with 0.0.21. The limits we know:
+independent audit, and Blood is still pre-alpha. The program is built with 0.0.21, so we read what had changed in both. The certificate and key
+checks are the same; the trusted issuers are shared between connections, and AES-GCM keeps more of its key ready. Its answers for 1400
+messages, up to 699 bytes long and with both key sizes, were the same as those of OpenSSL, and one changed bit was refused in each. How the compiler
+changed was not reviewed. The limits we know:
 
 - Revoked certificates are not detected.
 - Certificate Transparency is not checked.
