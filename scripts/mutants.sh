@@ -5,8 +5,24 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
-work=$(mktemp -d "$root/build/mutants.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+mkdir -p "$root/build"
+# What a run left behind that was killed. The name ends with the number of the process that made it.
+for old in "$root"/build/mutants.*; do
+    [ -d "$old" ] && ! kill -0 "${old##*.}" 2>/dev/null && rm -rf "$old"
+done
+work=$root/build/mutants.$$
+mkdir "$work"
+family() { local p; for p in $(pgrep -P "$1"); do family "$p"; echo "$p"; done; }
+# When it is stopped, those that write in the copies end first.
+end() {
+    trap - EXIT INT TERM HUP
+    # shellcheck disable=SC2046
+    kill $(family $$) 2>/dev/null || true
+    wait 2>/dev/null || true
+    rm -rf "$work"
+}
+trap end EXIT
+trap 'end; exit 130' INT TERM HUP
 
 one() {
     local n=$1 package=$2 file=$3 old=$4 new=$5
