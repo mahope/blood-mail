@@ -1,7 +1,8 @@
-# blood-mail
+# Blood Mail
 
-An AI-native mail client written in [Blood](https://github.com/anomalyco/blood): a desktop app, a headless
-daemon, a command line and an MCP server on top of one core. *blood-mail* is a working title.
+A mail client written in [Blood](https://github.com/anomalyco/blood): a desktop app, a headless daemon and a command
+line on top of one core, made so that agents can do what a person can. An MCP server for them is planned. Blood Mail is
+a project of its own, and is not made by those who make Blood.
 
 > [!WARNING]
 > This is an early experiment, and Blood is still pre-alpha. We have reviewed its TLS client and cryptography

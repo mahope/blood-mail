@@ -1,4 +1,4 @@
-# Working on blood-mail
+# Working on Blood Mail
 
 A mail client in [Blood](https://github.com/anomalyco/blood) 0.0.21. [SPEC.md](SPEC.md) says what it should become
 and [docs/adr](docs/adr) why things are as they are. The repository is public and in English.
