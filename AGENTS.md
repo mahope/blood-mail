@@ -35,7 +35,7 @@ when they are stopped. Do the same with the ones you make yourself.
 |---|---|---|
 | `core` | Reads mail; writes text and Markdown; threads; search words | nothing outside itself |
 | `safe` | Makes the HTML of a hostile mail safe to show | nothing outside itself |
-| `compose` | Writes the bytes of a message to send, with HTML from the same text. Answers, forwards, and reads the lists of recipients | `core` |
+| `compose` | Reads what the owner wrote, and makes the HTML, the text version, the Markdown that is stored and the lines on the screen from it. Writes the bytes of a message to send. Answers, forwards, and reads the lists of recipients | `core` |
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
 | `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
@@ -51,7 +51,7 @@ when they are stopped. Do the same with the ones you make yourself.
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
 | `program` | The name of the program and where its store is | `own`, the environment, files |
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
-| `editor` | Text of several lines to write in: cursor, selection, undo, wrapping. The field in `ui` cannot do it yet | `ui` |
+| `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
 | `fake` | A scripted server that is wrong, slow, cut off or hostile, for JMAP, IMAP and SMTP; only for tests | the network |
 | `live` | The programs behind `scripts/server-test.sh` and `scripts/imap-test.sh` | everything |
@@ -65,6 +65,8 @@ when they are stopped. Do the same with the ones you make yourself.
 - **Mail is hostile.** The parser may not crash, hang or grow without limit on any input. Limits are in
   `core/limits.blood`. Text is cleaned of control characters in `core`, before anything shows or stores it.
 - Text from a message is returned only inside `from_message` in JSON.
+- What the owner writes is read by `compose.read` and by nothing else. The screen and both versions of the mail are made from the lines it
+  gives ([ADR 10](docs/adr/0010-writing.md)). A new kind of formatting goes there first, and in the random tests of `compose` and `editor`.
 - Who is asking is decided by the connection, in `Hall.greet`, and nowhere else. No request may say it. An agent is read from the
   store again for each request ([ADR 8](docs/adr/0008-agents.md)).
 - What an agent has no access to is "not found", in the same words as what does not exist. That is also so in lists, counts and errors.
@@ -110,5 +112,9 @@ when they are stopped. Do the same with the ones you make yourself.
 - `ui` draws at most 64 lines of one text and drops the rest without a word. Split long text, as `app/text.blood` does.
 - `ui` does not build on Ubuntu 24.04 when `libwayland-dev` is installed
   ([anomalyco/blood#229](https://github.com/anomalyco/blood/issues/229)). Then only `app` fails in `scripts/test.sh`.
+- A button needs `on_keys` too, as `format_button` in `app/format.blood` has. Otherwise `Enter` does what it means in the window.
+- A method cannot be called `copy`. The error says "not_built_yet: ownership".
+- A clock in a test stands still. `blood test PACKAGE -k TEXT --release --slowest 3` says how long a test took.
+- For a window on a Linux machine without a screen, see "Pictures" in [patches/README.md](patches/README.md).
 - In `bsqlite`, write rows by id, and do not use `WITHOUT ROWID` for something that is read with `LIMIT`. See
   [ADR 1](docs/adr/0001-storage.md). `query` takes only `SELECT`; use `returning` for `PRAGMA`.

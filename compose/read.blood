@@ -1,0 +1,466 @@
+namespace compose
+
+// The one parser. No other code knows what a mark means.
+
+priv const MAX_URL: u64 = 2000
+
+/// The text without control characters, with four spaces for a tab. What reads as a line break is one.
+pub fn clean(text: str) -> str {
+    let s: str = core.clean_text(text)
+    if s.contains("\t") { s = s.replace("\t", "    ") }
+    if s.contains("\u{2028}") { s = s.replace("\u{2028}", "\n") }
+    if s.contains("\u{2029}") { s = s.replace("\u{2029}", "\n") }
+    s
+}
+
+/// Code that has not ended yet.
+priv struct Fence { marks: str, indent: u64, quote: u64, level: u64, lines: u64 }
+
+/// Reads Markdown. There is one line for each line of the text, apart from those that only begin or end code. An empty text is
+/// one empty line.
+pub fn read(text: str) -> Vec<Line> {
+    let all: str = clean(text)
+    // Until the marks in it are read, the text of a line is as it was written.
+    let out: Vec<Line> = []
+    // For each list around the line at hand: how far in its mark is, and its text.
+    let lists: Vec<(u64, u64)> = []
+    let quote: u64 = 0
+    let open: Option<Fence> = .None
+    for raw in all.split("\n") {
+        if open is .Some(f) {
+            let at: u64 = skip_quotes(raw, f.quote).1
+            if skip_quotes(raw, f.quote).0 == f.quote {
+                let line: str = raw[at + std.num.min(spaces(raw[at..]), f.indent)..].clone()
+                let ends: bool = line.trim().starts_with(f.marks) && fence_of(line) == line.trim()
+                // Code without a line in it is an empty one, so that it is there.
+                if !ends || f.lines == 0 { out.push(Line { text: if ends { "" } else { line }, form: .Code, level: f.level, quote: f.quote }) }
+                open = if ends { .None } else { .Some(Fence { marks: f.marks.clone(), indent: f.indent, quote: f.quote, level: f.level, lines: f.lines + 1 }) }
+                continue
+            }
+            open = .None
+        }
+        let (depth, from): (u64, u64) = skip_quotes(raw, MAX_LEVEL)
+        if depth != quote { lists = [] }
+        quote = depth
+        let rest: str = raw[from..].clone()
+        let indent: u64 = spaces(rest)
+        if indent == rest.len() {
+            out.push(Line { quote })
+            continue
+        }
+        let level: u64 = 0
+        while level < lists.len() && lists[level].0 + 2 <= indent { level += 1 }
+        let marks: str = fence_of(rest)
+        if marks.len() > 0 {
+            lists.truncate(level)
+            open = .Some(Fence { marks, indent, quote, level, lines: 0 })
+            continue
+        }
+        if level < MAX_LEVEL && item_of(rest) is .Some(it) {
+            lists.truncate(level)
+            lists.push((it.indent, it.text))
+            out.push(Line { text: rest[it.text + spaces(rest[it.text..])..].clone(), form: if it.ordered { .Number { n: it.start } } else { .Bullet }, level: level + 1, quote })
+            continue
+        }
+        lists.truncate(level)
+        if level > 0 {
+            out.push(Line { text: rest[indent..].clone(), level, quote })
+        } else if is_rule(rest) {
+            out.push(Line { form: .Rule, quote })
+        } else if heading_of(rest) is .Some((n, at)) {
+            out.push(Line { text: rest[at + spaces(rest[at..])..].clone(), form: .Heading { level: n }, quote })
+        } else {
+            out.push(Line { text: rest, quote })
+        }
+    }
+    if open is .Some(f) && f.lines == 0 { out.push(Line { form: .Code, level: f.level, quote: f.quote }) }
+    read_marks(mut out)
+    let _ = settle(mut out)
+    out
+}
+
+/// Reads the marks in the letters. Lines that belong to one paragraph are read together, because a mark can end in another line
+/// than it began.
+priv fn read_marks(mut lines: Vec<Line>) {
+    let i: u64 = 0
+    while i < lines.len() {
+        let form: Form = lines[i].form
+        if form is .Code {
+            let text: str = std.mem.take(mut lines[i].text)
+            lines[i].add(text, Style {})
+        }
+        let end: u64 = i + 1
+        if form is .Code | .Rule || lines[i].is_blank() {
+            i = end
+            continue
+        }
+        if !(form is .Heading { .. }) {
+            while end < lines.len() && lines[end].form is .Plain && !lines[end].is_blank() && lines[end].quote == lines[i].quote && lines[end].level == lines[i].level { end += 1 }
+        }
+        let whole: str = ""
+        for k in i..end {
+            if k > i { whole.push("\n") }
+            whole.push(unprotected(lines[k].text))
+        }
+        let got: Vec<Line> = read_inline(whole)
+        for k in i..end {
+            lines[k].text = got[k - i].text.clone()
+            lines[k].spans = got[k - i].spans.clone()
+        }
+        i = end
+    }
+}
+
+/// Reads the letters of one line, as `Line.source` writes them. The form stays.
+pub fn Line.read_again(mut l: Line, source: str) {
+    if l.form is .Code | .Rule { return }
+    let got: Vec<Line> = read_inline(unprotected(source))
+    l.text = got[0].text.clone()
+    l.spans = got[0].spans.clone()
+}
+
+/// A "\" in front of the first space keeps that space, and one alone is a line without letters inside a point.
+priv fn unprotected(s: str) -> str { if s.starts_with("\\ ") { s[1..].clone() } else if s == "\\" { "" } else { s.clone() } }
+
+/// How many quotes a line is in, up to `most`, and where the rest of it starts.
+priv fn skip_quotes(line: str, most: u64) -> (u64, u64) {
+    let (n, at): (u64, u64) = (0, 0)
+    while n < most && at < line.len() && line.byte(at) == '>' {
+        n += 1
+        at += 1
+        if at < line.len() && line.byte(at) == ' ' { at += 1 }
+    }
+    (n, at)
+}
+
+priv fn spaces(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' { n += 1 }
+    n
+}
+
+/// The marks of a fence, or nothing: three or more of the same.
+priv fn fence_of(line: str) -> str {
+    let t: str = line.trim()
+    let b: [u8] = t
+    if b.len() < 3 || (b[0] != '`' && b[0] != '~') { return "" }
+    let n: u64 = 0
+    while n < b.len() && b[n] == b[0] { n += 1 }
+    // "```a```" on one line is code in a paragraph.
+    if n < 3 || t[n..].contains("`") { return "" }
+    t[0..n].clone()
+}
+
+/// A line across: three or more of the same, and nothing else.
+priv fn is_rule(line: str) -> bool {
+    let t: str = line.trim()
+    if t.len() < 3 || !(t.starts_with("-") || t.starts_with("*") || t.starts_with("_")) { return false }
+    let b: [u8] = t
+    let first: u8 = b[0]
+    b.all({ c => c == first })
+}
+
+/// The level of a heading, and where its text starts.
+priv fn heading_of(line: str) -> Option<(u64, u64)> {
+    let from: u64 = spaces(line)
+    let at: u64 = from
+    while at < line.len() && line.byte(at) == '#' { at += 1 }
+    let n: u64 = at - from
+    if from > 3 || n == 0 || n > 6 || at >= line.len() || line.byte(at) != ' ' { return .None }
+    .Some((std.num.min(n, 3u64), at + 1))
+}
+
+/// The point a line begins: how it counts, how far in it is, where its mark ends, and where its text starts.
+@derive(Copy)
+priv struct Item { ordered: bool, start: u64, indent: u64, text: u64 }
+
+priv fn item_of(line: str) -> Option<Item> {
+    let b: [u8] = line
+    let indent: u64 = spaces(line)
+    let at: u64 = indent
+    if at >= b.len() { return .None }
+    let ordered: bool = std.text.is_ascii_digit(b[at])
+    let start: u64 = 0
+    if ordered {
+        while at < b.len() && std.text.is_ascii_digit(b[at]) && at < indent + 9 {
+            start = start * 10 + (b[at] - '0').to_u64()
+            at += 1
+        }
+        if at >= b.len() || (b[at] != '.' && b[at] != ')') { return .None }
+    } else if b[at] != '-' && b[at] != '*' && b[at] != '+' { return .None }
+    at += 1
+    // The line before a signature is not a list.
+    if at >= b.len() || b[at] != ' ' { return .None }
+    .Some(Item { ordered, start, indent, text: at + 1 })
+}
+
+/// A piece of a paragraph. Places are in what was written.
+priv enum Bit {
+    Text { from: u64, to: u64 }
+    Code { from: u64, to: u64 }
+    /// One, two or three marks that may be an end of bold or italic.
+    Mark { from: u64, n: u64, opens: bool, closes: bool }
+    /// The beginning of a link, at `at`, and where the address after it is.
+    Open { at: u64, from: u64, to: u64 }
+    Close
+}
+
+priv fn at_of(b: Bit) -> u64 { if b is .Open { at, .. } { at } else { 0 } }
+
+/// Bold, italic, code and links in a paragraph. Gives one line for each that it has. The time it takes grows with the length and
+/// no faster, whatever is written.
+priv fn read_inline(s: str) -> Vec<Line> {
+    let bits: Vec<Bit> = split_bits(s)
+    // What each mark does: 1 begins and 2 ends, for two marks and for one.
+    let two: Vec<u8> = [0u8 for _ in 0..bits.len()]
+    let one: Vec<u8> = two.clone()
+    // The marks that wait for their other end: "**", "__", "*" and "_".
+    let waits: Vec<Option<u64>> = [.None, .None, .None, .None]
+    for i in 0..bits.len() {
+        match bits[i] {
+            .Mark { from, n, opens, closes } => {
+                for size in [2u64, 1] {
+                    if n != size && n != 3 { continue }
+                    let k: u64 = (if size == 2 { 0u64 } else { 2 }) + (if s.byte(from) == '*' { 0u64 } else { 1 })
+                    if closes && waits[k] is .Some(first) {
+                        if size == 2 { two[first] = 1; two[i] = 2 } else { one[first] = 1; one[i] = 2 }
+                        waits[k] = .None
+                    } else if opens && waits[k] is .None { waits[k] = .Some(i) }
+                }
+            }
+            _ => {}
+        }
+    }
+    let out: Page = Page { lines: [Line {}] }
+    let (strong, slanted, link): (u64, u64, str) = (0, 0, "")
+    for i in 0..bits.len() {
+        let now: Style = Style { strong: strong > 0, slanted: slanted > 0, link: link.clone() }
+        match bits[i] {
+            .Text { from, to } => out.put(s[from..to], now),
+            .Code { from, to } => {
+                now.code = true
+                out.put(s[from..to], now)
+            }
+            .Mark { from, n, .. } => {
+                if two[i] == 1 { strong += 1 } else if two[i] == 2 { strong -= 1 }
+                if one[i] == 1 { slanted += 1 } else if one[i] == 2 { slanted -= 1 }
+                let used: u64 = (if two[i] > 0 { 2u64 } else { 0 }) + (if one[i] > 0 { 1u64 } else { 0 })
+                out.put(s[from..from + n - used], now)
+            }
+            .Open { from, to } => {
+                // "!" in front of a link to a page is only that.
+                if s.byte(at_of(bits[i])) == '!' && !s[from..to].starts_with("cid:") { out.put("!", now) }
+                link = s[from..to].clone()
+            }
+            .Close => link = "",
+        }
+    }
+    for l in mut out.lines {
+        l.tidy()
+        l.find_addresses()
+    }
+    out.lines
+}
+
+priv struct Page { lines: Vec<Line> }
+
+priv fn Page.put(mut p: Page, text: str, style: Style) {
+    let first: bool = true
+    for part in text.split("\n") {
+        if !first { p.lines.push(Line {}) }
+        first = false
+        let n: u64 = p.lines.len()
+        p.lines[n - 1].add(part, style)
+    }
+}
+
+priv fn split_bits(s: str) -> Vec<Bit> {
+    let b: [u8] = s
+    let out: Vec<Bit> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    // The last "[" or "![" that no "](address)" has come after, as the number of its bit, and where it is.
+    let begun: Option<(u64, u64)> = .None
+    // Where the last run of so many "`" is, so that one without an end is not searched for again and again.
+    let last: Map<u64, u64> = if b.find_byte(0, b.len(), '`') < b.len() { ticks(b) } else { Map.new() }
+    while i < b.len() {
+        let c: u8 = b[i]
+        let found: Option<Bit> = .None
+        let to: u64 = i + 1
+        if c == '\\' && i + 1 < b.len() && is_mark(b[i + 1]) {
+            found = .Some(.Text { from: i + 1, to: i + 2 })
+            to = i + 2
+        } else if c == '`' {
+            let n: u64 = run_of(b, i)
+            to = i + n
+            found = .Some(.Text { from: i, to })
+            if (last.lookup(n) ?? 0) > i {
+                let end: u64 = to
+                loop {
+                    end = b.find_byte(end, b.len(), '`')
+                    let size: u64 = run_of(b, end)
+                    if size == n { break }
+                    end += size
+                }
+                // One space on both sides is there so that the code can begin or end with a "`".
+                let pad: u64 = if b[to] == ' ' && b[end - 1] == ' ' && s[to..end].trim().len() > 0 { 1 } else { 0 }
+                found = .Some(.Code { from: to + pad, to: end - pad })
+                to = end + n
+            }
+        } else if c == '[' || (c == '!' && i + 1 < b.len() && b[i + 1] == '[') {
+            to = if c == '!' { i + 2 } else { i + 1 }
+            found = .Some(.Text { from: i, to })
+            begun = .Some((out.len() + (if from < i { 1u64 } else { 0 }), i))
+        } else if c == ']' && i + 1 < b.len() && b[i + 1] == '(' {
+            let ends: Option<u64> = if begun is .Some(_) { link_end(s, i + 2) } else { .None }
+            if ends is .Some(end) && begun is .Some((bit, at)) {
+                let picture: bool = s.byte(at) == '!'
+                // It has to have letters, and a picture is not something to click on.
+                if at + (if picture { 2u64 } else { 1 }) < i && (picture || !s[i + 2..end].starts_with("cid:")) {
+                    out[bit] = .Open { at, from: i + 2, to: end }
+                    found = .Some(.Close)
+                    to = end + 1
+                    begun = .None
+                }
+            }
+        } else if c == 'h' && (i == 0 || !std.text.is_ascii_alnum(b[i - 1])) {
+            // A "_" in an address is not a mark.
+            to = std.num.max(to, address_end(s, i))
+        } else if c == '*' || c == '_' {
+            let n: u64 = run_of(b, i)
+            to = i + n
+            let (opens, closes): (bool, bool) = sides(c, if i == 0 { ' ' } else { b[i - 1] }, if to == b.len() { ' ' } else { b[to] })
+            if n <= 3 && (opens || closes) { found = .Some(.Mark { from: i, n, opens, closes }) }
+        }
+        if found is .Some(bit) {
+            if from < i { out.push(.Text { from, to: i }) }
+            out.push(bit.clone())
+            from = to
+        }
+        i = to
+    }
+    if from < b.len() { out.push(.Text { from, to: b.len() }) }
+    out
+}
+
+/// Whether marks between two letters can begin and end something. "_" in the middle of a word is a part of it: some_file_name.
+priv fn sides(c: u8, before: u8, after: u8) -> (bool, bool) { (after > ' ' && (c == '*' || !is_letter(before)), before > ' ' && (c == '*' || !is_letter(after))) }
+
+/// How many of the same there are from `at`.
+priv fn run_of(b: [u8], at: u64) -> u64 {
+    let end: u64 = at
+    while end < b.len() && b[end] == b[at] { end += 1 }
+    end - at
+}
+
+priv fn ticks(b: [u8]) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    let i: u64 = b.find_byte(0, b.len(), '`')
+    while i < b.len() {
+        let n: u64 = run_of(b, i)
+        let _ = out.insert(n, i)
+        i = b.find_byte(i + n, b.len(), '`')
+    }
+    out
+}
+
+priv fn is_letter(c: u8) -> bool { c >= 128 || std.text.is_ascii_alnum(c) }
+
+/// What a "\" in front makes into itself.
+priv fn is_mark(c: u8) -> bool {
+    let all: [u8] = "\\`*_[]()!<>#+-.~\"&"
+    all.any({ x => x == c })
+}
+
+/// Where the ")" is after an address that starts at `from`, when that is a good one. It can have pairs of ( ) of its own.
+priv fn link_end(s: str, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    let end: u64 = from
+    let deep: u64 = 0
+    while end < b.len() && end - from <= MAX_URL && b[end] > ' ' && b[end] != '[' && b[end] != ']' {
+        if b[end] == '(' { deep += 1 }
+        if b[end] == ')' {
+            if deep == 0 { return if good_url(s[from..end]) || is_picture(s[from..end]) { .Some(end) } else { .None } }
+            deep -= 1
+        }
+        end += 1
+    }
+    .None
+}
+
+/// A picture that comes with the message.
+priv fn is_picture(url: str) -> bool { url.starts_with("cid:") && good_cid(url[4..].clone()) }
+
+/// Only what leads to a page or to somebody's mail, and nothing that could end the attribute it stands in.
+priv fn good_url(url: str) -> bool {
+    let b: [u8] = url
+    let low: str = url[0..url.floor_char_boundary(std.num.min(8, url.len()))].lower()
+    if b.len() > MAX_URL || !b.all({ c => c > 32 && c != 127 && c != '"' && c != '<' && c != '>' }) { return false }
+    (low.starts_with("https://") && b.len() > 8) || (low.starts_with("http://") && b.len() > 7) || (low.starts_with("mailto:") && b.len() > 7)
+}
+
+/// Where an address that stands by itself at `at` ends, or `at` when there is none. What ends the sentence is not a part of it.
+priv fn address_end(s: str, at: u64) -> u64 {
+    let b: [u8] = s
+    if !s[at..].starts_with("http://") && !s[at..].starts_with("https://") { return at }
+    let stops: [u8] = "<>\"`[]\\*"
+    let end: u64 = at
+    let open: bool = false
+    while end < b.len() && end - at < MAX_URL && b[end] > ' ' && !stops.any({ c => c == b[end] }) {
+        if b[end] == '(' { open = true }
+        end += 1
+    }
+    end = s.floor_char_boundary(end)
+    let marks: [u8] = ".,;:!?'_"
+    while end > at && (marks.any({ m => m == b[end - 1] }) || (!open && b[end - 1] == ')')) { end -= 1 }
+    if good_url(s[at..end]) { end } else { at }
+}
+
+/// Finds the addresses that stand by themselves in letters that look the same.
+priv fn Line.find_addresses(mut l: Line) {
+    if !l.text.contains("http") { return }
+    let out: Line = Line {}
+    let from: u64 = 0
+    for s in l.spans {
+        let (text, style): (str, Style) = (l.text[from..s.to].clone(), s.style.clone())
+        from = s.to
+        if style.code || style.link.len() > 0 {
+            out.add(text, style)
+            continue
+        }
+        let (done, i): (u64, u64) = (0, 0)
+        while i < text.len() {
+            let end: u64 = if text.byte(i) == 'h' && (i == 0 || !std.text.is_ascii_alnum(text.byte(i - 1))) { address_end(text, i) } else { i }
+            if end > i {
+                out.add(text[done..i], style)
+                out.add(text[i..end], Style { strong: style.strong, slanted: style.slanted, link: text[i..end].clone(), found: true })
+                done = end
+            }
+            i = std.num.max(end, i + 1)
+        }
+        out.add(text[done..], style)
+    }
+    l.spans = out.spans
+}
+
+/// The address that somebody wrote for a link, or nothing when it cannot be one. "example.com" is a page, and
+/// "ida@example.com" is somebody's mail.
+pub fn link_of(written: str) -> Option<str> {
+    let t: str = core.clean_line(written)
+    if t.len() == 0 { return .None }
+    if good_url(t) { return .Some(t) }
+    let url: str = if core.is_one_address(t) { "mailto:$t" } else { "https://$t" }
+    // One word is not the name of a page.
+    if !t.contains(".") || t.starts_with(".") || t.ends_with(".") || (t.contains(":") && !url.starts_with("mailto:") && !has_port(t)) || !good_url(url) { return .None }
+    .Some(url)
+}
+
+/// "example.com:8080/x", and not "javascript:x".
+priv fn has_port(t: str) -> bool {
+    let at: u64 = (t.find(":") ?? return false) + 1
+    let dot: u64 = t.find(".") ?? return false
+    dot < at && at < t.len() && std.text.is_ascii_digit(t.byte(at))
+}
+
+/// Whether this is an address of a page and nothing else, as it is copied from a browser.
+pub fn is_address(text: str) -> bool { text.len() > 0 && address_end(text, 0) == text.len() }
