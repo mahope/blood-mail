@@ -1,3 +1,5 @@
+<img src="app/icon/app.svg" alt="" width="96" height="96">
+
 # Blood Mail
 
 A mail client written in [Blood](https://github.com/anomalyco/blood): a desktop app, a headless daemon and a command
