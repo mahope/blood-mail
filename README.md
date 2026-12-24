@@ -30,8 +30,14 @@ build/mail read 1885266562394960
 build/mail markdown --thread 1885266562394960
 build/mail archive 1885266562394960
 build/mail undo
+build/mail reply 1885266562394960 --body "Yes, on Friday."
+build/mail draft 1                       # as it will be sent, with what it quotes
+build/mail write 1 --cc bo@example.com
 build/mail actions                       # everything that can be done, and the access it needs
 ```
+
+Drafts can be written, changed, deleted and put back, by you and by an agent with that access. They are only on this
+computer, and nothing can be sent yet. Two that write in the same draft notice each other with `--version`.
 
 Add `--json` for one JSON object. What a message says is then always inside `from_message`, apart from everything
 else. The store is `mail/mail.db` in your state folder (`~/.local/state` on Linux), or the file given with

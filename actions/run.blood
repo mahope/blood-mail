@@ -42,6 +42,13 @@ pub enum Call {
     Label { messages: Vec<i64>, label: str, on: bool }
     Undo { change: Option<i64> }
     Import { account: str, address: str, files: Vec<Vec<u8>>, seen: bool }
+    ListDrafts { account: Option<i64> }
+    ReadDraft { draft: i64 }
+    /// Without `draft`, a new one from `what.account`.
+    WriteDraft { draft: Option<i64>, version: Option<i64>, what: store.Edit }
+    Reply { message: i64, all: bool, body: str }
+    Forward { message: i64, to: str, body: str }
+    DeleteDraft { draft: i64, version: Option<i64> }
     AddAccount { name: str, address: str, url: str, user: str, read_only: bool }
     RemoveAccount { account: i64 }
     SetReadOnly { account: i64, on: bool }
@@ -65,6 +72,12 @@ pub fn Call.action(c: Call) -> Action {
         .Label => .Label,
         .Undo => .Undo,
         .Import => .Import,
+        .ListDrafts => .ListDrafts,
+        .ReadDraft => .ReadDraft,
+        .WriteDraft => .WriteDraft,
+        .Reply => .Reply,
+        .Forward => .Forward,
+        .DeleteDraft => .DeleteDraft,
         .AddAccount => .AddAccount,
         .RemoveAccount => .RemoveAccount,
         .SetReadOnly => .SetReadOnly,
@@ -84,6 +97,17 @@ pub struct Mail {
 
 /// An attached file. Its name is safe to save under.
 pub struct File { pub name: str, pub kind: str, pub size: u64 }
+
+/// A draft, with what is sent together with it.
+pub struct Sheet {
+    pub draft: store.Draft
+    /// The address it is sent from.
+    pub from: str
+    /// What goes under the text.
+    pub quoted: str
+    /// The files of the message that is passed on.
+    pub files: Vec<File>
+}
 
 /// How far the copy of an account has come. An account without a server has an empty `url`.
 pub struct Health {
@@ -119,8 +143,12 @@ pub enum Output {
     File { file: File, bytes: Vec<u8> }
     /// `undo` is empty when the messages already were like that.
     Changed { undo: Option<i64> }
-    Undone { messages: Vec<i64> }
+    Undone { messages: Vec<i64>, draft: Option<i64> }
     Imported { account: i64, added: u64, known: u64, too_large: u64 }
+    /// Of each text only the beginning is here.
+    Drafts { list: Vec<store.Draft> }
+    Draft { sheet: Sheet }
+    Saved { saved: store.Saved }
     /// An account was added, changed or removed.
     Account { account: i64 }
     Asked { accounts: Vec<i64> }
@@ -200,11 +228,20 @@ priv fn check(mut s: store.Store, who: Caller, call: Call, spec: Spec) -> Ticket
             // Nothing that leaves the machine exists yet. Until the rules for sending are built, only
             // the owner could do it.
             if spec.leaves && !who.owner { fail .NotAllowed { action: spec.name.clone(), needed: .Owner } }
+            let needed: Access = if undo != 0 && is_about_draft(mut s, undo)? { .Draft } else { spec.access }
             for a in accounts {
-                if !who.access(a).allows(spec.access) { fail .NotAllowed { action: spec.name.clone(), needed: spec.access } }
+                if !who.access(a).allows(needed) { fail .NotAllowed { action: spec.name.clone(), needed } }
             }
             Ticket { logs: [], accounts, undo }
         }
+    }
+}
+
+priv fn is_about_draft(mut s: store.Store, undo: i64) -> bool needs { std.sys.Fs } fails { Refusal } {
+    let r: Result<Option<i64>, store.Error> = try s.draft_changed(undo)
+    match r {
+        .Ok(d) => d is .Some(_),
+        .Err(e) => fail from_store(e),
     }
 }
 
@@ -221,7 +258,7 @@ priv fn touched(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i64) 
 priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i64) needs { std.sys.Fs } fails { store.Error } {
     let out: Vec<i64> = []
     match call {
-        .ListAccounts | .ListFolders { account: .None } | .ListThreads { folder: .None, .. } | .Search | .SearchNewest | .Sync { account: .None } | .Status { account: .None } => {
+        .ListAccounts | .ListFolders { account: .None } | .ListThreads { folder: .None, .. } | .Search | .SearchNewest | .ListDrafts { account: .None } | .Sync { account: .None } | .Status { account: .None } => {
             for a in s.accounts()? { if who.access(a.id).allows(.Read) { out.push(a.id) } }
             if out.len() == 0 && !who.owner { fail .NotFound { what: "any account" } }
         }
@@ -231,12 +268,21 @@ priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i6
             if !who.owner { fail .NotFound { what: "any account" } }
             out.push(0)
         }
-        .ListFolders { account: .Some(a) } | .Sync { account: .Some(a) } | .Status { account: .Some(a) } | .RemoveAccount { account: a } | .SetReadOnly { account: a, .. } => {
-            if !who.sees(a) || !s.accounts()?.view_of().any({ x => x.id == a }) { fail .NotFound { what: "account $a" } }
+        .ListFolders { account: .Some(a) } | .ListDrafts { account: .Some(a) } | .Sync { account: .Some(a) } | .Status { account: .Some(a) } | .RemoveAccount { account: a } | .SetReadOnly { account: a, .. } => {
+            is_there(mut s, who, a)?
             out.push(a)
         }
+        .ReadDraft { draft } | .DeleteDraft { draft, .. } => out.push(draft_account(mut s, who, draft)?),
+        .WriteDraft { draft, what, .. } => {
+            if draft is .Some(d) { out.push(draft_account(mut s, who, d)?) }
+            if what.account is .Some(a) && !out.contains(a) {
+                is_there(mut s, who, a)?
+                out.push(a)
+            }
+            if out.len() == 0 { fail .Invalid { why: "say which account the draft is sent from" } }
+        }
         .ListThreads { folder: .Some(f), .. } => out.push(folder_account(mut s, who, f)?),
-        .Read { message } | .MessageMarkdown { message } | .GetAttachment { message, .. } => out.push(message_account(mut s, who, message)?),
+        .Read { message } | .MessageMarkdown { message } | .GetAttachment { message, .. } | .Reply { message, .. } | .Forward { message, .. } => out.push(message_account(mut s, who, message)?),
         .ThreadMarkdown { thread } | .ReadThread { thread } => {
             let ids: Vec<i64> = s.thread(thread)?
             let account: i64 = s.message(ids[0])?.account
@@ -267,7 +313,17 @@ priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i6
     (out, 0)
 }
 
-priv fn Caller.sees(c: Caller, account: i64) -> bool { c.access(account).allows(.Read) }
+fn Caller.sees(c: Caller, account: i64) -> bool { c.access(account).allows(.Read) }
+
+priv fn is_there(mut s: store.Store, who: Caller, a: i64) needs { std.sys.Fs } fails { store.Error } {
+    if !who.sees(a) || !s.accounts()?.view_of().any({ x => x.id == a }) { fail .NotFound { what: "account $a" } }
+}
+
+priv fn draft_account(mut s: store.Store, who: Caller, id: i64) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    let a: i64 = s.draft(id)?.account
+    if !who.sees(a) { fail .NotFound { what: "draft $id" } }
+    a
+}
 
 priv fn message_account(mut s: store.Store, who: Caller, id: i64) -> i64 needs { std.sys.Fs } fails { store.Error } {
     let a: i64 = s.message(id)?.account
