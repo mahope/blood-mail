@@ -2,7 +2,7 @@
 
 Status: approved by the owner on 2026-12-23. Built so far: the store, reading mail, search, Markdown, the action
 catalog, the command line, JMAP, reading and changing mail over IMAP, the daemon, and an app that reads, searches, archives, copies,
-writes and sends through the daemon, and brings its own when there is none. The rest is not, apart from the prototypes in
+writes with formatting and sends through the daemon, and brings its own when there is none. The rest is not, apart from the prototypes in
 `spikes/`.
 
 ## What it is
@@ -77,7 +77,7 @@ Undo: **yes**, **window** (can be withdrawn for a short time) or **no**.
 | Sort | archive, move, label, mark, pin, snooze, remind me, mute, spam | yes | sort |
 | Senders | accept, block, priority, category | yes | sort |
 | Trash | move to trash, restore | yes | sort |
-| Write | create, edit and delete drafts; snippets | yes | draft |
+| Write | create, edit and delete drafts, with formatting; snippets | yes | draft |
 | Send | send, send later, unsubscribe | window | send |
 | Organise | create, rename and merge folders and labels; filters, with a dry run before they apply | yes | organise |
 | Settings | add and edit accounts, signatures, aliases, notifications | yes | manage |
@@ -183,7 +183,11 @@ Minimal, precise and fast. The reference is direction 5, *Line*, in `spikes/inbo
 - **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread.
 - **The agent is one quiet line** under the message until it is needed.
 - **Keyboard for everything**, with a palette (`Ctrl+K`) that takes commands, searches and plain language.
-- **Type**: Instrument Sans, two weights. Dark and light are both designed, with WCAG AA contrast for text.
+- **What is written looks as it will be read.** Bold, lists, links, quotes and code are seen while writing, in the type and the
+  distances of a message that is read, and no marks are. A letter that is typed is that letter. Each kind of formatting has a key, and
+  buttons show while something is chosen. The signature stands under the text and is changed there
+  ([decision](docs/adr/0010-writing.md)).
+- **Type**: Instrument Sans, two weights, upright and slanted. Dark and light are both designed, with WCAG AA contrast for text.
 - **Motion** shows what changed: the list folds, archiving closes the gap, the reply grows out of its line. Under
   300 ms, can be interrupted, and never delays the next key press. Moving with the keyboard is not animated. The
   system's reduced-motion setting is respected.

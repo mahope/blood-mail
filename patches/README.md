@@ -12,3 +12,12 @@ when a release we use has the fix.
 
 `app/` holds the code of ours that needs a patch, and its tests. `scripts/patched-source.sh` puts it over the files with
 the same names in `app`, which do nothing, so that `blood check` works here without the patches.
+
+## Pictures
+
+On a Linux machine without a screen the app draws in `Xvfb`, with the Vulkan driver of Mesa that runs on the processor. `ui` needs the
+headers of Wayland, XCB with `randr` and `render`, xkbcommon, Fontconfig, FreeType and HarfBuzz, and `wgpu-native` v29. They do not
+have to be installed: unpack them in a folder, and point `BLOOD_CC` at a script that calls Clang with those folders, as the README of
+`ui` shows. Without the headers the app builds, and says that it has no window. `MAIL_PLAY` does things in the window one after the
+other, for example `MAIL_PLAY="drafts open all"` or `"new write:Hello"`, `MAIL_LOOK` is `light` or `dark`, and `MAIL_TIMES=1` says how
+long each took. The steps are in `app/window.blood`.

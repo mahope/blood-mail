@@ -1,0 +1,464 @@
+namespace editor
+
+// What makes letters bold and lines into points, and what Enter, Backspace and Tab do there. Each is one change.
+
+/// What the owner can give the letters or the lines that are chosen, and take away again.
+@derive(Copy, Eq, Show)
+pub enum Format { Strong, Slanted, Code, Heading, Bullet, Number, Quote }
+
+/// How a letter looks that is typed at `off` in a line: like the one before it. A link ends where its letters end.
+fn Editor.pen_at(e: Editor, l: compose.Line, off: u64) -> compose.Style {
+    if l.form is .Code { return compose.Style {} }
+    if e.pen is .Some(s) { return s.clone() }
+    if l.text.len() == 0 { return compose.Style {} }
+    if off == 0 {
+        let next: compose.Style = l.style_at(0).bare()
+        return compose.Style { strong: next.strong, slanted: next.slanted }
+    }
+    let s: compose.Style = l.style_at(off - 1).bare()
+    if s.link.len() > 0 && (off >= l.text.len() || l.style_at(off).link != s.link) { s.link = "" }
+    s
+}
+
+fn Editor.pen_now(e: Editor) -> compose.Style {
+    let (i, off): (u64, u64) = e.at(e.caret)
+    e.pen_at(e.lines[i], off)
+}
+
+/// What a new line below this one is: more of the same list, code or quote.
+fn next_of(l: compose.Line) -> compose.Line {
+    match l.form {
+        .Number { n } => compose.Line { form: .Number { n: n + 1 }, level: l.level, quote: l.quote },
+        .Bullet | .Code | .Plain => compose.Line { form: l.form, level: l.level, quote: l.quote },
+        _ => compose.Line { quote: l.quote },
+    }
+}
+
+fn with_form(l: compose.Line, form: compose.Form, level: u64, quote: u64) -> compose.Line {
+    let out: compose.Line = l.clone()
+    out.form = form
+    out.level = level
+    out.quote = quote
+    out
+}
+
+/// Puts lines in place of what is between two places. The first goes on where the text before it ends, and the text after it goes
+/// on after the last. The caret is between them. An empty line takes away what was there.
+fn Editor.fill(mut e: Editor, from: u64, to: u64, mid: Vec<compose.Line>, kind: Kind) -> bool {
+    let ((a, ao), (b, bo)): ((u64, u64), (u64, u64)) = (e.at(from), e.at(to))
+    let (top, low): (compose.Line, compose.Line) = (e.lines[a].clone(), e.lines[b].clone())
+    let nothing: bool = mid.len() == 1 && mid[0].text.len() == 0
+    let out: Vec<compose.Line> = []
+    let first: compose.Line = top.part(0, ao)
+    if top.form is .Rule && a == b && !nothing {
+        // Letters have no place on a line across. They come below it.
+        out.push(top.clone())
+        first = compose.Line { quote: top.quote }
+    } else if nothing && a < b && ao == 0 {
+        // Whole lines are taken away, and the one after them is as it was.
+        first = if bo < low.text.len() { compose.Line { form: low.form, level: low.level, quote: low.quote } } else { compose.Line {} }
+    } else if top.form is .Rule { first = compose.Line { quote: top.quote } }
+    else if ao == 0 && mid[0].form != .Plain && (top.is_blank() || mid.len() > 1) {
+        // What was copied with its form keeps it on a line of its own.
+        first = compose.Line { form: mid[0].form, level: mid[0].level, quote: mid[0].quote }
+    }
+    first.join(mid[0], 0, mid[0].text.len())
+    out.push(move first)
+    for i in 1..mid.len() { out.push(mid[i].clone()) }
+    let last: u64 = out.len() - 1
+    let off: u64 = out[last].text.len()
+    out[last].join(low, bo, low.text.len())
+    e.put(a, b + 1 - a, move out, a + last, off, kind)
+}
+
+/// Letters where the caret is, in place of what is chosen. New lines go on with the list, code or quote that they are in.
+fn Editor.insert(mut e: Editor, text: str, kind: Kind) {
+    let (lo, hi): (u64, u64) = (e.lo(), e.hi())
+    if text.len() == 0 && lo == hi { return }
+    let (i, off): (u64, u64) = e.at(lo)
+    let pen: compose.Style = e.pen_at(e.lines[i], if lo == hi { off } else { off + 1 })
+    if lo < hi && e.pen is .None {
+        // It looks like what it takes the place of, but the address of a link goes with its letters.
+        pen = e.lines[i].style_at(off).bare()
+        pen.link = ""
+    }
+    let mid: Vec<compose.Line> = []
+    let now: compose.Line = e.lines[i].part(0, 0)
+    for part in text.split("\n") {
+        let l: compose.Line = if mid.len() == 0 { compose.Line {} } else if part.len() == 0 && now.form.is_point() { compose.Line { quote: now.quote } } else {
+            now = next_of(now)
+            now.clone()
+        }
+        l.add(part, pen)
+        mid.push(move l)
+    }
+    if e.fill(lo, hi, mid, kind) { e.pen = .Some(pen) }
+}
+
+/// Letters from the keyboard. Some of them make something of the line they begin.
+fn Editor.type_in(mut e: Editor, text: str) {
+    let good: str = compose.clean(text)
+    if good == "\n" { return e.enter(false) }
+    if good.len() > 0 {
+        e.insert(good, .Typing)
+        e.become()
+    }
+    e.settle()
+}
+
+/// "- ", "1. ", "> ", "# " and three backticks at the start of a line are what they say. The letters were typed first, so that
+/// taking this back leaves them there.
+priv fn Editor.become(mut e: Editor) {
+    let (i, off): (u64, u64) = e.at(e.caret)
+    let l: compose.Line = e.lines[i]
+    if !(l.form is .Plain) || off == 0 || off > 12 { return }
+    let typed: str = l.text[0..off]
+    let rest: compose.Line = l.part(off, l.text.len())
+    let level: u64 = std.num.max(l.level, 1u64)
+    if typed == "- " { rest = with_form(rest, .Bullet, level, l.quote) }
+    else if typed == "> " && l.quote < compose.MAX_LEVEL { rest = with_form(rest, .Plain, 0, l.quote + 1) }
+    else if typed == "# " || typed == "## " || typed == "### " { rest = with_form(rest, .Heading { level: off - 1 }, 0, l.quote) }
+    else if typed == "```" && off == l.text.len() { rest = with_form(rest, .Code, 0, l.quote) }
+    else if number_of(typed) is .Some(n) { rest = with_form(rest, .Number { n }, level, l.quote) }
+    else { return }
+    if e.put(i, 1, [rest], i, 0, .Other) { e.became = true }
+}
+
+/// "12. "
+priv fn number_of(typed: str) -> Option<u64> {
+    let (n, i): (u64, u64) = (0, 0)
+    while i < typed.len() && i < 9 && std.text.is_ascii_digit(typed.byte(i)) {
+        n = n * 10 + (typed.byte(i) - '0').to_u64()
+        i += 1
+    }
+    if i > 0 && typed[i..] == ". " { .Some(n) } else { .None }
+}
+
+/// Enter, or with `soft` a line break inside the same point.
+fn Editor.enter(mut e: Editor, soft: bool) {
+    let (lo, hi): (u64, u64) = (e.lo(), e.hi())
+    let (i, off): (u64, u64) = e.at(lo)
+    let l: compose.Line = e.lines[i].clone()
+    let n: u64 = l.text.len()
+    let done: bool = false
+    if lo == hi && !soft {
+        done = true
+        let above: bool = i > 0 && e.lines[i - 1].quote == l.quote
+        if l.form is .Plain && l.level == 0 && l.text == "---" && off == n {
+            if e.put(i, 1, [compose.Line { form: .Rule, quote: l.quote }, compose.Line { quote: l.quote }], i + 1, 0, .Other) { e.became = true }
+        } else if n == 0 && (l.form.is_point() || (l.form is .Plain && l.level > 0)) {
+            // Enter in an empty point ends the list.
+            let _ = e.put(i, 1, [compose.Line { quote: l.quote }], i, 0, .Other)
+        } else if n == 0 && l.form is .Code && above && e.lines[i - 1].form is .Code && (i + 1 == e.lines.len() || !(e.lines[i + 1].form is .Code)) {
+            // The last line of the code is empty. That is the way out of it.
+            let _ = e.put(i, 1, [compose.Line { quote: l.quote }], i, 0, .Other)
+        } else if l.is_blank() && l.quote > 0 && above && e.lines[i - 1].is_blank() {
+            // Two empty lines end a quote.
+            let _ = e.put(i - 1, 2, [compose.Line {}, compose.Line {}], i, 0, .Other)
+        } else { done = false }
+    }
+    if !done {
+        let pen: compose.Style = e.pen_now()
+        let next: compose.Line = next_of(l)
+        if l.form is .Heading { .. } && off > 0 && hi == lo && off < n { next = l.part(0, 0) }
+        if soft && l.form.is_point() { next = compose.Line { level: l.level, quote: l.quote } }
+        if l.form is .Rule {
+            if e.put(i, 1, [l.clone(), next], i + 1, 0, .Other) { e.settle() }
+            return
+        }
+        if l.form is .Heading { .. } && off == 0 && hi == lo && n > 0 {
+            // A line above the heading, which stays what it is.
+            let _ = e.put(i, 1, [compose.Line { quote: l.quote }, l.clone()], i + 1, 0, .Other)
+        } else if e.fill(lo, hi, [compose.Line {}, next.clone()], .Other) && !(next.form is .Code) { e.pen = .Some(compose.Style { strong: pen.strong, slanted: pen.slanted }) }
+    }
+    e.settle()
+}
+
+/// Backspace at the start of a line takes away what the line is, before it joins the one above. False when there is nothing.
+fn Editor.strip(mut e: Editor) -> bool {
+    let (i, off): (u64, u64) = e.at(e.caret)
+    if e.chosen() || off > 0 { return false }
+    let l: compose.Line = e.lines[i].clone()
+    let next: compose.Line = match l.form {
+        .Bullet | .Number { .. } | .Heading { .. } | .Rule => with_form(l, .Plain, 0, l.quote),
+        .Code => if i > 0 && e.lines[i - 1].form is .Code && e.lines[i - 1].quote == l.quote { return false } else { with_form(l, .Plain, 0, l.quote) },
+        .Plain => if l.quote > 0 && (i == 0 || e.lines[i - 1].quote < l.quote) { with_form(l, .Plain, 0, l.quote - 1) } else { return false },
+    }
+    let _ = e.put(i, 1, [next], i, 0, .Other)
+    true
+}
+
+/// The lines that are chosen, or the one with the caret. One that only its line break is chosen before is not among them.
+fn Editor.touched(e: Editor) -> (u64, u64) {
+    let (a, (b, off)): (u64, (u64, u64)) = (e.at(e.lo()).0, e.at(e.hi()))
+    (a, if b > a && off == 0 { b - 1 } else { b })
+}
+
+/// Puts lines of the same letters where they are. What is chosen stays chosen.
+priv fn Editor.reform(mut e: Editor, first: u64, with: Vec<compose.Line>) {
+    let (anchor, caret, was): (u64, u64, u64) = (e.anchor, e.caret, e.rev)
+    if e.put(first, with.len(), with.clone(), first, 0, .Other) && e.rev != was {
+        e.anchor = anchor
+        e.caret = caret
+        // Redo comes back here too.
+        let n: u64 = e.undo.len()
+        e.undo[n - 1].after = caret
+        e.undo[n - 1].after_from = anchor
+    }
+    e.reveal()
+}
+
+/// Whether all that is chosen has it, or the next letter will. Then the same key takes it away.
+pub fn Editor.has(e: Editor, f: Format) -> bool {
+    if f is .Strong | .Slanted | .Code {
+        if !e.chosen() { return wears(e.pen_now(), f) }
+        let any: bool = false
+        let (a, b): (u64, u64) = (e.at(e.lo()).0, e.at(e.hi()).0)
+        for i in a..b + 1 {
+            let l: compose.Line = e.lines[i]
+            if l.form is .Code { continue }
+            let (from, to): (u64, u64) = e.within(i)
+            let at: u64 = 0
+            for s in l.spans {
+                let (x, y): (u64, u64) = (std.num.max(at, from), least(s.to, to))
+                at = s.to
+                if x >= y || l.text[x..y].trim().len() == 0 { continue }
+                if !wears(s.style, f) { return false }
+                any = true
+            }
+        }
+        return any
+    }
+    let (a, b): (u64, u64) = e.touched()
+    let any: bool = false
+    for i in a..b + 1 {
+        let l: compose.Line = e.lines[i]
+        if a < b && l.is_blank() { continue }
+        any = true
+        let is: bool = match f {
+            .Heading => l.form is .Heading { .. },
+            .Bullet => l.form is .Bullet,
+            .Number => l.form is .Number { .. },
+            _ => l.quote > 0,
+        }
+        if !is { return false }
+    }
+    any
+}
+
+priv fn wears(s: compose.Style, f: Format) -> bool { if f is .Strong { s.strong } else if f is .Slanted { s.slanted } else { s.code } }
+
+priv fn dressed(s: compose.Style, f: Format, on: bool) -> compose.Style {
+    let out: compose.Style = s.bare()
+    match f {
+        .Strong => out.strong = on,
+        .Slanted => out.slanted = on,
+        _ => out.code = on,
+    }
+    out
+}
+
+/// The part of a line that is chosen.
+priv fn Editor.within(e: Editor, i: u64) -> (u64, u64) {
+    let (from, n): (u64, u64) = (e.starts[i], e.lines[i].text.len())
+    (std.num.clamp(e.lo(), from, from + n) - from, std.num.clamp(e.hi(), from, from + n) - from)
+}
+
+/// Gives what is chosen another look, or the next letter when nothing is.
+fn Editor.toggle(mut e: Editor, f: Format) {
+    let on: bool = !e.has(f)
+    match f {
+        .Strong | .Slanted | .Code => {
+            if !e.chosen() {
+                let l: compose.Line = e.lines[e.at(e.caret).0].part(0, 0)
+                if !(l.form is .Code | .Rule) { e.pen = .Some(dressed(e.pen_now(), f, on)) }
+                e.joined = false
+                return
+            }
+            e.restyle({ s => dressed(s, f, on) })
+        }
+        .Heading => {
+            // Each press is one level further, and the last one ends it.
+            let (a, b): (u64, u64) = e.touched()
+            let was: u64 = if e.lines[a].form is .Heading { level } { level } else { 0 }
+            let form: compose.Form = if on || was < 3 { .Heading { level: if on { 1u64 } else { was + 1 } } } else { .Plain }
+            e.reform(a, [if l.is_blank() && a < b || l.form is .Rule { l.clone() } else { with_form(l, form, 0, l.quote) } for l in e.lines[a..b + 1]])
+        }
+        .Quote => {
+            let (a, b): (u64, u64) = e.touched()
+            e.reform(a, [with_form(l, l.form, l.level, if on { least(l.quote + 1, compose.MAX_LEVEL) } else { std.num.max(l.quote, 1u64) - 1 }) for l in e.lines[a..b + 1]])
+        }
+        .Bullet | .Number => {
+            let (a, b): (u64, u64) = e.touched()
+            let out: Vec<compose.Line> = []
+            let n: u64 = 0
+            for l in e.lines[a..b + 1] {
+                if l.form is .Rule || (l.is_blank() && a < b) {
+                    out.push(l.clone())
+                    continue
+                }
+                n += 1
+                let form: compose.Form = if !on { .Plain } else if f is .Bullet { .Bullet } else { .Number { n } }
+                out.push(with_form(l, form, if on { std.num.max(l.level, 1u64) } else { 0 }, l.quote))
+            }
+            e.reform(a, out)
+        }
+    }
+}
+
+/// Another look for each letter that is chosen. In a block of code there is only one, so `put` takes it away again.
+priv fn Editor.restyle(mut e: Editor, as: |compose.Style| -> compose.Style) {
+    let (a, b): (u64, u64) = (e.at(e.lo()).0, e.at(e.hi()).0)
+    let out: Vec<compose.Line> = []
+    for i in a..b + 1 {
+        let l: compose.Line = e.lines[i]
+        let (from, to): (u64, u64) = e.within(i)
+        if from >= to {
+            out.push(l.clone())
+            continue
+        }
+        let now: compose.Line = l.part(0, from)
+        let at: u64 = 0
+        for s in l.spans {
+            let (x, y): (u64, u64) = (std.num.max(at, from), least(s.to, to))
+            at = s.to
+            if x < y { now.add(l.text[x..y], as(s.style)) }
+        }
+        now.join(l, to, l.text.len())
+        out.push(move now)
+    }
+    e.reform(a, out)
+}
+
+/// The link that is chosen or has the caret in it: where it goes, and where its letters begin and end.
+priv fn Editor.link_around(e: Editor) -> Option<(str, u64, u64)> {
+    let (i, off): (u64, u64) = e.at(e.lo())
+    let l: compose.Line = e.lines[i]
+    if l.text.len() == 0 { return .None }
+    let to: str = l.style_at(if off < l.text.len() { off } else { off - 1 }).link
+    if to.len() == 0 && off > 0 && !e.chosen() { to = l.style_at(off - 1).link }
+    if to.len() == 0 { return .None }
+    let (at, from): (u64, u64) = (0, 0)
+    for k in 0..l.spans.len() {
+        let end: u64 = l.spans[k].to
+        if l.spans[k].style.link == to {
+            if k == 0 || l.spans[k - 1].style.link != to { from = at }
+            let last: bool = k + 1 == l.spans.len() || l.spans[k + 1].style.link != to
+            if last && from <= off && off <= end { return .Some((to, e.starts[i] + from, e.starts[i] + end)) }
+        }
+        at = end
+    }
+    .None
+}
+
+/// Where the link goes that is chosen or has the caret in it, or empty.
+pub fn Editor.link_here(e: Editor) -> str { if e.link_around() is .Some(l) { l.0 } else { "" } }
+
+/// Makes a link of what is chosen, or changes the one with the caret in it. An empty address takes the link away.
+fn Editor.link(mut e: Editor, to: str) {
+    let (anchor, caret): (u64, u64) = (e.anchor, e.caret)
+    if !e.chosen() {
+        let l: (str, u64, u64) = e.link_around() ?? return
+        e.anchor = l.1
+        e.caret = l.2
+    }
+    e.restyle({ s =>
+        let out: compose.Style = s.bare()
+        // Code can be a link too.
+        out.link = to.clone()
+        out
+    })
+    e.anchor = anchor
+    e.caret = caret
+}
+
+/// If Tab is about levels here: something that is chosen is in a list.
+pub fn Editor.in_list(e: Editor) -> bool {
+    let (a, b): (u64, u64) = e.touched()
+    for i in a..b + 1 { if e.lines[i].form.is_point() { return true } }
+    false
+}
+
+/// One level deeper, or back. What is under the last point goes with it. The first level goes back to ordinary text.
+fn Editor.shift(mut e: Editor, deeper: bool) {
+    let (a, b): (u64, u64) = e.touched()
+    let end: u64 = b + 1
+    while end < e.lines.len() && e.lines[end].level > e.lines[b].level && e.lines[end].quote == e.lines[b].quote { end += 1 }
+    let out: Vec<compose.Line> = []
+    for l in e.lines[a..end] {
+        if l.level == 0 { out.push(l.clone()) } else {
+            let level: u64 = if deeper { least(l.level + 1, compose.MAX_LEVEL) } else { l.level - 1 }
+            // It begins a list there, unless it goes on with one.
+            let form: compose.Form = if level == 0 { .Plain } else if l.form is .Number { .. } { .Number { n: 1 } } else { l.form }
+            out.push(with_form(l, form, level, l.quote))
+        }
+    }
+    // A point can only be one level under the one above it.
+    let above: u64 = if a > 0 && e.lines[a - 1].quote == e.lines[a].quote { e.lines[a - 1].level } else { 0 }
+    if deeper && e.lines[a].level > above { return }
+    e.reform(a, out)
+}
+
+/// What is chosen, for the clipboard.
+fn Editor.copy_out(mut e: Editor) {
+    if !e.chosen() { return }
+    e.own = e.chosen_lines()
+    e.copied = compose.plain(e.own)
+    e.own_text = compose.clean(e.copied)
+}
+
+/// A part of one line is only its letters.
+priv fn Editor.chosen_lines(e: Editor) -> Vec<compose.Line> {
+    let (a, ao): (u64, u64) = e.at(e.lo())
+    let (b, bo): (u64, u64) = e.at(e.hi())
+    let out: Vec<compose.Line> = []
+    for i in a..b + 1 {
+        // The last can be the start of a line that is not chosen itself.
+        if i == b && a < b && bo == 0 {
+            out.push(compose.Line {})
+            break
+        }
+        let l: compose.Line = e.lines[i].part(if i == a { ao } else { 0 }, if i == b { bo } else { e.lines[i].text.len() })
+        if (a == b || i == a && ao > 0) && !(l.form is .Code) {
+            l.form = .Plain
+            l.level = 0
+            l.quote = 0
+        }
+        out.push(move l)
+    }
+    let _ = compose.settle(mut out)
+    out
+}
+
+/// Puts in what was pasted. Without `bare`, what was copied here looks as it did, and an address on chosen text makes a link.
+fn Editor.paste_in(mut e: Editor, text: str, bare: bool) {
+    // There can be nothing in it that is text. Then what is chosen stays.
+    let good: str = compose.clean(text)
+    if good.len() == 0 { return }
+    let (i, _): (u64, u64) = e.at(e.lo())
+    let code: bool = e.lines[i].form is .Code
+    if !bare && !code {
+        let url: str = good.trim().clone()
+        if e.chosen() && compose.is_address(url) && !compose.is_address(e.text[e.lo()..e.hi()]) {
+            e.restyle({ s =>
+                let out: compose.Style = s.bare()
+                out.link = url.clone()
+                out
+            })
+            return
+        }
+        if e.own.len() > 0 && good == e.own_text {
+            let own: Vec<compose.Line> = e.own.clone()
+            let n: u64 = own.len()
+            // What comes after whole lines is as it was.
+            if n > 1 && own[n - 1].text.len() == 0 {
+                let low: compose.Line = e.lines[e.at(e.hi()).0].clone()
+                own[n - 1] = with_form(own[n - 1], low.form, low.level, low.quote)
+            }
+            let _ = e.fill(e.lo(), e.hi(), own, .Other)
+            return
+        }
+    }
+    e.insert(good, .Other)
+    e.pen = .None
+}

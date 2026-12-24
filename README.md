@@ -37,6 +37,7 @@ build/mail undo
 build/mail reply 1885266562394960 --body "Yes, on Friday."
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
+build/mail account signature 1 "**Ida**, Example Ltd"   # under everything that account sends
 build/mail send 1                        # leaves after ten seconds; `undo` takes it back
 build/mail status                        # how the accounts are, and what went wrong; `dismiss` takes that away
 build/mail actions                       # everything that can be done, and the access it needs
@@ -51,6 +52,10 @@ it, you are told who and why ([how](docs/adr/0005-sending.md)). With SMTP there 
 whether a message was sent, if the connection is lost just then. The program does not send it again: it is a draft once
 more, and you are told ([why](docs/adr/0009-smtp-sending.md)). An account needs a server to send, so mail that was only
 imported cannot be answered from here.
+
+The text of a draft is Markdown: `**bold**`, `*italic*`, `` `code` ``, `[a link](https://example.com)`, `# ` headings, lists, `> ` quotes
+and blocks of code. It is sent as HTML and as a text that reads well without it, both made from the same reading. A `\` in front of a
+mark makes it a letter.
 
 Add `--json` for one JSON object. What a message says is then always inside `from_message`, apart from everything
 else. `shapes` says where in its text the headings, tables and code are, in bytes.
@@ -71,6 +76,8 @@ it down. Dates are in UTC.
 </picture>
 
 <img src="docs/pictures/write.png" alt="The same window with an answer being written where the thread was">
+
+<img src="docs/pictures/formatting.png" alt="A draft with headings, bold and slanted words, code, a link, two lists, a quote and a signature, as they will look when they are read">
 
 The people and the mail in the pictures are invented.
 
@@ -105,6 +112,24 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `T` | Light or dark |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
 
+While you write:
+
+| Key | Does |
+|---|---|
+| `Ctrl+B`, `Ctrl+I`, `Ctrl+E` | Bold, italic, code, for what is chosen or for what you type next. Again takes it away |
+| `Ctrl+K` when something is chosen or the cursor is in a link | Where the link goes. Empty takes it away |
+| `Ctrl+Shift+7`, `8`, `9` | Numbers, points, quote. On Linux with an American keyboard, `9` makes points, and the quote is `Ctrl+Shift+.` |
+| `- `, `1. `, `> `, `# ` or ```` ``` ```` at the start of a line | Makes it that. `Backspace` right after takes it back |
+| `---` and `Enter` | A line across |
+| `Enter`, `Shift+Enter` in a list | The next point, or another line in the same one. `Enter` in an empty point ends the list |
+| `Tab`, `Shift+Tab` in a list | A level deeper, or back |
+| `Alt+F10` | Shows the buttons for all this, and goes to them. They are also there while something is chosen |
+| `Ctrl+Shift+V` | Paste only the letters |
+
+You see the formatting and never the marks, and a `*` that you type is a `*`. What you paste is text, because `ui` does not give the
+formatting of what was copied in another program yet. An address that you paste on chosen words makes them a link. The signature of the
+account stands under the text. Click on it to change it, or choose "Change the signature" in the palette.
+
 HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
 headings itself. Colours, pictures and side-by-side layout are left out.
 
@@ -126,7 +151,7 @@ New mail comes in while the app is open, without moving what you are looking at.
 is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now". Accounts
 are added on the command line, also while the app is open.
 
-It has been tried on Windows 11. On Linux only its tests have run, and it has not been tried on a Mac. On Windows it follows the
+It has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
 system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
 
 In a small window, what is beside an open message gives way: first the places, then the list. `Esc` brings them back.
@@ -300,7 +325,7 @@ while it was writing, 160 times on Linux and 40 on Windows, lost nothing it had 
 Not measured: what the app uses at rest, the port on Windows without the app, real mail, large
 attachments, a cold disk, a power cut, and macOS. More in
 [the decision about storage](docs/adr/0001-storage.md). `scripts/measure.sh` and `scripts/kill-test.sh` repeat it on
-Linux, `bench through STORE` the table about the daemon, and `scripts/kill-test.ps1` does both on Windows.
+Linux, `bench through STORE` the table about the daemon, `bench keys` a key in a long draft, and `scripts/kill-test.ps1` does both on Windows.
 
 ### With a server
 
@@ -334,6 +359,8 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | Path | What it is |
 |---|---|
 | [core](core) | Reads mail, writes text and Markdown, finds threads and search words |
+| [compose](compose) | Reads what you write, and makes the message to send from it |
+| [editor](editor) | The text you write in, with its formatting |
 | [store](store) | The database, search, undo, the queue of changes for the server, and the audit log |
 | [actions](actions) | The catalog of actions: the one way to do anything, with access checks |
 | [net](net) | The only code that opens connections: HTTPS, limits, and the read-only lock |
