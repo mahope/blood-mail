@@ -62,6 +62,15 @@ row, it is the server that is busy, and no message is asked for until the time h
 row, one message is finished at a time. The command line gives up after six in a row, or at once when the server asks
 for more than five minutes.
 
+**Several messages are fetched at the same time.** A server can need longer to find a message than the network needs to
+bring it: the first real account took 116 ms for each, one after the other, and an empty request took 24. The server says
+how many requests it takes at a time. We use one fewer, and at most four, so the owner's other programs have room. The
+extra connections can only read. When one of them gets anything but the message, no more are begun, and what is missing is
+fetched one by one as before, so all that is said here about failures holds. Then fewer are tried together for a while.
+A server that asks us to wait is therefore asked once more before we do. They are in memory together, so an answer that is
+longer than the server said ends it too, and messages over 1 MB are fetched alone. The extra connections are closed when
+there is nothing more to fetch.
+
 "Too many requests at the same moment" is about neither a message nor its size. It is tried again after a second, and
 the owner is told only when that has failed three times in a row.
 

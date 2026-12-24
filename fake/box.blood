@@ -36,6 +36,16 @@ pub struct Box {
     /// What it has read, and is still busy sending.
     priv busy: Vec<Sending>
     priv post: Post
+    /// How many requests it takes at the same time, and how many of them others use.
+    priv room: u64
+    priv guests: u64
+    /// Whether it needs time to find a message. Then how many it looks for now, the most there were, and how many it refused.
+    priv dull: bool
+    priv open: u64
+    priv most: u64
+    priv turned: u64
+    /// How many messages it has found.
+    priv found: u64
 }
 
 /// Something that the server was asked to send, and who it was for.
@@ -55,7 +65,7 @@ priv const GONE: u8 = 2
 /// A server with an inbox and one more folder, and no archive.
 pub fn mail_box(seed: u64) -> std.sync.Mutex<Box> {
     let places: Vec<Place> = [Place { id: "f0", name: "Inbox", role: "inbox" }, Place { id: "f1", name: "Projects", role: "" }]
-    std.sync.Mutex.new(Box { items: [], places, log: [], shifts: 0, oldest: 0, next: 0, faults: 0, luck: seed | 1, refuse: 0, lose: false, bad: "", cut: false, late: 0, before: [], writes: 0, get: 50, tells: false, files: [], sent: [], waits: .None, busy: [], post: new_post() })
+    std.sync.Mutex.new(Box { items: [], places, log: [], shifts: 0, oldest: 0, next: 0, faults: 0, luck: seed | 1, refuse: 0, lose: false, bad: "", cut: false, late: 0, before: [], writes: 0, get: 50, tells: false, files: [], sent: [], waits: .None, busy: [], post: new_post(), room: 4, guests: 0, dull: false, open: 0, most: 0, turned: 0, found: 0 })
 }
 
 /// Out of 100 requests, about this many go wrong, in different ways.
@@ -66,6 +76,19 @@ pub fn refuse(b: std.sync.Mutex<Box>, times: u64) { b.with { mut i => i.refuse =
 pub fn tell(b: std.sync.Mutex<Box>, on: bool) { b.with { mut i => i.tells = on } }
 /// Does the next change, and loses the answer.
 pub fn lose_next(b: std.sync.Mutex<Box>) { b.with { mut i => i.lose = true } }
+/// Needs some time to find each message, and says no when it is asked for more than `room` at once, with the `guests` that
+/// others ask for.
+pub fn look_slowly(b: std.sync.Mutex<Box>, room: u64, guests: u64) {
+    b.with { mut i =>
+        i.dull = true
+        i.room = room
+        i.guests = guests
+    }
+}
+/// The most messages it was asked for at the same time, not counting those of others, and how many times it said no.
+pub fn looked(b: std.sync.Mutex<Box>) -> (u64, u64) { b.with { i => (i.most, i.turned) } }
+/// How many messages it has found while it was slow, each time that somebody asked.
+pub fn found(b: std.sync.Mutex<Box>) -> u64 { b.with { i => i.found } }
 /// Gives only half of every message.
 pub fn cut(b: std.sync.Mutex<Box>, on: bool) { b.with { mut i => i.cut = on } }
 /// The next `times` that it is asked what messages are, it says what was true before the changes
@@ -253,12 +276,23 @@ fn Box.reply(mut i: Box, url: str, r: Request) -> Vec<Act> {
 }
 
 fn Box.right(mut i: Box, url: str, r: Request) -> Vec<Act> {
-    if r.header("Authorization").len() == 0 || i.bad == "password" { return answer(401, "", "") }
-    if r.target == "/" || r.target == "/.well-known/jmap" { return json(about(url, i.get, i.tells, i.bad == "closed")) }
+    if (r.header("Authorization").len() == 0 && !r.target.starts_with("/found/")) || i.bad == "password" { return answer(401, "", "") }
+    if r.target == "/" || r.target == "/.well-known/jmap" { return json(about(url, i.get, i.tells, i.bad == "closed", i.room)) }
     if i.bad == "crowd" || (i.bad == "crowd-set" && (r.body.contains("Email/set") || r.body.contains("Mailbox/set"))) { return answer(400, "", "{\"type\":\"urn:ietf:params:jmap:error:limit\",\"limit\":\"maxConcurrentRequests\"}") }
-    if r.target.starts_with("/blob/") {
+    if i.dull && r.target.starts_with("/blob/") {
+        if i.open + i.guests >= i.room {
+            i.turned += 1
+            return answer(429, "Retry-After: 0\r\n", "")
+        }
+        i.open += 1
+        i.found += 1
+        i.most = std.num.max(i.most, i.open)
+        return [.Wait { ms: 30 }, .Again { target: "/found/${r.target[6..]}" }]
+    }
+    if r.target.starts_with("/found/") { i.open -= 1 }
+    if r.target.starts_with("/blob/") || r.target.starts_with("/found/") {
         if i.bad == "away" || (i.bad.starts_with("away ") && "${i.bad} ".contains(" ${r.target[7..]} ")) { return answer(503, "Retry-After: 3600\r\n", "") }
-        let id: str = r.target[6..].clone()
+        let id: str = r.target[(if r.target.starts_with("/found/") { 7u64 } else { 6 })..].clone()
         for (how, status) in [("raw", 500u64), ("deny", 403), ("hold", 503)] {
             if i.bad == how { return answer(status, if how == "hold" { "Retry-After: 60\r\n" } else { "" }, "") }
             if i.bad.starts_with("$how ") && "${i.bad} ".contains(" ${id[1..]} ") { return answer(status, if how == "hold" { "Retry-After: 0\r\n" } else { "" }, "") }
@@ -299,11 +333,11 @@ fn Box.right(mut i: Box, url: str, r: Request) -> Vec<Act> {
     json("$out],\"sessionState\":\"0\"}")
 }
 
-priv fn about(url: str, get: u64, tells: bool, closed: bool) -> str {
+priv fn about(url: str, get: u64, tells: bool, closed: bool, room: u64) -> str {
     let mail: str = "urn:ietf:params:jmap:mail"
     let send: str = "urn:ietf:params:jmap:submission"
     let events: str = if tells { "\"eventSourceUrl\":\"$url/events?types={types}&closeafter={closeafter}&ping={ping}\"," } else { "" }
-    "{\"capabilities\":{\"urn:ietf:params:jmap:core\":{\"maxObjectsInGet\":$get,\"maxObjectsInSet\":$get,\"maxCallsInRequest\":4,\"maxSizeRequest\":1000000},\"$mail\":{},\"$send\":{}},\"accounts\":{\"acc\":{\"isReadOnly\":$closed}},\"primaryAccounts\":{\"$mail\":\"acc\",\"$send\":\"acc\"},\"uploadUrl\":\"$url/upload/{accountId}\",$events\"apiUrl\":\"$url/api\",\"downloadUrl\":\"$url/blob/{blobId}?{accountId}\",\"state\":\"0\"}".replace("?{accountId}", "#{accountId}")
+    "{\"capabilities\":{\"urn:ietf:params:jmap:core\":{\"maxObjectsInGet\":$get,\"maxObjectsInSet\":$get,\"maxCallsInRequest\":4,\"maxConcurrentRequests\":$room,\"maxSizeRequest\":1000000},\"$mail\":{},\"$send\":{}},\"accounts\":{\"acc\":{\"isReadOnly\":$closed}},\"primaryAccounts\":{\"$mail\":\"acc\",\"$send\":\"acc\"},\"uploadUrl\":\"$url/upload/{accountId}\",$events\"apiUrl\":\"$url/api\",\"downloadUrl\":\"$url/blob/{blobId}?{accountId}\",\"state\":\"0\"}".replace("?{accountId}", "#{accountId}")
 }
 
 priv fn at(v: std.json.Value, name: str) -> std.json.Value {

@@ -1,0 +1,96 @@
+namespace sync
+
+/// Connections that fetch messages at the same time. A server can need longer to find a message than the network needs to
+/// bring it, so one after the other is slow, however fast the line is.
+linear struct Crew {
+    spare: Vec<net.Client>
+    /// How many the server lets us use, and how many are used now.
+    room: u64
+    now: u64
+    /// How many requests those that are closed have made.
+    before: u64
+}
+
+/// More than this gains little, and is not kind to a server that many use.
+priv const MOST_HANDS: u64 = 4
+
+fn new_crew() -> Crew { Crew { spare: [], room: 1, now: 1, before: 0 } }
+
+/// How many connections to use with a server that says how many requests it takes at a time. One is left for the owner's
+/// other programs, and a server that says nothing gets one.
+fn hands_for(limit: u64) -> u64 { std.num.max(1u64, std.num.min(if limit > 0 { limit - 1 } else { 0 }, MOST_HANDS)) }
+
+/// Closes the extra connections. The server does not have to keep them open while there is nothing to fetch.
+fn Crew.leave(mut w: Crew) needs { std.sys.Net, std.sys.Poll } {
+    let old: Vec<net.Client> = std.mem.replace(mut w.spare, [])
+    for c in move old {
+        w.before += c.requests()
+        c.close()
+    }
+}
+
+/// Starts again with none. A new session can be for another account, or another server.
+fn Crew.rest(mut w: Crew, limit: u64) needs { std.sys.Net, std.sys.Poll } {
+    w.leave()
+    w.room = hands_for(limit)
+    w.now = w.room
+}
+
+fn Crew.close(move w: Crew) needs { std.sys.Net, std.sys.Poll } {
+    let Crew { spare, .. } = move w
+    for c in move spare { c.close() }
+}
+
+fn Crew.requests(w: Crew) -> u64 {
+    let n: u64 = w.before
+    for c in w.spare { n += c.requests() }
+    n
+}
+
+/// A message to fetch: its place in the list, what the server calls its bytes, and how many it says that there are.
+struct Parcel { at: u64, blob: str, size: u64 }
+
+/// Fetches as many as it can, several at a time. Those that something was wrong with are left out: whoever asked gets them one
+/// by one, and finds out what it is. After the first that goes wrong no more are begun, and fewer are tried together next time.
+fn Crew.gather(mut w: Crew, s: jmap.Session, c: net.Client, list: Vec<Parcel>) -> Map<u64, Vec<u8>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let out: Map<u64, Vec<u8>> = Map.new()
+    let hands: u64 = std.num.min(w.now, list.len())
+    if hands < 2 {
+        // One message says nothing about whether there is room for more.
+        if list.len() > 1 { w.now = std.num.min(w.now + 1, w.room) }
+        return out
+    }
+    let spare: Vec<net.Client> = std.mem.replace(mut w.spare, [])
+    while spare.len() < hands { spare.push(c.reader()) }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    // Each task takes a connection from here, and puts it back.
+    let bench: std.sync.Mutex<Vec<net.Client>> = std.sync.Mutex.new<Vec<net.Client>>(move spare)
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<(u64, Vec<u8>)>, std.tasks.NoError>> = []
+        for _ in 0..hands { tasks.push(fork { carry(s, bench, list, next, halt) }) }
+        for t in move tasks { for (at, raw) in std.tasks.Task.join_ok(move t) { let _ = out.insert(at, raw.clone()) } }
+    }
+    let nothing: Vec<net.Client> = std.mem.replace(mut w.spare, std.sync.Mutex.into_inner(move bench))
+    for x in move nothing { x.close() }
+    w.now = if halt.load(.Acquire) { 1 } else { std.num.min(w.now + 1, w.room) }
+    out
+}
+
+priv fn carry(s: jmap.Session, bench: std.sync.Mutex<Vec<net.Client>>, list: Vec<Parcel>, next: std.sync.Atomic<u64>, halt: std.sync.Atomic<bool>) -> Vec<(u64, Vec<u8>)> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let got: Vec<(u64, Vec<u8>)> = []
+    let mine: Option<net.Client> = bench.with({ mut v => (try v.pop()).ok() })
+    let .Some(c) = move mine else { return got }
+    while !halt.load(.Acquire) {
+        let i: u64 = next.fetch_add(1, .AcqRel)
+        if i >= list.len() { break }
+        // Many are in memory together, so none may be larger than the server said.
+        let r: Result<Vec<u8>, jmap.Error> = try s.raw(mut c, list[i].blob, list[i].size)
+        match move r {
+            .Ok(raw) if raw.len() == list[i].size => got.push((list[i].at, raw)),
+            _ => halt.store(true, .Release),
+        }
+    }
+    bench.with({ mut v => v.push(move c) })
+    got
+}
