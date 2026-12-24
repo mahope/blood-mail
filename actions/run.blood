@@ -61,12 +61,15 @@ pub enum Call {
     FindPeople { query: str, account: Option<i64>, limit: u64 }
     MessageMarkdown { message: i64 }
     ThreadMarkdown { thread: i64 }
+    /// Several threads as one document. One alone is the same as `ThreadMarkdown`.
+    ThreadsMarkdown { threads: Vec<i64> }
     GetAttachment { message: i64, number: u64 }
-    Mark { messages: Vec<i64>, seen: Option<bool>, flagged: Option<bool> }
-    Archive { messages: Vec<i64> }
+    /// With `whole`, all messages in the threads of these. With `partly`, those that can be done, and not all or none.
+    Mark { messages: Vec<i64>, seen: Option<bool>, flagged: Option<bool>, whole: bool, partly: bool }
+    Archive { messages: Vec<i64>, partly: bool }
     Move { messages: Vec<i64>, folder: i64 }
     Label { messages: Vec<i64>, label: str, on: bool }
-    Undo { change: Option<i64> }
+    Undo { change: Option<i64>, partly: bool }
     Import { account: str, address: str, files: Vec<Vec<u8>>, seen: bool }
     ListDrafts { account: Option<i64> }
     ReadDraft { draft: i64 }
@@ -112,7 +115,7 @@ pub fn Call.action(c: Call) -> Action {
         .ReadThread => .ReadThread,
         .Search | .SearchNewest => .Search,
         .FindPeople => .FindPeople,
-        .MessageMarkdown | .ThreadMarkdown => .CopyMarkdown,
+        .MessageMarkdown | .ThreadMarkdown | .ThreadsMarkdown => .CopyMarkdown,
         .GetAttachment => .GetAttachment,
         .Mark => .Mark,
         .Archive => .Archive,
@@ -162,6 +165,17 @@ pub struct Mail {
     pub files: Vec<File>
     pub folders: Vec<i64>
     pub labels: Vec<str>
+}
+
+/// A thread that was asked for as Markdown.
+pub struct Written {
+    pub thread: i64
+    pub subject: str
+    /// When its newest message is from, and the sender's zone in minutes.
+    pub date: i64
+    pub zone: i64
+    /// There was no room for it, so only the list in the document names it.
+    pub left_out: bool
 }
 
 /// An attached file. Its name is safe to save under.
@@ -214,11 +228,12 @@ pub enum Output {
     Mail { mail: Mail }
     /// `total` is how many messages the thread has. `list` has at most the newest 100.
     Thread { list: Vec<Mail>, total: u64 }
-    Markdown { text: str }
+    /// `missing` has the threads that were asked for and are not there.
+    Markdown { text: str, threads: Vec<Written>, missing: Vec<i64> }
     File { file: File, bytes: Vec<u8> }
     /// `undo` is empty when the messages already were like that.
-    Changed { undo: Option<i64> }
-    Undone { messages: Vec<i64>, draft: Option<i64> }
+    Changed { undo: Option<i64>, missed: Vec<store.Missed> }
+    Undone { messages: Vec<i64>, draft: Option<i64>, missed: Vec<store.Missed> }
     Imported { account: i64, added: u64, known: u64, too_large: u64 }
     /// Of each text only the beginning is here.
     Drafts { list: Vec<store.Draft> }
@@ -412,7 +427,28 @@ priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i6
             if !who.sees(account) { fail .NotFound { what: "thread $thread" } }
             out.push(account)
         }
-        .Mark { messages, .. } | .Archive { messages } | .Move { messages, .. } | .Label { messages, .. } => {
+        .ThreadsMarkdown { threads } => {
+            if threads.len() == 0 { fail .Invalid { why: "say which threads" } }
+            if threads.len() > MOST_TOGETHER { fail .Invalid { why: "at most $MOST_TOGETHER threads can be written at a time" } }
+            for t in threads { if thread_account(mut s, who, t)? is .Some(a) && !out.contains(a) { out.push(a) } }
+            if out.len() == 0 { fail .NotFound { what: if threads.len() == 1 { "thread ${threads[0]}" } else { "any of these threads" } } }
+        }
+        .Mark { messages, partly: true, .. } | .Archive { messages, partly: true } => {
+            if messages.len() == 0 { fail .Invalid { why: "say which messages" } }
+            let first: Option<store.Error> = .None
+            for m in messages {
+                let r: Result<i64, store.Error> = try message_account(mut s, who, m)
+                match r {
+                    .Ok(a) => { if !out.contains(a) { out.push(a) } }
+                    .Err(e) => {
+                        if !(e is .NotFound) { fail e.clone() }
+                        if first is .None { first = .Some(e.clone()) }
+                    }
+                }
+            }
+            if out.len() == 0 && first is .Some(e) { fail e.clone() }
+        }
+        .Mark { messages, .. } | .Archive { messages, .. } | .Move { messages, .. } | .Label { messages, .. } => {
             if messages.len() == 0 { fail .Invalid { why: "say which messages" } }
             for m in messages {
                 let a: i64 = message_account(mut s, who, m)?
@@ -424,7 +460,7 @@ priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i6
                 if !who.owner && s.folders(.None)?.view_of().any({ f => f.id == folder && f.role == "sent" }) { fail .Invalid { why: "an agent cannot put messages in sent mail" } }
             }
         }
-        .Undo { change } => {
+        .Undo { change, .. } => {
             let u: store.Undoable = s.undoable(change, who.name)?
             // Agents can undo their own changes only.
             if (!who.owner && u.actor != who.name) || !u.accounts.view_of().all({ a => who.sees(a) }) { fail .NotFound { what: "a change to undo" } }
@@ -458,11 +494,45 @@ priv fn message_account(mut s: store.Store, who: Caller, id: i64) -> i64 needs {
     a
 }
 
+/// The account of a thread, or nothing when there is no such thread, or none that the caller may see.
+fn thread_account(mut s: store.Store, who: Caller, thread: i64) -> Option<i64> needs { std.sys.Fs } fails { store.Error } {
+    let ids: Result<Vec<i64>, store.Error> = try s.thread(thread)
+    match ids {
+        .Ok(list) => {
+            let a: i64 = s.message(list[0])?.account
+            if who.sees(a) { .Some(a) } else { .None }
+        }
+        .Err(e) => if e is .NotFound { .None } else { fail e.clone() },
+    }
+}
+
 priv fn folder_account(mut s: store.Store, who: Caller, id: i64) -> i64 needs { std.sys.Fs } fails { store.Error } {
     for f in s.folders(.None)? {
         if f.id == id && who.sees(f.account) { return f.account }
     }
     fail .NotFound { what: "folder $id" }
+}
+
+/// How it went in each account, when some of the messages were left as they were: "done", "partly", or "failed" where
+/// nothing was done. Empty when it went well everywhere.
+priv fn outcomes_of(mut s: store.Store, call: Call, accounts: Vec<i64>, out: Output) -> Vec<str> needs { std.sys.Fs } {
+    let asked: Vec<i64> = match call {
+        .Mark { messages, .. } | .Archive { messages, .. } => messages.clone(),
+        _ => if out is .Undone { messages, .. } { messages.clone() } else { [] },
+    }
+    let missed: Vec<store.Missed> = if out is .Changed { missed, .. } { missed.clone() } else if out is .Undone { missed, .. } { missed.clone() } else { [] }
+    if missed.len() == 0 { return [] }
+    let left: Set<i64> = Set.new()
+    for m in missed { let _ = left.insert(m.message) }
+    let (well, not): (Set<i64>, Set<i64>) = (Set.new(), Set.new())
+    for id in asked { if !left.contains(id) && account_of(mut s, id) is .Some(a) { let _ = well.insert(a) } }
+    for m in missed { if account_of(mut s, m.message) is .Some(a) { let _ = not.insert(a) } }
+    [if !well.contains(a) { "failed" } else if not.contains(a) { "partly" } else { "done" } for a in accounts]
+}
+
+priv fn account_of(mut s: store.Store, message: i64) -> Option<i64> needs { std.sys.Fs } {
+    let r: Result<store.Row, store.Error> = try s.message(message)
+    if r is .Ok(row) { .Some(row.account) } else { .None }
 }
 
 fn act(mut s: store.Store, who: Caller, call: Call, move t: Ticket, now: i64) -> Output needs { std.sys.Fs } fails { Refusal } {
@@ -475,8 +545,9 @@ fn act(mut s: store.Store, who: Caller, call: Call, move t: Ticket, now: i64) ->
         if stopped is .Err(e) { fail from_store(e) }
         fail .Stopped { why: "you $why, so nothing of this was changed, and you are paused until the owner lets you go on" }
     }
-    for id in logs {
-        let noted: Result<(), store.Error> = try s.log_outcome(id, if r is .Ok(_) { "done" } else { "failed" })
+    let outcomes: Vec<str> = if r is .Ok(out) { outcomes_of(mut s, call, accounts, out) } else { [] }
+    for i in 0..logs.len() {
+        let noted: Result<(), store.Error> = try s.log_outcome(logs[i], if r is .Err(_) { "failed" } else if i < outcomes.len() { outcomes[i].clone() } else { "done" })
         // The work is done, and the log says that it started. That is not a reason to report failure.
         if noted is .Err(_) { break }
     }

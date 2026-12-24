@@ -1,0 +1,247 @@
+namespace actions
+
+priv fn note_from(id: str, answers: str, subject: str, body: str) -> Vec<u8> {
+    let named: str = if answers.len() > 0 { "In-Reply-To: <$answers>\r\nReferences: <$answers>\r\n" } else { "" }
+    std.bytes.of_str("From: Ida <ida@example.test>\r\nTo: Me <me@example.com>\r\nSubject: $subject\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <$id>\r\n$named\r\n$body\r\n")
+}
+
+/// The thread in an account with this subject.
+priv fn thread_about(mut s: store.Store, account: i64, subject: str) -> store.ThreadRow needs { std.sys.Fs } fails { store.Error } {
+    for t in s.threads(.Inboxes { accounts: [account] }, .None, 100)? { if t.newest.subject.contains(subject) { return t.clone() } }
+    fail .NotFound { what: subject.clone() }
+}
+
+priv fn markdown_of(mut s: store.Store, who: Caller, call: Call) -> (str, Vec<Written>, Vec<i64>) needs { std.sys.Fs } fails { Refusal } {
+    let .Markdown { text, threads, missing } = run(mut s, who, call, NOW)? else { return ("", [], []) }
+    (text, threads, missing)
+}
+
+test "several threads as one document: in the order asked for, each once, and one alone as it always was" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let p: Place = set_up(mut s)?
+        let me: Caller = Caller.owner()
+        let _ = run(mut s, me, .Import { account: "home", address: "", files: [note_from("a@example.test", "", "Boat", "Who takes the boat?"), note_from("b@example.test", "a@example.test", "Re: Boat", "I do."), note_from("c@example.test", "", "Tent", "The tent is dry.")], seen: false }, NOW)?
+        let (boat, tent): (i64, i64) = (thread_about(mut s, p.home, "Boat")?.newest.thread, thread_about(mut s, p.home, "Tent")?.newest.thread)
+        let alone: (str, Vec<Written>, Vec<i64>) = markdown_of(mut s, me, .ThreadMarkdown { thread: boat })?
+        for same in [Vec.filled(1, boat), Vec.filled(3, boat)] {
+            let one: (str, Vec<Written>, Vec<i64>) = markdown_of(mut s, me, .ThreadsMarkdown { threads: same.clone() })?
+            assert one.0 == alone.0 && one.1.len() == 1 && one.1[0].subject == "Boat" && !one.1[0].left_out
+        }
+        let (text, threads, missing) = markdown_of(mut s, me, .ThreadsMarkdown { threads: [tent, boat, tent] })?
+        assert text.starts_with("# 2 threads\n\n1. Tent. Ida. 2026-12-01\n2. Boat. Ida. 2026-12-01\n\n## 1. Tent\n")
+        assert (text.find("Who takes the boat?") ?? 0) < (text.find("I do.") ?? 0) && missing.len() == 0
+        assert [t.thread for t in threads] == [tent, boat]
+        // What is not there is said, in the document and beside it.
+        let gone: (str, Vec<Written>, Vec<i64>) = markdown_of(mut s, me, .ThreadsMarkdown { threads: [tent, 9999] })?
+        assert gone.0.contains("**1 thread could not be found.**") && gone.2 == [9999] && gone.1.len() == 1
+        let none: Result<Output, Refusal> = try run(mut s, me, .ThreadsMarkdown { threads: [9998, 9999] }, NOW)
+        assert none is .Err(.NotFound(_))
+        for bad in [Call.ThreadsMarkdown { threads: [] }, .ThreadsMarkdown { threads: [boat for _ in 0..MOST_TOGETHER + 1] }] {
+            let r: Result<Output, Refusal> = try run(mut s, me, bad, NOW)
+            assert r is .Err(.Invalid(_))
+        }
+        // The names of the threads are from strangers too.
+        let json: str = run(mut s, me, .ThreadsMarkdown { threads: [tent, boat] }, NOW)?.json()
+        for i in 0..json.len() { if json[i..].starts_with("Tent") { assert (json[0..i].rfind("from_message") ?? 0) > (json[0..i].rfind("}") ?? 0) } }
+    }
+}
+
+test "many at once never says anything about what the caller may not see" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let p: Place = set_up(mut s)?
+        let who: Caller = Caller.with("helper", [(p.home, .Manage)])
+        let theirs: i64 = s.message(p.other)?.thread
+        let hidden: (str, Vec<Written>, Vec<i64>) = markdown_of(mut s, who, .ThreadsMarkdown { threads: [p.thread, theirs] })?
+        let missing: (str, Vec<Written>, Vec<i64>) = markdown_of(mut s, who, .ThreadsMarkdown { threads: [p.thread, 9999] })?
+        assert hidden.0 == missing.0 && hidden.2 == [theirs] && missing.2 == [9999] && !hidden.0.contains("secret")
+        let before: store.Row = s.message(p.other)?
+        for (call, id) in [
+            (Call.Archive { messages: [p.message, p.other], partly: true }, p.other), (.Archive { messages: [p.message, 9999], partly: true }, 9999i64),
+            (.Mark { messages: [p.message, p.other], seen: .Some(true), flagged: .None, whole: true, partly: true }, p.other),
+        ] {
+            let .Changed { undo, missed } = run(mut s, who, call, NOW)? else { assert false; return }
+            assert undo is .Some(_) && missed == [store.Missed { message: id, why: "message $id was not found" }]
+            let _ = run(mut s, who, .Undo { change: undo, partly: true }, NOW)?
+        }
+        assert s.message(p.other)? == before && s.waiting(100)?.view_of().all({ w => w.account == p.home })
+        // Neither when all of it is hidden, nor where the caller may only read.
+        let r: Result<Output, Refusal> = try run(mut s, who, .Archive { messages: [p.other], partly: true }, NOW)
+        assert r is .Err(.NotFound(_))
+        let reads: Caller = Caller.with("reader", [(p.home, .Manage), (p.work, .Read)])
+        let not: Result<Output, Refusal> = try run(mut s, reads, .Archive { messages: [p.message, p.other], partly: true }, NOW)
+        assert not is .Err(.NotAllowed { .. }) && s.audit(1)?[0].outcome == "refused"
+    }
+}
+
+test "marking whole threads reaches the other messages in them, and one undo takes it back" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let p: Place = set_up(mut s)?
+        let me: Caller = Caller.owner()
+        let _ = run(mut s, me, .Import { account: "home", address: "", files: [note_from("a@example.test", "", "Boat", "Who takes the boat?"), note_from("b@example.test", "a@example.test", "Re: Boat", "I do."), note_from("c@example.test", "", "Tent", "The tent is dry.")], seen: false }, NOW)?
+        let (boat, tent): (store.ThreadRow, store.ThreadRow) = (thread_about(mut s, p.home, "Boat")?, thread_about(mut s, p.home, "Tent")?)
+        assert boat.here.len() == 2
+        // One of its messages is not in the inbox any more.
+        let _ = run(mut s, me, .Archive { messages: [boat.here[1]], partly: false }, NOW)?
+        let calls: Vec<(bool, i64)> = [(false, 1), (true, 0)]
+        for (whole, left) in calls {
+            let .Changed { undo, missed } = run(mut s, me, .Mark { messages: [boat.newest.id, tent.newest.id], seen: .Some(true), flagged: .None, whole, partly: true }, NOW)? else { assert false; return }
+            assert missed.len() == 0
+            let unread: i64 = 0
+            for m in s.thread(boat.newest.thread)? { if !s.message(m)?.seen { unread += 1 } }
+            assert unread == left && s.message(tent.newest.id)?.seen
+            let back: Output = run(mut s, me, .Undo { change: undo, partly: true }, NOW)?
+            assert back is .Undone { messages, .. } && messages.len() == (if whole { 3 } else { 2 })
+        }
+        // Both numbers and reasons come through as JSON.
+        let .Changed { undo, .. } = run(mut s, me, .Archive { messages: [boat.newest.id, tent.newest.id, 9999], partly: true }, NOW)? else { assert false; return }
+        let _ = run(mut s, me, .Mark { messages: [tent.newest.id], seen: .None, flagged: .Some(true), whole: false, partly: false }, NOW)?
+        let out: Output = run(mut s, me, .Undo { change: undo, partly: true }, NOW)?
+        assert out.json() == "{\"messages\":[${boat.newest.id}],\"not_done\":[{\"message\":${tent.newest.id},\"why\":\"it was changed again later\"}]}"
+        assert Output.from_json(.Undo, std.json.decode_value_bytes(out.json(), 32)?)?.json() == out.json()
+    }
+}
+
+test "many at once by an agent: a private account is not there, and a read-only one is left as it is" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (far, there, agent): (i64, i64, i64) = trusted(mut s, .Sort, false)?
+        for name in ["home", "own"] {
+            let _ = run(mut s, me, .Import { account: name.clone(), address: "$name@example.org", files: [note_from("$name@example.test", "", name, "Words")], seen: false }, NOW)?
+            let _ = run(mut s, me, .AllowAgent { agent: "helper", account: s.accounts()?[s.accounts()?.len() - 1].id, level: .Sort, send: false }, NOW)?
+        }
+        let (home, own): (i64, i64) = (s.accounts()?[1].id, s.accounts()?[2].id)
+        let (mine, hidden): (i64, i64) = (thread_about(mut s, home, "home")?.newest.id, thread_about(mut s, own, "own")?.newest.id)
+        let _ = run(mut s, me, .SetReadOnly { account: far, on: true }, NOW)?
+        let _ = run(mut s, me, .SetPrivate { account: own, on: true }, NOW)?
+        for call in [Call.Mark { messages: [there, hidden, mine], seen: .Some(true), flagged: .None, whole: true, partly: true }, .Mark { messages: [there, hidden, mine], seen: .None, flagged: .Some(true), whole: false, partly: true }] {
+            let .Changed { undo, missed } = ask(mut s, agent, call)? else { assert false; return }
+            assert missed == [store.Missed { message: hidden, why: "message $hidden was not found" }, store.Missed { message: there, why: "this account is read-only" }]
+            assert s.waiting(100)?.len() > 0 && s.waiting(100)?.view_of().all({ w => w.account == home })
+            let .Undone { messages, missed: left, .. } = ask(mut s, agent, .Undo { change: undo, partly: true })? else { assert false; return }
+            assert messages == [mine] && left.len() == 0 && s.waiting(100)?.len() == 0
+        }
+        for id in [there, hidden, mine] { assert !s.message(id)?.seen && !s.message(id)?.flagged }
+        // When only the read-only one is left, it is a refusal, and nothing waits for the server.
+        let r: Result<Output, Refusal> = try ask(mut s, agent, .Archive { messages: [there, hidden], partly: true })
+        assert r is .Err(_) && s.waiting(100)?.len() == 0 && s.outbox_count(far)? == 0
+        // What was done to both is not undone by one who can see only one of them any more.
+        let _ = run(mut s, me, .SetReadOnly { account: far, on: false }, NOW)?
+        let .Changed { undo, .. } = ask(mut s, agent, .Mark { messages: [there, mine], seen: .Some(true), flagged: .None, whole: false, partly: true })? else { assert false; return }
+        let _ = run(mut s, me, .SetPrivate { account: home, on: true }, NOW)?
+        let back: Result<Output, Refusal> = try ask(mut s, agent, .Undo { change: undo, partly: true })
+        assert back is .Err(.NotFound { .. }) && s.message(there)?.seen && s.message(mine)?.seen
+    }
+}
+
+test "many at once by an agent count as many: more than the limit is stopped, and nothing of it is done" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        // One thread, so that one number is enough to reach all of it.
+        let files: Vec<Vec<u8>> = [note_from("m$i@example.test", if i == 0 { "" } else { "m0@example.test" }, "Boat", "x") for i in 0..201]
+        let _ = run(mut s, me, .Import { account: "home", address: "me@example.com", files, seen: false }, NOW)?
+        let home: i64 = s.accounts()?[0].id
+        let ids: Vec<i64> = [r.id for r in s.messages(.Inboxes { accounts: [home] }, .None, 500)?]
+        assert ids.len() == 201 && s.thread(s.message(ids[0])?.thread)?.len() == 201
+        let _ = run(mut s, me, .AddAgent { agent: "helper", hash: HASH }, NOW)?
+        let _ = run(mut s, me, .AllowAgent { agent: "helper", account: home, level: .Sort, send: false }, NOW)?
+        let agent: i64 = s.agents()?[0].id
+        for whole in [true, false] {
+            let call: Call = if whole { .Mark { messages: [ids[0]], seen: .Some(true), flagged: .None, whole, partly: true } } else { .Archive { messages: ids.clone(), partly: true } }
+            let r: Result<Output, Refusal> = try ask(mut s, agent, call)
+            assert r is .Err(.Stopped { .. }) && s.audit(1)?[0].outcome == "stopped" && s.agents()?[0].paused
+            assert s.waiting(500)?.len() == 0 && s.messages(.Inboxes { accounts: [home] }, .None, 500)?.view_of().all({ m => !m.seen })
+            let _ = run(mut s, me, .PauseAgent { agent: .Some("helper"), on: false }, NOW)?
+        }
+        // The owner has no such limit.
+        let _ = run(mut s, me, .Archive { messages: ids.clone(), partly: true }, NOW)?
+        assert s.waiting(500)?.len() == 201
+    }
+}
+
+test "a signature under a message that was written here is left out of a document, as it is out of a thread" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let files: Vec<Vec<u8>> = []
+        for name in ["Boat", "Tent"] {
+            let m: compose.Mail = compose.Mail {
+                from: core.Address { name: "Ida", addr: "ida@example.test" }, to: [core.Address { name: "", addr: "bo@example.test" }], cc: [], subject: name.clone(), text: "The **$name** is dry.\n",
+                id: "$name@example.test", answers: .None, references: [], date: NOW, zone: 0, files: [], html: true, signature: "-- \nIda Berg\n**Example** Ltd\n",
+            }
+            let made: Result<Vec<u8>, compose.Error> = try m.bytes()
+            let .Ok(raw) = move made else { assert false; return }
+            files.push(raw)
+        }
+        let _ = run(mut s, me, .Import { account: "home", address: "me@example.com", files, seen: false }, NOW)?
+        let home: i64 = s.accounts()?[0].id
+        let threads: Vec<i64> = [thread_about(mut s, home, "Boat")?.newest.thread, thread_about(mut s, home, "Tent")?.newest.thread]
+        let (one, both): (str, str) = (markdown_of(mut s, me, .ThreadMarkdown { thread: threads[0] })?.0, markdown_of(mut s, me, .ThreadsMarkdown { threads })?.0)
+        for text in [one, both.clone()] { assert text.contains("The **Boat** is dry.") && !text.contains("Berg") && !text.contains("Example") }
+        assert both.contains("The **Tent** is dry.")
+    }
+}
+
+test "a document of several threads: what there is no room for is not read, and long subjects are cut in the answer" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let files: Vec<Vec<u8>> = [note_from("m$i@example.test", "", "S$i ${"æ".repeat(9000)}", "word ".repeat(200)) for i in 0..8]
+        let _ = run(mut s, me, .Import { account: "home", address: "me@example.com", files, seen: false }, NOW)?
+        let home: i64 = s.accounts()?[0].id
+        let rows: Vec<store.Row> = s.messages(.Inboxes { accounts: [home] }, .None, 100)?
+        let threads: Vec<i64> = [r.thread for r in rows]
+        assert threads.len() == 8
+        let .Markdown { text, threads: written, missing } = together(mut s, me, threads, 6000)? else { assert false; return }
+        let out: Vec<bool> = [w.left_out for w in written]
+        assert text.len() <= 6000 && missing.len() == 0 && !out[0] && out[7] && text.contains(" of 8 threads left out")
+        for w in written { assert w.subject.len() <= core.MAX_TOPIC && w.subject.starts_with("S") && w.subject.ends_with("æ…") }
+        // One mail can be read, and no more than that. The others are named all the same.
+        let size: u64 = rows[0].size.to_u64()
+        let .Markdown { text: one, threads: first, .. } = together(mut s, me, threads, 100_000, size * 2 - 1)? else { assert false; return }
+        assert [w.left_out for w in first] == [false, true, true, true, true, true, true, true] && one.count("**Left out:**") == 7
+    }
+}
+
+test "many: the log says for each account what was done there" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (far, there, _): (i64, i64, i64) = trusted(mut s, .Sort, false)?
+        let _ = run(mut s, me, .Import { account: "home", address: "home@example.org", files: [note_from("$n@example.test", "", "Home $n", "Words") for n in 0..2], seen: false }, NOW)?
+        let home: i64 = s.accounts()?[1].id
+        let mine: Vec<i64> = [r.id for r in s.messages(.Inboxes { accounts: [home] }, .None, 9)?]
+        let all: Vec<i64> = [there, mine[0], mine[1]]
+        let .Changed { undo, .. } = run(mut s, me, .Mark { messages: all.clone(), seen: .None, flagged: .Some(true), whole: false, partly: true }, NOW)? else { assert false; return }
+        assert fates(mut s)? == [(far, "done"), (home, "done")]
+        // One of the two at home was changed since.
+        let _ = run(mut s, me, .Mark { messages: [mine[0]], seen: .Some(true), flagged: .None, whole: false, partly: false }, NOW)?
+        let _ = run(mut s, me, .Undo { change: undo, partly: true }, NOW)?
+        assert fates(mut s)? == [(far, "done"), (home, "partly")]
+        let _ = run(mut s, me, .SetReadOnly { account: far, on: true }, NOW)?
+        for call in [Call.Archive { messages: all.clone(), partly: true }, .Mark { messages: all.clone(), seen: .None, flagged: .Some(true), whole: true, partly: true }] {
+            let .Changed { undo: some, missed } = run(mut s, me, call, NOW)? else { assert false; return }
+            assert some is .Some(_) && [m.message for m in missed] == [there]
+            assert fates(mut s)? == [(far, "failed"), (home, "done")]
+        }
+    }
+}
+
+/// How the newest action went in two accounts.
+priv fn fates(mut s: store.Store) -> Vec<(i64, str)> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<(i64, str)> = [(e.account, e.outcome.clone()) for e in s.audit(2)?]
+    out.sort()
+    out
+}

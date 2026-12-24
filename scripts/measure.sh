@@ -12,4 +12,6 @@ echo "$(date -u +%F), $(uname -sm), $(nproc) cores, $(grep -m1 'model name' /pro
 "$dir/bench" fill "$dir/mail.db" "$count"
 echo "size: $(du -cm "$dir"/mail.db* | tail -1 | cut -f1) MB"
 "$dir/bench" measure "$dir/mail.db"
+"$dir/bench" heavy "$dir/heavy.db"
+"$dir/bench" bare "$dir/bare.db"
 "$dir/bench" keys

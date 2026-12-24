@@ -2,7 +2,7 @@
 
 Status: approved by the owner on 2026-12-23. Built so far: the store, reading mail, search, Markdown, the action
 catalog, the command line, JMAP, reading and changing mail over IMAP, the daemon, and an app that reads, searches, archives, copies,
-writes with formatting and sends through the daemon, and brings its own when there is none. The rest is not, apart from the prototypes in
+one thread or many, writes with formatting and sends through the daemon, and brings its own when there is none. The rest is not, apart from the prototypes in
 `spikes/`.
 
 ## What it is
@@ -73,7 +73,7 @@ Undo: **yes**, **window** (can be withdrawn for a short time) or **no**.
 | Group | Actions | Undo | Access |
 |---|---|---|---|
 | Read | list accounts, folders and threads; read; search; download an attachment | - | read |
-| Copy | a message or a thread as Markdown, with sender, date, links and quoted text handled | - | read |
+| Copy | a message, a thread or several threads as Markdown, with sender, date, links and quoted text handled | - | read |
 | Sort | archive, move, label, mark, pin, snooze, remind me, mute, spam | yes | sort |
 | Senders | accept, block, priority, category | yes | sort |
 | Trash | move to trash, restore | yes | sort |
@@ -82,6 +82,17 @@ Undo: **yes**, **window** (can be withdrawn for a short time) or **no**.
 | Organise | create, rename and merge folders and labels; filters, with a dry run before they apply | yes | organise |
 | Settings | add and edit accounts, signatures, aliases, notifications | yes | manage |
 | Owner | give access, approve, change the sending policy, remove an account, delete forever | no | owner only |
+
+A change to many messages is all or none. Archiving, marking and undoing can also be asked to do as many as can be done, and then
+answer with those that were left as they were, and why. The audit log says for each account whether it was done, done in part or
+not at all. Either way it is one change to undo. A message that the caller may not see is
+reported as one that is not there.
+
+Several threads are one document: a list with subject, people and dates, then each thread under a heading of its own, in the
+order they were asked for, the oldest message first. Headings inside a message are moved below those of the document, and
+text that is quoted from an earlier message in it is left out. It holds 4 MB with the list, made from at most 67 MB of mail, and long subjects and names are cut in the list. A thread
+that does not fit is left out whole, and the document, the answer and the window all say so. The list names those that were
+left out as far as there is room, and the document says how many they were.
 
 Deleting forever is never offered to an agent. Deleting a folder moves its messages to trash.
 
@@ -180,7 +191,11 @@ Minimal, precise and fast. The reference is direction 5, *Line*, in `spikes/inbo
   message folds the list aside and lets the message in.
 - **All inboxes first**, then one inbox per account. Each account has one colour, used only for its mark.
 - **Groups**: Needs a reply, People, Updates, From your agent, Seen. Moving a message teaches it.
-- **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread.
+- **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads.
+- **Marks** are for doing one thing to many: `X`, `Shift` with a move or a click, `Ctrl` with a click, `Ctrl+A`. A mark belongs
+  to the thread and not to its place, so the list can change under it. A box with a cross says so, and not only a colour.
+  One row under the list says how many, with what can be done. It is there only while something is marked, and `Esc` lets
+  go before it does anything else.
 - **The agent is one quiet line** under the message until it is needed.
 - **Keyboard for everything**, with a palette (`Ctrl+K`) that takes commands, searches and plain language.
 - **What is written looks as it will be read.** Bold, lists, links, quotes and code are seen while writing, in the type and the

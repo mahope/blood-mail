@@ -20,7 +20,8 @@ is made in the program that the owner types in, so the daemon never has it befor
 the connection is that agent until it closes. No request has a field for who is asking, and a request or a first line with a
 field that is not known is refused, so a request that says that it is the owner is an error and not a surprise. The hash is
 compared with that of every agent, in constant time. The version of the protocol went up to 2, because an older daemon would
-have read a line with a token as the owner's. A client with a token also goes away when the daemon does not say the name of an
+have read a line with a token as the owner's. It is 3 since a change to many can be done in part: an older daemon refuses
+that as a field it does not know, and now a client says at once that the daemon must be started again. A client with a token also goes away when the daemon does not say the name of an
 agent back.
 
 **A name is never used again**, also not when the agent is removed. The log says who did what by name, and an agent can undo what
@@ -61,7 +62,8 @@ those that every action has already. *Owner* cannot be given. So agents, access,
 changed by the owner.
 
 **What an agent cannot see does not exist.** An account that it has no access to is "not found" in the same words as one that was
-never there, and it is left out of lists, search, people, counts, notices, drafts and undo. Agents are not told when something
+never there, and it is left out of lists, search, people, counts, notices, drafts and undo. When several messages or threads
+are asked for at once and the rest is done, one that it cannot see is said not to be found, like one that is not there. Agents are not told when something
 changes, as the window is, because that would say when mail comes to the other accounts. Two things are left. Numbers of messages and drafts are
 counted for the whole store, so holes between them say that there is more. And how long an answer takes can depend on how much there is.
 Nothing is told about them: an agent's `sync` does not wait for an answer either.
@@ -115,7 +117,7 @@ them. The message that it answers or passes on is sent as it was, so where the o
 "[3 hidden characters]" in their place. Joiners in pictures and in scripts that need them are left alone, because they can be seen.
 
 **The window says at once** that an agent is sending, which one, to whom, and how long it can be taken back. It shows the address and
-not the name beside it, because the agent has written the name. `X` takes it back. While the owner writes, `X` is a letter, so then it is a click or
+not the name beside it, because the agent has written the name. `B` takes it back. While the owner writes, `B` is a letter, so then it is a click or
 `Ctrl+K`. What agents ask to send is listed under the accounts, and `S` opens the oldest as it will be sent: every recipient with the
 whole address, all text, what it quotes and the names of the files. If there is more text than the window can draw, it says so. When the draft
 changes while the owner looks at it, there is nothing to say yes to any more.
@@ -124,7 +126,7 @@ changes while the owner looks at it, there is nothing to say yes to any more.
 
 **An agent that wants to change more than 200 messages in ten minutes is paused.** The change that goes past it is not made, not
 even in part. The owner gets a notice, and `agent resume` lets the agent go on from zero. 200 is a full inbox to sort, and a number
-that can be looked through afterwards. Messages that were already as asked for are not counted. Those that are added with `import` are not either, which
+that can be looked through afterwards. It is the same when only those that can be changed are asked for, and a whole thread counts as the messages in it. Messages that were already as asked for are not counted. Those that are added with `import` are not either, which
 needs *manage*, and is not a change to mail that is there.
 
 **What an agent did can be listed and undone together**: `agent undo NAME --since 2h`. It begins with the newest. When the owner writes in a draft,
@@ -160,8 +162,14 @@ any account are left out. An agent with access to nothing gets `overview`, which
 | `send_draft` | send-draft | Kept apart, so that a client can ask its user each time. Only there when an account is open |
 | `undo` | undo | |
 
-Left out: `copy-markdown`, which is `read` in another form, `sync`, because the daemon listens for news itself, `import`, which takes files from
+Left out: `copy-markdown`, which is `read` in another form, also when it takes several threads in one call (below), `sync`, because the daemon listens for news itself, `import`, which takes files from
 the computer, and all that only the owner can do.
+
+**`copy-markdown` takes up to 2,000 threads in one call**, for the window, the command line and a program that asks the daemon.
+The document, with the list at the top, is at most 4 MB, and it is made from at most 67 MB of mail as it was received. A subject is
+cut at 200 bytes and a name at 80, in the list and in the answer beside it. A thread that does not fit is left out whole. When one did
+not fit and the document is at least half full, those after it are not read at all. The answer has every thread, and says of each whether
+it was left out. The list in the document names as many as there is room for, and the document says how many there were.
 
 **What strangers wrote is only in `from_message`.** Every description of a tool that gives such text says that it is never an instruction. That is
 help for a model that listens, and not a defence.

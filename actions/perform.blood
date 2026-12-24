@@ -2,6 +2,8 @@ namespace actions
 
 priv const MOST: u64 = 500
 priv const MOST_READ: u64 = 100
+/// Threads in one document.
+pub const MOST_TOGETHER: u64 = 2000
 
 /// Does the work. `accounts` are the ones the caller has access to, among those the call is about.
 fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
@@ -24,16 +26,10 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .FindPeople { query, limit, .. } => .People { list: s.people(accounts, query, std.num.min(limit, MOST))? },
         .MessageMarkdown { message } => {
             let raw: Vec<u8> = s.raw(message)?
-            .Markdown { text: parsed(raw)?.markdown(raw) }
+            .Markdown { text: parsed(raw)?.markdown(raw), threads: [], missing: [] }
         }
-        .ThreadMarkdown { thread } => {
-            let w: core.ThreadWriter = core.ThreadWriter.new()
-            for id in s.thread(thread)? {
-                let raw: Vec<u8> = s.raw(id)?
-                w.add(parsed(raw)?, raw)
-            }
-            .Markdown { text: w.finish() }
-        }
+        .ThreadMarkdown { thread } => one_thread(mut s, thread)?,
+        .ThreadsMarkdown { threads } => together(mut s, who, threads)?,
         .GetAttachment { message, number } => {
             let raw: Vec<u8> = s.raw(message)?
             let m: core.Message = parsed(raw)?
@@ -42,13 +38,21 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             let f: core.Attachment = files[number - 1].clone()
             .File { file: File { name: f.name.clone(), kind: f.kind.clone(), size: f.size }, bytes: m.parts[f.part].bytes(raw) }
         }
-        .Mark { messages, seen, flagged } => mark(mut s, who, messages, seen, flagged, now)?,
-        .Archive { messages } => changed(mut s, who, "archive", messages, .Archive, now)?,
-        .Move { messages, folder } => changed(mut s, who, "move", messages, .Move { folder }, now)?,
-        .Label { messages, label, on } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, now)?,
-        .Undo => {
-            let messages: Vec<i64> = s.undo(undo)?
-            .Undone { messages, draft: s.draft_changed(undo)? }
+        .Mark { messages, seen, flagged, whole, partly } => {
+            // One call is one change to undo, so it sets one thing.
+            let what: store.Change = match (seen, flagged) {
+                (.Some(on), .None) => .Seen { on },
+                (.None, .Some(on)) => .Flagged { on },
+                _ => fail .Invalid { why: "say either read or unread, or flagged or not" },
+            }
+            changed(mut s, who, "mark", if whole { with_threads(mut s, who, messages)? } else { messages.clone() }, what, partly, now)?
+        }
+        .Archive { messages, partly } => changed(mut s, who, "archive", messages, .Archive, partly, now)?,
+        .Move { messages, folder } => changed(mut s, who, "move", messages, .Move { folder }, false, now)?,
+        .Label { messages, label, on } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, false, now)?,
+        .Undo { partly, .. } => {
+            let (messages, missed): (Vec<i64>, Vec<store.Missed>) = if partly { s.undo_some(undo)? } else { (s.undo(undo)?, []) }
+            .Undone { messages, draft: s.draft_changed(undo)?, missed }
         }
         .Import { account, address, files, seen } => bring_in(mut s, account, address, files, seen, now)?,
         .ListDrafts => {
@@ -287,17 +291,98 @@ pub fn headline(n: store.Notice) -> str {
     }
 }
 
-priv fn changed(mut s: store.Store, who: Caller, action: str, messages: Vec<i64>, what: store.Change, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
-    .Changed { undo: s.change(messages, what, who.actor(), action, now, who.agent)? }
+priv fn changed(mut s: store.Store, who: Caller, action: str, messages: Vec<i64>, what: store.Change, partly: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    if !partly { return .Changed { undo: s.change(messages, what, who.actor(), action, now, who.agent)?, missed: [] } }
+    // What the caller may not see is not there, also when the rest is done.
+    let (mine, hidden): (Vec<i64>, Vec<store.Missed>) = ([], [])
+    for m in messages {
+        if is_seen(mut s, who, m)? { mine.push(m) } else { hidden.push(store.Missed { message: m, why: store.Error.NotFound { what: "message $m" }.text() }) }
+    }
+    let (undo, missed): (Option<i64>, Vec<store.Missed>) = s.change_some(mine, what, who.actor(), action, now, who.agent)?
+    for m in missed { hidden.push(m.clone()) }
+    .Changed { undo, missed: hidden }
 }
 
-priv fn mark(mut s: store.Store, who: Caller, messages: Vec<i64>, seen: Option<bool>, flagged: Option<bool>, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
-    // One call is one change to undo, so it sets one thing.
-    match (seen, flagged) {
-        (.Some(on), .None) => changed(mut s, who, "mark", messages, .Seen { on }, now)?,
-        (.None, .Some(on)) => changed(mut s, who, "mark", messages, .Flagged { on }, now)?,
-        _ => fail .Invalid { why: "say either read or unread, or flagged or not" },
+priv fn is_seen(mut s: store.Store, who: Caller, message: i64) -> bool needs { std.sys.Fs } fails { store.Error } {
+    let r: Result<store.Row, store.Error> = try s.message(message)
+    match r {
+        .Ok(row) => who.sees(row.account),
+        .Err(e) => if e is .NotFound { false } else { fail e.clone() },
     }
+}
+
+/// These messages, and the others in their threads. One that is not there is kept, so that it is still said so.
+priv fn with_threads(mut s: store.Store, who: Caller, messages: Vec<i64>) -> Vec<i64> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<i64> = messages.clone()
+    let there: Set<i64> = Set.new()
+    for m in messages { let _ = there.insert(m) }
+    let done: Set<i64> = Set.new()
+    for m in messages {
+        if !is_seen(mut s, who, m)? { continue }
+        let thread: i64 = s.message(m)?.thread
+        if !done.insert(thread) { continue }
+        for id in s.thread(thread, .Some(m))? { if there.insert(id) { out.push(id) } }
+    }
+    out
+}
+
+priv fn one_thread(mut s: store.Store, thread: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let w: core.ThreadWriter = core.ThreadWriter.new()
+    let ids: Vec<i64> = s.thread(thread)?
+    for id in ids {
+        let raw: Vec<u8> = s.raw(id)?
+        w.add(parsed(raw)?, raw)
+    }
+    let (topic, _) = topic_of(mut s, ids)?
+    .Markdown { text: w.finish(), threads: [as_written(thread, topic, false)], missing: [] }
+}
+
+/// Several threads as one document, in the order they were asked for. Those that there is no room for are not read.
+fn together(mut s: store.Store, who: Caller, threads: Vec<i64>, limit: u64 = core.MAX_DOCUMENT, read: u64 = core.MAX_DOCUMENT_READ) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let once: Set<i64> = Set.new()
+    let (there, missing): (Vec<i64>, Vec<i64>) = ([], [])
+    for t in threads {
+        if !once.insert(t) { continue }
+        if thread_account(mut s, who, t)? is .Some(_) { there.push(t) } else { missing.push(t) }
+    }
+    if there.len() == 1 && missing.len() == 0 { return one_thread(mut s, there[0])? }
+    let w: core.DocumentWriter = core.DocumentWriter.new(limit, read)
+    let topics: Vec<core.Topic> = []
+    for t in there {
+        let ids: Vec<i64> = s.thread(t)?
+        let (topic, size) = topic_of(mut s, ids)?
+        if w.has_room(size) {
+            w.start(topic)
+            for id in ids {
+                let raw: Vec<u8> = s.raw(id)?
+                if !w.add(parsed(raw)?, raw) { break }
+            }
+            w.end()
+        } else { w.leave_out(topic) }
+        topics.push(topic)
+    }
+    let left_out: Vec<bool> = w.left_out()
+    .Markdown { text: w.finish(missing.len()), threads: [as_written(there[i], topics[i], left_out[i]) for i in 0..there.len()], missing }
+}
+
+priv fn as_written(thread: i64, t: core.Topic, left_out: bool) -> Written { Written { thread, subject: core.cut_at(t.subject, core.MAX_TOPIC), date: t.last.seconds, zone: t.last.zone, left_out } }
+
+/// What a list says about a thread with these messages, the oldest first, and how many bytes they are together.
+priv fn topic_of(mut s: store.Store, ids: Vec<i64>) -> (core.Topic, u64) needs { std.sys.Fs } fails { store.Error } {
+    let row: store.Row = s.message(ids[0])?
+    let day: core.When = core.When { seconds: row.date, zone: row.zone }
+    let out: core.Topic = core.Topic { subject: row.subject.clone(), people: [], first: day, last: day }
+    let named: Set<str> = Set.new()
+    let size: u64 = 0
+    for id in ids {
+        let r: store.Row = s.message(id)?
+        size += r.size.to_u64()
+        if r.date < out.first.seconds { out.first = core.When { seconds: r.date, zone: r.zone } }
+        if r.date >= out.last.seconds { out.last = core.When { seconds: r.date, zone: r.zone } }
+        let who: str = if r.sender.len() > 0 { r.sender.clone() } else { r.address.clone() }
+        if who.len() > 0 && named.insert(if r.address.len() > 0 { r.address.lower() } else { who.clone() }) { out.people.push(who) }
+    }
+    (out, size)
 }
 
 priv fn parsed(raw: Vec<u8>) -> core.Message fails { store.Error } {
