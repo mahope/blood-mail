@@ -35,10 +35,11 @@ enum Got {
     Thread { subject: str, letters: Vec<Letter>, left_out: i64 }
     /// These lines are read now.
     Read { thread: i64 }
-    Changed { undo: Option<i64> }
+    /// `missed` is only for a change to many.
+    Changed { undo: Option<i64>, missed: Vec<store.Missed> }
     /// The draft is on its way, and this number takes it back.
     Sending { undo: i64 }
-    Undone { draft: Option<i64> }
+    Undone { draft: Option<i64>, missed: Vec<store.Missed> }
     Clip { text: str, note: str }
     Hits { list: Vec<Item>, query: str }
     People { typed: str, list: Vec<store.Person> }
@@ -58,7 +59,30 @@ struct Answer {
     unsure: bool = false
 }
 
-fn Do.changes(d: Do) -> bool { d is .Sign | .Archive | .Seen | .Undo | .Keep | .Drop | .Send | .Dismiss | .Allow | .Refuse }
+fn Do.changes(d: Do) -> bool { d is .Sign | .Archive | .Seen | .ArchiveMany | .SeenMany | .Undo | .Keep | .Drop | .Send | .Dismiss | .Allow | .Refuse }
+
+/// The lines of a change to many, with the messages in them that it was done to. A line that nothing was done to is not there.
+fn Do.parts(d: Do, missed: Vec<store.Missed>) -> Vec<Part> {
+    match d {
+        .ArchiveMany { parts } | .SeenMany { parts, .. } => {
+            let left: Set<i64> = Set.new()
+            for m in missed { let _ = left.insert(m.message) }
+            let out: Vec<Part> = []
+            for p in parts {
+                let done: Vec<i64> = [m for m in p.messages if !left.contains(m)]
+                if done.len() > 0 { out.push(Part { thread: p.thread, messages: done }) }
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+priv fn all_of(parts: Vec<Part>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for p in parts { for m in p.messages { out.push(m) } }
+    out
+}
 
 /// Does an errand. `ask` asks for one thing, wherever the store is.
 fn fetch(e: Errand, t: Today, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Answer needs { std.sys.Clock } {
@@ -89,15 +113,19 @@ priv fn each(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Resu
         .Fresh { before } => got.push(page(e, .Some(before), t, ask)?),
         .Open => open(e, t, mut got, ask)?,
         .Archive { messages } => {
-            change(.Archive { messages: messages.clone() }, mut got, ask)?
+            change(.Archive { messages: messages.clone(), partly: false }, mut got, ask)?
             places(mut got, ask)?
         }
         .Seen { messages, on, whole } => {
-            let all: Vec<i64> = messages.clone()
-            if whole is .Some(thread) && ask(.ReadThread { thread, near: .None })? is .Thread { list, .. } {
-                for m in list { if !m.row.seen && !all.contains(m.row.id) { all.push(m.row.id) } }
-            }
-            change(.Mark { messages: all, seen: .Some(on), flagged: .None }, mut got, ask)?
+            change(.Mark { messages: messages.clone(), seen: .Some(on), flagged: .None, whole: whole is .Some(_), partly: false }, mut got, ask)?
+            places(mut got, ask)?
+        }
+        .ArchiveMany { parts } => {
+            change(.Archive { messages: all_of(parts), partly: true }, mut got, ask)?
+            places(mut got, ask)?
+        }
+        .SeenMany { parts, on, whole } => {
+            change(.Mark { messages: all_of(parts), seen: .Some(on), flagged: .None, whole, partly: true }, mut got, ask)?
             places(mut got, ask)?
         }
         .Answer { message, how, .. } => {
@@ -112,7 +140,7 @@ priv fn each(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Resu
         }
         .Drop { key, draft, version, quiet } => {
             if draft == 0 { fail .Failed { why: "the draft was never saved, and now it is gone" } }
-            if ask(.DeleteDraft { draft, version: if key == 0 { .None } else { .Some(version) } })? is .Saved { saved } && !quiet { got.push(.Changed { undo: saved.undo }) }
+            if ask(.DeleteDraft { draft, version: if key == 0 { .None } else { .Some(version) } })? is .Saved { saved } && !quiet { got.push(.Changed { undo: saved.undo, missed: [] }) }
             places(mut got, ask)?
         }
         .Send { draft, version, late, .. } => {
@@ -120,8 +148,8 @@ priv fn each(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Resu
             if ask(.SendDraft { draft, version: .Some(if late { 0 } else { version }), tell: e.ending })? is .Sending { leaving } { got.push(.Sending { undo: leaving.undo }) }
             places(mut got, ask)?
         }
-        .Undo { change, .. } => {
-            got.push(.Undone { draft: if ask(.Undo { change: .Some(change) })? is .Undone { draft, .. } { draft } else { .None } })
+        .Undo { change, parts, .. } => {
+            if ask(.Undo { change: .Some(change), partly: parts.len() > 0 })? is .Undone { draft, missed, .. } { got.push(.Undone { draft, missed: missed.clone() }) }
             places(mut got, ask)?
         }
         .Sign { account, signature, draft, version, .. } => {
@@ -132,8 +160,13 @@ priv fn each(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Resu
             places(mut got, ask)?
         }
         .People { typed } => if ask(.FindPeople { query: typed.clone(), account: .None, limit: ASKED_OFFERS })? is .People { list } { got.push(.People { typed: typed.clone(), list: list.clone() }) },
-        .CopyMessage { message } => if ask(.MessageMarkdown { message })? is .Markdown { text } { got.push(.Clip { text: text.clone(), note: "Copied as Markdown" }) },
-        .CopyThread { thread } => if ask(.ThreadMarkdown { thread })? is .Markdown { text } { got.push(.Clip { text: text.clone(), note: "Copied the thread as Markdown" }) },
+        .CopyMessage { message } => if ask(.MessageMarkdown { message })? is .Markdown { text, .. } { got.push(.Clip { text: text.clone(), note: "Copied as Markdown" }) },
+        .CopyThread { thread } => if ask(.ThreadMarkdown { thread })? is .Markdown { text, .. } { got.push(.Clip { text: text.clone(), note: "Copied the thread as Markdown" }) },
+        .CopyMany { threads } => if ask(.ThreadsMarkdown { threads: threads.clone() })? is .Markdown { text, threads: written, missing } {
+            let left_out: u64 = 0
+            for w in written { if w.left_out { left_out += 1 } }
+            got.push(.Clip { text: text.clone(), note: copied_note(written.len() - left_out, left_out, missing.len()) })
+        },
         .Dismiss { notice } => {
             let _ = ask(.DismissNotice { notice })?
         }
@@ -151,7 +184,7 @@ priv fn each(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Resu
 }
 
 priv fn change(call: actions.Call, mut got: Vec<Got>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) fails { actions.Refusal } {
-    got.push(.Changed { undo: if ask(call)? is .Changed { undo } { undo } else { .None } })
+    if ask(call)? is .Changed { undo, missed } { got.push(.Changed { undo, missed: missed.clone() }) }
 }
 
 priv fn places(mut got: Vec<Got>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) fails { actions.Refusal } {
@@ -331,7 +364,7 @@ priv fn open(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Resu
     }
     got.push(.Thread { subject: it.subject.clone(), letters, left_out: std.num.max(total.to_i64() - list.len().to_i64(), 0) })
     if unread.len() > 0 {
-        let _ = ask(.Mark { messages: unread, seen: .Some(true), flagged: .None })?
+        let _ = ask(.Mark { messages: unread, seen: .Some(true), flagged: .None, whole: false, partly: false })?
         got.push(.Read { thread: it.thread })
         places(mut got, ask)?
     }

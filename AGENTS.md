@@ -107,6 +107,8 @@ when they are stopped. Do the same with the ones you make yourself.
 - `v.on_click` belongs to what was declared last. Write it first inside the row, never after it: then only the last
   word of the row can be clicked. `v.on_input` is the other way round: it belongs to what was closed last. Test both
   with `click` and `hand`, which press at a place in the window.
+- `Scene.input_with` cannot press the mouse with a key held down. `ui.engine.dispatch_host_event_with` can; see `click_with` in
+  `app/marks_tests.blood`.
 - `Cmds.focus` on something new works only when it has been drawn and some of it can be seen. Set `State.aim`, and see
   `FIRST_SEEN` in `app/view.blood`.
 - `ui` draws at most 64 lines of one text and drops the rest without a word. Split long text, as `app/text.blood` does.

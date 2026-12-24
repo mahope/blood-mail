@@ -31,7 +31,8 @@ build/mail list
 build/mail search "from:anna invoice has:attachment after:2026-01-01"
 build/mail people anna                   # the addresses of those you write with
 build/mail read 1885266562394960
-build/mail markdown --thread 1885266562394960
+build/mail markdown --thread 1885266562394960          # several numbers make one text
+build/mail markdown --search "from:anna offer" --out notes # a file for each thread
 build/mail archive 1885266562394960
 build/mail undo
 build/mail reply 1885266562394960 --body "Yes, on Friday."
@@ -42,6 +43,11 @@ build/mail send 1                        # leaves after ten seconds; `undo` take
 build/mail status                        # how the accounts are, and what went wrong; `dismiss` takes that away
 build/mail actions                       # everything that can be done, and the access it needs
 ```
+
+Several threads as Markdown are one text: a list with subject, people and dates, and then each thread under its own
+heading. Text that was quoted from an earlier message in it is there once. It has room for 4 MB, made from at most 67 MB of mail. When that is
+not enough, whole threads are left out, and the text says how many and which. `--search` takes the newest 50 threads, or as many as `--limit` says, and tells you
+when there are more. `--out` names the files after date and subject, and never replaces one: a name that is taken gets a number.
 
 Drafts can be written, changed, deleted and put back, by you and by an agent with that access. They are only on this
 computer. Two that write in the same draft notice each other with `--version`. Only you can send, until you
@@ -98,6 +104,9 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Home`, `End` | The start and the end of the open message |
 | `O` | Unfold or fold the messages of a thread |
 | `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
+| `X` | Mark the line, and move on |
+| `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
+| `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
 | `E`, `Z` | Archive, undo |
 | `C` | Write a new message |
 | `R`, `A`, `F` | Reply, reply to all, forward |
@@ -108,9 +117,13 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Q` | Show or hide the quoted text at the end |
 | `G` | All inboxes |
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
-| `X` | Take back what an agent is sending |
+| `B` | Take back what an agent is sending |
 | `T` | Light or dark |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
+
+When lines are marked, a row under the list says how many, and `M`, `E` and `U` are about all of them. That is one step for
+`Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
+the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
 
 While you write:
 
@@ -186,7 +199,7 @@ build/mail agent allow helper 1 draft --send
 build/mail agent limit helper 1 --hour 5 --day 20 --recipients 5 --new 3     # what it is at first
 ```
 
-Then it has the same ten seconds as you, and the app shows who sends what to whom, and `X` takes it back. `--new` is how many people a day it can write to that
+Then it has the same ten seconds as you, and the app shows who sends what to whom, and `B` takes it back. `--new` is how many people a day it can write to that
 the account never wrote to.
 
 **When something goes wrong:**
@@ -299,6 +312,15 @@ EPYC, 7 GB of memory and Linux 6.8. Each number is typical (p50), then p95.
 
 The app shows the newest without counting, and the command line counts. Four very common words take about 280 ms on
 the laptop.
+
+Copying 100 threads, 168 KB as one text, took 180 ms on the server (460 ms at p95), measured on 2026-12-24 with 30,000
+messages. Archiving 100 messages as one change took 500 ms, and undoing it the same. Other programs kept all cores busy
+meanwhile: one thread took 43 ms and archiving one message 64 ms in the same run, so a quiet machine is faster. The window does
+not wait for any of it.
+
+Large HTML mails cost the most. Asked for 60 threads with one HTML mail of 1 MB each, it took 330 ms (350 ms at p95): the text is full
+after four, and the rest is not read. With 60 mails that are nearly all markup the text never fills up, and all of it took 1.8 seconds.
+At most 67 MB is read for one text.
 
 In the app on the laptop, with 100,000 messages and the daemon, a few runs of each on 2026-12-24: what a key does is on
 the screen after 1 to 2 ms, because the window does not wait for the store. The limit for that is 50 ms. The store has

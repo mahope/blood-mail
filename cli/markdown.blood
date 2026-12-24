@@ -1,0 +1,150 @@
+namespace terminal
+
+/// What `markdown` was told. `ids` are threads with `threads`, and otherwise a message.
+struct Wish { ids: Vec<i64>, threads: bool, search: Option<str>, limit: Option<u64>, out: str }
+
+/// How many threads a search gives when nothing else is said.
+priv const SOME: u64 = 50
+/// How many messages are asked for at a time.
+priv const AT_A_TIME: u64 = 200
+
+/// Writes a message or threads as Markdown: one text, or a file for each thread.
+fn markdown(mut d: Door, w: Wish, json: bool, now: i64) -> Said needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if w.limit is .Some(n) && (w.search is .None || n == 0) { fail .Invalid { why: "--limit is how many threads --search takes, at least 1" } }
+    let one: bool = !w.threads && w.search is .None
+    if w.search is .Some(_) == (w.ids.len() > 0) || (w.threads && w.search is .Some(_)) || (one && w.ids.len() != 1) { fail .Invalid { why: "give one message, or threads after --thread, or --search" } }
+    if one {
+        if w.out.len() > 0 { fail .Invalid { why: "--out writes a file for each thread, so give threads after --thread, or --search" } }
+        return spoken(d.run(.MessageMarkdown { message: w.ids[0] }, now)?, json, .None, "")
+    }
+    let threads: Vec<i64> = w.ids.clone()
+    // Only a search can leave out threads that nobody has heard about.
+    let more: Option<bool> = .None
+    if w.search is .Some(query) {
+        let (found, rest) = find_threads(mut d, query, w.limit ?? SOME, now)?
+        if found.len() == 0 { fail .NotFound { what: "any message with that" } }
+        threads = found
+        more = .Some(rest)
+    }
+    let aside: str = if more == .Some(true) { "only the newest ${plural(threads.len(), "thread", "threads")}. There are more: --limit N takes others too\n" } else { "" }
+    if w.out.len() > 0 { return into_folder(mut d, threads, w.out, json, more, aside, now)? }
+    if threads.len() == 1 { return spoken(d.run(.ThreadMarkdown { thread: threads[0] }, now)?, json, more, aside) }
+    spoken(d.run(.ThreadsMarkdown { threads }, now)?, json, more, aside)
+}
+
+/// The text, and beside it what is not in it. The text says so too.
+priv fn spoken(out: actions.Output, json: bool, more: Option<bool>, aside: str) -> Said {
+    let told: str = aside.clone()
+    if out is .Markdown { threads, missing, .. } {
+        let left_out: u64 = 0
+        for t in threads { if t.left_out { left_out += 1 } }
+        if left_out > 0 { told.push("${plural(left_out, "thread", "threads")} did not fit, and the text says so. --out FOLDER has no such limit\n") }
+        if missing.len() > 0 { told.push("${plural(missing.len(), "thread", "threads")} could not be found\n") }
+    }
+    if !json { return Said { text: shown(out, false), well: true, aside: told } }
+    let whole: str = out.json()
+    Said { text: if more is .Some(rest) { "${whole[0..whole.len() - 1]},\"more\":$rest}\n" } else { "$whole\n" }, well: true, aside: told }
+}
+
+/// The threads of the messages that match, each once and the newest first, and whether there are more.
+priv fn find_threads(mut d: Door, query: str, limit: u64, now: i64) -> (Vec<i64>, bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let threads: Vec<i64> = []
+    let known: Set<i64> = Set.new()
+    let before: Option<i64> = .None
+    while true {
+        let .Messages { list, .. } = d.run(.SearchNewest { query: query.clone(), before, limit: AT_A_TIME }, now)? else { break }
+        for m in list {
+            if !known.insert(m.thread) { continue }
+            if threads.len() == limit { return (threads, true) }
+            threads.push(m.thread)
+        }
+        if list.len() < AT_A_TIME { break }
+        before = .Some(list[list.len() - 1].id)
+    }
+    (threads, false)
+}
+
+/// Writes one file for each thread. A name that is taken gets a number, so nothing is ever replaced.
+priv fn into_folder(mut d: Door, threads: Vec<i64>, folder: str, json: bool, more: Option<bool>, aside: str, now: i64) -> Said needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let made: Option<()> = try std.sys.Fs.make_dir_all(folder)
+    let listed: Option<Vec<std.sys.DirEntry>> = if made is .None { .None } else { try std.sys.Fs.list(folder) }
+    let .Some(there) = move listed else { fail .Failed { why: "cannot use $folder as a folder" } }
+    // "Offer.md" and "offer.md" are the same file on Windows and on most Macs, also when the folder is copied there later.
+    let taken: Set<str> = Set.new()
+    for e in there { let _ = taken.insert(e.name.lower()) }
+    let files: Vec<(i64, str)> = []
+    let missing: Vec<i64> = []
+    let once: Set<i64> = Set.new()
+    for t in threads {
+        if !once.insert(t) { continue }
+        let r: Result<actions.Output, actions.Refusal> = try d.run(.ThreadMarkdown { thread: t }, now)
+        match r {
+            .Ok(.Markdown { text, threads: about, .. }) => {
+                if about.len() == 0 { fail .Failed { why: "the answer does not say what the thread is about" } }
+                let name: str = core.thread_filename(about[0].subject, core.When { seconds: about[0].date, zone: about[0].zone })
+                let r: Result<str, actions.Refusal> = try write_new(folder, name, text, mut taken)
+                match r {
+                    .Ok(as_name) => files.push((t, as_name.clone())),
+                    .Err(e) => fail .Failed { why: "${e.text()}. ${plural(files.len(), "file was", "files were")} written before that" },
+                }
+            }
+            .Err(.NotFound { .. }) => missing.push(t),
+            // The files that are there would get other names the next time, so it is said that they are.
+            .Err(e) => if files.len() == 0 { fail e.clone() } else { fail .Failed { why: "${e.text()}. ${plural(files.len(), "file was", "files were")} written before that" } },
+            _ => {}
+        }
+    }
+    if files.len() == 0 { fail .NotFound { what: if missing.len() == 1 { "thread ${missing[0]}" } else { "any of these threads" } } }
+    let told: str = aside.clone()
+    if missing.len() > 0 { told.push("${plural(missing.len(), "thread", "threads")} could not be found\n") }
+    if !json {
+        let out: str = ""
+        for (_, name) in files { out.push("saved $folder/$name\n") }
+        return Said { text: out, well: true, aside: told }
+    }
+    let j: std.json.Writer = std.json.Writer.new()
+    j.begin_object()
+    j.field_str("folder", folder)
+    j.key("files")
+    j.begin_array()
+    for (thread, name) in files {
+        j.begin_object()
+        j.field_i64("thread", thread)
+        // The name is made of the subject, so it is a stranger's text.
+        j.key("from_message")
+        j.begin_object()
+        j.field_str("file", name)
+        j.end_object()
+        j.end_object()
+    }
+    j.end_array()
+    if missing.len() > 0 { j.field("missing", missing) }
+    j.field_opt("more", more)
+    j.end_object()
+    Said { text: "${j.finish()}\n", well: true, aside: told }
+}
+
+/// Makes a file that was not there, and gives its name.
+priv fn write_new(folder: str, name: str, text: str, mut taken: Set<str>) -> str needs { std.sys.Fs } fails { actions.Refusal } {
+    let n: u64 = 1
+    while true {
+        let as_name: str = core.numbered_filename(name, n)
+        n += 1
+        if !taken.insert(as_name.lower()) { continue }
+        let path: str = "$folder/$as_name"
+        // It fails when something is there, also a link, and also when that came just now.
+        let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .CreateNew)
+        match move r {
+            .Err(e) => if !(e.kind is .Exists) { fail .Failed { why: "cannot write $path" } }
+            .Ok(fd) => {
+                let written: Option<()> = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+                let closed: Option<()> = try std.sys.Fs.close(move fd)
+                if written is .Some(_) && closed is .Some(_) { return as_name }
+                // Half a thread is worse than none.
+                let _ = try std.sys.Fs.remove(path)
+                fail .Failed { why: "cannot write all of $path" }
+            }
+        }
+    }
+    fail .Failed { why: "no name is free" }
+}

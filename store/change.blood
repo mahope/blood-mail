@@ -81,33 +81,76 @@ priv fn set_state(mut s: Store, id: i64, old: State, new: State) needs { std.sys
 pub fn Store.change(mut s: Store, ids: Vec<i64>, what: Change, actor: str, action: str, now: i64, agent: Option<i64> = .None) -> Option<i64> needs { std.sys.Fs } fails { Error } {
     begin(mut s)?
     let r: Result<Option<i64>, Error> = try {
-        let undo: Option<i64> = change_all(mut s, ids, what, actor, action, now)?
+        let undo: Option<i64> = .None
+        for id in each_once(ids) { undo = change_one(mut s, id, what, undo, actor, action, now)? }
         if agent is .Some(a) { count_changes(mut s, a, now)? }
         undo
     }
     finish(mut s, r)?
 }
 
-priv fn change_all(mut s: Store, ids: Vec<i64>, what: Change, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
-    let undo: Option<i64> = .None
-    let done: Set<i64> = Set.new()
-    for id in ids {
-        if !done.insert(id) { continue }
-        let row: Row = s.message(id)?
-        let old: State = state_of(mut s, id)?
-        let new: State = changed(mut s, row, old, what)?
-        if new == old { continue }
-        let number: i64 = 0
-        if undo is .Some(n) { number = n } else {
-            let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
-            number = s.db.last_insert_rowid()
-            undo = .Some(number)
+/// A message that was left as it was, and why.
+@derive(Eq)
+pub struct Missed { pub message: i64, pub why: str }
+
+/// Changes the messages that can be changed, and says which could not. It is one change to undo. Fails when none
+/// of them could, and when an `agent` has changed too much: then nothing is done.
+pub fn Store.change_some(mut s: Store, ids: Vec<i64>, what: Change, actor: str, action: str, now: i64, agent: Option<i64> = .None) -> (Option<i64>, Vec<Missed>) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(Option<i64>, Vec<Missed>), Error> = try {
+        let undo: Option<i64> = .None
+        let missed: Vec<Missed> = []
+        let first: Option<Error> = .None
+        let all: Vec<i64> = each_once(ids)
+        for id in all {
+            script(mut s, "SAVEPOINT one")?
+            let one: Result<Option<i64>, Error> = try change_one(mut s, id, what, undo, actor, action, now)
+            match one {
+                .Ok(n) => {
+                    script(mut s, "RELEASE one")?
+                    undo = n
+                }
+                .Err(e) => {
+                    leave_one(mut s, e)?
+                    missed.push(Missed { message: id, why: e.text() })
+                    if first is .None { first = .Some(e.clone()) }
+                }
+            }
         }
-        set_state(mut s, id, old, new)?
-        let _ = run(mut s, "INSERT INTO undo_items(undo, message, before, after) VALUES(?, ?, ?, ?)", [num(number), num(id), txt(old.text()), txt(new.text())])?
-        queue(mut s, row.account, id, number, old, new)?
+        if missed.len() == all.len() && first is .Some(e) { fail e.clone() }
+        if undo is .Some(_) && agent is .Some(a) { count_changes(mut s, a, now)? }
+        (undo, missed)
     }
-    undo
+    finish(mut s, r)?
+}
+
+/// Goes back to before the message that could not be changed. When the store itself fails, nothing is done at all.
+priv fn leave_one(mut s: Store, why: Error) needs { std.sys.Fs } fails { Error } {
+    if why is .Database | .Busy | .Newer { fail why.clone() }
+    script(mut s, "ROLLBACK TO one")?
+    script(mut s, "RELEASE one")?
+}
+
+priv fn each_once(ids: Vec<i64>) -> Vec<i64> {
+    let done: Set<i64> = Set.new()
+    [id for id in ids if done.insert(id)]
+}
+
+/// Changes one message, as a part of the change `undo`. The first message that is different makes the number.
+priv fn change_one(mut s: Store, id: i64, what: Change, undo: Option<i64>, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let row: Row = s.message(id)?
+    let old: State = state_of(mut s, id)?
+    let new: State = changed(mut s, row, old, what)?
+    if new == old { return undo }
+    let number: i64 = 0
+    if undo is .Some(n) { number = n } else {
+        let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
+        number = s.db.last_insert_rowid()
+    }
+    set_state(mut s, id, old, new)?
+    let _ = run(mut s, "INSERT INTO undo_items(undo, message, before, after) VALUES(?, ?, ?, ?)", [num(number), num(id), txt(old.text()), txt(new.text())])?
+    queue(mut s, row.account, id, number, old, new)?
+    .Some(number)
 }
 
 /// Every change that the server is to be told about comes through here, so a read-only account has none.
@@ -183,33 +226,61 @@ pub fn Store.undoable(mut s: Store, id: Option<i64>, actor: str) -> Undoable nee
 /// Puts the messages, or the draft, back as they were. Refuses when any of them has been changed since.
 pub fn Store.undo(mut s: Store, id: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
     begin(mut s)?
-    let r: Result<Vec<i64>, Error> = try undo_all(mut s, id)
+    let r: Result<(Vec<i64>, Vec<Missed>), Error> = try undo_all(mut s, id, false)
+    finish(mut s, r)?.0
+}
+
+/// Puts back the messages that can be put back, and says which could not. Fails when none of them could. What could
+/// not is left as it is, and the change cannot be undone again.
+pub fn Store.undo_some(mut s: Store, id: i64) -> (Vec<i64>, Vec<Missed>) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(Vec<i64>, Vec<Missed>), Error> = try undo_all(mut s, id, true)
     finish(mut s, r)?
 }
 
-priv fn undo_all(mut s: Store, id: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+priv fn undo_all(mut s: Store, id: i64, partly: bool) -> (Vec<i64>, Vec<Missed>) needs { std.sys.Fs } fails { Error } {
     if each(mut s, "UPDATE undos SET done = 1 WHERE id = ?", "SELECT id FROM undos WHERE id = ? AND done = 0", [num(id)])? == 0 { fail .NotFound { what: "a change to undo" } }
     take_back(mut s, id)?
     undo_draft(mut s, id)?
     let r: bsqlite.RowSet = rows(mut s, "SELECT message, before, after FROM undo_items WHERE undo = ?", [num(id)])?
     let out: Vec<i64> = []
+    let missed: Vec<Missed> = []
+    let first: Option<Error> = .None
     for i in 0..r.len() {
         let message: i64 = int(r, i, 0)
-        let now: State = state_of(mut s, message)?
-        if now.text() != text(r, i, 2) { fail .Changed }
-        let back: State = parse_state(text(r, i, 1))?
-        for f in back.folders { if ints(mut s, "SELECT id FROM folders WHERE id = ?", [num(f)])?.len() == 0 { fail .Invalid { why: "the folder that the message was in is gone" } } }
-        set_state(mut s, message, now, back)?
-        // A change the server has not seen is taken out of the queue. Otherwise it gets a new one.
-        if each(mut s, "UPDATE changes SET state = 'cancelled' WHERE id = ?", "SELECT id FROM changes WHERE undo = ? AND message = ? AND state = 'waiting'", [num(id), num(message)])? == 0 {
-            queue(mut s, s.message(message)?.account, message, id, now, back)?
-        } else if underneath(mut s, s.message(message)?.account, message)? is .Some(server) && server != back {
-            // Someone made the same change on the server meanwhile, and there it must be undone too.
-            queue(mut s, s.message(message)?.account, message, id, server, back)?
+        if !partly {
+            undo_one(mut s, id, message, text(r, i, 1), text(r, i, 2))?
+            out.push(message)
+            continue
         }
-        out.push(message)
+        script(mut s, "SAVEPOINT one")?
+        let one: Result<(), Error> = try undo_one(mut s, id, message, text(r, i, 1), text(r, i, 2))
+        if one is .Err(e) {
+            leave_one(mut s, e)?
+            missed.push(Missed { message, why: if e is .Changed { "it was changed again later" } else { e.text() } })
+            if first is .None { first = .Some(e.clone()) }
+        } else {
+            script(mut s, "RELEASE one")?
+            out.push(message)
+        }
     }
-    out
+    if out.len() == 0 && first is .Some(e) { fail e.clone() }
+    (out, missed)
+}
+
+priv fn undo_one(mut s: Store, id: i64, message: i64, before: str, after: str) needs { std.sys.Fs } fails { Error } {
+    let now: State = state_of(mut s, message)?
+    if now.text() != after { fail .Changed }
+    let back: State = parse_state(before)?
+    for f in back.folders { if ints(mut s, "SELECT id FROM folders WHERE id = ?", [num(f)])?.len() == 0 { fail .Invalid { why: "the folder that the message was in is gone" } } }
+    set_state(mut s, message, now, back)?
+    // A change the server has not seen is taken out of the queue. Otherwise it gets a new one.
+    if each(mut s, "UPDATE changes SET state = 'cancelled' WHERE id = ?", "SELECT id FROM changes WHERE undo = ? AND message = ? AND state = 'waiting'", [num(id), num(message)])? == 0 {
+        queue(mut s, s.message(message)?.account, message, id, now, back)?
+    } else if underneath(mut s, s.message(message)?.account, message)? is .Some(server) && server != back {
+        // Someone made the same change on the server meanwhile, and there it must be undone too.
+        queue(mut s, s.message(message)?.account, message, id, server, back)?
+    }
 }
 
 /// A change the server has not been told about.
