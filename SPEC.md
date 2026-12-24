@@ -238,6 +238,34 @@ Each phase ends with something the owner can use.
 
 Our own review of TLS had to be finished before phase 3, and is. Each new version of Blood needs a look at what changed there.
 
+## Next
+
+Twenty things to build, chosen on 2026-12-24, in eight parts that each can be used alone. A line goes away from here when
+it is built, and is then described where it belongs.
+
+| Part | What |
+|---|---|
+| Files | 1. See, open, save and attach files in the window, also by dropping them on it. |
+| | 2. All files in all accounts in one place, by kind, person and words. |
+| | 3. A check before sending: a file that was forgotten, a mistyped address, the wrong account. One line, never a dialog. |
+| Time | 4. Snooze a thread, with the time in plain words. |
+| | 5. Send later. |
+| | 6. Who is waiting for you, whom you are waiting for, and a reminder when nobody answers. |
+| Senders | 7. Leave a newsletter with one key, and see which ones are never read. |
+| | 8. Somebody new waits in a place of their own until you accept or block them. Off by default. |
+| | 9. A warning when a sender is not who the name says. |
+| Order | 10. Groups in the inbox that can say why a message is there, and learn when it is moved. |
+| | 11. Filters, always with a dry run first, and undone as one change. |
+| | 12. Saved searches beside the folders. |
+| Original | 13. The HTML version as it was made, with pictures from the internet only when asked for. |
+| Cards | 14. Invitations: what, when and where, and an answer with one key. |
+| | 15. A sign-in code copied from the list. Agents do not get codes. |
+| | 16. Everything about a person on one page. |
+| Setup | 17. Add an account in the window with an address and a password, and settings on one page. |
+| | 18. Notifications for each account, with quiet hours. |
+| Text | 19. A folder of Markdown files that keeps itself up to date, and a backup of the mail itself. |
+| | 20. Snippets with fields. A field without a value stops the sending. |
+
 ## Test seams
 
 - **Action catalog** against a scripted server: catches wrong behaviour and access; not provider quirks.
