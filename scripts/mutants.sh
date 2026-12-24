@@ -12,7 +12,7 @@ one() {
     local n=$1 package=$2 file=$3 old=$4 new=$5
     local copy=$work/$n start=$SECONDS code=0
     mkdir -p "$copy"
-    tar -C "$root" --exclude=./build --exclude=./.blood --exclude=./.git --exclude=./spikes -cf - . | tar -C "$copy" -xf -
+    tar -C "$root" --exclude=./build --exclude=./.blood --exclude=./.git -cf - . | tar -C "$copy" -xf -
     # A warm cache of the same code makes each run several times faster.
     if [ -d "$root/build/db/$package" ]; then cp -r "$root/build/db/$package" "$copy/db"; fi
     if ! OLD=$old NEW=$new perl -0pi -e '$n = s/\Q$ENV{OLD}\E/$ENV{NEW}/; END { exit($n == 1 ? 0 : 1) }' "$copy/$file"; then

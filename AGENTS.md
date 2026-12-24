@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core gen store actions fake net jmap sync vault daemon terminal bench live program look app
+blood lint core safe gen store actions fake net jmap sync vault daemon terminal bench live program look app
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
@@ -29,6 +29,7 @@ folder with `--db`, as `scripts/test.sh` does.
 | Folder | What it does | May use |
 |---|---|---|
 | `core` | Reads mail; writes text and Markdown; threads; search words | nothing outside itself |
+| `safe` | Makes the HTML of a hostile mail safe to show | nothing outside itself |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
 | `store` | The database: messages, search, changes, undo, queue, audit log | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store |
