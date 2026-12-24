@@ -1,0 +1,99 @@
+namespace sync
+
+test "one place is left for the owner's other programs, and a server that says nothing gets one request at a time" {
+    for (limit, hands) in [(0u64, 1u64), (1, 1), (2, 1), (3, 2), (4, 3), (5, 4), (100, 4)] { assert hands_for(limit) == hands }
+}
+
+/// Syncs twelve messages from a server that is slow to find each of them. Gives whether all of them came, how many it looked
+/// for at the same time, and how many it said no to. None may be fetched twice.
+priv fn slowly(room: u64, guests: u64) -> (bool, u64, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let most: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let refused: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let good: bool = with_way(.Jmap, 1, { b, url =>
+        try {
+            for n in 0..12 {
+                let id: str = fake.add(b, letter(n), 900 + n.to_i64(), "f0")
+                fake.touch(b, id, .None, "mark$n", true)
+            }
+            fake.look_slowly(b, room, guests)
+            let s: store.Store = store.Store.open("/mail.db")?
+            defer s.close()
+            let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+            let idle: bool = run(mut s, a, url, 200)?
+            let what: (u64, u64) = fake.looked(b)
+            most.store(what.0, .Release)
+            refused.store(what.1, .Release)
+            idle && s.count()? == 12 && s.skipped_count(a)? == 0 && mine(mut s, a)? == theirs(b) && fake.found(b) == 12
+        }
+    })
+    (good, most.load(.Acquire), refused.load(.Acquire))
+}
+
+test "messages are fetched several at a time, but never more than the server has room for" {
+    for (room, most) in [(4u64, 3u64), (3, 2), (2, 1), (1, 1)] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert slowly(room, 0) == (true, most, 0)
+    } } }
+}
+
+test "when others use the room, everything still comes, and fewer are asked for together" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        let (good, most, refused): (bool, u64, u64) = slowly(4, 3)
+        assert good && most == 1
+        // At most two are refused each time that more is tried.
+        assert refused > 0 && refused <= 6
+    } }
+}
+
+priv fn mail_of(id: str, size: u64) -> jmap.Email { jmap.Email { id: id.clone(), blob: "b$id", size, mailboxes: ["f0"], keywords: [] } }
+
+test "large messages, and those that are here, are not fetched together with others" {
+    let sizes: [u64; 5] = [500, 2_000_000, 1_048_576, 700, 100_000_000]
+    let there: Vec<jmap.Email> = []
+    let by_id: Map<str, u64> = Map.new()
+    let list: Vec<store.Wanted> = []
+    for n in 0..5 {
+        let _ = by_id.insert("m$n", n)
+        there.push(mail_of("m$n", sizes[n]))
+        list.push(store.Wanted { remote: "m$n", known: n == 3 })
+    }
+    assert [(p.at, p.size) for p in to_carry(list, there, by_id)] == [(0u64, 500u64), (2, 1_048_576)]
+}
+
+test "no more is fetched than fits in memory" {
+    let there: Vec<jmap.Email> = []
+    let by_id: Map<str, u64> = Map.new()
+    let list: Vec<store.Wanted> = []
+    for n in 0..40 {
+        let _ = by_id.insert("m$n", n)
+        there.push(mail_of("m$n", 1_000_000))
+        list.push(store.Wanted { remote: "m$n", known: false })
+    }
+    assert to_carry(list, there, by_id).len() == 16
+}
+
+/// Asks for twelve messages together from a server that gives another number of bytes than the `size` that it said. Gives
+/// how many it got, how many it would ask for together next time, and how many connections are left when there is nothing
+/// to do.
+priv fn swollen(url: str, size: u64) -> Option<(u64, u64, u64)> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    let made: Option<net.Client> = (try net.Client.new((try net.Address.parse(url)).ok()?, "alice", "correct horse", .Full, net.Limits { connect_ms: 2000, total_ms: 2000 }, .None)).ok()
+    let .Some(c) = move made else { return .None }
+    defer c.close()
+    let w: Crew = new_crew()
+    defer w.close()
+    let open: Option<jmap.Session> = (try jmap.Session.open(mut c)).ok()
+    let .Some(s) = open else { return .None }
+    w.rest(4)
+    let got: u64 = w.gather(s, c, [Parcel { at: n, blob: "bm$n", size } for n in 0..12]).len()
+    w.leave()
+    .Some((got, w.now, w.spare.len()))
+}
+
+test "a server that gives more or less than it said is stopped at the first message, and the connections are closed after it" {
+    for size in [1u64, 100_000] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert with_way(.Jmap, 1, { b, url =>
+            for n in 0..12 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+            fake.look_slowly(b, 4, 0)
+            .Ok(swollen(url, size) == .Some((0u64, 1u64, 0u64)) && fake.found(b) <= 3)
+        })
+    } }
+}

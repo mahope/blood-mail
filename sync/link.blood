@@ -63,6 +63,7 @@ pub linear struct Link {
     priv bell: Option<i32>
     priv stir: Option<i32>
     priv client: Option<net.Client>
+    priv crew: Crew
     priv session: Option<jmap.Session>
     priv events: Option<net.Events>
     priv heard: u64
@@ -84,18 +85,19 @@ pub const SWEEP_MS: u64 = 300_000
 /// `bell` ends everything when it becomes readable, and `stir` ends only the waiting. The address says which protocol it is.
 pub fn Link.new(url: str, user: str, password: str, limits: net.Limits, bell: Option<i32>, stir: Option<i32>, sweep_ms: u64 = SWEEP_MS) -> Link fails { net.Error } {
     let home: net.Address = net.Address.parse(url)?
-    Link { home, user: user.clone(), password: password.clone(), limits, bell, stir, client: .None, session: .None, events: .None, heard: 0, opened: 0, again: 0, drops: 0, before: 0, wire: .None, book: new_book(sweep_ms) }
+    Link { home, user: user.clone(), password: password.clone(), limits, bell, stir, client: .None, crew: new_crew(), session: .None, events: .None, heard: 0, opened: 0, again: 0, drops: 0, before: 0, wire: .None, book: new_book(sweep_ms) }
 }
 
 pub fn Link.close(move l: Link) needs { std.sys.Net, std.sys.Poll } {
-    let Link { password, client, events, wire, .. } = move l
+    let Link { password, client, crew, events, wire, .. } = move l
+    crew.close()
     std.text.zeroize(mut password)
     if move wire is .Some(w) { w.close() }
     if move events is .Some(e) { e.close() }
     if move client is .Some(c) { c.close() }
 }
 
-pub fn Link.requests(l: Link) -> u64 { l.before + (if l.client is .Some(c) { c.requests() } else { 0 }) + (if l.wire is .Some(w) { w.talk.count() } else { 0 }) }
+pub fn Link.requests(l: Link) -> u64 { l.before + l.crew.requests() + (if l.client is .Some(c) { c.requests() } else { 0 }) + (if l.wire is .Some(w) { w.talk.count() } else { 0 }) }
 
 priv fn Link.drop_events(mut l: Link) needs { std.sys.Net, std.sys.Poll } {
     let old: Option<net.Events> = std.mem.replace(mut l.events, .None)
@@ -118,11 +120,14 @@ priv fn Link.lost_events(mut l: Link) needs { std.sys.Net, std.sys.Poll, std.sys
 }
 
 /// Does one job. The second result is what the server has told about meanwhile.
-pub fn Link.perform(mut l: Link, job: Job) -> (Done, Told) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn Link.perform(mut l: Link, job: Job) -> (Done, Told) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     if job is .Identify { list } && list.len() == 0 { return (.Identified { list: [] }, Told {}) }
     if l.home.is_mail() { return l.mail(job) }
     match job {
-        .Wait { until } => (l.wait(until), Told {}),
+        .Wait { until } => {
+            l.crew.leave()
+            (l.wait(until), Told {})
+        }
         .SignIn { read_only } => (l.sign_in(read_only), Told {}),
         _ => {
             let r: Result<Done, jmap.Error> = try l.work(job)
@@ -164,6 +169,7 @@ priv fn Link.sign_in(mut l: Link, read_only: bool) -> Done needs { std.sys.Net, 
                 .Err(e) => l.failed(e),
                 .Ok(one) => {
                     l.session = .Some(one.clone())
+                    l.crew.rest(one.at_once())
                     let events: bool = l.open_events()
                     .SignedIn { account: one.account.clone(), read_only: one.read_only, events, most: one.most(), sends: one.sends(), from: if from is .Some(l) { .Some([store.Identity { remote: i.id.clone(), name: i.name.clone(), address: i.email.clone() } for i in l]) } else { .None } }
                 }
@@ -265,18 +271,18 @@ priv fn Link.wait(mut l: Link, until: u64) -> Done needs { std.sys.Net, std.sys.
 /// Bodies of messages that are in memory at a time.
 priv const MAX_BATCH: u64 = 16_777_216
 
-priv fn Link.work(mut l: Link, job: Job) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { jmap.Error } {
+priv fn Link.work(mut l: Link, job: Job) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { jmap.Error } {
     let .Some(open) = l.session else { fail .Missing }
     let s: jmap.Session = open.clone()
     let held: Option<net.Client> = std.mem.replace(mut l.client, .None)
     let .Some(c) = move held else { fail .Missing }
-    let r: Result<Done, jmap.Error> = try do_it(s, mut c, job)
+    let r: Result<Done, jmap.Error> = try do_it(s, mut c, mut l.crew, job)
     let nothing: Option<net.Client> = std.mem.replace(mut l.client, .Some(move c))
     if move nothing is .Some(x) { x.close() }
     r?
 }
 
-priv fn do_it(s: jmap.Session, mut c: net.Client, job: Job) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { jmap.Error } {
+priv fn do_it(s: jmap.Session, mut c: net.Client, mut crew: Crew, job: Job) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { jmap.Error } {
     match job {
         .Folders => .Folders { list: folders(s.mailboxes(mut c)?.1) },
         .Start => .Started { state: s.email_state(mut c)? },
@@ -290,7 +296,7 @@ priv fn do_it(s: jmap.Session, mut c: net.Client, job: Job) -> Done needs { std.
             .News { news: store.News { state: ch.state.clone(), more: ch.more, created: ask, updated: [seen_of(e) for e in list], destroyed: ch.destroyed.clone() } }
         }
         .List { after, limit } => .Listed { page: s.list(mut c, after, limit)? },
-        .Fetch { list, patient } => fetch(s, mut c, list, patient)?,
+        .Fetch { list, patient } => fetch(s, mut c, mut crew, list, patient)?,
         .MakeFolder { folder, name, role } => .MadeFolder { folder, remote: s.make_mailbox(mut c, name, role)? },
         .Send { state, list } => send(s, mut c, state, list)?,
         .Errand { e } => .Came { c: run_errand(s, mut c, e)? },
@@ -339,9 +345,27 @@ priv fn about_one(e: jmap.Error) -> bool {
     }
 }
 
+/// Larger messages are fetched alone. Finding them is not what takes the time, and on a slow line several together would
+/// not come within the time that one request has.
+priv const MAX_TOGETHER: u64 = 1_048_576
+
+/// Those of the list whose bytes `fetch` will ask for that can be fetched together, as many as it takes at a time.
+priv fn to_carry(list: Vec<store.Wanted>, there: Vec<jmap.Email>, by_id: Map<str, u64>) -> Vec<Parcel> {
+    let out: Vec<Parcel> = []
+    let size: u64 = 0
+    for n in 0..list.len() {
+        let .Some(i) = by_id.get_cloned(list[n].remote) else { continue }
+        if list[n].known || there[i].size > core.MAX_MESSAGE { continue }
+        if size > 0 && size + there[i].size > MAX_BATCH { break }
+        size += there[i].size
+        if there[i].size <= MAX_TOGETHER { out.push(Parcel { at: n, blob: there[i].blob.clone(), size: there[i].size }) }
+    }
+    out
+}
+
 /// Gets messages, or only their state when they are here. It can give fewer than it was asked for.
 /// When it is not patient, it takes only the first, and passes over it if that is what is wrong.
-priv fn fetch(s: jmap.Session, mut c: net.Client, all: Vec<store.Wanted>, patient: bool) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { jmap.Error } {
+priv fn fetch(s: jmap.Session, mut c: net.Client, mut crew: Crew, all: Vec<store.Wanted>, patient: bool) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { jmap.Error } {
     let out: Vec<store.Fetched> = []
     let list: Vec<store.Wanted> = if patient { all.clone() } else { [all[0].clone()] }
     let asked: Result<(Vec<jmap.Email>, Vec<str>), jmap.Error> = try s.emails(mut c, [w.remote.clone() for w in list])
@@ -349,8 +373,10 @@ priv fn fetch(s: jmap.Session, mut c: net.Client, all: Vec<store.Wanted>, patien
     let there: Vec<jmap.Email> = asked?.0
     let by_id: Map<str, u64> = Map.new()
     for i in 0..there.len() { let _ = by_id.insert(there[i].id.clone(), i) }
+    let ahead: Map<u64, Vec<u8>> = crew.gather(s, c, to_carry(list, there, by_id))
     let size: u64 = 0
-    for w in list {
+    for n in 0..list.len() {
+        let w: store.Wanted = list[n].clone()
         let .Some(i) = by_id.get_cloned(w.remote) else {
             out.push(.Gone { remote: w.remote.clone() })
             continue
@@ -364,7 +390,7 @@ priv fn fetch(s: jmap.Session, mut c: net.Client, all: Vec<store.Wanted>, patien
             continue
         }
         if size > 0 && size + there[i].size > MAX_BATCH { break }
-        let raw: Result<Vec<u8>, jmap.Error> = try s.raw(mut c, there[i].blob, core.MAX_MESSAGE)
+        let raw: Result<Vec<u8>, jmap.Error> = if ahead.remove(n) is .Some(bytes) { .Ok(bytes.clone()) } else { try s.raw(mut c, there[i].blob, core.MAX_MESSAGE) }
         match raw {
             // The server has said how many bytes there are. Another number is a page from something
             // between us, or a message that was cut.
