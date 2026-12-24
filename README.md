@@ -26,6 +26,7 @@ blood build cli --release -o build/mail
 build/mail import some-folder            # .eml files; the same message is added only once
 build/mail list
 build/mail search "from:anna invoice has:attachment after:2026-01-01"
+build/mail people anna                   # the addresses of those you write with
 build/mail read 1885266562394960
 build/mail markdown --thread 1885266562394960
 build/mail archive 1885266562394960
@@ -101,9 +102,12 @@ them. A link with a name or a password in front of the computer is opened withou
 copied and not opened, because Blood cannot open a browser there yet. The line under the pointer can be archived without opening it.
 
 A new message or an answer is written where the open thread was. It is saved each time you pause, and `Esc` closes it
-without losing anything: it is under Drafts. `Enter` goes from one line to the next, `Ctrl+J` shows what is quoted, and
-`Ctrl+Shift+Del` deletes the draft, which `Z` takes back. What an agent writes in the draft you have open shows there. If
-you have written in it too, both are kept, as two drafts.
+without losing anything: it is under Drafts. A few letters of a name are enough: people you have written to come first,
+then those who have written to you. `Enter` or `Tab` takes the one that is marked, and the arrows mark another. A whole
+address that you type stays as it is, and somebody you have never written to is marked by the first `Enter` and taken by
+the next. `Enter` also goes from one line to the next, `Ctrl+J` shows what is quoted, and `Ctrl+Shift+Del` deletes the
+draft, which `Z` takes back. What an agent writes in the draft you have open shows there. If you have written in it too,
+both are kept, as two drafts.
 
 New mail comes in while the app is open, without moving what you are looking at. An account says how it is only when there
 is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now". Accounts
@@ -165,15 +169,16 @@ EPYC, 7 GB of memory and Linux 6.8. Each number is typical (p50), then p95.
 | First 50 threads of all inboxes | 4 and 6 ms | 4 and 8 ms | |
 | Open the store and show them | 18 and 20 ms | 8 and 12 ms | |
 | Archive a message | 4 and 5 ms | 4 and 8 ms | |
+| Find somebody to write to | 5 and 7 ms | not measured | |
 
 The app shows the newest without counting, and the command line counts. Four very common words take about 280 ms on
 the laptop.
 
 In the app on the laptop, with 100,000 messages and the daemon, a few runs of each on 2026-12-24: what a key does is on
 the screen after 1 to 2 ms, because the window does not wait for the store. The limit for that is 50 ms. The store has
-archived a message or undone it after 45 to 80 ms, and a message is open after 15 to 50 ms. The window is there, with the
-mail in it, after 0.35 to 0.47 seconds in 14 starts, where the plan says 0.5. More than half of that is the graphics
-driver. The first start of a new build took from 2 to 20 seconds. It uses 95 MB.
+archived a message or undone it after 45 to 80 ms, and a message is open after 15 to 50 ms. The window is there, with
+the mail in it, after 0.35 to 0.51 seconds in 26 of 29 starts and 0.6 in the others, where the plan says 0.5. More than
+half of that is the graphics driver. The first start of a new build took from 2 to 20 seconds. It uses 95 MB.
 
 What the window asks for, measured without drawing, on the Linux server on 2026-12-23, asked of the store itself and
 through the daemon in the same program:
@@ -187,7 +192,8 @@ through the daemon in the same program:
 The daemon costs less than the difference between two runs. One or two letters can take longer to search for than 50 ms. The
 window does not wait for it. A daemon without accounts uses 10 ms of processor time in a minute, and 50 ms with a port.
 
-Adding all of them took 105 seconds on the server and 206 on the laptop, and they fill 503 MB. Killing the program
+Adding all of them took 105 seconds on the server and 206 on the laptop, and they fill 503 MB. It takes about a tenth
+longer since the store also notes who there is to write to. Killing the program
 while it was writing, 160 times on Linux and 40 on Windows, lost nothing it had confirmed.
 
 Not measured: what the app uses at rest, the port on Windows without the app, real mail, large
