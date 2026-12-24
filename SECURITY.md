@@ -1,7 +1,7 @@
 # Security
 
-This is an early experiment in a language that is pre-alpha. The TLS and the cryptography of Blood have had no
-independent audit. Do not connect an account you care about.
+This is an early experiment in a language that is still pre-alpha. We have reviewed the TLS client and the cryptography
+of Blood ourselves. There has been no independent audit. Do not connect an account you care about.
 
 ## Report a hole
 
@@ -26,6 +26,20 @@ is fixed.
 
 ## What is known
 
-The store is not encrypted, and whoever can open its folder can read it. Programs that run as you can do what you can.
+- The review of Blood's TLS client and cryptography was our own, and of version 0.0.19. The program is built with 0.0.21.
+- A certificate that has been revoked is not detected.
+- Certificate Transparency is not checked.
+- That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.
+- Passwords for a server on another computer are only taken on Linux and Windows, and only over TLS.
+- Only Linux keeps passwords out of core dumps.
+- Whoever can write in the folder with the passwords can put an older file back
+  ([ADR 2](docs/adr/0002-sync-and-daemon.md)).
+- The access lists on Windows were tried by hand on one computer, and no test repeats it
+  ([ADR 3](docs/adr/0003-app-and-daemon.md)).
+
+Released builds are never made with `--dev`.
+
+The store is not encrypted. Its files are closed to other users; on Windows, SYSTEM and Administrators can open them, and
+on Linux root can. Programs that run as you can do what you can.
 The limits of the sync are at the end of [ADR 2](docs/adr/0002-sync-and-daemon.md), and the plan for the rest is in
 [SPEC.md](SPEC.md).

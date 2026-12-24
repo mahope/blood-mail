@@ -133,13 +133,20 @@ The testable list is in [docs/research/prompt-injection.md](docs/research/prompt
 | Hostile HTML: scripts, tracking, credential leaks through remote paths | See [Showing HTML mail](#showing-html-mail) |
 | A forged server | TLS 1.3 with full certificate and host checks and no bypass |
 | Another local program | Socket limited to the user; agents need tokens; owner actions need proof |
+| Another user of the computer | Files that only the owner can use, checked on the file that was opened; on Windows an access list of their own |
+| A crash | On Linux no core dump of a process that can hold a password |
 | A stolen disk | Credentials in the system's credential store, or in a file encrypted with a key kept outside the data folder on a server. The mail store itself relies on disk encryption in version 1 |
 | A bug that loses mail | See below |
 | Malformed messages | Limits on size, depth and count; parsers are fuzzed |
 | Hidden recipients or links in a draft | The approval view shows what will actually be sent |
 
-**What we are honest about.** Blood is pre-alpha. Its TLS has had no independent audit; we review it ourselves
-and say so. It does not check revocation. We report holes privately to the Blood project.
+**What we are honest about.** Blood is still pre-alpha. We have reviewed its TLS client and cryptography ourselves
+(version 0.0.19; the program is built with 0.0.21). That is not an independent audit, and there has been none. Revoked
+certificates are not detected, Certificate Transparency is not checked, and only x86-64 Linux was measured for constant time. Released builds are never made with
+`--dev`. We report holes privately to the Blood project.
+
+**Where a password may go.** To a server on another computer only over TLS, and for now only from Linux and Windows. A
+Mac follows when the check of file permissions has been tried there. No setting changes it.
 
 **Not losing mail.** Early versions connect only to test servers. Real accounts are then added one at a time and
 start read-only. The client never deletes forever by itself. A send is never
@@ -229,7 +236,7 @@ Each phase ends with something the owner can use.
 6. **Built-in AI.** Groups that learn, ask your mail, summaries, drafts in your style, plain-language filters.
 7. **macOS**, and a review of phones.
 
-The TLS review runs alongside from phase 1, and must be finished before phase 3.
+Our own review of TLS had to be finished before phase 3, and is. Each new version of Blood needs a look at what changed there.
 
 ## Test seams
 

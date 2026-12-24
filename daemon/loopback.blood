@@ -59,7 +59,7 @@ fn proof(s: Secret, from: End, client: [u8], daemon: [u8]) -> [u8; 32] {
 
 priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { actions.Refusal } {
     let r: Option<Vec<u8>> = try std.sys.Random.bytes(n)
-    if r is .Some(b) && b.len() == n { return b.clone() }
+    if move r is .Some(b) { if b.len() == n { return move b } }
     fail .Failed { why: "the system gives no random numbers" }
 }
 
@@ -71,8 +71,10 @@ fn array(b: [u8]) -> [u8; 32] {
 
 /// Listens on a port of this computer, and writes which one, with a new key, where only this user can
 /// read it. Nobody is answered before that.
-fn open_port(store: str) -> (std.os.Fd, Secret) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { actions.Refusal } {
-    let key: [u8; 32] = array(random(32)?)
+fn open_port(store: str) -> (std.os.Fd, Secret) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Random } fails { actions.Refusal } {
+    let fresh: Vec<u8> = random(32)?
+    defer fresh.zeroize()
+    let key: [u8; 32] = array(fresh)
     let r: Option<std.os.Fd> = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
     let .Some(fd) = move r else { fail .Failed { why: "cannot listen on this computer" } }
     let port: Option<u16> = try {
@@ -80,32 +82,53 @@ fn open_port(store: str) -> (std.os.Fd, Secret) needs { std.sys.Fs, std.sys.Net,
         std.sys.Net.local_port(fd)?
     }
     let s: Secret = Secret { port: port ?? 0, key }
-    let saved: Result<(), vault.Error> = try vault.write_private(port_path(store), std.bytes.of_str("${s.port} ${std.enc.hex_32(key)}\n"))
-    if s.port == 0 || saved is .Err(_) {
+    // Whoever can read the key can give orders, so it is read back the way a client reads it, which refuses a file that
+    // others can read. Then there is no daemon.
+    let saved: Result<Option<Secret>, actions.Refusal> = try {
+        let hex: str = std.enc.hex_32(key)
+        defer std.text.zeroize(mut hex)
+        let text: str = "${s.port} $hex\n"
+        defer std.text.zeroize(mut text)
+        let r: Result<(), vault.Error> = try vault.write_private(port_path(store), text)
+        if s.port == 0 || r is .Err(_) { .None } else { read_secret(store)? }
+    }
+    if !(saved is .Ok(.Some(back)) && back.port == s.port && std.crypto.ct_eq(back.key, key)) {
+        std.sys.Fs.remove(port_path(store)) ?? ()
         std.sys.Net.close_quiet(move fd)
+        if saved is .Err(e) { fail e.clone() }
         fail .Failed { why: "cannot write ${port_path(store)}" }
     }
     (move fd, s)
 }
 
 /// What a daemon has written about its port, if there is one.
-fn read_secret(store: str) -> Option<Secret> needs { std.sys.Fs } fails { actions.Refusal } {
+fn read_secret(store: str) -> Option<Secret> needs { own.Guard, std.sys.Fs } fails { actions.Refusal } {
     if !(std.sys.Fs.exists(port_path(store)) ?? false) { return .None }
     let r: Result<std.bytes.Bytes, vault.Error> = try vault.read_private(port_path(store))
-    match r {
+    match move r {
         .Err(.Open { path }) => fail .Failed { why: vault.Error.Open { path: path.clone() }.text() },
+        .Err(.Theirs { path }) => fail .Failed { why: vault.Error.Theirs { path: path.clone() }.text() },
         // It ended meanwhile.
         .Err(_) => .None,
-        .Ok(b) => secret_in(std.text.from_utf8_lossy(b)),
+        .Ok(b) => {
+            defer b.zeroize()
+            let text: str = std.text.from_utf8_lossy(b)
+            defer std.text.zeroize(mut text)
+            secret_in(text)
+        }
     }
 }
 
 fn secret_in(text: str) -> Option<Secret> {
-    let parts: Vec<str> = [p.clone() for p in text.trim().split(" ")]
-    if parts.len() != 2 || parts[1].len() != 64 { return .None }
-    let port: Option<i64> = try std.num.parse_i64(parts[0])
-    let key: Option<Vec<u8>> = try std.enc.hex_decode_vec(parts[1])
-    let (.Some(n), .Some(k)) = (port, key) else { return .None }
+    // Read where it is, so there are no more copies of the key to wipe.
+    let line: view str = std.text.trim_view(text)
+    let b: [u8] = line
+    let end: u64 = b.find_byte(0, b.len(), ' ')
+    if b.len() != end + 65 { return .None }
+    let port: Option<i64> = try std.num.parse_i64(line[0..end])
+    let key: Option<Vec<u8>> = try std.enc.hex_decode_vec(line[end + 1..])
+    let (.Some(n), .Some(k)) = (port, move key) else { return .None }
+    defer k.zeroize()
     if n < 1 || n > 65_535 { return .None }
     .Some(Secret { port: n.to_u16(), key: array(k) })
 }

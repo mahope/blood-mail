@@ -9,6 +9,12 @@ enum Wire {
 /// before this exists.
 struct Conn { wire: Wire, poll: std.sys.Poller, events: Vec<std.sys.PollEvent>, watched: Option<i32> }
 
+/// The only protocol spoken here.
+priv const HTTP: str = "http/1.1"
+
+/// What encryption needs: whom to trust, and the protocols that are offered. Only the tests offer something else.
+struct Terms { roots: tls.TrustStore, offer: Vec<str> = [HTTP] }
+
 /// What waiting for a connection ended with.
 @derive(Copy, Eq, Show)
 enum Ready { Yes, Late, Bell, Stir }
@@ -30,9 +36,9 @@ priv fn places(a: Address) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fail
     found ?? fail .Connect { host }
 }
 
-/// Connects, and with `https` checks the certificate against `roots` and the host.
+/// Connects, and with `https` checks the certificate against `terms` and the host.
 /// `bell` is a descriptor that ends every wait when it becomes readable.
-fn Conn.open(a: Address, roots: tls.TrustStore, bell: Option<i32>, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+fn Conn.open(a: Address, terms: Terms, bell: Option<i32>, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let all: Vec<std.sys.SocketAddr> = places(a)?
     for i in 0..all.len() {
         let now: u64 = std.sys.Clock.now()
@@ -42,14 +48,14 @@ fn Conn.open(a: Address, roots: tls.TrustStore, bell: Option<i32>, deadline: u64
         let limit: std.os.Timespec = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
         let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(all[i], .Some(limit))
         match move r {
-            .Ok(fd) => { return Conn.over(move fd, a, roots, bell, deadline)? }
+            .Ok(fd) => { return Conn.over(move fd, a, terms, bell, deadline)? }
             .Err(_) => {}
         }
     }
     fail .Connect { host: a.bare_host() }
 }
 
-fn Conn.over(move fd: std.os.Fd, a: Address, roots: tls.TrustStore, bell: Option<i32>, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+fn Conn.over(move fd: std.os.Fd, a: Address, terms: Terms, bell: Option<i32>, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let made: Result<std.sys.Poller, std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(fd, true)?
         let poll: std.sys.Poller = std.sys.Poll.open()?
@@ -64,7 +70,7 @@ fn Conn.over(move fd: std.os.Fd, a: Address, roots: tls.TrustStore, bell: Option
         }
         .Ok(poll) => {
             if !a.secure { return Conn { wire: .Plain { fd: move fd }, poll, events: [], watched: bell } }
-            encrypt(move fd, move poll, a.bare_host(), roots, bell, deadline)?
+            encrypt(move fd, move poll, a.bare_host(), terms, bell, deadline)?
         }
     }
 }
@@ -79,7 +85,7 @@ priv fn seed() -> Option<[u8; 32]> needs { std.sys.Random } {
     .Some(out)
 }
 
-priv fn encrypt(move fd: std.os.Fd, move poll: std.sys.Poller, host: str, roots: tls.TrustStore, bell: Option<i32>, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn encrypt(move fd: std.os.Fd, move poll: std.sys.Poller, host: str, terms: Terms, bell: Option<i32>, deadline: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let name: Option<tls.ServerName> = try tls.ServerName.parse(host)
     let random: Option<[u8; 32]> = seed()
     let (.Some(server_name), .Some(secret)) = (name, random) else {
@@ -87,7 +93,7 @@ priv fn encrypt(move fd: std.os.Fd, move poll: std.sys.Poller, host: str, roots:
         close_poll(mut poll)
         fail .Encryption { host: host.clone() }
     }
-    let config: tls.ClientConfig = tls.ClientConfig { server_name, roots: roots.clone() }
+    let config: tls.ClientConfig = tls.ClientConfig { server_name, roots: terms.roots.clone(), alpn: terms.offer.clone() }
     let events: Vec<std.sys.PollEvent> = []
     let first: tls.io.Handshake = tls.io.Handshake.client_manual(config, move fd, secret, std.sys.Clock.wall())
     std.mem.volatile_zero(mut secret)
@@ -99,7 +105,15 @@ priv fn encrypt(move fd: std.os.Fd, move poll: std.sys.Poller, host: str, roots:
                 close_poll(mut poll)
                 fail refusal(e, host)
             }
-            .Ok(.Open { stream }) => break Conn { wire: .Secure { stream }, poll, events, watched: bell },
+            .Ok(.Open { stream }) => {
+                // Many servers do not say what they speak. One that says something else would misunderstand us.
+                if stream.alpn() is .Some(chosen) && chosen != HTTP {
+                    stream.close()
+                    close_poll(mut poll)
+                    fail .WrongProtocol { host: host.clone() }
+                }
+                break Conn { wire: .Secure { stream }, poll, events, watched: bell }
+            }
             .Ok(.Waiting { hs: next }) => {
                 let fd_now: i32 = next.borrow_fd().raw_fd()
                 let ready: Result<Ready, Error> = try wait_on(mut poll, mut events, fd_now, next.wants_write(), deadline)
@@ -118,7 +132,9 @@ priv fn encrypt(move fd: std.os.Fd, move poll: std.sys.Poller, host: str, roots:
 
 priv fn refusal(e: tls.Error, host: str) -> Error {
     match e {
-        .Cert { fault, .. } => .Certificate { host: host.clone(), why: certificate_text(fault) },
+        .Cert { fault, depth } => .Certificate { host: host.clone(), fault: fault_of(fault, depth) },
+        // The server has none of the protocols that were offered.
+        .Alert { code, .. } if code == tls.Alert.NoApplicationProtocol.code() => .WrongProtocol { host: host.clone() },
         _ => .Encryption { host: host.clone() },
     }
 }

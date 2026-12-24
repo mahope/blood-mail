@@ -48,7 +48,8 @@ a module access to all of the system's functions. The system picks the port, so 
 program on the computer can connect to a port, also those of other users, so both ends must prove who they are:
 
 1. The daemon makes 32 new random bytes each time it starts. It writes them and the port in a file in the folder beside the
-   store, before it answers anyone. Whoever can read that file can read the mail too.
+   store, before it answers anyone. Then it reads the file back the way a client does, which refuses one that others can
+   read. In that case the file is removed, and the daemon does not start.
 2. The client sends 32 random bytes. The daemon answers with 32 of its own, and an HMAC-SHA-256 with the key over the port,
    both numbers and the word for its own end. The client checks it, and answers with the same for its end.
 3. Only then does either of them send anything else.
@@ -63,6 +64,17 @@ A daemon that was killed leaves the file behind, with a port where nobody listen
 the window was empty that long. A daemon that runs is connected to by the system at once, however busy it is, so nobody
 waits for more than 0.3 seconds for that, and the window does not try the old port again while its own daemon starts. A
 program that has got the port and says nothing costs three seconds, and is then left alone.
+
+**On Windows the files have an access list of their own.** We first wrote here that the folder protects the key. That was
+wrong: on a real Windows 11 computer the default folder handed down the right to read to one more local group, so another account in that
+group could read the key and give orders to the daemon. The same went for the store. Now the folder of the store, and each file
+the program makes, has a list with only the owner, SYSTEM and Administrators, and takes nothing over from the folder
+above. A new file has it from the moment it is made. The folder and the files of an earlier version get it the next time they are opened. One that belongs to
+somebody else is not used. The package `own` asks Windows for this directly, in C, and starts no other program.
+
+The files are made before the database opens them, but not `-shm` on Windows. The database never makes that one there, and one that is
+there means to it that another program is at work, so it would not open the store.
+A store that was copied from Linux with its `-shm` is refused for that reason, until that file is deleted.
 
 At most 32 connections can be waiting to prove themselves, each for at most ten seconds, and the oldest gives way to a new
 one. They do not count among the 64 clients.
@@ -94,11 +106,12 @@ four times a second whether it should stop, because a signal cannot be waited fo
 
 - A program on the same computer can connect to the port again and again, and so keep others from getting in. It learns
   nothing, and can do nothing else.
-- On Windows the file with the key is protected by what the folder allows. For the default folder that is the owner and
-  administrators, unless something has let others in: on one computer another program had given a group of its own the
-  right to read everything there. The program does not check that, because Blood does not show it. With `--store`, choose a folder that
-  others cannot read.
-- The proof uses Blood's SHA-256, which has not been reviewed. It is checked against the published examples for
+- The access lists on Windows were tried by hand, on one Windows 11 computer on 2026-12-24: a new store, one from before,
+  one in a folder that others can read, the file of the port, the passwords and their key. All were closed to others, and a key or a
+  port file that was opened to others afterwards was refused. No test repeats this, because the tests do not run on Windows.
+- With `--store`, only the files get an access list of their own, and the folder keeps the one it has. The database can make a file
+  again while it runs, and that one gets what the folder hands down. So choose a folder that others cannot read.
+- The proof uses Blood's SHA-256, which only we have reviewed. It is checked against the published examples for
   HMAC-SHA-256 (RFC 4231). It protects a connection inside one computer, and nothing that leaves it.
 - On Windows the window looks for answers every 8 ms while it waits for one, and otherwise four times a second, because
   Blood's window cannot be woken by a connection there. So new mail can be seen up to 250 ms later.

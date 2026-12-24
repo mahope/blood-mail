@@ -4,28 +4,34 @@ namespace vault
 // another folder. Someone who gets hold of the mail folder alone, as in a backup, cannot read the
 // passwords. Someone who can read both, as this user can, is not stopped by this.
 //
-// Blood's cryptography has not been reviewed by anyone independent. Until it has, a password for
-// another computer is not taken: see `save`.
+// Blood's cryptography has been reviewed by us, and by nobody independent. Where the files can be
+// kept to this user, a password for a server on another computer is taken: see `refuses`.
 
 @derive(Eq, Show)
 pub enum Error {
-    /// Passwords can only be kept for a server on this computer for now.
-    NotHere
+    /// The password would be sent without encryption to another computer.
+    NotEncrypted
+    /// On this system, passwords can only be kept for a server on this computer for now.
+    NotHere { system: str }
     Missing { name: str }
     /// The file or the key was changed or is damaged, or belongs to something else.
     Damaged { name: str }
     /// Other users can read it.
     Open { path: str }
+    /// It belongs to another user, who can let anyone read it.
+    Theirs { path: str }
     Invalid { why: str }
     Files { path: str }
 }
 
 pub fn Error.text(e: Error) -> str {
     match e {
-        .NotHere => "passwords can only be kept for a server on this computer, until the encryption has been reviewed",
+        .NotEncrypted => "a password is only sent to another computer with encryption, so the address must begin with https://",
+        .NotHere { system } => "on $system, passwords can only be kept for a server on this computer for now, because the check that other users cannot read the files has not been tried there",
         .Missing { name } => "there is no password for the account $name",
         .Damaged { name } => "the password for the account $name cannot be read. Remove the account and add it again",
         .Open { path } => "other users can read $path, so it is not used",
+        .Theirs { path } => "$path belongs to another user, so it is not used",
         .Invalid { why } => why.clone(),
         .Files { path } => "cannot read or write $path",
     }
@@ -54,9 +60,21 @@ priv fn bound(o: Owner) -> Vec<u8> { std.bytes.of_str("mail password 1\n${o.name
 
 pub fn Vault.has(v: Vault, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(v.file(name)) ?? false }
 
-/// Whether a password for this address can be kept: only when it is on this computer. Only a number
-/// counts, because a name can point anywhere.
-pub fn takes(url: str) -> bool {
+/// Why a password for this address cannot be kept, if it cannot. Nothing else decides it: no setting, and no variable
+/// from outside, which this package has no way to read.
+pub fn refuses(url: str) -> Option<Error> { refused_on(std.os.target(), url) }
+
+fn refused_on(system: std.os.Os, url: str) -> Option<Error> {
+    if is_here(url) { return .None }
+    if !url.starts_with("https://") || url.len() == 8 || url[8..].starts_with("/") { return .Some(.NotEncrypted) }
+    match system {
+        .Linux | .Windows => .None,
+        _ => .Some(.NotHere { system: "this system" }),
+    }
+}
+
+/// Whether the address is on this computer. Only a number counts, because a name can point anywhere.
+priv fn is_here(url: str) -> bool {
     for start in ["http://127.0.0.1", "http://[::1]", "https://127.0.0.1", "https://[::1]"] {
         if !url.starts_with(start) { continue }
         let rest: [u8] = url[start.len()..]
@@ -68,15 +86,16 @@ pub fn takes(url: str) -> bool {
 }
 
 /// Saves the password, in place of an earlier one.
-pub fn Vault.save(v: Vault, o: Owner, password: str) needs { std.sys.Fs, std.sys.Random } fails { Error } {
-    if !takes(o.url) { fail .NotHere }
+pub fn Vault.save(v: Vault, o: Owner, password: str) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    if refuses(o.url) is .Some(why) { fail why }
     let raw: [u8] = password
     if raw.len() == 0 { fail .Invalid { why: "the password is empty" } }
     if raw.len() > MAX_PASSWORD { fail .Invalid { why: "the password is too long" } }
     if !raw.all({ c => c >= 32 && c != 127 }) { fail .Invalid { why: "the password has a control character in it" } }
     private_folder(v.folder)?
-    let key: [u8; 32] = v.key(true, o.name)?
+    let key: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero(mut key)
+    v.key(true, o.name, mut key)?
     let nonce: [u8; 12] = [0u8; 12]
     let fresh: Vec<u8> = random(NONCE)?
     let _ = std.slice.copy_bytes(mut nonce, fresh)
@@ -92,21 +111,23 @@ pub fn Vault.save(v: Vault, o: Owner, password: str) needs { std.sys.Fs, std.sys
     write_private(v.file(o.name), out)?
 }
 
-pub fn Vault.read(v: Vault, o: Owner) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+/// The password. Whoever gets it wipes it.
+pub fn Vault.read(v: Vault, o: Owner) -> str needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
     let path: str = v.file(o.name)
     if !(std.sys.Fs.exists(path) ?? false) { fail .Missing { name: o.name.clone() } }
-    let key: [u8; 32] = v.key(false, o.name)?
+    let key: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero(mut key)
+    v.key(false, o.name, mut key)?
     let b: std.bytes.Bytes = read_private(path)?
     let damaged: Error = .Damaged { name: o.name.clone() }
     if b.len() <= 1 + NONCE || b.view_of()[0] != VERSION { fail damaged }
     let nonce: [u8; 12] = [0u8; 12]
     let _ = std.slice.copy_bytes(mut nonce, b.view_of()[1..1 + NONCE])
-    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
-    defer plain.zeroize()
-    let opened: Option<()> = try std.crypto.chacha20_poly1305_open(key, nonce, bound(o), b.view_of()[1 + NONCE..], mut plain)
+    let clear: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PASSWORD + STEP)
+    defer clear.zeroize()
+    let opened: Option<()> = try std.crypto.chacha20_poly1305_open(key, nonce, bound(o), b.view_of()[1 + NONCE..], mut clear)
     if opened is .None { fail damaged }
-    let p: [u8] = plain
+    let p: [u8] = clear
     let end: u64 = p.find_byte(0, p.len(), 0)
     let text: Option<str> = try std.bytes.to_str(p[0..end])
     text ?? fail damaged
@@ -119,40 +140,45 @@ pub fn Vault.forget(v: Vault, name: str) needs { std.sys.Fs } fails { Error } {
     if gone is .None { fail .Files { path } }
 }
 
-/// The key. With `make` it is made when it is not there.
-priv fn Vault.key(v: Vault, make: bool, name: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { Error } {
+/// Puts the key in `into`. With `make` it is made when it is not there.
+priv fn Vault.key(v: Vault, make: bool, name: str, mut into: [u8; 32]) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(v.key) ?? false) {
         if !make { fail .Damaged { name: name.clone() } }
         private_folder(up(v.key))?
-        let fresh: Vec<u8> = random(32)?
-        defer fresh.zeroize()
-        // Two programs can do this at the same time. Then only one of the keys gets the name, and both use it.
-        let mine: str = "${v.key}.${std.enc.hex_str(random(8)?)}"
-        write_private(mine, fresh)?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(mine), std.path.OsPath.from_str(v.key)) ?? ()
-        if std.sys.Fs.exists(v.key) ?? false { std.sys.Fs.remove(mine) ?? () } else { std.sys.Fs.rename(mine, v.key) ?? () }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up(v.key))) ?? ()
+        // Two programs can do this at the same time. The second one waits here, and then finds the key of the first.
+        // The system lets go of the lock when a program ends, however it ends.
+        let path: str = "${v.key}.lock"
+        let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)
+        let .Some(lock) = move made else { fail .Files { path } }
+        defer std.sys.Fs.close_quiet(move lock)
+        let held: Option<()> = try std.sys.Fs.lock(lock, .Exclusive)
+        if held is .None { fail .Files { path } }
+        if !(std.sys.Fs.exists(v.key) ?? false) {
+            let fresh: Vec<u8> = random(32)?
+            defer fresh.zeroize()
+            write_private(v.key, fresh)?
+        }
     }
     let b: std.bytes.Bytes = read_private(v.key)?
     defer b.zeroize()
     if b.len() != 32 { fail .Damaged { name: name.clone() } }
-    let key: [u8; 32] = [0u8; 32]
-    let _ = std.slice.copy_bytes(mut key, b)
-    key
+    let _ = std.slice.copy_bytes(mut into, b)
 }
 
 priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
     let r: Option<Vec<u8>> = try std.sys.Random.bytes(n)
-    if r is .Some(b) && b.len() == n { return b.clone() }
+    if move r is .Some(b) { if b.len() == n { return move b } }
     fail .Invalid { why: "the system gives no random numbers" }
 }
 
-/// Refuses what other users could read. File systems in memory have no such marks. Windows has none
-/// either: there the system makes up the mode, and a new file gets the rights of the folder it is in.
-/// The folders this program chooses there are in the user's own profile, which other users cannot read.
-priv fn only_ours(st: std.sys.Stat, path: str) fails { Error } {
-    if std.os.target() is .Windows { return }
-    if st.mode & 0o077 != 0 { fail .Open { path: path.clone() } }
+/// Refuses what other users can read, or could make readable.
+priv fn only_ours(k: own.Kept, path: str) fails { Error } {
+    match k {
+        .Ours => {}
+        .Open => fail .Open { path: path.clone() },
+        .Theirs => fail .Theirs { path: path.clone() },
+        .Unknown => fail .Files { path: path.clone() },
+    }
 }
 
 /// The folder that something is in.
@@ -163,36 +189,55 @@ priv fn up(path: str) -> str {
     if end == 0 { "." } else if end == 1 { "/" } else { path[0..end - 1].clone() }
 }
 
-/// Makes a folder that only this user can open, or checks that it is one.
-pub fn private_folder(path: str) needs { std.sys.Fs } fails { Error } {
+/// Makes a folder that only this user can open, or checks that it is one. On Windows, one that others can open is
+/// closed to them.
+pub fn private_folder(path: str) needs { own.Guard, std.sys.Fs } fails { Error } {
     let r: Option<std.sys.Stat> = try {
-        if !std.sys.Fs.exists(path)? {
-            std.sys.Fs.make_dir_all(up(path))?
-            // Another program can have made it since. What counts is what is there now.
-            std.sys.Fs.create_dir_mode(path, 0o700) ?? ()
-        }
+        if !std.sys.Fs.exists(path)? { std.sys.Fs.make_dir_all(up(path))? }
+        // Another program can have made it since. What counts is what is there now.
+        let _ = own.make_folder(path)
         std.sys.Fs.stat(path)?
     }
-    let .Some(st) = r else { fail .Files { path: path.clone() } }
-    if !(st.kind is .Dir) { fail .Files { path: path.clone() } }
-    only_ours(st, path)?
+    if !(r is .Some(st) && st.kind is .Dir) { fail .Files { path: path.clone() } }
+    // Folders in memory, as in tests, have no mode.
+    if r is .Some(st) && st.mode != 0 { only_ours(own.whose_folder(path), path)? }
 }
 
-/// Reads a small file that nobody else may read. A link is not followed.
-pub fn read_private(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
-    let r: Option<(std.sys.Stat, std.bytes.Bytes)> = try { (std.sys.Fs.stat(path)?, std.sys.Fs.read_regular_bounded_nofollow(path, 4096)?) }
-    let .Some((st, b)) = move r else { fail .Files { path: path.clone() } }
-    only_ours(st, path)?
+/// The most that is read of a file.
+priv const MOST: u64 = 4096
+
+/// Reads a small file that nobody else may read. A link is not followed. What is looked at is the file that was opened,
+/// so it does not help to put another one in its place.
+pub fn read_private(path: str) -> std.bytes.Bytes needs { own.Guard, std.sys.Fs } fails { Error } {
+    let made: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Some(fd) = move made else { fail .Files { path: path.clone() } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+    if !(st is .Some(s) && s.kind is .File) { fail .Files { path: path.clone() } }
+    only_ours(own.whose(fd), path)?
+    // It never grows, so no part of a secret is left where it was before.
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2 * MOST)
+    errdefer b.zeroize()
+    let more: bool = true
+    while more {
+        let n: Option<u64> = try std.sys.Fs.read_some_max(fd, mut b, MOST + 1 - b.len())
+        if n is .None || b.len() > MOST { fail .Files { path: path.clone() } }
+        more = n != .Some(0)
+    }
     b
 }
 
 /// Writes a whole new file that only this user can read, and then gives it its name. So there is
 /// always either the old file or the new one.
-pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+pub fn write_private(path: str, bytes: [u8]) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
     let there: str = "$path.${std.enc.hex_str(random(8)?)}"
-    let from: std.path.OsPath = std.path.OsPath.from_str(there)
-    let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(from, .CreateNew, 0o600)
-    let .Some(fd) = move made else { fail .Files { path: path.clone() } }
+    // It is for this user alone before there is anything in it.
+    if !own.make_file(there) { fail .Files { path: path.clone() } }
+    let made: Option<std.os.Fd> = try std.sys.Fs.open(there, .WriteOnlyNoFollow)
+    let .Some(fd) = move made else {
+        std.sys.Fs.remove(there) ?? ()
+        fail .Files { path: path.clone() }
+    }
     let r: Option<()> = try {
         std.sys.Fs.write_all(fd, bytes)?
         std.sys.Fs.sync(fd, .Stable)?

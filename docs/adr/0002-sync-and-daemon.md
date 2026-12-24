@@ -7,7 +7,7 @@ Date: 2026-12-23. Status: accepted.
 Mail is changed in two places at the same time, and every program, connection and computer can stop in the middle.
 What the owner did must be seen at once, and must neither be lost nor done twice. `bsqlite` has a known fault
 ([anomalyco/blood#655](https://github.com/anomalyco/blood/issues/655)): when a second process opens the file, later
-writes in the first can fail. Blood's cryptography has not been reviewed.
+writes in the first can fail. Blood is pre-alpha, and its cryptography has had no independent audit.
 
 ## Decisions
 
@@ -85,15 +85,38 @@ connection is ended first, and only then is the owner answered.
 
 **One module opens connections.** `net` has its own small and strict reader of HTTP/1.1 and event streams: Blood's
 `http` package needs access to processes and to the scheduler, which this module should not have. TLS always checks the
-certificate and the name, and nothing can turn that off. Without TLS it only talks to `127.0.0.1` and `::1`, written as
+certificate and the name, and nothing can turn that off. When a certificate is refused, the owner is told which of these it
+is, and what to do: another name, expired, not valid yet, an unknown issuer, one that came alone and that nobody here trusts,
+one that is marked as an issuer, or something else. `http/1.1` is offered (ALPN). A server that chooses something else is refused, and
+one that does not answer that is accepted. Without TLS it only talks to `127.0.0.1` and `::1`, written as
 numbers. The password belongs to one address: a redirect to another is an error and not followed. A read-only
 connection has a list of the methods that only read, inside `net`, and refuses every other.
 
-**Passwords, for now only for a server on this computer.** They are in files of their own (mode 600), encrypted with
+**Passwords are in files of their own** (mode 600), encrypted with
 ChaCha20-Poly1305 under a key that is in the configuration folder, away from the mail. That helps when the data folder
-is copied, and not against a program that runs as the same user. Until Blood's cryptography has been reviewed,
-`vault` refuses a password for any address that is not on this computer. Blood 0.0.19 has
-no way to the system's own store for passwords.
+is copied, and not against a program that runs as the same user. Blood has no way to the system's own store for passwords.
+The mode and the owner are read from the file after it was opened, so it does not help to put another one in its place. A
+link is not followed. Two programs that start for the first time together wait for each other with a lock, so there
+is only one key.
+
+**A server on another computer, from Linux and Windows, over TLS** (2026-12-24). Until then `vault` refused a password for any address
+that is not on this computer. We have now reviewed the TLS client and the cryptography of Blood 0.0.19 ourselves. That was not an
+independent audit, and Blood is still pre-alpha. The program is built with 0.0.21. The limits we know:
+
+- Revoked certificates are not detected.
+- Certificate Transparency is not checked.
+- Only x86-64 Linux was measured for constant time.
+
+On a Mac `vault` still refuses, because the check of the file permissions has not been tried there. On Windows it was tried
+the same day ([ADR 3](0003-app-and-daemon.md)), and so was TLS: a public server was let in, and a certificate signed by itself was
+refused with the reason. The system
+that the program was built for decides, and no setting or variable does. Released builds are never made with `--dev`.
+
+**Secrets are in as few places as possible.** They are moved and not copied, and the buffers that held a key or a
+password are wiped. That is the best we can do and not a promise: the compiler and the libraries can leave copies on a stack,
+and the daemon has the password of each account in its memory while it runs. So on Linux the programs also ask the system for no core dumps, both
+with the limit on their size and with the mark that counts when another program takes them. The package `own` does it in C,
+since Blood has no way to it. On other systems nothing does.
 
 **Limits for clients of the daemon.** One client must not stop the others. A greeting has ten seconds, and a line may
 not stop halfway for more than a minute. A line can be 1 MB, or 96 MB for adding mail and then only with few values, because JSON in memory takes many
@@ -114,8 +137,13 @@ times its own length.
   change arrived, its answer was lost and it was put back, then our change is sent again.
 - A message must come within the time limit of one request. One of 60 MB needs about 8 Mbit/s, and is otherwise passed
   over.
-- `mail.db` itself can be read by whoever can open its folder. The default folder is closed to others. The database
-  package does not take a mode, and changing it afterwards needs access to all of the C library, which `store` does not have.
+- An older password file can be put back by somebody who can write in the folder. It is whole and made with the same key,
+  so nothing shows that it is old. The program then signs in with the earlier password. It cannot be moved to another
+  account, server or user.
+- A self-signed certificate that is not marked as an issuer looks the same to us as one whose issuer was not sent, because Blood does not
+  show the certificate. The owner is told about both.
+- The database package does not take a mode, so the program makes the files of the store (`mail.db`, `-wal`, `-shm`, `.lock`)
+  before the database opens them. A store from an earlier version on Linux keeps the mode it had. Its default folder is closed to others.
 
 ## Numbers
 

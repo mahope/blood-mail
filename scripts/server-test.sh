@@ -48,7 +48,12 @@ start_daemon() { # STORE [--loopback]
     : > "$dir/said"
     "$mail" --store "$1" daemon ${2:-} > "$dir/said" 2>&1 & daemon=$!
     for _ in $(seq 1000); do
-        if grep -q ready "$dir/said"; then return; fi
+        if grep -q ready "$dir/said"; then
+            # It holds passwords, so its memory may not end in a core dump.
+            grep -qE '^Max core file size +0 +0 ' "/proc/$daemon/limits" || fail "the daemon allows core dumps"
+            [ "$(stat -c %u "/proc/$daemon/environ")" = 0 ] || fail "the memory of the daemon can be dumped"
+            return
+        fi
         kill -0 "$daemon" 2> /dev/null || { cat "$dir/said"; fail "the daemon ended by itself"; }
         sleep 0.01
     done

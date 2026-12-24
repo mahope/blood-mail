@@ -4,14 +4,14 @@ An AI-native mail client written in [Blood](https://github.com/anomalyco/blood):
 daemon, a command line and an MCP server on top of one core. *blood-mail* is a working title.
 
 > [!WARNING]
-> This is an early experiment. Blood is pre-alpha, and its TLS and cryptography have had no independent
-> audit. Do not connect an account you care about.
+> This is an early experiment, and Blood is still pre-alpha. We have reviewed its TLS client and cryptography
+> ourselves. There has been no independent audit. Do not connect an account you care about.
 
 The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP server, groups mail
 in threads, searches it, writes it as Markdown, and can archive, move, label, mark and undo. There is a command line, a
 daemon that does the syncing, and an app that reads, searches, archives, copies, writes and sends, and syncs while it is
-open. So far it only takes a password for a server on the same computer, such as the test server. See
-[SPEC.md](SPEC.md) for the plan.
+open. On Linux and Windows it can use a server on another computer, over TLS. On a Mac it only takes a password for a
+server on the same computer, such as the test server. See [SPEC.md](SPEC.md) for the plan.
 
 ## Try it
 
@@ -47,9 +47,11 @@ it, you are told who and why ([how](docs/adr/0005-sending.md)). An account needs
 only imported cannot be answered from here.
 
 Add `--json` for one JSON object. What a message says is then always inside `from_message`, apart from everything
-else. `shapes` says where in its text the headings, tables and code are, in bytes. The store is `mail/mail.db` in your state folder (`~/.local/state` on Linux), or the file given with
-`--store`. It is not encrypted. Your state folder is closed to other users of the computer. With `--store`, choose a
-folder that is closed too: the files themselves can be read by everyone who can open the folder.
+else. `shapes` says where in its text the headings, tables and code are, in bytes.
+
+The store is `mail/mail.db` in your state folder (`~/.local/state` on Linux), or the file given with `--store`. It is
+not encrypted. The files of the store, and the folder it makes for them, are closed to other users of the computer. A
+store that an earlier version made on Linux keeps the files as they were, so its folder must be closed.
 
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
 order. `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `is:read`, `before:`, `after:` and `account:` narrow
@@ -153,10 +155,28 @@ is said ([why](docs/adr/0003-app-and-daemon.md)). `mail daemon --loopback` does 
 
 **Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
 command line. It is kept in a file only you can read, encrypted with a key in another folder
-(`~/.config/mail/key`). That protects a copy of the mail folder, not against programs that run as you. Blood's
-cryptography has not been reviewed, so **the program refuses to save a password for a server that is not on this
-computer**. There is no setting for that. Everything else is checked as if it was not so: a certificate that is not
-right is always refused, and without encryption it only talks to `127.0.0.1` and `::1`.
+(`~/.config/mail/key`). That protects a copy of the mail folder, not against programs that run as you. A file that
+others can read, or that belongs to somebody else, is not used.
+
+**A server on another computer.** Only over TLS 1.3, and for now only on Linux and Windows. On a Mac the program refuses to
+save the password, because the check that others cannot read the files has not been tried there. Without encryption it
+only talks to `127.0.0.1` and `::1`. No setting changes any of this. A certificate that is not right is always refused, and
+the program says what is wrong with it and what to do. A server with a certificate of its own needs one that is not
+marked as an issuer (CA), signed by an issuer that your computer trusts.
+
+What you should know before you use it:
+
+- The review of Blood's TLS client and cryptography was our own, and not an independent audit. It was of version
+  0.0.19, and the program is built with 0.0.21.
+- A certificate that has been revoked is not detected.
+- Certificate Transparency is not checked.
+- That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.
+
+**Core dumps.** On Linux the command line, the daemon and the app keep their memory out of core dumps from the start. On
+Windows and a Mac they do not: a crash report there can have a password in it.
+
+**Building.** What you use, and what is released, is built with `--release`. A build with `--dev` is only for working on the
+code.
 
 ## Speed
 
@@ -238,6 +258,7 @@ anything on a screen. More in [the decision about sync](docs/adr/0002-sync-and-d
 | [jmap](jmap) | The mail protocol JMAP |
 | [sync](sync) | Keeps the store and a server the same |
 | [vault](vault) | The passwords |
+| [own](own) | Closes files to other users, and keeps passwords out of core dumps |
 | [daemon](daemon) | Has the store, runs the syncing, and answers other programs |
 | [cli](cli) | The command line |
 | [app](app) | The window |
