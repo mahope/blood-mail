@@ -1,0 +1,210 @@
+namespace app
+
+// What the window says about agents. Here an agent acts in the store that the window reads.
+
+priv const HASH_OF_HELPER: str = "11111111111111111111111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+/// The store of `connected` with the agent "helper", which writes drafts and may send when the account is open for that.
+priv fn with_helper(open: bool) -> (store.Store, i64, i64) needs { std.sys.Fs } fails { store.Error, actions.Refusal } {
+    let (db, a): (store.Store, i64) = connected()?
+    let r: Result<i64, actions.Refusal> = try {
+        elsewhere(mut db, .AddAgent { agent: "helper", hash: HASH_OF_HELPER })?
+        elsewhere(mut db, .SetAgentsSend { account: a, on: open })?
+        elsewhere(mut db, .AllowAgent { agent: "helper", account: a, level: .Draft, send: open })?
+        let .Agents { list } = actions.run(mut db, actions.Caller.owner(), .ListAgents, NOW)? else { fail lost() }
+        list[0].id
+    }
+    match r {
+        .Ok(id) => (move db, a, id),
+        .Err(e) => {
+            db.close()
+            fail e
+        }
+    }
+}
+
+priv fn as_helper(mut db: store.Store, id: i64, call: actions.Call, now: i64 = NOW) -> actions.Output needs { std.sys.Fs } fails { actions.Refusal } { actions.run(mut db, actions.Caller.agent(mut db, id)?, call, now)? }
+
+priv fn drafts_one(mut db: store.Store, id: i64, a: i64, to: str, subject: str, body: str) -> store.Saved needs { std.sys.Fs } fails { actions.Refusal } {
+    let what: store.Edit = store.Edit { account: .Some(a), to: .Some(to.clone()), subject: .Some(subject.clone()), body: .Some(body.clone()) }
+    let .Saved { saved } = as_helper(mut db, id, .WriteDraft { draft: .None, version: .None, what })? else { fail lost() }
+    saved
+}
+
+priv fn asks_for(mut db: store.Store, id: i64, a: i64, to: str, subject: str) -> i64 needs { std.sys.Fs } fails { actions.Refusal } {
+    let d: store.Saved = drafts_one(mut db, id, a, to, subject, "Words")?
+    let .Requested { request } = as_helper(mut db, id, .RequestSend { draft: d.draft, version: d.version })? else { fail lost() }
+    request
+}
+
+test "a message that an agent sends is shown at once, with who, to whom and the time, and X takes it back" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a, id): (store.Store, i64, i64) = with_helper(true)?
+        defer db.close()
+        let s: State = started(mut db)
+        news(mut s, mut db)
+        assert s.leaving_text() == ""
+        let d: store.Saved = drafts_one(mut db, id, a, "Bo <bo@example.test>, ann@example.test", "Hi", "Words")?
+        let _ = as_helper(mut db, id, .SendDraft { draft: d.draft, version: .Some(d.version), tell: false })?
+        news(mut s, mut db)
+        // The address, and not the name that the agent has given it.
+        assert s.leaving_text() == "helper sends to bo@example.test and 1 more in ${actions.WAITS} s"
+        assert s.pass(NOW + 3) && s.leaving_text().ends_with("in ${actions.WAITS - 3} s") && !s.pass(NOW + 3)
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        rest(mut w, mut s, mut shell, mut clock)
+        press(mut w, mut s, char("x"), ui.Mods {})
+        assert s.leaving.len() == 0 && s.note == "Taken back. It is a draft again"
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 0 && every_draft(mut db)?.len() == 1 && s.leaving.len() == 0 && !s.writing
+        // With the pointer, also while a message is being written. What the owner had done can still be undone.
+        let v: i64 = every_draft(mut db)?[0].version
+        let _ = as_helper(mut db, id, .SendDraft { draft: every_draft(mut db)?[0].id, version: .Some(v), tell: false })?
+        play_all(mut s, mut db, [.New])
+        news(mut s, mut db)
+        assert s.leaving.len() == 1
+        press(mut w, mut s, char("x"), ui.Mods {})
+        assert s.leaving.len() == 1
+        click(mut w, mut s, mut db, mut shell, mut clock, ui.key("line").child("dock").child("leaving"))
+        assert db.posts_count(a)? == 0 && s.leaving.len() == 0 && s.writing
+        // What an answer from before that says is not believed.
+        let _ = as_helper(mut db, id, .SendDraft { draft: every_draft(mut db)?[0].id, version: .Some(every_draft(mut db)?[0].version), tell: false })?
+        news(mut s, mut db)
+        s.look()
+        meanwhile(mut s, mut db, [.TakeBack { undo: s.leaving[0].undo }])
+        assert s.leaving.len() == 0
+        settle(mut s, mut db)
+        assert s.leaving.len() == 0 && db.posts_count(a)? == 0
+        // Nothing is offered when it is too late.
+        let _ = as_helper(mut db, id, .SendDraft { draft: every_draft(mut db)?[0].id, version: .Some(every_draft(mut db)?[0].version), tell: false })?
+        news(mut s, mut db)
+        assert s.pass(NOW + actions.WAITS) && s.leaving.len() == 0 && s.leaving_text() == ""
+    }
+}
+
+test "what an agent sends is one line in the window, also a small one, with the end of the address" {
+    let s: State = State.new()
+    s.leaving = [store.OnItsWay { agent: "a".repeat(32), account: 1, draft: 1, undo: 1, due: 10, to: ["${"m".repeat(60)}@example.test", "bo@example.test", "ann@example.test"] } for _ in 0..3]
+    for (wide, high) in [(LEAST_W, LEAST_H), (1280.0, 800.0)] {
+        send_all(mut s, [.Size { w: wide, h: high }])
+        assert s.leaving_text().contains("@example.test and 2 more in 10 s")
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, wide, high)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        rest(mut w, mut s, mut shell, mut clock)
+        let .Some(r) = w.rect_of(ui.key("line").child("dock").child("leaving")) else { fail lost() }
+        assert r.x >= 0.0 && r.x + r.w <= wide && r.h < 50.0
+    }
+}
+
+test "what an agent asks to send is listed, S opens it as it will be sent, and only the owner's yes sends it" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a, id): (store.Store, i64, i64) = with_helper(false)?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.See { request: 0 }])
+        assert s.asked is .None && s.note == "No agent asks to send anything"
+        let to: str = std.text.join(["Friend <x$i@example.test>" for i in 0..23], ", ")
+        let first: i64 = asks_for(mut db, id, a, to, "Cake")?
+        let _ = asks_for(mut db, id, a, "bo@example.test", "Boat")?
+        news(mut s, mut db)
+        assert s.requests.len() == 2 && s.request_name(s.requests[0]) == "helper: Cake" && s.asked_text() == "Agents ask to send 2 messages"
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        rest(mut w, mut s, mut shell, mut clock)
+        press(mut w, mut s, char("s"), ui.Mods {})
+        settle(mut s, mut db)
+        let .Some(x) = s.asked.clone() else { fail lost() }
+        assert x.request.id == first && x.subject == "Cake" && x.from.contains("me@example.com") && x.blocks[0].text == "Words" && !x.cut
+        // Everybody is there, with the address.
+        assert x.to.len() == 3
+        for i in 0..23 { assert std.text.join(x.to, ", ").contains("<x$i@example.test>") }
+        rest(mut w, mut s, mut shell, mut clock)
+        assert w.rect_of(ask_id()) is .Some(_)
+        // The keys are not about the list behind it, and Esc sends nothing.
+        for key in ["e", "u", "r", "s"] { press(mut w, mut s, char(key), ui.Mods {}) }
+        press(mut w, mut s, .Enter, ui.Mods {})
+        assert s.todo.len() == 0 && s.asked is .Some(_)
+        press(mut w, mut s, .Escape, ui.Mods {})
+        settle(mut s, mut db)
+        assert s.asked is .None && s.requests.len() == 2 && db.posts_count(a)? == 0
+        // Yes.
+        play_all(mut s, mut db, [.See { request: first }])
+        rest(mut w, mut s, mut shell, mut clock)
+        press(mut w, mut s, .Enter, ui.Mods { ctrl: true })
+        assert s.asked is .None && s.requests.len() == 1 && s.note == "Sending for helper. Press Z to take it back"
+        settle(mut s, mut db)
+        assert db.posts_count(a)? == 1 && s.past.len() == 1 && s.past[0].change != 0
+        play_all(mut s, mut db, [.Undo])
+        assert db.posts_count(a)? == 0 && every_draft(mut db)?.len() == 2 && s.past.len() == 0
+        // No, with the pointer.
+        click(mut w, mut s, mut db, mut shell, mut clock, ui.key("line").child("app").child("places").child("side").child("asked").index(s.requests[0].id.to_u64()))
+        assert s.asked is .Some(y) && y.subject == "Boat"
+        click(mut w, mut s, mut db, mut shell, mut clock, ask_id().child("bar").child("no"))
+        assert s.asked is .None && s.requests.len() == 0 && db.posts_count(a)? == 0 && every_draft(mut db)?.len() == 2
+        assert db.requests()?.len() == 0
+    }
+}
+
+test "the owner is told of characters that nobody can see, wherever they are" {
+    let d: store.Draft = store.Draft { id: 1, account: 1, kind: .Forward, about: .None, from: "", to: "B\u{200B}o <bo@example.test>", cc: "A\u{200B}l <al@example.test>", bcc: "C\u{200B}y <cy@example.test>", subject: "Pl\u{200B}an", body: "Yes\u{E0041}\u{E0042}", quote: true, version: 1, changed: 0, actor: "agent:helper" }
+    let r: store.Request = store.Request { id: 1, agent: "helper", account: 1, draft: 1, version: 1, seal: "", at: 0, state: .Waiting }
+    let a: Ask = ask_of(r, actions.Sheet { draft: d, from: "me@example.com", quoted: "Old\u{E0043}", files: [actions.File { name: "a\u{200B}.txt", kind: "text/plain", size: 1 }] })
+    for s in [a.to[0].clone(), a.cc[0].clone(), a.bcc[0].clone(), a.subject.clone(), a.quoted[0].text.clone(), a.files[0].clone()] { assert s.contains("[1 hidden character]") }
+    assert a.blocks[0].text == "Yes[2 hidden characters]"
+}
+
+test "a yes is for what was shown: when the draft has changed since, nothing is sent" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a, id): (store.Store, i64, i64) = with_helper(false)?
+        defer db.close()
+        let s: State = started(mut db)
+        let one: i64 = asks_for(mut db, id, a, "bo@example.test", "Cake")?
+        news(mut s, mut db)
+        play_all(mut s, mut db, [.See { request: one }])
+        let d: store.Draft = every_draft(mut db)?[0]
+        let _ = as_helper(mut db, id, .WriteDraft { draft: .Some(d.id), version: .Some(d.version), what: store.Edit { to: .Some("eve@example.test") } })?
+        // Before the window has heard of it.
+        play_all(mut s, mut db, [.Allow])
+        assert db.posts_count(a)? == 0 && s.past.len() == 0 && s.asked is .None && s.note.len() > 0 && !s.note.starts_with("Sending")
+        // The new one is asked for, and a third takes its place while the second is looked at.
+        let .Requested { request: two } = as_helper(mut db, id, .RequestSend { draft: d.id, version: every_draft(mut db)?[0].version })? else { fail lost() }
+        news(mut s, mut db)
+        play_all(mut s, mut db, [.See { request: two }])
+        assert s.asked is .Some(x) && x.to == ["eve@example.test"]
+        let _ = as_helper(mut db, id, .WriteDraft { draft: .Some(d.id), version: .Some(every_draft(mut db)?[0].version), what: store.Edit { body: .Some("Other") } })?
+        news(mut s, mut db)
+        assert s.asked is .Some(y) && y.over
+        play_all(mut s, mut db, [.Allow])
+        assert db.posts_count(a)? == 0 && s.note == "This is not asked for any more" && s.past.len() == 0
+    }
+}
+
+test "a request never comes in the way of what the owner is writing" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a, id): (store.Store, i64, i64) = with_helper(false)?
+        defer db.close()
+        let s: State = started(mut db)
+        let one: i64 = asks_for(mut db, id, a, "bo@example.test", "Cake")?
+        news(mut s, mut db)
+        // The answer comes after the owner has begun to write.
+        send_all(mut s, [.See { request: one }])
+        meanwhile(mut s, mut db, [.New])
+        say_in(mut s, "Mine")
+        settle(mut s, mut db)
+        assert s.asked is .None && s.writing && s.sheet.body.value() == "Mine"
+        // It is said where the places have given way, and a click there opens it. What was written is kept.
+        send_all(mut s, [.Size { w: 700.0, h: 700.0 }])
+        assert s.told().0 == "helper asks to send a message." && s.wrong_height() > 0.0
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 700.0, 700.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        click(mut w, mut s, mut db, mut shell, mut clock, sheet_id(s).child("told").child("card"))
+        assert s.asked is .Some(_) && !s.writing && every_draft(mut db)?.len() == 2 && s.told().0 == ""
+        // And going to a folder closes it.
+        play_all(mut s, mut db, [.Go { place: .Drafts }])
+        assert s.asked is .None && s.items.len() == 2
+    }
+}

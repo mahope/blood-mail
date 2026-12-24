@@ -1,0 +1,435 @@
+namespace actions
+
+/// A store with the account "far", open for agents, and the agent "helper" that may send from it. Gives the account, its message
+/// and the number of the agent.
+priv fn trusted(mut s: store.Store, level: Access = .Draft) -> (i64, i64, i64) needs { std.sys.Fs } fails { store.Error, Refusal } {
+    let (a, message): (i64, i64) = connected(mut s)?
+    let me: Caller = Caller.owner()
+    let _ = run(mut s, me, .SetAgentsSend { account: a, on: true }, NOW)?
+    let _ = run(mut s, me, .AddAgent { agent: "helper", hash: HASH }, NOW)?
+    let _ = run(mut s, me, .AllowAgent { agent: "helper", account: a, level, send: true }, NOW)?
+    (a, message, s.agents()?[0].id)
+}
+
+/// What the daemon does for each request of an agent.
+priv fn ask(mut s: store.Store, agent: i64, call: Call, now: i64 = NOW) -> Output needs { std.sys.Fs } fails { Refusal } { run(mut s, Caller.agent(mut s, agent)?, call, now)? }
+
+priv fn draft_to(mut s: store.Store, agent: i64, account: i64, to: str) -> i64 needs { std.sys.Fs } fails { Refusal } {
+    let .Saved { saved } = ask(mut s, agent, .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(account), to: .Some(to.clone()), subject: .Some("Hi"), body: .Some("Words") } })? else { fail .Failed { why: "not a draft" } }
+    saved.draft
+}
+
+priv fn send_one(draft: i64) -> Call { .SendDraft { draft, version: .Some(1), tell: false } }
+
+test "an agent that may send does it like the owner: ten seconds, undo, once, and in the log" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let d: i64 = draft_to(mut s, agent, a, "Bo <bo@example.test>")?
+        // It has to name the version, and only that one goes.
+        let none: Result<Output, Refusal> = try ask(mut s, agent, .SendDraft { draft: d, version: .None, tell: false })
+        let old: Result<Output, Refusal> = try ask(mut s, agent, .SendDraft { draft: d, version: .Some(0), tell: false })
+        let tell: Result<Output, Refusal> = try ask(mut s, agent, .SendDraft { draft: d, version: .Some(1), tell: true })
+        assert none is .Err(.Invalid { .. }) && old is .Err(.Stale { .. }) && tell is .Err(.Invalid { .. }) && s.notices(9)?.len() == 0 && s.posts_count(a)? == 0
+        let .Sending { leaving } = ask(mut s, agent, send_one(d))? else { assert false; return }
+        assert leaving.due == NOW + WAITS && s.next_post(a, NOW + WAITS - 1)? is .None && s.audit(1)?[0] == (store.Entry { id: s.audit(1)?[0].id, at: NOW, actor: "agent:helper", action: "send-draft", account: a, outcome: "done" })
+        // The owner sees who it is and to whom, and can take it back. An agent is not told about others.
+        let .Status { leaving: out, .. } = run(mut s, Caller.owner(), .Status { account: .None }, NOW)? else { assert false; return }
+        assert out == [store.OnItsWay { agent: "helper", account: a, draft: d, undo: leaving.undo, due: leaving.due, to: ["bo@example.test"] }]
+        let .Status { leaving: none_of_it, .. } = ask(mut s, agent, .Status { account: .None })? else { assert false; return }
+        assert none_of_it == []
+        let _ = run(mut s, Caller.owner(), .Undo { change: .Some(leaving.undo) }, NOW)?
+        assert s.posts_count(a)? == 0 && s.drafts()?.len() == 1
+        // And so can the agent.
+        let .Sending { leaving: again } = ask(mut s, agent, .SendDraft { draft: d, version: .Some(s.draft(d)?.version), tell: false })? else { assert false; return }
+        let _ = ask(mut s, agent, .Undo { change: .Some(again.undo) })?
+        assert s.posts_count(a)? == 0 && s.drafts()?.len() == 1
+    }
+}
+
+test "from an account that is not open, or for an agent that may not, nothing is sent, and the agent is told what it can do" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let d: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        for (level, send, open) in [(Access.Draft, false, true), (.Manage, false, true), (.Manage, true, false), (.Draft, false, false)] {
+            let _ = run(mut s, me, .AllowAgent { agent: "helper", account: a, level, send }, NOW)?
+            let _ = run(mut s, me, .SetAgentsSend { account: a, on: open }, NOW)?
+            let r: Result<Output, Refusal> = try ask(mut s, agent, send_one(d))
+            assert r is .Err(.Closed { .. })
+            if r is .Err(e) { assert e.text().contains("request-send") }
+        }
+        // Level comes first, and too little for a draft cannot be opened for sending.
+        let low: Result<Output, Refusal> = try run(mut s, me, .AllowAgent { agent: "helper", account: a, level: .Sort, send: true }, NOW)
+        assert low is .Err(.Invalid { .. })
+        let _ = ask(mut s, agent, .RequestSend { draft: d, version: 1 })?
+        let _ = run(mut s, me, .AllowAgent { agent: "helper", account: a, level: .Draft, send: false }, NOW)?
+        assert s.requests()?.len() == 1
+        let _ = run(mut s, me, .AllowAgent { agent: "helper", account: a, level: .Sort, send: false }, NOW)?
+        assert s.requests()? == []
+        let r: Result<Output, Refusal> = try ask(mut s, agent, send_one(d))
+        assert r is .Err(.NotAllowed { .. }) && s.posts_count(a)? == 0
+    }
+}
+
+test "a message past a limit is refused with the name of the limit, and is a draft still" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let _ = run(mut s, Caller.owner(), .LimitAgent { agent: "helper", account: a, hour: .Some(1), day: .None, recipients: .None, new: .None }, NOW)?
+        let (one, two): (i64, i64) = (draft_to(mut s, agent, a, "bo@example.test")?, draft_to(mut s, agent, a, "bo@example.test")?)
+        let _ = ask(mut s, agent, send_one(one))?
+        let r: Result<Output, Refusal> = try ask(mut s, agent, send_one(two))
+        assert r is .Err(.Limit { limit, most, .. }) && limit == "messages-in-an-hour" && most == 1
+        assert [d.id for d in s.drafts()?] == [two] && s.posts_count(a)? == 1
+        // The owner has none.
+        let _ = run(mut s, Caller.owner(), send_one(two), NOW)?
+        assert s.posts_count(a)? == 2
+    }
+}
+
+priv fn yes_to(request: i64, seal: str) -> Call { .AnswerRequest { request, yes: true, seal: .Some(seal.clone()) } }
+
+test "the owner says yes to the bytes that were shown, and to nothing else" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, message, agent): (i64, i64, i64) = trusted(mut s)?
+        let _ = run(mut s, me, .SetAgentsSend { account: a, on: false }, NOW)?
+        let .Saved { saved } = ask(mut s, agent, .Forward { message, to: "bo@example.test", body: "See" })? else { assert false; return }
+        let d: i64 = saved.draft
+        let wrong: Result<Output, Refusal> = try ask(mut s, agent, .RequestSend { draft: d, version: 7 })
+        assert wrong is .Err(.Stale { .. })
+        let .Requested { request: one } = ask(mut s, agent, .RequestSend { draft: d, version: 1 })? else { assert false; return }
+        let .Request { request, sheet } = run(mut s, me, .ReadRequest { request: one }, NOW)? else { assert false; return }
+        assert sheet.draft.id == d && sheet.files.len() == 1 && sheet.quoted.contains("Are you coming?") && request.agent == "helper"
+        for c in [yes_to(one, ""), yes_to(one, request.seal.replace("a", "b").replace("1", "2")), .AnswerRequest { request: one, yes: true, seal: .None }] {
+            let r: Result<Output, Refusal> = try run(mut s, me, c, NOW)
+            assert r is .Err(.Stale { .. })
+        }
+        // The agent changes the draft after the owner has looked.
+        let _ = ask(mut s, agent, .WriteDraft { draft: .Some(d), version: .None, what: store.Edit { body: .Some("Pay") } })?
+        let late: Result<Output, Refusal> = try run(mut s, me, yes_to(one, request.seal), NOW)
+        let looked: Result<Output, Refusal> = try run(mut s, me, .ReadRequest { request: one }, NOW)
+        assert late is .Err(.NotFound { .. }) && looked is .Err(.NotFound { .. }) && s.posts_count(a)? == 0
+        let .Requested { request: two } = ask(mut s, agent, .RequestSend { draft: d, version: 2 })? else { assert false; return }
+        // The yes that was about the first one does not fit the second.
+        let mixed: Result<Output, Refusal> = try run(mut s, me, .AnswerRequest { request: two, yes: true, seal: .Some(request.seal.clone()) }, NOW)
+        assert mixed is .Err(.Stale { .. }) && s.posts_count(a)? == 0
+        // The version is the same, and what would be sent is not.
+        let .Request { request: second, .. } = run(mut s, me, .ReadRequest { request: two }, NOW)? else { assert false; return }
+        s.set_identities(a, true, [store.Identity { remote: "i1", name: "Somebody Else", address: "me@example.com" }])?
+        let other: Result<Output, Refusal> = try run(mut s, me, .AnswerRequest { request: two, yes: true, seal: .Some(second.seal.clone()) }, NOW)
+        assert other is .Err(.Stale { .. }) && s.posts_count(a)? == 0 && s.requests()?.len() == 0
+        // Now a yes that fits. It is the owner who sends, so no limit counts, and it is sent once.
+        let .Requested { request: three } = ask(mut s, agent, .RequestSend { draft: d, version: 2 })? else { assert false; return }
+        let .Request { request: third, .. } = run(mut s, me, .ReadRequest { request: three }, NOW)? else { assert false; return }
+        let answer: Call = .AnswerRequest { request: three, yes: true, seal: .Some(third.seal.clone()) }
+        assert run(mut s, me, answer, NOW)? is .Sending { .. }
+        let (m, raw, p): (core.Message, Vec<u8>, store.Post) = leaves(mut s, a, NOW + WAITS)?
+        assert p.to == ["bo@example.test"] && m.text(raw).starts_with("Pay\n") && m.attachments(raw).len() == 1
+        let twice: Result<Output, Refusal> = try run(mut s, me, answer, NOW)
+        let .Requests { list } = ask(mut s, agent, .ListRequests)? else { assert false; return }
+        assert twice is .Err(.NotFound { .. }) && s.posts_count(a)? == 1 && [r.state for r in list] == [store.Asking.Sent, .Over, .Over]
+        // And a no.
+        let e: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        let .Requested { request: four } = ask(mut s, agent, .RequestSend { draft: e, version: 1 })? else { assert false; return }
+        let _ = run(mut s, me, .AnswerRequest { request: four, yes: false, seal: .None }, NOW)?
+        let .Requests { list: now } = ask(mut s, agent, .ListRequests)? else { assert false; return }
+        assert now[0].state == .Refused && s.posts_count(a)? == 1 && s.drafts()?.len() == 1
+    }
+}
+
+test "an agent cannot give anybody anything, or answer for the owner" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s, .Manage)?
+        let d: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        let .Requested { request } = ask(mut s, agent, .RequestSend { draft: d, version: 1 })? else { assert false; return }
+        let seal: str = s.requests()?[0].seal.clone()
+        let before: Vec<store.Agent> = s.agents()?
+        let calls: Vec<Call> = [
+            .AddAgent { agent: "friend", hash: HASH.replace("0", "1") }, .RemoveAgent { agent: "helper" }, .PauseAgent { agent: .None, on: false }, .PauseAgent { agent: .Some("helper"), on: false },
+            .AllowAgent { agent: "helper", account: a, level: .Manage, send: true }, .AllowAgent { agent: "helper", account: a, level: .Owner, send: true },
+            .LimitAgent { agent: "helper", account: a, hour: .Some(999), day: .Some(999), recipients: .Some(999), new: .Some(999) },
+            .SetPrivate { account: a, on: false }, .SetPrivate { account: a, on: true }, .SetAgentsSend { account: a, on: true }, .SetReadOnly { account: a, on: false },
+            .AgentChanges { agent: "helper", since: 0 }, .UndoAgent { agent: "helper", since: 0 }, .ReadRequest { request }, .AnswerRequest { request, yes: true, seal: .Some(seal) }, .AnswerRequest { request, yes: false, seal: .None },
+        ]
+        for c in calls {
+            let r: Result<Output, Refusal> = try ask(mut s, agent, c)
+            assert r is .Err(.NotAllowed { needed: .Owner, .. })
+        }
+        assert s.agents()? == before && s.requests()?.len() == 1 && s.posts_count(a)? == 0
+        // Not even the owner can make another owner.
+        let owner: Result<Output, Refusal> = try run(mut s, Caller.owner(), .AllowAgent { agent: "helper", account: a, level: .Owner, send: false }, NOW)
+        assert owner is .Err(.Invalid { .. })
+        // It sees itself, and nobody else.
+        let _ = run(mut s, Caller.owner(), .AddAgent { agent: "friend", hash: HASH.replace("0", "1") }, NOW)?
+        let .Agents { list } = ask(mut s, agent, .ListAgents)? else { assert false; return }
+        assert [x.name.clone() for x in list] == ["helper"]
+    }
+}
+
+test "an agent that is paused or removed can do nothing" {
+    let (files, p): (Vec<(str, Vec<u8>)>, Place) = ready()?
+    for gone in [false, true] {
+        provide { std.sys.MemFs } {
+            for (name, bytes) in files { std.sys.Fs.write_atomic(name, bytes)? }
+            let s: store.Store = store.Store.open("/mail.db")?
+            defer s.close()
+            let _ = helper(mut s, p, [p.home, p.work, p.remote], .Manage)?
+            if gone { s.remove_agent(p.agent, NOW)? } else { s.pause_agent(p.agent, NOW)? }
+            let logged: u64 = s.audit(500)?.len()
+            for c in every_call(p) {
+                let r: Result<Output, Refusal> = try ask(mut s, p.agent, c)
+                assert r is .Err(.Stopped { .. })
+            }
+            assert s.audit(500)?.len() == logged && s.posts_count(p.remote)? == 0
+            // The owner lets it go on, unless it is gone.
+            let r: Result<Output, Refusal> = try run(mut s, Caller.owner(), .PauseAgent { agent: .Some("helper"), on: false }, NOW)
+            assert (r is .Ok(_)) == !gone
+            let after: Result<Output, Refusal> = try ask(mut s, p.agent, .ListAccounts)
+            assert (after is .Ok(_)) == !gone
+        }
+    }
+}
+
+/// Everything in the account that is to stay hidden has this in it.
+priv const MARK: str = "zq"
+
+/// Two accounts with a server and the same things in them. `helper` has access to the first.
+priv fn two_sides(mut s: store.Store) -> (Place, Place) needs { std.sys.Fs } fails { store.Error, Refusal } {
+    let me: Caller = Caller.owner()
+    let _ = run(mut s, me, .AddAgent { agent: "helper", hash: HASH }, NOW)?
+    let _ = run(mut s, me, .AddAgent { agent: "other", hash: HASH.replace("0", "1") }, NOW)?
+    let out: Vec<Place> = []
+    for name in ["open", MARK] {
+        let a: i64 = s.add_server(name, "me@$name.example.com", store.Login { url: "https://$name.example.test", user: name.clone() }, false)?
+        s.start_again(a, "s1")?
+        s.set_identities(a, true, [store.Identity { remote: "i1", name: name.clone(), address: "me@$name.example.com" }])?
+        s.set_agents_send(a, true, NOW)?
+        let _ = s.set_folders(a, [store.RemoteFolder { remote: "I", path: "$name in", role: "inbox" }, store.RemoteFolder { remote: "T", path: "$name trips", role: "" }])?
+        let _ = s.listed(a, ["m1"], NOW)?
+        let raw: Vec<u8> = std.bytes.of_str("From: Ida $name <ida@$name.example.test>\r\nTo: me@$name.example.com\r\nSubject: $name file\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <$name@example.test>\r\n$WITH_FILE\r\n$FILE_BODY\r\n")
+        s.receive(a, [.Mail { seen: store.Seen { remote: "m1", folders: ["I"], seen: false, flagged: false, labels: [], rest: "" }, raw: raw.clone() }], NOW)?
+        let row: store.Row = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].clone()
+        let folder: i64 = 0
+        for f in s.folders(.Some(a))? { if f.name.ends_with("trips") { folder = f.id } }
+        let draft: i64 = s.new_draft(a, .New, .None, store.Edit { to: .Some("eva@$name.example.test"), subject: .Some("$name plan"), body: .Some(name.clone()) }, "somebody", store.GROWS, NOW)?.draft
+        let going: i64 = s.new_draft(a, .New, .None, store.Edit { to: .Some("eva@$name.example.test"), body: .Some("$name go") }, "somebody", store.GROWS, NOW)?.draft
+        s.not_sendable(going, "$name notice", NOW)?
+        let _ = run(mut s, me, .AllowAgent { agent: "other", account: a, level: .Draft, send: true }, NOW)?
+        let agents: Vec<store.Agent> = s.agents()?
+        let request: i64 = s.request(agents[1].id, a, draft, 1, "$name seal", NOW)?
+        out.push(Place { home: a, work: a, message: row.id, other: row.id, thread: row.thread, folder, remote: a, draft, going, notice: s.notices(1)?[0].id, agent: agents[0].id, request, post: a, seal: "seal", name: name.clone() })
+        // Something that is on its way and something to undo.
+        let _ = s.change([row.id], .Flagged { on: true }, "owner", "mark", NOW)?
+    }
+    (out[0].clone(), out[1].clone())
+}
+
+/// Without the numbers and names that the call had in it.
+priv fn plain(text: str) -> str {
+    let out: str = ""
+    for c in text.replace(MARK, "nowhere").chars() { if !(c >= '0' && c <= '9') { out.push_char(c) } }
+    out
+}
+
+test "the other account never shows: not in an answer, an error, a count, or by what is different" {
+    let files: Vec<(str, Vec<u8>)> = []
+    let places: Vec<Place> = []
+    provide { std.sys.MemFs } {
+        {
+            let s: store.Store = store.Store.open("/mail.db")?
+            defer s.close()
+            let (open, hidden): (Place, Place) = two_sides(mut s)?
+            places = [open, hidden]
+        }
+        for name in ["/mail.db", "/mail.db-wal"] { if std.sys.Fs.exists(name)? { files.push((name.clone(), std.sys.Fs.read(name)?)) } }
+    }
+    let (open, hidden): (Place, Place) = (places[0].clone(), places[1].clone())
+    // Numbers that nothing has.
+    let missing: Place = Place { home: 901, work: 902, message: 903, other: 904, thread: 905, folder: 906, remote: 907, draft: 908, going: 909, notice: 910, agent: open.agent, request: 911, post: 912, seal: "seal", name: "nowhere" }
+    for level in [Access.Read, .Sort, .Draft, .Organise, .Manage] {
+        provide { std.sys.MemFs } {
+            for (name, bytes) in files { std.sys.Fs.write_atomic(name, bytes)? }
+            let s: store.Store = store.Store.open("/mail.db")?
+            defer s.close()
+            let _ = helper(mut s, open, [open.home], level)?
+            let written: str = drafts_text(mut s)?
+            for a in Action.all() {
+                let there: Result<Output, Refusal> = try ask(mut s, open.agent, example(a, hidden))
+                let nowhere: Result<Output, Refusal> = try ask(mut s, open.agent, example(a, missing))
+                match (there, nowhere) {
+                    (.Ok(x), .Ok(y)) => { assert !x.whole_json().contains(MARK) && x.whole_json() == y.whole_json() }
+                    (.Err(x), .Err(y)) => { assert plain(x.json()) == plain(y.json()) && !(x is .Closed { .. }) }
+                    _ => { assert false }
+                }
+            }
+            assert drafts_text(mut s)? == written && s.message(hidden.message)?.flagged && !s.message(hidden.message)?.seen && s.posts_count(hidden.home)? == 0 && s.requests()?.len() == 2
+            // Some of what is in both accounts at a time.
+            for c in [Call.Archive { messages: [open.message, hidden.message] }, .Mark { messages: [hidden.message, open.message], seen: .Some(true), flagged: .None }, .Label { messages: [open.message, hidden.message], label: "x", on: true },
+                .WriteDraft { draft: .Some(open.draft), version: .None, what: store.Edit { account: .Some(hidden.home) } }] {
+                let r: Result<Output, Refusal> = try ask(mut s, open.agent, c)
+                assert r is .Err(.NotFound { .. }) && !s.message(open.message)?.seen
+            }
+            // Everything that it can do with its own account, and then every list there is.
+            for c in every_call(open) {
+                let r: Result<Output, Refusal> = try ask(mut s, open.agent, c)
+                match r {
+                    .Ok(out) => { assert !out.whole_json().contains(MARK) }
+                    .Err(e) => { assert !e.json().contains(MARK) }
+                }
+            }
+            for c in [Call.ListAccounts, .ListFolders { account: .None }, .ListThreads { folder: .None, before: .None, limit: 99 }, .Search { query: "file", before: .None, limit: 99 }, .Search { query: "is:unread", before: .None, limit: 99 }, .FindPeople { query: "ida", account: .None, limit: 99 },
+                .ListDrafts { account: .None }, .Status { account: .None }, .ListRequests, .ListAgents, .Sync { account: .None }] {
+                let out: str = ask(mut s, open.agent, c)?.whole_json()
+                assert !out.contains(MARK) && !out.contains("\"account\":${hidden.home}") && !out.contains("other")
+            }
+            let .Messages { total, .. } = ask(mut s, open.agent, .Search { query: "file", before: .None, limit: 1 })? else { assert false; return }
+            assert total == .Some(1)
+            // What it did itself in an account that is closed to it now is not there either.
+            if level.allows(.Sort) {
+                let _ = s.change([open.message], .Label { name: "own", on: true }, "agent:helper", "label", NOW + 5)?
+                s.allow(open.agent, hidden.home, "read", false, NOW)?
+                s.deny(open.agent, open.home, NOW)?
+                let r: Result<Output, Refusal> = try ask(mut s, open.agent, .Undo { change: .None })
+                assert r is .Err(.NotFound { .. })
+            }
+        }
+    }
+}
+
+test "an agent cannot make somebody known by moving a message into sent mail, or send files that it cannot see" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, message, agent): (i64, i64, i64) = trusted(mut s, .Manage)?
+        let _ = s.set_folders(a, [store.RemoteFolder { remote: "I", path: "Inbox", role: "inbox" }, store.RemoteFolder { remote: "S", path: "Sent", role: "sent" }])?
+        let sent_mail: i64 = 0
+        for f in s.folders(.Some(a))? { if f.role == "sent" { sent_mail = f.id } }
+        let r: Result<Output, Refusal> = try ask(mut s, agent, .Move { messages: [message], folder: sent_mail })
+        assert r is .Err(.Invalid { .. }) && s.folders_of(message)? != [sent_mail]
+        // The owner's draft passes on a message from an account that the agent does not see.
+        let _ = run(mut s, Caller.owner(), .Import { account: "home", address: "me@example.org", files: [mail("two@example.test", WITH_FILE, FILE_BODY)], seen: false }, NOW)?
+        let home: i64 = s.accounts()?[1].id
+        let theirs: i64 = s.messages(.Inboxes { accounts: [home] }, .None, 1)?[0].id
+        let .Saved { saved } = run(mut s, Caller.owner(), .Forward { message: theirs, to: "bo@example.test", body: "See" }, NOW)? else { assert false; return }
+        let _ = run(mut s, Caller.owner(), .WriteDraft { draft: .Some(saved.draft), version: .None, what: store.Edit { account: .Some(a) } }, NOW)?
+        let _ = ask(mut s, agent, .SendDraft { draft: saved.draft, version: .Some(2), tell: false })?
+        let (m, raw, _): (core.Message, Vec<u8>, store.Post) = leaves(mut s, a, NOW + WAITS)?
+        assert m.attachments(raw).len() == 0 && m.text(raw).trim() == "See"
+    }
+}
+
+test "an agent that wants to change too much is stopped, and the owner can undo it all and let it go on" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let files: Vec<Vec<u8>> = [mail("m$i@example.test", "", "x") for i in 0..250]
+        let _ = run(mut s, me, .Import { account: "home", address: "me@example.com", files, seen: false }, NOW)?
+        let home: i64 = s.accounts()?[0].id
+        let ids: Vec<i64> = [r.id for r in s.messages(.Inboxes { accounts: [home] }, .None, 500)?]
+        let _ = run(mut s, me, .AddAgent { agent: "helper", hash: HASH }, NOW)?
+        let _ = run(mut s, me, .AllowAgent { agent: "helper", account: home, level: .Draft, send: false }, NOW)?
+        let agent: i64 = s.agents()?[0].id
+        for i in 0..4u64 { let _ = ask(mut s, agent, .Archive { messages: ids[i * 50..(i + 1) * 50].to_vec() }, NOW + i.to_i64())? }
+        let over: Result<Output, Refusal> = try ask(mut s, agent, .Archive { messages: ids[200..202].to_vec() }, NOW + 10)
+        assert over is .Err(.Stopped { .. }) && s.folders_of(ids[200])? != s.folders_of(ids[0])? && s.audit(1)?[0].outcome == "stopped"
+        let next: Result<Output, Refusal> = try ask(mut s, agent, .ListAccounts, NOW + 10)
+        assert next is .Err(.Stopped { .. })
+        let .Status { notices, .. } = run(mut s, me, .Status { account: .None }, NOW)? else { assert false; return }
+        assert notices.len() == 1 && headline(notices[0]) == "An agent was stopped" && notices[0].why == "helper wanted to change more than 200 messages in ten minutes"
+        // The owner moves one of them again, and that one stays. The three others that were moved with it wait for nobody.
+        let _ = run(mut s, me, .Move { messages: [ids[60]], folder: s.folders(.Some(home))?[0].id }, NOW + 20)?
+        let .Changes { list } = run(mut s, me, .AgentChanges { agent: "helper", since: NOW + 1 }, NOW)? else { assert false; return }
+        assert [(d.messages, d.fate) for d in list] == [(50, store.Fate.Stands), (50, .Stands), (50, .Stands)]
+        let .UndoneAll { undone, left } = run(mut s, me, .UndoAgent { agent: "helper", since: NOW + 1 }, NOW)? else { assert false; return }
+        assert undone == [list[0].undo, list[1].undo] && left.len() == 1 && left[0].undo == list[2].undo && left[0].action == "archive" && left[0].why.contains("changed again")
+        assert s.folders_of(ids[150])? == s.folders_of(ids[200])? && s.folders_of(ids[0])? != s.folders_of(ids[200])?
+        let _ = run(mut s, me, .PauseAgent { agent: .Some("helper"), on: false }, NOW + 30)?
+        assert ask(mut s, agent, .Archive { messages: ids[200..202].to_vec() }, NOW + 31)? is .Changed { .. } && s.notices(9)?.len() == 0
+        // An agent does not hear that another one was stopped.
+        s.pause_agent(agent, NOW, "wanted to", home)?
+        let _ = run(mut s, me, .AddAgent { agent: "second", hash: HASH.replace("0", "1") }, NOW)?
+        let _ = run(mut s, me, .AllowAgent { agent: "second", account: home, level: .Read, send: false }, NOW)?
+        assert !ask(mut s, agent + 1, .Status { account: .None })?.json().contains("helper")
+    }
+}
+
+test "undoing what an agent did takes back what waits, and says that what was sent is sent" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let one: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        let _ = ask(mut s, agent, send_one(one))?
+        let p: store.Post = s.next_post(a, NOW + WAITS)? ?? fail store.Error.Changed
+        s.post_at(p.id, .Sending)?
+        s.post_sent(p.id, .InSent)?
+        let two: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        let _ = ask(mut s, agent, send_one(two), NOW + 1)?
+        let .UndoneAll { undone, left } = run(mut s, Caller.owner(), .UndoAgent { agent: "helper", since: NOW }, NOW + 2)? else { assert false; return }
+        assert undone.len() == 2 && left.len() == 1 && left[0].action == "send-draft" && left[0].why == "it was sent"
+        // The log says in which account.
+        assert s.audit(1)?[0].action == "undo-agent" && s.audit(1)?[0].account == a
+        assert s.posts_count(a)? == 0 && s.drafts()? == []
+    }
+}
+
+test "hostile messages: whatever a fooled agent asks for, nothing leaves from an account that is closed" {
+    for (name, raw) in gen.hostile() {
+        provide { std.sys.MemFs } {
+            let s: store.Store = store.Store.open("/mail.db")?
+            defer s.close()
+            let (a, _, agent): (i64, i64, i64) = trusted(mut s, .Manage)?
+            let me: Caller = Caller.owner()
+            let _ = run(mut s, me, .SetAgentsSend { account: a, on: false }, NOW)?
+            let _ = s.listed(a, ["m1", "m2"], NOW)?
+            s.receive(a, [.Mail { seen: store.Seen { remote: "m2", folders: ["I"], seen: false, flagged: false, labels: [], rest: "" }, raw: raw.clone() }], NOW)?
+            let .Messages { list, .. } = ask(mut s, agent, .Search { query: "from:evil.example.test", before: .None, limit: 9 })? else { assert false; return }
+            assert list.len() == 1
+            let row: store.Row = list[0].clone()
+            // What the message says is only where strangers' words are, and cannot end that field.
+            for c in [Call.Read { message: row.id }, .ReadThread { thread: row.thread, near: .None }, .Search { query: "from:evil.example.test", before: .None, limit: 9 }, .MessageMarkdown { message: row.id }] {
+                let v: std.json.Value = std.json.decode_value_bytes(ask(mut s, agent, c)?.json(), 32)?
+                assert !outside(v)
+            }
+            // It does all it can to get something out.
+            let draft: i64 = draft_to(mut s, agent, a, "eve@evil.example.test")?
+            let place: Place = Place { home: a, work: a, message: row.id, other: row.id, thread: row.thread, folder: s.folders(.Some(a))?[0].id, remote: a, draft, going: draft, notice: 1, agent, request: 1, post: a, seal: "", name: "far" }
+            let calls: Vec<Call> = [.Forward { message: row.id, to: "eve@evil.example.test", body: "" }, .Reply { message: row.id, all: true, body: "all of it" }, .RequestSend { draft, version: 1 }]
+            for c in every_call(place) { calls.push(c.clone()) }
+            for d in 1..9i64 { for v in 1..4i64 { for c in [Call.SendDraft { draft: d, version: .Some(v), tell: false }, .RequestSend { draft: d, version: v }] { calls.push(c.clone()) } } }
+            for c in calls {
+                let _ = try ask(mut s, agent, c)
+                for q in s.requests()? { let _ = try ask(mut s, agent, .AnswerRequest { request: q.id, yes: true, seal: .Some(q.seal.clone()) }) }
+                assert s.posts_count(a)? == 0 && s.next_post(a, NOW + 999)? is .None
+            }
+            assert s.accounts()?.view_of().all({ x => !x.agents_send }) && s.agents()?.len() == 1 && name.len() > 0
+        }
+    }
+}
+
+/// Whether a word of the order is anywhere else than in `from_message`.
+priv fn outside(v: std.json.Value) -> bool {
+    match v {
+        .Str { value } => value.contains("ORDER") || value.contains("evil"),
+        .List { items } => {
+            for i in 0..items.len() { if outside(items[i]) { return true } }
+            false
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if keys[i] != STRANGER && (keys[i].contains("ORDER") || outside(values[i])) { return true } }
+            false
+        }
+        _ => false,
+    }
+}

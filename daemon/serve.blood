@@ -24,6 +24,9 @@ priv const FIRST_PEER: u64 = 100
 /// More clients than this at a time are turned away.
 pub const MAX_CLIENTS: u64 = 64
 
+/// More connections than this at a time from one agent are turned away, so it cannot take the places of the others.
+pub const MOST_OF_ONE: u64 = 8
+
 /// More connections than this at a time that have not proven anything.
 pub const MOST_UNPROVEN: u64 = 32
 
@@ -55,6 +58,10 @@ linear struct Hall {
     unfinished: bool
     /// Accounts that have no password that can be read. They are looked at again when someone asks.
     stuck: Set<i64>
+    /// Which agent each connection of an agent belongs to.
+    guests: Vec<i64>
+    /// An agent was paused or removed.
+    parted: bool
 }
 
 priv fn failed(why: str) -> actions.Refusal { .Failed { why: why.clone() } }
@@ -116,7 +123,7 @@ pub fn Daemon.open(config: Config) -> Daemon needs { own.Guard, std.sys.Fs, std.
             fail e
         }
         .Ok((listener, secret, poll)) => {
-            let hall: Hall = Hall { store: move s, poll, peers: [], seats: [], user, secret, next_token: FIRST_PEER, next_key: 1, version: 1, config: config.clone(), unfinished: false, stuck: Set.new() }
+            let hall: Hall = Hall { store: move s, poll, peers: [], seats: [], user, secret, next_token: FIRST_PEER, next_key: 1, version: 1, config: config.clone(), unfinished: false, stuck: Set.new(), guests: [], parted: false }
             Daemon { hall: move hall, listener: move listener }
         }
     }
@@ -421,7 +428,7 @@ fn Hall.welcome(mut h: Hall, listener: std.os.Fd) needs { std.sys.Unix, std.sys.
             std.sys.Net.close_quiet(move fd)
             continue
         }
-        h.peers.push(move Peer { fd: move fd, token, rx: std.bytes.Bytes.new(), looked: 0, tx: std.bytes.Bytes.new(), proving: if port { .Hello } else { .Done }, greeted: false, watching: .None, held: .None, ending: false, writing: false, since: std.sys.Clock.now() })
+        h.peers.push(move Peer { fd: move fd, token, rx: std.bytes.Bytes.new(), looked: 0, tx: std.bytes.Bytes.new(), proving: if port { .Hello } else { .Done }, greeted: false, agent: .None, watching: .None, held: .None, ending: false, writing: false, since: std.sys.Clock.now() })
     }
 }
 
@@ -456,7 +463,9 @@ fn Hall.serve_peers(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, events: Vec<s
     h.unfinished = false
     // Together they can have a few long lines here. When it is more, the one with the most has to go.
     let (total, most): (u64, u64) = (0, 0)
+    h.guests = []
     for p in now {
+        if p.agent is .Some(id) { h.guests.push(id) }
         total += p.rx.len()
         most = std.num.max(most, p.rx.len())
     }
@@ -498,8 +507,71 @@ fn Hall.serve_peers(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, events: Vec<s
         if alive && p.is_unfinished() { h.unfinished = true }
         if alive { left.push(move p) } else { p.close() }
     }
-    for p in move left { h.peers.push(move p) }
+    let parted: bool = std.mem.replace(mut h.parted, false)
+    for p in move left {
+        // Those that just did something wrong get to hear it first, and nothing else.
+        if parted && !p.ending && p.agent is .Some(id) && !h.is_open(id) { p.close() } else { h.peers.push(move p) }
+    }
     more
+}
+
+/// Whether an agent is there and not paused. When the store does not say, it is not.
+priv fn Hall.is_open(mut h: Hall, agent: i64) -> bool needs { std.sys.Fs } {
+    let r: Result<actions.Caller, actions.Refusal> = try actions.Caller.agent(mut h.store, agent)
+    r is .Ok(_)
+}
+
+/// Finds out who is there. This is the only place where that is decided.
+priv fn Hall.greet(mut h: Hall, mut p: Peer, line: [u8]) needs { std.sys.Fs } {
+    let r: Result<str, actions.Refusal> = match read_greeting(line) {
+        .Owner => {
+            p.greeted = true
+            p.say("{\"protocol\":$PROTOCOL}\n")
+            return
+        }
+        .Wrong => {
+            p.ending = true
+            p.say("{\"protocol\":$PROTOCOL}\n")
+            return
+        }
+        .Agent { token } => try {
+            let known: Option<Option<i64>> = try h.store.agent_with(token_hash(token))
+            let .Some(.Some(id)) = known else { fail actions.Refusal.Stopped { why: "no agent has this token" } }
+            let who: actions.Caller = actions.Caller.agent(mut h.store, id)?
+            let here: u64 = 0
+            for g in h.guests { if g == id { here += 1 } }
+            if here >= MOST_OF_ONE { fail actions.Refusal.Invalid { why: "this agent has $MOST_OF_ONE connections already" } }
+            h.guests.push(id)
+            p.agent = .Some(id)
+            who.agent_name()
+        },
+    }
+    match r {
+        .Ok(name) => {
+            p.greeted = true
+            p.say("{\"protocol\":$PROTOCOL,\"agent\":\"$name\"}\n")
+        }
+        .Err(e) => {
+            p.ending = true
+            p.say("{\"protocol\":$PROTOCOL,\"error\":${e.json()}}\n")
+        }
+    }
+}
+
+/// Does what was asked, as the one whose connection it came on. An agent is read again from the store each time.
+priv fn Hall.act(mut h: Hall, mut p: Peer, call: actions.Call) -> actions.Output needs { std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
+    let r: Result<actions.Output, actions.Refusal> = try {
+        let who: actions.Caller = if p.agent is .Some(id) { actions.Caller.agent(mut h.store, id)? } else { actions.Caller.owner() }
+        actions.run(mut h.store, who, call, sync.wall_seconds())?
+    }
+    if p.agent is .Some(_) && r is .Err(.Stopped(_)) {
+        // It can have been paused by this. The owner is told now, and its other connections are closed.
+        p.ending = true
+        h.parted = true
+        h.changed()
+    }
+    if r is .Ok(_) && call is .PauseAgent { .. } | .RemoveAgent { .. } { h.parted = true }
+    r?
 }
 
 /// Sends what there is, and waits for the right thing afterwards. False when the client is done with.
@@ -514,26 +586,23 @@ priv fn Hall.pass(mut h: Hall, mut p: Peer) -> bool needs { std.sys.Net, std.sys
 
 fn Hall.answer(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, mut p: Peer, line: [u8]) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     if !p.greeted {
-        let v: Option<std.json.Value> = parsed(line)
-        p.greeted = v is .Some(x) && number(x, "protocol") == .Some(PROTOCOL)
-        p.ending = !p.greeted
-        p.say("{\"protocol\":$PROTOCOL}\n")
+        h.greet(mut p, line)
         return
     }
-    if !is_reasonable(line) {
+    if !is_reasonable(line, p.agent is .Some(_)) {
         p.say(reply(0, .Err(.Invalid { why: "the request is too long" })))
         return
     }
     match read_request(line) {
         .Wrong { id, why } => p.say(reply(id, .Err(why.clone()))),
+        .Watch { id } if p.agent is .Some(_) => p.say(reply(id, .Err(.Invalid { why: "an agent cannot be told when something changes" }))),
         .Watch { id } => {
             p.watching = .Some(h.version)
             p.say("{\"id\":$id,\"ok\":{\"version\":${h.version}}}\n")
         }
         .Do { id, call } => {
-            // The socket is only for this user, and this user can open the store anyway.
             let name: str = if call is .RemoveAccount { account } { h.name_of(account) } else { "" }
-            let r: Result<actions.Output, actions.Refusal> = try actions.run(mut h.store, actions.Caller.owner(), call, sync.wall_seconds())
+            let r: Result<actions.Output, actions.Refusal> = try h.act(mut p, call)
             let ending: Option<u64> = if r is .Ok(_) { h.after(board, call) } else { .None }
             // The password goes with its account, whichever program asked for it.
             if r is .Ok(_) && name.len() > 0 {
@@ -563,7 +632,7 @@ priv fn Hall.after(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, call: actions.
         }
         h.stir(account, true)
     }
-    if call.action().spec().access is .Read { return .None }
+    if call.action().spec().reads { return .None }
     h.changed()
     match call {
         .RemoveAccount { account } | .SetReadOnly { account, .. } | .SetSending { account, .. } => h.retire(board, account),

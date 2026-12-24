@@ -20,6 +20,9 @@ is fixed.
   its own folder.
 - Text from a message that is not marked as such in the JSON for programs.
 - An action that is done without the access it needs, or that is missing from the audit log.
+- An agent that gets to know anything about an account that it has no access to, sends from an account that is closed, passes a
+  limit, or is taken for the owner or for another agent.
+- A yes from the owner that sends something else than what was shown.
 - Addresses, subjects or text from mail in the audit log. Passwords anywhere but in the encrypted files.
 - A connection to the wrong server, or one without encryption to another computer.
 - Another user of the same computer who gets to the daemon, the mail or the passwords.
@@ -41,6 +44,12 @@ is fixed.
   ([ADR 2](docs/adr/0002-sync-and-daemon.md)).
 - The access lists on Windows were tried by hand on one computer, and no test repeats it
   ([ADR 3](docs/adr/0003-app-and-daemon.md)).
+
+- A program that runs as you can do what you can, also without a token. The token of an agent is a limit for a program that is
+  given it, and not a wall around one that can run commands as you ([ADR 8](docs/adr/0008-agents.md)).
+- How to run an agent as another user of the computer is written in ADR 8. It was tried by hand on Ubuntu 24.04, and no test repeats it.
+- An agent that can read one account and send from another can carry text between them. Nothing follows where words came from.
+- An agent can see from the numbers of messages that there are more than it is shown, and perhaps from how long an answer takes.
 
 Released builds are never made with `--dev`.
 

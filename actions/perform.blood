@@ -81,7 +81,7 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .DeleteDraft { draft, version } => .Saved { saved: s.delete_draft(draft, version, who.actor(), "delete-draft", now)? },
         .SendDraft { draft, version, tell } => {
             let r: Result<store.Leaving, store.Error> = try send(mut s, who, s.draft(draft)?, version, now)
-            // Nobody is there to look at it once more.
+            // Nobody is there to look at it once more. An agent cannot ask for this.
             if r is .Err(e) && tell { s.not_sendable(draft, if e is .Stale { CHANGED.clone() } else { e.text() }, now)? }
             .Sending { leaving: r? }
         }
@@ -112,8 +112,96 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             for a in asked { s.ask(a)? }
             .Asked { accounts: asked }
         }
-        .Status => status(mut s, accounts)?,
+        .Status => status(mut s, who, accounts)?,
+        .RequestSend { draft, version } => {
+            let d: store.Draft = s.draft(draft)?
+            if version != d.version { fail .Stale { why: "draft $draft was changed by somebody else, and is now version ${d.version}" } }
+            let .Some(id) = who.agent else { fail .Invalid { why: "you can send it yourself" } }
+            .Requested { request: s.request(id, accounts[0], draft, version, seal(mut s, d)?, now)? }
+        }
+        .ListRequests => .Requests { list: if who.owner { s.requests()? } else { [r.clone() for r in s.requests_of(who.agent ?? 0)? if accounts.contains(r.account)] } },
+        .ReadRequest { request } => {
+            let (r, d): (store.Request, store.Draft) = asked_for(mut s, request)?
+            .Request { request: r, sheet: sheet_of(mut s, who, d)? }
+        }
+        .AnswerRequest { request, yes: false, .. } => {
+            let _ = s.request_waiting(request)?
+            s.answer_request(request, false)?
+            .Account { account: accounts[0] }
+        }
+        .AnswerRequest { request, yes: true, seal: shown } => {
+            let (r, d): (store.Request, store.Draft) = asked_for(mut s, request)?
+            if shown != .Some(r.seal) { fail .Stale { why: CHANGED } }
+            let leaving: store.Leaving = send(mut s, who, d, .Some(r.version), now)?
+            s.answer_request(request, true)?
+            .Sending { leaving }
+        }
+        .ListAgents => .Agents { list: [a.clone() for a in s.agents()? if who.owner || who.agent == .Some(a.id)] },
+        .AddAgent { agent, hash } => {
+            let raw: Option<Vec<u8>> = try std.enc.hex_decode_vec(hash)
+            let .Some(b) = raw else { fail .Invalid { why: "the hash is not hexadecimal" } }
+            if b.len() != 32 { fail .Invalid { why: "the hash is not a SHA-256" } }
+            let h: [u8; 32] = [0u8; 32]
+            let _ = std.slice.copy_bytes(mut h, b)
+            let _ = s.add_agent(agent, h, now)?
+            .Agents { list: [s.agent_called(agent)?] }
+        }
+        .RemoveAgent { agent } => {
+            s.remove_agent(s.agent_called(agent)?.id, now)?
+            .Agents { list: s.agents()? }
+        }
+        .PauseAgent { agent, on } => {
+            let names: Vec<str> = if agent is .Some(name) { [name.clone()] } else { [a.name.clone() for a in s.agents()?] }
+            let list: Vec<store.Agent> = []
+            for name in names {
+                let id: i64 = s.agent_called(name)?.id
+                if on { s.pause_agent(id, now)? } else { s.resume_agent(id)? }
+                list.push(s.agent_called(name)?)
+            }
+            .Agents { list }
+        }
+        .AllowAgent { agent, account, level, send: sends } => {
+            let id: i64 = s.agent_called(agent)?.id
+            if level is .Owner { fail .Invalid { why: "only you can be the owner. The most that an agent can have is ${Access.Manage.name()}" } }
+            if sends && !level.allows(.Draft) { fail .Invalid { why: "to send, an agent needs at least ${Access.Draft.name()} access" } }
+            if level is .Nothing { s.deny(id, account, now)? } else { s.allow(id, account, level.name(), sends, now, level.allows(.Draft))? }
+            .Agents { list: [s.agent_called(agent)?] }
+        }
+        .LimitAgent { agent, account, hour, day, recipients, new } => {
+            let _ = s.set_limits(s.agent_called(agent)?.id, account, hour, day, recipients, new)?
+            .Agents { list: [s.agent_called(agent)?] }
+        }
+        .SetPrivate { account, on } => {
+            s.set_private(account, on, now)?
+            .Account { account }
+        }
+        .SetAgentsSend { account, on } => {
+            s.set_agents_send(account, on, now)?
+            .Account { account }
+        }
+        .AgentChanges { agent, since } => .Changes { list: s.deeds(store.actor_of(s.agent_called(agent)?.name), since)? },
+        .UndoAgent { agent, since } => undo_all(mut s, store.actor_of(s.agent_called(agent)?.name), since)?,
     }
+}
+
+/// Undoes one change after the other, the newest first. One that cannot be undone does not hold up the others.
+priv fn undo_all(mut s: store.Store, actor: str, since: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let undone: Vec<i64> = []
+    let left: Vec<Left> = []
+    for d in s.deeds(actor, since)? {
+        match d.fate {
+            .Undone => {}
+            .Gone => { if d.action == Action.SendDraft.spec().name { left.push(Left { undo: d.undo, action: d.action.clone(), why: "it was sent" }) } }
+            .Stands => {
+                let r: Result<Vec<i64>, store.Error> = try s.undo(d.undo)
+                match r {
+                    .Ok(_) => undone.push(d.undo),
+                    .Err(e) => left.push(Left { undo: d.undo, action: d.action.clone(), why: e.text() }),
+                }
+            }
+        }
+    }
+    .UndoneAll { undone, left }
 }
 
 priv const CHANGED: str = "it is not the same as you saw when you sent it. Read it before you send it again"
@@ -152,7 +240,7 @@ priv fn sheet_of(mut s: store.Store, who: Caller, draft: store.Draft) -> Sheet n
 
 priv fn files_of(m: core.Message, raw: Vec<u8>) -> Vec<File> { [File { name: f.name.clone(), kind: f.kind.clone(), size: f.size } for f in m.attachments(raw)] }
 
-priv fn status(mut s: store.Store, accounts: Vec<i64>) -> Output needs { std.sys.Fs } fails { store.Error } {
+priv fn status(mut s: store.Store, who: Caller, accounts: Vec<i64>) -> Output needs { std.sys.Fs } fails { store.Error } {
     let list: Vec<Health> = []
     let servers: Vec<store.Server> = s.servers()?
     for a in s.accounts()? {
@@ -171,7 +259,10 @@ priv fn status(mut s: store.Store, accounts: Vec<i64>) -> Output needs { std.sys
         }
         list.push(h)
     }
-    .Status { list, notices: [n.clone() for n in s.notices(MOST)? if accounts.contains(n.account)] }
+    // That an agent was stopped is for the owner to know, and not for the others.
+    let notices: Vec<store.Notice> = [n.clone() for n in s.notices(MOST)? if accounts.contains(n.account) && (who.owner || n.action != store.AGENT_PAUSED)]
+    if !who.owner { return .Status { list, notices, leaving: [], requests: [] } }
+    .Status { list, notices, leaving: [l.clone() for l in s.on_the_way()? if accounts.contains(l.account)], requests: [r.clone() for r in s.requests()? if accounts.contains(r.account)] }
 }
 
 /// The first words about a notice. Why comes after it.
@@ -186,12 +277,13 @@ pub fn headline(n: store.Notice) -> str {
         "sent-unknown" => "It is not known whether a message was sent. It is under Drafts again"
         "sent-no-copy" => "A message was sent, but there is no copy of it in sent mail"
         "undo" => "Something was not undone"
+        "agent-paused" => "An agent was stopped"
         _ => "A change did not come through"
     }
 }
 
 priv fn changed(mut s: store.Store, who: Caller, action: str, messages: Vec<i64>, what: store.Change, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
-    .Changed { undo: s.change(messages, what, who.actor(), action, now)? }
+    .Changed { undo: s.change(messages, what, who.actor(), action, now, who.agent)? }
 }
 
 priv fn mark(mut s: store.Store, who: Caller, messages: Vec<i64>, seen: Option<bool>, flagged: Option<bool>, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {

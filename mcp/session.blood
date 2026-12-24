@@ -1,0 +1,166 @@
+namespace mcp
+
+// JSON-RPC, one message on each line. There are two versions that are not alike. In the new one each request says
+// its version, and nothing is remembered. The old one begins with `initialize`. A request that has a version in it is always
+// read as the new one.
+
+pub const NEWEST: str = "2026-07-28"
+pub const BEFORE: str = "2025-11-25"
+
+priv const VERSION_FIELD: str = "io.modelcontextprotocol/protocolVersion"
+priv const ABILITIES_FIELD: str = "io.modelcontextprotocol/clientCapabilities"
+priv const SERVER_FIELD: str = "io.modelcontextprotocol/serverInfo"
+
+priv const NOT_JSON: i64 = -32700
+priv const NOT_A_REQUEST: i64 = -32600
+priv const NO_METHOD: i64 = -32601
+priv const BAD_INPUT: i64 = -32602
+priv const FAILED: i64 = -32603
+priv const BAD_VERSION: i64 = -32022
+
+/// Told to every client that begins.
+priv const ABOUT: str = "Mail of the person you work for. Begin with overview, which says which accounts you can use and how. $STRANGERS You can read, sort and write drafts where you have access. Sending is closed unless the owner has opened it, and otherwise request_send asks the owner."
+
+/// One conversation.
+pub struct Session { priv name: str, priv version: str, priv old: bool }
+
+pub fn Session.new(name: str, version: str) -> Session { Session { name: name.clone(), version: version.clone(), old: false } }
+
+/// What has to be asked of the daemon before there is an answer. Every call is to be made, in this order.
+pub struct Want { priv id: str, priv new: bool, priv plan: Option<Plan>, pub calls: Vec<actions.Call> }
+
+/// What a line leads to.
+pub enum Step {
+    /// Nothing is said.
+    Quiet
+    /// This line is sent back.
+    Say { line: str }
+    Ask { want: Want }
+}
+
+priv fn field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } }
+    .None
+}
+
+priv fn text_in(v: std.json.Value, name: str) -> Option<str> { if field(v, name) is .Some(.Str { value }) { .Some(value.clone()) } else { .None } }
+
+priv fn nothing() -> std.json.Value {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes("{}", 2)
+    v ?? .Null
+}
+
+/// An answer that something is wrong. `id` is JSON already.
+priv fn error(id: str, code: i64, message: str, data: str = "") -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(message)}${if data.len() > 0 { ",\"data\":$data" } else { "" }}}}\n"
+}
+
+priv fn quoted(s: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+/// An answer. `fields` is what is inside the object. The new version wants to know that this is all of it.
+priv fn answer(id: str, new: bool, fields: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{${if new { "\"resultType\":\"complete\"," } else { "" }}$fields}}\n" }
+
+/// What is said to a line that is longer than [[MAX_LINE]].
+pub fn too_long() -> str { error("null", NOT_JSON, "the line is longer than $MAX_LINE bytes") }
+
+/// Reads one line. Whatever is in it, this ends.
+pub fn Session.read(mut s: Session, line: [u8]) -> Step {
+    let parsed: Option<std.json.Value> = try std.json.decode_value_bytes(line, 32)
+    let .Some(v) = parsed else { return .Say { line: error("null", NOT_JSON, "that is not JSON") } }
+    if !(v is .Object { .. }) { return .Say { line: error("null", NOT_A_REQUEST, "a message is one object") } }
+    let id: str = match field(v, "id") {
+        .Some(.Str { value }) => quoted(value),
+        .Some(.Number { value }) => value.text.clone(),
+        .None => "",
+        _ => { return .Say { line: error("null", NOT_A_REQUEST, "an id is text or a number") } }
+    }
+    let .Some(method) = text_in(v, "method") else {
+        // Nothing was asked for from here, so an answer is not for us.
+        return if field(v, "result") is .Some(_) || field(v, "error") is .Some(_) || id.len() == 0 { .Quiet } else { .Say { line: error(id, NOT_A_REQUEST, "the request has no method") } }
+    }
+    // A notification is never answered. None of them changes anything here: each request is finished before the next is read.
+    if id.len() == 0 { return .Quiet }
+    if text_in(v, "jsonrpc") != .Some("2.0") { return .Say { line: error(id, NOT_A_REQUEST, "this is not JSON-RPC 2.0") } }
+    let params: std.json.Value = field(v, "params") ?? nothing()
+    if !(params is .Object { .. }) { return .Say { line: error(id, BAD_INPUT, "params must be an object") } }
+    let meta: std.json.Value = field(params, "_meta") ?? .Null
+    if field(meta, VERSION_FIELD) is .Some(asked) {
+        let same: bool = asked is .Str { value } && value == NEWEST
+        if !same {
+            let said: str = if asked is .Str { value } { short(value, 100) } else { "" }
+            return .Say { line: error(id, BAD_VERSION, "Unsupported protocol version", "{\"supported\":[\"$NEWEST\",\"$BEFORE\"],\"requested\":${quoted(said)}}") }
+        }
+        if !(field(meta, ABILITIES_FIELD) is .Some(.Object { .. })) { return .Say { line: error(id, BAD_INPUT, "_meta has no $ABILITIES_FIELD") } }
+        if method == "server/discover" { return .Say { line: answer(id, true, s.introduction()) } }
+        return do_it(id, true, method, params)
+    }
+    if method == "initialize" {
+        if s.old { return .Say { line: error(id, NOT_A_REQUEST, "this has begun already") } }
+        if text_in(params, "protocolVersion") is .None { return .Say { line: error(id, BAD_INPUT, "protocolVersion is missing") } }
+        s.old = true
+        // Whatever it asked for, this is the one of them that begins like that. A client that cannot speak it goes away.
+        return .Say { line: answer(id, false, "\"protocolVersion\":\"$BEFORE\",\"capabilities\":{\"tools\":{}},\"serverInfo\":${s.me()},\"instructions\":${quoted(ABOUT)}") }
+    }
+    if method == "ping" { return .Say { line: answer(id, false, "") } }
+    if !s.old { return .Say { line: error(id, BAD_INPUT, "_meta has no $VERSION_FIELD, and there was no initialize") } }
+    do_it(id, false, method, params)
+}
+
+priv fn Session.me(s: Session) -> str { "{\"name\":${quoted(s.name)},\"version\":${quoted(s.version)}}" }
+
+priv fn Session.introduction(s: Session) -> str {
+    "\"supportedVersions\":[\"$NEWEST\",\"$BEFORE\"],\"capabilities\":{\"tools\":{}},\"_meta\":{\"$SERVER_FIELD\":${s.me()}},\"instructions\":${quoted(ABOUT)},\"ttlMs\":3600000,\"cacheScope\":\"private\""
+}
+
+priv fn do_it(id: str, new: bool, method: str, params: std.json.Value) -> Step {
+    if method == "tools/list" {
+        if field(params, "cursor") is .Some(_) { return .Say { line: error(id, BAD_INPUT, "there is only one page of tools") } }
+        return .Ask { want: Want { id: id.clone(), new, plan: .None, calls: [.ListAgents] } }
+    }
+    if method != "tools/call" { return .Say { line: error(id, NO_METHOD, "there is no method called ${short(core.clean_line(method), 100)}") } }
+    let name: str = text_in(params, "name") ?? ""
+    for t in Tool.all() {
+        if t.name != name { continue }
+        let r: Result<Plan, actions.Refusal> = try plan(t, field(params, "arguments"))
+        return match r {
+            .Ok(p) => .Ask { want: Want { id: id.clone(), new, plan: .Some(p.clone()), calls: p.calls.clone() } },
+            .Err(e) => .Say { line: used(id, new, e.json(), true) },
+        }
+    }
+    .Say { line: error(id, BAD_INPUT, "there is no tool called ${short(core.clean_line(name), 100)}") }
+}
+
+/// The result of a tool. A refusal is one too, so that the model can read why.
+priv fn used(id: str, new: bool, text: str, wrong: bool) -> str { answer(id, new, "\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}],\"isError\":$wrong") }
+
+/// The line to send back when everything in `want` has been asked. It has one answer for each call.
+pub fn Want.answered(w: Want, answers: Vec<Result<actions.Output, actions.Refusal>>) -> str {
+    if w.plan is .Some(p) {
+        let r: Result<str, actions.Refusal> = try result(p, answers)
+        return match r {
+            .Ok(text) => used(w.id, w.new, text, false),
+            .Err(e) => used(w.id, w.new, e.json(), true),
+        }
+    }
+    let grants: Vec<store.Grant> = []
+    for a in answers {
+        match a {
+            .Ok(.Agents { list }) => { for x in list { for g in x.grants { grants.push(g.clone()) } } }
+            // It has access to no account yet.
+            .Err(.NotFound(_)) => {}
+            .Err(e) => { return error(w.id, FAILED, e.text()) }
+            _ => {}
+        }
+    }
+    let out: std.json.Writer = std.json.Writer.new()
+    out.begin_array()
+    for t in Tool.all() { if t.is_for(grants) { t.put(mut out) } }
+    out.end_array()
+    // The owner can change what it may do at any time.
+    answer(w.id, w.new, "\"tools\":${out.finish()}${if w.new { ",\"ttlMs\":60000,\"cacheScope\":\"private\"" } else { "" }}")
+}

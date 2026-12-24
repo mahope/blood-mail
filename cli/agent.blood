@@ -1,0 +1,124 @@
+namespace terminal
+
+/// Reads the token of an agent from a file that only this user can read, or from standard input when `from` is "-".
+fn read_token(from: str) -> str needs { own.Guard, std.sys.Fs, std.sys.Stdio } fails { actions.Refusal } {
+    let bytes: std.bytes.Bytes = if from == "-" {
+        let piped: Option<std.bytes.Bytes> = try std.sys.Stdio.read_all_bytes(4096)
+        let .Some(b) = move piped else { fail .Invalid { why: "that is not a token" } }
+        b
+    } else {
+        let r: Result<std.bytes.Bytes, vault.Error> = try vault.read_private(from)
+        match move r {
+            .Ok(b) => b,
+            .Err(e) => fail .Failed { why: e.text() },
+        }
+    }
+    let lines: Vec<str> = lines_of(move bytes, 1, "token")?
+    defer std.text.zeroize(mut lines[0])
+    let token: str = lines[0].clone()
+    if !daemon.is_token(token) {
+        std.text.zeroize(mut token)
+        fail .Invalid { why: "that is not a token" }
+    }
+    token
+}
+
+fn wipe(mut token: Option<str>) {
+    let was: Option<str> = std.mem.replace(mut token, .None)
+    if move was is .Some(t) {
+        let text: str = move t
+        std.text.zeroize(mut text)
+    }
+}
+
+/// Makes an agent, and gives its token this once. It is made here, so the daemon knows nothing but the hash.
+fn add_agent(mut d: Door, name: str, out: str, json: bool, now: i64) -> str needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let made: Option<Vec<u8>> = try std.sys.Random.bytes(daemon.TOKEN_BYTES)
+    let .Some(secret) = move made else { fail .Failed { why: "the system gives no random numbers" } }
+    defer secret.zeroize()
+    if secret.len() != daemon.TOKEN_BYTES { fail .Failed { why: "the system gives no random numbers" } }
+    let token: str = daemon.token_of(secret)
+    defer std.text.zeroize(mut token)
+    // The file first, because a name can be used only once.
+    if out.len() > 0 {
+        if std.sys.Fs.exists(out) ?? true { fail .Invalid { why: "$out is there already. Choose another name with --out" } }
+        let r: Result<(), vault.Error> = try vault.write_private(out, token)
+        if r is .Err(e) { fail .Failed { why: e.text() } }
+    }
+    let added: Result<actions.Output, actions.Refusal> = try d.run(.AddAgent { agent: name.clone(), hash: std.enc.hex_32(daemon.token_hash(token)) }, now)
+    if added is .Err(e) {
+        if out.len() > 0 { std.sys.Fs.remove(out) ?? () }
+        fail e.clone()
+    }
+    if json {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("agent", name)
+        if out.len() > 0 { w.field_str("file", out) } else { w.field_str("token", token) }
+        w.end_object()
+        return "${w.finish()}\n"
+    }
+    let next: str = "$name has access to nothing yet. Give it some with: ${program.NAME} agent allow $name ACCOUNT LEVEL\n"
+    if out.len() > 0 { "the token is in $out\n$next" } else { "$token\n\nThis is the only time that the token is shown. $next" }
+}
+
+/// The time that "30m", "2h" or "3d" ago was.
+fn since(text: str, now: i64) -> i64 fails { actions.Refusal } {
+    let wrong: actions.Refusal = .Invalid { why: "say how long ago as 30m, 2h or 3d" }
+    if text.len() < 2 || text.len() > 6 { fail wrong }
+    let n: Option<i64> = if text.is_char_boundary(text.len() - 1) { try std.num.parse_i64(text[0..text.len() - 1]) } else { .None }
+    let .Some(count) = n else { fail wrong }
+    if count < 1 { fail wrong }
+    let unit: i64 = if text.ends_with("m") { 60 } else if text.ends_with("h") { 3_600 } else if text.ends_with("d") { 86_400 } else { 0 }
+    if unit == 0 { fail wrong }
+    now - count * unit
+}
+
+priv fn turned(how: str, what: str) -> bool fails { actions.Refusal } {
+    match how {
+        "on" => true,
+        "off" => false,
+        _ => fail .Invalid { why: "$what takes on or off" },
+    }
+}
+
+fn account_call(c: AccountCommand) -> actions.Call fails { actions.Refusal } {
+    match c {
+        .List => .ListAccounts,
+        .ReadOnly { account, how } => .SetReadOnly { account, on: turned(how, "read-only")? },
+        .Private { account, how } => .SetPrivate { account, on: turned(how, "private")? },
+        .AgentsSend { account, how } => .SetAgentsSend { account, on: turned(how, "agents-send")? },
+        .From { account, address, off } => .SetSender { account, address: address.clone(), on: !off },
+        .Add | .Remove | .Sending => fail .Invalid { why: "not a single action" },
+    }
+}
+
+fn agent_call(c: AgentCommand, now: i64) -> actions.Call fails { actions.Refusal } {
+    match c {
+        .List => .ListAgents,
+        .Remove { name } => .RemoveAgent { agent: name.clone() },
+        .Pause { name } => .PauseAgent { agent: if name == "all" { .None } else { .Some(name.clone()) }, on: true },
+        .Resume { name } => .PauseAgent { agent: if name == "all" { .None } else { .Some(name.clone()) }, on: false },
+        .Allow { name, account, level, send } => {
+            let known: Option<actions.Access> = .None
+            for a in actions.Access.all() { if a.name() == level && !(a is .Owner) { known = .Some(a) } }
+            let .Some(a) = known else { fail .Invalid { why: "the levels are ${std.text.join([x.name() for x in actions.Access.all() if !(x is .Owner)], ", ")}" } }
+            .AllowAgent { agent: name.clone(), account, level: a, send }
+        }
+        .Deny { name, account } => .AllowAgent { agent: name.clone(), account, level: .Nothing, send: false },
+        .Limit { name, account, hour, day, recipients, new } => .LimitAgent { agent: name.clone(), account, hour, day, recipients, new },
+        .Changes { name, since: from } => .AgentChanges { agent: name.clone(), since: since(from, now)? },
+        .Undo { name, since: from } => .UndoAgent { agent: name.clone(), since: since(from, now)? },
+        .Requests => .ListRequests,
+        .Request { request } => .ReadRequest { request },
+        .Answer { request, answer, seal } => match answer {
+            "yes" => {
+                if seal is .None { fail .Invalid { why: "a yes needs --seal, which is shown with the request, so that it is for the message that you have seen" } }
+                .AnswerRequest { request, yes: true, seal: seal.clone() }
+            }
+            "no" => .AnswerRequest { request, yes: false, seal: .None },
+            _ => fail .Invalid { why: "answer takes yes or no" },
+        },
+        .Add => fail .Invalid { why: "not a single action" },
+    }
+}

@@ -1,0 +1,153 @@
+namespace mcp
+
+/// How many rows a list has when nobody says, and at most.
+const ROWS: i64 = 20
+const MOST_ROWS: i64 = 50
+
+/// What a tool was given, after a look at each value.
+priv struct Given { keys: Vec<str>, values: Vec<std.json.Value> }
+
+priv fn wrong(why: str) -> actions.Refusal { .Invalid { why: why.clone() } }
+
+priv fn whole(v: std.json.Value) -> Option<i64> {
+    let .Number { value } = v else { return .None }
+    try std.num.parse_i64(value.text)
+}
+
+priv fn Kind.fits(k: Kind, v: std.json.Value) -> bool {
+    match k {
+        .Number => whole(v) is .Some(_),
+        .Text => v is .Str(_),
+        .Yes => v is .Bool(_),
+        .Numbers => {
+            let .List { items } = v else { return false }
+            for i in 0..items.len() { if whole(items[i]) is .None { return false } }
+            true
+        }
+        .One { of } => v is .Str { value } && of.contains(value),
+    }
+}
+
+priv fn Kind.words(k: Kind) -> str {
+    match k { .Number => "a whole number", .Text => "text", .Yes => "true or false", .Numbers => "a list of whole numbers", .One { of } => "one of ${std.text.join(of, ", ")}" }
+}
+
+/// Everything is looked at before anything is done, and what is unknown is refused, so a misspelled input is never left out.
+priv fn given(t: Tool, v: Option<std.json.Value>) -> Given fails { actions.Refusal } {
+    let out: Given = Given { keys: [], values: [] }
+    if v is .Some(x) {
+        let .Object { keys, values } = x else { fail wrong("the arguments must be an object") }
+        for i in 0..keys.len() {
+            let field: Option<Field> = .None
+            for f in t.fields { if f.name == keys[i] { field = .Some(f.clone()) } }
+            let .Some(f) = field else { fail wrong("${t.name} does not take ${short(core.clean_line(keys[i]), 100)}") }
+            if out.keys.contains(f.name) { fail wrong("${f.name} is there twice") }
+            // Some clients send what is not given as null.
+            if values[i] is .Null && !f.needed { continue }
+            if !f.kind.fits(values[i]) { fail wrong("${f.name} must be ${f.kind.words()}") }
+            out.keys.push(f.name.clone())
+            out.values.push(values[i].clone())
+        }
+    }
+    for f in t.fields { if f.needed && !out.keys.contains(f.name) { fail wrong("${f.name} is missing") } }
+    out
+}
+
+priv fn Given.get(g: Given, name: str) -> Option<std.json.Value> {
+    for i in 0..g.keys.len() { if g.keys[i] == name { return .Some(g.values[i].clone()) } }
+    .None
+}
+priv fn Given.number(g: Given, name: str) -> Option<i64> { if g.get(name) is .Some(v) { whole(v) } else { .None } }
+priv fn Given.text(g: Given, name: str) -> Option<str> { if g.get(name) is .Some(.Str { value }) { .Some(value.clone()) } else { .None } }
+priv fn Given.yes(g: Given, name: str) -> Option<bool> { if g.get(name) is .Some(.Bool { value }) { .Some(value) } else { .None } }
+priv fn Given.numbers(g: Given, name: str) -> Vec<i64> {
+    let .Some(.List { items }) = g.get(name) else { return [] }
+    [whole(items[i]) ?? 0 for i in 0..items.len()]
+}
+
+/// Refuses inputs that do not belong together.
+priv fn Given.only(g: Given, names: Vec<str>, what: str) fails { actions.Refusal } {
+    for k in g.keys { if !names.contains(k) { fail wrong("$k cannot be given with $what") } }
+}
+
+priv fn Given.rows(g: Given) -> u64 fails { actions.Refusal } {
+    let n: i64 = g.number("limit") ?? ROWS
+    if n < 1 || n > MOST_ROWS { fail wrong("limit must be from 1 to $MOST_ROWS") }
+    n.to_u64()
+}
+
+/// What is to be asked of the daemon for one use of a tool, and where to begin in a long text.
+struct Plan { tool: str, calls: Vec<actions.Call>, offset: u64, rows: u64 }
+
+fn plan(t: Tool, arguments: Option<std.json.Value>) -> Plan fails { actions.Refusal } {
+    let g: Given = given(t, arguments)?
+    let from: i64 = g.number("offset") ?? 0
+    if from < 0 { fail wrong("offset must not be less than 0") }
+    let rows: u64 = g.rows()?
+    let calls: Vec<actions.Call> = match t.name {
+        "overview" => [.ListAgents, .ListAccounts, .ListFolders { account: .None }, .Status { account: .None }],
+        "find" => match g.text("query") {
+            .Some(query) => {
+                if g.number("folder") is .Some(_) { fail wrong("give either query or folder") }
+                [.Search { query, before: g.number("before"), limit: rows }]
+            }
+            .None => [.ListThreads { folder: g.number("folder"), before: g.number("before"), limit: rows }],
+        },
+        "read" => match (g.number("message"), g.number("thread")) {
+            (.Some(m), .None) => [.Read { message: m }],
+            (.None, .Some(x)) => [.ReadThread { thread: x, near: .None }],
+            _ => fail wrong("give either message or thread"),
+        },
+        "read_attachment" => {
+            let n: i64 = g.number("number") ?? 0
+            if n < 1 { fail wrong("files are counted from 1") }
+            [.GetAttachment { message: g.number("message") ?? 0, number: n.to_u64() }]
+        }
+        "find_people" => [.FindPeople { query: g.text("query") ?? "", account: g.number("account"), limit: rows }],
+        "change" => [change(g)?],
+        "list_drafts" => if g.number("draft") is .Some(d) { [.ReadDraft { draft: d }] } else { [.ListDrafts { account: .None }, .ListRequests] },
+        "write_draft" => [written(g)?],
+        "delete_draft" => [.DeleteDraft { draft: g.number("draft") ?? 0, version: g.number("version") }],
+        "request_send" => [.RequestSend { draft: g.number("draft") ?? 0, version: g.number("version") ?? 0 }],
+        "send_draft" => [.SendDraft { draft: g.number("draft") ?? 0, version: g.number("version"), tell: false }],
+        "undo" => [.Undo { change: g.number("change") }],
+        _ => fail wrong("there is no tool called that"),
+    }
+    Plan { tool: t.name.clone(), calls, offset: from.to_u64(), rows }
+}
+
+priv fn change(g: Given) -> actions.Call fails { actions.Refusal } {
+    let messages: Vec<i64> = g.numbers("messages")
+    let how: str = g.text("how") ?? ""
+    if how != "move" && g.number("folder") is .Some(_) { fail wrong("folder is only for move") }
+    if how != "label" && how != "unlabel" && g.text("label") is .Some(_) { fail wrong("label is only for label and unlabel") }
+    match how {
+        "read" => .Mark { messages, seen: .Some(true), flagged: .None },
+        "unread" => .Mark { messages, seen: .Some(false), flagged: .None },
+        "flag" => .Mark { messages, seen: .None, flagged: .Some(true) },
+        "unflag" => .Mark { messages, seen: .None, flagged: .Some(false) },
+        "archive" => .Archive { messages },
+        "move" => .Move { messages, folder: g.number("folder") ?? fail wrong("move needs folder") },
+        _ => .Label { messages, label: g.text("label") ?? fail wrong("$how needs label"), on: how == "label" },
+    }
+}
+
+priv fn written(g: Given) -> actions.Call fails { actions.Refusal } {
+    let body: str = g.text("body") ?? ""
+    if g.number("reply_to") is .Some(m) {
+        g.only(["reply_to", "all", "body"], "reply_to. Start the answer, and then change the draft")?
+        return .Reply { message: m, all: g.yes("all") ?? false, body }
+    }
+    if g.number("forward") is .Some(m) {
+        g.only(["forward", "to", "body"], "forward. Start the draft, and then change it")?
+        return .Forward { message: m, to: g.text("to") ?? "", body }
+    }
+    if g.yes("all") is .Some(_) { fail wrong("all is only for reply_to") }
+    .WriteDraft {
+        draft: g.number("draft"), version: g.number("version"),
+        what: store.Edit { account: g.number("account"), to: g.text("to"), cc: g.text("cc"), bcc: g.text("bcc"), subject: g.text("subject"), body: g.text("body"), quote: g.yes("quote") },
+    }
+}
+
+/// At most `most` bytes, with a mark when something is missing.
+fn short(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${s[0..std.text.floor_char_boundary(s, most)]}…" } }

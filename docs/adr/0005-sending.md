@@ -15,6 +15,7 @@ and kept in the store. The draft goes away in the same step, so a message is a d
 
 **It waits for ten seconds first**, and can be taken back. `undo` puts the draft back as it was. When the window is
 closed, what waits is sent at once, for at most 20 seconds. What does not get away is sent the next time.
+What an agent sent becomes a draft instead ([ADR 8](0008-agents.md)).
 
 **The message is put on the server as a draft, and then the server is asked to send that draft.** The first can be done over
 again, because the copy can be found: it has a `Message-ID` that no other message has. The second is asked for once. Each
@@ -66,8 +67,8 @@ message, also not in the copy in sent mail. The draft here had them, and the sto
 
 **The time is written in UTC**, so the time zone does not say where the owner is.
 
-**Agents cannot send yet.** `send-draft` is only for the owner until there are rules for each account
-([SPEC.md](../../SPEC.md)).
+**An agent sends by the same way**, when the owner has opened the account for it, and within limits
+([ADR 8](0008-agents.md)).
 
 ## What we learned
 

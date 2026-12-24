@@ -1,0 +1,160 @@
+namespace mcp
+
+/// How many bytes of text one answer has.
+pub const MAX_TEXT: u64 = 20_000
+/// Headings such as a subject or a list of recipients, which a sender can make as long as they want.
+priv const HEADING: u64 = 1_000
+priv const FILES: u64 = 50
+/// How many messages of a thread one answer has.
+priv const MAILS: u64 = 20
+priv const FOLDERS: u64 = 300
+/// Longer than all of the above can be together in any sensible mailbox. Then nothing is given.
+priv const MAX_RESULT: u64 = 400_000
+
+/// A part of a text, and where the next one begins.
+priv fn part(s: str, from: u64) -> (str, Option<u64>) {
+    let start: u64 = std.text.floor_char_boundary(s, std.num.min(from, s.len()))
+    let end: u64 = if s.len() - start <= MAX_TEXT { s.len() } else { std.text.floor_char_boundary(s, start + MAX_TEXT) }
+    (s[start..end].clone(), if end < s.len() { .Some(end) } else { .None })
+}
+
+priv fn trimmed(r: store.Row) -> store.Row {
+    let out: store.Row = r.clone()
+    out.sender = short(r.sender, HEADING)
+    out.address = short(r.address, HEADING)
+    out.subject = short(r.subject, HEADING)
+    out.preview = short(r.preview, HEADING)
+    out
+}
+
+priv fn files(list: Vec<actions.File>) -> Vec<actions.File> { [list[i].clone() for i in 0..std.num.min(list.len(), FILES)] }
+
+/// A message with this text. Where headings and tables are is only for a window.
+priv fn mail(m: actions.Mail, text: str) -> actions.Mail {
+    actions.Mail { row: trimmed(m.row), to: short(m.to, HEADING), text: text.clone(), shapes: [], files: files(m.files), folders: m.folders.clone(), labels: [short(l, HEADING) for l in m.labels] }
+}
+
+/// Puts more fields in an object that is written already.
+priv fn also(object: str, more: str) -> str {
+    if more.len() == 0 { return object.clone() }
+    let inside: bool = object.len() > 2
+    "${object[0..object.len() - 1]}${if inside { "," } else { "" }}$more}"
+}
+
+/// The fields of one object, for another.
+priv fn fields(object: str) -> str { object[1..object.len() - 1].clone() }
+
+priv fn going_on(next: Option<u64>) -> str { if next is .Some(n) { "\"next\":$n" } else { "" } }
+
+/// What a model reads after it has used a tool: one JSON object, cut where it gets long. `next` says how to go on.
+fn result(p: Plan, answers: Vec<Result<actions.Output, actions.Refusal>>) -> str fails { actions.Refusal } {
+    let outputs: Vec<actions.Output> = []
+    for a in answers {
+        match a {
+            .Ok(o) => outputs.push(o.clone()),
+            .Err(.NotFound { .. }) if p.tool == "overview" => fail .NotFound { what: "an account that you may use (the owner can give you access)" },
+            .Err(e) => fail e.clone(),
+        }
+    }
+    let out: str = ""
+    for o in outputs { out = if out.len() == 0 { one(p, o) } else { also(out, fields(one(p, o))) } }
+    if out.len() > MAX_RESULT { fail .Invalid { why: "that is too much at a time. Ask for less" } }
+    out
+}
+
+priv fn one(p: Plan, o: actions.Output) -> str {
+    match o {
+        .Folders { list } => {
+            let more: u64 = if list.len() > FOLDERS { list.len() - FOLDERS } else { 0 }
+            also(actions.Output.Folders { list: [list[i].clone() for i in 0..list.len() - more] }.json(), if more > 0 { "\"more_folders\":$more" } else { "" })
+        }
+        .Messages { list, total } => {
+            let next: str = if list.len() == p.rows { "\"next\":${list[list.len() - 1].id}" } else { "" }
+            also(actions.Output.Messages { list: [trimmed(r) for r in list], total }.json(), next)
+        }
+        .Threads { list } => {
+            let next: str = if list.len() == p.rows { "\"next\":${list[list.len() - 1].newest.id}" } else { "" }
+            let rows: Vec<store.ThreadRow> = [store.ThreadRow { newest: trimmed(t.newest), count: t.count, unread: t.unread, here: [t.here[i] for i in 0..std.num.min(t.here.len(), FILES)] } for t in list]
+            also(actions.Output.Threads { list: rows }.json(), next)
+        }
+        .People { list } => actions.Output.People { list: [store.Person { name: short(x.name, HEADING), address: short(x.address, HEADING), wrote: x.wrote, got: x.got } for x in list] }.json(),
+        .Mail { mail: m } => {
+            let (text, next): (str, Option<u64>) = part(m.text, p.offset)
+            also(actions.Output.Mail { mail: mail(m, text) }.json(), going_on(next))
+        }
+        .Thread { list, total } => thread(list, total, p.offset),
+        .File { file, bytes } => attachment(file, bytes, p.offset),
+        .Drafts { list } => {
+            let more: u64 = if list.len() > MOST_ROWS.to_u64() { list.len() - MOST_ROWS.to_u64() } else { 0 }
+            let rows: Vec<store.Draft> = []
+            for i in 0..list.len() - more { rows.push(headed(list[i])) }
+            also(actions.Output.Drafts { list: rows }.json(), if more > 0 { "\"more_drafts\":$more" } else { "" })
+        }
+        .Draft { sheet } => {
+            // The text of the draft, and then what it quotes, are read as one.
+            let (body, next): (str, Option<u64>) = part("${sheet.draft.body}${sheet.quoted}", p.offset)
+            let own: u64 = if p.offset >= sheet.draft.body.len() { 0 } else { std.num.min(sheet.draft.body.len() - std.text.floor_char_boundary(sheet.draft.body, p.offset), body.len()) }
+            let d: store.Draft = headed(sheet.draft)
+            d.body = body[0..own].clone()
+            also(actions.Output.Draft { sheet: actions.Sheet { draft: d, from: sheet.from.clone(), quoted: body[own..].clone(), files: files(sheet.files) } }.json(), going_on(next))
+        }
+        .Status { list, notices, .. } => actions.Output.Status { list: list.clone(), notices: [notices[i].clone() for i in 0..std.num.min(notices.len(), FILES)], leaving: [], requests: [] }.json(),
+        _ => o.json(),
+    }
+}
+
+/// The people that a draft goes to are never cut without saying so, because somebody decides from this whether to send it.
+priv fn headed(d: store.Draft) -> store.Draft {
+    let out: store.Draft = d.clone()
+    let long: str = "(${d.to.len() + d.cc.len() + d.bcc.len()} bytes of recipients, too many to show)"
+    if d.to.len() + d.cc.len() + d.bcc.len() > MAX_TEXT {
+        out.to = long
+        out.cc = ""
+        out.bcc = ""
+    }
+    out.subject = short(d.subject, HEADING)
+    out
+}
+
+/// The texts of a thread are read as one long text, with one place after each, so that every message has a place of its own
+/// also when it has no text.
+priv fn thread(list: Vec<actions.Mail>, total: u64, offset: u64) -> str {
+    let some: Vec<actions.Mail> = []
+    let next: Option<u64> = .None
+    let (at, room): (u64, u64) = (0, MAX_TEXT)
+    for m in list {
+        let (start, end): (u64, u64) = (at, at + m.text.len() + 1)
+        at = end
+        if end <= offset || next is .Some(_) { continue }
+        if some.len() == MAILS || room == 0 {
+            next = .Some(std.num.max(start, offset))
+            continue
+        }
+        let from: u64 = std.text.floor_char_boundary(m.text, if offset > start { offset - start } else { 0 })
+        let to: u64 = if m.text.len() - from <= room { m.text.len() } else { std.text.floor_char_boundary(m.text, from + room) }
+        some.push(mail(m, m.text[from..to].clone()))
+        room -= to - from
+        if to < m.text.len() { next = .Some(start + to) }
+    }
+    also(actions.Output.Thread { list: some, total }.json(), going_on(next))
+}
+
+/// Only text is given. Anything else is no use to a model, and could be large.
+priv fn attachment(f: actions.File, bytes: Vec<u8>, offset: u64) -> str {
+    let plain: str = actions.Output.File { file: f.clone(), bytes: [] }.json()
+    let decoded: Option<str> = if bytes.view_of().any({ b => b == 0 }) { .None } else { try std.bytes.to_str(bytes) }
+    let .Some(raw) = decoded else { return also(plain, "\"text\":false") }
+    let (text, next): (str, Option<u64>) = part(core.clean_text(raw), offset)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("size", f.size)
+    if next is .Some(n) { w.field_u64("next", n) }
+    w.key("from_message")
+    w.begin_object()
+    w.field_str("name", f.name)
+    w.field_str("kind", f.kind)
+    w.field_str("text", text)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

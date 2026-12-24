@@ -1,0 +1,264 @@
+namespace daemon
+
+priv fn secret_number(n: u8) -> str { token_of([n; 32]) }
+
+/// Makes an agent, and gives it access to `accounts`.
+priv fn hire(mut c: Client, name: str, token: str, accounts: Vec<i64>, level: actions.Access, send: bool = false) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let _ = c.run(.AddAgent { agent: name.clone(), hash: std.enc.hex_32(token_hash(token)) })?
+    for a in accounts { let _ = c.run(.AllowAgent { agent: name.clone(), account: a, level, send })? }
+}
+
+priv fn as_agent(lines: std.sync.Mutex<Vec<Line>>, token: str) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let found: Option<Client> = greet(take(lines)?, .Some(token.clone()))?
+    let .Some(c) = move found else { fail .Failed { why: "nobody answers" } }
+    c
+}
+
+/// An account that is only here, with one message.
+priv fn local(mut c: Client, name: str, subject: str) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let mail: Vec<u8> = std.bytes.of_str("From: bo@example.test\r\nMessage-ID: <$subject@example.test>\r\nSubject: $subject\r\n\r\nHello.\r\n")
+    if c.run(.Import { account: name.clone(), address: "$name@example.test", files: [mail], seen: false })? is .Imported { account, .. } { account } else { 0 }
+}
+
+/// Whether the daemon closes this connection within a few seconds, without being asked anything.
+priv fn is_closed(mut c: Client) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < end {
+        if !c.is_there() { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "a token is read, and what is nearly one is not" {
+    let t: str = secret_number(7)
+    assert is_token(t) && t == "agent-${"07".repeat(32)}"
+    for bad in ["", "agent-", t[1..].clone(), "${t}0", t[0..t.len() - 1].clone(), t.replace("agent-0", "agent-A"), t.replace("agent-0", "agent-\""), t.replace("agent", "Agent")] { assert !is_token(bad) }
+    // Test vector of FIPS 180-4, because this is all that is kept.
+    assert std.enc.hex_32(token_hash("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "a greeting is the owner's only when it says nothing about who it is" {
+    assert read_greeting("{\"protocol\":2}") is .Owner
+    assert read_greeting("{\"protocol\":2,\"token\":\"x\"}") is .Agent { token } && token == "x"
+    for bad in [
+        "", "2", "{}", "{\"protocol\":1}", "{\"protocol\":3}", "{\"protocol\":\"2\"}", "{\"token\":\"x\"}", "{\"protocol\":2,\"token\":null}", "{\"protocol\":2,\"token\":1}", "{\"protocol\":2,\"token\":[\"x\"]}",
+        "{\"protocol\":2,\"Token\":\"x\"}", "{\"protocol\":2,\"owner\":true}", "{\"protocol\":2,\"token\":\"x\",\"token\":\"y\"}", "{\"protocol\":2,\"token\":\"x\",\"as\":\"owner\"}", "{\"protocol\":2,\"protocol\":2}",
+    ] { assert read_greeting(bad) is .Wrong }
+}
+
+test "a client with a token goes away when it is not taken for an agent" {
+    assert read_greeted("{\"protocol\":2}", false) is .Fine { agent } && agent == ""
+    assert read_greeted("{\"protocol\":2,\"agent\":\"helper\"}", true) is .Fine { agent } && agent == "helper"
+    // As a daemon would that does not know what a token is, and one that says something else than it was asked.
+    assert read_greeted("{\"protocol\":2}", true) is .Other
+    assert read_greeted("{\"protocol\":2,\"agent\":\"\"}", true) is .Other
+    assert read_greeted("{\"protocol\":2,\"agent\":\"helper\"}", false) is .Other
+    assert read_greeted("{\"protocol\":1,\"agent\":\"helper\"}", true) is .Other
+    assert read_greeted("{\"protocol\":2,\"error\":{\"kind\":\"stopped\",\"why\":\"x\",\"text\":\"x\"}}", true) is .Refused { why } && why is .Stopped(_)
+}
+
+test "a connection with a token is that agent, whatever it says afterwards" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
+                try {
+                    let (home, work): (i64, i64) = (local(mut c, "home", "one")?, local(mut c, "work", "two")?)
+                    let token: str = secret_number(1)
+                    hire(mut c, "helper", token, [home], .Sort)?
+                    let first: str = "{\"protocol\":2,\"token\":\"$token\"}"
+                    let owners: str = "\"do\":\"pause-agent\",\"with\":{\"on\":true}"
+                    let r: Vec<str> = raw_talk(take(lines)?, [
+                        first.clone(), "{\"protocol\":2}", "{\"id\":2,\"do\":\"list-accounts\",\"with\":{}}", "{\"id\":3,$owners}", "{\"id\":4,\"as\":\"owner\",$owners}",
+                        "{\"id\":5,\"token\":\"\",$owners}", "{\"id\":6,\"watch\":true}", "{\"id\":7,\"do\":\"list-folders\",\"with\":{\"account\":$work}}", "{\"id\":8,\"do\":\"list-folders\",\"with\":{\"account\":999}}",
+                        "{\"id\":9,\"do\":\"allow-agent\",\"with\":{\"agent\":\"helper\",\"account\":$work,\"level\":\"manage\",\"send\":true}}", "{\"id\":10,\"do\":\"list-accounts\",\"with\":{}}",
+                    ], 11)
+                    let same: bool = r[2].replace("\"id\":2", "\"id\":10") == r[10]
+                    let none: Vec<str> = raw_talk(take(lines)?, ["{\"protocol\":2,\"token\":\"${secret_number(2)}\"}", "{\"id\":1,\"do\":\"list-accounts\",\"with\":{}}"], 9)
+                    let null: Vec<str> = raw_talk(take(lines)?, ["{\"protocol\":2,\"token\":null}", "{\"id\":1,\"do\":\"list-accounts\",\"with\":{}}"], 9)
+                    r[0] == "{\"protocol\":2,\"agent\":\"helper\"}" && r[1].starts_with("{\"id\":0,\"error\"") && r[2].contains("\"home\"") && !r[2].contains("work")
+                        && r[3].contains("not-allowed") && r[4].contains("\"invalid\"") && r[5].contains("\"invalid\"") && r[6].contains("\"invalid\"")
+                        && r[7].replace("\"id\":7", "").replace("account $work", "") == r[8].replace("\"id\":8", "").replace("account 999", "") && r[9].contains("\"error\"") && same
+                        && none.len() == 2 && none[0].contains("no agent has this token") && none[1] == "closed" && !none[0].contains(secret_number(2)) && null == ["{\"protocol\":2}", "closed"]
+                }
+        })?
+    } }
+}
+
+test "an agent that is paused or removed loses its connections at once, and others do not" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
+                try {
+                    let home: i64 = local(mut c, "home", "one")?
+                    hire(mut c, "one", secret_number(1), [home], .Read)?
+                    hire(mut c, "two", secret_number(2), [home], .Read)?
+                    let one: Client = as_agent(lines, secret_number(1))?
+                    defer one.close()
+                    let two: Client = as_agent(lines, secret_number(2))?
+                    defer two.close()
+                    let r: Result<bool, actions.Refusal> = try {
+                        let both: bool = one.agent() == "one" && two.agent() == "two" && one.run(.ListAccounts)? is .Accounts(_) && two.run(.ListAccounts)? is .Accounts(_)
+                        let _ = c.run(.PauseAgent { agent: .Some("one"), on: true })?
+                        let cut: bool = is_closed(mut one) && two.run(.ListAccounts)? is .Accounts(_)
+                        // It cannot come back before the owner says so, and it is told why.
+                        let away: Result<Option<Client>, actions.Refusal> = try greet(take(lines)?, .Some(secret_number(1)))
+                        let refused: bool = match move away {
+                            .Err(e) => e is .Stopped { why } && why.contains("paused"),
+                            .Ok(.Some(x)) => {
+                                x.close()
+                                false
+                            }
+                            .Ok(.None) => false,
+                        }
+                        let _ = c.run(.PauseAgent { agent: .None, on: false })?
+                        let again: Client = as_agent(lines, secret_number(1))?
+                        defer again.close()
+                        let back: Result<actions.Output, actions.Refusal> = try again.run(.ListAccounts)
+                        let _ = c.run(.RemoveAgent { agent: "one" })?
+                        let gone: bool = is_closed(mut again)
+                        both && cut && refused && back is .Ok(_) && gone && two.run(.ListAccounts)? is .Accounts(_)
+                    }
+                    r?
+                }
+        })?
+    } }
+}
+
+test "an agent that changes too much is told why, and is then cut off" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, .Socket, 0, { mut c, _, _, lines =>
+                try {
+                    let files: Vec<Vec<u8>> = [std.bytes.of_str("From: bo@example.test\r\nMessage-ID: <n$n@example.test>\r\nSubject: $n\r\n\r\nHello.\r\n") for n in 0..store.MOST_CHANGES + 1]
+                    let home: i64 = if c.run(.Import { account: "home", address: "me@example.test", files, seen: false })? is .Imported { account, .. } { account } else { 0 }
+                    hire(mut c, "one", secret_number(1), [home], .Sort)?
+                    let one: Client = as_agent(lines, secret_number(1))?
+                    defer one.close()
+                    let other: Client = as_agent(lines, secret_number(1))?
+                    defer other.close()
+                    let all: Vec<i64> = []
+                    if c.run(.Search { query: "is:unread", before: .None, limit: 500 })? is .Messages { list, .. } { for r in list { all.push(r.id) } }
+                    let r: Result<actions.Output, actions.Refusal> = try one.run(.Mark { messages: all.clone(), seen: .Some(true), flagged: .None })
+                    let ends: bool = is_closed(mut one) && is_closed(mut other)
+                    let told: bool = if c.run(.Status { account: .None })? is .Status { notices, .. } { notices.view_of().any({ n => n.why.contains("one") }) } else { false }
+                    let untouched: bool = if c.run(.Search { query: "is:unread", before: .None, limit: 500 })? is .Messages { list, .. } { list.len() == all.len() } else { false }
+                    all.len().to_i64() == store.MOST_CHANGES + 1 && r is .Err(.Stopped(_)) && ends && told && untouched
+                }
+        })?
+    }
+}
+
+/// Says who it is, and gives what the daemon says to that. The connection stays open.
+priv fn hello(l: Line, token: str) -> str needs { std.sys.Net, std.sys.Random } {
+    let fd: std.os.Fd = std.os.from_raw(l.fd)
+    show_key(fd, l)
+    std.sys.Net.send(fd, "{\"protocol\":2,\"token\":\"$token\"}\n") ?? ()
+    let said: str = ""
+    while !said.ends_with("\n") {
+        let b: Vec<u8> = bytes_from(fd, 1)
+        if b.len() == 0 { break }
+        said.push(std.text.from_utf8_lossy(b))
+    }
+    let _ = std.os.into_raw(move fd)
+    said
+}
+
+test "a long line with mail is read from the owner, and never from an agent" {
+    let line: Vec<u8> = std.bytes.of_str("{\"id\":1,\"do\":\"import\",\"with\":{\"files\":[\"${"A".repeat(2_000_000)}\"]}}")
+    assert is_reasonable(line, false) && !is_reasonable(line, true) && is_reasonable(std.bytes.of_str("{}"), true)
+}
+
+test "one agent cannot take all the places, and sends no long lines" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
+                try {
+                    let home: i64 = local(mut c, "home", "one")?
+                    hire(mut c, "one", secret_number(1), [home], .Manage)?
+                    let first: str = "{\"protocol\":2,\"token\":\"${secret_number(1)}\"}"
+                    let long: Vec<str> = raw_talk(take(lines)?, [first, "{\"id\":1,\"do\":\"import\",\"with\":{\"account\":\"home\",\"address\":\"\",\"files\":[\"${"A".repeat(2_000_000)}\"],\"seen\":true}}"], 9)
+                    let some: Vec<Line> = []
+                    let all_there: bool = true
+                    for _ in 0..MOST_OF_ONE {
+                        let l: Line = take(lines)?
+                        if hello(l, secret_number(1)) != "{\"protocol\":2,\"agent\":\"one\"}\n" { all_there = false }
+                        some.push(l)
+                    }
+                    let last: Line = take(lines)?
+                    let full: bool = hello(last, secret_number(1)).contains("connections already")
+                    for l in some { cut(l.fd) }
+                    cut(last.fd)
+                    // It either hears that it was too much or is cut off while it still talks, and nothing was added.
+                    let short: bool = long.len() < 2 || long[1].contains("too") || long[1] == "closed"
+                    let one_mail: bool = if c.run(.Status { account: .None })? is .Status { list, .. } { list[0].messages == 1 } else { false }
+                    full && all_there && short && one_mail
+                }
+        }, 0, false, 12)?
+    } }
+}
+
+/// Sends the drafts one after the other as soon as it can, and gives how many were sent and how many times a limit said no.
+priv fn send_all(l: Line, drafts: Vec<(i64, i64)>, gate: std.sync.Atomic<u32>) -> (u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let found: Result<Option<Client>, actions.Refusal> = try greet(l, .Some(secret_number(1)))
+    let _ = gate.fetch_add(1, .AcqRel)
+    while gate.load(.Acquire) < 2 { std.sys.Clock.sleep(std.time.millis(1)) }
+    let c: Client = match move found {
+        .Ok(.Some(x)) => x,
+        .Ok(.None) => { return (0, 0) }
+        .Err(_) => { return (0, 0) }
+    }
+    let (sent, refused): (u64, u64) = (0, 0)
+    for (draft, version) in drafts {
+        let r: Result<actions.Output, actions.Refusal> = try c.run(.SendDraft { draft, version: .Some(version), tell: false })
+        if r is .Ok(_) { sent += 1 }
+        if r is .Err(.Limit { limit, .. }) && limit == "messages-in-an-hour" { refused += 1 }
+    }
+    c.close()
+    (sent, refused)
+}
+
+test "an agent that sends on two connections at the same time cannot pass a limit" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, w, b, lines =>
+                try {
+                    let _ = fake.make_place(b, "Drafts", "drafts")
+                    let _ = fake.make_place(b, "Sent", "sent")
+                    let a: i64 = add(mut c, w, "work", false)?
+                    let _ = until(mut c, a, { h => h.synced > 0 })?
+                    hire(mut c, "one", secret_number(1), [a], .Draft, true)?
+                    let one: Client = as_agent(lines, secret_number(1))?
+                    defer one.close()
+                    let (first, second): (Line, Line) = (take(lines)?, take(lines)?)
+                    let drafts: Vec<(i64, i64)> = []
+                    for n in 0..8 {
+                        let what: store.Edit = store.Edit { account: .Some(a), to: .Some("bo@example.test"), subject: .Some("mail $n") }
+                        if one.run(.WriteDraft { draft: .None, version: .None, what })? is .Saved { saved } { drafts.push((saved.draft, saved.version)) }
+                    }
+                    // Closed, until the owner opens the account too.
+                    let early: Result<actions.Output, actions.Refusal> = try one.run(.SendDraft { draft: drafts[0].0, version: .Some(drafts[0].1), tell: false })
+                    let _ = c.run(.SetAgentsSend { account: a, on: true })?
+                    let gate: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+                    let (x, y): ((u64, u64), (u64, u64)) = ((0, 0), (0, 0))
+                    scope {
+                        let t: std.tasks.Task<(u64, u64), std.tasks.NoError> = fork { send_all(first, [drafts[i] for i in 0..4], gate) }
+                        y = send_all(second, [drafts[i] for i in 4..8], gate)
+                        x = std.tasks.Task.join_ok(move t)
+                    }
+                    // The window hears who sends, and to whom.
+                    let shown: bool = if c.run(.Status { account: .None })? is .Status { leaving, .. } { leaving.len() == 5 && leaving[0].agent == "one" && leaving[0].to == ["bo@example.test"] } else { false }
+                    early is .Err(.Closed(_)) && x.0 + y.0 == 5 && x.1 + y.1 == 3 && shown
+                }
+        // The program closes before the ten seconds are over, and that sends none of them.
+        }, 0)?
+        let s: store.Store = store.Store.open("$dir/mail.db")?
+        defer s.close()
+        assert s.drafts()?.len() == 8 && s.posts_count(s.accounts()?[0].id)? == 0 && s.notices(99)?.len() == 5
+    } }
+}

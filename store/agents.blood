@@ -1,0 +1,415 @@
+namespace store
+
+// Who else than the owner can do something, with which account, and how much. The levels of access belong to the catalog of
+// actions, so here they are only words. See docs/adr/0008-agents.md.
+
+/// How much an agent may send from one account. Only the owner changes them.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Messages in an hour.
+    pub hour: i64 = 5
+    /// Messages in a day.
+    pub day: i64 = 20
+    /// Recipients of one message.
+    pub each: i64 = 5
+    /// New recipients in a day: those that the account has never written to.
+    pub fresh: i64 = 3
+}
+
+@derive(Copy, Eq, Show)
+pub enum Limit { Hour, Day, Each, Fresh }
+
+pub fn Limit.all() -> Vec<Limit> { [.Hour, .Day, .Each, .Fresh] }
+
+pub fn Limit.name(l: Limit) -> str {
+    match l { .Hour => "messages-in-an-hour", .Day => "messages-in-a-day", .Each => "recipients-in-a-message", .Fresh => "new-recipients-in-a-day" }
+}
+
+/// What an agent may do with one account. `send` counts only when the account is open for it too.
+@derive(Eq)
+pub struct Grant {
+    pub account: i64
+    pub level: str
+    pub send: bool
+    /// Whether the account is open for agents to send from.
+    pub open: bool
+    pub limits: Limits
+}
+
+@derive(Eq)
+pub struct Agent {
+    pub id: i64
+    pub name: str
+    pub paused: bool
+    /// Why it is paused, when it was not the owner who did it.
+    pub why: str
+    pub made: i64
+    pub grants: Vec<Grant>
+}
+
+/// The name of an agent in the log and beside what it did.
+pub fn actor_of(agent: str) -> str { "agent:$agent" }
+
+priv const LONGEST_NAME: u64 = 32
+priv const MOST_LIMIT: i64 = 10_000
+
+/// An agent that wants to change more messages than this in ten minutes is paused.
+pub const MOST_CHANGES: i64 = 200
+priv const CHANGES_IN: i64 = 600
+priv const HOUR: i64 = 3_600
+priv const DAY: i64 = 86_400
+
+/// How many requests of an agent can wait for the owner, for each account.
+pub const MOST_REQUESTS: i64 = 10
+
+/// Makes an agent that has access to nothing. `hash` is of its token, which is not known here.
+pub fn Store.add_agent(mut s: Store, name: str, hash: [u8; 32], now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    if !is_agent_name(name) { fail .Invalid { why: "the name of an agent is 1 to $LONGEST_NAME small letters, digits and hyphens, and begins with a letter" } }
+    if name == "all" || name == "owner" { fail .Invalid { why: "an agent cannot be called $name" } }
+    // Also one that is gone: the log says who did what by name.
+    if ints(mut s, "SELECT id FROM agents WHERE name = ?", [txt(name)])?.len() > 0 { fail .Invalid { why: "there is or was an agent called $name. A name is used only once, so that the log says who did what" } }
+    let _ = run(mut s, "INSERT INTO agents(name, hash, state, why, made, mark) VALUES(?, ?, 'open', '', ?, ?)", [txt(name), txt(std.enc.hex_32(hash)), num(now), num(last_undo(mut s)?)])?
+    s.db.last_insert_rowid()
+}
+
+priv fn is_agent_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > LONGEST_NAME { return false }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let letter: bool = c >= 'a' && c <= 'z'
+        if !letter && (i == 0 || !(c >= '0' && c <= '9' || c == '-')) { return false }
+    }
+    true
+}
+
+priv fn last_undo(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT id FROM undos ORDER BY id DESC LIMIT 1", [])?.get_cloned(0) ?? 0 }
+
+/// The agent whose token has this hash. Every one is compared, and each takes the same time.
+pub fn Store.agent_with(mut s: Store, hash: [u8; 32]) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, hash FROM agents WHERE state <> 'gone'", [])?
+    let given: str = std.enc.hex_32(hash)
+    let found: Option<i64> = .None
+    for i in 0..r.len() { if std.crypto.ct_eq(std.bytes.of_str(text(r, i, 1)), std.bytes.of_str(given)) { found = .Some(int(r, i, 0)) } }
+    found
+}
+
+/// The agents that were not removed, in the order they were made.
+pub fn Store.agents(mut s: Store) -> Vec<Agent> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Agent> = []
+    for id in ints(mut s, "SELECT id FROM agents WHERE state <> 'gone' ORDER BY id", [])? { if s.agent(id)? is .Some(a) { out.push(a.clone()) } }
+    out
+}
+
+/// An agent, if it was not removed. A private account is in none of its grants.
+pub fn Store.agent(mut s: Store, id: i64) -> Option<Agent> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT name, state, why, made FROM agents WHERE id = ? AND state <> 'gone'", [num(id)])?
+    if r.len() == 0 { return .None }
+    let g: bsqlite.RowSet = rows(mut s, "SELECT g.account, g.level, g.send, g.hour, g.day, g.people, g.fresh, a.agents_send FROM grants g JOIN accounts a ON a.id = g.account WHERE g.agent = ? AND a.private = 0 ORDER BY g.account", [num(id)])?
+    let grants: Vec<Grant> = [Grant { account: int(g, i, 0), level: text(g, i, 1), send: int(g, i, 2) != 0, open: int(g, i, 7) != 0, limits: Limits { hour: int(g, i, 3), day: int(g, i, 4), each: int(g, i, 5), fresh: int(g, i, 6) } } for i in 0..g.len()]
+    // Anything else than a word for open is paused.
+    .Some(Agent { id, name: text(r, 0, 0), paused: text(r, 0, 1) != "open", why: text(r, 0, 2), made: int(r, 0, 3), grants })
+}
+
+pub fn Store.agent_called(mut s: Store, name: str) -> Agent needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = ints(mut s, "SELECT id FROM agents WHERE name = ?", [txt(name)])?
+    if ids.len() > 0 && s.agent(ids[0])? is .Some(a) { return a.clone() }
+    fail .NotFound { what: "an agent called $name" }
+}
+
+/// Its token is worth nothing from now on, and its name is not free again.
+pub fn Store.remove_agent(mut s: Store, id: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let _ = run(mut s, "UPDATE agents SET state = 'gone', hash = '', why = '' WHERE id = ?", [num(id)])?
+        let _ = run(mut s, "DELETE FROM grants WHERE agent = ?", [num(id)])?
+        withdraw(mut s, "agent = ?", [num(id)])?
+        hold_back(mut s, "agent = ?", [num(id)], now)?
+    }
+    finish(mut s, r)?
+}
+
+priv const WAS_STOPPED: str = "the agent that sent it was stopped"
+
+/// What agents have in line and nobody has got is a draft again. The owner is told. The server is busy with some of it now, and that
+/// is marked. Letting the agent go on does not take the mark away.
+priv fn hold_back(mut s: Store, which: str, params: [bsqlite.OwnedVal], now: i64) needs { std.sys.Fs } fails { Error } {
+    for id in ints(mut s, "SELECT id FROM posts WHERE agent <> 0 AND draft <> 0 AND stage IN ('waiting', 'placed') AND $which", params)? { as_draft(mut s, id, WAS_STOPPED, now, "send-draft")? }
+    let _ = each(mut s, "UPDATE posts SET stopped = 1 WHERE id = ?", "SELECT id FROM posts WHERE agent <> 0 AND draft <> 0 AND $which", params)?
+}
+
+/// Makes a draft of what was marked, when it is certain that nobody got it. It is asked for between two steps with the server, so
+/// what is being put there is something that was cut off, and can be there.
+priv fn drop_stopped(mut s: Store, account: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    let list: Vec<i64> = ints(mut s, "SELECT id FROM posts WHERE account = ? AND stopped = 1 AND draft <> 0 AND stage IN ('waiting', 'placing', 'placed')", [num(account)])?
+    if list.len() == 0 { return }
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for id in list {
+            let _ = each(mut s, "UPDATE posts SET lost = 1 WHERE id = ?", "SELECT id FROM posts WHERE id = ? AND stage = 'placing'", [num(id)])?
+            as_draft(mut s, id, WAS_STOPPED, now, "send-draft")?
+        }
+    }
+    finish(mut s, r)?
+}
+
+/// With `why`, it was not the owner who did it, and the owner is told, at `account`.
+pub fn Store.pause_agent(mut s: Store, id: i64, now: i64, why: str = "", account: i64 = 0) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let _ = run(mut s, "UPDATE agents SET state = 'paused', why = ? WHERE id = ?", [txt(why), num(id)])?
+        if why.len() > 0 { notice(mut s, account, 0, 0, "${text(rows(mut s, "SELECT name FROM agents WHERE id = ?", [num(id)])?, 0, 0)} $why", now, AGENT_PAUSED)? }
+        hold_back(mut s, "agent = ?", [num(id)], now)?
+    }
+    finish(mut s, r)?
+}
+
+/// What a notice is about when an agent was stopped. Only the owner sees it.
+pub const AGENT_PAUSED: str = "agent-paused"
+
+/// It goes on, and what it changed before is not counted any more. The notice about it has been read.
+pub fn Store.resume_agent(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let _ = run(mut s, "UPDATE agents SET state = 'open', why = '', mark = ? WHERE id = ?", [num(last_undo(mut s)?), num(id)])?
+        let name: str = text(rows(mut s, "SELECT name FROM agents WHERE id = ?", [num(id)])?, 0, 0)
+        let told: bsqlite.RowSet = rows(mut s, "SELECT id, why FROM notices WHERE action = ?", [txt(AGENT_PAUSED)])?
+        for i in 0..told.len() { if text(told, i, 1).starts_with("$name ") { let _ = run(mut s, "DELETE FROM notices WHERE id = ?", [num(int(told, i, 0))])? } }
+    }
+    finish(mut s, r)?
+}
+
+/// Gives an agent access to an account. What it had there before is replaced, and its limits stay. Without `writes` it can have no
+/// drafts there, so what it asked for is over.
+pub fn Store.allow(mut s: Store, agent: i64, account: i64, level: str, send: bool, now: i64, writes: bool = true) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT private FROM accounts WHERE id = ?", [num(account)])?
+    if r.len() == 0 { fail .NotFound { what: "account $account" } }
+    if int(r, 0, 0) != 0 { fail .Invalid { why: "this account is private. Take the mark off before you let an agent in" } }
+    let l: Limits = Limits {}
+    begin(mut s)?
+    let done: Result<(), Error> = try {
+        let have: Vec<i64> = ints(mut s, "SELECT id FROM grants WHERE agent = ? AND account = ?", [num(agent), num(account)])?
+        let _ = if have.len() > 0 { run(mut s, "UPDATE grants SET level = ?, send = ? WHERE id = ?", [txt(level), flag(send), num(have[0])])? } else {
+            run(mut s, "INSERT INTO grants(agent, account, level, send, hour, day, people, fresh) VALUES(?, ?, ?, ?, ?, ?, ?, ?)", [num(agent), num(account), txt(level), flag(send), num(l.hour), num(l.day), num(l.each), num(l.fresh)])?
+        }
+        if !writes { withdraw(mut s, "agent = ? AND account = ?", [num(agent), num(account)])? }
+        if !send { hold_back(mut s, "agent = ? AND account = ?", [num(agent), num(account)], now)? }
+    }
+    finish(mut s, done)?
+}
+
+/// Takes it all away. What was sent is still counted, if it gets access again.
+pub fn Store.deny(mut s: Store, agent: i64, account: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let _ = each(mut s, "DELETE FROM grants WHERE id = ?", "SELECT id FROM grants WHERE agent = ? AND account = ?", [num(agent), num(account)])?
+        withdraw(mut s, "agent = ? AND account = ?", [num(agent), num(account)])?
+        hold_back(mut s, "agent = ? AND account = ?", [num(agent), num(account)], now)?
+    }
+    finish(mut s, r)?
+}
+
+/// What is left out stays as it is.
+pub fn Store.set_limits(mut s: Store, agent: i64, account: i64, hour: Option<i64>, day: Option<i64>, people: Option<i64>, fresh: Option<i64>) -> Limits needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, hour, day, people, fresh FROM grants WHERE agent = ? AND account = ?", [num(agent), num(account)])?
+    if r.len() == 0 { fail .Invalid { why: "the agent has no access to that account. Give it some first" } }
+    let l: Limits = Limits { hour: hour ?? int(r, 0, 1), day: day ?? int(r, 0, 2), each: people ?? int(r, 0, 3), fresh: fresh ?? int(r, 0, 4) }
+    for n in [l.hour, l.day, l.each, l.fresh] { if n < 0 || n > MOST_LIMIT { fail .Invalid { why: "a limit is from 0 to $MOST_LIMIT" } } }
+    let _ = run(mut s, "UPDATE grants SET hour = ?, day = ?, people = ?, fresh = ? WHERE id = ?", [num(l.hour), num(l.day), num(l.each), num(l.fresh), num(int(r, 0, 0))])?
+    l
+}
+
+/// Whether agents may send from an account. Each of them must be allowed to as well.
+pub fn Store.set_agents_send(mut s: Store, account: i64, on: bool, now: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT private FROM accounts WHERE id = ?", [num(account)])?
+    if r.len() == 0 { fail .NotFound { what: "account $account" } }
+    if on && int(r, 0, 0) != 0 { fail .Invalid { why: "this account is private. Take the mark off before you let an agent send from it" } }
+    begin(mut s)?
+    let done: Result<(), Error> = try {
+        let _ = run(mut s, "UPDATE accounts SET agents_send = ? WHERE id = ?", [flag(on), num(account)])?
+        if !on { hold_back(mut s, "account = ?", [num(account)], now)? }
+    }
+    finish(mut s, done)?
+}
+
+/// A private account is open to no agent. The mark takes away what was given, so taking it off gives nothing back.
+pub fn Store.set_private(mut s: Store, account: i64, on: bool, now: i64) needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT id FROM accounts WHERE id = ?", [num(account)])?.len() == 0 { fail .NotFound { what: "account $account" } }
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        if on {
+            forget_agents(mut s, account)?
+            hold_back(mut s, "account = ?", [num(account)], now)?
+        }
+        let _ = run(mut s, "UPDATE accounts SET private = ? WHERE id = ?", [flag(on), num(account)])?
+    }
+    finish(mut s, r)?
+}
+
+/// Takes away everything agents have in an account.
+priv fn forget_agents(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "DELETE FROM grants WHERE account = ?", [num(account)])?
+    let _ = run(mut s, "UPDATE accounts SET agents_send = 0 WHERE id = ?", [num(account)])?
+    withdraw(mut s, "account = ?", [num(account)])?
+}
+
+priv fn text_of_limit(l: Limit, most: i64) -> str {
+    match l {
+        .Hour => "this agent can send $most messages in an hour from this account",
+        .Day => "this agent can send $most messages in a day from this account",
+        .Each => "this agent can send a message to $most recipients from this account",
+        .Fresh => "this agent can write to $most new recipients in a day from this account",
+    }
+}
+
+/// Says no when an agent may not send this now, and counts it when it may. It is called inside the transaction that puts the
+/// message in line, so two at a time cannot both have the last place.
+priv fn count_agent_post(mut s: Store, agent: i64, account: i64, to: Vec<str>, now: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT g.hour, g.day, g.people, g.fresh FROM grants g JOIN agents a ON a.id = g.agent JOIN accounts c ON c.id = g.account WHERE g.agent = ? AND g.account = ? AND g.send = 1 AND a.state = 'open' AND c.agents_send = 1 AND c.private = 0", [num(agent), num(account)])?
+    if r.len() == 0 { fail .Invalid { why: "this account is not open for this agent to send from" } }
+    let l: Limits = Limits { hour: int(r, 0, 0), day: int(r, 0, 1), each: int(r, 0, 2), fresh: int(r, 0, 3) }
+    // One that is later than now was written before the clock was set back, and counts.
+    if sent_since(mut s, agent, account, now - HOUR)? >= l.hour { fail .Limit { which: .Hour, most: l.hour } }
+    if sent_since(mut s, agent, account, now - DAY)? >= l.day { fail .Limit { which: .Day, most: l.day } }
+    let people: Vec<str> = []
+    for a in to { if !people.contains(a.lower()) { people.push(a.lower()) } }
+    if people.len().to_i64() > l.each { fail .Limit { which: .Each, most: l.each } }
+    let own: str = text(rows(mut s, "SELECT address FROM accounts WHERE id = ?", [num(account)])?, 0, 0)
+    let counted: i64 = ints(mut s, "SELECT count(*) FROM agent_people WHERE agent = ? AND account = ? AND at > ?", [num(agent), num(account), num(now - DAY)])?[0]
+    for a in people {
+        if core.same_person(a, own) || ints(mut s, "SELECT id FROM people WHERE account = ? AND address = ? AND wrote > 0", [num(account), txt(a)])?.len() > 0 { continue }
+        if ints(mut s, "SELECT id FROM agent_people WHERE agent = ? AND account = ? AND address = ? AND at > ?", [num(agent), num(account), txt(a), num(now - DAY)])?.len() > 0 { continue }
+        counted += 1
+        if counted > l.fresh { fail .Limit { which: .Fresh, most: l.fresh } }
+        let _ = run(mut s, "INSERT INTO agent_people(agent, account, address, at) VALUES(?, ?, ?, ?)", [num(agent), num(account), txt(a), num(now)])?
+    }
+    for t in ["agent_posts", "agent_people"] { let _ = each(mut s, "DELETE FROM $t WHERE id = ?", "SELECT id FROM $t WHERE agent = ? AND account = ? AND at <= ?", [num(agent), num(account), num(now - 2 * DAY)])? }
+    let _ = run(mut s, "INSERT INTO agent_posts(agent, account, at) VALUES(?, ?, ?)", [num(agent), num(account), num(now)])?
+}
+
+priv fn sent_since(mut s: Store, agent: i64, account: i64, at: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT count(*) FROM agent_posts WHERE agent = ? AND account = ? AND at > ?", [num(agent), num(account), num(at)])?[0]
+}
+
+/// Says no when an agent has changed too much. It is called after the change, inside its transaction, which then comes to nothing.
+priv fn count_changes(mut s: Store, agent: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT name, mark FROM agents WHERE id = ?", [num(agent)])?
+    let n: i64 = 0
+    for u in ints(mut s, "SELECT id FROM undos WHERE at > ? AND id > ? AND actor = ?", [num(now - CHANGES_IN), num(int(r, 0, 1)), txt(actor_of(text(r, 0, 0)))])? {
+        n += ints(mut s, "SELECT count(*) FROM undo_items WHERE undo = ?", [num(u)])?[0]
+        if n > MOST_CHANGES { fail .TooMany }
+    }
+}
+
+/// A message on its way that an agent has sent, while it can be taken back.
+@derive(Eq)
+pub struct OnItsWay { pub agent: str, pub account: i64, pub draft: i64, pub undo: i64, pub due: i64, pub to: Vec<str> }
+
+pub fn Store.on_the_way(mut s: Store) -> Vec<OnItsWay> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT a.name, p.account, p.draft, p.undo, p.due, p.recipients FROM posts p JOIN agents a ON a.id = p.agent WHERE p.draft <> 0 AND p.stage = 'waiting' ORDER BY p.id", [])?
+    [OnItsWay { agent: text(r, i, 0), account: int(r, i, 1), draft: int(r, i, 2), undo: int(r, i, 3), due: int(r, i, 4), to: [x.clone() for x in text(r, i, 5).split("\n")] } for i in 0..r.len()]
+}
+
+/// How far a request to send is.
+@derive(Copy, Eq, Show)
+pub enum Asking {
+    Waiting
+    Sent
+    Refused
+    /// The draft is not the same any more, or gone, or the agent has lost its access.
+    Over
+}
+
+pub fn Asking.all() -> Vec<Asking> { [.Waiting, .Sent, .Refused, .Over] }
+pub fn Asking.name(a: Asking) -> str { match a { .Waiting => "waiting", .Sent => "sent", .Refused => "refused", .Over => "over" } }
+
+/// An agent asks the owner to send one version of a draft. `seal` is a hash of the message as it would be sent.
+@derive(Eq)
+pub struct Request { pub id: i64, pub agent: str, pub account: i64, pub draft: i64, pub version: i64, pub seal: str, pub at: i64, pub state: Asking }
+
+/// A new one takes the place of an earlier one of the same agent about the same draft. A number is never used again, because the owner can be about
+/// to answer the earlier one.
+pub fn Store.request(mut s: Store, agent: i64, account: i64, draft: i64, version: i64, seal: str, now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<i64, Error> = try {
+        withdraw(mut s, "agent = ? AND draft = ?", [num(agent), num(draft)])?
+        for old in requests_in(mut s, "$REQUESTS WHERE r.state = 'waiting' AND r.agent = ? AND r.account = ?", [num(agent), num(account)])? { if old.state is .Over { withdraw(mut s, "id = ?", [num(old.id)])? } }
+        if ints(mut s, "SELECT count(*) FROM requests WHERE agent = ? AND account = ? AND state = 'waiting'", [num(agent), num(account)])?[0] >= MOST_REQUESTS {
+            fail .Invalid { why: "$MOST_REQUESTS messages wait for the owner already" }
+        }
+        let _ = run(mut s, "INSERT INTO requests(agent, account, draft, version, seal, at, state) VALUES(?, ?, ?, ?, ?, ?, 'waiting')", [num(agent), num(account), num(draft), num(version), txt(seal), num(now)])?
+        let id: i64 = s.db.last_insert_rowid()
+        // The newest stays, so its number is not given to another one.
+        let _ = each(mut s, "DELETE FROM requests WHERE id = ?", "SELECT id FROM requests WHERE state <> 'waiting' AND at < ? AND id < ?", [num(now - KEPT), num(id)])?
+        id
+    }
+    finish(mut s, r)?
+}
+
+priv const REQUESTS: str = "SELECT r.id, a.name, r.account, r.draft, r.version, r.seal, r.at, r.state FROM requests r JOIN agents a ON a.id = r.agent"
+
+priv fn requests_in(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Request> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, sql, params)?
+    let out: Vec<Request> = []
+    for i in 0..r.len() {
+        let one: Request = Request { id: int(r, i, 0), agent: text(r, i, 1), account: int(r, i, 2), draft: int(r, i, 3), version: int(r, i, 4), seal: text(r, i, 5), at: int(r, i, 6), state: .Over }
+        for a in Asking.all() { if a.name() == text(r, i, 7) { one.state = a } }
+        if one.state is .Waiting && ints(mut s, "SELECT id FROM drafts WHERE id = ? AND gone = 0 AND version = ? AND account = ?", [num(one.draft), num(one.version), num(one.account)])?.len() == 0 { one.state = .Over }
+        out.push(one)
+    }
+    out
+}
+
+/// Those that wait for the owner, the oldest first.
+pub fn Store.requests(mut s: Store) -> Vec<Request> needs { std.sys.Fs } fails { Error } {
+    [r.clone() for r in requests_in(mut s, "$REQUESTS WHERE r.state = 'waiting' ORDER BY r.id", [])? if r.state is .Waiting]
+}
+
+/// The newest that an agent has made, with how they went.
+pub fn Store.requests_of(mut s: Store, agent: i64) -> Vec<Request> needs { std.sys.Fs } fails { Error } { requests_in(mut s, "$REQUESTS WHERE r.agent = ? ORDER BY r.id DESC LIMIT 50", [num(agent)])? }
+
+/// One that still waits.
+pub fn Store.request_waiting(mut s: Store, id: i64) -> Request needs { std.sys.Fs } fails { Error } {
+    for r in requests_in(mut s, "$REQUESTS WHERE r.id = ?", [num(id)])? { if r.state is .Waiting { return r.clone() } }
+    fail .NotFound { what: "request $id" }
+}
+
+pub fn Store.answer_request(mut s: Store, request: i64, sent: bool) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE requests SET state = ? WHERE id = ?", [txt(if sent { Asking.Sent.name() } else { Asking.Refused.name() }), num(request)])?
+}
+
+/// It is not about what it was about when it was made.
+pub fn Store.request_over(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } { withdraw(mut s, "id = ?", [num(id)])? }
+
+/// Which account a request is about, also one that is answered.
+pub fn Store.request_account(mut s: Store, id: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT account FROM requests WHERE id = ?", [num(id)])?.get_cloned(0) }
+
+priv fn withdraw(mut s: Store, which: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    let _ = each(mut s, "UPDATE requests SET state = 'over' WHERE id = ?", "SELECT id FROM requests WHERE state = 'waiting' AND $which", params)?
+}
+
+/// Whether something that was done can be put back.
+@derive(Copy, Eq, Show)
+pub enum Fate { Stands, Undone, Gone }
+
+pub fn Fate.all() -> Vec<Fate> { [.Stands, .Undone, .Gone] }
+pub fn Fate.name(f: Fate) -> str { match f { .Stands => "stands", .Undone => "undone", .Gone => "gone" } }
+
+/// One change that somebody made. `messages` is how many, and 0 for a draft.
+@derive(Eq)
+pub struct Deed { pub undo: i64, pub at: i64, pub action: str, pub accounts: Vec<i64>, pub messages: i64, pub draft: Option<i64>, pub fate: Fate }
+
+/// Everything that somebody has changed since `at`, the newest first.
+pub fn Store.deeds(mut s: Store, actor: str, at: i64) -> Vec<Deed> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, at, action, done FROM undos WHERE at >= ? AND actor = ? ORDER BY id DESC", [num(at), txt(actor)])?
+    let out: Vec<Deed> = []
+    for i in 0..r.len() {
+        let undo: i64 = int(r, i, 0)
+        let accounts: Vec<i64> = ints(mut s, "SELECT DISTINCT account FROM changes WHERE undo = ?", [num(undo)])?
+        if accounts.len() == 0 { accounts = draft_accounts(mut s, undo)? }
+        let draft: Option<i64> = s.draft_changed(undo)?
+        let messages: i64 = ints(mut s, "SELECT count(*) FROM undo_items WHERE undo = ?", [num(undo)])?[0]
+        let fate: Fate = if int(r, i, 3) == 0 { .Stands } else if draft is .None && messages == 0 { .Gone } else { .Undone }
+        out.push(Deed { undo, at: int(r, i, 1), action: text(r, i, 2), accounts, messages, draft, fate })
+    }
+    out
+}
