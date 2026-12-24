@@ -1,0 +1,382 @@
+namespace live
+
+// `mail`: writes messages with `compose`, sends them with `smtp` and reads them with `imap`, against a real server.
+// Run by scripts/imap-test.sh.
+
+/// A connection to the server's IMAP, and what it has told that nobody has looked at.
+struct Reader { line: Line, s: imap.Session, told: Vec<imap.Event> }
+
+struct Sender { line: Line, s: smtp.Session }
+
+priv fn asked<T: std.Clone>(r: Result<T, imap.Refusal>) -> T fails { Failed } {
+    match r {
+        .Ok(n) => n.clone(),
+        .Err(e) => fail no("not asked for: ${e.text()}"),
+    }
+}
+
+priv fn given(r: Result<(), smtp.Refusal>) fails { Failed } { if r is .Err(e) { fail no("not begun: ${e.text()}") } }
+
+priv fn Reader.push(mut r: Reader) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let out: Vec<u8> = r.s.take_out()
+    if out.len() > 0 { r.line.write(out)? }
+}
+
+/// Reads until something happens.
+priv fn Reader.event(mut r: Reader) -> imap.Event needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    loop {
+        r.push()?
+        let e: Option<imap.Event> = r.s.next()
+        if move e is .Some(x) {
+            if x is .Broken { fault } { fail no("imap: ${fault.text()}") }
+            return x
+        }
+        // What was said may have made it say something back.
+        r.push()?
+        let b: std.bytes.Bytes = r.line.read()?
+        if b.len() == 0 { fail no("imap: the server closed the connection") }
+        r.s.feed(b)
+    }
+}
+
+/// Reads until the command with this number has its answer. The rest is put in `told`.
+priv fn Reader.done(mut r: Reader, n: u64) -> imap.Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    loop {
+        let e: imap.Event = r.event()?
+        if e is .Answer { command, kind, outcome } && command == n {
+            return match outcome {
+                .Done { got } => got.clone(),
+                .Refused { text, .. } => fail no("$kind was refused: $text"),
+                .Lost { .. } => fail no("$kind was lost"),
+            }
+        }
+        r.told.push(e)
+    }
+}
+
+priv fn Reader.open(port: u64, der: [u8], user: str, password: str) -> Reader needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let r: Reader = Reader { line: Line.open(port)?.encrypt(der)?, s: imap.Session.new(), told: [] }
+    let ok: Result<(), Failed> = try {
+        while !(r.event()? is .Ready { .. }) {}
+        let _ = r.done(asked(try r.s.sign_in(.Password { user: "$user@example.test", password: password.clone() }))?)?
+        if r.s.can(.Enable) { let _ = r.done(asked(try r.s.enable())?)? }
+    }
+    if ok is .Err(e) {
+        r.close()
+        fail e.clone()
+    }
+    r
+}
+
+priv fn Reader.close(move r: Reader) needs { std.sys.Net, std.sys.Poll } {
+    let Reader { line, .. } = move r
+    line.close()
+}
+
+priv fn Reader.folder(mut r: Reader, folder: imap.Name, known: Option<imap.Known>) -> imap.Opened needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let got: imap.Got = r.done(asked(try r.s.open(folder, known, false))?)?
+    got.opened ?? fail no("a folder was opened without a word about it")
+}
+
+/// The UID of the message with this id in the open folder. This server searches in some headers and not in
+/// Message-ID, so when it finds nothing, the envelopes are read.
+priv fn Reader.find(mut r: Reader, id: str) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let got: imap.Got = r.done(asked(try r.s.search(.MessageId { id: id.clone() }))?)?
+    if got.found.len() > 0 { return .Some(got.found[0].from) }
+    r.told = []
+    let _ = r.done(asked(try r.s.fetch([imap.Range { from: 1, to: imap.MAX_UID }], [.Envelope], .None))?)?
+    for e in r.told { if e is .Mail { mail } && mail.envelope is .Some(v) && v.message_id == id { return mail.uid } }
+    .None
+}
+
+priv fn one(uid: u64) -> Vec<imap.Range> { [imap.Range { from: uid, to: uid }] }
+
+/// Everything told about one message.
+priv fn Reader.get(mut r: Reader, uid: u64, items: Vec<imap.Item>) -> imap.Mail needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    r.told = []
+    let _ = r.done(asked(try r.s.fetch(one(uid), items, .None))?)?
+    for e in r.told { if e is .Mail { mail } && mail.uid == .Some(uid) { return mail.clone() } }
+    fail no("message $uid was not given")
+}
+
+priv fn piece_of(m: imap.Mail, i: u64) -> Vec<u8> { if i < m.pieces.len() { m.pieces[i].data.clone() ?? [] } else { [] } }
+
+/// Waits for a message in the inbox, or where the server puts what it takes for junk.
+priv fn Reader.arrives(mut r: Reader, folders: Vec<imap.Folder>, id: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let end: u64 = std.sys.Clock.now() + 30_000_000_000
+    while std.sys.Clock.now() < end {
+        for f in folders {
+            if !(f.role is .Some(.Inbox | .Junk)) { continue }
+            let _ = r.folder(f.name, .None)?
+            if r.find(id)? is .Some(uid) { return uid }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    // Whether it is not there, or cannot be found, are two different faults.
+    let there: str = ""
+    for f in folders {
+        if !f.can_open { continue }
+        let o: imap.Opened = r.folder(f.name, .None)?
+        there.push(" ${f.name.text}: ${o.messages}")
+    }
+    fail no("the message $id did not arrive. Messages in the folders:$there")
+}
+
+priv fn Reader.folders(mut r: Reader) -> Vec<imap.Folder> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    r.told = []
+    let _ = r.done(asked(try r.s.list())?)?
+    let out: Vec<imap.Folder> = []
+    for e in r.told { if e is .Folder { folder } { out.push(folder.clone()) } }
+    out
+}
+
+priv fn Sender.event(mut p: Sender) -> smtp.Event needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    loop {
+        // Every piece is sent before the next is asked for.
+        loop {
+            let out: Vec<u8> = p.s.take_out()
+            if out.len() == 0 { break }
+            p.line.write(out)?
+        }
+        let e: Option<smtp.Event> = p.s.next()
+        if move e is .Some(x) {
+            if x is .Broken { fault, said } { fail no("smtp: ${fault.text()}${if said is .Some(r) { " (${r.code} ${r.text})" } else { "" }}") }
+            return x
+        }
+        if p.s.is_over() { fail no("smtp: it is over") }
+        let out: Vec<u8> = p.s.take_out()
+        if out.len() > 0 {
+            p.line.write(out)?
+            continue
+        }
+        let b: std.bytes.Bytes = p.line.read()?
+        if b.len() == 0 { fail no("smtp: the server closed the connection") }
+        p.s.feed(b)
+    }
+}
+
+/// Signs in, sends one message and leaves. Gives who was refused.
+priv fn post(port: u64, der: [u8], user: str, password: str, to: Vec<str>, raw: Vec<u8>) -> Vec<smtp.Refused> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let s: Result<smtp.Session, smtp.Refusal> = try smtp.Session.new("[127.0.0.1]", .Encrypted)
+    let .Ok(session) = move s else { fail no("no session") }
+    let p: Sender = Sender { line: Line.open(port)?.encrypt(der)?, s: session }
+    let r: Result<Vec<smtp.Refused>, Failed> = try {
+        while !(p.event()? is .Ready) {}
+        given(try p.s.sign_in(.Password { user: "$user@example.test", password: password.clone() }))?
+        if !(p.event()? is .SignedIn) { fail no("smtp: not signed in") }
+        given(try p.s.send(smtp.Mail { from: "$user@example.test", to: to.clone(), data: raw.clone() }))?
+        let e: smtp.Event = p.event()?
+        let .Message { fate, refused } = e else { fail no("smtp: no answer for the message") }
+        match fate {
+            .Sent { .. } => {}
+            .Unknown => fail no("smtp: nobody knows whether it was sent"),
+            .NotSent { why } => fail no("smtp: not sent${if why is .Server { reply } { ": ${reply.code} ${reply.text}" } else { "" }}"),
+        }
+        given(try p.s.quit())?
+        if !(p.event()? is .Closed) { fail no("smtp: no goodbye") }
+        refused.clone()
+    }
+    let Sender { line, .. } = move p
+    line.close()
+    r?
+}
+
+/// Begins in the open, and encrypts before anything is said.
+priv fn begin_open(port: u64, der: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let s: Result<smtp.Session, smtp.Refusal> = try smtp.Session.new("[127.0.0.1]", .StartTls)
+    let .Ok(session) = move s else { fail no("no session") }
+    let p: Sender = Sender { line: Line.open(port)?, s: session }
+    let first: Result<(), Failed> = try { if !(p.event()? is .Encrypt) { fail no("smtp: it does not encrypt") } }
+    let Sender { line, s: open } = move p
+    if first is .Err(e) {
+        line.close()
+        fail e.clone()
+    }
+    let q: Sender = Sender { line: line.encrypt(der)?, s: open }
+    let rest: Result<(), Failed> = try {
+        given(try q.s.encrypted())?
+        if !(q.event()? is .Ready) { fail no("smtp: not ready after encryption") }
+        given(try q.s.quit())?
+        if !(q.event()? is .Closed) { fail no("smtp: no goodbye") }
+    }
+    let Sender { line: last, .. } = move q
+    last.close()
+    rest?
+}
+
+priv fn check(good: bool, what: str) needs { std.sys.Stdio } fails { Failed } {
+    if !good { fail no("not so: $what") }
+    say("ok: $what")?
+}
+
+/// Whatever the server put in front, the message itself is byte for byte the one that was sent.
+priv fn ends_with(all: [u8], end: [u8]) -> bool { all.len() >= end.len() && all[all.len() - end.len()..] == end }
+
+priv fn letter(now: i64) -> compose.Mail {
+    let shown: compose.File = compose.File { name: "bær.png", kind: "image/png", data: [137, 80, 78, 71, 0, 255, 13, 10], cid: "berry@example.test" }
+    let all: Vec<u8> = []
+    for i in 0..100_000 { all.push((i * 7 % 256).to_u8()) }
+    compose.Mail {
+        from: core.Address { name: "Alice Ærlig", addr: "alice@example.test" },
+        to: [core.Address { name: "Bob, \"den gode\"", addr: "bob@example.test" }],
+        cc: [],
+        subject: "Blåbærgrød 🫐 til jul, og et emne der er så langt at det må deles over flere linjer",
+        text: "Hej **Bob**\n\n.\n..to prikker\nFrom me\n> et citat\n\n- *æ*\n- [ø](https://example.org/å)\n\n![bær](cid:berry@example.test)\n${"ord ".repeat(400)}\n",
+        id: "first-$now@example.test",
+        answers: .None,
+        references: [],
+        date: now,
+        zone: 60,
+        files: [shown, compose.File { name: "rødgrød med fløde 🍓.pdf", kind: "application/pdf", data: all }],
+        reply_to: [core.Address { name: "", addr: "alice@example.test" }],
+        html: true,
+    }
+}
+
+priv fn bytes_of(m: compose.Mail) -> Vec<u8> fails { Failed } {
+    let r: Result<Vec<u8>, compose.Error> = try m.bytes()
+    match move r { .Ok(raw) => raw, .Err(e) => fail no("not written: ${e.text()}") }
+}
+
+priv fn parsed(raw: [u8]) -> core.Message fails { Failed } { (try core.parse(raw)).ok() ?? fail no("too large to read") }
+
+/// The parts that hold something, as `core` finds them and as the server tells them.
+priv fn leaves(m: core.Message) -> Vec<str> { ["${p.kind} ${p.filename} ${p.to - p.from}" for p in m.parts if !p.kind.starts_with("multipart/")] }
+
+fn mail(passwords: str, cert: str, imap_port: u64, smtp_port: u64, open_port: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let text: str = (try std.sys.Fs.read_text(passwords)).ok() ?? fail no("no passwords")
+    let der: Vec<u8> = (try std.sys.Fs.read(cert)).ok() ?? fail no("no certificate")
+    let secret: Map<str, str> = Map.new()
+    for l in text.lines() {
+        let at: u64 = l.find("=") ?? continue
+        let _ = secret.insert(l[0..at].clone(), l[at + 1..].clone())
+    }
+    let alices: str = secret.get_cloned("alice") ?? fail no("no password for alice")
+    let bobs: str = secret.get_cloned("bob") ?? fail no("no password for bob")
+
+    begin_open(open_port, der)?
+    check(true, "a connection that begins in the open is encrypted before anything is said")?
+    let bob: Reader = Reader.open(imap_port, der, "bob", bobs)?
+    let r: Result<(), Failed> = try {
+        let alice: Reader = Reader.open(imap_port, der, "alice", alices)?
+        let done: Result<(), Failed> = try there_and_back(mut alice, mut bob, der, alices, bobs, smtp_port)
+        alice.close()
+        done?
+    }
+    bob.close()
+    r?
+}
+
+priv fn there_and_back(mut alice: Reader, mut bob: Reader, der: [u8], alices: str, bobs: str, smtp_port: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Failed } {
+    let lacks: Vec<str> = [a.word() for a in bob.s.missing()]
+    say("the server lacks: ${if lacks.len() == 0 { "nothing" } else { std.text.join(lacks, " ") }}")?
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+    let m: compose.Mail = letter(now)
+    let raw: Vec<u8> = bytes_of(m)?
+
+    // There.
+    let refused: Vec<smtp.Refused> = post(smtp_port, der, "alice", alices, ["bob@example.test", "nobody@example.test"], raw)?
+    check(refused.len() == 1 && refused[0].to == "nobody@example.test", "it is sent to the one who exists, and the other is named")?
+    let folders: Vec<imap.Folder> = bob.folders()?
+    let uid: u64 = bob.arrives(folders, m.id)?
+    let got: imap.Mail = bob.get(uid, [.Flags, .Date, .Size, .Envelope, .Structure, .Whole, .Slice { from: 10, most: 50 }, .Headers])?
+    let whole: Vec<u8> = piece_of(got, 0)
+    check(ends_with(whole, raw), "every byte arrives as it was written")?
+    check(got.size == .Some(whole.len()) && piece_of(got, 1) == whole.slice(10, 60), "the size and a slice of it are right")?
+    let back: core.Message = parsed(whole)?
+    let sent: core.Message = parsed(raw)?
+    check(back.subject == m.subject && back.from[0].name == m.from.name && back.to[0].name == m.to[0].name, "the letters in the headers are the same")?
+    check(got.envelope is .Some(e) && e.subject == m.subject && e.message_id == m.id && e.from[0].addr == "alice@example.test" && e.reply_to[0].addr == "alice@example.test", "the envelope says the same")?
+    let told: Vec<str> = if got.structure is .Some(s) { ["${p.kind} ${p.filename} ${p.size}" for p in s.parts] } else { [] }
+    if told != leaves(sent) { say("told: ${std.text.join(told, "; ")}\nread: ${std.text.join(leaves(sent), "; ")}")? }
+    check(told == leaves(sent), "the structure names the same parts, files and sizes")?
+    let files: Vec<core.Attachment> = back.attachments(whole)
+    let last: core.Attachment = files[files.len() - 1].clone()
+    check(last.name == m.files[1].name && back.parts[last.part].bytes(whole) == m.files[1].data, "the file has its name and its bytes")?
+    if got.structure is .Some(s) {
+        let p: imap.Part = s.parts[s.parts.len() - 1].clone()
+        let alone: imap.Mail = bob.get(uid, [.Section { name: p.section }])?
+        check(ends_with(raw.slice(0, sent.parts[last_leaf(sent)].to), piece_of(alone, 0)), "one part alone is the same bytes")?
+    }
+
+    // And back, while the other side listens.
+    let _ = alice.folder(asked(try alice.s.name("INBOX"))?, .None)?
+    let waiting: u64 = asked(try alice.s.idle())?
+    while !(alice.event()? is .Idling) {}
+    let a: compose.Answer = compose.reply(back, whole, .All, ["bob@example.test"])
+    let out: compose.Mail = letter(now)
+    out.from = core.Address { name: "Bob", addr: "bob@example.test" }
+    out.to = a.to.clone()
+    out.cc = a.cc.clone()
+    out.subject = a.subject.clone()
+    out.text = "Tak!\n\n${a.text}"
+    out.id = "second-$now@example.test"
+    out.answers = a.answers.clone()
+    out.references = a.references.clone()
+    out.files = []
+    out.reply_to = []
+    check(a.to.len() == 1 && a.to[0].addr == "alice@example.test" && a.cc.len() == 0, "the answer goes to the one who wrote")?
+    let _ = post(smtp_port, der, "bob", bobs, [t.addr.clone() for t in out.to], bytes_of(out)?)?
+    while !(alice.event()? is .Count { .. }) {}
+    asked(try alice.s.stop_idle())?
+    let _ = alice.done(waiting)?
+    check(true, "news comes by itself while it listens")?
+    let theirs: Vec<imap.Folder> = alice.folders()?
+    let answer: u64 = alice.arrives(theirs, out.id)?
+    let answer_raw: Vec<u8> = piece_of(alice.get(answer, [.Whole])?, 0)
+    let read: core.Message = parsed(answer_raw)?
+    check(read.subject == "Re: ${m.subject}" && read.in_reply_to == [m.id.clone()] && read.references == [m.id.clone()], "the answer is in the same thread")?
+
+    keep(mut alice, theirs, raw)?
+    for r in [0u64, 1] {
+        let bye: u64 = asked(if r == 0 { try alice.s.logout() } else { try bob.s.logout() })?
+        let _ = if r == 0 { alice.done(bye)? } else { bob.done(bye)? }
+    }
+    check(alice.s.phase() is .Over && bob.s.phase() is .Over, "both say goodbye")?
+}
+
+priv fn last_leaf(m: core.Message) -> u64 { m.parts.len() - 1 }
+
+priv fn place(folders: Vec<imap.Folder>, role: imap.Role) -> Option<imap.Name> {
+    for f in folders { if f.role == .Some(role) { return .Some(f.name.clone()) } }
+    .None
+}
+
+/// A folder with drafts, where messages are added, marked, copied, moved and removed, and what is told about it after.
+priv fn keep(mut r: Reader, folders: Vec<imap.Folder>, raw: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let drafts: imap.Name = place(folders, .Drafts) ?? fail no("no folder for drafts")
+    let trash: imap.Name = place(folders, .Trash) ?? fail no("no folder for what is thrown away")
+    let date: core.When = core.When { seconds: 1_798_113_909, zone: 60 }
+    let uids: Vec<u64> = []
+    for _ in 0..3 {
+        let got: imap.Got = r.done(asked(try r.s.append(drafts, ["\\Draft"], .Some(date), raw))?)?
+        let (_, uid): (u64, u64) = got.added ?? fail no("it does not say where the message is")
+        uids.push(uid)
+    }
+    let first: imap.Opened = r.folder(drafts, .None)?
+    let same: imap.Mail = r.get(uids[0], [.Whole, .Flags, .Date])?
+    check(piece_of(same, 0) == raw && same.date is .Some(d) && d.seconds == date.seconds && same.flags is .Some(f) && f.contains("\\Draft"), "a message that is added keeps its bytes, its date and its flags")?
+
+    let known: imap.Known = imap.Known { validity: first.validity ?? 0, modseq: first.modseq ?? 0 }
+    let _ = r.done(asked(try r.s.mark(one(uids[0]), ["\\Flagged", "important"], true, .None))?)?
+    let copied: imap.Got = r.done(asked(try r.s.copy_to(one(uids[0]), trash))?)?
+    check(copied.copied is .Some(c) && c.from == one(uids[0]) && imap.count(c.to) == 1, "a copy says which UID it has")?
+    check(r.s.move_way() == .Move, "it can move")?
+    let moved: imap.Got = r.done(asked(try r.s.move_to(one(uids[1]), trash))?)?
+    check(moved.copied is .Some(c) && c.from == one(uids[1]), "a message that is moved says which UID it got")?
+    let _ = r.done(asked(try r.s.mark(one(uids[2]), ["\\Deleted"], true, .None))?)?
+    let _ = r.done(asked(try r.s.expunge(one(uids[2])))?)?
+    // Somebody who knew the messages from before has a mod-sequence that is too old.
+    let late: imap.Got = r.done(asked(try r.s.mark(one(uids[0]), ["\\Seen"], true, .Some(known.modseq)))?)?
+    check(late.skipped == one(uids[0]), "a change is not made on top of somebody else's")?
+
+    r.told = []
+    let again: imap.Opened = r.folder(drafts, .Some(known))?
+    let (gone, marked): (Vec<imap.Range>, bool) = ([], false)
+    for e in r.told {
+        if e is .Vanished { earlier, uids: list } && earlier { for x in list { gone.push(x) } }
+        if e is .Mail { mail } && mail.uid == .Some(uids[0]) && mail.flags is .Some(f) && f.contains("\\Flagged") { marked = true }
+    }
+    let both: bool = gone.view_of().any({ g => g.from <= uids[1] && uids[1] <= g.to }) && gone.view_of().any({ g => g.from <= uids[2] && uids[2] <= g.to })
+    check(again.caught_up && marked && both && again.messages == 1, "when the folder is opened again it tells what has changed and what is gone")?
+}

@@ -8,6 +8,8 @@ pub struct File {
     /// A media type, "application/pdf".
     pub kind: str
     pub data: Vec<u8>
+    /// For a picture that the text shows with "![what it is](cid:...)": what stands after "cid:".
+    pub cid: str = ""
 }
 
 /// A message to send. Hidden recipients are not here, so they cannot end up in it.
@@ -29,6 +31,10 @@ pub struct Mail {
     /// Minutes east of UTC.
     pub zone: i64
     pub files: Vec<File>
+    /// Where answers go, when that is not to `from`.
+    pub reply_to: Vec<core.Address> = []
+    /// Also as HTML, made of the same text. See `html_of` for the marks it knows.
+    pub html: bool = false
 }
 
 @derive(Eq, Show)
@@ -52,7 +58,7 @@ pub fn Mail.bytes(m: Mail) -> Vec<u8> fails { Error } { build(m, MAX_MAIL)? }
 
 priv fn build(m: Mail, most: u64) -> Vec<u8> fails { Error } {
     if !good_id(m.id) { fail .BadId }
-    if m.to.len() + m.cc.len() > MAX_RECIPIENTS || m.files.len() > MAX_FILES { fail .TooLarge }
+    if m.to.len() + m.cc.len() + m.reply_to.len() > MAX_RECIPIENTS || m.files.len() > MAX_FILES { fail .TooLarge }
     // Writing only makes it longer, so what is already too long is refused before the work.
     let size: u64 = m.text.len() + m.subject.len()
     for f in m.files { size += f.data.len() }
@@ -60,22 +66,19 @@ priv fn build(m: Mail, most: u64) -> Vec<u8> fails { Error } {
     check_address(m.from)?
     for a in m.to { check_address(a)? }
     for a in m.cc { check_address(a)? }
+    for a in m.reply_to { check_address(a)? }
 
     let out: std.text.Builder = std.text.Builder.new()
     put_header(mut out, "Date", [date_text(m.date, m.zone)])
     put_header(mut out, "From", address_words([m.from.clone()]))
+    put_header(mut out, "Reply-To", address_words(m.reply_to))
     put_header(mut out, "To", address_words(m.to))
     put_header(mut out, "Cc", address_words(m.cc))
     put_header(mut out, "Subject", text_words(core.clean_line(m.subject)))
     put_header(mut out, "Message-ID", ["<${m.id}>"])
     put_threading(mut out, m)
     put_header(mut out, "MIME-Version", ["1.0"])
-    let (encoding, text): (str, str) = encoded_text(m.text)
-    if m.files.len() == 0 {
-        put_text(mut out, encoding, text)
-    } else {
-        put_parts(mut out, m, encoding, text)
-    }
+    out.push_str(content(m))
     if out.len() > most { fail .TooLarge }
     std.bytes.of_str(out.finish())
 }
@@ -84,9 +87,9 @@ priv fn build(m: Mail, most: u64) -> Vec<u8> fails { Error } {
 priv fn put_threading(mut out: std.text.Builder, m: Mail) {
     let ids: Vec<str> = []
     for id in m.references {
-        if good_id(id) { ids.push("<$id>") }
+        if clean_id(id) { ids.push("<$id>") }
     }
-    if m.answers is .Some(id) && good_id(id) {
+    if m.answers is .Some(id) && clean_id(id) {
         let answered: str = "<$id>"
         put_header(mut out, "In-Reply-To", [answered.clone()])
         ids.push(answered)
@@ -99,32 +102,72 @@ priv fn put_threading(mut out: std.text.Builder, m: Mail) {
     put_header(mut out, "References", ids)
 }
 
-priv fn good_id(id: str) -> bool {
+/// An id of our own has exactly one "@".
+priv fn good_id(id: str) -> bool { clean_id(id) && id.split("@").len() == 2 }
+
+/// Somebody else's id may look any way that can stand in a header. Without it the answer falls out of the thread.
+priv fn clean_id(id: str) -> bool {
     let b: [u8] = id
-    let ats: u64 = 0
-    for c in b {
-        if c <= 32 || c >= 127 || c == '<' || c == '>' { return false }
-        if c == '@' { ats += 1 }
-    }
-    ats == 1 && b.len() <= MAX_ID
+    b.len() > 0 && b.len() <= MAX_ID && b.all({ c => c > 32 && c < 127 && c != '<' && c != '>' })
 }
 
-/// The headers of the text and the text itself, as a message of its own or as a part of one.
-priv fn put_text(mut out: std.text.Builder, encoding: str, text: str) {
-    put_header(mut out, "Content-Type", ["text/plain;", "charset=utf-8;", "format=flowed"])
+/// The headers about what is in the message, and that. Plain text alone is one part. With HTML the reader chooses,
+/// and the pictures it shows go with it. The files come last.
+priv fn content(m: Mail) -> str {
+    let (how, text): (str, str) = encoded_text(m.text)
+    let out: str = text_part(["text/plain;", "charset=utf-8;", "format=flowed"], how, text)
+    let shown: Vec<str> = []
+    let pictures: Vec<str> = []
+    if m.html {
+        for f in m.files {
+            if good_cid(f.cid) && !shown.contains(f.cid) && m.text.contains("](cid:${f.cid})") {
+                shown.push(f.cid.clone())
+                pictures.push(file_part(f, true))
+            }
+        }
+        let (how, html): (str, str) = encoded_lines(html_of(m.text, shown))
+        let rich: str = text_part(["text/html;", "charset=utf-8"], how, html)
+        if pictures.len() > 0 { rich = multipart(["multipart/related;", "type=\"text/html\";"], m.id, joined(rich, pictures)) }
+        out = multipart(["multipart/alternative;"], m.id, [out, rich])
+    }
+    let files: Vec<str> = []
+    let used: Vec<str> = []
+    for f in m.files {
+        // The first with this name is shown in the text. Any other is a file.
+        if shown.contains(f.cid) && !used.contains(f.cid) { used.push(f.cid.clone()) } else { files.push(file_part(f, false)) }
+    }
+    if files.len() == 0 { return out }
+    multipart(["multipart/mixed;"], m.id, joined(out, files))
+}
+
+priv fn joined(first: str, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [first.clone()]
+    for r in rest { out.push(r.clone()) }
+    out
+}
+
+/// A Content-ID that is the same in a header, in an address and in the text.
+priv fn good_cid(cid: str) -> bool {
+    let b: [u8] = cid
+    b.len() > 0 && b.len() <= MAX_PLAIN_NAME && b.all({ c => std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_' || c == '@' })
+}
+
+/// Text with its headers, as a message of its own or as a part of one.
+priv fn text_part(kind: Vec<str>, encoding: str, text: str) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    put_header(mut out, "Content-Type", kind)
     put_header(mut out, "Content-Transfer-Encoding", [encoding.clone()])
     out.push_str("\r\n")
     out.push_str(text)
+    out.finish()
 }
 
-/// "multipart/mixed": the text first, then the files.
-priv fn put_parts(mut out: std.text.Builder, m: Mail, encoding: str, text: str) {
-    let first: std.text.Builder = std.text.Builder.new()
-    put_text(mut first, encoding, text)
-    let parts: Vec<str> = [first.finish()]
-    for f in m.files { parts.push(file_part(f)) }
-    let mark: str = boundary(m.id, parts)
-    put_header(mut out, "Content-Type", ["multipart/mixed;", "boundary=\"$mark\""])
+priv fn multipart(kind: Vec<str>, id: str, parts: Vec<str>) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    let mark: str = boundary(id, parts)
+    let words: Vec<str> = kind.clone()
+    words.push("boundary=\"$mark\"")
+    put_header(mut out, "Content-Type", words)
     out.push_str("\r\n")
     for part in parts {
         out.push_str("--$mark\r\n")
@@ -133,6 +176,7 @@ priv fn put_parts(mut out: std.text.Builder, m: Mail, encoding: str, text: str) 
         out.push_str("\r\n")
     }
     out.push_str("--$mark--\r\n")
+    out.finish()
 }
 
 /// Made of the id and a number, and counted up until no part has it.
@@ -153,10 +197,11 @@ priv fn boundary(id: str, parts: Vec<str>) -> str {
     }
 }
 
-priv fn file_part(f: File) -> str {
+priv fn file_part(f: File, shown: bool) -> str {
     let out: std.text.Builder = std.text.Builder.new()
     put_header(mut out, "Content-Type", [media_type(f.kind)])
-    put_header(mut out, "Content-Disposition", disposition(f.name))
+    put_header(mut out, "Content-Disposition", disposition(if shown { "inline" } else { "attachment" }, f.name))
+    if shown { put_header(mut out, "Content-ID", ["<${f.cid}>"]) }
     put_header(mut out, "Content-Transfer-Encoding", ["base64"])
     out.push_str("\r\n")
     out.push_str(base64_lines(f.data))

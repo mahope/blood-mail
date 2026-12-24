@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose gen store actions fake net jmap sync vault daemon terminal bench live program look editor app
+blood lint core safe compose imap smtp gen store actions fake net jmap sync vault daemon terminal bench live program look editor app
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
@@ -20,6 +20,7 @@ scripts/kill-test.sh                              # kills a writing process 160 
 scripts/server-test.sh                            # against a real server; needs Docker; not in CI. Run `kill`
                                                   # and `send` several times, with other values of SEED, after
                                                   # changing sync/, jmap/ or store/
+scripts/imap-test.sh                              # imap, smtp and compose against the same server; under a minute
 ```
 
 Two `blood` commands that use the same `.blood` folder stop each other. Run one at a time, or give each its own
@@ -31,7 +32,9 @@ folder with `--db`, as `scripts/test.sh` does.
 |---|---|---|
 | `core` | Reads mail; writes text and Markdown; threads; search words | nothing outside itself |
 | `safe` | Makes the HTML of a hostile mail safe to show | nothing outside itself |
-| `compose` | Writes the bytes of a message to send, and reads the lists of recipients | `core` |
+| `compose` | Writes the bytes of a message to send, with HTML from the same text. Answers, forwards, and reads the lists of recipients | `core` |
+| `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
+| `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
 | `store` | The database: messages, search, changes, undo, queue, audit log | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store |
@@ -46,7 +49,7 @@ folder with `--db`, as `scripts/test.sh` does.
 | `editor` | Text of several lines to write in: cursor, selection, undo, wrapping. The field in `ui` cannot do it yet | `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
 | `fake` | A scripted server that is wrong, slow, cut off or hostile; only for tests | the network |
-| `live` | The programs behind `scripts/server-test.sh` | everything |
+| `live` | The programs behind `scripts/server-test.sh` and `scripts/imap-test.sh` | everything |
 | `bench` | Measurements and the kill test | the store and the catalog |
 
 ## Rules
@@ -59,9 +62,10 @@ folder with `--db`, as `scripts/test.sh` does.
 - Text from a message is returned only inside `from_message` in JSON.
 - The audit log never holds addresses, subjects or text.
 - A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken
-  ([ADR 5](docs/adr/0005-sending.md)). Do not trust a search on the server for something that was just put there.
-- `core` stays pure: no files, no network, no clock. The time is passed in.
-- No network code outside `net`, apart from the daemon's own socket. Do not use Blood's cryptography for anything
+  ([ADR 5](docs/adr/0005-sending.md), and [ADR 6](docs/adr/0006-imap-and-smtp.md) for SMTP). Do not trust a search on
+  the server for something that was just put there.
+- `core`, `compose`, `imap` and `smtp` stay pure: no files, no network, no clock. The time, ids and names are passed in.
+- No network code outside `net`, apart from the daemon's own socket and the test programs in `live`. Do not use Blood's cryptography for anything
   that protects data until it has been reviewed. That is why `vault` only takes passwords for this computer.
 - Only one process opens the store. Everything else asks the daemon, also the window.
 - The window never waits for the store or the network, and an answer never replaces what the owner did after the question.

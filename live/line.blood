@@ -1,0 +1,171 @@
+namespace live
+
+// A connection to the server for tests, for the packages that have none of their own. It is only for this: the
+// program itself connects through `net`.
+
+enum Wire {
+    Plain { fd: std.os.Fd }
+    Secure { stream: tls.io.Stream }
+}
+
+struct Line { wire: Wire, poll: std.sys.Poller, events: Vec<std.sys.PollEvent> }
+
+/// No answer takes this long, also when the machine is busy.
+priv const LONGEST: u64 = 60_000_000_000
+priv const HERE: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Connects to a port on this computer, in the open.
+fn Line.open(port: u64) -> Line needs { std.sys.Net, std.sys.Poll } fails { Failed } {
+    if port == 0 || port > 65_535 { fail no("this is not a port") }
+    let place: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip("127.0.0.1", port.to_u16())
+    let limit: std.os.Timespec = std.os.Timespec { sec: 10, nsec: 0 }
+    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(place ?? fail no("no address"), .Some(limit))
+    let .Ok(fd) = move r else { fail no("cannot connect to port $port") }
+    let made: Result<std.sys.Poller, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), HERE, std.sys.Interest.of(.Readable))?
+        poll
+    }
+    match move made {
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            fail no("cannot wait for port $port")
+        }
+        .Ok(poll) => Line { wire: .Plain { fd: move fd }, poll, events: [] },
+    }
+}
+
+/// Encrypts it from here on. Only the certificate in `der` is trusted, for the name it has.
+fn Line.encrypt(move l: Line, der: [u8]) -> Line needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let Line { wire, poll, events } = move l
+    match move wire {
+        .Plain { fd } => handshake(move fd, move poll, move events, der)?,
+        .Secure { stream } => {
+            stream.close()
+            std.sys.Poll.close(mut poll) ?? ()
+            fail no("it is encrypted already")
+        }
+    }
+}
+
+priv fn handshake(move fd: std.os.Fd, move poll: std.sys.Poller, move events: Vec<std.sys.PollEvent>, der: [u8]) -> Line needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let added: Option<()> = try roots.insert_der(der)
+    let name: Option<tls.ServerName> = try tls.ServerName.parse("localhost")
+    let seed: [u8; 32] = [0u8; 32]
+    let random: Option<Vec<u8>> = try std.sys.Random.bytes(32)
+    let _ = std.slice.copy_bytes(mut seed, random ?? [])
+    let (.Some(server_name), .Some(_), .Some(_)) = (name, added, random) else {
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Poll.close(mut poll) ?? ()
+        fail no("the certificate cannot be used")
+    }
+    let deadline: u64 = std.sys.Clock.now() + LONGEST
+    let first: tls.io.Handshake = tls.io.Handshake.client_manual(tls.ClientConfig { server_name, roots }, move fd, seed, std.sys.Clock.wall())
+    loop (hs: tls.io.Handshake = first) {
+        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        match move step {
+            .Err(_) => {
+                std.sys.Poll.close(mut poll) ?? ()
+                fail no("the connection cannot be encrypted")
+            }
+            .Ok(.Open { stream }) => break Line { wire: .Secure { stream }, poll, events },
+            .Ok(.Waiting { hs: next }) => {
+                if ready(mut poll, mut events, next.borrow_fd().raw_fd(), next.wants_write(), deadline) { continue(next) }
+                next.close()
+                std.sys.Poll.close(mut poll) ?? ()
+                fail no("the server does not answer")
+            }
+        }
+    }
+}
+
+/// False when the time is up.
+priv fn ready(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, fd: i32, write: bool, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let want: std.sys.Interest = if write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let set: Option<()> = try std.sys.Poll.modify(mut poll, fd, HERE, want)
+    if set is .None { return false }
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { return false }
+        events.clear()
+        let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))
+        if got is .Err(e) && !e.is_interrupted() { return false }
+        if events.len() > 0 { return true }
+    }
+}
+
+priv fn Line.wait(mut l: Line, write: bool) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let (fd, more): (i32, bool) = match l.wire {
+        .Plain { fd } => (fd.borrow().raw_fd(), false),
+        .Secure { stream } => (stream.borrow_fd().raw_fd(), stream.wants_write()),
+    }
+    ready(mut l.poll, mut l.events, fd, write || more, std.sys.Clock.now() + LONGEST)
+}
+
+/// What the server says next, at least one byte. Empty when it has closed the connection.
+fn Line.read(mut l: Line) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let wire: Wire = move l.wire
+        let got: Option<bool> = match move wire {
+            .Plain { fd } => {
+                let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, 65_536)
+                l.wire = .Plain { fd: move fd }
+                match r { .Ok(_) => .Some(true), .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { .None } else { .Some(false) } }
+            }
+            .Secure { stream } => {
+                let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.read(mut into)
+                l.wire = .Secure { stream: next }
+                match flow { .Moved { .. } | .Ended => .Some(true), .Blocked => .None, .Failed { .. } => .Some(false) }
+            }
+        }
+        if got is .Some(good) { return if good { into } else { fail no("the connection broke") } }
+        if !l.wait(false) { fail no("the server does not answer") }
+    }
+}
+
+fn Line.write(mut l: Line, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let at: u64 = 0
+    loop {
+        let part: [u8] = data[at..std.num.min(at + 16_384, data.len())]
+        let wire: Wire = move l.wire
+        // Bytes sent, or nothing when it does not take more now.
+        let sent: Result<Option<u64>, Failed> = match move wire {
+            .Plain { fd } => {
+                if part.len() == 0 {
+                    l.wire = .Plain { fd: move fd }
+                    return
+                }
+                let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(fd, part, b"")
+                l.wire = .Plain { fd: move fd }
+                match r { .Ok(n) => .Ok(.Some(n)), .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { .Ok(.None) } else { .Err(no("the connection broke")) } }
+            }
+            .Secure { stream } => {
+                if part.len() == 0 {
+                    let f: tls.io.Flush = stream.flush()
+                    l.wire = .Secure { stream }
+                    match f { .Done => return, .Pending => .Ok(.None), .Failed { .. } => .Err(no("the connection broke")) }
+                } else {
+                    let (next, flow): (tls.io.Stream, tls.io.Flow) = stream.write(part)
+                    l.wire = .Secure { stream: next }
+                    match flow { .Moved { n } => .Ok(.Some(n)), .Blocked => .Ok(.None), _ => .Err(no("the connection broke")) }
+                }
+            }
+        }
+        match sent? {
+            .Some(n) => { at += n }
+            .None => { if !l.wait(true) { fail no("the server takes no more") } }
+        }
+    }
+}
+
+fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { wire, poll, .. } = move l
+    std.sys.Poll.close(mut poll) ?? ()
+    match move wire {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        .Secure { stream } => stream.close(),
+    }
+}

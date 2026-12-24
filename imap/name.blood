@@ -1,0 +1,162 @@
+namespace imap
+
+// Names of folders. An old server writes them in its own form of UTF-7 (RFC 3501, 5.1.3), a new one in UTF-8.
+
+/// The name of a folder: how it reads, and exactly how the server writes it. What is sent back is always what
+/// the server wrote, also when it cannot be read.
+@derive(Eq)
+pub struct Name { pub text: str, priv wire: Vec<u8> }
+
+/// What a folder is for (RFC 6154), when the server says so.
+@derive(Copy, Eq, Show)
+pub enum Role { Inbox, All, Archive, Drafts, Flagged, Junk, Sent, Trash }
+
+@derive(Eq)
+pub struct Folder {
+    pub name: Name
+    /// What stands between the levels of a name, or nothing when there are no levels.
+    pub delimiter: str
+    pub role: Option<Role>
+    /// False for one that only holds other folders.
+    pub can_open: bool
+}
+
+/// The name a server gave.
+priv fn name_from(wire: Vec<u8>, utf8: bool) -> Name {
+    let raw: str = std.text.from_utf8_lossy(wire)
+    if raw.upper() == "INBOX" { return Name { text: "INBOX", wire: std.bytes.of_str("INBOX") } }
+    let text: str = if utf8 { raw } else { from_utf7(raw) ?? raw }
+    Name { text: core.clean_line(text), wire: wire.clone() }
+}
+
+/// The name a person gave, as this server wants it. Nothing when no folder can be called that.
+priv fn name_for(text: str, utf8: bool) -> Option<Name> {
+    if text.len() == 0 || core.clean_line(text) != text { return .None }
+    if text.upper() == "INBOX" { return .Some(Name { text: "INBOX", wire: std.bytes.of_str("INBOX") }) }
+    let wire: Vec<u8> = std.bytes.of_str(if utf8 { text.clone() } else { to_utf7(text) })
+    if wire.len() > MAX_NAME { return .None }
+    .Some(Name { text: text.clone(), wire })
+}
+
+priv fn to_utf7(text: str) -> str {
+    let out: str = ""
+    let wide: Vec<u8> = []
+    for c in text.chars() {
+        let u: u32 = c
+        if u >= 32 && u < 127 {
+            flush_wide(mut out, mut wide)
+            out.push_char(c)
+            if u == '&' { out.push("-") }
+        } else if u >= 0x10000 {
+            let v: u32 = u - 0x10000
+            push_unit(mut wide, 0xD800 + (v >> 10))
+            push_unit(mut wide, 0xDC00 + (v & 0x3FF))
+        } else {
+            push_unit(mut wide, u)
+        }
+    }
+    flush_wide(mut out, mut wide)
+    out
+}
+
+priv fn push_unit(mut out: Vec<u8>, u: u32) {
+    out.push((u >> 8).to_u8())
+    out.push((u & 255).to_u8())
+}
+
+priv fn flush_wide(mut out: str, mut wide: Vec<u8>) {
+    if wide.len() == 0 { return }
+    out.push("&")
+    out.push(std.enc.base64_str(wide, .Standard).replace("=", "").replace("/", ","))
+    out.push("-")
+    wide.clear()
+}
+
+/// Nothing when it is not written as it should be.
+priv fn from_utf7(raw: str) -> Option<str> {
+    let b: [u8] = raw
+    let out: str = ""
+    let at: u64 = 0
+    while at < b.len() {
+        let amp: u64 = b.find_byte(at, b.len(), '&')
+        out.push(raw[at..amp])
+        if amp == b.len() { break }
+        let end: u64 = b.find_byte(amp, b.len(), '-')
+        if end == b.len() { return .None }
+        if end == amp + 1 { out.push("&") } else {
+            let wide: Vec<u8> = []
+            let acc: u32 = 0
+            let bits: u32 = 0
+            for c in b[amp + 1..end] {
+                acc = ((acc & 0xFFFF) << 6) | (sextet(c) ?? return .None)
+                bits += 6
+                if bits >= 8 {
+                    bits -= 8
+                    wide.push(((acc >> bits) & 255).to_u8())
+                }
+            }
+            if wide.len() == 0 || !push_utf16(mut out, wide) { return .None }
+        }
+        at = end + 1
+    }
+    .Some(out)
+}
+
+priv fn sextet(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u32()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u32() + 26) }
+    if is_digit(c) { return .Some((c - '0').to_u32() + 52) }
+    if c == '+' { return .Some(62) }
+    if c == ',' { return .Some(63) }
+    .None
+}
+
+priv fn push_utf16(mut out: str, wide: Vec<u8>) -> bool {
+    if wide.len() % 2 == 1 { return false }
+    let i: u64 = 0
+    while i < wide.len() {
+        let u: u32 = unit(wide, i)
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 {
+            if i >= wide.len() { return false }
+            let low: u32 = unit(wide, i)
+            if low < 0xDC00 || low > 0xDFFF { return false }
+            u = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+            i += 2
+        } else if u >= 0xDC00 && u < 0xE000 {
+            return false
+        }
+        out.push_scalar(u)
+    }
+    true
+}
+
+priv fn unit(wide: Vec<u8>, i: u64) -> u32 { (wide[i].to_u32() << 8) | wide[i + 1].to_u32() }
+
+/// "(\HasNoChildren \Sent) "/" "Sent"". `utf8` when the server has agreed to write names in UTF-8.
+priv fn read_folder(b: [u8], mut at: u64, utf8: bool) -> Folder fails { Odd } {
+    let marks: Vec<str> = words(b, mut at)?
+    expect(b, mut at, ' ')?
+    let delimiter: Vec<u8> = string(b, mut at)? ?? []
+    expect(b, mut at, ' ')?
+    let wire: Vec<u8> = string(b, mut at)? ?? fail Odd {}
+    if wire.len() == 0 || wire.len() > MAX_NAME { fail Odd {} }
+    let role: Option<Role> = .None
+    let can_open: bool = true
+    for m in marks {
+        match m.lower() {
+            "\\all" => { role = .Some(.All) }
+            "\\archive" => { role = .Some(.Archive) }
+            "\\drafts" => { role = .Some(.Drafts) }
+            "\\flagged" => { role = .Some(.Flagged) }
+            "\\junk" => { role = .Some(.Junk) }
+            "\\sent" => { role = .Some(.Sent) }
+            "\\trash" => { role = .Some(.Trash) }
+            "\\noselect" | "\\nonexistent" => { can_open = false }
+            _ => {}
+        }
+    }
+    let name: Name = name_from(wire, utf8)
+    if name.text == "INBOX" { role = .Some(.Inbox) }
+    Folder { name, delimiter: core.clean_line(std.text.from_utf8_lossy(delimiter)), role, can_open }
+}

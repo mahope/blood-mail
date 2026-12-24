@@ -8,6 +8,8 @@
 #   stop   removes the container and its data
 #   env    prints MAIL_TEST_URL and the name of the file with the passwords
 # Everything it makes is in build/server. BLOOD_MAIL_SERVER=NAME gives a second, separate server.
+# With BLOOD_MAIL_PORTS=1 it also listens for IMAP and SMTP on 127.0.0.1, and `env` prints those ports and the
+# name of the file with its certificate.
 # BLOOD_MAIL_LIMITS=1 keeps its limit for how much mail one person can get, to see what happens then.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -44,12 +46,13 @@ free_port() {
 }
 
 run() {
-    local port
+    local port more=()
     port=$(free_port)
+    if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then more=(-p 127.0.0.1::993 -p 127.0.0.1::465 -p 127.0.0.1::25); fi
     # There is no route to this address, so looking up a name fails at once instead of after 15 seconds.
     docker run -d --name "$name" --dns 2001:db8::1 --memory 1g -e "STALWART_PUBLIC_URL=http://127.0.0.1:$port" \
         -v "$name:/var/lib/stalwart" -v "$dir/config:/etc/stalwart:ro" \
-        -p "127.0.0.1:$port:8080" "$@" "$IMAGE" > /dev/null
+        -p "127.0.0.1:$port:8080" "${more[@]}" "$@" "$IMAGE" > /dev/null
     wait_ready
 }
 
@@ -101,6 +104,14 @@ make() {
     touch "$dir/ready"
 }
 
+port_of() { docker port "$name" "$1/tcp" | sed -n 's/^127\.0\.0\.1://p'; }
+
+# The certificate is read inside the container, so nobody else can have answered.
+certificate() {
+    docker exec "$name" sh -c 'openssl s_client -connect 127.0.0.1:993 < /dev/null 2> /dev/null | openssl x509 -outform DER' > "$dir/certificate.der"
+    [ -s "$dir/certificate.der" ] || fail "it has no certificate"
+}
+
 stop() {
     docker rm -f "$name" > /dev/null 2>&1 || true
     docker volume rm "$name" > /dev/null 2>&1 || true
@@ -120,6 +131,13 @@ case "${1:-}" in
     env)
         [ -n "$(port_now || true)" ] || fail "it is not running"
         echo "MAIL_TEST_URL=http://127.0.0.1:$(port_now)"
-        echo "MAIL_TEST_PASSWORDS=$dir/passwords" ;;
+        echo "MAIL_TEST_PASSWORDS=$dir/passwords"
+        if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
+            certificate
+            echo "MAIL_TEST_CERTIFICATE=$dir/certificate.der"
+            echo "MAIL_TEST_IMAPS=$(port_of 993)"
+            echo "MAIL_TEST_SMTPS=$(port_of 465)"
+            echo "MAIL_TEST_SMTP=$(port_of 25)"
+        fi ;;
     *) sed -n '2,/^set /p' "$0" | sed '/^set /d; s/^# \{0,1\}//' >&2; exit 2 ;;
 esac
