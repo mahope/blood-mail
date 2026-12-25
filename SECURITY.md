@@ -50,6 +50,10 @@ is fixed.
 - With SMTP, nobody can know whether a message was sent when the last answer of the server is lost. It is not sent again by
   itself, and the owner is told.
 - Only Linux keeps passwords out of core dumps.
+- `ui` has no field for a password. The window draws dots and wipes what it had itself, but what is typed or pasted goes through `ui` and the keyboard
+  of the system first, and they can leave copies in memory. A keyboard on a screen of a
+  computer is not told that it is a password, so it can remember it. On a phone it is told, and the text goes through a field of Android, which
+  keeps copies that the program cannot wipe while the form is shown, and so can what was in the field before the last letter.
 - Whoever can write in the folder with the passwords can put an older file back
   ([ADR 2](docs/adr/0002-sync-and-daemon.md)).
 - On Android the key to the passwords is a file in the folder of the app, not in the Android Keystore. Other apps cannot open it, and it is left out of

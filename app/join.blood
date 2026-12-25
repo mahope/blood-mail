@@ -1,0 +1,624 @@
+namespace app
+
+// Adding an account in the window. The form is here, and what is done with it is what the command line does, in daemon/join.blood.
+// It is done in the task beside the window, so the window never waits for a server. A password is never in an errand, an answer or
+// a message to the daemon, because those are copied. It is moved from [[Secret]] to [[Post]], from there to whoever asks the
+// server, and wiped by the last of them.
+
+/// A password while it is written. `ui` has no field for one, so it gets a field with a dot for each letter, and the letters are
+/// only here. What is drawn, copied, or told to a screen reader is never anything but dots.
+struct Secret { priv text: str = "", shown: ui.TextField = ui.TextField {} }
+
+priv const DOT: str = "•"
+/// How many bytes a dot is.
+priv const DOT_LONG: u64 = 3
+
+/// Where the letter with that number begins.
+priv fn place_of(text: str, letter: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..letter { if at < text.len() { at += std.text.decode_char(text, at).len } }
+    at
+}
+
+priv fn letters_in(text: str) -> u64 {
+    let (at, n): (u64, u64) = (0, 0)
+    while at < text.len() {
+        at += std.text.decode_char(text, at).len
+        n += 1
+    }
+    n
+}
+
+/// The end of the line comes along when a password is copied from somewhere, and is no part of it.
+priv fn one_line(text: str) -> str {
+    let long: u64 = text.len()
+    while long > 0 && (text[0..long].ends_with("\n") || text[0..long].ends_with("\r")) { long -= 1 }
+    ui.field_single_line(text[0..long])
+}
+
+fn Secret.is_empty(x: Secret) -> bool { x.text.len() == 0 }
+
+/// Does to the letters what is done to the dots.
+fn Secret.take(mut x: Secret, move c: ui.FieldChange) {
+    defer std.text.zeroize(mut c.text)
+    // It was about what was there before the last change.
+    if c.basis is .Some(_) && !x.shown.accepts(0, c) { return }
+    let have: u64 = letters_in(x.text)
+    let from: u64 = std.num.min(c.selection.start() / DOT_LONG, have)
+    let to: u64 = std.num.min(c.selection.end() / DOT_LONG, have)
+    let new: str = match c.operation {
+        .Type | .Commit | .Paste => one_line(c.text),
+        _ => "",
+    }
+    defer std.text.zeroize(mut new)
+    let (cut, end): (u64, u64) = match c.operation {
+        .Backspace => if from == to && from > 0 { (from - 1, to) } else { (from, to) },
+        .ForwardDelete => if from == to && to < have { (from, to + 1) } else { (from, to) },
+        .Cut => (from, to),
+        .Type | .Commit | .Paste if new.len() > 0 => (from, to),
+        // There is nothing to undo to: what was there is wiped.
+        .Undo | .Redo => { return }
+        _ => {
+            let _ = x.shown.apply_change(c)
+            return
+        }
+    }
+    let (a, b): (u64, u64) = (place_of(x.text, cut), place_of(x.text, end))
+    if x.text.len() - (b - a) + new.len() > vault.MAX_PASSWORD { return }
+    let next: str = "${x.text[0..a]}$new${x.text[b..]}"
+    std.text.zeroize(mut x.text)
+    x.text = move next
+    let caret: u64 = (cut + letters_in(new)) * DOT_LONG
+    x.shown.set(DOT.repeat(letters_in(x.text)))
+    x.shown.select(caret, caret)
+}
+
+/// Takes a whole password, from a field of the system that has the letters itself. False when it is too long.
+fn Secret.put(mut x: Secret, text: str) -> bool {
+    let new: str = one_line(text)
+    if new.len() > vault.MAX_PASSWORD {
+        std.text.zeroize(mut new)
+        return false
+    }
+    x.wipe()
+    x.text = move new
+    x.shown.set(DOT.repeat(letters_in(x.text)))
+    true
+}
+
+/// A copy, for such a field. Whoever gets it wipes it.
+fn Secret.copied(x: Secret) -> str { x.text.clone() }
+
+/// Gives the password away. It is not here after it.
+fn Secret.give(mut x: Secret) -> str {
+    x.shown.set("")
+    std.mem.replace(mut x.text, "")
+}
+
+fn Secret.wipe(mut x: Secret) {
+    let old: str = x.give()
+    std.text.zeroize(mut old)
+}
+
+fn wipe_all(mut list: Vec<str>) {
+    for p in mut list { std.text.zeroize(mut p) }
+    list = []
+}
+
+/// The fields that are not passwords.
+@derive(Copy, Eq, Show)
+enum Blank { Address, Name, Web, Reads, ReadsPort, User, Sends, SendsPort, SendUser }
+
+@derive(Copy, Eq, Show)
+enum Speaks { Imap, Jmap }
+
+/// What the owner does in the form.
+enum Joining {
+    Open
+    Fill { which: Blank, text: str }
+    /// In the password, or in the one for sending.
+    Secret { sending: bool, change: ui.FieldChange }
+    OnlyRead { on: bool }
+    /// Shows the fields for the servers, or hides them.
+    Other
+    Speak { how: Speaks }
+    /// On to what is missing, and else the same as `Go`.
+    Enter
+    Go
+    /// Asks the server no longer, and does not add the account.
+    Stop
+    /// Somebody tried to copy the password.
+    Copied
+}
+
+/// What is in the form. A field that the owner has not written in is `.None`, and shows what we guess from the address.
+struct Join {
+    /// The owner asked for it. In a program without accounts it is there without that.
+    wanted: bool = false
+    /// It is on the screen, and its first field has had the cursor.
+    shown: bool = false
+    visit: u64 = 0
+    address: str = ""
+    only_read: bool = true
+    other: bool = false
+    speaks: Speaks = .Imap
+    name: Option<str> = .None
+    web: Option<str> = .None
+    reads: Option<str> = .None
+    reads_port: Option<str> = .None
+    user: Option<str> = .None
+    sends: Option<str> = .None
+    sends_port: Option<str> = .None
+    send_user: Option<str> = .None
+    password: Secret = Secret {}
+    /// Empty when it is the same.
+    send_password: Secret = Secret {}
+    /// On their way to the task that asks the server.
+    leaving: Vec<str> = []
+    /// Who is being asked, or empty.
+    asking: str = ""
+    /// The owner does not want it any more, and that has not been answered yet.
+    stopping: bool = false
+    /// Why it was not added.
+    why: str = ""
+}
+
+/// What is written in a field, or what we guess.
+fn Join.value(j: Join, which: Blank) -> str {
+    let g: daemon.Servers = daemon.servers_for(j.address)
+    match which {
+        .Address => j.address.clone(),
+        .Name => j.name.clone() ?? g.name,
+        .Web => j.web.clone() ?? g.web,
+        .Reads => j.reads.clone() ?? g.reads,
+        .ReadsPort => j.reads_port.clone() ?? g.reads_port,
+        .User => j.user.clone() ?? j.address.trim(),
+        .Sends => j.sends.clone() ?? g.sends,
+        .SendsPort => j.sends_port.clone() ?? g.sends_port,
+        .SendUser => j.send_user.clone() ?? j.value(.User),
+    }
+}
+
+fn Join.fill(mut j: Join, which: Blank, text: str) {
+    let new: Option<str> = .Some(text.clone())
+    match which {
+        .Address => j.address = text.clone(),
+        .Name => j.name = new,
+        .Web => j.web = new,
+        .Reads => j.reads = new,
+        .ReadsPort => j.reads_port = new,
+        .User => j.user = new,
+        .Sends => j.sends = new,
+        .SendsPort => j.sends_port = new,
+        .SendUser => j.send_user = new,
+    }
+}
+
+/// Forgets everything that is only shown for another server.
+fn Join.usual(mut j: Join) {
+    j.speaks = .Imap
+    j.name = .None
+    j.web = .None
+    j.reads = .None
+    j.reads_port = .None
+    j.user = .None
+    j.sends = .None
+    j.sends_port = .None
+    j.send_user = .None
+    j.send_password.wipe()
+}
+
+/// The port where a server for sending begins in the open and then asks for encryption (STARTTLS). Everything else is encrypted
+/// from the first byte.
+priv const OPEN_FIRST: str = "587"
+
+/// Who writes a whole address, with "://" in it, has said everything.
+priv fn url_of(start: str, host: str, port: str) -> str {
+    let (h, p): (str, str) = (host.trim(), port.trim())
+    if h.contains("://") { h } else if p.len() == 0 { "$start://$h" } else { "$start://$h:$p" }
+}
+
+/// What the account is, as the form is now.
+fn Join.account(j: Join) -> daemon.NewAccount {
+    let imap: bool = j.speaks is .Imap
+    let sends: bool = imap && !j.only_read
+    daemon.NewAccount {
+        name: j.value(.Name).trim(), address: j.address.trim(), user: j.value(.User).trim(), read_only: j.only_read,
+        url: if imap { url_of("imaps", j.value(.Reads), j.value(.ReadsPort)) } else { url_of("https", j.value(.Web), "") },
+        send_url: if sends { url_of(if j.value(.SendsPort).trim() == OPEN_FIRST { "smtp" } else { "smtps" }, j.value(.Sends), j.value(.SendsPort)) } else { "" },
+        send_user: if sends { j.value(.SendUser).trim() } else { "" },
+    }
+}
+
+/// Which servers the password goes to, or nothing when that is not clear yet.
+fn Join.goes_to(j: Join) -> Vec<str> {
+    let a: daemon.NewAccount = j.account()
+    let out: Vec<str> = []
+    if !daemon.is_address(a.address) && !j.other { return out }
+    for url in [a.url, a.send_url] {
+        if url.len() == 0 { continue }
+        let r: Result<net.Address, net.Error> = try net.Address.parse(url)
+        let .Ok(at) = r else { return [] }
+        if !out.contains(at.place()) { out.push(at.place()) }
+    }
+    out
+}
+
+/// Whether the form is what the window shows.
+fn State.joins(s: State) -> bool {
+    if s.writing || s.open || s.opening != 0 || s.asked is .Some(_) { return false }
+    if s.join.wanted { return true }
+    s.accounts.len() == 0 && s.items.len() == 0 && s.loaded && s.place is .Inboxes && (s.join.shown || (s.broken.len() == 0 && s.failed.len() == 0))
+}
+
+fn join_id(name: str) -> ui.Id { ui.key("line").child("app").child("hold").child("panel").child("join").child("in").child(name) }
+
+fn blank_id(which: Blank) -> ui.Id { join_id("$which").child("box").child("field") }
+
+fn secret_id(sending: bool) -> ui.Id { join_id(if sending { "SendPassword" } else { "Password" }).child("box").child("field") }
+
+/// After everything that happens: the form gets the cursor when it comes, and nothing is left in it when it goes.
+fn State.follow_join(mut s: State, was_covered: bool) {
+    if s.join.wanted && (s.writing || s.open || s.opening != 0 || s.asked is .Some(_) || s.visit != s.join.visit) { return s.leave_join() }
+    let now: bool = s.joins()
+    if now && !s.join.shown {
+        s.join.shown = true
+        s.aim = .Some(blank_id(.Address))
+    } else if now && was_covered && !s.palette && s.aim is .None { s.aim = .Some(s.first_missing() ?? secret_id(false)) }
+    if !now && s.join.shown && s.join.asking.len() == 0 { s.leave_join() }
+}
+
+/// What was typed is forgotten. What is being asked goes on, unless it is stopped, and its answer is a line at the bottom.
+fn State.leave_join(mut s: State) {
+    s.join.password.wipe()
+    s.join.send_password.wipe()
+    let old: Join = std.mem.replace(mut s.join, Join {})
+    // The errand is still in the list, and has to find them.
+    s.join.leaving = move old.leaving
+    s.join.asking = move old.asking
+    s.join.stopping = old.stopping
+}
+
+/// Esc, or the button that says so. What has not been added by then is not added. An empty program has nothing else to show, so there it stays.
+fn State.back_from_join(mut s: State) {
+    s.join.stopping = s.join.asking.len() > 0
+    if s.accounts.len() > 0 || s.items.len() > 0 { s.leave_join() }
+}
+
+priv fn State.first_missing(s: State) -> Option<ui.Id> {
+    if !daemon.is_address(s.join.address) { return .Some(blank_id(.Address)) }
+    if s.join.password.is_empty() { return .Some(secret_id(false)) }
+    .None
+}
+
+fn State.join_with(mut s: State, move it: Joining) {
+    let asks: bool = s.join.asking.len() > 0
+    match move it {
+        .Open => {
+            s.palette = false
+            s.close_sheet()
+            s.asked = .None
+            s.seeing = 0
+            s.open = false
+            s.join.wanted = true
+            s.join.visit = s.visit
+        }
+        // While a server is asked, the form is what it was asked with.
+        .Secret { sending, change } => if asks { std.text.zeroize(mut change.text) } else if sending { s.join.send_password.take(move change) } else { s.join.password.take(move change) }
+        .Stop => s.join.stopping = asks
+        _ if asks => {}
+        .Fill { which, text } => if text.len() <= store.MAX_FIELD {
+            s.join.fill(which, text)
+            s.join.why = ""
+            // An account that comes from elsewhere does not take the form away from who has begun.
+            if !s.join.wanted {
+                s.join.wanted = true
+                s.join.visit = s.visit
+            }
+        }
+        .OnlyRead { on } => s.join.only_read = on
+        .Other => {
+            s.join.other = !s.join.other
+            // What is hidden is not used: the password goes where the address says.
+            if !s.join.other { s.join.usual() }
+        }
+        .Speak { how } => s.join.speaks = how
+        .Enter => if s.first_missing() is .Some(at) { s.aim = .Some(at) } else { s.try_join() }
+        .Go => s.try_join()
+        .Copied => s.say("A password cannot be copied from here")
+    }
+}
+
+/// Hands the form over, once. The next try is another press.
+priv fn State.try_join(mut s: State) {
+    if !daemon.is_address(s.join.address) { s.join.why = "Write the whole address, such as me@example.com." } else if s.join.password.is_empty() { s.join.why = "Write the password." } else { s.join.why = "" }
+    if s.join.why.len() > 0 {
+        s.aim = s.first_missing()
+        return
+    }
+    let to: Vec<str> = s.join.goes_to()
+    if to.len() == 0 {
+        s.join.other = true
+        s.join.why = "The name or the port of the server cannot be used. Look at them below."
+        return
+    }
+    let what: daemon.NewAccount = s.join.account()
+    // Two accounts at the same provider would have the same name.
+    if s.join.name is .None && s.accounts.view_of().any({ a => a.name == what.name }) { what.name = what.address.clone() }
+    let first: str = s.join.password.give()
+    if what.send_url.len() > 0 { s.join.leaving = [first.clone(), if s.join.send_password.is_empty() { first.clone() } else { s.join.send_password.give() }] } else { s.join.leaving = [first.clone()] }
+    std.text.zeroize(mut first)
+    s.join.send_password.wipe()
+    s.join.asking = std.text.join(to, " and ")
+    s.todo.push(.Join { what })
+}
+
+/// What goes with this errand, and is in no copy of it.
+fn State.secrets_for(mut s: State, what: Do) -> Vec<str> { if what is .Join { .. } { std.mem.replace(mut s.join.leaving, []) } else { [] } }
+
+fn State.has_joined(mut s: State, name: str) {
+    s.join.asking = ""
+    s.join.stopping = false
+    s.leave_join()
+    s.say_for("$name is added", 4000)
+    if !s.todo.contains(.List) { s.todo.push(.List) }
+    s.look()
+}
+
+/// What was typed stays, apart from the password. There is no `why` when the owner stopped it.
+fn State.not_joined(mut s: State, why: str) {
+    s.join.asking = ""
+    s.join.stopping = false
+    if s.joins() {
+        s.join.why = why.clone()
+        s.aim = .Some(secret_id(false))
+    } else if why.len() > 0 { s.say_for("The new account: $why", 8000) }
+}
+
+/// What happened, and what to do about it.
+fn failure_says(f: daemon.Failure, what: daemon.NewAccount) -> str {
+    let url: str = if f.sending { what.send_url.clone() } else { what.url.clone() }
+    let parsed: Result<net.Address, net.Error> = try net.Address.parse(url)
+    let host: str = if parsed is .Ok(a) { a.place() } else { "the server" }
+    // The one for reading has been asked before this.
+    let unsent: str = if f.sending { "The password was not sent to $host" } else { "The password was not sent" }
+    match f.snag {
+        .Password => "$host does not accept the name or the password. Write the password again. If you use a code as well when you sign in there, it can want a password that is made for apps: make one where you change your password.",
+        .AppPassword => "$host takes only a password that is made for apps, and not the one that you sign in with. Make one in the settings of your account there, and write it here.",
+        .NoAnswer => "$host does not answer. Look at the name and the port of the server, and at whether this device is online. Then try again.",
+        .NotTrusted => "$unsent. ${sentence(f.why)}.",
+        .TooOld => "$unsent, because there is no safe connection${if f.sending { "" } else { " to $host" }}. It is too old if it does not have TLS 1.3, and then whoever runs it has to update it. It can also be another port: 993 is usual for IMAP, and 465 or 587 for SMTP.",
+        .Other => if f.sending { "Mail cannot be sent through $host: ${f.why}." } else { "${sentence(f.why)}." },
+    }
+}
+
+/// The owner sits and waits, so it does not take as long as a sync may.
+priv const CONNECT_MS: u64 = 10_000
+priv const TOTAL_MS: u64 = 20_000
+
+/// An account on its way in. Only the middle part takes long, because a server is asked, so that has a task of its own, and what the
+/// owner does meanwhile does not wait behind it. The first and the last part ask the daemon.
+struct Tryout { errand: Errand, what: daemon.NewAccount, passwords: Vec<str>, done: bool = false, failed: Option<daemon.Failure> = .None }
+
+/// Whether it can be added at all, before any server hears of it.
+fn begin_tryout(e: Errand, what: daemon.NewAccount, move passwords: Vec<str>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Result<Tryout, actions.Refusal> {
+    let r: Result<daemon.NewAccount, actions.Refusal> = try {
+        if passwords.len() == 0 { fail actions.Refusal.Failed { why: "the password did not come along. Write it again" } }
+        what.ready(ask)?
+    }
+    match r {
+        .Ok(full) => {
+            daemon.fit_passwords(full, mut passwords)
+            .Ok(Tryout { errand: e.clone(), what: full.clone(), passwords: move passwords })
+        }
+        .Err(why) => {
+            wipe_all(mut passwords)
+            .Err(why.clone())
+        }
+    }
+}
+
+/// Asks the servers, until `stop` rings.
+fn Tryout.ask_servers(mut t: Tryout, config: daemon.Config, stop: daemon.Bell) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let limits: net.Limits = net.Limits { connect_ms: std.num.min(config.limits.connect_ms, CONNECT_MS), total_ms: std.num.min(config.limits.total_ms, TOTAL_MS) }
+    let r: Result<(), daemon.Failure> = try t.what.try_out(t.passwords, limits, .Some(stop.fd()))
+    t.failed = if r is .Err(f) { .Some(f.clone()) } else { .None }
+    t.done = true
+}
+
+/// For an account that the owner does not want any more.
+fn not_wanted(move t: Tryout) -> Answer {
+    wipe_all(mut t.passwords)
+    Answer { errand: t.errand.clone(), got: [.NotJoined { why: "" }], failed: .None }
+}
+
+/// Adds what has been tried, unless the owner has said no since. The passwords are wiped before the answer is given.
+fn end_tryout(move t: Tryout, config: daemon.Config, unwanted: bool, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Answer needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if unwanted { return not_wanted(move t) }
+    let Tryout { errand, what, passwords, failed: snag, .. } = move t
+    defer wipe_all(mut passwords)
+    let got: Vec<Got> = []
+    let r: Result<(), actions.Refusal> = try {
+        if snag is .Some(f) { got.push(.NotJoined { why: failure_says(f, what) }) } else {
+            let added: daemon.Added = what.add({ => try what.keep(config.vault, passwords) }, ask)?
+            got.push(.Joined { name: what.name.clone() })
+            // It is there, so it is not offered to be added again.
+            if added.but is .Some(why) { got.push(.Said { text: "${sentence(why.text())}." }) }
+            // Then the window has the account when it hears that it is added.
+            places(mut got, ask)?
+        }
+    }
+    Answer { errand, got, failed: if r is .Err(why) { .Some(why.clone()) } else { .None } }
+}
+
+/// A window that is narrower than this is used with a finger.
+priv const FINGER_W: f32 = 600.0
+
+/// How high something to press is, where it is `high` when there is a pointer.
+fn for_finger(w: f32, high: f32) -> f32 { if w < FINGER_W { std.num.max(high, FINGER) } else { high } }
+priv const POINTER: f32 = 36.0
+
+/// The fields that a phone writes in, in the order of [[BLANKS]] and then the two passwords. There are none in a window.
+fn join_form(s: State, mut v: ui.View<Msg>, k: Ink, pens: [ui.android.Editor]) {
+    let j: Join = s.join
+    let narrow: bool = v.vp().w < FINGER_W
+    let high: f32 = for_finger(v.vp().w, POINTER)
+    let busy: bool = j.asking.len() > 0
+    v.scroll("join", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        let pad: ui.StyleId = v.style(ui.Style { pad: ui.Insets.xy(if narrow { 16.0 } else { 24.0 }, if narrow { 14.0 } else { 40.0 }) })
+        v.col("in", ui.Box { max_w: 460.0, gap: 12.0, style: pad }) { mut v =>
+            line(mut v, "title", "Add an account", 17.0, STRONG, k.ink)
+            v.describe_heading()
+            blank(s, mut v, .Address, "Address", high, k, pens)
+            if !j.other { password(s, mut v, high, k, pens) }
+            switch(mut v, "read", "Only read", "Nothing is changed on the server, and nothing is sent.", j.only_read, high, k, .OnlyRead { on: !j.only_read })
+            presses(mut v, "other", if j.other { "The server is the usual one" } else { "The server is another one" }, false, high, k, .Other)
+            // Then the password is under the servers, so it is seen together with the button.
+            if j.other {
+                servers(s, mut v, high, k, pens)
+                password(s, mut v, high, k, pens)
+            }
+            if s.broken.len() > 0 { para(mut v, "broken", s.broken, 13.5, REGULAR, k.ink) }
+            if busy {
+                para(mut v, "asking", if j.stopping { "Stopping." } else { "Asking ${j.asking}. It can take half a minute." }, 13.5, STRONG, k.ink)
+                if !j.stopping { presses(mut v, "stop", "Stop", false, high, k, .Stop) }
+            } else { presses(mut v, "go", "Add the account", true, high, k, .Go) }
+            if busy {} else if s.accounts.len() > 0 || s.items.len() > 0 { leave(mut v, high, k) } else if !s.touch {
+                para(mut v, "import", "To look around without an account, add saved messages from a terminal:\n${program.NAME} import a-folder-with-eml-files", 13.0, REGULAR, k.ink3)
+            }
+        }
+    }
+}
+
+/// The password, where it goes, and what went wrong the last time. That is over it, so both are seen when it has to be written again.
+priv fn password(s: State, mut v: ui.View<Msg>, high: f32, k: Ink, pens: [ui.android.Editor]) {
+    if s.join.why.len() > 0 { para(mut v, "why", s.join.why, 13.5, STRONG, k.ink) }
+    secret(s, mut v, false, "Password", high, k, pens)
+    let to: Vec<str> = s.join.goes_to()
+    para(mut v, "to", if to.len() > 0 { "The password goes to ${std.text.join(to, " and ")}, and nowhere else." } else { "You will see here which server the password goes to." }, 13.0, REGULAR, k.ink2)
+}
+
+priv fn servers(s: State, mut v: ui.View<Msg>, high: f32, k: Ink, pens: [ui.android.Editor]) {
+    let j: Join = s.join
+    v.row("kind", ui.Box { gap: 8.0 }) { mut v =>
+        choice(mut v, "imap", "IMAP", j.speaks is .Imap, high, k, .Speak { how: .Imap })
+        choice(mut v, "jmap", "JMAP", j.speaks is .Jmap, high, k, .Speak { how: .Jmap })
+    }
+    if j.speaks is .Jmap { blank(s, mut v, .Web, "Address of the JMAP server", high, k, pens) } else {
+        blank(s, mut v, .Reads, "Server for reading (IMAP)", high, k, pens)
+        blank(s, mut v, .ReadsPort, "Port for reading", high, k, pens)
+    }
+    blank(s, mut v, .User, "Name to sign in with", high, k, pens)
+    if j.speaks is .Imap && !j.only_read {
+        blank(s, mut v, .Sends, "Server for sending (SMTP)", high, k, pens)
+        blank(s, mut v, .SendsPort, "Port for sending", high, k, pens)
+        blank(s, mut v, .SendUser, "Name to sign in with for sending", high, k, pens)
+        secret(s, mut v, true, "Password for sending, if it is another one", high, k, pens)
+    }
+    blank(s, mut v, .Name, "What to call the account here", high, k, pens)
+}
+
+/// The name of a field over the box to write in. The edge is not a part of `high`.
+priv fn boxed(s: State, mut v: ui.View<Msg>, key: str, name: str, high: f32, k: Ink, inside: |mut ui.View<Msg>|) {
+    let used: bool = s.using == key
+    v.col(key, ui.Box { gap: 5.0 }) { mut v =>
+        para(mut v, "name", name, 13.0, REGULAR, if used { k.ink } else { k.ink2 })
+        // The name is that of the field too.
+        v.decorative()
+        let edge: ui.StyleId = v.style(ui.Style { bg: .Some(k.raise), border: .Some(if used { k.ink } else { k.ink3 }), border_w: 1.0, radius: 8.0, clip_children: true })
+        v.row("box", ui.Box { h: .Fixed(high + 2.0), align: .Center, style: edge }) { mut v => inside(mut v) }
+    }
+}
+
+priv fn field_look(mut v: ui.View<Msg>, empty: bool, high: f32, k: Ink) -> ui.FieldSpec {
+    // `ui` writes the name in an empty field, and here it is over it already.
+    let st: ui.StyleId = v.style(ui.Style { font: ui.Font.sized(15.0, REGULAR), color: .Some(if empty { ui.Color.clear() } else { k.ink }), bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), caret_ink: .Some(k.ink), pad: ui.Insets.xy(12.0, (high - 21.0) / 2.0) })
+    ui.FieldSpec { h: .Fixed(high), style: st }
+}
+
+/// A field that Android's keyboard writes in.
+priv fn penned(mut v: ui.View<Msg>, name: str, pen: ui.android.Editor, high: f32) {
+    let e: ui.android.Editor = pen.clone()
+    e.height = high
+    e.declare(mut v, "field", name, ui.Style { bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), pad: ui.Insets.xy(12.0, (high - e.line_height) / 2.0) })
+}
+
+/// The fields that are not passwords, as [[Pocket.fields]] has them.
+const BLANKS: [Blank; 9] = [.Address, .Name, .Web, .Reads, .ReadsPort, .User, .Sends, .SendsPort, .SendUser]
+
+priv fn blank(s: State, mut v: ui.View<Msg>, which: Blank, name: str, high: f32, k: Ink, pens: [ui.android.Editor]) {
+    let key: str = "$which"
+    let value: str = s.join.value(which)
+    boxed(s, mut v, key, name, high, k) { mut v =>
+        if pens.len() > 0 {
+            for i in 0..BLANKS.len() { if BLANKS[i] == which { penned(mut v, name, pens[i], high) } }
+            return in_use(mut v, key)
+        }
+        let spec: ui.FieldSpec = field_look(mut v, value.len() == 0, high, k)
+        v.field("field", name, value, spec, { move text => .Join { it: .Fill { which, text } } })
+        v.on_key(.Enter, ui.Mods {}, .Join { it: .Enter })
+        in_use(mut v, key)
+    }
+}
+
+priv fn secret(s: State, mut v: ui.View<Msg>, sending: bool, name: str, high: f32, k: Ink, pens: [ui.android.Editor]) {
+    let key: str = if sending { "SendPassword" } else { "Password" }
+    boxed(s, mut v, key, name, high, k) { mut v =>
+        if pens.len() > 0 {
+            penned(mut v, name, pens[BLANKS.len() + (if sending { 1 } else { 0 })], high)
+            return in_use(mut v, key)
+        }
+        let x: Secret = if sending { s.join.send_password } else { s.join.password }
+        let spec: ui.FieldSpec = field_look(mut v, x.is_empty(), high, k)
+        v.text_field("field", name, x.shown, spec, { move change => .Join { it: .Secret { sending, change } } })
+        v.on_key(.Enter, ui.Mods {}, .Join { it: .Enter })
+        // Else the dots would take the place of what is on the clipboard.
+        for c in ["c", "x"] { for mods in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] { v.on_key(char(c), mods, .Join { it: .Copied }) } }
+        in_use(mut v, key)
+    }
+}
+
+priv fn presses(mut v: ui.View<Msg>, key: str, label: str, main: bool, high: f32, k: Ink, move it: Joining) { button(mut v, key, label, main, high, k, .Join { it: move it }) }
+
+/// Away from the form. It says no key, because there may be none.
+priv fn leave(mut v: ui.View<Msg>, high: f32, k: Ink) { button(mut v, "leave", "Not now", false, high, k, .Back) }
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, main: bool, high: f32, k: Ink, move msg: Msg) {
+    let st: ui.StyleId = v.style(ui.Style { bg: if main { .Some(k.act) } else { .None }, hover_bg: .Some(if main { ui.Color { a: 0.86, ..k.act } } else { k.hover }), border: .Some(if main { k.act } else { k.edge }), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { h: .Fixed(high), align: .Center, justify: .Center, style: st }) { mut v =>
+        does(mut v, move msg)
+        word(mut v, "t", label, 14.0, if main { STRONG } else { REGULAR }, if main { k.on_act } else { k.ink })
+    }
+}
+
+/// One of two, side by side.
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, on: bool, high: f32, k: Ink, move it: Joining) {
+    let st: ui.StyleId = v.style(ui.Style { bg: if on { .Some(k.on) } else { .None }, hover_bg: .Some(k.under(on)), border: .Some(if on { k.ink3 } else { k.edge }), border_w: 1.0, radius: 8.0 })
+    v.row(key, ui.Box { h: .Fixed(high), align: .Center, justify: .Center, style: st }) { mut v =>
+        does(mut v, .Join { it: move it })
+        if on { v.describe(ui.SELECTED, "") }
+        word(mut v, "t", label, 14.0, if on { STRONG } else { REGULAR }, k.ink)
+    }
+}
+
+/// Something that is on or off, and what it means. All of it can be pressed.
+priv fn switch(mut v: ui.View<Msg>, key: str, label: str, about: str, on: bool, high: f32, k: Ink, move it: Joining) {
+    let st: ui.StyleId = v.style(ui.Style { hover_bg: .Some(k.hover), radius: 8.0, pad: ui.Insets.xy(4.0, 6.0) })
+    v.row(key, ui.Box { min_h: high, gap: 12.0, align: .Center, style: st }) { mut v =>
+        does(mut v, .Join { it: move it })
+        let track: ui.StyleId = v.style(ui.Style { bg: if on { .Some(k.act) } else { .None }, border: .Some(if on { k.act } else { k.ink3 }), border_w: 1.5, radius: 10.0, pad: ui.Insets.xy(4.0, 0.0) })
+        let knob: ui.StyleId = v.style(ui.Style { bg: .Some(if on { k.on_act } else { k.ink3 }), radius: 6.0 })
+        v.row("mark", ui.Box { w: .Fixed(34.0), h: .Fixed(20.0), align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v => v.col("knob", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: knob }) { mut _ => } }
+        v.decorative()
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            para(mut v, "t", label, 14.0, STRONG, k.ink)
+            v.decorative()
+            para(mut v, "about", about, 13.0, REGULAR, k.ink2)
+            v.decorative()
+            spoken(mut v, "$label, ${if on { "on" } else { "off" }}. $about")
+        }
+    }
+}
+
+/// What a screen reader hears when the form comes, when a server is asked, and when that went wrong.
+fn State.join_says(s: State) -> str { if s.join.stopping { "Stopping" } else if s.join.asking.len() > 0 { "Asking ${s.join.asking}" } else if s.join.why.len() > 0 { s.join.why.clone() } else { "Add an account" } }

@@ -1,0 +1,92 @@
+namespace daemon
+
+test "a new account: the servers of a provider we know, and a guess for everybody else" {
+    let g: Servers = servers_for("Alice@GMAIL.com")
+    let .Some(p) = oauth.known("google") else { assert false }
+    assert g.name == "gmail" && "imaps://${g.reads}" == p.mail && "smtps://${g.sends}" == p.post
+    assert servers_for("alice@mail.example.org") == (Servers { name: "mail", web: "https://mail.example.org", reads: "imap.mail.example.org", sends: "smtp.mail.example.org" })
+    assert servers_for("alice") == (Servers {})
+}
+
+priv fn of(url: str, d: sync.Done) -> Option<Snag> {
+    let r: Result<(), Failure> = try signed_in(d, url)
+    if r is .Err(f) { .Some(f.snag) } else { .None }
+}
+
+/// What is asked of the daemon when an account is added, with a vault that can be written or not, and what comes of it.
+priv fn asked_for(writable: bool, refuses: str, mut said: str) -> Vec<str> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir: str = "/tmp/join-test-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    // A folder cannot be where a file is.
+    std.sys.Fs.write("$dir/full", std.bytes.of_str("x"))?
+    let v: vault.Vault = vault.Vault.at(if writable { "$dir/passwords" } else { "$dir/full/passwords" }, "$dir/config/key")
+    let what: NewAccount = NewAccount { name: "a", url: "imaps://imap.example.org", user: "a", address: "a@example.org", read_only: false, send_url: "smtps://smtp.example.org", send_user: "a" }
+    let calls: Vec<str> = []
+    let r: Result<Added, actions.Refusal> = try what.add({ => try what.keep(v, ["one", "two"]) }, { call =>
+        let name: str = match call {
+            .AddAccount => "add",
+            .RemoveAccount { account } => "remove $account",
+            .SetSending { account, .. } => "sending $account",
+            .Sync => "sync",
+            _ => "something else",
+        }
+        calls.push(name.clone())
+        if refuses.len() > 0 && name.starts_with(refuses) { .Err(.Failed { why: "odd" }) } else if name == "add" { .Ok(.Account { account: 7 }) } else { .Ok(.Asked { accounts: [7] }) }
+    })
+    said = match r {
+        .Ok(a) => if a.but is .Some(e) { "added, but ${e.text()}" } else { "added" },
+        .Err(e) => e.text(),
+    }
+    if v.has("a") != (writable && !(refuses == "add")) { calls.push("the password") }
+    calls
+}
+
+test "a new account: without a password that can be saved it is taken away again, and what fails later does not undo it" {
+    provide { own.Real, std.sys.Host } {
+        let said: str = ""
+        assert asked_for(true, "", mut said)? == ["add", "sending 7", "sync"] && said == "added"
+        assert asked_for(false, "", mut said)? == ["add", "remove 7"] && said.contains("/full") && !said.contains("without a password")
+        assert asked_for(false, "remove", mut said)? == ["add", "remove 7"] && said.contains("The account is there without a password")
+        assert asked_for(true, "add", mut said)? == ["add"] && said == "odd"
+        assert asked_for(true, "sending", mut said)? == ["add", "sending 7"] && said.starts_with("added, but the account is added, but it cannot send yet")
+        assert asked_for(true, "sync", mut said)? == ["add", "sending 7", "sync"] && said == "added, but odd"
+    }
+}
+
+test "a wrong password: where only one for apps works, it says so, and its spaces are taken away only there" {
+    assert of("imaps://imap.gmail.com:993", .Failed { e: .SignIn }) == .Some(.AppPassword)
+    assert of("imaps://imap.example.org:993", .Failed { e: .SignIn }) == .Some(.Password)
+    // The server for sending belongs to the same provider.
+    assert wrong_password("smtps://smtp.gmail.com:465") is .AppPassword && wrong_password("smtps://smtp.example.org:465") is .Password
+    for (e, snag) in [(net.Error.Connect { host: "a" }, Snag.NoAnswer), (.TimedOut { reached: true }, .NoAnswer), (.Broken { reached: false }, .NoAnswer), (.Encryption { host: "a" }, .TooOld), (.Certificate { host: "a", fault: .Expired }, .NotTrusted), (.TooManyRedirects, .Other)] { assert of("imaps://imap.example.org:993", .Failed { e: .Net { e: e.clone() } }) == .Some(snag) }
+    for (url, kept) in [("imaps://imap.gmail.com:993", "abcdefgh"), ("imaps://imap.example.org:993", "abcd efgh")] {
+        let list: Vec<str> = ["abcd efgh", "abcd efgh"]
+        fit_passwords(NewAccount { name: "a", url: url.clone(), user: "a", address: "a@example.org", read_only: true }, mut list)
+        assert list.len() == 2 && list[0] == kept && list[1] == "abcd efgh"
+    }
+    for (sends, kept) in [("smtps://smtp.gmail.com:465", "abcdefgh"), ("smtps://smtp.example.org:465", "abcd efgh")] {
+        let list: Vec<str> = ["abcd efgh", "abcd efgh"]
+        fit_passwords(NewAccount { name: "a", url: "imaps://imap.gmail.com:993", user: "a", address: "a@example.org", read_only: false, send_url: sends.clone(), send_user: "a" }, mut list)
+        assert list[0] == "abcdefgh" && list[1] == kept
+    }
+}
+
+test "an account can be added with a daemon that is older than the question about it, and every other no is a no" {
+    let what: NewAccount = NewAccount { name: "new", url: "imaps://imap.example.org", user: "a", address: "a@example.org", read_only: true }
+    let nothing: std.json.Value = std.json.decode<std.json.Value>("{}")?
+    let unknown: Result<actions.Call, actions.Refusal> = try actions.Call.from_json("no-such-thing", nothing)
+    let .Err(old) = unknown else { assert false }
+    for (says, free) in [(old.clone(), true), (actions.Refusal.Invalid { why: "there is an account called new already" }, false)] {
+        let r: Result<NewAccount, actions.Refusal> = try what.ready({ call => if call is .Status { .. } { .Ok(.Status { list: [], notices: [], leaving: [], requests: [] }) } else { .Err(says.clone()) } })
+        assert r is .Ok(_) == free
+    }
+}
+
+test "an account that is here already is said to be, before any server is asked" {
+    let what: NewAccount = NewAccount { name: "again", url: "imaps://imap.example.org", user: "a", address: "a@example.org", read_only: true }
+    for (url, user, free) in [("imaps://imap.example.org", "a", false), ("imaps://imap.example.org", "b", true), ("imaps://imap.example.com", "a", true)] {
+        let r: Result<NewAccount, actions.Refusal> = try what.ready({ call => if call is .Status { .. } { .Ok(.Status { list: [actions.Health { account: 1, name: "work", url: url.clone(), user: user.clone(), read_only: true, busy: false, synced: 0, problem: "", messages: 0, wanted: 0, skipped: 0, outbox: 0, sends_at: "", also_from: [] }], notices: [], leaving: [], requests: [] }) } else { .Ok(.Account { account: 0 }) } })
+        assert r is .Ok(_) == free && (free || r is .Err(why) && why.text().contains("is here already, and is called work"))
+    }
+}

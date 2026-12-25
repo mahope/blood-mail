@@ -1,0 +1,192 @@
+namespace daemon
+
+// Adding an account, as the command line and the window both do it. It is not done in the daemon: a password is never said to
+// it, and here the owner waits for the answer. The servers are asked once each, and what cannot sign in is not kept.
+
+/// What the owner says about an account that is new. The passwords are never in here, because this is copied.
+@derive(Eq)
+pub struct NewAccount { pub name: str, pub url: str, pub user: str, pub address: str, pub read_only: bool, pub send_url: str = "", pub send_user: str = "", pub provider: str = "" }
+
+/// Why it went wrong, as far as the owner can do something about it.
+@derive(Copy, Eq, Show)
+pub enum Snag {
+    /// The name or the password is wrong.
+    Password
+    /// This server takes only passwords that are made for programs.
+    AppPassword
+    NoAnswer
+    NotTrusted
+    /// No encryption that both know. The server is too old, or something else answers on that port.
+    TooOld
+    Other
+}
+
+/// `sending` is about the server that mail is sent through. There is never a password or a word from a server in `why`, but for
+/// what one for sending says when it is busy.
+@derive(Eq)
+pub struct Failure { pub snag: Snag, pub why: str, pub sending: bool = false }
+
+priv fn plain(why: str) -> Failure { Failure { snag: .Other, why: why.clone() } }
+
+/// As the command line says it.
+pub fn Failure.refusal(f: Failure) -> actions.Refusal { .Failed { why: f.why.clone() } }
+
+priv fn snag_of(e: net.Error) -> Snag {
+    match e {
+        .Connect | .TimedOut | .Broken => .NoAnswer,
+        .Certificate => .NotTrusted,
+        .Encryption => .TooOld,
+        _ => .Other,
+    }
+}
+
+/// A provider that lets people sign in with a browser takes no other password in a program than one that is made for it.
+priv fn wrong_password(url: str) -> Snag { if oauth.at_server(url, []) is .Some(_) { .AppPassword } else { .Password } }
+
+/// What came of signing in where mail is read.
+pub fn signed_in(done: sync.Done, url: str) fails { Failure } {
+    match done {
+        .SignedIn { .. } => {}
+        .Failed { e } => fail Failure { snag: if e is .SignIn { wrong_password(url) } else if e is .Net { e: n } { snag_of(n) } else { .Other }, why: e.text() },
+        _ => fail plain("it was stopped"),
+    }
+}
+
+/// Signs in once, so a wrong name or password is found while the owner is there. Which protocol it is, only the address says.
+priv fn try_reading(what: NewAccount, password: str, limits: net.Limits, bell: Option<i32>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Failure } {
+    let made: Result<sync.Link, net.Error> = try sync.Link.new(what.url, what.user, password, limits, bell, .None)
+    match move made {
+        .Err(e) => fail Failure { snag: snag_of(e), why: e.text() },
+        .Ok(l) => {
+            let (done, _): (sync.Done, sync.Told) = l.perform(.SignIn { read_only: true })
+            l.close()
+            signed_in(done, what.url)?
+        }
+    }
+}
+
+/// Signs in once where mail is sent, and sends nothing.
+pub fn try_sending(move o: sync.Outlet, limits: net.Limits, bell: Option<i32> = .None) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failure } {
+    defer std.text.zeroize(mut o.password)
+    if sync.why_not_send(o, limits, bell) is .Some(b) {
+        fail Failure { snag: if b.wrong { wrong_password(o.url) } else if b.net is .Some(e) { snag_of(e) } else { .Other }, why: b.why.clone(), sending: true }
+    }
+}
+
+/// Reads an address for sending, and says why it cannot be used if it cannot.
+pub fn sending_url(url: str, reads: str) -> str fails { actions.Refusal } {
+    if !store.needs_outlet(reads) { fail .Invalid { why: "an account on a JMAP server sends through that server, and needs no other address for it" } }
+    let parsed: Result<net.Address, net.Error> = try net.Address.parse(url)
+    let text: str = match parsed {
+        .Ok(a) if a.is_post() => a.text(),
+        .Ok(_) => fail .Invalid { why: "the address for sending must begin with smtps:// or smtp://" },
+        .Err(e) => fail .Invalid { why: e.text() },
+    }
+    if vault.refuses(text) is .Some(e) { fail .Invalid { why: e.text() } }
+    text
+}
+
+/// The same account with its addresses written in full, when it can be added. The daemon is told that it is tried, so it is in
+/// the log before any server hears of it.
+pub fn NewAccount.ready(what: NewAccount, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> NewAccount fails { actions.Refusal } {
+    let full: NewAccount = what.clone()
+    let parsed: Result<net.Address, net.Error> = try net.Address.parse(what.url)
+    match parsed {
+        .Ok(a) if a.is_post() => fail .Invalid { why: "mail is not read from an address that begins with smtps:// or smtp://" },
+        .Ok(a) => { full.url = a.text() }
+        .Err(e) => fail .Invalid { why: e.text() },
+    }
+    if vault.refuses(full.url) is .Some(e) { fail .Invalid { why: e.text() } }
+    if full.send_url.len() > 0 {
+        if full.read_only { fail .Invalid { why: "an account that is read-only sends nothing, so it has no address for sending" } }
+        full.send_url = sending_url(full.send_url, full.url)?
+    }
+    // A daemon from before there was this question looks at the name when the account is added, as it always did.
+    if ask(.TryAccount { name: full.name.clone(), url: full.url.clone(), send_url: full.send_url.clone() }) is .Err(e) && !e.is_unknown_action() { fail e.clone() }
+    // Adding it says no to this too. Here it is said before the owner has waited for a server.
+    if ask(.Status { account: .None })? is .Status { list, .. } {
+        for h in list { if h.url == full.url && h.user == full.user { fail .Invalid { why: actions.is_here_already(h.name) } } }
+    }
+    full
+}
+
+/// Signs in with the passwords: the one for reading, and then the one for sending if it sends. Each is tried once.
+/// `bell` ends it when it becomes readable.
+pub fn NewAccount.try_out(what: NewAccount, passwords: Vec<str>, limits: net.Limits, bell: Option<i32> = .None) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Failure } {
+    try_reading(what, passwords[0], limits, bell)?
+    if what.send_url.len() > 0 { try_sending(sync.Outlet { url: what.send_url.clone(), user: what.send_user.clone(), password: passwords[1].clone() }, limits, bell)? }
+}
+
+/// An account that is there now. `but` is what did not work after it was added, so nobody adds it once more because of that.
+pub struct Added { pub out: actions.Output, pub but: Option<actions.Refusal> = .None }
+
+/// As the command line says it.
+pub fn Added.whole(a: Added) -> actions.Output fails { actions.Refusal } {
+    if a.but is .Some(e) { fail e.clone() }
+    a.out.clone()
+}
+
+/// Adds what has been tried. `keep` saves what it signs in with. When this fails, the account is not there, or it says that it is.
+pub fn NewAccount.add(what: NewAccount, keep: || -> Result<(), actions.Refusal>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Added fails { actions.Refusal } {
+    // The account comes first. Only one program can add this name, and only that one may save a
+    // password for it, so no other account loses its own.
+    let out: actions.Output = ask(.AddAccount { name: what.name.clone(), address: what.address.clone(), url: what.url.clone(), user: what.user.clone(), read_only: what.read_only, provider: what.provider.clone() })?
+    let id: i64 = if out is .Account { account } { account } else { fail .Failed { why: "the daemon gave an answer that cannot be read" } }
+    if keep() is .Err(e) {
+        let undone: Result<actions.Output, actions.Refusal> = ask(.RemoveAccount { account: id })
+        fail .Failed { why: if undone is .Ok(_) { e.text() } else { "${e.text()}. The account is there without a password: remove it, and add it again" } }
+    }
+    if what.send_url.len() > 0 && ask(.SetSending { account: id, url: what.send_url.clone(), user: what.send_user.clone() }) is .Err(e) {
+        return Added { out, but: .Some(.Failed { why: "the account is added, but it cannot send yet: ${e.text()}" }) }
+    }
+    // A daemon can have looked for the password already.
+    let but: Option<actions.Refusal> = if ask(.Sync { account: .Some(id) }) is .Err(e) { .Some(e.clone()) } else { .None }
+    Added { out, but }
+}
+
+/// Saves the passwords that an account reads and sends with, or none of them. They are bound to its addresses.
+pub fn NewAccount.keep(what: NewAccount, v: vault.Vault, passwords: Vec<str>) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let saved: Result<(), vault.Error> = try {
+        v.save(vault.Owner { name: what.name.clone(), url: what.url.clone(), user: what.user.clone() }, passwords[0])?
+        if what.send_url.len() > 0 { v.save(vault.Owner.for_sending(what.name, what.send_url, what.send_user), passwords[1])? }
+    }
+    if saved is .Err(e) {
+        let _ = try v.forget(what.name)
+        fail .Failed { why: e.text() }
+    }
+}
+
+/// Where an account most likely is, and what to call it. It is a guess from the address alone, and no server is asked.
+@derive(Eq, Show)
+pub struct Servers { pub name: str = "", pub web: str = "", pub reads: str = "", pub reads_port: str = "993", pub sends: str = "", pub sends_port: str = "465" }
+
+priv fn domain_of(address: str) -> str {
+    let parts: Vec<str> = address.trim().split("@")
+    if parts.len() == 2 && parts[0].len() > 0 { parts[1].lower() } else { "" }
+}
+
+/// Whether this can be the whole address of somebody.
+pub fn is_address(address: str) -> bool {
+    let d: str = domain_of(address)
+    !address.trim().contains(" ") && d.contains(".") && !d.starts_with(".") && !d.ends_with(".")
+}
+
+pub fn servers_for(address: str) -> Servers {
+    if !is_address(address) { return Servers {} }
+    let d: str = domain_of(address)
+    let name: str = d.split(".")[0].clone()
+    let web: str = "https://$d"
+    if oauth.for_domain(d) is .Some(p) { return Servers { name, web, reads: p.mail.replace("imaps://", ""), sends: p.post.replace("smtps://", "") } }
+    Servers { name, web, reads: "imap.$d", sends: "smtp.$d" }
+}
+
+/// Google shows a password for apps with spaces in it, and they are not part of it.
+pub fn fit_passwords(what: NewAccount, mut passwords: Vec<str>) {
+    for i in 0..passwords.len() {
+        // A space is a letter like any other in a password for somebody else.
+        if oauth.at_server(if i == 0 { what.url } else { what.send_url }, []) is .None { continue }
+        let bare: str = passwords[i].replace(" ", "")
+        std.text.zeroize(mut passwords[i])
+        passwords[i] = move bare
+    }
+}
