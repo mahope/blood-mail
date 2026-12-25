@@ -2,6 +2,7 @@
 # A mail server for tests: Stalwart in a container, with the accounts alice, bob, carol,
 # dave, erin and frank at example.test. It listens on 127.0.0.1 only, on a free port, and cannot look up names. The
 # server is a separate program that is only talked to: none of its code is used or stored here.
+# Mail to anybody outside example.test is refused, before it is queued.
 # Usage: dev/server/server.sh start|reset|stop|env
 #   start  starts it, and makes the accounts the first time
 #   reset  throws all its data away and starts again
@@ -70,6 +71,13 @@ calls() { printf '{"using":["urn:ietf:params:jmap:core","urn:stalwart:jmap"],"me
 
 web_interface() { calls '["x:Application/query",{},"0"]' | manage | sed -n 's/.*"ids":\["\([^"]*\)".*/\1/p'; }
 
+# Nobody can send to another domain, not even with a password. And if that ever failed, the way out is a port where nobody answers.
+keep_inside() {
+    calls "[\"x:MtaRoute/set\",{\"create\":{\"r\":{\"@type\":\"Relay\",\"name\":\"nowhere\",\"host\":\"127.0.0.1\",\"port\":1,\"protocol\":\"smtp\",\"implicitTls\":false}}},\"0\"],
+        [\"x:MtaStageRcpt/set\",{\"update\":{\"singleton\":{\"allowRelaying\":{\"match\":{},\"else\":\"false\"}}}},\"1\"],
+        [\"x:MtaOutboundStrategy/set\",{\"update\":{\"singleton\":{\"route\":{\"match\":{\"0\":{\"if\":\"is_local_domain(rcpt_domain)\",\"then\":\"'local'\"}},\"else\":\"'nowhere'\"}}}},\"2\"]" | manage > /dev/null
+}
+
 account() {
     printf '"%s":{"@type":"User","name":"%s","domainId":"#d","credentials":{"0":{"@type":"Password","secret":"%s"}}}' "$1" "$1" "$(secret "$1")"
 }
@@ -99,19 +107,18 @@ make() {
         [\"x:Jmap/set\",{\"update\":{\"singleton\":{\"uploadQuota\":1000000000,\"maxUploadCount\":100000}}},\"4\"]" | manage > /dev/null
     docker rm -f "$name" > /dev/null
     # It makes its limits for mail, and the ports it listens on, when it starts the usual way.
-    if [ -z "${BLOOD_MAIL_LIMITS:-}" ] || [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
-        sed -i "/MODE/d" "$dir/setup.env"
-        run --env-file "$dir/setup.env"
-        [ -n "${BLOOD_MAIL_LIMITS:-}" ] || no_limits
-        # IMAP and SMTP without encryption, which the program takes only from this computer.
-        if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
-            calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:143":true},"protocol":"imap","useTls":false,"implicitTls":false},
-                    "s":{"name":"smtp-here","bind":{"[::]:587":true},"protocol":"smtp","useTls":false,"implicitTls":false}}},"0"],
-                ["x:MtaStageAuth/set",{"update":{"singleton":{"saslMechanisms":{"match":{"0":{"if":"local_port != 25","then":"[plain, login]"}},"else":"false"}}}},"2"],
-                ["x:Imap/set",{"update":{"singleton":{"allowPlainTextAuth":true,"rateLimit":null,"maxConcurrentConnections":64}}},"1"]' | manage > /dev/null
-        fi
-        docker rm -f "$name" > /dev/null
+    sed -i "/MODE/d" "$dir/setup.env"
+    run --env-file "$dir/setup.env"
+    keep_inside
+    [ -n "${BLOOD_MAIL_LIMITS:-}" ] || no_limits
+    # IMAP and SMTP without encryption, which the program takes only from this computer.
+    if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
+        calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:143":true},"protocol":"imap","useTls":false,"implicitTls":false},
+                "s":{"name":"smtp-here","bind":{"[::]:587":true},"protocol":"smtp","useTls":false,"implicitTls":false}}},"0"],
+            ["x:MtaStageAuth/set",{"update":{"singleton":{"saslMechanisms":{"match":{"0":{"if":"local_port != 25","then":"[plain, login]"}},"else":"false"}}}},"2"],
+            ["x:Imap/set",{"update":{"singleton":{"allowPlainTextAuth":true,"rateLimit":null,"maxConcurrentConnections":64}}},"1"]' | manage > /dev/null
     fi
+    docker rm -f "$name" > /dev/null
     rm "$dir/setup.env"
     run
     touch "$dir/ready"
