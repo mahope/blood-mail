@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tries the program against a real mail server in a container (dev/server/server.sh). Not in CI.
-# Usage: scripts/server-test.sh [sync] [port] [push] [bin] [five] [kill] [send] [later]. Without arguments it does all eight.
+# Usage: scripts/server-test.sh [sync] [port] [push] [bin] [five] [kill] [send] [later] [outside]. Without arguments it does all nine.
 #   sync  10,000 messages: speed, memory, and that both sides have the same, byte for byte. Then the
 #         same questions through the daemon and without it.
 #   port  a daemon that answers on a port, as on Windows: it syncs, and the command line gives the same
@@ -19,6 +19,8 @@
 #   later the same as send, but each message has a time that was chosen for it, about a minute ahead. The daemon is killed before
 #         the first one leaves and until the last one has left, at least 160 times. None leaves before its time. Writing them has to
 #         take less than that minute, or it says that a message was not taken back: run at most two of these at the same time
+#   outside  the test server takes nothing for another domain, so no test can write to a stranger. The program says who did not
+#         get it, and the message is a draft again
 # With OVER=imap the program uses IMAP, and SMTP to send. The other side still uses JMAP.
 # MESSAGES, ROUNDS, KILLS, SENDS and SEED change the numbers. LONGEST is how many milliseconds the daemon in `kill` lives
 # at most: a slow machine needs more than the usual 470 before something else than its start is hit.
@@ -26,7 +28,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 over=${OVER:-jmap}
-todo=("$@"); [ $# -gt 0 ] || { todo=(sync port push bin five kill send later); }
+todo=("$@"); [ $# -gt 0 ] || { todo=(sync port push bin five kill send later outside); }
 export BLOOD_MAIL_SERVER=test-$$
 [ "$over" = jmap ] || export BLOOD_MAIL_PORTS=1
 dir=$(mktemp -d)
@@ -302,6 +304,40 @@ do_send() { # [later]
     echo "$((n - unknown)) messages came once to each of 2 people, through $kills kills"
 }
 
+do_outside() {
+    local store=$dir/outside.db to=$dir/inside.db d state
+    if [ "$over" = imap ]; then
+        { password carol; password carol; } | "$mail" --store "$store" account add work "$account" carol@example.test --send-url "$MAIL_TEST_SEND" > /dev/null
+    else
+        password carol | "$mail" --store "$store" account add work "$account" carol@example.test > /dev/null
+    fi
+    timeout 60 "$mail" --store "$store" sync > /dev/null
+    # One to a stranger only, and one to a stranger and to somebody here.
+    for d in "somebody@outside.test" "somebody@outside.test, dave@example.test"; do
+        d=$("$mail" --store "$store" write --account 1 --to "$d" --subject "outside of here" --body "Text" --json | grep -o '"draft":[0-9]*' | cut -d: -f2)
+        "$mail" --store "$store" send "$d" > /dev/null 2>&1
+    done
+    # A message waits a little, so that it can be taken back.
+    for _ in $(seq 60); do
+        timeout 60 "$mail" --store "$store" sync > /dev/null
+        state=$("$mail" --store "$store" status --json)
+        [ "$(waiting "$store" "$state")" != 0 ] || break
+        sleep 0.5
+    done
+    [ "$(waiting "$store" "$state")" = 0 ] || fail "something still waits to leave"
+    [ "$(grep -o 'somebody@outside.test: 550' <<< "$state" | wc -l)" = 2 ] || { echo "$state"; fail "the server did not refuse the stranger both times"; }
+    [ "$("$mail" --store "$store" drafts --json | grep -o '"subject":"outside of here"' | wc -l)" = 1 ] || fail "the message that nobody got is not a draft again"
+    password dave | "$mail" --store "$to" account add work "$account" dave@example.test > /dev/null
+    for _ in $(seq 30); do
+        timeout 60 "$mail" --store "$to" sync > /dev/null
+        d=$("$mail" --store "$to" search "subject:outside" --json | grep -o '"subject":"outside of here"' | wc -l) || true
+        [ "$d" = 0 ] || break
+        sleep 0.5
+    done
+    [ "$d" = 1 ] || fail "the one who is here got $d messages"
+    echo "the stranger was refused both times with 550, and the other one got the message once"
+}
+
 for t in "${todo[@]}"; do
-    case $t in sync | port | push | bin | five | kill | send | later) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
+    case $t in sync | port | push | bin | five | kill | send | later | outside) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
 done
