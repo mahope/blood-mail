@@ -71,7 +71,7 @@ agent ask again ([ADR 8](0008-agents.md)).
 ## What the parser knows, and what it does not
 
 It knows paragraphs, three levels of headings, points and numbers in ten levels, quotes in ten levels, code, lines across, bold, italic, code in a
-line, links to pages and to mail, addresses that stand by themselves, and pictures that come with the message. In four places
+line, links to pages, to mail and to telephone numbers, addresses that stand by themselves, and pictures that come with the message. In four places
 it is simpler than CommonMark:
 
 - A quote is around a list, and not in one. A `>` in a point is a letter.
