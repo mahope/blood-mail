@@ -1,0 +1,287 @@
+namespace app
+
+// Files in the window: what a line says about them, what is done with them on the disk, and that a draft has the files it shows.
+
+/// A picture of `w` times `h` dots.
+priv fn dotted(w: u32, h: u32) -> Vec<u8> {
+    let p: Option<Vec<u8>> = try image.png_encode(image.Image { w, h, pixels: [128u8 for _ in 0..w.to_u64() * h.to_u64() * 4] })
+    p ?? []
+}
+
+priv fn piece(name: str, kind: str, data: Vec<u8>) -> str {
+    "--x\r\nContent-Type: $kind\r\nContent-Disposition: attachment; filename=\"$name\"\r\nContent-Transfer-Encoding: base64\r\n\r\n${std.enc.base64_str(data, .Standard)}\r\n"
+}
+
+/// One message with these files, and one after it with none.
+priv fn with_files(files: [(str, str, Vec<u8>)]) -> store.Store needs { std.sys.Fs } fails { store.Error, actions.Refusal } {
+    let db: store.Store = store.Store.open("/mail.db")?
+    let body: str = "--x\r\nContent-Type: text/plain\r\n\r\nHere they are.\r\n"
+    for (name, kind, data) in files { body.push(piece(name, kind, data)) }
+    let list: Vec<Vec<u8>> = [
+        mail("a", "Subject: Plain", "Tue, 1", "Nothing here"),
+        std.bytes.of_str("From: Ida <ida@example.test>\r\nTo: Me <me@example.com>\r\nDate: Wed, 2 Dec 2026 10:00:00 +0100\r\nMessage-ID: <b@example.test>\r\nSubject: Papers\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n$body--x--\r\n"),
+    ]
+    let r: Result<actions.Output, actions.Refusal> = try actions.run(mut db, actions.Caller.owner(), .Import { account: "home", address: "me@example.com", files: list, seen: true }, NOW)
+    if r is .Err(_) { db.close(); fail actions.Refusal.NotFound { what: "the test mail" } }
+    db
+}
+
+priv fn opens(list: std.sync.Mutex<Vec<str>>, p: str) -> Result<(), keep.Trouble> {
+    list.with({ mut o => o.push(p.clone()) })
+    .Ok(())
+}
+
+/// Does everything that waits, with a disk, and gives what was opened.
+priv fn with_disk(mut s: State, mut db: store.Store, list: Vec<Msg>) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let opened: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    for m in list {
+        send_all(mut s, [m.clone()])
+        while s.next() is .Some(e) {
+            let ready: Result<Errand, keep.Trouble> = try before(e, "/home/me")
+            let a: Answer = match ready {
+                .Ok(x) => ask_store(mut db, x),
+                .Err(t) => Answer { errand: e.clone(), got: [], failed: .Some(.Invalid { why: t.why.clone() }) },
+            }
+            s.take(after(a, .Some("/home/me/Downloads"), { p => opens(opened, p) }))
+            send_all(mut s, [.Worked])
+        }
+    }
+    std.sync.Mutex.into_inner(move opened)
+}
+
+priv fn on_disk(path: str) -> str needs { std.sys.Fs } {
+    let b: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if b is .Some(x) { std.text.from_utf8_lossy(x) } else { "not there" }
+}
+
+test "files: a line says what each is, and the palette asks which, unless there is only one" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = with_files([("plan.pdf", "application/pdf", std.bytes.of_str("plan")), ("in\u{202E}fdp.exe", "image/png", std.bytes.of_str("bad")), ("sums.xlsx", "", std.bytes.of_str("sums"))])?
+        defer db.close()
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.Files { wish: .Open }])
+        assert s.note == "No files in what is open" && !s.palette
+        let _ = with_disk(mut s, mut db, [.Open])
+        assert [f.name.clone() for f in s.letters[0].files] == ["plan.pdf", "infdp.exe", "sums.xlsx"] && [f.kind.clone() for f in s.letters[0].files] == ["Document", "File", "Sheet"]
+        assert s.letters[0].files[2].size == 4 && !s.letters[0].files[1].picture
+        // Open: the document is saved under a free name, and opened.
+        assert with_disk(mut s, mut db, [.Files { wish: .Open }]).len() == 0 && s.palette && s.lines == [Entry.File { at: 0 }, Entry.File { at: 1 }, Entry.File { at: 2 }]
+        assert with_disk(mut s, mut db, [.Run]) == ["/home/me/Downloads/plan.pdf"] && !s.palette && s.note == "Saved plan.pdf in /home/me/Downloads"
+        assert with_disk(mut s, mut db, [.FileDo { wish: .Open, message: s.letters[0].message, number: 1 }]) == ["/home/me/Downloads/plan (2).pdf"]
+        // A program is only saved, and one sentence says why.
+        assert with_disk(mut s, mut db, [.Files { wish: .Open }, .Typed { text: "exe" }, .Run]).len() == 0
+        assert on_disk("/home/me/Downloads/infdp.exe") == "bad" && s.note.starts_with("Saved infdp.exe in /home/me/Downloads. ")
+        // The name, and all of them.
+        let _ = with_disk(mut s, mut db, [.Files { wish: .Name }, .Typed { text: "sums" }, .Run])
+        assert s.clip == "sums.xlsx"
+        assert with_disk(mut s, mut db, [.SaveAll { message: 0 }]).len() == 0 && s.note == "Saved 3 files in /home/me/Downloads" && on_disk("/home/me/Downloads/plan (3).pdf") == "plan" && on_disk("/home/me/Downloads/sums.xlsx") == "sums"
+        // A line that is gone, and a palette that was closed, do nothing.
+        s.clip = ""
+        let _ = with_disk(mut s, mut db, [.FileDo { wish: .Name, message: 999, number: 1 }, .PickEntry { entry: .File { at: 0 } }])
+        assert s.clip == "" && on_disk("/home/me/Downloads/plan (4).pdf") == "not there"
+    }
+}
+
+test "files: the keys and the clicks work, and the lines are drawn with the end of the name" {
+    provide { std.sys.MemFs, Zone } {
+        let long: str = "${"a very long name ".repeat(20)}.exe"
+        let db: store.Store = with_files([(long.clone(), "", std.bytes.of_str("x"))])?
+        defer db.close()
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.Open])
+        assert fitting(long, 300.0).ends_with(".exe") && fitting(long, 300.0).len() < 60 && fitting("a.txt", 300.0) == "a.txt" && fitting(long, 0.0).ends_with(".exe")
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        rest(mut w, mut s, mut shell, mut clock)
+        press(mut w, mut s, char("w"), ui.Mods {})
+        assert s.todo == [Do.TakeFiles { message: s.letters[0].message, numbers: [1], open: false }]
+        s.todo = []
+        press(mut w, mut s, char("p"), ui.Mods {})
+        assert s.todo == [Do.TakeFiles { message: s.letters[0].message, numbers: [1], open: true }]
+        s.todo = []
+        press(mut w, mut s, char("n"), ui.Mods {})
+        assert s.clip == s.letters[0].files[0].name
+        press(mut w, mut s, char("W"), ui.Mods { shift: true })
+        assert s.todo == [Do.TakeFiles { message: s.letters[0].message, numbers: [1], open: false }]
+        s.todo = []
+        let line: ui.Id = text_id(s).child("in").child("letter").index(s.letters[0].message.to_u64()).child("files").child("file").index(1).child("line")
+        for (part, opens) in [(line.child("name"), true), (line.child("save"), false)] {
+            rest(mut w, mut s, mut shell, mut clock)
+            let r: ui.Rect = w.rect_of(part) ?? ui.Rect { x: -9.0, y: -9.0, w: 0.0, h: 0.0 }
+            assert r.w > 0.0 && r.x + r.w <= 1280.0
+            hand(mut w, mut s, .Down { x: r.x + 4.0, y: r.y + r.h / 2.0 })
+            hand(mut w, mut s, .Up { x: r.x + 4.0, y: r.y + r.h / 2.0 })
+            assert s.todo == [Do.TakeFiles { message: s.letters[0].message, numbers: [1], open: opens }]
+            s.todo = []
+        }
+    }
+}
+
+test "pictures: they are made small, only what is a picture is, and what is not open any more is let go" {
+    assert small_of(dotted(400, 100)) is .Some(p) && p.w == 220.0 && p.h == 55.0 && p.dots_w == 400 && p.dots.len() == p.dots_w * p.dots_h * 4
+    assert small_of(dotted(2000, 10)) is .Some(q) && q.dots_w == 440 && q.w == 220.0 && q.dots.len() == q.dots_w * q.dots_h * 4
+    assert small_of(dotted(3, 2)) is .Some(r) && r.w == 3.0 && r.dots_w == 3
+    // One dot more than the limit is too many.
+    assert small_of(dotted(100, 100), 10_000) is .Some(_) && small_of(dotted(100, 100), 9_999) is .None
+    let huge: Vec<u8> = dotted(8, 8)
+    for i in 16..24 { huge[i] = if i % 4 == 2 { 0x40 } else { 0 } }
+    for bad in [huge, [b for b in dotted(8, 8).slice(0, 40)], std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg'/>"), []] { assert small_of(bad) is .None }
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = with_files([("boat.png", "image/png", dotted(400, 100)), ("not.png", "image/png", std.bytes.of_str("no")), ("run.exe", "image/png", dotted(4, 4))])?
+        defer db.close()
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.Open])
+        let m: i64 = s.letters[0].message
+        // It is asked for once, also when it is no picture.
+        assert [p.number for p in s.pictures] == [1, 2] && s.pictures[0].small.w == 220.0 && s.pictures[1].small.dots.len() == 0
+        let _ = with_disk(mut s, mut db, [.Theme])
+        assert s.pictures.len() == 2 && s.todo.len() == 0
+        s.pictures[0].id = 7
+        assert s.picture(m, 1) is .Some(p) && p.id == 7
+        let _ = with_disk(mut s, mut db, [.Back])
+        assert s.pictures.len() == 0 && s.released == [7]
+    }
+}
+
+test "a draft gets files by their path, keeps them as they were, and loses the one that is taken out" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        std.sys.Fs.make_dir_all("/home/me/in")?
+        std.sys.Fs.write("/home/me/in/one.txt", std.bytes.of_str("first"))?
+        std.sys.Fs.write("/home/me/in/two and.txt", std.bytes.of_str("second"))?
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }, .Fill { which: .Subject, text: "Papers" }])
+        say_in(mut s, "See these")
+        // The draft was never saved. A path can be typed with ~, quoted, or be an address.
+        let _ = with_disk(mut s, mut db, [.AddPath, .Typed { text: "~/in/one.txt" }])
+        assert s.palette && s.lines == [Entry.Path]
+        let _ = with_disk(mut s, mut db, [.Run, .Paths { text: "\"/home/me/in/two and.txt\"\nfile:///home/me/in/one.txt" }])
+        assert !s.palette && s.sheet.draft != 0 && [f.name.clone() for f in s.sheet.files] == ["one.txt", "two and.txt", "one.txt"] && every_draft(mut db)?.len() == 1
+        // What changes on the disk later does not change the mail.
+        std.sys.Fs.write("/home/me/in/one.txt", std.bytes.of_str("other"))?
+        // Two are taken out before the store has answered, and the message is sent at once.
+        say_in(mut s, " now")
+        send_all(mut s, [.FileDo { wish: .Remove, message: 0, number: 1 }, .FileDo { wish: .Remove, message: 0, number: 1 }])
+        assert [f.number for f in s.sheet.files] == [1]
+        let _ = with_disk(mut s, mut db, [.Send])
+        let mail: str = on_its_way(mut db, a)?
+        assert mail.contains("See these now") && mail.contains("one.txt") && !mail.contains("two and") && mail.contains(std.enc.base64_str(std.bytes.of_str("first"), .Standard)) && !s.writing
+    }
+}
+
+test "a file that is added before the store has made the answer is in it" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = filled()?
+        defer db.close()
+        std.sys.Fs.write("/plan.txt", std.bytes.of_str("plan"))?
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.Open])
+        send_all(mut s, [.Answer { how: .One }, .Paths { text: "/plan.txt" }])
+        assert s.sheet.starting
+        let _ = with_disk(mut s, mut db, [.Worked])
+        assert s.sheet.draft != 0 && [f.name.clone() for f in s.sheet.files] == ["plan.txt"] && db.draft_files(s.sheet.draft)?.len() == 1 && every_draft(mut db)?.len() == 1
+    }
+}
+
+test "a file that cannot be read is not in the draft, and a message that waits for it is not sent" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }, .Fill { which: .Subject, text: "s" }])
+        say_in(mut s, "See this")
+        send_all(mut s, [.Paths { text: "/home/me/gone.txt" }, .Send])
+        assert !s.writing
+        let _ = with_disk(mut s, mut db, [.Worked])
+        assert on_its_way(mut db, a)? == "" && s.writing && s.sheet.body.value() == "See this" && s.sheet.files.len() == 0
+        assert s.note.starts_with("Not sent. ")
+        let _ = with_disk(mut s, mut db, [.Paths { text: "gone.txt" }])
+        assert s.note.contains("the whole path") && s.sheet.files.len() == 0
+        // The draft works as before.
+        let _ = with_disk(mut s, mut db, [.Send])
+        assert on_its_way(mut db, a)?.contains("See this")
+    }
+}
+
+test "when a file could not be taken out, the next one is not either, and what is seen is what is there" {
+    for (unsure, done) in [(false, false), (true, false), (true, true)] { for send in [false, true] { provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        for n in ["a", "b", "c"] { std.sys.Fs.write("/$n.txt", std.bytes.of_str(n))? }
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.New, .Fill { which: .To, text: "bo@example.test" }, .Paths { text: "/a.txt\n/b.txt\n/c.txt" }])
+        assert s.sheet.files.len() == 3
+        let size: u64 = s.sheet.size
+        send_all(mut s, [.FileDo { wish: .Remove, message: 0, number: 1 }, .FileDo { wish: .Remove, message: 0, number: 1 }])
+        assert [f.name.clone() for f in s.sheet.files] == ["c.txt"]
+        if send { send_all(mut s, [.Send]) }
+        let .Some(e) = s.next() else { assert false; return }
+        assert e.what is .Detach { number: 1, .. }
+        // The answer can be lost after the store has done it.
+        if done { let _ = db.detach(s.sheet.draft, .None, db.draft_files(s.sheet.draft)?[0].id, "owner", "detach", NOW)? }
+        s.take(Answer { errand: e, got: [], failed: .Some(.Failed { why: "the connection was lost" }), unsure })
+        assert s.writing && !s.todo.view_of().any({ d => d is .Detach { .. } }) && s.note.contains("were not taken out") && s.note.starts_with("Not sent. ") == send
+        // Until the store has said more, what is seen is never less than what is there.
+        assert [f.name.clone() for f in s.sheet.files] == ["a.txt", "b.txt", "c.txt"] && [f.number for f in s.sheet.files] == [1, 2, 3] && s.sheet.size == size
+        let _ = with_disk(mut s, mut db, [.Worked])
+        let left: Vec<str> = if done { ["b.txt", "c.txt"] } else { ["a.txt", "b.txt", "c.txt"] }
+        assert [f.name.clone() for f in s.sheet.files] == left && [f.name.clone() for f in db.draft_files(s.sheet.draft)?] == left && on_its_way(mut db, a)? == ""
+    } } }
+}
+
+test "a picture from the clipboard is a file, and a draft that is too large says so before it is sent" {
+    provide { std.sys.MemFs, Zone } {
+        let (db, a): (store.Store, i64) = connected()?
+        defer db.close()
+        db.set_largest(a, .Some(20_000))?
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.New, .AddPicture { data: [7u8 for _ in 0..500] }])
+        assert [f.name.clone() for f in s.sheet.files] == ["picture.png"] && s.sheet.too_large() is .None
+        let small: f32 = s.sheet.below()
+        let _ = with_disk(mut s, mut db, [.AddPicture { data: [7u8 for _ in 0..30_000] }])
+        assert s.sheet.too_large() is .Some(why) && why.contains("the server takes at most 20 KB") && s.sheet.below() > small
+        let _ = with_disk(mut s, mut db, [.Files { wish: .Remove }, .Typed { text: "" }, .Move { by: 1 }, .Run])
+        assert s.sheet.files.len() == 1 && s.sheet.too_large() is .None
+        // The dialog and the clipboard are asked for only while something is written.
+        send_all(mut s, [.AddFiles, .AddClipboard])
+        assert s.dialog && s.clipboard
+        s.dialog = false
+        let _ = with_disk(mut s, mut db, [.Back, .AddFiles])
+        assert !s.dialog
+    }
+}
+
+test "the files of a draft are beside each other as far as there is room, and the rest are counted" {
+    let list: Vec<Filed> = [Filed { number: i + 1, name: "a long name of a file number $i.txt", kind: "Document", size: 1234, picture: false } for i in 0..9]
+    let some: u64 = chips(list, 900.0)
+    assert some > 0 && some < 9 && chips(list, 100.0) == 0 && chips([list[0].clone()], 900.0) == 1 && chips([], 10.0) == 0 && chips(list, 9000.0) == 9
+    provide { std.sys.MemFs, Zone } {
+        let (db, _a): (store.Store, i64) = connected()?
+        defer db.close()
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.New, .AddPicture { data: [1] }])
+        let shell = ui.Window.headless(.Light)
+        for (wide, high) in [(1280.0f32, 800.0f32), (LEAST_W, LEAST_H)] {
+            let clock: u64 = 0
+            let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, wide, high)
+            send_all(mut s, [.Size { w: wide, h: high }])
+            s.sheet.files = [f.clone() for f in list]
+            s.sheet.size = 9000
+            s.sheet.largest = .Some(8000)
+            s.fit_sheet()
+            rest(mut w, mut s, mut shell, mut clock)
+            let under: ui.Id = on_panel("write").index(s.sheet.key).child("under")
+            let (.Some(rest_of), .Some(large), .Some(about)) = (w.rect_of(under.child("files").child("rest")), w.rect_of(under.child("large")), w.rect_of(under.child("about"))) else { assert false; return }
+            assert rest_of.w > 0.0 && rest_of.x + rest_of.w <= wide && large.y >= rest_of.y + rest_of.h && about.y >= large.y + large.h && about.y + about.h <= high
+        }
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let clock: u64 = 0
+        send_all(mut s, [.Size { w: 1280.0, h: 800.0 }])
+        // The key works while the cursor is in the text.
+        rest(mut w, mut s, mut shell, mut clock)
+        press(mut w, mut s, char("F"), ui.Mods { ctrl: true, shift: true })
+        assert s.dialog
+    }
+}

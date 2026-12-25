@@ -153,6 +153,7 @@ any account are left out. An agent with access to nothing gets `overview`, which
 | `find` | search, list-threads | Both give messages, newest first. Without words it is the inbox |
 | `read` | read, read-thread | One thing to read, with one number |
 | `read_attachment` | get-attachment | Only files that are text. Others are named, with kind and size |
+| `find_files` | list-files | Each line is a file and not a message, and there are other words to narrow it |
 | `find_people` | find-people | |
 | `change` | mark, archive, move, label | One list of messages and one word for what to do |
 | `change_labels` | make-label, rename-label, remove-label | About the labels themselves and not about messages. Only on a server whose folders are labels |

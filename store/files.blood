@@ -1,0 +1,120 @@
+namespace store
+
+// The files of a draft. It has a copy of its own of each, so a file that changes later does not change the mail. The draft has
+// the numbers of its files in one field, so its versions and its undoing are about them too. A copy goes with the draft and
+// not before, because taking a file out can be undone.
+
+/// A file to put in a draft.
+@derive(Eq)
+pub struct NewFile { pub name: str, pub data: Vec<u8> }
+
+/// A file that a draft has.
+@derive(Eq, Show)
+pub struct DraftFile { pub id: i64, pub name: str, pub kind: str, pub size: i64 }
+
+/// How many files a draft can have, and how many bytes in all: in a message they take a third more, and that can be 50 MB.
+pub const MAX_DRAFT_FILES: u64 = 100
+pub const MAX_DRAFT_BYTES: u64 = 36_000_000
+/// The same for one draft with those that were taken out of it, which are kept so that they can be put back.
+priv const MAX_KEPT_BYTES: u64 = 209_715_200
+
+/// Numbers below 0 are files of the message that is passed on, counted from 1, that do not go with it.
+priv fn numbers_of(list: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in list.split(",") {
+        let n: Option<i64> = try std.num.parse_i64(x)
+        if n is .Some(i) && i != 0 { out.push(i) }
+    }
+    out
+}
+
+priv fn numbers(mut s: Store, draft: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT files FROM drafts WHERE id = ? AND gone = 0", [num(draft)])?
+    if r.len() == 0 { fail .NotFound { what: "draft $draft" } }
+    numbers_of(text(r, 0, 0))
+}
+
+/// The files that were put in a draft, in the order they were.
+pub fn Store.draft_files(mut s: Store, draft: i64) -> Vec<DraftFile> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<DraftFile> = []
+    for n in numbers(mut s, draft)? {
+        if n < 0 { continue }
+        let r: bsqlite.RowSet = rows(mut s, "SELECT id, name, kind, size FROM draft_files WHERE id = ?", [num(n)])?
+        if r.len() > 0 { out.push(DraftFile { id: int(r, 0, 0), name: text(r, 0, 1), kind: text(r, 0, 2), size: int(r, 0, 3) }) }
+    }
+    out
+}
+
+/// Which files of the message that a draft passes on were taken out of it, counted from 1.
+pub fn Store.left_behind(mut s: Store, draft: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } { [0 - n for n in numbers(mut s, draft)? if n < 0] }
+
+pub fn Store.draft_bytes(mut s: Store, file: i64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT data FROM draft_files WHERE id = ?", [num(file)])?
+    if r.len() > 0 && r.cell(0, 0) is .Some(v) && v.as_blob() is .Some(b) { return b.to_vec() }
+    // An empty file has an empty blob, and some engines give that back as nothing.
+    if r.len() > 0 { return [] }
+    fail .NotFound { what: "file $file" }
+}
+
+/// Puts files in a draft, all or none of them.
+pub fn Store.attach(mut s: Store, draft: i64, version: Option<i64>, files: Vec<NewFile>, actor: str, action: str, now: i64) -> Saved needs { std.sys.Fs } fails { Error } {
+    if files.len() == 0 { fail .Invalid { why: "say which files" } }
+    begin(mut s)?
+    let r: Result<Saved, Error> = try {
+        let have: Vec<DraftFile> = s.draft_files(draft)?
+        if have.len() + files.len() > MAX_DRAFT_FILES { fail .Invalid { why: "a message can have at most $MAX_DRAFT_FILES files" } }
+        let total: u64 = 0
+        for f in have { total += f.size.to_u64() }
+        let more: u64 = 0
+        for f in files { more += f.data.len() }
+        if total + more > MAX_DRAFT_BYTES { fail .Invalid { why: "the files of a message can be at most ${core.size_text(MAX_DRAFT_BYTES)} in all" } }
+        let kept: i64 = ints(mut s, "SELECT coalesce(sum(size), 0) FROM draft_files WHERE draft = ?", [num(draft)])?[0]
+        if kept.to_u64() + more > MAX_KEPT_BYTES { fail .Invalid { why: "too much has been put in this draft and taken out again. Start a new one" } }
+        let list: Vec<i64> = numbers(mut s, draft)?
+        for f in files {
+            let name: str = core.safe_filename(f.name)
+            if name.len() == 0 { name = "file" }
+            let _ = run(mut s, "INSERT INTO draft_files(draft, name, kind, size, data) VALUES(?, ?, ?, ?, ?)", [num(draft), txt(name), txt(core.media_type_of(name)), num(f.data.len().to_i64()), bsqlite.OwnedVal.blob(f.data)])?
+            list.push(s.db.last_insert_rowid())
+        }
+        write_draft_in(mut s, draft, version, Edit {}, false, actor, action, now, .Some(list))?
+    }
+    finish(mut s, r)?
+}
+
+/// Takes a file out of a draft: one of its own by its number, or one of the message it passes on, counted from 1, as a number below 0.
+pub fn Store.detach(mut s: Store, draft: i64, version: Option<i64>, file: i64, actor: str, action: str, now: i64) -> Saved needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Saved, Error> = try {
+        let list: Vec<i64> = numbers(mut s, draft)?
+        if file > 0 {
+            if !list.contains(file) { fail .NotFound { what: "file $file" } }
+            list = [n for n in list if n != file]
+        } else if !list.contains(file) { list.push(file) }
+        write_draft_in(mut s, draft, version, Edit {}, false, actor, action, now, .Some(list))?
+    }
+    finish(mut s, r)?
+}
+
+priv fn drop_files(mut s: Store, draft: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = each(mut s, "DELETE FROM draft_files WHERE id = ?", "SELECT id FROM draft_files WHERE draft = ?", [num(draft)])?
+}
+
+/// The largest message that an account can send, when its server has said so.
+pub fn Store.largest(mut s: Store, account: i64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let n: i64 = size_known(mut s, account)?
+    if n > 0 { .Some(n.to_u64()) } else { .None }
+}
+
+/// 0 before the server was asked, and -1 when it does not say.
+priv fn size_known(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    if s.outlet(account)? is .Some(_) { return ints(mut s, "SELECT largest FROM outlets WHERE account = ?", [num(account)])?[0] }
+    ints(mut s, "SELECT largest FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) ?? 0
+}
+
+/// Notes what the server where an account sends has said about the largest message.
+pub fn Store.set_largest(mut s: Store, account: i64, most: Option<u64>) needs { std.sys.Fs } fails { Error } {
+    let n: i64 = if most is .Some(m) && m > 0 { std.num.min(m, 1u64 << 60).to_i64() } else { -1 }
+    if size_known(mut s, account)? == n { return }
+    let _ = run(mut s, if s.outlet(account)? is .Some(_) { "UPDATE outlets SET largest = ? WHERE account = ?" } else { "UPDATE servers SET largest = ? WHERE account = ?" }, [num(n), num(account)])?
+}

@@ -1,0 +1,151 @@
+namespace store
+
+/// A message from `who` on this day of December 2026, with parts. Each part is a name, a kind, more headers and how many bytes.
+priv fn with_parts(who: str, subject: str, day: u64, outer: str, parts: [(str, str, str, u64)]) -> Vec<u8> {
+    let b: str = "From: $who\r\nTo: me@example.com\r\nSubject: $subject\r\nDate: ${if day < 10 { "0" } else { "" }}$day Dec 2026 10:00:00 +0000\r\nMessage-ID: <$day.${std.hash.xxh64(std.bytes.of_str("$who$subject"), 0)}@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/$outer; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<p>Words</p>\r\n"
+    for (name, kind, more, size) in parts {
+        b.push("--x\r\nContent-Type: $kind; name=\"$name\"\r\n${more}\r\n${"y".repeat(size)}\r\n")
+    }
+    std.bytes.of_str("$b--x--\r\n")
+}
+
+/// "name of the file < subject", for each that is found.
+priv fn files_like(mut s: Store, accounts: Vec<i64>, typed: str, layout: bool = false) -> Vec<str> needs { std.sys.Fs } fails { Error, core.BadQuery } {
+    let q: core.Query = core.parse_query(typed)?
+    let all: Vec<str> = [f.name.clone() for f in s.find_files(q, accounts, layout, .None, 100)?]
+    // A page at a time gives the same.
+    for size in [1u64, 2u64] {
+        let slow: Vec<str> = []
+        let before: Option<i64> = .None
+        for _ in 0..200 {
+            let page: Vec<FileRow> = s.find_files(q, accounts, layout, before, size)?
+            if page.len() == 0 { break }
+            for f in page { slow.push(f.name.clone()) }
+            before = .Some(page[page.len() - 1].id)
+        }
+        if slow != all { return ["pages of $size differ: ${std.text.join(slow, ", ")}"] }
+    }
+    all
+}
+
+const ATTACHED: str = "Content-Disposition: attachment\r\n"
+
+priv fn some_files() -> (Store, i64, i64) needs { std.sys.Fs } fails { Error } {
+    let s: Store = Store.open("/mail.db")?
+    let r: Result<(i64, i64), Error> = try {
+        let (a, b): (i64, i64) = (s.add_account("home", "me@example.com")?, s.add_account("work", "me@example.org")?)
+        put(mut s, a, "inbox", with_parts("Ida <ida@example.test>", "Boat trip", 2, "mixed", [("Boat plan.pdf", "application/pdf", ATTACHED, 2000), ("harbour.jpg", "image/jpeg", ATTACHED, 200_000)]))?
+        put(mut s, a, "inbox", with_parts("Bo <bo@example.test>", "Numbers", 5, "mixed", [("sums.xlsx", "application/octet-stream", ATTACHED, 50_000)]))?
+        put(mut s, b, "inbox", with_parts("Eva <eva@example.org>", "Old things", 9, "mixed", [("all.zip", "application/zip", ATTACHED, 3_000_000), ("talk.mp3", "audio/mpeg", ATTACHED, 10)]))?
+        put(mut s, b, "inbox", letter("Eva <eva@example.org>", "me@example.org", "", 10))?
+        (a, b)
+    }
+    match r {
+        .Ok((a, b)) => (move s, a, b),
+        .Err(e) => { s.close(); fail e }
+    }
+}
+
+test "all files: newest first, by the same words as a search, and by kind and size" {
+    provide { std.sys.MemFs } {
+        let (s, a, b): (Store, i64, i64) = some_files()?
+        defer s.close()
+        for (typed, is) in [
+            ("", "all.zip talk.mp3 sums.xlsx Boat plan.pdf harbour.jpg"), ("boat", "Boat plan.pdf harbour.jpg"), ("harb", "Boat plan.pdf harbour.jpg"), ("\"harb\"", ""), ("\"boat plan\" kind:document", "Boat plan.pdf"),
+            ("from:bo", "sums.xlsx"), ("from:eva zip", "all.zip talk.mp3"), ("subject:boat", "Boat plan.pdf harbour.jpg"), ("subject:harbour", ""), ("words", "all.zip talk.mp3 sums.xlsx Boat plan.pdf harbour.jpg"), ("s", "sums.xlsx"),
+            ("kind:picture", "harbour.jpg"), ("kind:document", "Boat plan.pdf"), ("kind:sheet", "sums.xlsx"), ("kind:archive", "all.zip"), ("kind:other", "talk.mp3"),
+            ("larger:50kb", "all.zip sums.xlsx harbour.jpg"), ("larger:50kb smaller:0.2mb", "sums.xlsx harbour.jpg"), ("after:2026-12-05", "all.zip talk.mp3 sums.xlsx"), ("before:2026-12-05", "Boat plan.pdf harbour.jpg"), ("after:2026-12-05 before:2026-12-06", "sums.xlsx"),
+            ("is:read kind:sheet", "sums.xlsx"), ("is:unread", ""), ("nothing", ""), ("after:2027-01-01", ""),
+        ] { assert std.text.join(files_like(mut s, [a, b], typed)?, " ") == is }
+        assert files_like(mut s, [a], "")? == ["sums.xlsx", "Boat plan.pdf", "harbour.jpg"] && files_like(mut s, [a], "zip")? == [] && files_like(mut s, [], "")? == []
+        let f: FileRow = s.find_files(core.parse_query("harbour kind:picture")?, [a, b], false, .None, 9)?[0].clone()
+        assert f.number == 2 && f.kind == "image/jpeg" && f.sort is .Picture && f.size == 200_000 && f.message.subject == "Boat trip" && f.message.address == "ida@example.test"
+        // An ordinary search knows the kind and the size too.
+        for (typed, n) in [("kind:picture", 1u64), ("larger:1mb", 1), ("smaller:3kb", 2), ("kind:archive smaller:1mb", 0), ("kind:document sail", 0)] { assert s.search(core.parse_query(typed)?, [a, b], .None, 9)?.total == n }
+        assert s.check()? == []
+    }
+}
+
+test "all files: a day far away finds nothing after it and everything before it, and stops nothing" {
+    provide { std.sys.MemFs } {
+        let (s, a, b): (Store, i64, i64) = some_files()?
+        defer s.close()
+        for day in ["3058-01-01", "4200-01-01", "5000-01-01", "9999-12-31"] {
+            for more in ["", " boat", " s", " kind:picture", " boat kind:document", " larger:1", " smaller:1mb", " is:read", " before:9999-12-31"] {
+                let typed: str = "after:$day$more"
+                assert files_like(mut s, [a, b], typed)? == [] && files_like(mut s, [a], typed, true)? == []
+                assert s.search(core.parse_query(typed)?, [a, b], .None, 9)?.total == 0
+            }
+            assert files_like(mut s, [a, b], "before:$day")?.len() == 5 && files_like(mut s, [a, b], "boat before:$day")?.len() == 2
+        }
+        // Where to go on is a number from whoever asks.
+        for (before, n) in [(std.i64.MAX, 5u64), (std.i64.MIN, 0), (0i64, 0)] {
+            for typed in ["", "words"] { assert s.find_files(core.parse_query(typed)?, [a, b], false, .Some(before), 9)?.len() == n }
+        }
+    }
+}
+
+test "all files: what belongs to a signature or the layout is left out, unless it is asked for" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let cid: str = "Content-ID: <l@x>\r\nContent-Disposition: inline\r\n"
+        put(mut s, a, "inbox", with_parts("a@example.test", "one", 1, "related", [("inline.png", "image/png", cid.clone(), 30_000), ("photo.jpg", "image/jpeg", cid.clone(), 400_000)]))?
+        // Many programs give every file a Content-ID. Outside multipart/related that means nothing.
+        put(mut s, a, "inbox", with_parts("a@example.test", "two", 2, "mixed", [("tiny.gif", "image/gif", ATTACHED, 43), ("chart.png", "image/png", cid, 30_001), ("tiny.pdf", "application/pdf", ATTACHED, 43)]))?
+        assert files_like(mut s, [a], "")? == ["chart.png", "tiny.pdf", "photo.jpg"] && files_like(mut s, [a], "", true)? == ["tiny.gif", "chart.png", "tiny.pdf", "inline.png", "photo.jpg"]
+        // The same picture in message after message is a signature. Twice in one message is one message.
+        for day in 3..6 { put(mut s, a, "inbox", with_parts("b@example.test", "s$day", day, "mixed", [("logo.png", "image/png", ATTACHED, 20_000), ("logo.png", "image/png", ATTACHED, 20_000)]))? }
+        assert files_like(mut s, [a], "from:b")?.len() == 6
+        put(mut s, a, "inbox", with_parts("b@example.test", "s6", 6, "mixed", [("other name.png", "image/png", ATTACHED, 20_000), ("logo.png", "image/png", ATTACHED, 20_002)]))?
+        assert files_like(mut s, [a], "from:b")? == ["logo.png"] && files_like(mut s, [a], "from:b", true)?.len() == 8
+        // Another account does not count, so one says nothing about the other.
+        let b: i64 = s.add_account("work", "me@example.org")?
+        put(mut s, b, "inbox", with_parts("b@example.test", "s7", 7, "mixed", [("logo.png", "image/png", ATTACHED, 20_000)]))?
+        assert files_like(mut s, [b], "")? == ["logo.png"]
+        // A search for messages leaves them out too.
+        assert s.search(core.parse_query("kind:picture")?, [a], .None, 9)?.total == 3
+    }
+}
+
+test "all files: a store from before gets them from its mail, and they go with their message" {
+    provide { std.sys.MemFs } {
+        let before: Vec<str> = []
+        {
+            let (s, a, b): (Store, i64, i64) = some_files()?
+            defer s.close()
+            before = files_like(mut s, [a, b], "", true)?
+            without_files(mut s)?
+        }
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let ids: Vec<i64> = [a.id for a in s.accounts()?]
+        assert before.len() == 5 && files_like(mut s, ids, "", true)? == before && s.check()? == []
+        let gone: i64 = s.find_files(core.parse_query("sums")?, ids, false, .None, 1)?[0].message.id
+        forget(mut s, gone)?
+        assert files_like(mut s, ids, "from:bo")? == [] && files_like(mut s, ids, "", true)?.len() == 4 && s.check()? == []
+    }
+}
+
+test "all files: a message with more files than are listed, and the same mail in two folders" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let many: Vec<(str, str, str, u64)> = [("n$i.txt", "text/plain", ATTACHED, 3u64) for i in 0..140]
+        put(mut s, a, "inbox", with_parts("a@example.test", "many", 1, "mixed", many))?
+        let all: Vec<FileRow> = s.find_files(core.parse_query("")?, [a], false, .None, 500)?
+        assert all.len() == 127 && all[0].name == "n0.txt" && all[0].number == 1 && all[126].name == "n126.txt" && all[126].number == 127
+        // A server that has the mail in two folders. In another account it is another mail, as in a search.
+        let b: i64 = with_places(mut s)?
+        let raw: Vec<u8> = with_parts("a@example.test", "both", 5, "mixed", [("same.pdf", "application/pdf", ATTACHED, 9)])
+        for at in ["P/1", "I/11"] { s.receive(b, [.Mail { seen: placed_at(at, "q1"), raw: raw.clone() }], NOW)? }
+        assert ints(mut s, "SELECT id FROM files WHERE name = 'same.pdf'", [])?.len() == 2
+        let q: core.Query = core.parse_query("same")?
+        let one: Vec<FileRow> = s.find_files(q, [a, b], false, .None, 9)?
+        assert one.len() == 1 && one[0].message.id == local_id(mut s, b, "I/11")? && s.find_files(q, [a, b], false, .Some(one[0].id), 9)?.len() == 0
+        put(mut s, a, "inbox", raw)?
+        assert s.find_files(q, [a, b], false, .None, 9)?.len() == 2
+    }
+}

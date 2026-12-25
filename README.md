@@ -37,11 +37,14 @@ build/mail people anna                   # the addresses of those you write with
 build/mail read 1885266562394960
 build/mail markdown --thread 1885266562394960          # several numbers make one text
 build/mail markdown --search "from:anna offer" --out notes # a file for each thread
+build/mail save 1885266562394960 --out papers          # the files of a message
+build/mail files boat kind:picture larger:1mb          # the files in all mail, narrowed like a search
 build/mail archive 1885266562394960
 build/mail undo
 build/mail reply 1885266562394960 --body "Yes, on Friday."
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
+build/mail attach 1 plan.pdf boat.jpg    # the draft gets a copy of each; `detach 1 2` takes the second out
 build/mail account signature 1 "**Ida**, Example Ltd"   # under everything that account sends. See Signatures below
 build/mail send 1                        # leaves after ten seconds; `undo` takes it back
 build/mail status                        # how the accounts are, and what went wrong; `dismiss` takes that away
@@ -138,6 +141,10 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `R`, `A`, `F` | Reply, reply to all, forward |
 | `Ctrl+Enter` | Send. `Z` takes it back for ten seconds |
 | `D` | Drafts |
+| `P` | Open a file in the message |
+| `W`, `Shift+W` | Save a file, or all of them |
+| `N` | Copy the name of a file |
+| `Shift+P` | The files in all mail. There, `/` chooses which |
 | `U` | Mark as read or unread |
 | `L` | Open a link in the message, after showing where it goes |
 | `Q` | Show or hide the quoted text at the end |
@@ -166,6 +173,7 @@ While you write:
 | `Alt+F10` | Shows the buttons for all this, and goes to them. They are also there while something is chosen |
 | `Ctrl+Shift+V` | Paste only the letters |
 | `Ctrl+Shift+S` | Leaves the signature out of this message, or puts it back |
+| `Ctrl+Shift+F` | Add a file |
 
 You see the formatting and never the marks, and a `*` that you type is a `*`. What you paste is text, because `ui` does not give the
 formatting of what was copied in another program yet. An address that you paste on chosen words makes them a link.
@@ -183,6 +191,25 @@ each one goes to and its address, and a click on a paragraph lists those in it. 
 æ, ø, å, ä, ö and ü, and when the words before a link name another place than the address, the real one is shown beside
 them. A link with a name or a password in front of the computer is opened without them. On Linux an address is
 copied and not opened, because Blood cannot open a browser there yet. The line under the pointer can be archived without opening it.
+
+The files of a message are listed under it with name, kind and size, and pictures also show small. A click opens one, and it is
+saved in your folder for downloads first, never over another file. A program, a script, a shortcut, a web page or a document that can have
+macros is only saved, and the window says why. When there are several, the keys ask which. [ADR 15](docs/adr/0015-files.md) says more.
+
+`Shift+P`, or Files on the left, lists the files in all mail, newest first, with who sent each and its subject. `/` narrows them by one kind,
+or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` with picture, document, sheet, archive or other, `larger:` and
+`smaller:`. They work in every search. The words are looked for in the whole message, and the names of its files are a part of it. `Enter` goes to the
+message. Small pictures that belong to signatures and the layout are left out until you ask for them.
+
+`Ctrl+Shift+F` adds a file to what you write. On Windows and a Mac that is the system's own dialog, and `Ctrl+V` also takes files and
+pictures that were copied in another program. On Linux you write or paste the path, because `ui` has neither there yet, and
+that works everywhere, through `Ctrl+K`. The draft keeps its own copy. When the message gets larger than the server takes, a line says so. Files
+cannot be dropped on the window yet, because `ui` does not tell us.
+
+When you send something that looks like a mistake, it stays, and a line for each thing says why: the text speaks of a file and there is none (in English or
+Danish), there is no subject or text, an address is nearly one that you often write to, or an answer goes from another account than the one it
+came to. `Ctrl+Enter` again sends it, and the same is not said twice about a draft. `mail draft` and `mail send` say the same, and `mail send` sends it
+all the same ([ADR 16](docs/adr/0016-check-before-sending.md)).
 
 A new message or an answer is written where the open thread was. It is saved each time you pause, and `Esc` closes it
 without losing anything: it is under Drafts. A few letters of a name are enough: people you have written to come first,
@@ -518,6 +545,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [sync](sync) | Keeps the store and a server the same |
 | [vault](vault) | The passwords |
 | [own](own) | Closes files to other users, and keeps passwords out of core dumps |
+| [keep](keep) | Saves and opens files from messages, and reads those that go in a draft |
 | [update](update), [place](place) | What a signed release is, and the versions that stand beside the program |
 | [release](release) | Describes and signs a release |
 | [daemon](daemon) | Has the store, runs the syncing, and answers other programs |

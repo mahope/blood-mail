@@ -220,6 +220,8 @@ Minimal, precise and fast. The reference is direction 5, *Line*, in `spikes/inbo
 - **A signature belongs to an address**, with a short one or none for answers, and one key leaves it out of a message. One from an HTML
   file is there too: cleaned, shown in both versions first, and then sent as it is ([decision](docs/adr/0014-signatures.md)). Not there
   yet: drawing its table and colours in the window, choosing the file from a list, and trying it in other mail programs.
+- **What looks like a mistake is said once, before a message is sent**, a line for each: a file that was forgotten, no subject or text, a mistyped
+  address, the wrong account. Sending again sends it ([decision](docs/adr/0016-check-before-sending.md)).
 - **Type**: Instrument Sans, two weights, upright and slanted. Dark and light are both designed, with WCAG AA contrast for text.
 - **Motion** shows what changed: the list folds, archiving closes the gap, the reply grows out of its line. Under
   300 ms, can be interrupted, and never delays the next key press. Moving with the keyboard is not animated. The
@@ -293,9 +295,7 @@ it is built, and is then described where it belongs.
 
 | Part | What |
 |---|---|
-| Files | 1. See, open, save and attach files in the window, also by dropping them on it. |
-| | 2. All files in all accounts in one place, by kind, person and words. |
-| | 3. A check before sending: a file that was forgotten, a mistyped address, the wrong account. One line, never a dialog. |
+| Files | 1. Drop files on the window. The rest of what files need is there ([decision](docs/adr/0015-files.md)), and this waits for `ui`. |
 | Time | 4. Snooze a thread, with the time in plain words. |
 | | 5. Send later. |
 | | 6. Who is waiting for you, whom you are waiting for, and a reminder when nobody answers. |

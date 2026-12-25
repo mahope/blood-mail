@@ -23,6 +23,10 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         }
         .Search { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), true)?,
         .SearchNewest { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), false)?,
+        .ListFiles { query, layout, before, limit, .. } => {
+            let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts)?
+            .Files { list: s.find_files(q, within, layout, before, std.num.min(limit, MOST))? }
+        }
         .FindPeople { query, limit, .. } => .People { list: s.people(accounts, query, std.num.min(limit, MOST))? },
         .MessageMarkdown { message } => {
             let raw: Vec<u8> = s.raw(message)?
@@ -72,7 +76,7 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             for d in s.drafts(.Some(accounts.clone()))? { list.push(shown_to(mut s, who, d)?) }
             .Drafts { list }
         }
-        .ReadDraft { draft } => .Draft { sheet: sheet_of(mut s, who, s.draft(draft)?)? },
+        .ReadDraft { draft } => .Draft { sheet: looked_over(mut s, who, s.draft(draft)?)? },
         .WriteDraft { draft: .Some(d), version, what } => {
             // Text from one account may not leave through another, unless the owner wants it to.
             if !who.owner && what.account is .Some(to) && s.draft(d)?.about is .Some(about) && s.message(about)?.account != to {
@@ -81,6 +85,12 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             .Saved { saved: s.write_draft(d, version, what, who.actor(), store.GROWS, now)? }
         }
         .WriteDraft { draft: .None, what, .. } => .Saved { saved: s.new_draft(accounts[0], .New, .None, what, who.actor(), store.GROWS, now)? },
+        .Attach { draft, version, files } => .Saved { saved: s.attach(draft, version, files, who.actor(), "attach", now)? },
+        .Detach { draft, version, number } => {
+            let have: Vec<Piece> = pieces(mut s, shown_to(mut s, who, s.draft(draft)?)?)?
+            if number == 0 || number > have.len() { fail .NotFound { what: "file $number" } }
+            .Saved { saved: s.detach(draft, version, have[number - 1].id, who.actor(), "detach", now)? }
+        }
         .Reply { message, all, body } => {
             let m: core.Message = parsed(s.raw(message)?)?
             let own: str = address_of(mut s, accounts[0])?
@@ -96,10 +106,10 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         }
         .DeleteDraft { draft, version } => .Saved { saved: s.delete_draft(draft, version, who.actor(), "delete-draft", now)? },
         .SendDraft { draft, version, tell } => {
-            let r: Result<store.Leaving, store.Error> = try send(mut s, who, s.draft(draft)?, version, now)
+            let r: Result<Output, store.Error> = try send(mut s, who, s.draft(draft)?, version, now)
             // Nobody is there to look at it once more. An agent cannot ask for this.
             if r is .Err(e) && tell { s.not_sendable(draft, if e is .Stale { CHANGED.clone() } else { e.text() }, now)? }
-            .Sending { leaving: r? }
+            r?
         }
         .AddAccount { name, address, url, user, read_only, provider } => .Account { account: s.add_server(name, address, store.Login { url: url.clone(), user: user.clone() }, read_only, provider)? },
         .ListProviders => .Providers { list: s.clients()? },
@@ -161,12 +171,13 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             let d: store.Draft = s.draft(draft)?
             if version != d.version { fail .Stale { why: "draft $draft was changed by somebody else, and is now version ${d.version}" } }
             let .Some(id) = who.agent else { fail .Invalid { why: "you can send it yourself" } }
-            .Requested { request: s.request(id, accounts[0], draft, version, seal(mut s, d)?, now)? }
+            let request: i64 = s.request(id, accounts[0], draft, version, seal(mut s, d)?, now)?
+            .Requested { request, findings: looked_over(mut s, who, d)?.findings }
         }
         .ListRequests => .Requests { list: if who.owner { s.requests()? } else { [r.clone() for r in s.requests_of(who.agent ?? 0)? if accounts.contains(r.account)] } },
         .ReadRequest { request } => {
             let (r, d): (store.Request, store.Draft) = asked_for(mut s, request)?
-            .Request { request: r, sheet: sheet_of(mut s, who, d)? }
+            .Request { request: r, sheet: looked_over(mut s, who, d)? }
         }
         .AnswerRequest { request, yes: false, .. } => {
             let _ = s.request_waiting(request)?
@@ -176,9 +187,9 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .AnswerRequest { request, yes: true, seal: shown } => {
             let (r, d): (store.Request, store.Draft) = asked_for(mut s, request)?
             if shown != .Some(r.seal) { fail .Stale { why: CHANGED } }
-            let leaving: store.Leaving = send(mut s, who, d, .Some(r.version), now)?
+            let out: Output = send(mut s, who, d, .Some(r.version), now)?
             s.answer_request(request, true)?
-            .Sending { leaving }
+            out
         }
         .UpdateStatus => {
             let about: Renewal = renewal(s.updates()?)
@@ -305,7 +316,8 @@ priv fn shown_to(mut s: store.Store, who: Caller, draft: store.Draft) -> store.D
 }
 
 priv fn sheet_of(mut s: store.Store, who: Caller, draft: store.Draft) -> Sheet needs { std.sys.Fs } fails { store.Error } {
-    let out: Sheet = Sheet { draft: shown_to(mut s, who, draft)?, from: if draft.from.len() > 0 { draft.from.clone() } else { address_of(mut s, draft.account)? }, signature: "", quoted: "", files: [] }
+    let out: Sheet = Sheet { draft: shown_to(mut s, who, draft)?, from: if draft.from.len() > 0 { draft.from.clone() } else { address_of(mut s, draft.account)? }, signature: "", quoted: "", files: [], size: 0, largest: s.largest(draft.account)? }
+    out.files = [p.file.clone() for p in pieces(mut s, out.draft)?]
     out.name = if s.identity(draft.account, draft.from)? is .Some(i) { i.name.clone() } else { "" }
     if draft.signed {
         let sign: Signature = signature_of(s.signature_for(draft.account, draft.from, draft.kind != .New)?)
@@ -315,11 +327,36 @@ priv fn sheet_of(mut s: store.Store, who: Caller, draft: store.Draft) -> Sheet n
             out.pictures = sign.pictures.clone()
         }
     }
-    let .Some(about) = out.draft.about else { return out }
-    let raw: Vec<u8> = s.raw(about)?
-    let m: core.Message = parsed(raw)?
-    if draft.quote { out.quoted = m.quoted(raw, if draft.kind is .Forward { .Forward } else { .One }) }
-    if draft.kind is .Forward { out.files = files_of(m, raw) }
+    if draft.quote && out.draft.about is .Some(about) {
+        let raw: Vec<u8> = s.raw(about)?
+        out.quoted = parsed(raw)?.quoted(raw, if draft.kind is .Forward { .Forward } else { .One })
+    }
+    // The text goes both plain and as HTML, which has marks of its own.
+    out.size = 2000 + 3 * (draft.body.len() + out.signature.len() + out.quoted.len()) + out.signature_html.len()
+    for f in out.files { out.size += compose.size_in_mail(f.size) }
+    out
+}
+
+/// The same, with what looks like a mistake.
+priv fn looked_over(mut s: store.Store, who: Caller, draft: store.Draft) -> Sheet needs { std.sys.Fs } fails { store.Error } {
+    let out: Sheet = sheet_of(mut s, who, draft)?
+    out.findings = findings(mut s, who, out)?
+    out
+}
+
+/// A file that goes with a draft: one that was put in it, or, with a number below 0, one of the message that it passes on.
+struct Piece { id: i64, file: File }
+
+/// The files of a draft, as [[shown_to]] gives it, in the order they are sent.
+priv fn pieces(mut s: store.Store, draft: store.Draft) -> Vec<Piece> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<Piece> = []
+    if draft.kind is .Forward && draft.about is .Some(about) {
+        let raw: Vec<u8> = s.raw(about)?
+        let without: Vec<i64> = s.left_behind(draft.id)?
+        let list: Vec<File> = files_of(parsed(raw)?, raw)
+        for i in 0..list.len() { if !without.contains(i.to_i64() + 1) { out.push(Piece { id: -1 - i.to_i64(), file: list[i].clone() }) } }
+    }
+    for f in s.draft_files(draft.id)? { out.push(Piece { id: f.id, file: File { name: f.name.clone(), kind: f.kind.clone(), size: f.size.to_u64() } }) }
     out
 }
 
@@ -493,7 +530,8 @@ priv fn read(mut s: store.Store, id: i64) -> Mail needs { std.sys.Fs } fails { s
     }
 }
 
-priv fn search(mut s: store.Store, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool) -> Output needs { std.sys.Fs } fails { store.Error } {
+/// What a search asks for, and in which of `accounts`.
+priv fn understood(mut s: store.Store, query: str, accounts: Vec<i64>) -> (core.Query, Vec<i64>) needs { std.sys.Fs } fails { store.Error } {
     let r: Result<core.Query, core.BadQuery> = try core.parse_query(query)
     let .Ok(q) = move r else { fail .Invalid { why: "this search is not understood: $query" } }
     let within: Vec<i64> = accounts.clone()
@@ -502,6 +540,11 @@ priv fn search(mut s: store.Store, query: str, accounts: Vec<i64>, before: Optio
         within = [a.id for a in s.accounts()? if accounts.contains(a.id) && (a.name.lower() == name || a.address.lower() == name)]
         if within.len() == 0 { fail .NotFound { what: "account ${q.account}" } }
     }
+    (q, within)
+}
+
+priv fn search(mut s: store.Store, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts)?
     if !count { return .Messages { list: s.search_newest(q, within, before, limit)?, total: .None } }
     let found: store.Found = s.search(q, within, before, limit)?
     .Messages { list: found.rows.clone(), total: .Some(found.total) }
