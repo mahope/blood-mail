@@ -81,6 +81,10 @@ linear struct Hall {
     /// Another version is to be used, and the owner has asked for that.
     due: bool
     wished: bool
+    /// How long until the clock is to be looked at, when something is put off until a time.
+    glance: Option<u64>
+    /// When the next message leaves that a time was chosen for.
+    leave: Option<i64>
     /// When a client last asked for something.
     used: i64
     /// It ends to come back as another version.
@@ -162,7 +166,7 @@ pub fn Daemon.open(config: Config) -> Daemon needs { own.Guard, std.sys.Fs, std.
             fail e
         }
         .Ok((listener, secret, poll)) => {
-            let hall: Hall = Hall { store: move s, poll, peers: [], seats: [], user, secret, next_token: FIRST_PEER, next_key: 1, version: 1, config: config.clone(), unfinished: false, stuck: Set.new(), guests: [], parted: false, trial, due: false, wished: false, used: sync.wall_seconds(), leaves: false }
+            let hall: Hall = Hall { store: move s, poll, peers: [], seats: [], user, secret, next_token: FIRST_PEER, next_key: 1, version: 1, config: config.clone(), unfinished: false, stuck: Set.new(), guests: [], parted: false, trial, due: false, wished: false, used: sync.wall_seconds(), leaves: false, glance: .Some(0), leave: .None }
             Daemon { hall: move hall, listener: move listener }
         }
     }
@@ -261,7 +265,7 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
                 }
                 if keeping is .Some(k) && h.trial is .None { keeping = .Some(h.mind(k, shelf)?) }
                 events.clear()
-                let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut h.poll, mut events, if more { .Some(0) } else if end is .Some(_) { .Some(100_000_000) } else if h.unfinished || h.wished { .Some(1_000_000_000) } else if h.due { .Some(LOOKS) } else { .None })
+                let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut h.poll, mut events, h.patience(more, end is .Some(_)))
                 if got is .Err(e) && !e.is_interrupted() { fail failed("cannot wait for clients") }
                 let stop: bool = false
                 for e in events {
@@ -284,6 +288,8 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
                     }
                 }
                 if stop || (end is .Some(t) && (std.sys.Clock.now() >= t || !h.is_sending()?)) { break }
+                // Before the clients, so that those who watch are told by the version that something came back.
+                h.look_at_clock()?
                 // People first: what a client asks for never waits behind more than one batch of mail.
                 more = h.serve_peers(board, events)
                 let newer: bool = h.collect(board)?
@@ -293,6 +299,7 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
                     let (key, stir, bell): (u64, i32, i32) = (n.key, n.wires.stir, n.wires.bell)
                     tasks.push(fork { toil(board, key, stir, bell, tell, limits, safe) })
                 }
+                h.look_at_clock()?
                 h.tell_all()
             }
         }
@@ -312,6 +319,44 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
 /// How often a daemon looks whether it can come back as a new version.
 priv const LOOKS: u64 = 60_000_000_000
 
+/// The longest wait while something is put off until a time. The wait itself is measured by a clock that can stand still while the
+/// computer sleeps, and that does not notice when the other one is set. So what the time is, is asked again this often.
+priv const GLANCES: i64 = 30
+
+/// How long to wait for something to happen, or `.None` when there is nothing to do before that.
+priv fn Hall.patience(h: Hall, more: bool, ends: bool) -> Option<u64> {
+    let wait: Option<u64> = if more { .Some(0) } else if ends { .Some(100_000_000) } else if h.unfinished || h.wished { .Some(1_000_000_000) } else if h.due { .Some(LOOKS) } else { .None }
+    match (wait, h.glance) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+        (a, .None) => a,
+        (.None, b) => b,
+    }
+}
+
+/// Does what was put off until now, and finds out when to look again.
+priv fn Hall.look_at_clock(mut h: Hall) needs { std.sys.Fs, std.sys.Clock, std.sys.Net } fails { actions.Refusal } {
+    h.glance = .None
+    // A version that is being tried leaves the store alone.
+    if h.trial is .Some(_) { return }
+    let now: i64 = sync.wall_seconds()
+    let r: Result<(), store.Error> = try {
+        if h.store.wake(now)? { h.changed() }
+        if h.store.drop_late(now)? { h.changed() }
+        if h.store.tell_unanswered(now)? { h.changed() }
+        let next: Option<i64> = h.store.next_wake()?
+        // The task of the account measures its wait by the clock that can stand still.
+        if h.leave is .Some(at) && at <= now { h.stir(.None, false) }
+        h.leave = h.store.next_leave(now)?
+        for t in [next, h.leave, h.store.next_unanswered(now)?, if h.store.has_later()? { .Some(now + GLANCES) } else { .None }] {
+            if t is .Some(at) {
+                let wait: u64 = std.num.min(std.num.max(at - now, 1), GLANCES).to_u64() * 1_000_000_000
+                h.glance = .Some(std.num.min(wait, h.glance ?? wait))
+            }
+        }
+    }
+    if r is .Err(e) { fail failed(e.text()) }
+}
+
 /// The new version has worked. From here on it does everything that it does otherwise.
 priv fn Hall.prove(mut h: Hall) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
     let .Some(p) = h.trial else { return }
@@ -323,7 +368,7 @@ priv fn Hall.prove(mut h: Hall) needs { own.Guard, std.sys.Fs, std.sys.Clock } f
 
 /// Whether nobody would notice that this daemon goes away for a moment.
 priv fn Hall.is_quiet(mut h: Hall) -> bool needs { std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
-    let line: Result<bool, store.Error> = try h.store.has_post()
+    let line: Result<bool, store.Error> = try h.store.has_post(sync.wall_seconds())
     if line is .Err(e) { fail failed(e.text()) }
     let windows: u64 = 0
     for p in h.peers { if p.watching is .Some(_) { windows += 1 } }

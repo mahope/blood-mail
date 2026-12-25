@@ -17,7 +17,10 @@ fn today() -> Today needs { std.sys.Clock } {
 /// Puts the lines under the right headings when a new day has begun. True if one has.
 fn regroup(mut s: State, before: Today, t: Today) -> bool needs { std.sys.Clock } {
     if day_of(before.seconds, before.zone) == day_of(t.seconds, t.zone) { return false }
+    // The times of what is snoozed, or leaves later, are said in words that are about the day.
+    if s.place is .Snoozed || (s.place is .Drafts && s.put_off > 0) { s.list_again() }
     for i in 0..s.items.len() {
+        if s.items[i].group == PUT_AWAY || s.items[i].group == LEAVES { continue }
         let zone: i64 = zone_at(s.items[i].date)
         s.items[i].group = group_of(s.items[i].date, zone, t)
         s.items[i].when = short_when(s.items[i].date, zone, t)
@@ -81,7 +84,10 @@ fn State.take(mut s: State, a: Answer) {
     let numbered: bool = false
     for g in a.got {
         match g {
-            .Places { accounts, folders, drafts, signs } => {
+            .Places { accounts, folders, drafts, signs, snoozed, put_off, unanswered } => {
+                s.put_off = put_off
+                s.unanswered = unanswered
+                s.snoozed = snoozed
                 s.accounts = accounts.clone()
                 s.signs = signs.clone()
                 s.folders = folders.clone()
@@ -142,6 +148,12 @@ fn State.take(mut s: State, a: Answer) {
                     if s.place is .Drafts { s.list_again() }
                 }
                 if what is .Archive { s.say(if undo is .Some(_) { "Archived. Press Z to undo" } else { "This is in the archive already" }) }
+                if what is .Snooze { until, .. } {
+                    s.say_for(if undo is .Some(_) { "Snoozed until ${s.time_text(until)}. Press Z to undo" } else { "It is snoozed until then already" }, 4000)
+                    if s.place is .Snoozed { s.list_again() }
+                }
+                if what is .Unsnooze { s.say(if undo is .Some(_) { "Back in the inbox. Press Z to undo" } else { "This is in the inbox already" }) }
+                if what is .NeedsNoAnswer { threads } { s.say(if undo is .None { "Nobody waits for an answer here" } else if threads.len() == 1 { "It needs no answer. Press Z to undo" } else { "They need no answer. Press Z to undo" }) }
                 if what is .ArchiveMany { parts } {
                     let (done, why) = done_of(parts, missed)
                     s.say_for(if undo is .None && missed.len() > 0 { not_done(parts, missed, "archived") } else if undo is .None { "These are in the archive already" } else if parts.len() == 1 && missed.len() == 0 { "Archived. Press Z to undo" } else { "Archived $done$why. Press Z to undo" }, if why.len() > 0 { 8000 } else { 2200 })
@@ -369,14 +381,17 @@ priv fn State.now(s: State, it: Item) -> Option<Item> {
     let out: Item = it.clone()
     for d in s.todo {
         match d {
-            .Archive { messages } => if !s.place.finds() {
+            .Archive { messages } => if !s.place.finds() && !(s.place is .Waiting) {
                 out.here = [m for m in out.here if !messages.contains(m)]
                 if out.here.len() == 0 { return .None }
             },
-            .ArchiveMany { parts } => if !s.place.finds() {
+            .ArchiveMany { parts } => if !s.place.finds() && !(s.place is .Waiting) {
                 for p in parts { if p.thread == out.thread { out.here = [m for m in out.here if !p.messages.contains(m)] } }
                 if out.here.len() == 0 { return .None }
             },
+            .Snooze { threads, .. } => if s.is_inbox() && threads.contains(out.thread) { return .None },
+            .Unsnooze { threads } => if s.place is .Snoozed && threads.contains(out.thread) { return .None },
+            .NeedsNoAnswer { threads } => if s.place is .Waiting && threads.contains(out.thread) { return .None },
             .SeenMany { parts, on, whole } => if parts.view_of().any({ p => p.thread == out.thread && (whole || p.messages.contains(out.message)) }) { out.unread = !on },
             .Drop { draft, .. } | .Send { draft, .. } => if draft != 0 && draft == 0 - out.thread { return .None },
             .Seen { messages, on, whole } => if whole == .Some(out.thread) || messages.contains(out.message) { out.unread = !on },
@@ -432,11 +447,13 @@ priv fn splice(mut s: State, what: Do, before: Option<i64>, list: Vec<Item>, ful
         let _ = threads.insert(s.key_of(it))
         if s.now(it) is .Some(now) { page.push(now) }
     }
-    let end: i64 = if full && list.len() > 0 { list[list.len() - 1].id() } else { std.i64.MIN }
+    let end: i64 = if full && list.len() > 0 { list[list.len() - 1].order() } else { std.i64.MIN }
+    // Where the line was that the page comes after.
+    let after: Option<i64> = if before is .Some(b) { .Some(if s.line_with(b) is .Some(i) { s.items[i].order() } else { b }) } else { .None }
     let (above, below): (Vec<Item>, Vec<Item>) = ([], [])
     for it in s.items {
         if threads.contains(s.key_of(it)) { continue }
-        if before is .Some(b) && it.id() >= b { above.push(it.clone()) } else if it.id() < end { below.push(it.clone()) }
+        if after is .Some(b) && it.order() >= b { above.push(it.clone()) } else if it.order() < end { below.push(it.clone()) }
     }
     // Lines further down can be different too. They are read again when they are about to be seen.
     if before is .None && what is .List | .News { for it in mut below { it.old = true } }
@@ -448,8 +465,8 @@ priv fn splice(mut s: State, what: Do, before: Option<i64>, list: Vec<Item>, ful
     s.sel = 0
     if was is .Some(old) {
         if s.find(old, true) is .Some(i) { s.sel = i } else {
-            while s.sel + 1 < s.items.len() && s.items[s.sel].id() > old.id() { s.sel += 1 }
-            if s.sel < s.items.len() && s.items[s.sel].id() > old.id() { s.sel += 1 }
+            while s.sel + 1 < s.items.len() && s.items[s.sel].order() > old.order() { s.sel += 1 }
+            if s.sel < s.items.len() && s.items[s.sel].order() > old.order() { s.sel += 1 }
             // Someone else took away what is being read. It stays until the owner goes on.
             if what is .News && s.open && old.thread == s.thread { gone = .Some(old.clone()) } else if s.sel >= s.items.len() && s.sel > 0 { s.sel -= 1 }
         }

@@ -21,8 +21,8 @@ scripts/update-try.sh                             # the real program updates its
 scripts/patched-source.sh DIR                     # the source for the app and for Windows, see patches/README.md
 scripts/measure.sh                                # speed, about a minute; not in CI
 scripts/kill-test.sh                              # kills a writing process 160 times; run it after changing store/
-scripts/server-test.sh                            # against a real server; needs Docker; not in CI. Run `kill`
-                                                  # and `send` several times, with other values of SEED, after
+scripts/server-test.sh                            # against a real server; needs Docker; not in CI. Run `kill`,
+                                                  # `send` and `later` several times, with other values of SEED, after
                                                   # changing sync/, jmap/ or store/
 OVER=imap scripts/server-test.sh                  # the same with IMAP, and SMTP for sending. Set LONGEST=1500 on a slow machine
 scripts/imap-test.sh                              # imap, smtp and compose against the same server; under a minute
@@ -36,13 +36,13 @@ when they are stopped. Do the same with the ones you make yourself.
 
 | Folder | What it does | May use |
 |---|---|---|
-| `core` | Reads mail; writes text and Markdown; threads; search words | nothing outside itself |
+| `core` | Reads mail; writes text and Markdown; threads; search words. A time in words (`when.blood`), and whose turn it is after a message (`turn.blood`) | nothing outside itself |
 | `safe` | Makes the HTML of a hostile mail safe to show, and that of a signature safe to send | nothing outside itself |
 | `compose` | Reads what the owner wrote, and makes the HTML, the text version, the Markdown that is stored and the lines on the screen from it. Writes the bytes of a message to send. Answers, forwards, and reads the lists of recipients | `core` |
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
 | `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
-| `store` | The database: messages, search, changes, undo, queue, audit log | files |
+| `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
 | `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
@@ -88,6 +88,11 @@ when they are stopped. Do the same with the ones you make yourself.
   the server for something that was just put there.
 - What looks like a mistake before sending is found in `compose/check.blood` and `actions/findings.blood`, never in the window or the command line. It
   never stops anybody, and says nothing that who asks cannot read ([ADR 16](docs/adr/0016-check-before-sending.md)).
+- A message with a chosen time is in the same queue, and nothing may hurry it: `posts.at` is looked at wherever `posts.due` is. 12 hours late is a draft again
+  ([ADR 18](docs/adr/0018-later.md)).
+- A time is read from words once, by `core.when`, and is a moment in UTC from then on. The clock and the zone are passed in. Only the daemon looks at the clock for it.
+- A snooze is only on this computer: no server hears of it, and it works for an account that is read-only. New mail is never hidden by one, also not by undo.
+- Who waits for whom is worked out from headers alone, by `core/turn.blood`. A message counts as the owner's own only when it is in the sent mail.
 - With SMTP the dot that ends a message is a step of its own. `sending` is in the store before it is said, and nothing that has
   been `sending` is said again.
 - `core`, `compose`, `imap` and `smtp` stay pure: no files, no network, no clock. The time, ids and names are passed in.

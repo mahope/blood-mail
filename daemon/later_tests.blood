@@ -1,0 +1,115 @@
+namespace daemon
+
+// Messages that leave at a time that was chosen, with a real daemon and the real clock.
+
+priv fn in_seconds(n: i64) -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 + n }
+
+/// Gives the server time, until so many messages have come to it or the time is over.
+priv fn wait_for_sent(b: std.sync.Mutex<fake.Box>, most: u64, seconds: u64) needs { std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + seconds * 1_000_000_000
+    while fake.sent(b).len() < most && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(50)) }
+}
+
+/// Waits for this second to begin.
+priv fn pass_until(at: i64) needs { std.sys.Clock } { while std.time.wall_ns() < at * 1_000_000_000 { std.sys.Clock.sleep(std.time.millis(1)) } }
+
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Writes a message that is to leave at `at`.
+priv fn put_off(mut c: Client, account: i64, n: u64, at: i64) -> store.Leaving needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let what: store.Edit = store.Edit { account: .Some(account), to: .Some("bo@example.test"), subject: .Some("mail $n") }
+    let .Saved { saved } = c.run(.WriteDraft { draft: .None, version: .None, what })? else { fail .Failed { why: "not saved" } }
+    let .Sending { leaving, .. } = c.run(.SendLater { draft: saved.draft, version: .Some(saved.version), at, tell: false })? else { fail .Failed { why: "not put off" } }
+    leaving
+}
+
+test "later: a message leaves by itself when its time comes, and closing the program does not send one before that" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // One is sent when the daemon has ended.
+        assert with_daemon(dir, by, 2, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                let far: store.Leaving = put_off(mut c, a, 1, in_seconds(7_200))?
+                // Ten seconds is the shortest, so this one is due then.
+                let near: store.Leaving = put_off(mut c, a, 2, in_seconds(5))?
+                // Neither is something that the account still has to do.
+                let rests: bool = health(mut c, a)?.outbox == 0
+                let list: Vec<store.Scheduled> = if c.run(.ListScheduled { account: .None })? is .Scheduled { list } { list.clone() } else { [] }
+                let early: u64 = fake.sent(b).len()
+                wait_for_sent(b, 1, 25)
+                let late: i64 = std.time.wall_ns() / 1_000_000_000 - near.due
+                up && rests && early == 0 && [x.draft for x in list] == [near.draft, far.draft] && late >= 0 && late <= 3
+            }
+        }, 1)?
+        let s: store.Store = store.Store.open("$dir/mail.db")?
+        defer s.close()
+        assert [x.subject.clone() for x in s.scheduled([s.accounts()?[0].id])?] == ["mail 1"] && s.drafts()?.len() == 0
+    } }
+}
+
+test "later: one takes a message back in the moment that it leaves, and it is one or the other" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // How many are sent is known only afterwards.
+        let fine: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let _ = with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Drafts", "drafts")
+                let _ = fake.make_place(b, "Sent", "sent")
+                let a: i64 = add(mut c, w, "work", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                let all: Vec<store.Leaving> = [put_off(mut c, a, n, in_seconds(5))? for n in 0..12]
+                // The same draft cannot be put off once more, and not be sent at once either.
+                let twice: Result<actions.Output, actions.Refusal> = try c.run(.SendLater { draft: all[0].draft, version: .None, at: in_seconds(60), tell: false })
+                let now: Result<actions.Output, actions.Refusal> = try c.run(.SendDraft { draft: all[0].draft, version: .None, tell: false })
+                let back: u64 = 0
+                for l in all {
+                    pass_until(l.due)
+                    let r: Result<actions.Output, actions.Refusal> = try c.run(.Undo { change: .Some(l.undo), partly: false })
+                    if r is .Ok(_) { back += 1 }
+                }
+                wait_for_sent(b, 12 - back, 15)
+                // One that is sent although it was taken back would come now.
+                pause(300)
+                let drafts: u64 = if c.run(.ListDrafts { account: .None })? is .Drafts { list } { list.len() } else { 99 }
+                fine.store(up && twice is .Err(.NotFound { .. }) && now is .Err(.NotFound { .. }) && fake.sent(b).len() + back == 12 && drafts == back, .Release)
+                true
+            }
+        })?
+        assert fine.load(.Acquire)
+    }
+}
+
+test "later: a daemon that starts too late gives the draft back and says why, without a server" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        {
+            let s: store.Store = store.Store.open("$dir/mail.db")?
+            defer s.close()
+            // Nothing answers there.
+            let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: "http://127.0.0.1:1", user: "alice" }, false)?
+            s.start_again(a, "s1")?
+            s.set_identities(a, true, [store.Identity { remote: "i1", name: "", address: "alice@example.test" }])?
+            let was: i64 = in_seconds(-90_000)
+            for (n, at) in [(1u64, in_seconds(-43_300)), (2, in_seconds(-600))] {
+                let d: store.Saved = s.new_draft(a, .New, .None, store.Edit { to: .Some("bo@example.test"), subject: .Some("mail $n") }, "owner", store.GROWS, was)?
+                let _ = s.send_draft(d.draft, d.version, store.Letter { key: "k$n@example.test", sender: "alice@example.test", to: ["bo@example.test"], raw: std.bytes.of_str("x") }, "owner", "send-later", was, at, .None, at)?
+            }
+        }
+        assert with_daemon(dir, .Socket, 0, { mut c, _, _, _ =>
+            try {
+                let notices: Vec<store.Notice> = if c.run(.Status { account: .None })? is .Status { notices, .. } { notices.clone() } else { [] }
+                let drafts: Vec<str> = if c.run(.ListDrafts { account: .None })? is .Drafts { list } { [d.subject.clone() for d in list] } else { [] }
+                let waits: Vec<str> = if c.run(.ListScheduled { account: .None })? is .Scheduled { list } { [m.subject.clone() for m in list] } else { [] }
+                notices.view_of().any({ n => n.action == "send-late" }) && drafts == ["mail 1"] && waits == ["mail 2"]
+            }
+        })?
+    }
+}

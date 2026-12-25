@@ -94,6 +94,9 @@ The counts are in the store, and are looked at in the transaction that puts the 
 and two that send at the same moment cannot both have the last place. A message that is taken back counts all the same. A message
 that is refused is still a draft, and the refusal says which limit it was and what it is. The account's own address is not new.
 
+A message with a time that was chosen ([ADR 18](0018-later.md)) counts when the agent asks, like any other, and also among those that leave around the same time. Otherwise an
+agent could spread its asking over many days and let everything leave in one minute.
+
 **What waits is taken back when the agent is stopped.** Pausing or removing an agent, taking away its access or its permission to send,
 closing the account and marking it as private all make a draft again of what the agent has in line. The owner is told. The ten seconds
 would be worth little if an agent that was stopped in them still sent its message. When the server is busy with the message in that moment, it is marked.
@@ -103,7 +106,7 @@ looked at right before it.
 
 **Closing the program sends nothing of theirs sooner.** What the owner has sent leaves at once then ([ADR 5](0005-sending.md)), because the owner
 wanted it sent. What an agent sent, and can still be taken back, becomes a draft again, and the owner is told the next time. To let it wait for the next
-start would send it with nobody there to see it go.
+start would send it with nobody there to see it go. One with a time that was chosen stays in line: closing the program does not change when it leaves.
 
 **An agent can ask.** `request-send` puts one version of a draft in front of the owner. The program makes the message
 as it would be sent and keeps a hash of it, the seal: sender, all recipients, subject, text, what it quotes and

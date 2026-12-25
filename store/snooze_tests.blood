@@ -1,0 +1,285 @@
+namespace store
+
+/// The tables of the step for this, for tests that begin with a store from before it.
+priv const LATER_TABLES: str = "CREATE TABLE senders(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, address TEXT NOT NULL); CREATE TABLE snoozes(thread INTEGER PRIMARY KEY, account INTEGER NOT NULL, until INTEGER NOT NULL, why TEXT NOT NULL, place INTEGER NOT NULL, at INTEGER NOT NULL); CREATE TABLE letters(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, turn TEXT NOT NULL, done INTEGER NOT NULL, whom TEXT NOT NULL, told INTEGER NOT NULL); CREATE TABLE watches(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, message_id TEXT NOT NULL, since INTEGER NOT NULL, due INTEGER NOT NULL); CREATE TABLE snooze_undos(id INTEGER PRIMARY KEY, undo INTEGER NOT NULL, thread INTEGER NOT NULL, account INTEGER NOT NULL, before TEXT NOT NULL, after TEXT NOT NULL);"
+priv const LATER_TABLES_GONE: str = "DROP TABLE senders; DROP TABLE snoozes; DROP TABLE letters; DROP TABLE watches; DROP TABLE snooze_undos;"
+/// Takes all of that step away again.
+priv const LATER_GONE: str = "DROP TABLE snoozes; DROP TABLE snooze_undos; DROP TABLE letters; DROP TABLE letter_undos; DROP TABLE watches; ALTER TABLE posts DROP COLUMN at; ALTER TABLE posts DROP COLUMN remind; ALTER TABLE drafts DROP COLUMN remind; ALTER TABLE draft_undos DROP COLUMN remind;"
+
+priv const HOUR_LONG: i64 = 3600
+
+/// A message that was written at `at`, and is an answer to `re` when that is not empty.
+priv fn note(id: str, from: str, at: i64, re: str = "") -> Vec<u8> {
+    let c: core.When = core.When { seconds: at, zone: 0 }
+    let day: str = core.date_text(at, 0)
+    let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month: i64 = number_in(if day[5..6] == "0" { day[6..7].clone() } else { day[5..7].clone() })
+    let clock: str = c.text()[11..16].clone()
+    let answers: str = if re.len() > 0 { "In-Reply-To: <$re>\r\nReferences: <$re>\r\n" } else { "" }
+    std.bytes.of_str("From: $from\r\nTo: me@example.com\r\nSubject: $id\r\nDate: ${day[8..10]} ${months[(month - 1).to_u64()]} ${day[0..4]} $clock:00 +0000\r\nMessage-ID: <$id>\r\n$answers\r\nWords\r\n")
+}
+
+/// Adds a message to a folder with this role at `at`, and gives its thread.
+priv fn come(mut s: Store, account: i64, role: str, id: str, from: str, at: i64, re: str = "") -> i64 needs { std.sys.Fs } fails { Error } {
+    let folder: i64 = role_of(mut s, account, role)?
+    if folder == 0 { folder = new_folder(mut s, account, role, role)? }
+    let m: i64 = fresh(s.add(folder, [note(id, from, at, re)], false, at)?[0])
+    s.message(m)?.thread
+}
+
+/// The inbox as somebody sees it, with why a thread is there: "b(time) a".
+priv fn inbox_now(mut s: Store, account: i64, page: u64 = 50) -> str needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    let before: Option<i64> = .None
+    for _ in 0..50 {
+        let list: Vec<ThreadRow> = s.threads(.Inboxes { accounts: [account] }, before, page)?
+        if list.len() == 0 { break }
+        for t in list { out.push(if t.snoozed is .Some(z) { "${t.newest.subject}(${z.why.name()})" } else { t.newest.subject.clone() }) }
+        before = .Some(list[list.len() - 1].newest.id)
+    }
+    std.text.join(out, " ")
+}
+
+priv const MADE: str = "Bo <bo@example.test>"
+
+/// An account with the threads "a", "b" and "c", an hour apart, "c" the newest.
+priv fn three_threads(mut s: Store) -> (i64, Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_account("home", "me@example.com")?
+    let ids: Vec<i64> = []
+    for (i, name) in [(4i64, "a"), (3, "b"), (2, "c")] { ids.push(come(mut s, a, "inbox", name, MADE, NOW - i * HOUR_LONG)?) }
+    (a, ids)
+}
+
+priv fn away(mut s: Store, threads: Vec<i64>, until: i64, now: i64 = NOW) -> i64 needs { std.sys.Fs } fails { Error } { s.snooze(threads, until, "me", "snooze", now)? ?? 0 }
+
+test "snooze: a thread is gone from the inbox until its time, and then at the top and says why" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        assert inbox_now(mut s, a)? == "c b a"
+        assert away(mut s, [t[0]], NOW + HOUR_LONG)? > 0
+        assert inbox_now(mut s, a)? == "c b"
+        assert [m.subject.clone() for m in s.messages(.Inboxes { accounts: [a] }, .None, 2)?] == ["c", "b"]
+        assert [m.subject.clone() for m in s.messages(.Folder { id: inbox_of(mut s, a)? }, .None, 9)?] == ["c", "b"]
+        assert s.next_wake()? == .Some(NOW + HOUR_LONG)
+        assert [(x.newest.subject.clone(), x.snoozed ?? Snoozed { until: 0, why: .Mail, place: 0 }) for x in s.snoozed([a], 9)?] == [("a", Snoozed { until: NOW + HOUR_LONG, why: .Asleep, place: 0 })]
+        assert s.snoozed([], 9)?.len() == 0
+        // One second before, nothing happens.
+        assert !s.wake(NOW + HOUR_LONG - 1)?
+        assert inbox_now(mut s, a)? == "c b"
+        assert s.wake(NOW + HOUR_LONG)?
+        assert inbox_now(mut s, a)? == "a(time) c b"
+        assert s.next_wake()? == .None && s.snoozed([a], 9)?.len() == 0
+        // The clock is set back: it has been back, and stays.
+        assert !s.wake(NOW - 86_400)?
+        assert inbox_now(mut s, a)? == "a(time) c b"
+        // What comes later is above it.
+        let _ = come(mut s, a, "inbox", "d", MADE, NOW + 2 * HOUR_LONG)?
+        assert inbox_now(mut s, a)? == "d a(time) c b"
+        assert s.waiting(9)?.len() == 0
+    }
+}
+
+test "snooze: the same list on pages of any size, with threads that came back between the others" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let t: Vec<i64> = []
+        for i in 0..12i64 { t.push(come(mut s, a, "inbox", "m$i", MADE, NOW + i * HOUR_LONG)?) }
+        // Older answers in a thread are not a second place for it.
+        let _ = come(mut s, a, "inbox", "m0-2", MADE, NOW + 90, "m0")?
+        for (i, hour) in [(0u64, 3i64), (1, 3), (2, 7), (4, 30), (5, 20)] { let _ = away(mut s, [t[i]], NOW + hour * HOUR_LONG + 60, NOW)? }
+        for hour in [3i64, 7, 20] { assert s.wake(NOW + hour * HOUR_LONG + 60)? }
+        let all: str = inbox_now(mut s, a)?
+        assert all == "m5(time) m11 m10 m9 m8 m2(time) m7 m6 m1(time) m0-2(time) m3" || all == "m5(time) m11 m10 m9 m8 m2(time) m7 m6 m0-2(time) m1(time) m3"
+        for page in 1..12u64 { assert inbox_now(mut s, a, page)? == all }
+    }
+}
+
+test "snooze: somebody writes, and it is back. The owner, old mail and other folders do not wake it" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let _ = away(mut s, [t[0]], NOW + 9 * HOUR_LONG)?
+        let _ = come(mut s, a, "sent", "mine", "me@example.com", NOW + 60, "a")?
+        let _ = come(mut s, a, "inbox", "copy", "Me <ME@example.com>", NOW + 61, "a")?
+        let _ = come(mut s, a, "archive", "ruled", MADE, NOW + 62, "a")?
+        let _ = come(mut s, a, "inbox", "old", MADE, NOW - 5 * HOUR_LONG, "a")?
+        assert inbox_now(mut s, a)? == "c b"
+        let _ = come(mut s, a, "inbox", "answer", MADE, NOW + HOUR_LONG, "a")?
+        assert inbox_now(mut s, a)? == "answer(mail) c b"
+        assert s.next_wake()? == .None
+        // The next one is ordinary mail.
+        let _ = come(mut s, a, "inbox", "again", MADE, NOW + 2 * HOUR_LONG, "a")?
+        assert inbox_now(mut s, a)? == "again c b"
+        // What came at the server just before it was put away was not seen here.
+        let _ = away(mut s, [t[1]], NOW + 9 * HOUR_LONG)?
+        let _ = come(mut s, a, "inbox", "just", MADE, NOW - 60, "b")?
+        assert inbox_now(mut s, a)? == "again just(mail) c"
+    }
+}
+
+test "snooze: undo puts it back as it was, also after it has come back, but not over a later choice" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let one: i64 = away(mut s, [t[0], t[1], t[0]], NOW + HOUR_LONG)?
+        assert inbox_now(mut s, a)? == "c"
+        assert s.undoable(.None, "me")?.accounts == [a]
+        // The same again is not a change.
+        assert away(mut s, [t[0]], NOW + HOUR_LONG, NOW + 5)? == 0
+        assert s.undo(one)?.len() == 0
+        assert inbox_now(mut s, a)? == "c b a"
+        let two: i64 = away(mut s, [t[0], t[1]], NOW + HOUR_LONG)?
+        let three: i64 = away(mut s, [t[0]], NOW + 2 * HOUR_LONG, NOW + 9)?
+        let r: Result<Vec<i64>, Error> = try s.undo(two)
+        assert r is .Err(.Changed)
+        assert inbox_now(mut s, a)? == "c"
+        let (_, missed): (Vec<i64>, Vec<Missed>) = s.undo_some(two)?
+        assert missed.len() == 1 && inbox_now(mut s, a)? == "c b"
+        let _ = s.undo(three)?
+        assert s.snoozed([a], 9)?.len() == 1 && s.next_wake()? == .Some(NOW + HOUR_LONG)
+        // Taken back by hand, and that undone when the time has gone: it comes back at once.
+        let four: i64 = s.unsnooze([t[0]], "me", "unsnooze", NOW + 20)? ?? 0
+        assert inbox_now(mut s, a)? == "c b a"
+        assert s.unsnooze([t[0]], "me", "unsnooze", NOW + 21)? == .None
+        let _ = s.undo(four)?
+        assert inbox_now(mut s, a)? == "c b"
+        assert s.wake(NOW + 3 * HOUR_LONG)? && inbox_now(mut s, a)? == "a(time) c b"
+        let five: i64 = away(mut s, [t[2]], NOW + 5 * HOUR_LONG, NOW + 4 * HOUR_LONG)?
+        assert s.wake(NOW + 5 * HOUR_LONG)?
+        let _ = s.undo(five)?
+        assert inbox_now(mut s, a)? == "a(time) c b"
+    }
+}
+
+test "snooze: undo never puts away a message that came after the change" {
+    provide { std.sys.MemFs } {
+        for (n, last) in [(1i64, NOW + 9 * HOUR_LONG), (2, 0)] {
+            for from in [MADE, "me@example.com"] {
+                let s: Store = Store.open("/$n$from.db")?
+                defer s.close()
+                let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+                let _ = away(mut s, [t[0], t[1]], NOW + 5 * HOUR_LONG)?
+                // Put back by hand, or put away until another time.
+                let change: i64 = if last == 0 { s.unsnooze([t[0], t[1]], "me", "unsnooze", NOW + 60)? ?? 0 } else { away(mut s, [t[0], t[1]], last, NOW + 60)? }
+                let _ = come(mut s, a, if from == MADE { "inbox" } else { "sent" }, "new", from, NOW + HOUR_LONG, "a")?
+                let _ = come(mut s, a, if from == MADE { "inbox" } else { "sent" }, "newer", from, NOW + HOUR_LONG + 60, "a")?
+                // What is old when it is fetched is no reason to leave the thread there.
+                let _ = come(mut s, a, "inbox", "old", MADE, NOW - 5 * HOUR_LONG, "b")?
+                let _ = s.undo(change)?
+                // The other thread is put away as before. What the owner wrote does not bring one back.
+                assert inbox_now(mut s, a)? == (if from == MADE { "newer c" } else { "c" })
+                assert s.wake(NOW + 5 * HOUR_LONG)? && inbox_now(mut s, a)?.contains("b(time)")
+            }
+        }
+    }
+}
+
+test "snooze: mail that lay at the server while there was no connection is never hidden" {
+    provide { std.sys.MemFs } {
+        // When each came to its server, in hours after the change; whether it was read elsewhere; what is newer in the thread; and whether it is news.
+        for (n, at, read, role, from, news) in [(1i64, -2i64, false, "", "", true), (2, -2, true, "", "", false), (3, -9, false, "", "", false), (4, -2, false, "inbox", "me@example.com", true), (5, -2, false, "archive", MADE, true), (6, -2, false, "inbox", MADE, false)] {
+            for undone in [false, true] {
+                let s: Store = Store.open("/$n$undone.db")?
+                defer s.close()
+                let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+                if role.len() > 0 { let _ = come(mut s, a, role, "newer", from, NOW - HOUR_LONG, "a")? }
+                let _ = away(mut s, [t[0]], NOW + 9 * HOUR_LONG, NOW - HOUR_LONG)?
+                let change: i64 = if undone { s.unsnooze([t[0]], "me", "unsnooze", NOW)? ?? 0 } else { away(mut s, [t[0]], NOW + 8 * HOUR_LONG)? }
+                let raw: Vec<u8> = note("late", MADE, NOW + at * HOUR_LONG, "a")
+                let state: State = State { seen: read, flagged: false, folders: [inbox_of(mut s, a)?], labels: [] }
+                let _ = save_message(mut s, a, raw, 7, state, NOW + at * HOUR_LONG, "", .Some(NOW + HOUR_LONG))?
+                if undone { let _ = s.undo(change)? }
+                assert s.snoozed([a], 9)?.len() == (if news { 0u64 } else { 1 })
+            }
+        }
+    }
+}
+
+test "snooze: an agent that puts back is counted like one that puts away" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let g: i64 = s.add_agent("helper", hash("one"), NOW)?
+        let all: Vec<i64> = [come(mut s, a, "inbox", "n$i", MADE, NOW - i * HOUR_LONG)? for i in 1..102i64]
+        let _ = s.snooze(all, NOW + HOUR_LONG, actor_of("helper"), "snooze", NOW, .Some(g))?
+        // Two hundred in ten minutes is the most.
+        let back: Result<Option<i64>, Error> = try s.unsnooze(all, actor_of("helper"), "unsnooze", NOW + 1, .Some(g))
+        assert back is .Err(.TooMany) && s.snoozed([a], 999)?.len() == 101
+        assert s.unsnooze(all, "me", "unsnooze", NOW + 2)? is .Some(_) && s.snoozed([a], 999)?.len() == 0
+    }
+}
+
+test "snooze: refused for a time that has gone or is too far away, for a thread that is not in the inbox, and all or nothing" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let filed: i64 = come(mut s, a, "archive", "filed", MADE, NOW)?
+        let bad: Vec<(Vec<i64>, i64)> = [([t[0]], NOW), ([t[0]], NOW - 1), ([t[0]], NOW + LONGEST_SNOOZE + 1), ([t[0], filed], NOW + 60), ([t[0], 999], NOW + 60)]
+        for (threads, until) in bad {
+            let r: Result<Option<i64>, Error> = try s.snooze(threads, until, "me", "snooze", NOW)
+            assert r is .Err(_)
+        }
+        assert inbox_now(mut s, a)? == "c b a"
+        let nobody: Result<Undoable, Error> = try s.undoable(.None, "me")
+        assert nobody is .Err(.NotFound(_))
+        // Archived while it was away: it does not come back from there.
+        let _ = away(mut s, [t[0]], NOW + 60)?
+        let _ = s.change([ints(mut s, "SELECT id FROM messages WHERE thread = ?", [num(t[0])])?[0]], .Archive, "me", "archive", NOW + 1)?
+        assert s.snoozed([a], 9)?.len() == 0
+        assert !s.wake(NOW + 60)? && s.next_wake()? == .None
+        assert inbox_now(mut s, a)? == "c b"
+    }
+}
+
+test "snooze: threads that turn out to be one are only away when all of them were" {
+    for both in [false, true] { provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let undo: i64 = away(mut s, if both { [t[0], t[1]] } else { [t[1]] }, NOW + 60)?
+        // It names both, and the owner wrote it, so it does not wake them itself.
+        let raw: Vec<u8> = std.bytes.of_str("From: me@example.com\r\nSubject: joins\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\nMessage-ID: <j>\r\nReferences: <a> <b>\r\n\r\nx\r\n")
+        let _ = s.add(new_folder(mut s, a, "sent", "sent")?, [raw], true, NOW)?
+        assert inbox_now(mut s, a)? == (if both { "c" } else { "c b" })
+        assert s.snoozed([a], 9)?.len() == (if both { 1u64 } else { 0 })
+        let _ = s.undo(undo)?
+        assert inbox_now(mut s, a)? == "c b"
+        assert s.check()? == []
+    } }
+}
+
+test "snooze: nothing is left of an account that is removed, and a store that is opened again knows what sleeps" {
+    provide { std.sys.MemFs } {
+        let a: i64 = 0
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            let (b, t): (i64, Vec<i64>) = three_threads(mut s)?
+            a = b
+            let _ = away(mut s, [t[0]], NOW + 60)?
+        }
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        assert inbox_now(mut s, a)? == "c b" && s.next_wake()? == .Some(NOW + 60)
+        // It was closed for a week.
+        assert s.wake(NOW + 604_800)? && inbox_now(mut s, a)? == "a(time) c b"
+        // It keeps its place for as long as it is in the inbox, and is forgotten a month after when it is not.
+        let later: i64 = NOW + 604_800 + BACK_FOR + 60
+        assert !s.wake(later)? && inbox_now(mut s, a)? == "a(time) c b"
+        let _ = s.change([m.id for m in s.messages(.Inboxes { accounts: [a] }, .None, 9)? if m.subject == "a"], .Archive, "me", "archive", later)?
+        assert !s.wake(NOW + 604_860)? && ints(mut s, "SELECT count(*) FROM snoozes", [])? == [1]
+        assert !s.wake(later)? && ints(mut s, "SELECT count(*) FROM snoozes", [])? == [0]
+        s.remove_account(a)?
+        for t in ["snoozes", "snooze_undos"] { assert ints(mut s, "SELECT count(*) FROM $t", [])? == [0] }
+        let r: Result<Undoable, Error> = try s.undoable(.None, "me")
+        assert r is .Err(.NotFound(_))
+    }
+}

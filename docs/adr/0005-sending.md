@@ -92,4 +92,4 @@ again and again, and counts what each of two people got, one of them hidden, and
 
 - A server that keeps no list of what it was asked to send cannot say what became of a lost answer. Then the owner has to look.
 - A message can be refused later, by the server of the person it is for. That comes back as mail, like everywhere else.
-- Sending later. Files are in [ADR 15](0015-files.md).
+- Sending at a time that was chosen came afterwards, with the same queue ([ADR 18](0018-later.md)). Files are in [ADR 15](0015-files.md).

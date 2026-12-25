@@ -262,14 +262,18 @@ priv fn text_of_limit(l: Limit, most: i64) -> str {
 }
 
 /// Says no when an agent may not send this now, and counts it when it may. It is called inside the transaction that puts the
-/// message in line, so two at a time cannot both have the last place.
-priv fn count_agent_post(mut s: Store, agent: i64, account: i64, to: Vec<str>, now: i64) needs { std.sys.Fs } fails { Error } {
+/// message in line, so two at a time cannot both have the last place. One that is to leave `at` a later time is counted both now and
+/// among those that leave around then. Otherwise an agent could line up a little every hour, and let all of it leave in the same minute.
+priv fn count_agent_post(mut s: Store, agent: i64, account: i64, to: Vec<str>, now: i64, at: i64) needs { std.sys.Fs } fails { Error } {
     let r: bsqlite.RowSet = rows(mut s, "SELECT g.hour, g.day, g.people, g.fresh FROM grants g JOIN agents a ON a.id = g.agent JOIN accounts c ON c.id = g.account WHERE g.agent = ? AND g.account = ? AND g.send = 1 AND a.state = 'open' AND c.agents_send = 1 AND c.private = 0", [num(agent), num(account)])?
     if r.len() == 0 { fail .Invalid { why: "this account is not open for this agent to send from" } }
     let l: Limits = Limits { hour: int(r, 0, 0), day: int(r, 0, 1), each: int(r, 0, 2), fresh: int(r, 0, 3) }
     // One that is later than now was written before the clock was set back, and counts.
-    if sent_since(mut s, agent, account, now - HOUR)? >= l.hour { fail .Limit { which: .Hour, most: l.hour } }
-    if sent_since(mut s, agent, account, now - DAY)? >= l.day { fail .Limit { which: .Day, most: l.day } }
+    for (window, most, which) in [(HOUR, l.hour, Limit.Hour), (DAY, l.day, Limit.Day)] {
+        let made: i64 = sent_since(mut s, agent, account, now - window)?
+        let (near, then): (i64, i64) = (agent_leaves(mut s, agent, account, if at != 0 { at } else { now }, window)?, if at != 0 { 0 } else { made })
+        if made >= most || near + then >= most { fail .Limit { which, most } }
+    }
     let people: Vec<str> = []
     for a in to { if !people.contains(a.lower()) { people.push(a.lower()) } }
     if people.len().to_i64() > l.each { fail .Limit { which: .Each, most: l.each } }
@@ -295,7 +299,7 @@ priv fn count_changes(mut s: Store, agent: i64, now: i64) needs { std.sys.Fs } f
     let r: bsqlite.RowSet = rows(mut s, "SELECT name, mark FROM agents WHERE id = ?", [num(agent)])?
     let n: i64 = 0
     for u in ints(mut s, "SELECT id FROM undos WHERE at > ? AND id > ? AND actor = ?", [num(now - CHANGES_IN), num(int(r, 0, 1)), txt(actor_of(text(r, 0, 0)))])? {
-        n += ints(mut s, "SELECT count(*) FROM undo_items WHERE undo = ?", [num(u)])?[0]
+        n += ints(mut s, "SELECT count(*) FROM undo_items WHERE undo = ?", [num(u)])?[0] + snooze_count(mut s, u)?
         if n > MOST_CHANGES { fail .TooMany }
     }
 }
@@ -304,8 +308,9 @@ priv fn count_changes(mut s: Store, agent: i64, now: i64) needs { std.sys.Fs } f
 @derive(Eq)
 pub struct OnItsWay { pub agent: str, pub account: i64, pub draft: i64, pub undo: i64, pub due: i64, pub to: Vec<str> }
 
-pub fn Store.on_the_way(mut s: Store) -> Vec<OnItsWay> needs { std.sys.Fs } fails { Error } {
-    let r: bsqlite.RowSet = rows(mut s, "SELECT a.name, p.account, p.draft, p.undo, p.due, p.recipients FROM posts p JOIN agents a ON a.id = p.agent WHERE p.draft <> 0 AND p.stage = 'waiting' ORDER BY p.id", [])?
+/// One with a chosen time is there for the last minutes. Until then it is in [[Store.scheduled]].
+pub fn Store.on_the_way(mut s: Store, now: i64) -> Vec<OnItsWay> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT a.name, p.account, p.draft, p.undo, p.due, p.recipients FROM posts p JOIN agents a ON a.id = p.agent WHERE p.draft <> 0 AND p.stage = 'waiting' AND p.at <= ? ORDER BY p.id", [num(now + SOON)])?
     [OnItsWay { agent: text(r, i, 0), account: int(r, i, 1), draft: int(r, i, 2), undo: int(r, i, 3), due: int(r, i, 4), to: [x.clone() for x in text(r, i, 5).split("\n")] } for i in 0..r.len()]
 }
 
@@ -394,7 +399,7 @@ pub enum Fate { Stands, Undone, Gone }
 pub fn Fate.all() -> Vec<Fate> { [.Stands, .Undone, .Gone] }
 pub fn Fate.name(f: Fate) -> str { match f { .Stands => "stands", .Undone => "undone", .Gone => "gone" } }
 
-/// One change that somebody made. `messages` is how many, and 0 for a draft.
+/// One change that somebody made. `messages` is how many, or how many threads that were put away, and 0 for a draft.
 @derive(Eq)
 pub struct Deed { pub undo: i64, pub at: i64, pub action: str, pub accounts: Vec<i64>, pub messages: i64, pub draft: Option<i64>, pub fate: Fate }
 
@@ -406,8 +411,9 @@ pub fn Store.deeds(mut s: Store, actor: str, at: i64) -> Vec<Deed> needs { std.s
         let undo: i64 = int(r, i, 0)
         let accounts: Vec<i64> = ints(mut s, "SELECT DISTINCT account FROM changes WHERE undo = ?", [num(undo)])?
         if accounts.len() == 0 { accounts = draft_accounts(mut s, undo)? }
+        if accounts.len() == 0 { accounts = snooze_accounts(mut s, undo)? }
         let draft: Option<i64> = s.draft_changed(undo)?
-        let messages: i64 = ints(mut s, "SELECT count(*) FROM undo_items WHERE undo = ?", [num(undo)])?[0]
+        let messages: i64 = ints(mut s, "SELECT count(*) FROM undo_items WHERE undo = ?", [num(undo)])?[0] + snooze_count(mut s, undo)?
         let fate: Fate = if int(r, i, 3) == 0 { .Stands } else if draft is .None && messages == 0 { .Gone } else { .Undone }
         out.push(Deed { undo, at: int(r, i, 1), action: text(r, i, 2), accounts, messages, draft, fate })
     }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tries the program against a real mail server in a container (dev/server/server.sh). Not in CI.
-# Usage: scripts/server-test.sh [sync] [port] [push] [five] [kill] [send]. Without arguments it does all six.
+# Usage: scripts/server-test.sh [sync] [port] [push] [five] [kill] [send] [later]. Without arguments it does all seven.
 #   sync  10,000 messages: speed, memory, and that both sides have the same, byte for byte. Then the
 #         same questions through the daemon and without it.
 #   port  a daemon that answers on a port, as on Windows: it syncs, and the command line gives the same
@@ -14,6 +14,9 @@
 #         again. Everybody gets each of them once, also who got a hidden copy, and nobody can see who that was
 #         With SMTP nobody can know about a message whose last answer was lost. It is a draft again, the owner has been
 #         told that it may have been sent, and everybody gets it once or not at all. All others came once
+#   later the same as send, but each message has a time that was chosen for it, about a minute ahead. The daemon is killed before
+#         the first one leaves and until the last one has left, at least 160 times. None leaves before its time. Writing them has to
+#         take less than that minute, or it says that a message was not taken back: run at most two of these at the same time
 # With OVER=imap the program uses IMAP, and SMTP to send. The other side still uses JMAP.
 # MESSAGES, ROUNDS, KILLS, SENDS and SEED change the numbers. LONGEST is how many milliseconds the daemon in `kill` lives
 # at most: a slow machine needs more than the usual 470 before something else than its start is hit.
@@ -21,7 +24,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 over=${OVER:-jmap}
-todo=("$@"); [ $# -gt 0 ] || { todo=(sync port push five kill send); }
+todo=("$@"); [ $# -gt 0 ] || { todo=(sync port push five kill send later); }
 export BLOOD_MAIL_SERVER=test-$$
 [ "$over" = jmap ] || export BLOOD_MAIL_PORTS=1
 dir=$(mktemp -d)
@@ -190,31 +193,50 @@ not_once() { # STORE COUNT FILE
     { grep -o '"subject":"numbered [0-9]*"' "$dir/got" | grep -o '[0-9]*' || true; seq "$2"; } | sort -n | uniq -c | awk 'NR == FNR { may[$1] = 1; next } $1 != 2 && !($1 == 1 && $2 in may) { print $1 - 1, "times", $2 }' "$3" -
 }
 
-do_send() {
-    local n=${SENDS:-200} from=$dir/from.db to=$dir/to.db copy=$dir/copy.db i d kills=0 most=100 before=0 left state wrong told unknown=0 came=0
+# What has not left yet, those that wait for their time included.
+waiting() { # STORE STATUS
+    echo $(($(grep -o '"outbox":[0-9]*' <<< "$2" | cut -d: -f2) + $("$mail" --store "$1" scheduled --json | grep -o '"draft":' | wc -l)))
+}
+
+do_later() { do_send later; }
+
+do_send() { # [later]
+    local later=${1:-} n=${SENDS:-200} from=$dir/from${1:-}.db to=$dir/to${1:-}.db copy=$dir/copy${1:-}.db at=() first=0 early= who=alice who_to=bob who_copy=carol i d kills=0 most=100 many=6 before=0 left state wrong told unknown=0 came=0
+    # Others than in `send`, so that both can be done with the same server. More of them leave in one life when the lives are long.
+    if [ -n "$later" ]; then at=(--at "in 1 minute") who=dave who_to=erin who_copy=frank many=3 n=${SENDS:-300}; fi
     if [ "$over" = imap ]; then
-        { password alice; password alice; } | "$mail" --store "$from" account add work "$account" alice@example.test --send-url "$MAIL_TEST_SEND" > /dev/null
+        { password $who; password $who; } | "$mail" --store "$from" account add work "$account" $who@example.test --send-url "$MAIL_TEST_SEND" > /dev/null
     else
-        password alice | "$mail" --store "$from" account add work "$account" alice@example.test > /dev/null
+        password $who | "$mail" --store "$from" account add work "$account" $who@example.test > /dev/null
     fi
     timeout 60 "$mail" --store "$from" sync > /dev/null
+    [ -z "$later" ] || first=$(($(date +%s) + 60))
     for i in $(seq "$n"); do
-        d=$("$mail" --store "$from" write --account 1 --to 'Bo <bob@example.test>' --bcc carol@example.test --subject "numbered $i" --body "Text $i, æøå" --json | grep -o '"draft":[0-9]*' | cut -d: -f2)
-        "$mail" --store "$from" send "$d" > "$dir/said" || { cat "$dir/said"; fail "message $i cannot be sent"; }
+        d=$("$mail" --store "$from" write --account 1 --to "Bo <$who_to@example.test>" --bcc $who_copy@example.test --subject "numbered $i" --body "Text $i, æøå" --json | grep -o '"draft":[0-9]*' | cut -d: -f2)
+        "$mail" --store "$from" send "$d" "${at[@]}" > "$dir/said" 2>&1 || { cat "$dir/said"; fail "message $i cannot be sent"; }
     done
     # The last one can be taken back, and is then sent again.
     "$mail" --store "$from" undo > /dev/null
-    [[ $("$mail" --store "$from" status --json) == *"\"outbox\":$((n - 1))"* ]] || fail "a message was not taken back"
-    "$mail" --store "$from" send "$d" > /dev/null
-    sleep 10
+    [ "$(waiting "$from" "$("$mail" --store "$from" status --json)")" = $((n - 1)) ] || fail "a message was not taken back"
+    "$mail" --store "$from" send "$d" "${at[@]}" > /dev/null 2>&1
+    if [ -z "$later" ]; then sleep 10; else
+        password $who_to | "$mail" --store "$to" account add work "$account" $who_to@example.test > /dev/null
+        [ "$(date +%s)" -lt $((first - 8)) ] || fail "this machine is so slow that the first message leaves already"
+        while [ "$(date +%s)" -lt $((first - 8)) ]; do sleep 0.2; done
+    fi
     RANDOM=${SEED:-1}
     while :; do
         state=$("$mail" --store "$from" status --json)
-        left=$(grep -o '"outbox":[0-9]*' <<< "$state" | cut -d: -f2)
+        left=$(waiting "$from" "$state")
+        if [ -n "$later" ] && [ -z "$early" ] && [ "$(date +%s)" -ge $((first - 3)) ]; then
+            timeout 60 "$mail" --store "$to" sync > /dev/null
+            [ "$left" = "$n" ] && [ "$(date +%s)" -lt "$first" ] && [[ $("$mail" --store "$to" status --json) == *'"messages":0,'* ]] || fail "something left before its time"
+            early=$kills
+        fi
         [ "$left" != 0 ] || break
         [ "$kills" -lt 2000 ] || fail "$left messages are still here after $kills kills"
         # Long enough to get somewhere, and not to the end, however fast the machine is.
-        if [ "$left" = "$before" ]; then most=$((most < 900 ? most + 30 : most)); elif [ $((before - left)) -gt 6 ]; then most=$((most > 60 ? most - 20 : most)); fi
+        if [ "$left" = "$before" ]; then most=$((most < 900 ? most + 30 : most)); elif [ $((before - left)) -gt $many ]; then most=$((most > 60 ? most - 20 : most)); fi
         before=$left
         "$mail" --store "$from" daemon > "$dir/said" 2>&1 & daemon=$!
         sleep "$(printf '0.%03d' $((RANDOM % most + 20)))"
@@ -237,8 +259,13 @@ do_send() {
         [ $((unknown * 2)) -le "$n" ] || fail "nobody knows about $unknown messages"
     fi
     [ $((kills * 8)) -ge "$n" ] || fail "too few kills hit something under way"
-    password bob | "$mail" --store "$to" account add work "$account" bob@example.test > /dev/null
-    password carol | "$mail" --store "$copy" account add work "$account" carol@example.test > /dev/null
+    if [ -n "$later" ]; then
+        echo "$early of the $kills kills were before the first one left, and nobody had anything then"
+        [ "$kills" -ge "${LATER_KILLS:-160}" ] || fail "only $kills kills. Set SENDS higher"
+    else
+        password $who_to | "$mail" --store "$to" account add work "$account" $who_to@example.test > /dev/null
+    fi
+    password $who_copy | "$mail" --store "$copy" account add work "$account" $who_copy@example.test > /dev/null
     # What was sent last can take a moment.
     for i in $(seq 30); do
         timeout 60 "$mail" --store "$to" sync > /dev/null; timeout 60 "$mail" --store "$copy" sync > /dev/null
@@ -251,7 +278,7 @@ do_send() {
         wrong=$(not_once "$i" "$n" "$dir/unknown")
         [ -z "$wrong" ] || { head -5 <<< "$wrong"; fail "$(wc -l <<< "$wrong") messages are not there once in $(basename "$i")"; }
     done
-    if "$mail" --store "$to" list --json --limit 500 | grep -qi carol; then fail "it can be seen who got a hidden copy"; fi
+    if "$mail" --store "$to" list --json --limit 500 | grep -qi $who_copy; then fail "it can be seen who got a hidden copy"; fi
     "$mail" --store "$from" folders
     [ "$("$mail" --store "$from" folders --json | grep -o '"role":"drafts","total":[0-9]*')" = '"role":"drafts","total":0' ] || fail "there are drafts left on the server"
     if [ "$unknown" -gt 0 ]; then
@@ -263,5 +290,5 @@ do_send() {
 }
 
 for t in "${todo[@]}"; do
-    case $t in sync | port | push | five | kill | send) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
+    case $t in sync | port | push | five | kill | send | later) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
 done

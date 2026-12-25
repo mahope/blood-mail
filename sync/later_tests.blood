@@ -1,0 +1,251 @@
+namespace sync
+
+// Messages with a time that was chosen, with a clock that the test sets. Nobody gets one before its time or twice, whatever happens to
+// the program and to the clock.
+
+/// The same as [[post]], for a message that is to leave at `at`.
+priv fn post_later(mut s: store.Store, a: i64, n: u64, at: i64, now: i64 = NOW) -> store.Leaving needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Saved = s.new_draft(a, .New, .None, store.Edit { to: .Some("bo@example.test"), subject: .Some("mail $n") }, "owner", store.GROWS, now)?
+    let l: store.Letter = store.Letter { key: "k$n@example.test", sender: "alice@example.test", to: ["bo@example.test"], raw: std.bytes.of_str("From: alice@example.test\r\nSubject: mail $n\r\nMessage-ID: <k$n@example.test>\r\n\r\nMail number $n.\r\n") }
+    s.send_draft(d.draft, d.version, l, "owner", "send-later", now, at, .None, at)?
+}
+
+/// A program that starts when the clock says `wall`, and stops after `steps` jobs. With `died`, it does one job more and dies before that is
+/// saved. Without an address for sending it is all JMAP.
+priv fn run_at(mut s: store.Store, a: i64, url: str, out: str, wall: i64, steps: u64, died: bool = false) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+    let .Some(l) = move made else { return false }
+    defer l.close()
+    if out.len() > 0 { l.send_through(Outlet { url: out.clone(), user: "alice", password: "battery staple" }) }
+    let p: Progress = Progress.new(a, QUICK)
+    for _ in 0..steps {
+        let job: Job = p.next(mut s, std.sys.Clock.now(), wall)?
+        if p.is_idle() { return true }
+        // The clock stands still here, so what waits for it would wait for ever.
+        if job is .Wait { until } && until > std.sys.Clock.now() + 1_000_000_000 { return false }
+        let (done, told): (Done, Told) = l.perform(job)
+        let _ = p.apply(mut s, done, told, std.sys.Clock.now(), wall)?
+    }
+    if died {
+        let job: Job = p.next(mut s, std.sys.Clock.now(), wall)?
+        if !(job is .Wait { .. }) { let _ = l.perform(job) }
+    }
+    false
+}
+
+/// An account over JMAP, or over IMAP and SMTP when there is an address for sending.
+priv fn account_for(mut s: store.Store, b: std.sync.Mutex<fake.Box>, url: str, out: str) -> i64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } { if out.len() > 0 { able(mut s, b, url, out)? } else { ready(mut s, b, url)? } }
+
+/// Runs a test with each way of sending.
+priv fn both_ways(seed: u64, work: (std.sync.Mutex<fake.Box>, str, str) -> Result<bool, store.Error>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !with_box(seed, { b, url => work(b, url, "") }) { return false }
+    with_both(1, { b, url, out => work(b, url, out) })
+}
+
+/// Shows what went wrong when a test fails.
+priv fn is_right(why: str) -> bool {
+    if why != "" { dbg(why.clone()) }
+    why == ""
+}
+
+/// Kills a program twenty times while the clock goes over the time of two messages, and now and then back. Gives what went wrong.
+priv fn killed(b: std.sync.Mutex<fake.Box>, url: str, out: str, seed: u64) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let a: i64 = 0
+    let times: Vec<i64> = [NOW + 30 + n * 50 for n in 0..2i64]
+    {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        a = account_for(mut s, b, url, out)?
+        for n in 0..2 { let _ = post_later(mut s, a, n, times[n])? }
+    }
+    fake.go_wrong(b, if out.len() == 0 { 25 } else { 0 })
+    let (wall, latest): (i64, i64) = (NOW, NOW)
+    for i in 0..20u64 {
+        // The clock goes on, and one time in eight somebody sets it back by up to two minutes.
+        wall += if r.below(8) == 0 { 0 - r.below(120).to_i64() } else { r.below(16).to_i64() }
+        latest = std.num.max(latest, wall)
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let _ = run_at(mut s, a, url, out, wall, r.below(9), r.below(2) == 0)?
+        let there: Vec<str> = subjects(b)
+        for n in 0..2 {
+            let count: u64 = count_of(there, "mail $n")
+            if count > 1 { return "kill $i: mail $n came $count times" }
+            if count > 0 && times[n] > latest { return "kill $i: mail $n came ${times[n] - latest} seconds too early" }
+        }
+    }
+    fake.go_wrong(b, 0)
+    let s: store.Store = store.Store.open("/mail.db")?
+    defer s.close()
+    // Everything has its time behind it now.
+    let idle: bool = run_at(mut s, a, url, out, NOW + 2_000, 400)?
+    if !idle { return "it does not come to rest" }
+    if out.len() > 0 { return check_sent(mut s, b, 2)? }
+    if subjects(b) != ["mail 0", "mail 1"] { return "came: ${std.text.join(subjects(b), ", ")}" }
+    if s.drafts()?.len() + s.notices(9)?.len() + s.posts_count(a)?.to_u64() > 0 { return "something is left" }
+    ""
+}
+
+test "later: 20 kills in every case around the time that messages leave, and none is sent twice or too early" (seed: u64) {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_box(seed, { b, url =>
+            try {
+                is_right(killed(b, url, "", seed)?)
+            }
+        })
+    } }
+}
+
+test "later: the same 20 kills over SMTP, where the owner hears of what nobody can know" (seed: u64) {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_both(seed, { b, url, out =>
+            try {
+                is_right(killed(b, url, out, seed)?)
+            }
+        })
+    } }
+}
+
+test "later: nothing leaves before its time, the account is up to date meanwhile, and one second is enough" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert both_ways(1, { b, url, out =>
+            try {
+                let s: store.Store = store.Store.open(if out.len() > 0 { "/smtp.db" } else { "/jmap.db" })?
+                defer s.close()
+                let a: i64 = account_for(mut s, b, url, out)?
+                let at: i64 = NOW + 40_000
+                let _ = post_later(mut s, a, 1, at)?
+                // An account that only has this is done, and says so.
+                let rests: bool = run_at(mut s, a, url, out, NOW, 60)? && s.servers()?[0].synced == NOW
+                s.wake_posts(a, NOW, NOW + 15)?
+                let back: bool = run_at(mut s, a, url, out, NOW - 864_000, 60)? && run_at(mut s, a, url, out, at - 1, 60)?
+                let none: bool = fake.sent(b).len() == 0 && fake.items(b).len() == 0
+                let done: bool = run_at(mut s, a, url, out, at, 90)?
+                rests && back && none && done && subjects(b) == ["mail 1"] && s.drafts()?.len() == 0 && s.notices(9)?.len() == 0
+            }
+        })
+    } }
+}
+
+test "later: a wait ends when a message leaves, and never lasts longer than an hour" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_box(1, { b, url =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = ready(mut s, b, url)?
+                let _ = post_later(mut s, a, 1, NOW + 20)?
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, QUICK)
+                let (now, left): (u64, u64) = (1, 0)
+                for _ in 0..60 {
+                    let job: Job = p.next(mut s, now, NOW)?
+                    if p.is_idle() && job is .Wait { until } {
+                        left = until - now
+                        break
+                    }
+                    let (done, told): (Done, Told) = l.perform(job)
+                    let _ = p.apply(mut s, done, told, now, NOW)?
+                }
+                left == 20_000_000_000 && seconds_to(NOW + 9_999, NOW) == 3_600_000_000_000 && seconds_to(NOW - 5, NOW) == 0
+            }
+        })
+    } }
+}
+
+test "later: a program that was closed sends within twelve hours, and after that it is a draft with a notice" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert both_ways(1, { b, url, out =>
+            try {
+                let way: str = if out.len() > 0 { "smtp" } else { "jmap" }
+                let (a, at): (i64, i64) = (0, NOW + 3_600)
+                {
+                    let s: store.Store = store.Store.open("/$way.db")?
+                    defer s.close()
+                    a = account_for(mut s, b, url, out)?
+                    let _ = post_later(mut s, a, 1, at)?
+                    let _ = post_later(mut s, a, 2, at + 1)?
+                }
+                let s: store.Store = store.Store.open("/$way.db")?
+                defer s.close()
+                let done: bool = run_at(mut s, a, url, out, at + store.MOST_LATE, 90)?
+                let all: Vec<store.Notice> = s.notices(9)?
+                done && subjects(b) == ["mail 2"] && [d.subject.clone() for d in s.drafts()?] == ["mail 1"] && all.len() == 1 && all[0].action == store.SEND_LATE && s.posts_count(a)? == 0
+                    // The owner looks at it, and sends it after all.
+                    && { let d: store.Draft = s.drafts()?[0]; let _ = s.send_draft(d.id, d.version, store.Letter { key: "again@example.test", sender: "alice@example.test", to: ["bo@example.test"], raw: std.bytes.of_str("From: alice@example.test\r\nSubject: mail 1\r\nMessage-ID: <again@example.test>\r\n\r\nx\r\n") }, "owner", "send-draft", at + store.MOST_LATE, at + store.MOST_LATE)?; run_at(mut s, a, url, out, at + store.MOST_LATE, 90)? } && subjects(b) == ["mail 1", "mail 2"]
+            }
+        })
+    } }
+}
+
+test "later: a server that is away when the time comes gets it when it is back, and not twelve hours later" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        for (back_after, comes) in [(7_200i64, true), (50_000, false)] {
+            let path: str = "/$back_after.db"
+            assert with_box(1, { b, url =>
+                try {
+                    let s: store.Store = store.Store.open(path)?
+                    defer s.close()
+                    let a: i64 = ready(mut s, b, url)?
+                    let at: i64 = NOW + 60
+                    let l: store.Leaving = post_later(mut s, a, 1, at)?
+                    fake.spoil(b, "later")
+                    for n in 0..5i64 { let _ = run_at(mut s, a, url, "", at + n * 600, 30)? }
+                    let tried: bool = s.posts_count(a)? == 1 && fake.sent(b).len() == 0 && s.scheduled([a])?.len() == 1
+                    fake.spoil(b, "")
+                    let done: bool = run_at(mut s, a, url, "", at + back_after, 90)?
+                    let undone: Result<Vec<i64>, store.Error> = try s.undo(l.undo)
+                    tried && done && undone is .Err(_) && fake.sent(b).len() == (if comes { 1 } else { 0 }) && s.drafts()?.len() == (if comes { 0 } else { 1 }) && s.notices(9)?.len() == (if comes { 0 } else { 1 })
+                        // Nothing of it is left on the server that could be sent from there.
+                        && fake.items(b).len() == (if comes { 1 } else { 0 })
+                }
+            })
+        }
+    } }
+}
+
+test "later: it is taken back at any moment until the end of it is said, and then it never leaves" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        for step in 0..14u64 {
+            for smtp in [false, true] {
+                let path: str = "/$step$smtp.db"
+                let work: str = if smtp { "smtp" } else { "jmap" }
+                let ok: bool = if smtp { with_both(1, { b, url, out => try { taken_back(path, b, url, out, step)? } }) } else { with_box(1, { b, url => try { taken_back(path, b, url, "", step)? } }) }
+                assert ok && work.len() == 4
+            }
+        }
+    } }
+}
+
+/// The owner takes a message back after so many steps of a program that began when its time came. Either it was, or it was sent.
+priv fn taken_back(path: str, b: std.sync.Mutex<fake.Box>, url: str, out: str, step: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    let a: i64 = account_for(mut s, b, url, out)?
+    let at: i64 = NOW + 60
+    let l: store.Leaving = post_later(mut s, a, 1, at)?
+    let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+    let .Some(k) = move made else { return false }
+    defer k.close()
+    if out.len() > 0 { k.send_through(Outlet { url: out.clone(), user: "alice", password: "battery staple" }) }
+    let p: Progress = Progress.new(a, QUICK)
+    let back: Option<bool> = .None
+    for i in 0..90u64 {
+        if i == step {
+            let r: Result<Vec<i64>, store.Error> = try s.undo(l.undo)
+            back = .Some(r is .Ok(_))
+        }
+        let job: Job = p.next(mut s, std.sys.Clock.now(), at)?
+        if p.is_idle() {
+            if i > step { break }
+            continue
+        }
+        let (done, told): (Done, Told) = k.perform(job)
+        let _ = p.apply(mut s, done, told, std.sys.Clock.now(), at)?
+    }
+    let drafts: u64 = s.drafts()?.len()
+    s.posts_count(a)? == 0 && back == .Some(fake.sent(b).len() == 0) && drafts == (if back == .Some(true) { 1 } else { 0 }) && s.notices(9)?.len() == 0
+}

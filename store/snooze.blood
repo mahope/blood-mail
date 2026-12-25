@@ -1,0 +1,258 @@
+namespace store
+
+// Threads that the owner wants to see later. They are only kept out of the lists of the inbox here: the messages stay in the folders they
+// are in, and no server is told, so it works for an account that is read-only too. When the time has come, or somebody writes, the
+// thread is back at the top and says why. See docs/adr/0018-later.md.
+
+/// Why a thread is not where its date says.
+@derive(Copy, Eq, Show)
+pub enum Slept {
+    /// It is put away.
+    Asleep
+    /// The time has come.
+    Time
+    /// Somebody has written in it.
+    Mail
+}
+
+pub fn Slept.name(w: Slept) -> str { match w { .Asleep => "asleep", .Time => "time", .Mail => "mail" } }
+
+pub fn Slept.from_name(name: str) -> Option<Slept> {
+    for w in [Slept.Asleep, .Time, .Mail] { if w.name() == name { return .Some(w) } }
+    .None
+}
+
+/// `until` is the time that was chosen. `place` is where the thread is in a list, among the numbers of messages.
+@derive(Copy, Eq)
+pub struct Snoozed { pub until: i64, pub why: Slept, pub place: i64 }
+
+/// The server's clock and ours can differ this much, and what came just before a thread was put away has not been seen here.
+priv const JUST_BEFORE: i64 = 600
+/// What has been back for so long, and is not in the inbox any more, is forgotten.
+priv const BACK_FOR: i64 = 2_592_000
+/// As far as [[core.when]] goes.
+priv const LONGEST_SNOOZE: i64 = 1830 * 86_400
+
+/// Puts threads away until a time, all or none of them. Gives the number to undo it with, or `.None` when nothing was different.
+pub fn Store.snooze(mut s: Store, threads: Vec<i64>, until: i64, actor: str, action: str, now: i64, agent: Option<i64> = .None) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    if until <= now { fail .Invalid { why: "that time has gone" } }
+    if until > now + LONGEST_SNOOZE { fail .Invalid { why: "that is more than five years away" } }
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try {
+        let undo: Option<i64> = .None
+        for t in each_once(threads) {
+            let account: i64 = account_of_thread(mut s, t)?
+            if !is_in_inbox(mut s, t)? { fail .Invalid { why: "only a thread in the inbox can be snoozed" } }
+            let was: str = snooze_text(mut s, t)?
+            // Asking for the same again is not a change.
+            if was.starts_with("$until;asleep;") { continue }
+            undo = .Some(note_snooze(mut s, undo, t, account, was, actor, action, now)?)
+            let _ = run(mut s, "DELETE FROM snoozes WHERE thread = ?", [num(t)])?
+            let _ = run(mut s, "INSERT INTO snoozes(thread, account, until, why, place, at) VALUES(?, ?, ?, 'asleep', 0, ?)", [num(t), num(account), num(until), num(now)])?
+            became(mut s, undo ?? 0, t)?
+        }
+        if undo is .Some(_) && agent is .Some(a) { count_changes(mut s, a, now)? }
+        undo
+    }
+    finish(mut s, r)?
+}
+
+/// Puts threads back where they were before they were put away, also those that have come back by themselves and say so.
+pub fn Store.unsnooze(mut s: Store, threads: Vec<i64>, actor: str, action: str, now: i64, agent: Option<i64> = .None) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try {
+        let undo: Option<i64> = .None
+        for t in each_once(threads) {
+            let account: i64 = account_of_thread(mut s, t)?
+            let was: str = snooze_text(mut s, t)?
+            if was.len() == 0 { continue }
+            undo = .Some(note_snooze(mut s, undo, t, account, was, actor, action, now)?)
+            let _ = run(mut s, "DELETE FROM snoozes WHERE thread = ?", [num(t)])?
+        }
+        if undo is .Some(_) && agent is .Some(a) { count_changes(mut s, a, now)? }
+        undo
+    }
+    finish(mut s, r)?
+}
+
+priv fn account_of_thread(mut s: Store, thread: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT account FROM messages WHERE thread = ? LIMIT 1", [num(thread)])?.get_cloned(0) ?? fail .NotFound { what: "thread $thread" }
+}
+
+priv fn is_in_inbox(mut s: Store, thread: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT m.id FROM messages m JOIN placed p ON p.message = m.id JOIN folders f ON f.id = p.folder WHERE m.thread = ? AND f.role = 'inbox' LIMIT 1", [num(thread)])?.len() > 0
+}
+
+/// How a thread is put away, or nothing. The parts are those of the table, in its order.
+priv fn snooze_text(mut s: Store, thread: i64) -> str needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT until, why, place, at FROM snoozes WHERE thread = ?", [num(thread)])?
+    if r.len() == 0 { "" } else { "${int(r, 0, 0)};${text(r, 0, 1)};${int(r, 0, 2)};${int(r, 0, 3)}" }
+}
+
+/// Keeps how it was, as a part of the change `undo`. The first thread makes the number.
+priv fn note_snooze(mut s: Store, undo: Option<i64>, thread: i64, account: i64, was: str, actor: str, action: str, now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let number: i64 = undo ?? 0
+    if number == 0 {
+        let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
+        number = s.db.last_insert_rowid()
+    }
+    let _ = run(mut s, "INSERT INTO snooze_undos(undo, thread, account, before, after) VALUES(?, ?, ?, ?, '')", [num(number), num(thread), num(account), txt(was)])?
+    number
+}
+
+priv fn became(mut s: Store, undo: i64, thread: i64) needs { std.sys.Fs } fails { Error } {
+    let now: str = snooze_text(mut s, thread)?
+    let _ = each(mut s, "UPDATE snooze_undos SET after = '$now' WHERE id = ?", "SELECT id FROM snooze_undos WHERE undo = ? AND thread = ?", [num(undo), num(thread)])?
+}
+
+/// The accounts of the threads that a change was about, and not their messages.
+priv fn snooze_accounts(mut s: Store, undo: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT account FROM snooze_undos WHERE undo = ? UNION SELECT account FROM letter_undos WHERE undo = ?", [num(undo), num(undo)])? }
+
+/// How many threads a change has put away or back, or has said about that they need no answer.
+priv fn snooze_count(mut s: Store, undo: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT count(*) FROM snooze_undos WHERE undo = ?", [num(undo)])?[0] + ints(mut s, "SELECT DISTINCT thread FROM letter_undos WHERE undo = ?", [num(undo)])?.len().to_i64()
+}
+
+/// Puts threads back as they were before a change, unless they were put away again since. That one has come back meanwhile is not a
+/// change of somebody's. With `partly`, those that cannot be put back are in `missed`; gives an error when that is all of them.
+priv fn undo_snooze(mut s: Store, undo: i64, partly: bool, mut missed: Vec<Missed>) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT thread, account, before, after FROM snooze_undos WHERE undo = ?", [num(undo)])?
+    let back: u64 = 0
+    for i in 0..r.len() {
+        let thread: i64 = int(r, i, 0)
+        let is_now: str = snooze_text(mut s, thread)?
+        let newest: Vec<i64> = ints(mut s, "SELECT id FROM messages WHERE thread = ? ORDER BY id DESC LIMIT 1", [num(thread)])?
+        // A thread can be gone, and then there is nothing to put away.
+        if newest.len() == 0 { continue }
+        if is_now.len() > 0 && chosen_in(is_now) != chosen_in(text(r, i, 3)) {
+            if !partly { fail .Changed }
+            missed.push(Missed { message: newest[0], why: "it was changed again later" })
+            continue
+        }
+        back += 1
+        let _ = run(mut s, "DELETE FROM snoozes WHERE thread = ?", [num(thread)])?
+        let was: Vec<str> = text(r, i, 2).split(";")
+        if was.len() != 4 { continue }
+        let _ = run(mut s, "INSERT INTO snoozes(thread, account, until, why, place, at) VALUES(?, ?, ?, ?, ?, ?)", [num(thread), num(int(r, i, 1)), num(number_in(was[0])), txt(was[1]), num(number_in(was[2])), num(number_in(was[3]))])?
+    }
+    if back == 0 && missed.len() > 0 { .Some(.Changed) } else { .None }
+}
+
+/// The time that was chosen, and when. The rest changes by itself.
+priv fn chosen_in(t: str) -> str {
+    let p: Vec<str> = t.split(";")
+    if p.len() == 4 { "${p[0]};${p[3]}" } else { "" }
+}
+
+priv fn number_in(t: str) -> i64 {
+    let n: Option<i64> = try std.text.parse_i64(t)
+    n ?? 0
+}
+
+/// Brings back the threads whose time has come. What is back is written down, so that it stays when the clock is set back. Gives whether
+/// anything was different.
+pub fn Store.wake(mut s: Store, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let due: Vec<i64> = ints(mut s, "SELECT thread FROM snoozes WHERE why = 'asleep' AND until <= ? ORDER BY until DESC", [num(now)])?
+    for t in ints(mut s, "SELECT thread FROM snoozes WHERE why <> 'asleep' AND place < ?", [num((now - BACK_FOR) * SLOT)])? { if !is_in_inbox(mut s, t)? { due.push(t) } }
+    if due.len() == 0 { return false }
+    begin(mut s)?
+    let r: Result<bool, Error> = try {
+        let any: bool = false
+        for t in due {
+            // Somebody took it out of the inbox meanwhile, here or in another program. It does not come back from there.
+            if !is_in_inbox(mut s, t)? { let _ = run(mut s, "DELETE FROM snoozes WHERE thread = ?", [num(t)])? } else {
+                come_back(mut s, t, .Time, now)?
+                any = true
+            }
+        }
+        any
+    }
+    finish(mut s, r)?
+}
+
+/// How many unread messages of this folder are in threads that are put away.
+pub fn Store.unread_asleep(mut s: Store, folder: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let out: i64 = 0
+    for t in ints(mut s, "SELECT thread FROM snoozes WHERE why = 'asleep'", [])? {
+        out += ints(mut s, "SELECT count(*) FROM messages m JOIN placed p ON p.message = m.id WHERE m.thread = ? AND m.seen = 0 AND p.folder = ?", [num(t), num(folder)])?[0]
+    }
+    out
+}
+
+/// When the next thread comes back, if one is put away.
+pub fn Store.next_wake(mut s: Store) -> Option<i64> needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT until FROM snoozes WHERE why = 'asleep' ORDER BY until LIMIT 1", [])?.get_cloned(0) }
+
+/// Its place is above everything that has come until now. No two threads have the same place, and it is not the number of a message: a
+/// second would need half a million of them.
+priv fn come_back(mut s: Store, thread: i64, why: Slept, now: i64) needs { std.sys.Fs } fails { Error } {
+    let place: i64 = (now + 1) * SLOT - 1
+    for p in ints(mut s, "SELECT place FROM snoozes WHERE place > ? AND place <= ? ORDER BY place LIMIT 1", [num(place - SLOT / 2), num(place)])? { place = p - 1 }
+    let _ = run(mut s, "UPDATE snoozes SET why = ?, place = ? WHERE thread = ?", [txt(why.name()), num(place), num(thread)])?
+}
+
+/// A message has just been added to a thread, and came to its server at `at`. When somebody else wrote it, the thread is back. It can have
+/// been fetched hours after that.
+priv fn woken_by(mut s: Store, thread: i64, account: i64, id: i64, from: str, at: i64, seen: bool) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT why, at FROM snoozes WHERE thread = ?", [num(thread)])?
+    let before: bsqlite.RowSet = rows(mut s, "SELECT z.id, u.at FROM snooze_undos z JOIN undos u ON u.id = z.undo WHERE z.thread = ? AND z.before <> ''", [num(thread)])?
+    if (r.len() == 0 && before.len() == 0) || is_own(mut s, account, from)? { return }
+    let inbox: bool = ints(mut s, "SELECT f.id FROM placed p JOIN folders f ON f.id = p.folder WHERE p.message = ? AND f.role = 'inbox'", [num(id)])?.len() > 0
+    if !inbox { return }
+    let unseen: bool = !seen && is_last(mut s, thread, account, id)?
+    // To undo an earlier change would put this one away unseen. After that the thread is in the inbox like any other.
+    for i in 0..before.len() { if unseen || at >= int(before, i, 1) - JUST_BEFORE { let _ = run(mut s, "UPDATE snooze_undos SET before = '' WHERE id = ?", [num(int(before, i, 0))])? } }
+    if r.len() == 0 || (!unseen && at < int(r, 0, 1) - JUST_BEFORE) { return }
+    if text(r, 0, 0) == Slept.Asleep.name() { come_back(mut s, thread, .Mail, at)? } else { let _ = run(mut s, "DELETE FROM snoozes WHERE thread = ?", [num(thread)])? }
+}
+
+/// Whether nothing newer from somebody else is in the inbox in this thread. Old mail that is fetched for the first time is not news. The newest is,
+/// also when it lay at the server while this computer had no connection.
+priv fn is_last(mut s: Store, thread: i64, account: i64, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT DISTINCT m.address FROM messages m JOIN placed p ON p.message = m.id JOIN folders f ON f.id = p.folder WHERE m.thread = ? AND m.id > ? AND f.role = 'inbox'", [num(thread), num(id)])?
+    for i in 0..r.len() { if !is_own(mut s, account, text(r, i, 0))? { return false } }
+    true
+}
+
+/// Whether the owner sends from this address of an account.
+priv fn is_own(mut s: Store, account: i64, address: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if core.same_person(address, own_address(mut s, account)?) { return true }
+    for a in s.senders(account)? { if core.same_person(address, a) { return true } }
+    false
+}
+
+/// Several threads have turned out to be one. It is put away only when all of them were: what somebody has not put away is never hidden.
+priv fn join_snoozes(mut s: Store, all: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    let list: str = std.text.join(["$t" for t in all], ", ")
+    let asleep: Vec<i64> = ints(mut s, "SELECT thread FROM snoozes WHERE why = 'asleep' AND thread IN ($list) ORDER BY until", [])?
+    let keeps: Option<i64> = if asleep.len() == all.len() { .Some(asleep[0]) } else { .None }
+    for t in all {
+        if keeps != .Some(t) { let _ = run(mut s, "DELETE FROM snoozes WHERE thread = ?", [num(t)])? }
+        let _ = each(mut s, "UPDATE snooze_undos SET thread = ${all[0]} WHERE id = ?", "SELECT id FROM snooze_undos WHERE thread = ?", [num(t)])?
+    }
+    if keeps is .Some(t) { let _ = run(mut s, "UPDATE snoozes SET thread = ? WHERE thread = ?", [num(all[0]), num(t)])? }
+}
+
+/// How each thread is put away.
+priv fn snoozes(mut s: Store) -> Map<i64, Snoozed> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT thread, until, why, place FROM snoozes", [])?
+    let out: Map<i64, Snoozed> = Map.new()
+    for i in 0..r.len() { let _ = out.insert(int(r, i, 0), Snoozed { until: int(r, i, 1), why: Slept.from_name(text(r, i, 2)) ?? .Time, place: int(r, i, 3) }) }
+    out
+}
+
+/// The threads that are put away in these accounts, the one that comes back first at the top.
+pub fn Store.snoozed(mut s: Store, accounts: Vec<i64>, limit: u64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<i64> = scope_folders(mut s, .Inboxes { accounts: accounts.clone() })?
+    let r: bsqlite.RowSet = rows(mut s, "SELECT thread, account, until FROM snoozes WHERE why = 'asleep' ORDER BY until, thread", [])?
+    let out: Vec<ThreadRow> = []
+    for i in 0..r.len() {
+        if out.len() == limit { break }
+        if !accounts.contains(int(r, i, 1)) { continue }
+        if thread_row(mut s, int(r, i, 0), folders, .None)? is .Some(row) {
+            let t: ThreadRow = row.clone()
+            t.snoozed = .Some(Snoozed { until: int(r, i, 2), why: .Asleep, place: 0 })
+            out.push(t)
+        }
+    }
+    out
+}
