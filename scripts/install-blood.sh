@@ -29,7 +29,12 @@ if [ ! -x "$BIN/blood" ]; then
     exit 1
   fi
   mkdir "$TMP/out"
-  if [ "$KIND" = zip ]; then unzip -q "$TMP/$FILE" -d "$TMP/out"; else tar -xzf "$TMP/$FILE" -C "$TMP/out"; fi
+  if [ "$KIND" = tar.gz ]; then tar -xzf "$TMP/$FILE" -C "$TMP/out"
+  elif command -v unzip >/dev/null; then unzip -q "$TMP/$FILE" -d "$TMP/out"
+  else
+    # The tar of Windows itself reads a zip, and the one of Git Bash does not.
+    "$(cygpath -S)/tar.exe" -xf "$(cygpath -w "$TMP/$FILE")" -C "$(cygpath -w "$TMP/out")"
+  fi
   rm -rf "$DEST"
   mv "$TMP/out" "$DEST"
 fi
