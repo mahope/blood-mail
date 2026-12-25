@@ -558,6 +558,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [docs/research](docs/research) | Protocols, provider sign-in, safe HTML mail and prompt injection, with sources |
 | [spikes/tls](spikes/tls) | Does Blood's own TLS reject bad certificates and talk to real mail servers? |
 | [spikes/inbox](spikes/inbox) | A 10,000-message inbox in five visual directions, with speed measurements |
+| [spikes/window](spikes/window) | How should the window be put together, so that what waits for an answer is found and answered fastest? |
 | [spikes/html](spikes/html) | Can Windows' web view show hostile HTML mail without scripts or network traffic? |
 | [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
 
