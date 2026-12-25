@@ -322,6 +322,8 @@ open source, so there is none here, and you make your own. It costs nothing, and
    *Audience*, give your address again, and agree to the terms.
 3. Go to **Audience** and choose **Publish app**, so that it says **In production**. Do not leave it in *Testing*: there Google ends each
    sign-in after **seven days**, and you have to sign in again every week. You do not have to send it for verification.
+   If the button is grey, Google first wants two addresses on the **Branding** page: this repository as the home page and its
+   [PRIVACY.md](PRIVACY.md) as the privacy policy, with `github.com` as an authorised domain.
 4. Go to **Clients**, choose **Create client**, and **Desktop app** as the type. Copy the client id and the client secret before
    you close the window, because the secret is only shown then.
 5. Give both to the program, and sign in:

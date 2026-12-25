@@ -32,11 +32,9 @@ else
         rm "$STAGE/$NAME-app"
     fi
 fi
-FILES=("$NAME$END" LICENSE.txt)
 if [ -f "$STAGE/$NAME-app$END" ]; then
     mkdir "$STAGE/fonts"
     cp app/fonts/*.ttf app/fonts/OFL.txt "$STAGE/fonts/"
-    FILES=("$NAME$END" "$NAME-app$END" LICENSE.txt fonts/*)
 fi
 cp LICENSE "$STAGE/LICENSE.txt"
 [ "$("$STAGE/$NAME$END" --version)" = "$VERSION" ] || { echo "build-release: the program does not say $VERSION" >&2; exit 1; }
@@ -47,6 +45,8 @@ done
 
 # The files are in one order and have no owner or time, so the same files give the same archive.
 cd "$STAGE"
+FILES=("$NAME$END" LICENSE.txt)
+if [ -f "$NAME-app$END" ]; then FILES=("$NAME$END" "$NAME-app$END" LICENSE.txt fonts/*); fi
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' --mtime='2026-01-01 00:00Z' -cf - "${FILES[@]}" |
     gzip -9n > "$OUT/$NAME-$VERSION-$SYSTEM.tar.gz"
 ls -l "$OUT"
