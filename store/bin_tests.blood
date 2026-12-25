@@ -1,0 +1,109 @@
+namespace store
+
+/// An account where a message is in one folder, with one message in each of these.
+priv fn with_bin(mut s: Store, name: str, at: Vec<str>, read_only: bool = false) -> (i64, Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_server(name, "alice@example.test", Login { url: "http://127.0.0.1/", user: "alice" }, read_only)?
+    let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("A", "Archive", "archive"), remote_folder("T", "Papirkurv", "trash"), remote_folder("W", "Work", "")])?
+    s.start_again(a, "s1")?
+    let _ = s.listed(a, ["m$i" for i in 0..at.len()], NOW)?
+    for i in 0..at.len() { s.receive(a, [.Mail { seen: in_all("m$i", [at[i].clone()]), raw: mail("m$i", "", "body") }], NOW)? }
+    let _ = s.listed(a, [], NOW)?
+    s.news(a, nothing_new("s2"), NOW)?
+    let ids: Vec<i64> = []
+    for i in 0..at.len() { ids.push(held_id(mut s, a, "m$i")?) }
+    (a, ids)
+}
+
+test "bin: a message goes there and comes back to where it was" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, ids) = with_bin(mut s, "work", ["I", "W", "T", "I"])?
+        assert s.messages(.Bins { accounts: [a] }, .None, 9)?.len() == 1
+        assert s.change(ids[0..3].to_vec(), .Bin, "owner", "move-to-bin", NOW)? is .Some(_)
+        for i in 0..3 { assert where_is(mut s, ids[i])? == "Papirkurv" }
+        // The server is told to move them, and only those that were not there.
+        assert [w.message for w in s.waiting(9)?] == [ids[0], ids[1]] && s.waiting(9)?[0].folders == [folder_called(mut s, a, "Papirkurv")?]
+        assert s.messages(.Bins { accounts: [a] }, .None, 9)?.len() == 3 && s.messages(.Bins { accounts: [] }, .None, 9)?.len() == 0
+        // The third was put there by another program, and nobody knows from where. The fourth is not there at all.
+        let .Some(undo) = s.change(ids, .PutBack, "owner", "put-back", NOW)? else { assert false; return }
+        assert [where_is(mut s, id)? for id in ids] == ["Inbox", "Work", "Inbox", "Inbox"]
+        let _ = s.undo(undo)?
+        assert [where_is(mut s, id)? for id in ids] == ["Papirkurv", "Papirkurv", "Papirkurv", "Inbox"]
+        assert s.check()? == []
+    }
+}
+
+test "bin: what is put back goes to where it was before the bin, also after other changes, and to the inbox when that is gone" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, ids) = with_bin(mut s, "work", ["W", "W", "W"])?
+        let _ = s.change([ids[0], ids[1]], .Bin, "owner", "move-to-bin", NOW)?
+        // Something else is done to it there.
+        let _ = s.change([ids[0]], .Flagged { on: true }, "owner", "flag", NOW)?
+        assert s.change([ids[0]], .PutBack, "owner", "put-back", NOW)? is .Some(_) && where_is(mut s, ids[0])? == "Work"
+        // A move there that was undone says nothing about the next, which another program made.
+        let _ = s.change([ids[0]], .Bin, "owner", "move-to-bin", NOW)?
+        let _ = s.undo(s.undoable(.None, "owner")?.id)?
+        let bin: i64 = folder_called(mut s, a, "Papirkurv")?
+        script(mut s, "UPDATE placed SET folder = $bin WHERE message = ${ids[0]}")?
+        let _ = s.change([ids[0]], .PutBack, "owner", "put-back", NOW)?
+        assert where_is(mut s, ids[0])? == "Inbox"
+        // One that is not in the bin is not moved anywhere.
+        assert s.change([ids[2]], .PutBack, "owner", "put-back", NOW)? is .None && where_is(mut s, ids[2])? == "Work"
+        // An empty folder that the server does not have any more is dropped here too.
+        let _ = s.change([ids[0], ids[2]], .Archive, "owner", "archive", NOW)?
+        script(mut s, "DELETE FROM folders WHERE account = $a AND name = 'Work'")?
+        assert s.change([ids[1]], .PutBack, "owner", "put-back", NOW)? is .Some(_)
+        assert where_is(mut s, ids[1])? == "Inbox"
+    }
+}
+
+test "bin: with labels it is only there, and gets them again when it comes out" {
+    for (at, was) in [("I A W", "Alle Inbox Work"), ("A", "Alle"), ("A I S", "Alle Inbox Sendt")] {
+        provide { std.sys.MemFs } {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            let (_, id) = with_labels(mut s, [f.clone() for f in at.split(" ")])?
+            assert s.change([id], .Bin, "owner", "move-to-bin", NOW)? is .Some(_) && where_is(mut s, id)? == "Papirkurv"
+            assert s.change([id], .PutBack, "owner", "put-back", NOW)? is .Some(_) && where_is(mut s, id)? == was
+        }
+    }
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (_, id) = with_labels(mut s, ["T"])?
+        assert s.change([id], .PutBack, "owner", "put-back", NOW)? is .Some(_) && where_is(mut s, id)? == "Alle Inbox"
+    }
+}
+
+test "bin: an account that has none, or is read-only, says so and changes nothing" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = s.folders(.Some(a))?[0].id
+        let .Fresh { id } = s.add(inbox, [mail("x", "", "body")], false, NOW)?[0] else { assert false; return }
+        let none: Result<Option<i64>, Error> = try s.change([id], .Bin, "owner", "move-to-bin", NOW)
+        assert none is .Err(.Invalid { why }) && why == "this account has no bin" && s.folders_of(id)? == [inbox] && !s.message(id)?.seen
+        let (_, ids) = with_bin(mut s, "far", ["I", "T"], true)?
+        for (n, what) in [(0u64, Change.Bin), (1, .PutBack)] {
+            let r: Result<Option<i64>, Error> = try s.change([ids[n]], what, "owner", "x", NOW)
+            assert r is .Err(.Invalid { why: said }) && said == "this account is read-only"
+        }
+        assert where_is(mut s, ids[0])? == "Inbox" && where_is(mut s, ids[1])? == "Papirkurv" && s.waiting(9)?.len() == 0
+    }
+}
+
+test "bin: the same message in another account stays where it is" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (_, one) = with_bin(mut s, "one", ["I"])?
+        let (_, two) = with_bin(mut s, "two", ["I"])?
+        assert s.raw(one[0])? == s.raw(two[0])?
+        let _ = s.change(one, .Bin, "owner", "move-to-bin", NOW)?
+        assert where_is(mut s, one[0])? == "Papirkurv" && where_is(mut s, two[0])? == "Inbox" && s.waiting(9)?.len() == 1
+    }
+}

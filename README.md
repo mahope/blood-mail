@@ -11,7 +11,7 @@ a project of its own, and is not made by those who make Blood.
 > ourselves. There has been no independent audit. Do not connect an account you care about.
 
 The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP or IMAP server, also Gmail with its labels, groups mail
-in threads, searches it, writes it as Markdown, and can archive, move, label, mark and undo. There is a command line, a
+in threads, searches it, writes it as Markdown, and can archive, delete, move, label, mark and undo. There is a command line, a
 daemon that does the syncing, and an app that reads, searches, archives, copies, writes and sends, and syncs while it is
 open. On Linux and Windows it can use a server on another computer, over TLS. On a Mac it only takes a password for a
 server on the same computer, such as the test server. See [SPEC.md](SPEC.md) for the plan.
@@ -33,6 +33,7 @@ blood build cli --release -o build/mail
 build/mail import some-folder            # .eml files; the same message is added only once
 build/mail list
 build/mail search "from:anna invoice has:attachment after:2026-01-01"
+build/mail search boat --threads         # each thread once, with the words around what was found
 build/mail people anna                   # the addresses of those you write with
 build/mail read 1885266562394960
 build/mail markdown --thread 1885266562394960          # several numbers make one text
@@ -40,6 +41,7 @@ build/mail markdown --search "from:anna offer" --out notes # a file for each thr
 build/mail save 1885266562394960 --out papers          # the files of a message
 build/mail files boat kind:picture larger:1mb          # the files in all mail, narrowed like a search
 build/mail archive 1885266562394960
+build/mail delete 1885266562394960       # to the bin of its account. `list --bin` shows it, and `put-back` takes it out
 build/mail undo
 build/mail snooze 1885266562394960 --until "fri 9"     # away from the inbox until then. See Until later below
 build/mail reply 1885266562394960 --body "Yes, on Friday."
@@ -171,8 +173,10 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
 | `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
 | `E`, `Z` | Archive, undo |
+| `Del` or `#` | Delete: move to the bin |
 | `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
-| `Y`, `I` | See who waits for an answer, or say that the thread needs none |
+| `Y` | See who waits for an answer |
+| `I` | Say that the thread needs no answer. In the bin: put back where it was |
 | `C` | Write a new message |
 | `R`, `A`, `F` | Reply, reply to all, forward |
 | `Ctrl+Enter` | Send. `Z` takes it back for ten seconds |
@@ -189,6 +193,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `G` | All inboxes |
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
 | `B` | Take back what an agent is sending |
+| `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
 | `V` | Update now, when there is a new version |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
@@ -196,9 +201,22 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 `H` and `Ctrl+Shift+Enter` offer four times that fit the hour, and you can type another one, such as "fri 9". The line under what you type says how it was
 understood. A thread that has come back says why in its row: "Snoozed until now", or "Back with an answer". This is kept [on this computer only](#until-later).
 
-When lines are marked, a row under the list says how many, and `M`, `E`, `H`, `I` and `U` are about all of them. That is one step for
+When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
+
+After a change a line at the bottom says what was done, with a button for `Z`. It stays for ten seconds, and as long as the pointer is on it.
+Several changes right after each other are one line, and `Z` takes them back one by one. Later, "Undo" with what it undoes is near the top of `Ctrl+K`.
+
+Delete moves a thread to the bin of its account, here and on the server, and only what is in that account. Nothing is deleted forever by
+the program: the server empties its own bin when it wants to. Bin on the left shows what is there. An account that is read-only says so and changes
+nothing, and so does one whose server has no bin.
+
+A search shows each thread once, with the words around the one that was found, which is bold with a box behind it. The line above the list
+says that it is a search, for what, how many threads there are, and how to leave it.
+
+The list says what a message wants with its first words. Greetings, "view in browser", tables and other lines that a machine writes are
+passed over. A store from an earlier version gets this the first time it is opened, for the newest mail up to 1 GB. What is older keeps the start it had.
 
 While you write:
 
@@ -231,7 +249,8 @@ The address of a link is taken out of the text, and ↗ stands where it was. `L`
 each one goes to and its address, and a click on a paragraph lists those in it. A name with letters of another alphabet is written out as `xn--`, apart from
 æ, ø, å, ä, ö and ü, and when the words before a link name another place than the address, the real one is shown beside
 them. A link with a name or a password in front of the computer is opened without them. On Linux an address is
-copied and not opened, because Blood cannot open a browser there yet. The line under the pointer can be archived without opening it.
+copied and not opened, because Blood cannot open a browser there yet. The line under the pointer can be archived without opening it: the button comes
+beside the time, and nothing in the line moves.
 
 The files of a message are listed under it with name, kind and size, and pictures also show small. A click opens one, and it is
 saved in your folder for downloads first, never over another file. A program, a script, a shortcut, a web page or a document that can have
@@ -252,6 +271,10 @@ Danish), there is no subject or text, an address is nearly one that you often wr
 came to. `Ctrl+Enter` again sends it, and the same is not said twice about a draft. `mail draft` and `mail send` say the same, and `mail send` sends it
 all the same ([ADR 16](docs/adr/0016-check-before-sending.md)).
 
+When a message went to others too, "Reply to all" is there and stands first. If you answer only the one who wrote, a line says who is
+left out, and a click takes them in. A draft that an agent wrote or changed last says so, in the list and over the text, and so does one that waits for
+your yes.
+
 A new message or an answer is written where the open thread was. It is saved each time you pause, and `Esc` closes it
 without losing anything: it is under Drafts. A few letters of a name are enough: people you have written to come first,
 then those who have written to you. `Enter` or `Tab` takes the one that is marked, and the arrows mark another. A whole
@@ -268,6 +291,10 @@ It has been tried on Windows 11. On Linux its tests have run, and its pictures h
 system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
 
 In a small window, what is beside an open message gives way: first the places, then the list. `Esc` brings them back.
+
+Each line, button and field has a name for a screen reader that says what it is, such as "Unread, Ida Vinther, The boat hall
+drawings, 3 messages, 1 file, 08:21, Studio", and what happens is announced. The tests read those names. Nobody has listened to them with a
+screen reader yet. `ui` has no screen reader on Linux, and the text you write is one part to it, so the place of the cursor in it is not told.
 
 ## Agents
 
@@ -310,6 +337,9 @@ build/mail agent pause all               # at once, also what is about to be sen
 build/mail agent changes helper --since 2h
 build/mail agent undo helper --since 2h  # everything it did that nobody has changed since
 ```
+
+In the app, `Ctrl+Shift+H` or "Stop all agents" in `Ctrl+K` stops them at once and says which were stopped and what was held back. Where
+the name of an agent is seen, there is a button that stops that one. "Let it go on" is in the same places.
 
 An agent that changes more than 200 messages in ten minutes is paused by itself.
 
@@ -505,6 +535,10 @@ EPYC, 7 GB of memory and Linux 6.8. Each number is typical (p50), then p95.
 | Open the store and show them | 18 and 20 ms | 8 and 12 ms | |
 | Archive a message | 4 and 5 ms | 4 and 8 ms | |
 | Find somebody to write to | 5 and 7 ms | not measured | |
+
+Measured on 2026-12-25 on the server, with 100,000 messages: the newest 8 threads that `Ctrl+K` finds, each with the words around what was found, took
+6 and 25 ms for each key press, and at worst 85. The list with the newest 200 took 18 and 78 ms, and counting the threads 31 and 64 ms. The window waits
+for none of it. Making the first words in the list again for all 100,000 took 3 seconds, once.
 
 The app shows the newest without counting, and the command line counts. Four very common words take about 280 ms on
 the laptop.

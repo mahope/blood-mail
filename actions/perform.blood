@@ -19,15 +19,17 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             let _ = s.wake(now)?
             .Threads { list: s.threads(scope, before, std.num.min(limit, MOST))? }
         }
-        .Read { message } => .Mail { mail: read(mut s, message)? },
+        .ListBin { before, limit } => .Threads { list: s.threads(.Bins { accounts: accounts.clone() }, before, std.num.min(limit, MOST))? },
+        .Read { message } => .Mail { mail: read(mut s, who, message)? },
         .ReadThread { thread, near } => {
             let ids: Vec<i64> = s.thread(thread, near)?
             let list: Vec<Mail> = []
-            for i in ids.len() - std.num.min(ids.len(), MOST_READ)..ids.len() { list.push(read(mut s, ids[i])?) }
+            for i in ids.len() - std.num.min(ids.len(), MOST_READ)..ids.len() { list.push(read(mut s, who, ids[i])?) }
             .Thread { list, total: ids.len() }
         }
         .Search { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), true)?,
         .SearchNewest { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), false)?,
+        .SearchThreads { query, before, limit, count } => by_thread(mut s, query, accounts, before, std.num.min(limit, MOST), count)?,
         .ListFiles { query, layout, before, limit, .. } => {
             let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts)?
             .Files { list: s.find_files(q, within, layout, before, std.num.min(limit, MOST))? }
@@ -77,6 +79,8 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             changed(mut s, who, "mark", if whole { with_threads(mut s, who, messages)? } else { messages.clone() }, what, partly, now)?
         }
         .Archive { messages, partly } => changed(mut s, who, "archive", messages, .Archive, partly, now)?,
+        .MoveToBin { messages, partly } => changed(mut s, who, "move-to-bin", messages, .Bin, partly, now)?,
+        .PutBack { messages, partly } => changed(mut s, who, "put-back", messages, .PutBack, partly, now)?,
         .Move { messages, folder, from } => changed(mut s, who, "move", messages, .Move { folder, from }, false, now)?,
         .Label { messages, label, on } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, false, now)?,
         .Undo { partly, .. } => {
@@ -268,12 +272,20 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .PauseAgent { agent, on } => {
             let names: Vec<str> = if agent is .Some(name) { [name.clone()] } else { [a.name.clone() for a in s.agents()?] }
             let list: Vec<store.Agent> = []
+            let held: u64 = 0
+            let busy: u64 = 0
             for name in names {
                 let id: i64 = s.agent_called(name)?.id
-                if on { s.pause_agent(id, now)? } else { s.resume_agent(id)? }
+                if on {
+                    let before: u64 = s.in_line(id)?
+                    s.pause_agent(id, now)?
+                    let after: u64 = s.in_line(id)?
+                    held += std.num.max(before, after) - after
+                    busy += after
+                } else { s.resume_agent(id)? }
                 list.push(s.agent_called(name)?)
             }
-            .Agents { list }
+            .Agents { list, held, busy }
         }
         .AllowAgent { agent, account, level, send: sends } => {
             let id: i64 = s.agent_called(agent)?.id
@@ -342,6 +354,16 @@ priv fn came_to(m: core.Message, own: str, added: Vec<str>) -> str {
     ""
 }
 
+/// Who else an answer to all goes to, when it is sent from `from`, or from the address that the message came to. The
+/// owner's other accounts, as far as `who` sees them, are nobody else.
+priv fn beside(mut s: store.Store, who: Caller, m: core.Message, account: i64, from: str) -> (str, str) needs { std.sys.Fs } fails { store.Error } {
+    let own: str = address_of(mut s, account)?
+    let came: str = if from.len() > 0 { from.clone() } else { came_to(m, own, s.senders(account)?) }
+    let a: core.Answer = m.beside(if came.len() > 0 { came } else { own })
+    let mine: str = std.text.join([x.address.clone() for x in s.accounts()? if x.address.len() > 0 && who.sees(x.id)], ", ")
+    (core.written_all(core.left_out(a.to, mine)), core.written_all(core.left_out(a.cc, mine)))
+}
+
 /// A draft can have been moved to an account that the caller sees, from one that it does not see. Then
 /// the message it is about is left out.
 priv fn shown_to(mut s: store.Store, who: Caller, draft: store.Draft) -> store.Draft needs { std.sys.Fs } fails { store.Error } {
@@ -362,9 +384,15 @@ priv fn sheet_of(mut s: store.Store, who: Caller, draft: store.Draft) -> Sheet n
             out.pictures = sign.pictures.clone()
         }
     }
-    if draft.quote && out.draft.about is .Some(about) {
+    if out.draft.about is .Some(about) && (draft.quote || draft.kind is .Reply) {
         let raw: Vec<u8> = s.raw(about)?
-        out.quoted = parsed(raw)?.quoted(raw, if draft.kind is .Forward { .Forward } else { .One })
+        let m: core.Message = parsed(raw)?
+        if draft.quote { out.quoted = m.quoted(raw, if draft.kind is .Forward { .Forward } else { .One }) }
+        if draft.kind is .Reply {
+            let (more_to, more_cc) = beside(mut s, who, m, draft.account, draft.from)?
+            out.also_to = more_to
+            out.also_cc = more_cc
+        }
     }
     // The text goes both plain and as HTML, which has marks of its own.
     out.size = 2000 + 3 * (draft.body.len() + out.signature.len() + out.quoted.len()) + out.signature_html.len()
@@ -555,7 +583,7 @@ priv fn parsed(raw: Vec<u8>) -> core.Message fails { store.Error } {
     }
 }
 
-priv fn read(mut s: store.Store, id: i64) -> Mail needs { std.sys.Fs } fails { store.Error } {
+priv fn read(mut s: store.Store, who: Caller, id: i64) -> Mail needs { std.sys.Fs } fails { store.Error } {
     let raw: Vec<u8> = s.raw(id)?
     let m: core.Message = parsed(raw)?
     let to: str = ""
@@ -564,9 +592,12 @@ priv fn read(mut s: store.Store, id: i64) -> Mail needs { std.sys.Fs } fails { s
         to.push(a.text())
     }
     let body: core.Body = m.body(raw)
+    let row: store.Row = s.message(id)?
+    let (more_to, more_cc) = beside(mut s, who, m, row.account, "")?
     Mail {
-        row: s.message(id)?,
+        row,
         to,
+        others: core.parse_addresses("$more_to, $more_cc").len(),
         text: body.text,
         shapes: body.shapes,
         files: files_of(m, raw),
@@ -593,6 +624,28 @@ priv fn search(mut s: store.Store, query: str, accounts: Vec<i64>, before: Optio
     if !count { return .Messages { list: s.search_newest(q, within, before, limit)?, total: .None } }
     let found: store.Found = s.search(q, within, before, limit)?
     .Messages { list: found.rows.clone(), total: .Some(found.total) }
+}
+
+/// How many bytes of mail are read to say why each was found. Large ones come out of it fast, and then the rest have no more than
+/// what every line has.
+priv const MOST_LOOKED_AT: i64 = 8_388_608
+
+priv fn by_thread(mut s: store.Store, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts)?
+    let list: Vec<Hit> = []
+    let left: i64 = MOST_LOOKED_AT
+    if limit > 0 {
+        for t in s.search_threads(q, within, before, limit)? {
+            let why: Option<core.Excerpt> = .None
+            if q.terms.len() > 0 && t.newest.size <= left {
+                left -= t.newest.size
+                let raw: Vec<u8> = s.raw(t.newest.id)?
+                why = parsed(raw)?.excerpt(raw, q)
+            }
+            list.push(Hit { thread: t.clone(), why, binned: s.is_binned(t.newest)? })
+        }
+    }
+    .Found { list, total: if count { .Some(s.count_threads(q, within)?) } else { .None } }
 }
 
 priv fn bring_in(mut s: store.Store, account: str, address: str, files: Vec<Vec<u8>>, seen: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
