@@ -164,7 +164,7 @@ The testable list is in [docs/research/prompt-injection.md](docs/research/prompt
 | Hidden recipients or links in a draft | The approval view shows what will actually be sent |
 
 **What we are honest about.** Blood is still pre-alpha. We have reviewed its TLS client and cryptography ourselves
-(version 0.0.19, and then what changed in them up to 0.0.21, which the program is built with). That is not an independent audit, and there has been none. Revoked
+(version 0.0.19, and then what changed in them up to 0.0.23, which the program is built with). That is not an independent audit, and there has been none. Revoked
 certificates are not detected, Certificate Transparency is not checked, and only x86-64 Linux was measured for constant time. Released builds are never made with
 `--dev`. We report holes privately to the Blood project.
 

@@ -34,7 +34,7 @@ is fixed.
 ## What is known
 
 - The review of Blood's TLS client and cryptography was our own, of version 0.0.19 and then of what changed in them up to
-  0.0.21, which the program is built with. How the compiler changed was not reviewed.
+  0.0.23, which the program is built with. How the compiler changed was not reviewed.
 - A certificate that has been revoked is not detected.
 - Certificate Transparency is not checked.
 - That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.

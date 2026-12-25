@@ -22,7 +22,7 @@ server on the same computer, such as the test server. See [SPEC.md](SPEC.md) for
 `mail-app.exe`, and the command line, `mail.exe`. Keep the `fonts` folder beside them. For Linux on x64 it has the command line, `mail`.
 The app gets later versions by itself. The command line looks when you say `mail update`. See [New versions](#new-versions).
 
-**Or build it.** Needs Linux or an Apple silicon Mac, and Clang 16 or newer. The script downloads Blood 0.0.21 and checks its
+**Or build it.** Needs Linux or an Apple silicon Mac, and Clang 16 or newer. The script downloads Blood 0.0.23 and checks its
 SHA-256. The program is called `mail` for now.
 
 ```sh
@@ -181,7 +181,7 @@ formatting of what was copied in another program yet. An address that you paste 
 The signature of the address that you send from stands under the text. Click on it to change it. With `Ctrl+K` and the word
 "signature" you find the rest: bring one in from an HTML file, write one for this address alone or a short one for answers, use none,
 take over what the server has, and change your name. One from an HTML file is shown as its words, with a frame for each picture, and you
-see both versions before it is used. A click on the sender takes your next address.
+see both versions before it is used. A click on the sender shows your addresses. Write a part of one to find it.
 
 HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
 headings itself. Colours, pictures and side-by-side layout are left out.
@@ -411,7 +411,7 @@ marked as an issuer (CA), signed by an issuer that your computer trusts.
 What you should know before you use it:
 
 - The review of Blood's TLS client and cryptography was our own, and not an independent audit. It was of version
-  0.0.19, and then of what changed in them up to 0.0.21, which the program is built with.
+  0.0.19, and then of what changed in them up to 0.0.23, which the program is built with.
 - A certificate that has been revoked is not detected.
 - Certificate Transparency is not checked.
 - That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.
