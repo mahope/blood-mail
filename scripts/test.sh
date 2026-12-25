@@ -2,7 +2,9 @@
 # Checks, lints and tests all packages, several at a time. Two `blood` commands that share a folder
 # stop each other, so each job has its own under build/db.
 # Usage: scripts/test.sh [-k TEXT] [PACKAGE...]. BLOOD_JOBS sets how many run at once (default 4).
-# BLOOD_CACHE_MB is how large the cache of one package may be when it is done (default 1500).
+# The cache of a package goes as soon as its tests have passed when it is larger than BLOOD_CACHE_MB (default 1500), or when
+# all of them together are larger than BLOOD_ALL_MB (default 6000), the largest first. The cache of a package that failed is
+# kept, and so is what other runs left, also when that alone is more. Then the last lines say so.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 filter=()
@@ -19,13 +21,42 @@ export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-300000}
 mkdir -p build/db
 rm -f build/db/*.log build/db/*.code
 
+# What others write or remove meanwhile can be gone when `du` gets there, which is no error here.
+size() { local m; m=$(du -smD "$1" 2>/dev/null | tail -n 1 | cut -f1) || true; echo "${m:-0}"; }
+
+# Takes a cache away, and leaves how large it was for scripts/mutants.sh, which then has to make it again.
+drop() {
+    size "build/db/$1" > "build/db/$1.mb"
+    rm -rf "build/db/$1" || echo "note: the cache of $1 could not be taken away"
+}
+
+# The largest cache of those that have passed in this run. One that has a job now has no code yet.
+largest() {
+    local name
+    for name in "${checks[@]}" "${packages[@]}"; do
+        if [ -d "build/db/$name" ] && [ "$(cat "build/db/$name.code" 2>/dev/null)" = 0 ]; then echo "$(size "build/db/$name") $name"; fi
+    done | sort -n | tail -n 1 | cut -d " " -f 2
+}
+
+# A cache grows with every change, and nothing takes the old parts out. A large one is made again next time.
+trim() {
+    if [ "$(size "build/db/$1")" -gt "${BLOOD_CACHE_MB:-1500}" ]; then drop "$1"; fi
+    local name
+    while [ "$(size build/db)" -gt "${BLOOD_ALL_MB:-6000}" ]; do
+        name=$(largest)
+        [ -n "$name" ] || break
+        drop "$name"
+        [ ! -d "build/db/$name" ] || break
+    done
+}
+
 job() {
     local name=$1 start=$SECONDS code=0; shift
     timeout 1200 blood --db "build/db/$name" "$@" > "build/db/$name.log" 2>&1 || code=$?
     # With a filter, a package without a matching test exits with 2, and so does one that was refused.
     if [ "$code" = 2 ] && [ ${#filter[@]} -gt 0 ] && grep -qiE 'no (matching )?tests?|picked=0' "build/db/$name.log" && ! grep -q 'refused=[1-9]' "build/db/$name.log"; then code=0; fi
     echo "$code" > "build/db/$name.code"
-    if [ "$code" = 0 ]; then echo "ok    $name ($((SECONDS - start)) s) $(grep -o 'passed=[0-9]*' "build/db/$name.log" | tail -n 1 || true)"
+    if [ "$code" = 0 ]; then trim "$name"; echo "ok    $name ($((SECONDS - start)) s) $(grep -o 'passed=[0-9]*' "build/db/$name.log" | tail -n 1 || true)"
     else echo "FAIL  $name (exit $code)"; tail -n 60 "build/db/$name.log"; fi
 }
 
@@ -38,10 +69,8 @@ for name in "${checks[@]}" "${packages[@]}"; do
     esac
 done
 wait
-# The cache of a package grows with every change, and nothing takes the old parts out. A large one is made again next time.
-for name in "${checks[@]}" "${packages[@]}"; do
-    if [ -d "build/db/$name" ] && [ "$(du -sm "build/db/$name" | cut -f1)" -gt "${BLOOD_CACHE_MB:-1500}" ]; then rm -rf "build/db/$name"; fi
-done
+left=$(size build/db)
+if [ "$left" -gt "${BLOOD_ALL_MB:-6000}" ]; then echo "note: build/db has $left MB, in what failed or what other runs left. Remove it when you have looked at it"; fi
 # A job that left no result did not run to its end.
 for name in "${checks[@]}" "${packages[@]}"; do
     [ "$(cat "build/db/$name.code" 2>/dev/null || echo missing)" = 0 ] || { echo "failed: $name"; exit 1; }
