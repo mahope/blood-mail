@@ -299,8 +299,67 @@ test "a daemon does not start when others can read its key" {
         // It says which file, and does not leave the key there.
         assert why.contains("other users can read ${port_path(path)}") && !std.sys.Fs.exists(port_path(path))?
         // The files of the store are for this user only, and it is not kept open.
-        for end in ["", ".lock", "-wal", "-shm"] { assert std.sys.Fs.stat("$path$end")?.mode & 0o777 == 0o600 }
+        for end in ["", ".lock"] { assert std.sys.Fs.stat("$path$end")?.mode & 0o777 == 0o600 }
         assert with_daemon(dir, .Loopback, 0, { mut c, _, _, _ => try { c.run(.ListAccounts)? is .Accounts(_) } })?
+    }
+}
+
+/// Tells it on a wire when somebody begins to wait.
+priv layer Telling(wire: i32): std.sys.Clock needs { std.sys.Clock, std.sys.Net } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) {
+        poke(wire)
+        std.sys.Clock.sleep(d)
+    }
+}
+
+/// Who can use each file of a store.
+priv fn modes(path: str) -> Vec<u16> needs { std.sys.Fs } {
+    let out: Vec<u16> = []
+    for end in ["", ".lock", "-wal", "-shm"] {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$path$end")
+        out.push(if st is .Some(x) { x.mode & 0o777 } else { 0 })
+    }
+    out
+}
+
+test "an open store is for this user only, also after waiting for the program that had it" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        let ours: Vec<u16> = [0o600u16, 0o600, 0o600, 0o600]
+        // The database takes two of them away when it is closed, so this is about the one that opens next.
+        let first: store.Store = open_ours(path)?
+        assert modes(path) == ours
+        let seen: Vec<u16> = []
+        let waited: bool = false
+        let (told, tells): (i32, i32) = wire(.Socket) ?? (0, 0)
+        scope {
+            let t: std.tasks.Task<Vec<u16>, std.tasks.NoError> = fork {
+                let r: Result<store.Store, actions.Refusal> = provide { std.sys.Clock = Telling(tells) } { try open_store(path, 10_000, .None) }
+                match move r {
+                    .Ok(s) => {
+                        let m: Vec<u16> = modes(path)
+                        s.close()
+                        m
+                    }
+                    .Err(_) => [],
+                }
+            }
+            waited = wait_for_some(told).len() > 0
+            first.close()
+            seen = std.tasks.Task.join_ok(move t)
+        }
+        cut(told)
+        cut(tells)
+        assert waited && seen == ours
+        let again: store.Store = open_ours(path)?
+        let last: Vec<u16> = modes(path)
+        again.close()
+        assert last == ours
     }
 }
 

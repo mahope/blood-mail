@@ -13,7 +13,7 @@ REPO="$PWD"
 
 # The source is the one package.lock names, so it is the same code the other builds use.
 blood pkg fetch >/dev/null
-CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/blood/pkgs"
+CACHE="${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}/v1/pkgs"
 # Every package of `ui` is copied: a name inside `ui.` may not be split between a copy and a release.
 # No `mapfile`: macOS has bash 3.2.
 LOCKED=()

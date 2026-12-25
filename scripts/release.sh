@@ -62,7 +62,7 @@ case "${1:-}" in
         mkdir "$work/source" "$work/files"
         git ls-files -z -- ':!spikes' | tar -c -f - --null -T - | tar -x -f - -C "$work/source"
         [ ${#practice[@]} = 1 ] || scripts/real-keys.sh "$work/source" >/dev/null
-        (cd "$work/source" && blood build release --release -o ../release >/dev/null </dev/null)
+        (cd "$work/source" && blood --db "$work/db" build release --release -o ../release >/dev/null </dev/null)
         upload=
         if [ -z "$folder" ]; then
             not_used

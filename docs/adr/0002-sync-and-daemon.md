@@ -110,8 +110,8 @@ is only one key.
 
 **A server on another computer, from Linux and Windows, over TLS** (2026-12-24). Until then `vault` refused a password for any address
 that is not on this computer. We have now reviewed the TLS client and the cryptography of Blood 0.0.19 ourselves. That was not an
-independent audit, and Blood is still pre-alpha. The program is built with 0.0.21, so we read what had changed in both. The certificate and key
-checks are the same; the trusted issuers are shared between connections, and AES-GCM keeps more of its key ready. Its answers for 1400
+independent audit, and Blood is still pre-alpha. The program is built with 0.0.23, so we read what had changed in both. The certificate and key
+checks are the same, except that a name that looks like an IPv4 address is refused now. The trusted issuers are shared between connections, and AES-GCM keeps more of its key ready. Its answers for 1400
 messages, up to 699 bytes long and with both key sizes, were the same as those of OpenSSL, and one changed bit was refused in each. How the compiler
 changed was not reviewed. The limits we know:
 
@@ -156,6 +156,8 @@ times its own length.
   show the certificate. The owner is told about both.
 - The database package does not take a mode, so the program makes the files of the store (`mail.db`, `-wal`, `-shm`, `.lock`)
   before the database opens them. A store from an earlier version on Linux keeps the mode it had. Its default folder is closed to others.
+  Since Blood 0.0.23 the package removes `-wal` and `-shm` when the store is closed. So they are made before every attempt to
+  open it, and looked at afterwards: if the package has made them itself, the store is closed and opened again.
 
 ## Numbers
 
