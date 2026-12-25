@@ -8,7 +8,8 @@
 #   reset  throws all its data away and starts again
 #   stop   removes the container and its data
 #   env    prints MAIL_TEST_URL and the name of the file with the passwords
-# Everything it makes is in build/server. BLOOD_MAIL_SERVER=NAME gives a second, separate server.
+# Everything it makes is in build/server. BLOOD_MAIL_SERVER=NAME gives a second, separate server. The name is letters,
+# digits and hyphens.
 # With BLOOD_MAIL_PORTS=1 it also listens for IMAP and SMTP on 127.0.0.1, and `env` prints those ports, the name of
 # the file with its certificate, and as MAIL_TEST_IMAP and MAIL_TEST_SEND addresses for reading and for sending without
 # encryption, which are only for this computer.
@@ -21,7 +22,12 @@ label=${BLOOD_MAIL_SERVER:-default}
 name="blood-mail-test-$(printf '%s' "$PWD/$label" | sha256sum | cut -c1-10)"
 dir=$PWD/build/server/$label
 
+# How the server is set up. Count it up when `make` does something else, so that nobody goes on with an older one.
+SETUP=2
+
 fail() { echo "server: $*" >&2; exit 1; }
+# It is part of the name of a folder that is removed.
+case $label in "" | -* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) fail "BLOOD_MAIL_SERVER can only have letters, digits and hyphens" ;; esac
 port_now() { docker port "$name" 8080/tcp 2>/dev/null | sed -n 's/^127\.0\.0\.1://p'; }
 secret() { sed -n "s/^$1=//p" "$dir/passwords"; }
 
@@ -121,7 +127,7 @@ make() {
     docker rm -f "$name" > /dev/null
     rm "$dir/setup.env"
     run
-    touch "$dir/ready"
+    echo "$SETUP" > "$dir/ready"
 }
 
 port_of() { docker port "$name" "$1/tcp" | sed -n 's/^127\.0\.0\.1://p'; }
@@ -142,6 +148,7 @@ case "${1:-}" in
     start)
         docker info > /dev/null 2>&1 || fail "Docker does not run here"
         if [ -e "$dir/ready" ] && docker volume inspect "$name" > /dev/null 2>&1; then
+            [ "$(cat "$dir/ready")" = "$SETUP" ] || fail "this server was set up by another version of this script. \`$0 reset\` throws it and its mail away and makes a new one"
             if [ -z "$(port_now || true)" ]; then docker rm -f "$name" > /dev/null 2>&1 || true; run; fi
             wait_ready
         else stop; make; fi
