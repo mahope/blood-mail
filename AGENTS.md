@@ -61,13 +61,13 @@ tests both in a few seconds, without building anything.
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
 | `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
 | `keep` | The owner's files, for the command line and the window: saves without writing over anything, marks what came from the internet on Windows, opens only what may be opened, and reads what goes in a draft | `core`, files, other programs |
-| `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program | all of the above |
+| `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program. `join.blood` tries and adds an account, for the command line and the window | all of the above |
 | `mcp` | The Model Context Protocol without a connection: lines in, what to ask the daemon, lines out. The tools for the catalog's actions | `core`, `actions` |
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
 | `program` | The name of the program and where its store is | `own`, the environment, files |
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
 | `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
-| `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
+| `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers. `join.blood` is the form for a new account | actions, the daemon, `ui`, `vault` |
 | `android` | The app for Android: what Java calls in `app`, and the Java. `app/phone.blood` and `app/pages.blood` are what is shown | `app`, Android |
 | `release` | Describes and signs a release, for `scripts/release.sh` | `update`, files |
 | `standin` | A small program in place of the real one, for `scripts/update-test.sh` | `place`, `fake` |
@@ -126,6 +126,8 @@ tests both in a few seconds, without building anything.
   known by its mark and not by what it is called. Only differences between labels are sent ([ADR 13](docs/adr/0013-labels.md)).
 - No client id of a provider is in the repository, not even as an example that works. A refresh token is in the vault and an access token only in
   memory. What a server for tokens says is never shown ([ADR 12](docs/adr/0012-provider-sign-in.md)).
+- In the window a password is only in `Secret` (`app/join.blood`), is moved from there to `Post.secrets` and to `join`, and is wiped there. It is never in a `Do`, an `Errand`,
+  an `Answer` or a call to the daemon, because those are copied. An account is tried with `NewAccount` in `daemon/join.blood` and in no other way.
 - A password is never in an argument, a message, the log or the database. Nor is the token of an agent: the database has its hash.
 - A released step in `store/schema.blood` is never edited. Add a new one.
 - Test data is invented: only `example.com`, `example.org` and `example.test`.

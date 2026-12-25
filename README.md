@@ -284,14 +284,20 @@ draft, which `Z` takes back. What an agent writes in the draft you have open sho
 both are kept, as two drafts.
 
 New mail comes in while the app is open, without moving what you are looking at. An account says how it is only when there
-is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now". Accounts
-are added on the command line, also while the app is open.
+is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now".
+
+**An account is added in the window**, with an address and a password. The form is what the app shows when it is empty, and otherwise "Add an account"
+is in `Ctrl+K`. "Only read" is on from the start. The server is guessed from the address, and the form says which server the password goes to.
+"The server is another one" shows the fields for it: IMAP, and SMTP for sending, or a JMAP address. The server is asked once each time you press the
+button, over TLS with a full check. When it does not work, the form says why and what to do, and keeps what you typed apart from the password.
+The password is drawn as dots, is not said by a screen reader and cannot be copied. The form works in a window of 360 by 640 points without a
+keyboard. Signing in with a browser is still [on the command line](#accounts-and-the-daemon).
 
 It has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
 system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
 
 **Android.** `scripts/build-android.sh --try` builds an app for phones with 64-bit ARM and Android 9 or newer. It is the same program with pages of its own, and
-keeps the mail on the phone ([decision](docs/adr/0022-android.md)). It has run in an emulator only, an account cannot be added in it yet, and it fetches mail only while it is open.
+keeps the mail on the phone ([decision](docs/adr/0022-android.md)). It has run in an emulator only, an account that signs in with a browser cannot be added in it, and it fetches mail only while it is open.
 So it is not in the releases.
 
 In a small window, what is beside an open message gives way: first the places, then the list. `Esc` brings them back.
@@ -414,7 +420,7 @@ There are two ways in. The addresses of the servers are known, so you give only 
 Advanced Protection cannot. Make it at <https://myaccount.google.com/apppasswords>, and then:
 
 ```sh
-build/mail account add home gmail you@gmail.com            # asks for the app password
+build/mail account add home gmail you@example.com            # asks for the app password
 ```
 
 **By signing in with a browser.** Google wants to know which program asks, by a *client id*. Its terms do not let one stand in
@@ -433,7 +439,7 @@ open source, so there is none here, and you make your own. It costs nothing, and
 
 ```sh
 build/mail provider set google --client-id 1234-abcd.apps.googleusercontent.com   # asks for the secret
-build/mail account add home gmail you@gmail.com --sign-in
+build/mail account add home gmail you@example.com --sign-in
 ```
 
 On Windows a browser opens. On Linux you open the address that is shown, in a browser on the same computer. If that computer is somewhere else,

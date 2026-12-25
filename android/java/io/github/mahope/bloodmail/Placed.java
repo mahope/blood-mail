@@ -21,23 +21,38 @@ final class Placed {
         for (String path : paths) {
             File f = new File(path);
             Uri at = null;
-            try {
+            // Only a file that was made for this is taken away again. One that had something in it is the owner's, also when it is spoilt now.
+            boolean ours = false;
+            try (InputStream in = new FileInputStream(f)) {
                 if (paths.length > 1) {
                     Uri folder = DocumentsContract.buildDocumentUriUsingTree(to, DocumentsContract.getTreeDocumentId(to));
                     at = DocumentsContract.createDocument(r, folder, FilesProvider.type(f.getName()), f.getName());
-                } else at = to;
+                    ours = true;
+                } else {
+                    at = to;
+                    ours = isEmpty(r, at);
+                }
                 if (at == null) throw new IOException("no place");
-                try (InputStream in = new FileInputStream(f); OutputStream out = r.openOutputStream(at, "wt")) {
+                try (OutputStream out = r.openOutputStream(at, "wt")) {
                     if (out == null) throw new IOException("no place");
                     byte[] part = new byte[64 << 10];
                     for (int n; (n = in.read(part)) > 0; ) out.write(part, 0, n);
                 }
             } catch (IOException | RuntimeException e) {
                 ok = false;
-                remove(r, at);
+                if (ours) remove(r, at);
             }
         }
         return ok;
+    }
+
+    /** True for the file that the system has just made for us. */
+    private static boolean isEmpty(ContentResolver r, Uri at) {
+        try (android.os.ParcelFileDescriptor d = r.openFileDescriptor(at, "r")) {
+            return d != null && d.getStatSize() == 0;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
     }
 
     /** Half a file is worse than none. */

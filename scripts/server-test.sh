@@ -148,7 +148,8 @@ do_five() {
     local db=$dir/five.db i n=${MESSAGES:-10000}
     fill bob "$n"
     start_daemon "$db"
-    for i in 1 2 3 4 5; do password bob | "$mail" --store "$db" account add "work$i" "$account" bob@example.test > /dev/null; done
+    # The same account is not added twice. To the server these five names are one.
+    for i in bob Bob bOb boB BOB; do password bob | "$mail" --store "$db" account add "work $i" "$account" "$i@example.test" > /dev/null; done
     timeout 300 "$mail" --store "$db" sync > "$dir/five"
     [ "$(grep -c " $n messages" "$dir/five")" = 5 ] || { cat "$dir/five"; fail "not every account has all of it"; }
     echo "with five accounts and $((5 * n)) messages the daemon used $(($(awk '/VmHWM/ { print $2 }' "/proc/$daemon/status") / 1024)) MB at most"

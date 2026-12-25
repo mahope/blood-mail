@@ -19,8 +19,20 @@ struct Post {
     told: str = ""
     /// Files that the phone is to open. A program can open them itself elsewhere.
     opens: Vec<str> = []
+    /// What goes with the errand and is never copied. See join.blood.
+    secrets: Vec<str> = []
     /// Files that the phone is to ask the owner for a place for.
     saves: Vec<str> = []
+    /// An account that is being tried. It waits here for a server, and then to be added.
+    tryout: Option<Tryout> = .None
+    /// What came of it. It has a place of its own, because other errands are done meanwhile.
+    late: Option<Answer> = .None
+    /// Rings for whoever waits for such a server. It is here for as long as it can be rung.
+    stop: Option<daemon.Bell> = .None
+    /// The owner does not want the account that is being tried. The next one begins without it.
+    unwanted: bool = false
+    /// Nobody is to be asked any more.
+    closing: bool = false
 }
 
 /// Each side has a share of its own, because on a phone the threads are not started from the same place.
@@ -55,17 +67,77 @@ fn exchange(mut s: State, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: d
         s.take(a.clone())
         any = true
     }
+    if post.with_mutex({ mut p => std.mem.replace(mut p.late, .None) }) is .Some(a) {
+        s.take_late(a)
+        any = true
+    }
     if news { s.look() }
+    if s.join.stopping {
+        // Once, also when this comes again before there is an answer.
+        post.with_mutex({ mut p =>
+            if !p.unwanted {
+                p.unwanted = true
+                if p.stop is .Some(b) { b.ring() }
+            }
+        })
+    }
     if s.next() is .Some(e) {
-        post.with_mutex({ mut p => p.errand = .Some(e.clone()) })
+        let secrets: Vec<str> = s.secrets_for(e.what)
+        post.with_mutex({ mut p =>
+            if e.what is .Join { p.unwanted = s.join.stopping }
+            p.errand = .Some(e.clone())
+            if secrets.len() > 0 { p.secrets = std.mem.replace(mut secrets, []) }
+        })
         inward.ring()
     }
     any
 }
 
 /// The other side: connects to the daemon, or runs it, and does the errands until it is time to leave.
-fn clerk(config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
-    daemon.attend(config, leave, { mut c => attend_to(mut c, here, leave, post, inward, outward) }, { why => tell(post, outward, why) })
+fn clerk(config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
+    let (go, stop): (Option<daemon.Bell>, Option<daemon.Bell>) = (daemon.Bell.new(), daemon.Bell.new())
+    post.with_mutex({ mut p => p.stop = stop })
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork { if go is .Some(g) && stop is .Some(x) { trier(config, post, inward, outward, g, x) } }
+        daemon.attend(config, leave, { mut c => attend_to(mut c, config, here, leave, post, inward, outward, if stop is .Some(_) { go } else { .None }) }, { why => tell(post, outward, why) })
+        post.with_mutex({ mut p => p.closing = true })
+        if stop is .Some(x) { x.ring() }
+        std.tasks.Task.join_ok(move t)
+    }
+    post.with_mutex({ mut p => p.stop = .None })
+    for b in [go, stop] { if b is .Some(x) { x.close() } }
+    // Whoever closed the window while there was no connection, or while a server was asked.
+    post.with_mutex({ mut p =>
+        wipe_all(mut p.secrets)
+        if move std.mem.replace(mut p.tryout, .None) is .Some(t) { wipe_all(mut t.passwords) }
+    })
+}
+
+/// Asks servers about new accounts, one at a time, until the program closes. `stop` ends the question about one of them.
+priv fn trier(config: daemon.Config, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell, go: daemon.Bell, stop: daemon.Bell) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    while true {
+        go.hush()
+        let waits: Option<Tryout> = post.with_mutex({ mut p => if p.tryout is .Some(t) && (!t.done || p.unwanted) { std.mem.replace(mut p.tryout, .None) } else { .None } })
+        if move waits is .Some(t) {
+            // It can have been given up before this task had it, and then no server hears of it. Or its server has said yes, and there is
+            // no daemon to add it now: that is not waited for.
+            if !post.with_mutex({ mut p => p.unwanted }) { t.ask_servers(config, stop) }
+            if post.with_mutex({ mut p => p.unwanted }) {
+                let a: Answer = not_wanted(move t)
+                post.with_mutex({ mut p => p.late = .Some(a.clone()) })
+                outward.ring()
+            } else {
+                post.with_mutex({ mut p => p.tryout = .Some(move t) })
+                inward.ring()
+            }
+        }
+        let r: Result<net.Heard, net.Error> = try net.pause(.Some(stop.fd()), .Some(go.fd()), std.sys.Clock.now() + HOUR_NS)
+        // Before looking at why it rang, so that a ring that comes now is heard the next time.
+        stop.hush()
+        if post.with_mutex({ mut p => p.closing }) { return }
+        // As when no more files can be opened. The next account is still tried.
+        if r is .Err(_) { std.sys.Clock.sleep(std.time.millis(250)) }
+    }
 }
 
 priv fn tell(post: std.sync.Shared<std.sync.Mutex<Post>>, outward: daemon.Bell, why: str) needs { std.sys.Net } {
@@ -96,13 +168,30 @@ fn Answer.when_lost(a: Answer) -> Option<Answer> {
     }
     if !a.errand.what.changes() { return .None }
     let out: Answer = a.clone()
-    out.unsure = !a.got.view_of().any({ g => g is .Changed | .Undone | .Sending | .Halted | .Saved { .. } })
+    out.unsure = !a.got.view_of().any({ g => g is .Changed | .Undone | .Sending | .Halted | .Saved { .. } | .Joined | .NotJoined })
     if !out.unsure { out.failed = .None }
     .Some(out)
 }
 
+/// Gives an account to the task that asks its servers. What comes of it is told later, in [[Post.late]].
+priv fn hand_over(e: Errand, what: daemon.NewAccount, post: std.sync.Shared<std.sync.Mutex<Post>>, go: Option<daemon.Bell>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Answer needs { std.sys.Net } {
+    let r: Result<Tryout, actions.Refusal> = begin_tryout(e, what, post.with_mutex({ mut p => std.mem.replace(mut p.secrets, []) }), ask)
+    let failed: Option<actions.Refusal> = match move r {
+        .Ok(t) => if go is .Some(g) {
+            post.with_mutex({ mut p => p.tryout = .Some(move t) })
+            g.ring()
+            .None
+        } else {
+            wipe_all(mut t.passwords)
+            .Some(.Failed { why: "the system does not let this program ask a server now" })
+        },
+        .Err(why) => .Some(why.clone()),
+    }
+    Answer { errand: e.clone(), got: [], failed }
+}
+
 /// Does errands over one connection, until it is lost.
-priv fn attend_to(mut c: daemon.Client, here: Here, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+priv fn attend_to(mut c: daemon.Client, config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell, go: Option<daemon.Bell>) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     post.with_mutex({ mut p => p.meets(c.differs(program.VERSION)) })
     // Nobody told about changes while there was no connection.
     let due: bool = true
@@ -117,6 +206,15 @@ priv fn attend_to(mut c: daemon.Client, here: Here, leave: std.sync.Atomic<bool>
                 post.with_mutex({ mut p => p.news = true })
                 outward.ring()
             }
+            if c.is_there() && post.with_mutex({ mut p => p.tryout is .Some(t) && t.done }) {
+                if move post.with_mutex({ mut p => std.mem.replace(mut p.tryout, .None) }) is .Some(t) {
+                    let a: Answer = end_tryout(move t, config, post.with_mutex({ mut p => p.unwanted }), { call => try c.run(call) })
+                    if c.is_lost() && a.when_lost() is .Some(known) { a = known }
+                    post.with_mutex({ mut p => p.late = .Some(a.clone()) })
+                    outward.ring()
+                    if c.is_lost() { return }
+                }
+            }
             let waits: Option<Errand> = post.with_mutex({ mut p => p.errand.clone() })
             let .Some(e) = waits else {
                 if c.idle(inward, if due { told_at + CALM_NS } else { now + HOUR_NS })? is .News { due = true }
@@ -126,10 +224,11 @@ priv fn attend_to(mut c: daemon.Client, here: Here, leave: std.sync.Atomic<bool>
             if !c.is_there() { return }
             let ready: Result<Errand, keep.Trouble> = try before(e, here.home)
             let a: Answer = match ready {
-                .Ok(x) => fetch(x, today(), { call => try c.run(call) }),
+                .Ok(x) => if x.what is .Join { what } { hand_over(x, what, post, go, { call => try c.run(call) }) } else { fetch(x, today(), { call => try c.run(call) }) },
                 .Err(t) => Answer { errand: e.clone(), got: [], failed: .Some(.Invalid { why: t.why.clone() }) },
             }
-            if c.is_lost() {
+            // An account that was not tried is not added either, so it is no question what became of it.
+            if c.is_lost() && !(e.what is .Join) {
                 // Without an answer the errand stays, and is done over the next connection.
                 let .Some(known) = a.when_lost() else { return }
                 a = known

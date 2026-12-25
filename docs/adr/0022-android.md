@@ -53,7 +53,8 @@ save something are removed when the program starts, after a day.
 ### What Android lets others see
 
 - The app asks for one permission: the network. Files come through the system's chooser, so it needs none for files.
-- The store and the key are in the folder of the app, which other apps cannot open. **Backup is off**, because a copy of that folder has both.
+- The store and the key are in a folder of their own in the folder of the app. Android lets other apps go through the outer one, and
+  `vault` keeps nothing where others can go. Other apps cannot open the inner one. **Backup is off**, because a copy of that folder has both.
 - Nothing without encryption, except to the phone itself, as everywhere else.
 - A file is given to another app through a provider that is closed to all others, for that file alone.
 - A picture of the screen can be taken, and the list of open apps shows the last page, as with most mail apps. A setting that stops both is not made yet.
@@ -70,6 +71,8 @@ Android can start, which is work of its own.
 
 On Android 15 in an ARM emulator, against a test server that cannot reach the internet, with invented mail:
 
+- Adding the first account in an app that was just installed: a wrong password, and then the right one. Over JMAP, and over IMAP and SMTP with TLS and
+  ports of their own, where the key on the keyboard goes through all the fields. What was sent then came to another account on that server.
 - Over JMAP: signing in, fetching, reading, searching, answering, choosing a file, sending to another account on that server and finding message and file there.
 - Over IMAP and SMTP, both with TLS 1.3: fetching and sending. With an issuer that the phone does not know the server is refused, and with the same one added to those of the
   system it is taken.
