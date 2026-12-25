@@ -1,0 +1,104 @@
+namespace oauth
+
+/// Has the tokens of one account while the program runs. Everything that signs in for the account asks the same one, also from
+/// different tasks: whoever comes while a new token is on its way waits for it, and gets the same.
+/// `Keeper` in a lock is what `keep` gives, and what the others here take.
+pub struct Keeper {
+    priv provider: Provider
+    priv app: App
+    priv refresh: str
+    priv access: str
+    /// When a new one is asked for, on the clock that only goes forward.
+    priv until: u64
+    priv limits: net.Limits
+    priv bell: Option<i32>
+    /// Why it is over. Then nobody is asked any more.
+    priv over: Option<Fault>
+    /// The provider has given another refresh token, and nobody has saved it.
+    priv renewed: bool
+    priv asked: u64
+}
+
+/// So long before a token ends, a new one is asked for.
+priv const EARLY: u64 = 60
+
+/// How long a token is used, in nanoseconds.
+priv fn life(seconds: u64) -> u64 { (if seconds > 2 * EARLY { seconds - EARLY } else { seconds / 2 }) * 1_000_000_000 }
+
+pub fn keep(p: Provider, move app: App, move refresh: str, limits: net.Limits, bell: Option<i32>) -> std.sync.Mutex<Keeper> {
+    std.sync.Mutex.new(Keeper { provider: p.clone(), app: move app, refresh: move refresh, access: "", until: 0, limits, bell, over: .None, renewed: false, asked: 0 })
+}
+
+/// The same, with what somebody just signed in with. It has a copy, and does not ask while the first token holds.
+pub fn keep_grant(p: Provider, app: App, g: Grant, limits: net.Limits, bell: Option<i32>) -> std.sync.Mutex<Keeper> needs { std.sys.Clock } {
+    let k: std.sync.Mutex<Keeper> = keep(p, app.clone(), g.refresh.clone(), limits, bell)
+    let now: u64 = std.sys.Clock.now()
+    k.with { mut i =>
+        i.access = g.access.clone()
+        i.until = now + life(g.seconds)
+    }
+    k
+}
+
+pub fn let_go(move k: std.sync.Mutex<Keeper>) {
+    let i: Keeper = std.sync.Mutex.into_inner(move k)
+    std.text.zeroize(mut i.app.secret)
+    std.text.zeroize(mut i.refresh)
+    std.text.zeroize(mut i.access)
+}
+
+/// A token that is good now. Whoever gets it wipes it.
+pub fn token(k: std.sync.Mutex<Keeper>) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Fault } {
+    let r: Result<str, Fault> = k.with { mut i => try i.next() }
+    match move r {
+        .Ok(t) => move t,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// A server for mail did not take this token. The next one who asks gets a new one, unless somebody has got one already.
+pub fn refuse(k: std.sync.Mutex<Keeper>, token: str) {
+    k.with { mut i => if i.access == token {
+        std.text.zeroize(mut i.access)
+        i.access = ""
+    } }
+}
+
+/// The refresh token that the provider has given instead of the one that was saved. It is given once, and is to be saved at once.
+pub fn renewed(k: std.sync.Mutex<Keeper>) -> Option<str> {
+    k.with { mut i =>
+        if !i.renewed { return .None }
+        i.renewed = false
+        .Some(i.refresh.clone())
+    }
+}
+
+/// How many times the provider was asked, for tests.
+pub fn asked(k: std.sync.Mutex<Keeper>) -> u64 { k.with { mut i => i.asked } }
+
+priv fn Keeper.next(mut i: Keeper) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Fault } {
+    if i.over is .Some(e) { fail e.clone() }
+    // Counted from before the question, so that a slow answer does not make it last longer.
+    let now: u64 = std.sys.Clock.now()
+    if i.access.len() > 0 && now < i.until { return i.access.clone() }
+    i.asked += 1
+    let r: Result<Grant, Fault> = try change_refresh(i.provider, i.app, i.refresh, i.limits, i.bell)
+    match move r {
+        .Err(e) => {
+            if e.is_final() { i.over = .Some(e.clone()) }
+            fail e.clone()
+        }
+        .Ok(g) => {
+            std.text.zeroize(mut i.access)
+            i.access = std.mem.take(mut g.access)
+            i.until = now + life(g.seconds)
+            if g.refresh.len() > 0 && g.refresh != i.refresh {
+                std.text.zeroize(mut i.refresh)
+                i.refresh = std.mem.take(mut g.refresh)
+                i.renewed = true
+            }
+            g.wipe()
+            i.access.clone()
+        }
+    }
+}

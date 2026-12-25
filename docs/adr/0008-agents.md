@@ -21,7 +21,7 @@ the connection is that agent until it closes. No request has a field for who is 
 field that is not known is refused, so a request that says that it is the owner is an error and not a surprise. The hash is
 compared with that of every agent, in constant time. The version of the protocol went up to 2, because an older daemon would
 have read a line with a token as the owner's. It is 3 since a change to many can be done in part: an older daemon refuses
-that as a field it does not know, and now a client says at once that the daemon must be started again. A client with a token also goes away when the daemon does not say the name of an
+that as a field it does not know, and now a client says at once that the daemon must be started again. It is 4 since the state of an account says which provider it is signed in at. A client with a token also goes away when the daemon does not say the name of an
 agent back.
 
 **A name is never used again**, also not when the agent is removed. The log says who did what by name, and an agent can undo what

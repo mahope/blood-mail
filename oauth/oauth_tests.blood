@@ -1,0 +1,324 @@
+namespace oauth
+
+priv const QUICK: net.Limits = net.Limits { connect_ms: 2000, total_ms: 3000 }
+
+priv fn provider(url: str) -> Provider {
+    Provider { name: "example", page: "https://example.test/sign-in", tokens: "$url/token", scope: "https://mail.example.test/", more: [("prompt", "consent")], mail: "", post: "" }
+}
+
+priv fn app() -> App { App { id: "client 1&x=y", secret: "quiet+secret" } }
+
+/// What a browser does, one after the other. In the text, PORT, STATE and TARGET are what they are in this sign-in, and TARGET is
+/// what the provider sends the browser back with.
+priv enum Step {
+    /// A page that the browser goes to.
+    Page { target: str },
+    /// These bytes.
+    Bytes { text: str },
+    /// Lines that are opened and never say enough, while the browser comes back on another.
+    Idle { lines: u64 },
+}
+
+priv fn walk(steps: Vec<Step>, port: u16, address: str, target: str) -> Vec<Option<str>> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<Option<str>> = []
+    let state: str = fake.field_of(address, "state")
+    for s in steps {
+        match s {
+            .Page { target: to } => out.push(fake.browse(port, to.replace("TARGET", target).replace("STATE", state))),
+            .Bytes { text } => out.push(fake.knock(port, text.replace("STATE", state).replace("PORT", "$port"))),
+            .Idle { lines } => {
+                scope {
+                    let all: Vec<std.tasks.Task<Option<str>, std.tasks.NoError>> = []
+                    for _ in 0..lines { all.push(fork { fake.knock(port, "GET /?st") }) }
+                    std.sys.Clock.sleep(std.time.millis(50))
+                    out.push(fake.browse(port, target))
+                    for t in move all { let _ = std.tasks.Task.join_ok(move t) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How a sign-in went, the forms that the provider got, and what the browser got.
+priv struct Tried { r: Result<Grant, Fault>, forms: Vec<str>, pages: Vec<Option<str>> }
+
+/// Signs in at a scripted provider with a scripted browser.
+priv fn signed_in(bad: str, patience_ms: u64, steps: Vec<Step>) -> Tried needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(server) = move made else { return Tried { r: .Err(.TimedOut), forms: [], pages: [] } }
+    let d: std.sync.Mutex<fake.Desk> = fake.desk()
+    fake.mislead(d, bad)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: Result<Grant, Fault> = .Err(.TimedOut)
+    let pages: Vec<Option<str>> = []
+    let url: str = server.url()
+    scope {
+        let far: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run(stop, { r => fake.tokens(d, r) }) }
+        let begun: Result<Visitor, Fault> = try Visitor.start(provider(url), app().id, "alice@example.test")
+        match move begun {
+            .Ok(v) => {
+                let address: str = v.address()
+                let port: u16 = v.landing.port()
+                let target: str = fake.say_yes(d, address)
+                scope {
+                    let t: std.tasks.Task<Vec<Option<str>>, std.tasks.NoError> = fork { walk(steps, port, address, target) }
+                    out = try v.finish(app(), QUICK, .None, patience_ms)
+                    pages = std.tasks.Task.join_ok(move t)
+                }
+            }
+            .Err(e) => { out = .Err(e.clone()) }
+        }
+        stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move far)
+    }
+    let seen: Vec<str> = fake.forms(d)
+    let _ = std.sync.Mutex.into_inner(move d)
+    Tried { r: move out, forms: seen, pages }
+}
+
+test "the address for the browser has a challenge and a state, and what is in it is coded" {
+    provide { std.sys.Host } {
+        let v: Visitor = Visitor.start(provider("http://127.0.0.1:1"), app().id, "alice+x@example.test")?
+        let a: str = v.address()
+        let port: u16 = v.landing.port()
+        assert a.starts_with("https://example.test/sign-in?response_type=code&client_id=client%201%26x%3Dy&redirect_uri=http%3A%2F%2F127.0.0.1%3A$port%2F&scope=https%3A%2F%2Fmail.example.test%2F&state=")
+        assert a.contains("&code_challenge_method=S256&login_hint=alice%2Bx%40example.test&prompt=consent")
+        assert fake.field_of(a, "state").len() == 43 && fake.field_of(a, "code_challenge").len() == 43
+        // The verifier stays here.
+        assert !a.contains(v.verifier) && !a.contains(app().secret)
+        // RFC 7636, appendix B.
+        assert challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        let state: str = v.state.clone()
+        let verifier: str = v.verifier.clone()
+        // Only this computer reaches it, and only by the one address.
+        let near: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]), port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))
+        let open: bool = near is .Some(_)
+        if move near is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        assert !open
+        v.close()
+        let w: Visitor = Visitor.start(provider("http://127.0.0.1:1"), app().id, "")?
+        assert w.state != state && w.verifier != verifier
+        w.close()
+        assert fake.browse(port, "/") is .None
+    }
+}
+
+test "the browser comes back, and the code is changed for tokens once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t: Tried = signed_in("", 4000, [.Page { target: "TARGET" }])
+        assert t.r is .Ok(g) && g.refresh == "refresh-1" && g.access == "access-1" && g.seconds == 3920
+        assert t.forms.len() == 1 && fake.field_of(t.forms[0], "client_id") == app().id && fake.field_of(t.forms[0], "client_secret") == app().secret
+        let said: str = t.pages[0].clone() ?? ""
+        assert said.starts_with("HTTP/1.1 200 ") && said.contains("You can close this page") && said.contains("default-src 'none'") && said.contains("no-store") && said.contains("no-referrer")
+        // Nothing that came with the request, and nothing that runs.
+        assert !said.contains("code-1") && !said.contains("<script") && !said.contains("state")
+    }
+}
+
+test "a token whose time is not said, or cannot be, lasts five minutes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for bad in ["silent", "brief"] { assert signed_in(bad, 4000, [.Page { target: "TARGET" }]).r is .Ok(g) && g.seconds == 300 }
+    }
+}
+
+test "what does not have the right state changes nothing, and the real answer still counts" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let host: str = "Host: 127.0.0.1:PORT\r\n"
+        let all: Vec<str> = [
+            "GET /favicon.ico HTTP/1.1\r\n$host\r\n",
+            "GET /?state=wrong&code=evil HTTP/1.1\r\n$host\r\n",
+            "GET /?state=xSTATE&code=evil HTTP/1.1\r\n$host\r\n",
+            "GET /?state=STATEx&code=evil HTTP/1.1\r\n$host\r\n",
+            "GET /?state=&code=evil HTTP/1.1\r\n$host\r\n",
+            "GET /?code=evil HTTP/1.1\r\n$host\r\n",
+            "GET /?state=wrong&error=access_denied HTTP/1.1\r\n$host\r\n",
+            // Two of them: one could be for us, and one for somebody else who reads it.
+            "GET /?state=STATE&state=STATE&code=evil HTTP/1.1\r\n$host\r\n",
+            "GET /other?state=STATE&code=evil HTTP/1.1\r\n$host\r\n",
+            "POST /?state=STATE&code=evil HTTP/1.1\r\n$host\r\n",
+            // A page on another site, whose name was made to point here.
+            "GET /?state=STATE&code=evil HTTP/1.1\r\nHost: evil.example.test:PORT\r\n\r\n",
+            "GET /?state=STATE&code=evil HTTP/1.1\r\n\r\n",
+            "GET /?state=STATE&code=evil HTTP/1.1\r\n${host}${host}\r\n",
+            "GET /?state=STATE&code=evil HTTP/1.1\r\n${host}Sec-Fetch-Mode: no-cors\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+            "GET /?state=STATE&code=evil HTTP/1.1\r\n${host}Sec-Fetch-Mode: cors\r\nOrigin: https://evil.example.test\r\n\r\n",
+            "nonsense\r\n\r\n",
+            "GET /?state=STATE&code=evil HTTP/1.1\r\n${host}X: ${"a".repeat(17_000)}\r\n\r\n",
+        ]
+        let steps: Vec<Step> = [Step.Bytes { text: a.clone() } for a in all]
+        steps.push(.Page { target: "TARGET" })
+        let t: Tried = signed_in("", 6000, steps)
+        assert t.r is .Ok(g) && g.refresh == "refresh-1"
+        assert t.pages.len() == 18
+        for i in 0..17 {
+            let h: str = t.pages[i].clone() ?? "nobody"
+            assert h.starts_with("HTTP/1.1 40") || h.len() == 0
+        }
+        assert t.forms.len() == 1 && !t.forms[0].contains("evil")
+    }
+}
+
+test "the first answer counts, and then the port is closed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t: Tried = signed_in("slow", 4000, [.Page { target: "TARGET" }, .Page { target: "/?state=STATE&code=code-2" }])
+        assert t.r is .Ok(g) && g.access == "access-1"
+        assert t.pages[0] is .Some(_) && t.pages[1] is .None
+        assert t.forms.len() == 1
+    }
+}
+
+test "a browser that opens lines and says nothing, or little, does not keep the owner out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t: Tried = signed_in("", 3000, [.Idle { lines: 5 }])
+        assert t.r is .Ok(_)
+    }
+}
+
+test "nobody comes, or the owner says no" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let from: u64 = std.sys.Clock.now()
+        let t: Tried = signed_in("", 150, [])
+        assert t.r is .Err(.TimedOut) && t.forms.len() == 0 && std.sys.Clock.now() - from < 2_000_000_000
+        // Asking for nothing again and again ends it, and that is not called too late.
+        let many: Tried = signed_in("", 6000, [Step.Page { target: "/x" } for _ in 0..101])
+        assert many.r is .Err(.Crowded)
+        let no: Tried = signed_in("", 4000, [.Page { target: "/?error=access_denied&state=STATE" }])
+        assert no.r is .Err(.Declined) && no.forms.len() == 0
+        let empty: Tried = signed_in("", 4000, [.Page { target: "/?state=STATE" }])
+        assert empty.r is .Err(.Bad { .. }) && empty.forms.len() == 0
+    }
+}
+
+test "what the provider says wrong when it changes the code" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (bad, want) in [
+            ("no-refresh", Fault.NoRefresh), ("app", .NoApp), ("later", .Wait { seconds: 7 }), ("broken", .Bad { why: "error 500" }), ("less", .TooLittle),
+            ("odd", .Bad { why: "there is no token in it" }), ("huge", .Net { e: .TooLarge { limit: 65_536 } }),
+        ] {
+            let t: Tried = signed_in(bad, 4000, [.Page { target: "TARGET" }])
+            assert t.r is .Err(e) && e == want
+        }
+        // A code that is not the one that was given.
+        let t: Tried = signed_in("", 4000, [.Page { target: "/?state=STATE&code=code-9" }])
+        assert t.r is .Err(.Ended)
+    }
+}
+
+/// Asks a keeper for tokens at a scripted provider.
+priv fn kept(bad: str, refresh: str, work: (std.sync.Mutex<Keeper>, std.sync.Mutex<fake.Desk>) -> bool) -> (bool, Vec<str>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(server) = move made else { return (false, []) }
+    let d: std.sync.Mutex<fake.Desk> = fake.desk()
+    fake.trust(d, "refresh-0")
+    fake.mislead(d, bad)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: bool = false
+    let url: str = server.url()
+    scope {
+        let far: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run(stop, { r => fake.tokens(d, r) }) }
+        let k: std.sync.Mutex<Keeper> = keep(provider(url), app(), refresh.clone(), QUICK, .None)
+        out = work(k, d)
+        let_go(move k)
+        stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move far)
+    }
+    let seen: Vec<str> = fake.forms(d)
+    let _ = std.sync.Mutex.into_inner(move d)
+    (out, seen)
+}
+
+priv fn ask_again(k: std.sync.Mutex<Keeper>, refused: str) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    refuse(k, refused)
+    try token(k)
+}
+
+/// Four tasks that find out that a token was refused, and ask for another.
+priv fn four_ask(k: std.sync.Mutex<Keeper>, refused: str) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    scope {
+        let all: Vec<std.tasks.Task<Option<str>, std.tasks.NoError>> = []
+        for _ in 0..4 { all.push(fork { ask_again(k, refused) }) }
+        for t in move all { out.push(std.tasks.Task.join_ok(move t) ?? "none") }
+    }
+    out
+}
+
+test "many who need a token at the same moment ask the provider once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (well, forms): (bool, Vec<str>) = kept("slow", "refresh-0", { k, _ =>
+            let all: Vec<str> = four_ask(k, "")
+            // They all found out that the same one was refused.
+            let more: Vec<str> = four_ask(k, "access-1")
+            // One that is late must not throw away the new one.
+            refuse(k, "access-1")
+            let last: Option<str> = try token(k)
+            all == ["access-1", "access-1", "access-1", "access-1"] && more == ["access-2", "access-2", "access-2", "access-2"] && last == .Some("access-2") && asked(k) == 2
+        })
+        assert well && forms.len() == 2 && fake.field_of(forms[0], "refresh_token") == "refresh-0"
+    }
+}
+
+test "a sign-in that is over is asked about once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (bad, want, times) in [("over", Fault.Ended, 1u64), ("app", .NoApp, 1), ("less", .TooLittle, 1), ("later", .Wait { seconds: 7 }, 3), ("broken", .Bad { why: "error 500" }, 3), ("words", .Bad { why: "error 400" }, 3)] {
+            let (well, forms): (bool, Vec<str>) = kept(bad, "refresh-0", { k, _ =>
+                let right: bool = true
+                for _ in 0..3 {
+                    let r: Result<str, Fault> = try token(k)
+                    if !(r is .Err(e) && e == want && !e.text().contains("refresh-0")) { right = false }
+                }
+                right && renewed(k) is .None
+            })
+            assert well && forms.len() == times
+        }
+    }
+}
+
+test "a new refresh token is used from then on, and is given to be saved once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (well, forms): (bool, Vec<str>) = kept("turns", "refresh-0", { k, _ =>
+            let one: Option<str> = try token(k)
+            refuse(k, "access-1")
+            let two: Option<str> = try token(k)
+            one == .Some("access-1") && two == .Some("access-2") && renewed(k) == .Some("refresh-2") && renewed(k) is .None
+        })
+        assert well && [fake.field_of(f, "refresh_token") for f in forms] == ["refresh-0", "refresh-1"]
+    }
+}
+
+priv fn grant(more: str) -> Result<Grant, Fault> { try read_grant(200, .None, std.bytes.of_str("{\"access_token\":\"a\",\"token_type\":\"bearer\"$more}"), "x y") }
+
+test "how long a token lasts" {
+    for (more, seconds) in [("", SHORT), (",\"expires_in\":3600", 3600), (",\"expires_in\":0", SHORT), (",\"expires_in\":-7", SHORT), (",\"expires_in\":1e30", SHORT), (",\"expires_in\":\"3600\"", SHORT), (",\"expires_in\":99999999999", DAY), (",\"scope\":\"z y x\",\"expires_in\":5", 5)] {
+        assert grant(more) is .Ok(g) && g.seconds == seconds
+    }
+    assert grant(",\"scope\":\"x\"") is .Err(.TooLittle)
+    for body in ["", "[]", "{", "{}", "{\"access_token\":\"\",\"token_type\":\"bearer\"}", "{\"access_token\":\"a b\",\"token_type\":\"bearer\"}", "{\"access_token\":\"a\",\"token_type\":\"mac\"}", "{\"access_token\":7,\"token_type\":\"bearer\"}", "{\"access_token\":\"${"a".repeat(3501)}\",\"token_type\":\"bearer\"}"] {
+        assert (try read_grant(200, .None, std.bytes.of_str(body), "x")) is .Err(.Bad { .. })
+    }
+}
+
+test "a token is asked for again before it ends, and not much sooner" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (well, _): (bool, Vec<str>) = kept("", "refresh-0", { k, _ =>
+            let _ = try token(k)
+            let _ = try token(k)
+            let once: bool = asked(k) == 1
+            let left: u64 = k.with { mut i => i.until - std.sys.Clock.now() }
+            // A minute early, whatever the clock on the wall says.
+            let right: bool = left <= 3860 * 1_000_000_000 && left > 3850 * 1_000_000_000
+            k.with { mut i => i.until = std.sys.Clock.now() }
+            let next: Option<str> = try token(k)
+            once && right && next == .Some("access-2") && asked(k) == 2
+        })
+        assert well
+    }
+}
+
+test "the providers that are known have only addresses that are encrypted, and no client id" {
+    let .Some(g) = known("google") else { assert false }
+    for url in [g.page, g.tokens, g.mail, g.post] { assert url.starts_with("https://") || url.starts_with("imaps://") || url.starts_with("smtps://") }
+    assert known("other") is .None && provider_of("gmail") == .Some("google") && provider_of("google") is .None && at_server("imaps://imap.gmail.com:993", []) is .Some(_) && at_server("imaps://mail.example.test", []) is .None
+    for (k, _) in g.more { assert !k.contains("client") }
+}

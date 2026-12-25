@@ -1,0 +1,700 @@
+namespace sync
+
+// The jobs on a server where folders are labels (X-GM-EXT-1). Every message is once in one of three folders: all mail, spam and the
+// bin. Only those are read, and a message is called by the number that the server has for it everywhere. See docs/adr/0013-labels.md.
+
+/// One of the three. `ids` is which message each UID below `next` is, and `at` is the other way round. Before it has been read,
+/// `validity` is 0.
+struct Rack { key: str, validity: u64, next: u64, ids: Map<u64, u64>, at: Map<u64, u64> }
+
+fn new_rack(key: str) -> Rack { Rack { key: key.clone(), validity: 0, next: 1, ids: Map.new(), at: Map.new() } }
+
+/// Where they are in `Book.racks`.
+const ALL: u64 = 0
+priv const JUNK: u64 = 1
+priv const BIN: u64 = 2
+
+/// What is before the number of a message in its id here.
+priv const NUMBERED: str = "gm/"
+
+priv fn remote_of(id: u64) -> str { "$NUMBERED$id" }
+
+priv fn id_in(remote: str) -> Option<u64> {
+    if !remote.starts_with(NUMBERED) { return .None }
+    let n: Option<u64> = try std.num.parse_u64(remote[NUMBERED.len()..])
+    n
+}
+
+/// What is asked about each message to know how it is.
+fn about_state() -> Vec<imap.Item> { [.Id, .Flags, .Labels] }
+
+/// The labels of this many of the newest messages are read now and then, because a server may not say that they have changed.
+priv const NEWEST_LABELS: u64 = 500
+/// And of all of them after so many seconds.
+priv const ALL_LABELS: i64 = 21_600
+
+// ---- folders
+
+/// The three folders with every message, in the order they are read. Nothing when the server does not show them all: then what is in
+/// the others would look deleted.
+priv fn three(list: Vec<imap.Folder>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for r in [imap.Role.All, .Junk, .Trash] { for f in usable(list) { if f.role == .Some(r) { out.push(key_of(f.name.text)) } } }
+    if out.len() == 3 { .Some(out) } else { .None }
+}
+
+priv const NOT_SHOWN: str = "the server does not show the folders for all mail, spam and the bin to mail programs. Turn on \"Show in IMAP\" for all three in the settings of your mail account, under Labels"
+
+/// What the labels are called on the server, and which folder each is.
+fn Book.know_labels(mut b: Book) {
+    b.labelled = Map.new()
+    let names: str = ""
+    let sorted: Vec<str> = []
+    for f in usable(b.folders) {
+        let key: str = key_of(f.name.text)
+        sorted.push(key.clone())
+        match f.role {
+            .Some(.Inbox) => { let _ = b.labelled.insert("\\inbox", key) }
+            .Some(.Important) => { let _ = b.labelled.insert("\\important", key) }
+            .Some(.Sent) => { let _ = b.labelled.insert("\\sent", key) }
+            .Some(.Drafts) => {
+                let _ = b.labelled.insert("\\draft", key.clone())
+                let _ = b.labelled.insert("\\drafts", key)
+            }
+            .Some(_) => {}
+            .None => { let _ = b.labelled.insert(f.name.text.clone(), key) }
+        }
+    }
+    sorted.sort()
+    for k in sorted { names.push("$k\n") }
+    let now: str = "${std.hash.xxh64(std.bytes.of_str(names), 0)}"
+    if now != b.names {
+        b.names = now
+        b.hidden = Set.new()
+    }
+    let keys: Vec<str> = three(b.folders) ?? []
+    let same: bool = keys.len() == b.racks.len()
+    for i in 0..keys.len() { if same && b.racks[i].key != keys[i] { same = false } }
+    if !same { b.racks = [new_rack(k) for k in keys] }
+}
+
+/// Nothing is read or changed before all three can be seen.
+fn Book.must_show(mut b: Book) fails { jmap.Error } {
+    if b.racks.len() == 3 { return }
+    // Perhaps they can the next time.
+    b.stale = true
+    fail .NotShown { why: NOT_SHOWN }
+}
+
+fn work_labels(mut w: Wire, mut b: Book, job: Job) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    match job {
+        .Folders => {
+            b.know(w.folders()?)
+            b.must_show()?
+            .Folders { list: shown_labels(b) }
+        }
+        .Start => start_labels(mut w, mut b)?,
+        .News { since, all, .. } => .News { news: read_label_news(mut w, mut b, since, all)? },
+        .List { after, limit } => .Listed { page: list_labels(mut w, mut b, after, limit)? },
+        // An id lasts here, so nothing is ever lost and looked for.
+        .Identify { list } => .Identified { list: [store.Print { remote: r.clone(), folder: "", print: store.NO_PRINT.clone() } for r in list] },
+        .Fetch { list, patient } => {
+            if b.day_left(std.sys.Clock.now()) is .Some(seconds) && list.view_of().any({ x => !x.known }) { return .Fetched { list: [], wait: .Some(seconds), full: true } }
+            .Fetched { list: read_labelled(mut w, mut b, if patient { list.clone() } else { [list[0].clone()] }, patient)?, wait: .None }
+        }
+        .MakeFolder { folder, name, .. } => .MadeFolder { folder, remote: make_folder(mut w, mut b, name)? },
+        .ChangeLabel { what } => relabel(mut w, mut b, what)?,
+        .Send { list, .. } => carry_labels(mut w, mut b, list)?,
+        .Post { e } => .Posted { p: look_among_all(mut w, mut b, e)? },
+        .Errand { .. } => fail .Method { kind: .Other },
+        _ => .Woken,
+    }
+}
+
+/// The folders as the store wants them. What the server marks is shown without the folder that it keeps those in, and starred mail
+/// is not a folder here.
+priv fn shown_labels(b: Book) -> Vec<store.RemoteFolder> {
+    let out: Vec<store.RemoteFolder> = []
+    for f in usable(b.folders) {
+        let path: str = f.name.text.clone()
+        if f.delimiter.len() > 0 && f.delimiter != "/" { path = path.replace(f.delimiter, "/") }
+        let role: str = match f.role {
+            .None => "",
+            .Some(.Flagged) => { continue }
+            .Some(.All) => "archive",
+            .Some(.Important) => "important",
+            .Some(r) => role_word(r),
+        }
+        if f.name.text == "INBOX" { path = "Inbox" } else if role.len() > 0 {
+            let levels: Vec<str> = path.split("/")
+            path = levels[levels.len() - 1].clone()
+        }
+        if role.len() > 0 && out.view_of().any({ o => o.role == role }) { role = "" }
+        out.push(store.RemoteFolder { remote: key_of(f.name.text), path, role })
+    }
+    out
+}
+
+/// The folder that a label is. A label that the server does not show as one has none, and neither has a star.
+priv fn Book.folder_of(b: Book, label: str) -> Option<str> {
+    if label.starts_with("\\") { return b.labelled.get_cloned(label.lower()) }
+    if b.labelled.get_cloned(label) is .Some(k) { return .Some(k) }
+    if imap.old_name(label) is .Some(t) { b.labelled.get_cloned(t) } else { .None }
+}
+
+/// What to call the label of a folder when it is put on or taken off. Nothing where only the server decides.
+priv fn Book.label_of(b: Book, key: str) -> Option<str> {
+    let .Some(f) = b.folder(key) else { return .None }
+    match f.role {
+        .Some(.Inbox) => .Some("\\Inbox"),
+        .Some(.Important) => .Some("\\Important"),
+        .Some(_) => .None,
+        .None => if f.name.text.starts_with("\\") { .None } else { .Some(f.name.text.clone()) },
+    }
+}
+
+/// Labels that nobody here knows can be new ones. The folders are read again once for each of them.
+fn learn_labels(mut w: Wire, mut b: Book, mails: Vec<imap.Mail>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let new: Vec<str> = []
+    for m in mails { for l in m.labels ?? [] { if !l.starts_with("\\") && b.folder_of(l) is .None && !b.hidden.contains(l) && !new.contains(l) { new.push(l.clone()) } } }
+    if new.len() == 0 { return }
+    let names: str = b.names.clone()
+    b.know(w.folders()?)
+    b.must_show()?
+    if b.names != names { b.stale = true }
+    for l in new { if b.folder_of(l) is .None { let _ = b.hidden.insert(l.clone()) } }
+}
+
+/// How a message is, for the store. `rack` is the one it is in.
+priv fn Book.seen_in(b: Book, rack: u64, m: imap.Mail) -> store.Seen {
+    let out: store.Seen = store.Seen { remote: remote_of(m.id ?? 0), folders: [b.racks[rack].key.clone()], seen: false, flagged: false, labels: [], rest: "", at: if m.date is .Some(d) { d.seconds } else { 0 }, thread: if m.thread is .Some(t) { "$t" } else { "" } }
+    let rest: Vec<str> = []
+    for f in m.flags ?? [] {
+        match f.lower() {
+            "\\seen" => { out.seen = true }
+            "\\flagged" => { out.flagged = true }
+            // The first says something about us, and the second does not mean that it is gone.
+            "\\recent" | "\\deleted" => {}
+            _ => rest.push(f.lower()),
+        }
+    }
+    // In the bin and in spam its labels are not shown.
+    if rack == ALL {
+        for l in m.labels ?? [] {
+            if b.folder_of(l) is .Some(k) { if !out.folders.contains(k) { out.folders.push(k) } } else if !l.starts_with("\\") { rest.push("label:${key_of(l)}") }
+        }
+    }
+    rest.sort()
+    out.rest = std.text.join(rest, " ")
+    out
+}
+
+// ---- which message each number is
+
+/// Opens one of the three.
+priv fn open_rack(mut w: Wire, mut b: Book, k: u64, write: bool) -> imap.Opened needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    b.must_show()?
+    let .Some(f) = b.folder(b.racks[k].key) else { fail .NotShown { why: NOT_SHOWN } }
+    match w.enter(f, .None, write)? {
+        .Open { o, .. } => o.clone(),
+        .Away => {
+            b.stale = true
+            fail .Method { kind: .Unavailable }
+        }
+        .Closed => fail .Method { kind: .Unavailable },
+    }
+}
+
+/// A message that is not where it was.
+@derive(Copy)
+priv struct Left { rack: u64, uid: u64, id: u64 }
+
+/// Every UID in the open folder, also of those that are marked as deleted.
+priv fn all_there(mut w: Wire) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let (got, events): (imap.Got, Vec<imap.Event>) = w.must(try w.s.search(.All))?
+    w.same_folder(events)?
+    if events.view_of().any({ e => e is .Unread }) { fail .Bad { why: "its list of messages cannot be read" } }
+    numbers(got.found)
+}
+
+/// Reads which messages have come to the open folder, and which have left it.
+priv fn refresh(mut w: Wire, mut b: Book, k: u64, o: imap.Opened) -> Vec<Left> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let left: Vec<Left> = []
+    let validity: u64 = o.validity ?? 0
+    if b.racks[k].validity != validity {
+        for u in b.racks[k].ids.keys() { left.push(Left { rack: k, uid: u, id: b.racks[k].ids.get_cloned(u) ?? 0 }) }
+        b.racks[k] = new_rack(b.racks[k].key)
+        b.racks[k].validity = validity
+    }
+    let from: u64 = b.racks[k].next
+    let next: u64 = o.uid_next ?? from
+    if o.messages > 0 && (o.uid_next is .None || next > from) { b.put_ids(k, w.about([imap.Range { from, to: imap.MAX_UID }], [.Id], .None)?, from) }
+    b.racks[k].next = std.num.max(b.racks[k].next, next)
+    if b.racks[k].ids.len() == o.messages { return left }
+    let there: Set<u64> = Set.new()
+    let more: Vec<u64> = []
+    for u in all_there(mut w)? {
+        let _ = there.insert(u)
+        if !b.racks[k].ids.contains(u) { more.push(u) }
+    }
+    for u in b.racks[k].ids.keys() {
+        if there.contains(u) { continue }
+        let id: u64 = b.racks[k].ids.get_cloned(u) ?? 0
+        let _ = b.racks[k].ids.remove(u)
+        if b.racks[k].at.get_cloned(id) == .Some(u) { let _ = b.racks[k].at.remove(id) }
+        left.push(Left { rack: k, uid: u, id })
+    }
+    b.put_ids(k, w.about(ranges(more), [.Id], .None)?, 0)
+    left
+}
+
+priv fn Book.put_ids(mut b: Book, k: u64, events: Vec<imap.Event>, from: u64) {
+    for e in events {
+        let .Mail { mail } = e else { continue }
+        if mail.uid is .Some(u) && u >= from && mail.id is .Some(id) {
+            let _ = b.racks[k].ids.insert(u, id)
+            let _ = b.racks[k].at.insert(id, u)
+            b.racks[k].next = std.num.max(b.racks[k].next, u + 1)
+        }
+    }
+}
+
+/// The same for all three, when a message is not found where it should be. What has left is found by the next news.
+priv fn refresh_all(mut w: Wire, mut b: Book) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    for k in 0..3 {
+        let o: imap.Opened = open_rack(mut w, mut b, k, false)?
+        if refresh(mut w, mut b, k, o)?.len() > 0 { b.said = "" }
+    }
+}
+
+/// Where a message was when we last looked. The bin and spam first: from there it leaves less often.
+priv fn Book.find(b: Book, id: u64) -> Option<Spot> {
+    if b.racks.len() != 3 { return .None }
+    for k in [BIN, JUNK, ALL] { if b.racks[k].at.get_cloned(id) is .Some(u) { return .Some(Spot { key: b.racks[k].key.clone(), validity: b.racks[k].validity, uid: u }) } }
+    .None
+}
+
+priv fn Book.rack_of(b: Book, key: str) -> u64 {
+    for k in 0..b.racks.len() { if b.racks[k].key == key { return k } }
+    ALL
+}
+
+// ---- news
+
+/// The first line of the state: how the rest is written, the folders that it is about, and when all labels were last read.
+priv const LABEL_STATE: str = "labels 1"
+
+priv fn label_state(names: str, full: i64, marks: Vec<Mark>) -> str { "$LABEL_STATE $names $full\n${marks_text(marks)}" }
+
+priv fn label_state_from(text: str) -> Option<(str, i64, Vec<Mark>)> {
+    let cut: u64 = text.find("\n") ?? return .None
+    let w: Vec<str> = text[0..cut].clone().split(" ")
+    if w.len() != 4 || "${w[0]} ${w[1]}" != LABEL_STATE { return .None }
+    let full: Option<i64> = try std.text.parse_i64(w[3])
+    .Some((w[2].clone(), full ?? return .None, marks_from(text[cut + 1..].clone()) ?? return .None))
+}
+
+priv fn start_labels(mut w: Wire, mut b: Book) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    b.must_show()?
+    let marks: Vec<Mark> = []
+    for k in 0..3 {
+        let o: imap.Opened = open_rack(mut w, mut b, k, false)?
+        marks.push(mark_from(b.racks[k].key, o, 0))
+    }
+    b.marks = marks
+    // Which message each number is has not been read, so the next news looks at all of them.
+    b.said = ""
+    .Started { state: label_state(b.names, wall_seconds(), b.marks) }
+}
+
+/// A folder that shows only its newest messages, because the owner has asked for that, has exactly one of these numbers of them.
+priv fn Book.is_cut(b: Book, o: imap.Opened) -> bool { b.sizes.contains(o.messages) }
+
+/// What has been found out in one round of news. `news` are those that the server says are new or changed. The others were only
+/// looked at.
+priv struct Round { got: Map<u64, store.Seen>, order: Vec<u64>, new: Vec<u64>, news: Set<u64>, left: Vec<Left>, cut: Vec<bool> }
+
+/// Reads one of the three: what is there, what has left it, and how what has changed is now.
+priv fn read_rack(mut w: Wire, mut b: Book, k: u64, old: Option<Mark>, full: bool, sweep: bool, mut n: Round) -> Mark needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let o: imap.Opened = open_rack(mut w, mut b, k, false)?
+    for l in refresh(mut w, mut b, k, o)? { n.left.push(l) }
+    n.cut[k] = b.is_cut(o)
+    let last: u64 = b.racks[k].next - 1
+    let events: Vec<imap.Event> = []
+    let said: Set<u64> = Set.new()
+    let quick: bool = !full && old is .Some(m) && m.validity == (o.validity ?? 0) && m.modseq > 0 && (o.modseq ?? 0) >= m.modseq && last + 1 >= m.next && w.s.can(.CondStore)
+    if o.messages == 0 {} else if quick && old is .Some(m) {
+        if o.modseq != .Some(m.modseq) && m.next > 1 { events = w.about([imap.Range { from: 1, to: m.next - 1 }], about_state(), .Some(m.modseq))? }
+        for u in gather(events).keys() { let _ = said.insert(u) }
+        // Those that have changed are read once more here, so that what is read last counts.
+        let from: u64 = if sweep { std.num.min(m.next, if last > NEWEST_LABELS { last - NEWEST_LABELS } else { 1 }) } else { m.next }
+        if last >= from { for e in w.about([imap.Range { from, to: imap.MAX_UID }], about_state(), .None)? { events.push(e.clone()) } }
+    } else { events = w.about([imap.Range { from: 1, to: imap.MAX_UID }], about_state(), .None)? }
+    let mails: Vec<imap.Mail> = []
+    // The answer can come in pieces, and one about something else can be among them.
+    let by_uid: Map<u64, imap.Mail> = gather(events)
+    let uids: Vec<u64> = [u for u in by_uid.keys()]
+    uids.sort()
+    for u in uids { if by_uid.get_cloned(u) is .Some(m) && m.id is .Some(_) && m.flags is .Some(_) && m.labels is .Some(_) { mails.push(m.clone()) } }
+    learn_labels(mut w, mut b, mails)?
+    // When all have another number, nobody can say which of them are new.
+    let next: u64 = if old is .Some(m) && m.validity == (o.validity ?? 0) { m.next } else { 1 }
+    for m in mails {
+        let id: u64 = m.id ?? 0
+        if (m.uid ?? 0) >= next { n.new.push(id) }
+        if (m.uid ?? 0) >= next || said.contains(m.uid ?? 0) { let _ = n.news.insert(id) }
+        if !n.got.contains(id) { n.order.push(id) }
+        let _ = n.got.insert(id, b.seen_in(k, m))
+    }
+    mark_from(b.racks[k].key, o, last)
+}
+
+priv fn read_label_news(mut w: Wire, mut b: Book, since: str, all: bool) -> store.News needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    b.must_show()?
+    let (names, when, marks): (str, i64, Vec<Mark>) = label_state_from(since) ?? fail .Method { kind: .CannotCalculate }
+    let now: i64 = wall_seconds()
+    let sweep: bool = all || b.sweep
+    // Then what left before this is not known, and the store has to compare.
+    let blind: bool = since != b.said || b.racks.view_of().any({ r => r.validity == 0 })
+    let full: bool = names != b.names || now < when || now >= when + ALL_LABELS
+    let about: str = b.names.clone()
+    // If this goes wrong in the middle, what has left would be forgotten.
+    b.said = ""
+    let n: Round = Round { got: Map.new(), order: [], new: [], news: Set.new(), left: [], cut: [false, false, false] }
+    let new: Vec<Mark> = []
+    for k in 0..3 { new.push(read_rack(mut w, mut b, k, mark_of(marks, b.racks[k].key), full, sweep, mut n)?) }
+    // Something can be moved out of the bin after the first of them was read, and then it is in none of them.
+    if n.left.view_of().any({ l => b.find(l.id) is .None }) { for k in [ALL, JUNK] { new[k] = read_rack(mut w, mut b, k, .Some(new[k].clone()), false, false, mut n)? } }
+    let out: store.News = store.News { state: "", more: false, created: [], updated: [], destroyed: [] }
+    let states: Vec<store.Seen> = []
+    for id in n.order { if n.got.get_cloned(id) is .Some(s) { if n.news.contains(id) { out.updated.push(s.clone()) } else { states.push(s.clone()) } } }
+    let hides: bool = n.cut.view_of().any({ c => c })
+    if (full || blind) && !hides {
+        let there: Vec<str> = []
+        for k in [BIN, JUNK, ALL] {
+            let uids: Vec<u64> = [u for u in b.racks[k].ids.keys()]
+            uids.sort()
+            for u in uids { there.push(remote_of(b.racks[k].ids.get_cloned(u) ?? 0)) }
+        }
+        // Until everything is listed, what is only in the whole is not asked for.
+        for i in 0..n.new.len() { out.created.push(remote_of(n.new[n.new.len() - 1 - i])) }
+        out.whole.push(store.Whole { prefix: NUMBERED.clone(), there, states })
+    } else { out.looked = states }
+    let lowest: Vec<u64> = [if n.cut[k] { first_of(b.racks[k]) } else { 0 } for k in 0..3]
+    for l in n.left { if b.find(l.id) is .None && l.uid >= lowest[l.rack] { out.destroyed.push(remote_of(l.id)) } }
+    b.marks = new
+    if sweep {
+        b.sweep = false
+        b.sweep_at = std.sys.Clock.now() + b.sweep_ns
+    }
+    b.said = label_state(about, if full { now } else { when }, b.marks)
+    out.state = b.said.clone()
+    out
+}
+
+priv fn first_of(r: Rack) -> u64 {
+    let low: u64 = imap.MAX_UID
+    for u in r.ids.keys() { low = std.num.min(low, u) }
+    low
+}
+
+// ---- the first list
+
+/// The messages that come after `after`: those of the inbox, newest first, and then the others.
+priv fn list_labels(mut w: Wire, mut b: Book, after: str, limit: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    b.must_show()?
+    if after.len() == 0 || b.listing.len() == 0 {
+        refresh_all(mut w, mut b)?
+        b.listing = []
+        let once: Set<u64> = Set.new()
+        if b.folder("INBOX") is .Some(f) && w.enter(f, .None, false)? is .Open { o, .. } && o.messages > 0 {
+            let inbox: Map<u64, imap.Mail> = gather(w.about([imap.Range { from: 1, to: imap.MAX_UID }], [.Id], .None)?)
+            let uids: Vec<u64> = [u for u in inbox.keys()]
+            uids.sort()
+            uids.reverse()
+            // One that has just left all mail is in none of the three.
+            for u in uids { if inbox.get_cloned(u) is .Some(m) && m.id is .Some(id) && b.find(id) is .Some(_) && once.insert(id) { b.listing.push(id) } }
+        }
+        for k in 0..3 {
+            let uids: Vec<u64> = [u for u in b.racks[k].ids.keys()]
+            uids.sort()
+            uids.reverse()
+            for u in uids { if b.racks[k].ids.get_cloned(u) is .Some(id) && once.insert(id) { b.listing.push(id) } }
+        }
+    }
+    let from: u64 = 0
+    if after.len() > 0 {
+        let at: Option<u64> = .None
+        for i in 0..b.listing.len() { if remote_of(b.listing[i]) == after { at = .Some(i) } }
+        let .Some(i) = at else {
+            b.listing = []
+            fail .Method { kind: .AnchorNotFound }
+        }
+        from = i + 1
+    }
+    let out: Vec<str> = [remote_of(b.listing[i]) for i in from..std.num.min(from + limit, b.listing.len())]
+    if out.len() == 0 { b.listing = [] }
+    out
+}
+
+// ---- messages
+
+/// Google gives 2500 MB a day over IMAP to all programs together. After this much, messages wait until the day is over.
+priv const DAY_BYTES: u64 = 2_000_000_000
+priv const DAY: u64 = 86_400_000_000_000
+
+/// Counts what has come. Gives how many seconds to wait when it was too much for a day.
+fn Book.day_left(mut b: Book, now: u64) -> Option<u64> {
+    if now >= b.day_from + DAY || b.day_from == 0 {
+        b.day_from = now
+        b.day_got = 0
+    }
+    if b.day_got < b.day_most { return .None }
+    .Some((b.day_from + DAY - now) / 1_000_000_000 + 1)
+}
+
+/// Gets messages, or only their state. The ones that are not where they were are looked for once.
+priv fn read_labelled(mut w: Wire, mut b: Book, list: Vec<store.Wanted>, patient: bool) -> Vec<store.Fetched> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let out: Vec<store.Fetched> = []
+    let rest: Vec<store.Wanted> = []
+    for x in list { if id_in(x.remote) is .Some(_) { rest.push(x.clone()) } else { out.push(.Gone { remote: x.remote.clone() }) } }
+    for tries in 0..2 {
+        if rest.len() == 0 { return out }
+        if tries == 1 || rest.view_of().any({ x => b.find(id_in(x.remote) ?? 0) is .None }) { refresh_all(mut w, mut b)? }
+        let names: Map<str, str> = Map.new()
+        let spots: Vec<store.Wanted> = []
+        for x in rest {
+            let .Some(s) = b.find(id_in(x.remote) ?? 0) else { continue }
+            let _ = names.insert(s.text(), x.remote.clone())
+            spots.push(store.Wanted { remote: s.text(), known: x.known })
+        }
+        let gone: Set<str> = Set.new()
+        if spots.len() > 0 {
+            for f in read_mail(mut w, mut b, spots, patient)? {
+                let remote: str = names.get_cloned(f.remote()) ?? f.remote()
+                match f {
+                    .Gone { .. } => { let _ = gone.insert(remote) }
+                    .Mail { seen, raw } => out.push(.Mail { seen: seen.clone(), raw: raw.clone() }),
+                    .State { seen } => out.push(.State { seen: seen.clone() }),
+                    .Skipped { why, .. } => out.push(.Skipped { remote: remote.clone(), why: why.clone() }),
+                    .Later { .. } => out.push(.Later { remote: remote.clone() }),
+                }
+            }
+        }
+        // It can give fewer than it was asked for. The others are asked for the next time.
+        rest = [x.clone() for x in rest if gone.contains(x.remote) || b.find(id_in(x.remote) ?? 0) is .None]
+    }
+    for x in rest { out.push(.Gone { remote: x.remote.clone() }) }
+    out
+}
+
+/// What the server says about the message that we think has this number, for [[read_group]]. Nothing when it is another one.
+fn Book.seen_at(b: Book, at: Spot, m: imap.Mail) -> Option<store.Seen> fails { jmap.Error } {
+    let k: u64 = b.rack_of(at.key)
+    let id: Option<u64> = b.racks[k].ids.get_cloned(at.uid)
+    if m.id is .None || m.labels is .None || m.flags is .None { fail .Bad { why: "what it says about a message cannot be read" } }
+    if m.id != id { return .None }
+    .Some(b.seen_in(k, m))
+}
+
+// ---- changes
+
+/// Changes that are the same, for messages in one of the three.
+priv struct Same { rack: u64, to: u64, on: Vec<str>, off: Vec<str>, more: Vec<str>, less: Vec<str>, only: Option<Vec<str>>, all: Vec<(store.Outgoing, Spot)> }
+
+/// Which of the three a message with these folders is in.
+priv fn Book.home_of(b: Book, folders: Vec<str>) -> u64 { if folders.contains(b.racks[BIN].key) { BIN } else if folders.contains(b.racks[JUNK].key) { JUNK } else { ALL } }
+
+priv fn Book.labels_in(b: Book, folders: Vec<str>, but: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in folders { if !but.contains(f) && b.label_of(f) is .Some(l) { out.push(l.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn carry_labels(mut w: Wire, mut b: Book, list: Vec<store.Outgoing>) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    b.must_show()?
+    let t: Outcomes = Outcomes { done: [], refused: [], denied: [], again: [], unsure: [], moved: [], copied: [], later: false }
+    if list.view_of().any({ o => b.find(id_in(o.remote) ?? 0) is .None }) { refresh_all(mut w, mut b)? }
+    let bundles: Vec<Same> = []
+    let at: Map<str, u64> = Map.new()
+    for o in list {
+        // The news will find out where it is.
+        let .Some(s) = b.find(id_in(o.remote) ?? 0) else {
+            t.again.push(o.change)
+            continue
+        }
+        // One that is not there any more is made again, when the owner still wants it.
+        if o.folders is .Some(to) && to.view_of().any({ f => b.folder(f) is .None && !(o.before is .Some(was) && was.contains(f)) }) {
+            t.no(mut b, [o.clone()], .Missing, false)
+            continue
+        }
+        let on: Vec<str> = []
+        let off: Vec<str> = []
+        if o.seen is .Some(x) { if x { on.push("\\Seen") } else { off.push("\\Seen") } }
+        if o.flagged is .Some(x) { if x { on.push("\\Flagged") } else { off.push("\\Flagged") } }
+        let rack: u64 = b.rack_of(s.key)
+        let one: Same = Same { rack, to: rack, on, off, more: [], less: [], only: .None, all: [(o.clone(), s)] }
+        if o.folders is .Some(to) {
+            if o.before is .Some(was) {
+                // Somebody has thrown it out meanwhile, or called it spam. Then its labels do not matter, and it stays there.
+                if rack == ALL {
+                    one.more = b.labels_in(to, was)
+                    one.less = b.labels_in(was, to)
+                }
+            } else {
+                one.to = b.home_of(to)
+                if one.to == ALL { one.only = .Some(b.labels_in(to, [])) }
+            }
+        }
+        let like: str = "$rack ${one.to} +${std.text.join(one.on, " ")} -${std.text.join(one.off, " ")}\n${std.text.join(one.more, "\n")}\n-\n${std.text.join(one.less, "\n")}\n=\n${if one.only is .Some(l) { std.text.join(l, "\n") } else { "-" }}"
+        if at.get_cloned(like) is .Some(i) { bundles[i].all.push(one.all[0].clone()) } else {
+            let _ = at.insert(like, bundles.len())
+            bundles.push(one)
+        }
+    }
+    for g in bundles {
+        if w.dead {
+            for (o, _) in g.all { t.again.push(o.change) }
+            continue
+        }
+        let r: Result<(), jmap.Error> = try one_same(mut w, mut b, g, mut t)
+        if r is .Err(e) {
+            if e is .Net { e: .Stopped } { fail e.clone() }
+            t.later = true
+            w.dead = !(e is .Method { .. })
+            for (o, _) in g.all {
+                if t.settled(o.change) { continue }
+                if e.maybe_done() { t.unsure.push(o.change) } else { t.again.push(o.change) }
+            }
+        }
+    }
+    .Sent { done: t.done, refused: t.refused, denied: t.denied, later: t.later, again: t.again, unsure: t.unsure, moved: [], copied: [] }
+}
+
+fn Outcomes.settled(t: Outcomes, change: i64) -> bool { t.done.contains(change) || t.again.contains(change) || t.unsure.contains(change) || t.refused.view_of().any({ x => x.change == change }) }
+
+/// Every step does no harm when it is done twice, so after a lost answer the news says what is left to do.
+priv fn one_same(mut w: Wire, mut b: Book, given: Same, mut t: Outcomes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let o: imap.Opened = open_rack(mut w, mut b, given.rack, true)?
+    // A server says yes to a change of a message that is not there, so those that somebody has moved wait for the news.
+    if refresh(mut w, mut b, given.rack, o)?.len() > 0 { b.said = "" }
+    let g: Same = given.clone()
+    g.all = [x.clone() for x in given.all if o.validity == .Some(x.1.validity) && b.racks[given.rack].ids.contains(x.1.uid)]
+    for x in given.all { if !g.all.view_of().any({ y => y.0.change == x.0.change }) { t.again.push(x.0.change) } }
+    if g.all.len() == 0 { return }
+    let all: Vec<store.Outgoing> = [x.0.clone() for x in g.all]
+    if !w.writes {
+        for x in all { t.refused.push(store.Refused { change: x.change, why: "the server only lets us read this folder" }) }
+        return
+    }
+    let uids: Vec<imap.Range> = ranges([x.1.uid for x in g.all])
+    for (words, on) in [(g.on.clone(), true), (g.off.clone(), false)] {
+        if words.len() == 0 { continue }
+        if w.ask(try w.s.mark(uids, words, on, .None))? is .No { code, bad } {
+            t.no(mut b, all, code, bad)
+            return
+        }
+    }
+    if g.to != g.rack {
+        let .Some(target) = b.folder(b.racks[g.to].key) else { fail .NotShown { why: NOT_SHOWN } }
+        if w.ask(try w.s.move_to(uids, target.name))? is .No { code, bad } {
+            // It can have moved some of them first.
+            if all.len() > 1 { for x in all { t.unsure.push(x.change) } } else { t.no(mut b, all, code, bad) }
+            return
+        }
+        for x in g.all {
+            let _ = b.racks[g.rack].ids.remove(x.1.uid)
+            let _ = b.racks[g.rack].at.remove(id_in(x.0.remote) ?? 0)
+        }
+        // What becomes of them now is not seen as something that leaves this folder.
+        b.said = ""
+    }
+    if g.only is .Some(wanted) {
+        if !set_labels(mut w, mut b, g, wanted, mut t)? { return }
+    } else {
+        for (words, on) in [(g.more.clone(), true), (g.less.clone(), false)] {
+            if words.len() == 0 { continue }
+            if w.ask(try w.s.label(uids, words, on))? is .No { code, bad } {
+                t.no(mut b, all, code, bad)
+                return
+            }
+        }
+    }
+    for x in all { t.done.push(x.change) }
+}
+
+/// Gives messages that came out of the bin or spam exactly these labels. Those that we do not show are left on them.
+priv fn set_labels(mut w: Wire, mut b: Book, g: Same, wanted: Vec<str>, mut t: Outcomes) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let o: imap.Opened = open_rack(mut w, mut b, ALL, true)?
+    if refresh(mut w, mut b, ALL, o)?.len() > 0 { b.said = "" }
+    let changes: Map<str, Vec<u64>> = Map.new()
+    let uids: Vec<u64> = []
+    for x in g.all {
+        if b.racks[ALL].at.get_cloned(id_in(x.0.remote) ?? 0) is .Some(u) { uids.push(u) } else {
+            // The server says that it moved it, and it is not there.
+            for y in g.all { t.unsure.push(y.0.change) }
+            return false
+        }
+    }
+    let now: Map<u64, imap.Mail> = gather(w.about(ranges(uids), [.Id, .Labels], .None)?)
+    for u in uids {
+        let .Some(m) = now.get_cloned(u) else { continue }
+        let have: Vec<str> = []
+        for l in m.labels ?? [] { if b.folder_of(l) is .Some(k) && b.label_of(k) is .Some(name) { have.push(name.clone()) } }
+        for name in wanted { if !have.contains(name) { note(mut changes, "+$name", u) } }
+        for name in have { if !wanted.contains(name) { note(mut changes, "-$name", u) } }
+    }
+    for c in changes.keys() {
+        if w.ask(try w.s.label(ranges(changes.get_cloned(c) ?? []), [c[1..].clone()], c.starts_with("+")))? is .No { code, bad } {
+            t.no(mut b, [x.0.clone() for x in g.all], code, bad)
+            return false
+        }
+    }
+    true
+}
+
+priv fn note(mut to: Map<str, Vec<u64>>, key: str, uid: u64) {
+    let list: Vec<u64> = to.get_cloned(key) ?? []
+    list.push(uid)
+    let _ = to.insert(key.clone(), list)
+}
+
+// ---- labels themselves
+
+/// Gives a label another name, or removes it.
+priv fn relabel(mut w: Wire, mut b: Book, what: store.Labelling) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let (folder, remote): (i64, str) = match what { .Rename { folder, remote, .. } => (folder, remote.clone()), .Remove { folder, remote } => (folder, remote.clone()) }
+    let .Some(f) = b.folder(remote) else {
+        b.stale = true
+        return .Relabelled { folder, came: .Away }
+    }
+    // Nothing else is ever renamed or removed.
+    if f.role is .Some(_) || !b.labels { return .Relabelled { folder, came: .Refused { why: "the server keeps that folder itself" } } }
+    let r: Reply = match what {
+        .Remove { .. } => w.ask(try w.s.delete_label(f.name))?,
+        .Rename { name, .. } => {
+            let path: str = name_there(b.folders, name)
+            if path == f.name.text { return .Relabelled { folder, came: .Renamed { name: name.clone(), list: [] } } }
+            let to: Result<imap.Name, imap.Refusal> = try w.s.name(path)
+            let .Ok(n) = to else { return .Relabelled { folder, came: .Refused { why: "a label cannot be called that" } } }
+            w.ask(try w.s.rename(f.name, n))?
+        }
+    }
+    if r is .No { code, bad } {
+        if code is .Unavailable || code is .Limit { fail said_no(code, bad) }
+        return .Relabelled { folder, came: .Refused { why: "the server does not allow it" } }
+    }
+    let old: Vec<imap.Folder> = b.folders.clone()
+    b.know(w.folders()?)
+    let .Rename { name, .. } = what else { return .Relabelled { folder, came: .Removed } }
+    let new: str = name_there(old, name)
+    let list: Vec<store.Renamed> = []
+    for x in usable(old) {
+        let was: str = x.name.text
+        if was != f.name.text && !(f.delimiter.len() > 0 && was.starts_with("${f.name.text}${f.delimiter}")) { continue }
+        let now: str = key_of("$new${was[f.name.text.len()..]}")
+        if b.folder(now) is .Some(_) { list.push(store.Renamed { was: key_of(was), now }) }
+    }
+    .Relabelled { folder, came: .Renamed { name: name.clone(), list } }
+}

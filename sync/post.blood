@@ -41,8 +41,9 @@ pub enum Posted {
     Away { why: str, wrong: bool }
 }
 
-/// Where an account sends, and as whom. With `why`, there is no password, and that is the reason.
-pub struct Outlet { pub url: str, pub user: str, pub password: str, pub why: str = "" }
+/// Where an account sends, and as whom. With `why`, there is no password, and that is the reason. With `by_token` it is a token
+/// from the provider, and the link of an account that is signed in there puts it in.
+pub struct Outlet { pub url: str, pub user: str, pub password: str, pub why: str = "", pub by_token: bool = false }
 
 /// What we call ourselves to the server. It tells nothing about this computer.
 priv const ME: str = "[127.0.0.1]"
@@ -58,7 +59,7 @@ priv const NEWEST: u64 = 200
 linear struct Postman { talk: net.Talk, s: smtp.Session, key: str }
 
 /// Why no message could be begun.
-priv struct Block { why: str, wrong: bool = false, stopped: bool = false }
+priv struct Block { why: str, wrong: bool = false, stopped: bool = false, token: bool = false }
 
 enum Heard { Event { e: smtp.Event }, Late, Dot }
 
@@ -117,10 +118,11 @@ priv fn Postman.greet(mut h: Postman, o: Outlet) -> bool needs { std.sys.Net, st
             .Ok(.Event { e }) => match e {
                 .Encrypt => { return true }
                 .Ready => {
-                    let asked: Result<(), smtp.Refusal> = try h.s.sign_in(.Password { user: o.user.clone(), password: o.password.clone() })
+                    let asked: Result<(), smtp.Refusal> = try h.s.sign_in(if o.by_token { .Token { user: o.user.clone(), token: o.password.clone() } } else { .Password { user: o.user.clone(), password: o.password.clone() } })
                     if asked is .Err(x) { fail Block { why: x.text() } }
                 }
                 .SignedIn => { return false }
+                .NotSignedIn { wrong: true, .. } if o.by_token => fail Block { why: "the server for sending does not accept the sign-in at the provider", wrong: true, token: core.wants_new_token(h.s.token_status()) },
                 .NotSignedIn { wrong, reply } => fail Block { why: if wrong { "the server for sending did not accept the name or the password" } else { "the server for sending does not let us in now. It says: ${said(reply)}" }, wrong },
                 .Broken { fault, said: more } => fail Block { why: if more is .Some(x) { "${fault.text()}. It says: ${said(x)}" } else { fault.text() } },
                 .Closed | .Message => fail Block { why: "the connection to the server for sending was lost" },
@@ -243,6 +245,34 @@ pub fn Link.send_through(mut l: Link, move o: Outlet) {
     if move old is .Some(x) { std.text.zeroize(mut x.password) }
 }
 
+/// The same as [[open_post]], with a token from the provider when the account has one. When the server does not take it, it can
+/// have ended, so another is asked for once.
+priv fn Link.open_outlet(mut l: Link, at: Outlet, key: str) -> Postman needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Block } {
+    if !at.by_token || at.why.len() > 0 { return open_post(at, key, l.book.read_only, l.limits, l.bell)? }
+    let o: Outlet = at.clone()
+    defer std.text.zeroize(mut o.password)
+    o.password = l.token_to_send()?
+    let r: Result<Postman, Block> = try open_post(o, key, l.book.read_only, l.limits, l.bell)
+    match move r {
+        .Ok(x) => move x,
+        .Err(b) => {
+            if !b.token { fail b.clone() }
+            l.token_refused(o.password)
+            std.text.zeroize(mut o.password)
+            o.password = l.token_to_send()?
+            open_post(o, key, l.book.read_only, l.limits, l.bell)?
+        }
+    }
+}
+
+priv fn Link.token_to_send(mut l: Link) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Block } {
+    let r: Result<Pass, jmap.Error> = try l.pass()
+    match move r {
+        .Ok(p) => std.mem.take(mut p.secret),
+        .Err(e) => fail Block { why: e.text(), wrong: e.is_sign_in(), stopped: e is .Net { e: .Stopped } },
+    }
+}
+
 /// The two steps that need the server for sending. It fails only when the program is closing.
 fn Link.deliver(mut l: Link, e: Handover) -> Posted needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { jmap.Error } {
     if e is .Finish { key } {
@@ -256,7 +286,7 @@ fn Link.deliver(mut l: Link, e: Handover) -> Posted needs { std.sys.Net, std.sys
     }
     let .Offer { key, raw, sender, to } = e else { fail .Missing }
     let .Some(o) = l.outlet else { return .Away { why: "this account has no address for sending", wrong: false } }
-    let r: Result<Postman, Block> = try open_post(o, key, l.book.read_only, l.limits, l.bell)
+    let r: Result<Postman, Block> = try l.open_outlet(o, key)
     match move r {
         .Err(b) => {
             if b.stopped { fail .Net { e: .Stopped } }
@@ -331,6 +361,17 @@ priv fn is_there(mut w: Wire, mut b: Book, folder: str, key: str) -> bool needs 
     }
 }
 
+/// The same on a server with labels. It makes the copy itself, so there is never one from us, and it has a folder with everything.
+fn look_among_all(mut w: Wire, mut b: Book, e: Handover) -> Posted needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    b.must_show()?
+    let all: str = b.racks[ALL].key.clone()
+    match e {
+        .Look { key, .. } => if is_there(mut w, mut b, all, key)? { .Found } else { .NotFound },
+        .File { key, .. } => if is_there(mut w, mut b, all, key)? { .Filed } else { .NoCopy { why: "the server has not put a copy in sent mail", later: true } },
+        _ => fail .Missing,
+    }
+}
+
 /// The two steps that need the server for reading.
 priv fn look_or_file(mut w: Wire, mut b: Book, e: Handover) -> Posted needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
     match e {
@@ -371,6 +412,8 @@ fn Progress.next_parcel(mut p: Progress, mut s: store.Store, read_only: bool, wa
     if read_only { s.posts_back(p.account, CLOSED, LEFT, wall)? }
     let .Some(x) = s.next_post(p.account, wall, read_only)? else { return .None }
     let sent: Option<str> = s.folder_with(p.account, "sent")?
+    // That folder can be hidden there, and what is sent is also among all mail.
+    if sent is .None && s.has_labels(p.account)? { sent = s.folder_with(p.account, "archive")? }
     match x.stage {
         .Waiting | .Placing | .Placed => {
             let able: Result<(), store.Error> = try s.can_send(p.account, x.sender)

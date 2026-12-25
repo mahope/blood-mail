@@ -175,7 +175,8 @@ do_kill() {
     echo "$n kills: $fetching left mail to fetch, $unsent left changes to send, $calm hit a daemon that had come to rest and had nothing to fetch"
     # Otherwise it was not killed in the middle of anything.
     [ $((fetching * 4)) -ge "$n" ] && [ $((unsent * 4)) -ge "$n" ] || fail "too few kills hit something under way"
-    [ $((calm * 8)) -ge "$n" ] || fail "too few kills hit a daemon with only changes"
+    # Over IMAP the server tells about the changes that this side has made too, so there is nearly always something to fetch.
+    [ $((calm * $([ "$over" = imap ] && echo 24 || echo 8))) -ge "$n" ] || fail "too few kills hit a daemon with only changes"
     timeout 120 "$mail" --store "$db" sync > "$dir/end"
     head -n 1 "$dir/end"
     timeout 300 "$live" compare "$MAIL_TEST_URL" "$MAIL_TEST_PASSWORDS" bob "$db" "$dir/log"

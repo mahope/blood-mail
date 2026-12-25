@@ -28,7 +28,9 @@ pub fn Error.text(e: Error) -> str {
     match e {
         .NotEncrypted => "a password is only sent to another computer with encryption, so the address must begin with https://, imaps:// or smtps://, or with smtp:// when the server can change to encryption",
         .NotHere { system } => "on $system, passwords can only be kept for a server on this computer for now, because the check that other users cannot read the files has not been tried there",
-        .Missing { name } => "there is no password for the account ${name.replace("\n", " ")}",
+        .Missing { name } => if name.ends_with(SIGNED_IN) { "the account ${plain(name)} is not signed in" } else if name.ends_with(CLIENT) { "there is no client id for ${plain(name)}" } else { "there is no password for the account ${name.replace("\n", " ")}" },
+        .Damaged { name } if name.ends_with(SIGNED_IN) => "what the account ${plain(name)} is signed in with cannot be read. Sign in again",
+        .Damaged { name } if name.ends_with(CLIENT) => "the secret of the client id for ${plain(name)} cannot be read. Set it again",
         .Damaged { name } => "the password for the account ${name.replace("\n", " ")} cannot be read. ${if name.ends_with(SENDING) { "Give the account its address for sending again" } else { "Remove the account and add it again" }}",
         .Open { path } => "other users can read $path, so it is not used",
         .Theirs { path } => "$path belongs to another user, so it is not used",
@@ -50,7 +52,25 @@ priv const SENDING: str = "\n(for sending)"
 /// The owner of the password that an account sends with, when that is another one than it reads with.
 pub fn Owner.for_sending(name: str, url: str, user: str) -> Owner { Owner { name: "$name$SENDING", url: url.clone(), user: user.clone() } }
 
+/// What an account is signed in with at a provider, and the secret of the owner's client id there.
+priv const SIGNED_IN: str = "\n(signed in)"
+priv const CLIENT: str = "\n(client id)"
+
+/// The owner of the refresh token of an account. It opens only for the address that it is sent to and the client id that it was
+/// made for, so it is never sent anywhere else.
+pub fn Owner.for_sign_in(name: str, url: str, client: str) -> Owner { Owner { name: "$name$SIGNED_IN", url: url.clone(), user: client.clone() } }
+
+/// The owner of the secret of a client id. A name of an account never has a line break in it, and this has two.
+pub fn Owner.for_client(provider: str, url: str, client: str) -> Owner { Owner { name: "\n$provider$CLIENT", url: url.clone(), user: client.clone() } }
+
+/// The name without what was put after it.
+priv fn plain(name: str) -> str { name.replace(SIGNED_IN, "").replace(CLIENT, "").replace("\n", "") }
+
 pub const MAX_PASSWORD: u64 = 1024
+/// A token can be much longer than a password. With what goes around it, it is still less than what is read of a file.
+pub const MAX_TOKEN: u64 = 3500
+
+priv fn most_of(o: Owner) -> u64 { if o.name.ends_with(SIGNED_IN) { MAX_TOKEN } else { MAX_PASSWORD } }
 priv const VERSION: u8 = 1
 priv const NONCE: u64 = 12
 /// Passwords are filled up to this many bytes, so the size of a file does not tell how long one is.
@@ -99,7 +119,7 @@ pub fn Vault.save(v: Vault, o: Owner, password: str) needs { own.Guard, std.sys.
     if refuses(o.url) is .Some(why) { fail why }
     let raw: [u8] = password
     if raw.len() == 0 { fail .Invalid { why: "the password is empty" } }
-    if raw.len() > MAX_PASSWORD { fail .Invalid { why: "the password is too long" } }
+    if raw.len() > most_of(o) { fail .Invalid { why: "the password is too long" } }
     if !raw.all({ c => c >= 32 && c != 127 }) { fail .Invalid { why: "the password has a control character in it" } }
     private_folder(v.folder)?
     let key: [u8; 32] = [0u8; 32]
@@ -108,7 +128,7 @@ pub fn Vault.save(v: Vault, o: Owner, password: str) needs { own.Guard, std.sys.
     let nonce: [u8; 12] = [0u8; 12]
     let fresh: Vec<u8> = random(NONCE)?
     let _ = std.slice.copy_bytes(mut nonce, fresh)
-    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PASSWORD + STEP)
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(most_of(o) + STEP)
     defer plain.zeroize()
     plain.push_bytes(raw)
     while plain.len() % STEP != 0 { plain.push_bytes([0u8]) }
@@ -132,7 +152,7 @@ pub fn Vault.read(v: Vault, o: Owner) -> str needs { own.Guard, std.sys.Fs, std.
     if b.len() <= 1 + NONCE || b.view_of()[0] != VERSION { fail damaged }
     let nonce: [u8; 12] = [0u8; 12]
     let _ = std.slice.copy_bytes(mut nonce, b.view_of()[1..1 + NONCE])
-    let clear: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PASSWORD + STEP)
+    let clear: std.bytes.Bytes = std.bytes.Bytes.with_capacity(most_of(o) + STEP)
     defer clear.zeroize()
     let opened: Option<()> = try std.crypto.chacha20_poly1305_open(key, nonce, bound(o), b.view_of()[1 + NONCE..], mut clear)
     if opened is .None { fail damaged }
@@ -142,13 +162,20 @@ pub fn Vault.read(v: Vault, o: Owner) -> str needs { own.Guard, std.sys.Fs, std.
     text ?? fail damaged
 }
 
-/// Takes away what is kept for an account, also the password that it sends with.
+/// Takes away one thing that is kept, and nothing else of the same account.
+pub fn Vault.forget_one(v: Vault, o: Owner) needs { std.sys.Fs } fails { Error } { drop_file(v.file(o.name))? }
+
+/// Takes away what is kept for an account, also the password that it sends with, and what it is signed in with.
 pub fn Vault.forget(v: Vault, name: str) needs { std.sys.Fs } fails { Error } {
-    for path in [v.file(name), v.file("$name$SENDING")] {
-        if !(std.sys.Fs.exists(path) ?? false) { continue }
-        let gone: Option<()> = try std.sys.Fs.remove(path)
-        if gone is .None { fail .Files { path: path.clone() } }
+    for path in [v.file(name), v.file("$name$SENDING"), v.file("$name$SIGNED_IN")] {
+        drop_file(path)?
     }
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let gone: Option<()> = try std.sys.Fs.remove(path)
+    if gone is .None { fail .Files { path: path.clone() } }
 }
 
 /// Puts the key in `into`. With `make` it is made when it is not there.

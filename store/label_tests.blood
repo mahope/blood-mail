@@ -1,0 +1,294 @@
+namespace store
+
+priv fn label_folders() -> Vec<RemoteFolder> {
+    [
+        remote_folder("I", "Inbox", "inbox"), remote_folder("A", "Alle", "archive"), remote_folder("T", "Papirkurv", "trash"), remote_folder("J", "Spam", "junk"),
+        remote_folder("S", "Sendt", "sent"), remote_folder("V", "Vigtigt", "important"), remote_folder("W", "Work", ""), remote_folder("WS", "Work/Site", ""), remote_folder("H", "Home", ""),
+    ]
+}
+
+priv fn in_all(remote: str, folders: Vec<str>) -> Seen { Seen { remote: remote.clone(), folders: folders.clone(), seen: false, flagged: false, labels: [], rest: "" } }
+
+/// An account with labels, and one message with these of them.
+priv fn with_labels(mut s: Store, folders: Vec<str>) -> (i64, i64) needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_server("work", "alice@example.test", Login { url: "http://127.0.0.1/", user: "alice" }, false)?
+    s.set_labels(a, true)?
+    let _ = s.set_folders(a, label_folders())?
+    s.start_again(a, "s1")?
+    let _ = s.listed(a, ["m1"], NOW)?
+    s.receive(a, [.Mail { seen: in_all("m1", folders), raw: mail("m1", "", "body") }], NOW)?
+    let _ = s.listed(a, [], NOW)?
+    s.news(a, nothing_new("s2"), NOW)?
+    (a, held_id(mut s, a, "m1")?)
+}
+
+priv fn folder_called(mut s: Store, account: i64, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    for f in s.folders(.Some(account))? { if f.name == name { return f.id } }
+    0
+}
+
+/// The names of the folders that a message is in.
+priv fn where_is(mut s: Store, id: i64) -> str needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for f in s.folders(.None)? { if s.folders_of(id)?.contains(f.id) { out.push(f.name.clone()) } }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "what the owner does with a message that has labels" {
+    // Where it is, what is done, where it is then, and what the server is told.
+    let cases: Vec<(str, str, str, str)> = [
+        ("I A W", "archive", "Alle Work", "A,I,W > A,W"),
+        ("A W", "archive", "Alle Work", ""),
+        ("I A W", "Home", "Alle Home Work", "A,I,W > A,H,W"),
+        ("I A W", "Home from Work", "Alle Home", "A,I,W > A,H"),
+        ("I A S", "Home from Sendt", "Alle Home Sendt", "A,I,S > A,H,S"),
+        ("A W", "Inbox", "Alle Inbox Work", "A,W > A,I,W"),
+        ("I A W", "Alle", "Alle Work", "A,I,W > A,W"),
+        ("I A W", "Papirkurv", "Papirkurv", "T"),
+        ("I A W", "Spam", "Spam", "J"),
+        ("T", "Work", "Alle Work", "A,W"),
+        ("T", "Inbox", "Alle Inbox", "A,I"),
+        ("J", "archive", "Alle", "A"),
+        ("I A", "+Home", "Alle Home Inbox", "A,I > A,H,I"),
+        ("I A", "+home", "Alle Home Inbox", "A,I > A,H,I"),
+        ("I A V", "-Vigtigt", "Alle Inbox", "A,I,V > A,I"),
+        ("I A W", "-Inbox", "Alle Work", "A,I,W > A,W"),
+        ("I A", "-Nothing", "Alle Inbox", ""),
+    ]
+    for (at, what, after, sent) in cases {
+        provide { std.sys.MemFs } {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            let (a, id): (i64, i64) = with_labels(mut s, at.split(" "))?
+            let before: str = where_is(mut s, id)?
+            let p: Vec<str> = what.split(" from ")
+            let change: Change = if what == "archive" { .Archive } else if what.starts_with("+") || what.starts_with("-") { .Label { name: what[1..].clone(), on: what.starts_with("+") } } else {
+                .Move { folder: folder_called(mut s, a, p[0])?, from: if p.len() > 1 { .Some(folder_called(mut s, a, p[1])?) } else { .None } }
+            }
+            let undo: Option<i64> = s.change([id], change, "owner", "x", NOW)?
+            if where_is(mut s, id)? != after { dbg("$at $what: ${where_is(mut s, id)?}") }
+            assert where_is(mut s, id)? == after && undo is .Some(_) == (sent.len() > 0)
+            let out: Vec<Outgoing> = s.send_next(a, 9)?
+            assert out.len() == (if sent.len() > 0 { 1 } else { 0 })
+            if out.len() == 0 { continue }
+            let said: str = names_of(out[0].folders)
+            if out[0].before is .Some(_) { said = "${names_of(out[0].before)} > $said" }
+            if said != sent { dbg("$at $what: $said") }
+            assert said == sent
+            // The server has done it, and then it is taken back. All that was there is there again.
+            s.answered(a, [out[0].change], [], NOW)?
+            assert where_is(mut s, id)? == after
+            if undo is .Some(u) { let _ = s.undo(u)? }
+            let back: Vec<Outgoing> = s.send_next(a, 9)?
+            assert back.len() == 1 && where_is(mut s, id)? == before && s.check()? == []
+            s.answered(a, [back[0].change], [], NOW)?
+            assert where_is(mut s, id)? == before && s.outbox_count(a)? == 0
+        }
+    }
+}
+
+priv fn names_of(list: Option<Vec<str>>) -> str {
+    let l: Vec<str> = list ?? []
+    l.sort()
+    std.text.join(l, ",")
+}
+
+test "archiving many in part takes only the inbox away, and undo of it gives the labels back" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (_, id): (i64, i64) = with_labels(mut s, ["I", "A", "W"])?
+        let (undo, missed): (Option<i64>, Vec<Missed>) = s.change_some([id, 9999], .Archive, "owner", "archive", NOW)?
+        assert where_is(mut s, id)? == "Alle Work" && [m.message for m in missed] == [9999]
+        let (back, none): (Vec<i64>, Vec<Missed>) = s.undo_some(undo ?? 0)?
+        assert back == [id] && none.len() == 0 && where_is(mut s, id)? == "Alle Inbox Work" && s.waiting(9)?.len() == 0
+    }
+}
+
+test "what cannot be done with a message that has labels" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, id): (i64, i64) = with_labels(mut s, ["T"])?
+        // A label on something in the bin would only be seen by nobody.
+        assert (try s.change([id], .Label { name: "Work", on: true }, "owner", "label", NOW)) is .Err(.Invalid { .. })
+        assert (try s.change([id], .Move { folder: folder_called(mut s, a, "Sendt")? }, "owner", "move", NOW)) is .Err(.Invalid { .. })
+        let _ = s.change([id], .Archive, "owner", "archive", NOW)?
+        for name in ["Alle", "alle", "Papirkurv", "Sendt", "", " ", "a//b", "/a", "\\Inbox", "a\nb", "x".repeat(226)] {
+            assert (try s.change([id], .Label { name: name.clone(), on: true }, "owner", "label", NOW)) is .Err(.Invalid { .. })
+        }
+        assert s.folders(.Some(a))?.len() == 9 && where_is(mut s, id)? == "Alle"
+    }
+}
+
+test "a label that somebody else puts on or takes off meanwhile is kept" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, id): (i64, i64) = with_labels(mut s, ["I", "A", "W"])?
+        let _ = s.change([id], .Label { name: "Home", on: true }, "owner", "label", NOW)?
+        // It is out of the inbox and important there, and not in Work any more.
+        s.news(a, News { state: "s3", more: false, created: [], updated: [in_all("m1", ["A", "V"])], destroyed: [] }, NOW)?
+        assert where_is(mut s, id)? == "Alle Home Vigtigt"
+        let out: Vec<Outgoing> = s.send_next(a, 9)?
+        assert out.len() == 1 && names_of(out[0].before) == "A,I,W" && names_of(out[0].folders) == "A,H,I,W"
+        // The answer is lost, and the news says that the label is there.
+        s.news(a, News { state: "s4", more: false, created: [], updated: [in_all("m1", ["A", "V", "H"])], destroyed: [] }, NOW)?
+        let _ = s.looked(a, [.State { seen: in_all("m1", ["A", "V", "H"]) }], NOW)?
+        s.news(a, nothing_new("s5"), NOW)?
+        assert s.outbox_count(a)? == 0 && s.notices(9)?.len() == 0 && where_is(mut s, id)? == "Alle Home Vigtigt"
+        // Thrown out there while a label waits here: the label has nothing to be on.
+        let _ = s.change([id], .Label { name: "Work", on: true }, "owner", "label", NOW)?
+        s.news(a, News { state: "s6", more: false, created: [], updated: [in_all("m1", ["T"])], destroyed: [] }, NOW)?
+        let _ = s.looked(a, [.State { seen: in_all("m1", ["T"]) }], NOW)?
+        assert where_is(mut s, id)? == "Papirkurv" && s.send_next(a, 9)?.len() == 0 && s.outbox_count(a)? == 0 && s.check()? == []
+    }
+}
+
+test "a new label is made on the server before a message gets it" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, id): (i64, i64) = with_labels(mut s, ["I", "A"])?
+        let _ = s.change([id], .Label { name: " New/One ", on: true }, "owner", "label", NOW)?
+        assert s.send_next(a, 9)?.len() == 0
+        let .Some(f) = s.folder_to_make(a)? else { return assert false }
+        assert f.name == "New/One" && s.folder_made(a, f.id, "N")?
+        let out: Vec<Outgoing> = s.send_next(a, 9)?
+        assert out.len() == 1 && names_of(out[0].folders) == "A,I,N" && s.folder_to_make(a)? is .None && s.labels(id)? == ["New/One"]
+    }
+}
+
+test "labels are made, get another name, and are removed" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, id): (i64, i64) = with_labels(mut s, ["I", "A", "W", "WS"])?
+        let work: i64 = folder_called(mut s, a, "Work")?
+        for name in ["Work", "work", "Inbox", "", "a//b"] { assert (try s.make_label(a, name)) is .Err(.Invalid { .. }) }
+        let new: i64 = s.make_label(a, "New")?
+        // An empty folder that waits to be made is not tidied away.
+        assert !s.tidy(a)? && s.folder_to_make(a)? is .Some(f) && f.id == new
+        s.rename_label(new, "Newer")?
+        assert s.folder_to_make(a)? is .Some(f) && f.name == "Newer" && s.folder_made(a, new, "N")? && s.folder_to_make(a)? is .None && s.label_to_change(a)? is .None
+        // What is inside a label goes with it, and the server's old name does not come back while it waits.
+        assert (try s.rename_label(work, "Work/Deep")) is .Err(.Invalid { .. }) && (try s.rename_label(work, "home")) is .Err(.Invalid { .. })
+        s.rename_label(work, "Job")?
+        let list: Vec<RemoteFolder> = label_folders()
+        list.push(remote_folder("N", "Newer", ""))
+        let _ = s.set_folders(a, list)?
+        assert where_is(mut s, id)? == "Alle Inbox Job Job/Site"
+        assert s.label_to_change(a)? == .Some(.Rename { folder: work, remote: "W", name: "Job" })
+        // It gets a third name while the server is busy with the second.
+        s.rename_label(work, "Jobs")?
+        s.label_renamed(a, work, "Job", [Renamed { was: "W", now: "J1" }, Renamed { was: "WS", now: "J1S" }])?
+        assert s.label_to_change(a)? == .Some(.Rename { folder: work, remote: "J1", name: "Jobs" })
+        s.label_renamed(a, work, "Jobs", [Renamed { was: "J1", now: "J2" }, Renamed { was: "J1S", now: "J2S" }])?
+        assert s.label_to_change(a)? is .None && links(mut s, a)?.get_cloned("J2") == .Some(work) && where_is(mut s, id)? == "Alle Inbox Jobs Jobs/Site"
+        // A change that waits is not a reason to make it again.
+        let home: i64 = folder_called(mut s, a, "Home")?
+        let _ = s.change([id], .Label { name: "Home", on: true }, "owner", "label", NOW)?
+        s.remove_label(home)?
+        assert (try s.rename_label(home, "House")) is .Err(.Invalid { .. })
+        assert s.label_to_change(a)? == .Some(.Remove { folder: home, remote: "H" })
+        s.label_removed(a, home)?
+        assert s.folder_to_make(a)? is .None && s.send_next(a, 9)?.len() == 0 && where_is(mut s, id)? == "Alle Inbox Jobs Jobs/Site" && s.count()? == 1
+        s.remove_label(work)?
+        s.label_removed(a, work)?
+        assert where_is(mut s, id)? == "Alle Inbox Jobs/Site" && s.check()? == []
+        for f in s.folders(.Some(a))? { if f.role.len() > 0 { assert (try s.remove_label(f.id)) is .Err(.Invalid { .. }) && (try s.rename_label(f.id, "x")) is .Err(.Invalid { .. }) } }
+    }
+}
+
+test "the new names of labels inside each other wait until the server has them all" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, id): (i64, i64) = with_labels(mut s, ["A", "W", "WS"])?
+        let (work, site): (i64, i64) = (folder_called(mut s, a, "Work")?, folder_called(mut s, a, "Work/Site")?)
+        s.rename_label(site, "Place")?
+        s.rename_label(work, "Job")?
+        // Nothing is done there yet, and somebody has made one more inside each.
+        let more: Vec<RemoteFolder> = [remote_folder("WX", "Work/New", ""), remote_folder("WSX", "Work/Site/New", "")]
+        let list: Vec<RemoteFolder> = label_folders()
+        for f in more { list.push(f.clone()) }
+        let _ = s.set_folders(a, list)?
+        assert where_is(mut s, id)? == "Alle Job Place" && folder_called(mut s, a, "Job/New")? != 0 && folder_called(mut s, a, "Place/New")? != 0
+        // The outer one is done, so the inner one is called something that it never was here.
+        s.label_renamed(a, work, "Job", [Renamed { was: "W", now: "J" }, Renamed { was: "WS", now: "JS" }])?
+        let now: Vec<RemoteFolder> = [f.clone() for f in label_folders() if !f.remote.starts_with("W")]
+        for f in [remote_folder("J", "Job", ""), remote_folder("JS", "Job/Site", "")] { now.push(f.clone()) }
+        let _ = s.set_folders(a, now)?
+        assert where_is(mut s, id)? == "Alle Job Place" && s.label_to_change(a)? == .Some(.Rename { folder: site, remote: "JS", name: "Place" })
+        // The same when the inner one was here first.
+        for f in [remote_folder("YS", "Yard/Shed", ""), remote_folder("Y", "Yard", "")] { now.push(f.clone()) }
+        let _ = s.set_folders(a, now)?
+        let (shed, yard): (i64, i64) = (folder_called(mut s, a, "Yard/Shed")?, folder_called(mut s, a, "Yard")?)
+        s.rename_label(shed, "Hut")?
+        s.rename_label(yard, "Garden")?
+        let _ = s.set_folders(a, now)?
+        assert shed < yard && folder_called(mut s, a, "Hut")? == shed && folder_called(mut s, a, "Garden")? == yard
+    }
+}
+
+test "a server that will not rename or remove a label is believed, and the owner is told" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, id): (i64, i64) = with_labels(mut s, ["A", "W", "WS"])?
+        let work: i64 = folder_called(mut s, a, "Work")?
+        s.rename_label(work, "Job")?
+        s.label_refused(a, work, "no", NOW)?
+        assert where_is(mut s, id)? == "Alle Work Work/Site" && s.label_to_change(a)? is .None
+        s.remove_label(work)?
+        s.label_refused(a, work, "no", NOW)?
+        assert where_is(mut s, id)? == "Alle Work Work/Site" && s.label_to_change(a)? is .None
+        assert [n.action.clone() for n in s.notices(9)?] == ["remove-label", "rename-label"]
+        // Somebody removes it there while a new name waits here.
+        s.rename_label(work, "Job")?
+        let _ = s.set_folders(a, [f.clone() for f in label_folders() if f.remote != "W"])?
+        assert s.label_to_change(a)? is .None
+    }
+}
+
+test "folders are not taken for labels where they are not" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let projects: i64 = folder_called(mut s, a, "Projects")?
+        assert (try s.make_label(a, "New")) is .Err(.Invalid { .. }) && (try s.rename_label(projects, "New")) is .Err(.Invalid { .. }) && (try s.remove_label(projects)) is .Err(.Invalid { .. })
+        s.set_labels(a, true)?
+        s.set_read_only(a, true)?
+        assert (try s.make_label(a, "New")) is .Err(.Invalid { .. }) && (try s.rename_label(projects, "New")) is .Err(.Invalid { .. }) && (try s.remove_label(projects)) is .Err(.Invalid { .. })
+        let home: i64 = s.add_account("home", "me@example.com")?
+        assert (try s.make_label(home, "New")) is .Err(.Invalid { .. })
+    }
+}
+
+test "threads are the server's where it has them, and nobody else's" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, first): (i64, i64) = with_labels(mut s, ["A"])?
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = folder_called(mut s, home, "Inbox")?
+        // Two that do not know of each other are one thread there, and one that names another is not.
+        let there: Vec<(str, str, str)> = [("m2", "", "7"), ("m3", "", "7"), ("m4", "In-Reply-To: <m2>\r\n", "8")]
+        let ids: Vec<i64> = []
+        for (id, more, thread) in there {
+            let seen: Seen = in_all(id, ["A"])
+            seen.thread = thread.clone()
+            s.receive(a, [.Mail { seen, raw: mail(id, more, "x") }], NOW)?
+            ids.push(s.message(held_id(mut s, a, id)?)?.thread)
+        }
+        assert ids[0] == ids[1] && ids[2] != ids[0] && s.message(first)?.thread != ids[0]
+        // The same mail in an account without threads of its own is as it always was.
+        for (id, more, _) in there { let _ = s.add(inbox, [mail(id, more, "x")], false, NOW)? }
+        let here: Vec<i64> = [m.thread for m in s.messages(.Folder { id: inbox }, .None, 9)?]
+        let once: Set<i64> = Set.new()
+        for t in here { let _ = once.insert(t) }
+        assert here.len() == 3 && once.len() == 2 && !once.contains(ids[0]) && !once.contains(ids[2])
+    }
+}

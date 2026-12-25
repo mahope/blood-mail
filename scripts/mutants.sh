@@ -2,7 +2,8 @@
 # Breaks the code in copies, one place at a time, and checks that the tests notice.
 # Usage: scripts/mutants.sh [PACKAGE...]. The list is scripts/mutants.txt, or the file in MUTANTS, to run
 # a part of it. ONLY=TEXT runs only the tests with that text, which is faster: what they catch, all of them catch.
-# BLOOD_JOBS sets how many run at once (default 4). The working copy is not changed.
+# BLOOD_JOBS sets how many run at once (default 4), and MUTANT_SECONDS how long each may take (default 300).
+# The working copy is not changed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -35,7 +36,7 @@ one() {
     if ! OLD=$old NEW=$new perl -0pi -e '$n = s/\Q$ENV{OLD}\E/$ENV{NEW}/; END { exit($n == 1 ? 0 : 1) }' "$copy/$file"; then
         echo "STALE   $file: '$old' is not there"; echo bad > "$work/$n.result"; return
     fi
-    (cd "$copy" && timeout 300 blood --db "$copy/db" test "$package" ${ONLY:+-k "$ONLY"}) > "$work/$n.log" 2>&1 || code=$?
+    (cd "$copy" && timeout "${MUTANT_SECONDS:-300}" blood --db "$copy/db" test "$package" ${ONLY:+-k "$ONLY"}) > "$work/$n.log" 2>&1 || code=$?
     # Only a test that ran and failed counts, not code that does not build.
     if [ "$code" != 0 ] && grep -qE ' failed=[1-9]' "$work/$n.log" && ! grep -qE ' refused=[1-9]' "$work/$n.log"; then
         echo "caught  $file: $old -> $new ($((SECONDS - start)) s, $(grep -oE 'failed=[0-9]+' "$work/$n.log" | tail -n 1))"

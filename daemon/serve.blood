@@ -12,6 +12,8 @@ pub struct Config {
     pub signal: Option<i32> = .None
     /// How long to wait for a command that has the store open for a moment.
     pub patience_ms: u64 = 5_000
+    /// Providers that come before those that are known. Only tests have any.
+    pub providers: Vec<oauth.Provider> = []
     /// The version of this program, which clients are told.
     pub version: str = ""
     /// Without it, nobody asks for new versions.
@@ -51,7 +53,7 @@ priv const LAST_POST: u64 = 20_000_000_000
 
 /// An account that is kept the same as its server.
 /// It is `mute` while the password for sending is missing.
-struct Seat { account: i64, key: u64, wires: Wires, progress: sync.Progress, waiting: bool, retired: bool, mute: bool }
+struct Seat { account: i64, key: u64, wires: Wires, progress: sync.Progress, waiting: bool, retired: bool, mute: bool, provider: str }
 
 /// Everything the main loop has. Only the board is seen by the tasks.
 linear struct Hall {
@@ -87,7 +89,7 @@ linear struct Hall {
 
 priv fn failed(why: str) -> actions.Refusal { .Failed { why: why.clone() } }
 
-fn in_use() -> str { "the store is in use. Is the daemon running already?" }
+pub fn in_use() -> str { "the store is in use. Is the daemon running already?" }
 
 /// Opens the store, and tries again for a moment while a command has it.
 priv fn open_store(path: str, patience_ms: u64, trial: Option<place.Place>) -> store.Store needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
@@ -212,6 +214,7 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
     }
     let board: std.sync.Mutex<Vec<Desk>> = std.sync.Mutex.new<Vec<Desk>>([])
     let limits: net.Limits = h.config.limits
+    let safe: vault.Vault = h.config.vault.clone()
     let shelf: std.sync.Mutex<Shelf> = std.sync.Mutex.new<Shelf>(Shelf { upkeep: h.config.upkeep.clone(), chore: .None, done: .None })
     let looked: u64 = std.sys.Clock.now()
     let r: Result<(), actions.Refusal> = .Ok(())
@@ -223,7 +226,7 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
             let fresh: Vec<Seat> = h.settle(board)?
             for n in fresh {
                 let (key, stir, bell): (u64, i32, i32) = (n.key, n.wires.stir, n.wires.bell)
-                tasks.push(fork { toil(board, key, stir, bell, tell, limits) })
+                tasks.push(fork { toil(board, key, stir, bell, tell, limits, safe) })
             }
             if keeping is .Some(k) {
                 let (stir, bell): (i32, i32) = (k.wires.stir, k.wires.bell)
@@ -273,7 +276,7 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
                 let added: Vec<Seat> = h.settle(board)?
                 for n in added {
                     let (key, stir, bell): (u64, i32, i32) = (n.key, n.wires.stir, n.wires.bell)
-                    tasks.push(fork { toil(board, key, stir, bell, tell, limits) })
+                    tasks.push(fork { toil(board, key, stir, bell, tell, limits, safe) })
                 }
                 h.tell_all()
             }
@@ -339,27 +342,38 @@ priv fn Hall.settled(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>) -> Vec<Seat>
         if h.seats.view_of().any({ s => s.account == v.account }) || h.stuck.contains(v.account) && !v.asked { continue }
         let name: str = ""
         for a in h.store.accounts()? { if a.id == v.account { name = a.name.clone() } }
-        let password: Result<str, vault.Error> = try h.config.vault.read(vault.Owner { name: name.clone(), url: v.url.clone(), user: v.user.clone() })
-        match move password {
-            .Err(e) => {
+        let key: Result<(str, Option<Signing>), str> = if v.provider.len() > 0 {
+            match move signing_of(mut h.store, h.config.vault, h.config.providers, name, v.provider)? {
+                .Ok(g) => .Ok(("", .Some(move g))),
+                .Err(why) => .Err(why.clone()),
+            }
+        } else {
+            let read: Result<str, vault.Error> = try h.config.vault.read(vault.Owner { name: name.clone(), url: v.url.clone(), user: v.user.clone() })
+            match move read {
+                .Ok(p) => .Ok((move p, .None)),
+                .Err(e) => .Err(e.text()),
+            }
+        }
+        match move key {
+            .Err(why) => {
                 let _ = h.stuck.insert(v.account)
-                if v.problem != e.text() {
-                    h.store.set_problem(v.account, e.text())?
+                if v.problem != why {
+                    h.store.set_problem(v.account, why)?
                     h.changed()
                 }
             }
-            .Ok(p) => {
+            .Ok((p, signing)) => {
                 let _ = h.stuck.remove(v.account)
                 let (.Some((stir_far, stir)), .Some((bell_far, bell))) = (wire(h.config.transport), wire(h.config.transport)) else { fail .Invalid { why: "cannot make a pair of sockets" } }
-                let outlet: Option<sync.Outlet> = if h.store.outlet(v.account)? is .Some(o) { .Some(outlet_of(h.config.vault, name, o)) } else { .None }
+                let outlet: Option<sync.Outlet> = if h.store.outlet(v.account)? is .Some(o) { .Some(outlet_of(h.config.vault, h.config.providers, name, v.provider, o)) } else { .None }
                 let mute: bool = outlet is .Some(o) && o.why.len() > 0
-                let seat: Seat = Seat { account: v.account, key: h.next_key, wires: Wires { stir, stir_far, bell, bell_far }, progress: sync.Progress.new(v.account, h.config.pace), waiting: false, retired: false, mute }
+                let seat: Seat = Seat { account: v.account, key: h.next_key, wires: Wires { stir, stir_far, bell, bell_far }, progress: sync.Progress.new(v.account, h.config.pace), waiting: false, retired: false, mute, provider: v.provider.clone() }
                 h.next_key += 1
                 // It was asked of the seat before this one, and that is gone.
                 if v.asked { seat.progress.hurry() }
                 // Moved and not copied, so it is in one place in the memory.
                 let password: str = move p
-                board.with({ mut desks => desks.push(Desk { key: seat.key, url: v.url.clone(), user: v.user.clone(), password: std.mem.take(mut password), outlet: std.mem.replace(mut outlet, .None), job: .None, done: .None, gone: false }) })
+                board.with({ mut desks => desks.push(Desk { key: seat.key, url: v.url.clone(), user: v.user.clone(), password: std.mem.take(mut password), outlet: std.mem.replace(mut outlet, .None), signing: std.mem.replace(mut signing, .None), job: .None, done: .None, gone: false }) })
                 h.give(board, mut seat)?
                 h.seats.push(seat.clone())
                 out.push(seat)
@@ -369,8 +383,10 @@ priv fn Hall.settled(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>) -> Vec<Seat>
     out
 }
 
-/// How an account sends. Without a password it still reads its mail, and says why when there is something to send.
-pub fn outlet_of(v: vault.Vault, name: str, at: store.Login) -> sync.Outlet needs { own.Guard, std.sys.Fs, std.sys.Random } {
+/// How an account sends. Without a password it still reads its mail, and says why when there is something to send. At the
+/// provider that it signs in at it sends with the same tokens as it reads with. No other server ever gets one.
+pub fn outlet_of(v: vault.Vault, more: Vec<oauth.Provider>, name: str, provider: str, at: store.Login) -> sync.Outlet needs { own.Guard, std.sys.Fs, std.sys.Random } {
+    if provider.len() > 0 && oauth.called(provider, more) is .Some(p) && net.same_place(p.post, at.url) { return sync.Outlet { url: at.url.clone(), user: at.user.clone(), password: "", by_token: true } }
     let r: Result<str, vault.Error> = try v.read(vault.Owner.for_sending(name, at.url, at.user))
     match move r {
         .Ok(p) => sync.Outlet { url: at.url.clone(), user: at.user.clone(), password: move p },
@@ -705,17 +721,23 @@ priv fn Hall.name_of(mut h: Hall, account: i64) -> str needs { std.sys.Fs } {
 /// of it.
 priv fn Hall.after(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, call: actions.Call) -> Option<u64> needs { std.sys.Net } {
     if call is .Sync { account } {
-        // The missing password can be there now, and only a new seat reads it. Such a seat has never sent anything.
+        // What it could not sign in with can be there now, and only a new seat reads it.
         for i in 0..h.seats.len() {
             let s: Seat = h.seats[i].clone()
-            if s.mute && !s.retired && (account ?? s.account) == s.account { let _ = h.retire(board, s.account) }
+            if (s.mute || s.progress.is_signed_out()) && !s.retired && (account ?? s.account) == s.account { let _ = h.retire(board, s.account) }
         }
         h.stir(account, true)
     }
     if call.action().spec().reads { return .None }
     h.changed()
     match call {
-        .RemoveAccount { account } | .SetReadOnly { account, .. } | .SetSending { account, .. } => h.retire(board, account),
+        .RemoveAccount { account } | .SetReadOnly { account, .. } | .SetSending { account, .. } | .SetSignIn { account, .. } => h.retire(board, account),
+        .SetProvider { provider, .. } => {
+            // Another client id is worth nothing with the old sign-in, and another secret is read by a new seat.
+            for i in 0..h.seats.len() { if h.seats[i].provider == provider && !h.seats[i].retired { let _ = h.retire(board, h.seats[i].account) } }
+            h.stuck = Set.new()
+            .None
+        }
         _ => {
             h.stir(.None, false)
             .None

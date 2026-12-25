@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap sync own vault update place daemon mcp terminal bench live program release look editor app
+blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault update place daemon mcp terminal bench live program release look editor app
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
@@ -46,7 +46,8 @@ when they are stopped. Do the same with the ones you make yourself.
 | `actions` | The catalog: every action, its access check and its log entry | the store |
 | `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
-| `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP, and `post` for SMTP | the store, `net`, `jmap`, `imap`, `smtp` |
+| `oauth` | Signing in at a provider with a browser: the port, the state, the tokens and the one keeper of them for each account. What is known about each provider is in `provider.blood` | `net`, randomness |
+| `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP, `labels` for a server whose folders are labels, `token` for signing in without a password, and `post` for SMTP | the store, `net`, `jmap`, `imap`, `smtp`, `oauth` |
 | `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, and asks what a connection costs. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own | `own`, files, randomness |
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
@@ -60,7 +61,7 @@ when they are stopped. Do the same with the ones you make yourself.
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
 | `release` | Describes and signs a release, for `scripts/release.sh` | `update`, files |
 | `standin` | A small program in place of the real one, for `scripts/update-test.sh` | `place`, `fake` |
-| `fake` | A scripted server that is wrong, slow, cut off or hostile, for JMAP, IMAP and SMTP; only for tests | the network |
+| `fake` | A scripted server that is wrong, slow, cut off or hostile, for JMAP, IMAP (also with labels) and SMTP, and a provider to sign in at with its browser; only for tests | the network |
 | `live` | The programs behind `scripts/server-test.sh` and `scripts/imap-test.sh` | everything |
 | `bench` | Measurements and the kill test | the store and the catalog |
 
@@ -96,6 +97,10 @@ when they are stopped. Do the same with the ones you make yourself.
 - The window never waits for the store or the network, and an answer never replaces what the owner did after the question.
 - Both ways to the daemon, the socket and the port, go through the same tests. Nothing is said on the port before both ends
   have proved that they know the key, and the key is never sent. The store is never held while the network works.
+- Whether folders are labels is known by what the server says (`X-GM-EXT-1`), never by its name, and in the store by `servers.labels`. A folder is
+  known by its mark and not by what it is called. Only differences between labels are sent ([ADR 13](docs/adr/0013-labels.md)).
+- No client id of a provider is in the repository, not even as an example that works. A refresh token is in the vault and an access token only in
+  memory. What a server for tokens says is never shown ([ADR 12](docs/adr/0012-provider-sign-in.md)).
 - A password is never in an argument, a message, the log or the database. Nor is the token of an agent: the database has its hash.
 - A released step in `store/schema.blood` is never edited. Add a new one.
 - Test data is invented: only `example.com`, `example.org` and `example.test`.

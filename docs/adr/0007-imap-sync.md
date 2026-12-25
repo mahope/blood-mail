@@ -29,7 +29,7 @@ account:
 | Any other | The same, and `SELECT`, `CREATE`, `UID STORE`, `UID COPY`, `UID MOVE`, `UID EXPUNGE`, and `APPEND` since [ADR 9](0009-smtp-sending.md) |
 
 So a read-only account cannot change anything, whatever the code above asks for, and no account can send `EXPUNGE`, `CLOSE`,
-`DELETE` or `RENAME`. A `FETCH` that would mark something as read is refused for everybody. Nothing with a literal
+`DELETE` or `RENAME`. (Since [ADR 13](0013-labels.md) the last two can be said to a server whose folders are labels, where they take no mail away.) A `FETCH` that would mark something as read is refused for everybody. Nothing with a literal
 is sent: if the server says no to one, what we send as data is read as commands, and then a list of commands proves
 nothing. The one exception is the message in an `APPEND`, which is let through only after the server has said yes. Names go in quotes, in UTF-8 where the server has agreed to that and else in the old coding.
 

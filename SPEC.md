@@ -1,7 +1,7 @@
 # Specification
 
 Status: approved by the owner on 2026-12-23. Built so far: the store, reading mail, search, Markdown, the action
-catalog, the command line, JMAP, reading and changing mail over IMAP, the daemon, and an app that reads, searches, archives, copies,
+catalog, the command line, JMAP, reading and changing mail over IMAP, Gmail with its labels and a sign-in in the browser (not tried with a real account yet), the daemon, and an app that reads, searches, archives, copies,
 one thread or many, writes with formatting and sends through the daemon, and brings its own when there is none. The rest is not, apart from the prototypes in
 `spikes/`.
 
@@ -95,7 +95,9 @@ text that is quoted from an earlier message in it is left out. It holds 4 MB wit
 that does not fit is left out whole, and the document, the answer and the window all say so. The list names those that were
 left out as far as there is room, and the document says how many they were.
 
-Deleting forever is never offered to an agent. Deleting a folder moves its messages to trash.
+Deleting forever is never offered to an agent. Deleting a folder moves its messages to trash. Where
+folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. There labels can be made, renamed and removed now
+(`make-label`, `rename-label`, `remove-label`). Elsewhere folders cannot yet.
 
 ## Agents
 
@@ -191,7 +193,7 @@ The program keeps itself up to date without a question, and never leaves its own
 |---|---|---|---|
 | 1 | JMAP | Password or token | Fastest sync, and push |
 | 2 | IMAP + SMTP | Password, one for each | Most hosting providers. Both are there: reading, changing and sending |
-| 3 | Gmail, Google Workspace | App password over IMAP first, then OAuth with the user's own client id | A client id in "testing" signs out after 7 days |
+| 3 | Gmail, Google Workspace | App password, or OAuth with the user's own client id | Both are there, and labels are folders ([ADR 12](docs/adr/0012-provider-sign-in.md), [ADR 13](docs/adr/0013-labels.md)). Not tried with a real account yet. A client id in "testing" signs out after 7 days |
 | 4 | Microsoft 365 | OAuth through Graph with the user's own client id | Work accounts often need an administrator's consent |
 
 A server that cannot speak TLS 1.3 is refused with an explanation.
@@ -272,7 +274,7 @@ Each phase ends with something the owner can use.
 4. **Agents.** MCP server, tokens, access per account, sending rules, audit, group undo, and the server daemon.
    *Done when:* every action passes the access test, and the injection set causes nothing to leave the machine from
    an account that is closed for sending.
-5. **Gmail and Microsoft 365**, one account at a time.
+5. **Gmail and Microsoft 365**, one account at a time. The code for Gmail is there, and tested against a scripted server only.
 6. **Built-in AI.** Groups that learn, ask your mail, summaries, drafts in your style, plain-language filters.
 7. **macOS**.
 8. **Android**, and a server that keeps the accounts the same on all devices. Research and a specification of their own

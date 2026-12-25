@@ -1,0 +1,100 @@
+namespace oauth
+
+// Asking the provider for tokens, and reading what it says.
+
+/// What the provider gave. Whoever has it wipes it.
+pub struct Grant { pub refresh: str, pub access: str, pub seconds: u64 }
+
+pub fn Grant.wipe(mut g: Grant) {
+    std.text.zeroize(mut g.refresh)
+    std.text.zeroize(mut g.access)
+}
+
+priv const MOST_ANSWER: u64 = 65_536
+/// Longer than any that is known, and short enough for one line to a server for mail.
+pub const MAX_TOKEN: u64 = 3500
+/// When it does not say how long a token lasts, or says something that cannot be.
+priv const SHORT: u64 = 300
+priv const DAY: u64 = 86_400
+
+/// Changes the code from the browser for tokens.
+fn change_code(p: Provider, app: App, code: str, verifier: str, back: str, limits: net.Limits, bell: Option<i32>) -> Grant needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Fault } {
+    let g: Grant = ask(p, [("grant_type", "authorization_code"), ("code", code.clone()), ("code_verifier", verifier.clone()), ("redirect_uri", back.clone())], app, limits, bell)?
+    if g.refresh.len() == 0 {
+        g.wipe()
+        fail .NoRefresh
+    }
+    g
+}
+
+/// Gets a new token for an old refresh token. `refresh` in what comes back is mostly empty: then the old one still holds.
+fn change_refresh(p: Provider, app: App, refresh: str, limits: net.Limits, bell: Option<i32>) -> Grant needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Fault } {
+    ask(p, [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())], app, limits, bell)?
+}
+
+priv fn ask(p: Provider, move fields: Vec<(str, str)>, app: App, limits: net.Limits, bell: Option<i32>) -> Grant needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Fault } {
+    fields.push(("client_id", app.id.clone()))
+    if app.secret.len() > 0 { fields.push(("client_secret", app.secret.clone())) }
+    defer { for i in 0..fields.len() { std.text.zeroize(mut fields[i].1) } }
+    let where_to: Result<net.Address, net.Error> = try net.Address.parse(p.tokens)
+    let got: Result<net.Answer, net.Error> = match where_to {
+        .Ok(a) => try net.post_form(a, fields, limits, bell, MOST_ANSWER),
+        .Err(e) => .Err(e.clone()),
+    }
+    match move got {
+        .Err(e) => fail .Net { e: e.clone() },
+        .Ok(a) => {
+            defer a.body.zeroize()
+            read_grant(a.status, a.retry_after(), a.body, p.scope)?
+        }
+    }
+}
+
+priv fn field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } } }
+    .None
+}
+
+priv fn word(v: std.json.Value, name: str) -> str { if field(v, name) is .Some(.Str { value }) { value.clone() } else { "" } }
+
+/// A token is letters that can stand in a line. Anything else could end the line, and begin another.
+priv fn is_token(t: str) -> bool {
+    let b: [u8] = t
+    b.len() > 0 && b.len() <= MAX_TOKEN && b.all({ c => c > ' ' && c < 127 })
+}
+
+priv fn read_grant(status: u64, wait: Option<u64>, body: [u8], scope: str) -> Grant fails { Fault } {
+    let text: Option<str> = try std.bytes.to_str(body)
+    let parsed: Option<std.json.Value> = if text is .Some(t) { try std.json.decode<std.json.Value>(t) } else { .None }
+    if text is .Some(_) { std.text.zeroize(mut text ?? "") }
+    if status == 429 || status == 503 { fail .Wait { seconds: wait ?? 60 } }
+    if status >= 500 { fail .Bad { why: "error $status" } }
+    let v: std.json.Value = parsed ?? fail .Bad { why: "it cannot be read" }
+    if status != 200 {
+        // Its own words can have anything in them. Only the one for the fault is used, and only when it is known.
+        fail match word(v, "error") {
+            "invalid_grant" => Fault.Ended,
+            "invalid_client" | "unauthorized_client" | "deleted_client" => Fault.NoApp,
+            "temporarily_unavailable" | "slow_down" => Fault.Wait { seconds: wait ?? 60 },
+            _ => Fault.Bad { why: "error $status" },
+        }
+    }
+    let access: str = word(v, "access_token")
+    let refresh: str = word(v, "refresh_token")
+    if word(v, "token_type").lower() != "bearer" || !is_token(access) || (refresh.len() > 0 && !is_token(refresh)) { fail .Bad { why: "there is no token in it" } }
+    // The page lets the owner take the tick away from what was asked for.
+    let given: str = word(v, "scope")
+    if given.len() > 0 {
+        let all: Vec<str> = given.split(" ")
+        for s in scope.split(" ") { if !all.contains(s) { fail .TooLittle } }
+    }
+    Grant { refresh, access, seconds: lasts(field(v, "expires_in")) }
+}
+
+/// How long a token lasts. What it says is not trusted further than a day.
+priv fn lasts(said: Option<std.json.Value>) -> u64 {
+    let .Some(.Number { value }) = said else { return SHORT }
+    let n: Option<u64> = try std.num.parse_u64(value.text)
+    let .Some(s) = n else { return SHORT }
+    if s == 0 { SHORT } else { std.num.min(s, DAY) }
+}

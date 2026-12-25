@@ -13,6 +13,8 @@ linear struct Wire {
     dead: bool
     /// When the server last said something.
     heard: u64
+    /// Bytes that have come since they were last counted.
+    came: u64
 }
 
 /// What came of a command.
@@ -69,6 +71,7 @@ fn Wire.next(mut w: Wire, deadline: u64, stirs: bool) -> Result<imap.Event, net.
         let word: net.Word = if stirs { w.talk.listen(mut into, deadline) } else { w.talk.hear(mut into, deadline) }
         match word {
             .Bytes => {
+                w.came += into.len()
                 w.s.feed(into.view_range(0, into.len()))
                 into.clear()
             }
@@ -95,7 +98,10 @@ fn Wire.ask(mut w: Wire, asked: Result<u64, imap.Refusal>) -> Reply needs { std.
             .Err(_) => fail .Net { e: .TimedOut { reached: true } },
             .Ok(.Answer { outcome, .. }) => match outcome {
                 .Done { got } => { return .Yes { got: got.clone(), events: move events } }
-                .Refused { code, bad, .. } => { return .No { code: code.clone(), bad } }
+                .Refused { code, bad, text } => {
+                    if w.says_too_much(text) is .Some(e) { fail e }
+                    return .No { code: code.clone(), bad }
+                }
                 .Lost { maybe } => fail .Net { e: .Broken { reached: maybe } },
             },
             .Ok(e) => {
@@ -108,6 +114,18 @@ fn Wire.ask(mut w: Wire, asked: Result<u64, imap.Refusal>) -> Reply needs { std.
     }
 }
 
+/// Google counts connections, commands and bytes, and does not say how long to wait. It has no code for it, so this is the one
+/// place where the words of a server are read, and only of one that has its labels.
+priv const TOO_MUCH_WAIT: u64 = 900
+
+priv fn Wire.says_too_much(w: Wire, text: str) -> Option<jmap.Error> {
+    if !w.s.can(.Labels) { return .None }
+    let low: str = text.lower()
+    if low.contains("too many simultaneous connections") { return .Some(.Wait { seconds: TOO_MUCH_WAIT, why: "the server says that too many programs are connected to this account at the same time" }) }
+    if low.contains("bandwidth limits") { return .Some(.Wait { seconds: TOO_MUCH_WAIT, why: "the server says that this account has reached its limit for now, for all mail programs together. That can last a day" }) }
+    .None
+}
+
 /// The same, where a "no" is a failure.
 fn Wire.must(mut w: Wire, asked: Result<u64, imap.Refusal>) -> (imap.Got, Vec<imap.Event>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
     let r: Reply = w.ask(asked)?
@@ -117,17 +135,20 @@ fn Wire.must(mut w: Wire, asked: Result<u64, imap.Refusal>) -> (imap.Got, Vec<im
     }
 }
 
+/// Who signs in, and with what. Whoever makes one wipes it.
+struct Pass { user: str, secret: str, is_token: bool = false }
+
 /// How to reach the server.
 struct Reach { home: net.Address, read_only: bool, limits: net.Limits, bell: Option<i32>, stir: Option<i32> }
 
 /// Connects, signs in, and reads which folders there are. `tried` counts what was said when that went wrong.
-priv fn connect(way: Reach, user: str, password: str, mut tried: u64) -> (Wire, Vec<imap.Folder>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { jmap.Error } {
+fn connect(way: Reach, who: Pass, mut tried: u64) -> (Wire, Vec<imap.Folder>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { jmap.Error } {
     let made: Result<net.Talk, net.Error> = try net.Talk.open(way.home, if way.read_only { .ReadOnly } else { .Full }, way.limits, way.bell, way.stir)
     match move made {
         .Err(e) => fail .Net { e: e.clone() },
         .Ok(talk) => {
-            let w: Wire = Wire { talk: move talk, s: imap.Session.new(), open: .None, writes: false, idling: false, dead: false, heard: std.sys.Clock.now() }
-            let r: Result<Vec<imap.Folder>, jmap.Error> = try w.greet(user, password)
+            let w: Wire = Wire { talk: move talk, s: imap.Session.new(), open: .None, writes: false, idling: false, dead: false, heard: std.sys.Clock.now(), came: 0 }
+            let r: Result<Vec<imap.Folder>, jmap.Error> = try w.greet(who)
             match move r {
                 .Ok(list) => (move w, list),
                 .Err(e) => {
@@ -140,7 +161,7 @@ priv fn connect(way: Reach, user: str, password: str, mut tried: u64) -> (Wire, 
     }
 }
 
-fn Wire.greet(mut w: Wire, user: str, password: str) -> Vec<imap.Folder> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+fn Wire.greet(mut w: Wire, who: Pass) -> Vec<imap.Folder> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
     let deadline: u64 = w.talk.deadline()
     let known: bool = false
     loop {
@@ -152,16 +173,32 @@ fn Wire.greet(mut w: Wire, user: str, password: str) -> Vec<imap.Folder> needs {
                 break
             }
             // It has too much to do, or does not like us.
-            .Ok(.Bye { .. }) => fail .Method { kind: .Unavailable },
+            .Ok(.Bye { text }) => fail w.says_too_much(text) ?? jmap.Error.Method { kind: .Unavailable },
             _ => {}
         }
     }
     if !known {
+        if who.is_token {
+            let r: Reply = w.ask(try w.s.sign_in(.Token { user: who.user.clone(), token: who.secret.clone() }))?
+            if r is .No { code, .. } { fail not_let_in(w.s.token_status(), code) }
+            return w.settled()?
+        }
         // It would have to be a literal, and those are never sent.
-        if !w.s.signs_in_on_one_line(user, password) { fail .OnlyAscii }
-        let r: Reply = w.ask(try w.s.sign_in_with(user, password))?
+        if !w.s.signs_in_on_one_line(who.user, who.secret) { fail .OnlyAscii }
+        let r: Reply = w.ask(try w.s.sign_in_with(who.user, who.secret))?
         if r is .No { code, .. } { fail if code is .Unavailable || code is .Limit { said_no(code, false) } else { jmap.Error.SignIn } }
     }
+    w.settled()?
+}
+
+/// Why a token was not taken. One that has ended is the usual reason, and then another is asked for.
+priv fn not_let_in(status: Option<u64>, code: imap.Code) -> jmap.Error {
+    if code is .Unavailable || code is .Limit { return said_no(code, false) }
+    if core.wants_new_token(status) { .NoToken } else if status is .Some(n) && n >= 500 { .Method { kind: .Unavailable } } else { .SignIn }
+}
+
+/// What is the same however we signed in.
+priv fn Wire.settled(mut w: Wire) -> Vec<imap.Folder> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
     // What it does not agree to is done without.
     let agreed: Result<u64, imap.Refusal> = try w.s.enable()
     if agreed is .Ok(_) { let _ = w.ask(agreed)? }

@@ -41,6 +41,8 @@ is fixed.
   that does not offer that is refused ([ADR 9](docs/adr/0009-smtp-sending.md)).
 - The check of signatures on new versions is Blood's own. We compared it with RFC 8032 ourselves, and nobody independent has
   ([ADR 11](docs/adr/0011-updates.md)). The keys in the repository are for tests, and a program with them does not ask the internet.
+- An account that signs in at a provider has its refresh token, and the secret of the owner's own client id, in the encrypted files with the passwords.
+  Whoever can read those files and the key can read the mail until the owner takes the access back at the provider ([ADR 12](docs/adr/0012-provider-sign-in.md)).
 - Whoever has the key for releases, or gets bad code into the repository before a release is signed, can put it on every computer that updates. Whoever
   controls the network can keep a new version away.
 - With SMTP, nobody can know whether a message was sent when the last answer of the server is lost. It is not sent again by

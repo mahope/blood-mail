@@ -18,7 +18,7 @@ make() {
     [ ! -f "$KEEP/$1/mail$END" ] || return 0
     sed -i.bak "s/^pub const VERSION: str = .*/pub const VERSION: str = \"$1\"/" program/program.blood
     if [ $# = 2 ]; then
-        sed -i.bak 's/STEP_UPDATES\.clone()\]/STEP_UPDATES.clone(), "CREATE TABLE tried(id INTEGER PRIMARY KEY);"]/' store/schema.blood
+        sed -i.bak '/^priv fn steps()/s/\.clone()\] }$/.clone(), "CREATE TABLE tried(id INTEGER PRIMARY KEY);"] }/' store/schema.blood
         grep -q 'CREATE TABLE tried' store/schema.blood
     fi
     if [ "${2:-}" = bad ]; then

@@ -28,6 +28,8 @@ enum Command {
     Accounts,
     /// Add, list or remove accounts on a server, and say what agents may do with one
     Account { command: AccountCommand }
+    /// Where accounts can sign in with a browser
+    Provider { command: ProviderCommand }
     /// Programs that act for you: who they are, what they may do and what they did
     Agent { command: AgentCommand }
     /// Fetch what is new and send what was changed, and wait until that is done
@@ -55,6 +57,8 @@ enum Command {
     Mcp,
     /// List the folders
     Folders,
+    /// Make, rename and remove labels, on a server where folders are labels
+    Folder { command: FolderCommand }
     /// List threads, newest first
     List {
         @cli.Command(value_name: "FOLDER", help: "a folder, instead of all inboxes")
@@ -127,6 +131,8 @@ enum Command {
         folder: i64,
         @cli.Command(positional: true, value_name: "MESSAGE")
         messages: Vec<i64>,
+        @cli.Command(value_name: "FOLDER", help: "where folders are labels: the one to take off")
+        from: Option<i64>,
     }
     /// Put a label on messages
     Label {
@@ -217,12 +223,48 @@ enum Command {
 }
 
 @derive(cli.Command)
+enum ProviderCommand {
+    /// Say which client id you have made at a provider. Its secret is asked for, or read from standard input
+    Set {
+        @cli.Command(positional: true, value_name: "PROVIDER", help: "google")
+        name: str,
+        @cli.Command(value_name: "ID", last_wins: true, help: "the client id. The README says how to make one")
+        client_id: str,
+    }
+    /// List the client ids
+    List,
+}
+
+@derive(cli.Command)
+enum FolderCommand {
+    /// Make a label
+    Make {
+        @cli.Command(positional: true, value_name: "ACCOUNT")
+        account: i64,
+        @cli.Command(positional: true, value_name: "NAME", help: "with / between the levels, as in Trips/Norway")
+        name: str,
+    }
+    /// Give a label another name, and with it those inside it
+    Rename {
+        @cli.Command(positional: true, value_name: "FOLDER")
+        folder: i64,
+        @cli.Command(positional: true, value_name: "NAME", help: "the whole new name")
+        name: str,
+    }
+    /// Remove a label. The messages that had it are not deleted. It cannot be undone
+    Remove {
+        @cli.Command(positional: true, value_name: "FOLDER")
+        folder: i64,
+    }
+}
+
+@derive(cli.Command)
 enum AccountCommand {
-    /// Add an account. The password is asked for, or read from standard input
+    /// Add an account. The password is asked for, or read from standard input. For Gmail: account add NAME gmail ADDRESS
     Add {
         @cli.Command(positional: true, value_name: "NAME", help: "what to call it here")
         name: str,
-        @cli.Command(positional: true, value_name: "URL", help: "the address of the server: https:// for JMAP, imaps:// for IMAP")
+        @cli.Command(positional: true, value_name: "URL", help: "the address of the server: https:// for JMAP, imaps:// for IMAP. Or gmail, whose servers are known")
         url: str,
         @cli.Command(positional: true, value_name: "USER", help: "the name to sign in with")
         user: str,
@@ -234,6 +276,13 @@ enum AccountCommand {
         send_url: str = "",
         @cli.Command(value_name: "USER", last_wins: true, help: "the name to sign in with there (default: the same)")
         send_user: str = "",
+        @cli.Command(help: "sign in with a browser instead of an app password. Only for gmail")
+        sign_in: bool,
+    }
+    /// Sign an account in again, with a browser. Its mail and what waits to be sent stay as they are
+    SignIn {
+        @cli.Command(positional: true, value_name: "ACCOUNT")
+        account: i64,
     }
     /// Say where an account on an IMAP server sends. The password is asked for, or read from standard input
     Sending {
@@ -407,17 +456,19 @@ priv fn start(o: Options, me: place.Me, own_place: Option<place.Place>, trial: b
     let bad: u8 = if trial { place.NOT_NOW } else { 1 }
     let r: Result<Said, actions.Refusal> = try {
         let path: str = if o.store.len() > 0 || o.command is .Actions | .Version { o.store.clone() } else { default_store()? }
-        let at: Places = Places { store: path, key: key_path(), news_from: std.sys.Env.var("MAIL_UPDATE_FROM") ?? "", place: own_place.clone() }
+        let at: Places = Places { store: path, key: key_path(), news_from: std.sys.Env.var("MAIL_UPDATE_FROM") ?? "", place: own_place.clone(), browser: true }
         if trial && own_place is .Some(p) && o.token_file.len() == 0 && !(o.command is .Actions | .Version) {
             match prove(p, at.store) {
                 .Proved => { bad = 1 }
-                .NotNow => {}
+                .NotNow => { at.untried = true }
                 .Failed { why } => {
                     bad = 1
                     fail actions.Refusal.Failed { why }
                 }
             }
         }
+        // A daemon needs the store for itself, and another program has it.
+        if at.untried && o.command is .Daemon { .. } { fail actions.Refusal.Failed { why: daemon.in_use() } }
         if o.command is .Daemon { loopback } { return run_daemon(at, me, loopback, bad)? }
         if o.command is .Mcp { Said { text: run_mcp(at, o.token_file)?, well: true } } else if o.command is .Update { words, check } && wish_of(words, check)? is .Install | .Back | .Try { change(wish_of(words, check)?, at, o.json)? } else { answer(o, at, std.time.wall_ns() / 1_000_000_000)? }
     }
@@ -485,30 +536,54 @@ priv fn run_daemon(at: Places, me: place.Me, loopback: bool, bad: u8) -> u8 need
 struct Said { text: str, well: bool, aside: str = "" }
 
 /// Does what was asked.
-fn answer(o: Options, at: Places, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } fails { actions.Refusal } {
+fn answer(o: Options, at: Places, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } fails { actions.Refusal } {
     if o.command is .Version { return Said { text: if o.json { "{\"version\":\"${program.VERSION}\",\"store\":${store.format()}}\n" } else { "${program.NAME} ${program.VERSION}\n" }, well: true } }
     if o.command is .Actions { return Said { text: if o.json { "${actions.catalog_json()}\n" } else { catalog_text() }, well: true } }
     let token: Option<str> = .None
     defer wipe(mut token)
     if o.token_file.len() > 0 {
-        if o.command is .Account { command: .Add { .. } } | .Account { command: .Sending { .. } } | .Agent { command: .Add { .. } } { fail .Invalid { why: "only the owner can do that" } }
+        if o.command is .Account { command: .Add { .. } } | .Account { command: .Sending { .. } } | .Account { command: .SignIn { .. } } | .Provider { .. } | .Agent { command: .Add { .. } } { fail .Invalid { why: "only the owner can do that" } }
         token = .Some(read_token(o.token_file)?)
     }
     // Asked before the store is opened, so nobody else waits while someone types.
     let passwords: Vec<str> = match o.command {
+        .Account { command: .Add { sign_in: true, .. } } => [],
+        .Provider { command: .Set { name, .. } } => read_passwords(["the client id at ${core.clean_line(name)}"])?,
+        .Account { command: .Add { url, user, read_only, .. } } if url == "gmail" => app_password(user, read_only)?,
         .Account { command: .Add { user, send_url, send_user, .. } } => read_passwords(if send_url.len() > 0 { [user.clone(), "sending as ${if send_user.len() > 0 { send_user.clone() } else { user.clone() }}"] } else { [user.clone()] })?,
         .Account { command: .Sending { user, .. } } => read_passwords([if user.len() > 0 { "sending as $user" } else { "sending" }])?,
         _ => [],
     }
     defer { for i in 0..passwords.len() { std.text.zeroize(mut passwords[i]) } }
-    let d: Door = Door.open(at.store, token)?
+    let whose: Option<actions.Health> = .None
+    let proof: Proof = match o.command {
+        .Account { command: .Add { name, url, user, sign_in: true, .. } } => {
+            let p: oauth.Provider = kind_provider(at, url) ?? fail .Invalid { why: "only a gmail account can sign in with a browser: account add NAME gmail ADDRESS --sign-in" }
+            is_free(at, name, user, now)?
+            sign_in(at, p, user, now)?
+        }
+        .Account { command: .SignIn { account } } => {
+            let (h, p): (actions.Health, oauth.Provider) = account_to_sign_in(at, account, now)?
+            whose = .Some(h.clone())
+            sign_in(at, p, h.user, now)?
+        }
+        _ => no_proof(),
+    }
+    defer proof.wipe()
+    let d: Door = Door.open(at, token)?
     if d.way is .Daemon { c } && c.differs(program.VERSION).len() > 0 { std.sys.Stdio.eprintln("${program.NAME}: ${c.differs(program.VERSION)}. They work together. Start the daemon again to have the same") }
-    let r: Result<Said, actions.Refusal> = try work(mut d, o, at, passwords, now)
+    let r: Result<Said, actions.Refusal> = if whose is .Some(h) {
+        let out: Result<actions.Output, actions.Refusal> = try sign_in_again(mut d, at, h, mut proof, now)
+        match out {
+            .Ok(x) => .Ok(Said { text: if o.json { "${x.json()}\n" } else { shown(x, false) }, well: true }),
+            .Err(e) => .Err(e.clone()),
+        }
+    } else { try work(mut d, o, at, passwords, mut proof, now) }
     d.close()
     r?
 }
 
-priv fn work(mut d: Door, o: Options, at: Places, passwords: Vec<str>, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+priv fn work(mut d: Door, o: Options, at: Places, passwords: Vec<str>, mut proof: Proof, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
     if o.command is .Import { paths, account, address, unread } {
         return Said { text: bring_in(mut d, Import { paths: paths.clone(), account: account.clone(), address: address.clone(), seen: !unread }, o.json, now)?, well: true }
     }
@@ -518,14 +593,21 @@ priv fn work(mut d: Door, o: Options, at: Places, passwords: Vec<str>, now: i64)
     if o.command is .Agent { command: .Add { name, out } } { return Said { text: add_agent(mut d, name, out, o.json, now)?, well: true } }
     let well: bool = true
     let out: actions.Output = match o.command {
-        .Account { command: .Add { name, url, user, address, read_only, send_url, send_user } } => {
+        .Account { command: .Add { name, url, user, address, read_only, send_url, send_user, sign_in: _ } } => {
             let what: NewAccount = NewAccount {
                 name: name.clone(), url: url.clone(), user: user.clone(), address: if address.len() > 0 { address.clone() } else { user.clone() }, read_only,
                 send_url: send_url.clone(), send_user: if send_user.len() > 0 { send_user.clone() } else { user.clone() },
             }
-            add_account(mut d, at, what, passwords, now)?
+            if kind_provider(at, url) is .Some(p) {
+                if send_url.len() > 0 || send_user.len() > 0 { fail .Invalid { why: "the servers of a gmail account are known, so there is no other address to give" } }
+                what.url = p.mail.clone()
+                if !read_only { what.send_url = p.post.clone() }
+                if proof.is_there() { what.provider = p.name.clone() }
+            }
+            add_account(mut d, at, what, passwords, mut proof, now)?
         }
         .Account { command: .Sending { account, url, user } } => set_sending(mut d, at, account, url, user, passwords[0], now)?,
+        .Provider { command: .Set { name, client_id } } => set_provider(mut d, at, name, client_id, passwords[0], now)?,
         .Account { command: .Remove { account } } => remove_account(mut d, at, account, now)?,
         // An agent is not told when something changes, so it cannot wait for that.
         .Sync { account } if d.is_agent() => d.run(.Sync { account }, now)?,
@@ -547,6 +629,7 @@ priv fn call_of(c: Command, now: i64) -> actions.Call fails { actions.Refusal } 
     match c {
         .Accounts => .ListAccounts,
         .Account { command } => account_call(command)?,
+        .Provider { .. } => .ListProviders,
         .Agent { command } => agent_call(command, now)?,
         .RequestSend { draft, version } => .RequestSend { draft, version },
         .Status => .Status { account: .None },
@@ -574,7 +657,12 @@ priv fn call_of(c: Command, now: i64) -> actions.Call fails { actions.Refusal } 
             _ => fail .Invalid { why: "mark takes read, unread, flagged or unflagged" },
         },
         .Archive { messages } => .Archive { messages: messages.clone(), partly: false },
-        .Move { folder, messages } => .Move { messages: messages.clone(), folder },
+        .Move { folder, messages, from } => .Move { messages: messages.clone(), folder, from },
+        .Folder { command } => match command {
+            .Make { account, name } => .MakeLabel { account, name: name.clone() },
+            .Rename { folder, name } => .RenameLabel { folder, name: name.clone() },
+            .Remove { folder } => .RemoveLabel { folder },
+        },
         .Label { label, messages, off } => .Label { messages: messages.clone(), label: label.clone(), on: !off },
         .Undo { change } => .Undo { change, partly: false },
         .Drafts => .ListDrafts { account: .None },
