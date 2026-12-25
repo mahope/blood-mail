@@ -1,0 +1,79 @@
+# 22. On a phone it is the same program, with pages of its own
+
+Date: 2026-12-25. Status: accepted. Tried in an emulator only.
+
+## Context
+
+The owner wants the same mail on a phone. Blood 0.0.23 compiles for `android-arm64`, and its package `ui.android` draws in a view of an
+Android app. There are three ways to a phone: another program that knows the same servers, a page from a server of our own, or this program.
+
+## Decisions
+
+### All of it runs on the phone
+
+The store, the syncing, the catalog and its access checks are the same code as on a computer, in one library. The phone talks to the mail server itself,
+and mail is on the phone. No server of ours is between them, so there is none that can read mail, and it works without a connection.
+
+What this costs: only 64-bit ARM, Android 9 or newer. That is nearly every phone in use, but not an emulator on a computer with an Intel processor.
+
+### The state is shared, and the pages are not
+
+`State` and `Msg` are those of the window, so whatever answers a click there answers a finger here, and the tests of one are tests of the other.
+`app/phone.blood` and `app/pages.blood` draw it: one thing at a time, what is done most at the bottom, and each thing that is pressed at least
+44 points high. **Back** closes what lies on top, one step at a time, and leaves the app only from the first page. Commands that are only for keys are not shown,
+and neither is what is done to a message when none is open or marked, because no line looks chosen on a phone.
+
+### Three threads go into Blood
+
+| Thread | Does |
+|---|---|
+| mail | Owns the store. Syncs, and answers what the pages ask |
+| news | Waits until there is something new to draw, and says so to Android |
+| drawing | Android's own, for touches and frames. Never waits for the store or the network |
+
+They share one box, as the window and the daemon do on a computer. Java has no mail in it, and does only what Android lets nobody else do: the keyboard, the
+chooser for files, the clipboard, links, the colour of the bars, and Back.
+
+### What the owner writes outlives the window
+
+Android takes a window away when it likes, and ends a program without a word once the owner has left it. So what the pages show belongs to the program and
+not to the window, and the next window goes on in it. When the owner leaves, the draft is saved at once and not after the usual pause, also when the window
+is gone before the store has answered. A window in a program that was started later opens the same draft again. Files that were picked wait until their
+draft is open, and when it is not coming, the owner is told that they were not added.
+
+When the thread that has the store ends, nothing can start it again in the same program. The owner is told that nothing is saved any more, can copy
+what was written, and starts the program again with one press.
+
+### Files go where the owner says
+
+Nobody can see the folders of an app on a phone. So a file that is saved, and every file that is not opened because it could do harm, is given a place by the
+owner in the system's own chooser: a name for one file, a folder for several. The app gets to see nothing else there. Copies that were made to open or
+save something are removed when the program starts, after a day.
+
+### What Android lets others see
+
+- The app asks for one permission: the network. Files come through the system's chooser, so it needs none for files.
+- The store and the key are in the folder of the app, which other apps cannot open. **Backup is off**, because a copy of that folder has both.
+- Nothing without encryption, except to the phone itself, as everywhere else.
+- A file is given to another app through a provider that is closed to all others, for that file alone.
+- A picture of the screen can be taken, and the list of open apps shows the last page, as with most mail apps. A setting that stops both is not made yet.
+
+The key is a file, as on a computer, and not in the Android Keystore yet. So somebody who gets past the lock of the phone and into the folder of the app
+has the passwords.
+
+### Android is not told to start it
+
+It syncs while it is open. A message that comes in while it is closed is seen when it is opened. Fetching in the background and notifications need a service that
+Android can start, which is work of its own.
+
+## What has been tried
+
+On Android 15 in an ARM emulator, against a test server that cannot reach the internet, with invented mail:
+
+- Over JMAP: signing in, fetching, reading, searching, answering, choosing a file, sending to another account on that server and finding message and file there.
+- Over IMAP and SMTP, both with TLS 1.3: fetching and sending. With an issuer that the phone does not know the server is refused, and with the same one added to those of the
+  system it is taken.
+- A recipient that the server refuses: the message is a draft again, with what the server said.
+- Losing the server, light and dark, and starting again.
+
+Not on a real phone, and not against a mail server on the internet.

@@ -290,6 +290,10 @@ are added on the command line, also while the app is open.
 It has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
 system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
 
+**Android.** `scripts/build-android.sh --try` builds an app for phones with 64-bit ARM and Android 9 or newer. It is the same program with pages of its own, and
+keeps the mail on the phone ([decision](docs/adr/0022-android.md)). It has run in an emulator only, an account cannot be added in it yet, and it fetches mail only while it is open.
+So it is not in the releases.
+
 In a small window, what is beside an open message gives way: first the places, then the list. `Esc` brings them back.
 
 Each line, button and field has a name for a screen reader that says what it is, such as "Unread, Ida Vinther, The boat hall
@@ -627,7 +631,8 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [daemon](daemon) | Has the store, runs the syncing, and answers other programs |
 | [mcp](mcp) | The tools that agents get through the Model Context Protocol |
 | [cli](cli) | The command line |
-| [app](app) | The window |
+| [app](app) | The window, and the pages of the phone |
+| [android](android) | The app for Android around them |
 | [fake](fake), [live](live), [dev/server](dev/server) | A server that misbehaves on command, the tests against a real one, and that server |
 | [gen](gen), [bench](bench), [standin](standin) | Invented mail, the measurements, and a small program that is updated in tests |
 | [docs/adr](docs/adr) | Decisions, with numbers |

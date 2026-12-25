@@ -1,0 +1,158 @@
+/// Ties `app` to Android. Three threads come in here, and none of them is started by Blood: one that owns the store, one that
+/// waits for news, and one that draws. Each has its own share of what lies between them.
+namespace phone
+
+extern service Bridge {
+    fn keep(at: u32, handle: u64) -> () = "mail_keep"
+    fn kept(at: u32) -> u64 = "mail_kept"
+    fn order(what: u32, data: [u8]) -> () = "mail_order"
+    fn turn() -> u64 = "mail_turn"
+    fn newest() -> u64 = "mail_newest"
+}
+
+priv const WORKS: u32 = 0u32
+priv const WAITS: u32 = 1u32
+priv const DRAWS: u32 = 2u32
+/// What the owner sees and writes. It stays when a window goes, and each event takes it for a moment.
+priv const POCKET: u32 = 3u32
+
+/// A window. Only the newest is listened to: an old one can still be about when Android has made the next.
+struct Window { turn: u64, phone: app.Phone }
+
+/// Another window has it for a moment at most. When it does not come back, something went wrong while it was drawn.
+priv fn pocket() -> Option<app.Pocket> needs { Bridge, std.sys.Clock } {
+    let at: u64 = Bridge.kept(POCKET)
+    for _ in 0..500 {
+        if std.hot.try_box_take<app.Pocket>(at) is .Some(p) { return .Some(p) }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    .None
+}
+
+/// Once for each process, before the threads begin.
+@export("mail_begin")
+pub fn begin() -> bool {
+    provide { Bridge, std.sys.Host } {
+        let .Some(l) = app.Line.new() else { return false }
+        for at in [WORKS, WAITS, DRAWS] {
+            match std.hot.try_box_new_shared<app.Line>(l.share()) {
+                .Ok(handle) => Bridge.keep(at, handle),
+                .Err(other) => other.release(),
+            }
+        }
+        l.release()
+        Bridge.keep(POCKET, std.hot.box_new_shared<app.Pocket>(app.Pocket.new()))
+        Bridge.kept(POCKET) != 0 && Bridge.kept(WORKS) != 0 && Bridge.kept(WAITS) != 0 && Bridge.kept(DRAWS) != 0
+    }
+}
+
+/// Owns the store in `folder`. It comes back only when it cannot go on.
+@export("mail_work")
+pub fn work(folder: [u8]) {
+    provide { Bridge, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let .Some(l) = std.hot.try_box_into_inner<app.Line>(Bridge.kept(WORKS)) else { return }
+        app.Line.work(move l, std.text.from_utf8_lossy(folder))
+    }
+}
+
+/// Waits until there is news from the store. False when nothing came.
+@export("mail_wait")
+pub fn wait() -> bool {
+    provide { Bridge, std.sys.Host } {
+        let at: u64 = Bridge.kept(WAITS)
+        let .Some(l) = std.hot.try_box_take<app.Line>(at) else { return false }
+        let bell = l.outward()
+        std.hot.box_put<app.Line>(at, move l)
+        app.wait(bell)
+    }
+}
+
+/// Goes on with what is asked for and saved while there is no window.
+@export("mail_carry")
+pub fn carry() {
+    provide { Bridge, std.sys.Host } {
+        let .Some(p) = pocket() else { return }
+        let at: u64 = Bridge.kept(DRAWS)
+        if std.hot.try_box_take<app.Line>(at) is .Some(l) {
+            let _ = p.carry(l)
+            std.hot.box_put<app.Line>(at, move l)
+        }
+        std.hot.box_put<app.Pocket>(Bridge.kept(POCKET), p)
+    }
+}
+
+/// `state` is what [[snapshot]] gave, perhaps in a program that is gone.
+@export("blood_android_open")
+pub fn open(state: [u8]) -> u64 {
+    let draft: Option<i64> = try std.text.from_utf8_lossy(state).parse_i64()
+    provide { Bridge } { std.hot.box_new<Window>(Window { turn: Bridge.turn(), phone: app.Phone.new(draft ?? 0) }) }
+}
+
+@export("blood_android_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<Window>(handle) }
+
+@export("blood_android_event")
+pub fn event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, still: bool, data: [u8]) -> u32 {
+    let ev: ui.engine.HostEvent = ui.engine.HostEvent { kind, mods, a, b, t_ns: now_ns }
+    provide { Bridge, std.sys.Host, ui.WindowHost } {
+        let .Some(f) = std.hot.try_box_take<Window>(handle) else { return 0u32 }
+        if f.turn != Bridge.newest() {
+            std.hot.box_put<Window>(handle, move f)
+            return 0u32
+        }
+        let .Some(p) = pocket() else {
+            std.hot.box_put<Window>(handle, move f)
+            Bridge.order(app.ORDER_STOPPED, [])
+            return 0u32
+        }
+        let at: u64 = Bridge.kept(DRAWS)
+        let asks: u32 = 0u32
+        if std.hot.try_box_take<app.Line>(at) is .Some(l) {
+            asks = f.phone.event(mut p, l, handle, ev, still, data)
+            std.hot.box_put<app.Line>(at, move l)
+        }
+        let orders: Vec<app.Order> = p.take_orders()
+        std.hot.box_put<app.Pocket>(Bridge.kept(POCKET), p)
+        std.hot.box_put<Window>(handle, move f)
+        for o in orders { Bridge.order(o.what, std.bytes.of_str(o.data).view_of()) }
+        asks
+    }
+}
+
+/// Only which draft is open, for when Android stops the program and later shows it again as if it had not. The words are in the store.
+@export("blood_android_snapshot")
+pub fn snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    provide { Bridge, std.sys.Host } {
+        let .Some(p) = pocket() else { return 0 }
+        let draft: i64 = p.draft()
+        std.hot.box_put<app.Pocket>(Bridge.kept(POCKET), p)
+        if draft == 0 { return 0 }
+        let text: str = "$draft"
+        if out.len() >= text.len() { for i in 0..text.len() { out[i] = text.byte(i) } }
+        text.len()
+    }
+}
+
+@export("blood_android_editor")
+pub fn editor(handle: u64, mut out: [u8]) -> u64 {
+    provide { Bridge, std.sys.Host } {
+        let .Some(f) = std.hot.try_box_take<Window>(handle) else { return 0 }
+        let n: u64 = 0
+        if pocket() is .Some(p) {
+            n = f.phone.editor(p, mut out)
+            std.hot.box_put<app.Pocket>(Bridge.kept(POCKET), p)
+        }
+        std.hot.box_put<Window>(handle, move f)
+        n
+    }
+}
+
+@export("blood_android_reader")
+pub fn reader(handle: u64, mut out: [u8]) -> u64 {
+    let .Some(f) = std.hot.try_box_take<Window>(handle) else { return 0 }
+    let list: Vec<u8> = f.phone.reader()
+    std.hot.box_put<Window>(handle, move f)
+    if out.len() >= list.len() { for i in 0..list.len() { out[i] = list[i] } }
+    list.len()
+}

@@ -8,11 +8,12 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault update place keep daemon mcp terminal bench live program release look editor app
+blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault update place keep daemon mcp terminal bench live program release look editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
 blood build cli --dev -o build/mail
+scripts/build-android.sh --try                    # the app for Android; needs an SDK with an NDK, and a JDK
 MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
 scripts/agent-test.py build/mail                  # an agent, a daemon and MCP over real pipes; a few seconds
 scripts/update-test.sh                            # real processes that update a small program, 160 of them killed; under a minute.
@@ -67,6 +68,7 @@ tests both in a few seconds, without building anything.
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
 | `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
+| `android` | The app for Android: what Java calls in `app`, and the Java. `app/phone.blood` and `app/pages.blood` are what is shown | `app`, Android |
 | `release` | Describes and signs a release, for `scripts/release.sh` | `update`, files |
 | `standin` | A small program in place of the real one, for `scripts/update-test.sh` | `place`, `fake` |
 | `fake` | A scripted server that is wrong, slow, cut off or hostile, for JMAP, IMAP (also with labels) and SMTP, and a provider to sign in at with its browser; only for tests | the network |
@@ -107,6 +109,8 @@ tests both in a few seconds, without building anything.
 - We have reviewed Blood's TLS client and cryptography ourselves, and nobody independent has. Say it like that. `vault` takes a
   password for a server on another computer only on Linux and Windows, and only over TLS. Do not lift that for a system where the check
   of file permissions has not been tried.
+- On Android the same rules hold as on Linux, and it was tried there that a key others can read is refused. The program can be ended the moment the owner
+  leaves it, so nothing that was written may wait for a timer then ([ADR 22](docs/adr/0022-android.md)).
 - Released builds are never made with `--dev`.
 - A file with a secret is made with `own.make_file` and read with `vault.read_private`, which looks at the file that was opened.
   Secrets are moved and not cloned, and their buffers wiped.
