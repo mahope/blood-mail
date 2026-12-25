@@ -109,7 +109,7 @@ when they are stopped. Do the same with the ones you make yourself.
 - A version is put in place only by `daemon.renew`, and only when nobody has the store open. The copy of a store is never put back without looking at the
   store first ([ADR 11](docs/adr/0011-updates.md)).
 - What cannot be read now is not damaged. Only what is not what was signed is, and only a version that failed is bad.
-- The keys in `update/keys.blood` are for tests. The real ones are put there by the owner, and no secret key is ever in the repository or on GitHub.
+- The keys in `update/keys.blood` are for tests. Those of our releases are in `update/release.keys` and are put in a copy when a release is built. No secret key is ever in the repository or on GitHub.
 - The program's name is in `program/program.blood` and nowhere else in the code.
 - No code from GPL or AGPL projects, not even as a model.
 

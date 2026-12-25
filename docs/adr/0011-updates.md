@@ -44,11 +44,13 @@ then the exact bytes of the JSON. The words in front keep a signature for this f
 same key, and the other way round. Nothing in the JSON is read before the signature has been checked.
 
 **There are two public keys in the program.** One is in use. The other is a spare that is kept somewhere else, so that a key that is lost
-can be replaced: the spare signs a release that has two new keys in it. If a key is stolen, the thief can sign until every program has a
+can be replaced: the spare signs a release that has a new key beside it. If a key is stolen, the thief can sign until every program has a
 version without it. No list of withdrawn keys is fetched, because whoever can hold back a release can hold that back too.
 
 **The keys in the repository are for tests**, and everybody can sign with them. A program with such a key never asks the internet
-about updates, and says so. It only takes one from this computer, for tests.
+about updates, and says so. It only takes one from this computer, for tests. The public keys of our releases are in
+`update/release.keys`. They are put in a copy of the source when a release is built or signed, so the tests can go on signing, and what
+you build yourself is never replaced by what we build.
 
 **What the check of the signature does.** Blood 0.0.21 has `std.crypto.ed25519_verify_bytes`. What we have written down about our
 review of its cryptography does not say that this was part of it, so we read it for this decision. Compared with RFC 8032:

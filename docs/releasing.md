@@ -8,7 +8,10 @@ You need `gh`, signed in as somebody who can write to the repository, and what i
 ## Once: the keys
 
 The keys in `update/keys.blood` are for tests, and everybody can sign with them. A program that is built with them never asks the
-internet for updates. Make two keys of your own, on a computer that you trust:
+internet for updates. That is every program you build yourself. The public keys of our releases are in `update/release.keys`, and only
+`scripts/build-release.sh` and `scripts/release.sh` put them in, in a copy of the source.
+
+They have been made. Whoever makes releases somewhere else makes two of their own, on a computer that they trust:
 
 ```sh
 blood build release --release -o build/release
@@ -16,11 +19,11 @@ build/release new-key main.key       # prints the public key
 build/release new-key spare.key
 ```
 
-Put the two public keys in `KEYS` in `update/keys.blood`, the one in use first, and commit that. Move the secret ones out of
+Put the two public keys in `update/release.keys`, a line for each and the one in use first, and commit that. Move the secret ones out of
 this folder: the first to a password manager, and the spare to another place, such as paper or a USB stick in a drawer. Never put
 them on GitHub, also not as a secret of a workflow. Then who gets into the repository still cannot make an update.
 
-The first release with your keys has to be installed by hand, by everybody. After that they update by themselves.
+The first release with your keys has to be installed by hand, by everybody. After that the app updates by itself, and the command line when it is asked to.
 
 ## Each time
 
@@ -74,15 +77,16 @@ Somebody who built the app on Linux and put it beside the command line is not up
 
 - **A bad version is out.** Do not delete it or go back: programs never take an older version. Make a new one with the fault corrected. Until it is there,
   take `update.txt` away from the release, and nobody else gets the bad one.
-- **The key is lost.** Sign with the spare. Before that, put two new public keys in `update/keys.blood`, so that the release that is signed with
-  the spare brings them.
+- **The key is lost.** Sign with the spare. Before that, make a new key and put its public one in `update/release.keys` in place of the one that is
+  lost. Leave the spare there, because the tool checks what it signed with the keys in that file. The release brings the new key, and the
+  next one is signed with it.
 - **The key is stolen.** Do the same at once, with `--urgent`. Until a program has the new keys, it accepts what the thief signs.
 
 ## Trying it without publishing
 
 ```sh
-scripts/patched-source.sh /tmp/source && scripts/build-release.sh /tmp/source linux-x64 /tmp/files
-echo 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f | scripts/release.sh sign --test --folder /tmp/files news.txt
+scripts/patched-source.sh /tmp/source && scripts/build-release.sh /tmp/source linux-x64 /tmp/practice --test
+echo 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f | scripts/release.sh sign --test --folder /tmp/practice news.txt
 ```
 
 This signs with a key for tests, and needs an archive for both systems in the folder.

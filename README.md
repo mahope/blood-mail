@@ -18,7 +18,11 @@ server on the same computer, such as the test server. See [SPEC.md](SPEC.md) for
 
 ## Try it
 
-Needs Linux or an Apple silicon Mac, and Clang 16 or newer. The script downloads Blood 0.0.21 and checks its
+**Download** the newest [release](https://github.com/mahope/blood-mail/releases/latest) and unpack it with `tar -xf`. For Windows it has the app,
+`mail-app.exe`, and the command line, `mail.exe`. Keep the `fonts` folder beside them. For Linux on x64 it has the command line, `mail`.
+The app gets later versions by itself. The command line looks when you say `mail update`. See [New versions](#new-versions).
+
+**Or build it.** Needs Linux or an Apple silicon Mac, and Clang 16 or newer. The script downloads Blood 0.0.21 and checks its
 SHA-256. The program is called `mail` for now.
 
 ```sh
@@ -391,8 +395,8 @@ code.
 
 ## New versions
 
-There is no release yet, and the keys in this repository are only for tests. A program that is built with them never asks the internet for a
-new version, and says so. What is described here has been tried with invented releases, on Linux and on Windows 11.
+This is about the programs from the [releases](https://github.com/mahope/blood-mail/releases). What you build yourself never asks the internet for a
+new version, and says so. Changing from one version to the next has been tried with invented releases, on Linux and on Windows 11.
 
 ```sh
 build/mail version
@@ -413,7 +417,7 @@ minutes and nothing is being sent. Then one line says it. Only you can do or see
 
 What it does not do: whoever has the key and can change the release page can put bad code on your computer. On Linux releases have the command line and
 not the app, so an app that you built there yourself is not updated. On Windows the command line, a daemon and the window have each
-become a new version, and have gone back from one that did not work. A release has never been built on GitHub. [ADR 11](docs/adr/0011-updates.md) has the threats and the reasons, and
+become a new version, and have gone back from one that did not work. The programs are built on GitHub and are not signed for Windows, so Windows warns about them the first time. [ADR 11](docs/adr/0011-updates.md) has the threats and the reasons, and
 [docs/releasing.md](docs/releasing.md) how a release is made.
 
 ## Speed
@@ -531,6 +535,7 @@ Known limits: a message over the size limit in [core/limits.blood](core/limits.b
 Western character sets are decoded, and folders can be made, renamed and removed only where they are labels, as at Gmail.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
+[PRIVACY.md](PRIVACY.md) says what the program sends and to whom, which is not much.
 
 ## License
 

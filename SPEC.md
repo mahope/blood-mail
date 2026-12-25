@@ -184,8 +184,7 @@ The program keeps itself up to date without a question, and never leaves its own
 
 - **There now:** signed releases, the daily question, fetching in parts, putting a version in place when nobody notices, the trial, going back by itself and
   when asked, a copy of the store before it changes, and the choice between automatic, only telling and off. It works in the app, in the daemon and on the command line.
-- **Not there yet:** real keys and a first release, which the owner has to make. The app in the release for Linux. A run of the workflow
-  that builds. A Mac.
+- **Not there yet:** the app in the release for Linux. A Mac.
 - **Never:** a dialog, an administrator, a service, or an update that an agent can start, stop or see.
 
 ## Accounts

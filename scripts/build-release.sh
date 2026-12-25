@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the programs of a release from a copy made by scripts/patched-source.sh, and packs them for one system.
-#   scripts/build-release.sh SOURCE linux-x64|windows-x64 OUT
+#   scripts/build-release.sh SOURCE linux-x64|windows-x64 OUT [--test]
+# They accept what our keys sign, or with --test what the keys for tests do. It changes the copy.
 # On Windows it runs in Git Bash, with the variables of vcvars64.bat.
 set -euo pipefail
 SOURCE="$(cd "${1:?usage: scripts/build-release.sh SOURCE SYSTEM OUT}" && pwd)"
@@ -12,6 +13,7 @@ cd "$SOURCE"
 VERSION="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' program/program.blood)"
 NAME="$(sed -n 's/^pub const NAME: str = "\(.*\)"$/\1/p' program/program.blood)"
 [ -n "$VERSION" ] && [ -n "$NAME" ]
+KEYS=; case "${4:-}" in "") KEYS="$(scripts/real-keys.sh .)" ;; --test) ;; *) echo "build-release: unknown option $4" >&2; exit 1 ;; esac
 END=; case "$SYSTEM" in linux-x64) ;; windows-x64) END=.exe ;; *) echo "build-release: unknown system $SYSTEM" >&2; exit 1 ;; esac
 
 STAGE="$(mktemp -d)"
@@ -38,6 +40,10 @@ if [ -f "$STAGE/$NAME-app$END" ]; then
 fi
 cp LICENSE "$STAGE/LICENSE.txt"
 [ "$("$STAGE/$NAME$END" --version)" = "$VERSION" ] || { echo "build-release: the program does not say $VERSION" >&2; exit 1; }
+for f in "$STAGE/$NAME$END" "$STAGE/$NAME-app$END"; do
+    [ -f "$f" ] || continue
+    for key in $KEYS; do grep -aqF "$key" "$f" || { echo "build-release: $(basename "$f") does not have our keys" >&2; exit 1; }; done
+done
 
 # The files are in one order and have no owner or time, so the same files give the same archive.
 cd "$STAGE"
