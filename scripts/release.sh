@@ -56,8 +56,13 @@ case "${1:-}" in
         [ -f "$news" ] || stop "say which file has what is new"
         [ ${#practice[@]} = 0 ] || [ -n "$folder" ] || stop "--test is only for --folder"
         [ -t "$fd" ] && stop "give the key on standard input, from a file or a password manager"
-        # The tool is built from this code first, so that what signs is what was read.
-        blood build release --release -o "build/release" >/dev/null
+        work="$(mktemp -d)"
+        trap 'rm -rf "$work"' EXIT
+        # The tool is built from this code first, so that what signs is what was read. It is a copy, because it has our keys.
+        mkdir "$work/source" "$work/files"
+        git ls-files -z -- ':!spikes' | tar -c -f - --null -T - | tar -x -f - -C "$work/source"
+        [ ${#practice[@]} = 1 ] || scripts/real-keys.sh "$work/source" >/dev/null
+        (cd "$work/source" && blood build release --release -o ../release >/dev/null </dev/null)
         upload=
         if [ -z "$folder" ]; then
             not_used
@@ -65,12 +70,26 @@ case "${1:-}" in
             [ "$(gh release view "v$VERSION" -R "$REPO" --json isDraft --jq .isDraft)" = true ] || stop "there is no draft of $VERSION"
             built="$(gh release view "v$VERSION" -R "$REPO" --json targetCommitish --jq .targetCommitish)"
             [ "$built" = "$(git rev-parse HEAD)" ] || stop "the draft was built from $built, and this is another commit"
-            folder="$(mktemp -d)"
-            trap 'rm -rf "$folder"' EXIT
+            folder="$work/files"
             gh release download "v$VERSION" -R "$REPO" --pattern "$NAME-$VERSION-*.tar.gz" --dir "$folder"
             upload=yes
         fi
-        build/release sign "$folder" "$from" "$share" "$urgent" "$(date -u +%F)" "$news" "${practice[@]}" <&"$fd"
+        # A program with other keys would never take a version after this one.
+        keys="$(sed -n '/^pub const KEYS/,/^\]/s/^    "\([0-9a-f]*\)",$/\1/p' "$work/source/update/keys.blood")"
+        [ "$(wc -w <<< "$keys")" -eq 2 ] || stop "cannot read the keys"
+        for archive in "$folder/$NAME-$VERSION-"*.tar.gz; do
+            mkdir "$work/look"
+            seen=
+            tar -xzf "$archive" -C "$work/look"
+            for f in "$work/look/$NAME" "$work/look/$NAME.exe" "$work/look/$NAME-app" "$work/look/$NAME-app.exe"; do
+                [ -f "$f" ] || continue
+                case "$f" in *-app*) ;; *) seen=yes ;; esac
+                for key in $keys; do grep -aqF "$key" "$f" || stop "$(basename "$f") in $(basename "$archive") was built with other keys"; done
+            done
+            [ -n "$seen" ] || stop "there is no program in $(basename "$archive")"
+            rm -rf "$work/look"
+        done
+        "$work/release" sign "$folder" "$from" "$share" "$urgent" "$(date -u +%F)" "$news" "${practice[@]}" <&"$fd"
         if [ -n "$upload" ]; then
             gh release upload "v$VERSION" -R "$REPO" --clobber "$folder/update.txt"
             echo "The draft is ready. Try its files, and then publish it: gh release edit v$VERSION -R $REPO --draft=false --latest"

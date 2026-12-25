@@ -1,0 +1,40 @@
+# Privacy
+
+Blood Mail runs on your own computer. There is no Blood Mail account and no Blood Mail server. We who make it get nothing: not your mail, not your
+addresses, not how you use it, and no reports of errors. There are no advertisements and no measuring.
+
+## What stays on your computer
+
+Your mail, your drafts, your list of people and the log of what agents did are in a store in your own user folder. The store is not encrypted, but its files are closed
+to other users of the computer. Passwords, and what you get when you sign in with a browser, are encrypted in files of their own.
+[README](README.md) says where they are. The mail follows the server: what is gone there is removed here too. Removing an account removes its mail and its
+passwords from this computer, but not the lines in the log, which hold no addresses, subjects or text.
+
+## Who the program talks to
+
+| Who | What for | What they get |
+|---|---|---|
+| The mail servers of the accounts you add | Fetching, changing and sending mail | What a mail program has to send: your sign-in, your changes and the messages you send |
+| Google, if you sign in to an account there with a browser | Letting you in, and renewing that while the account is here | Your address, the client id and secret that you made, and what Google gave the program when you signed in |
+| GitHub, only the programs in our releases | Asking for a new version, and fetching it. The app and a daemon ask once a day, and `mail update auto off` stops that | The name of this program, the version and system of what it fetches, and your internet address, as with every page you visit |
+
+Pictures in the mail you read are not fetched. A link is opened in your browser, or on Linux copied, when you choose it.
+
+## Agents
+
+An agent is another program that you let in. It sees only the accounts you open to it, and you can stop it at any time. What it reads can be sent to whoever
+runs that agent, and their rules decide what happens there. A new agent has no access before you give it.
+
+This holds for programs that use the token you gave them. A program that runs as you, and can run commands or read your files, is not held back by it: to your
+computer it is you.
+
+## Mail from Google
+
+With your consent the program can read, write, send and delete the mail in your Google account, because the IMAP access that Google offers has no smaller part. It uses that only for what you
+or an agent you let in asks for. The use of what comes from the Google APIs follows the
+[Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements. We never get any of it.
+You can take the access back at <https://myaccount.google.com/permissions>.
+
+## Questions
+
+Ask in an [issue](https://github.com/mahope/blood-mail/issues), without anything private in it.
