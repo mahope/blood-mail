@@ -143,7 +143,7 @@ like any other. It has no access of its own, and opens no store and no port. Whe
 has no beginning: each request says its version. The old one begins with `initialize`. The program answers both, and a request that has a version in it
 is always read as the new one.
 
-**There are twelve tools for the catalog's many actions.** A model chooses better between few, and each takes room in what it can
+**There are fourteen tools for the catalog's many actions.** A model chooses better between few, and each takes room in what it can
 read at a time. Each tool says which actions it is made of, and takes the words about its inputs from there. Tools for which this agent has no access on
 any account are left out. An agent with access to nothing gets `overview`, which tells it to ask the owner. A test fails when an action in the catalog is neither in a tool nor in the list of those left out.
 
@@ -155,7 +155,9 @@ any account are left out. An agent with access to nothing gets `overview`, which
 | `read_attachment` | get-attachment | Only files that are text. Others are named, with kind and size |
 | `find_people` | find-people | |
 | `change` | mark, archive, move, label | One list of messages and one word for what to do |
+| `change_labels` | make-label, rename-label, remove-label | About the labels themselves and not about messages. Only on a server whose folders are labels |
 | `list_drafts` | list-drafts, read-draft, list-requests | A draft, or all of them with what the owner has answered |
+| `read_signatures` | list-signatures, show-signature | What stands under a message from each address, short in a list, and up to 20,000 bytes for one |
 | `write_draft` | write-draft, reply, forward | One way to write, whether it is new, an answer or passed on |
 | `delete_draft` | delete-draft | Kept apart, because it takes something away |
 | `request_send` | request-send | |

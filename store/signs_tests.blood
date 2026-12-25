@@ -1,0 +1,210 @@
+namespace store
+
+/// An account on an IMAP server that also sends from two other addresses.
+priv fn three(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_server("post", "Me@example.com", Login { url: "imaps://mail.example.test", user: "me" }, false)?
+    s.set_sender(a, "Sales@example.org", true)?
+    s.set_sender(a, "help@example.org", true)?
+    a
+}
+
+priv fn of(text: str, html: str = "") -> Sign { Sign { text: text.clone(), html: html.clone() } }
+
+test "a store with signatures from the steps before keeps them, and nothing is taken out of it" {
+    // Before there were updates, after that, and after there were providers.
+    for step in [11i64, 12, 13] { provide { std.sys.MemFs } {
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            let a: i64 = s.add_account("home", "me@example.com")?
+            let _ = s.add_account("work", "me@example.org")?
+            let _ = s.new_draft(a, .New, .None, Edit { body: .Some("one") }, "me", GROWS, NOW)?
+            before_signs(mut s, step)?
+            let _ = run(mut s, "INSERT INTO signatures(account, text) VALUES(?, ?)", [num(a), txt("Ida\n**Example**")])?
+        }
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        assert [x.signature.clone() for x in s.accounts()?] == ["Ida\n**Example**", ""]
+        let a: i64 = s.accounts()?[0].id
+        assert version(mut s)? == format().to_i64() && ints(mut s, "SELECT count(*) FROM updates", [])?.len() == 1
+        for answer in [false, true] { assert s.signature_for(a, "", answer)? == of("Ida\n**Example**") }
+        assert s.drafts()?[0].signed && ints(mut s, "SELECT count(*) FROM signatures", [])? == [1]
+        // It is the owner's own, so nothing is asked about it.
+        s.set_identities(a, true, [Identity { remote: "1", name: "", address: "me@example.com", text_sign: "Server" }])?
+        assert s.signing(a)?.offer.is_empty()
+        s.set_signature(a, "")?
+        assert s.accounts()?[0].signature == "" && s.check()? == []
+    } }
+}
+
+test "each address has its own signature, the one of the account, or none, and says what answers get" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = three(mut s)?
+        assert [x.address.clone() for x in s.signings(a)?] == ["Me@example.com", "Sales@example.org", "help@example.org"] && s.signings(a)?.view_of().all({ x => x.sends })
+        assert s.signature_for(a, "help@example.org", false)?.is_empty()
+        s.set_sign(a, "me@EXAMPLE.com", false, of("Mine"))?
+        s.set_sign(a, "sales@example.org", false, of("Sales", "<b>Sales</b>"))?
+        for (address, want) in [("", "Mine"), ("ME@example.com", "Mine"), ("SALES@example.org", "Sales"), ("help@example.org", "Mine")] {
+            for answer in [false, true] { assert s.signature_for(a, address, answer)?.text == want }
+        }
+        assert s.accounts()?[0].signature == "Mine"
+        // A short one is used for answers from now on, also by the address that uses that of the account.
+        s.set_sign(a, "", true, of("M"))?
+        for (address, long, answer) in [("", "Mine", "M"), ("help@example.org", "Mine", "M"), ("sales@example.org", "Sales", "Sales")] {
+            assert s.signature_for(a, address, false)?.text == long && s.signature_for(a, address, true)?.text == answer
+        }
+        s.use_sign(a, "sales@example.org", .None, .Some(.None))?
+        s.use_sign(a, "help@example.org", .None, .Some(.Same))?
+        assert s.signature_for(a, "sales@example.org", true)?.is_empty() && s.signature_for(a, "sales@example.org", false)?.text == "Sales"
+        assert s.signature_for(a, "help@example.org", true)?.text == "Mine"
+        // None is a choice, and the signature is kept for another time.
+        s.use_sign(a, "sales@example.org", .Some(.None), .None)?
+        assert s.signature_for(a, "sales@example.org", false)?.is_empty() && s.signing(a, "sales@example.org")?.long == of("Sales", "<b>Sales</b>")
+        s.use_sign(a, "sales@example.org", .Some(.Account), .None)?
+        assert s.signature_for(a, "sales@example.org", false)?.text == "Mine"
+        s.use_sign(a, "sales@example.org", .Some(.Own), .None)?
+        assert s.signature_for(a, "sales@example.org", false)?.text == "Sales"
+        s.use_sign(a, "", .Some(.None), .None)?
+        assert s.signature_for(a, "help@example.org", false)?.is_empty() && s.accounts()?[0].signature == ""
+        // Writing one is choosing it.
+        s.set_signature(a, "Mine")?
+        assert s.accounts()?[0].signature == "Mine"
+        // Taken away, the address has that of the account again, and answers have the long one.
+        s.set_sign(a, "sales@example.org", false, Sign {})?
+        assert s.signature_for(a, "sales@example.org", false)?.text == "Mine" && s.signing(a, "sales@example.org")?.used == .Account
+        s.set_sign(a, "", true, Sign {})?
+        assert s.signature_for(a, "", true)?.text == "Mine"
+        for r in [
+            try s.use_sign(a, "help@example.org", .Some(.Own), .None),
+            try s.use_sign(a, "", .None, .Some(.Short)),
+            try s.set_sign(a, "eve@example.org", false, of("x")),
+            try s.set_name(a, "eve@example.org", "x"),
+            try s.set_sign(a, "", false, of("x".repeat(MAX_SIGNATURE + 1))),
+            try s.set_sign(a, "", false, of("", "x".repeat(MAX_SIGNATURE_HTML + 1))),
+            try s.set_name(a, "", "x".repeat(MAX_NAME + 1)),
+        ] { assert r is .Err(.Invalid(_)) }
+        s.set_sign(a, "", false, of("x".repeat(MAX_SIGNATURE), "y".repeat(MAX_SIGNATURE_HTML)))?
+        // An address that is not there any more is still shown, so that its signature can be taken away.
+        s.set_sign(a, "help@example.org", false, of("Help"))?
+        s.set_sender(a, "help@example.org", false)?
+        assert [x.sends for x in s.signings(a)?] == [true, true, false]
+        s.set_sign(a, "help@example.org", false, Sign {})?
+        assert s.check()? == []
+    }
+}
+
+test "a short signature of an address is used for its answers, also when its long one is that of the account" {
+    provide { std.sys.MemFs } {
+        // Whether the account has a short one of its own makes no difference.
+        for first in ["", "M"] {
+            let s: Store = Store.open("/mail$first.db")?
+            defer s.close()
+            let a: i64 = three(mut s)?
+            s.set_sign(a, "", false, of("Mine"))?
+            if first.len() > 0 { s.set_sign(a, "", true, of(first))? }
+            s.set_sign(a, "sales@example.org", true, of("Shorty", "<b>Shorty</b>"))?
+            assert s.signature_for(a, "sales@example.org", true)? == of("Shorty", "<b>Shorty</b>") && s.signature_for(a, "sales@example.org", false)?.text == "Mine"
+            // Nobody else has it.
+            let others: str = if first.len() > 0 { "M" } else { "Mine" }
+            assert s.signature_for(a, "", true)?.text == others && s.signature_for(a, "help@example.org", true)?.text == others
+            // Answers have it also when the account has none for new messages.
+            s.use_sign(a, "", .Some(.None), .None)?
+            assert s.signature_for(a, "sales@example.org", true)?.text == "Shorty" && s.signature_for(a, "sales@example.org", false)?.is_empty() && s.signature_for(a, "help@example.org", true)?.is_empty()
+            s.use_sign(a, "", .Some(.Own), .None)?
+            s.use_sign(a, "sales@example.org", .None, .Some(.Same))?
+            assert s.signature_for(a, "sales@example.org", true)?.text == "Mine"
+            // An address that is to have none does not get one by this, so nobody is told that it is used.
+            s.use_sign(a, "sales@example.org", .Some(.None), .None)?
+            let r: Result<(), Error> = try s.set_sign(a, "sales@example.org", true, of("Other"))
+            assert r is .Err(.Invalid(_)) && s.signing(a, "sales@example.org")?.short.text == "Shorty"
+            // Taking it away is allowed, and answers are as before.
+            s.set_sign(a, "sales@example.org", true, Sign {})?
+            s.use_sign(a, "sales@example.org", .Some(.Account), .Some(.Account))?
+            assert s.signature_for(a, "sales@example.org", true)?.text == others && s.check()? == []
+        }
+    }
+}
+
+test "what changes under a draft, or in front of its address, is a new version of it, and what does not is not" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = three(mut s)?
+        let d: Saved = s.new_draft(a, .New, .None, Edit { body: .Some("one") }, "owner", GROWS, NOW)?
+        let v: i64 = d.version
+        s.set_sign(a, "sales@example.org", false, of("Sales"))?
+        assert s.draft(d.draft)?.version == v + 1
+        s.set_sign(a, "sales@example.org", false, of("Sales"))?
+        s.use_sign(a, "sales@example.org", .Some(.Own), .None)?
+        assert s.draft(d.draft)?.version == v + 1
+        s.use_sign(a, "sales@example.org", .Some(.None), .None)?
+        s.set_name(a, "sales@example.org", " The\u{202e} shop\r\n")?
+        assert s.draft(d.draft)?.version == v + 3 && s.identity(a, "sales@example.org")?.map({ move i => i.name.clone() }) == .Some("The shop")
+        assert s.identity(a)?.map({ move i => i.name.clone() }) == .Some("")
+        // The name of a server is used until the owner says another one.
+        let far: i64 = s.add_server("far", "me@example.net", Login { url: "https://mail.example.test", user: "me" }, false)?
+        s.set_identities(far, true, [Identity { remote: "1", name: "Server", address: "me@example.net" }])?
+        assert s.signing(far)?.shown == "Server" && s.signing(far)?.name == ""
+        s.set_name(far, "", "Ida")?
+        assert s.signing(far)?.shown == "Ida" && s.identity(far)?.map({ move i => i.name.clone() }) == .Some("Ida")
+        s.set_name(far, "", "")?
+        assert s.signing(far)?.shown == "Server"
+    }
+}
+
+test "the signature that a server has is offered until the owner has answered" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let ids: Vec<Identity> = [Identity { remote: "1", name: "", address: "me@example.net", text_sign: "Server", html_sign: "<i>x</i>" }, Identity { remote: "2", name: "", address: "*@example.org" }, Identity { remote: "3", name: "", address: "b@example.net" }]
+        for how in 0..4 {
+            let a: i64 = s.add_server("far$how", "me@example.net", Login { url: "https://mail.example.test", user: "me" }, false)?
+            s.set_identities(a, true, ids)?
+            assert s.signing(a)?.offer == of("Server", "<i>x</i>") && s.signature_for(a, "", false)?.is_empty()
+            assert [x.address.clone() for x in s.signings(a)?] == ["me@example.net", "b@example.net"] && s.signings(a)?[1].offer.is_empty()
+            // A name is not an answer.
+            s.set_name(a, "", "Ida")?
+            assert !s.signing(a)?.offer.is_empty()
+            match how {
+                0 => s.set_signature(a, "Mine")?,
+                1 => s.use_sign(a, "", .Some(.None), .None)?,
+                2 => s.use_sign(a, "", .Some(.Account), .None)?,
+                _ => s.set_sign(a, "", false, Sign {})?,
+            }
+            // It is not asked again when the server is asked for its addresses again, or the signature is taken away.
+            s.set_identities(a, true, ids)?
+            assert s.signing(a)?.offer.is_empty()
+            s.set_signature(a, "")?
+            assert s.signing(a)?.offer.is_empty()
+            // Any address at a domain can have one.
+            s.set_sign(a, "x@example.org", false, of("X"))?
+            assert s.signature_for(a, "x@example.org", false)?.text == "X" && s.signings(a)?.len() == 3
+        }
+    }
+}
+
+test "a draft without a signature stays so when it is changed, taken back or changed by an agent, and only the owner decides it" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = three(mut s)?
+        let d: Saved = s.new_draft(a, .New, .None, Edit { body: .Some("one") }, ME, GROWS, NOW)?
+        assert s.draft(d.draft)?.signed
+        let off: Saved = s.write_draft(d.draft, .None, Edit { signed: .Some(false) }, ME, "unsign", NOW + 1)?
+        assert !s.draft(d.draft)?.signed && off.version == d.version + 1 && !s.drafts()?[0].signed
+        let agent: str = actor_of("helper")
+        let said: Saved = s.write_draft(d.draft, .None, words("two"), agent, GROWS, NOW + 2)?
+        assert !s.draft(d.draft)?.signed
+        let _ = s.undo(said.undo ?? 0)?
+        assert !s.draft(d.draft)?.signed && s.draft(d.draft)?.body == "one"
+        let on: Result<Saved, Error> = try s.write_draft(d.draft, .None, Edit { signed: .Some(true) }, agent, GROWS, NOW + 3)
+        assert on is .Err(.Invalid(_)) && s.write_draft(d.draft, .None, Edit { signed: .Some(false) }, agent, GROWS, NOW + 3)?.undo is .None
+        let gone: Saved = s.delete_draft(d.draft, .None, ME, "delete-draft", NOW + 4)?
+        let _ = s.undo(gone.undo ?? 0)?
+        assert !s.draft(d.draft)?.signed
+        let _ = s.undo(off.undo ?? 0)?
+        assert s.draft(d.draft)?.signed && s.check()? == []
+    }
+}

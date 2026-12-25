@@ -81,8 +81,8 @@ Undo: **yes**, **window** (can be withdrawn for a short time) or **no**.
 | Write | create, edit and delete drafts, with formatting; snippets | yes | draft |
 | Send | send, send later, unsubscribe | window | send |
 | Organise | create, rename and merge folders and labels; filters, with a dry run before they apply | yes | organise |
-| Settings | add and edit accounts, signatures, aliases, notifications | yes | manage |
-| Owner | give access, approve, change the sending policy, remove an account, delete forever | no | owner only |
+| Settings | add and edit accounts, aliases, notifications | yes | manage |
+| Owner | give access, approve, change the sending policy, change signatures and names, remove an account, delete forever | no | owner only |
 
 A change to many messages is all or none. Archiving, marking and undoing can also be asked to do as many as can be done, and then
 answer with those that were left as they were, and why. The audit log says for each account whether it was done, done in part or
@@ -101,11 +101,12 @@ folders are labels, as at Gmail, removing one leaves the messages where they are
 
 ## Agents
 
-The owner wants agents to do everything with mail, including accounts, signatures, filters and folders. So the
+The owner wants agents to do everything with mail, including accounts, filters and folders. So the
 default for a trusted agent on an ordinary account is **manage**: every row above except *Send* and *Owner*.
 
 Names, tokens, access for each account, sending, limits, the MCP server and undoing as a group are there
-([ADR 8](docs/adr/0008-agents.md)). What is not there yet: adding agents and changing their access in the window, signatures, filters,
+([ADR 8](docs/adr/0008-agents.md)). An agent can read signatures and never change them, because they go out with every message
+([ADR 14](docs/adr/0014-signatures.md)). What is not there yet: adding agents and changing their access in the window, filters,
 and everything under *Built-in help*. A new agent has access to nothing until the owner gives it some, also *manage*.
 
 - **Identity.** An agent has a name and a token; only the token's hash is stored. The connection decides who is
@@ -217,6 +218,9 @@ Minimal, precise and fast. The reference is direction 5, *Line*, in `spikes/inbo
   distances of a message that is read, and no marks are. A letter that is typed is that letter. Each kind of formatting has a key, and
   buttons show while something is chosen. The signature stands under the text and is changed there
   ([decision](docs/adr/0010-writing.md)).
+- **A signature belongs to an address**, with a short one or none for answers, and one key leaves it out of a message. One from an HTML
+  file is there too: cleaned, shown in both versions first, and then sent as it is ([decision](docs/adr/0014-signatures.md)). Not there
+  yet: drawing its table and colours in the window, choosing the file from a list, and trying it in other mail programs.
 - **Type**: Instrument Sans, two weights, upright and slanted. Dark and light are both designed, with WCAG AA contrast for text.
 - **Motion** shows what changed: the list folds, archiving closes the gap, the reply grows out of its line. Under
   300 ms, can be interrupted, and never delays the next key press. Moving with the keyboard is not animated. The

@@ -1,6 +1,6 @@
 # 10. What is written is kept as Markdown, and shown as what the parser read
 
-Date: 2026-12-24. Status: accepted.
+Date: 2026-12-24. Status: accepted. What it says about signatures was changed by [ADR 14](0014-signatures.md).
 
 ## Context
 
@@ -58,11 +58,11 @@ for messages without formatting. It says nothing about the size or the colour of
 dark. It names only a plain family of letters, because some programs else show a serif one. The greys in it are seen on both. The styles
 are on each tag, because many programs take out everything else.
 
-**A signature belongs to the account, and is not in the draft.** It is put in when the message is shown and when it is sent, by the same
+**A signature is not in the draft.** It belonged to the account here, and belongs to an address since [ADR 14](0014-signatures.md). It is put in when the message is shown and when it is sent, by the same
 code, between the text and what is quoted. So it cannot be there twice, and it follows when the account of a draft is
 changed. When the text already ends with it, because somebody wrote it by hand, it is left out. A new signature makes a new version of each
 draft in the account, so a message is not sent with another one than was seen. In the window it is changed where it stands, under the
-text. One message cannot be without it, other than by taking it away for the account.
+text. One message can be without it since ADR 14.
 
 **What an agent asks to have sent is shown as Markdown, with its marks**, and with the signature under it. Then the address of
 each link is seen before the owner says yes. The seal of a request is made of both versions, and a new signature makes the
