@@ -77,7 +77,7 @@ Undo: **yes**, **window** (can be withdrawn for a short time) or **no**.
 | Copy | a message, a thread or several threads as Markdown, with sender, date, links and quoted text handled | - | read |
 | Sort | archive, move, label, mark, pin, snooze, say that a thread needs no answer, mute, spam | yes | sort |
 | Senders | accept, block, priority, category | yes | sort |
-| Trash | move to trash, restore | yes | sort |
+| Trash | move to trash, put back where it was | yes | sort |
 | Write | create, edit and delete drafts, with formatting; snippets | yes | draft |
 | Send | send, send later, unsubscribe | window | send |
 | Organise | create, rename and merge folders and labels; filters, with a dry run before they apply | yes | organise |
@@ -95,7 +95,9 @@ text that is quoted from an earlier message in it is left out. It holds 4 MB wit
 that does not fit is left out whole, and the document, the answer and the window all say so. The list names those that were
 left out as far as there is room, and the document says how many they were.
 
-Deleting forever is never offered to an agent. Deleting a folder moves its messages to trash. Where
+Deleting is moving to the trash folder of the account, over JMAP and IMAP and with labels, and nothing else. The program never deletes a
+message forever, not even for the owner: the server empties its own trash. A server without one gets the answer that it has none, and
+never a mark of deletion. An account that is read-only says so, and nothing is changed. Deleting a folder moves its messages to trash. Where
 folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. There labels can be made, renamed and removed now
 (`make-label`, `rename-label`, `remove-label`). Elsewhere folders cannot yet.
 
@@ -106,7 +108,7 @@ default for a trusted agent on an ordinary account is **manage**: every row abov
 
 Names, tokens, access for each account, sending, limits, the MCP server and undoing as a group are there
 ([ADR 8](docs/adr/0008-agents.md)). An agent can read signatures and never change them, because they go out with every message
-([ADR 14](docs/adr/0014-signatures.md)). What is not there yet: adding agents and changing their access in the window, filters,
+([ADR 14](docs/adr/0014-signatures.md)). They can be stopped and let go on in the window. What is not there yet: adding agents and changing their access in the window, filters,
 and everything under *Help with mail*. A new agent has access to nothing until the owner gives it some, also *manage*.
 
 - **Identity.** An agent has a name and a token; only the token's hash is stored. The connection decides who is
@@ -218,6 +220,17 @@ follows direction 5, *Line*, in `spikes/inbox`.
   to the thread and not to its place, so the list can change under it. A box with a cross says so, and not only a colour.
   One row under the list says how many, with what can be done. It is there only while something is marked, and `Esc` lets
   go before it does anything else.
+- **A change can be taken back by whoever sees it.** The line at the bottom has a button with its key, stays for ten seconds and while the
+  pointer is on it, and joins several changes in one. After that it is near the top of the palette.
+- **Nothing moves under the pointer.** What comes when the pointer is on a line has its place beforehand, and a click anywhere else opens the message.
+- **A search says that it is one**: for what, how many threads there are and how to leave it. Each thread is there once, with the words around
+  what was found, marked by weight and a box and not only by colour.
+- **The start of the text says what the message wants.** Greetings, tables, "view in browser" and what else a machine writes are passed
+  over (`core/gist.blood`). What may be from a person is kept: "Hi, call me now" is no greeting, and only a line or a link that says nothing but
+  "unsubscribe" is a machine's. When that changes, stored mail is made again when the store is opened, the newest first and at most 1 GB of it, which takes
+  about 11 seconds. All of 100,000 large newsletters would take more than a minute, so older mail keeps what it had.
+- **Stopping agents is always at hand**: a key, the palette, and a button where the name of one is seen. A draft that an agent wrote
+  or changed last says so, in the list and when it is open.
 - **The agent is one quiet line** under the message until it is needed.
 - **Keyboard for everything**, with a palette (`Ctrl+K`) that takes commands, searches and plain language.
 - **What is written looks as it will be read.** Bold, lists, links, quotes and code are seen while writing, in the type and the
@@ -229,10 +242,14 @@ follows direction 5, *Line*, in `spikes/inbox`.
   yet: drawing its table and colours in the window, choosing the file from a list, and trying it in other mail programs.
 - **What looks like a mistake is said once, before a message is sent**, a line for each: a file that was forgotten, no subject or text, a mistyped
   address, the wrong account. Sending again sends it ([decision](docs/adr/0016-check-before-sending.md)).
-- **Type**: Instrument Sans, two weights, upright and slanted. Dark and light are both designed, with WCAG AA contrast for text.
+- **Type**: Instrument Sans, two weights, upright and slanted. Dark and light are both designed, with WCAG AA contrast for text, also on a chosen line.
+  Nothing is smaller than 12.5, and a button is at least 28 high to click. A field in use has a thicker line and a stronger name.
 - **Motion** shows what changed: the list folds, archiving closes the gap, the reply grows out of its line. Under
   300 ms, can be interrupted, and never delays the next key press. Moving with the keyboard is not animated. The
   system's reduced-motion setting is respected.
+- **Screen readers** get one name for each line, button and field, which says what it is as a sentence, and are told what happens. Not
+  there, because `ui` cannot do it yet: anything at all on Linux, the cursor and the letters in the text that is written, and keys
+  as something else than a part of the name. It has not been tried with a real screen reader.
 - **Waiting, empty and failed** states say what is going on and what to do.
 
 ### Showing HTML mail

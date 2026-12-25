@@ -24,6 +24,7 @@ scripts/kill-test.sh                              # kills a writing process 160 
 scripts/server-test.sh                            # against a real server; needs Docker; not in CI. Run `kill`,
                                                   # `send` and `later` several times, with other values of SEED, after
                                                   # changing sync/, jmap/ or store/
+                                                  # Run `bin` after changing how mail is deleted or moved
 OVER=imap scripts/server-test.sh                  # the same with IMAP, and SMTP for sending. Set LONGEST=1500 on a slow machine
 scripts/imap-test.sh                              # imap, smtp and compose against the same server; under a minute
 ```
@@ -103,6 +104,10 @@ when they are stopped. Do the same with the ones you make yourself.
 - Released builds are never made with `--dev`.
 - A file with a secret is made with `own.make_file` and read with `vault.read_private`, which looks at the file that was opened.
   Secrets are moved and not cloned, and their buffers wiped.
+- Deleting is `move-to-bin`. Nothing in the program deletes a message forever or marks one as deleted for lack of a bin.
+- Each thing in the window that can be pressed has one name, as a sentence, from `spoken` or `cap` in `app`. What a change says in the line at the bottom is
+  announced from there too. `app/voice_tests.blood` listens. No text is smaller than `SMALLEST`, and no button lower than `LEAST_HIGH`.
+- Nothing in a line of the list moves when the pointer comes. What shows then has a place of its own before.
 - Only one process opens the store. Everything else asks the daemon, also the window.
 - The window never waits for the store or the network, and an answer never replaces what the owner did after the question.
 - Both ways to the daemon, the socket and the port, go through the same tests. Nothing is said on the port before both ends

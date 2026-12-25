@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Tries the program against a real mail server in a container (dev/server/server.sh). Not in CI.
-# Usage: scripts/server-test.sh [sync] [port] [push] [five] [kill] [send] [later]. Without arguments it does all seven.
+# Usage: scripts/server-test.sh [sync] [port] [push] [bin] [five] [kill] [send] [later]. Without arguments it does all eight.
 #   sync  10,000 messages: speed, memory, and that both sides have the same, byte for byte. Then the
 #         same questions through the daemon and without it.
 #   port  a daemon that answers on a port, as on Windows: it syncs, and the command line gives the same
 #         answers through it as without it
 #   push  a message archived on one side is seen on the other within 2 seconds, 20 times each way
+#   bin   what is deleted here is in the bin on the server and comes back from it, what is deleted there is in the bin
+#         here, and when the server empties its bin it is gone here too. 10 times
 #   five  memory with five accounts at the same time, all of them with the same mail on the server
 #   kill  the daemon is killed with SIGKILL 120 times, while it fetches and while both sides make
 #         changes. In the last third it has first come to rest, so there the kills hit only changes and listening.
@@ -24,7 +26,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 over=${OVER:-jmap}
-todo=("$@"); [ $# -gt 0 ] || { todo=(sync port push five kill send later); }
+todo=("$@"); [ $# -gt 0 ] || { todo=(sync port push bin five kill send later); }
 export BLOOD_MAIL_SERVER=test-$$
 [ "$over" = jmap ] || export BLOOD_MAIL_PORTS=1
 dir=$(mktemp -d)
@@ -126,6 +128,17 @@ do_push() {
     start_daemon "$db"
     timeout 60 "$mail" --store "$db" sync > /dev/null
     timeout 120 "$live" push "$MAIL_TEST_URL" "$MAIL_TEST_PASSWORDS" alice "$db" "${ROUNDS:-20}"
+    stop_daemon
+}
+
+do_bin() {
+    if [ ! -e "$db" ]; then
+        password alice | "$mail" --store "$db" account add work "$account" alice@example.test > /dev/null
+    fi
+    # Before the first sync there is nothing to say which folder is the bin.
+    start_daemon "$db"
+    timeout 60 "$mail" --store "$db" sync > /dev/null
+    timeout 120 "$live" bin "$MAIL_TEST_URL" "$MAIL_TEST_PASSWORDS" alice "$db" "${ROUNDS:-10}"
     stop_daemon
 }
 
@@ -290,5 +303,5 @@ do_send() { # [later]
 }
 
 for t in "${todo[@]}"; do
-    case $t in sync | port | push | five | kill | send | later) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
+    case $t in sync | port | push | bin | five | kill | send | later) echo "== $t"; at=$SECONDS; "do_$t"; echo "$t: ok ($((SECONDS - at)) s)" ;; *) fail "there is no test called $t" ;; esac
 done

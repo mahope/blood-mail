@@ -41,6 +41,10 @@ one() {
     if [ "$code" != 0 ] && grep -qE ' failed=[1-9]' "$work/$n.log" && ! grep -qE ' refused=[1-9]' "$work/$n.log"; then
         echo "caught  $file: $old -> $new ($((SECONDS - start)) s, $(grep -oE 'failed=[0-9]+' "$work/$n.log" | tail -n 1))"
         echo ok > "$work/$n.result"
+    elif [ "$code" = 137 ] || [ "$code" = 124 ]; then
+        # Killed, mostly because the memory was full, or stopped for the time it took. That says nothing about the tests.
+        echo "UNTRIED $file: $old -> $new (exit $code)"
+        echo bad > "$work/$n.result"
     else
         echo "MISSED  $file: $old -> $new (exit $code)"; grep -E 'rejected|error' "$work/$n.log" | head -n 3 || true
         echo bad > "$work/$n.result"

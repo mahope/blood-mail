@@ -28,7 +28,8 @@ agent back.
 was done under its own.
 
 **Pause and remove work at once.** Access is read from the store for each request. The connections of an agent that is paused
-or removed are closed in the same turn, and the one that is just asking something is told why first. `pause all` pauses all there are.
+or removed are closed in the same turn, and the one that is just asking something is told why first. `pause all` pauses all there are,
+and says how many messages were held back, which are drafts again, and how many the server had begun on. In the window it is a key, a line in the palette and a button at the name of an agent.
 
 **An agent has at most 8 connections**, and sends no line longer than 1 MiB, so one of them cannot take the places or the memory of
 the others.
@@ -189,7 +190,7 @@ read both.
 
 ## What is left out
 
-- To choose a level of access in the window, or to let a paused agent go on there. Both are on the command line.
+- To choose a level of access in the window. It is on the command line.
 - A program for each task with access that ends by itself. Access is for the agent, until the owner changes it.
 - To follow what came from which message. An agent that can read one account and send from another can carry text between them. The program
   stops a draft that answers a message from moving to another account, and nothing else. Open an account for sending only to an agent that could be trusted
