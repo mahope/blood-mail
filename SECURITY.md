@@ -23,6 +23,8 @@ is fixed.
 - An agent that gets to know anything about an account that it has no access to, sends from an account that is closed, passes a
   limit, or is taken for the owner or for another agent.
 - A yes from the owner that sends something else than what was shown.
+- A signature from an HTML file or a server that is sent with something in it that runs, asks or is hidden, or one that is changed by
+  an agent.
 - Addresses, subjects or text from mail in the audit log. Passwords anywhere but in the encrypted files.
 - A connection to the wrong server, or one without encryption to another computer.
 - A new version that is used without the right signature, or that is older than the one that is there. An update that loses mail, sends a message twice, or

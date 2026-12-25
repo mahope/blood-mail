@@ -8,9 +8,11 @@ import os
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 MAIL = os.path.abspath(sys.argv[1])
@@ -106,6 +108,47 @@ class Home:
         self.daemon.stdout.close()
 
 
+class Cutter:
+    """Stands between an agent and the daemon, and hangs up on the first `cuts` questions instead of passing them on."""
+
+    def __init__(self, home, cuts):
+        self.path = f"{home.store}.run/socket"
+        self.cuts = cuts
+        self.lines = 0
+        os.rename(self.path, self.path + ".real")
+        self.door = socket.socket(socket.AF_UNIX)
+        self.door.bind(self.path)
+        os.chmod(self.path, 0o600)
+        self.door.listen()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                here, _ = self.door.accept()
+            except OSError:
+                return
+            self.lines += 1
+            there = socket.socket(socket.AF_UNIX)
+            there.connect(self.path + ".real")
+            greeted = False
+            while True:
+                ready, _, _ = select.select([here, there], [], [])
+                got = ready[0].recv(65536)
+                if not got or (ready[0] is here and greeted and self.cuts > 0):
+                    self.cuts -= 1 if got else 0
+                    break
+                greeted = greeted or ready[0] is there
+                (there if ready[0] is here else here).sendall(got)
+            here.close()
+            there.close()
+
+    def leave(self):
+        self.door.shutdown(socket.SHUT_RDWR)
+        self.door.close()
+        os.rename(self.path + ".real", self.path)
+
+
 def letter(n, who, subject, text):
     return f"From: {who}\r\nTo: me@example.com\r\nMessage-ID: <{n}@example.test>\r\nSubject: {subject}\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\n\r\n{text}\r\n"
 
@@ -187,6 +230,15 @@ def talk(home):
     check(begun["protocolVersion"] == OLD and [t["name"] for t in listed["tools"]] == names and old.ask("ping", new=False)["result"] == {}, "the version before works the same")
     check(old.use("read", new=False, message=hostile)[0] == c.use("read", message=hostile)[0], "both give the same")
     check(old.end() == (0, b"", b""), "it ends when the input ends, and says nothing else")
+
+    if not home.loopback:
+        for cuts, tool, arguments, lines, fine in [(1, "find", {"query": "is:unread"}, 2, True), (2, "find", {"query": "is:unread"}, 2, False), (1, "write_draft", {"reply_to": hostile, "body": "Once"}, 1, False)]:
+            between = Cutter(home, cuts)
+            c.end()
+            c = Mcp(home, token)
+            r, refused = c.use(tool, **arguments)
+            between.leave()
+            check(refused != fine and between.lines == lines and (fine or "may have been done" in r["text"]), f"{tool} when the connection is lost {cuts} time(s) is asked for {lines} time(s)")
 
     home.mail("agent", "remove", "helper")
     check("no agent has this token" in c.use("overview")[0]["text"], "a removed agent is nobody")

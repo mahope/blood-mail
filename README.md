@@ -38,7 +38,7 @@ build/mail undo
 build/mail reply 1885266562394960 --body "Yes, on Friday."
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
-build/mail account signature 1 "**Ida**, Example Ltd"   # under everything that account sends
+build/mail account signature 1 "**Ida**, Example Ltd"   # under everything that account sends. See Signatures below
 build/mail send 1                        # leaves after ten seconds; `undo` takes it back
 build/mail status                        # how the accounts are, and what went wrong; `dismiss` takes that away
 build/mail actions                       # everything that can be done, and the access it needs
@@ -48,6 +48,28 @@ Several threads as Markdown are one text: a list with subject, people and dates,
 heading. Text that was quoted from an earlier message in it is there once. It has room for 4 MB, made from at most 67 MB of mail. When that is
 not enough, whole threads are left out, and the text says how many and which. `--search` takes the newest 50 threads, or as many as `--limit` says, and tells you
 when there are more. `--out` names the files after date and subject, and never replaces one: a name that is taken gets a number.
+
+### Signatures
+
+Each address that you send from can have its own signature, that of the account, or none, and a short one for answers and forwards:
+
+```sh
+build/mail signature list                                  # every address, its name and its signature
+build/mail signature set 1 "The shop" --address sales@example.com
+build/mail signature set 1 "Ida" --short                   # for answers and forwards from now on
+build/mail signature answers 1 none                        # or same, short, account
+build/mail signature use 1 none --address sales@example.com # or own, account
+build/mail signature file 1 signature.html                 # shows both versions. With --keep it is used
+build/mail signature server 1                              # what a JMAP server has, if anything
+build/mail signature name 1 "Ida Berg"                     # in front of the address, also with IMAP
+build/mail signature remove 1 --short
+build/mail write 1 --signature off                         # only this message
+```
+
+A signature from an HTML file is sent as it was, with its tables, styles and pictures by `https` address. Scripts, forms, style sheets, hidden
+text and everything else that is not known to be harmless are left out, and you are told what. Its pictures are fetched by those who get the mail and never by this program.
+Only you can change a signature, and no agent. It has not been tried in other mail programs yet: the tests look at the bytes that
+are sent ([more](docs/adr/0014-signatures.md)).
 
 Drafts can be written, changed, deleted and put back, by you and by an agent with that access. They are only on this
 computer. Two that write in the same draft notice each other with `--version`. Only you can send, until you
@@ -139,10 +161,15 @@ While you write:
 | `Tab`, `Shift+Tab` in a list | A level deeper, or back |
 | `Alt+F10` | Shows the buttons for all this, and goes to them. They are also there while something is chosen |
 | `Ctrl+Shift+V` | Paste only the letters |
+| `Ctrl+Shift+S` | Leaves the signature out of this message, or puts it back |
 
 You see the formatting and never the marks, and a `*` that you type is a `*`. What you paste is text, because `ui` does not give the
-formatting of what was copied in another program yet. An address that you paste on chosen words makes them a link. The signature of the
-account stands under the text. Click on it to change it, or choose "Change the signature" in the palette.
+formatting of what was copied in another program yet. An address that you paste on chosen words makes them a link.
+
+The signature of the address that you send from stands under the text. Click on it to change it. With `Ctrl+K` and the word
+"signature" you find the rest: bring one in from an HTML file, write one for this address alone or a short one for answers, use none,
+take over what the server has, and change your name. One from an HTML file is shown as its words, with a frame for each picture, and you
+see both versions before it is used. A click on the sender takes your next address.
 
 HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
 headings itself. Colours, pictures and side-by-side layout are left out.

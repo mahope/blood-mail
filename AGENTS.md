@@ -37,13 +37,13 @@ when they are stopped. Do the same with the ones you make yourself.
 | Folder | What it does | May use |
 |---|---|---|
 | `core` | Reads mail; writes text and Markdown; threads; search words | nothing outside itself |
-| `safe` | Makes the HTML of a hostile mail safe to show | nothing outside itself |
+| `safe` | Makes the HTML of a hostile mail safe to show, and that of a signature safe to send | nothing outside itself |
 | `compose` | Reads what the owner wrote, and makes the HTML, the text version, the Markdown that is stored and the lines on the screen from it. Writes the bytes of a message to send. Answers, forwards, and reads the lists of recipients | `core` |
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
 | `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
 | `store` | The database: messages, search, changes, undo, queue, audit log | files |
-| `actions` | The catalog: every action, its access check and its log entry | the store |
+| `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
 | `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
 | `oauth` | Signing in at a provider with a browser: the port, the state, the tokens and the one keeper of them for each account. What is known about each provider is in `provider.blood` | `net`, randomness |
@@ -79,6 +79,8 @@ when they are stopped. Do the same with the ones you make yourself.
   store again for each request ([ADR 8](docs/adr/0008-agents.md)).
 - What an agent has no access to is "not found", in the same words as what does not exist. That is also so in lists, counts and errors.
 - A new action is in a tool in `mcp/tools.blood`, or in the list there of those left out.
+- HTML in a signature comes from `safe.clean_signature` and from nowhere else, and is cleaned again before it is shown or sent. Its pictures
+  are never fetched ([ADR 14](docs/adr/0014-signatures.md)).
 - The audit log never holds addresses, subjects or text.
 - A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken
   ([ADR 5](docs/adr/0005-sending.md), and [ADR 9](docs/adr/0009-smtp-sending.md) for SMTP). Do not trust a search on
