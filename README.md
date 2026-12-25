@@ -394,6 +394,8 @@ Only one program can have the store open. Programs talk to the daemon through a 
 has a port on `127.0.0.1` instead, where both ends must prove that they can read a file in your folder before anything
 is said ([why](docs/adr/0003-app-and-daemon.md)). `mail daemon --loopback` does that on Linux too.
 
+**On a Linux server** the daemon can run as a service, and an agent can have a user of its own: [docs/server.md](docs/server.md).
+
 **An account on an IMAP server** has one address for reading, and another for sending:
 
 ```sh
