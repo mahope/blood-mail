@@ -20,14 +20,32 @@ fi
 export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-300000}
 mkdir -p build/db
 rm -f build/db/*.log build/db/*.code
+# What a run was taking away when it was killed. The name says which process it was.
+for old in build/db/*.away; do
+    pid=${old%.away}; pid=${pid##*.}
+    [ -d "$old" ] && ! kill -0 "$pid" 2>/dev/null && rm -rf "$old"
+done
 
 # What others write or remove meanwhile can be gone when `du` gets there, which is no error here.
-size() { local m; m=$(du -smD "$1" 2>/dev/null | tail -n 1 | cut -f1) || true; echo "${m:-0}"; }
+size() { local m; m=$(du -smH "$1" 2>/dev/null | tail -n 1 | cut -f1) || true; echo "${m:-0}"; }
+# How much all of them are together, without those that are on their way out.
+total() {
+    local all one
+    all=$(size build/db)
+    for one in build/db/*.away; do [ ! -d "$one" ] || all=$((all - $(size "$one"))); done
+    echo "$((all > 0 ? all : 0))"
+}
 
-# Takes a cache away, and leaves how large it was for scripts/mutants.sh, which then has to make it again.
+# Takes a cache away, and leaves how large it was for scripts/mutants.sh, which then has to make it again. Two jobs can choose
+# the same one. Only one of them can move it, and that one measures it.
 drop() {
-    size "build/db/$1" > "build/db/$1.mb"
-    rm -rf "build/db/$1" || echo "note: the cache of $1 could not be taken away"
+    local away=build/db/$1.$BASHPID.away
+    if ! mv "build/db/$1" "$away" 2>/dev/null; then
+        [ ! -d "build/db/$1" ] || echo "note: the cache of $1 could not be taken away"
+        return 0
+    fi
+    size "$away" > "build/db/$1.mb"
+    rm -rf "$away" || echo "note: the cache of $1 could not be taken away"
 }
 
 # The largest cache of those that have passed in this run. One that has a job now has no code yet.
@@ -41,8 +59,11 @@ largest() {
 # A cache grows with every change, and nothing takes the old parts out. A large one is made again next time.
 trim() {
     if [ "$(size "build/db/$1")" -gt "${BLOOD_CACHE_MB:-1500}" ]; then drop "$1"; fi
+    trim_all
+}
+trim_all() {
     local name
-    while [ "$(size build/db)" -gt "${BLOOD_ALL_MB:-6000}" ]; do
+    while [ "$(total)" -gt "${BLOOD_ALL_MB:-6000}" ]; do
         name=$(largest)
         [ -n "$name" ] || break
         drop "$name"
@@ -69,7 +90,9 @@ for name in "${checks[@]}" "${packages[@]}"; do
     esac
 done
 wait
-left=$(size build/db)
+# What ran beside the last one can have passed after it looked.
+trim_all
+left=$(total)
 if [ "$left" -gt "${BLOOD_ALL_MB:-6000}" ]; then echo "note: build/db has $left MB, in what failed or what other runs left. Remove it when you have looked at it"; fi
 # A job that left no result did not run to its end.
 for name in "${checks[@]}" "${packages[@]}"; do

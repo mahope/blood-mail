@@ -60,12 +60,39 @@ BLOOD_JOBS=1 BLOOD_CACHE_MB=1000 BLOOD_ALL_MB=20 scripts/test.sh large a b > "$d
 grep -q "^note: build/db has" "$dir/out" || fail "nobody is told that what failed is over the limit"
 rm -rf build/db
 
+# The one that goes over the limit is the last, and fails. Then the one that passed before it goes.
+BLOOD_JOBS=1 BLOOD_CACHE_MB=1000 BLOOD_ALL_MB=12 scripts/test.sh a wrong > "$dir/out" && fail "wrong should have failed"
+[ ! -e build/db/a ] && [ -s build/db/wrong/cache ] || fail "nobody looked after the last one"
+rm -rf build/db
+
+# A run that was killed while it took one away is cleaned up after, and one that is still at it is left alone.
+sleep 0 & gone=$!; wait "$gone"
+mkdir -p "build/db/a.$gone.away" "build/db/b.$$.away"
+head -c 30M /dev/zero > "build/db/a.$gone.away/cache"; head -c 30M /dev/zero > "build/db/b.$$.away/cache"
+BLOOD_JOBS=1 BLOOD_CACHE_MB=1000 BLOOD_ALL_MB=20 scripts/test.sh c > "$dir/out" || { cat "$dir/out"; fail "c"; }
+[ ! -e "build/db/a.$gone.away" ] || fail "what a killed run left is still there"
+[ -e "build/db/b.$$.away" ] || fail "what another run is taking away was touched"
+[ -s build/db/c/cache ] || fail "a cache went to make room for one that is on its way out"
+rm -rf build/db
+
 # Of those that passed the largest goes first, and how large it was can be seen.
 sed -i 's/ || \[ "$name" = large \]//' "$dir/bin/blood"
 BLOOD_JOBS=1 BLOOD_CACHE_MB=1000 BLOOD_ALL_MB=40 scripts/test.sh a large b > "$dir/out" || { cat "$dir/out"; fail "a, large and b"; }
 [ -s build/db/a/cache ] && [ ! -e build/db/large ] || fail "a small cache went before the large one"
 [ "$(cat build/db/large.mb)" -ge 30 ] || fail "nobody can see how large the cache was"
 rm -rf build/db
+
+# Eight that pass at the same moment all want room, and choose the same ones. What is said about each is still its size.
+for try in 1 2 3; do
+    BLOOD_JOBS=8 BLOOD_CACHE_MB=1000 BLOOD_ALL_MB=1 scripts/test.sh a b c d e f g h > "$dir/out" || { cat "$dir/out"; fail "eight at once"; }
+    for name in a b c d e f g h; do
+        [ ! -e "build/db/$name" ] || fail "$name stayed, over the limit"
+        [ "$(cat "build/db/$name.mb")" -ge 8 ] || fail "$name was 8 MB, and is said to have been $(cat "build/db/$name.mb")"
+    done
+    if ls build/db | grep -q away; then fail "something was moved and left"; fi
+    if grep -q "^note:" "$dir/out"; then fail "what failed gets the blame, and nothing failed"; fi
+    rm -rf build/db
+done
 
 # Four copies of 8 MB are expected to need 112 each. With room for two, two run at once. With room for none, one does.
 mkdir -p build/db/small; head -c 8M /dev/zero > build/db/small/cache
@@ -80,7 +107,7 @@ for try in "1000 4" "240 2" "1 1"; do
 done
 # Without a cache, a copy counts as what test.sh took away, and as the most that it lets stay when that is not known.
 rm -r build/db/small
-for try in "8 4" "400 1" "none 2"; do
+for try in "8 4" "400 1" "none 2" "0 2" "x 2"; do
     read -r was want <<< "$try"
     rm -f "$SEEN"/* build/db/small.mb; [ "$was" = none ] || echo "$was" > build/db/small.mb
     BLOOD_JOBS=4 BLOOD_CACHE_MB=200 BLOOD_COPIES_MB=1000 scripts/mutants.sh > "$dir/out" || { cat "$dir/out"; fail "not every change was caught"; }
