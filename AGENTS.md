@@ -33,6 +33,12 @@ Two `blood` commands in the same checkout share a cache, and stop each other. Ru
 folder with `--db`, as `scripts/test.sh` does. Such a folder grows to several GB. The scripts take away what they made, also
 when they are stopped. Do the same with the ones you make yourself.
 
+The two scripts also keep an eye on the disk while they run. `test.sh` takes away the database of a package that passed when
+it is over `BLOOD_CACHE_MB` (1500), and the largest first when all of them are over `BLOOD_ALL_MB` (6000). What failed, and what
+other runs left, stays until you remove it.
+`mutants.sh` runs fewer copies at a time when they would be over `BLOOD_COPIES_MB` (6000) together. `scripts/disk-test.sh`
+tests both in a few seconds, without building anything.
+
 ## Where things are
 
 | Folder | What it does | May use |

@@ -11,7 +11,7 @@ left out on purpose. Pull requests are read by a person before anything in them 
 
 [AGENTS.md](AGENTS.md) has the commands, the folders and the rules, for people as much as for programs. In short:
 
-- `scripts/test.sh` must pass. It does what CI does.
+- `scripts/test.sh` must pass. CI runs it too, and tries the program and our changes to the packages.
 - Write a test that fails without your change. When you add a rule, add a line to `scripts/mutants.txt` that breaks it.
   `scripts/mutants.sh` then shows that a test notices.
 - After a change in `sync` or `store`, run `scripts/server-test.sh` and `scripts/kill-test.sh`.
