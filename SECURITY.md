@@ -52,6 +52,8 @@ is fixed.
 - Only Linux keeps passwords out of core dumps.
 - Whoever can write in the folder with the passwords can put an older file back
   ([ADR 2](docs/adr/0002-sync-and-daemon.md)).
+- On Android the key to the passwords is a file in the folder of the app, not in the Android Keystore. Other apps cannot open it, and it is left out of
+  backups ([ADR 22](docs/adr/0022-android.md)). Nobody has tried it on a real phone.
 - The access lists on Windows were tried by hand on one computer, and no test repeats it
   ([ADR 3](docs/adr/0003-app-and-daemon.md)).
 

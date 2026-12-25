@@ -1,0 +1,533 @@
+namespace app
+
+// The app on a phone. It has the same state and does the same things as the window, one page at a time and without keys. What is
+// drawn is in pages.blood. The host is a view of Android's, which calls in here with what happens and takes the orders with it
+// that only Android can do. See docs/adr/0022-android.md.
+
+/// What the host is asked for. The numbers are the same in `Bridge.java`.
+pub const ORDER_WAKE: u32 = 1u32
+pub const ORDER_COPY: u32 = 2u32
+pub const ORDER_BROWSE: u32 = 3u32
+pub const ORDER_PICK: u32 = 4u32
+pub const ORDER_OPEN: u32 = 5u32
+pub const ORDER_TELL: u32 = 6u32
+pub const ORDER_LOOK: u32 = 7u32
+pub const ORDER_SAVE: u32 = 8u32
+pub const ORDER_STOPPED: u32 = 9u32
+
+/// What the host tells, besides what `ui` knows.
+priv const TOLD_LOOK: i32 = 1
+priv const TOLD_CLOCK: i32 = 2
+priv const TOLD_NEWS: i32 = 3
+priv const TOLD_FILES: i32 = 4
+priv const TOLD_LEAVES: i32 = 5
+priv const TOLD_STOPPED: i32 = 6
+
+priv const EV_RESIZE: u32 = 2u32
+/// The events of `ui` itself are under this. Those above it are Android's.
+priv const OWN_EVENTS: u32 = 256u32
+
+/// What can be pressed is at least this high.
+const FINGER: f32 = 48.0
+/// The rows above and below a page.
+const TOP: f32 = 56.0
+const FOOT: f32 = 60.0
+/// The line above the list that says what is wrong.
+const CARD_ROOM: f32 = 60.0
+/// What stands in it is cut after this. The longest advice about a certificate is shorter.
+const MOST_ADVICE: u64 = 340
+
+/// How high the card has to be for a text. On a computer the same text is one line, and the rest is told where the pointer is.
+fn card_room(text: str, w: f32) -> f32 {
+    let in_line: u64 = std.num.max((w - 56.0) / 7.2, 20.0).to_u64()
+    let lines: u64 = std.num.min(text.len(), MOST_ADVICE) / in_line + 1
+    std.num.max(CARD_ROOM, lines.to_f32() * 19.0 + 28.0)
+}
+
+pub struct Order { pub what: u32, pub data: str }
+
+/// Something to do when it is time. Android has no timers of `ui`.
+struct Due { due: u64, msg: Msg }
+
+/// What the phone keeps for as long as the program runs, also while no window shows it. Android takes a window away and makes
+/// another one when it likes.
+pub struct Pocket {
+    s: State
+    t: Today
+    edges: ui.android.Insets = ui.android.Insets.zero()
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// The fields to write in, each with a copy of the text that Android's own keyboard works on. See [[Pocket.place_of]].
+    fields: Vec<ui.android.Editor> = []
+    later: Vec<Due> = []
+    orders: Vec<Order> = []
+    /// What is to have the cursor.
+    wants: Vec<ui.Id> = []
+    /// The clock of the events.
+    now: u64 = 0
+    /// The page with the places is open, and the palette was opened as a menu.
+    places: bool = false
+    menu: bool = false
+    lit: Option<bool> = .None
+    /// Files that the owner picked, until the draft they are for is open.
+    picked: str = ""
+    /// Files that the owner wants to have, until there is no more to take out of the messages.
+    saves: Vec<str> = []
+    /// A window has shown it.
+    shown: bool = false
+}
+
+/// Everything the threads share. Each has a share of its own.
+pub linear struct Line { post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell }
+
+pub fn Line.new() -> Option<Line> needs { std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Unix } {
+    let (.Some(inward), .Some(outward)) = (daemon.Bell.new(), daemon.Bell.new()) else { return .None }
+    .Some(Line { post: Post.new(), inward, outward })
+}
+
+pub fn Line.share(l: Line) -> Line { Line { post: l.post.share(), inward: l.inward, outward: l.outward } }
+
+/// Owns the store in `folder`, keeps the accounts the same as their servers, and does the errands. It ends with the program.
+pub fn Line.work(move l: Line, folder: str) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let Line { post, inward, outward } = move l
+    let path: str = "$folder/${program.NAME}.db"
+    let config: daemon.Config = daemon.Config { version: program.VERSION, store: path, vault: vault.Vault.at("$path.passwords", "$folder/key"), pace: sync.Pace {}, limits: net.Limits {}, transport: daemon.Transport.here() }
+    let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    clerk(config, Here { home: folder.clone(), folder: .Some("$folder/files"), phone: true }, leave, post, inward, outward)
+    std.sync.Shared.release_mutex(move post)
+}
+
+/// Waits until something has come back from the store. False when it cannot wait.
+pub fn wait(outward: daemon.Bell) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let r: Option<net.Heard> = try net.pause(.Some(outward.fd()), .None, std.sys.Clock.now() + 3_600_000_000_000)
+    outward.hush()
+    r is .Some(_)
+}
+
+pub fn Line.outward(l: Line) -> daemon.Bell { l.outward }
+
+pub fn Line.release(move l: Line) {
+    let Line { post, inward: _, outward: _ } = move l
+    std.sync.Shared.release_mutex(move post)
+}
+
+pub fn Pocket.new() -> Pocket needs { std.sys.Clock } {
+    let s: State = State.new()
+    s.touch = true
+    s.hours = hours_from(std.time.wall_ns() / 1_000_000_000)
+    s.opened = today().seconds
+    s.todo = [.Places, .List]
+    // Its name stands beside it already. With `.Next` Android goes to the next button by itself, and that is Cc.
+    let next: ui.android.Editor = ui.android.Editor { placeholder: " ", keyboard: .Text, action: .Go, size: 16.0, line_height: 22.0, height: FINGER }
+    let fields: Vec<ui.android.Editor> = [ui.android.Editor { action: .Search, placeholder: "Search mail", ..next.clone() }]
+    for _ in 0..4 { fields.push(next.clone()) }
+    fields.push(ui.android.Editor { keyboard: .Message, action: .Newline, placeholder: "Write your message", height: LEAST_TEXT, size: 16.0, line_height: 23.0, face: READING })
+    Pocket { s, t: today(), fields }
+}
+
+/// So much room there is for the text of a message at least.
+const LEAST_TEXT: f32 = 160.0
+/// The fields in `Pocket.fields`: the one that searches, and those of a draft.
+const SEARCHES: u64 = 0
+const TEXT: u64 = 5
+
+priv const SPOTS: [Spot; 5] = [.To, .Cc, .Bcc, .Subject, .Text]
+
+priv fn ask_field() -> ui.Id { ui.key("line").child("over").child("palette").child("ask").child("typed") }
+
+fn Pocket.place_of(p: Pocket, i: u64) -> ui.Id { if i == SEARCHES { ask_field() } else { spot_id(p.s, SPOTS[i - 1]) } }
+
+priv fn Pocket.is_there(p: Pocket, i: u64) -> bool { if i == SEARCHES { p.s.palette } else { p.s.writing && !p.s.palette } }
+
+priv fn Pocket.field_at(p: Pocket, id: ui.Id) -> Option<u64> {
+    if id.is_none() { return .None }
+    for i in 0..p.fields.len() { if p.is_there(i) && p.place_of(i) == id { return .Some(i) } }
+    .None
+}
+
+priv fn Pocket.text_of(p: Pocket, i: u64) -> str {
+    match i {
+        0 => p.s.typed.clone(),
+        1 => p.s.sheet.to.clone(),
+        2 => p.s.sheet.cc.clone(),
+        3 => p.s.sheet.bcc.clone(),
+        4 => p.s.sheet.subject.clone(),
+        _ => p.s.sheet.body.value(),
+    }
+}
+
+/// Puts what the state says in the fields, where something else than the keyboard changed it.
+fn Pocket.follow_fields(mut p: Pocket) {
+    for i in 0..p.fields.len() {
+        if !p.is_there(i) { continue }
+        let text: str = p.text_of(i)
+        if p.fields[i].value != text {
+            let end: u64 = text.len()
+            // The owner writes above what is there already.
+            p.fields[i].set(text, if i == TEXT { 0 } else { end }, if i == TEXT { 0 } else { end })
+        }
+    }
+}
+
+/// The field with the colours of now, and as high as its text needs before the keyboard has measured it.
+fn Pocket.dressed(p: Pocket, i: u64, k: Ink) -> ui.android.Editor {
+    let e: ui.android.Editor = p.fields[i].clone()
+    e.rgb = rgb_of(if e.value.len() == 0 { k.ink3 } else { k.ink })
+    e.hint_rgb = rgb_of(k.ink3)
+    e.caret_rgb = .Some(rgb_of(k.ink))
+    if i == TEXT { e.max_height = MOST_NEWS }
+    e
+}
+
+const MOST_NEWS: f32 = 1200.0
+
+fn rgb_of(c: ui.Color) -> u32 { (part(c.r) << 16u32) + (part(c.g) << 8u32) + part(c.b) }
+
+/// `ui` counts light, and Android wants what a screen is told.
+priv fn part(x: f32) -> u32 {
+    let told: f32 = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+    std.num.clamp(told * 255.0 + 0.5, 0.0, 255.0).to_u32()
+}
+
+fn Pocket.order(mut p: Pocket, what: u32, data: str) { p.orders.push(Order { what, data: data.clone() }) }
+
+pub fn Pocket.take_orders(mut p: Pocket) -> Vec<Order> { std.mem.replace(mut p.orders, []) }
+
+/// The palette asks for one thing among few, or is a menu. The keyboard would only hide them.
+fn Pocket.needs_no_keys(p: Pocket) -> bool { p.menu || p.s.linking || p.s.sifting || p.s.picking || p.s.filing is .Some(_) || p.s.timing is .Some(_) }
+
+/// Does what was pressed or what it was time for.
+fn Pocket.take(mut p: Pocket, move msg: Msg) {
+    let does: Msg = match move msg {
+        .Places { on } => {
+            p.places = on
+            return
+        }
+        .More => {
+            p.menu = true
+            if p.s.palette { return }
+            .Palette
+        }
+        other => other
+    }
+    if does is .Go | .New { p.places = false }
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+    on(mut p.s, move does, mut cmds)
+    p.absorb(move cmds)
+}
+
+priv fn Pocket.absorb(mut p: Pocket, move cmds: ui.Cmds<Msg>) {
+    let all: Vec<ui.Effect<Msg>> = []
+    while cmds.pop() is .Some(e) { all.push(e) }
+    all.reverse()
+    for e in all {
+        match e.clone() {
+            .Send { msg } => p.take(msg)
+            .After { delay_ns, msg } => {
+                p.later.push(Due { due: p.now + delay_ns, msg })
+                p.order(ORDER_WAKE, "${delay_ns / 1_000_000 + 1}")
+            }
+            .Focus { key } => p.wants.push(if key == ask_field() && p.needs_no_keys() { ui.Id.none() } else { key })
+            _ => {}
+        }
+    }
+    if !p.s.palette { p.menu = false }
+}
+
+impl ui.App<Msg> for Pocket {
+    fn draw(p: Pocket, mut v: ui.View<Msg>) { pages(p, mut v) }
+    fn on(mut p: Pocket, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        p.take(msg.clone())
+        p.follow_fields()
+        for id in std.mem.replace(mut p.wants, []) { cmds.focus(id) }
+    }
+}
+
+/// Another window shows it from now on. In a program that was just started, `draft` is what the owner was writing in the one before.
+fn Pocket.moved(mut p: Pocket, draft: i64) {
+    // The pictures and the timers were the old window's.
+    p.s.pictures = []
+    p.s.released = []
+    p.s.want_pictures()
+    p.lit = .None
+    for l in p.later { p.orders.push(Order { what: ORDER_WAKE, data: "${std.num.max(l.due, p.now) / 1_000_000 - p.now / 1_000_000 + 1}" }) }
+    if !p.shown && draft > 0 { p.s.open_draft(draft) }
+    p.shown = true
+}
+
+/// The draft that is open, for a window in a program that is started later.
+pub fn Pocket.draft(p: Pocket) -> i64 { if p.s.writing { p.s.sheet.draft } else { 0 } }
+
+/// Android can stop the program from here on, without a word. What the owner wrote does not wait for a pause any more.
+fn Pocket.leaves(mut p: Pocket) {
+    if !p.s.writing { return }
+    p.s.save_sign()
+    p.s.save()
+}
+
+/// Asks the store and takes what it says, also while there is no window.
+pub fn Pocket.carry(mut p: Pocket, line: Line) -> bool needs { std.sys.Net } {
+    if !exchange(mut p.s, line.post, line.inward, line.outward) { return false }
+    p.take(.Worked)
+    let _ = exchange(mut p.s, line.post, line.inward, line.outward)
+    true
+}
+
+/// Puts the files that were picked in the draft, when it is open.
+fn Pocket.put_picked(mut p: Pocket) -> bool {
+    if p.picked.len() == 0 || (!p.s.writing && p.s.opening != 0) { return false }
+    let text: str = std.mem.replace(mut p.picked, "")
+    if p.s.writing { p.take(.Paths { text }) } else { p.s.say_for("The files were not added, because the draft is not open. Open it, and add them again", 10_000) }
+    true
+}
+
+/// What Back does, or nothing when it is for Android.
+fn Pocket.back(p: Pocket) -> Option<Msg> {
+    let s: State = p.s
+    if p.places && !s.palette && !s.writing { return .Some(.Places { on: false }) }
+    if s.palette || s.telling || s.writing || s.asked is .Some(_) || s.open { return .Some(.Back) }
+    if s.place is .Folder { return .Some(.Go { place: .Inboxes }) }
+    if s.place is .Inboxes { .None } else { .Some(.Back) }
+}
+
+/// What the owner wrote with the keyboard.
+fn Pocket.written(mut p: Pocket, i: u64) {
+    let text: str = p.fields[i].value.clone()
+    match i {
+        0 => p.take(.Typed { text })
+        5 => {
+            p.s.sheet.body.replace(text)
+            p.s.sheet.spot = .Text
+            if p.s.sheet.is_behind() {
+                let cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+                p.s.wrote(mut cmds)
+                p.absorb(move cmds)
+            }
+            p.s.tell_full()
+        }
+        _ => p.take(.Fill { which: match i { 1 => .To, 2 => .Cc, 3 => .Bcc, _ => .Subject }, text })
+    }
+}
+
+/// The key that ends a line: it searches, or goes to the next field of a draft, past what lies between them.
+fn Pocket.onward(mut p: Pocket, i: u64) {
+    if i == SEARCHES {
+        p.take(.Run)
+        return
+    }
+    if i == TEXT { return }
+    let to: u64 = if i == 1 && !p.s.sheet.copies { 4 } else { i + 1 }
+    p.wants.push(p.place_of(to))
+}
+
+/// Gives the list the height that the page has for it. `State` counts from the edge of a window.
+fn Pocket.measure(mut p: Pocket) {
+    if p.w <= 0.0 { return }
+    let high: f32 = p.h - p.edges.top - p.edges.bottom - TOP - FOOT - (if p.card().0.len() > 0 { card_room(p.card().0, p.w) } else { 0.0 })
+    let h: f32 = std.num.max(high, FINGER) + FRAME
+    let w: f32 = p.w - p.edges.left - p.edges.right
+    if p.s.w != w || p.s.h != h { p.take(.Size { w, h }) }
+}
+
+/// What is wrong, and what a press on it does.
+fn Pocket.card(p: Pocket) -> (str, Option<Msg>) {
+    let (text, seen): (str, bool) = p.s.trouble()
+    if text.len() > 0 { return (text, if seen { .Some(.Noticed) } else { .None }) }
+    let asks: str = p.s.asked_text()
+    if asks.len() > 0 { return (asks, .Some(.See { request: p.s.requests[0].id })) }
+    (if p.s.items.len() > 0 { p.s.broken.clone() } else { "" }, .None)
+}
+
+/// The clock moved on.
+priv fn Pocket.tick(mut p: Pocket) -> bool needs { std.sys.Clock } {
+    let now: Today = today()
+    let changed: bool = false
+    p.s.hours.now = now.seconds
+    if p.s.leaving.len() > 0 { changed = p.s.pass(now.seconds) }
+    if p.s.is_kept_waiting() {
+        p.s.waited += 1
+        changed = true
+    }
+    if day_of(p.t.seconds, p.t.zone) != day_of(now.seconds, now.zone) || p.t.zone != now.zone || p.s.hours.zone(now.seconds) != now.zone { p.s.hours = hours_from(now.seconds) }
+    if p.t.seconds / 60 != now.seconds / 60 {
+        changed = regroup(mut p.s, p.t, now) || changed
+        p.t = now
+    }
+    changed
+}
+
+/// Something that Android tells. True when it can look different.
+priv fn Pocket.hears(mut p: Pocket, ev: ui.engine.HostEvent, data: [u8]) -> bool needs { std.sys.Clock } {
+    if ev.kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(data) is .Some(e) { p.edges = e.combined() }
+        return true
+    }
+    if ev.kind == ui.android.EV_EDIT || ev.kind == ui.android.EV_EDITOR_HEIGHT {
+        for i in 0..p.fields.len() {
+            if !p.is_there(i) { continue }
+            let id: ui.Id = p.place_of(i)
+            match p.fields[i].receive_checked(id, ev, data) {
+                .Applied => if ev.kind == ui.android.EV_EDIT { p.written(i) }
+                // What the keyboard has is the newest that the owner wrote.
+                .Conflict { value, selection, .. } => {
+                    p.fields[i].set(value.clone(), selection.anchor, selection.caret)
+                    p.written(i)
+                }
+                .Ignored => {}
+            }
+        }
+        return true
+    }
+    if ev.kind == ui.android.EV_SUBMIT {
+        if data.len() >= 8 && p.field_at(ui.Id { bits: std.bytes.load_u64_le(data, 0) }) is .Some(i) { p.onward(i) }
+        return true
+    }
+    if ev.kind != ui.android.EV_EXTERNAL { return false }
+    if ev.a == TOLD_LOOK {
+        let dark: bool = data.len() > 0 && data[0] == 49u8
+        return p.s.follow(look.Look { dark: .Some(dark), still: p.s.system.still })
+    }
+    if ev.a == TOLD_FILES {
+        let more: str = std.text.from_utf8_lossy(data)
+        p.picked = if p.picked.len() > 0 { "${p.picked}\n$more" } else { more }
+        return true
+    }
+    if ev.a == TOLD_LEAVES {
+        p.leaves()
+        return true
+    }
+    if ev.a == TOLD_STOPPED {
+        p.s.broken = "Mail has stopped, and nothing is saved. Leave it and come back to start it again."
+        p.s.fit_sheet()
+        return true
+    }
+    if ev.a == TOLD_CLOCK { return p.tick() }
+    false
+}
+
+/// Does what it is time for.
+priv fn Pocket.do_later(mut p: Pocket) -> bool {
+    let due: Vec<Due> = [l.clone() for l in p.later if l.due <= p.now]
+    if due.len() == 0 { return false }
+    p.later = [l.clone() for l in p.later if l.due > p.now]
+    for l in due { p.take(l.msg.clone()) }
+    true
+}
+
+/// Hands on what only the host can do.
+fn Pocket.pass_on(mut p: Pocket) -> bool needs { std.sys.Clock } {
+    if p.s.clip.len() > 0 {
+        let text: str = p.s.clip.clone()
+        p.order(ORDER_COPY, text)
+        let _ = p.s.clipped(true, std.sys.Clock.now())
+    }
+    if p.s.browse.len() > 0 {
+        let to: str = std.mem.replace(mut p.s.browse, "")
+        p.order(ORDER_BROWSE, to)
+    }
+    if p.s.dialog {
+        p.s.dialog = false
+        p.order(ORDER_PICK, "")
+    }
+    if p.saves.len() > 0 && !p.s.todo.view_of().any({ d => d is .TakeFiles }) && !(p.s.doing is .Some(.TakeFiles)) {
+        p.order(ORDER_SAVE, std.text.join(p.saves, "\n"))
+        p.saves = []
+    }
+    if p.lit != .Some(p.s.dark) {
+        p.lit = .Some(p.s.dark)
+        p.order(ORDER_LOOK, if p.s.dark { "1" } else { "0" })
+    }
+    if p.s.clipboard {
+        p.s.clipboard = false
+        p.s.say("Add the picture as a file")
+        return true
+    }
+    false
+}
+
+/// A window on the phone, for as long as Android keeps it.
+pub struct Phone {
+    s: ui.android.Surface<Msg>
+    /// What the owner was writing in, when this window takes the place of one in a program that is gone.
+    draft: i64
+    began: bool = false
+    /// A screen reader is on, so every picture also gives it a list of what is there.
+    reads: bool = false
+    list: Vec<u8> = []
+}
+
+pub fn Phone.new(draft: i64) -> Phone { Phone { s: ui.android.Surface.new<Msg>(2048, .Light), draft } }
+
+/// What a screen reader is given.
+pub fn Phone.reader(f: Phone) -> Vec<u8> { f.list.clone() }
+
+/// What Android's keyboard is given, as far as there is room in `out`. Gives how much it is.
+pub fn Phone.editor(f: Phone, p: Pocket, mut out: [u8]) -> u64 {
+    let id: ui.Id = f.s.inner.window.focused()
+    let .Some(i) = p.field_at(id) else { return 0 }
+    p.dressed(i, touch_inks(p.s.dark)).write(f.s, id, mut out)
+}
+
+/// Takes one event for what is in `p`, and gives what the host must do next.
+pub fn Phone.event(mut f: Phone, mut p: Pocket, line: Line, handle: u64, ev: ui.engine.HostEvent, still: bool, data: [u8]) -> u32 needs { std.sys.Clock, std.sys.Net, ui.WindowHost } {
+    p.now = ev.t_ns
+    if !f.began {
+        f.began = true
+        p.moved(f.draft)
+        for (face, file) in [(REGULAR, "InstrumentSans-400"), (STRONG, "InstrumentSans-600"), (READING, "InstrumentSans-Reading"), (SLANTED, "InstrumentSans-400-Italic"), (STRONG_SLANTED, "InstrumentSans-600-Italic")] {
+            let _ = ui.android.font(handle, face, "fonts/$file.ttf", 0, false)
+        }
+    }
+    p.s.system.still = still
+    f.s.inner.window.prefer(if still { .Reduced } else { .Full })
+    let changed: bool = false
+    if ev.kind == ui.android.EV_ACCESS {
+        f.reads = f.s.reader_enabled(ev)
+        if !f.reads { f.list = [] }
+    } else if ev.kind == ui.android.EV_ACCESS_ACTION { let _ = f.s.scroll_page(ev) } else if ev.kind < OWN_EVENTS {
+        if ev.kind == EV_RESIZE {
+            p.w = ev.a.to_f32() / 16.0
+            p.h = ev.b.to_f32() / 16.0
+        }
+        ui.android.route(mut f.s.inner.window, mut p, ev)
+    } else { changed = p.hears(ev, data) }
+    changed = p.do_later() || changed
+    changed = p.carry(line) || changed
+    if p.put_picked() {
+        let _ = p.carry(line)
+        changed = true
+    }
+    for path in line.post.with_mutex({ mut x => std.mem.replace(mut x.opens, []) }) { p.order(ORDER_OPEN, path) }
+    for path in line.post.with_mutex({ mut x => std.mem.replace(mut x.saves, []) }) { p.saves.push(path.clone()) }
+    if p.s.pictures.len() + p.s.released.len() > 0 { changed = hang(mut p.s, handle) || changed }
+    changed = p.pass_on() || changed
+    p.measure()
+    p.follow_fields()
+    for id in std.mem.replace(mut p.wants, []) {
+        f.s.inner.window.input(mut p, .Focus { id })
+        changed = true
+    }
+    if changed { f.s.inner.window.invalidate() }
+    if ev.kind == ui.engine.EV_TICK {
+        let used: ui.Id = f.s.inner.window.focused()
+        f.s.step(p, handle)
+        let _ = f.s.overlay(used)
+        f.s.show(handle)
+        // What is new can have the cursor when it has been drawn. That takes one more picture.
+        if p.s.aim is .Some(_) && !p.s.palette {
+            p.take(.Aim)
+            for id in std.mem.replace(mut p.wants, []) { f.s.inner.window.input(mut p, .Focus { id }) }
+            f.s.inner.window.invalidate()
+        }
+        if f.reads {
+            let (tale, _): (str, bool) = p.s.tells()
+            if tale.len() > 0 { p.order(ORDER_TELL, tale) }
+            let none: Vec<ui.android.ReaderAction> = []
+            f.list = f.s.project_reader(none.view_of())
+        }
+    }
+    let used: ui.Id = f.s.inner.window.focused()
+    let most: u32 = if p.field_at(used) is .Some(i) { if i == TEXT { store.MAX_BODY.to_u32() } else { store.MAX_FIELD.to_u32() } } else { 0u32 }
+    let asks: u32 = f.s.requests(std.num.min(most, ui.android.MAX_EDITOR_BYTES), false)
+    if p.back() is .Some(_) { asks | ui.android.REQ_BACK } else { asks }
+}

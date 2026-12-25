@@ -307,9 +307,10 @@ Each phase ends with something the owner can use.
 6. **Work for agents.** Summaries, search by meaning, translation and drafts in your style. The program has no language model of its
    own: an agent that the owner has let in does it, with the access it has.
 7. **macOS**.
-8. **Android**, and a server that keeps the accounts the same on all devices. Research and a specification of their own
-   come first. They have to settle three things: how much of Blood runs on Android, what the server may know (it must not
-   be able to read passwords or mail), and that you can run it yourself. The mail itself still comes from the mail server.
+8. **Android** ([decision](docs/adr/0022-android.md)). The app runs in an emulator. Left: a real phone, setting up an account on it, fetching in
+   the background with notifications, the key in the Android Keystore, and the text size of the system.
+9. **A server that keeps the accounts the same on all devices** ([proposal](docs/adr/0020-devices.md)). It has accounts, signatures and settings, encrypted, and never
+   mail. You can run it yourself, and nothing needs it.
 
 Our own review of TLS had to be finished before phase 3, and is. Each new version of Blood needs a look at what changed there.
 

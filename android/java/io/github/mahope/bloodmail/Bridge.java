@@ -1,0 +1,97 @@
+package io.github.mahope.bloodmail;
+
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+
+/** The way to the library. The store and the network have a thread for as long as the process lives, also without a window. */
+final class Bridge {
+    /** What the library asks for, and what it is told. The numbers are the same in `app/phone.blood`. */
+    static final int WAKE = 1, COPY = 2, BROWSE = 3, PICK = 4, OPEN = 5, TELL = 6, LOOK = 7, SAVE = 8, STOPPED = 9;
+    static final int SAYS_LOOK = 1, SAYS_CLOCK = 2, SAYS_NEWS = 3, SAYS_FILES = 4, SAYS_LEAVES = 5, SAYS_STOPPED = 6;
+
+    static final Handler main = new Handler(Looper.getMainLooper());
+    private static boolean started;
+    /** The window on the screen, if there is one. Only the main thread uses it. */
+    static MailActivity window;
+    /** Files the owner picked, while no window can take them. Only the main thread uses it. */
+    private static final StringBuilder picked = new StringBuilder();
+    /** The thread that has the store is gone, or the one that draws cannot go on. Nothing is saved any more. */
+    static boolean stopped;
+
+    private Bridge() {}
+
+    private static native boolean begin();
+    private static native void work(byte[] folder);
+    private static native boolean waitForNews();
+    private static native void carry();
+
+    static synchronized void start(Context c) {
+        if (started) return;
+        System.loadLibrary("bloodmail");
+        if (!begin()) throw new IllegalStateException("the library did not begin");
+        started = true;
+        Picked.forget(new File(c.getFilesDir(), "files"));
+        byte[] folder = c.getFilesDir().getPath().getBytes(StandardCharsets.UTF_8);
+        thread("mail", () -> {
+            try { work(folder); } finally { main.post(Bridge::stop); }
+        });
+        thread("news", () -> {
+            while (true) {
+                if (waitForNews()) main.post(Bridge::news);
+                // It waits an hour for nothing. When it cannot wait at all, this keeps it from running in circles.
+                else pause();
+            }
+        });
+    }
+
+    private static void pause() {
+        try { Thread.sleep(1000); } catch (InterruptedException e) { Log.w("mail", "woken"); }
+    }
+
+    private static void thread(String name, Runnable r) {
+        // The parser goes as deep as a hostile mail lets it, up to its own limit, so it has the same room as elsewhere.
+        Thread t = new Thread(null, r, name, 8L << 20);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static void news() {
+        if (window != null) window.say(SAYS_NEWS, "");
+        // The owner has left, and the last words can still be on their way to the store.
+        else if (!stopped) carry();
+    }
+
+    /** There is no way back but to begin again, and the owner decides when. The next window says it when there is none now. */
+    private static void stop() {
+        if (stopped) return;
+        stopped = true;
+        if (window != null) window.stopped();
+    }
+
+    /** The window can be gone when the files are here, and then the next one gets them. */
+    static void picked(String paths) {
+        picked.append(picked.length() > 0 ? "\n" : "").append(paths);
+        hand();
+    }
+
+    static void hand() {
+        if (window == null || picked.length() == 0) return;
+        window.say(SAYS_FILES, picked.toString());
+        picked.setLength(0);
+    }
+
+    /** Called by the library, on the thread that draws. */
+    @SuppressWarnings("unused")
+    private static void order(int what, byte[] data) {
+        if (what == STOPPED) {
+            main.post(Bridge::stop);
+            return;
+        }
+        String text = new String(data, StandardCharsets.UTF_8);
+        main.post(() -> { if (window != null) window.order(what, text); });
+    }
+}

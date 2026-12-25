@@ -1,3 +1,4 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
 #include "own.h"
 #include <signal.h>
@@ -67,3 +68,4 @@ void mail_own_let_go(int64_t handle) { (void)handle; }
 int32_t mail_own_make(const uint8_t *path, size_t length, int32_t folder) { (void)path; (void)length; (void)folder; return -1; }
 int32_t mail_own_close(const uint8_t *path, size_t length, int32_t folder) { (void)path; (void)length; (void)folder; return -1; }
 int32_t mail_own_check(const uint8_t *path, size_t length, int32_t folder) { (void)path; (void)length; (void)folder; return -1; }
+#endif
