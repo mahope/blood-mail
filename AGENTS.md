@@ -8,13 +8,16 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap sync own vault daemon mcp terminal bench live program look editor app
+blood lint core safe compose imap smtp gen store actions fake net jmap sync own vault update place daemon mcp terminal bench live program release look editor app
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
 blood build cli --dev -o build/mail
 MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
 scripts/agent-test.py build/mail                  # an agent, a daemon and MCP over real pipes; a few seconds
+scripts/update-test.sh                            # real processes that update a small program, 160 of them killed; under a minute.
+                                                  # Run it after changing place/
+scripts/update-try.sh                             # the real program updates itself from a page on this computer; some minutes
 scripts/patched-source.sh DIR                     # the source for the app and for Windows, see patches/README.md
 scripts/measure.sh                                # speed, about a minute; not in CI
 scripts/kill-test.sh                              # kills a writing process 160 times; run it after changing store/
@@ -44,8 +47,10 @@ when they are stopped. Do the same with the ones you make yourself.
 | `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
 | `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP, and `post` for SMTP | the store, `net`, `jmap`, `imap`, `smtp` |
-| `own` | Makes files and folders that only this user can use, says whether one is, and turns off core dumps. In C, one file for Windows and one for the rest | the system, files |
+| `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, and asks what a connection costs. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own | `own`, files, randomness |
+| `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
+| `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
 | `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program | all of the above |
 | `mcp` | The Model Context Protocol without a connection: lines in, what to ask the daemon, lines out. The tools for the catalog's actions | `core`, `actions` |
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
@@ -53,6 +58,8 @@ when they are stopped. Do the same with the ones you make yourself.
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
 | `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers | actions, the daemon, `ui` |
+| `release` | Describes and signs a release, for `scripts/release.sh` | `update`, files |
+| `standin` | A small program in place of the real one, for `scripts/update-test.sh` | `place`, `fake` |
 | `fake` | A scripted server that is wrong, slow, cut off or hostile, for JMAP, IMAP and SMTP; only for tests | the network |
 | `live` | The programs behind `scripts/server-test.sh` and `scripts/imap-test.sh` | everything |
 | `bench` | Measurements and the kill test | the store and the catalog |
@@ -92,6 +99,10 @@ when they are stopped. Do the same with the ones you make yourself.
 - A password is never in an argument, a message, the log or the database. Nor is the token of an agent: the database has its hash.
 - A released step in `store/schema.blood` is never edited. Add a new one.
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
+- A version is put in place only by `daemon.renew`, and only when nobody has the store open. The copy of a store is never put back without looking at the
+  store first ([ADR 11](docs/adr/0011-updates.md)).
+- What cannot be read now is not damaged. Only what is not what was signed is, and only a version that failed is bad.
+- The keys in `update/keys.blood` are for tests. The real ones are put there by the owner, and no secret key is ever in the repository or on GitHub.
 - The program's name is in `program/program.blood` and nowhere else in the code.
 - No code from GPL or AGPL projects, not even as a model.
 

@@ -25,6 +25,8 @@ is fixed.
 - A yes from the owner that sends something else than what was shown.
 - Addresses, subjects or text from mail in the audit log. Passwords anywhere but in the encrypted files.
 - A connection to the wrong server, or one without encryption to another computer.
+- A new version that is used without the right signature, or that is older than the one that is there. An update that loses mail, sends a message twice, or
+  leaves no program that works.
 - Another user of the same computer who gets to the daemon, the mail or the passwords.
 
 ## What is known
@@ -37,6 +39,10 @@ is fixed.
 - Passwords for a server on another computer are only taken on Linux and Windows, and only over TLS. With `smtp://` the
   connection begins in the open, and nothing but a greeting and the wish to encrypt is said before it is encrypted. A server
   that does not offer that is refused ([ADR 9](docs/adr/0009-smtp-sending.md)).
+- The check of signatures on new versions is Blood's own. We compared it with RFC 8032 ourselves, and nobody independent has
+  ([ADR 11](docs/adr/0011-updates.md)). The keys in the repository are for tests, and a program with them does not ask the internet.
+- Whoever has the key for releases, or gets bad code into the repository before a release is signed, can put it on every computer that updates. Whoever
+  controls the network can keep a new version away.
 - With SMTP, nobody can know whether a message was sent when the last answer of the server is lost. It is not sent again by
   itself, and the owner is told.
 - Only Linux keeps passwords out of core dumps.

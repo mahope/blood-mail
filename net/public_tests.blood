@@ -1,0 +1,108 @@
+namespace net
+
+/// What two parts of a file give when the server answers with `script`, and what it was asked.
+priv fn visit(ms: u64, script: fake.Request -> Vec<fake.Act>) -> (str, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(s) = move made else { return ("no server", []) }
+    let url: str = s.url()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: str = ""
+    let asked: Vec<fake.Request> = []
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, script) }
+        let r: Result<str, Error> = try {
+            let v: Visitor = Visitor.new(Address.parse("$url/a")?, Limits { connect_ms: ms, total_ms: ms }, .None)?
+            defer v.close()
+            let one: Slice = v.slice(0, 4)?
+            let two: Slice = v.slice(one.bytes.len(), 4)?
+            "${std.text.from_utf8_lossy(one.bytes)}${std.text.from_utf8_lossy(two.bytes)} of ${two.total}"
+        }
+        out = match r { .Ok(text) => text.clone(), .Err(e) => "$e" }
+        stop.store(true, .Release)
+        asked = std.tasks.Task.join_ok(move t)
+    }
+    (out, asked)
+}
+
+/// Answers as a server that knows about parts.
+priv fn parts(r: fake.Request) -> Vec<fake.Act> {
+    let whole: str = "a release"
+    let from: u64 = if r.header("range") == "bytes=0-3" { 0 } else if r.header("range") == "bytes=4-7" { 4 } else { return fake.answer(400, "", "") }
+    fake.answer(206, "Content-Range: bytes $from-${from + 3}/9\r\n", whole[from..from + 4])
+}
+
+test "a file is fetched in parts, over one connection, with nothing about who asks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (got, asked): (str, Vec<fake.Request>) = visit(2000, { r => parts(r) })
+        assert got == "a releas of 9" && asked.len() == 2
+        for r in asked {
+            let names: Vec<str> = [line[0..line.find(":") ?? 0].lower() for line in r.head.lines() if line.contains(": ")]
+            assert names == ["host", "user-agent", "accept", "range"] && r.header("user-agent") == "mail-update" && r.method == "GET"
+        }
+    }
+}
+
+test "the way to a file is asked for once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (got, asked): (str, Vec<fake.Request>) = visit(2000, { r => if r.target == "/b" { parts(r) } else { fake.answer(302, "Location: /b\r\n", "") } })
+        assert got == "a releas of 9" && [r.target.clone() for r in asked] == ["/a", "/b", "/b"]
+    }
+}
+
+test "answers about something else than was asked for are refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (status, range, body) in [
+            (200u64, "", "a re"), (200, "bytes 0-3/9", "a re"), (404, "", ""), (206, "", "a re"), (206, "bytes 1-4/9", "a re"), (206, "bytes 0-3/3", "a re"), (206, "bytes 0-4/9", "a re"),
+            (206, "bytes 0-3/*", "a re"), (206, "bytes 0-3/9", "a r"), (206, "bytes 0-3/9", ""), (206, "bytes 0-4/9", "a rel"),
+        ] {
+            let (r, b): (str, str) = (range.clone(), body.clone())
+            let (got, _): (str, Vec<fake.Request>) = visit(2000, { _ => fake.answer(status, "Content-Range: $r\r\n", b) })
+            assert "$range $body ${got.contains("BadAnswer") || got.contains("TooLarge")}" == "$range $body true"
+        }
+    }
+}
+
+test "the right part with the wrong status is refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (got, asked): (str, Vec<fake.Request>) = visit(2000, { r =>
+            let from: u64 = if r.header("range") == "bytes=0-3" { 0 } else { 4 }
+            fake.answer(200, "Content-Range: bytes $from-${from + 3}/9\r\n", "a releas"[from..from + 4])
+        })
+        assert got.contains("BadAnswer") && asked.len() == 1
+    }
+}
+
+test "a part is not taken for more than the file has" {
+    assert span("bytes 0-3/9", 0, 4) == .Some(9) && span("bytes 0-3/4", 0, 4) == .Some(4)
+    assert span("bytes 0-3/3", 0, 4) is .None && span("bytes 4-7/7", 4, 4) is .None
+}
+
+test "a server that points elsewhere, goes round, is slow or never ends is left" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for to in ["https://github.com/a", "https://example.test/a", "http://127.0.0.1:1/a", "http://example.test/a", "file:///a"] {
+            let place: str = to.clone()
+            let (got, asked): (str, Vec<fake.Request>) = visit(2000, { _ => fake.answer(302, "Location: $place\r\n", "") })
+            assert "$to ${asked.len()}" == "$to 1" && !got.contains(" of ")
+            // It did not try to get there.
+            if to.starts_with("https") || to.starts_with("http://127") { assert "$to $got".contains("Elsewhere") }
+        }
+        let (round, asked): (str, Vec<fake.Request>) = visit(2000, { _ => fake.answer(302, "Location: /a\r\n", "") })
+        assert round.contains("TooManyRedirects") && asked.len() == 4
+        let (slow, _): (str, Vec<fake.Request>) = visit(300, { _ => [fake.send("HTTP/1.1 206 X\r\nContent-Range: bytes 0-3/9\r\nContent-Length: 4\r\n\r\na"), fake.Act.Wait { ms: 1500 }, fake.send(" re")] })
+        assert slow.contains("TimedOut")
+        let (endless, _): (str, Vec<fake.Request>) = visit(2000, { _ => [fake.send("HTTP/1.1 206 X\r\nContent-Range: bytes 0-3/9\r\n\r\n"), fake.send(std.text.repeat("a", 100_000))] })
+        assert endless.contains("TooLarge")
+    }
+}
+
+test "only GitHub is asked, and only encrypted" {
+    let home: Address = Address.parse("https://github.com/a/releases/latest/download/update.txt")?
+    for good in ["https://github.com/a", "https://release-assets.githubusercontent.com/a?b=c", "https://objects.githubusercontent.com/a", "https://GITHUB.com:443/a"] {
+        assert "$good ${may_visit(home, Address.parse(good)?)}" == "$good true"
+    }
+    for bad in ["https://github.com.example.test/a", "https://example.test/a", "https://raw.githubusercontent.com/a", "https://github.com:8443/a", "http://127.0.0.1/a", "https://127.0.0.1/a"] {
+        assert "$bad ${may_visit(home, Address.parse(bad)?)}" == "$bad false"
+        if bad.starts_with("https") { assert !may_visit(Address.parse(bad)?, Address.parse(bad)?) }
+    }
+    assert visit_head(home, "") == "GET /a/releases/latest/download/update.txt HTTP/1.1\r\nHost: github.com\r\nUser-Agent: mail-update\r\nAccept: */*\r\n\r\n"
+}

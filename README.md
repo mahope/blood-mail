@@ -119,6 +119,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
 | `B` | Take back what an agent is sending |
 | `T` | Light or dark |
+| `V` | Update now, when there is a new version |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
 
 When lines are marked, a row under the list says how many, and `M`, `E` and `U` are about all of them. That is one step for
@@ -295,6 +296,33 @@ Windows and a Mac they do not: a crash report there can have a password in it.
 **Building.** What you use, and what is released, is built with `--release`. A build with `--dev` is only for working on the
 code.
 
+## New versions
+
+There is no release yet, and the keys in this repository are only for tests. A program that is built with them never asks the internet for a
+new version, and says so. What is described here has been tried with invented releases, on Linux and on Windows 11.
+
+```sh
+build/mail version
+build/mail update --check                # only asks
+build/mail update                        # puts the newest one in place
+build/mail update back                   # uses the one before again, while it can use the store
+build/mail update auto on                # by itself; `tell` only says that there is one, `off` never asks
+```
+
+The app updates itself, unless you choose otherwise. A daemon on its own only says that there is a new version. The program asks once
+a day, and sends nothing about you or your computer. It fetches slowly, and changes when it is closed, or when nobody has used it for 15
+minutes and nothing is being sent. Then one line says it. Only you can do or see any of this, and no agent.
+
+- **What is installed is never changed.** A new version stands beside it, and is used when its signature and every file are right.
+- **A new version is tried first.** If it fails twice, the one before is used again by itself. Nothing is sent or changed before it has worked.
+- **When the store changes, a copy is made first.** After the new version has worked, there is no way back, because mail would be lost.
+- **Nothing is put in place** where another program or an administrator looks after the files. Then you are only told.
+
+What it does not do: whoever has the key and can change the release page can put bad code on your computer. On Linux releases have the command line and
+not the app, so an app that you built there yourself is not updated. On Windows the command line, a daemon and the window have each
+become a new version, and have gone back from one that did not work. A release has never been built on GitHub. [ADR 11](docs/adr/0011-updates.md) has the threats and the reasons, and
+[docs/releasing.md](docs/releasing.md) how a release is made.
+
 ## Speed
 
 100,000 generated messages, 2026-12-23. The process was warm, and every action was written to the audit log. The
@@ -390,12 +418,14 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [sync](sync) | Keeps the store and a server the same |
 | [vault](vault) | The passwords |
 | [own](own) | Closes files to other users, and keeps passwords out of core dumps |
+| [update](update), [place](place) | What a signed release is, and the versions that stand beside the program |
+| [release](release) | Describes and signs a release |
 | [daemon](daemon) | Has the store, runs the syncing, and answers other programs |
 | [mcp](mcp) | The tools that agents get through the Model Context Protocol |
 | [cli](cli) | The command line |
 | [app](app) | The window |
 | [fake](fake), [live](live), [dev/server](dev/server) | A server that misbehaves on command, the tests against a real one, and that server |
-| [gen](gen), [bench](bench) | Invented mail, and the measurements |
+| [gen](gen), [bench](bench), [standin](standin) | Invented mail, the measurements, and a small program that is updated in tests |
 | [docs/adr](docs/adr) | Decisions, with numbers |
 | [docs/research](docs/research) | Protocols, provider sign-in, safe HTML mail and prompt injection, with sources |
 | [spikes/tls](spikes/tls) | Does Blood's own TLS reject bad certificates and talk to real mail servers? |

@@ -439,3 +439,117 @@ test "threads: a row knows which of its messages are in the list" {
         assert s.threads(.Folder { id: other }, .None, 5)?[0].here == [sent]
     }
 }
+
+priv fn empty_file(p: str) -> bool needs { std.sys.Fs } {
+    let r: Option<()> = try std.sys.Fs.write(p, [])
+    r is .Some(_)
+}
+
+/// A store of the format before this one, with one account in it.
+priv fn older(path: str) needs { std.sys.Fs } fails { Error } {
+    let list: Vec<str> = steps()
+    let _ = try list.pop()
+    let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), list)?
+    defer s.close()
+    let _ = s.add_account("home", "me@example.com")?
+}
+
+test "the bytes that SQLite keeps locked are left out of a copy, and nothing else is" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let all: Vec<u8> = [(i % 251).to_u8() + 1 for i in 0..3000u64]
+        for (size, locked) in [(3000u64, 1024u64), (3000, 5000), (1536, 1024), (1024, 1024), (100, 1024)] {
+            std.sys.Fs.write("/a", all[0..size].to_vec())?
+            std.sys.Fs.write("/b", [])?
+            let sum: Sum = copy_bytes("/a", "/b", locked)?
+            assert sum == sum_of("/b")?
+            let got: Vec<u8> = std.sys.Fs.read("/b")?
+            for i in 0..got.len() { assert got[i] == if i >= locked && i < locked + LOCKED_LEN { 0u8 } else { all[i] } }
+            // A store never ends right before those bytes or in them: the rest of their page is always there.
+            assert got.len() == if size == 1536 { 1024u64 } else { size }
+        }
+    }
+}
+
+test "a copy that is not the same is not taken" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        let db: bsqlite.Database = bsqlite.Database.open_rw("/mail.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.returning("PRAGMA wal_checkpoint(TRUNCATE)")?
+        std.sys.Fs.write("/copy", [])?
+        let sum: Sum = copy_bytes("/mail.db", "/copy")?
+        is_same("/copy", sum, format().to_i64() - 1)?
+        assert (try { is_same("/copy", sum, format().to_i64())? }) is .Err(_)
+        let bytes: Vec<u8> = std.sys.Fs.read("/copy")?
+        let last: u64 = bytes.len() - 1
+        bytes[last] = bytes[last] ^ 1
+        std.sys.Fs.write("/copy", bytes)?
+        assert (try { is_same("/copy", sum, format().to_i64() - 1)? }) is .Err(_)
+    }
+}
+
+test "a store is copied and checked before a version on trial changes it" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        // What cannot be noted is not changed, and neither is what cannot be copied.
+        for (made, noted) in [(false, true), (true, false)] {
+            let r: Result<Store, Error> = try Store.open_to_try("/mail.db", { p => made && empty_file(p) }, { _ => noted })
+            match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e is .Database { .. } } }
+        }
+        let told: Vec<str> = []
+        let s: Store = Store.open_to_try("/mail.db", { p => empty_file(p) }, { p =>
+            told.push(p.clone())
+            std.sys.Fs.exists("$p$BEFORE") ?? false
+        })?
+        let now: Option<i64> = try version(mut s)
+        s.close()
+        assert told == ["/mail.db"] && now == .Some(format().to_i64()) && !std.sys.Fs.exists("/mail.db.before.new")?
+        // The copy is the store as it was.
+        std.sys.Fs.rename("/mail.db.before", "/mail.db")?
+        std.sys.Fs.remove("/mail.db-wal") ?? ()
+        let list: Vec<str> = steps()
+        let _ = try list.pop()
+        let old: Store = opened(take_lock("/mail.db")?, try bsqlite.Database.open_rw("/mail.db"), list)?
+        defer old.close()
+        assert version(mut old)? == format().to_i64() - 1 && old.accounts()?[0].name == "home"
+    }
+}
+
+test "the format of a store is seen without changing it, and one that nothing can read is told from one that is in use" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        assert look_at("/mail.db") == .Format { number: format() - 1 } && look_at("/mail.db") == .Format { number: format() - 1 }
+        let s: Store = Store.open("/mail.db")?
+        let busy: Looks = look_at("/mail.db")
+        s.close()
+        assert busy == .Unknown && look_at("/mail.db") == .Format { number: format() }
+        std.sys.Fs.write("/bad.db", std.bytes.of_str("this is not a mail store, and it never was one"))?
+        std.sys.Fs.write("/empty.db", [])?
+        // As long as a store, and with nothing of one in it.
+        std.sys.Fs.write("/other.db", [7u8 for _ in 0..8192u64])?
+        for name in ["/bad.db", "/other.db", "/empty.db", "/none.db"] { assert "$name ${look_at(name)}" == "$name ${Looks.Damaged}" }
+        assert !std.sys.Fs.exists("/none.db")?
+    }
+}
+
+test "a store of the same format is not copied" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        Store.open("/mail.db")?.close()
+        Store.open_to_try("/mail.db", { _ => false }, { _ => false })?.close()
+        Store.open_to_try("/new.db", { _ => false }, { _ => false })?.close()
+        assert !std.sys.Fs.exists("/mail.db.before")?
+    }
+}
+
+test "what is known about new versions is kept" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let u: Updates = s.updates()?
+        assert u.mode == "" && u.dice == 0 && !u.asked
+        u = Updates { mode: "tell", dice: 42, next: 1, failures: 2, asked: true, answered: 3, problem: "p", seen: "0.1.4", found: "f", stuck: "s", ready: "r", since: 4, wish: "now" }
+        s.set_updates(u)?
+        s.set_updates(u)?
+        assert s.updates()? == u
+    }
+}

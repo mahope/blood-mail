@@ -1,0 +1,208 @@
+namespace release
+
+pub struct Trouble { why: str }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { Trouble } {
+    let r: Option<bool> = try std.sys.Stdio.write_out_or_broken_pipe("$line\n")
+    if r is .None { fail Trouble { why: "cannot write to standard output" } }
+}
+
+priv const USAGE: str = "usage: release version | format | new-key FILE | sign FOLDER FROM SHARE URGENT DATE NEWS [--test] | check FOLDER"
+/// The largest archive, unpacked, that is looked at here.
+priv const MOST: u64 = 536_870_912
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let r: Result<(), Trouble> = provide { own.Real } { try go() }
+    if r is .Err(e) {
+        std.sys.Stdio.eprintln("release: ${e.why}")
+        return 1
+    }
+    0
+}
+
+priv fn go() needs { own.Guard, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Trouble } {
+    let a: Vec<str> = std.os.args()
+    if a.len() == 0 { fail Trouble { why: USAGE.clone() } }
+    match a[0] {
+        "version" => say(program.VERSION)?,
+        "format" => say("${store.format()}")?,
+        "new-key" => {
+            if a.len() != 2 { fail Trouble { why: USAGE.clone() } }
+            new_key(a[1])?
+        }
+        "sign" => {
+            let practice: bool = a.len() == 8 && a[7] == "--test"
+            if a.len() != 7 && !practice { fail Trouble { why: USAGE.clone() } }
+            sign(a, practice)?
+        }
+        "check" => {
+            if a.len() != 2 { fail Trouble { why: USAGE.clone() } }
+            check(a[1])?
+        }
+        _ => fail Trouble { why: USAGE.clone() },
+    }
+}
+
+/// Makes a secret key in a file that only this user can read, and prints the public one.
+priv fn new_key(path: str) needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Trouble } {
+    if std.sys.Fs.exists(path) ?? true { fail Trouble { why: "$path is there already" } }
+    let r: Option<Vec<u8>> = try std.sys.Random.bytes(32)
+    let .Some(seed) = move r else { fail Trouble { why: "the system gives no random numbers" } }
+    defer std.mem.volatile_zero(mut seed)
+    if seed.len() != 32 || !own.make_file(path) { fail Trouble { why: "cannot make $path" } }
+    let text: str = std.enc.hex_str(seed)
+    defer std.text.zeroize(mut text)
+    let fd: Option<std.os.Fd> = try std.sys.Fs.open(path, .WriteOnlyNoFollow)
+    let .Some(file) = move fd else { fail Trouble { why: "cannot open $path" } }
+    let written: Option<()> = try {
+        std.sys.Fs.write_all(file, text)?
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    std.sys.Fs.close(move file) ?? ()
+    if written is .None { fail Trouble { why: "cannot write to $path" } }
+    say(update.public_of(text) ?? "")?
+}
+
+/// The secret key, from standard input. It is never an argument, which others on the computer can see.
+priv fn key_from_input() -> str needs { std.sys.Stdio } fails { Trouble } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    defer b.zeroize()
+    let more: bool = true
+    while more {
+        let n: Option<u64> = try std.sys.Stdio.read_in_max(mut b, 1024)
+        if n is .None || b.len() > 1024 { fail Trouble { why: "cannot read the key from standard input" } }
+        more = n != .Some(0)
+    }
+    let bytes: [u8] = b
+    let end: u64 = bytes.len()
+    while end > 0 && bytes[end - 1] <= ' ' { end = end - 1 }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes[0..end])
+    text ?? fail Trouble { why: "the key is not 64 hexadecimal digits" }
+}
+
+priv fn sign(a: Vec<str>, practice: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let folder: str = a[1].clone()
+    if update.for_tests(update.KEYS) != practice {
+        fail Trouble { why: if practice { "--test is only for keys that are for tests" } else { "the keys in update/keys.blood are for tests. Put real ones there first, see docs/releasing.md" } }
+    }
+    let json: str = describe(folder, a)?
+    let key: str = key_from_input()?
+    defer std.text.zeroize(mut key)
+    let text: str = update.signed(json, key) ?? fail Trouble { why: "the key is not 64 hexadecimal digits" }
+    let path: str = "$folder/${update.MANIFEST}"
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(text)
+    let written: Option<()> = try std.sys.Fs.write(path, bytes)
+    if written is .None { fail Trouble { why: "cannot write $path" } }
+    let r: Result<(), Trouble> = try check(folder)
+    if r is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail Trouble { why: e.why.clone() }
+    }
+}
+
+priv fn describe(folder: str, a: Vec<str>) -> str needs { std.sys.Fs } fails { Trouble } {
+    let share: Option<u64> = try std.num.parse_u64(a[3])
+    if a[4] != "yes" && a[4] != "no" { fail Trouble { why: "say yes or no to whether it closes a hole" } }
+    let news: Option<str> = try std.sys.Fs.read_text(a[6])
+    let .Some(lines) = move news else { fail Trouble { why: "cannot read ${a[6]}" } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("format", 1)
+    w.field_str("version", program.VERSION)
+    w.field_str("date", a[5])
+    w.field_str("from", a[2])
+    w.field_u64("store", store.format())
+    w.key("news")
+    w.begin_array()
+    for line in lines.split("\n") {
+        let l: str = line.trim()
+        if l.len() > 0 { w.str(l) }
+    }
+    w.end_array()
+    w.field_u64("share", share ?? 0)
+    w.field_bool("urgent", a[4] == "yes")
+    w.key("files")
+    w.begin_array()
+    for system in ["linux-x64", "windows-x64"] {
+        let name: str = archive_name(system)
+        let bytes: Vec<u8> = read(folder, name)?
+        w.begin_object()
+        w.field_str("system", system)
+        part(mut w, name, bytes)
+        w.key("holds")
+        w.begin_array()
+        for (inside, content) in listed(bytes, name)? {
+            w.begin_object()
+            part(mut w, inside, content)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn part(mut w: std.json.Writer, name: str, bytes: [u8]) {
+    w.field_str("name", name)
+    w.field_u64("size", bytes.len())
+    w.field_str("sha256", update.sha256_of(bytes))
+}
+
+priv fn archive_name(system: str) -> str { "${program.NAME}-${program.VERSION}-$system.tar.gz" }
+
+priv fn read(folder: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    let r: Option<Vec<u8>> = try std.sys.Fs.read("$folder/$name")
+    r ?? fail Trouble { why: "cannot read $folder/$name" }
+}
+
+/// The files in an archive.
+priv fn listed(archive: [u8], name: str) -> Vec<(str, Vec<u8>)> fails { Trouble } {
+    let plain: Vec<u8> = []
+    let r: Option<u64> = try std.compress.gzip.decompress_into(archive, MOST, mut plain)
+    if r is .None { fail Trouble { why: "$name is damaged" } }
+    let out: Vec<(str, Vec<u8>)> = []
+    let at: u64 = 0
+    while at + 512 <= plain.len() && plain[at] != 0 {
+        let .Some((inside, size)) = update.tar_entry(plain[at..at + 512]) else { fail Trouble { why: "$name holds something that is not a file" } }
+        if size > plain.len() - at - 512 { fail Trouble { why: "$name is cut off" } }
+        out.push((inside.clone(), plain[at + 512..at + 512 + size].to_vec()))
+        at = at + 512 + (size + 511) / 512 * 512
+    }
+    out
+}
+
+/// Reads a release as the program does, and says what is in it.
+priv fn check(folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let r: Result<update.Release, update.Fault> = try update.Release.read(read(folder, update.MANIFEST)?, update.KEYS)
+    let release: update.Release = match move r {
+        .Ok(x) => x,
+        .Err(e) => fail Trouble { why: e.words() },
+    }
+    if release.version.text() != program.VERSION || release.store != store.format() { fail Trouble { why: "it describes another version than the one of this code" } }
+    let out: str = "version ${release.version.text()} of ${release.date}, from ${release.from.text()}, store ${release.store}, for ${release.share} of 100${if release.urgent { ", closes a hole" } else { "" }}\n"
+    for line in release.news { out.push("  $line\n") }
+    for f in release.files {
+        let archive: Vec<u8> = read(folder, f.name)?
+        if archive.len() != f.size || update.sha256_of(archive) != f.sha256 { fail Trouble { why: "${f.name} is not the file that is described" } }
+        let u: update.Unpack = update.Unpack.new(f)
+        let got: Result<Vec<Vec<u8>>, update.Fault> = try whole(mut u, archive, f.holds.len())
+        match got {
+            .Err(e) => fail Trouble { why: "${f.name}: ${e.words()}" },
+            .Ok(files) => for i in 0..files.len() {
+                if update.sha256_of(files[i]) != f.holds[i].sha256 { fail Trouble { why: "${f.name}: ${f.holds[i].name} is not the file that is described" } }
+            },
+        }
+        out.push("  ${f.system}: ${f.name}, ${f.size} bytes, ${f.holds.len()} files\n")
+    }
+    say(out.trim())?
+}
+
+priv fn whole(mut u: update.Unpack, archive: [u8], n: u64) -> Vec<Vec<u8>> fails { update.Fault } {
+    let out: Vec<Vec<u8>> = [[] for _ in 0..n]
+    for p in u.push(archive)? { out[p.part].push_bytes(p.bytes) }
+    for p in u.finish()? { out[p.part].push_bytes(p.bytes) }
+    out
+}

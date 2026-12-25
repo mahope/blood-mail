@@ -1,0 +1,339 @@
+namespace daemon
+
+// One task asks for new versions of the program. As with the accounts, it never sees the store: it finds a chore on the
+// shelf, and puts back what came of it.
+
+/// How this program is kept up to date.
+pub struct Upkeep {
+    pub here: update.Version
+    /// Where the signed text of the newest release is.
+    pub url: str
+    pub keys: Vec<str>
+    /// What is done when the owner has not chosen.
+    pub usual: update.Mode
+    /// The format of the store that this program uses.
+    pub format: u64
+    /// Where new versions are put. Without it, they are only told about.
+    pub place: Option<place.Place> = .None
+}
+
+/// What is done about new versions, from what the owner has chosen.
+fn Upkeep.mode_of(k: Upkeep, u: store.Updates) -> update.Mode { update.Mode.from_name(u.mode) ?? k.usual }
+
+/// Where the file of a release is.
+fn Upkeep.url_of(k: Upkeep, r: update.Release, f: update.File) -> str {
+    if k.url.starts_with("http://") { "${k.url[..k.url.len() - update.MANIFEST.len()]}${f.name}" } else { "https://github.com/${update.REPOSITORY}/releases/download/v${r.version.text()}/${f.name}" }
+}
+
+/// What there is where new versions are put.
+struct Standing {
+    /// These did not work here.
+    bad: Vec<str> = []
+    /// Why none can be put here at all.
+    why: str = ""
+    /// The programs with a window that are here. A new version has to have them too.
+    windows: Vec<str> = []
+}
+
+fn Upkeep.standing(k: Upkeep) -> Standing needs { own.Guard, std.sys.Fs } {
+    if k.place is .Some(p) { Standing { bad: p.state().bad, why: p.hindrance(), windows: p.windows() } } else { Standing {} }
+}
+
+/// Why this version cannot be put in place here, or nothing.
+fn Upkeep.stops(k: Upkeep, r: update.Release, here: Standing) -> str {
+    if here.why.len() > 0 { here.why.clone() } else { update.hindrance(r, k.here, k.format, here.bad, here.windows) ?? "" }
+}
+
+/// The upkeep of a program, or why it has none. `from` replaces the address, for tests: it is only listened to by a
+/// program with keys for tests, and only when it is on this computer.
+pub fn upkeep(version: str, keys: [str], usual: update.Mode, from: str) -> Result<Upkeep, str> {
+    let here: Option<update.Version> = update.Version.parse(version)
+    let .Some(v) = here else { return .Err("this program does not know its own version") }
+    let url: str = "https://github.com/${update.REPOSITORY}/releases/latest/download/${update.MANIFEST}"
+    if update.for_tests(keys) {
+        if !from.starts_with("http://127.0.0.1:") { return .Err("this program was built with keys for tests, so it does not ask the internet for new versions") }
+        url = from.clone()
+    }
+    .Ok(Upkeep { here: v, url, keys: [k.clone() for k in keys], usual, format: store.format() })
+}
+
+/// What the task is to do, not before `at`.
+@derive(Eq)
+struct Chore { number: u64, at: i64, what: Work }
+
+/// Asks for the signed text of the newest version, or fetches the file of the one with this text and unpacks it.
+@derive(Eq)
+enum Work { Ask, Bring { text: str } }
+
+enum Fetched { Text { bytes: Vec<u8> }, Brought { version: str }, Trouble { why: str } }
+
+/// With `hurry`, the owner waits for it.
+struct Shelf { upkeep: Option<Upkeep>, chore: Option<Chore>, done: Option<Fetched>, hurry: bool = false }
+
+/// What the main loop knows about that task.
+struct Keeping {
+    wires: Wires
+    upkeep: Upkeep
+    started: i64
+    number: u64
+    /// The version of the store that the chore was chosen from.
+    looked: u64
+}
+
+fn random_number() -> u64 needs { std.sys.Random } {
+    let r: Option<Vec<u8>> = try std.sys.Random.bytes(8)
+    let n: u64 = 0
+    for b in r ?? [] { n = n << 8 | b.to_u64() }
+    n
+}
+
+/// Asks once. Nothing about this computer is said.
+pub fn ask_for_news(url: str, limits: net.Limits, bell: Option<i32>) -> Result<Vec<u8>, net.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let v: net.Visitor = net.Visitor.new(net.Address.parse(url)?, limits, bell)?
+        defer v.close()
+        v.whole(update.MAX_MANIFEST)?
+    }
+}
+
+/// Does chores until the bell rings.
+fn do_chores(shelf: std.sync.Mutex<Shelf>, stir: i32, bell: i32, tell: i32, limits: net.Limits) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(k) = shelf.with({ mut s => s.upkeep.clone() }) else { return }
+    while true {
+        let chore: Option<Chore> = shelf.with({ mut s => s.chore.clone() })
+        // The clock on the wall can be moved, so it is looked at every hour.
+        let wait: i64 = if chore is .Some(c) { std.num.max(0, std.num.min(c.at - sync.wall_seconds(), 3600)) } else { 3600 }
+        // A file is not fetched where that costs money, unless the owner waits for it.
+        if wait == 0 && chore is .Some(c) && c.what is .Bring && !shelf.with({ mut s => s.hurry }) && own.costs() { wait = 3600 }
+        if wait > 0 {
+            let r: Option<net.Heard> = try net.pause(.Some(bell), .Some(stir), std.sys.Clock.now() + wait.to_u64() * 1_000_000_000)
+            drain(stir)
+            if r is .None || r is .Some(.Stopped) { return }
+            continue
+        }
+        let .Some(c) = chore else { continue }
+        let done: Fetched = match c.what {
+            .Ask => {
+                let got: Result<Vec<u8>, net.Error> = ask_for_news(k.url, limits, .Some(bell))
+                if got is .Err(.Stopped) { return }
+                match move got { .Ok(bytes) => .Text { bytes }, .Err(e) => .Trouble { why: e.text() } }
+            }
+            .Bring { text } => {
+                let r: Result<str, Stop> = try bring(k, text, limits, .Some(bell), { => shelf.with({ mut s => s.hurry }) })
+                match r { .Ok(version) => .Brought { version: version.clone() }, .Err(.Told) => return, .Err(.Broken { why }) => .Trouble { why: why.clone() } }
+            }
+        }
+        shelf.with({ mut s =>
+            // It can have been given another one meanwhile, and that is done next.
+            if s.chore is .Some(x) && x.number == c.number { s.chore = .None }
+            s.done = .Some(move done)
+        })
+        poke(tell)
+    }
+}
+
+/// Saves what the task has found out, and gives it the next chore when there is reason to.
+fn Hall.mind(mut h: Hall, was: Keeping, shelf: std.sync.Mutex<Shelf>) -> Keeping needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let k: Keeping = was.clone()
+    let r: Result<(), store.Error> = try h.minded(mut k, shelf)
+    if r is .Err(e) { fail failed(e.text()) }
+    k
+}
+
+priv fn Hall.minded(mut h: Hall, mut k: Keeping, shelf: std.sync.Mutex<Shelf>) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { store.Error } {
+    let done: Option<Fetched> = shelf.with({ mut s => std.mem.replace(mut s.done, .None) })
+    if done is .None && k.looked == h.version { return }
+    let now: i64 = sync.wall_seconds()
+    let u: store.Updates = h.store.updates()?
+    let before: store.Updates = u.clone()
+    if u.dice < 1 || u.dice > 100 { u.dice = (random_number() % 100).to_i64() + 1 }
+    let hold: Standing = if done is .None && k.number > 0 { Standing {} } else { k.upkeep.standing() }
+    if k.number == 0 { still_new(mut u, k.upkeep, hold) }
+    if move done is .Some(got) {
+        let what: str = if got is .Brought { .. } || u.answered > 0 && u.found != "" && u.problem == "" && !u.asked && u.next > now { "fetch-update" } else { "check-update" }
+        let how: str = learned(mut u, got, k.upkeep, hold, now, random_number())
+        let _ = h.store.log("program", what, 0, how, now)?
+    }
+    if u != before {
+        h.store.set_updates(u)?
+        h.changed()
+    }
+    k.looked = h.version
+    let mode: update.Mode = k.upkeep.mode_of(u)
+    let wants: bool = k.upkeep.place is .Some(_) && (mode is .Auto || u.wish == "now")
+    // After something went wrong, it is asked for again before it is fetched again.
+    let brings: bool = wants && u.found != "" && u.stuck == "" && u.ready == "" && u.problem == "" && !u.asked
+    let at: Option<i64> = if u.asked || brings { .Some(now) } else { when_to_ask(mode, k.started, u.next) }
+    h.due = k.upkeep.place is .Some(_) && (u.wish == "back" || wants && u.ready != "")
+    h.wished = u.wish != ""
+    k.number += 1
+    let n: u64 = k.number
+    let next: Option<Chore> = if at is .Some(t) { .Some(Chore { number: n, at: t, what: if brings { .Bring { text: u.found.clone() } } else { .Ask } }) } else { .None }
+    let hurry: bool = u.wish == "now"
+    shelf.with({ mut s =>
+        s.chore = next.clone()
+        s.hurry = hurry
+    })
+    poke(k.wires.stir_far)
+}
+
+/// When the program asks by itself, if it does.
+fn when_to_ask(mode: update.Mode, started: i64, planned: i64) -> Option<i64> { if mode is .Off { .None } else { .Some(update.first_time(started, planned, started.to_u64())) } }
+
+/// Asks once, for a program that has the store open itself. How it went is in the store.
+pub fn look_for_news(mut s: store.Store, k: Upkeep, limits: net.Limits) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { store.Error } {
+    let u: store.Updates = s.updates()?
+    u.asked = true
+    still_new(mut u, k, k.standing())
+    let got: Fetched = match ask_for_news(k.url, limits, .None) { .Ok(bytes) => .Text { bytes: bytes.clone() }, .Err(e) => .Trouble { why: e.text() } }
+    let now: i64 = sync.wall_seconds()
+    let _ = s.log("program", "check-update", 0, learned(mut u, got, k, k.standing(), now, random_number()), now)?
+    s.set_updates(u)?
+}
+
+/// Fetches the new version that is known, for a program that has the store open itself. Nothing when it is here already.
+pub fn fetch_it(mut s: store.Store, k: Upkeep, limits: net.Limits) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { store.Error } {
+    let u: store.Updates = s.updates()?
+    if u.found == "" || u.stuck != "" || u.ready != "" { return }
+    let r: Result<str, Stop> = try bring(k, u.found, limits, .None, { => true })
+    let got: Fetched = match r { .Ok(version) => .Brought { version: version.clone() }, .Err(.Told) => .Trouble { why: "it was stopped" }, .Err(.Broken { why }) => .Trouble { why: why.clone() } }
+    let now: i64 = sync.wall_seconds()
+    let _ = s.log("program", "fetch-update", 0, learned(mut u, got, k, k.standing(), now, random_number()), now)?
+    s.set_updates(u)?
+}
+
+/// `Told` is that the bell rang.
+priv enum Stop { Told, Broken { why: str } }
+
+/// How much is asked for at a time.
+priv const PART: u64 = 262_144
+/// It rests this many times as long as each part took, so it takes a quarter of the speed at most.
+priv const RESTS: u64 = 3
+priv const LONGEST_REST: u64 = 5_000_000_000
+
+/// Fetches the file of a release, from where it stopped, and unpacks it beside the other versions. Gives the version.
+priv fn bring(k: Upkeep, text: str, limits: net.Limits, bell: Option<i32>, hurry: || -> bool) -> str needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Stop } {
+    let known: Option<update.Release> = try update.Release.read(text, k.keys)
+    let (.Some(r), .Some(p)) = (known, k.place.clone()) else { fail .Broken { why: "it is not signed" } }
+    let version: str = r.version.text()
+    if p.is_whole(version, k.keys) { return version }
+    let f: update.File = r.file_for(update.system()) ?? fail .Broken { why: "there is none for this kind of computer" }
+    let at: u64 = begun(p, text, f)?
+    if at < f.size {
+        let made: Result<net.Visitor, net.Error> = try { net.Visitor.new(net.Address.parse(k.url_of(r, f))?, limits, bell)? }
+        match move made {
+            .Err(e) => fail .Broken { why: e.text() },
+            .Ok(v) => {
+                let done: Result<(), Stop> = try parts(mut v, p, f, at, bell, hurry)
+                v.close()
+                done?
+            }
+        }
+    }
+    let put: Result<(), place.Trouble> = try p.unpack(text, r, f)
+    if put is .Err(e) { fail .Broken { why: e.why.clone() } }
+    version
+}
+
+priv fn begun(p: place.Place, text: str, f: update.File) -> u64 needs { own.Guard, std.sys.Fs } fails { Stop } {
+    match try p.begun(text, f) { .Ok(n) => n, .Err(e) => fail .Broken { why: e.why.clone() } }
+}
+
+priv fn parts(mut v: net.Visitor, p: place.Place, f: update.File, from: u64, bell: Option<i32>, hurry: || -> bool) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Stop } {
+    let at: u64 = from
+    while at < f.size {
+        let start: u64 = std.sys.Clock.now()
+        let got: Result<net.Slice, net.Error> = try v.slice(at, std.num.min(PART, f.size - at))
+        match move got {
+            .Err(.Stopped) => fail .Told,
+            .Err(e) => fail .Broken { why: e.text() },
+            .Ok(s) => {
+                if s.total != f.size { fail .Broken { why: "the file does not have the size that was signed" } }
+                let put: Result<(), place.Trouble> = try p.add(at, s.bytes)
+                if put is .Err(e) { fail .Broken { why: e.why.clone() } }
+                at += s.bytes.len()
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        let rest: u64 = now + std.num.min((now - start) * RESTS, LONGEST_REST)
+        while at < f.size && !hurry() && std.sys.Clock.now() < rest {
+            // It is looked at now and then whether the owner waits for it.
+            let heard: Option<net.Heard> = try net.pause(bell, .None, std.num.min(rest, std.sys.Clock.now() + 200_000_000))
+            if heard is .None || heard is .Some(.Stopped) { fail .Told }
+        }
+    }
+}
+
+/// Forgets a new version when this program is that one, or newer, and says so when it has not worked here.
+fn still_new(mut u: store.Updates, k: Upkeep, standing: Standing) {
+    let r: Option<update.Release> = try update.Release.read(u.found, k.keys)
+    let new: bool = if r is .Some(x) { x.version.newer_than(k.here) } else { false }
+    if !new {
+        forget(mut u)
+        return
+    }
+    if r is .Some(x) && standing.bad.contains(x.version.text()) {
+        u.stuck = k.stops(x, standing)
+        u.ready = ""
+        if u.wish == "now" { u.wish = "" }
+    }
+}
+
+priv fn forget(mut u: store.Updates) {
+    u.found = ""
+    u.stuck = ""
+    u.ready = ""
+    u.since = 0
+    // What the owner wants is about the answer that comes, when there is a question.
+    if u.wish == "now" && !u.asked { u.wish = "" }
+}
+
+/// Takes in an answer. Gives the word for the log.
+fn learned(mut u: store.Updates, got: Fetched, k: Upkeep, standing: Standing, now: i64, random: u64) -> str {
+    let asked: bool = u.asked
+    u.asked = false
+    if got is .Brought { version } {
+        u.ready = version.clone()
+        u.since = now
+        u.problem = ""
+        u.failures = 0
+        return "ready"
+    }
+    let again: bool = false
+    let (word, why): (str, str) = match got {
+        .Brought => return "",
+        .Trouble { why } => ("failed", why.clone()),
+        .Text { bytes } => match update.judge(bytes, k.keys, k.here, update.Version.parse(u.seen)) {
+            .Drop { why } => ("dropped", why.clone()),
+            .Current => {
+                forget(mut u)
+                ("current", "")
+            }
+            .Newer { release } => {
+                u.seen = release.version.text()
+                let old: Option<update.Release> = try update.Release.read(u.found, k.keys)
+                let known: bool = old is .Some(o) && o.version == release.version
+                // Whoever asks gets it now, and keeps it.
+                if !asked && !known && !release.is_for(u.dice.to_u64()) { ("later", "") } else {
+                    if !known { u.ready = "" }
+                    // It could not be fetched the last time, and that is not over because the question was answered.
+                    again = known && u.ready == "" && u.failures > 0
+                    u.found = std.text.from_utf8_lossy(bytes)
+                    u.stuck = k.stops(release, standing)
+                    if u.stuck != "" && u.wish == "now" { u.wish = "" }
+                    ("newer", "")
+                }
+            }
+        },
+    }
+    u.problem = why
+    let wrong: bool = word == "failed" || word == "dropped"
+    // Whoever waits for it is told, and asks again if they want.
+    if wrong && u.wish == "now" { u.wish = "" }
+    if wrong { u.failures = u.failures + 1 } else {
+        if !again { u.failures = 0 }
+        u.answered = now
+    }
+    u.next = update.next_time(now, u.failures.to_u64(), random)
+    word
+}

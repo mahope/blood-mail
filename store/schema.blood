@@ -148,7 +148,30 @@ priv const STEP_11: str = """
     CREATE TABLE signatures(account INTEGER PRIMARY KEY, text TEXT NOT NULL);
     """
 
-priv fn steps() -> Vec<str> { [STEP_1.clone(), STEP_2.clone(), STEP_3.clone(), STEP_4.clone(), STEP_5.clone(), STEP_6.clone(), STEP_7.clone(), STEP_8.clone(), STEP_9.clone(), STEP_10.clone(), STEP_11.clone()] }
+/// What is known about new versions of this program.
+priv const STEP_UPDATES: str = """
+    CREATE TABLE updates (
+        id INTEGER PRIMARY KEY,
+        mode TEXT NOT NULL,
+        dice INTEGER NOT NULL,
+        next INTEGER NOT NULL,
+        failures INTEGER NOT NULL,
+        asked INTEGER NOT NULL,
+        answered INTEGER NOT NULL,
+        problem TEXT NOT NULL,
+        seen TEXT NOT NULL,
+        found TEXT NOT NULL,
+        stuck TEXT NOT NULL,
+        ready TEXT NOT NULL,
+        since INTEGER NOT NULL,
+        wish TEXT NOT NULL
+    );
+    """
+
+priv fn steps() -> Vec<str> { [STEP_1.clone(), STEP_2.clone(), STEP_3.clone(), STEP_4.clone(), STEP_5.clone(), STEP_6.clone(), STEP_7.clone(), STEP_8.clone(), STEP_9.clone(), STEP_10.clone(), STEP_11.clone(), STEP_UPDATES.clone()] }
+
+/// The number of the newest format, which this program uses.
+pub fn format() -> u64 { steps().len() }
 
 priv fn version(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
     // `query` takes only SELECT.
@@ -186,6 +209,159 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { Error } {
 pub fn Store.open_checked(path: str) -> Store needs { std.sys.Fs } fails { Error } {
     let lock: std.os.Fd = take_lock(path)?
     opened(move lock, try bsqlite.Database.open_rw(path), steps())?
+}
+
+/// Opens the store for a version that is on trial. When its format is older, a copy of it is made first, and `note` is told
+/// that it is there before anything is changed. `make` makes an empty file that only this user can read.
+pub fn Store.open_to_try(path: str, make: |str| -> bool, note: |str| -> bool) -> Store needs { std.sys.Fs } fails { Error } {
+    let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), [])?
+    let r: Result<(), Error> = try {
+        let have: i64 = version(mut s)?
+        if have > 0 && have < format().to_i64() {
+            copy_beside(mut s, path, have, make)?
+            if !note(path) { fail .Database { why: "it could not be noted that there is a copy" } }
+        }
+        migrate(mut s, steps())?
+    }
+    if r is .Err(e) {
+        s.close()
+        fail e.clone()
+    }
+    s
+}
+
+/// What a file with a store is found to be.
+@derive(Copy, Eq, Show)
+pub enum Looks {
+    Format { number: u64 }
+    /// It is gone or empty, or the engine cannot read it.
+    Damaged
+    /// Another program has it, or it could not be read now.
+    Unknown
+}
+
+/// Looks at which format a store has, and changes nothing in it.
+pub fn look_at(path: str) -> Looks needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return .Damaged }
+    let held: Option<std.os.Fd> = try take_lock(path)
+    let .Some(lock) = move held else { return .Unknown }
+    let r: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_rw_trusted(path)
+    let found: Looks = match move r {
+        .Err(e) => found_wrong(e),
+        .Ok(db) => {
+            let got: Result<bsqlite.RowSet, bsqlite.Error> = try db.returning("PRAGMA user_version")
+            bsqlite.Database.close(move db)
+            match move got {
+                .Err(e) => found_wrong(e),
+                .Ok(rows) => {
+                    let n: i64 = int(rows, 0, 0)
+                    if n > 0 { .Format { number: n.to_u64() } } else { .Damaged }
+                }
+            }
+        }
+    }
+    std.sys.Fs.close(move lock) ?? ()
+    found
+}
+
+priv fn found_wrong(e: bsqlite.Error) -> Looks { if e is .Corrupt | .InvalidHeader | .Truncated | .Unsupported { .Damaged } else { .Unknown } }
+
+/// The ending of the copy from before a store was changed. See docs/adr/0011-updates.md.
+pub const BEFORE: str = ".before"
+
+/// SQLite calls it safe to copy the file when nobody writes, and there is nothing in the log. The lock and the checkpoint see to
+/// that. The copy gets its name when all of it has been read again.
+priv fn copy_beside(mut s: Store, path: str, have: i64, make: |str| -> bool) needs { std.sys.Fs } fails { Error } {
+    let r: Result<bsqlite.RowSet, bsqlite.Error> = try s.db.returning("PRAGMA wal_checkpoint(TRUNCATE)")
+    if move r is .Err(e) { fail from_engine(e) }
+    let left: Option<std.sys.Stat> = try std.sys.Fs.stat("$path-wal")
+    if left is .Some(st) && st.len > 0 { fail .Database { why: "the store cannot be copied now" } }
+    let new: str = "$path$BEFORE.new"
+    for end in ["", "-wal", "-shm", "-journal", ".lock"] { std.sys.Fs.remove("$new$end") ?? () }
+    if !make(new) { fail .Database { why: "cannot make $new" } }
+    let copied: Option<Sum> = try copy_bytes(path, new)
+    let .Some(sum) = copied else {
+        std.sys.Fs.remove(new) ?? ()
+        fail .Database { why: "the store could not be copied. Is there room for it?" }
+    }
+    let good: Result<(), Error> = try is_same(new, sum, have)
+    for end in ["-wal", "-shm", "-journal", ".lock"] { std.sys.Fs.remove("$new$end") ?? () }
+    good?
+    let named: Option<()> = try {
+        std.sys.Fs.rename(new, "$path$BEFORE")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder_of(path)))?
+    }
+    if named is .None && !(std.os.target() is .Windows) { fail .Database { why: "cannot make $path$BEFORE" } }
+}
+
+priv fn folder_of(path: str) -> str {
+    let up: Option<str> = try std.path.parent_in(std.path.host_flavor(), path)
+    if up is .Some(p) && p.len() > 0 { p } else { "." }
+}
+
+/// SQLite locks these bytes of the file, and never has anything in them or in the rest of their page. On Windows nobody else
+/// can read what is locked, not even this program through another handle.
+priv const LOCKED: u64 = 1_073_741_824
+priv const LOCKED_LEN: u64 = 512
+
+/// What went into a copy, or came out of it again.
+@derive(Eq)
+struct Sum { length: u64, sha256: Vec<u8> }
+
+/// The `LOCKED_LEN` bytes at `locked` are left out, and are zeros in the copy. Gives what the copy has to be.
+fn copy_bytes(from: str, to: str, locked: u64 = LOCKED) -> Sum needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a: std.os.Fd = std.sys.Fs.open(from, .Read)?
+    let r: Result<Sum, std.sys.IoError> = try {
+        let b: std.os.Fd = std.sys.Fs.open(to, .ReadWrite)?
+        let w: Result<Sum, std.sys.IoError> = try {
+            let sum: std.crypto.Sha256 = std.crypto.Sha256.new()
+            let at: u64 = 0
+            let end: u64 = 0
+            while true {
+                if at == locked { at += LOCKED_LEN }
+                let most: u64 = if at < locked { std.num.min(1_048_576, locked - at) } else { 1_048_576 }
+                let part: std.bytes.Bytes = std.bytes.Bytes.new()
+                let n: u64 = std.sys.Fs.read_at(a, at, most, mut part)?
+                if n == 0 { break }
+                if at > end { sum.update([0u8; 512]) }
+                sum.update(part)
+                let _ = std.sys.Fs.write_at(b, at, part)?
+                at += n
+                end = at
+            }
+            std.sys.Fs.sync(b, .Stable)?
+            Sum { length: end, sha256: sum.finish().to_vec() }
+        }
+        std.sys.Fs.close(move b) ?? ()
+        w?
+    }
+    std.sys.Fs.close(move a) ?? ()
+    r?
+}
+
+fn sum_of(path: str) -> Sum needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    let r: Result<Sum, std.sys.IoError> = try {
+        let sum: std.crypto.Sha256 = std.crypto.Sha256.new()
+        let at: u64 = 0
+        while true {
+            let part: std.bytes.Bytes = std.bytes.Bytes.new()
+            let n: u64 = std.sys.Fs.read_at(fd, at, 1_048_576, mut part)?
+            if n == 0 { break }
+            sum.update(part)
+            at += n
+        }
+        Sum { length: at, sha256: sum.finish().to_vec() }
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    r?
+}
+
+/// Reads all of a copy again. To let the engine look at each page and index takes ten times as long, and the owner has no mail
+/// meanwhile. The store was good enough for the version before, and a copy that is the same is that too.
+fn is_same(path: str, was: Sum, have: i64) needs { std.sys.Fs } fails { Error } {
+    let got: Option<Sum> = try sum_of(path)
+    if got != .Some(was.clone()) || !(look_at(path) is .Format { number } && number == have.to_u64()) { fail .Database { why: "the copy of the store is damaged" } }
 }
 
 /// The engine can fail every later write in a program when a second one opens the same file
@@ -226,5 +402,5 @@ priv fn prepare(move s: Store, list: Vec<str>) -> Store needs { std.sys.Fs } fai
 
 priv fn set_up(mut s: Store, list: Vec<str>) needs { std.sys.Fs } fails { Error } {
     script(mut s, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-32768;")?
-    migrate(mut s, list)?
+    if list.len() > 0 { migrate(mut s, list)? }
 }

@@ -12,12 +12,25 @@ pub struct Config {
     pub signal: Option<i32> = .None
     /// How long to wait for a command that has the store open for a moment.
     pub patience_ms: u64 = 5_000
+    /// The version of this program, which clients are told.
+    pub version: str = ""
+    /// Without it, nobody asks for new versions.
+    pub upkeep: Option<Upkeep> = .None
+    /// It ends to come back as a new version, when there is one and nobody notices. A window does that itself.
+    pub renews: bool = false
+    /// This version is on trial.
+    pub trial: Option<Trial> = .None
 }
+
+/// Until a new version has proved itself, no server is connected to, no agent does anything, and nothing is changed. It has done
+/// so when `proved` becomes readable, or when the owner changes something. See docs/adr/0011-updates.md.
+pub struct Trial { pub place: place.Place, pub proved: i32 }
 
 priv const LISTENER: u64 = 1
 priv const SIGNAL: u64 = 2
 priv const DONE: u64 = 3
 priv const STOP: u64 = 4
+priv const PROVED: u64 = 5
 /// Tokens of clients begin here, and are never used again.
 priv const FIRST_PEER: u64 = 100
 
@@ -62,6 +75,14 @@ linear struct Hall {
     guests: Vec<i64>
     /// An agent was paused or removed.
     parted: bool
+    trial: Option<place.Place>
+    /// Another version is to be used, and the owner has asked for that.
+    due: bool
+    wished: bool
+    /// When a client last asked for something.
+    used: i64
+    /// It ends to come back as another version.
+    leaves: bool
 }
 
 priv fn failed(why: str) -> actions.Refusal { .Failed { why: why.clone() } }
@@ -69,11 +90,11 @@ priv fn failed(why: str) -> actions.Refusal { .Failed { why: why.clone() } }
 fn in_use() -> str { "the store is in use. Is the daemon running already?" }
 
 /// Opens the store, and tries again for a moment while a command has it.
-priv fn open_store(path: str, patience_ms: u64) -> store.Store needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
+priv fn open_store(path: str, patience_ms: u64, trial: Option<place.Place>) -> store.Store needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
     let end: u64 = std.sys.Clock.now() + patience_ms * 1_000_000
     if !own.make_store(path) { fail failed("cannot make $path, or keep it to this user") }
     while true {
-        let r: Result<store.Store, store.Error> = try store.Store.open(path)
+        let r: Result<store.Store, store.Error> = if trial is .Some(p) { try store.Store.open_to_try(path, { new => own.make_file(new) }, { changed => p.note_copy(changed) }) } else { try store.Store.open(path) }
         match move r {
             .Ok(s) => { return s }
             .Err(.Busy) => {
@@ -115,7 +136,8 @@ pub linear struct Daemon { priv hall: Hall, priv listener: std.os.Fd }
 /// Opens the store and starts listening. Fails when another program has the store open.
 pub fn Daemon.open(config: Config) -> Daemon needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
     let user: Option<u32> = if config.transport is .Loopback { .None } else { .Some(own_user() ?? fail failed("the system does not say who this user is")) }
-    let s: store.Store = open_store(config.store, config.patience_ms)?
+    let trial: Option<place.Place> = if config.trial is .Some(t) { .Some(t.place.clone()) } else { .None }
+    let s: store.Store = open_store(config.store, config.patience_ms, trial)?
     let begun: Result<(std.os.Fd, Option<Secret>, std.sys.Poller), actions.Refusal> = try begin(config)
     match move begun {
         .Err(e) => {
@@ -123,18 +145,18 @@ pub fn Daemon.open(config: Config) -> Daemon needs { own.Guard, std.sys.Fs, std.
             fail e
         }
         .Ok((listener, secret, poll)) => {
-            let hall: Hall = Hall { store: move s, poll, peers: [], seats: [], user, secret, next_token: FIRST_PEER, next_key: 1, version: 1, config: config.clone(), unfinished: false, stuck: Set.new(), guests: [], parted: false }
+            let hall: Hall = Hall { store: move s, poll, peers: [], seats: [], user, secret, next_token: FIRST_PEER, next_key: 1, version: 1, config: config.clone(), unfinished: false, stuck: Set.new(), guests: [], parted: false, trial, due: false, wished: false, used: sync.wall_seconds(), leaves: false }
             Daemon { hall: move hall, listener: move listener }
         }
     }
 }
 
-/// Runs a daemon until the system asks the program to stop. A daemon in the program of a window has no
+/// Runs a daemon until the system asks the program to stop, or it is to be another version, which gives true. A daemon in the program of a window has no
 /// part in that: there the window gets the signals.
-pub fn serve(config: Config, ready: || -> ()) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } fails { actions.Refusal } {
+pub fn serve(config: Config, ready: || -> ()) -> bool needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } fails { actions.Refusal } {
     let watched: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Int, .Term, .Hup])
     let .Some(signals) = move watched else { fail failed("cannot listen for signals") }
-    let r: Result<(), actions.Refusal> = try {
+    let r: Result<bool, actions.Refusal> = try {
         let c: Config = config.clone()
         // As on Windows, also when it is only the port that is.
         let fd: Option<std.os.BorrowedFd> = if c.transport is .Loopback { .None } else { std.sys.Signals.poll_fd(signals) }
@@ -149,11 +171,11 @@ pub fn serve(config: Config, ready: || -> ()) needs { own.Guard, std.sys.Fs, std
     r?
 }
 
-/// Runs until `stop` or `signal` can be read.
-pub fn Daemon.run(move d: Daemon) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+/// Runs until `stop` or `signal` can be read. True when it ended to come back as another version: see [[renew]].
+pub fn Daemon.run(move d: Daemon) -> bool needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
     let Daemon { hall: h, listener } = move d
     let r: Result<(), actions.Refusal> = try work(mut h, listener)
-    let Hall { store: open, poll, peers, config, .. } = move h
+    let Hall { store: open, poll, peers, config, leaves, .. } = move h
     for x in move peers { x.close() }
     // The name goes first, so nobody connects to a daemon that is not there.
     std.sys.Fs.remove(if config.transport is .Loopback { port_path(config.store) } else { socket_path(config.store) }) ?? ()
@@ -161,6 +183,7 @@ pub fn Daemon.run(move d: Daemon) needs { own.Guard, std.sys.Fs, std.sys.Unix, s
     std.sys.Poll.close(mut poll) ?? ()
     open.close()
     r?
+    leaves
 }
 
 priv fn begin(config: Config) -> (std.os.Fd, Option<Secret>, std.sys.Poller) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Random } fails { actions.Refusal } {
@@ -169,6 +192,7 @@ priv fn begin(config: Config) -> (std.os.Fd, Option<Secret>, std.sys.Poller) nee
         let p: std.sys.Poller = std.sys.Poll.open()?
         std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
         if config.stop is .Some(fd) { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: STOP }, std.sys.Interest.of(.Readable))? }
+        if config.trial is .Some(t) { std.sys.Poll.register(mut p, t.proved, std.sys.Token { raw: PROVED }, std.sys.Interest.of(.Readable))? }
         if config.signal is .Some(fd) { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable))? }
         p
     }
@@ -181,8 +205,15 @@ priv fn begin(config: Config) -> (std.os.Fd, Option<Secret>, std.sys.Poller) nee
 
 priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
     let (tell, told): (i32, i32) = wire(h.config.transport) ?? fail failed("cannot make a pair of sockets")
+    let keeping: Option<Keeping> = .None
+    if h.config.upkeep is .Some(k) {
+        let (.Some((stir_far, stir)), .Some((bell_far, bell))) = (wire(h.config.transport), wire(h.config.transport)) else { fail failed("cannot make a pair of sockets") }
+        keeping = .Some(Keeping { wires: Wires { stir, stir_far, bell, bell_far }, upkeep: k.clone(), started: sync.wall_seconds(), number: 0, looked: 0 })
+    }
     let board: std.sync.Mutex<Vec<Desk>> = std.sync.Mutex.new<Vec<Desk>>([])
     let limits: net.Limits = h.config.limits
+    let shelf: std.sync.Mutex<Shelf> = std.sync.Mutex.new<Shelf>(Shelf { upkeep: h.config.upkeep.clone(), chore: .None, done: .None })
+    let looked: u64 = std.sys.Clock.now()
     let r: Result<(), actions.Refusal> = .Ok(())
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -194,13 +225,25 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
                 let (key, stir, bell): (u64, i32, i32) = (n.key, n.wires.stir, n.wires.bell)
                 tasks.push(fork { toil(board, key, stir, bell, tell, limits) })
             }
+            if keeping is .Some(k) {
+                let (stir, bell): (i32, i32) = (k.wires.stir, k.wires.bell)
+                tasks.push(fork { do_chores(shelf, stir, bell, tell, limits) })
+            }
             let events: Vec<std.sys.PollEvent> = []
             let more: bool = false
             // Set when a program with a window is closing. Then only what is to be sent is waited for.
             let end: Option<u64> = .None
             while true {
+                if h.due && h.config.renews && (h.wished || std.sys.Clock.now() > looked + LOOKS) {
+                    looked = std.sys.Clock.now()
+                    if h.is_quiet()? {
+                        h.leaves = true
+                        break
+                    }
+                }
+                if keeping is .Some(k) && h.trial is .None { keeping = .Some(h.mind(k, shelf)?) }
                 events.clear()
-                let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut h.poll, mut events, if more { .Some(0) } else if end is .Some(_) { .Some(100_000_000) } else if h.unfinished { .Some(1_000_000_000) } else { .None })
+                let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut h.poll, mut events, if more { .Some(0) } else if end is .Some(_) { .Some(100_000_000) } else if h.unfinished || h.wished { .Some(1_000_000_000) } else if h.due { .Some(LOOKS) } else { .None })
                 if got is .Err(e) && !e.is_interrupted() { fail failed("cannot wait for clients") }
                 let stop: bool = false
                 for e in events {
@@ -215,6 +258,10 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
                             }
                         }
                         SIGNAL => { stop = true }
+                        PROVED => {
+                            if h.config.trial is .Some(t) { drain(t.proved) }
+                            h.prove()?
+                        }
                         _ => {}
                     }
                 }
@@ -232,13 +279,38 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
             }
         }
         for s in h.seats { poke(s.wires.bell_far) }
+        if keeping is .Some(k) { poke(k.wires.bell_far) }
         for t in move tasks { std.tasks.Task.join_ok(move t) }
     }
     let _ = std.sync.Mutex.into_inner(move board)
     for s in h.seats { close_wires(s.wires) }
+    let _ = std.sync.Mutex.into_inner(move shelf)
+    if keeping is .Some(k) { close_wires(k.wires) }
     cut(tell)
     cut(told)
     r?
+}
+
+/// How often a daemon looks whether it can come back as a new version.
+priv const LOOKS: u64 = 60_000_000_000
+
+/// The new version has worked. From here on it does everything that it does otherwise.
+priv fn Hall.prove(mut h: Hall) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
+    let .Some(p) = h.trial else { return }
+    let r: Result<(), place.Trouble> = try p.prove()
+    if r is .Err(e) { fail failed("the new version cannot begin to work: ${e.why}") }
+    h.trial = .None
+    h.changed()
+}
+
+/// Whether nobody would notice that this daemon goes away for a moment.
+priv fn Hall.is_quiet(mut h: Hall) -> bool needs { std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
+    let line: Result<bool, store.Error> = try h.store.has_post()
+    if line is .Err(e) { fail failed(e.text()) }
+    let windows: u64 = 0
+    for p in h.peers { if p.watching is .Some(_) { windows += 1 } }
+    let working: bool = h.seats.view_of().any({ s => !s.waiting || !s.progress.is_idle() && !s.progress.is_in_trouble() })
+    Quiet { asked: h.wished, windows, sending: line == .Ok(true), working, unused: sync.wall_seconds() - h.used }.is_enough()
 }
 
 fn is_signalled(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
@@ -262,6 +334,7 @@ fn Hall.settle(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>) -> Vec<Seat> needs
 
 priv fn Hall.settled(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>) -> Vec<Seat> needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } fails { store.Error } {
     let out: Vec<Seat> = []
+    if h.trial is .Some(_) { return out }
     for v in h.store.servers()? {
         if h.seats.view_of().any({ s => s.account == v.account }) || h.stuck.contains(v.account) && !v.asked { continue }
         let name: str = ""
@@ -342,6 +415,7 @@ fn Hall.stir(mut h: Hall, account: Option<i64>, hurry: bool) needs { std.sys.Net
 
 /// Sends what waits to be sent, without the time to take it back.
 priv fn Hall.hurry(mut h: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { actions.Refusal } {
+    if h.trial is .Some(_) { return }
     let r: Result<bool, store.Error> = try h.store.hurry_posts(sync.wall_seconds())
     match r {
         .Ok(any) => if any { h.stir(.None, false) },
@@ -455,7 +529,7 @@ priv fn Hall.make_room(mut h: Hall) needs { std.sys.Net } {
 }
 
 /// Reads from and answers the clients, at most one request each. True when there are more waiting.
-fn Hall.serve_peers(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, events: Vec<std.sys.PollEvent>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+fn Hall.serve_peers(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, events: Vec<std.sys.PollEvent>) -> bool needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let more: bool = false
     let clock: u64 = std.sys.Clock.now()
     let left: Vec<Peer> = []
@@ -526,7 +600,7 @@ priv fn Hall.greet(mut h: Hall, mut p: Peer, line: [u8]) needs { std.sys.Fs } {
     let r: Result<str, actions.Refusal> = match read_greeting(line) {
         .Owner => {
             p.greeted = true
-            p.say("{\"protocol\":$PROTOCOL}\n")
+            p.say("{\"protocol\":$PROTOCOL,\"version\":\"${h.config.version}\"}\n")
             return
         }
         .Wrong => {
@@ -549,7 +623,7 @@ priv fn Hall.greet(mut h: Hall, mut p: Peer, line: [u8]) needs { std.sys.Fs } {
     match r {
         .Ok(name) => {
             p.greeted = true
-            p.say("{\"protocol\":$PROTOCOL,\"agent\":\"$name\"}\n")
+            p.say("{\"protocol\":$PROTOCOL,\"agent\":\"$name\",\"version\":\"${h.config.version}\"}\n")
         }
         .Err(e) => {
             p.ending = true
@@ -559,8 +633,14 @@ priv fn Hall.greet(mut h: Hall, mut p: Peer, line: [u8]) needs { std.sys.Fs } {
 }
 
 /// Does what was asked, as the one whose connection it came on. An agent is read again from the store each time.
-priv fn Hall.act(mut h: Hall, mut p: Peer, call: actions.Call) -> actions.Output needs { std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
+priv fn Hall.act(mut h: Hall, mut p: Peer, call: actions.Call) -> actions.Output needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
+    h.used = sync.wall_seconds()
     let r: Result<actions.Output, actions.Refusal> = try {
+        if h.trial is .Some(_) {
+            if p.agent is .Some(_) { fail failed("the daemon is starting. Try again in a moment") }
+            // What the owner changes stays, so it is done by a version that stays.
+            if !call.action().spec().reads { h.prove()? }
+        }
         let who: actions.Caller = if p.agent is .Some(id) { actions.Caller.agent(mut h.store, id)? } else { actions.Caller.owner() }
         actions.run(mut h.store, who, call, sync.wall_seconds())?
     }
@@ -584,7 +664,7 @@ priv fn Hall.pass(mut h: Hall, mut p: Peer) -> bool needs { std.sys.Net, std.sys
     set is .Some(_)
 }
 
-fn Hall.answer(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, mut p: Peer, line: [u8]) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+fn Hall.answer(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, mut p: Peer, line: [u8]) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     if !p.greeted {
         h.greet(mut p, line)
         return

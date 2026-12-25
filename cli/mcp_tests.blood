@@ -1,0 +1,64 @@
+namespace terminal
+
+// The protocol itself is tested in `mcp`, and the whole way with real programs in scripts/agent-test.py.
+
+/// A daemon of this version for a store, until `leave` is set and the bell rings.
+priv fn daemon_of(version: str, path: str, leave: std.sync.Atomic<bool>, bell: daemon.Bell) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let c: daemon.Config = daemon.Config { version: version.clone(), store: path.clone(), vault: vault.Vault.at("$path.passwords", ""), pace: sync.Pace {}, limits: net.Limits {} }
+    daemon.attend(c, leave, { mut mine => while !leave.load(.Acquire) { let _ = try mine.idle(bell, std.sys.Clock.now() + 1_000_000_000) } }, { _ => })
+}
+
+/// What the MCP server writes on standard error, and beside that its answers, when an agent asks for one thing.
+priv fn beside_daemon(version: str) -> (str, str) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, store.Error, vault.Error, actions.Refusal } {
+    let dir: str = "/tmp/mcp-test-${std.enc.hex_str(std.sys.Random.bytes(6)?)}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let at: Places = Places { store: "$dir/mail.db", key: "" }
+    let token: str = daemon.token_of([9u8; 32])
+    vault.write_private("$dir/token", "$token\n")?
+    let s: store.Store = store.Store.open(at.store)?
+    let added: Result<i64, store.Error> = try s.add_agent("helper", std.crypto.sha256(token), 1)
+    s.close()
+    let _ = added?
+    let .Some(bell) = daemon.Bell.new() else { fail .Failed { why: "no bell" } }
+    let out: (str, str) = ("", "")
+    let failure: Option<actions.Refusal> = .None
+    let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork { daemon_of(version, at.store, leave, bell) }
+        let end: u64 = std.sys.Clock.now() + 10_000_000_000
+        while std.sys.Clock.now() < end {
+            let c: Result<Option<daemon.Client>, actions.Refusal> = try daemon.Client.connect(at.store)
+            match move c {
+                .Ok(.Some(it)) => {
+                    it.close()
+                    break
+                }
+                .Ok(.None) | .Err(_) => std.sys.Clock.sleep(std.time.millis(5)),
+            }
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"overview\",\"arguments\":{},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}\n"))
+            let r: Result<str, actions.Refusal> = try run_mcp(at, "$dir/token")
+            if r is .Err(e) { failure = .Some(e.clone()) }
+            out = (std.sys.Stdio.Capture.stderr_text() ?? "?", std.sys.Stdio.Capture.stdout_text() ?? "?")
+        }
+        leave.store(true, .Release)
+        bell.ring()
+        std.tasks.Task.join_ok(move t)
+    }
+    bell.close()
+    if failure is .Some(e) { fail e.clone() }
+    out
+}
+
+test "a daemon of another version is told about on standard error, and the agent gets its answer" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (beside, answer): (str, str) = beside_daemon("0.0.9")?
+        assert beside == "${program.NAME}: the daemon is version 0.0.9, and this is ${program.VERSION}. They work together. Start this again to have the same\n"
+        // It was asked and has answered: this agent has no account yet. It hears nothing of versions.
+        assert answer.contains("an account that you may use") && !answer.contains("0.0.9")
+        let (quiet, same): (str, str) = beside_daemon(program.VERSION)?
+        assert quiet == "" && same == answer
+    }
+}

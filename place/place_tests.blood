@@ -1,0 +1,489 @@
+namespace place
+
+test "the state is read as it was written, and anything else is as none" {
+    let s: State = State { now: "0.1.4", before: "0.1.3", format: 11, trial: .Some(Trial { lead: .App, starts: 1, stopped: 1, unable: 1 }), bad: ["0.1.2", "0.1.1"], copies: ["/a b/mail.db"], restore: [Restore { format: 11, path: "/c d" }], note: "back 0.1.2" }
+    assert State.read(s.text()) == .Some(s.clone()) && State.read(State {}.text()) == .Some(State {})
+    let whole: str = s.text()
+    for i in 0..whole.len() {
+        let cut: str = whole[..i].clone()
+        assert State.read(cut) is .None
+    }
+    for (old, new) in [("now 0.1.4", "now ../x"), ("trial 1 app", "trial 1 cat"), ("trial 1 app", "trial x app"), ("stopped 1", "stopped x"), ("unable 1", "unable x"), ("trial 1 app\n", ""), ("restore 11", "restore x"), ("bad 0.1.2", "bad x"), ("mail versions 1", "mail versions 2"), ("before 11", "before x"), ("note ", "other ")] {
+        assert State.read(whole.replace(old, new)) is .None
+    }
+}
+
+test "a version that proves itself stays, and one that does not is never tried again" {
+    let s: State = State {}
+    s.choose("0.1.4", .App, "0.1.3", 10)
+    s.copies.push("/s")
+    let failed: State = s.clone()
+    s.prove()
+    assert s == State { now: "0.1.4", before: "0.1.3", format: 0, note: "now 0.1.4" }
+    failed.give_up()
+    assert failed == State { now: "0.1.3", bad: ["0.1.4"], restore: [Restore { format: 10, path: "/s" }], note: "back 0.1.4" }
+    let same: State = State {}
+    same.choose("0.1.4", .App, "0.1.3", 10)
+    same.prove()
+    assert same.format == 10
+}
+
+test "a program that somebody else looks after is left alone" {
+    for root in ["/usr/bin", "/usr/local/bin", "/nix/store/x/bin", "/snap/mail/1", "C:\\Program Files\\WindowsApps\\mail", "C:\\Users\\a\\scoop\\apps\\mail\\current", "/opt/homebrew/Cellar/mail/0.1.0/bin"] { assert "$root ${is_kept(root)}" == "$root true" }
+    for root in ["/home/a/mail", "/opt/mail", "C:\\Users\\a\\AppData\\Local\\Mail", "/home/usr/bin"] { assert "$root ${is_kept(root)}" == "$root false" }
+}
+
+test "the place of a program is the folder of the one that was installed" {
+    assert Place.of("/a/mail") == .Some(Place { root: "/a", inside: "" })
+    assert Place.of("/a/versions/0.1.4/mail") == .Some(Place { root: "/a", inside: "0.1.4" })
+    assert Place.of("/a/versions/x/mail") == .Some(Place { root: "/a/versions/x", inside: "" })
+}
+
+priv fn files(version: str) -> Vec<(str, Vec<u8>)> {
+    let long: Vec<u8> = [(i * 7 % 251).to_u8() for i in 0..3_000u64]
+    [("mail", std.bytes.of_str("program $version")), ("mail-app", move long), ("fonts/a.ttf", [1, 2, 3])]
+}
+
+priv fn upkeep_text(version: str, format: u64) -> str { fake.release_text(version, format, files(version)) }
+
+priv fn read(text: str) -> (update.Release, update.File) fails { Trouble } {
+    let r: Option<update.Release> = try update.Release.read(text, update.KEYS)
+    let .Some(x) = r else { fail trouble("not signed") }
+    (x, x.file_for(update.system()) ?? fail trouble("no file"))
+}
+
+/// Fetches a version in parts of `step` bytes.
+priv fn fetch(p: Place, version: str, format: u64, step: u64) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let text: str = upkeep_text(version, format)
+    let (r, f): (update.Release, update.File) = read(text)?
+    let all: Vec<u8> = fake.packed(files(version))
+    let at: u64 = p.begun(text, f)?
+    while at < all.len() {
+        let end: u64 = std.num.min(at + step, all.len())
+        p.add(at, all[at..end])?
+        at = end
+    }
+    p.unpack(text, r, f)?
+}
+
+priv fn new_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir: str = "/tmp/place-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+test "a version is fetched in parts, goes on where it stopped, and stands there as it was signed" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = Place { root: dir.clone(), inside: "" }
+        let text: str = upkeep_text("0.1.4", 11)
+        let (r, f): (update.Release, update.File) = read(text)?
+        let all: Vec<u8> = fake.packed(files("0.1.4"))
+        assert p.begun(text, f)? == 0
+        p.add(0, all[..100])?
+        assert p.begun(text, f)? == 100
+        // It has only that much, so it is not what was signed. It begins again.
+        let r1: Result<(), Trouble> = try p.unpack(text, r, f)
+        assert why_of(r1) == WRONG && p.begun(text, f)? == 0
+        p.add(0, all[..100])?
+        // A new version came out meanwhile.
+        let (_, g): (update.Release, update.File) = read(upkeep_text("0.1.5", 11))?
+        assert p.begun(upkeep_text("0.1.5", 11), g)? == 0
+        // The files in it would be the right ones, but the archive is not the one that was signed.
+        let odd: Vec<u8> = all.clone()
+        odd[4] ^= 1
+        assert p.begun(text, f)? == 0
+        p.add(0, odd)?
+        let r2: Result<(), Trouble> = try p.unpack(text, r, f)
+        assert why_of(r2) == WRONG
+        fetch(p, "0.1.4", 11, 70)?
+        assert p.is_whole("0.1.4", update.KEYS) && !p.is_whole("0.1.5", update.KEYS)
+        assert std.sys.Fs.read("$dir/versions/0.1.4/fonts/a.ttf")? == [1u8, 2, 3].to_vec()
+        assert std.sys.Fs.stat("$dir/versions/0.1.4/mail")?.mode & 0o777 == 0o700
+        assert !std.sys.Fs.exists("$dir/versions/part")? && !std.sys.Fs.exists("$dir/versions/new")?
+        // One byte in any file is seen, and so is one that is missing.
+        for name in ["mail", "mail-app", "fonts/a.ttf"] {
+            let path: str = "$dir/versions/0.1.4/$name"
+            let was: Vec<u8> = std.sys.Fs.read(path)?
+            let other: Vec<u8> = was.clone()
+            other[0] ^= 1
+            std.sys.Fs.write(path, other)?
+            assert !p.is_whole("0.1.4", update.KEYS)
+            std.sys.Fs.remove(path)?
+            assert !p.is_whole("0.1.4", update.KEYS)
+            std.sys.Fs.write(path, was)?
+            assert p.is_whole("0.1.4", update.KEYS)
+        }
+        // A version that is whole, but stands under the name of another one.
+        fetch(p, "0.1.5", 11, 1000)?
+        std.sys.Fs.rename("$dir/versions/0.1.5", "$dir/versions/0.1.6")?
+        assert !p.is_whole("0.1.6", update.KEYS)
+        // Another version's text is no good here, and neither is one that this program does not know the key for.
+        assert !p.is_whole("0.1.4", ["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"])
+        std.sys.Fs.write("$dir/versions/0.1.4/update.txt", std.bytes.of_str(upkeep_text("0.1.5", 11)))?
+        assert !p.is_whole("0.1.4", update.KEYS)
+        let bad: Result<(), Trouble> = try p.choose("0.1.4", .Mail, update.KEYS, "0.1.0", 11)
+        assert bad is .Err(_) && p.state() == State {}
+    }
+}
+
+test "a folder that others can change is not used" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = Place { root: dir.clone(), inside: "" }
+        std.sys.Fs.create_dir_mode("$dir/versions", 0o755)?
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str(State { now: "0.1.4" }.text()))?
+        assert p.hindrance().contains("others can change") && p.state() == State {}
+        for name in ["mail", "mail-app", "mail-app.old"] { std.sys.Fs.write("$dir/$name", [])? }
+        assert p.windows() == ["mail-app"]
+        std.sys.Fs.write("$dir/packaged", [])?
+        assert p.hindrance().contains("looks after")
+        assert Place { root: "/proc/none", inside: "" }.hindrance().contains("cannot be written")
+        assert Place { root: "/usr/bin", inside: "" }.hindrance().contains("looks after")
+    }
+}
+
+priv fn why_of(r: Result<(), Trouble>) -> str { if r is .Err(e) { e.why.clone() } else { "" } }
+
+priv fn me(version: str, lead: Lead) -> Me { Me { name: "mail", lead, version: version.clone(), keys: [k.clone() for k in update.KEYS], args: [] } }
+
+/// In these tests the first byte of a store is its format. What is in its log counts first, as with a real one.
+priv fn first_byte(store: str) -> Found needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(store) ?? true) { return .Damaged }
+    let log: Option<Vec<u8>> = try std.sys.Fs.read("$store-wal")
+    let main: Option<Vec<u8>> = try std.sys.Fs.read(store)
+    let n: u8 = if log is .Some(b) && b.len() > 0 { b[0] } else if main is .Some(b) && b.len() > 0 { b[0] } else { 0 }
+    if n == 0 { .Damaged } else if n == 99 { .Unknown } else { .Format { number: n.to_u64() } }
+}
+
+test "a start on trial is counted before it happens, and only one program tries" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = Place { root: dir.clone(), inside: "" }
+        assert next(p, me("0.1.0", .App), { s => first_byte(s) }) == .Here
+        fetch(p, "0.1.4", 12, 1000)?
+        p.choose("0.1.4", .App, update.KEYS, "0.1.0", 11)?
+        assert next(p, me("0.1.0", .Mail), { s => first_byte(s) }) == .Here
+        for n in 1..3u64 { assert next(p, me("0.1.0", .App), { s => first_byte(s) }) == .Try { version: "0.1.4" } && p.state().trial == .Some(Trial { lead: .App, starts: n }) }
+        // The store was changed during the trial.
+        std.sys.Fs.write("$dir/mail.db", [12])?
+        std.sys.Fs.write("$dir/mail.db-wal", [12])?
+        std.sys.Fs.write("$dir/mail.db.before", [11])?
+        assert p.note_copy("$dir/mail.db")
+        assert next(p, me("0.1.0", .App), { s => first_byte(s) }) == .Here
+        let s: State = p.state()
+        assert s == State { bad: ["0.1.4"], note: "back 0.1.4" }
+        assert std.sys.Fs.read("$dir/mail.db")? == [11u8].to_vec() && !std.sys.Fs.exists("$dir/mail.db-wal")?
+        let r: Result<(), Trouble> = try p.choose("0.1.4", .App, update.KEYS, "0.1.0", 11)
+        assert why_of(r) == "0.1.4 did not work here"
+        assert p.told() == "back 0.1.4" && p.told() == ""
+    }
+}
+
+/// Each look at the clock takes a second, and nobody waits.
+priv layer Hasty(move at: std.sync.Atomic<u64>): std.sys.Clock {
+    fn now() -> u64 { at.fetch_add(1_000_000_000, .Relaxed) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_d: std.time.Duration) {}
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+}
+
+/// A folder with 0.1.4 in use and 0.1.5 on trial after two starts, and a copy that was made of the store before that.
+priv fn tried_twice(dir: str) -> Place needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble, std.sys.IoError } {
+    let p: Place = Place { root: dir.clone(), inside: "" }
+    fetch(p, "0.1.4", 11, 1000)?
+    p.choose("0.1.4", .App, update.KEYS, "0.1.0", 11)?
+    p.prove()?
+    let one: Place = Place { root: dir.clone(), inside: "0.1.4" }
+    fetch(one, "0.1.5", 12, 1000)?
+    one.choose("0.1.5", .Mail, update.KEYS, "0.1.4", 11)?
+    std.sys.Fs.write("$dir/mail.db", [11, 1])?
+    std.sys.Fs.write("$dir/mail.db.before", [11, 1])?
+    let _ = p.note_copy("$dir/mail.db")
+    for _ in 0..2u64 { let _ = next(p, me("0.1.0", .Mail), { s => first_byte(s) }) }
+    p
+}
+
+test "a store that was not changed keeps what was written since the copy" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // The new version made the copy, and was killed before it changed the store. The window went on with the version before.
+        let p: Place = tried_twice(dir)?
+        std.sys.Fs.write("$dir/mail.db", [11, 2])?
+        assert next(p, me("0.1.0", .Mail), { s => first_byte(s) }) == .Use { version: "0.1.4" }
+        assert std.sys.Fs.read("$dir/mail.db")? == [11u8, 2].to_vec() && !std.sys.Fs.exists("$dir/mail.db.before")? && p.state().restore.len() == 0
+    }
+}
+
+test "a store that nothing can read gets its copy back, and is kept beside it" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = tried_twice(dir)?
+        std.sys.Fs.write("$dir/mail.db", [0, 3])?
+        assert next(p, me("0.1.0", .Mail), { s => first_byte(s) }) == .Use { version: "0.1.4" }
+        assert std.sys.Fs.read("$dir/mail.db")? == [11u8, 1].to_vec() && std.sys.Fs.read(damaged_of("$dir/mail.db"))? == [0u8, 3].to_vec() && p.state().restore.len() == 0
+    }
+}
+
+test "nothing is decided about a store that cannot be looked at now" {
+    provide { std.sys.Host, own.Real } { provide { std.sys.Clock = Hasty(std.sync.Atomic.new<u64>(0)) } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = tried_twice(dir)?
+        std.sys.Fs.write("$dir/mail.db", [99])?
+        assert next(p, me("0.1.0", .Mail), { s => first_byte(s) }) == .Use { version: "0.1.4" }
+        assert std.sys.Fs.read("$dir/mail.db")? == [99u8].to_vec() && std.sys.Fs.exists("$dir/mail.db.before")? && p.state().restore == [Restore { format: 11, path: "$dir/mail.db" }]
+        std.sys.Fs.write("$dir/mail.db", [12])?
+        let _ = next(p, me("0.1.0", .Mail), { s => first_byte(s) })
+        assert std.sys.Fs.read("$dir/mail.db")? == [11u8, 1].to_vec() && p.state().restore.len() == 0
+    } }
+}
+
+test "a version that the owner ended twice is in nobody's way, and is not called bad" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = tried_twice(dir)?
+        p.change({ mut s =>
+            if s.trial is .Some(t) { s.trial = .Some(t.after(true)) }
+            true
+        })?
+        assert next(p, me("0.1.0", .Mail), { s => first_byte(s) }) == .Use { version: "0.1.4" }
+        assert p.state().bad.len() == 0 && p.state().note == "stopped 0.1.5"
+        Place { root: dir.clone(), inside: "0.1.4" }.choose("0.1.5", .Mail, update.KEYS, "0.1.4", 11)?
+    }
+    let t: Trial = Trial { lead: .Mail, starts: 1 }
+    assert t.after(false).starts == 0 && t.after(true) == Trial { lead: .Mail, starts: 1, stopped: 1 }
+    for n in [1u8, 2, 3, 15] { assert is_stopped(.Signal { number: n }) }
+    for n in [4u8, 6, 9, 11] { assert !is_stopped(.Signal { number: n }) }
+    assert !is_stopped(.Code { code: 2 }) && !is_stopped(.Unknown)
+    for lead in [Lead.App, .Mail] {
+        for code in [1u8, 3, 9, 101, 134] { assert has_failed(code, lead) }
+        for code in [0u8, NOT_NOW, AGAIN] { assert !has_failed(code, lead) }
+    }
+    // Only the command line can be asked for something it does not understand.
+    assert has_failed(2, .App) && !has_failed(2, .Mail)
+}
+
+test "a version that the system could not start twice is left, and is not called bad" {
+    provide { std.sys.Host, own.Real } { provide { std.sys.Clock = Hasty(std.sync.Atomic.new<u64>(0)) } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = Place { root: dir.clone(), inside: "" }
+        // It is what was signed, and it is no program that a system can start.
+        fetch(p, "0.1.4", 11, 1000)?
+        p.choose("0.1.4", .Mail, update.KEYS, "0.1.0", 11)?
+        for n in 1..3u64 {
+            assert next(p, me("0.1.0", .Mail), { s => first_byte(s) }) == .Try { version: "0.1.4" } && try_out(p, me("0.1.0", .Mail), "0.1.4") is .Unable
+            assert p.state().trial == .Some(Trial { lead: .Mail, starts: n, unable: n })
+        }
+        assert next(p, me("0.1.0", .Mail), { s => first_byte(s) }) == .Here
+        assert p.state() == State { note: "unable 0.1.4" }
+        p.choose("0.1.4", .Mail, update.KEYS, "0.1.0", 11)?
+    } }
+}
+
+/// What is right before a start is looked at from the file that is open.
+priv fn seen_at(p: Place, path: str, m: Me, version: str) -> Seen needs { own.Guard, std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    let out: Seen = p.is_program(fd, m, version)
+    std.sys.Fs.close(move fd)?
+    out
+}
+
+test "a program is only started when it is what was signed, and what cannot be read is not called damaged" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = Place { root: dir.clone(), inside: "" }
+        fetch(p, "0.1.4", 11, 1000)?
+        fetch(p, "0.1.5", 11, 1000)?
+        let (at, m): (str, Me) = ("$dir/versions/0.1.4", me("0.1.0", .Mail))
+        assert seen_at(p, "$at/mail", m, "0.1.4")? == .Good
+        // Another program of the same version, and the same program of another one.
+        assert seen_at(p, "$at/mail-app", m, "0.1.4")? == .Damaged && seen_at(p, "$dir/versions/0.1.5/mail", m, "0.1.4")? == .Damaged
+        let stranger: Me = Me { name: "other", ..me("0.1.0", .Mail) }
+        assert seen_at(p, "$at/mail", stranger, "0.1.4")? == .Damaged
+        let other: Me = Me { keys: ["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"], ..me("0.1.0", .Mail) }
+        assert seen_at(p, "$at/mail", other, "0.1.4")? == .Damaged
+        std.sys.Fs.write("$at/mail", std.bytes.of_str("program 0.1.x"))?
+        assert seen_at(p, "$at/mail", m, "0.1.4")? == .Damaged
+        std.sys.Fs.write("$at/mail", std.bytes.of_str("program 0.1.4"))?
+        std.sys.Fs.remove("$at/${update.MANIFEST}")?
+        // It is there and cannot be read. A folder is that for everybody; a file that nobody may read is not for root.
+        std.sys.Fs.create_dir_mode("$at/${update.MANIFEST}", 0o755)?
+        assert seen_at(p, "$at/mail", m, "0.1.4")? == .Unable
+        std.sys.Fs.remove_tree("$at/${update.MANIFEST}")?
+        assert seen_at(p, "$at/mail", m, "0.1.4")? == .Damaged
+        // All of it is right here, but others can change it.
+        let good: Seen = seen_at(p, "$dir/versions/0.1.5/mail", m, "0.1.5")?
+        std.sys.Fs.rename("$dir/versions/0.1.5", "$dir/was")?
+        std.sys.Fs.create_dir_mode("$dir/versions/0.1.5", 0o755)?
+        for name in ["mail", update.MANIFEST] { std.sys.Fs.rename("$dir/was/$name", "$dir/versions/0.1.5/$name")? }
+        assert good == .Good && seen_at(p, "$dir/versions/0.1.5/mail", m, "0.1.5")? == .Damaged
+    }
+}
+
+test "damage makes no version bad, and one whose store the version before cannot use stays chosen" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = Place { root: dir.clone(), inside: "" }
+        fetch(p, "0.1.4", 12, 1000)?
+        p.choose("0.1.4", .Mail, update.KEYS, "0.1.0", 11)?
+        p.prove()?
+        assert p.drop_damaged("0.1.4") && p.state() == State { note: "damaged 0.1.4" }
+        p.choose("0.1.4", .Mail, update.KEYS, "0.1.0", 11)?
+        std.sys.Fs.write("$dir/mail.db.before", [11])?
+        assert p.note_copy("$dir/mail.db")
+        p.prove()?
+        let was: State = p.state()
+        assert was.format == 0 && !p.drop_damaged("0.1.4") && p.state() == was
+    }
+}
+
+test "going back later is possible only when the store is still the same" {
+    provide { std.sys.Host, own.Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = Place { root: dir.clone(), inside: "" }
+        let none: Result<str, Trouble> = try p.back(11)
+        assert none is .Err(_)
+        fetch(p, "0.1.4", 11, 1000)?
+        p.choose("0.1.4", .Mail, update.KEYS, "0.1.0", 11)?
+        let soon: Result<str, Trouble> = try p.back(11)
+        assert soon is .Err(e) && e.why.contains("still being tried")
+        p.prove()?
+        let one: Place = Place { root: dir.clone(), inside: "0.1.4" }
+        fetch(one, "0.1.5", 12, 1000)?
+        let other: Result<(), Trouble> = try p.choose("0.1.5", .Mail, update.KEYS, "0.1.0", 11)
+        assert why_of(other) == "another version is used already"
+        one.choose("0.1.5", .Mail, update.KEYS, "0.1.4", 11)?
+        std.sys.Fs.write("$dir/mail.db.before", [1])?
+        assert one.note_copy("$dir/mail.db")
+        // Others go on with the one before.
+        assert next(p, me("0.1.0", .App), { s => first_byte(s) }) == .Use { version: "0.1.4" }
+        one.prove()?
+        assert !std.sys.Fs.exists("$dir/mail.db.before")? && next(p, me("0.1.0", .App), { s => first_byte(s) }) == .Use { version: "0.1.5" }
+        let r: Result<str, Trouble> = try one.back(12)
+        assert r is .Err(e) && e.why.contains("Mail would be lost") && !one.note_copy("$dir/mail.db")
+        // One that is installed by hand and is newer is used instead of all of them.
+        assert next(p, me("0.1.6", .App), { s => first_byte(s) }) == .Here
+        let two: Place = Place { root: dir.clone(), inside: "0.1.5" }
+        fetch(two, "0.1.7", 12, 1000)?
+        two.choose("0.1.7", .Mail, update.KEYS, "0.1.5", 12)?
+        assert [x.name.clone() for x in std.sys.Fs.list("$dir/versions")?] == ["0.1.5", "0.1.7", "lock", "state"]
+        two.prove()?
+        assert two.back(12)? == "0.1.5" && p.state().now == "0.1.5" && p.state().bad == ["0.1.7"] && p.state().note == ""
+    }
+}
+
+/// The three things that are cut off everywhere: putting a version in place, going back with a store that was changed, and
+/// proving.
+priv enum Deed { Choose, Return, Prove }
+
+priv const SIM: Place = Place { root: "/r", inside: "" }
+
+priv layer Cut(move deed: Deed): std.sim.CutSweepTarget needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/r")?
+        let r: Result<(), Trouble> = try {
+            fetch(SIM, "0.1.4", 11, 700)?
+            SIM.choose("0.1.4", .App, update.KEYS, "0.1.0", 11)?
+            SIM.prove()?
+            if !(deed is .Choose) {
+                let one: Place = Place { root: "/r", inside: "0.1.4" }
+                fetch(one, "0.1.5", 12, 700)?
+                one.choose("0.1.5", .App, update.KEYS, "0.1.4", 11)?
+            }
+        }
+        if r is .Err(_) { fail std.sys.io(.Other { code: 1 }, "setup") }
+        if deed is .Choose { return }
+        std.sys.Fs.write("/r/mail.db.before", [11])?
+        // The change is in the log. The file is as it is halfway through taking it in: it looks like the old one, and is not.
+        std.sys.Fs.write("/r/mail.db", [11, 7])?
+        std.sys.Fs.write("/r/mail.db-wal", [12])?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/r"))?
+        if !SIM.note_copy("/r/mail.db") { fail std.sys.io(.Other { code: 2 }, "setup") }
+    }
+    fn run() fails { std.sys.IoError } {
+        let r: Result<(), Trouble> = try {
+            match deed {
+                .Choose => {
+                    let one: Place = Place { root: "/r", inside: "0.1.4" }
+                    fetch(one, "0.1.5", 12, 700)?
+                    one.choose("0.1.5", .App, update.KEYS, "0.1.4", 11)?
+                }
+                .Return => { for _ in 0..4u64 { let _ = next(SIM, me("0.1.0", .App), { s => first_byte(s) }) } }
+                .Prove => SIM.prove()?,
+            }
+        }
+        if r is .Err(_) { fail std.sys.io(.Other { code: 3 }, "run") }
+    }
+    /// Whatever was cut off, the next start finds a version that is whole, and a store that belongs to it.
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s: State = SIM.state()
+        if s.now == "" || !SIM.is_whole(s.now, update.KEYS) { return false }
+        let first: Next = next(SIM, me("0.1.0", .App), { s => first_byte(s) })
+        let used: str = match first { .Here => return false, .Use { version } | .Try { version } => version.clone() }
+        if !SIM.is_whole(used, update.KEYS) || SIM.state().restore.len() > 0 { return false }
+        if deed is .Choose { return true }
+        let store: Vec<u8> = std.sys.Fs.read("/r/mail.db")?
+        // The new version can use both, and still has the copy as long as it is on trial. The old one can only use the old.
+        if used == "0.1.4" { store == [11u8].to_vec() && !std.sys.Fs.exists("/r/mail.db-wal")? } else { std.sys.Fs.read("/r/mail.db-wal")? == [12u8].to_vec() && (first is .Use || std.sys.Fs.exists("/r/mail.db.before")?) }
+    }
+}
+
+
+test "a power cut before or after any step of putting a version in place leaves one that works" {
+    provide { own.Real, std.sys.Clock.Live, std.sim.SimDisk() } { provide { std.sys.SimFs } { provide { std.sim.CutSweepTarget = Cut(.Choose) } {
+        let r: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
+        assert "${r.baseline()} ${r.passed()} ${r.first_bad()}" == "true true (0, false)"
+        assert r.edges() >= 26 && r.checks() == 16 * (1 + 2 * r.edges())
+    } } }
+}
+
+test "a power cut before or after any step of going back leaves a version with its own store" {
+    provide { own.Real, std.sys.Clock.Live, std.sim.SimDisk() } { provide { std.sys.SimFs } { provide { std.sim.CutSweepTarget = Cut(.Return) } {
+        let r: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
+        assert "${r.baseline()} ${r.passed()} ${r.first_bad()}" == "true true (0, false)"
+        assert r.edges() >= 12 && r.checks() == 16 * (1 + 2 * r.edges())
+    } } }
+}
+
+test "a power cut before or after any step of ending a trial never leaves a copy that cannot be put back" {
+    provide { own.Real, std.sys.Clock.Live, std.sim.SimDisk() } { provide { std.sys.SimFs } { provide { std.sim.CutSweepTarget = Cut(.Prove) } {
+        let r: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
+        assert "${r.baseline()} ${r.passed()} ${r.first_bad()}" == "true true (0, false)"
+        assert r.edges() >= 2 && r.checks() == 16 * (1 + 2 * r.edges())
+    } } }
+}
+
+test "a full disk stops the fetching, and nothing that was used is changed" {
+    provide { own.Real, std.sys.Clock.Live, std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        fetch(SIM, "0.1.4", 11, 700)?
+        SIM.choose("0.1.4", .App, update.KEYS, "0.1.0", 11)?
+        SIM.prove()?
+        let one: Place = Place { root: "/r", inside: "0.1.4" }
+        let full: u64 = 0
+        for more in 0..40u64 {
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 4_000 + more * 250 })
+            let r: Result<(), Trouble> = try {
+                fetch(one, "0.1.5", 11, 700)?
+                one.choose("0.1.5", .App, update.KEYS, "0.1.4", 11)?
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if r is .Ok(_) { break }
+            full += 1
+            assert one.state().now == "0.1.4" && one.is_whole("0.1.4", update.KEYS)
+        }
+        // There was room in the end, and what had been fetched was still good.
+        assert full > 3 && one.state().now == "0.1.5" && one.is_whole("0.1.5", update.KEYS)
+    } }
+}

@@ -1,0 +1,128 @@
+namespace net
+
+// What is there for everybody: new versions of this program. Nothing here can carry a name, a password or anything else
+// about who asks, and only these computers are asked. See docs/adr/0011-updates.md.
+
+/// Where releases are, and where GitHub sends those who ask for a file in one.
+priv const RELEASES: [str; 3] = ["https://github.com:443", "https://release-assets.githubusercontent.com:443", "https://objects.githubusercontent.com:443"]
+
+/// The same for everybody.
+priv const AGENT: str = "mail-update"
+
+/// How many times an answer can point to somewhere else.
+priv const MAX_HOPS: u64 = 3
+
+/// A part of a file, and how long the whole file is.
+pub struct Slice { pub bytes: Vec<u8>, pub total: u64 }
+
+/// Fetches files that are public. `http://` only works to this computer, for tests.
+pub linear struct Visitor {
+    priv home: Address
+    /// Where `home` led to, so that the way is not asked for again with each part.
+    priv at: Option<Address>
+    priv limits: Limits
+    priv terms: Terms
+    priv conn: Option<Conn>
+    priv bell: Option<i32>
+}
+
+/// For the file at `home`, which must be on GitHub.
+pub fn Visitor.new(home: Address, limits: Limits, bell: Option<i32>) -> Visitor needs { std.sys.TlsRoots } fails { Error } {
+    if !may_visit(home, home) { fail .Elsewhere { to: home.origin() } }
+    Visitor { home: home.clone(), at: .None, limits, terms: Terms { roots: trusted(home)? }, conn: .None, bell }
+}
+
+pub fn Visitor.close(move v: Visitor) needs { std.sys.Net, std.sys.Poll } {
+    let Visitor { conn, .. } = move v
+    if move conn is .Some(open) { open.close() }
+}
+
+/// Whether to follow an answer from `home` to `to`. What is on this computer never leads out of it, and nothing
+/// leads into it.
+priv fn may_visit(home: Address, to: Address) -> bool {
+    if home.lock() is .Never { return to.same_origin(home) }
+    let origin: str = to.origin()
+    for r in RELEASES { if r == origin { return true } }
+    false
+}
+
+/// All of a small file. Fails when it is longer than `limit`.
+pub fn Visitor.whole(mut v: Visitor, limit: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let a: Answer = v.visit("", limit)?
+    if a.status != 200 { fail wrong("it has no such file") }
+    a.body
+}
+
+/// At most `most` bytes of a file, from `from` on.
+pub fn Visitor.slice(mut v: Visitor, from: u64, most: u64) -> Slice needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let a: Answer = v.visit("Range: bytes=$from-${from + most - 1}\r\n", most)?
+    if a.status != 206 {
+        // The address that it led to stops working after a while.
+        v.at = .None
+        fail wrong(if a.status == 404 { "it has no such file" } else { "it does not give a part of the file" })
+    }
+    let total: Option<u64> = span(a.header("content-range") ?? "", from, a.body.len())
+    Slice { total: total ?? fail wrong("it gives another part of the file"), bytes: a.body }
+}
+
+/// The length of the whole file, from `bytes 0-99/1234`, when it is about what was asked for.
+priv fn span(header: str, from: u64, n: u64) -> Option<u64> {
+    if n == 0 { return .None }
+    let start: str = "bytes $from-${from + n - 1}/"
+    if !header.starts_with(start) { return .None }
+    let total: Option<u64> = try std.num.parse_u64(header[start.len()..])
+    if total is .Some(t) && t >= from + n { total } else { .None }
+}
+
+priv fn Visitor.visit(mut v: Visitor, extra: str, limit: u64) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline: u64 = std.sys.Clock.now() + v.limits.total_ms * 1_000_000
+    let at: Address = if v.at is .Some(a) { a.clone() } else { v.home.clone() }
+    for _ in 0..MAX_HOPS + 1 {
+        if !may_visit(v.home, at) { fail .Elsewhere { to: at.origin() } }
+        let got: Answer = v.ask(at, extra, limit, deadline)?
+        if !is_redirect(got.status) {
+            v.at = .Some(at)
+            return got
+        }
+        at = at.join(got.header("location") ?? fail wrong("it points to nowhere"))?
+        // Each name has its own connection.
+        if v.kept_open() is .Some(old) { old.close() }
+    }
+    fail .TooManyRedirects
+}
+
+/// All that is said. The port is left out when it is the usual one, as others do.
+priv fn visit_head(a: Address, extra: str) -> str {
+    let host: str = if a.secure && a.port == 443 { a.host.clone() } else { "${a.host}:${a.port}" }
+    "GET ${a.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: $AGENT\r\nAccept: */*\r\n$extra\r\n"
+}
+
+priv fn Visitor.ask(mut v: Visitor, a: Address, extra: str, limit: u64, deadline: u64) -> Answer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let head: str = visit_head(a, extra)
+    if v.kept_open() is .Some(old) {
+        let r: Result<Answer, Error> = try v.over(move old, head, limit, deadline)
+        // The server can have closed it meanwhile. To ask again changes nothing there.
+        if !(r is .Err(.Broken { .. })) { return r? }
+    }
+    let soon: u64 = std.num.min(deadline, std.sys.Clock.now() + v.limits.connect_ms * 1_000_000)
+    let fresh: Conn = Conn.open(a, v.terms, v.bell, soon)?
+    v.over(move fresh, head, limit, deadline)?
+}
+
+priv fn Visitor.kept_open(mut v: Visitor) -> Option<Conn> { std.mem.replace(mut v.conn, .None) }
+
+priv fn Visitor.over(mut v: Visitor, move conn: Conn, head: str, limit: u64, deadline: u64) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let r: Reader = Reader.new(limit)
+    let done: Result<bool, Error> = try {
+        conn.write(head, deadline)?
+        read_answer(mut conn, mut r, deadline)?
+    }
+    match done {
+        .Ok(true) => {
+            if std.mem.replace(mut v.conn, .Some(move conn)) is .Some(old) { old.close() }
+        }
+        _ => conn.close(),
+    }
+    if done is .Err(e) { fail e.clone() }
+    Answer { status: r.status, headers: r.headers, body: r.body.into_vec() }
+}

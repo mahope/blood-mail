@@ -1,0 +1,461 @@
+namespace daemon
+
+// Fetching a new version, putting it in place, and when. What a place does by itself is tested in `place`.
+
+/// Files that do not get smaller when they are packed, so that there are several parts to fetch.
+priv fn files() -> Vec<(str, Vec<u8>)> {
+    let noise: Vec<u8> = []
+    let n: u64 = 7
+    for _ in 0..600_000u64 {
+        n = (n * 1_103_515_245 + 12_345) % 2_147_483_648
+        noise.push((n >> 16 & 255).to_u8())
+    }
+    [("mail", std.bytes.of_str("a program")), ("mail-app", move noise)]
+}
+
+priv fn text_of(version: str, format: u64 = store.format()) -> str { fake.release_text(version, format, files()) }
+
+/// What is wrong with the page.
+@derive(Copy, Eq, Show)
+priv enum Fault { Nothing, Missing, Elsewhere, Drops, Lies, Wrong, Slow, Endless, Other }
+
+/// Gives the part of `all` that was asked for, until the one that begins at `at`: there it does something else.
+priv fn give(r: fake.Request, all: Vec<u8>, fault: Fault, at: u64) -> Vec<fake.Act> {
+    let range: str = r.header("range")
+    let from: u64 = std.num.parse_u64(range[6..range.find("-") ?? 6]) ?? 0
+    let to: u64 = std.num.min((std.num.parse_u64(range[(range.find("-") ?? 0) + 1..]) ?? 0) + 1, all.len())
+    let head: str = "HTTP/1.1 206 X\r\nContent-Range: bytes $from-${to - 1}/${all.len()}\r\nContent-Length: ${to - from}\r\n\r\n"
+    let bytes: Vec<u8> = all[from..to].to_vec()
+    if from == at {
+        match fault {
+            .Nothing => {}
+            .Missing => return fake.answer(404, "", ""),
+            .Elsewhere => return fake.answer(302, "Location: https://example.test/a\r\n", ""),
+            .Drops => return [fake.send(head), .Send { bytes: bytes[..1000].to_vec() }, .Drop],
+            .Lies => return fake.answer(206, "Content-Range: bytes $from-${to - 1}/${all.len() + 1}\r\n", "x".repeat(to - from)),
+            .Wrong => bytes[17] = bytes[17] ^ 1,
+            .Slow => return [fake.send(head), .Wait { ms: 1500 }, .Send { bytes }],
+            .Endless => return [fake.send(head.replace("Content-Length", "X-Length")), .Send { bytes }, .Send { bytes: all.clone() }],
+            .Other => return fake.answer(200, "", "x"),
+        }
+    }
+    [fake.send(head), .Send { bytes }]
+}
+
+priv fn keep_at(dir: str, url: str, usual: update.Mode = .Auto) -> Upkeep {
+    let k: Upkeep = upkeep_at(url)
+    k.usual = usual
+    k.place = .Some(place.Place { root: dir.clone(), inside: "" })
+    k
+}
+
+/// Runs `work` beside a page that has version 0.1.4. Gives where each part began that was asked for.
+priv fn beside_page(fault: Fault, at: u64, work: |str| -> ()) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(s) = move made else { return [] }
+    let url: str = s.url()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let asked: Vec<str> = []
+    scope {
+        let t: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork { be_page(s, stop, fault, at) }
+        work(url)
+        stop.store(true, .Release)
+        asked = std.tasks.Task.join_ok(move t)
+    }
+    asked
+}
+
+priv fn be_page(s: fake.Server, stop: std.sync.Atomic<bool>, fault: Fault, at: u64) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let (text, all): (str, Vec<u8>) = (text_of("0.1.4"), fake.packed(files()))
+    let asked: Vec<fake.Request> = s.run(stop, { r => if r.target == "/update.txt" { fake.answer(200, "", text) } else { give(r, all, fault, at) } })
+    [r.header("range")[6..r.header("range").find("-") ?? 6].clone() for r in asked if r.target == "/a.tar.gz"]
+}
+
+/// Asks and fetches once, with the store in a file.
+priv fn fetched(dir: str, fault: Fault, at: u64) -> (store.Updates, Vec<str>, str) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let out: Result<(store.Updates, str), store.Error> = .Ok((store.no_updates(), ""))
+    let limits: net.Limits = net.Limits { connect_ms: 3000, total_ms: if fault is .Slow { 200 } else { 3000 } }
+    let asked: Vec<str> = beside_page(fault, at, { url =>
+        out = try {
+            let s: store.Store = store.Store.open("$dir/mail.db")?
+            defer s.close()
+            let k: Upkeep = keep_at(dir, url)
+            look_for_news(mut s, k, limits)?
+            fetch_it(mut s, k, limits)?
+            (s.updates()?, s.audit(1)?[0].outcome.clone())
+        }
+    })
+    match out { .Ok((u, word)) => (u.clone(), asked, word.clone()), .Err(e) => fail e.clone() }
+}
+
+test "a new version is fetched in parts and stands there" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (u, asked, word): (store.Updates, Vec<str>, str) = fetched(dir, .Nothing, 0)?
+        assert word == "ready" && u.ready == "0.1.4" && u.since > 0 && u.problem == "" && u.failures == 0 && asked == ["0", "262144", "524288"]
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        assert p.is_whole("0.1.4", update.KEYS) && p.state().now == ""
+        // It is not fetched twice.
+        let (_, again, _): (store.Updates, Vec<str>, str) = fetched(dir, .Nothing, 0)?
+        assert again.len() == 0
+    }
+}
+
+test "the first time that the owner asks for a new version, it is not forgotten on the way" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Nothing is known, or something that is not newer, or something that was fetched and is not newer.
+        for (known, ready) in [("", ""), ("0.1.2", ""), ("0.1.2", "0.1.2")] {
+            let dir: str = new_folder()?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            let got: Result<(str, str, Renewed), store.Error> = .Ok(("", "", .Same))
+            let _ = beside_page(.Nothing, 0, { url =>
+                got = try {
+                    let s: store.Store = store.Store.open("$dir/mail.db")?
+                    let k: Upkeep = keep_at(dir, url, .Tell)
+                    let r: Result<store.Updates, store.Error> = try {
+                        let u: store.Updates = s.updates()?
+                        u.found = if known == "" { "" } else { text_of(known) }
+                        u.ready = ready.clone()
+                        s.set_updates(u)?
+                        let _ = try actions.run(mut s, actions.Caller.owner(), .InstallUpdate, 1000)
+                        look_for_news(mut s, k, net.Limits {})?
+                        fetch_it(mut s, k, net.Limits {})?
+                        s.updates()?
+                    }
+                    s.close()
+                    let v: store.Updates = r?
+                    (v.ready.clone(), v.wish.clone(), renew("$dir/mail.db", k, .Mail))
+                }
+            })
+            let (now, wish, did): (str, str, Renewed) = got?
+            assert "$known $ready: $now $wish" == "$known $ready: 0.1.4 now" && did == .Chosen { version: "0.1.4" }
+        }
+    }
+}
+
+test "whatever is wrong with the page, nothing of it is used, and the next time it goes on where it stopped" {
+    for (fault, from) in [
+        (Fault.Missing, "262144"), (.Elsewhere, "262144"), (.Drops, "262144"), (.Lies, "262144"), (.Slow, "262144"), (.Endless, "262144"), (.Other, "262144"),
+        // This is seen when all of it is there, and then none of it is kept.
+        (.Wrong, "0"),
+    ] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (u, _, word): (store.Updates, Vec<str>, str) = fetched(dir, fault, 262_144)?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        assert "$fault $word ${u.ready} ${u.failures} ${u.problem != ""} ${p.is_whole("0.1.4", update.KEYS)}" == "$fault failed  1 true false"
+        assert u.next > sync.wall_seconds() + 600
+        let (then, asked, how): (store.Updates, Vec<str>, str) = fetched(dir, .Nothing, 0)?
+        assert "$fault $how ${then.ready} ${then.failures} ${asked[0]}" == "$fault ready 0.1.4 0 $from"
+    } }
+}
+
+/// A store that has version 0.1.4 ready, or that far.
+priv fn ready_store(dir: str, wish: str, mode: str = "") -> str needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let _ = fetched(dir, .Nothing, 0)?
+    let path: str = "$dir/mail.db"
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    let u: store.Updates = s.updates()?
+    u.wish = wish.clone()
+    u.mode = mode.clone()
+    s.set_updates(u)?
+    path
+}
+
+/// Puts a message in line at an account that nobody can reach. Gives what takes it back.
+priv fn put_in_line(path: str, wait: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    let now: i64 = sync.wall_seconds()
+    let a: i64 = s.add_server("far", "me@example.com", store.Login { url: "http://127.0.0.1:1", user: "me" }, false)?
+    s.start_again(a, "s1")?
+    s.set_identities(a, true, [store.Identity { remote: "i1", name: "Me", address: "me@example.com" }])?
+    let d: store.Saved = s.new_draft(a, .New, .None, store.Edit { to: .Some("bo@example.test") }, "owner", "write-draft", now)?
+    s.send_draft(d.draft, d.version, store.Letter { key: "k@example.com", sender: "me@example.com", to: ["bo@example.test"], raw: [120u8] }, "owner", "send-draft", now, now + wait)?.undo
+}
+
+priv fn wish_for(path: str, wish: str) needs { std.sys.Fs } fails { store.Error } {
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    let u: store.Updates = s.updates()?
+    u.wish = wish.clone()
+    s.set_updates(u)?
+}
+
+priv fn known(path: str) -> store.Updates needs { std.sys.Fs } fails { store.Error } {
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    s.updates()?
+}
+
+test "a version that is ready is put in place when the store is closed, unless the owner decides that" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (wish, mode, expected) in [("", "", true), ("", "tell", false), ("", "off", false), ("now", "tell", true), ("now", "off", true)] {
+            let dir: str = new_folder()?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            let path: str = ready_store(dir, wish, mode)?
+            let k: Upkeep = keep_at(dir, "http://127.0.0.1:1")
+            let r: Renewed = renew(path, k, .Mail)
+            assert "$wish $mode ${r == .Chosen { version: "0.1.4" }}" == "$wish $mode $expected"
+            assert k.place is .Some(p) && (p.state().now == "0.1.4") == expected && known(path)?.wish == ""
+            // Somebody else has the store, and then it is theirs to do.
+            let open: store.Store = store.Store.open(path)?
+            defer open.close()
+            assert renew(path, k, .Mail) == .Same
+        }
+    }
+}
+
+test "no version changes while a message is leaving" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (wish, wait) in [("", 0i64), ("now", 0), ("now", 500), ("back", 0)] {
+            let dir: str = new_folder()?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            let path: str = ready_store(dir, wish)?
+            let _ = put_in_line(path, wait)?
+            let k: Upkeep = keep_at(dir, "http://127.0.0.1:1")
+            assert renew(path, k, .Mail) == .Not { why: "a message is being sent" }
+            assert k.place is .Some(p) && p.state().now == "" && known(path)?.wish == wish && known(path)?.ready == "0.1.4"
+        }
+    }
+}
+
+test "a version that did not work, or went away, is not chosen again and again" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let k: Upkeep = keep_at(dir, "http://127.0.0.1:1")
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        std.sys.Fs.write("${p.folder("0.1.4")}/mail", [1u8])?
+        assert renew(path, k, .Mail) is .Not(why) && why.contains("damaged")
+        let u: store.Updates = known(path)?
+        assert u.ready == "" && u.problem.contains("damaged") && u.next > sync.wall_seconds() && renew(path, k, .Mail) == .Same
+        // The next time it is fetched again.
+        let (then, asked, _): (store.Updates, Vec<str>, str) = fetched(dir, .Nothing, 0)?
+        assert then.ready == "0.1.4" && asked.len() == 3
+        assert renew(path, k, .Mail) == .Chosen { version: "0.1.4" }
+        p.prove()?
+        // The owner goes back, and is not brought forward again.
+        wish_for(path, "back")?
+        assert renew(path, keep_at(dir, "http://127.0.0.1:1"), .Mail) == .Chosen { version: "the one that was installed" }
+        let after: store.Updates = known(path)?
+        assert after.wish == "" && after.ready == "" && after.stuck.contains("did not work") && p.state().now == ""
+        let (_, none, _): (store.Updates, Vec<str>, str) = fetched(dir, .Nothing, 0)?
+        assert none.len() == 0 && renew(path, k, .Mail) == .Same
+    }
+}
+
+test "a store is only changed when there is room for a copy of it" {
+    assert lacking(1_000_000_000, true, .Some(1_200_000_000)) == "there is no room to copy the mail first. It needs 1268 MB"
+    for (size, copies, free) in [(1_000_000_000u64, true, Option.Some(1_300_000_000u64)), (1_000_000_000, false, .Some(100_000_000)), (1_000_000_000, true, .None)] { assert lacking(size, copies, free) == "" }
+    assert lacking(5, false, .Some(1000)) != ""
+}
+
+test "a daemon goes away only when nobody would notice" {
+    let q: Quiet = Quiet { asked: false, windows: 0, sending: false, working: false, unused: UNUSED }
+    let asked: Quiet = Quiet { asked: true, windows: 0, sending: false, working: true, unused: 0 }
+    assert q.is_enough() && asked.is_enough()
+    for x in [
+        Quiet { asked: false, windows: 1, sending: false, working: false, unused: UNUSED }, Quiet { asked: false, windows: 0, sending: true, working: false, unused: UNUSED },
+        Quiet { asked: false, windows: 0, sending: false, working: true, unused: UNUSED }, Quiet { asked: false, windows: 0, sending: false, working: false, unused: UNUSED - 1 },
+        Quiet { asked: true, windows: 1, sending: false, working: false, unused: UNUSED }, Quiet { asked: true, windows: 0, sending: true, working: false, unused: UNUSED },
+    ] { assert !x.is_enough() }
+}
+
+priv fn with_line(one: Option<Option<Line>>, two: Option<Option<Line>>, work: (mut Client, Line) -> Result<bool, actions.Refusal>) -> Result<bool, actions.Refusal> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let (.Some(.Some(a)), .Some(.Some(b))) = (one, two) else { fail actions.Refusal.Failed { why: "no lines" } }
+        let found: Option<Client> = greet(a)?
+        let .Some(mine) = move found else { fail actions.Refusal.Failed { why: "nobody answers" } }
+        let x: Result<bool, actions.Refusal> = work(mut mine, b)
+        mine.close()
+        x?
+    }
+}
+
+/// Runs a daemon, with one connection for `work` and one for an agent. Gives whether it left to come back as another version.
+priv fn stand(config: Config, stops: bool, work: (mut Client, Line) -> Result<bool, actions.Refusal>) -> (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let .Some((stop_far, stop)) = wire(.Socket) else { return (.Ok(false), .Ok(false)) }
+    let c: Config = config.clone()
+    c.stop = .Some(stop)
+    let made: Result<Daemon, actions.Refusal> = try Daemon.open(c)
+    let left: Result<bool, actions.Refusal> = .Ok(false)
+    let ok: Result<bool, actions.Refusal> = .Ok(false)
+    match move made {
+        .Err(e) => { left = .Err(e) }
+        .Ok(d) => {
+            let (one, two): (Option<Option<Line>>, Option<Option<Line>>) = (try dial(c.store), try dial(c.store))
+            scope {
+                let t: std.tasks.Task<Result<bool, actions.Refusal>, std.tasks.NoError> = fork {
+                    let r: Result<bool, actions.Refusal> = with_line(one, two, work)
+                    if stops || r != .Ok(true) { poke(stop_far) }
+                    r
+                }
+                left = try d.run()
+                ok = std.tasks.Task.join_ok(move t)
+            }
+        }
+    }
+    cut(stop_far)
+    cut(stop)
+    (left, ok)
+}
+
+priv fn config_in(dir: str) -> Config { Config { store: "$dir/mail.db", vault: vault.Vault.at("$dir/passwords", "$dir/config/key"), pace: PACE, limits: LIMITS, version: "0.1.3" } }
+
+priv fn install(mut mine: Client, b: Line) -> Result<bool, actions.Refusal> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sys.Net.close_quiet(std.os.from_raw(b.fd))
+    try {
+        let same: bool = mine.differs("0.1.3") == "" && mine.differs("0.1.4").contains("0.1.3")
+        mine.run(.InstallUpdate)? is .Renewal { about } && about.wish == "now" && same
+    }
+}
+
+test "a daemon fetches a version when the owner asks for it, and ends to come back as that" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = (.Ok(false), .Ok(false))
+        let asked: Vec<str> = []
+        let s: fake.Server = fake.Server.open()?
+        let c: Config = config_in(dir)
+        // The owner has not chosen anything, and only wants this one.
+        c.upkeep = .Some(keep_at(dir, s.url(), .Tell))
+        c.renews = true
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        scope {
+            let t: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork { be_page(s, stop, .Nothing, 0) }
+            let (l, o): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, false, install)
+            left = l
+            ok = o
+            stop.store(true, .Release)
+            asked = std.tasks.Task.join_ok(move t)
+        }
+        assert ok == .Ok(true) && left == .Ok(true) && asked.len() == 3
+        let u: store.Updates = known("$dir/mail.db")?
+        assert u.ready == "0.1.4" && u.wish == "now"
+        // A copy that nobody has noted holds all of the mail, and is not left there.
+        std.sys.Fs.write("$dir/mail.db.before", [1])?
+        assert renew("$dir/mail.db", keep_at(dir, "http://127.0.0.1:1", .Tell), .Mail) == .Chosen { version: "0.1.4" } && !std.sys.Fs.exists("$dir/mail.db.before")?
+    }
+}
+
+/// A connection that costs money.
+priv layer Dear: own.Guard needs { own.Guard } {
+    fn no_dumps() -> i32 { own.Guard.no_dumps() }
+    fn has_no_dumps() -> i32 { own.Guard.has_no_dumps() }
+    fn make(path: [u8], folder: i32) -> i32 { own.Guard.make(path, folder) }
+    fn close(path: [u8], folder: i32) -> i32 { own.Guard.close(path, folder) }
+    fn check(path: [u8], folder: i32) -> i32 { own.Guard.check(path, folder) }
+    fn check_handle(handle: u64) -> i32 { own.Guard.check_handle(handle) }
+    fn room(path: [u8]) -> i64 { own.Guard.room(path) }
+    fn hold(path: [u8]) -> i64 { own.Guard.hold(path) }
+    fn let_go(handle: i64) { own.Guard.let_go(handle) }
+    fn ignore_breaks() { own.Guard.ignore_breaks() }
+    fn costs() -> i32 { 1 }
+}
+
+priv fn wait_and_ask(mut mine: Client, b: Line) -> Result<bool, actions.Refusal> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sys.Net.close_quiet(std.os.from_raw(b.fd))
+    try {
+        let _ = mine.run(.CheckUpdate)?
+        let first: actions.Renewal = news(mut mine)?
+        // Long enough to fetch all of it from this computer.
+        pass_time(500)
+        let waits: bool = first.version == "0.1.4" && mine.run(.UpdateStatus)? is .Renewal { about } && !about.ready && !about.busy
+        let _ = mine.run(.InstallUpdate)?
+        waits
+    }
+}
+
+test "a new version is not fetched over a connection that costs money, unless the owner asks for it" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let out: (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = (.Ok(false), .Ok(false))
+        let asked: Vec<str> = []
+        let s: fake.Server = fake.Server.open()?
+        let c: Config = config_in(dir)
+        c.upkeep = .Some(keep_at(dir, s.url()))
+        c.renews = true
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        scope {
+            let t: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork { be_page(s, stop, .Nothing, 0) }
+            out = provide { own.Guard = Dear } { stand(c, false, wait_and_ask) }
+            stop.store(true, .Release)
+            asked = std.tasks.Task.join_ok(move t)
+        }
+        assert out == (.Ok(true), .Ok(true)) && asked.len() == 3 && known("$dir/mail.db")?.ready == "0.1.4"
+    }
+}
+
+test "a daemon with a message in line does not go away until it can" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "now")?
+        let undo: i64 = put_in_line(path, 500)?
+        let c: Config = config_in(dir)
+        c.upkeep = .Some(keep_at(dir, "http://127.0.0.1:1"))
+        c.renews = true
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, false, { mut mine, b =>
+            std.sys.Net.close_quiet(std.os.from_raw(b.fd))
+            try {
+                // It looks each second.
+                pass_time(1300)
+                let there: bool = mine.run(.UpdateStatus)? is .Renewal { about } && about.wish == "now" && about.ready
+                let _ = mine.run(.Undo { change: .Some(undo), partly: false })?
+                there
+            }
+        })
+        assert ok == .Ok(true) && left == .Ok(true)
+    }
+}
+
+test "a version on trial connects to no server and does nothing for an agent, until it has proved itself" {
+    // By the window that has drawn, or by what the owner changes.
+    for by_window in [true, false] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let token: str = token_of([5u8; 32])
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let _ = s.add_agent("helper", std.crypto.sha256(token), sync.wall_seconds())?
+        }
+        let _ = put_in_line(path, 0)?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format())?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, b =>
+            try {
+                let found: Option<Client> = greet(b, .Some(token.clone()))?
+                let .Some(agent) = move found else { fail actions.Refusal.Failed { why: "no agent" } }
+                defer agent.close()
+                // The program that an agent speaks through can say that it is another version.
+                if !agent.differs("0.1.4").contains("the daemon is version 0.1.3") { fail actions.Refusal.Failed { why: "it does not say its version" } }
+                let refused: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                let still: bool = mine.run(.ListAccounts)? is .Accounts { .. } && p.state().trial is .Some(_)
+                pass_time(50)
+                let calm: actions.Health = health(mut mine, 1)?
+                if by_window { poke(proves) } else { let _ = mine.run(.AddAccount { name: "local", address: "a@example.test", url: "", user: "", read_only: false })? }
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while p.state().trial is .Some(_) && std.sys.Clock.now() < end { pass_time(5) }
+                let allowed: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                // Now it tries to reach the server, which is not there.
+                let tried: bool = until(mut mine, 1, { h => h.problem != "" })?
+                refused is .Err(.Failed(why)) && why.contains("is starting") && still && calm.problem == "" && !(allowed is .Err(.Failed(_))) && tried
+            }
+        })
+        cut(proves)
+        cut(proved)
+        assert "$by_window $ok $left" == "$by_window ${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
+        assert p.state().now == "0.1.4" && p.state().trial is .None
+    } }
+}

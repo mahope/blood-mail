@@ -26,7 +26,18 @@ fn keep_look(path: str, chosen: Option<bool>) needs { std.sys.Fs } {
 }
 
 /// `app [STORE]`
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix } {
+    // First of all it finds out which version is used. See docs/adr/0011-updates.md.
+    let me: place.Me = place.Me { name: "${program.NAME}-app", lead: .App, version: program.VERSION, keys: [k.clone() for k in update.KEYS], args: [a.clone() for a in std.os.args()] }
+    let own_place: Option<place.Place> = .None
+    let trial: bool = false
+    match provide { own.Real } { place.begin(me, { p => daemon.look_at(p) }) } {
+        .Done { code } => return code,
+        .Go { place: here, trial: t } => {
+            own_place = here
+            trial = t
+        }
+    }
     // Before there is a password in the memory.
     if !(provide { own.Real } { own.no_dumps() }) {
         std.sys.Stdio.eprintln("${program.NAME}: cannot keep passwords out of core dumps")
@@ -43,37 +54,94 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env
     match path {
         .Err(why) => {
             s.broken = "It is not clear where the mail is: $why."
-            provide { look.Sys, ui.WindowHost, ui.desktop.Host.Live } { window(mut s, looks, .None, { mut s => idle(mut s) }) }
+            provide { look.Sys, ui.WindowHost, ui.desktop.Host.Live } { let _ = window(mut s, looks, .None, false, { mut s => idle(mut s) }, { _ => true }) }
         }
         .Ok(p) => {
             // The same key as the command line uses.
             let key: str = if std.sys.config_dir() is .Some(dir) { "$dir/${program.NAME}/key" } else { "" }
-            let config: daemon.Config = daemon.Config { store: p.clone(), vault: vault.Vault.at("$p.passwords", key), pace: sync.Pace {}, limits: net.Limits {}, transport: daemon.Transport.here() }
-            let (.Some(inward), .Some(outward)) = (daemon.Bell.new(), daemon.Bell.new()) else {
+            if trial && (provide { own.Real } { is_served(p) }) { return place.NOT_NOW }
+            let kept: str = "$p.view"
+            if small_text(kept) is .Some(text) && View.read(text) is .Some(v) { s.start_at(v) }
+            s.heard = small_text("$looks.heard") ?? ""
+            // A program built with keys for tests has no upkeep.
+            let upkeep: Option<daemon.Upkeep> = if daemon.upkeep(program.VERSION, update.KEYS, .Auto, std.sys.Env.var("MAIL_UPDATE_FROM") ?? "") is .Ok(u) { .Some(daemon.Upkeep { place: own_place.clone(), ..u }) } else { .None }
+            let config: daemon.Config = daemon.Config { version: program.VERSION, upkeep: upkeep.clone(), store: p.clone(), vault: vault.Vault.at("$p.passwords", key), pace: sync.Pace {}, limits: net.Limits {}, transport: daemon.Transport.here() }
+            let (.Some(inward), .Some(outward), .Some(proved)) = (daemon.Bell.new(), daemon.Bell.new(), daemon.Bell.new()) else {
                 std.sys.Stdio.eprintln("${program.NAME}: cannot make a pair of sockets")
                 return 1
             }
-            provide { look.Sys, ui.WindowHost, ui.desktop.Host.Live, own.Real, std.tasks.Tasks = std.tasks.PoolTasks } { beside(mut s, looks, config, inward, outward) }
+            if trial && own_place is .Some(at) { config.trial = .Some(daemon.Trial { place: at.clone(), proved: proved.fd() }) }
+            let rang: bool = false
+            let view: Option<View> = provide { look.Sys, ui.WindowHost, ui.desktop.Host.Live, own.Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+                beside(mut s, looks, config, inward, outward, { mut s =>
+                    if trial && !rang {
+                        // The daemon begins to work when the mail has been seen.
+                        rang = true
+                        proved.ring()
+                    }
+                    let .Some(at) = own_place else { return true }
+                    let now: place.State = at.state()
+                    if trial && now.trial is .Some(_) { return false }
+                    std.sys.Fs.remove(kept) ?? ()
+                    let r: Option<update.Release> = if at.inside.len() > 0 { at.release(at.inside, update.KEYS) } else { .None }
+                    s.has_changed(if now.note.len() > 0 { at.told() } else { "" }, if r is .Some(x) { x.news.clone() } else { [] })
+                    true
+                })
+            }
             inward.close()
             outward.close()
+            proved.close()
+            provide { own.Real } {
+                if trial && own_place is .Some(at) && at.state().trial is .Some(_) {
+                    // It has not shown the mail. When the owner closed it before that, it has not failed.
+                    return if s.broken.len() == 0 { 0 } else if daemon.is_with_another(s.broken) { place.NOT_NOW } else { 1 }
+                }
+                let .Some(k) = upkeep else { return 0 }
+                let r: daemon.Renewed = daemon.renew(p, k, .App)
+                if r is .Not(why) { std.sys.Stdio.eprintln("${program.NAME}: a new version was not put in place: $why") }
+                if view is .Some(v) && own_place is .Some(at) {
+                    std.sys.Fs.write(kept, std.bytes.of_str(v.text())) ?? ()
+                    return place.again(at, me, { x => daemon.look_at(x) })
+                }
+            }
         }
     }
     0
 }
 
-/// The window, and the task that talks to the daemon.
-priv fn beside(mut s: State, looks: str, config: daemon.Config, inward: daemon.Bell, outward: daemon.Bell) needs { own.Guard, look.Sys, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
+/// Whether a daemon that is not ours has the store.
+priv fn is_served(path: str) -> bool needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
+    let r: Result<Option<daemon.Client>, actions.Refusal> = try daemon.Client.connect(path)
+    match move r {
+        .Ok(.Some(c)) => {
+            c.close()
+            true
+        }
+        .Ok(.None) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn small_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Option<str> = try std.sys.Fs.read_text(path)
+    if r is .Some(t) && t.len() < 1000 { r } else { .None }
+}
+
+/// The window, and the task that talks to the daemon. Gives where the window was, when it is to come back as another version.
+priv fn beside(mut s: State, looks: str, config: daemon.Config, inward: daemon.Bell, outward: daemon.Bell, drew: |mut State| -> bool) -> Option<View> needs { own.Guard, look.Sys, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, ui.desktop.Host } {
     let post: std.sync.Mutex<Post> = Post.new()
     let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let view: Option<View> = .None
     scope {
         let t: std.tasks.Task<(), std.tasks.NoError> = fork { clerk(config, leave, post, inward, outward) }
-        window(mut s, looks, .Some(outward), { mut s => exchange(mut s, post, inward, outward) })
+        if window(mut s, looks, .Some(outward), config.trial is .Some(_), { mut s => exchange(mut s, post, inward, outward) }, drew) { view = .Some(s.view()) }
         finish(mut s, post, inward, outward)
         leave.store(true, .Release)
         inward.ring()
         std.tasks.Task.join_ok(move t)
     }
     let _ = std.sync.Mutex.into_inner(move post)
+    view
 }
 
 /// How long the last changes can take when the window is closed.

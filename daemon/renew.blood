@@ -1,0 +1,107 @@
+namespace daemon
+
+// The one place where another version is chosen, for the window, for a daemon on its own and for the command line. It
+// happens when nobody has the store open any more, so nothing is being written or sent.
+
+/// What came of it.
+@derive(Eq, Show)
+pub enum Renewed {
+    /// There is nothing to do.
+    Same
+    /// This version is used from the next start.
+    Chosen { version: str }
+    Not { why: str }
+}
+
+/// What a store is found to be, for [[place.begin]].
+pub fn look_at(path: str) -> place.Found needs { std.sys.Fs } {
+    match store.look_at(path) { .Format { number } => .Format { number }, .Damaged => .Damaged, .Unknown => .Unknown }
+}
+
+/// Puts the new version in place that is here, or goes back to the one before when the owner asked for that. `lead` is
+/// who tries it.
+pub fn renew(path: str, k: Upkeep, lead: place.Lead) -> Renewed needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(p) = k.place else { return .Same }
+    if !(std.sys.Fs.exists(path) ?? false) { return .Same }
+    let opened: Option<store.Store> = try store.Store.open(path)
+    // Whoever has it does this when it is done with it.
+    let .Some(s) = move opened else { return .Same }
+    let r: Result<Renewed, store.Error> = try change(mut s, path, k, p, lead)
+    s.close()
+    match r { .Ok(x) => x.clone(), .Err(e) => .Not { why: e.text() } }
+}
+
+/// What was asked for is asked for no more afterwards, however it went. So nothing goes wrong again and again.
+priv fn change(mut s: store.Store, path: str, k: Upkeep, p: place.Place, lead: place.Lead) -> Renewed needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let u: store.Updates = s.updates()?
+    let back: bool = u.wish == "back"
+    if !back && (u.ready == "" || (k.mode_of(u) != .Auto && u.wish != "now")) { return .Same }
+    // A message that is on its way is seen to its end by the version that began with it.
+    if s.has_post()? { return .Not { why: "a message is being sent" } }
+    u.wish = ""
+    let now: i64 = sync.wall_seconds()
+    let r: Result<str, place.Trouble> = if back { try p.back(k.format) } else { try chosen(p, path, k, u, lead) }
+    match r {
+        .Ok(_) => still_new(mut u, k, k.standing()),
+        .Err(e) => {
+            u.problem = e.why.clone()
+            // It is looked at again after the next question, and then it does not have to be fetched again.
+            u.ready = ""
+            u.failures += 1
+            u.next = update.next_time(now, u.failures.to_u64(), random_number())
+        }
+    }
+    s.set_updates(u)?
+    let _ = s.log("program", if back { "undo-update" } else { "install-update" }, 0, if r is .Ok(_) { "ok" } else { "failed" }, now)?
+    match r {
+        .Ok(version) => .Chosen { version: if version == "" { "the one that was installed" } else { version.clone() } },
+        .Err(e) => .Not { why: e.why.clone() },
+    }
+}
+
+priv fn chosen(p: place.Place, path: str, k: Upkeep, u: store.Updates, lead: place.Lead) -> str needs { own.Guard, std.sys.Clock, std.sys.Fs } fails { place.Trouble } {
+    let r: Option<update.Release> = try update.Release.read(u.found, k.keys)
+    let lacks: str = if r is .Some(x) && x.version.text() == u.ready { k.stops(x, k.standing()) } else { "it is not signed" }
+    if lacks.len() == 0 && r is .Some(x) { lacks = no_room(path, x.store != k.format) }
+    if lacks.len() > 0 { fail place.Trouble { why: lacks } }
+    p.choose(u.ready, lead, k.keys, k.here.text(), k.format)?
+    // Nothing is on trial before this, so a copy that is there is from a version that was killed before it had noted it. The store is
+    // locked here, so the new one has not made its own yet.
+    for end in ["", ".new"] { std.sys.Fs.remove("${place.copy_of(path)}$end") ?? () }
+    u.ready.clone()
+}
+
+priv const SPARE: u64 = 67_108_864
+
+/// The new version copies the store before it changes it, and a changed store can be larger.
+priv fn no_room(path: str, copies: bool) -> str needs { own.Guard, std.sys.Fs } {
+    let has: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let size: u64 = if has is .Some(st) { st.len } else { 0 }
+    lacking(size, copies, own.room(path))
+}
+
+fn lacking(size: u64, copies: bool, free: Option<u64>) -> str {
+    let needs: u64 = if copies { size + size / 5 + SPARE } else { SPARE }
+    // A system that does not say is asked when the copy is made, and then nothing has been changed.
+    if free is .Some(n) && n < needs { "there is no room to copy the mail first. It needs ${needs / 1_000_000 + 1} MB" } else { "" }
+}
+
+/// What is going on, when a daemon thinks about ending to come back as a new version.
+@derive(Copy, Eq, Show)
+struct Quiet {
+    /// The owner has asked for it.
+    asked: bool
+    /// Windows that are connected.
+    windows: u64
+    /// Something is being sent, or waits to be.
+    sending: bool
+    /// An account is in the middle of something.
+    working: bool
+    /// Seconds since somebody asked for something.
+    unused: i64
+}
+
+/// How long nobody may have used a program before it changes to a new version by itself.
+pub const UNUSED: i64 = 900
+
+fn Quiet.is_enough(q: Quiet) -> bool { q.windows == 0 && !q.sending && (q.asked || !q.working && q.unused >= UNUSED) }
