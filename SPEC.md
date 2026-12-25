@@ -107,12 +107,12 @@ default for a trusted agent on an ordinary account is **manage**: every row abov
 Names, tokens, access for each account, sending, limits, the MCP server and undoing as a group are there
 ([ADR 8](docs/adr/0008-agents.md)). An agent can read signatures and never change them, because they go out with every message
 ([ADR 14](docs/adr/0014-signatures.md)). What is not there yet: adding agents and changing their access in the window, filters,
-and everything under *Built-in help*. A new agent has access to nothing until the owner gives it some, also *manage*.
+and everything under *Help with mail*. A new agent has access to nothing until the owner gives it some, also *manage*.
 
 - **Identity.** An agent has a name and a token; only the token's hash is stored. The connection decides who is
   calling, never the request.
 - **Per account.** Access is set for each agent and account. Accounts marked as private
-  have no AI access at all, for agents and built-in features alike.
+  are closed to every agent.
 - **Sending is set for each account.** On accounts the owner opens for it, an agent that is allowed to sends on its own, to
   anyone, within limits that only the owner changes. On all other accounts the owner sends with one click, after seeing recipients, full text, links and
   attachments as they will be sent. That approval is tied to a hash of the exact message and can only be given in
@@ -123,9 +123,9 @@ and everything under *Built-in help*. A new agent has access to nothing until th
   from a secret the owner points to.
 - **Audit.** Each action is logged before it runs: who, what, which account, outcome. The log never holds
   addresses, subjects or text. Everything an agent did can be listed and undone as a group.
-- **Built-in help**: ask your mail, summaries with links to the source message, drafts in your own style,
-  filters written in plain language, and a list of who is waiting for you. The model is configurable and can be
-  local. The app says which provider text is sent to before it is switched on.
+- **Help with mail**: ask your mail, summaries with links to the source message, drafts in your own style, and filters written in
+  plain language. The program has no language model of its own and sends no text to one. An agent that the owner chose does it, and
+  sees only what its access lets it. Who is waiting for you is found by ordinary code.
 
 ### Prompt injection
 
@@ -200,12 +200,19 @@ A server that cannot speak TLS 1.3 is refused with an explanation.
 
 ## Design
 
-Minimal, precise and fast. The reference is direction 5, *Line*, in `spikes/inbox`.
+Minimal, precise and fast. The window is one surface: [docs/window.md](docs/window.md) has every size, colour, width and movement,
+[ADR 17](docs/adr/0017-one-surface.md) says why, and [spikes/window](spikes/window) shows it. It is decided and not built yet; the window that is released
+follows direction 5, *Line*, in `spikes/inbox`.
 
-- **One line per message** across the window: account mark, sender, subject, start of the text, time. Opening a
-  message folds the list aside and lets the message in.
-- **All inboxes first**, then one inbox per account. Each account has one colour, used only for its mark.
-- **Groups**: Needs a reply, People, Updates, From your agent, Seen. Moving a message teaches it.
+- **One line at the top** names what is open, each above its column: the list, the thread, the answer. Places are a sheet that opens on a click or `Ctrl+K`,
+  and not a column that is always there.
+- **One line per message**: sender, subject, start of the text, account, time. Opening a message moves the list aside and lets the message in.
+- **All inboxes first**, then one inbox per account. The account is a name and not a colour.
+- **Waiting for you is first**, with the words that ask, and then the rest in order of time. One key moves a thread in or out. It is shown only when the rule is right
+  often enough on real mail.
+- **An answer stands beside the message**, and what is asked for is marked while it is answered. What is typed goes to the answer.
+- **Who it is from, and which signature**, are chosen in the message, and the signature follows the address.
+- **Undo stands beside what it undoes**, and Stop holds back everything an agent has written, also what is on its way.
 - **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads.
 - **Marks** are for doing one thing to many: `X`, `Shift` with a move or a click, `Ctrl` with a click, `Ctrl+A`. A mark belongs
   to the thread and not to its place, so the list can change under it. A box with a cross says so, and not only a colour.
@@ -280,7 +287,8 @@ Each phase ends with something the owner can use.
    *Done when:* every action passes the access test, and the injection set causes nothing to leave the machine from
    an account that is closed for sending.
 5. **Gmail and Microsoft 365**, one account at a time. The code for Gmail is there, and tested against a scripted server only.
-6. **Built-in AI.** Groups that learn, ask your mail, summaries, drafts in your style, plain-language filters.
+6. **Work for agents.** Summaries, search by meaning, translation and drafts in your style. The program has no language model of its
+   own: an agent that the owner has let in does it, with the access it has.
 7. **macOS**.
 8. **Android**, and a server that keeps the accounts the same on all devices. Research and a specification of their own
    come first. They have to settle three things: how much of Blood runs on Android, what the server may know (it must not
@@ -293,6 +301,13 @@ Our own review of TLS had to be finished before phase 3, and is. Each new versio
 Twenty things to build, chosen on 2026-12-24, in eight parts that each can be used alone. A line goes away from here when
 it is built, and is then described where it belongs.
 
+Three things come before them, because they are used every day:
+
+- **The window as one surface**, as [docs/window.md](docs/window.md) says. Then "Waiting for you", which is shown when it is right often enough.
+- **Delete** moves a message to the trash on the server, over JMAP and IMAP, and can be undone. Nothing here removes mail for good.
+- **A smaller store.** The same message in several accounts is kept once, a file is kept once and not as base64, and text is packed.
+  Everything still works without a connection, and a message comes out byte for byte as it came in.
+
 | Part | What |
 |---|---|
 | Files | 1. Drop files on the window. The rest of what files need is there ([decision](docs/adr/0015-files.md)), and this waits for `ui`. |
@@ -302,7 +317,7 @@ it is built, and is then described where it belongs.
 | Senders | 7. Leave a newsletter with one key, and see which ones are never read. |
 | | 8. Somebody new waits in a place of their own until you accept or block them. Off by default. |
 | | 9. A warning when a sender is not who the name says. |
-| Order | 10. Groups in the inbox that can say why a message is there, and learn when it is moved. |
+| Order | 10. A message can say why it is where it is, and the inbox learns when it is moved. |
 | | 11. Filters, always with a dry run first, and undone as one change. |
 | | 12. Saved searches beside the folders. |
 | Original | 13. The HTML version as it was made, with pictures from the internet only when asked for. |
@@ -313,6 +328,57 @@ it is built, and is then described where it belongs.
 | | 18. Notifications for each account, with quiet hours. |
 | Text | 19. A folder of Markdown files that keeps itself up to date, and a backup of the mail itself. |
 | | 20. Snippets with fields. A field without a value stops the sending. |
+
+### After that
+
+Twenty more, chosen on 2026-12-25 from what five invented people missed when they used the window for a day's work. They wait for the
+parts above that they build on.
+
+| Part | What |
+|---|---|
+| Copy | 21. Copy only what is new in a thread since it was last copied. |
+| | 22. An introduction of your own before the Markdown, and names, addresses and numbers replaced by roles. The size is shown first. |
+| Approve | 23. Correct what an agent asks to send, and send it. The agent gets the difference. |
+| | 24. Say no with a reason, so that the agent can try again. |
+| | 25. A trial for a new agent: what it would change is one pile of proposals, until you trust it. |
+| | 26. Access that ends by itself, after a time or when a task is done. |
+| Write | 27. Spelling, with the dictionary that the system has. Nothing leaves the computer. |
+| | 28. Attach a file from a message that is here, and be told when the recipient has it already or there is a newer one. |
+| | 29. Earlier versions of a draft, seen and brought back. |
+| | 30. The same message to several people, one each, looked over together and taken back together. |
+| Find | 31. Where a message is now, when it was moved, and by whom. |
+| | 32. What you did today, in plain words, each with its own undo. |
+| | 33. Find in the open thread. |
+| | 34. A note of your own on a thread, which the search finds. |
+| Comfort | 35. Larger and smaller text in the whole window, and it is remembered. |
+| | 36. Print a thread, or keep it as a PDF, with file names and dates. |
+| | 37. A mailbox to practise in, with invented mail, where nothing can be sent or lost. |
+| Trust | 38. What you have promised: "I will send it tomorrow" becomes a line with a date, and goes away when it is done. |
+| | 39. Send a doubtful message to somebody you trust, as text without links and files. |
+| | 40. A message that was not delivered is said at the message itself, with the reason in plain words and a way to try again. |
+
+### Fifteen more
+
+Chosen by the owner on 2026-12-25, to come after the forty above. **The program has no language model of its own.** What needs one is done by an
+agent that the owner has let in, with the access it has, and it can be stopped at any time. Without such an agent these things are not shown.
+
+| Part | What |
+|---|---|
+| Day | 41. The morning on one page: who waits for you, dates in your mail that come near, and what agents did in the night. |
+| | 42. Receipts and invoices from all accounts in one list, with amount, date and sender, to be saved for the bookkeeping. |
+| | 43. Dates, amounts, addresses, telephone numbers and links of a long thread at its top, each leading back to its place. |
+| Helpers | 44. Send a thread to an agent, with what it shall do. The answer comes back beside the thread. |
+| | 45. Rules for agents in your own words. The program shows how it understands a rule, and ordinary code holds every agent to it. |
+| | 46. Search for what something is about, when the words are not known. |
+| | 47. Read a message in your own language and answer in it, with both versions seen before it is sent. |
+| Speak | 48. Offer times that are free in your calendar. The one that is chosen becomes an appointment. |
+| | 49. Dictate a message. |
+| | 50. Make pictures smaller when they are too large for the server. |
+| Cases | 51. Threads about the same thing in one case, also from several accounts, copied as one text. |
+| | 52. Move in from other programs: accounts, folders and old mail, also from mbox files. |
+| Desk | 53. A small window from anywhere in the system, to write or search. |
+| | 54. The store encrypted on the disk, and a window that can be locked. |
+| | 55. Your own colours, density and keys. |
 
 ## Test seams
 
