@@ -8,7 +8,8 @@ addresses, not how you use it, and no reports of errors. There are no advertisem
 Your mail, your drafts, your list of people and the log of what agents did are in a store in your own user folder. The store is not encrypted, but its files are closed
 to other users of the computer. Passwords, and what you get when you sign in with a browser, are encrypted in files of their own.
 [README](README.md) says where they are. The mail follows the server: what is gone there is removed here too. Removing an account removes its mail and its
-passwords from this computer, but not the lines in the log, which hold no addresses, subjects or text.
+passwords from this computer, but not the lines in the log, which hold no addresses, subjects or text. A file that you save or open from a message is
+put in your folder for downloads, or where you say, and stays there until you remove it.
 
 ## Who the program talks to
 

@@ -1,0 +1,392 @@
+namespace app
+
+// The files of the open messages and of the draft: one quiet line each, what can be done with them, and the small pictures.
+// Nothing here touches the disk. That is in disk.blood, in the task that talks to the daemon.
+
+/// A file as a line shows it.
+@derive(Eq)
+struct Filed {
+    /// Its place among the files of the message or the draft, counted from 1.
+    number: u64
+    name: str
+    /// What it is, in a word.
+    kind: str
+    size: u64
+    /// It may be a picture that can be shown.
+    picture: bool
+}
+
+/// What is to be done with a file that is chosen.
+@derive(Copy, Eq, Show)
+enum FileWish { Open, Save, Name, Remove }
+
+/// A file that can be chosen in the palette. In a draft, `message` is 0.
+@derive(Eq)
+struct FileOffer { message: i64, file: Filed, from: str }
+
+/// A picture made small. `w` and `h` are its size in the window, and it has more dots than that. With no dots it cannot be shown.
+@derive(Eq)
+struct Small { w: f32, h: f32, dots_w: u64, dots_h: u64, dots: Vec<u8> }
+
+/// A small picture in the open thread. The window gives it an `id`, and then its dots are not kept here any more.
+struct Shown { message: i64, number: u64, small: Small, id: u32 = 0 }
+
+/// How many files of a message are listed, and how many small pictures there are for one message and in all.
+const MOST_FILES: u64 = 20
+priv const MOST_SMALL: u64 = 6
+priv const MOST_SMALLS: u64 = 24
+/// A larger file is not read just to show it small.
+priv const MOST_PICTURE: u64 = 12_000_000
+/// How many files one press saves.
+priv const MOST_SAVED: u64 = 200
+
+priv fn kind_word(name: str, kind: str) -> str {
+    match core.file_kind(name, kind) {
+        .Picture => "Picture",
+        .Document => "Document",
+        .Sheet => "Sheet",
+        .Archive => "Archive",
+        .Other => "File",
+    }
+}
+
+fn filed(list: Vec<actions.File>) -> Vec<Filed> {
+    let out: Vec<Filed> = []
+    for i in 0..list.len() {
+        let f: actions.File = list[i]
+        let kind: core.FileKind = core.file_kind(f.name, f.kind)
+        out.push(Filed { number: i + 1, name: f.name.clone(), kind: kind_word(f.name, f.kind), size: f.size, picture: kind is .Picture && core.why_not_open(f.name) is .None && f.size <= MOST_PICTURE })
+    }
+    out
+}
+
+/// About how much room a name takes. It is never too little for the letters we know, so that the end of a name is not cut off.
+priv fn wide(name: str) -> f32 {
+    let w: f32 = 0.0
+    for c in name.chars() {
+        let u: u32 = c
+        w += if u >= 0x1100 { 15.0 } else if u >= 'A' && u <= 'Z' || u == 'm' || u == 'w' || u == '@' || u == '%' { 11.5 } else { 8.2 }
+    }
+    w
+}
+
+/// A name that there is room for. The middle goes first, because how it ends says what it is.
+fn fitting(name: str, room: f32) -> str {
+    let most: u64 = 120
+    while most > 16 && wide(short_file(name, most)) > room { most -= 4 }
+    short_file(name, most)
+}
+
+// ---- choosing
+
+/// The palette shows a few things to choose from, and not everything that can be done.
+fn State.is_narrowed(s: State) -> bool { s.linking || s.filing is .Some(_) || s.pathing || s.sifting }
+
+/// The files that something can be done to now.
+fn State.files_for(s: State, wish: FileWish) -> Vec<FileOffer> {
+    if wish is .Remove { return if s.writing { [FileOffer { message: 0, file: f.clone(), from: "" } for f in s.sheet.files] } else { [] } }
+    let out: Vec<FileOffer> = []
+    // The line itself is a file, and nothing has to be open for that.
+    if s.place is .Files && !s.open && s.reads() {
+        if s.current() is .Some(it) && it.file is .Some(f) { out.push(FileOffer { message: it.message, file: f.clone(), from: it.who.clone() }) }
+        return out
+    }
+    if !s.open || !s.reads() || s.is_away() { return out }
+    for m in s.letters { if m.open { for f in m.files { out.push(FileOffer { message: m.message, file: f.clone(), from: m.who.clone() }) } } }
+    out
+}
+
+fn State.has_files(s: State, wish: FileWish) -> bool { s.files_for(wish).len() > 0 }
+
+/// What the list of files can be narrowed to with one press.
+priv const SIFTS: [(str, str); 5] = [("Pictures", "picture"), ("Documents", "document"), ("Sheets", "sheet"), ("Archives", "archive"), ("Other files", "other")]
+
+/// What the palette offers when it asks which files are listed: what is typed, and then one kind, all, and the small pictures.
+fn State.sifts(s: State) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    if s.typed.trim().len() > 0 { out.push(("Files that match \"${short(s.typed.trim(), 200)}\"", 0)) }
+    for i in 0..SIFTS.len() { out.push((SIFTS[i].0.clone(), i + 1)) }
+    if s.query.len() > 0 { out.push(("All files", 6)) }
+    out.push((if s.layout { "Without the small pictures of signatures and the layout" } else { "With the small pictures of signatures and the layout too" }, 7))
+    out
+}
+
+fn State.sift_to(mut s: State, at: u64) {
+    if at == 0 {
+        // The palette stays when it is not understood, so nothing that was typed is lost.
+        let q: Result<core.Query, core.BadQuery> = try core.parse_query(s.typed)
+        if q is .Err(e) {
+            s.say_for("This is not understood: ${short(e.part, 60)}", 4000)
+            return
+        }
+    }
+    s.palette = false
+    let rest: Vec<str> = [w.clone() for w in s.query.split(" ") if w.len() > 0 && !w.lower().starts_with("kind:")]
+    match at {
+        0 => s.sift(s.typed.trim().clone(), s.layout),
+        6 => s.sift("", s.layout),
+        7 => s.sift(s.query.clone(), !s.layout),
+        _ => {
+            rest.push("kind:${SIFTS[at - 1].1}")
+            s.sift(std.text.join(rest, " "), s.layout)
+        }
+    }
+}
+
+/// The line above the list, that says what is in it.
+fn sift_row(s: State, mut v: ui.View<Msg>, k: Ink) {
+    let pad: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 2.0 } })
+    v.col("sift", ui.Box { h: .Fixed(SIFT), style: pad }) { mut v =>
+        let st: ui.StyleId = v.style(ui.Style { hover_bg: .Some(k.hover), radius: 7.0, pad: ui.Insets.xy(12.0, 0.0) })
+        v.row("r", ui.Box { h: .Fill, gap: 8.0, align: .Center, style: st }) { mut v =>
+            does(mut v, .Sift)
+            line(mut v, "t", "${if s.query.len() > 0 { short(s.query, 200) } else { "All files" }}${if s.layout { ", with small pictures" } else { "" }}", 13.0, REGULAR, k.ink2)
+            cap(mut v, "k", "/", k)
+        }
+    }
+}
+
+/// The middle of a line in the list of files: the file, who sent it, and what it came with.
+fn file_cells(it: Item, f: Filed, w: f32, mut v: ui.View<Msg>, face: u8, k: Ink) {
+    if w < WIDE_FILES {
+        line(mut v, "file", fitting(f.name, std.num.max(w - 150.0, 90.0)), 13.5, face, k.ink)
+        return
+    }
+    // A few letters of a subject help nobody.
+    let subject: bool = w >= LONG_LINE
+    let room: f32 = if subject { std.num.min(w * 0.36, 380.0) } else { w - 130.0 * 2.0 - 160.0 }
+    let fs: ui.StyleId = v.style(ui.Style { font: ui.Font.sized(13.5, face), color: .Some(k.ink) })
+    v.text_box("file", fitting(f.name, room), .Fixed(room), .Fixed(20.0), fs)
+    let gs: ui.StyleId = v.style(ui.Style { font: ui.Font.sized(12.5, REGULAR), color: .Some(k.ink3) })
+    v.text_box("about", "${f.kind}, ${core.size_text(f.size)}", .Fixed(130.0), .Fixed(20.0), gs)
+    let ws: ui.StyleId = v.style(ui.Style { font: ui.Font.sized(13.5, REGULAR), color: .Some(k.ink2) })
+    v.text_box("from", it.who, .Fixed(130.0), .Fixed(20.0), ws)
+    if subject { line(mut v, "sub", it.subject, 13.5, REGULAR, k.ink3) } else { v.space() }
+}
+
+/// From this width there is room for more than the name of a file.
+priv const WIDE_FILES: f32 = 640.0
+
+/// Does it to the only file there is, or asks which. Gives whether the palette is to be opened.
+fn State.choose_file(mut s: State, wish: FileWish) -> bool {
+    let list: Vec<FileOffer> = s.files_for(wish)
+    if list.len() == 0 {
+        s.say(if wish is .Remove { "This draft has no files" } else { "No files in what is open" })
+        return false
+    }
+    if list.len() == 1 {
+        s.with_file(wish, list[0])
+        return false
+    }
+    s.files = list
+    true
+}
+
+fn State.with_file(mut s: State, wish: FileWish, f: FileOffer) {
+    match wish {
+        .Open => s.todo.push(.TakeFiles { message: f.message, numbers: [f.file.number], open: true }),
+        .Save => s.todo.push(.TakeFiles { message: f.message, numbers: [f.file.number], open: false }),
+        .Name => {
+            s.put_on_clipboard(f.file.name)
+            s.say("Copied the name of the file")
+        }
+        .Remove => s.take_out(f.file.number),
+    }
+}
+
+/// Saves every file of the open messages, or of one of them.
+fn State.save_all(mut s: State, message: i64) {
+    if !s.open || !s.reads() || s.is_away() { return s.say("No files in what is open") }
+    let any: bool = false
+    for m in s.letters {
+        if m.file_count == 0 || !(if message == 0 { m.open } else { m.message == message }) { continue }
+        any = true
+        s.todo.push(.TakeFiles { message: m.message, numbers: [n + 1 for n in 0..std.num.min(m.file_count, MOST_SAVED)], open: false })
+    }
+    if !any { s.say("No files in what is open") }
+}
+
+// ---- small pictures
+
+/// Asks for the pictures of what is open, after everything else, and lets go of those that are not here any more.
+fn State.want_pictures(mut s: State) {
+    let here: Vec<i64> = if s.open { [m.message for m in s.letters if m.open] } else { [] }
+    if s.pictures.len() > 0 {
+        let kept: Vec<Shown> = []
+        for p in s.pictures { if here.contains(p.message) { kept.push(Shown { ..p.clone() }) } else if p.id != 0 { s.released.push(p.id) } }
+        s.pictures = kept
+    }
+    s.todo = [d.clone() for d in s.todo if !(d is .Glance { message, .. } && !here.contains(message))]
+    if !s.open { return }
+    let all: u64 = s.pictures.len()
+    for m in s.letters {
+        if !m.open { continue }
+        let some: u64 = 0
+        for f in m.files {
+            if !f.picture || some == MOST_SMALL || all >= MOST_SMALLS { continue }
+            some += 1
+            if s.picture(m.message, f.number) is .Some(_) { continue }
+            all += 1
+            let ask: Do = .Glance { message: m.message, number: f.number }
+            if !s.awaits(ask) { s.todo.push(ask) }
+        }
+    }
+}
+
+fn State.picture(s: State, message: i64, number: u64) -> Option<Shown> {
+    for p in s.pictures { if p.message == message && p.number == number { return .Some(p.clone()) } }
+    .None
+}
+
+fn State.has_picture(mut s: State, message: i64, number: u64, small: Small) {
+    if s.open && s.letters.view_of().any({ m => m.message == message && m.open }) && s.picture(message, number) is .None { s.pictures.push(Shown { message, number, small: small.clone() }) }
+}
+
+// ---- files in the draft
+
+/// Puts files in the draft that is open. `text` says where they are, one on each line, and `files` are those that are here already.
+/// Text and files are saved in the order they came, and a draft that the store does not have is made first.
+fn State.put_files(mut s: State, text: str, files: Vec<store.NewFile>) {
+    if !s.writing { return }
+    if s.sheet.is_behind() { s.sheet.count() }
+    s.sheet.untouched = false
+    if s.sheet.draft == 0 && !s.sheet.starting && !s.saving() {
+        s.sheet.count()
+        s.keep(s.sheet)
+    }
+    s.todo.push(.Attach { key: s.sheet.key, draft: s.sheet.draft, version: s.sheet.version, text: text.clone(), files: files.clone() })
+}
+
+/// Takes a file out of the draft. The line goes at once, so the next number is about what is seen.
+fn State.take_out(mut s: State, number: u64) {
+    if !s.writing || number == 0 || number > s.sheet.files.len() { return }
+    s.sheet.untouched = false
+    let was: Option<Filed> = try s.sheet.files.remove(number - 1)
+    for i in 0..s.sheet.files.len() { s.sheet.files[i].number = i + 1 }
+    if was is .Some(f) { s.sheet.size -= std.num.min(s.sheet.size, compose.size_in_mail(f.size)) }
+    s.todo.push(.Detach { key: s.sheet.key, draft: s.sheet.draft, version: s.sheet.version, number })
+    s.fit_sheet()
+}
+
+/// The sheet and the draft whose files this changes.
+fn Do.changes_files(d: Do) -> Option<(u64, i64)> {
+    match d {
+        .Attach { key, draft, .. } => .Some((key, draft)),
+        .Detach { key, draft, .. } => .Some((key, draft)),
+        _ => .None,
+    }
+}
+
+/// The files that the store has in a draft. When more is to be done to them, the last answer is the one that counts.
+fn State.files_are(mut s: State, key: u64, from: actions.Sheet) {
+    let more: bool = s.todo.view_of().any({ d => d.changes_files() is .Some((k, _)) && k == key })
+    if s.sheet.key == key { s.sheet.note_files(from, !more) }
+    for x in mut s.closing { if x.key == key { x.note_files(from, !more) } }
+    if s.writing { s.fit_sheet() }
+}
+
+fn Sheet.fill_files(mut x: Sheet, from: actions.Sheet) { x.note_files(from, true) }
+
+priv fn Sheet.note_files(mut x: Sheet, from: actions.Sheet, show: bool) {
+    x.filed = filed(from.files)
+    x.filed_size = from.size
+    x.largest = from.largest
+    if show { x.show_stored() }
+}
+
+priv fn Sheet.show_stored(mut x: Sheet) {
+    x.files = x.filed.clone()
+    x.size = x.filed_size
+    x.settle_doubts()
+}
+
+/// What to say about a draft that the server will not take.
+fn Sheet.too_large(x: Sheet) -> Option<str> {
+    if x.files.len() > 0 && x.largest is .Some(most) && x.size > most { .Some("This will be about ${core.size_text(x.size)}, and the server takes at most ${core.size_text(most)}") } else { .None }
+}
+
+/// Files could not be put in or taken out. What waits to be sent would not be what the owner meant.
+fn State.files_failed(mut s: State, what: Do, key: u64, draft: i64, unsure: bool, why: str) {
+    let text: str = if unsure { "It is not known whether the files of the draft were changed" } else { why.clone() }
+    if what is .Detach {
+        // The numbers of those that wait were counted as if this one was gone. The files are seen again, so none of them is sent unseen.
+        let had: u64 = s.todo.len()
+        s.todo = [d.clone() for d in s.todo if !(d is .Detach { key: k, .. } && k == key)]
+        if s.todo.len() < had { text = "$text. Those you removed after it were not taken out" }
+        if s.sheet.key == key { s.sheet.show_stored() }
+        for x in mut s.closing { if x.key == key { x.show_stored() } }
+        if s.writing { s.fit_sheet() }
+    }
+    if s.awaits_send(key) && s.holds_back(key) { s.say_for("Not sent. $text", 8000) } else { s.say_for(text, 8000) }
+    if draft != 0 && !s.awaits(.Reread { key, draft }) { s.todo.push(.Reread { key, draft }) }
+    s.look()
+}
+
+// ---- drawing
+
+/// The files of a message, each in a line of its own with what can be done to it.
+fn files_of(s: State, mut v: ui.View<Msg>, m: Letter, room: f32, k: Ink) {
+    v.col("files", ui.Box { gap: 2.0 }) { mut v =>
+        for f in m.files {
+            v.col_at("file", f.number, ui.Box { gap: 6.0 }) { mut v =>
+                v.row("line", ui.Box { h: .Fixed(30.0), gap: 4.0, align: .Center }) { mut v =>
+                    let size: str = core.size_text(f.size)
+                    let st: ui.StyleId = v.style(ui.Style { hover_bg: .Some(k.hover), radius: 7.0, pad: ui.Insets.xy(8.0, 5.0) })
+                    v.row("name", ui.Box { w: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+                        does(mut v, .FileDo { wish: .Open, message: m.message, number: f.number })
+                        word(mut v, "t", fitting(f.name, room - 8.0 * (f.kind.len() + size.len()).to_f32() - 110.0), 13.5, REGULAR, k.ink)
+                        word(mut v, "kind", f.kind, 13.0, REGULAR, k.ink3)
+                        word(mut v, "size", size, 13.0, REGULAR, k.ink3)
+                    }
+                    v.space()
+                    quiet(mut v, "save", "Save", k, .FileDo { wish: .Save, message: m.message, number: f.number })
+                }
+                if s.picture(m.message, f.number) is .Some(p) && p.id != 0 {
+                    v.row("shown", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 6.0 } }) { mut v => v.image("picture", ui.Size { w: p.small.w, h: p.small.h }, ui.ImageId { raw: p.id }) }
+                }
+            }
+        }
+        if m.file_count > m.files.len() { word(mut v, "rest", "and ${m.file_count - m.files.len()} more files", 13.0, REGULAR, k.ink3) }
+        if m.file_count > 1 { v.row("all", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v => tool(mut v, "save", if m.file_count > MOST_SAVED { "Save the first $MOST_SAVED of ${m.file_count} files" } else { "Save all ${m.file_count} files" }, "Shift W", k, .SaveAll { message: m.message }) } }
+    }
+}
+
+/// How much room a file takes in the draft.
+priv fn chip(f: Filed) -> f32 { wide(short_file(f.name, CHIP)) + 7.5 * core.size_text(f.size).len().to_f32() + 110.0 }
+priv const CHIP: u64 = 28
+
+/// How many of the files there is room for beside each other. Those that are not shown are in the palette.
+fn chips(files: Vec<Filed>, room: f32) -> u64 {
+    let used: f32 = 0.0
+    for i in 0..files.len() {
+        used += chip(files[i])
+        if used > room - (if i + 1 < files.len() { 120.0 } else { 0.0 }) { return i }
+    }
+    files.len()
+}
+
+const FILES_LINE: f32 = 40.0
+const LARGE_LINE: f32 = 26.0
+
+/// What is under the text takes this much.
+fn Sheet.below(x: Sheet) -> f32 { 56.0 + (if x.files.len() > 0 { FILES_LINE } else { 0.0 }) + (if x.too_large() is .Some(_) { LARGE_LINE } else { 0.0 }) + x.doubts_h() }
+
+/// The files that go with the draft.
+fn files_in(s: State, mut v: ui.View<Msg>, room: f32, k: Ink) {
+    let x: Sheet = s.sheet
+    if x.files.len() == 0 { return }
+    v.row("files", ui.Box { gap: 8.0, h: .Fixed(FILES_LINE - 8.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let some: u64 = chips(x.files, room - 16.0)
+        for i in 0..some {
+            let f: Filed = x.files[i]
+            let fs: ui.StyleId = v.style(ui.Style { border: .Some(k.edge), border_w: 1.0, radius: 7.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 2.0, bottom: 0.0 } })
+            v.row_at("file", i, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 8.0, align: .Center, style: fs }) { mut v =>
+                word(mut v, "t", short_file(f.name, CHIP), 13.0, REGULAR, k.ink2)
+                word(mut v, "size", core.size_text(f.size), 12.5, REGULAR, k.ink3)
+                quiet(mut v, "out", "Remove", k, .FileDo { wish: .Remove, message: 0, number: f.number })
+            }
+        }
+        if some < x.files.len() { quiet(mut v, "rest", if some == 0 { if x.files.len() == 1 { "1 file" } else { "${x.files.len()} files" } } else { "and ${x.files.len() - some} more" }, k, .Files { wish: .Remove }) }
+    }
+    if x.too_large() is .Some(why) { v.row("large", ui.Box { h: .Fixed(LARGE_LINE - 8.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => word(mut v, "t", why, 13.0, STRONG, k.ink) } }
+}

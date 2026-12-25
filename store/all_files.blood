@@ -1,0 +1,224 @@
+namespace store
+
+// Every file in every message, newest first. The number of a file is that of its message and its place in it, so the list is in
+// order without sorting, and finding the message costs nothing.
+
+/// How many files of one message are listed.
+priv const PLACES: i64 = 128
+/// A picture up to this size can belong to a signature or the layout, and one up to the other size always does.
+priv const SMALL_PICTURE: u64 = 100_000
+priv const TINY_PICTURE: u64 = 4_000
+/// A small picture is layout when so many messages of one account have the very same one. Other accounts do not count: who may see
+/// only one of them would learn something about the rest.
+priv const MANY: u64 = 4
+
+/// A file that came with a message.
+pub struct FileRow {
+    /// To go on after this one.
+    pub id: i64
+    pub message: Row
+    /// Its place in the message, counted from 1.
+    pub number: i64
+    pub name: str
+    pub kind: str
+    pub sort: core.FileKind
+    pub size: i64
+}
+
+/// The first file has the highest number, for the list goes down.
+priv fn file_id(message: i64, number: u64) -> i64 { message * PLACES + PLACES - number.to_i64() }
+
+priv fn sort_number(k: core.FileKind) -> i64 {
+    match k { .Picture => 1, .Document => 2, .Sheet => 3, .Archive => 4, .Other => 5 }
+}
+
+priv fn sort_of(n: i64) -> core.FileKind {
+    for k in core.FileKind.all() { if sort_number(k) == n { return k } }
+    .Other
+}
+
+/// Notes the files of a message that was just added.
+priv fn note_files(mut s: Store, id: i64, account: i64, m: core.Message, raw: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let list: Vec<core.Attachment> = m.attachments(raw)
+    for i in 0..std.num.min(list.len(), PLACES.to_u64() - 1) {
+        let f: core.Attachment = list[i].clone()
+        let sort: core.FileKind = core.file_kind(f.name, f.kind)
+        let small: bool = sort is .Picture && f.size <= SMALL_PICTURE
+        // Only what is small is compared, so this is quick.
+        let hash: i64 = if small { std.hash.xxh64(m.parts[f.part].bytes(raw), 0).to_i64() } else { 0 }
+        let layout: bool = small && (f.size <= TINY_PICTURE || is_inline(m, f.part))
+        if small && !layout {
+            let r: bsqlite.RowSet = rows(mut s, "SELECT id, layout FROM files WHERE hash = ? AND +size = ? AND +account = ? LIMIT 20", [num(hash), num(f.size.to_i64()), num(account)])?
+            let there: Set<i64> = Set.new()
+            for k in 0..r.len() { let _ = there.insert(int(r, k, 0) / PLACES) }
+            let _ = there.insert(id)
+            if there.len() >= MANY {
+                layout = true
+                for k in 0..r.len() { if int(r, k, 1) == 0 { let _ = run(mut s, "UPDATE files SET layout = 1 WHERE id = ?", [num(int(r, k, 0))])? } }
+            }
+        }
+        let _ = run(mut s, "INSERT INTO files(id, account, sort, size, layout, hash, name, kind) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            [num(file_id(id, i + 1)), num(account), num(sort_number(sort)), num(f.size.to_i64()), flag(layout), num(hash), txt(f.name), txt(f.kind)])?
+    }
+}
+
+/// The text shows it itself: it is in one piece with the HTML, which calls it by its Content-ID.
+priv fn is_inline(m: core.Message, part: u64) -> bool { m.parts[part].content_id.len() > 0 && m.parts[m.parts[part].parent].kind == "multipart/related" }
+
+/// Notes the files in the mail that is here already. Those messages have to be read again.
+fn fill_files(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account FROM messages WHERE files > 0 ORDER BY id", [])?
+    for i in 0..r.len() {
+        let raw: Vec<u8> = s.raw(int(r, i, 0))?
+        let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+        if parsed is .Ok(m) { note_files(mut s, int(r, i, 0), int(r, i, 1), m, raw)? }
+    }
+}
+
+priv fn forget_files(mut s: Store, message: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = each(mut s, "DELETE FROM files WHERE id = ?", "SELECT id FROM files WHERE id >= ? AND id < ?", [num(message * PLACES), num((message + 1) * PLACES)])?
+}
+
+/// What a search says about files, for a WHERE.
+priv fn about_files(q: core.Query, mut given: Vec<bsqlite.OwnedVal>) -> str {
+    let out: str = ""
+    if q.kind is .Some(k) { out.push(" AND sort = ?"); given.push(num(sort_number(k))) }
+    if q.larger is .Some(n) { out.push(" AND +size >= ?"); given.push(num(n)) }
+    if q.smaller is .Some(n) { out.push(" AND +size <= ?"); given.push(num(n)) }
+    out
+}
+
+/// The messages in `from..to` with a file that fits, newest first.
+priv fn with_such_files(mut s: Store, q: core.Query, from: i64, to: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let given: Vec<bsqlite.OwnedVal> = [num(std.num.min(from, LAST) * PLACES), num(std.num.min(to, LAST) * PLACES)]
+    let more: str = about_files(q, mut given)
+    messages_of(ints(mut s, "SELECT id FROM files WHERE id >= ? AND id < ? AND layout = 0$more ORDER BY id DESC", given)?)
+}
+
+priv fn messages_of(files: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for f in files { if out.len() == 0 || out[out.len() - 1] != f / PLACES { out.push(f / PLACES) } }
+    out
+}
+
+/// The files in `accounts` that match, newest first. The words are looked for in the message, as in a search, and the names of its
+/// files are among them. `layout` also gives the small pictures that belong to signatures and the like. `before` is the last one on
+/// the page above. Of copies of the same mail only one is looked at.
+pub fn Store.find_files(mut s: Store, q: core.Query, accounts: Vec<i64>, layout: bool, before: Option<i64>, limit: u64) -> Vec<FileRow> needs { std.sys.Fs } fails { Error } {
+    if accounts.len() == 0 || limit == 0 { return [] }
+    // A search can ask for a day so far away that the number of its files does not fit.
+    let low: i64 = std.num.min((q.after ?? 0) * SLOT, LAST)
+    let top: i64 = std.num.min(before ?? std.i64.MAX, if q.before is .Some(b) { std.num.min(b * SLOT, LAST) * PLACES } else { std.i64.MAX })
+    let newest: Vec<i64> = ints(mut s, "SELECT id FROM files WHERE id < ? ORDER BY id DESC LIMIT 1", [num(top)])?
+    if newest.len() == 0 { return [] }
+    let which: Which = Which { q: q.clone(), accounts: accounts.clone(), layout, every: [a.id for a in s.accounts()?].view_of().all({ a => accounts.contains(a) }) }
+    let ids: Vec<i64> = if q.terms.len() == 0 && q.unread is .None { listed_files(mut s, which, low, newest[0] + 1, limit)? } else { found_files(mut s, which, low, newest[0] + 1, limit)? }
+    let out: Vec<FileRow> = []
+    for id in ids {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT name, kind, sort, size FROM files WHERE id = ?", [num(id)])?
+        out.push(FileRow { id, message: s.message(id / PLACES)?, number: PLACES - id % PLACES, name: text(r, 0, 0), kind: text(r, 0, 1), sort: sort_of(int(r, 0, 2)), size: int(r, 0, 3) })
+    }
+    out
+}
+
+/// The last number that a message can have here.
+priv const LAST: i64 = std.i64.MAX / 256
+
+/// What is looked for. With `every`, `accounts` are all there are.
+priv struct Which { q: core.Query, accounts: Vec<i64>, layout: bool, every: bool }
+
+/// The files from `from` to before `to` that fit, without looking at what the search says about the message.
+priv fn files_between(mut s: Store, w: Which, from: i64, to: i64, most: u64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let given: Vec<bsqlite.OwnedVal> = [num(from), num(to)]
+    let more: str = about_files(w.q, mut given)
+    // For one message its numbers are the way, and no index.
+    if most <= PLACES.to_u64() { more = more.replace("sort", "+sort") }
+    if !w.layout { more.push(" AND layout = 0") }
+    if !w.every {
+        more.push(" AND account IN (${std.text.join(["?" for _ in w.accounts], ", ")})")
+        for a in w.accounts { given.push(num(a)) }
+    }
+    given.push(num(most.to_i64()))
+    // Few files of a rare size are found by their size, and do not have to be looked for in all the others.
+    if from == 0 && most > PLACES.to_u64() && (w.q.larger is .Some(_) || w.q.smaller is .Some(_)) {
+        let few: Vec<i64> = ints(mut s, "SELECT id FROM files WHERE size >= ? AND size <= ? LIMIT ?", [num(w.q.larger ?? 0), num(w.q.smaller ?? std.i64.MAX), num(FEW.to_i64())])?
+        if few.len() < FEW {
+            few.sort_by { a, b => b.cmp(a) }
+            let out: Vec<i64> = []
+            for f in few {
+                given[0] = num(f)
+                given[1] = num(f + 1)
+                if f < to && out.len() < most { out.append_copy(ints(mut s, "SELECT id FROM files WHERE id >= ? AND id < ?$more LIMIT ?", given)?) }
+            }
+            return out
+        }
+    }
+    ints(mut s, "SELECT id FROM files WHERE id >= ? AND id < ?$more ORDER BY id DESC LIMIT ?", given)?
+}
+
+/// So many files of one size are few.
+priv const FEW: u64 = 500
+
+/// Without words: a little more than the page, and more only when copies took the room.
+priv fn listed_files(mut s: Store, w: Which, low: i64, before: i64, limit: u64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<i64> = []
+    let to: i64 = before
+    let most: u64 = limit + 100
+    while out.len() < limit {
+        // A copy of the last message on the page above is not shown on this one.
+        let list: Vec<i64> = files_between(mut s, w, low * PLACES, to + NEAR * PLACES, most)?
+        // Copies of the last ones here can be among those that were not read, so they wait for the next time.
+        let end: i64 = if list.len() < most { 0 } else { (list[list.len() - 1] / PLACES + NEAR) * PLACES }
+        let alone: Set<i64> = Set.new()
+        for m in without_copies(mut s, messages_of(list))? { let _ = alone.insert(m) }
+        for f in list { if f < to && f >= end && out.len() < limit && alone.contains(f / PLACES) { out.push(f) } }
+        if end == 0 { break }
+        to = std.num.min(to, end)
+        most = most * 4
+    }
+    out
+}
+
+/// Files are looked up for so many messages, one at a time. If that did not fill the page, few files fit, and those are read instead.
+priv const ONE_BY_ONE: u64 = 400
+
+/// With words: the messages that the search finds, and then their files. The last two months first, and then the rest.
+priv fn found_files(mut s: Store, w: Which, low: i64, to: i64, limit: u64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let about: core.Query = core.Query { terms: [t.clone() for t in w.q.terms], unread: w.q.unread, attachment: false, after: .None, before: .None, account: "", kind: .None, larger: .None, smaller: .None }
+    let out: Vec<i64> = []
+    let top: i64 = (to - 1) / PLACES + 1
+    let middle: i64 = std.num.max(low, top - FIRST_SPAN * SLOT)
+    for (from, end) in [(middle, top), (low, middle)] {
+        if from >= end || out.len() >= limit { continue }
+        let found: Vec<i64> = s.ids_between(about, w.accounts, from, end + NEAR)?
+        // Most messages have no files. When there are many, those are left out first.
+        if found.len() > ONE_BY_ONE {
+            let some: Option<Vec<i64>> = .Some(move found)
+            keep_common(mut some, marked(mut s, FILES_MARK.clone(), from, end + NEAR)?)
+            found = some ?? []
+        }
+        let messages: Vec<i64> = without_copies(mut s, found)?
+        let looked: u64 = 0
+        while looked < messages.len() && looked < ONE_BY_ONE && out.len() < limit {
+            let m: i64 = messages[looked]
+            if m < end { for f in files_between(mut s, w, m * PLACES, std.num.min(to, (m + 1) * PLACES), PLACES.to_u64())? { if out.len() < limit { out.push(f) } } }
+            looked += 1
+        }
+        if looked < messages.len() && out.len() < limit {
+            let rest: Vec<i64> = files_between(mut s, w, from * PLACES, std.num.min(to, messages[looked - 1] * PLACES), std.u32.MAX.to_u64())?
+            for f in in_messages(rest, messages) { if out.len() < limit { out.push(f) } }
+        }
+    }
+    out
+}
+
+/// Keeps the files that are in one of these messages. Both are newest first.
+priv fn in_messages(files: Vec<i64>, messages: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let i: u64 = 0
+    for f in files {
+        while i < messages.len() && messages[i] > f / PLACES { i += 1 }
+        if i < messages.len() && messages[i] == f / PLACES { out.push(f) }
+    }
+    out
+}

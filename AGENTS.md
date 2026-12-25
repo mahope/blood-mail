@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault update place daemon mcp terminal bench live program release look editor app
+blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault update place keep daemon mcp terminal bench live program release look editor app
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
@@ -52,6 +52,7 @@ when they are stopped. Do the same with the ones you make yourself.
 | `vault` | Passwords, encrypted in files of their own | `own`, files, randomness |
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
 | `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
+| `keep` | The owner's files, for the command line and the window: saves without writing over anything, marks what came from the internet on Windows, opens only what may be opened, and reads what goes in a draft | `core`, files, other programs |
 | `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program | all of the above |
 | `mcp` | The Model Context Protocol without a connection: lines in, what to ask the daemon, lines out. The tools for the catalog's actions | `core`, `actions` |
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
@@ -85,6 +86,8 @@ when they are stopped. Do the same with the ones you make yourself.
 - A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken
   ([ADR 5](docs/adr/0005-sending.md), and [ADR 9](docs/adr/0009-smtp-sending.md) for SMTP). Do not trust a search on
   the server for something that was just put there.
+- What looks like a mistake before sending is found in `compose/check.blood` and `actions/findings.blood`, never in the window or the command line. It
+  never stops anybody, and says nothing that who asks cannot read ([ADR 16](docs/adr/0016-check-before-sending.md)).
 - With SMTP the dot that ends a message is a step of its own. `sending` is in the store before it is said, and nothing that has
   been `sending` is said again.
 - `core`, `compose`, `imap` and `smtp` stay pure: no files, no network, no clock. The time, ids and names are passed in.

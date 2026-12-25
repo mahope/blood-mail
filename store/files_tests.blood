@@ -1,0 +1,130 @@
+namespace store
+
+priv fn a_file(name: str, text: str) -> NewFile { NewFile { name: name.clone(), data: std.bytes.of_str(text) } }
+
+priv fn put_in(mut s: Store, d: i64, name: str, text: str) -> Saved needs { std.sys.Fs } fails { Error } { s.attach(d, .None, [a_file(name, text)], "owner", "attach", 1_800_000_000)? }
+
+test "files: a draft keeps its own copy, in order, and undoing and redoing is about them too" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let d: Saved = s.new_draft(home, .New, .None, Edit { body: .Some("Hi") }, "owner", GROWS, 1_800_000_000)?
+        let one: Saved = s.attach(d.draft, .Some(d.version), [a_file("../a/offer.pdf", "first"), a_file("empty.txt", "")], "owner", "attach", 1_800_000_001)?
+        assert one.version == d.version + 1
+        let have: Vec<DraftFile> = s.draft_files(d.draft)?
+        assert [f.name.clone() for f in have] == ["offer.pdf", "empty.txt"] && have[0].kind == "application/pdf" && have[0].size == 5 && have[1].size == 0
+        assert s.draft_bytes(have[0].id)? == std.bytes.of_str("first") && s.draft_bytes(have[1].id)? == []
+        // Writing on does not lose them, and is undone alone.
+        let words: Saved = s.write_draft(d.draft, .Some(one.version), Edit { body: .Some("Hi there") }, "owner", GROWS, 1_800_000_002)?
+        assert s.draft_files(d.draft)?.len() == 2
+        let _ = s.undo(words.undo ?? 0)?
+        assert s.draft(d.draft)?.body == "Hi" && s.draft_files(d.draft)?.len() == 2
+        let out: Saved = s.detach(d.draft, .None, have[0].id, "owner", "detach", 1_800_000_003)?
+        assert [f.name.clone() for f in s.draft_files(d.draft)?] == ["empty.txt"]
+        let _ = s.undo(out.undo ?? 0)?
+        assert s.draft_files(d.draft)? == have
+        // Somebody else wrote in it meanwhile.
+        let late: Result<Saved, Error> = try s.attach(d.draft, .Some(1), [a_file("b.txt", "b")], "owner", "attach", 1_800_000_004)
+        let gone: Result<Saved, Error> = try s.detach(d.draft, .None, 77, "owner", "detach", 1_800_000_004)
+        let none: Result<Saved, Error> = try s.attach(d.draft, .None, [], "owner", "attach", 1_800_000_004)
+        let lost: Result<Saved, Error> = try s.attach(77, .None, [a_file("b.txt", "b")], "owner", "attach", 1_800_000_004)
+        assert late is .Err(.Stale(_)) && gone is .Err(.NotFound(_)) && none is .Err(.Invalid(_)) && lost is .Err(.NotFound(_))
+        // What was refused left nothing behind.
+        assert ints(mut s, "SELECT count(*) FROM draft_files", [])? == [2] && s.check()? == []
+    }
+}
+
+test "files: a store from before them keeps its drafts, what can be undone, and its accounts" {
+    provide { std.sys.MemFs } {
+        let undo: i64 = 0
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            let a: i64 = s.add_server("work", "me@example.org", Login { url: "https://mail.example.org", user: "me" }, false)?
+            let d: Saved = s.new_draft(a, .New, .None, Edit { body: .Some("one") }, "owner", GROWS, 1_800_000_000)?
+            undo = s.write_draft(d.draft, .None, Edit { body: .Some("two") }, "owner", GROWS, 1_800_000_001)?.undo ?? 0
+            without_files(mut s)?
+            assert version(mut s)? == 14
+        }
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let d: i64 = s.drafts()?[0].id
+        assert version(mut s)? == format().to_i64() && s.draft(d)?.body == "two" && s.draft_files(d)? == [] && s.largest(s.accounts()?[0].id)? is .None
+        let _ = s.undo(undo)?
+        assert s.draft(d)?.body == "one"
+        let _ = put_in(mut s, d, "a.txt", "a")?
+        assert s.draft_files(d)?.len() == 1 && s.check()? == []
+    }
+}
+
+test "files: one of another draft cannot be taken out, and those of the message that is passed on are counted below 0" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let a: i64 = s.new_draft(home, .New, .None, Edit { body: .Some("a") }, "owner", GROWS, 1_800_000_000)?.draft
+        let b: i64 = s.new_draft(home, .New, .None, Edit { body: .Some("b") }, "owner", GROWS, 1_800_000_000)?.draft
+        let _ = put_in(mut s, a, "a.txt", "a")?
+        let other: Result<Saved, Error> = try s.detach(b, .None, s.draft_files(a)?[0].id, "owner", "detach", 1_800_000_001)
+        assert other is .Err(.NotFound(_))
+        let _ = s.detach(a, .None, -2, "owner", "detach", 1_800_000_001)?
+        assert s.left_behind(a)? == [2] && s.draft_files(a)?.len() == 1
+        // Once more is not a change.
+        assert s.detach(a, .None, -2, "owner", "detach", 1_800_000_001)?.undo is .None
+    }
+}
+
+test "files: they go when the draft does, and not before" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let d: i64 = s.new_draft(home, .New, .None, Edit { body: .Some("a") }, "owner", GROWS, 1_800_000_000)?.draft
+        let _ = put_in(mut s, d, "a.txt", "a")?
+        let del: Saved = s.delete_draft(d, .None, "owner", "delete-draft", 1_800_000_000)?
+        let _ = s.undo(del.undo ?? 0)?
+        assert s.draft_files(d)?.len() == 1
+        let _ = s.delete_draft(d, .None, "owner", "delete-draft", 1_800_000_000)?
+        let _ = s.new_draft(home, .New, .None, Edit { body: .Some("b") }, "owner", GROWS, 1_800_000_000 + KEPT + 1)?
+        assert ints(mut s, "SELECT count(*) FROM draft_files", [])? == [0]
+        let _ = put_in(mut s, d + 1, "b.txt", "b")?
+        s.remove_account(home)?
+        assert ints(mut s, "SELECT count(*) FROM draft_files", [])? == [0] && s.check()? == []
+    }
+}
+
+test "files: there is a limit to how many and how much" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let home: i64 = s.add_account("home", "me@example.com")?
+        let d: i64 = s.new_draft(home, .New, .None, Edit { body: .Some("a") }, "owner", GROWS, 1_800_000_000)?.draft
+        let many: Result<Saved, Error> = try s.attach(d, .None, [a_file("a$i", "x") for i in 0..MAX_DRAFT_FILES + 1], "owner", "attach", 1_800_000_000)
+        assert many is .Err(.Invalid(_))
+        let big: Result<Saved, Error> = try s.attach(d, .None, [NewFile { name: "big", data: std.Vec.filled(MAX_DRAFT_BYTES + 1, 0u8) }], "owner", "attach", 1_800_000_000)
+        assert big is .Err(.Invalid { why }) && why.contains("36.0 MB")
+        assert s.draft_files(d)? == []
+    }
+}
+
+test "files: what the server takes is known when it has said so, and nothing is known about another server" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_server("work", "me@example.org", Login { url: "https://mail.example.org", user: "me" }, false)?
+        assert s.largest(a)? is .None
+        s.set_largest(a, .Some(1000))?
+        assert s.largest(a)? == .Some(1000)
+        s.set_largest(a, .None)?
+        assert s.largest(a)? is .None
+        let b: i64 = s.add_server("home", "me@example.com", Login { url: "imaps://mail.example.com", user: "me" }, false)?
+        s.set_outlet(b, Login { url: "smtps://mail.example.com", user: "me" })?
+        assert s.largest(b)? is .None
+        s.set_largest(b, .Some(2000))?
+        assert s.largest(b)? == .Some(2000)
+        // What one server takes says nothing about the next.
+        s.set_outlet(b, Login { url: "smtps://other.example.com", user: "me" })?
+        assert s.largest(b)? is .None
+    }
+}

@@ -1,0 +1,86 @@
+namespace actions
+
+priv fn mail_on(from: str, to: str, day: u64) -> Vec<u8> {
+    std.bytes.of_str("From: $from\r\nTo: $to\r\nSubject: s$day\r\nDate: 0$day Dec 2026 10:00:00 +0000\r\nMessage-ID: <$day.${std.hash.xxh64(std.bytes.of_str("$from$to"), 0)}@example.test>\r\n\r\nWords\r\n")
+}
+
+priv fn put_in(mut s: store.Store, account: i64, role: str, move raw: Vec<u8>) needs { std.sys.Fs } fails { store.Error } {
+    let remote: str = "m${std.hash.xxh64(raw, 0)}"
+    let _ = s.listed(account, [remote.clone()], NOW)?
+    s.receive(account, [.Mail { seen: store.Seen { remote, folders: [if role == "sent" { "S" } else { "I" }], seen: true, flagged: false, labels: [], rest: "" }, raw }], NOW)?
+}
+
+/// Two accounts that have a server and a folder for sent mail. The owner often writes to Ida from the second.
+priv fn two_homes(mut s: store.Store) -> (i64, i64) needs { std.sys.Fs } fails { store.Error } {
+    let ids: Vec<i64> = []
+    for (name, address) in [("home", "me@example.com"), ("work", "me@example.org")] {
+        let a: i64 = s.add_server(name, address, store.Login { url: "https://mail.example.test", user: "me" }, false)?
+        s.start_again(a, "s1")?
+        s.set_identities(a, true, [store.Identity { remote: "i$a", name: "Me", address: address.clone() }])?
+        s.set_folders(a, [store.RemoteFolder { remote: "I", path: "Inbox", role: "inbox" }, store.RemoteFolder { remote: "S", path: "Sent", role: "sent" }])?
+        ids.push(a)
+    }
+    for day in 1..4 { put_in(mut s, ids[1], "sent", mail_on("me@example.org", "Ida <ida.berg@example.test>", day))? }
+    put_in(mut s, ids[0], "inbox", mail_on("Bo <bo@example.test>", "me@example.com", 5))?
+    (ids[0], ids[1])
+}
+
+priv fn new_draft(mut s: store.Store, account: i64, to: str, subject: str, body: str) -> store.Saved needs { std.sys.Fs } fails { Refusal } {
+    let .Saved { saved } = run(mut s, Caller.owner(), .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(account), to: .Some(to.clone()), subject: .Some(subject.clone()), body: .Some(body.clone()) } }, NOW)? else { fail .Failed { why: "no draft" } }
+    saved
+}
+
+priv fn found_for(mut s: store.Store, who: Caller, draft: i64) -> Vec<compose.Finding> needs { std.sys.Fs } fails { Refusal } {
+    let .Draft { sheet } = run(mut s, who, .ReadDraft { draft }, NOW)? else { return [] }
+    sheet.findings.clone()
+}
+
+test "findings: a mistyped address of somebody the owner often writes to, and nobody else" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (home, work): (i64, i64) = two_homes(mut s)?
+        let me: Caller = Caller.owner()
+        let slip: compose.Finding = .Address { written: "ida.breg@example.test", meant: "ida.berg@example.test" }
+        let bad: store.Saved = new_draft(mut s, home, "Bo <bo@example.test>, ida.breg@example.test, ida.breg@example.test", "Boats", "Hello")?
+        assert found_for(mut s, me, bad.draft)? == [slip.clone()]
+        // One that is right, one that is known, the owner's own, and somebody written to only twice.
+        for to in ["ida.berg@example.test", "bo@example.test", "me@example.org", "", "not an address"] { assert found_for(mut s, me, new_draft(mut s, home, to, "Boats", "Hello")?.draft)? == [] }
+        for day in 6..8 { put_in(mut s, work, "sent", mail_on("me@example.org", "Ole <ole.dahl@example.test>", day))? }
+        assert found_for(mut s, me, new_draft(mut s, home, "ole.dhal@example.test", "Boats", "Hello")?.draft)? == []
+        put_in(mut s, work, "sent", mail_on("me@example.org", "Ole <ole.dahl@example.test>", 8))?
+        assert found_for(mut s, me, new_draft(mut s, home, "ole.dhal@example.test", "Boats", "Hello")?.draft)?.len() == 1
+        // Somebody who is nearly the same as another, and has written to the owner, is somebody else.
+        put_in(mut s, home, "inbox", mail_on("Ole <ole.dahi@example.test>", "me@example.com", 9))?
+        assert found_for(mut s, me, new_draft(mut s, home, "ole.dahi@example.test", "Boats", "Hello")?.draft)? == []
+        // An agent that sees only one account is not told whom the owner writes to from the other.
+        assert found_for(mut s, Caller.with("helper", [(home, .Draft)]), bad.draft)? == [] && found_for(mut s, Caller.with("helper", [(home, .Draft), (work, .Read)]), bad.draft)? == [slip.clone()]
+        // Whoever sends is told the same, and it is sent.
+        let out: Output = run(mut s, me, .SendDraft { draft: bad.draft, version: .Some(bad.version), tell: false }, NOW)?
+        assert out is .Sending { findings: list, .. } && list == [slip] && s.has_post()?
+        let json: str = out.json()
+        let at: u64 = json.find("from_message")?
+        assert json.contains("\"finding\":\"address\"") && !json[0..at].contains("ida.") && json[at..].contains("\"meant\":\"ida.berg@example.test\"")
+    }
+}
+
+test "findings: a file that is not there, no subject, no text, and an answer from another account" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (home, work): (i64, i64) = two_homes(mut s)?
+        let me: Caller = Caller.owner()
+        let d: store.Saved = new_draft(mut s, home, "bo@example.test", "", "The plan is attached.")?
+        assert found_for(mut s, me, d.draft)? == [.File, .Subject]
+        let _ = run(mut s, me, .Attach { draft: d.draft, version: .None, files: [store.NewFile { name: "plan.txt", data: [1] }] }, NOW)?
+        assert found_for(mut s, me, d.draft)? == [.Subject] && found_for(mut s, me, new_draft(mut s, home, "bo@example.test", "s", "")?.draft)? == [.Text]
+        let theirs: i64 = s.search_ids(core.parse_query("from:bo")?, [home])?[0]
+        let .Saved { saved: r } = run(mut s, me, .Reply { message: theirs, all: false, body: "Yes" }, NOW)? else { assert false; return }
+        assert found_for(mut s, me, r.draft)? == []
+        let _ = run(mut s, me, .WriteDraft { draft: .Some(r.draft), version: .None, what: store.Edit { account: .Some(work) } }, NOW)?
+        assert found_for(mut s, me, r.draft)? == [.Account]
+        // What is quoted under the answer is not the owner's own words.
+        let .Saved { saved: f } = run(mut s, me, .Forward { message: theirs, to: "ida.berg@example.test", body: "" }, NOW)? else { assert false; return }
+        assert found_for(mut s, me, f.draft)? == []
+    }
+}
