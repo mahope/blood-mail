@@ -1,0 +1,374 @@
+namespace place
+
+// The first thing each program does. The one that was installed looks which version is used, and becomes that one. While
+// a version is on trial it stays instead, and sees how it goes.
+
+/// Says to a version that it was started by this, and whether it is on trial. Without it, each would start the next.
+priv const STARTED: str = "MAIL_STARTED"
+
+/// A program on trial ends with this when it could not try, because another program has the store. It has not failed then.
+pub const NOT_NOW: u8 = 75
+/// On Windows a program ends with this to be started again by the one that waits for it.
+pub const AGAIN: u8 = 77
+/// What the command line ends with when it does not understand what was asked.
+priv const NOT_UNDERSTOOD: u8 = 2
+
+/// How long a new version has to prove itself. It can have to copy and change a large store first.
+priv const PROVING: u64 = 900_000_000_000
+/// How often to look whether it has.
+priv const LOOK: u64 = 100_000_000
+
+/// What a program is to do when it has been started.
+pub enum Start {
+    /// Go on. With `trial`, this version has to prove itself: see [[Place.prove]].
+    Go { place: Option<Place>, trial: bool }
+    /// Another version did it, and ended with this.
+    Done { code: u8 }
+}
+
+/// What this program is, and what it was asked for.
+pub struct Me { pub name: str, pub lead: Lead, pub version: str, pub keys: Vec<str>, pub args: Vec<str>, pub patience: u64 = PROVING }
+
+/// Where the program that runs now is.
+pub fn here() -> Option<Place> needs { std.os.Libc } {
+    let path: Option<str> = try std.os.self_path()
+    if path is .Some(p) { Place.of(p) } else { .None }
+}
+
+/// Finds the version to use. When it is another one, this either never comes back, or comes back when that has ended. `look`
+/// says what a store is, for one that may have to get its copy back.
+pub fn begin(me: Me, look: |str| -> Found) -> Start needs { own.Guard, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    let found: Option<Place> = here()
+    let .Some(p) = found else { return .Go { place: .None, trial: false } }
+    let started: str = std.sys.Env.var(STARTED) ?? ""
+    if started == me.version { return .Go { place: .Some(p), trial: false } }
+    if started == "${me.version} trial" { return .Go { place: .Some(p), trial: true } }
+    // One that somebody started by its own path is what they want.
+    if p.inside != "" { return .Go { place: .Some(p), trial: false } }
+    while true {
+        match next(p, me, look) {
+            .Here => return .Go { place: .Some(p), trial: false },
+            .Use { version } => {
+                match become(p, me, version) {
+                    .Ended { exit } => if code_of(exit) != AGAIN { return .Done { code: code_of(exit) } },
+                    // It is not whole any more. The one before is used, when it can use the store.
+                    .Damaged => if !p.drop_damaged(version) { break },
+                    // That can be over the next time, so nothing is decided from it.
+                    .Unable | .Late => return instead(p, me),
+                }
+            }
+            .Try { version } => match try_out(p, me, version) {
+                .Failed => {}
+                .Unable => return instead(p, me),
+                .Stopped { code } => return .Done { code },
+                // Another program has the store. A command has said so, but a window opens all the same, as the version before.
+                .Ended { code } => if code == NOT_NOW && me.lead is .App { return instead(p, me) } else if code != AGAIN { return .Done { code } },
+            },
+        }
+    }
+    .Go { place: .Some(p), trial: false }
+}
+
+/// Uses the version before this once, and changes nothing. When there is none that can use the store, it is this program.
+priv fn instead(p: Place, me: Me) -> Start needs { own.Guard, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    let s: State = p.state()
+    if s.format != 0 && s.before != "" && become(p, me, s.before) is .Ended { exit } { return .Done { code: code_of(exit) } }
+    .Go { place: .Some(p.clone()), trial: false }
+}
+
+/// What the program that was installed does next.
+@derive(Eq, Show)
+enum Next { Here, Use { version: str }, Try { version: str } }
+
+/// Brings what was begun to an end, and gives the version to start. A start on trial is on the disk before it happens.
+fn next(p: Place, me: Me, look: |str| -> Found) -> Next needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    while true {
+        // While a store cannot have its copy back, the version before says that another program uses it.
+        if p.state().restore.len() > 0 { let _ = p.put_back({ x => look(x) }) }
+        if step(p, me) is .Some(n) { return n }
+    }
+    .Here
+}
+
+/// Nothing when what was chosen has changed, and has to be looked at again.
+priv fn step(p: Place, me: Me) -> Option<Next> needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let s: State = p.state()
+    if s.now == "" || !is_older(me.version, s.now) { return .Some(.Here) }
+    let .Some(t) = s.trial else { return .Some(.Use { version: s.now }) }
+    // A copy that is gone was removed when the version had proved itself.
+    if s.copies.view_of().any({ c => !(std.sys.Fs.exists(copy_of(c)) ?? true) }) {
+        let r: Option<()> = try p.prove()
+        return .Some(if r is .Some(_) { .Use { version: s.now } } else { .Here })
+    }
+    let before: Next = if s.before == "" { .Here } else { .Use { version: s.before.clone() } }
+    if t.lead != me.lead { return .Some(before) }
+    let failed: bool = t.starts >= MOST_STARTS
+    let r: Option<()> = try p.change({ mut n =>
+        // Another program can have been faster.
+        if n != s { return false }
+        // One that the owner has ended, or that the system could not start, is not known to be bad, but it is in the way of the
+        // mail. It can be chosen again.
+        if failed && t.stopped > 0 { n.go_back("stopped ${s.now}") } else if failed && t.unable > 0 { n.go_back("unable ${s.now}") } else if failed { n.give_up() } else { n.trial = .Some(Trial { starts: t.starts + 1, ..t }) }
+        true
+    })
+    // What cannot be written down is not tried.
+    if r is .None { return .Some(before) }
+    if failed { return .None }
+    let now: State = p.state()
+    if now.trial is .Some(n) && now.now == s.now && n.starts == t.starts + 1 { .Some(.Try { version: s.now }) } else { .None }
+}
+
+/// Whether `a` is older than `b`.
+fn is_older(a: str, b: str) -> bool {
+    let (.Some(x), .Some(y)) = (update.Version.parse(a), update.Version.parse(b)) else { return false }
+    y.newer_than(x)
+}
+
+/// How it went with a version on trial.
+enum Went {
+    Failed
+    /// The system could not start it now. That start counts, so one that never can be started does not stay on trial.
+    Unable
+    /// The owner ended it before it had proved itself.
+    Stopped { code: u8 }
+    Ended { code: u8 }
+}
+
+/// Starts a version that is on trial, and waits for it.
+fn try_out(p: Place, me: Me, version: str) -> Went needs { own.Guard, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let exit: std.sys.Exit = match run(p, me, version, "$version trial", true) {
+        .Ended { exit } => exit,
+        .Late => return .Failed,
+        .Unable => {
+            let _ = try p.change({ mut s =>
+                if s.trial is .Some(t) && s.now == version { s.trial = .Some(Trial { unable: t.unable + 1, ..t }) }
+                true
+            })
+            return .Unable
+        }
+        .Damaged => {
+            let _ = p.drop_damaged(version)
+            return .Failed
+        }
+    }
+    let c: u8 = code_of(exit)
+    if !p.is_tried(version) { return .Ended { code: c } }
+    // A window that is closed before it has shown the mail may be one that never does.
+    let stopped: bool = is_stopped(exit) || c == 0 && me.lead is .App
+    if !stopped && has_failed(c, me.lead) { return .Failed }
+    let _ = try p.change({ mut s =>
+        // One that ended before it had tried has not failed.
+        if s.trial is .Some(t) { s.trial = .Some(t.after(stopped)) }
+        true
+    })
+    if stopped { .Stopped { code: c } } else { .Ended { code: c } }
+}
+
+/// Whether a program on trial that ended with this has failed. A window is not asked for anything that it could fail to understand.
+fn has_failed(code: u8, lead: Lead) -> bool { !(code == 0 || code == NOT_NOW || code == AGAIN || code == NOT_UNDERSTOOD && lead is .Mail) }
+
+/// After a start that did not show whether the version works.
+fn Trial.after(t: Trial, stopped: bool) -> Trial { if stopped { Trial { stopped: t.stopped + 1, ..t } } else { Trial { starts: t.starts - std.num.min(t.starts, 1), ..t } } }
+
+/// Whether somebody ended the program: Ctrl+C, a closed terminal, or a request to stop. Windows says the first in the same way.
+fn is_stopped(e: std.sys.Exit) -> bool { if e is .Signal { number } { number == 1 || number == 2 || number == 3 || number == 15 } else { false } }
+
+priv fn Place.is_tried(p: Place, version: str) -> bool needs { own.Guard, std.sys.Fs } {
+    let s: State = p.state()
+    s.now == version && s.trial is .Some(_)
+}
+
+/// Tries the version that was chosen, by asking it for something that needs the store, until it has proved itself or
+/// has been given up. For a program that goes on afterwards. False when it could not be tried now.
+pub fn try_now(p: Place, me: Me, look: |str| -> Found) -> bool needs { own.Guard, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for _ in 0..MOST_STARTS + 1 {
+        if next(Place { root: p.root.clone(), inside: "" }, oldest(me), look) is .Try { version } {
+            match try_out(p, me, version) {
+                .Failed => {}
+                .Unable | .Stopped => return false,
+                .Ended => return !p.is_tried(version),
+            }
+        } else { return true }
+    }
+    true
+}
+
+/// The same, but so old that every version that was chosen is newer.
+priv fn oldest(me: Me) -> Me { Me { name: me.name.clone(), lead: me.lead, version: "0.0.0", keys: me.keys.clone(), args: me.args.clone(), patience: me.patience } }
+
+/// Starts the program that was installed again, which finds the version to use. Comes back only when that is not possible,
+/// or with what to end with.
+pub fn again(p: Place, me: Me, look: |str| -> Found) -> u8 needs { own.Guard, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    if std.os.target() is .Windows {
+        // Somebody waits for this one, and starts the next.
+        if (std.sys.Env.var(STARTED) ?? "").len() > 0 { return AGAIN }
+        while true {
+            if begin(me, look) is .Done { code } { return code }
+            // It is this program again. It cannot be replaced here, and has ended what it did, so it starts itself and waits.
+            let code: u8 = wait_for_root(p, me)
+            if code != AGAIN { return code }
+        }
+    }
+    let path: str = "${p.root}/${me.name}"
+    let _ = try std.sys.exec_replace(path, words(path, me.args), std.sys.Env.snapshot().unset(STARTED))
+    1
+}
+
+/// Starts the program that was installed, and gives what it ends with.
+priv fn wait_for_root(p: Place, me: Me) -> u8 needs { own.Guard, std.sys.Env, std.sys.Process } {
+    let made: Option<std.sys.IoChild> = spawn(p.program(me.name, ""), me.args, if p.inside == "" { me.version.clone() } else { "" })
+    let .Some(child) = move made else { return 1 }
+    own.ignore_breaks()
+    let code: u8 = 1
+    while true {
+        let r: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(LOOK)
+        if r is .Ok(.None) { continue }
+        if r is .Ok(.Some(e)) { code = code_of(e) }
+        break
+    }
+    let _ = try std.sys.IoChild.close_exit(move child)
+    code
+}
+
+priv fn words(path: str, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+/// As a shell says it.
+priv fn code_of(e: std.sys.Exit) -> u8 { match e { .Code { code } => code, .Signal { number } => 128 + std.num.min(number, 127), .Unknown => 1 } }
+
+/// What came of starting a version.
+priv enum Ran {
+    Ended { exit: std.sys.Exit }
+    /// It did not prove itself in time.
+    Late
+    /// Its files are gone, or are not what was signed.
+    Damaged
+    /// It could not be read or started now. Nobody knows whether something is wrong with it.
+    Unable
+}
+
+/// How many times to try what the system does not let us do, and how long between. Another program can look at a new file for a moment.
+priv const TRIES: u64 = 5
+priv const BETWEEN: i64 = 200
+
+/// Uses a version instead of this program. Comes back only when it has ended, or could not be started.
+priv fn become(p: Place, me: Me, version: str) -> Ran needs { own.Guard, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    if std.os.target() is .Windows { return run(p, me, version, version, false) }
+    let path: str = p.program(me.name, version)
+    for i in 0..TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(BETWEEN)) }
+        let made: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+        match move made {
+            .Err(e) => if e.kind is .NotFound { return .Damaged },
+            .Ok(fd) => {
+                let seen: Seen = p.is_program(fd, me, version)
+                if seen is .Good {
+                    let env: Option<std.sys.EnvMap> = try std.sys.Env.snapshot().set(STARTED, version)
+                    if move env is .Some(e) { let _ = try std.sys.exec_replace(opened(fd), words(path, me.args), e) }
+                }
+                std.sys.Fs.close(move fd) ?? ()
+                if seen is .Damaged { return .Damaged }
+            }
+        }
+    }
+    .Unable
+}
+
+/// The file that is open, whatever has its name now.
+priv fn opened(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" }
+
+priv fn Place.program(p: Place, name: str, version: str) -> str { "${p.folder(version)}/$name${if std.os.target() is .Windows { ".exe" } else { "" }}" }
+
+/// What a file is found to be, right before it is used.
+@derive(Copy, Eq, Show)
+enum Seen { Good, Damaged, Unable }
+
+/// Whether an open file is this program in a version that is signed.
+fn Place.is_program(p: Place, fd: std.os.Fd, me: Me, version: str) -> Seen needs { own.Guard, std.sys.Fs } {
+    match own.whose_folder(p.folder(version)) { .Ours => {}, .Unknown => return .Unable, _ => return .Damaged }
+    let about: str = "${p.folder(version)}/${update.MANIFEST}"
+    let r: Option<update.Release> = p.release(version, me.keys)
+    // What cannot be read now is not known to be wrong.
+    if r is .None && small(about, update.MAX_MANIFEST) is .None && (std.sys.Fs.exists(about) ?? true) { return .Unable }
+    let f: Option<update.File> = if r is .Some(x) { x.file_for(update.system()) } else { .None }
+    let .Some(file) = f else { return .Damaged }
+    let name: str = if std.os.target() is .Windows { "${me.name}.exe" } else { me.name.clone() }
+    let got: Option<(str, u64)> = hash_open(fd)
+    if got is .None { return .Unable }
+    for x in file.holds { if x.name == name { return if got == .Some((x.sha256.clone(), x.size)) { .Good } else { .Damaged } } }
+    .Damaged
+}
+
+/// Runs a version and waits for it.
+priv fn run(p: Place, me: Me, version: str, started: str, trial: bool) -> Ran needs { own.Guard, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let r: Ran = .Unable
+    for i in 0..TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(BETWEEN)) }
+        r = run_once(p, me, version, started, trial)
+        if !(r is .Unable) { break }
+    }
+    r
+}
+
+priv fn run_once(p: Place, me: Me, version: str, started: str, trial: bool) -> Ran needs { own.Guard, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path: str = p.program(me.name, version)
+    // Until it has been started, nobody can change or replace the file on Windows. Elsewhere it is started from the
+    // file that was looked at.
+    let held: Option<u64> = own.hold(path)
+    defer own.let_go(held)
+    let gone: Ran = if std.sys.Fs.exists(path) ?? true { .Unable } else { .Damaged }
+    if std.os.target() is .Windows && held is .None { return gone }
+    let made: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Some(fd) = move made else { return gone }
+    let seen: Seen = p.is_program(fd, me, version)
+    let c: Option<std.sys.IoChild> = if seen is .Good { spawn(if std.os.target() is .Windows { path.clone() } else { opened(fd) }, me.args, started) } else { .None }
+    std.sys.Fs.close(move fd) ?? ()
+    let .Some(child) = move c else { return if seen is .Damaged { .Damaged } else { .Unable } }
+    // What ends a program from the keyboard is for the one that does the work.
+    own.ignore_breaks()
+    let end: u64 = std.sys.Clock.now() + me.patience
+    let waits: bool = trial
+    while true {
+        let r: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(LOOK)
+        if r is .Ok(.Some(e)) {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            return .Ended { exit: e }
+        }
+        if r is .Err(_) { break }
+        if waits {
+            waits = p.is_tried(version)
+            if waits && std.sys.Clock.now() >= end { break }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    .Late
+}
+
+priv fn spawn(path: str, args: Vec<str>, started: str) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
+    let env: Vec<str> = ["$STARTED=$started"]
+    for (k, v) in std.sys.Env.vars() { if k != STARTED { env.push("$k=$v") } }
+    try std.sys.spawn_io(
+        std.sys.Command { program: path.clone(), args: args.clone(), cwd: "", env: .Some(env), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0, raw_win_args: .None },
+        std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false, detached: false },
+    )
+}
+
+/// A version whose files are not what was signed is not used any more, and can be fetched again: nothing was wrong with it when
+/// it was signed. The one before is used, when it can use the store. False when there is no such one, and then nothing has changed, so
+/// that the version is used again when its files are.
+fn Place.drop_damaged(p: Place, version: str) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let dropped: bool = false
+    let r: Option<()> = try p.change({ mut s =>
+        dropped = s.before == version || s.now == version && s.format != 0
+        if s.now == version && s.format != 0 { s.go_back("damaged $version") } else if s.before == version {
+            s.before = ""
+            // The one on trial still has to know which format to go back to.
+            if s.trial is .None { s.format = 0 }
+        }
+        dropped
+    })
+    dropped && r is .Some(_)
+}

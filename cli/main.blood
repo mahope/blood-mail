@@ -42,6 +42,15 @@ enum Command {
         @cli.Command(help: "answer on a port of this computer instead of a socket, as on Windows")
         loopback: bool,
     }
+    /// Put the newest version of this program in place, go back, or choose how it is kept up to date
+    Update {
+        @cli.Command(positional: true, value_name: "back | auto on|tell|off", help: "back uses the version before this one again. auto on puts new versions in place by itself, tell only says that there is one, off never asks, and auto alone shows what is chosen")
+        words: Vec<str>,
+        @cli.Command(help: "only ask whether there is a new version")
+        check: bool,
+    }
+    /// Show the version of this program
+    Version,
     /// Speak the Model Context Protocol on standard input and output, as the agent in --token-file
     Mcp,
     /// List the folders
@@ -372,27 +381,50 @@ enum AgentCommand {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix } {
     provide { own.Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let me: place.Me = me_with([a.clone() for a in std.os.args()])
+        let own_place: Option<place.Place> = .None
+        let trial: bool = false
+        match place.begin(me, { p => daemon.look_at(p) }) {
+            .Done { code } => return code,
+            .Go { place: here, trial: t } => {
+                own_place = here
+                trial = t
+            }
+        }
         // Before there is a password in the memory.
         if !own.no_dumps() {
             std.sys.Stdio.eprintln("${program.NAME}: cannot keep passwords out of core dumps")
             return 1
         }
-        cli.run_as<Options>(program.NAME, program.VERSION) { o => start(o) }
+        cli.run_as<Options>(program.NAME, program.VERSION) { o => start(o, me, own_place, trial) }
     }
 }
 
-priv fn start(o: Options) -> u8 needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } {
+priv fn start(o: Options, me: place.Me, own_place: Option<place.Place>, trial: bool) -> u8 needs { own.Guard, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } {
+    // A version on trial that could not try has not failed.
+    let bad: u8 = if trial { place.NOT_NOW } else { 1 }
     let r: Result<Said, actions.Refusal> = try {
-        let path: str = if o.store.len() > 0 || o.command is .Actions { o.store.clone() } else { default_store()? }
-        let at: Places = Places { store: path, key: key_path() }
-        if o.command is .Daemon { loopback } { Said { text: run_daemon(at, loopback)?, well: true } } else if o.command is .Mcp { Said { text: run_mcp(at, o.token_file)?, well: true } } else { answer(o, at, std.time.wall_ns() / 1_000_000_000)? }
+        let path: str = if o.store.len() > 0 || o.command is .Actions | .Version { o.store.clone() } else { default_store()? }
+        let at: Places = Places { store: path, key: key_path(), news_from: std.sys.Env.var("MAIL_UPDATE_FROM") ?? "", place: own_place.clone() }
+        if trial && own_place is .Some(p) && o.token_file.len() == 0 && !(o.command is .Actions | .Version) {
+            match prove(p, at.store) {
+                .Proved => { bad = 1 }
+                .NotNow => {}
+                .Failed { why } => {
+                    bad = 1
+                    fail actions.Refusal.Failed { why }
+                }
+            }
+        }
+        if o.command is .Daemon { loopback } { return run_daemon(at, me, loopback, bad)? }
+        if o.command is .Mcp { Said { text: run_mcp(at, o.token_file)?, well: true } } else if o.command is .Update { words, check } && wish_of(words, check)? is .Install | .Back | .Try { change(wish_of(words, check)?, at, o.json)? } else { answer(o, at, std.time.wall_ns() / 1_000_000_000)? }
     }
     match r {
         .Ok(said) => {
             for line in said.aside.split("\n") { if line.len() > 0 { std.sys.Stdio.eprintln("${program.NAME}: ${core.clean_line(line)}") } }
-            if print(said.text) && said.well { 0 } else { 1 }
+            if print(said.text) && said.well { 0 } else { bad }
         }
         .Err(e) => {
             if o.json && !(o.command is .Mcp) {
@@ -402,7 +434,7 @@ priv fn start(o: Options) -> u8 needs { own.Guard, std.sys.Clock, std.sys.Dns, s
                 w.end_object()
                 let _ = print("${w.finish()}\n")
             } else { std.sys.Stdio.eprintln("${program.NAME}: ${core.clean_line(e.text())}") }
-            1
+            bad
         }
     }
 }
@@ -425,10 +457,27 @@ priv fn key_path() -> str needs { std.sys.Env } {
     if std.sys.config_dir() is .Some(dir) { "$dir/${program.NAME}/key" } else { "" }
 }
 
-/// Runs until it is stopped with a signal.
-priv fn run_daemon(at: Places, loopback: bool) -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } fails { actions.Refusal } {
-    daemon.serve(daemon.Config { store: at.store.clone(), vault: at.vault(), pace: sync.Pace {}, limits: net.Limits {}, transport: if loopback { .Loopback } else { daemon.Transport.here() } }, { => let _ = print("ready\n") })?
-    "stopped\n"
+priv fn change(w: Order, at: Places, json: bool) -> Said needs { own.Guard, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } fails { actions.Refusal } {
+    Said { text: if w is .Try { "" } else { change_version(at, w is .Back, json, std.time.wall_ns() / 1_000_000_000)? }, well: true }
+}
+
+/// Runs until it is stopped with a signal, or comes back as another version. Gives what to end with.
+priv fn run_daemon(at: Places, me: place.Me, loopback: bool, bad: u8) -> u8 needs { own.Guard, std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } fails { actions.Refusal } {
+    let u: Option<daemon.Upkeep> = try upkeep_of(at)
+    let changes: bool = daemon.serve(daemon.Config { version: program.VERSION, renews: at.place is .Some(_), upkeep: u.clone(), store: at.store.clone(), vault: at.vault(), pace: sync.Pace {}, limits: net.Limits {}, transport: if loopback { .Loopback } else { daemon.Transport.here() } }, { => let _ = print("ready\n") })?
+    if changes && u is .Some(k) && at.place is .Some(p) {
+        match daemon.renew(at.store, k, .Mail) {
+            .Chosen { version } => {
+                std.sys.Stdio.eprintln("${program.NAME}: this changes to $version")
+                // It is tried here first, so that the daemon is not the child of another program.
+                let _ = place.try_now(p, me_with(["--store", at.store.clone(), "update", "try"]), { x => daemon.look_at(x) })
+            }
+            .Not { why } => std.sys.Stdio.eprintln("${program.NAME}: a new version was not put in place: $why"),
+            .Same => {}
+        }
+        return place.again(p, me, { x => daemon.look_at(x) })
+    }
+    if print("stopped\n") { 0 } else { bad }
 }
 
 /// What to print, and whether it went well. `sync` also says how far it came when it did not. `aside` is for the person
@@ -437,6 +486,7 @@ struct Said { text: str, well: bool, aside: str = "" }
 
 /// Does what was asked.
 fn answer(o: Options, at: Places, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } fails { actions.Refusal } {
+    if o.command is .Version { return Said { text: if o.json { "{\"version\":\"${program.VERSION}\",\"store\":${store.format()}}\n" } else { "${program.NAME} ${program.VERSION}\n" }, well: true } }
     if o.command is .Actions { return Said { text: if o.json { "${actions.catalog_json()}\n" } else { catalog_text() }, well: true } }
     let token: Option<str> = .None
     defer wipe(mut token)
@@ -452,6 +502,7 @@ fn answer(o: Options, at: Places, now: i64) -> Said needs { own.Guard, std.sys.C
     }
     defer { for i in 0..passwords.len() { std.text.zeroize(mut passwords[i]) } }
     let d: Door = Door.open(at.store, token)?
+    if d.way is .Daemon { c } && c.differs(program.VERSION).len() > 0 { std.sys.Stdio.eprintln("${program.NAME}: ${c.differs(program.VERSION)}. They work together. Start the daemon again to have the same") }
     let r: Result<Said, actions.Refusal> = try work(mut d, o, at, passwords, now)
     d.close()
     r?
@@ -479,6 +530,10 @@ priv fn work(mut d: Door, o: Options, at: Places, passwords: Vec<str>, now: i64)
         // An agent is not told when something changes, so it cannot wait for that.
         .Sync { account } if d.is_agent() => d.run(.Sync { account }, now)?,
         .Sync { account } => sync_now(mut d, at, account, now, mut well)?,
+        .Update { words, check } => {
+            let wish: Order = wish_of(words, check)?
+            if wish is .Ask { ask_now(mut d, at, now, mut well)? } else { d.run(call_of(o.command, now)?, now)? }
+        }
         c => d.run(call_of(c, now)?, now)?,
     }
     let saved: str = ""
@@ -495,6 +550,10 @@ priv fn call_of(c: Command, now: i64) -> actions.Call fails { actions.Refusal } 
         .Agent { command } => agent_call(command, now)?,
         .RequestSend { draft, version } => .RequestSend { draft, version },
         .Status => .Status { account: .None },
+        .Update { words, check } => match wish_of(words, check)? {
+            .Choose { mode } => .SetUpdates { mode },
+            _ => .UpdateStatus,
+        },
         .Folders => .ListFolders { account: .None },
         .List { folder, before, limit } => .ListThreads { folder, before, limit },
         .Read { message, thread } => match (message, thread) {
@@ -528,7 +587,7 @@ priv fn call_of(c: Command, now: i64) -> actions.Call fails { actions.Refusal } 
         .DeleteDraft { draft } => .DeleteDraft { draft, version: .None },
         .Send { draft, version } => .SendDraft { draft, version, tell: false },
         .Dismiss { notice } => .DismissNotice { notice },
-        .Import | .Markdown | .Actions | .Sync | .Daemon | .Mcp => fail .Invalid { why: "not a single action" },
+        .Import | .Markdown | .Actions | .Version | .Sync | .Daemon | .Mcp => fail .Invalid { why: "not a single action" },
     }
 }
 

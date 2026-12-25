@@ -154,6 +154,7 @@ The testable list is in [docs/research/prompt-injection.md](docs/research/prompt
 | Another local program | Socket limited to the user; agents need tokens; owner actions need proof |
 | Another user of the computer | Files that only the owner can use, checked on the file that was opened; on Windows an access list of their own |
 | A crash | On Linux no core dump of a process that can hold a password |
+| A false or broken new version | A signature with a key that is not on GitHub, a trial before it is used, and the version before beside it. See [New versions](#new-versions) |
 | A stolen disk | Credentials in the system's credential store, or in a file encrypted with a key kept outside the data folder on a server. The mail store itself relies on disk encryption in version 1 |
 | A bug that loses mail | See below |
 | Malformed messages | Limits on size, depth and count; parsers are fuzzed |
@@ -172,6 +173,17 @@ start read-only. The client never deletes forever by itself. A send is never
 retried when it may already have gone out. With SMTP nobody can always know that, and then the owner is asked
 ([ADR 9](docs/adr/0009-smtp-sending.md)). Before the first write to a real account, the same operations must
 have passed a kill-the-process test on a test server.
+
+### New versions
+
+The program keeps itself up to date without a question, and never leaves its owner without a program that works
+([decision](docs/adr/0011-updates.md)).
+
+- **There now:** signed releases, the daily question, fetching in parts, putting a version in place when nobody notices, the trial, going back by itself and
+  when asked, a copy of the store before it changes, and the choice between automatic, only telling and off. It works in the app, in the daemon and on the command line.
+- **Not there yet:** real keys and a first release, which the owner has to make. The app in the release for Linux. A run of the workflow
+  that builds. A Mac.
+- **Never:** a dialog, an administrator, a service, or an update that an agent can start, stop or see.
 
 ## Accounts
 

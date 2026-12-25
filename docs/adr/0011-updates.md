@@ -1,0 +1,153 @@
+# 11. The program that was installed is never changed, and starts the newest version that has proved itself
+
+Date: 2026-12-24. Status: accepted.
+
+## Context
+
+A mail client reads what strangers write, so a hole in it has to be closed soon, on computers that nobody looks after. An
+update also is the most dangerous thing the program does: it runs new code as the owner, without asking. And it can leave the
+owner without mail, when the new version does not start or has spoilt the store. Both must be hard, also for those who
+have a lot of power over the way from us to the owner.
+
+## Threats
+
+| Who or what | What stops it |
+|---|---|
+| Somebody who controls the network | HTTPS with full checks, and the signature, which does not depend on it |
+| Somebody who controls the release page, the repository or the machines that build | The signature. The key is not there. But see *What this does not stop* |
+| An old version given as a new one | A version that is not newer than this one, or is older than the newest seen, is dropped |
+| Another system's file, or a name that points out of the folder | The signed text says which file is for which system. Names are checked against a short list of what a name can be |
+| A file that is cut off, too long or endless | Its size and SHA-256 are signed. Nothing longer than that is read, and each part has a time limit |
+| A new version that does not start, or that breaks the store | It is tried first, and the one before is put back when it fails twice. The store is copied before its format changes |
+| Two that update at once | A lock on a file, which the system lets go of when a program ends |
+| A kill or a power cut at any moment | The choice of version is one small file that is replaced in one step, after everything it names is on the disk |
+| Another user of the computer | The versions stand in a folder that only the owner can open, checked each time |
+| A program of the same user that changes files before they are used | Partly. The program is checked from the file that is opened and started, so a change before that is found. A program that runs as the owner can do anything the owner can, and nothing stops that |
+
+## Decisions
+
+**The program that was installed is never changed.** An update puts the whole new version in `versions/0.1.4` beside
+it. When the installed program is started, it looks in `versions/state` for which version to use, checks it, and becomes
+that one. So there is always one that has worked, no moment without a program, and a kill between any two steps leaves either the
+old choice or the new one. App, command line, daemon and MCP server are in one release and change with that one file, so they
+change together.
+
+We considered writing over the files. On Windows a running program cannot be written over, but it can be renamed, and between the
+two renames there is no program with that name. A kill just then leaves the owner without one, and there are several files, so
+there would also be a mix of two versions. A separate small starter would have done the same as this, with one more program to sign and
+to explain. What it costs: the installed program does this work at each start, a fault in that part of an installed
+program is only corrected by installing again, and on Windows the installed program stays there and waits while the other one runs.
+
+**A release is signed with a key that is not on GitHub.** A release has one file for each system and one small signed
+text. The first line of that is an Ed25519 signature (RFC 8032), the rest is JSON. What is signed is `mail release 1`, a line end, and
+then the exact bytes of the JSON. The words in front keep a signature for this from being good for anything else that is signed with the
+same key, and the other way round. Nothing in the JSON is read before the signature has been checked.
+
+**There are two public keys in the program.** One is in use. The other is a spare that is kept somewhere else, so that a key that is lost
+can be replaced: the spare signs a release that has two new keys in it. If a key is stolen, the thief can sign until every program has a
+version without it. No list of withdrawn keys is fetched, because whoever can hold back a release can hold that back too.
+
+**The keys in the repository are for tests**, and everybody can sign with them. A program with such a key never asks the internet
+about updates, and says so. It only takes one from this computer, for tests.
+
+**What the check of the signature does.** Blood 0.0.21 has `std.crypto.ed25519_verify_bytes`. What we have written down about our
+review of its cryptography does not say that this was part of it, so we read it for this decision. Compared with RFC 8032:
+
+- `S` must be below `L` (section 5.1.7), so a signature cannot be changed into another good one by adding `L`.
+- The key and `R` must be written in the one right way: `y` below `p`, and no sign on an `x` that is 0.
+- The key must be a point of the full prime order. The eight points of small order, and keys with a small part mixed in, are refused. The
+  RFC does not ask for this. It means that no key makes one signature good for many texts.
+- The equation is multiplied by an odd number below `L` before it is worked out. It is then right exactly when the RFC's equation
+  without the factor 8 is.
+
+Our tests repeat the examples in section 7.1 of the RFC, and signatures and keys that are wrong in each of these ways, made with an
+implementation of our own from the text of the RFC. The review is our own. Nobody independent has done one, of this or of the rest of Blood's cryptography.
+
+**Nothing about the owner is sent.** The request has no cookie, no number and no version, and its user agent is the same for everybody.
+Whoever answers sees the address on the network, as for every connection. A release can be for a share of the users first. A
+random number from 1 to 100 that is made here and stays here decides which.
+
+**Only names that are in the code are asked.** The first is `github.com`. It points to another name of GitHub where the
+files are. Any other name, and every address without encryption, is refused.
+
+**It is not in the way.** It is fetched in small parts with pauses, so it takes at most about a quarter of the speed. It is put
+in place when the program closes, or when nobody has used it for 15 minutes and nothing is being written, sent or changed. There is
+never a question. One line says it afterwards.
+
+**A connection that costs money** is asked about before a file is fetched. Then the file waits until the connection is another one, or until the owner
+asks for the version. Only Windows is asked, in one call. On Linux the answer is with NetworkManager, on the D-Bus. This program does not speak that protocol, many
+servers do not have the service, and a client for it would be more code than all of this is worth. So on Linux only the limit on the speed
+holds back. The small question once a day is asked over any connection.
+
+**Nobody loses their window.** A release for Linux has only the command line now, because `ui` needs libraries there that the program would
+have to bring with it. Where a program with a window was installed, such a release is not taken, and the program says why.
+
+**Programs of two versions can meet**, for a moment or for longer, when somebody started a daemon by hand. They speak the same protocol as long as its number is the
+same, and otherwise refuse each other. The window says it in one line, the command line and the MCP server on standard error.
+
+**A daemon on a server does nothing by itself.** It says that there is a new version. Whoever runs a server decides when it changes,
+with `mail update auto on`.
+
+**Only the owner can do any of it, or see it.** An agent has no tool for it, and is refused as it is for everything that only the owner can do.
+
+## Trying a version
+
+A new version is *on trial* from when it is chosen until it has opened the store, answered, and, when it is the app, drawn its window with the answer in it.
+
+- The program that chose it, the app or the command line with its daemon, is the one that tries it. The other goes on with the old one
+  meanwhile.
+- Each try is written down before it begins. The installed program stays and waits for it. After two tries that ended before the
+  trial was over, the version before is chosen again, this one is never tried again, and the owner gets one line.
+- A command that ends before it came to the store has not failed, and does not count.
+- When the owner ends it, with Ctrl+C or by closing a window that has not shown the mail yet, it counts, because it may be one that never
+  gets there. After two of those the version before is used again, but this one is not called bad, and can be chosen again.
+- A version that the system cannot read or start is tried five times in a second. If that does not help, the version before is used this
+  once, and nothing else is decided: it may work the next time. If the version is on trial, that was one of its two tries. After those the version before
+  is used again, but this one is not called bad, and can be chosen again.
+- A version whose files are not what was signed is not started. The version before is used, when it can use the store, and this one can be fetched again. If the
+  version before cannot, the choice stays as it is, and the installed program says that the store is too new.
+- **During the trial nothing is written or sent.** No server is connected to, agents are asked to wait, and the first thing the
+  owner changes ends the trial first. Only looking at mail adds lines to the audit log.
+
+## The store, and when it is possible to go back
+
+A release says which format of the store it uses. When that is the same, going back changes nothing about the store, and is
+always possible: by itself during the trial, and with `mail update back` later.
+
+When the format changes, the store is copied first. That happens in the new version, with the store locked, just before the change,
+so there is nothing that the copy does not have. The old version looks first if there is room for it, and waits and says so if there is not. Then:
+
+- **During the trial** going back is possible. The new version has written and sent nothing since it changed the store, and no other version
+  can use a store that is changed. So nothing is lost and nothing can be sent twice. What is lost is the lines in the audit log about what was looked at.
+- **When the new version was killed before it changed the store**, the version before may have gone on with it for days. So the format of the
+  store is looked at before anything is put back. If it is not newer than what the version before uses, the store stays and the copy is removed.
+  If it is newer, that is written down first, because it cannot be seen any more when the work is half done.
+- **When nothing can read the store**, it gets its copy back, and the one that cannot be read stays beside it as `mail.db.damaged`. It can hold more
+  than the copy does, so a person has to decide about it.
+- **After the trial** it is not possible, neither by itself nor when it is asked for. The copy is removed before the first change is written,
+  so it cannot be put back by mistake. What was written and sent since would be gone, and what was sent since would be waiting to be sent once more. A fault
+  that is found later is corrected with a newer version.
+
+A copy that a killed version had not noted yet is removed when the next version is chosen.
+
+SQLite has two ways to copy a database that is in use: its backup functions and `VACUUM INTO`. Blood's `bsqlite` 0.0.21 has neither. The
+copy is therefore made in the third way that SQLite describes as safe: the lock makes this the only program that has the file open,
+all of the log is moved into the file, and then the file is copied. Then all of the
+copy is read again and has to be the same, by its SHA-256, before anything is changed. We first let the engine look at every page and index of the
+copy too. With 7 GB of mail that took 13 minutes on a laptop, and a store that is used every day and copied exactly needs no such look.
+
+SQLite locks 512 bytes at 1 GiB in the file, and never has anything in the page where they are. On Windows nobody can read bytes that are locked, so the
+copy leaves them out. Without that no store of more than 1 GiB could be copied there.
+
+## What this does not stop
+
+- **Whoever controls the repository can put bad code in the program before it is built.** The signature says that the owner of the key
+  signed these files, and not that the code is good. The files are built on GitHub's machines, and nothing here proves that they are from the
+  code that they are said to be from. Whoever signs has to look at what changed.
+- **Whoever controls the network or the page can keep a new version away.** The program then does not know that there is one. A failed
+  check is written in the log, and `mail update` says when the last good answer came.
+- **A program that runs as the owner** can change the installed program, the choice of version, and everything else that is the owner's.
+- **A stolen key** can sign a bad version until all have one without that key.
+- **A version that works during the trial and fails later** stays, if it has changed the store.
+- **The installed program is as old as the day it was installed**, and starts the others. If the store has a newer format than it knows, and the versions
+  beside it are gone or damaged, it says so and does not touch the store. Installing the newest version again helps, and no mail is lost.

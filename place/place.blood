@@ -1,0 +1,462 @@
+namespace place
+
+// On the disk:
+//   mail, mail-app, fonts/     the program that was installed, and is never changed
+//   versions/lock              held by the one that changes something here
+//   versions/state             which version is used
+//   versions/part, part.txt    what has been fetched of a new one, and the signed text it belongs to
+//   versions/new/              a version that is being unpacked
+//   versions/0.1.4/            a version, with its signed text in update.txt
+
+/// Why something could not be done, in words for the owner.
+@derive(Eq, Show)
+pub struct Trouble { pub why: str }
+
+fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+priv fn is_full(e: std.sys.IoError) -> bool { e.kind == .Other { code: std.os.ENOSPC } }
+
+/// Where the versions of this program are.
+@derive(Eq, Show)
+pub struct Place {
+    /// The folder with the program that was installed.
+    pub root: str
+    /// The version that this program was started from, or empty when it is the one that was installed.
+    pub inside: str
+}
+
+/// How much more room there has to be than what is written.
+priv const SPARE: u64 = 67_108_864
+/// How much is read or written at a time.
+priv const STEP: u64 = 262_144
+/// How long another program can take with what it does here.
+priv const PATIENT: u64 = 10_000_000_000
+priv const MAX_STATE: u64 = 65_536
+
+/// From the path of the program itself.
+pub fn Place.of(program: str) -> Option<Place> {
+    let folder: str = parent(program)?
+    let above: str = parent(folder) ?? ""
+    let name: str = last(folder)
+    if above.len() > 0 && last(above) == "versions" && update.Version.parse(name) is .Some(_) { return .Some(Place { root: parent(above)?, inside: name }) }
+    .Some(Place { root: folder, inside: "" })
+}
+
+priv fn parent(path: str) -> Option<str> {
+    let up: Option<str> = try std.path.parent_in(std.path.host_flavor(), path)
+    if up is .Some(p) && p.len() > 0 && p != path { .Some(p) } else { .None }
+}
+
+priv fn last(path: str) -> str {
+    let at: Option<u64> = try path.replace("\\", "/").rfind("/")
+    if at is .Some(i) { path[i + 1..].clone() } else { path.clone() }
+}
+
+fn Place.versions(p: Place) -> str { "${p.root}/versions" }
+
+/// The folder of a version. An empty one is the program that was installed.
+pub fn Place.folder(p: Place, version: str) -> str { if version == "" { p.root.clone() } else { "${p.versions()}/$version" } }
+
+/// Folders that a package manager or the system looks after.
+priv const KEPT: [str; 14] = ["/usr/", "/bin/", "/sbin/", "/lib/", "/nix/", "/gnu/", "/snap/", "/app/", "/var/lib/", "/windowsapps/", "/scoop/apps/", "/chocolatey/", "/winget/packages/", "/cellar/"]
+
+/// Whether somebody else puts new versions there. `/usr/local` is not theirs, but nobody but an administrator can write in it.
+fn is_kept(root: str) -> bool {
+    let low: str = "${root.replace("\\", "/").lower()}/"
+    for i in 0..KEPT.len() { if if i < 9 { low.starts_with(KEPT[i]) } else { low.contains(KEPT[i]) } { return true } }
+    false
+}
+
+/// Why new versions cannot stand beside this program, or nothing. Makes the folder for them.
+pub fn Place.hindrance(p: Place) -> str needs { own.Guard, std.sys.Fs } {
+    if is_kept(p.root) || (std.sys.Fs.exists("${p.root}/packaged") ?? false) { return "another program looks after this one, and brings its new versions" }
+    if !own.make_folder(p.versions()) { return "the folder ${p.root} cannot be written" }
+    if own.whose_folder(p.versions()) is .Ours { "" } else { "others can change the folder ${p.versions()}" }
+}
+
+/// The end of the name of a program with a window.
+priv const WINDOW: str = "-app"
+
+/// The programs with a window that were installed here. Some releases have none for some systems.
+pub fn Place.windows(p: Place) -> Vec<str> needs { std.sys.Fs } {
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(p.root)
+    [x.name.clone() for x in found ?? [] if x.name.ends_with(WINDOW) || x.name.ends_with("$WINDOW.exe")]
+}
+
+/// Whether there is a folder for versions that can be trusted.
+priv fn Place.is_used(p: Place) -> bool needs { own.Guard, std.sys.Fs } {
+    (std.sys.Fs.exists(p.versions()) ?? false) && own.whose_folder(p.versions()) is .Ours
+}
+
+/// All of a small file.
+priv fn small(path: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let r: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Some(fd) = move r else { return .None }
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ok: Option<u64> = try std.sys.Fs.read_at(fd, 0, most + 1, mut into)
+    std.sys.Fs.close(move fd) ?? ()
+    if ok is .Some(n) && n <= most { .Some(into.into_vec()) } else { .None }
+}
+
+/// Which version is used. One that cannot be read is as none, and then it is the program that was installed.
+pub fn Place.state(p: Place) -> State needs { own.Guard, std.sys.Fs } {
+    if !p.is_used() { return State {} }
+    let raw: Option<Vec<u8>> = small("${p.versions()}/state", MAX_STATE)
+    let text: Option<str> = if raw is .Some(b) { try std.text.from_utf8_slice(b) } else { .None }
+    if text is .Some(t) { State.read(t) ?? State {} } else { State {} }
+}
+
+priv fn Place.save(p: Place, s: State) needs { std.sys.Fs } fails { Trouble } {
+    replace("${p.versions()}/state", s.text())?
+}
+
+/// Writes a file in one step, and comes back when it is on the disk.
+priv fn replace(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes.to_vec())
+    if r is .Err(e) { fail trouble("cannot write $path${if is_full(e) { ", because the disk is full" } else { "" }}") }
+}
+
+/// Lets one program at a time change something here, and gives the state to change. What it is after `work` is saved when
+/// `work` says so.
+fn Place.change(p: Place, work: |mut State| -> bool) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let lock: std.os.Fd = p.lock()?
+    let s: State = p.state()
+    let r: Result<(), Trouble> = if work(mut s) { try p.save(s) } else { .Ok(()) }
+    std.sys.Fs.close(move lock) ?? ()
+    r?
+}
+
+priv fn Place.lock(p: Place) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { Trouble } { lock_file("${p.versions()}/lock", PATIENT)? }
+
+priv fn lock_file(path: str, patience: u64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)
+    let .Some(fd) = move made else { fail trouble("cannot write $path") }
+    let end: u64 = std.sys.Clock.now() + patience
+    while true {
+        let r: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        if r is .Some(_) { return move fd }
+        if std.sys.Clock.now() >= end { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    fail trouble("another program has $path")
+}
+
+// Fetching.
+
+/// How much there is already of the file of this release. What belongs to another one is thrown away.
+pub fn Place.begun(p: Place, text: str, f: update.File) -> u64 needs { own.Guard, std.sys.Fs } fails { Trouble } {
+    let why: str = p.hindrance()
+    if why.len() > 0 { fail trouble(why) }
+    let (part, about): (str, str) = ("${p.versions()}/part", "${p.versions()}/part.txt")
+    let known: bool = small(about, update.MAX_MANIFEST) == .Some(std.bytes.of_str(text))
+    let have: Option<std.sys.Stat> = try std.sys.Fs.stat(part)
+    if known && have is .Some(st) && st.len <= f.size { return st.len }
+    std.sys.Fs.remove(part) ?? ()
+    let all: u64 = f.size + SPARE
+    for x in f.holds { all += x.size }
+    if own.room(p.versions()) is .Some(free) && free < all { fail trouble("there is no room for it. It needs ${all / 1_000_000 + 1} MB") }
+    replace(about, text)?
+    0
+}
+
+/// Puts the next bytes after the `at` that are there.
+pub fn Place.add(p: Place, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    let part: str = "${p.versions()}/part"
+    let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreateNoFollow, 0o600)
+    let .Some(fd) = move made else { fail trouble("cannot write $part") }
+    let r: Result<u64, std.sys.IoError> = try std.sys.Fs.write_at(fd, at, bytes)
+    // Half a write is not left there, because the length says how far it came.
+    if r is .Err(_) { std.sys.Fs.truncate(fd, at) ?? () }
+    std.sys.Fs.close(move fd) ?? ()
+    if r is .Err(e) { fail trouble(if is_full(e) { "the disk is full" } else { "cannot write $part" }) }
+}
+
+/// Throws away what was fetched.
+pub fn Place.forget(p: Place) needs { std.sys.Fs } { for name in ["part", "part.txt"] { std.sys.Fs.remove("${p.versions()}/$name") ?? () } }
+
+/// Unpacks what was fetched, and puts it beside the other versions. Everything is on the disk before it gets its name.
+pub fn Place.unpack(p: Place, text: str, r: update.Release, f: update.File) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let lock: std.os.Fd = p.lock()?
+    let done: Result<(), Trouble> = try p.unpacked(text, r, f)
+    std.sys.Fs.close(move lock) ?? ()
+    // A file that is not what was signed never becomes it.
+    if done is .Err(e) && e.why == WRONG { p.forget() }
+    done?
+    p.forget()
+}
+
+priv const WRONG: str = "what was fetched is not what was signed"
+
+priv fn Place.unpacked(p: Place, text: str, r: update.Release, f: update.File) needs { own.Guard, std.sys.Fs } fails { Trouble } {
+    let (new, part, to): (str, str, str) = ("${p.versions()}/new", "${p.versions()}/part", p.folder(r.version.text()))
+    if hash_of(part) != .Some((f.sha256.clone(), f.size)) { fail trouble(WRONG) }
+    let s: State = p.state()
+    // The one in use is never touched. When it is damaged, it is not in use.
+    if s.now == r.version.text() { return }
+    std.sys.Fs.remove_tree(new) ?? ()
+    if !own.make_folder(new) { fail trouble("cannot write $new") }
+    let folders: Vec<str> = []
+    for x in f.holds { if parent(x.name) is .Some(sub) && !folders.contains(sub) {
+        folders.push(sub.clone())
+        if !own.make_folder("$new/$sub") { fail trouble("cannot write $new/$sub") }
+    } }
+    let source: Option<std.os.Fd> = try std.sys.Fs.open(part, .Read)
+    let .Some(from) = move source else { fail trouble("cannot read $part") }
+    let done: Result<(), Trouble> = try write_parts(from, new, f)
+    std.sys.Fs.close(move from) ?? ()
+    done?
+    replace("$new/${update.MANIFEST}", text)?
+    for sub in folders { settle("$new/$sub")? }
+    settle(new)?
+    std.sys.Fs.remove_tree(to) ?? ()
+    let named: Option<()> = try std.sys.Fs.rename(new, to)
+    if named is .None { fail trouble("cannot write $to") }
+    settle(p.versions())?
+}
+
+priv fn settle(folder: str) needs { std.sys.Fs } fails { Trouble } {
+    let r: Option<()> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))
+    if r is .None && !(std.os.target() is .Windows) { fail trouble("cannot write $folder") }
+}
+
+priv fn write_parts(from: std.os.Fd, new: str, f: update.File) needs { std.sys.Fs } fails { Trouble } {
+    let u: update.Unpack = update.Unpack.new(f)
+    let at: u64 = 0
+    let part: u64 = 0
+    let into: u64 = 0
+    let ended: bool = false
+    while !ended {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: Option<u64> = try std.sys.Fs.read_at(from, at, STEP, mut b)
+        let got: u64 = n ?? fail trouble("cannot read what was fetched")
+        at += got
+        ended = got == 0
+        let pieces: Option<Vec<update.Piece>> = if ended { try u.finish() } else { try u.push(b) }
+        for x in pieces ?? fail trouble(WRONG) {
+            if x.part != part {
+                part = x.part
+                into = 0
+            }
+            put("$new/${f.holds[x.part].name}", into, x.bytes)?
+            into += x.bytes.len()
+        }
+    }
+    for x in f.holds {
+        if hash_of("$new/${x.name}") != .Some((x.sha256.clone(), x.size)) { fail trouble(WRONG) }
+        flush("$new/${x.name}")?
+    }
+}
+
+priv fn put(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o700)
+    let .Some(fd) = move made else { fail trouble("cannot write $path") }
+    let r: Result<u64, std.sys.IoError> = try std.sys.Fs.write_at(fd, at, bytes)
+    std.sys.Fs.close(move fd) ?? ()
+    if r is .Err(e) { fail trouble(if is_full(e) { "the disk is full" } else { "cannot write $path" }) }
+}
+
+priv fn flush(path: str) needs { std.sys.Fs } fails { Trouble } {
+    let made: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadWrite)
+    let .Some(fd) = move made else { fail trouble("cannot write $path") }
+    let r: Option<()> = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close(move fd) ?? ()
+    if r is .None { fail trouble("cannot write $path") }
+}
+
+/// The SHA-256 and the length of a file, from the one that is opened.
+priv fn hash_of(path: str) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let made: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Some(fd) = move made else { return .None }
+    let out: Option<(str, u64)> = hash_open(fd)
+    std.sys.Fs.close(move fd) ?? ()
+    out
+}
+
+fn hash_open(fd: std.os.Fd) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let at: u64 = 0
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while at <= update.MAX_FILE {
+        b.clear()
+        let n: Option<u64> = try std.sys.Fs.read_at(fd, at, STEP, mut b)
+        let got: u64 = n?
+        if got == 0 { return .Some((std.enc.hex_str(h.finish()), at)) }
+        h.update(b)
+        at += got
+    }
+    .None
+}
+
+// Choosing.
+
+/// The signed text of a version that stands here.
+pub fn Place.release(p: Place, version: str, keys: [str]) -> Option<update.Release> needs { std.sys.Fs } {
+    let text: Vec<u8> = small("${p.folder(version)}/${update.MANIFEST}", update.MAX_MANIFEST)?
+    let r: Option<update.Release> = try update.Release.read(text, keys)
+    if r is .Some(x) && x.version.text() == version { r } else { .None }
+}
+
+/// Whether every file of a version is there, and is what was signed.
+pub fn Place.is_whole(p: Place, version: str, keys: [str]) -> bool needs { std.sys.Fs } {
+    let r: Option<update.Release> = p.release(version, keys)
+    let f: Option<update.File> = if r is .Some(x) { x.file_for(update.system()) } else { .None }
+    let .Some(file) = f else { return false }
+    for x in file.holds { if hash_of("${p.folder(version)}/${x.name}") != .Some((x.sha256.clone(), x.size)) { return false } }
+    true
+}
+
+/// Uses a version that stands here from the next start. It is on trial until it has proved itself. `here` is this
+/// program, and `format` that of its store.
+pub fn Place.choose(p: Place, version: str, lead: Lead, keys: [str], here: str, format: u64) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if !p.is_whole(version, keys) { fail trouble("the files of $version are damaged") }
+    let why: str = ""
+    p.change({ mut s =>
+        // What was chosen before this program was installed does not count.
+        if is_older(s.now, here) { s = State { bad: s.bad.clone() } }
+        why = if s.trial is .Some(_) || s.restore.len() > 0 { "a version is being tried already" } else if s.bad.contains(version) { "$version did not work here" } else if s.now != p.inside { "another version is used already" } else { "" }
+        if why.len() == 0 { s.choose(version, lead, p.inside, format) }
+        why.len() == 0
+    })?
+    if why.len() > 0 { fail trouble(why) }
+    p.tidy()
+}
+
+/// Notes that this store is about to be changed, and that there is a copy of it beside it.
+pub fn Place.note_copy(p: Place, store: str) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let name: [u8] = store
+    if name.any({ c => c < 32 }) { return false }
+    let ok: bool = false
+    let r: Option<()> = try p.change({ mut s =>
+        ok = s.trial is .Some(_)
+        if ok && !s.copies.contains(store) { s.copies.push(store.clone()) }
+        ok
+    })
+    ok && r is .Some(_)
+}
+
+/// The copy of a store from before it was changed.
+pub fn copy_of(store: str) -> str { "$store.before" }
+
+/// The version that is on trial has worked. The copies go first: one that is there can be put back.
+pub fn Place.prove(p: Place) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let failed: str = ""
+    p.change({ mut s =>
+        for c in s.copies {
+            std.sys.Fs.remove(copy_of(c)) ?? ()
+            if std.sys.Fs.exists(copy_of(c)) ?? true { failed = copy_of(c) }
+        }
+        if failed.len() == 0 { s.prove() }
+        failed.len() == 0
+    })?
+    if failed.len() > 0 { fail trouble("cannot remove $failed") }
+}
+
+/// Goes back to the version before, when the owner asks. Only when it can use the store as it is now.
+pub fn Place.back(p: Place, format: u64) -> str needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let why: str = ""
+    let to: str = ""
+    if !p.is_used() { fail trouble("there is no version to go back to") }
+    p.change({ mut s =>
+        why = if s.trial is .Some(_) { "the new version is still being tried" } else if s.now == "" { "there is no version to go back to" } else if s.format != format { "the version before cannot use the store any more, because it was changed. Mail would be lost" } else { "" }
+        if why.len() > 0 { return false }
+        s.give_up()
+        to = s.now.clone()
+        s.note = ""
+        true
+    })?
+    if why.len() > 0 { fail trouble(why) }
+    to
+}
+
+/// What the owner has not been told, once.
+pub fn Place.told(p: Place) -> str needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let out: str = p.state().note
+    if out.len() == 0 { return out }
+    let r: Option<()> = try p.change({ mut s =>
+        s.note = ""
+        true
+    })
+    // When it cannot be written, it would be told each time.
+    if r is .Some(_) { out } else { "" }
+}
+
+/// Removes the versions that nothing can go back to.
+priv fn Place.tidy(p: Place) needs { own.Guard, std.sys.Fs } {
+    let s: State = p.state()
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(p.versions())
+    for x in found ?? [] {
+        let n: str = x.name.clone()
+        if update.Version.parse(n) is .Some(_) && n != s.now && n != s.before && n != p.inside { std.sys.Fs.remove_tree("${p.versions()}/$n") ?? () }
+    }
+}
+
+/// What a store is found to be. Only the one who starts a version knows how to read it.
+@derive(Copy, Eq, Show)
+pub enum Found {
+    Format { number: u64 }
+    /// It is gone, or no version can read it.
+    Damaged
+    /// Another program has it, or the system did not let us look now.
+    Unknown
+}
+
+/// Where a store goes that nothing can read, when it gets its copy back. It may hold more than the copy does.
+pub fn damaged_of(store: str) -> str { "$store.damaged" }
+
+/// Ends what a version left behind that is not used any more. A store that it changed gets its copy back. One that it did not
+/// change stays as it is, because the version before may have written in it since, and then the copy goes. False when that
+/// could not be done now. `look` says what a store is.
+fn Place.put_back(p: Place, look: |str| -> Found) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let ok: bool = false
+    let r: Option<()> = try p.change({ mut s =>
+        let left: Vec<Restore> = []
+        for r in s.restore {
+            let found: Found = if r.format == 0 { .Unknown } else { looked(r.path, look) }
+            match found {
+                .Format { number } if number <= r.format => {
+                    std.sys.Fs.remove(copy_of(r.path)) ?? ()
+                    if std.sys.Fs.exists(copy_of(r.path)) ?? true { left.push(r.clone()) }
+                }
+                .Unknown if r.format != 0 => left.push(r.clone()),
+                _ => {
+                    if found is .Damaged { for end in ["", "-wal"] { std.sys.Fs.rename("${r.path}$end", "${damaged_of(r.path)}$end") ?? () } }
+                    left.push(Restore { format: 0, path: r.path.clone() })
+                }
+            }
+        }
+        // What was seen is on the disk before anything is done to the store. Halfway through, it cannot be seen any more.
+        s.restore = left.clone()
+        let noted: Option<()> = try p.save(s)
+        if noted is .None { return false }
+        s.restore = [r.clone() for r in left if r.format != 0 || !give_back(r.path)]
+        ok = s.restore.len() == 0
+        true
+    })
+    ok && r is .Some(_)
+}
+
+/// Another program can have it for a moment.
+priv fn looked(store: str, look: |str| -> Found) -> Found needs { std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + PATIENT
+    let found: Found = look(store)
+    while found is .Unknown && std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(20))
+        found = look(store)
+    }
+    found
+}
+
+/// It can have been done already, and only not been noted. Then there is no copy.
+priv fn give_back(store: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(copy_of(store)) ?? true) { return true }
+    let held: Option<std.os.Fd> = try lock_file("$store.lock", PATIENT)
+    let .Some(lock) = move held else { return false }
+    // What is in these belongs to the changed store. While the copy is there, all of this can be done again.
+    for end in ["-wal", "-shm"] { std.sys.Fs.remove("$store$end") ?? () }
+    let r: Option<()> = try std.sys.Fs.rename(copy_of(store), store)
+    let up: Option<str> = parent(store)
+    let kept: Option<()> = try settle(up ?? ".")
+    std.sys.Fs.close(move lock) ?? ()
+    r is .Some(_) && kept is .Some(_)
+}

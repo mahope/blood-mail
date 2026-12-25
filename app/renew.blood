@@ -1,0 +1,162 @@
+namespace app
+
+// New versions, as the window sees them. The daemon fetches one, and this decides when the window goes away for a moment to come
+// back as that: when nobody uses it, or when the owner asks. See docs/adr/0011-updates.md.
+
+/// How long a version that closes a hole waits by itself before the owner is asked for it.
+priv const URGENT: i64 = 86_400
+/// How long what is new is shown.
+const READ_MS: i64 = 20_000
+
+/// What the window comes back to.
+@derive(Eq, Show)
+struct View {
+    w: f32 = 1280.0
+    h: f32 = 800.0
+    place: Place = .Inboxes
+    /// The chosen message, or 0, and whether it was open.
+    message: i64 = 0
+    open: bool = false
+    /// The draft that was open, or 0.
+    draft: i64 = 0
+}
+
+priv const FIRST: str = "mail view 1"
+
+fn State.view(s: State) -> View {
+    // What was found is not searched for again.
+    let there: bool = !(s.place is .Found)
+    View {
+        w: s.w, h: s.h, place: if there { s.place } else { .Inboxes },
+        message: if there && !(s.place is .Drafts) && s.current() is .Some(it) { it.message } else { 0 },
+        open: there && s.open, draft: if s.writing { s.sheet.draft } else { 0 },
+    }
+}
+
+fn View.text(v: View) -> str {
+    let place: str = match v.place { .Folder { id } => "folder $id", .Drafts => "drafts 0", _ => "inboxes 0" }
+    "$FIRST\n${v.w.to_i64()} ${v.h.to_i64()}\n$place\n${v.message} ${if v.open { "1" } else { "0" }}\n${v.draft}\n"
+}
+
+/// Nothing when it is not such a file.
+fn View.read(text: str) -> Option<View> {
+    let lines: Vec<str> = [l.clone() for l in text.split("\n")]
+    if lines.len() != 6 || lines[0] != FIRST { return .None }
+    let n: Vec<i64> = []
+    for word in "${lines[1]} ${lines[2]} ${lines[3]} ${lines[4]}".split(" ") {
+        let x: Option<i64> = try std.num.parse_i64(word)
+        if x is .Some(i) { n.push(i) } else if word != "folder" && word != "drafts" && word != "inboxes" { return .None }
+    }
+    if n.len() != 6 { return .None }
+    let place: Place = if lines[2].starts_with("folder ") { .Folder { id: n[2] } } else if lines[2].starts_with("drafts ") { .Drafts } else { .Inboxes }
+    .Some(View { w: std.num.clamp(n[0].to_f32(), LEAST_W, 10_000.0), h: std.num.clamp(n[1].to_f32(), LEAST_H, 10_000.0), place, message: n[3], open: n[4] == 1, draft: n[5] })
+}
+
+/// Begins where the window was before.
+fn State.start_at(mut s: State, v: View) {
+    s.w = v.w
+    s.h = v.h
+    s.place = v.place
+    s.back = .Some(v.clone())
+}
+
+/// The list has been read. The line that was chosen is chosen again, when it is there still.
+fn State.come_back(mut s: State) {
+    let .Some(v) = s.back else { return }
+    if !s.loaded { return }
+    s.back = .None
+    if s.place != v.place { return }
+    if v.draft != 0 { s.open_draft(v.draft) }
+    for i in 0..s.items.len() {
+        if v.message == 0 || !s.items[i].here.contains(v.message) { continue }
+        s.sel = i
+        s.reveal()
+        if v.open {
+            s.open = true
+            s.todo.push(.Open)
+        }
+        return
+    }
+}
+
+/// Takes in what is known about new versions.
+fn State.renews(mut s: State, a: actions.Renewal) {
+    s.renewal = .Some(a.clone())
+    if s.eager && a.wish == "" && !a.busy {
+        s.eager = false
+        s.say_for(if a.problem.len() > 0 { "It was not updated: ${a.problem}" } else if a.stuck.len() > 0 { "It cannot be updated here: ${a.stuck}" } else { "This is the newest version" }, 6000)
+        return
+    }
+    // One that is put in place by itself is told about when that has happened.
+    if a.version.len() == 0 || a.version == s.heard || a.ready || (a.stuck.len() == 0 && a.mode != "tell") { return }
+    s.heard = a.version.clone()
+    s.say_for(if a.stuck.len() > 0 { "${a.version} is out, but ${a.stuck}" } else { "${a.version} is out. Press V to update" }, 8000)
+}
+
+/// Whether there is a new version that can be put in place here.
+fn State.can_renew(s: State) -> bool { s.renewal is .Some(a) && a.version.len() > 0 && a.stuck.len() == 0 && !s.eager }
+
+fn State.renew(mut s: State) {
+    if !s.can_renew() { return s.say("There is no new version") }
+    let .Some(a) = s.renewal else { return }
+    s.eager = true
+    s.todo.push(.Install)
+    s.say_for(if a.ready { "Updating to ${a.version}" } else { "Fetching ${a.version}. The window closes for a moment when it is here" }, 4000)
+}
+
+/// Whether the window goes away now to come back as another version. `unused` is for how many seconds nobody has done anything.
+fn State.should_leave(s: State, unused: i64) -> bool {
+    let .Some(a) = s.renewal else { return false }
+    if a.busy || a.sending || !s.is_idle() || s.closing.len() > 0 || s.opening != 0 || s.leaving.len() > 0 || s.palette || s.asked is .Some(_) { return false }
+    if s.writing && s.sheet.trouble.len() > 0 { return false }
+    // What another program has asked for does not take the text away from the owner. The owner can.
+    if s.writing && !s.eager { return false }
+    if a.wish == "back" || (a.wish == "now" && a.ready) { return true }
+    let working: bool = s.health.view_of().any({ h => h.problem.len() == 0 && (h.busy || h.outbox > 0 || h.wanted > 0) })
+    a.ready && a.wish == "" && (a.mode == "" || a.mode == "auto") && !working && s.marks.len() == 0 && unused >= daemon.UNUSED
+}
+
+/// The time is `now`. Gives whether something looks different.
+fn State.urge(mut s: State, now: i64) -> bool {
+    let was: bool = s.urges
+    s.urges = s.can_renew() && s.renewal is .Some(a) && a.urgent && a.ready && now - a.since >= URGENT
+    was != s.urges
+}
+
+fn State.urge_text(s: State) -> str { if s.renewal is .Some(a) { "${a.version} closes a hole" } else { "" } }
+
+/// Says once what has happened. `word` is `now`, `back`, `stopped`, `unable` or `damaged`, and a version, and `news` is what is new in it.
+fn State.has_changed(mut s: State, word: str, news: Vec<str>) {
+    s.news = news.clone()
+    if word.starts_with("now ") {
+        s.say_for("Updated to ${word[4..]}. What is new", 10_000)
+        s.note_does = .Some(.WhatsNew)
+    }
+    if word.starts_with("back ") { s.say_for("${word[5..]} did not work here, so ${program.VERSION} is used as before", 10_000) }
+    if word.starts_with("stopped ") { s.say_for("${word[8..]} was closed before it was ready, so this is ${program.VERSION}", 10_000) }
+    if word.starts_with("unable ") { s.say_for("${word[7..]} could not be started, so this is ${program.VERSION}", 10_000) }
+    if word.starts_with("damaged ") { s.say_for("The files of ${word[8..]} are damaged, so this is ${program.VERSION}", 10_000) }
+}
+
+/// What the owner does, and not the window itself.
+fn is_by_owner(m: Msg) -> bool { !(m is .Worked | .Woke | .Second | .Minute | .Step | .Hush | .Settle | .Slow | .Save | .Retry | .Aim | .NameWaited | .Untold) }
+
+/// What is new, where the notes are.
+fn whats_new(s: State, mut v: ui.View<Msg>, st: ui.StyleId, k: Ink) {
+    v.col("news", ui.Box { w: .Fixed(std.num.min(s.w - 60.0, 460.0)), gap: 4.0, style: st }) { mut v =>
+        does(mut v, .Back)
+        word(mut v, "t", "New in ${program.VERSION}", 13.5, STRONG, k.on_act)
+        for i in 0..std.num.min(s.news.len(), 8) { v.row_at("line", i, ui.Box {}) { mut v => para(mut v, "t", short(s.news[i], 200), 13.0, REGULAR, k.on_act) } }
+    }
+}
+
+/// Asks for a version that closes a hole, among the places.
+fn urge(s: State, mut v: ui.View<Msg>, live: bool, k: Ink) {
+    if !s.urges { return }
+    let st: ui.StyleId = v.style(ui.Style { hover_bg: .Some(k.hover), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("urge", ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center, style: st }) { mut v =>
+        if live { does(mut v, .Renew) }
+        line(mut v, "t", s.urge_text(), 13.0, REGULAR, k.ink2)
+        cap(mut v, "k", "V", k)
+    }
+}

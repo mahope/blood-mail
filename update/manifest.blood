@@ -1,0 +1,244 @@
+namespace update
+
+/// The name of the signed text in a release, and of the copy that is kept beside a version.
+pub const MANIFEST: str = "update.txt"
+/// No signed text is longer.
+pub const MAX_MANIFEST: u64 = 16_384
+/// No file in a release is larger.
+pub const MAX_FILE: u64 = 268_435_456
+/// What is signed begins with this. A signature for something else is then never one for a release.
+pub const PURPOSE: str = "mail release 1\n"
+priv const SIGNATURE: u64 = 128
+priv const MAX_NEWS: u64 = 6
+priv const MAX_LINE: u64 = 200
+
+/// One version, as the signed text says it is.
+@derive(Eq, Show)
+pub struct Release {
+    pub version: Version
+    pub date: str
+    /// The lowest version that can go to this one.
+    pub from: Version
+    /// The format of the store that it uses. Another number than now means that the store is changed.
+    pub store: u64
+    /// What is new, a line for each. Safe to show.
+    pub news: Vec<str>
+    /// How many of a hundred users get it now.
+    pub share: u64
+    /// It closes a hole.
+    pub urgent: bool
+    pub files: Vec<File>
+}
+
+/// What one system gets: one file to fetch, and what is in it.
+@derive(Eq, Show)
+pub struct File { pub system: str, pub name: str, pub size: u64, pub sha256: str, pub holds: Vec<Part> }
+
+@derive(Eq, Show)
+pub struct Part { pub name: str, pub size: u64, pub sha256: str }
+
+/// Why a text is not a release.
+@derive(Eq, Show)
+pub enum Fault {
+    TooLong
+    /// Nothing in it has been read.
+    Unsigned
+    /// It is signed, and still not right.
+    Wrong { what: str }
+}
+
+pub fn Fault.words(f: Fault) -> str {
+    match f {
+        .TooLong => "the description of the release is too long",
+        .Unsigned => "the release is not signed with a key that this program knows",
+        .Wrong { what } => "the description of the release is wrong: $what",
+    }
+}
+
+/// The text of a release, from its JSON and a secret key of 64 hexadecimal digits.
+pub fn signed(json: [u8], seed: str) -> Option<str> {
+    let s: [u8; 32] = bytes_32(seed)?
+    let text: Option<str> = try std.text.from_utf8_slice(json)
+    .Some("${std.enc.hex_str(std.crypto.ed25519_sign_bytes(s, message(json)))}\n${text?}")
+}
+
+/// Checks the signature, and then reads the release. `keys` are public keys in hexadecimal.
+pub fn Release.read(text: [u8], keys: [str]) -> Release fails { Fault } {
+    if text.len > MAX_MANIFEST { fail .TooLong }
+    let json: [u8] = checked(text, keys) ?? fail .Unsigned
+    read_json(json)?
+}
+
+/// What was signed, when one of the keys signed it.
+priv fn checked(text: [u8], keys: [str]) -> Option<[u8]> {
+    if text.len <= SIGNATURE + 1 || text[SIGNATURE] != '\n' { return .None }
+    let signature: [u8; 64] = [0; 64]
+    let head: Option<str> = try std.text.from_utf8_slice(text[0..SIGNATURE])
+    if !hex_into(head?, mut signature) { return .None }
+    let json: [u8] = text[SIGNATURE + 1..text.len]
+    let said: Vec<u8> = message(json)
+    for k in keys {
+        if bytes_32(k) is .Some(key) && std.crypto.ed25519_verify_bytes(key, said, signature) is .Valid { return .Some(json) }
+    }
+    .None
+}
+
+priv fn message(json: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(PURPOSE)
+    out.push_bytes(json)
+    out
+}
+
+/// The file for a system.
+pub fn Release.file_for(r: Release, system: str) -> Option<File> {
+    for f in r.files { if f.system == system { return .Some(f.clone()) } }
+    .None
+}
+
+/// What this program was built for.
+pub fn system() -> str {
+    let os: str = match std.os.target() {
+        .Linux => "linux",
+        .Windows => "windows",
+        .MacOs => "macos",
+        .Wasm => "none",
+    }
+    if std.os.host_arch_raw() is .Some(.Aarch64) { "$os-arm64" } else { "$os-x64" }
+}
+
+priv fn wrong(what: str) -> Fault { .Wrong { what: what.clone() } }
+
+/// Unknown names are for later versions, and are left alone.
+priv fn read_json(json: [u8]) -> Release fails { Fault } {
+    let v: std.json.Value = {
+        let r: Option<std.json.Value> = try std.json.decode_bytes<std.json.Value>(json)
+        r ?? fail wrong("it is not JSON")
+    }
+    if number(v, "format")? != 1 { fail wrong("it is in a format that this version does not know") }
+    let news: Vec<str> = []
+    for line in list(v, "news")? {
+        let .Str { value } = line else { fail wrong("news") }
+        let clean: str = core.clean_line(value)
+        if clean.len() == 0 || clean.len() > MAX_LINE { fail wrong("news") }
+        news.push(clean)
+    }
+    if news.len() > MAX_NEWS { fail wrong("news") }
+    let files: Vec<File> = []
+    for f in list(v, "files")? {
+        let file: File = read_file(f)?
+        for other in files { if other.system == file.system || other.name == file.name { fail wrong("two files are the same") } }
+        files.push(file)
+    }
+    let share: u64 = number(v, "share")?
+    if share < 1 || share > 100 { fail wrong("share") }
+    let r: Release = Release {
+        version: version(v, "version")?,
+        date: text(v, "date")?,
+        from: version(v, "from")?,
+        store: number(v, "store")?,
+        news,
+        share,
+        urgent: yes_or_no(v, "urgent")?,
+        files,
+    }
+    if !is_date(r.date) { fail wrong("date") }
+    if r.from.newer_than(r.version) { fail wrong("from") }
+    r
+}
+
+priv fn read_file(v: std.json.Value) -> File fails { Fault } {
+    let part: Part = read_part(v)?
+    let holds: Vec<Part> = []
+    let total: u64 = 0
+    for h in list(v, "holds")? {
+        let p: Part = read_part(h)?
+        // On Windows two names that differ only in capitals are one file.
+        for other in holds { if std.text.ascii_lower_str(other.name) == std.text.ascii_lower_str(p.name) { fail wrong("two files are the same") } }
+        total = total + p.size
+        if total > MAX_FILE { fail wrong("size") }
+        holds.push(p)
+    }
+    if holds.len() == 0 || holds.len() > 32 { fail wrong("holds") }
+    let system: str = text(v, "system")?
+    if !is_name(system) { fail wrong("system") }
+    if part.name.contains("/") { fail wrong("name") }
+    File { system, name: part.name, size: part.size, sha256: part.sha256, holds }
+}
+
+priv fn read_part(v: std.json.Value) -> Part fails { Fault } {
+    let p: Part = Part { name: text(v, "name")?, size: number(v, "size")?, sha256: text(v, "sha256")? }
+    if !is_path(p.name) { fail wrong("name") }
+    if p.size == 0 || p.size > MAX_FILE { fail wrong("size") }
+    if bytes_32(p.sha256) is .None { fail wrong("sha256") }
+    p
+}
+
+/// A name, or a name in one folder.
+priv fn is_path(s: str) -> bool {
+    let parts: Vec<str> = []
+    for p in s.split("/") { parts.push(p.clone()) }
+    if parts.len() == 0 || parts.len() > 2 { return false }
+    for p in parts { if !is_name(p) { return false } }
+    true
+}
+
+/// Letters, digits, `-`, `_` and points inside. No name like this leaves its folder, on any system. The names that
+/// Windows keeps for devices are not in it.
+priv fn is_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 || b.len > 64 || b[0] == '.' || b[0] == '-' || b[b.len - 1] == '.' { return false }
+    for c in b {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') { return false }
+    }
+    let lower: str = std.text.ascii_lower_str(s)
+    let at: Option<u64> = try lower.find(".")
+    let stem: str = lower[0..at ?? lower.len()].clone()
+    for device in ["con", "prn", "aux", "nul"] { if stem == device { return false } }
+    !(stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")))
+}
+
+priv fn is_date(s: str) -> bool {
+    let b: [u8] = s
+    if b.len != 10 { return false }
+    for i in 0..10u64 {
+        let line: bool = i == 4 || i == 7
+        if line != (b[i] == '-') || !line && (b[i] < '0' || b[i] > '9') { return false }
+    }
+    true
+}
+
+/// A name that is there twice has no one meaning.
+priv fn find(v: std.json.Value, name: str) -> std.json.Value fails { Fault } {
+    let .Object { keys, values } = v else { fail wrong(name) }
+    let out: Option<std.json.Value> = .None
+    for i in 0..keys.len() {
+        if keys[i] != name { continue }
+        if out is .Some(_) { fail wrong(name) }
+        out = .Some(values[i].clone())
+    }
+    out ?? fail wrong(name)
+}
+
+priv fn text(v: std.json.Value, name: str) -> str fails { Fault } {
+    let .Str { value } = find(v, name)? else { fail wrong(name) }
+    value.clone()
+}
+
+priv fn number(v: std.json.Value, name: str) -> u64 fails { Fault } {
+    let .Number { value } = find(v, name)? else { fail wrong(name) }
+    let n: Option<u64> = try std.num.parse_u64(value.text)
+    n ?? fail wrong(name)
+}
+
+priv fn yes_or_no(v: std.json.Value, name: str) -> bool fails { Fault } {
+    let .Bool { value } = find(v, name)? else { fail wrong(name) }
+    value
+}
+
+priv fn list(v: std.json.Value, name: str) -> Vec<std.json.Value> fails { Fault } {
+    let .List { items } = find(v, name)? else { fail wrong(name) }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+priv fn version(v: std.json.Value, name: str) -> Version fails { Fault } { Version.parse(text(v, name)?) ?? fail wrong(name) }

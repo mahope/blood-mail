@@ -1,6 +1,9 @@
 #include "own.h"
+#define COBJMACROS
 #include <windows.h>
 #include <aclapi.h>
+#include <objbase.h>
+#include <netlistmgr.h>
 
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
@@ -118,6 +121,52 @@ int32_t mail_own_check(const uint8_t *path, size_t length, int32_t folder) {
     if (h == INVALID_HANDLE_VALUE) { return -1; }
     if (friends(&f)) { out = judge(&f, h, folder); }
     CloseHandle(h);
+    return out;
+}
+
+int64_t mail_own_room(const uint8_t *path, size_t length) {
+    WCHAR *name = wide(path, length);
+    ULARGE_INTEGER mine;
+    if (name == NULL) { return -1; }
+    BOOL known = GetDiskFreeSpaceExW(name, &mine, NULL, NULL);
+    HeapFree(GetProcessHeap(), 0, name);
+    if (!known) { return -1; }
+    return mine.QuadPart > INT64_MAX ? INT64_MAX : (int64_t)mine.QuadPart;
+}
+
+/* Others can still read it, and so can the system when it starts it. */
+int64_t mail_own_hold(const uint8_t *path, size_t length) {
+    WCHAR *name = wide(path, length);
+    if (name == NULL) { return -1; }
+    HANDLE h = CreateFileW(name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    HeapFree(GetProcessHeap(), 0, name);
+    return h == INVALID_HANDLE_VALUE ? -1 : (int64_t)(intptr_t)h;
+}
+
+void mail_own_let_go(int64_t handle) { CloseHandle((HANDLE)(intptr_t)handle); }
+
+/* A program started from here does not get this function, so it hears Ctrl+C as always. */
+static BOOL WINAPI heard(DWORD what) { return what == CTRL_C_EVENT || what == CTRL_BREAK_EVENT; }
+
+void mail_own_ignore_breaks(void) { SetConsoleCtrlHandler(heard, TRUE); }
+
+/* The numbers are those in netlistmgr.h, written here so that no library has to have them. */
+static const GUID LIST_MANAGER = {0xdcb00c01, 0x570f, 0x4a9b, {0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b}};
+static const GUID COST_MANAGER = {0xdcb00008, 0x570f, 0x4a9b, {0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b}};
+
+int32_t mail_own_costs(void) {
+    INetworkCostManager *costs = NULL;
+    DWORD cost = 0;
+    int32_t out = -1;
+    /* A thread that uses COM in another way already can go on with that, and then it is not ours to end. */
+    HRESULT begun = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(CoCreateInstance(&LIST_MANAGER, NULL, CLSCTX_ALL, &COST_MANAGER, (void **)&costs))) {
+        if (SUCCEEDED(INetworkCostManager_GetCost(costs, &cost, NULL)) && cost != NLM_CONNECTION_COST_UNKNOWN) {
+            out = (cost & (NLM_CONNECTION_COST_FIXED | NLM_CONNECTION_COST_VARIABLE | NLM_CONNECTION_COST_OVERDATALIMIT | NLM_CONNECTION_COST_ROAMING)) != 0;
+        }
+        INetworkCostManager_Release(costs);
+    }
+    if (SUCCEEDED(begun)) { CoUninitialize(); }
     return out;
 }
 
