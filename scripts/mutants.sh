@@ -32,9 +32,10 @@ trap 'end; exit 130' INT TERM HUP
 # without one makes its own, as large as the one that scripts/test.sh took away. If nobody knows, that is the most it lets stay.
 need() {
     local m=
-    if [ -d "$root/build/db/$1" ]; then m=$(du -smD "$root/build/db/$1" 2>/dev/null | tail -n 1 | cut -f1) || true
+    if [ -d "$root/build/db/$1" ]; then m=$(du -smH "$root/build/db/$1" 2>/dev/null | tail -n 1 | cut -f1) || true
     else m=$(cat "$root/build/db/$1.mb" 2>/dev/null) || true; fi
-    echo $((${m:-${BLOOD_CACHE_MB:-1500}} * 3 / 2 + 100))
+    [[ $m =~ ^[1-9][0-9]*$ ]] || m=${BLOOD_CACHE_MB:-1500}
+    echo $((m * 3 / 2 + 100))
 }
 # What those that run now were expected to need.
 held() { cat "$work"/*.room 2>/dev/null | awk '{ s += $1 } END { print s + 0 }' || true; }
