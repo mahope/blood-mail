@@ -1,0 +1,290 @@
+namespace store
+
+// Accounts on a server where folders are labels: a message is one message in several folders. One of them has every message that is
+// not in the bin or in spam, and it has the role of the archive. See docs/adr/0013-labels.md.
+
+/// The folders of such an account that mean something of their own. 0 is one that is not there.
+priv struct Special { all: i64, inbox: i64, trash: i64, junk: i64, sent: i64, drafts: i64 }
+
+/// Notes whether the server of an account has labels. It is asked each time we sign in.
+pub fn Store.set_labels(mut s: Store, account: i64, on: bool) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE servers SET labels = ? WHERE account = ? AND labels <> ?", [flag(on), num(account), flag(on)])?
+}
+
+pub fn Store.has_labels(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT labels FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) == .Some(1)
+}
+
+priv fn special(mut s: Store, account: i64) -> Special needs { std.sys.Fs } fails { Error } {
+    let out: Special = Special { all: 0, inbox: 0, trash: 0, junk: 0, sent: 0, drafts: 0 }
+    for f in s.folders(.Some(account))? {
+        match f.role {
+            "archive" => { out.all = f.id }
+            "inbox" => { out.inbox = f.id }
+            "trash" => { out.trash = f.id }
+            "junk" => { out.junk = f.id }
+            "sent" => { out.sent = f.id }
+            "drafts" => { out.drafts = f.id }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The folder with every message, for an account with labels, and otherwise 0.
+priv fn whole_folder(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    if !s.has_labels(account)? { return 0 }
+    ints(mut s, "SELECT id FROM folders WHERE account = ? AND role = 'archive'", [num(account)])?.get_cloned(0) ?? 0
+}
+
+priv fn sorted_with(list: Vec<i64>, more: i64) -> Vec<i64> {
+    let out: Vec<i64> = list.clone()
+    if !out.contains(more) { out.push(more) }
+    out.sort()
+    out
+}
+
+/// Where a message with labels is after it was archived, or moved to `to`. `from` is the folder that it is moved out of, if that
+/// was said.
+priv fn moved(mut s: Store, account: i64, old: Vec<i64>, to: i64, from: Option<i64>) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let k: Special = special(mut s, account)?
+    if k.all == 0 { fail .NotFound { what: "the folder with all mail" } }
+    if to == k.trash || to == k.junk { return [to] }
+    if to == k.sent || to == k.drafts { fail .Invalid { why: "the server decides itself what is in that folder" } }
+    // Out of the bin it is only in the folder with all mail.
+    let out: Vec<i64> = if old.contains(k.all) { old.clone() } else { [k.all] }
+    if to == k.inbox { return sorted_with(out, to) }
+    // The folder with all mail is where it stays, so moving it there is the same as archiving it.
+    let left: Vec<i64> = [k.inbox]
+    if from is .Some(f) && f != k.all && f != k.sent && f != k.drafts { left.push(f) }
+    out = [f for f in out if !left.contains(f)]
+    if to == k.all { out } else { sorted_with(out, to) }
+}
+
+/// Where a message is after a label was put on it, or taken off. A label that is not there is made.
+priv fn labelled(mut s: Store, account: i64, old: Vec<i64>, name: str, on: bool) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    if name.trim().len() == 0 { fail .Invalid { why: "a label needs a name" } }
+    let k: Special = special(mut s, account)?
+    let id: i64 = 0
+    for f in s.folders(.Some(account))? { if f.name.lower() == name.trim().lower() { id = f.id } }
+    if id != 0 && (id == k.all || id == k.trash || id == k.junk || id == k.sent || id == k.drafts) { fail .Invalid { why: "that is a folder and not a label. Move the message instead" } }
+    if !old.contains(k.all) { fail .Invalid { why: "a message in the bin or in spam has no labels here. Move it out first" } }
+    if !on { return [f for f in old if f != id] }
+    if id == 0 { id = new_folder(mut s, account, good_name(name)?, "")? }
+    sorted_with(old, id)
+}
+
+/// Longer ones are refused by servers.
+priv const MAX_LABEL: u64 = 225
+
+priv fn good_name(name: str) -> str fails { Error } {
+    let n: str = name.trim().clone()
+    if n.len() == 0 { fail .Invalid { why: "a label needs a name" } }
+    if n.len() > MAX_LABEL { fail .Invalid { why: "the name of the label is too long" } }
+    if core.clean_line(n) != n { fail .Invalid { why: "the name of a label cannot have control characters in it" } }
+    if n.starts_with("\\") || n.split("/").view_of().any({ p => p.trim().len() == 0 }) { fail .Invalid { why: "a label cannot be called that" } }
+    n
+}
+
+// ---- making, renaming and removing labels
+
+/// Something to do with a label on the server. One that is made has no `remote`.
+@derive(Eq, Show)
+pub enum Labelling {
+    Rename { folder: i64, remote: str, name: str }
+    Remove { folder: i64, remote: str }
+}
+
+/// The account of a folder that is a label of the owner's own.
+priv fn own_label(mut s: Store, folder: i64) -> Folder needs { std.sys.Fs } fails { Error } {
+    for f in s.folders(.None)? {
+        if f.id != folder { continue }
+        may_label(mut s, f.account)?
+        if f.role.len() > 0 { fail .Invalid { why: "the server keeps that folder itself" } }
+        return f.clone()
+    }
+    fail .NotFound { what: "folder $folder" }
+}
+
+priv fn may_label(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    let .Some(v) = s.server(account)? else { fail .Invalid { why: "this account has no labels on a server" } }
+    if !s.has_labels(account)? { fail .Invalid { why: "the folders on this server are not labels, so this could take mail away" } }
+    if v.read_only { fail .Invalid { why: "this account is read-only" } }
+}
+
+priv fn is_free(mut s: Store, account: i64, name: str, own: i64) needs { std.sys.Fs } fails { Error } {
+    for f in s.folders(.Some(account))? { if f.id != own && f.name.lower() == name.lower() { fail .Invalid { why: "there is a folder called ${f.name} already" } } }
+}
+
+/// Makes a label, here at once and on the server with the next changes. Gives its folder.
+pub fn Store.make_label(mut s: Store, account: i64, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let n: str = good_name(name)?
+    may_label(mut s, account)?
+    is_free(mut s, account, n, 0)?
+    begin(mut s)?
+    let r: Result<i64, Error> = try {
+        let id: i64 = new_folder(mut s, account, n, "")?
+        to_do(mut s, account, id, "make", "")?
+        id
+    }
+    finish(mut s, r)?
+}
+
+/// Gives a label another name, and with it those that are inside it.
+pub fn Store.rename_label(mut s: Store, folder: i64, name: str) needs { std.sys.Fs } fails { Error } {
+    let n: str = good_name(name)?
+    let f: Folder = own_label(mut s, folder)?
+    if n == f.name { return }
+    if n.starts_with("${f.name}/") { fail .Invalid { why: "a label cannot be inside itself" } }
+    is_free(mut s, f.account, n, folder)?
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let had: Option<(str, str)> = task_of(mut s, folder)?
+        call_it(mut s, f.account, f.name, n)?
+        // One that is not made yet is made with the new name. The first name is the one that the server knows.
+        match had {
+            .Some(("remove", _)) => fail .Invalid { why: "that label is being removed" },
+            .Some((_, _)) => {}
+            .None => to_do(mut s, f.account, folder, "rename", f.name)?,
+        }
+    }
+    finish(mut s, r)?
+}
+
+/// Another name for a folder here, and for those inside it.
+priv fn call_it(mut s: Store, account: i64, old: str, new: str) needs { std.sys.Fs } fails { Error } {
+    for f in s.folders(.Some(account))? {
+        if f.name == old || f.name.starts_with("$old/") {
+            let _ = run(mut s, "UPDATE folders SET name = ? WHERE id = ?", [txt("$new${f.name[old.len()..]}"), num(f.id)])?
+        }
+    }
+}
+
+/// Removes a label. The messages stay where they are otherwise. It cannot be undone.
+pub fn Store.remove_label(mut s: Store, folder: i64) needs { std.sys.Fs } fails { Error } {
+    let f: Folder = own_label(mut s, folder)?
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let linked: bool = ints(mut s, "SELECT folder FROM folder_links WHERE folder = ?", [num(folder)])?.len() > 0
+        let _ = run(mut s, "DELETE FROM label_tasks WHERE folder = ?", [num(folder)])?
+        // One that the server never heard of is only here.
+        if linked { to_do(mut s, f.account, folder, "remove", f.name)? } else { take_off_all(mut s, f.account, folder)? }
+    }
+    finish(mut s, r)?
+}
+
+priv fn to_do(mut s: Store, account: i64, folder: i64, what: str, was: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "INSERT INTO label_tasks(folder, account, what, was) VALUES(?, ?, ?, ?)", [num(folder), num(account), txt(what), txt(was)])?
+}
+
+priv fn task_of(mut s: Store, folder: i64) -> Option<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT what, was FROM label_tasks WHERE folder = ?", [num(folder)])?
+    if r.len() == 0 { .None } else { .Some((text(r, 0, 0), text(r, 0, 1))) }
+}
+
+/// The folders of an account that something is to be done with.
+priv fn tasks(mut s: Store, account: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT folder FROM label_tasks WHERE account = ? ORDER BY folder", [num(account)])? }
+
+/// The next label to rename or remove on the server. One that is to be made comes with [[Store.folder_to_make]].
+pub fn Store.label_to_change(mut s: Store, account: i64) -> Option<Labelling> needs { std.sys.Fs } fails { Error } {
+    for id in tasks(mut s, account)? {
+        let .Some((what, _)) = task_of(mut s, id)? else { continue }
+        let r: bsqlite.RowSet = rows(mut s, "SELECT l.remote, f.name FROM folder_links l JOIN folders f ON f.id = l.folder WHERE l.folder = ?", [num(id)])?
+        if what == "make" { continue }
+        if r.len() == 0 {
+            // Somebody else has removed it, or given it another name.
+            let _ = run(mut s, "DELETE FROM label_tasks WHERE folder = ?", [num(id)])?
+            continue
+        }
+        return .Some(if what == "remove" { .Remove { folder: id, remote: text(r, 0, 0) } } else { .Rename { folder: id, remote: text(r, 0, 0), name: text(r, 0, 1) } })
+    }
+    .None
+}
+
+/// What the server calls folders now that one of them has another name: what it was, and what it is.
+@derive(Eq, Show)
+pub struct Renamed { pub was: str, pub now: str }
+
+/// The server has done it. `name` is what the label was to be called when it was asked. `list` has the new ids of the label and of
+/// those inside it.
+pub fn Store.label_renamed(mut s: Store, account: i64, folder: i64, name: str, list: Vec<Renamed>) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for x in list {
+            let id: i64 = links(mut s, account)?.get_cloned(x.was) ?? 0
+            if id == 0 || links(mut s, account)?.contains(x.now) { continue }
+            let _ = run(mut s, "UPDATE folder_links SET remote = ? WHERE folder = ?", [txt(x.now), num(id)])?
+        }
+        let _ = run(mut s, "DELETE FROM label_tasks WHERE folder = ? AND what = 'rename'", [num(folder)])?
+        // It can have got yet another name meanwhile.
+        for f in s.folders(.Some(account))? { if f.id == folder && f.name != name { to_do(mut s, account, folder, "rename", name)? } }
+    }
+    finish(mut s, r)?
+}
+
+pub fn Store.label_removed(mut s: Store, account: i64, folder: i64) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try take_off_all(mut s, account, folder)
+    finish(mut s, r)?
+}
+
+/// Takes a label off every message, and out of every waiting change, so that nothing makes it again.
+priv fn take_off_all(mut s: Store, account: i64, folder: i64) needs { std.sys.Fs } fails { Error } {
+    let open: Vec<Open> = open_changes(mut s, account, 0)?
+    for c in open {
+        if !c.was.folders.contains(folder) && !c.wanted.folders.contains(folder) { continue }
+        let was: State = without(c.was, folder)
+        let wanted: State = without(c.wanted, folder)
+        let _ = run(mut s, "UPDATE changes SET was = ?, wanted = ? WHERE id = ?", [txt(was.text()), txt(wanted.text()), num(c.id)])?
+        // Nothing is left of it.
+        if was == wanted { close_change(mut s, c, "sent")? }
+    }
+    let some: Set<i64> = Set.new()
+    for id in ints(mut s, "SELECT message FROM placed WHERE folder = ?", [num(folder)])? { let _ = some.insert(id) }
+    for c in open { let _ = some.insert(c.message) }
+    for id in some.items_view() {
+        if ints(mut s, "SELECT message FROM held WHERE message = ?", [num(id)])?.len() > 0 { rebase(mut s, account, id, without(base_of(mut s, id)?, folder))? }
+        let old: State = state_of(mut s, id)?
+        if old.folders.contains(folder) { set_state(mut s, id, old, without(old, folder))? }
+    }
+    for t in ["label_tasks WHERE folder", "folder_links WHERE folder", "folders WHERE id"] { let _ = run(mut s, "DELETE FROM $t = ?", [num(folder)])? }
+    let _ = run(mut s, "INSERT INTO gone_folders(id) VALUES(?)", [num(folder)])?
+}
+
+priv fn without(on: State, folder: i64) -> State {
+    let out: State = on.clone()
+    out.folders = [f for f in out.folders if f != folder]
+    out
+}
+
+/// The server will not do it, so it is as it was, and the owner is told why.
+pub fn Store.label_refused(mut s: Store, account: i64, folder: i64, why: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    let .Some((what, was)) = task_of(mut s, folder)? else { return }
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        let _ = run(mut s, "DELETE FROM label_tasks WHERE folder = ?", [num(folder)])?
+        if what == "rename" { for f in s.folders(.Some(account))? { if f.id == folder { call_it(mut s, account, f.name, was)? } } }
+        notice(mut s, account, 0, 0, why, now, "$what-label")?
+    }
+    finish(mut s, r)?
+}
+
+/// The names of the server's folders as they will be when what waits is done, so that a new name is not taken back meanwhile.
+priv fn as_they_will_be(mut s: Store, account: i64, given: Vec<RemoteFolder>) -> Vec<RemoteFolder> needs { std.sys.Fs } fails { Error } {
+    // Known by the id at the server: what it was called when the owner renamed it can be different there by now, when a label that
+    // it is inside has got its new name first.
+    let waiting: Vec<(str, str)> = []
+    let r: bsqlite.RowSet = rows(mut s, "SELECT l.remote, f.name FROM label_tasks t JOIN folder_links l ON l.folder = t.folder JOIN folders f ON f.id = t.folder WHERE t.account = ? AND t.what = 'rename'", [num(account)])?
+    for i in 0..r.len() { for f in given { if f.remote == text(r, i, 0) { waiting.push((f.path.clone(), text(r, i, 1))) } } }
+    let list: Vec<RemoteFolder> = given.clone()
+    for i in 0..list.len() {
+        // The innermost counts, because its name here is the whole of it.
+        let inner: u64 = 0
+        for (path, name) in waiting {
+            if path.len() <= inner || !(given[i].path == path || given[i].path.starts_with("$path/")) { continue }
+            inner = path.len()
+            list[i].path = "$name${given[i].path[path.len()..]}"
+        }
+    }
+    list
+}

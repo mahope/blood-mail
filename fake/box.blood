@@ -47,6 +47,9 @@ pub struct Box {
     priv turned: u64
     /// How many messages it has found.
     priv found: u64
+    priv tokens: Option<u64>
+    /// See `labels.blood`.
+    priv ways: Ways
 }
 
 /// Something that the server was asked to send, and who it was for.
@@ -66,11 +69,14 @@ priv const GONE: u8 = 2
 /// A server with an inbox and one more folder, and no archive.
 pub fn mail_box(seed: u64) -> std.sync.Mutex<Box> {
     let places: Vec<Place> = [Place { id: "f0", name: "Inbox", role: "inbox" }, Place { id: "f1", name: "Projects", role: "" }]
-    std.sync.Mutex.new(Box { items: [], places, log: [], shifts: 0, oldest: 0, next: 0, faults: 0, luck: seed | 1, refuse: 0, lose: false, bad: "", cut: false, late: 0, before: [], writes: 0, get: 50, tells: false, files: [], sent: [], waits: .None, busy: [], post: new_post(), carrier: new_carrier(), room: 4, guests: 0, dull: false, open: 0, most: 0, turned: 0, found: 0 })
+    std.sync.Mutex.new(Box { items: [], places, log: [], shifts: 0, oldest: 0, next: 0, faults: 0, luck: seed | 1, refuse: 0, lose: false, bad: "", cut: false, late: 0, before: [], writes: 0, get: 50, tells: false, files: [], sent: [], waits: .None, busy: [], post: new_post(), carrier: new_carrier(), room: 4, guests: 0, dull: false, open: 0, most: 0, turned: 0, found: 0, tokens: .None, ways: no_labels() })
 }
 
 /// Out of 100 requests, about this many go wrong, in different ways.
 pub fn go_wrong(b: std.sync.Mutex<Box>, percent: u64) { b.with { mut i => i.faults = percent } }
+/// The servers for reading and sending take tokens (XOAUTH2), those from [[tokens]] from this number on. The ones before have
+/// ended: who signed in with one is hung up on, and who tries to is told why not.
+pub fn take_tokens(b: std.sync.Mutex<Box>, from: u64) { b.with { mut i => i.tokens = .Some(from) } }
 /// Says no to every change of a message.
 pub fn refuse(b: std.sync.Mutex<Box>, times: u64) { b.with { mut i => i.refuse = times } }
 /// Tells about changes with server-sent events.
@@ -129,7 +135,7 @@ pub fn add(b: std.sync.Mutex<Box>, raw: Vec<u8>, received: i64, folder: str) -> 
     b.with { mut i =>
         let id: str = "m${i.next}"
         i.next += 1
-        i.items.push(Item { id: id.clone(), raw: raw.clone(), received, folders: [folder.clone()], keywords: [] })
+        i.items.push(Item { id: id.clone(), raw: raw.clone(), received, folders: i.around(folder), keywords: [] })
         i.log.push(Note { id: id.clone(), kind: MADE })
         id
     }
@@ -137,8 +143,10 @@ pub fn add(b: std.sync.Mutex<Box>, raw: Vec<u8>, received: i64, folder: str) -> 
 
 pub fn make_place(b: std.sync.Mutex<Box>, name: str, role: str = "") -> str {
     b.with { mut i =>
-        let id: str = "f${i.places.len()}"
-        i.places.push(Place { id: id.clone(), name: name.clone(), role: role.clone() })
+        // With labels, those that mean something are there already, and there is no archive.
+        if i.ways.on && role.len() > 0 && i.role_id(role).len() > 0 { return i.role_id(role) }
+        let id: str = i.new_place()
+        i.places.push(Place { id: id.clone(), name: name.clone(), role: if i.ways.on { "" } else { role.clone() } })
         i.shifts += 1
         id
     }
@@ -149,7 +157,7 @@ pub fn touch(b: std.sync.Mutex<Box>, id: str, folder: Option<str>, keyword: str,
         for n in 0..i.items.len() {
             if i.items[n].id != id { continue }
             i.before.push(i.items[n].clone())
-            if folder is .Some(f) { i.items[n].folders = [f.clone()] }
+            if folder is .Some(f) { i.items[n].folders = i.around(f) }
             if keyword.len() > 0 {
                 i.items[n].keywords = [k.clone() for k in i.items[n].keywords if k != keyword]
                 if on { i.items[n].keywords.push(keyword.clone()) }
@@ -188,6 +196,8 @@ pub fn reply(b: std.sync.Mutex<Box>, url: str, r: Request) -> Vec<Act> { b.with 
 /// - `crowd`: it says that there are too many requests at the same moment
 /// - `crowd-set`: the same, only when asked to change something
 /// - `password`: it does not accept the password
+/// - `crowded`: it says that there are too many connections, when somebody signs in, only over IMAP
+/// - `spent`: it says that there has been too much today, to everything after signing in, only over IMAP
 /// - `hang IDS`: it hangs up when asked for one of those messages, only over IMAP
 /// - `few`: it can only keep whether a message is read, only over IMAP
 /// - `keep`: it can not mark a message as deleted now, only over IMAP
@@ -579,3 +589,17 @@ priv fn key_of(raw: Vec<u8>) -> Vec<str> {
     for line in std.text.from_utf8_lossy(raw).split("\r\n") { if line.starts_with("Message-ID: <") && line.ends_with(">") { return [line[13..line.len() - 1].clone()] } }
     []
 }
+
+/// The number of the token in the answer to XOAUTH2, when it is one that is good now.
+fn Box.token_in(i: Box, coded: str) -> Option<u64> {
+    let from: u64 = i.tokens?
+    let b: Option<Vec<u8>> = try std.enc.base64_decode_vec(coded, .Standard)
+    let said: str = std.text.from_utf8_lossy(b?)
+    if !said.starts_with("user=") || !said.ends_with("\u{1}\u{1}") { return .None }
+    let at: Option<u64> = try said.find("\u{1}auth=Bearer access-")
+    let n: Option<u64> = try std.num.parse_u64(said[at? + 20..said.len() - 2])
+    if n? < from { .None } else { n }
+}
+
+/// What it says to somebody with a token that it does not take. Then it waits for an empty line, and says no.
+fn why_not() -> str { std.enc.base64_str(std.bytes.of_str("{\"status\":\"400\",\"schemes\":\"Bearer\",\"scope\":\"https://mail.example.test/\"}"), .Standard) }

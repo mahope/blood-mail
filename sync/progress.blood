@@ -77,6 +77,8 @@ pub struct Progress {
     priv failures: u64
     /// The name or the password was not accepted.
     priv rejected: bool
+    /// The sign-in at the provider is over. Nobody is asked before the owner has done something.
+    priv signed_out: bool
     /// How many times it had to start again since everything was last the same.
     priv restarts: u64
     priv pages: u64
@@ -151,7 +153,7 @@ pub struct Progress {
 }
 
 pub fn Progress.new(account: i64, pace: Pace) -> Progress {
-    Progress { account, pace: pace.clone(), signed_in: false, events: false, folders_due: true, folders_read: false, folder_reads: 0, folders_at: 0, dirty: true, retry_at: 0, failures: 0, rejected: false, restarts: 0, pages: 0, asked: false, fetching: false, making: 0, mismatches: 0, most: 500, idle: false, sending: false, poll_at: 0, stale: 0, fetched: [], single: 0, tries: Map.new(), cut: 0, holds: 0, busy: 0, busy_fetching: false, rest_at: 0, held: Set.new(), held_until: 0, held_row: 0, recall_at: 0, send_at: 0, send_failures: 0, denials: Map.new(), unsure: Map.new(), looking: false, look_at: 0, looks: MOST_LOOKS, restless: 0, sought: Set.new(), searches: 0, post: .None, step: .Waiting, asking: false, post_tries: 0, post_asks: 0, post_rounds: 0, post_failures: 0, parcel: false, offered: .None, only_posts: false, stopped: false }
+    Progress { account, pace: pace.clone(), signed_in: false, events: false, folders_due: true, folders_read: false, folder_reads: 0, folders_at: 0, dirty: true, retry_at: 0, failures: 0, rejected: false, signed_out: false, restarts: 0, pages: 0, asked: false, fetching: false, making: 0, mismatches: 0, most: 500, idle: false, sending: false, poll_at: 0, stale: 0, fetched: [], single: 0, tries: Map.new(), cut: 0, holds: 0, busy: 0, busy_fetching: false, rest_at: 0, held: Set.new(), held_until: 0, held_row: 0, recall_at: 0, send_at: 0, send_failures: 0, denials: Map.new(), unsure: Map.new(), looking: false, look_at: 0, looks: MOST_LOOKS, restless: 0, sought: Set.new(), searches: 0, post: .None, step: .Waiting, asking: false, post_tries: 0, post_asks: 0, post_rounds: 0, post_failures: 0, parcel: false, offered: .None, only_posts: false, stopped: false }
 }
 
 /// Whether everything was done when it last looked.
@@ -160,9 +162,13 @@ pub fn Progress.is_idle(p: Progress) -> bool { p.idle }
 /// The server, or the way to it, failed the last time, so waiting for it can take long.
 pub fn Progress.is_in_trouble(p: Progress) -> bool { p.rejected || p.failures > 0 || p.post_failures > 0 }
 
+/// Whether the owner has to sign in at the provider again.
+pub fn Progress.is_signed_out(p: Progress) -> bool { p.signed_out }
+
 /// The owner asks for it now: does not wait after an earlier failure, and asks the server for changes.
 pub fn Progress.hurry(mut p: Progress) {
     p.retry_at = 0
+    p.signed_out = false
     p.failures = 0
     p.dirty = true
     p.asked = true
@@ -224,6 +230,10 @@ pub fn Progress.next(mut p: Progress, mut s: store.Store, now: u64, wall: i64) -
             if !p.folders_read { return .Folders }
             p.making = f.id
             return .MakeFolder { folder: f.id, name: f.name.clone(), role: f.role.clone() }
+        }
+        if s.label_to_change(p.account)? is .Some(what) {
+            p.making = match what { .Rename { folder, .. } => folder, .Remove { folder, .. } => folder }
+            return .ChangeLabel { what }
         }
         let out: Vec<store.Outgoing> = s.send_next(p.account, std.num.min(p.pace.send, p.most))?
         p.sending = out.len() > 0
@@ -329,10 +339,12 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
     if done is .Failed { e } { return p.failed(mut s, e, now, wall)? }
     if !(done is .Woken || done is .Changed(_)) && p.fetching == p.busy_fetching { p.busy = 0 }
     match done {
-        .SignedIn { account, read_only, events, most, sends, from } => {
+        .SignedIn { account, read_only, events, most, sends, from, labels } => {
+            s.set_labels(a, labels)?
             // What it said last time still holds when it could not say it now.
             if !sends { s.set_identities(a, false, [])? } else if from is .Some(list) { s.set_identities(a, true, list)? }
             p.rejected = false
+            p.signed_out = false
             p.most = most
             s.set_remote(a, account)?
             // Then the connection is made again, as one that cannot write.
@@ -357,7 +369,7 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
             false
         }
         .News { news } => {
-            if p.needs_folders(mut s, news.updated)? { return false }
+            if p.needs_folders(mut s, news.updated)? || p.needs_folders(mut s, news.looked)? { return false }
             s.news(a, news, wall)?
             if news.updated.len() > 0 { look_later(mut p, now) } else if !news.more { p.restless = 0 }
             p.dirty = news.more || told.mail || p.asked
@@ -370,7 +382,7 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
                 p.folders_read = false
                 p.poll_at = now + (if p.events { p.pace.calm_ms } else { p.pace.poll_ms }) * 1_000_000
             }
-            news.updated.len() + news.destroyed.len() + news.whole.len() > 0
+            news.updated.len() + news.destroyed.len() + news.whole.len() + news.looked.len() > 0
         }
         .Listed { page } => {
             // Pages with nothing new come after the list was read from the top again. A server that
@@ -398,7 +410,15 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
             if s.unsettled(a)? { p.dirty = true }
             true
         }
-        .Fetched { wait: .Some(seconds), list } if list.len() == 0 => {
+        .Fetched { wait: .Some(seconds), full: true, .. } => {
+            // It is about all messages. News and changes go on.
+            p.held = Set.new()
+            p.held_row = MOST_HELD
+            p.held_until = now + seconds * 1_000_000_000
+            s.set_problem(a, "as much mail has come today as the server allows for one account, so the rest waits until tomorrow")?
+            false
+        }
+        .Fetched { wait: .Some(seconds), list, .. } if list.len() == 0 => {
             let e: jmap.Error = .Wait { seconds }
             p.holds += 1
             // It is the first one that the server will not give now. The others can come before it.
@@ -418,7 +438,7 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
             s.set_problem(a, e.text())?
             false
         }
-        .Fetched { list, wait } => {
+        .Fetched { list, wait, .. } => {
             if list.view_of().any({ f => f is .Mail { .. } || f is .State { .. } }) {
                 p.cut = 0
                 p.holds = 0
@@ -454,6 +474,19 @@ pub fn Progress.apply(mut p: Progress, mut s: store.Store, done: Done, told: Tol
         .MadeFolder { folder, remote } => {
             p.folders_read = false
             if !(remote is .Some(id) && s.folder_made(a, folder, id)?) { s.folder_refused(a, folder, "the server will not make the folder", wall)? }
+            true
+        }
+        .Relabelled { folder, came } => {
+            match came {
+                .Renamed { name, list } => s.label_renamed(a, folder, name, list)?,
+                .Removed => s.label_removed(a, folder)?,
+                .Refused { why } => s.label_refused(a, folder, why, wall)?,
+                // The folders say so too, when they are read again.
+                .Away => if p.folders_read { s.label_refused(a, folder, "the label is not on the server any more", wall)? },
+            }
+            p.folders_read = false
+            p.folders_due = true
+            p.dirty = true
             true
         }
         .Sent { done: ok, refused, denied, later, again: undone, unsure, moved, copied } => {
@@ -592,7 +625,7 @@ priv fn Progress.failed(mut p: Progress, mut s: store.Store, e: jmap.Error, now:
     if p.parcel { p.post = .None }
     if p.post is .Some(_) {
         let told: bool = p.errand_failed(mut s, e, wall)?
-        if !(e is .Net { .. } || e is .SignIn || e is .OnlyAscii || e is .Wait { .. }) {
+        if !(e is .Net { .. } || e.is_sign_in() || e is .Wait { .. }) {
             if p.post_failures > MOST_BUSY { s.set_problem(a, e.text())? }
             return told
         }
@@ -667,7 +700,7 @@ priv fn Progress.failed(mut p: Progress, mut s: store.Store, e: jmap.Error, now:
             return false
         }
     }
-    if (sending || p.making != 0) && !(e is .SignIn | .OnlyAscii) && !(e is .Wait { .. }) {
+    if (sending || p.making != 0) && !e.is_sign_in() && !(e is .Wait { .. }) {
         if e is .Bad || e is .Status || e is .Missing || e is .NoJmap { p.signed_in = false }
         p.send_later(mut s, e.text(), now)?
         return false
@@ -684,7 +717,14 @@ priv fn Progress.failed(mut p: Progress, mut s: store.Store, e: jmap.Error, now:
             p.later(now)
             p.retry_at = std.num.max(p.retry_at, now + seconds * 1_000_000_000)
         }
-        .SignIn | .OnlyAscii => {
+        .SignedOut => {
+            p.rejected = true
+            p.signed_out = true
+            p.signed_in = false
+            p.failures += 1
+            p.retry_at = now + UNTIL_ASKED
+        }
+        .SignIn | .OnlyAscii | .NoToken => {
             p.rejected = true
             p.signed_in = false
             p.failures += 1
@@ -698,6 +738,8 @@ priv fn Progress.failed(mut p: Progress, mut s: store.Store, e: jmap.Error, now:
     false
 }
 
+/// Ten years, in nanoseconds: it is the owner that ends this wait.
+priv const UNTIL_ASKED: u64 = 315_360_000_000_000_000
 priv const MOST_TRIES: u64 = 3
 priv const MOST_LOST: u64 = 20
 priv const MOST_WAITS: u64 = 5
@@ -706,7 +748,11 @@ priv const MOST_PATIENCE: u64 = 30_000_000_000
 
 /// Does everything there is to do for an account, and stops when it is done, or when the server
 /// cannot be reached or asks for a long time. `tell` hears after each step that saved something.
-pub fn once(mut s: store.Store, account: i64, mut l: Link, pace: Pace, tell: (mut store.Store) -> ()) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+pub fn once(mut s: store.Store, account: i64, mut l: Link, pace: Pace, tell: (mut store.Store) -> ()) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } { once_keeping(mut s, account, mut l, pace, tell, { mut _ => () })? }
+
+/// The same for an account that signs in at a provider. After each step `keep` saves a new refresh token, if there is one, before
+/// anything else is done.
+pub fn once_keeping(mut s: store.Store, account: i64, mut l: Link, pace: Pace, tell: (mut store.Store) -> (), keep: (mut Link) -> ()) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
     let p: Progress = Progress.new(account, pace)
     while !p.stopped {
         let job: Job = p.next(mut s, std.sys.Clock.now(), wall_seconds())?
@@ -716,6 +762,7 @@ pub fn once(mut s: store.Store, account: i64, mut l: Link, pace: Pace, tell: (mu
         if p.holds > MOST_WAITS || (job is .Wait { until } && std.num.max(until, std.num.max(p.rest_at, p.held_until)) > std.sys.Clock.now() + pace.longest_ms * 1_000_000) { return false }
         if p.rejected || p.failures > MOST_TRIES || p.cut > MOST_LOST || p.restless > MOST_RESTLESS + 5 || (job is .Wait { .. } && (p.send_failures > MOST_TRIES || p.post_failures > MOST_TRIES)) { return false }
         let (done, told): (Done, Told) = l.perform(job)
+        keep(mut l)
         if p.apply(mut s, done, told, std.sys.Clock.now(), wall_seconds())? { tell(mut s) }
     }
     false

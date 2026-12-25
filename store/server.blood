@@ -26,14 +26,16 @@ pub struct Server {
     pub problem: str
     /// The owner has asked for it to be the same as the server, and that has not come true yet.
     pub asked: bool
+    /// Where the account signs in, or empty when it has a password.
+    pub provider: str
 }
 
-priv const SERVER: str = "SELECT account, url, user, remote, read_only, state, listed, last, synced, problem, asked FROM servers"
+priv const SERVER: str = "SELECT account, url, user, remote, read_only, state, listed, last, synced, problem, asked, provider FROM servers"
 
 priv fn server_at(r: bsqlite.RowSet, i: u64) -> Server {
     Server {
         account: int(r, i, 0), url: text(r, i, 1), user: text(r, i, 2), remote: text(r, i, 3), read_only: int(r, i, 4) != 0,
-        state: text(r, i, 5), listed: int(r, i, 6) != 0, last: text(r, i, 7), synced: int(r, i, 8), problem: text(r, i, 9), asked: int(r, i, 10) != 0,
+        state: text(r, i, 5), listed: int(r, i, 6) != 0, last: text(r, i, 7), synced: int(r, i, 8), problem: text(r, i, 9), asked: int(r, i, 10) != 0, provider: text(r, i, 11),
     }
 }
 
@@ -51,15 +53,16 @@ pub fn Store.servers(mut s: Store) -> Vec<Server> needs { std.sys.Fs } fails { E
 pub struct Login { pub url: str, pub user: str }
 
 /// Makes an account that is a copy of one on a server.
-pub fn Store.add_server(mut s: Store, name: str, address: str, at: Login, read_only: bool) -> i64 needs { std.sys.Fs } fails { Error } {
+pub fn Store.add_server(mut s: Store, name: str, address: str, at: Login, read_only: bool, provider: str = "") -> i64 needs { std.sys.Fs } fails { Error } {
     if name.trim().len() == 0 { fail .Invalid { why: "an account needs a name" } }
     // What is kept for an account beside its first password has a name with such a character in it.
     if core.clean_line(name) != name { fail .Invalid { why: "the name of an account cannot have control characters in it" } }
     if ints(mut s, "SELECT id FROM accounts WHERE name = ?", [txt(name)])?.len() > 0 { fail .Invalid { why: "there is an account called $name already" } }
+    if provider.len() > 0 { is_ready(mut s, provider)? }
     begin(mut s)?
     let r: Result<i64, Error> = try {
         let id: i64 = new_account(mut s, name, address)?
-        let _ = run(mut s, "INSERT INTO servers(account, url, user, remote, read_only, state, listed, last, round, synced, problem, asked) VALUES(?, ?, ?, '', ?, '', 0, '', 1, 0, '', 1)", [num(id), txt(at.url), txt(at.user), flag(read_only)])?
+        let _ = run(mut s, "INSERT INTO servers(account, url, user, remote, read_only, state, listed, last, round, synced, problem, asked, provider) VALUES(?, ?, ?, '', ?, '', 0, '', 1, 0, '', 1, ?)", [num(id), txt(at.url), txt(at.user), flag(read_only), txt(provider)])?
         id
     }
     finish(mut s, r)?
@@ -109,7 +112,7 @@ pub fn Store.remove_account(mut s: Store, account: i64) needs { std.sys.Fs } fai
     let r: Result<(), Error> = try {
         for m in ints(mut s, "SELECT id FROM messages WHERE account = ?", [num(account)])? { forget(mut s, m)? }
         for f in ints(mut s, "SELECT id FROM folders WHERE account = ?", [num(account)])? { let _ = run(mut s, "INSERT INTO gone_folders(id) VALUES(?)", [num(f)])? }
-        for t in ["folder_links", "folders", "labels", "thread_links", "wanted", "skipped", "looks", "notices", "changes", "servers", "tallies", "posts", "identities", "people", "signatures", "outlets", "senders", "agent_posts", "agent_people"] {
+        for t in ["folder_links", "folders", "labels", "thread_links", "wanted", "skipped", "looks", "notices", "changes", "servers", "tallies", "posts", "identities", "people", "signatures", "outlets", "senders", "agent_posts", "agent_people", "label_tasks"] {
             let _ = run(mut s, "DELETE FROM $t WHERE account = ?", [num(account)])?
         }
         // The next account can get its number.
@@ -176,7 +179,7 @@ priv fn links(mut s: Store, account: i64) -> Map<str, i64> needs { std.sys.Fs } 
 
 priv fn match_folders(mut s: Store, account: i64, given: Vec<RemoteFolder>) -> bool needs { std.sys.Fs } fails { Error } {
     // A server can have an archive without saying so. Then the folder with that name is it.
-    let list: Vec<RemoteFolder> = given.clone()
+    let list: Vec<RemoteFolder> = as_they_will_be(mut s, account, given)?
     if !list.view_of().any({ f => f.role == "archive" }) {
         for i in 0..list.len() {
             if list[i].role.len() == 0 && list[i].path.lower() == "archive" {
@@ -257,7 +260,7 @@ priv fn drop_gone(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails
     let any: bool = false
     for f in s.folders(.Some(account))? {
         if linked.contains(f.id) || f.role == "archive" || f.role == "inbox" || f.total > 0 { continue }
-        if pending_into(mut s, account, f.id)? { continue }
+        if pending_into(mut s, account, f.id)? || task_of(mut s, f.id)? is .Some(_) { continue }
         let _ = run(mut s, "DELETE FROM folders WHERE id = ?", [num(f.id)])?
         let _ = run(mut s, "INSERT INTO gone_folders(id) VALUES(?)", [num(f.id)])?
         any = true
@@ -273,16 +276,24 @@ priv fn pending_into(mut s: Store, account: i64, folder: i64) -> bool needs { st
 /// A local folder that something is waiting to be moved to, and that the server does not have.
 pub fn Store.folder_to_make(mut s: Store, account: i64) -> Option<Folder> needs { std.sys.Fs } fails { Error } {
     let linked: Vec<i64> = ints(mut s, "SELECT folder FROM folder_links WHERE account = ?", [num(account)])?
+    for id in tasks(mut s, account)? {
+        if !(task_of(mut s, id)? is .Some(("make", _))) { continue }
+        if linked.contains(id) {
+            let _ = run(mut s, "DELETE FROM label_tasks WHERE folder = ?", [num(id)])?
+            continue
+        }
+        for f in s.folders(.Some(account))? { if f.id == id { return .Some(f.clone()) } }
+    }
     for p in open_changes(mut s, account, 0)? {
         for id in p.wanted.folders {
-            if linked.contains(id) || p.was.folders == p.wanted.folders { continue }
+            if (p.all != 0 && p.was.folders.contains(id)) || linked.contains(id) || p.was.folders == p.wanted.folders { continue }
             for f in s.folders(.Some(account))? { if f.id == id { return .Some(f.clone()) } }
         }
     }
     .None
 }
 
-/// Notes that the server has made a folder. False when it gave a folder that we know as another one.
+/// Notes that the server has made a folder, also one that is a label. False when it gave a folder that we know as another one.
 pub fn Store.folder_made(mut s: Store, account: i64, folder: i64, remote: str) -> bool needs { std.sys.Fs } fails { Error } {
     if links(mut s, account)?.contains(remote) { return false }
     let _ = run(mut s, "DELETE FROM folder_links WHERE folder = ?", [num(folder)])?
@@ -292,6 +303,7 @@ pub fn Store.folder_made(mut s: Store, account: i64, folder: i64, remote: str) -
 
 /// The server will not make a folder: every change that needs it is taken back.
 pub fn Store.folder_refused(mut s: Store, account: i64, folder: i64, why: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    s.label_refused(account, folder, why, now)?
     let out: Vec<Refused> = []
     for p in open_changes(mut s, account, 0)? { if p.wanted.folders.contains(folder) && p.was.folders != p.wanted.folders { out.push(Refused { change: p.id, why: why.clone() }) } }
     s.answered(account, [], out, now)?
@@ -300,8 +312,9 @@ pub fn Store.folder_refused(mut s: Store, account: i64, folder: i64, why: str, n
 // ---- messages from the server
 
 /// The server's state of one message. `rest` is everything else that the server has noted on it.
-/// `print` is what it can be recognised by when its id changes, and `at` when the server got it. Both can be left out.
-pub struct Seen { pub remote: str, pub folders: Vec<str>, pub seen: bool, pub flagged: bool, pub labels: Vec<str>, pub rest: str, pub print: str = "", pub at: i64 = 0 }
+/// `print` is what it can be recognised by when its id changes, and `at` when the server got it. `thread` is what the server calls
+/// its thread, when it has threads itself. All three can be left out.
+pub struct Seen { pub remote: str, pub folders: Vec<str>, pub seen: bool, pub flagged: bool, pub labels: Vec<str>, pub rest: str, pub print: str = "", pub at: i64 = 0, pub thread: str = "" }
 
 /// A message to fetch. `known` ones are here, and only their state is needed.
 @derive(Eq, Show)
@@ -429,7 +442,7 @@ priv fn receive_all(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) nee
                     rebase(mut s, account, id, base)?
                     note_read(mut s, account, id)?
                 } else {
-                    let new: Option<i64> = save_message(mut s, account, raw, std.hash.xxh64(raw, 0).to_i64(), base, if seen.at > 0 { std.num.min(seen.at, now) } else { now })?
+                    let new: Option<i64> = save_message(mut s, account, raw, std.hash.xxh64(raw, 0).to_i64(), base, if seen.at > 0 { std.num.min(seen.at, now) } else { now }, seen.thread)?
                     if new is .Some(n) {
                         let _ = run(mut s, "INSERT INTO held(message, account, remote, round, base, rest, print) VALUES(?, ?, ?, ?, ?, ?, ?)", [num(n), num(account), txt(remote), num(round), txt(base.text()), txt(rest_of(linked, seen)), txt(seen.print)])?
                         note_read(mut s, account, n)?
@@ -611,11 +624,13 @@ pub fn Store.knows_folders(mut s: Store, account: i64, list: Vec<Seen>) -> bool 
 }
 
 /// A change that the server does not have for certain.
-priv struct Open { id: i64, message: i64, undo: i64, sending: bool, was: State, wanted: State, base: str, touched: bool }
+/// `all` is the folder with every message in an account with labels, and otherwise 0.
+priv struct Open { id: i64, message: i64, undo: i64, sending: bool, was: State, wanted: State, base: str, touched: bool, all: i64 }
 
 /// Those of one message, or of the whole account when `message` is 0. Oldest first.
 priv fn open_changes(mut s: Store, account: i64, message: i64) -> Vec<Open> needs { std.sys.Fs } fails { Error } {
     let out: Vec<Open> = []
+    let all: i64 = whole_folder(mut s, account)?
     let columns: str = "SELECT id, message, undo, state, was, wanted, base, touched, account FROM changes"
     let found: Vec<bsqlite.RowSet> = if message != 0 { [rows(mut s, "$columns WHERE message = ?", [num(message)])?] } else {
         [rows(mut s, "$columns WHERE state = 'sending' AND account = ?", [num(account)])?, rows(mut s, "$columns WHERE state = 'waiting' AND account = ?", [num(account)])?]
@@ -627,7 +642,7 @@ priv fn open_changes(mut s: Store, account: i64, message: i64) -> Vec<Open> need
             if (state != "waiting" && state != "sending") || int(r, i, 8) != account || text(r, i, 4).len() == 0 { continue }
             out.push(Open {
                 id: int(r, i, 0), message: int(r, i, 1), undo: int(r, i, 2), sending: state == "sending",
-                was: parse_state(text(r, i, 4))?, wanted: parse_state(text(r, i, 5))?, base: text(r, i, 6), touched: int(r, i, 7) != 0,
+                was: parse_state(text(r, i, 4))?, wanted: parse_state(text(r, i, 5))?, base: text(r, i, 6), touched: int(r, i, 7) != 0, all,
             })
         }
     }
@@ -635,13 +650,22 @@ priv fn open_changes(mut s: Store, account: i64, message: i64) -> Vec<Open> need
     out
 }
 
+/// Whether a change only puts labels on and takes them off, and the message stays among all mail.
+priv fn Open.labels(c: Open) -> bool { c.all != 0 && c.was.folders.contains(c.all) && c.wanted.folders.contains(c.all) }
+
 /// What `on` becomes with a change. Moving says where the message ends, and the rest only says what
-/// is different.
+/// is different. So do labels.
 priv fn Open.over(c: Open, on: State) -> State {
     let out: State = on.clone()
     if c.was.seen != c.wanted.seen { out.seen = c.wanted.seen }
     if c.was.flagged != c.wanted.flagged { out.flagged = c.wanted.flagged }
-    if c.was.folders != c.wanted.folders { out.folders = c.wanted.folders.clone() }
+    if c.was.folders != c.wanted.folders && !c.labels() { out.folders = c.wanted.folders.clone() }
+    // Somebody can have thrown it out meanwhile. Then its labels do not matter.
+    if c.labels() && on.folders.contains(c.all) {
+        out.folders = [f for f in on.folders if c.wanted.folders.contains(f) || !c.was.folders.contains(f)]
+        for f in c.wanted.folders { if !c.was.folders.contains(f) && !out.folders.contains(f) { out.folders.push(f) } }
+        out.folders.sort()
+    }
     for l in c.was.labels { if !c.wanted.labels.contains(l) { out.labels = [k for k in out.labels if k != l] } }
     for l in c.wanted.labels { if !c.was.labels.contains(l) && !out.labels.contains(l) { out.labels.push(l) } }
     out.labels.sort()
@@ -684,8 +708,8 @@ priv fn gone(mut s: Store, account: i64, id: i64, now: i64) needs { std.sys.Fs }
 }
 
 /// One page of what has happened on the server since the last time. `whole` are the folders where that could only be found by
-/// comparing everything.
-pub struct News { pub state: str, pub more: bool, pub created: Vec<str>, pub updated: Vec<Seen>, pub destroyed: Vec<str>, pub whole: Vec<Whole> = [] }
+/// comparing everything. `looked` is how some messages are that the server did not say anything new about.
+pub struct News { pub state: str, pub more: bool, pub created: Vec<str>, pub updated: Vec<Seen>, pub destroyed: Vec<str>, pub whole: Vec<Whole> = [], pub looked: Vec<Seen> = [] }
 
 /// Saves a page of changes, and which version of the server's mail the copy is at now. After the
 /// last page, a change whose answer was lost is settled.
@@ -700,6 +724,7 @@ priv fn take_news(mut s: Store, account: i64, n: News, now: i64) needs { std.sys
     let _ = run(mut s, "UPDATE servers SET news = news + 1 WHERE account = ?", [num(account)])?
     for i in 0..n.created.len() { let _ = want(mut s, account, n.created[n.created.len() - 1 - i], true)? }
     for u in n.updated { take_state(mut s, account, linked, u)? }
+    for u in n.looked { compare_one(mut s, account, linked, u)? }
     for w in n.whole { take_whole(mut s, account, linked, w, now)? }
     for d in n.destroyed {
         let id: i64 = held_id(mut s, account, d)?
@@ -710,6 +735,12 @@ priv fn take_news(mut s: Store, account: i64, n: News, now: i64) needs { std.sys
     }
     let _ = run(mut s, "UPDATE servers SET state = ? WHERE account = ?", [txt(n.state), num(account)])?
     if !n.more { settle(mut s, account, now)? }
+}
+
+/// A message that we only looked at. When it is as we have it, that is no news, and one that was given up is not asked for again.
+priv fn compare_one(mut s: Store, account: i64, linked: Map<str, i64>, u: Seen) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT base, rest FROM held WHERE account = ? AND remote = ?", [num(account), txt(u.remote)])?
+    if r.len() > 0 && (rest_of(linked, u) != text(r, 0, 1) || local(mut s, account, linked, u)?.text() != text(r, 0, 0)) { take_state(mut s, account, linked, u)? }
 }
 
 /// What the news says about one message.
@@ -773,6 +804,8 @@ pub struct Outgoing {
     pub flagged: Option<bool>
     /// The folders it ends in, if it is moved.
     pub folders: Option<Vec<str>>
+    /// Those it was in, when only the difference is to be sent, as with labels.
+    pub before: Option<Vec<str>> = .None
     pub on: Vec<str>
     pub off: Vec<str>
     /// The server has a copy in the folder it goes to, from a try that was cut off.
@@ -821,9 +854,10 @@ priv fn take_out(mut s: Store, account: i64, limit: u64) -> Vec<Outgoing> needs 
         if c.was.folders != c.wanted.folders {
             let to: Vec<str> = known(names, c.wanted.folders)
             // It cannot be sent yet: the folder is not on the server.
-            if to.len() == 0 { continue }
+            if to.len() == 0 || (c.all != 0 && c.wanted.folders.view_of().any({ f => !names.contains(f) && !c.was.folders.contains(f) })) { continue }
             folders = .Some(to)
         }
+        let before: Option<Vec<str>> = if folders is .Some(_) && c.labels() { .Some(known(names, c.was.folders)) } else { .None }
         let copy: Option<str> = .None
         if folders is .Some(to) && copy_of(mut s, c.message)? is .Some((id, folder)) && to[0] == folder { copy = .Some(id.clone()) }
         out.push(Outgoing {
@@ -833,6 +867,7 @@ priv fn take_out(mut s: Store, account: i64, limit: u64) -> Vec<Outgoing> needs 
             seen: if c.was.seen != c.wanted.seen { .Some(c.wanted.seen) } else { .None },
             flagged: if c.was.flagged != c.wanted.flagged { .Some(c.wanted.flagged) } else { .None },
             folders,
+            before,
             on: label_names(mut s, [l for l in c.wanted.labels if !c.was.labels.contains(l)])?,
             off: label_names(mut s, [l for l in c.was.labels if !c.wanted.labels.contains(l)])?,
         })

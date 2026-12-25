@@ -10,7 +10,7 @@ a project of its own, and is not made by those who make Blood.
 > This is an early experiment, and Blood is still pre-alpha. We have reviewed its TLS client and cryptography
 > ourselves. There has been no independent audit. Do not connect an account you care about.
 
-The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP or IMAP server, groups mail
+The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP or IMAP server, also Gmail with its labels, groups mail
 in threads, searches it, writes it as Markdown, and can archive, move, label, mark and undo. There is a command line, a
 daemon that does the syncing, and an app that reads, searches, archives, copies, writes and sends, and syncs while it is
 open. On Linux and Windows it can use a server on another computer, over TLS. On a Mac it only takes a password for a
@@ -268,6 +268,72 @@ the server cannot do that. The password for sending is asked for on its own, als
 read from standard input, each is on a line of its own. Without an address for sending, such an account only reads. After a
 message is sent, a copy is put in the folder for sent mail, unless the server has done so.
 
+### Gmail
+
+> [!IMPORTANT]
+> This has **not been tried with a real Gmail account yet**. It is made from what Google has written, and tested only against our own
+> scripted server. Begin with `--read-only`, and with an account that you can do without.
+
+There are two ways in. The addresses of the servers are known, so you give only your own.
+
+**With an app password**, if your Google account can have one. It needs 2-Step Verification, and some work accounts and those with
+Advanced Protection cannot. Make it at <https://myaccount.google.com/apppasswords>, and then:
+
+```sh
+build/mail account add home gmail you@gmail.com            # asks for the app password
+```
+
+**By signing in with a browser.** Google wants to know which program asks, by a *client id*. Its terms do not let one stand in
+open source, so there is none here, and you make your own. It costs nothing, and is done once:
+
+1. Open <https://console.cloud.google.com/> and make a new project. The name does not matter.
+2. Go to **Google Auth Platform** and choose **Get started**. Give the app a name and your address, choose **External** under
+   *Audience*, give your address again, and agree to the terms.
+3. Go to **Audience** and choose **Publish app**, so that it says **In production**. Do not leave it in *Testing*: there Google ends each
+   sign-in after **seven days**, and you have to sign in again every week. You do not have to send it for verification.
+4. Go to **Clients**, choose **Create client**, and **Desktop app** as the type. Copy the client id and the client secret before
+   you close the window, because the secret is only shown then.
+5. Give both to the program, and sign in:
+
+```sh
+build/mail provider set google --client-id 1234-abcd.apps.googleusercontent.com   # asks for the secret
+build/mail account add home gmail you@gmail.com --sign-in
+```
+
+On Windows a browser opens. On Linux you open the address that is shown, in a browser on the same computer. If that computer is somewhere else,
+bring the port in the address to where the browser is, with `ssh -L`. It waits for five minutes.
+
+**What the warning means.** Google says that it has not verified the app. That is right: the app is the project that you have just made, and
+nobody at Google has looked at it. Check that the name is the one you gave it, choose **Advanced**, and go on. Google asks for access to
+read, write, send and delete all your mail, because its IMAP has no smaller one. Never go past that warning for a client id that somebody else has given you.
+A project can have at most 100 users who came past the warning.
+
+If the sign-in ends, because you changed your password or took the access back, the account says "sign in again" once. The mail and the changes that wait stay,
+and `mail account sign-in 1` goes on from there. It also changes an account from an app password to a browser. An account that was added with
+`--read-only` gets its address for sending in the same way: `mail account read-only 1 off`, and then `mail account sign-in 1`. With an app
+password it is `mail account sending 1 smtps://smtp.gmail.com`. What you signed in with is kept as a password is ([how](docs/adr/0012-provider-sign-in.md)).
+
+**Labels** are folders here, and a message with three labels is one message in several folders ([how](docs/adr/0013-labels.md)):
+
+```sh
+build/mail archive 1885266562394960                        # takes it out of the inbox, and nothing else
+build/mail label Travel 1885266562394960                   # puts a label on, and makes it if it is not there
+build/mail move 12 1885266562394960 --from 9               # puts on the label of folder 12 and takes off that of 9
+build/mail folder make 1 Travel/Norway
+build/mail folder rename 12 Trips                          # and those inside it
+build/mail folder remove 12                                # the mail stays. This cannot be undone
+```
+
+- All Mail, Spam and Trash must be shown to mail programs: *Settings, Labels, Show in IMAP*. If one is not, nothing is read or changed, and the
+  account says why. Another label that is hidden is not shown here, and is left alone.
+- Under *Settings, Forwarding and POP/IMAP*, do not limit the size of folders, or older mail does not come.
+- Google lets a program fetch 2500 MB a day. After 2000 MB the rest waits until the next day, and the account says so. The same is true when Google says
+  that it is too much, or that too many programs are connected.
+- A label that you change somewhere else is here within minutes on the newest mail: the last 500 numbers in All Mail, which are fewer
+  messages when some have been deleted. On older mail it can take six hours, if Google does not tell about it.
+
+### All accounts
+
 `mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes
 anything. It never connects to a server for sending.
 
@@ -401,7 +467,7 @@ A real account on another computer, over TLS and JMAP, from the laptop on 2026-1
 were here after 3 minutes and 15 seconds. It took 7 and a half minutes before several messages were fetched at the same
 time. That server needs about 0.1 seconds to find each message, and takes four requests at a time.
 
-Not measured: a slow or bad connection, a real account over IMAP, a mailbox on a server with more than 10,000 messages,
+Not measured: a slow or bad connection, a real account over IMAP, anything at Gmail, a mailbox on a server with more than 10,000 messages,
 a daemon that runs for days, a power cut and macOS. More in [the decision about sync](docs/adr/0002-sync-and-daemon.md).
 
 ## What is here
@@ -415,6 +481,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [actions](actions) | The catalog of actions: the one way to do anything, with access checks |
 | [net](net) | The only code that opens connections: HTTPS, limits, and the read-only lock |
 | [jmap](jmap) | The mail protocol JMAP |
+| [oauth](oauth) | Signs in at a provider with a browser, and keeps the tokens |
 | [sync](sync) | Keeps the store and a server the same |
 | [vault](vault) | The passwords |
 | [own](own) | Closes files to other users, and keeps passwords out of core dumps |
@@ -434,7 +501,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
 
 Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, only the common
-Western character sets are decoded, and labels and folders cannot be renamed yet.
+Western character sets are decoded, and folders can be made, renamed and removed only where they are labels, as at Gmail.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
 

@@ -112,9 +112,9 @@ conversations had not:
 
 - How the rest of the program uses `imap` is in [ADR 7](0007-imap-sync.md), and `smtp` in [ADR 9](0009-smtp-sending.md).
   There a message to add to a folder always waits for the server's yes, also a small one.
-- Gmail's own words for labels and threads, and OBJECTID, are not read.
+- OBJECTID is not read. Gmail's own words for messages, threads and labels are, since [ADR 13](0013-labels.md).
 - What a folder is for comes here only from a server with SPECIAL-USE. When there is none, `sync` guesses from the name.
-- Folders can be made, and not renamed or removed.
+- Folders can be made. They are renamed and removed only where they are labels ([ADR 13](0013-labels.md)).
 - Compression, and signing in with SCRAM or certificates, are not there. Passwords go as they are, inside the
   encryption.
 - `compose` refuses an address with letters outside ASCII. `smtp` can send to one, where the server has SMTPUTF8.

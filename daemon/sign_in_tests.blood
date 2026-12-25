@@ -1,0 +1,182 @@
+namespace daemon
+
+// Accounts that sign in at a provider, while the daemon runs.
+
+priv const CLIENT: str = "client-1"
+
+/// Where such an account keeps what it is signed in with.
+priv fn keeps(w: World, name: str, client: str = "client-1") -> vault.Owner { vault.Owner.for_sign_in(name, w.tokens, client) }
+
+priv fn save(w: World, o: vault.Owner, text: str) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let r: Result<(), vault.Error> = try w.config().vault.save(o, text)
+    if r is .Err(e) { fail .Failed { why: e.text() } }
+}
+
+/// An account that is signed in with this refresh token.
+priv fn add_signed_in(mut c: Client, w: World, name: str, refresh: str) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    save(w, vault.Owner.for_client("example", w.tokens, CLIENT), "quiet")?
+    let _ = c.run(.SetProvider { provider: "example", client: CLIENT })?
+    save(w, keeps(w, name), refresh)?
+    let .Account { account } = c.run(.AddAccount { name: name.clone(), address: "alice@example.test", url: w.url.clone(), user: "alice", read_only: false, provider: "example" })? else { return 0 }
+    let _ = c.run(.SetSending { account, url: w.post.clone(), user: "alice" })?
+    account
+}
+
+/// Waits until the vault has the refresh token that the provider gave last, after more than `before` tokens. For at most four seconds.
+priv fn keeps_newest(w: World, desk: std.sync.Mutex<fake.Desk>, before: u64) -> bool needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    for _ in 0..400 {
+        if fake.given(desk) > before && (w.config().vault.read(keeps(w, "work")) ?? "none") == "refresh-${fake.given(desk)}" { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Lets time go, for what must not happen in it.
+priv fn nothing_for(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// A daemon with a server for mail, one for sending and a provider.
+priv fn with_provider(desk: std.sync.Mutex<fake.Desk>, sent: u64, work: (mut Client, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<Vec<Line>>) -> Result<bool, actions.Refusal>) -> bool needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal, std.sys.IoError, std.os.Errno } {
+    let dir: str = new_folder()?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(server) = move made else { return false }
+    let tokens: str = "${server.url()}/token"
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let ok: Result<bool, actions.Refusal> = .Ok(false)
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run(stop, { q => fake.tokens(desk, q) }) }
+        ok = try with_daemon(dir, .Socket, 2, work, sent, true, 5, "", 0, tokens)
+        stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+    ok?
+}
+
+test "an account that signs in reads and sends, and the refresh token that came last is the one that is kept" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let desk: std.sync.Mutex<fake.Desk> = fake.desk()
+        fake.trust(desk, "refresh-0")
+        fake.mislead(desk, "turns")
+        let ok: Option<bool> = try with_provider(desk, 2, { mut c, w, b, _lines =>
+            try {
+                let a: i64 = add_signed_in(mut c, w, "work", "refresh-0")?
+                let up: bool = until(mut c, a, { h => h.synced > 0 && h.messages == 2 && h.problem.len() == 0 })?
+                let _ = post_one(mut c, a, 1)?
+                // The tokens end while it listens. What comes after that is still seen, and what waits is still sent.
+                fake.take_tokens(b, fake.given(desk) + 1)
+                let _ = fake.add(b, letter(50), 3000, "f0")
+                let reads: bool = until(mut c, a, { h => h.messages >= 3 })?
+                let _ = post_one(mut c, a, 2)?
+                let before: u64 = fake.given(desk)
+                fake.take_tokens(b, before + 1)
+                let kept: bool = keeps_newest(w, desk, before)
+                // A program that closes does not wait for a connection that has just been lost, so it has to be there again.
+                let _ = fake.add(b, letter(51), 3001, "f0")
+                reads = reads && until(mut c, a, { h => h.messages >= 4 })?
+                if !(up && reads && kept) { dbg("$up $reads $kept ${health(mut c, a)?.problem}") }
+                up && reads && kept && health(mut c, a)?.provider == "example"
+            }
+        })
+        let _ = std.sync.Mutex.into_inner(move desk)
+        assert ok == .Some(true)
+    }
+}
+
+test "a sign-in that is over stops one account and not the others, and goes on when the owner has signed in" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let desk: std.sync.Mutex<fake.Desk> = fake.desk()
+        fake.trust(desk, "refresh-0")
+        let ok: Option<bool> = try with_provider(desk, 1, { mut c, w, b, _lines =>
+            try {
+                let a: i64 = add_signed_in(mut c, w, "work", "refresh-0")?
+                let other: i64 = add(mut c, w, "other", false)?
+                let up: bool = until(mut c, a, { h => h.synced > 0 && h.messages == 2 })? && until(mut c, other, { h => h.messages == 2 })?
+                fake.mislead(desk, "over")
+                fake.take_tokens(b, fake.given(desk) + 1)
+                let said: bool = until(mut c, a, { h => h.problem.contains("ign in again") })?
+                let asked: u64 = fake.forms(desk).len()
+                let _ = c.run(.Mark { messages: [inbox(mut c)?[0].newest.id], seen: .Some(true), flagged: .None, whole: false, partly: false })?
+                let _ = post_one(mut c, a, 1)?
+                let _ = fake.add(b, letter(50), 3000, "f0")
+                // Many times as long as it waits after another failure.
+                let on: bool = until(mut c, other, { h => h.messages == 3 })?
+                nothing_for(600)
+                let quiet: bool = fake.forms(desk).len() == asked && health(mut c, a)?.messages == 2
+                // Whoever asks for news makes it try once more, and no more than that.
+                let _ = c.run(.Sync { account: .Some(a) })?
+                let again: bool = until(mut c, a, { h => !h.busy || h.problem.len() > 0 })?
+                nothing_for(300)
+                let once: u64 = fake.forms(desk).len() - asked
+                fake.mislead(desk, "")
+                fake.trust(desk, "refresh-new")
+                save(w, keeps(w, "work"), "refresh-new")?
+                let _ = c.run(.SetSignIn { account: a, provider: "example" })?
+                let back: bool = until(mut c, a, { h => h.problem.len() == 0 && h.synced > 0 && h.outbox == 0 })?
+                if !(up && said && on && quiet && again && once == 1 && back) { dbg("$up $said $on $quiet $again $once $back ${health(mut c, a)?.problem}") }
+                up && said && on && quiet && again && once == 1 && back
+            }
+        })
+        let _ = std.sync.Mutex.into_inner(move desk)
+        assert ok == .Some(true)
+    }
+}
+
+test "another client id stops the accounts that were signed in with the old one, and says what to do" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let desk: std.sync.Mutex<fake.Desk> = fake.desk()
+        fake.trust(desk, "refresh-0")
+        let ok: Option<bool> = try with_provider(desk, 0, { mut c, w, _b, _lines =>
+            try {
+                let a: i64 = add_signed_in(mut c, w, "work", "refresh-0")?
+                let up: bool = until(mut c, a, { h => h.synced > 0 })?
+                save(w, vault.Owner.for_client("example", w.tokens, "client-2"), "quiet")?
+                let _ = c.run(.SetProvider { provider: "example", client: "client-2" })?
+                let said: bool = until(mut c, a, { h => h.problem.contains("ign in again") })?
+                // With the first one again, everything is as it was.
+                save(w, vault.Owner.for_client("example", w.tokens, CLIENT), "quiet")?
+                let _ = c.run(.SetProvider { provider: "example", client: CLIENT })?
+                let _ = c.run(.Sync { account: .Some(a) })?
+                up && said && until(mut c, a, { h => h.problem.len() == 0 && !h.busy })?
+            }
+        })
+        let _ = std.sync.Mutex.into_inner(move desk)
+        assert ok == .Some(true)
+    }
+}
+
+test "a refresh token that comes late does not take the place of the one that the owner has just got" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let v: vault.Vault = vault.Vault.at("/passwords", "/config/key")
+        let o: vault.Owner = vault.Owner.for_sign_in("work", "https://provider.example.test/token", CLIENT)
+        v.save(o, "refresh-new")?
+        let r: Ring = Ring { owner: o.clone(), kept: "refresh-1", unsaved: "refresh-2" }
+        let l: sync.Link = sync.Link.new("imap://127.0.0.1:1", "alice", "", LIMITS, .None, .None)?
+        defer l.close()
+        r.save(mut l, v)
+        assert v.read(o)? == "refresh-new"
+        // The usual way.
+        v.save(o, "refresh-1")?
+        let q: Ring = Ring { owner: o.clone(), kept: "refresh-1", unsaved: "refresh-2" }
+        q.save(mut l, v)
+        assert v.read(o)? == "refresh-2" && q.kept == "refresh-2" && q.unsaved == ""
+        // The vault cannot be read for a moment. The new one is saved when it can.
+        v.forget_one(o)?
+        let w: Ring = Ring { owner: o.clone(), kept: "refresh-1", unsaved: "refresh-2" }
+        w.save(mut l, v)
+        assert w.kept == "refresh-1" && w.unsaved == "refresh-2"
+        v.save(o, "refresh-1")?
+        w.save(mut l, v)
+        assert v.read(o)? == "refresh-2" && w.unsaved == ""
+    } }
+}
+
+test "only the server for sending of the provider itself gets a token, and any other needs a password" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let p: oauth.Provider = oauth.Provider { name: "example", page: "https://example.test/sign-in", tokens: "https://example.test/token", scope: "x", more: [], mail: "imaps://mail.example.test", post: "smtps://send.example.test" }
+        let v: vault.Vault = vault.Vault.at("/passwords", "/config/key")
+        for (provider, url, token) in [("example", "smtps://send.example.test", true), ("example", "smtps://send.example.test:465", true), ("example", "smtps://other.example.test", false), ("example", "smtp://send.example.test:587", false), ("", "smtps://send.example.test", false), ("other", "smtps://send.example.test", false)] {
+            let o: sync.Outlet = outlet_of(v, [p.clone()], "work", provider, store.Login { url: url.clone(), user: "alice" })
+            assert o.by_token == token && o.password == "" && (o.why.len() > 0) != token
+        }
+    } }
+}

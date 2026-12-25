@@ -1,0 +1,204 @@
+namespace terminal
+
+// Accounts at a provider, from the command line to three scripted servers: the provider, the one for mail and the one for sending.
+
+priv const SECRET: str = "quiet-secret-77"
+priv const APP: str = "abcd efgh ijkl mnop"
+
+/// What is written for the owner to see is also in a file, where the one who plays the browser looks.
+priv layer Screen(): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn eprintln(s: str) {
+        std.sys.Fs.write_atomic("/screen", std.bytes.of_str(s)) ?? ()
+        std.sys.Stdio.eprintln(s)
+    }
+    ..
+}
+
+/// Waits for an address on the screen, goes there and says yes, again and again until it is told to stop.
+priv fn browser(desk: std.sync.Mutex<fake.Desk>, stop: std.sync.Atomic<bool>) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let times: u64 = 0
+    while !stop.load(.Acquire) {
+        std.sys.Clock.sleep(std.time.millis(2))
+        let read: Option<Vec<u8>> = try std.sys.Fs.read("/screen")
+        let text: str = std.text.from_utf8_lossy(read ?? continue)
+        std.sys.Fs.remove("/screen") ?? ()
+        let at: Option<u64> = try text.find("https://example.test/sign-in?")
+        let address: str = text[at ?? continue..].clone().split("\n")[0].clone()
+        let port: Option<u64> = try std.num.parse_u64(fake.field_of(address, "redirect_uri").replace("http://127.0.0.1:", "").replace("/", ""))
+        let page: Option<str> = fake.browse((port ?? 0).to_u16(), fake.say_yes(desk, address))
+        if page is .Some(p) && p.contains("close") { times += 1 }
+    }
+    times
+}
+
+/// One command, with `typed` on standard input. Gives everything that was printed.
+priv fn do_it(more: Vec<oauth.Provider>, typed: str, line: str, now: i64 = NOW) -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } {
+    provide { std.sys.Stdio.Capture } { provide { Screen() } {
+        std.sys.Stdio.Capture.feed(std.bytes.of_str(typed))
+        let r: Result<Options, cli.Usage> = try cli.parse<Options>(line.split(" "))
+        let said: str = match move r {
+            .Err(_) => "usage",
+            .Ok(o) => {
+                let at: Places = places()
+                at.providers = more.clone()
+                let a: Result<Said, actions.Refusal> = try answer(o, at, now)
+                match move a { .Ok(t) => "${if t.well { "" } else { "not well: " }}${t.text}", .Err(e) => "refused: ${e.text()}" }
+            }
+        }
+        "$said${std.sys.Stdio.Capture.stderr_text() ?? "?"}${std.sys.Stdio.Capture.stdout_text() ?? "?"}"
+    } }
+}
+
+/// Whether one of these can be read in any file.
+priv fn spilled(dir: str, words: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let path: str = if dir == "/" { "/${e.name}" } else { "$dir/${e.name}" }
+        if std.sys.Fs.stat(path)?.kind is .Dir {
+            let inside: str = spilled(path, words)?
+            if inside.len() > 0 { return inside }
+            continue
+        }
+        let text: str = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+        for w in words { if text.contains(w) { return "$w in $path" } }
+    }
+    ""
+}
+
+/// The whole life of an account that signs in. Gives what was not as it should be, or nothing.
+priv fn life_of(b: std.sync.Mutex<fake.Box>, desk: std.sync.Mutex<fake.Desk>, p: oauth.Provider) -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } {
+    let g: Vec<oauth.Provider> = [p.clone()]
+    let v: vault.Vault = places().vault()
+    let all: Vec<str> = []
+    let early: str = do_it(g, "", "account add work gmail alice@example.test --sign-in")
+    if !early.contains("there is no client id for google yet") { return "without a client id: $early" }
+    all.push(do_it(g, "$SECRET\n", "provider set google --client-id client-1"))
+    let known: str = do_it(g, "", "provider list")
+    if !known.contains("google  client-1") || !do_it(g, "", "provider list --json").contains("{\"provider\":\"google\",\"client_id\":\"client-1\"}") { return "the client id: $known ${all[0]}" }
+    for (line, why) in [("account add work gmail alice --sign-in", "whole address"), ("account add work imaps://mail.example.test alice@example.test --sign-in", "only a gmail account"), ("provider set other --client-id x", "no provider called other")] {
+        let bad: str = do_it(g, "x\n", line)
+        if !bad.contains(why) { return "$line: $bad" }
+    }
+    // The owner says yes, and gives access to something else.
+    fake.mislead(desk, "less")
+    let less: str = do_it(g, "", "account add work gmail alice@example.test --sign-in")
+    if !less.contains("refused: ") || do_it(g, "", "accounts").contains("work") { return "too little: $less" }
+    fake.mislead(desk, "turns")
+    let added: str = do_it(g, "", "account add work gmail alice@example.test --sign-in")
+    all.push(added.clone())
+    if !do_it(g, "", "status").contains("signs in at google, sends through ${p.post}") { return "adding: $added ${do_it(g, "", "status")}" }
+    let twice: str = do_it(g, "", "account add work gmail alice@example.test --sign-in")
+    if !twice.contains("already") || twice.contains("https://") { return "the same name: $twice" }
+    let id: str = number(do_it(g, "", "accounts --json"), "account")
+    // Each time the provider gives another refresh token, and the one before is worth nothing.
+    for n in 0..3 {
+        fake.take_tokens(b, fake.given(desk) + 1)
+        let synced: str = do_it(g, "", "sync")
+        if !synced.starts_with("1  work  3 messages") || synced.contains("problem") { return "syncing $n: $synced" }
+        all.push(synced)
+    }
+    let written: str = do_it(g, "", "write --json --account $id --to bo@example.test --subject Plan --body Hello")
+    all.push(do_it(g, "", "send ${number(written, "draft")}", sync.wall_seconds() - 60))
+    all.push(do_it(g, "", "sync"))
+    if fake.sent(b).len() != 1 { return "sending: ${all[all.len() - 1]}" }
+    // It is over, and it is said in words for the owner.
+    fake.mislead(desk, "over")
+    fake.take_tokens(b, fake.given(desk) + 1)
+    let over: str = do_it(g, "", "sync")
+    if !over.starts_with("not well: ") || !over.contains("ign in again") || !over.contains("messages") { return "over: $over" }
+    all.push(over)
+    fake.mislead(desk, "")
+    let again: str = do_it(g, "", "account sign-in $id")
+    let well: str = do_it(g, "", "sync")
+    if well.contains("not well") || well.contains("problem") { return "signing in again: $again $well" }
+    all.push(again)
+    // With an app password, and then with a browser after all.
+    let old: str = do_it(g, "$APP\n", "account add old gmail alice@example.test")
+    let password: str = v.read(vault.Owner { name: "old", url: p.mail.clone(), user: "alice@example.test" }) ?? "none"
+    let sending: str = v.read(vault.Owner.for_sending("old", p.post, "alice@example.test")) ?? "none"
+    if password != APP.replace(" ", "") || sending != password { return "an app password: $old" }
+    let before: str = do_it(g, "", "status")
+    if before.split("signs in at google").len() != 2 { return "the status with an app password: $before" }
+    all.push(do_it(g, "", "account sign-in 2"))
+    if v.has("old") || (try v.read(vault.Owner.for_sending("old", p.post, "alice@example.test"))) is .Ok(_) { return "the app password is still here: ${all[all.len() - 1]}" }
+    let both: str = do_it(g, "", "sync")
+    if both.contains("not well") || both.split("signs in at google").len() != 3 { return "both: $both" }
+    // Added as read-only, so without an address for sending. It gets one when it signs in after that is turned off, and not before.
+    all.push(do_it(g, "", "account add quiet gmail alice@example.test --sign-in --read-only"))
+    all.push(do_it(g, "", "account sign-in 3"))
+    let only: str = do_it(g, "", "status")
+    all.push(do_it(g, "", "account read-only 3 off"))
+    let not_yet: str = do_it(g, "", "status")
+    if only.split("sends through").len() != 3 || !not_yet.contains("cannot send yet, sign in again: mail account sign-in 3") { return "read-only: $only $not_yet" }
+    // What stops it from sending does not stop it from reading, and is said.
+    let kept: str = do_it(g, "", "accounts")
+    let shut: str = do_it([oauth.Provider { post: "smtp://127.0.0.1:1", ..p.clone() }], "", "account sign-in 3")
+    let reads: str = do_it(g, "", "sync")
+    if !shut.contains("reads mail, but it cannot send") || reads.contains("not well") || do_it(g, "", "status").split("sends through").len() != 3 || do_it(g, "", "accounts") != kept { return "without a way to send: $shut $reads" }
+    all.push(shut)
+    all.push(do_it(g, "", "account sign-in 3"))
+    let able: str = do_it(g, "", "status")
+    if able.split("sends through ${p.post}").len() != 4 { return "an address for sending: ${all[all.len() - 1]} $able" }
+    all.push(do_it(g, "", "sync"))
+    let third: str = do_it(g, "", "write --json --account 3 --to bo@example.test --subject Third --body Hello")
+    all.push(do_it(g, "", "send ${number(third, "draft")}", sync.wall_seconds() - 60))
+    all.push(do_it(g, "", "sync"))
+    if fake.sent(b).len() != 2 { return "sending after read-only: $third ${all[all.len() - 2]} ${all[all.len() - 1]}" }
+    // Another client id is worth nothing with the old sign-in, and that is said.
+    all.push(do_it(g, "$SECRET\n", "provider set google --client-id client-2"))
+    let other: str = do_it(g, "", "sync")
+    if !other.contains("ign in again") { return "another client id: $other" }
+    let _ = do_it(g, "", "account remove 2")
+    if (try v.read(vault.Owner.for_sign_in("old", p.tokens, "client-1"))) is .Ok(_) { return "what it was signed in with is left" }
+    let words: Vec<str> = ["refresh-", "access-", SECRET.clone(), APP.clone(), APP.replace(" ", ""), "code-1"]
+    for o in all { for w in words { if o.contains(w) || o.starts_with("usage") { return "said: $o" } } }
+    spilled("/", words) ?? "the files cannot be read"
+}
+
+priv fn with_three() -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } {
+    let (one, two, three): (Option<fake.Server>, Option<fake.Server>, Option<fake.Server>) = (try fake.Server.open(), try fake.Server.open(), try fake.Server.open())
+    let (.Some(reads), .Some(sends), .Some(gives)) = (move one, move two, move three) else { return "no server" }
+    let b: std.sync.Mutex<fake.Box> = fake.mail_box(1)
+    let _ = fake.make_place(b, "Sent", "sent")
+    for n in 0..3 { let _ = fake.add(b, std.bytes.of_str("From: bo@example.test\r\nSubject: letter $n\r\n\r\nHello $n.\r\n"), 900 + n.to_i64(), "f0") }
+    fake.take_tokens(b, 1)
+    let desk: std.sync.Mutex<fake.Desk> = fake.desk()
+    let p: oauth.Provider = oauth.Provider {
+        name: "google", page: "https://example.test/sign-in", tokens: "${gives.url()}/token", scope: "https://mail.example.test/", more: [],
+        mail: reads.url().replace("http://", "imap://"), post: sends.url().replace("http://", "smtp://"),
+    }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let r: str = ""
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { reads.run_lines(stop, { q => fake.speak(b, q) }) }
+        let u: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { sends.run_lines(stop, { q => fake.deliver(b, q) }) }
+        let w: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { gives.run(stop, { q => fake.tokens(desk, q) }) }
+        let x: std.tasks.Task<u64, std.tasks.NoError> = fork { browser(desk, stop) }
+        r = life_of(b, desk, p)
+        stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move t)
+        let _ = std.tasks.Task.join_ok(move u)
+        let _ = std.tasks.Task.join_ok(move w)
+        // Each time the browser ended on a page that says it can be closed.
+        let times: u64 = std.tasks.Task.join_ok(move x)
+        if r.len() == 0 && times != 8 { r = "the browser came back $times times" }
+    }
+    let _ = std.sync.Mutex.into_inner(move b)
+    let _ = std.sync.Mutex.into_inner(move desk)
+    r
+}
+
+test "an account signs in with a browser, works, is over, and is signed in again, and nothing secret is said or written" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        let r: str = with_three()
+        if r.len() > 0 { dbg(r.clone()) }
+        assert r == ""
+    } }
+}
+
+test "an agent cannot sign anybody in or say which client id there is" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        for line in ["provider list", "provider set google --client-id x", "account sign-in 1", "account add work gmail alice@example.test --sign-in"] {
+            assert do_it([], "x\n", "--token-file /token $line").contains("only the owner can do that")
+        }
+    } }
+}

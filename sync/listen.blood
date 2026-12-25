@@ -34,14 +34,35 @@ fn Link.ready(mut l: Link) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.s
         if r is .Err(e) && e is .Net { e: .Stopped } { fail e.clone() }
     }
     let way: Reach = Reach { home: l.home.clone(), read_only: l.book.read_only, limits: l.limits, bell: l.bell, stir: l.stir }
-    let made: Result<(Wire, Vec<imap.Folder>), jmap.Error> = try connect(way, l.user, l.password, mut l.before)
+    let made: Result<(Wire, Vec<imap.Folder>), jmap.Error> = try l.join(way)
     match move made {
         .Err(e) => fail e.clone(),
         .Ok((w, list)) => {
+            // One that could not move a message could not take it out of the bin.
+            l.book.labels = w.s.can(.Labels) && w.s.can(.Move)
+            if l.book.labels { w.talk.has_labels() }
             l.put_wire(move w)
             l.book.know(list)
             l.book.sweep = true
         }
+    }
+}
+
+/// Connects and signs in. When the server does not take the token, it can have ended, so another is asked for once.
+priv fn Link.join(mut l: Link, way: Reach) -> (Wire, Vec<imap.Folder>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { jmap.Error } {
+    let who: Pass = l.pass()?
+    defer std.text.zeroize(mut who.secret)
+    let r: Result<(Wire, Vec<imap.Folder>), jmap.Error> = try connect(way, who, mut l.before)
+    match move r {
+        .Ok(x) => move x,
+        .Err(.NoToken) => {
+            l.token_refused(who.secret)
+            std.text.zeroize(mut who.secret)
+            who = l.pass()?
+            // The second is kept. If it is not taken either, a third would not help.
+            connect(way, who, mut l.before)?
+        }
+        .Err(e) => fail e.clone(),
     }
 }
 
@@ -64,13 +85,15 @@ fn Link.do_mail(mut l: Link, job: Job) -> Done needs { std.sys.Net, std.sys.Dns,
         l.drop_wire()
         l.ready()?
         l.book.deaf = false
-        return .SignedIn { account: "imap:${l.user}", read_only: false, events: l.hears(), most: 500, sends: false, from: .None }
+        return .SignedIn { account: "imap:${l.user}", read_only: false, events: l.hears(), most: 500, sends: false, from: .None, labels: l.book.labels }
     }
     l.ready()?
     let held: Option<Wire> = std.mem.replace(mut l.wire, .None)
     let .Some(w) = move held else { fail .Missing }
     let r: Result<Done, jmap.Error> = try work_mail(mut w, mut l.book, job)
     // After a "no" it can go on. After anything else nobody knows what the next answer is about.
+    let _ = l.book.day_left(std.sys.Clock.now())
+    l.book.day_got += std.mem.replace(mut w.came, 0)
     let dead: bool = w.dead || (r is .Err(e) && !(e is .Method { .. }))
     l.put_wire(move w)
     if dead { l.drop_wire() } else if r is .Err(_) && job is .News { .. } { l.book.sweep = true }
@@ -128,14 +151,16 @@ fn Link.listen(mut l: Link, until: u64) -> Done needs { std.sys.Net, std.sys.Dns
 }
 
 priv fn listen_on(mut w: Wire, mut b: Book, until: u64) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
-    let .Some(inbox) = b.folder("INBOX") else { fail .Missing }
+    // On a server with labels everything that is not spam comes there.
+    let key: str = if b.labels && b.racks.len() == 3 { b.racks[ALL].key.clone() } else { "INBOX" }
+    let .Some(inbox) = b.folder(key) else { fail .Missing }
     if !w.idling {
         // Something can have happened since the inbox was read, and the server only tells what comes from now on.
         let opening: Opening = w.enter(inbox, .None, false)?
         let same: bool = false
-        if opening is .Open { o, .. } && mark_of(b.marks, "INBOX") is .Some(m) { same = mark_from("INBOX", o, m.next - 1) == m }
+        if opening is .Open { o, .. } && mark_of(b.marks, key) is .Some(m) { same = mark_from(key, o, m.next - 1) == m }
         if !same {
-            b.read_soon("INBOX")
+            b.read_soon(key)
             return .Changed { events: true }
         }
         let r: Result<u64, imap.Refusal> = try w.s.idle()
@@ -151,11 +176,11 @@ priv fn listen_on(mut w: Wire, mut b: Book, until: u64) -> Done needs { std.sys.
             .Err(_) => {
                 if std.sys.Clock.now() < stop { return .Woken }
                 if std.sys.Clock.now() >= b.sweep_at { b.sweep = true }
-                b.read_soon("INBOX")
+                b.read_soon(key)
                 return .Changed { events: true }
             }
             .Ok(.Count { .. }) | .Ok(.Gone { .. }) | .Ok(.Vanished { .. }) | .Ok(.Mail { .. }) | .Ok(.Renumbered) => {
-                b.read_soon("INBOX")
+                b.read_soon(key)
                 return .Changed { events: true }
             }
             .Ok(.Answer { outcome, .. }) => {

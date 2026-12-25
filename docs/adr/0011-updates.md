@@ -130,6 +130,12 @@ so there is nothing that the copy does not have. The old version looks first if 
 
 A copy that a killed version had not noted yet is removed when the next version is chosen.
 
+**A version that could not try** does not open the store itself, because that would change it without a copy. It goes through the daemon that has the
+store, or says that the same command is to be given once more.
+
+**The files with passwords are not copied and not put back.** During the trial nothing connects to a server, so no token is renewed.
+A password that the owner saves meanwhile stays, and does no harm to the version before.
+
 SQLite has two ways to copy a database that is in use: its backup functions and `VACUUM INTO`. Blood's `bsqlite` 0.0.21 has neither. The
 copy is therefore made in the third way that SQLite describes as safe: the lock makes this the only program that has the file open,
 all of the log is moved into the file, and then the file is copied. Then all of the

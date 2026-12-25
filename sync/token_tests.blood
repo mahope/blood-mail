@@ -1,0 +1,247 @@
+namespace sync
+
+// Accounts that sign in at a provider. The provider, the server for mail and the one for sending are three scripted servers, and
+// the tokens that the first gives are what the two others take.
+
+priv fn with_provider(seed: u64, work: (std.sync.Mutex<fake.Box>, std.sync.Mutex<fake.Desk>, str, str, oauth.Provider) -> Result<bool, store.Error>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(server) = move made else { return false }
+    let home: str = server.url()
+    let p: oauth.Provider = oauth.Provider { name: "example", page: "https://example.test/sign-in", tokens: "$home/token", scope: "https://mail.example.test/", more: [], mail: "", post: "" }
+    let desk: std.sync.Mutex<fake.Desk> = fake.desk()
+    fake.trust(desk, "refresh-0")
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let ok: bool = with_both(seed, { b, url, out =>
+        fake.take_tokens(b, 1)
+        let r: Result<bool, store.Error> = .Ok(false)
+        scope {
+            let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run(stop, { q => fake.tokens(desk, q) }) }
+            r = work(b, desk, url, out, p)
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+        r
+    })
+    let _ = std.sync.Mutex.into_inner(move desk)
+    ok
+}
+
+priv fn link_with(url: str, out: str, p: oauth.Provider, refresh: str) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { net.Error } {
+    let l: Link = Link.new(url, "alice", "", SHORT, .None, .None)?
+    l.sign_in_with(oauth.keep(p, oauth.App { id: "client", secret: "quiet" }, refresh.clone(), SHORT, .None))
+    l.send_through(Outlet { url: out.clone(), user: "alice", password: "", by_token: true })
+    l
+}
+
+/// Works for so many jobs. The refresh token is what was saved the last time, and is saved again when there is another.
+priv fn go_on(mut s: store.Store, a: i64, mut l: Link, mut p: Progress, mut saved: str, steps: u64) -> End needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    for _ in 0..steps {
+        let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+        if p.is_idle() { return .Idle }
+        if job is .Wait { until } && until > std.sys.Clock.now() + 2_000_000_000 { return .Waits }
+        let (done, told): (Done, Told) = l.perform(job)
+        if l.renewed() is .Some(t) { saved = t }
+        let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+    }
+    .Cut
+}
+
+test "whatever happens on both sides while tokens end, both end up the same and each message is sent once" (seed: u64) {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_provider(seed, { b, desk, url, out, provider =>
+            try {
+                let r: std.rand.Rng = std.rand.seeded(seed)
+                let a: i64 = 0
+                let saved: str = "refresh-0"
+                for n in 0..8 { let _ = fake.add(b, letter(10 + n), 900 + n.to_i64(), "f0") }
+                if seed % 2 == 0 { fake.mislead(desk, "turns") }
+                {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let _ = fake.make_place(b, "Drafts", "drafts")
+                    let _ = fake.make_place(b, "Sent", "sent")
+                    s.set_client("example", "client")?
+                    a = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false, "example")?
+                    s.set_outlet(a, store.Login { url: out.clone(), user: "alice" })?
+                }
+                fake.go_wrong(b, 15)
+                fake.post_goes_wrong(b, 15)
+                for round in 0..9 {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    for _ in 0..r.below(3) { act_here(mut s, a, mut r)? }
+                    if round % 3 == 2 && s.folders(.Some(a))?.len() > 2 { let _ = post(mut s, a, round / 3)? }
+                    let made: Option<Link> = try link_with(url, out, provider, saved)
+                    let .Some(l) = move made else { return .Ok(false) }
+                    defer l.close()
+                    let p: Progress = Progress.new(a, QUICK)
+                    for _ in 0..3 {
+                        let _ = go_on(mut s, a, mut l, mut p, mut saved, r.below(8))?
+                        if r.below(2) == 0 { fake.take_tokens(b, fake.given(desk) + 1) }
+                        if r.below(3) == 0 { act_there(b, mut r, 100 + round * 10) }
+                    }
+                }
+                fake.go_wrong(b, 0)
+                fake.post_goes_wrong(b, 0)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let made: Option<Link> = try link_with(url, out, provider, saved)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, QUICK)
+                let end: End = go_on(mut s, a, mut l, mut p, mut saved, 600)?
+                let same: bool = mine(mut s, a)? == theirs(b)
+                let twice: bool = false
+                for n in 0..3 { if count_of(subjects(b), "mail $n") > 1 { twice = true } }
+                if end != .Idle || !same || twice { dbg("$seed ${end == .Idle} ${end == .Waits} given ${fake.given(desk)} forms ${fake.forms(desk).len()} ${fake.asked(b)[std.num.max(fake.asked(b).len(), 12u64) - 12..].to_vec()} $same $twice ${s.servers()?[0].problem}") }
+                end == .Idle && same && !twice && s.outbox_count(a)? == 0 && fake.post_odd(b).len() == 0
+            }
+        })
+    } }
+}
+
+test "a token that ends while the program listens is replaced once, and nobody is told" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_provider(1, { b, desk, url, out, provider =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let made: Option<Link> = try link_with(url, out, provider, "refresh-0")
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let saved: str = ""
+                let p: Progress = Progress.new(a, QUICK)
+                let first: End = go_on(mut s, a, mut l, mut p, mut saved, 100)?
+                let before: u64 = fake.given(desk)
+                fake.take_tokens(b, 2)
+                // It is hung up on while it listens, signs in with the old token, and hears why not.
+                let (done, _): (Done, Told) = l.perform(.Wait { until: std.sys.Clock.now() + 1_000_000_000 })
+                let _ = fake.add(b, letter(5), 905, "f0")
+                p.hurry()
+                let _ = p.apply(mut s, done, Told { mail: true, folders: false }, std.sys.Clock.now(), NOW)?
+                let second: End = go_on(mut s, a, mut l, mut p, mut saved, 100)?
+                let quiet: bool = s.servers()?[0].problem.clone().len() == 0 && s.notices(9)?.len() == 0
+                // The same for sending.
+                let _ = post(mut s, a, 1)?
+                let third: End = go_on(mut s, a, mut l, mut p, mut saved, 100)?
+                let _ = post(mut s, a, 2)?
+                fake.take_tokens(b, 3)
+                p.hurry()
+                let fourth: End = go_on(mut s, a, mut l, mut p, mut saved, 100)?
+                first == .Idle && second == .Idle && third == .Idle && fourth == .Idle && before == 1 && fake.given(desk) == 3 && quiet
+                    && count_of(subjects(b), "mail 1") == 1 && count_of(subjects(b), "mail 2") == 1 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "a token that the server for sending does not take is replaced at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_provider(1, { b, desk, url, out, provider =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let made: Option<Link> = try link_with(url, out, provider, "refresh-0")
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let saved: str = ""
+                let p: Progress = Progress.new(a, QUICK)
+                if go_on(mut s, a, mut l, mut p, mut saved, 100)? != .Idle { return .Ok(false) }
+                let _ = post(mut s, a, 1)?
+                for _ in 0..20 {
+                    let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                    let sends: bool = job is .Post { .. }
+                    // It ends just before it is used, so reading has not found out.
+                    if sends { fake.take_tokens(b, 2) }
+                    let (done, told): (Done, Told) = l.perform(job)
+                    if sends { return .Ok(done is .Posted { p: .Offered { missed } } && missed.len() == 0 && fake.given(desk) == 2) }
+                    let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+                }
+                false
+            }
+        })
+    } }
+}
+
+test "a sign-in that is over is said once, keeps the mail and the changes, and asks nobody until the owner signs in" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_provider(1, { b, desk, url, out, provider =>
+            try {
+                for n in 0..3 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let saved: str = "refresh-0"
+                {
+                    let made: Option<Link> = try link_with(url, out, provider, saved)
+                    let .Some(l) = move made else { return .Ok(false) }
+                    defer l.close()
+                    let p: Progress = Progress.new(a, QUICK)
+                    if go_on(mut s, a, mut l, mut p, mut saved, 100)? != .Idle { return .Ok(false) }
+                    let _ = s.change([s.messages(.Inboxes { accounts: [a] }, .None, 9)?[0].id], .Seen { on: true }, "owner", "mark", NOW)?
+                    let _ = post(mut s, a, 7)?
+                    fake.mislead(desk, "over")
+                    fake.take_tokens(b, 2)
+                    p.hurry()
+                    let end: End = go_on(mut s, a, mut l, mut p, mut saved, 100)?
+                    let asked: u64 = fake.forms(desk).len()
+                    let why: str = s.servers()?[0].problem.clone()
+                    // Hours later it has still not asked again.
+                    for h in 1..50 {
+                        let job: Job = p.next(mut s, std.sys.Clock.now() + h * 3_600_000_000_000, NOW + h.to_i64() * 3600)?
+                        if !(job is .Wait { .. }) { return .Ok(false) }
+                    }
+                    let kept: bool = s.count()? == 3 && s.outbox_count(a)? > 0 && s.posts_count(a)? == 1 && s.notices(9)?.len() == 0
+                    if end != .Waits || !p.is_signed_out() || !kept || asked != 2 || fake.forms(desk).len() != asked || !why.contains("ign in again") || why.contains("refresh") { return .Ok(false) }
+                }
+                // The owner has signed in again.
+                fake.mislead(desk, "")
+                fake.trust(desk, "refresh-new")
+                saved = "refresh-new"
+                let made: Option<Link> = try link_with(url, out, provider, saved)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, QUICK)
+                go_on(mut s, a, mut l, mut p, mut saved, 200)? == .Idle && s.servers()?[0].problem.clone().len() == 0 && s.outbox_count(a)? == 0 && count_of(subjects(b), "mail 7") == 1 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "a provider that is away is asked again, and a server that takes no token is not asked all the time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_provider(1, { b, desk, url, out, provider =>
+            try {
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = able(mut s, b, url, out)?
+                let saved: str = "refresh-0"
+                let made: Option<Link> = try link_with(url, out, provider, saved)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let slow: Pace = QUICK
+                slow.retry_ms = 60_000
+                slow.longest_ms = 60_000
+                let p: Progress = Progress.new(a, slow)
+                fake.mislead(desk, "broken")
+                let first: End = go_on(mut s, a, mut l, mut p, mut saved, 20)?
+                let over: bool = p.is_signed_out()
+                let asked: u64 = fake.forms(desk).len()
+                fake.mislead(desk, "")
+                // No token is good enough here.
+                fake.take_tokens(b, 1000)
+                p.hurry()
+                let second: End = go_on(mut s, a, mut l, mut p, mut saved, 20)?
+                let more: u64 = fake.forms(desk).len() - asked
+                let why: str = s.servers()?[0].problem.clone()
+                fake.take_tokens(b, 1)
+                p.hurry()
+                let third: End = go_on(mut s, a, mut l, mut p, mut saved, 100)?
+                if first != .Waits || over || asked != 1 || second != .Waits || more != 2 || why.len() == 0 || third != .Idle { dbg("$over $asked $more $why") }
+                first == .Waits && !over && asked == 1 && second == .Waits && more == 2 && why.len() > 0 && !why.contains("access-") && third == .Idle
+            }
+        })
+    } }
+}

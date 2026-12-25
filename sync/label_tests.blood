@@ -1,0 +1,477 @@
+namespace sync
+
+// What only happens on a server where folders are labels. That both sides end up the same whatever happens is in sync_tests.blood.
+
+/// A program that goes on, with one connection, and what it has said.
+priv fn work(mut s: store.Store, a: i64, mut l: Link, mut p: Progress, steps: u64 = 200) -> End needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    for _ in 0..steps {
+        let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+        if p.is_idle() { return .Idle }
+        if job is .Wait { until } && until > std.sys.Clock.now() + 2_000_000_000 { return .Waits }
+        let (done, told): (Done, Told) = l.perform(job)
+        let _ = p.apply(mut s, done, told, std.sys.Clock.now(), NOW)?
+    }
+    .Cut
+}
+
+/// The owner asks for news, and everything is done.
+priv fn again(mut s: store.Store, a: i64, mut l: Link, mut p: Progress) -> End needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    p.hurry()
+    work(mut s, a, mut l, mut p)?
+}
+
+/// A box with labels and `mails` messages in the inbox, all of them here.
+priv fn with_labels(mails: u64, check: (std.sync.Mutex<fake.Box>, mut store.Store, i64, mut Link, mut Progress) -> Result<bool, store.Error>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Fs, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
+    with_way(.Labels, 1, { b, url =>
+        try {
+            for n in 0..mails { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+            let s: store.Store = store.Store.open("/mail.db")?
+            defer s.close()
+            let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+            let made: Option<Link> = try Link.new(url, "alice", "correct horse", SHORT, .None, .None)
+            let .Some(l) = move made else { return .Ok(false) }
+            defer l.close()
+            let p: Progress = Progress.new(a, QUICK)
+            work(mut s, a, mut l, mut p)? == .Idle && check(b, mut s, a, mut l, mut p)?
+        }
+    })
+}
+
+priv fn folder_called(mut s: store.Store, a: i64, name: str) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    for f in s.folders(.Some(a))? { if f.name == name { return f.id } }
+    0
+}
+
+/// The names of a message's folders on the server, without what they are kept in.
+priv fn there(b: std.sync.Mutex<fake.Box>, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in fake.items(b) { if x.id == id { for p in fake.places(b) { if x.folders.contains(p.id) { out.push(p.name.replace("[Mail]/", "")) } } } }
+    out.sort()
+    out
+}
+
+test "folders are named and used as the server marks them, and a star is not a folder" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(1, { b, s, a, l, p =>
+            try {
+                let inside: str = fake.make_place(b, "Projects/Boat")
+                fake.label(b, "m0", inside, true)
+                let same: bool = again(mut s, a, mut l, mut p)? == .Idle && mine(mut s, a)? == theirs(b)
+                let list: Vec<str> = ["${f.name}=${f.role}" for f in s.folders(.Some(a))?]
+                list.sort()
+                same && list == ["Al post=archive", "Inbox=inbox", "Kladder=drafts", "Papirkurv=trash", "Projects/Boat=", "Projects=", "Reklamer=junk", "Sendte=sent", "Vigtigt=important"]
+            }
+        })
+    } }
+}
+
+test "a message with many labels is fetched once, and it is one message" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(6, { b, s, a, l, p =>
+            try {
+                for n in 0..6 { for f in ["f1", fake.place_for(b, "important"), fake.make_place(b, "L$n")] { fake.label(b, "m$n", f, true) } }
+                let end: End = again(mut s, a, mut l, mut p)?
+                // It moves everywhere, and its bytes never come again.
+                fake.touch(b, "m1", .Some(fake.place_for(b, "trash")), "", false)
+                fake.touch(b, "m2", .Some(fake.place_for(b, "junk")), "", false)
+                let more: End = again(mut s, a, mut l, mut p)?
+                fake.touch(b, "m1", .Some("f1"), "", false)
+                let last: End = again(mut s, a, mut l, mut p)?
+                end == .Idle && more == .Idle && last == .Idle && fake.bodies(b) == 6 && s.count()? == 6 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "archive takes away the inbox and nothing else, and undo gives back the labels that were there" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(1, { b, s, a, l, p =>
+            try {
+                let boat: str = fake.make_place(b, "Boat")
+                for f in ["f1", boat, fake.place_for(b, "important")] { fake.label(b, "m0", f, true) }
+                let _ = again(mut s, a, mut l, mut p)?
+                let id: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id
+                let before: Vec<str> = there(b, "m0")
+                let one: Option<i64> = s.change([id], .Archive, "owner", "archive", NOW)?
+                let _ = work(mut s, a, mut l, mut p)?
+                if there(b, "m0") != ["Al post", "Boat", "Projects", "Vigtigt"] { return .Ok(false) }
+                let _ = s.undo(one ?? 0)?
+                let _ = work(mut s, a, mut l, mut p)?
+                if there(b, "m0") != before { return .Ok(false) }
+                // The same out of the bin and out of spam. While it was there, the server kept labels of its own on it.
+                for name in ["Papirkurv", "Reklamer"] {
+                    // One that was taken off just before must not come back with the others.
+                    let gone: Option<i64> = s.change([id], .Label { name: "Boat", on: false }, "owner", "label", NOW)?
+                    let two: Option<i64> = s.change([id], .Move { folder: folder_called(mut s, a, name)? }, "owner", "move", NOW)?
+                    let _ = work(mut s, a, mut l, mut p)?
+                    if there(b, "m0") != [name.clone()] || s.labels(id)?.len() != 0 { return .Ok(false) }
+                    let _ = s.undo(two ?? 0)?
+                    let _ = work(mut s, a, mut l, mut p)?
+                    if there(b, "m0") != ["Al post", "INBOX", "Projects", "Vigtigt"] { return .Ok(false) }
+                    let _ = s.undo(gone ?? 0)?
+                    let _ = work(mut s, a, mut l, mut p)?
+                    if there(b, "m0") != before { return .Ok(false) }
+                }
+                mine(mut s, a)? == theirs(b) && s.notices(9)?.len() == 0
+            }
+        })
+    } }
+}
+
+test "a message that another program throws out, or calls spam, is not brought back by a change of labels that waits" {
+    for role in ["trash", "junk"] { for how in ["archive", "label"] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(1, { b, s, a, l, p =>
+            try {
+                let id: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id
+                let what: store.Change = if how == "archive" { .Archive } else { .Label { name: "Projects", on: true } }
+                let _ = s.change([id], .Seen { on: true }, "owner", "mark", NOW)?
+                let _ = s.change([id], what, "owner", how, NOW)?
+                fake.touch(b, "m0", .Some(fake.place_for(b, role)), "", false)
+                let one: End = work(mut s, a, mut l, mut p)?
+                let two: End = again(mut s, a, mut l, mut p)?
+                let at: str = if role == "trash" { "Papirkurv" } else { "Reklamer" }
+                one == .Idle && two == .Idle && there(b, "m0") == [at] && s.message(id)?.seen && s.outbox_count(a)? == 0 && s.notices(9)?.len() == 0 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } } } }
+}
+
+test "a message that is moved from the bin to a folder gets that label, and not those that the server kept" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(1, { b, s, a, l, p =>
+            try {
+                let _ = fake.make_place(b, "Boat")
+                for f in ["f1", fake.place_for(b, "important")] { fake.label(b, "m0", f, true) }
+                let _ = again(mut s, a, mut l, mut p)?
+                let id: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id
+                for name in ["Papirkurv", "Boat"] {
+                    let _ = s.change([id], .Move { folder: folder_called(mut s, a, name)? }, "owner", "move", NOW)?
+                    let _ = work(mut s, a, mut l, mut p)?
+                }
+                let end: End = again(mut s, a, mut l, mut p)?
+                end == .Idle && there(b, "m0") == ["Al post", "Boat"] && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "a message that leaves the bin while the folders are read is not taken for deleted" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(2, { b, s, a, l, p =>
+            try {
+                fake.touch(b, "m1", .Some(fake.place_for(b, "trash")), "", false)
+                let one: End = again(mut s, a, mut l, mut p)?
+                fake.slip_out(b, "m1")
+                let two: End = again(mut s, a, mut l, mut p)?
+                one == .Idle && two == .Idle && there(b, "m1") != ["Papirkurv"] && s.count()? == 2 && fake.bodies(b) == 2 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "all labels are read again after six hours, and what is said about another message is not used" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(2, { b, s, a, l, _p =>
+            try {
+                fake.label_quietly(b, true)
+                fake.label(b, "m1", "f1", true)
+                let .Some(v) = s.server(a)? else { return .Ok(false) }
+                let .Some((names, when, marks)) = label_state_from(v.state) else { return .Ok(false) }
+                l.book.sweep = false
+                let found: Vec<bool> = []
+                for past in [ALL_LABELS - 600, ALL_LABELS] {
+                    let (done, _): (Done, Told) = l.perform(.News { since: label_state(names, when - past, marks), most: 10, all: false })
+                    let .News { news } = done else { return .Ok(false) }
+                    found.push(news.whole.view_of().any({ w => w.states.view_of().any({ x => x.folders.len() == 3 }) }))
+                }
+                let r: Rack = l.book.racks[ALL].clone()
+                let uid: u64 = r.at.get_cloned(id_in("gm/1700000000000000001") ?? 0) ?? 0
+                let at: Spot = Spot { key: r.key.clone(), validity: r.validity, uid }
+                let m: imap.Mail = imap.Mail { seq: 1, uid: .Some(uid), flags: .Some([]), date: .None, size: .None, modseq: .None, envelope: .None, structure: .None, pieces: [], id: r.ids.get_cloned(uid), labels: .Some([]) }
+                let right: Option<store.Seen> = l.book.seen_at(at, m) ?? .None
+                m.id = .Some(5)
+                let wrong: Option<store.Seen> = l.book.seen_at(at, m) ?? .None
+                found == [false, true] && right is .Some(_) && wrong is .None
+            }
+        })
+    } }
+}
+
+test "a label that another program puts on meanwhile stays, and one that the server hides is never touched" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(1, { b, s, a, l, p =>
+            try {
+                let secret: str = fake.make_place(b, "Secret")
+                fake.hide(b, [secret.clone()])
+                fake.label(b, "m0", secret, true)
+                let _ = again(mut s, a, mut l, mut p)?
+                let id: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id
+                let unseen: bool = s.labels(id)?.len() == 0 && folder_called(mut s, a, "Secret")? == 0
+                let _ = s.change([id], .Label { name: "Boat", on: true }, "owner", "label", NOW)?
+                fake.label(b, "m0", "f1", true)
+                let end: End = again(mut s, a, mut l, mut p)?
+                unseen && end == .Idle && there(b, "m0") == ["Al post", "Boat", "INBOX", "Projects", "Secret"] && s.labels(id)? == ["Projects", "Boat"]
+            }
+        })
+    } }
+}
+
+test "labels that another program changes come in, also when the server does not call that a change" {
+    for quiet in [false, true] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(3, { b, s, a, l, p =>
+            try {
+                fake.label_quietly(b, quiet)
+                fake.label(b, "m1", "f1", true)
+                fake.label(b, "m2", "f0", false)
+                let end: End = again(mut s, a, mut l, mut p)?
+                end == .Idle && mine(mut s, a)? == theirs(b) && fake.bodies(b) == 3
+            }
+        })
+    } } }
+}
+
+test "without all mail, spam and the bin nothing is read or changed, and the owner is told which setting it is" {
+    for role in ["all", "junk", "trash"] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(4, { b, s, a, l, p =>
+            try {
+                fake.touch(b, "m1", .Some(fake.place_for(b, "trash")), "", false)
+                fake.touch(b, "m2", .Some(fake.place_for(b, "junk")), "", false)
+                let _ = again(mut s, a, mut l, mut p)?
+                let before: Vec<str> = mine(mut s, a)?
+                let writes: u64 = fake.writes(b)
+                fake.hide(b, [fake.place_for(b, role)])
+                // Also for a program that starts now.
+                let fresh: Progress = Progress.new(a, QUICK)
+                let _ = work(mut s, a, mut l, mut fresh, 30)?
+                let why: str = s.servers()?[0].problem.clone()
+                let still: bool = mine(mut s, a)? == before && fake.writes(b) == writes && s.count()? == 4
+                let _ = s.change([s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id], .Archive, "owner", "archive", NOW)?
+                let _ = work(mut s, a, mut l, mut fresh, 30)?
+                let waits: bool = s.outbox_count(a)? == 1 && fake.writes(b) == writes
+                fake.hide(b, [])
+                let end: End = again(mut s, a, mut l, mut fresh)?
+                still && waits && why.contains("Show in IMAP") && end == .Idle && s.servers()?[0].problem.len() == 0 && s.outbox_count(a)? == 0 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } } }
+}
+
+test "a folder that shows only its newest messages does not make the others look deleted" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(8, { b, s, a, l, p =>
+            try {
+                l.book.sizes = [5]
+                fake.show_newest(b, 5)
+                let one: End = again(mut s, a, mut l, mut p)?
+                let _ = fake.add(b, letter(50), 950, "f0")
+                let two: End = again(mut s, a, mut l, mut p)?
+                let kept: bool = s.count()? == 9
+                // One of the newest is another matter, and the next one takes its place.
+                fake.destroy(b, "m7")
+                let _ = fake.add(b, letter(51), 951, "f0")
+                let three: End = again(mut s, a, mut l, mut p)?
+                // A program that starts now only finds the newest.
+                l.book.racks = [new_rack(r.key) for r in l.book.racks]
+                let fresh: Progress = Progress.new(a, QUICK)
+                let four: End = work(mut s, a, mut l, mut fresh)?
+                one == .Idle && two == .Idle && three == .Idle && four == .Idle && kept && s.count()? == 9
+            }
+        })
+    } }
+}
+
+test "a message that is gone for good is gone here, also when it left while the program did not run" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(5, { b, s, a, l, p =>
+            try {
+                fake.touch(b, "m1", .Some(fake.place_for(b, "trash")), "", false)
+                let _ = again(mut s, a, mut l, mut p)?
+                fake.destroy(b, "m1")
+                let one: End = again(mut s, a, mut l, mut p)?
+                let less: i64 = s.count()?
+                fake.destroy(b, "m2")
+                fake.touch(b, "m3", .Some(fake.place_for(b, "junk")), "", false)
+                // Another program has to find out what each number is.
+                l.book.racks = [new_rack(r.key) for r in l.book.racks]
+                let fresh: Progress = Progress.new(a, QUICK)
+                let two: End = work(mut s, a, mut l, mut fresh)?
+                one == .Idle && two == .Idle && less == 4 && s.count()? == 3 && fake.bodies(b) == 5 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "labels are made, renamed with those inside them, and removed, and the mail stays" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(2, { b, s, a, l, p =>
+            try {
+                let boat: i64 = s.make_label(a, "Boat")?
+                let sails: i64 = s.make_label(a, "Boat/Sails æ")?
+                let ids: Vec<i64> = [m.id for m in s.messages(.Inboxes { accounts: [a] }, .None, 9)?]
+                let _ = s.change(ids, .Label { name: "Boat/Sails æ", on: true }, "owner", "label", NOW)?
+                let one: End = work(mut s, a, mut l, mut p)?
+                let made: bool = there(b, "m0") == ["Al post", "Boat/Sails æ", "INBOX"] && mine(mut s, a)? == theirs(b)
+                s.rename_label(boat, "Ship")?
+                let two: End = work(mut s, a, mut l, mut p)?
+                let renamed: bool = there(b, "m0") == ["Al post", "INBOX", "Ship/Sails æ"] && mine(mut s, a)? == theirs(b) && folder_called(mut s, a, "Ship/Sails æ")? == sails && folder_called(mut s, a, "Ship")? == boat
+                s.remove_label(sails)?
+                let three: End = work(mut s, a, mut l, mut p)?
+                let removed: bool = there(b, "m0") == ["Al post", "INBOX"] && folder_called(mut s, a, "Ship/Sails æ")? == 0 && mine(mut s, a)? == theirs(b)
+                // Somebody else removed it first, and the server says no to another.
+                fake.spoil(b, "folder")
+                s.rename_label(boat, "Raft")?
+                let four: End = work(mut s, a, mut l, mut p)?
+                let back: bool = folder_called(mut s, a, "Ship")? == boat && s.notices(9)?.len() == 1
+                one == .Idle && two == .Idle && three == .Idle && four == .Idle && made && renamed && removed && back && s.count()? == 2 && fake.bodies(b) == 2
+            }
+        })
+    } }
+}
+
+test "two labels, one inside the other, get new names before anything is sent, and both keep them" {
+    for inner_first in [true, false] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(1, { b, s, a, l, p =>
+            try {
+                let boat: i64 = s.make_label(a, "Boat")?
+                let sails: i64 = s.make_label(a, "Boat/Sails")?
+                let ids: Vec<i64> = [m.id for m in s.messages(.Inboxes { accounts: [a] }, .None, 9)?]
+                let _ = s.change(ids, .Label { name: "Boat/Sails", on: true }, "owner", "label", NOW)?
+                let one: End = work(mut s, a, mut l, mut p)?
+                for f in if inner_first { [sails, boat] } else { [boat, sails] } { s.rename_label(f, if f == boat { "Ship" } else { "Canvas" })? }
+                let two: End = again(mut s, a, mut l, mut p)?
+                let kept: bool = folder_called(mut s, a, "Ship")? == boat && folder_called(mut s, a, "Canvas")? == sails && folder_called(mut s, a, "Ship/Sails")? == 0
+                one == .Idle && two == .Idle && kept && there(b, "m0") == ["Al post", "Canvas", "INBOX"] && mine(mut s, a)? == theirs(b) && s.notices(9)?.len() == 0
+            }
+        })
+    } } }
+}
+
+test "a label that another program renames keeps its messages" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(2, { b, s, a, l, p =>
+            try {
+                fake.label(b, "m0", "f1", true)
+                let one: End = again(mut s, a, mut l, mut p)?
+                fake.rename_place(b, "f1", "Plans")
+                let two: End = again(mut s, a, mut l, mut p)?
+                one == .Idle && two == .Idle && mine(mut s, a)? == theirs(b) && folder_called(mut s, a, "Projects")? == 0 && fake.bodies(b) == 2
+            }
+        })
+    } }
+}
+
+test "too many connections and too much in a day are waited out, and are not a wrong password" {
+    for (bad, words) in [("crowded", "too many programs"), ("spent", "limit for now")] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(2, { b, s, a, l, p =>
+            try {
+                let id: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id
+                let _ = s.change([id], .Seen { on: true }, "owner", "mark", NOW)?
+                fake.spoil(b, bad)
+                p.sign_in_again()
+                p.hurry()
+                let end: End = work(mut s, a, mut l, mut p, 20)?
+                // Nothing more is said for a quarter of an hour.
+                let early: Job = p.next(mut s, std.sys.Clock.now() + 800_000_000_000, NOW + 800)?
+                let late: Job = p.next(mut s, std.sys.Clock.now() + 901_000_000_000, NOW + 901)?
+                let why: str = s.servers()?[0].problem.clone()
+                fake.spoil(b, "")
+                let after: End = again(mut s, a, mut l, mut p)?
+                end == .Waits && early is .Wait { .. } && !(late is .Wait { .. }) && why.contains(words) && why.contains("15 minutes")
+                    && after == .Idle && s.outbox_count(a)? == 0 && s.servers()?[0].problem.len() == 0 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } } }
+}
+
+test "after so many bytes in a day no more messages are fetched, and what the owner does still goes out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(2, { b, s, a, l, p =>
+            try {
+                l.book.day_most = 1
+                let _ = fake.add(b, letter(9), 909, "f0")
+                let id: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id
+                let _ = s.change([id], .Archive, "owner", "archive", NOW)?
+                fake.touch(b, "m0", .None, "$$flagged", true)
+                let end: End = again(mut s, a, mut l, mut p)?
+                let why: str = s.servers()?[0].problem.clone()
+                let waits: bool = end == .Waits && s.count()? == 2 && fake.bodies(b) == 2 && s.outbox_count(a)? == 0 && there(b, "m1") == ["Al post"] && why.contains("until tomorrow")
+                // The day is over.
+                l.book.day_from = 0
+                l.book.day_most = DAY_BYTES
+                let after: End = again(mut s, a, mut l, mut p)?
+                waits && after == .Idle && s.count()? == 3 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "all mail is listened to, so mail that never was in the inbox is here at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(.Labels, 1, { b, url =>
+            try {
+                some_mail(b)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+                // The folders are not asked by themselves while this runs.
+                let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits {}, .None, .None, 60_000)
+                let .Some(l) = move made else { return .Ok(false) }
+                defer l.close()
+                let p: Progress = Progress.new(a, Pace {})
+                if !until_count(mut p, mut s, mut l, 3, std.sys.Clock.now() + 3_000_000_000)? { return .Ok(false) }
+                let _ = fake.add(b, letter(5), 905, "f1")
+                until_count(mut p, mut s, mut l, 4, std.sys.Clock.now() + 3_000_000_000)?
+            }
+        })
+    } }
+}
+
+test "the threads are those of the server, and a large message comes in pieces" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_labels(1, { b, s, a, l, p =>
+            try {
+                let raw: Vec<u8> = std.bytes.of_str("From: Bo <bo@example.test>\r\nSubject: Re: letter 0\r\nMessage-ID: <other@example.test>\r\n\r\n${"All of it is here. ".repeat(80_000)}\r\n")
+                let _ = fake.add(b, raw, 990, "f1")
+                // It says that it answers the first, and the server has it somewhere else.
+                let _ = fake.add(b, std.bytes.of_str("From: Bo <bo@example.test>\r\nSubject: something else\r\nMessage-ID: <third@example.test>\r\nIn-Reply-To: <0@example.test>\r\n\r\nNo.\r\n"), 991, "f0")
+                let end: End = again(mut s, a, mut l, mut p)?
+                let ids: Map<str, i64> = Map.new()
+                for m in s.messages(.Folder { id: folder_called(mut s, a, "Al post")? }, .None, 9)? { let _ = ids.insert(m.subject.clone(), m.thread) }
+                end == .Idle && ids.get_cloned("letter 0") == ids.get_cloned("Re: letter 0") && ids.get_cloned("letter 0") != ids.get_cloned("something else") && ids.get_cloned("something else") is .Some(_) && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } }
+}
+
+test "what is sent is put in sent mail by the server, and never by us" {
+    for how in ["", "none", "end"] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        let made: Option<fake.Server> = try fake.Server.open()
+        let .Some(server) = move made else { assert false }
+        let out: str = server.url().replace("http://", "smtp://")
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        assert with_way(.Labels, 1, { b, url =>
+            let r: Result<bool, store.Error> = .Ok(false)
+            scope {
+                let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run_lines(stop, { q => fake.deliver(b, q) }) }
+                r = try {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let a: i64 = able(mut s, b, url, out)?
+                    if how == "none" { fake.post_copies(b, false) }
+                    // The answer to the end of the message is lost.
+                    if how == "end" { fake.says(b, "end", "lose") }
+                    let _ = post(mut s, a, 4)?
+                    let _ = work_on(mut s, a, url, out, 200, false)?
+                    let _ = work_on(mut s, a, url, out, 200, false)?
+                    let copies: u64 = [x.id.clone() for x in fake.items(b) if std.text.from_utf8_lossy(x.raw).contains("Subject: mail 4\r")].len()
+                    let told: Vec<store.Notice> = s.notices(9)?
+                    count_of(subjects(b), "mail 4") == 1 && !fake.asked(b).contains("APPEND") && s.posts_count(a)? == 0
+                        && copies == (if how == "none" { 0 } else { 1 }) && told.len() == (if how == "none" { 1 } else { 0 }) && mine(mut s, a)? == theirs(b)
+                }
+                stop.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move t)
+            }
+            r
+        })
+    } } }
+}

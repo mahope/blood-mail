@@ -1,7 +1,7 @@
 namespace terminal
 
 /// What `account add` was told.
-struct NewAccount { name: str, url: str, user: str, address: str, read_only: bool, send_url: str, send_user: str }
+struct NewAccount { name: str, url: str, user: str, address: str, read_only: bool, send_url: str, send_user: str, provider: str = "" }
 
 priv const LIMITS: net.Limits = net.Limits {}
 
@@ -62,17 +62,21 @@ priv fn try_out(what: NewAccount, password: str) needs { std.sys.Net, std.sys.Dn
         .Ok(l) => {
             let (done, _): (sync.Done, sync.Told) = l.perform(.SignIn { read_only: true })
             l.close()
-            match done {
-                .SignedIn { .. } => {}
-                .Failed { e } => fail .Failed { why: e.text() },
-                _ => fail .Failed { why: "it was stopped" },
-            }
+            signed_in(done)?
         }
     }
 }
 
+fn signed_in(done: sync.Done) fails { actions.Refusal } {
+    match done {
+        .SignedIn { .. } => {}
+        .Failed { e } => fail .Failed { why: e.text() },
+        _ => fail .Failed { why: "it was stopped" },
+    }
+}
+
 /// Reads an address for sending, and says why it cannot be used if it cannot.
-priv fn sending_url(url: str, reads: str) -> str fails { actions.Refusal } {
+fn sending_url(url: str, reads: str) -> str fails { actions.Refusal } {
     if !store.needs_outlet(reads) { fail .Invalid { why: "an account on a JMAP server sends through that server, and needs no other address for it" } }
     let parsed: Result<net.Address, net.Error> = try net.Address.parse(url)
     let text: str = match parsed {
@@ -85,10 +89,9 @@ priv fn sending_url(url: str, reads: str) -> str fails { actions.Refusal } {
 }
 
 /// Signs in there once, and sends nothing.
-priv fn try_sending(url: str, user: str, password: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { actions.Refusal } {
-    let o: sync.Outlet = sync.Outlet { url: url.clone(), user: user.clone(), password: password.clone() }
+fn try_sending(move o: sync.Outlet) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { actions.Refusal } {
+    defer std.text.zeroize(mut o.password)
     let why: Option<str> = sync.why_not_send(o, LIMITS)
-    std.text.zeroize(mut o.password)
     if why is .Some(w) { fail .Failed { why: w.clone() } }
 }
 
@@ -110,12 +113,12 @@ fn set_sending(mut d: Door, at: Places, account: i64, url: str, user: str, passw
     let to: str = sending_url(url, h.url)?
     if h.read_only { fail .Invalid { why: "this account is read-only, so it sends nothing" } }
     let as_whom: str = if user.len() > 0 { user.clone() } else { h.user.clone() }
-    try_sending(to, as_whom, password)?
+    try_sending(sync.Outlet { url: to.clone(), user: as_whom.clone(), password: password.clone() })?
     keep_sending(mut d, at, account, vault.Owner.for_sending(h.name, to, as_whom), password, now)?
 }
 
-/// Adds an account. The passwords go to the vault and to the servers, and nowhere else.
-fn add_account(mut d: Door, at: Places, what: NewAccount, passwords: Vec<str>, now: i64) -> actions.Output needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+/// Adds an account. The passwords, or what the owner signed in with, go to the vault and to the servers, and nowhere else.
+fn add_account(mut d: Door, at: Places, what: NewAccount, passwords: Vec<str>, mut proof: Proof, now: i64) -> actions.Output needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
     let parsed: Result<net.Address, net.Error> = try net.Address.parse(what.url)
     let full: NewAccount = what.clone()
     match parsed {
@@ -130,12 +133,14 @@ fn add_account(mut d: Door, at: Places, what: NewAccount, passwords: Vec<str>, n
         if full.read_only { fail .Invalid { why: "an account that is read-only sends nothing, so it has no address for sending" } }
         full.send_url = sending_url(full.send_url, full.url)?
     }
-    try_out(full, passwords[0])?
-    if full.send_url.len() > 0 { try_sending(full.send_url, full.send_user, passwords[1])? }
+    if proof.is_there() { try_proof(mut proof, full.url, full.user, full.send_url)? } else {
+        try_out(full, passwords[0])?
+        if full.send_url.len() > 0 { try_sending(sync.Outlet { url: full.send_url.clone(), user: full.send_user.clone(), password: passwords[1].clone() })? }
+    }
     // The account comes first. Only one program can add this name, and only that one may save a
     // password for it, so no other account loses its own.
-    let out: actions.Output = d.run(.AddAccount { name: full.name.clone(), address: full.address.clone(), url: full.url.clone(), user: full.user.clone(), read_only: full.read_only }, now)?
-    let saved: Result<(), vault.Error> = try v.save(owner, passwords[0])
+    let out: actions.Output = d.run(.AddAccount { name: full.name.clone(), address: full.address.clone(), url: full.url.clone(), user: full.user.clone(), read_only: full.read_only, provider: full.provider.clone() }, now)?
+    let saved: Result<(), actions.Refusal> = if proof.is_there() { try keep_proof(at, full.name, proof) } else { try keep_password(v, owner, passwords[0]) }
     let id: i64 = 0
     for a in accounts(mut d, now)? { if a.name == full.name { id = a.id } }
     if saved is .Err(e) {
@@ -143,7 +148,7 @@ fn add_account(mut d: Door, at: Places, what: NewAccount, passwords: Vec<str>, n
         fail .Failed { why: if undone is .Some(_) { e.text() } else { "${e.text()}. The account is there without a password: remove it, and add it again" } }
     }
     if full.send_url.len() > 0 {
-        let r: Result<actions.Output, actions.Refusal> = try keep_sending(mut d, at, id, vault.Owner.for_sending(full.name, full.send_url, full.send_user), passwords[1], now)
+        let r: Result<actions.Output, actions.Refusal> = if proof.is_there() { try d.run(.SetSending { account: id, url: full.send_url.clone(), user: full.send_user.clone() }, now) } else { try keep_sending(mut d, at, id, vault.Owner.for_sending(full.name, full.send_url, full.send_user), passwords[1], now) }
         if r is .Err(e) { fail .Failed { why: "the account is added, but it cannot send yet: ${e.text()}" } }
     }
     // A daemon can have looked for the password already.
@@ -151,11 +156,16 @@ fn add_account(mut d: Door, at: Places, what: NewAccount, passwords: Vec<str>, n
     out
 }
 
+priv fn keep_password(v: vault.Vault, o: vault.Owner, password: str) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let saved: Result<(), vault.Error> = try v.save(o, password)
+    if saved is .Err(e) { fail .Failed { why: e.text() } }
+}
+
 priv fn accounts(mut d: Door, now: i64) -> Vec<store.Account> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
     if d.run(.ListAccounts, now)? is .Accounts { list } { list.clone() } else { [] }
 }
 
-priv fn name_taken(mut d: Door, name: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+fn name_taken(mut d: Door, name: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
     accounts(mut d, now)?.view_of().any({ a => a.name == name })
 }
 
@@ -210,22 +220,37 @@ priv fn sync_here(mut s: store.Store, at: Places, account: i64) needs { own.Guar
     let .Some(v) = s.server(account)? else { return }
     let name: str = ""
     for a in s.accounts()? { if a.id == account { name = a.name.clone() } }
-    let read: Result<str, vault.Error> = try at.vault().read(vault.Owner { name: name.clone(), url: v.url.clone(), user: v.user.clone() })
-    let password: str = match move read {
-        .Ok(p) => p,
-        .Err(e) => {
-            s.set_problem(account, e.text())?
-            return
+    let signing: Option<daemon.Signing> = .None
+    let password: str = ""
+    if v.provider.len() > 0 {
+        match move daemon.signing_of(mut s, at.vault(), at.providers, name, v.provider)? {
+            .Ok(g) => { signing = .Some(move g) }
+            .Err(why) => {
+                s.set_problem(account, why)?
+                return
+            }
+        }
+    } else {
+        let read: Result<str, vault.Error> = try at.vault().read(vault.Owner { name: name.clone(), url: v.url.clone(), user: v.user.clone() })
+        match move read {
+            .Ok(p) => { password = p }
+            .Err(e) => {
+                s.set_problem(account, e.text())?
+                return
+            }
         }
     }
     defer std.text.zeroize(mut password)
-    let outlet: Option<sync.Outlet> = if s.outlet(account)? is .Some(o) { .Some(daemon.outlet_of(at.vault(), name, o)) } else { .None }
+    let outlet: Option<sync.Outlet> = if s.outlet(account)? is .Some(o) { .Some(daemon.outlet_of(at.vault(), at.providers, name, v.provider, o)) } else { .None }
     let made: Result<sync.Link, net.Error> = try sync.Link.new(v.url, v.user, password, LIMITS, .None, .None)
     match move made {
         .Err(e) => s.set_problem(account, e.text())?,
         .Ok(l) => {
             if move outlet is .Some(o) { l.send_through(move o) }
-            let r: Result<bool, store.Error> = try sync.once(mut s, account, mut l, at.pace, { mut _ => })
+            let ring: daemon.Ring = daemon.no_ring()
+            if move signing is .Some(g) { ring = g.put_in(mut l, LIMITS, .None) }
+            let r: Result<bool, store.Error> = try sync.once_keeping(mut s, account, mut l, at.pace, { mut _ => }, { mut l => ring.save(mut l, at.vault()) })
+            ring.wipe()
             l.close()
             let done: bool = r?
             // It gives up when it is not asked to wait, but does not get to the end either.

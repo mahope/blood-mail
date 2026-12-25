@@ -1,0 +1,157 @@
+namespace terminal
+
+// Signing in at a provider. It is done here and not in the daemon, because it is here that somebody sits. What comes of it goes
+// to the vault, and nowhere else.
+
+/// The word in place of an address of a server that says which kind of account it is.
+fn kind_provider(at: Places, url: str) -> Option<oauth.Provider> { oauth.called(oauth.provider_of(url)?, at.providers) }
+
+/// An app password, for reading and for sending. It is shown with spaces in it, and they are not part of it.
+fn app_password(user: str, read_only: bool) -> Vec<str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Signals } fails { actions.Refusal } {
+    let typed: Vec<str> = read_passwords(["$user (an app password)"])?
+    defer std.text.zeroize(mut typed[0])
+    let one: str = typed[0].replace(" ", "")
+    if one.len() == 0 { fail .Invalid { why: "no password was given" } }
+    if read_only { [move one] } else { [one.clone(), move one] }
+}
+
+/// Whether an account can be added with this name, before anybody is sent to a browser for it.
+fn is_free(at: Places, name: str, user: str, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    if !user.contains("@") { fail .Invalid { why: "give the whole address of the account" } }
+    let d: Door = Door.open(at)?
+    let r: Result<bool, actions.Refusal> = try name_taken(mut d, name, now)
+    d.close()
+    if r? { fail .Invalid { why: "there is an account called $name already" } }
+}
+
+/// What somebody signed in with, and as what.
+struct Proof { provider: oauth.Provider, app: oauth.App, grant: oauth.Grant }
+
+/// For an account that has a password.
+fn no_proof() -> Proof { Proof { provider: oauth.Provider { name: "", page: "", tokens: "", scope: "", more: [], mail: "", post: "" }, app: oauth.App { id: "", secret: "" }, grant: oauth.Grant { refresh: "", access: "", seconds: 0 } } }
+
+fn Proof.is_there(p: Proof) -> bool { p.grant.refresh.len() > 0 }
+
+fn Proof.wipe(mut p: Proof) {
+    std.text.zeroize(mut p.app.secret)
+    p.grant.wipe()
+}
+
+/// The client id that the owner has made there, and its secret.
+priv fn app_at(at: Places, p: oauth.Provider, now: i64) -> oauth.App needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let d: Door = Door.open(at)?
+    let r: Result<actions.Output, actions.Refusal> = try d.run(.ListProviders, now)
+    d.close()
+    let .Providers { list } = r? else { fail .Failed { why: "the daemon gave an answer that cannot be read" } }
+    for c in list {
+        if c.provider != p.name { continue }
+        let read: Result<str, vault.Error> = try at.vault().read(vault.Owner.for_client(p.name, p.tokens, c.client))
+        match move read {
+            .Ok(secret) => { return oauth.App { id: c.client.clone(), secret: move secret } }
+            .Err(e) => fail .Failed { why: e.text() },
+        }
+    }
+    fail .Invalid { why: "there is no client id for ${p.name} yet. The README says how to make one. Then: ${program.NAME} provider set ${p.name} --client-id ID" }
+}
+
+/// Lets the owner say yes in a browser. The store is not open meanwhile, so nobody waits for this.
+fn sign_in(at: Places, p: oauth.Provider, user: str, now: i64) -> Proof needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix } fails { actions.Refusal } {
+    let app: oauth.App = app_at(at, p, now)?
+    let r: Result<oauth.Grant, oauth.Fault> = try {
+        let v: oauth.Visitor = oauth.Visitor.start(p, app.id, user)?
+        let address: str = v.address()
+        // Always, also when a browser opens: it can be the wrong one, or none at all.
+        std.sys.Stdio.eprintln("Open this address in a browser on this computer, and say yes there. It waits for ${oauth.PATIENCE_MS / 60_000} minutes.\n\n$address\n")
+        if at.browser { open_browser(address) }
+        v.finish(app, LIMITS)?
+    }
+    match move r {
+        .Ok(g) => Proof { provider: p.clone(), app: move app, grant: move g },
+        .Err(e) => {
+            std.text.zeroize(mut app.secret)
+            fail .Failed { why: e.text() }
+        }
+    }
+}
+
+/// Asks the system to show the address. When it does not, the owner has it on the screen. There is nothing secret in it: a code
+/// that comes back is worth nothing without what only this program knows.
+priv fn open_browser(address: str) needs { std.sys.Process } {
+    let (program, args): (str, Vec<str>) = match std.os.target() {
+        .Windows => ("C:\\Windows\\System32\\rundll32.exe", ["url.dll,FileProtocolHandler", address.clone()]),
+        .MacOs => ("/usr/bin/open", [address.clone()]),
+        _ => { return }
+    }
+    let _ = try std.sys.Process.run_status(std.sys.Command { program, args, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 10_000_000_000 })
+}
+
+/// Signs in to the servers for mail with it, so what does not work is found while the owner is there.
+fn try_proof(mut p: Proof, url: str, user: str, sends_at: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+    if sends_at.len() > 0 { try_sending(sync.Outlet { url: sends_at.clone(), user: user.clone(), password: p.grant.access.clone(), by_token: true })? }
+    let made: Result<sync.Link, net.Error> = try sync.Link.new(url, user, "", LIMITS, .None, .None)
+    match move made {
+        .Err(e) => fail .Failed { why: e.text() },
+        .Ok(l) => {
+            l.sign_in_with(oauth.keep_grant(p.provider, p.app, p.grant, LIMITS, .None))
+            let (done, _): (sync.Done, sync.Told) = l.perform(.SignIn { read_only: true })
+            if l.renewed() is .Some(t) {
+                std.text.zeroize(mut p.grant.refresh)
+                p.grant.refresh = t
+            }
+            l.close()
+            signed_in(done)?
+        }
+    }
+}
+
+/// Saves what the account signs in with from now on.
+fn keep_proof(at: Places, name: str, p: Proof) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let saved: Result<(), vault.Error> = try at.vault().save(vault.Owner.for_sign_in(name, p.provider.tokens, p.app.id), p.grant.refresh)
+    if saved is .Err(e) { fail .Failed { why: e.text() } }
+}
+
+/// Which account it is, and where it signs in. Asked before anybody is sent to a browser.
+fn account_to_sign_in(at: Places, account: i64, now: i64) -> (actions.Health, oauth.Provider) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let d: Door = Door.open(at)?
+    let r: Result<actions.Output, actions.Refusal> = try d.run(.Status { account: .Some(account) }, now)
+    d.close()
+    let .Status { list, .. } = r? else { fail .Failed { why: "the daemon gave an answer that cannot be read" } }
+    if list.len() == 0 { fail .NotFound { what: "account $account" } }
+    let h: actions.Health = list[0].clone()
+    let p: Option<oauth.Provider> = if h.provider.len() > 0 { oauth.called(h.provider, at.providers) } else { oauth.at_server(h.url, at.providers) }
+    let .Some(x) = p else { fail .Invalid { why: "this account signs in with a password, and this program does not know another way at its server" } }
+    (h, x)
+}
+
+/// Signs an account in again, or for the first time when it had a password. The mail and what waits to be sent stay as they are.
+fn sign_in_again(mut d: Door, at: Places, h: actions.Health, mut p: Proof, now: i64) -> actions.Output needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+    // One that was read-only when it was added has no address for sending yet.
+    let new: bool = !h.read_only && h.sends_at.len() == 0
+    let post: str = if new { sending_url(p.provider.post, h.url)? } else if net.same_place(h.sends_at, p.provider.post) { h.sends_at.clone() } else { "" }
+    // A way to send that does not work yet is no reason to stop reading.
+    let sends: Result<(), actions.Refusal> = if new { try try_sending(sync.Outlet { url: post.clone(), user: h.user.clone(), password: p.grant.access.clone(), by_token: true }) } else { .Ok(()) }
+    try_proof(mut p, h.url, h.user, if new { "" } else { post.clone() })?
+    keep_proof(at, h.name, p)?
+    let out: actions.Output = d.run(.SetSignIn { account: h.account, provider: p.provider.name.clone() }, now)?
+    // The passwords that it had there are not used any more.
+    let old: Vec<vault.Owner> = [vault.Owner { name: h.name.clone(), url: h.url.clone(), user: h.user.clone() }]
+    if net.same_place(h.sends_at, p.provider.post) { old.push(vault.Owner.for_sending(h.name, h.sends_at, h.user)) }
+    for o in old {
+        let gone: Result<(), vault.Error> = try at.vault().forget_one(o)
+        if gone is .Err(e) { fail .Failed { why: "the account is signed in, but its old password is still here: ${e.text()}" } }
+    }
+    if new && sends is .Ok(_) { let _ = d.run(.SetSending { account: h.account, url: post, user: h.user.clone() }, now)? }
+    let _ = d.run(.Sync { account: .Some(h.account) }, now)?
+    if sends is .Err(e) { fail .Failed { why: "the account is signed in and reads mail, but it cannot send: ${e.text()}. Sign in once more to try again" } }
+    out
+}
+
+/// Notes the client id. The secret is bound to it, so it is saved first.
+fn set_provider(mut d: Door, at: Places, name: str, client: str, secret: str, now: i64) -> actions.Output needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    let p: oauth.Provider = oauth.called(name, at.providers) ?? fail .Invalid { why: "there is no provider called ${core.clean_line(name)} here. There is: google" }
+    let id: [u8] = client
+    if id.len() == 0 || !id.all({ c => c > ' ' && c < 127 }) { fail .Invalid { why: "this is not a client id" } }
+    let saved: Result<(), vault.Error> = try at.vault().save(vault.Owner.for_client(p.name, p.tokens, client), secret)
+    if saved is .Err(e) { fail .Failed { why: e.text() } }
+    d.run(.SetProvider { provider: p.name.clone(), client: client.clone() }, now)?
+}

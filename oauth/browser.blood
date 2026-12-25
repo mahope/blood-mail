@@ -1,0 +1,93 @@
+namespace oauth
+
+// The part of signing in that the owner sees: a page at the provider, and then a page of ours that says how it went.
+
+/// A sign-in that has begun: a port that waits, and an address for the browser.
+pub linear struct Visitor {
+    priv provider: Provider
+    priv landing: net.Landing
+    priv state: str
+    priv verifier: str
+    priv back: str
+    priv address: str
+}
+
+/// How long the owner has.
+pub const PATIENCE_MS: u64 = 300_000
+
+/// 32 random bytes, as letters that can stand in an address.
+priv fn secret() -> str needs { std.sys.Random } fails { Fault } {
+    let r: Option<Vec<u8>> = try std.sys.Random.bytes(32)
+    let .Some(b) = move r else { fail .Bad { why: "the system gives no random numbers" } }
+    defer b.zeroize()
+    if b.len() != 32 { fail .Bad { why: "the system gives no random numbers" } }
+    std.enc.base64_str(b, .UrlNoPad)
+}
+
+/// What the provider gets of the verifier (RFC 7636, 4.2).
+priv fn challenge(verifier: str) -> str { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad) }
+
+/// Opens the port, and makes the address. `user` is the one that the page proposes.
+pub fn Visitor.start(p: Provider, id: str, user: str) -> Visitor needs { std.sys.Net, std.sys.Random } fails { Fault } {
+    let state: str = secret()?
+    let verifier: str = secret()?
+    let made: Result<net.Landing, net.Error> = try net.Landing.open()
+    match move made {
+        .Err(e) => fail .Net { e: e.clone() },
+        .Ok(landing) => {
+            let back: str = "http://127.0.0.1:${landing.port()}/"
+            let address: str = "${p.page}?response_type=code"
+            let all: Vec<(str, str)> = [
+                ("client_id", id.clone()), ("redirect_uri", back.clone()), ("scope", p.scope.clone()), ("state", state.clone()),
+                ("code_challenge", challenge(verifier)), ("code_challenge_method", "S256"), ("login_hint", user.clone()),
+            ]
+            for m in p.more { all.push(m.clone()) }
+            for (k, v) in all { address.push("&$k=${net.percent(v)}") }
+            Visitor { provider: p.clone(), landing: move landing, state, verifier, back, address }
+        }
+    }
+}
+
+/// Where the browser is to go. It has no secret in it that is worth anything without the verifier.
+pub fn Visitor.address(v: Visitor) -> str { v.address.clone() }
+
+pub fn Visitor.close(move v: Visitor) needs { std.sys.Net } {
+    let Visitor { landing, state, verifier, .. } = move v
+    std.text.zeroize(mut state)
+    std.text.zeroize(mut verifier)
+    landing.close()
+}
+
+/// Waits for the browser to come back, and changes what it brings for tokens. The port is closed when this ends, however it ends.
+pub fn Visitor.finish(move v: Visitor, app: App, limits: net.Limits, bell: Option<i32> = .None, patience_ms: u64 = PATIENCE_MS) -> Grant needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Fault } {
+    let Visitor { provider, landing, state, verifier, back, .. } = move v
+    defer std.text.zeroize(mut state)
+    defer std.text.zeroize(mut verifier)
+    let host: str = "127.0.0.1:${landing.port()}"
+    let expected: str = state.clone()
+    defer std.text.zeroize(mut expected)
+    let until: u64 = std.sys.Clock.now() + patience_ms * 1_000_000
+    let came: Option<net.Visit> = landing.wait(until, { x => greet(x, host, expected) })
+    let .Some(x) = move came else { fail if std.sys.Clock.now() < until { Fault.Crowded } else { Fault.TimedOut } }
+    defer std.text.zeroize(mut x.target)
+    if net.query_value(x.target, "error") is .Some(_) { fail .Declined }
+    let code: str = net.query_value(x.target, "code") ?? fail .Bad { why: "there is no code in it" }
+    defer std.text.zeroize(mut code)
+    if !is_token(code) { fail .Bad { why: "there is no code in it" } }
+    change_code(provider, app, code, verifier, back, limits, bell)?
+}
+
+/// Decides whether a visit is the answer. Any page in the browser, and any program on this computer, can ask the port for something.
+priv fn greet(x: net.Visit, host: str, state: str) -> net.Greeting {
+    let not_it: net.Greeting = net.Greeting { status: 404, page: page("There is nothing here."), last: false }
+    if x.method != "GET" || !x.target.starts_with("/?") || x.header("host") != .Some(host.clone()) { return not_it }
+    // A browser says when it is a script on a page that asks. The owner coming back from the provider is a visit.
+    if x.header("sec-fetch-mode") is .Some(how) && how != "navigate" { return not_it }
+    let given: str = net.query_value(x.target, "state") ?? return not_it
+    if !std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(state)) { return not_it }
+    let well: bool = net.query_value(x.target, "error") is .None && net.query_value(x.target, "code") is .Some(_)
+    net.Greeting { status: 200, page: page(if well { "The answer has arrived. You can close this page and go back to the program." } else { "Access was not given. You can close this page." }), last: true }
+}
+
+/// Nothing from the request is ever in it.
+priv fn page(text: str) -> str { "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Sign in</title><p>$text</p></html>\n" }
