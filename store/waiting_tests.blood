@@ -1,0 +1,314 @@
+namespace store
+
+priv const DAY_LONG: i64 = 86_400
+
+/// A message to `to` from `from` at `at`, with more fields when they are given.
+priv fn letter_to(id: str, from: str, to: str, at: i64, re: str = "", more: str = "") -> Vec<u8> {
+    let whole: str = std.text.from_utf8_lossy(note(id, from, at, re)).replace("To: me@example.com\r\n", "To: $to\r\n$more")
+    std.bytes.of_str(whole)
+}
+
+/// Adds it to the folder with this role, and gives its number.
+priv fn put_letter(mut s: Store, account: i64, role: str, move raw: Vec<u8>, now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let folder: i64 = role_of(mut s, account, role)?
+    if folder == 0 { folder = new_folder(mut s, account, role, role)? }
+    fresh(s.add(folder, [move raw], false, now)?[0])
+}
+
+/// The two lists as "a b / c".
+priv fn lists(mut s: Store, accounts: Vec<i64>, now: i64, days: i64 = 3) -> str needs { std.sys.Fs } fails { Error } {
+    let w: Waits = s.unanswered(accounts, days, now, 50)?
+    "${std.text.join([t.newest.subject.clone() for t in w.owe], " ")} / ${std.text.join([t.newest.subject.clone() for t in w.owed], " ")}"
+}
+
+test "the last message that a person wrote says who is to answer, and nobody else can" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let at: i64 = NOW - 10 * DAY_LONG
+        let one: i64 = put_letter(mut s, a, "inbox", note("one", "bo@example.test", at), NOW)?
+        assert lists(mut s, [a], NOW)? == "one / "
+        // A program that answers in between, or a newsletter in the same thread, changes nothing.
+        let _ = put_letter(mut s, a, "inbox", letter_to("auto", "bo@example.test", "me@example.com", at + 60, "one", "Auto-Submitted: auto-replied\r\n"), NOW)?
+        assert lists(mut s, [a], NOW)? == "one / "
+        // Anybody can write that it is from the owner. Only what is in the sent mail is.
+        let _ = put_letter(mut s, a, "inbox", letter_to("fake", "me@example.com", "bo@example.test", at + 120, "one"), NOW)?
+        assert lists(mut s, [a], NOW)? == "one / "
+        let _ = put_letter(mut s, a, "sent", letter_to("two", "me@example.com", "bo@example.test", at + 240, "one"), NOW)?
+        assert lists(mut s, [a], NOW)? == " / two" && lists(mut s, [a], at + 240 + 3 * DAY_LONG)? == " / two" && lists(mut s, [a], at + 239 + 3 * DAY_LONG)? == " / " && lists(mut s, [a], at + 241, 0)? == " / two"
+        // One who only got a copy of it answers, so nobody waits, and the owner has not been asked.
+        let three: i64 = put_letter(mut s, a, "inbox", letter_to("three", "eva@example.test", "bo@example.test", at + 360, "one"), NOW)?
+        assert lists(mut s, [a], NOW)? == " / "
+        let four: i64 = put_letter(mut s, a, "inbox", note("four", "bo@example.test", at + 420, "one"), NOW)?
+        assert lists(mut s, [a], NOW)? == "four / " && lists(mut s, [], NOW)? == " / "
+        // What was thrown away is over. Junk was never there.
+        let trash: i64 = new_folder(mut s, a, "Trash", "trash")?
+        let _ = s.change([four], .Move { folder: trash }, "owner", "move", NOW)?
+        assert lists(mut s, [a], NOW)? == " / "
+        let junk: i64 = new_folder(mut s, a, "Junk", "junk")?
+        let _ = s.change([four, three], .Move { folder: junk }, "owner", "move", NOW)?
+        assert lists(mut s, [a], NOW)? == " / two"
+        // After sixty days nobody waits any more.
+        assert lists(mut s, [a], at + 241 + WAITED_FOR)? == " / " && s.message(one)?.thread == s.message(four)?.thread
+        s.remove_account(a)?
+        for t in ["letters", "letter_undos", "watches"] { assert ints(mut s, "SELECT count(*) FROM $t", [])? == [0] }
+        assert s.check()? == []
+    }
+}
+
+test "the lists are in the order that somebody needs them, and what is put away is not there" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        for n in 1..4i64 {
+            let _ = put_letter(mut s, a, "inbox", note("in$n", "bo@example.test", NOW - n * 5 * DAY_LONG), NOW)?
+            let _ = put_letter(mut s, a, "sent", letter_to("out$n", "me@example.com", "bo@example.test", NOW - n * 5 * DAY_LONG), NOW)?
+        }
+        assert lists(mut s, [a], NOW)? == "in1 in2 in3 / out3 out2 out1" && s.unanswered([a], 3, NOW, 2)?.owe.len() == 2
+        let second: ThreadRow = s.unanswered([a], 3, NOW, 9)?.owe[1].clone()
+        let undo: Option<i64> = s.snooze([second.newest.thread], NOW + 60, "owner", "snooze", NOW)?
+        assert lists(mut s, [a], NOW)? == "in1 in3 / out3 out2 out1" && s.wake(NOW + 60)? && lists(mut s, [a], NOW + 60)? == "in1 in2 in3 / out3 out2 out1"
+        let _ = s.undo(undo ?? 0)?
+        // An answer that waits to be sent is an answer, and it is not when it is taken back. A draft is not.
+        let b: i64 = sender(mut s, "far")?
+        let _ = s.set_folders(b, [remote_folder("I", "Inbox", "inbox")])?
+        let _ = s.listed(b, ["m1"], NOW)?
+        s.receive(b, [.Mail { seen: on_server("m1", "I", false), raw: note("far", "bo@example.test", NOW - 60) }], NOW)?
+        assert lists(mut s, [b], NOW)? == "far / "
+        let about: i64 = s.unanswered([b], 3, NOW, 9)?.owe[0].newest.id
+        let d: Saved = s.new_draft(b, .Reply, .Some(about), Edit { to: .Some("bo@example.test") }, "owner", GROWS, NOW)?
+        assert lists(mut s, [b], NOW)? == "far / "
+        let l: Leaving = s.send_draft(d.draft, d.version, Letter { key: "k@example.com", sender: "me@example.com", to: ["bo@example.test"], raw: std.bytes.of_str("x") }, "owner", "send-later", NOW, NOW + 900, .None, NOW + 900)?
+        assert lists(mut s, [b], NOW)? == " / "
+        let _ = s.undo(l.undo)?
+        assert lists(mut s, [b], NOW)? == "far / "
+    }
+}
+
+test "a thread that needs no answer is off the lists until somebody writes in it, and that can be undone" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let x: i64 = s.message(put_letter(mut s, a, "inbox", note("x", "bo@example.test", NOW - 9 * DAY_LONG), NOW)?)?.thread
+        let y: i64 = s.message(put_letter(mut s, a, "sent", letter_to("y", "me@example.com", "bo@example.test", NOW - 9 * DAY_LONG), NOW)?)?.thread
+        let undo: i64 = s.settle([x, y, x], true, "owner", "needs-no-answer", NOW)? ?? 0
+        assert undo > 0 && lists(mut s, [a], NOW)? == " / " && s.settle([x], true, "owner", "needs-no-answer", NOW)? is .None
+        assert s.deeds("owner", 0)?[0].messages == 2 && s.undoable(.None, "owner")?.accounts == [a]
+        let _ = s.undo(undo)?
+        assert lists(mut s, [a], NOW)? == "x / y"
+        let _ = s.settle([x, y], true, "owner", "needs-no-answer", NOW)?
+        let _ = s.settle([y], false, "owner", "needs-no-answer", NOW)?
+        assert lists(mut s, [a], NOW)? == " / y"
+        let _ = put_letter(mut s, a, "inbox", note("again", "bo@example.test", NOW - 60, "x"), NOW)?
+        assert lists(mut s, [a], NOW)? == "again / y"
+        let gone: Result<Option<i64>, Error> = try s.settle([12], true, "owner", "needs-no-answer", NOW)
+        assert gone is .Err(.NotFound(_))
+    }
+}
+
+/// A message to Bo that was sent at `at`, and that the owner wants to hear about after so many days. Gives the Message-ID.
+priv fn send_and_watch(mut s: Store, a: i64, key: str, days: i64, at: i64) needs { std.sys.Fs } fails { Error } {
+    let d: Saved = s.new_draft(a, .New, .None, Edit { to: .Some("bo@example.test"), subject: .Some(key.clone()), remind: .Some(days) }, "owner", GROWS, at)?
+    let _ = s.send_draft(d.draft, d.version, Letter { key: "$key@example.com", sender: "me@example.com", to: ["bo@example.test"], raw: std.bytes.of_str("x") }, "owner", "send-draft", at, at)?
+    let p: Post = s.next_post(a, at)? ?? fail .NotFound { what: "it" }
+    for to in [Stage.Placing, .Sending, .Taken] { s.post_at(p.id, to)? }
+    s.post_sent(p.id, .InSent, "", at)?
+}
+
+/// What a server has in a folder.
+priv fn there(id: str, folder: str, move raw: Vec<u8>) -> Fetched { .Mail { seen: on_server(id, folder, false), raw } }
+
+test "the owner is told once when nobody has answered in time, and never when somebody has" {
+    provide { std.sys.MemFs } {
+        for (what, told) in [("nothing", true), ("answer", false), ("auto", true), ("junk", true), ("older", true), ("copy", true), ("late", true), ("settled", false)] {
+            let s: Store = Store.open("/$what.db")?
+            defer s.close()
+            let a: i64 = sender(mut s, "far")?
+            let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("S", "Sent", "sent"), remote_folder("J", "Junk", "junk")])?
+            send_and_watch(mut s, a, "hello", 2, NOW)?
+            assert s.next_unanswered(NOW)? == .Some(NOW + 2 * DAY_LONG) && !s.tell_unanswered(NOW + 2 * DAY_LONG - 1)? && s.next_unanswered(NOW)? is .Some(_)
+            let _ = s.listed(a, ["m1", "m2"], NOW)?
+            // The answer can come before the copy of what was sent.
+            let answer: Vec<u8> = letter_to("answer", if what == "copy" { "me@example.com" } else { "bo@example.test" }, "me@example.com", if what == "older" { NOW - DAY_LONG } else if what == "late" { NOW + 2 * DAY_LONG + 5 } else { NOW + 500 }, "hello@example.com", if what == "auto" { "Precedence: bulk\r\n" } else { "" })
+            if what != "nothing" && what != "settled" && what != "late" { s.receive(a, [there("m2", if what == "junk" { "J" } else if what == "copy" { "S" } else { "I" }, move answer)], NOW + 600)? }
+            s.receive(a, [there("m1", "S", letter_to("hello@example.com", "me@example.com", "bo@example.test", NOW + 1))], NOW + 700)?
+            if what == "settled" { let _ = s.settle([s.unanswered([a], 0, NOW + 800, 9)?.owed[0].newest.thread], true, "owner", "needs-no-answer", NOW + 800)? }
+            assert s.next_unanswered(NOW)? is .None == (what == "answer")
+            // The program was closed, and an answer can be on the server.
+            s.set_synced(a, NOW + 2 * DAY_LONG - 1)?
+            assert !s.tell_unanswered(NOW + 3 * DAY_LONG)? && s.next_unanswered(NOW + 2 * DAY_LONG)? is .None
+            s.set_synced(a, NOW + 2 * DAY_LONG)?
+            let any: bool = s.tell_unanswered(NOW + 2 * DAY_LONG)?
+            let list: Vec<Notice> = s.notices(9)?
+            assert (what.clone(), any, list.len()) == (what.clone(), told, if told { 1u64 } else { 0 })
+            if told { assert list[0].action == NO_ANSWER && list[0].account == a && s.message(list[0].message)?.address == "me@example.com" && list[0].why.contains("2 days ago") }
+            // Once is enough, also when the clock is set back.
+            assert !s.tell_unanswered(NOW + 2 * DAY_LONG)? && !s.tell_unanswered(NOW + 99 * DAY_LONG)? && s.next_unanswered(NOW)? is .None
+        }
+    }
+}
+
+test "what the owner has just answered is not an answer, however short a time ago it was written" {
+    provide { std.sys.MemFs } {
+        // One whose clock is behind has written before the owner did, and says what it is an answer to.
+        for (n, before, names, told) in [(1i64, 0i64, false, true), (2, 60, false, true), (3, 540, false, true), (4, 900, false, true), (5, 60, true, false), (6, 0, true, false), (7, 540, true, false)] {
+            let s: Store = Store.open("/$n.db")?
+            defer s.close()
+            let a: i64 = sender(mut s, "far")?
+            let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("S", "Sent", "sent")])?
+            let _ = s.listed(a, ["m0", "m1", "m2"], NOW)?
+            s.receive(a, [there("m0", "I", letter_to("asked", "bo@example.test", "me@example.com", NOW - before - (if names { 9 } else { 0 })))], NOW)?
+            send_and_watch(mut s, a, "hello", 3, NOW)?
+            s.receive(a, [there("m1", "S", letter_to("hello@example.com", "me@example.com", "bo@example.test", NOW, "asked"))], NOW + 5)?
+            if names { s.receive(a, [there("m2", "I", letter_to("answer", "bo@example.test", "me@example.com", NOW - before, "hello@example.com"))], NOW + 700)? }
+            let all: Vec<i64> = ints(mut s, "SELECT DISTINCT thread FROM messages", [])?
+            s.set_synced(a, NOW + 3 * DAY_LONG)?
+            assert (n, all.len(), s.tell_unanswered(NOW + 3 * DAY_LONG)?) == (n, 1u64, told)
+        }
+    }
+}
+
+test "what was old when it was fetched has no row, and is on no list" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = sender(mut s, "far")?
+        let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox")])?
+        let _ = s.listed(a, ["m1", "m2"], NOW)?
+        // The server says when each came to it, and that is not the time here.
+        for (id, at) in [("m1", NOW - WAITED_FOR - 60), ("m2", NOW - WAITED_FOR + 60)] {
+            let seen: Seen = on_server(id, "I", false)
+            seen.at = at
+            s.receive(a, [.Mail { seen, raw: letter_to(id, "bo@example.test", "me@example.com", at) }], NOW)?
+        }
+        assert ints(mut s, "SELECT count(*) FROM letters", [])? == [1] && lists(mut s, [a], NOW)? == "m2 / "
+    }
+}
+
+test "the program was closed when somebody answered, and the clock is set back: nothing is said that is not so, or twice" {
+    provide { std.sys.MemFs } {
+        for answered in [true, false] {
+            let path: str = "/$answered.db"
+            {
+                let s: Store = Store.open(path)?
+                defer s.close()
+                let a: i64 = sender(mut s, "far")?
+                let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("S", "Sent", "sent")])?
+                send_and_watch(mut s, a, "hello", 2, NOW)?
+                s.set_synced(a, NOW + 60)?
+            }
+            let late: i64 = NOW + 5 * DAY_LONG
+            {
+                let s: Store = Store.open(path)?
+                defer s.close()
+                let a: i64 = s.accounts()?[0].id
+                // The time has gone, and nobody knows yet what is on the server.
+                assert !s.tell_unanswered(late)? && s.next_unanswered(late)? is .None && s.next_unanswered(NOW)? == .Some(NOW + 2 * DAY_LONG)
+                let _ = s.listed(a, ["m1", "m2"], late)?
+                s.receive(a, [there("m1", "S", letter_to("hello@example.com", "me@example.com", "bo@example.test", NOW))], late)?
+                if answered { s.receive(a, [there("m2", "I", letter_to("answer", "bo@example.test", "me@example.com", NOW + 4 * DAY_LONG, "hello@example.com"))], late)? }
+                s.set_synced(a, late)?
+                assert s.tell_unanswered(late)? == !answered && s.notices(9)?.len() == (if answered { 0u64 } else { 1 })
+                if !answered { assert s.notices(9)?[0].why.contains("5 days ago") }
+            }
+            let s: Store = Store.open(path)?
+            defer s.close()
+            for now in [NOW, late, late + 9 * DAY_LONG] { assert !s.tell_unanswered(now)? && s.next_unanswered(now)? is .None }
+        }
+    }
+}
+
+test "what the owner was told about is on the list, also when that was after fewer days than the list is for" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = sender(mut s, "far")?
+        let _ = s.set_folders(a, [remote_folder("S", "Sent", "sent")])?
+        send_and_watch(mut s, a, "hello", 1, NOW)?
+        let _ = s.listed(a, ["m1"], NOW)?
+        s.receive(a, [there("m1", "S", letter_to("hello@example.com", "me@example.com", "Bo Berg <bo@example.test>, eva@example.test", NOW))], NOW)?
+        s.set_synced(a, NOW + DAY_LONG)?
+        assert lists(mut s, [a], NOW + DAY_LONG)? == " / " && s.tell_unanswered(NOW + DAY_LONG)?
+        let w: Waits = s.unanswered([a], 3, NOW + DAY_LONG, 9)?
+        // It is not in an inbox, so archiving the line would do nothing to it.
+        assert w.owed.len() == 1 && w.owed[0].to == "Bo Berg and 1 more" && w.owed[0].here == []
+        assert s.unanswered([a], 3, NOW + WAITED_FOR + 1, 9)?.owed.len() == 0
+    }
+}
+
+test "what is asked for goes with the draft: when it is taken back, and not when an agent asks" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = sender(mut s, "far")?
+        let d: Saved = s.new_draft(a, .New, .None, Edit { to: .Some("bo@example.test"), remind: .Some(5) }, "owner", GROWS, NOW)?
+        let l: Leaving = s.send_draft(d.draft, d.version, Letter { key: "k@example.com", sender: "me@example.com", to: ["bo@example.test"], raw: std.bytes.of_str("x") }, "owner", "send-draft", NOW, NOW + 10)?
+        let _ = s.undo(l.undo)?
+        assert s.draft(d.draft)?.remind == 5 && s.next_unanswered(NOW)? is .None
+        for bad in [-1i64, MOST_DAYS + 1] {
+            let r: Result<Saved, Error> = try s.write_draft(d.draft, .None, Edit { remind: .Some(bad) }, "owner", GROWS, NOW)
+            assert r is .Err(.Invalid(_))
+        }
+        let agent: Result<Saved, Error> = try s.write_draft(d.draft, .None, Edit { remind: .Some(1) }, actor_of("helper"), GROWS, NOW)
+        let same: Saved = s.write_draft(d.draft, .None, Edit { remind: .Some(5), subject: .Some("x") }, actor_of("helper"), GROWS, NOW)?
+        assert agent is .Err(.Invalid(_)) && s.draft(same.draft)?.remind == 5
+        let off: Saved = s.write_draft(d.draft, .None, Edit { remind: .Some(0) }, "owner", GROWS, NOW)?
+        let _ = s.undo(off.undo ?? 0)?
+        assert s.draft(d.draft)?.remind == 5
+    }
+}
+
+test "a store from before this knows who waits as soon as it is opened" {
+    provide { std.sys.MemFs } {
+        let a: i64 = 0
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            a = s.add_account("home", "me@example.com")?
+            let _ = put_letter(mut s, a, "inbox", note("old", "bo@example.test", NOW - WAITED_FOR - 99), NOW)?
+            let _ = put_letter(mut s, a, "inbox", note("x", "bo@example.test", NOW - 9 * DAY_LONG), NOW)?
+            let _ = put_letter(mut s, a, "sent", letter_to("y", "me@example.com", "bo@example.test", NOW), NOW)?
+            script(mut s, "$LATER_GONE PRAGMA user_version = ${format() - 1};")?
+        }
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        assert lists(mut s, [a], NOW, 0)? == "x / y" && ints(mut s, "SELECT count(*) FROM letters", [])? == [2] && s.check()? == []
+    }
+}
+
+test "of 1000 invented threads with newsletters, receipts and automatic answers, 80 are wrong, and all of them for want of a header" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", gen.OWNER)?
+        let (inbox, sent): (i64, i64) = (role_of(mut s, a, "inbox")?, new_folder(mut s, a, "Sent", "sent")?)
+        let threads: Vec<(i64, gen.Next, str)> = []
+        for i in 0..1000u64 {
+            let t: gen.Talk = gen.talk(1, i, NOW)
+            let thread: i64 = 0
+            for m in t.list { thread = s.message(fresh(s.add(if m.sent { sent } else { inbox }, [m.raw.clone()], false, NOW)?[0]))?.thread }
+            threads.push((thread, t.next, t.kind.clone()))
+        }
+        let w: Waits = s.unanswered([a], DAYS_TO_ANSWER, NOW, 1000)?
+        let owe: Set<i64> = Set.new()
+        let owed: Set<i64> = Set.new()
+        for t in w.owe { let _ = owe.insert(t.newest.thread) }
+        for t in w.owed { let _ = owed.insert(t.newest.thread) }
+        let out: Vec<str> = []
+        for (kind, share, _) in gen.kinds() {
+            let (extra, missing): (u64, u64) = (0, 0)
+            for (thread, next, k) in threads {
+                if k != kind { continue }
+                let said: gen.Next = if owe.contains(thread) { .Me } else if owed.contains(thread) { .Them } else { .Nobody }
+                if said == next { continue }
+                if said is .Nobody { missing += 1 } else { extra += 1 }
+            }
+            if extra + missing > 0 { out.push("$kind: $extra said wrongly, $missing left out, of ${share * 10}") }
+        }
+        assert std.text.join(out, "\n") == "a receipt that looks like a letter: 20 said wrongly, 0 left out, of 20\na newsletter that looks like a letter: 10 said wrongly, 0 left out, of 10\nthe owner wrote, and a program answered that does not say so: 10 said wrongly, 0 left out, of 10\na person says thanks: 30 said wrongly, 0 left out, of 30\na person writes to an address that the program does not know: 0 said wrongly, 10 left out, of 10"
+        assert w.owe.len() == 370 && w.owed.len() == 180
+    }
+}

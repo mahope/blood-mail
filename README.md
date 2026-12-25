@@ -41,12 +41,15 @@ build/mail save 1885266562394960 --out papers          # the files of a message
 build/mail files boat kind:picture larger:1mb          # the files in all mail, narrowed like a search
 build/mail archive 1885266562394960
 build/mail undo
+build/mail snooze 1885266562394960 --until "fri 9"     # away from the inbox until then. See Until later below
 build/mail reply 1885266562394960 --body "Yes, on Friday."
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
 build/mail attach 1 plan.pdf boat.jpg    # the draft gets a copy of each; `detach 1 2` takes the second out
 build/mail account signature 1 "**Ida**, Example Ltd"   # under everything that account sends. See Signatures below
 build/mail send 1                        # leaves after ten seconds; `undo` takes it back
+build/mail send 1 --at "fri 9"           # leaves then, while the program or a daemon runs. See Until later below
+build/mail waiting                       # who you owe an answer, and who owes you one. See Until later below
 build/mail status                        # how the accounts are, and what went wrong; `dismiss` takes that away
 build/mail actions                       # everything that can be done, and the access it needs
 ```
@@ -55,6 +58,37 @@ Several threads as Markdown are one text: a list with subject, people and dates,
 heading. Text that was quoted from an earlier message in it is there once. It has room for 4 MB, made from at most 67 MB of mail. When that is
 not enough, whole threads are left out, and the text says how many and which. `--search` takes the newest 50 threads, or as many as `--limit` says, and tells you
 when there are more. `--out` names the files after date and subject, and never replaces one: a name that is taken gets a number.
+
+### Until later
+
+`mail when "in 3 days"` says how a time is understood, and does nothing. The same words work wherever a time is asked for, in English and Danish:
+`tomorrow`, `fri 9`, `monday at 14:30`, `in 2 hours`, `next week`, `24/12 8:30`, `2027-01-05`, `i morgen`, `fredag kl. 9`, `om 3 dage`. A day
+without an hour is 08:00, and in `3/4` the day comes first. What can mean two things is refused, and so is a time that has gone.
+
+A **snoozed** thread is out of the inbox until its time. Then it is at the top again and says why. It comes back earlier when somebody
+writes in it. `mail snoozed` lists what is away, `mail unsnooze` brings a thread back now, and `mail undo` takes back the last change.
+
+**This is kept on this computer only.** Nothing is moved, marked or stored on the server, so it also works for an account that is read-only.
+It also means that your phone and other mail programs still show the thread in the inbox, and that another computer with Blood Mail does not know about it.
+A thread comes back when the program or the daemon runs, or as soon as it does.
+
+A message that is **sent later** (`mail send 1 --at "fri 9"`) waits here, and not on the server. So **something has to run when its time comes**: the app, or the
+daemon on this computer or on a server. `mail scheduled` lists what waits, and `mail undo` makes a draft of it again until the moment that it leaves.
+What leaves is what you approved, and its date is the time you chose. When nothing ran at that time, it leaves at the next start if it is less than 12
+hours late. After that it is a draft again and you are told, because "see you this afternoon" can be wrong by then. A server that could hold
+the message for you is not asked to: that is not built, and neither is a message that leaves again and again.
+
+`mail waiting` has **who waits for whom**, in two short lists. *You owe an answer* where the last message is to you, from a person, and you have not answered.
+*They owe you* where you wrote last and have waited for three days, or as many as you say with `--days`. After 60 days nobody waits any more. `mail no-answer MESSAGE`
+takes a thread off the lists until somebody writes in it again. A draft can ask to tell you if nobody has answered: `mail write 1 --remind 3`. That goes away by itself
+when an answer comes.
+
+The lists are made on this computer from headers, by rules that you can read in [core/turn.blood](core/turn.blood), and nobody is told. The text is not looked at, so they
+are wrong at times: a "thanks" looks like something to answer, and so does a receipt that does not say it is one. Of 1000 invented threads with newsletters, receipts
+and automatic answers, 80 were on the wrong list or missing. Mail that people really get has not been measured.
+
+[ADR 18](docs/adr/0018-later.md) says what happens when a
+computer sleeps, its clock is changed or summer time starts.
 
 ### Signatures
 
@@ -137,9 +171,13 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
 | `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
 | `E`, `Z` | Archive, undo |
+| `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
+| `Y`, `I` | See who waits for an answer, or say that the thread needs none |
 | `C` | Write a new message |
 | `R`, `A`, `F` | Reply, reply to all, forward |
 | `Ctrl+Enter` | Send. `Z` takes it back for ten seconds |
+| `Ctrl+Shift+Enter` | Send later. It is under Drafts until then, where `Enter` opens it and `E` takes it back. Both make it a draft again |
+| `Ctrl+Shift+A` | While you write: tell me if nobody has answered in 3 days. Again for 7, 14 and not at all |
 | `D` | Drafts |
 | `P` | Open a file in the message |
 | `W`, `Shift+W` | Save a file, or all of them |
@@ -155,7 +193,10 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `V` | Update now, when there is a new version |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
 
-When lines are marked, a row under the list says how many, and `M`, `E` and `U` are about all of them. That is one step for
+`H` and `Ctrl+Shift+Enter` offer four times that fit the hour, and you can type another one, such as "fri 9". The line under what you type says how it was
+understood. A thread that has come back says why in its row: "Snoozed until now", or "Back with an answer". This is kept [on this computer only](#until-later).
+
+When lines are marked, a row under the list says how many, and `M`, `E`, `H`, `I` and `U` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
 
@@ -258,7 +299,8 @@ build/mail agent allow helper 1 draft --send
 build/mail agent limit helper 1 --hour 5 --day 20 --recipients 5 --new 3     # what it is at first
 ```
 
-Then it has the same ten seconds as you, and the app shows who sends what to whom, and `B` takes it back. `--new` is how many people a day it can write to that
+Then it has the same ten seconds as you, and the app shows who sends what to whom, and `B` takes it back. It can also send later. That needs the same permission and
+counts in the same limits, both when it asks and when the message leaves, and you see it under Drafts until then. Only you can ask to be told when nobody answers. `--new` is how many people a day it can write to that
 the account never wrote to.
 
 **When something goes wrong:**

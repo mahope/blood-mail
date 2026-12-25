@@ -1,0 +1,202 @@
+namespace store
+
+// Who is waiting for whom. For each message that a person wrote, a row says whose turn it was then, and the newest one in a thread
+// decides. Lists and machines have no row. It is worked out here from headers, and no server or anybody else is told. See
+// docs/adr/0018-later.md.
+
+/// What is older than this is not waited for any more, in seconds.
+pub const WAITED_FOR: i64 = 60 * 86_400
+/// How many days somebody has to answer in, when nothing else is said.
+pub const DAYS_TO_ANSWER: i64 = 3
+/// The most days that a message can ask for.
+pub const MOST_DAYS: i64 = 60
+
+/// What a notice is about, when nobody has answered.
+pub const NO_ANSWER: str = "no-answer"
+
+/// `owe` are the threads where the owner is to answer, and `owed` those where somebody else is. Each shows the message that is waited
+/// about. The one that came last is first in `owe`, and the one that has waited longest in `owed`.
+pub struct Waits { pub owe: Vec<ThreadRow>, pub owed: Vec<ThreadRow> }
+
+/// Notes whose turn it is after a message that was just added. `now` is the time here, and not when the message came to its server.
+priv fn note_letter(mut s: Store, account: i64, thread: i64, id: i64, m: core.Message, now: i64) needs { std.sys.Fs } fails { Error } {
+    // The first time that an account is fetched, nearly all of it is old.
+    if id <= (now - WAITED_FOR) * SLOT || core.is_sent_by_a_machine(m) { return }
+    let own: Vec<str> = [own_address(mut s, account)?]
+    for a in s.senders(account)? { own.push(a.clone()) }
+    let r: bsqlite.RowSet = rows(mut s, "SELECT address FROM identities WHERE account = ?", [num(account)])?
+    for i in 0..r.len() { own.push(text(r, i, 0)) }
+    let all: bsqlite.RowSet = rows(mut s, "SELECT address FROM accounts WHERE id <> ?", [num(account)])?
+    let others: Vec<str> = [text(all, i, 0) for i in 0..all.len()]
+    let turn: str = match m.turn(own, others) { .Machine => return, .Own => "own", .Asks => "asks", .Others => "others" }
+    let _ = run(mut s, "INSERT INTO letters(id, account, turn, done, whom, told) VALUES(?, ?, ?, 0, ?, 0)", [num(id), num(account), txt(turn), txt(if turn == "own" { whom(m) } else { "" })])?
+    if turn != "own" { stop_watching(mut s, thread)? }
+}
+
+/// Who a message was written to, in a few words.
+priv fn whom(m: core.Message) -> str {
+    if m.to.len() == 0 { return "" }
+    let first: str = m.to[0].label()
+    first = first[0..std.text.floor_char_boundary(first, LONGEST_PERSON)].clone()
+    if m.to.len() == 1 { first } else { "$first and ${m.to.len() - 1} more" }
+}
+
+/// Notes it for the mail that is here already, the newest part of it.
+priv fn fill_letters(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    let .Some(newest) = ints(mut s, "SELECT id FROM messages ORDER BY id DESC LIMIT 1", [])?.get_cloned(0) else { return }
+    let now: i64 = newest / SLOT
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, thread FROM messages WHERE id > ?", [num((now - WAITED_FOR) * SLOT)])?
+    for i in 0..r.len() {
+        let parsed: Result<core.Message, core.TooLarge> = try core.parse(s.raw(int(r, i, 0))?)
+        if parsed is .Ok(m) { note_letter(mut s, int(r, i, 1), int(r, i, 2), int(r, i, 0), m, now)? }
+    }
+}
+
+/// The messages in folders with this role that are newer than `after`.
+priv fn newer_in(mut s: Store, role: str, after: i64) -> Set<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Set<i64> = Set.new()
+    for f in ints(mut s, "SELECT id FROM folders WHERE role = ?", [txt(role)])? {
+        for m in ints(mut s, "SELECT message FROM placed WHERE folder = ? AND message > ?", [num(f), num(after)])? { let _ = out.insert(m) }
+    }
+    out
+}
+
+/// The threads in these accounts where somebody waits. Others have to have waited for `days`. At most `limit` in each list.
+pub fn Store.unanswered(mut s: Store, accounts: Vec<i64>, days: i64, now: i64, limit: u64) -> Waits needs { std.sys.Fs } fails { Error } {
+    let after: i64 = (now - WAITED_FOR) * SLOT
+    let sent: Set<i64> = newer_in(mut s, "sent", after)?
+    let trash: Set<i64> = newer_in(mut s, "trash", after)?
+    let junk: Set<i64> = newer_in(mut s, "junk", after)?
+    let drafts: Set<i64> = newer_in(mut s, "drafts", after)?
+    // An answer that is on its way, or leaves later, is an answer. What is put away is not to be thought of now.
+    let rest: Set<i64> = Set.new()
+    for t in ints(mut s, "SELECT m.thread FROM posts p JOIN drafts d ON d.id = p.draft JOIN messages m ON m.id = d.about WHERE d.kind = 'reply'", [])? { let _ = rest.insert(t) }
+    for t in ints(mut s, "SELECT thread FROM snoozes WHERE why = 'asleep'", [])? { let _ = rest.insert(t) }
+    let (owe, owed): (Vec<Turned>, Vec<Turned>) = ([], [])
+    let known: Set<i64> = Set.new()
+    let r: bsqlite.RowSet = rows(mut s, "SELECT l.id, l.turn, l.done, m.thread, m.account, l.whom, l.told FROM letters l JOIN messages m ON m.id = l.id WHERE l.id > ? ORDER BY l.id DESC", [num(after)])?
+    for i in 0..r.len() {
+        let (id, turn, thread): (i64, str, i64) = (int(r, i, 0), text(r, i, 1), int(r, i, 3))
+        if !accounts.contains(int(r, i, 4)) || known.contains(thread) || junk.contains(id) || drafts.contains(id) { continue }
+        // Anybody can say that they are the owner.
+        if turn == "own" && !sent.contains(id) { continue }
+        let _ = known.insert(thread)
+        if int(r, i, 2) != 0 || rest.contains(thread) || trash.contains(id) { continue }
+        if turn == "asks" { owe.push(Turned { thread, id, whom: "" }) }
+        // One that the owner was told about is there, however few days that was.
+        if turn == "own" && (id / SLOT <= now - days * 86_400 || int(r, i, 6) != 0) { owed.push(Turned { thread, id, whom: text(r, i, 5) }) }
+    }
+    owed.reverse()
+    let folders: Vec<i64> = scope_folders(mut s, .Inboxes { accounts: accounts.clone() })?
+    Waits { owe: waiting_rows(mut s, owe, folders, limit)?, owed: waiting_rows(mut s, owed, folders, limit)? }
+}
+
+priv struct Turned { thread: i64, id: i64, whom: str }
+
+/// What is not in an inbox is not in `here`: a message that the owner sent stays where it is when its thread is archived.
+priv fn waiting_rows(mut s: Store, list: Vec<Turned>, folders: Vec<i64>, limit: u64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<ThreadRow> = []
+    for i in 0..std.num.min(list.len(), limit) {
+        let x: Turned = list[i].clone()
+        let .Some(found) = thread_row(mut s, x.thread, folders, .Some(x.id))? else { continue }
+        let t: ThreadRow = found.clone()
+        if !listed(mut s, x.id, folders)? { t.here = [m for m in t.here if m != x.id] }
+        t.to = x.whom.clone()
+        out.push(t)
+    }
+    out
+}
+
+/// Says that nobody has to answer in these threads, or that somebody does after all. It is about what is there now: the next message begins
+/// again. Gives the number to undo it with, or `.None` when nothing was different.
+pub fn Store.settle(mut s: Store, threads: Vec<i64>, on: bool, actor: str, action: str, now: i64, agent: Option<i64> = .None) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try {
+        let undo: i64 = 0
+        for t in each_once(threads) {
+            let account: i64 = account_of_thread(mut s, t)?
+            for id in ints(mut s, "SELECT l.id FROM letters l JOIN messages m ON m.id = l.id WHERE m.thread = ? AND l.done = ?", [num(t), flag(!on)])? {
+                if undo == 0 {
+                    let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
+                    undo = s.db.last_insert_rowid()
+                }
+                let _ = run(mut s, "UPDATE letters SET done = ? WHERE id = ?", [flag(on), num(id)])?
+                let _ = run(mut s, "INSERT INTO letter_undos(undo, message, thread, account, was) VALUES(?, ?, ?, ?, ?)", [num(undo), num(id), num(t), num(account), flag(!on)])?
+            }
+        }
+        if undo != 0 && agent is .Some(a) { count_changes(mut s, a, now)? }
+        if undo == 0 { .None } else { .Some(undo) }
+    }
+    finish(mut s, r)?
+}
+
+priv fn undo_settled(mut s: Store, undo: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT message, was FROM letter_undos WHERE undo = ?", [num(undo)])?
+    for i in 0..r.len() { let _ = run(mut s, "UPDATE letters SET done = ? WHERE id = ?", [num(int(r, i, 1)), num(int(r, i, 0))])? }
+}
+
+/// A message was sent at `since`, and the owner wants to hear when nobody has answered it after so many days.
+priv fn watch(mut s: Store, account: i64, key: str, days: i64, since: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "INSERT INTO watches(account, message_id, since, due) VALUES(?, ?, ?, ?)", [num(account), txt(key), num(since), num(since + days * 86_400)])?
+}
+
+/// Somebody has written in this thread, so what was sent there before is not waited for.
+priv fn stop_watching(mut s: Store, thread: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, message_id, since FROM watches", [])?
+    for i in 0..r.len() {
+        if thread_with(mut s, int(r, i, 1), text(r, i, 2))? != thread || !is_answered(mut s, thread, text(r, i, 2), int(r, i, 3))? { continue }
+        let _ = run(mut s, "DELETE FROM watches WHERE id = ?", [num(int(r, i, 0))])?
+    }
+}
+
+/// The thread that a message with this Message-ID is in, or 0.
+priv fn thread_with(mut s: Store, account: i64, key: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT thread FROM thread_links WHERE account = ? AND message_id = ?", [num(account), txt(key)])?.get_cloned(0) ?? 0
+}
+
+/// Whether a person other than the owner has answered a message in a thread that was sent then, and it is not junk. What was written just before is
+/// an answer only when it names the message: the clock of who wrote it is behind. Otherwise it is what the owner has answered.
+priv fn is_answered(mut s: Store, thread: i64, key: str, since: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    for id in ints(mut s, "SELECT l.id FROM letters l JOIN messages m ON m.id = l.id WHERE m.thread = ? AND l.turn <> 'own' AND l.id > ?", [num(thread), num((since - JUST_BEFORE) * SLOT)])? {
+        if id / SLOT <= since && !names(mut s, id, key)? { continue }
+        if telling_role(mut s, ints(mut s, "SELECT folder FROM placed WHERE message = ?", [num(id)])?)? != "junk" { return true }
+    }
+    false
+}
+
+/// Whether a message says that it is about the one with this Message-ID.
+priv fn names(mut s: Store, id: i64, key: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let parsed: Result<core.Message, core.TooLarge> = try core.parse(s.raw(id)?)
+    if parsed is .Ok(m) { m.thread_ids().contains(key) } else { false }
+}
+
+/// Tells the owner about the messages that nobody has answered in time. Gives whether there was one. An answer can have come to the server while the
+/// program was closed, so nothing is said before everything that was there at that time has been fetched.
+pub fn Store.tell_unanswered(mut s: Store, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, message_id, since, due FROM watches WHERE due <= ? ORDER BY due", [num(now)])?
+    let fetched: Vec<(i64, i64)> = []
+    let v: bsqlite.RowSet = rows(mut s, "SELECT account, synced FROM servers", [])?
+    for i in 0..v.len() { fetched.push((int(v, i, 0), int(v, i, 1))) }
+    let ripe: Vec<u64> = [i for i in 0..r.len() if !fetched.view_of().any({ f => f.0 == int(r, i, 1) && f.1 < int(r, i, 4) })]
+    if ripe.len() == 0 { return false }
+    begin(mut s)?
+    let done: Result<bool, Error> = try {
+        let any: bool = false
+        for i in ripe {
+            let _ = run(mut s, "DELETE FROM watches WHERE id = ?", [num(int(r, i, 0))])?
+            let thread: i64 = thread_with(mut s, int(r, i, 1), text(r, i, 2))?
+            let mine: bsqlite.RowSet = rows(mut s, "SELECT l.id, l.done FROM letters l JOIN messages m ON m.id = l.id WHERE m.thread = ? AND l.turn = 'own' ORDER BY l.id DESC LIMIT 1", [num(thread)])?
+            // The owner has said that it needs no answer.
+            if is_answered(mut s, thread, text(r, i, 2), int(r, i, 3))? || (mine.len() > 0 && int(mine, 0, 1) != 0) { continue }
+            if mine.len() > 0 { let _ = run(mut s, "UPDATE letters SET told = 1 WHERE id = ?", [num(int(mine, 0, 0))])? }
+            let days: i64 = std.num.max(1i64, (now - int(r, i, 3)) / 86_400)
+            notice(mut s, int(r, i, 1), if mine.len() > 0 { int(mine, 0, 0) } else { 0 }, 0, "you sent it ${if days == 1 { "a day" } else { "$days days" }} ago and asked to be told", now, NO_ANSWER)?
+            any = true
+        }
+        any
+    }
+    finish(mut s, done)?
+}
+
+/// When the owner is to be told next, if nobody answers. One whose time has come waits for the server and not for the clock.
+pub fn Store.next_unanswered(mut s: Store, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT due FROM watches WHERE due > ? ORDER BY due LIMIT 1", [num(now)])?.get_cloned(0) }

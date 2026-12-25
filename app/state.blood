@@ -22,6 +22,12 @@ struct Item {
     old: bool = false
     /// It is not in this list any more, and is only here because it is being read.
     gone: bool = false
+    /// Where it is in the list, when that is not where its message says. 0 is that it is.
+    place: i64 = 0
+    /// Why it is there, in a word or two.
+    why: str = ""
+    /// It leaves at `date`, and this takes it back. 0 for everything else.
+    leaving: i64 = 0
     /// Where each line is a file: the file, and its number among all files. Several lines can be about one message.
     file: Option<Filed> = .None
     row: i64 = 0
@@ -30,9 +36,12 @@ struct Item {
 /// What tells it from the other lines, and says where the next page begins.
 fn Item.id(it: Item) -> i64 { if it.row != 0 { it.row } else { it.message } }
 
+/// The lines stand in the order of these numbers, the highest first.
+fn Item.order(it: Item) -> i64 { if it.place != 0 { it.place } else { it.id() } }
+
 /// What the list shows.
 @derive(Copy, Eq, Show)
-enum Place { Inboxes, Folder { id: i64 }, Found, Drafts, Files }
+enum Place { Inboxes, Folder { id: i64 }, Found, Drafts, Files, Snoozed, Waiting }
 
 /// Each line is about one message and not about a thread, from any folder.
 fn Place.finds(p: Place) -> bool { p is .Found | .Files }
@@ -111,7 +120,8 @@ enum Do {
     Drop { key: u64, draft: i64, version: i64, quiet: bool }
     /// Sends the draft that was on this sheet, unless it has another version.
     /// With `late` it is not what the owner saw any more, so it is only told, in a notice, that it was not sent.
-    Send { key: u64, draft: i64, version: i64, late: bool = false }
+    /// `at` is when it leaves, or 0 for at once.
+    Send { key: u64, draft: i64, version: i64, late: bool = false, at: i64 = 0 }
     /// 0 is the change that is being asked for now, which has no number yet. `sent` is for a message that was sent: the
     /// draft is opened again. `parts` are the lines of a change to many.
     Undo { change: i64, sent: bool, parts: Vec<Part> }
@@ -129,6 +139,10 @@ enum Do {
     /// The marked lines. See marks.blood.
     CopyMany { threads: Vec<i64> }
     ArchiveMany { parts: Vec<Part> }
+    Snooze { threads: Vec<i64>, until: i64 }
+    Unsnooze { threads: Vec<i64> }
+    /// Nobody has to answer in these.
+    NeedsNoAnswer { threads: Vec<i64> }
     /// With `whole`, what is in other folders is marked too.
     SeenMany { parts: Vec<Part>, on: bool, whole: bool }
     Find
@@ -246,6 +260,16 @@ struct State {
     /// It shows the addresses to send from instead, and these are they.
     picking: bool = false
     picks: Vec<Sender> = []
+    /// It asks for a time. See later.blood.
+    timing: Option<Timing> = .None
+    /// The clock here, as far as times ahead need it.
+    hours: Hours = Hours {}
+    /// How many threads are snoozed. More than [[MOST_COUNTED]] are not counted.
+    snoozed: u64 = 0
+    /// How many threads wait for an answer from the owner, or from somebody else. Not more than [[MOST_COUNTED]] of each.
+    unanswered: u64 = 0
+    /// How many messages leave at a time that was chosen.
+    put_off: u64 = 0
     /// Its lines. See [[State.relist]].
     lines: Vec<Entry> = []
     typed: str = ""
@@ -407,6 +431,16 @@ enum Msg {
     /// Archives a line that is not selected.
     ArchiveLine { message: i64 }
     Unread
+    /// Asks until when.
+    Snooze
+    /// Asks when the open draft is to leave.
+    SendLater
+    PutAway { until: i64 }
+    PutBack
+    /// Nobody has to answer in the chosen threads.
+    NeedsNoAnswer
+    /// Asks to be told if nobody has answered the open draft in some days. The next choice each time, and then not at all.
+    TellMe
     Undo
     Copy
     CopyThread
@@ -552,7 +586,7 @@ priv fn State.answered(s: State, it: Item) -> i64 {
 /// Opens the selected line, whatever it is.
 priv fn open_line(mut s: State) {
     if s.place is .Drafts {
-        if s.current() is .Some(it) { s.open_draft(0 - it.thread) }
+        if s.current() is .Some(it) { if it.leaving != 0 { s.stop_leaving(it, true) } else { s.open_draft(0 - it.thread) } }
         return
     }
     s.open = true
@@ -622,9 +656,15 @@ priv fn archive(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) {
         s.say("This is not in the list any more")
         return
     }
+    // It is not a draft before it is taken back, and then it can be deleted.
+    if it.leaving != 0 { return s.stop_leaving(it, false) }
+    if it.here.len() == 0 {
+        s.say("This is not in an inbox")
+        return
+    }
     if s.place is .Drafts { s.drop_draft(0 - it.thread) } else { s.todo.push(.Archive { messages: it.here.clone() }) }
-    if s.place.finds() {
-        // A search finds mail in every folder, so the line is still right.
+    if s.place.finds() || s.place is .Waiting {
+        // A search finds mail in every folder, and somebody waits for an answer wherever a thread is, so the line is still right.
         s.past.push(Past { change: 0, lines: [], place: s.place })
         return
     }
@@ -644,7 +684,7 @@ priv fn archive(mut s: State, at: u64, mut cmds: ui.Cmds<Msg>) {
 /// The line that is so far from the selected one, or the last one on the way there.
 priv fn State.moved(s: State, by: i64) -> u64 { within(s.sel.to_i64() + by, s.items.len().to_i64() - 1).to_u64() }
 
-priv fn State.line_with(s: State, message: i64) -> Option<u64> {
+fn State.line_with(s: State, message: i64) -> Option<u64> {
     for i in 0..s.items.len() { if s.items[i].id() == message { return .Some(i) } }
     .None
 }
@@ -681,7 +721,7 @@ priv fn undo(mut s: State, mut cmds: ui.Cmds<Msg>) {
         let asked: bool = true
         while k > 0 && asked {
             k -= 1
-            if s.todo[k] is .Archive | .Seen | .ArchiveMany | .SeenMany | .Send | .Allow | .Drop { quiet: false, .. } {
+            if s.todo[k] is .Archive | .Seen | .ArchiveMany | .SeenMany | .Snooze | .Unsnooze | .NeedsNoAnswer | .Send | .Allow | .Drop { quiet: false, .. } {
                 let taken: Option<Do> = try s.todo.remove(k)
                 if move taken is .Some(.Send { key, .. }) { let _ = s.not_sent(key) }
                 asked = false
@@ -717,6 +757,7 @@ priv fn ask(mut s: State, linking: bool, mut cmds: ui.Cmds<Msg>) {
     s.pathing = false
     s.sifting = false
     s.picking = false
+    s.timing = .None
     s.typed = ""
     s.hits = []
     s.hits_for = ""
@@ -746,7 +787,7 @@ priv fn unfold_all(mut s: State) {
 priv fn lets_go(s: State, msg: Msg) -> bool {
     match msg {
         .Mark | .Extend | .MarkTo | .MarkOne | .MarkAll | .LetGo => true
-        .Go | .Pick | .Archive | .ArchiveLine | .Unread | .Undo | .Copy | .CopyThread | .Quotes | .Theme | .Discard | .Send | .See | .Allow | .Refuse | .TakeBack => true
+        .Go | .Pick | .Archive | .ArchiveLine | .PutAway | .PutBack | .NeedsNoAnswer | .Unread | .Undo | .Copy | .CopyThread | .Quotes | .Theme | .Discard | .Send | .See | .Allow | .Refuse | .TakeBack => true
         .Move => !s.palette
         .Unfold { stay } => !stay
         _ => false
@@ -910,7 +951,7 @@ priv fn act(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Open => if s.items.len() > 0 && !s.writing && s.asked is .None { open_line(mut s) }
         .Back => {
-            if s.palette { s.palette = false } else if s.telling { s.telling = false } else if s.writing || s.asked is .Some(_) { if !s.drop_link() && !s.drop_question() { s.close_sheet() } } else if s.marks.len() > 0 { s.unmark() } else if s.open { s.open = false } else if s.place is .Files && s.query.len() > 0 { s.sift("", s.layout) } else if s.place is .Found | .Drafts | .Files { go(mut s, .Inboxes) }
+            if s.palette { s.palette = false } else if s.telling { s.telling = false } else if s.writing || s.asked is .Some(_) { if !s.drop_link() && !s.drop_question() { s.close_sheet() } } else if s.marks.len() > 0 { s.unmark() } else if s.open { s.open = false } else if s.place is .Files && s.query.len() > 0 { s.sift("", s.layout) } else if s.place is .Found | .Drafts | .Files | .Snoozed | .Waiting { go(mut s, .Inboxes) }
         }
         .Archive => {
             s.palette = false
@@ -934,6 +975,30 @@ priv fn act(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 // Unread is about the newest message, read is about all of them.
                 s.todo.push(.Seen { messages: if on { s.items[s.sel].here.clone() } else { [s.items[s.sel].message] }, on, whole: if on && !s.place.finds() { .Some(thread) } else { .None } })
             }
+        }
+        .SendLater => {
+            s.palette = false
+            if s.can_leave() {
+                ask(mut s, true, mut cmds)
+                s.ask_time(.Send)
+            }
+        }
+        .Snooze => {
+            s.palette = false
+            if s.snoozing() is .Some(what) {
+                ask(mut s, true, mut cmds)
+                s.ask_time(what)
+            }
+        }
+        .PutAway { until } => s.put_away(until, mut cmds)
+        .PutBack => s.put_back_now(mut cmds)
+        .NeedsNoAnswer => {
+            s.palette = false
+            s.let_go_of_answer(mut cmds)
+        }
+        .TellMe => {
+            s.palette = false
+            s.tell_me(mut cmds)
         }
         .Undo => {
             s.palette = false
@@ -1036,6 +1101,7 @@ priv fn act(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Stay => focus_field(mut cmds)
         .Typed { text } => {
             s.typed = text
+            s.read_time()
             s.relist()
             s.waiting = false
             if !s.is_narrowed() && !s.todo.contains(.Find) { s.todo.push(.Find) }
@@ -1103,7 +1169,10 @@ priv fn act(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.noticed.push(n.clone())
                 s.todo.push(.Dismiss { notice: n.id })
             }
+            let waits: bool = s.notice is .Some(n) && n.action == store.NO_ANSWER
             s.notice = .None
+            // It does not say which message it was, and the list does.
+            if waits && !s.writing && s.asked is .None { return go(mut s, .Waiting) }
             // The card had the cursor, and it is gone now.
             if s.writing {
                 s.fit_sheet()

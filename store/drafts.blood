@@ -31,6 +31,8 @@ pub struct Draft {
     pub quote: bool
     /// The signature goes under the text, when there is one. The owner can take it away from one message.
     pub signed: bool = true
+    /// After how many days the owner wants to hear that nobody has answered, or 0.
+    pub remind: i64 = 0
     /// Counts the changes, so two that write at the same time notice each other.
     pub version: i64
     pub changed: i64
@@ -50,6 +52,7 @@ pub struct Edit {
     pub body: Option<str> = .None
     pub quote: Option<bool> = .None
     pub signed: Option<bool> = .None
+    pub remind: Option<i64> = .None
 }
 
 /// A draft after a change. `undo` is empty when nothing was different.
@@ -64,18 +67,18 @@ priv const ONE_CHANGE: i64 = 300
 /// A deleted draft can be put back for this many seconds. Then its text is gone.
 priv const KEPT: i64 = 2_592_000
 
-priv const FIELDS: str = "account, kind, about, recipients, copies, hidden, subject, body, quote, gone, actor, sender, unsigned, files"
+priv const FIELDS: str = "account, kind, about, recipients, copies, hidden, subject, body, quote, gone, actor, sender, unsigned, remind, files"
 
 priv fn draft_of(r: bsqlite.RowSet, i: u64) -> Draft {
     Draft {
         id: int(r, i, 0), account: int(r, i, 1), kind: DraftKind.from_name(text(r, i, 2)) ?? .New, about: if int(r, i, 3) == 0 { .None } else { .Some(int(r, i, 3)) },
         to: text(r, i, 4), cc: text(r, i, 5), bcc: text(r, i, 6), subject: text(r, i, 7), body: text(r, i, 8), quote: int(r, i, 9) != 0,
-        version: int(r, i, 10), changed: int(r, i, 11), actor: text(r, i, 12), from: text(r, i, 13), signed: int(r, i, 14) == 0,
+        version: int(r, i, 10), changed: int(r, i, 11), actor: text(r, i, 12), from: text(r, i, 13), signed: int(r, i, 14) == 0, remind: int(r, i, 15),
     }
 }
 
 pub fn Store.draft(mut s: Store, id: i64) -> Draft needs { std.sys.Fs } fails { Error } {
-    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, kind, about, recipients, copies, hidden, subject, body, quote, version, changed, actor, sender, unsigned FROM drafts WHERE id = ? AND gone = 0", [num(id)])?
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, kind, about, recipients, copies, hidden, subject, body, quote, version, changed, actor, sender, unsigned, remind FROM drafts WHERE id = ? AND gone = 0", [num(id)])?
     if r.len() == 0 { fail .NotFound { what: "draft $id" } }
     draft_of(r, 0)
 }
@@ -87,7 +90,7 @@ pub fn Store.drafts(mut s: Store, within: Option<Vec<i64>> = .None) -> Vec<Draft
         let list: Vec<str> = ["$a" for a in ids]
         only = "AND account IN (${std.text.join(list, ", ")}) "
     }
-    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, kind, about, recipients, copies, hidden, subject, substr(body, 1, 200), quote, version, changed, actor, sender, unsigned FROM drafts WHERE gone = 0 ${only}ORDER BY changed DESC, id DESC LIMIT 500", [])?
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, kind, about, recipients, copies, hidden, subject, substr(body, 1, 200), quote, version, changed, actor, sender, unsigned, remind FROM drafts WHERE gone = 0 ${only}ORDER BY changed DESC, id DESC LIMIT 500", [])?
     [draft_of(r, i) for i in 0..r.len()]
 }
 
@@ -136,9 +139,9 @@ pub fn Store.delete_draft(mut s: Store, id: i64, version: Option<i64>, actor: st
 
 /// `files` are the numbers of its files, when those are to change. See files.blood.
 priv fn write_draft_in(mut s: Store, id: i64, version: Option<i64>, what: Edit, gone: bool, actor: str, action: str, now: i64, files: Option<Vec<i64>> = .None) -> Saved needs { std.sys.Fs } fails { Error } {
-    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, kind, about, recipients, copies, hidden, subject, body, quote, version, changed, actor, sender, unsigned, gone, files FROM drafts WHERE id = ?", [num(id)])?
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, kind, about, recipients, copies, hidden, subject, body, quote, version, changed, actor, sender, unsigned, remind, gone, files FROM drafts WHERE id = ?", [num(id)])?
     let old: Draft = draft_of(r, 0)
-    let was_gone: bool = int(r, 0, 15) != 0
+    let was_gone: bool = int(r, 0, 16) != 0
     if version is .Some(v) && v != old.version { fail .Stale { why: "draft $id was changed by somebody else, and is now version ${old.version}" } }
     if what.account is .Some(a) { known_account(mut s, a)? }
     let new: Draft = old.clone()
@@ -159,12 +162,15 @@ priv fn write_draft_in(mut s: Store, id: i64, version: Option<i64>, what: Edit, 
     new.signed = what.signed ?? old.signed
     // It is what the owner says about who sent it.
     if agent && new.signed != old.signed { fail .Invalid { why: "only the owner can take the signature away from a message, or put it back" } }
-    let had: str = text(r, 0, 16)
+    new.remind = what.remind ?? old.remind
+    if new.remind < 0 || new.remind > MOST_DAYS { fail .Invalid { why: "an answer can be waited for from 1 to $MOST_DAYS days" } }
+    if agent && new.remind != old.remind { fail .Invalid { why: "only the owner can ask to be told when nobody answers" } }
+    let had: str = text(r, 0, 17)
     let has: str = if files is .Some(list) { std.text.join(["$n" for n in list], ",") } else { had.clone() }
     if new == old && gone == was_gone && has == had { return Saved { draft: id, version: old.version, undo: .None } }
     let undo: i64 = note_before(mut s, id, actor, action, now)?
-    let _ = run(mut s, "UPDATE drafts SET account = ?, recipients = ?, copies = ?, hidden = ?, subject = ?, body = ?, quote = ?, gone = ?, version = ?, changed = ?, actor = ?, sender = ?, unsigned = ?, files = ? WHERE id = ?",
-        [num(new.account), txt(new.to), txt(new.cc), txt(new.bcc), txt(new.subject), txt(new.body), flag(new.quote), flag(gone), num(old.version + 1), num(now), txt(actor), txt(new.from), flag(!new.signed), txt(has), num(id)])?
+    let _ = run(mut s, "UPDATE drafts SET account = ?, recipients = ?, copies = ?, hidden = ?, subject = ?, body = ?, quote = ?, gone = ?, version = ?, changed = ?, actor = ?, sender = ?, unsigned = ?, remind = ?, files = ? WHERE id = ?",
+        [num(new.account), txt(new.to), txt(new.cc), txt(new.bcc), txt(new.subject), txt(new.body), flag(new.quote), flag(gone), num(old.version + 1), num(now), txt(actor), txt(new.from), flag(!new.signed), num(new.remind), txt(has), num(id)])?
     let _ = run(mut s, "UPDATE draft_undos SET version = ? WHERE undo = ?", [num(old.version + 1), num(undo)])?
     Saved { draft: id, version: old.version + 1, undo: .Some(undo) }
 }

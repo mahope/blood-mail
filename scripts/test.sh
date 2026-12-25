@@ -22,8 +22,8 @@ rm -f build/db/*.log build/db/*.code
 job() {
     local name=$1 start=$SECONDS code=0; shift
     timeout 1200 blood --db "build/db/$name" "$@" > "build/db/$name.log" 2>&1 || code=$?
-    # With a filter, a package without a matching test exits with 2.
-    if [ "$code" = 2 ] && [ ${#filter[@]} -gt 0 ] && grep -qiE 'no (matching )?tests?|picked=0' "build/db/$name.log"; then code=0; fi
+    # With a filter, a package without a matching test exits with 2, and so does one that was refused.
+    if [ "$code" = 2 ] && [ ${#filter[@]} -gt 0 ] && grep -qiE 'no (matching )?tests?|picked=0' "build/db/$name.log" && ! grep -q 'refused=[1-9]' "build/db/$name.log"; then code=0; fi
     echo "$code" > "build/db/$name.code"
     if [ "$code" = 0 ]; then echo "ok    $name ($((SECONDS - start)) s) $(grep -o 'passed=[0-9]*' "build/db/$name.log" | tail -n 1 || true)"
     else echo "FAIL  $name (exit $code)"; tail -n 60 "build/db/$name.log"; fi

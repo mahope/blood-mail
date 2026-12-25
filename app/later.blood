@@ -1,0 +1,196 @@
+namespace app
+
+// Threads that are put away until later, and drafts that leave later. The palette asks until when: it has some choices, and says in words what was understood of
+// what is typed. A thread belongs to a time and not to a line, so the list can change under it. See docs/adr/0018-later.md.
+
+/// The time, and how the zone here changes from now on. What the window works out itself needs no answer from the system.
+struct Hours {
+    now: i64 = 0
+    /// From each of these moments the zone is so many minutes ahead of UTC. The first one also counts before it.
+    zones: Vec<(i64, i64)> = []
+}
+
+fn Hours.zone(h: Hours, at: i64) -> i64 {
+    let out: i64 = if h.zones.len() > 0 { h.zones[0].1 } else { 0 }
+    for (from, zone) in h.zones { if from <= at { out = zone } }
+    out
+}
+
+/// So far ahead a time can be, and a little more.
+priv const DAYS_AHEAD: i64 = 1840
+
+/// Asks the system once for every day, and then for the moment where the zone changes.
+fn hours_from(now: i64) -> Hours needs { std.sys.Clock } {
+    let out: Vec<(i64, i64)> = [(now - 172_800, zone_at(now - 172_800))]
+    let last: i64 = now - 172_800
+    for _ in 0..DAYS_AHEAD {
+        let next: i64 = last + 86_400
+        let zone: i64 = zone_at(next)
+        if zone != out[out.len() - 1].1 {
+            let (low, high): (i64, i64) = (last, next)
+            while high - low > 1 {
+                let middle: i64 = (low + high) / 2
+                if zone_at(middle) == zone { high = middle } else { low = middle }
+            }
+            out.push((high, zone))
+        }
+        last = next
+    }
+    Hours { now, zones: out }
+}
+
+/// What is to be done at the time that is asked for.
+@derive(Eq)
+enum Later {
+    /// `away` when they are put away already, and can be put back.
+    Snooze { threads: Vec<i64>, away: bool }
+    /// The open draft is sent.
+    Send
+}
+
+/// The palette asks for a time.
+struct Timing {
+    what: Later
+    choices: Vec<core.Choice>
+    /// What the typed words mean, or why they mean nothing.
+    typed: Option<i64> = .None
+    why: str = ""
+}
+
+fn State.time_text(s: State, at: i64) -> str { core.when_text(at, s.hours.now, { x => s.hours.zone(x) }) }
+
+/// Whether the list is one where a snoozed thread is not shown.
+fn State.is_inbox(s: State) -> bool { s.place is .Inboxes || (s.place is .Folder { id } && s.folders.view_of().any({ f => f.id == id && f.role == "inbox" })) }
+
+/// The threads that a time would be about: those that are marked, or the selected one.
+priv fn State.meant(s: State) -> Vec<i64> {
+    if s.marks.len() > 0 {
+        let seen: Set<i64> = Set.new()
+        return [it.thread for it in s.marked() if seen.insert(it.thread)]
+    }
+    if s.mail() is .Some(it) && !it.gone { [it.thread] } else { [] }
+}
+
+/// What has to be asked for before the palette opens. Gives nothing when there is nothing to put away, and says why.
+fn State.snoozing(mut s: State) -> Option<Later> {
+    if !s.is_inbox() && !(s.place is .Snoozed | .Found) {
+        s.say("Only what is in an inbox can be snoozed")
+        return .None
+    }
+    let threads: Vec<i64> = s.meant()
+    if threads.len() == 0 {
+        s.say("Choose a thread to snooze first")
+        return .None
+    }
+    .Some(.Snooze { threads, away: s.place is .Snoozed })
+}
+
+/// Asks until when.
+fn State.ask_time(mut s: State, what: Later) {
+    s.timing = .Some(Timing { what: what.clone(), choices: core.choices(s.hours.now, { x => s.hours.zone(x) }) })
+    s.relist()
+}
+
+/// Reads what is typed. What is not understood gives no line to choose, so Enter does nothing then.
+fn State.read_time(mut s: State) {
+    let .Some(t) = s.timing.clone() else { return }
+    let next: Timing = Timing { what: t.what.clone(), choices: t.choices.clone() }
+    if s.typed.trim().len() > 0 {
+        let r: Result<i64, core.BadTime> = try core.when(s.typed, s.hours.now, { x => s.hours.zone(x) })
+        match r {
+            .Ok(at) => { next.typed = .Some(at) }
+            .Err(e) => { next.why = sentence(e.why) }
+        }
+    }
+    s.timing = .Some(next)
+}
+
+/// The lines of the palette while it asks for a time: what was typed comes first, and then the choices that have those words.
+fn State.time_lines(s: State, words: Vec<str>) -> Vec<Entry> {
+    let .Some(t) = s.timing else { return [] }
+    let out: Vec<Entry> = []
+    if t.typed is .Some(at) { out.push(.Time { at }) }
+    for c in t.choices { if t.typed != .Some(c.at) && has(c.name, words) { out.push(.Time { at: c.at }) } }
+    if t.what is .Snooze { away: true, .. } && has("Put it back in the inbox now", words) { out.push(.Now) }
+    out
+}
+
+/// What stands on such a line: the name of the choice, if it is one, and the time in words.
+fn State.time_name(s: State, at: i64) -> (str, str) {
+    let said: str = s.time_text(at)
+    if s.timing is .Some(t) { for c in t.choices { if c.at == at && t.typed != .Some(at) { return (c.name.clone(), said) } } }
+    (sentence(said), "")
+}
+
+/// Puts the threads away until then, or sends the draft then. They leave the list at once, and the store follows in the same turn.
+fn State.put_away(mut s: State, until: i64, mut cmds: ui.Cmds<Msg>) {
+    let taken: Option<Timing> = s.timing.clone()
+    s.timing = .None
+    let .Some(t) = taken else { return }
+    let .Snooze { threads, .. } = t.what else { return s.send_sheet(until) }
+    s.todo.push(.Snooze { threads: threads.clone(), until })
+    s.let_away(threads, s.is_inbox(), mut cmds)
+}
+
+/// Puts them back where they were.
+fn State.put_back_now(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let taken: Option<Timing> = s.timing.clone()
+    s.timing = .None
+    let .Some(t) = taken else { return }
+    let .Snooze { threads, .. } = t.what else { return }
+    s.todo.push(.Unsnooze { threads: threads.clone() })
+    s.let_away(threads, true, mut cmds)
+}
+
+/// Remembers how to undo it, and takes the lines out when they do not belong in this list any more.
+priv fn State.let_away(mut s: State, threads: Vec<i64>, leaves: bool, mut cmds: ui.Cmds<Msg>) {
+    if !leaves {
+        s.past.push(Past { change: 0, lines: [], place: s.place })
+        return s.unmark()
+    }
+    s.lift_out([it.clone() for it in s.items if !it.gone && threads.contains(it.thread)], mut cmds)
+}
+
+/// What the empty field asks.
+fn Timing.question(t: Timing) -> str { if t.what is .Send { "When does it leave? Choose, or write: fri 9, in 3 days, 24/12 8:30" } else { "Until when? Choose, or write: fri 9, in 3 days, 24/12 8:30" } }
+
+/// What the owner has to know before the time is chosen.
+fn Timing.condition(t: Timing) -> str { if t.what is .Send { "This program has to run then, or a daemon on a server. If it is 12 hours late, it is a draft again." } else { "" } }
+
+/// Takes a message that waits for its time out of the line, and opens it when that is asked for. It is a draft again.
+fn State.stop_leaving(mut s: State, it: Item, opens: bool) {
+    s.past = [p.clone() for p in s.past if p.change != it.leaving]
+    s.todo.push(.Undo { change: it.leaving, sent: opens, parts: [] })
+    s.todo.push(.List)
+    s.say("Taken back. It does not leave now")
+}
+
+/// What the button says that takes a thread off the list of who waits.
+const NO_REPLY: str = "Needs no answer"
+
+/// Says that nobody has to answer in the chosen threads.
+fn State.let_go_of_answer(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.place is .Drafts || !s.reads() { return s.say("Only a thread can need an answer") }
+    let threads: Vec<i64> = s.meant()
+    if threads.len() == 0 { return s.say("Choose a thread first") }
+    s.todo.push(.NeedsNoAnswer { threads: threads.clone() })
+    s.let_away(threads, s.place is .Waiting, mut cmds)
+}
+
+/// The numbers of days that the key offers, one after the other, and then none.
+priv const TELL_AFTER: [i64; 3] = [store.DAYS_TO_ANSWER, 7, 14]
+
+fn next_tell(days: i64) -> i64 {
+    for d in TELL_AFTER { if d > days { return d } }
+    0
+}
+
+/// What the sheet says about it.
+fn tell_text(days: i64) -> str { if days == 1 { "Tells you if there is no answer in a day" } else { "Tells you if there is no answer in $days days" } }
+
+fn State.tell_me(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !s.writing { return }
+    s.sheet.remind = next_tell(s.sheet.remind)
+    s.wrote(mut cmds)
+    s.say(if s.sheet.remind == 0 { "You are not told if nobody answers" } else { tell_text(s.sheet.remind) })
+}

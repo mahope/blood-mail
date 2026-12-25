@@ -55,7 +55,14 @@ pub struct ThreadRow {
     /// The messages of the thread that are in the list, newest first. The others are in other
     /// folders, such as the answers you sent, and a change to the thread should leave them there.
     pub here: Vec<i64>
+    /// It is put away, or it has come back and is not where its date says.
+    pub snoozed: Option<Snoozed> = .None
+    /// Who is to answer, when that is somebody else. See [[Store.unanswered]].
+    pub to: str = ""
 }
+
+/// Where it is in the list, among the numbers of messages.
+pub fn ThreadRow.place(t: ThreadRow) -> i64 { if t.snoozed is .Some(z) && z.place > t.newest.id { z.place } else { t.newest.id } }
 
 pub fn Store.accounts(mut s: Store) -> Vec<Account> needs { std.sys.Fs } fails { Error } {
     let r: bsqlite.RowSet = rows(mut s, "SELECT id, name, address, private, agents_send FROM accounts ORDER BY id", [])?
@@ -226,52 +233,122 @@ priv fn ids_before(mut s: Store, folders: Vec<i64>, before: i64, limit: u64) -> 
     out
 }
 
-/// Messages in a scope, newest first. `before` is the last id of the page above, or `.None`.
+/// Messages in a scope, newest first. `before` is the last id of the page above, or `.None`. In an inbox, those of threads that are put
+/// away are not there.
 pub fn Store.messages(mut s: Store, scope: Scope, before: Option<i64>, limit: u64) -> Vec<Row> needs { std.sys.Fs } fails { Error } {
     let folders: Vec<i64> = scope_folders(mut s, scope)?
-    let out: Vec<Row> = []
-    for id in ids_before(mut s, folders, before ?? std.i64.MAX, limit)? { out.push(s.message(id)?) }
-    out
-}
-
-/// Threads in a scope, the one with the newest message first. `before` is the newest message of the
-/// last thread on the page above.
-pub fn Store.threads(mut s: Store, scope: Scope, before: Option<i64>, limit: u64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
-    let folders: Vec<i64> = scope_folders(mut s, scope)?
-    let out: Vec<ThreadRow> = []
-    let done: Set<i64> = Set.new()
+    let put_away: Map<i64, Snoozed> = if scope is .Inboxes || is_inbox(mut s, folders)? { snoozes(mut s)? } else { Map.new() }
     let at: i64 = before ?? std.i64.MAX
+    let out: Vec<Row> = []
     while out.len() < limit {
-        let page: Vec<i64> = ids_before(mut s, folders, at, limit)?
+        let page: Vec<i64> = ids_before(mut s, folders, at, limit - out.len())?
         if page.len() == 0 { break }
         for id in page {
             at = id
-            if out.len() == limit { break }
             let row: Row = s.message(id)?
-            if !done.insert(row.thread) { continue }
-            let r: bsqlite.RowSet = rows(mut s, "SELECT id, seen FROM messages WHERE thread = ? ORDER BY id DESC", [num(row.thread)])?
-            // A thread with a newer message in this list was on an earlier page.
-            if before is .Some(_) && listed_above(mut s, r, id, folders)? { continue }
-            let unread: i64 = 0
-            let here: Vec<i64> = []
-            let once: Vec<i64> = without_copies(mut s, [int(r, i, 0) for i in 0..r.len()], .Some(id))?
-            for i in 0..r.len() {
-                let other: i64 = int(r, i, 0)
-                if int(r, i, 1) == 0 && once.contains(other) { unread += 1 }
-                if other == id || listed(mut s, other, folders)? { here.push(other) }
-            }
-            out.push(ThreadRow { newest: row, count: once.len().to_i64(), unread, here })
+            if put_away.get_cloned(row.thread) is .Some(z) && z.why is .Asleep { continue }
+            out.push(row)
         }
     }
     out
 }
 
-priv fn listed_above(mut s: Store, thread: bsqlite.RowSet, id: i64, folders: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
-    for i in 0..thread.len() {
-        let other: i64 = int(thread, i, 0)
-        if other <= id { return false }
-        if listed(mut s, other, folders)? { return true }
+/// Threads in a scope, the one with the newest message first. `before` is the newest message of the
+/// last thread on the page above, or its place. In an inbox, threads that are put away are not there, and those that
+/// have come back stand where they came back.
+pub fn Store.threads(mut s: Store, scope: Scope, before: Option<i64>, limit: u64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<i64> = scope_folders(mut s, scope)?
+    let put_away: Map<i64, Snoozed> = if scope is .Inboxes || is_inbox(mut s, folders)? { snoozes(mut s)? } else { Map.new() }
+    let at: i64 = place_of(mut s, before, put_away)?
+    let lifted: Vec<(i64, i64)> = lifted(mut s, put_away, folders, at)?
+    let next: u64 = 0
+    let out: Vec<ThreadRow> = []
+    let done: Set<i64> = Set.new()
+    while out.len() < limit {
+        let page: Vec<i64> = ids_before(mut s, folders, at, limit)?
+        for id in page {
+            while next < lifted.len() && lifted[next].0 > id && out.len() < limit {
+                add_lifted(mut s, lifted[next].1, folders, put_away, mut done, mut out)?
+                next += 1
+            }
+            if out.len() == limit { break }
+            at = id
+            let thread: i64 = s.message(id)?.thread
+            if done.contains(thread) { continue }
+            if put_away.get_cloned(thread) is .Some(z) {
+                // It is higher up, on this page or on one before it.
+                if z.why is .Asleep || z.place > id { continue }
+            }
+            let _ = done.insert(thread)
+            // A thread with a newer message in this list was on an earlier page.
+            if before is .Some(_) && listed_above(mut s, thread, id, folders)? { continue }
+            if thread_row(mut s, thread, folders, .Some(id))? is .Some(row) { out.push(row.clone()) }
+        }
+        if page.len() == 0 {
+            while next < lifted.len() && out.len() < limit {
+                add_lifted(mut s, lifted[next].1, folders, put_away, mut done, mut out)?
+                next += 1
+            }
+            break
+        }
     }
+    out
+}
+
+priv fn is_inbox(mut s: Store, folders: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
+    for f in s.folders(.None)? { if folders.contains(f.id) && f.role == "inbox" { return true } }
+    false
+}
+
+/// A page can end with a thread that has come back. Then the next one goes on from where that stands, and not from the date of its message.
+priv fn place_of(mut s: Store, before: Option<i64>, put_away: Map<i64, Snoozed>) -> i64 needs { std.sys.Fs } fails { Error } {
+    let .Some(b) = before else { return std.i64.MAX }
+    if put_away.len() == 0 { return b }
+    for t in ints(mut s, "SELECT thread FROM messages WHERE id = ?", [num(b)])? {
+        if put_away.get_cloned(t) is .Some(z) && !(z.why is .Asleep) && z.place > b { return z.place }
+    }
+    b
+}
+
+/// The threads that have come back in these folders and stand above their messages, with their places, the highest first.
+priv fn lifted(mut s: Store, put_away: Map<i64, Snoozed>, folders: Vec<i64>, before: i64) -> Vec<(i64, i64)> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<(i64, i64)> = []
+    for thread in put_away.keys() {
+        let .Some(z) = put_away.get_cloned(thread) else { continue }
+        if z.why is .Asleep || z.place >= before { continue }
+        let newest: Option<i64> = .None
+        for id in ints(mut s, "SELECT id FROM messages WHERE thread = ? ORDER BY id DESC", [num(thread)])? { if newest is .None && listed(mut s, id, folders)? { newest = .Some(id) } }
+        if newest is .Some(id) && id < z.place { out.push((z.place, thread)) }
+    }
+    out.sort_by { a, b => b.0.cmp(a.0) }
+    out
+}
+
+priv fn add_lifted(mut s: Store, thread: i64, folders: Vec<i64>, put_away: Map<i64, Snoozed>, mut done: Set<i64>, mut out: Vec<ThreadRow>) needs { std.sys.Fs } fails { Error } {
+    if !done.insert(thread) { return }
+    if thread_row(mut s, thread, folders, .None)? is .Some(row) {
+        let t: ThreadRow = row.clone()
+        t.snoozed = put_away.get_cloned(thread)
+        out.push(t)
+    }
+}
+
+/// A thread as a list of these folders shows it: by `newest`, or by its newest message there. Nothing when none of it is there.
+priv fn thread_row(mut s: Store, thread: i64, folders: Vec<i64>, newest: Option<i64>) -> Option<ThreadRow> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, seen FROM messages WHERE thread = ? ORDER BY id DESC", [num(thread)])?
+    let here: Vec<i64> = []
+    for i in 0..r.len() { if newest == .Some(int(r, i, 0)) || listed(mut s, int(r, i, 0), folders)? { here.push(int(r, i, 0)) } }
+    if here.len() == 0 { return .None }
+    let first: i64 = newest ?? here[0]
+    let once: Vec<i64> = without_copies(mut s, [int(r, i, 0) for i in 0..r.len()], .Some(first))?
+    let unread: i64 = 0
+    for i in 0..r.len() { if int(r, i, 1) == 0 && once.contains(int(r, i, 0)) { unread += 1 } }
+    .Some(ThreadRow { newest: s.message(first)?, count: once.len().to_i64(), unread, here })
+}
+
+/// Whether the thread has a newer message in these folders.
+priv fn listed_above(mut s: Store, thread: i64, id: i64, folders: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
+    for other in ints(mut s, "SELECT id FROM messages WHERE thread = ? AND id > ?", [num(thread), num(id)])? { if listed(mut s, other, folders)? { return true } }
     false
 }
 

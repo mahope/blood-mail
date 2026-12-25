@@ -5,13 +5,18 @@ priv const MOST_READ: u64 = 100
 /// Threads in one document.
 pub const MOST_TOGETHER: u64 = 2000
 
+/// No place is further from UTC than this.
+priv const MOST_ZONE: i64 = 14 * 60
+
 /// Does the work. `accounts` are the ones the caller has access to, among those the call is about.
 fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
     match call {
         .ListAccounts => .Accounts { list: [a.clone() for a in s.accounts()? if accounts.contains(a.id)] },
-        .ListFolders => .Folders { list: [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)] },
+        .ListFolders => .Folders { list: awake(mut s, [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)])? },
         .ListThreads { folder, before, limit } => {
             let scope: store.Scope = if folder is .Some(f) { .Folder { id: f } } else { .Inboxes { accounts: accounts.clone() } }
+            // Those whose time has come are there, also when no daemon has looked at the clock.
+            let _ = s.wake(now)?
             .Threads { list: s.threads(scope, before, std.num.min(limit, MOST))? }
         }
         .Read { message } => .Mail { mail: read(mut s, message)? },
@@ -42,6 +47,26 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             let f: core.Attachment = files[number - 1].clone()
             .File { file: File { name: f.name.clone(), kind: f.kind.clone(), size: f.size }, bytes: m.parts[f.part].bytes(raw) }
         }
+        .ReadTime { words, zone } => {
+            if zone < -MOST_ZONE || zone > MOST_ZONE { fail .Invalid { why: "zone is in minutes, such as 60" } }
+            let r: Result<i64, core.BadTime> = try core.when(words, now, { _ => zone })
+            match r {
+                .Ok(at) => .Time { at, text: core.when_text(at, now, { _ => zone }) },
+                .Err(e) => fail .Invalid { why: e.why.clone() },
+            }
+        }
+        .ListSnoozed { limit, .. } => {
+            let _ = s.wake(now)?
+            .Threads { list: s.snoozed(accounts, std.num.min(limit, MOST))? }
+        }
+        .Snooze { threads, until } => .Changed { undo: s.snooze(threads, until, who.actor(), "snooze", now, who.agent)?, missed: [] },
+        .Unsnooze { threads } => .Changed { undo: s.unsnooze(threads, who.actor(), "unsnooze", now, who.agent)?, missed: [] },
+        .ListWaiting { days, limit, .. } => {
+            if days < 0 || days > store.MOST_DAYS { fail .Invalid { why: "days is from 0 to ${store.MOST_DAYS}" } }
+            let w: store.Waits = s.unanswered(accounts, days, now, std.num.min(limit, MOST))?
+            .Waiting { owe: w.owe.clone(), owed: w.owed.clone() }
+        }
+        .NeedsNoAnswer { threads, on } => .Changed { undo: s.settle(threads, on, who.actor(), "needs-no-answer", now, who.agent)?, missed: [] },
         .Mark { messages, seen, flagged, whole, partly } => {
             // One call is one change to undo, so it sets one thing.
             let what: store.Change = match (seen, flagged) {
@@ -107,10 +132,13 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .DeleteDraft { draft, version } => .Saved { saved: s.delete_draft(draft, version, who.actor(), "delete-draft", now)? },
         .SendDraft { draft, version, tell } => {
             let r: Result<Output, store.Error> = try send(mut s, who, s.draft(draft)?, version, now)
-            // Nobody is there to look at it once more. An agent cannot ask for this.
-            if r is .Err(e) && tell { s.not_sendable(draft, if e is .Stale { CHANGED.clone() } else { e.text() }, now)? }
-            r?
+            told(mut s, move r, draft, tell, now)?
         }
+        .SendLater { draft, version, at, tell } => {
+            let r: Result<Output, store.Error> = try send_later(mut s, who, s.draft(draft)?, version, at, now)
+            told(mut s, move r, draft, tell, now)?
+        }
+        .ListScheduled => .Scheduled { list: s.scheduled(accounts)? },
         .AddAccount { name, address, url, user, read_only, provider } => .Account { account: s.add_server(name, address, store.Login { url: url.clone(), user: user.clone() }, read_only, provider)? },
         .ListProviders => .Providers { list: s.clients()? },
         .SetProvider { provider, client } => {
@@ -166,7 +194,7 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             for a in asked { s.ask(a)? }
             .Asked { accounts: asked }
         }
-        .Status => status(mut s, who, accounts)?,
+        .Status => status(mut s, who, accounts, now)?,
         .RequestSend { draft, version } => {
             let d: store.Draft = s.draft(draft)?
             if version != d.version { fail .Stale { why: "draft $draft was changed by somebody else, and is now version ${d.version}" } }
@@ -193,7 +221,7 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         }
         .UpdateStatus => {
             let about: Renewal = renewal(s.updates()?)
-            about.sending = s.has_post()?
+            about.sending = s.has_post(now)?
             .Renewal { about }
         }
         .CheckUpdate => {
@@ -271,6 +299,13 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
     }
 }
 
+/// What came of sending. When it cannot be sent, and nobody is there to look at it once more, the owner finds a notice. An agent cannot
+/// ask for that.
+priv fn told(mut s: store.Store, move r: Result<Output, store.Error>, draft: i64, tell: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    if r is .Err(e) && tell { s.not_sendable(draft, if e is .Stale { CHANGED.clone() } else { e.text() }, now)? }
+    r?
+}
+
 /// Undoes one change after the other, the newest first. One that cannot be undone does not hold up the others.
 priv fn undo_all(mut s: store.Store, actor: str, since: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
     let undone: Vec<i64> = []
@@ -278,7 +313,7 @@ priv fn undo_all(mut s: store.Store, actor: str, since: i64) -> Output needs { s
     for d in s.deeds(actor, since)? {
         match d.fate {
             .Undone => {}
-            .Gone => { if d.action == Action.SendDraft.spec().name { left.push(Left { undo: d.undo, action: d.action.clone(), why: "it was sent" }) } }
+            .Gone => { if d.action == Action.SendDraft.spec().name || d.action == Action.SendLater.spec().name { left.push(Left { undo: d.undo, action: d.action.clone(), why: "it was sent" }) } }
             .Stands => {
                 let r: Result<Vec<i64>, store.Error> = try s.undo(d.undo)
                 match r {
@@ -362,7 +397,7 @@ priv fn pieces(mut s: store.Store, draft: store.Draft) -> Vec<Piece> needs { std
 
 priv fn files_of(m: core.Message, raw: Vec<u8>) -> Vec<File> { [File { name: f.name.clone(), kind: f.kind.clone(), size: f.size } for f in m.attachments(raw)] }
 
-priv fn status(mut s: store.Store, who: Caller, accounts: Vec<i64>) -> Output needs { std.sys.Fs } fails { store.Error } {
+priv fn status(mut s: store.Store, who: Caller, accounts: Vec<i64>, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
     let list: Vec<Health> = []
     let servers: Vec<store.Server> = s.servers()?
     for a in s.accounts()? {
@@ -378,14 +413,15 @@ priv fn status(mut s: store.Store, who: Caller, accounts: Vec<i64>) -> Output ne
             h.synced = v.synced
             h.problem = v.problem.clone()
             // Without a server there is nobody to send a change to.
-            h.outbox = s.outbox_count(a.id)? + s.posts_count(a.id)?
+            // What has a time that has not come does not wait for the server.
+            h.outbox = s.outbox_count(a.id)? + s.posts_count(a.id)? - s.put_off_count(a.id, now)?
         }
         list.push(h)
     }
     // That an agent was stopped is for the owner to know, and not for the others.
     let notices: Vec<store.Notice> = [n.clone() for n in s.notices(MOST)? if accounts.contains(n.account) && (who.owner || n.action != store.AGENT_PAUSED)]
     if !who.owner { return .Status { list, notices, leaving: [], requests: [] } }
-    .Status { list, notices, leaving: [l.clone() for l in s.on_the_way()? if accounts.contains(l.account)], requests: [r.clone() for r in s.requests()? if accounts.contains(r.account)] }
+    .Status { list, notices, leaving: [l.clone() for l in s.on_the_way(now)? if accounts.contains(l.account)], requests: [r.clone() for r in s.requests()? if accounts.contains(r.account)] }
 }
 
 /// The first words about a notice. Why comes after it.
@@ -399,6 +435,8 @@ pub fn headline(n: store.Notice) -> str {
         "rename-label" => "A label has its old name again"
         "remove-label" => "A label was not removed"
         "send-draft" => "A message was not sent, and is under Drafts"
+        "no-answer" => "Nobody has answered a message that you sent"
+        "send-late" => "A message was too late to be sent, and is under Drafts"
         "sent-partly" => "A message was sent, but not to everybody"
         "sent-unknown" => "It is not known whether a message was sent. It is under Drafts again"
         "sent-no-copy" => "A message was sent, but there is no copy of it in sent mail"
@@ -406,6 +444,13 @@ pub fn headline(n: store.Notice) -> str {
         "agent-paused" => "An agent was stopped"
         _ => "A change did not come through"
     }
+}
+
+/// The folders, where the unread mail in an inbox is what its list shows: what is snoozed is not counted.
+priv fn awake(mut s: store.Store, folders: Vec<store.Folder>) -> Vec<store.Folder> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<store.Folder> = folders.clone()
+    for f in mut out { if f.role == "inbox" { f.unread -= s.unread_asleep(f.id)? } }
+    out
 }
 
 priv fn changed(mut s: store.Store, who: Caller, action: str, messages: Vec<i64>, what: store.Change, partly: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {

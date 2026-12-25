@@ -1,0 +1,174 @@
+namespace store
+
+// Messages that leave at a time that was chosen. How they go out through a server is tested in `sync`.
+
+/// A message from `a` that is to leave at `at`.
+priv fn put_off(mut s: Store, a: i64, at: i64, now: i64, agent: Option<i64> = .None) -> Leaving needs { std.sys.Fs } fails { Error } {
+    let d: Saved = s.new_draft(a, .New, .None, Edit { to: .Some("bo@example.test"), bcc: .Some("hidden@example.test"), subject: .Some("Plan") }, "owner", GROWS, now)?
+    s.send_draft(d.draft, d.version, Letter { key: "k${d.draft}@example.com", sender: own_address(mut s, a)?, to: ["bo@example.test"], raw: std.bytes.of_str("x") }, "owner", "send-later", now, at, agent, at)?
+}
+
+priv fn sender(mut s: Store, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_server(name, "me@example.com", Login { url: "https://mail.example.test", user: "me" }, false)?
+    s.start_again(a, "s1")?
+    s.set_identities(a, true, [Identity { remote: "i1", name: "Me", address: "me@example.com" }])?
+    a
+}
+
+priv fn why_late(mut s: Store, a: i64, at: i64) -> str needs { std.sys.Fs } {
+    let r: Result<Leaving, Error> = try put_off(mut s, a, at, NOW)
+    if r is .Err(e) { e.text() } else { "" }
+}
+
+test "later: nothing hurries a message before its time, and it is due in the second that was chosen" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = sender(mut s, "far")?
+        let at: i64 = NOW + 90_000
+        let l: Leaving = put_off(mut s, a, at, NOW)?
+        assert l.due == at && s.next_leave(NOW)? == .Some(at) && s.has_later()?
+        // The owner asks for news, the program closes, the way to the server fails, the clock is set back by ten days.
+        s.wake_posts(a, NOW + 5, NOW + 20)?
+        assert !s.hurry_posts(NOW + 5)? && !s.has_post(NOW + 5)?
+        s.posts_wait(a, NOW, NOW + 300)?
+        for now in [NOW - 864_000, NOW, NOW + 700, at - 1] {
+            assert s.next_post(a, now)? is .None && s.next_due(a, now)? is .None && !s.is_posting(a, now)? && s.put_off_count(a, now)? == 1 && !s.drop_late(now)?
+            assert s.next_leave(now)? == .Some(at) && s.next_leave(now, .Some(a))? == .Some(at) && s.next_leave(now, .Some(a + 1))? is .None
+        }
+        assert s.posts_count(a)? == 1 && s.has_post(at - 60)? && !s.has_post(at - 61)?
+        assert s.next_post(a, at)? is .Some(p) && p.stage is .Waiting && s.is_posting(a, at)? && s.put_off_count(a, at)? == 0 && s.next_leave(at)? is .None && s.next_due(a, at)? == .Some(at)
+        // One that leaves at once does not wait for it, and it does not wait for that one.
+        let now_too: Saved = s.new_draft(a, .New, .None, Edit { to: .Some("bo@example.test") }, "owner", GROWS, NOW)?
+        let _ = s.send_draft(now_too.draft, now_too.version, Letter { key: "now", sender: "me@example.com", to: ["bo@example.test"], raw: std.bytes.of_str("y") }, "owner", "send-draft", NOW, NOW + 10)?
+        assert s.next_post(a, NOW + 10)? is .Some(q) && q.key == "now" && s.next_due(a, NOW)? == .Some(NOW + 10) && s.hurry_posts(NOW + 1)?
+    }
+}
+
+test "later: what cannot be a time is refused, and the draft stays" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = sender(mut s, "far")?
+        assert why_late(mut s, a, NOW) == "that time has gone" && why_late(mut s, a, -5) == "that time has gone" && why_late(mut s, a, NOW + 367 * 86_400).contains("a year")
+        assert s.drafts()?.len() == 3 && s.posts_count(a)? == 0 && why_late(mut s, a, NOW + 366 * 86_400) == ""
+    }
+}
+
+test "later: it can be taken back until it leaves, and is the draft it was" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, b): (i64, i64) = (sender(mut s, "far")?, sender(mut s, "near")?)
+        let (late, soon): (Leaving, Leaving) = (put_off(mut s, a, NOW + 9_000, NOW)?, put_off(mut s, b, NOW + 5_000, NOW)?)
+        let list: Vec<Scheduled> = s.scheduled([a, b])?
+        // Who gets it without the others knowing is not in a list.
+        assert [x.draft for x in list] == [soon.draft, late.draft] && list[1] == Scheduled { account: a, draft: late.draft, undo: late.undo, at: NOW + 9_000, agent: "", to: "bo@example.test", subject: "Plan" }
+        assert [x.draft for x in s.scheduled([a])?] == [late.draft] && s.scheduled([])?.len() == 0 && s.drafts()?.len() == 0
+        let _ = s.undo(late.undo)?
+        assert [d.id for d in s.drafts()?] == [late.draft] && s.posts_count(a)? == 0 && s.next_leave(NOW)? == .Some(NOW + 5_000)
+        // On the server as a draft, and sent to nobody.
+        let .Some(p) = s.next_post(b, NOW + 5_000)? else { assert false; return }
+        s.post_at(p.id, .Placing)?
+        let busy: Result<Vec<i64>, Error> = try s.undo(soon.undo)
+        assert busy is .Err(_) && s.scheduled([a, b])?.len() == 0
+        s.post_placed(p.id, "r1")?
+        assert s.scheduled([b])?.len() == 1
+        let _ = s.undo(soon.undo)?
+        assert s.drafts()?.len() == 2 && s.next_post(b, NOW + 5_000)? is .Some(x) && x.stage is .Dropping
+    }
+}
+
+test "later: twelve hours too late is a draft with a notice, and a second less is sent" {
+    assert MOST_LATE == 12 * 3600
+    provide { std.sys.MemFs } {
+        for stage in [Stage.Waiting, .Placing, .Placed] {
+            let path: str = "/$stage.db"
+            let a: i64 = 0
+            let at: i64 = NOW + 3_600
+            {
+                let s: Store = Store.open(path)?
+                defer s.close()
+                a = sender(mut s, "far")?
+                let _ = put_off(mut s, a, at, NOW)?
+                let .Some(p) = s.next_post(a, at)? else { assert false; return }
+                if !(stage is .Waiting) { s.post_at(p.id, .Placing)? }
+                if stage is .Placed { s.post_placed(p.id, "r1")? }
+            }
+            // The program was closed meanwhile.
+            let s: Store = Store.open(path)?
+            defer s.close()
+            assert !s.drop_late(at + MOST_LATE - 1)? && s.next_post(a, at + MOST_LATE - 1)? is .Some(p) && p.stage == stage
+            // What was being put on the server is only looked at between two steps.
+            assert s.drop_late(at + MOST_LATE)? == !(stage is .Placing)
+            let next: Option<Post> = s.next_post(a, at + MOST_LATE)?
+            assert s.drafts()?.len() == 1 && s.posts_count(a)? == 0 && s.notices(9)?.len() == 1 && s.notices(9)?[0].action == SEND_LATE && s.scheduled([a])?.len() == 0 && !s.has_later()?
+            // A copy that can be there is taken away, so that it never can be sent.
+            if stage is .Waiting { assert next is .None } else { assert next is .Some(q) && q.stage is .Dropping && (q.lost || q.remote == "r1") }
+            assert !s.drop_late(at + MOST_LATE * 2)? && s.notices(9)?.len() == 1
+        }
+    }
+}
+
+test "later: what the server was asked to send is never a draft again because it is late" {
+    provide { std.sys.MemFs } {
+        for stage in [Stage.Sending, .Taken, .Pulling] {
+            let s: Store = Store.open("/$stage.db")?
+            defer s.close()
+            let a: i64 = sender(mut s, "far")?
+            let l: Leaving = put_off(mut s, a, NOW + 60, NOW)?
+            let .Some(p) = s.next_post(a, NOW + 60)? else { assert false; return }
+            s.post_at(p.id, .Placing)?
+            s.post_placed(p.id, "r1")?
+            s.post_at(p.id, .Sending)?
+            if !(stage is .Sending) { s.post_at(p.id, stage)? }
+            for now in [NOW - 864_000, NOW + 60 + MOST_LATE * 3] {
+                assert !s.drop_late(now)? && s.next_post(a, now)? is .Some(q) && q.stage == stage && s.drafts()?.len() == 0
+            }
+            let back: Result<Vec<i64>, Error> = try s.undo(l.undo)
+            assert back is .Err(_)
+        }
+    }
+}
+
+test "later: an agent cannot save up messages that all leave in the same hour" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (home, helper): (i64, i64) = (open_account(mut s, "home")?, s.add_agent("helper", hash("one"), NOW)?)
+        s.allow(helper, home, "draft", true, NOW)?
+        let _ = s.set_limits(helper, home, .Some(2), .Some(5), .None, .None)?
+        let at: i64 = NOW + 30 * DAY
+        // Two each hour are within the limit for making them, and only two can leave around the same time.
+        for i in 0..2i64 { let _ = put_off(mut s, home, at + i * 600, NOW + i, .Some(helper))? }
+        let third: Result<Leaving, Error> = try put_off(mut s, home, at + 3_000, NOW + 2 * HOUR, .Some(helper))
+        assert third is .Err(.Limit { which: .Hour, .. })
+        // Two hours further on there is room, until the day is full.
+        for i in 1..4i64 { let _ = put_off(mut s, home, at + i * 2 * HOUR, NOW + i * 2 * HOUR, .Some(helper))? }
+        let sixth: Result<Leaving, Error> = try put_off(mut s, home, at + 10 * HOUR, NOW + 26 * HOUR, .Some(helper))
+        assert sixth is .Err(.Limit { which: .Day, .. })
+        // Those that leave at once count what leaves by itself around now, also after it left.
+        let count: i64 = s.scheduled([home])?.len().to_i64()
+        for p in ints(mut s, "SELECT id FROM posts WHERE at < ?", [num(at + HOUR)])? { s.post_sent(p, .InSent)? }
+        let now: Result<Leaving, Error> = try put_off(mut s, home, at + 700, at + 650, .Some(helper))
+        assert count == 5 && now is .Err(.Limit { which: .Hour, .. })
+        // The owner has no such limit.
+        for i in 0..9i64 { let _ = put_off(mut s, home, at + 700 + i, at + 650)? }
+    }
+}
+
+test "later: what an agent put off is in the list with its name, near its time also among what is leaving, and stopping the agent stops it" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (home, helper): (i64, i64) = (open_account(mut s, "home")?, s.add_agent("helper", hash("one"), NOW)?)
+        s.allow(helper, home, "draft", true, NOW)?
+        let l: Leaving = put_off(mut s, home, NOW + 7_200, NOW, .Some(helper))?
+        assert s.scheduled([home])?[0].agent == "helper" && s.on_the_way(NOW)? == [] && s.on_the_way(NOW + 6_599)? == []
+        assert [x.undo for x in s.on_the_way(NOW + 6_600)?] == [l.undo]
+        // Closing the program is no reason to stop it.
+        assert !s.hurry_posts(NOW + 9)? && s.scheduled([home])?.len() == 1
+        s.pause_agent(helper, NOW + 10)?
+        assert s.scheduled([home])?.len() == 0 && s.drafts()?.len() == 1 && s.notices(9)?.len() == 1 && s.next_post(home, NOW + 7_200)? is .None
+    }
+}

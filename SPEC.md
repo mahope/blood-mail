@@ -75,7 +75,7 @@ Undo: **yes**, **window** (can be withdrawn for a short time) or **no**.
 |---|---|---|---|
 | Read | list accounts, folders and threads; read; search; download an attachment | - | read |
 | Copy | a message, a thread or several threads as Markdown, with sender, date, links and quoted text handled | - | read |
-| Sort | archive, move, label, mark, pin, snooze, remind me, mute, spam | yes | sort |
+| Sort | archive, move, label, mark, pin, snooze, say that a thread needs no answer, mute, spam | yes | sort |
 | Senders | accept, block, priority, category | yes | sort |
 | Trash | move to trash, restore | yes | sort |
 | Write | create, edit and delete drafts, with formatting; snippets | yes | draft |
@@ -311,9 +311,6 @@ Three things come before them, because they are used every day:
 | Part | What |
 |---|---|
 | Files | 1. Drop files on the window. The rest of what files need is there ([decision](docs/adr/0015-files.md)), and this waits for `ui`. |
-| Time | 4. Snooze a thread, with the time in plain words. |
-| | 5. Send later. |
-| | 6. Who is waiting for you, whom you are waiting for, and a reminder when nobody answers. |
 | Senders | 7. Leave a newsletter with one key, and see which ones are never read. |
 | | 8. Somebody new waits in a place of their own until you accept or block them. Off by default. |
 | | 9. A warning when a sender is not who the name says. |

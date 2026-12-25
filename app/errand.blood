@@ -27,7 +27,7 @@ struct Errand {
 
 /// A piece of an answer.
 enum Got {
-    Places { accounts: Vec<store.Account>, folders: Vec<store.Folder>, drafts: Vec<store.Draft>, signs: Vec<actions.Signatures> }
+    Places { accounts: Vec<store.Account>, folders: Vec<store.Folder>, drafts: Vec<store.Draft>, signs: Vec<actions.Signatures>, snoozed: u64, put_off: u64, unanswered: u64 }
     /// A draft to write in.
     Sheet { sheet: actions.Sheet }
     Saved { saved: store.Saved }
@@ -73,7 +73,7 @@ struct Answer {
     unsure: bool = false
 }
 
-fn Do.changes(d: Do) -> bool { d is .Sign | .Signing | .Attach | .Detach | .Archive | .Seen | .ArchiveMany | .SeenMany | .Undo | .Keep | .Drop | .Send | .Dismiss | .Allow | .Refuse }
+fn Do.changes(d: Do) -> bool { d is .Sign | .Signing | .Attach | .Detach | .Archive | .Seen | .ArchiveMany | .SeenMany | .Snooze | .Unsnooze | .NeedsNoAnswer | .Undo | .Keep | .Drop | .Send | .Dismiss | .Allow | .Refuse }
 
 /// The lines of a change to many, with the messages in them that it was done to. A line that nothing was done to is not there.
 fn Do.parts(d: Do, missed: Vec<store.Missed>) -> Vec<Part> {
@@ -139,6 +139,18 @@ priv fn each(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Resu
             change(.Archive { messages: all_of(parts), partly: true }, mut got, ask)?
             places(mut got, ask)?
         }
+        .Snooze { threads, until } => {
+            change(.Snooze { threads: threads.clone(), until }, mut got, ask)?
+            places(mut got, ask)?
+        }
+        .Unsnooze { threads } => {
+            change(.Unsnooze { threads: threads.clone() }, mut got, ask)?
+            places(mut got, ask)?
+        }
+        .NeedsNoAnswer { threads } => {
+            change(.NeedsNoAnswer { threads: threads.clone(), on: true }, mut got, ask)?
+            places(mut got, ask)?
+        }
         .SeenMany { parts, on, whole } => {
             change(.Mark { messages: all_of(parts), seen: .Some(on), flagged: .None, whole, partly: true }, mut got, ask)?
             places(mut got, ask)?
@@ -176,7 +188,7 @@ priv fn each(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Resu
             if ask(.DeleteDraft { draft, version: if key == 0 { .None } else { .Some(version) } })? is .Saved { saved } && !quiet { got.push(.Changed { undo: saved.undo, missed: [] }) }
             places(mut got, ask)?
         }
-        .Send { draft, version, late, .. } => {
+        .Send { draft, version, late, at, .. } => {
             if draft == 0 { fail .Failed { why: "the store does not have it yet" } }
             // When the window is closing, nobody is there to answer.
             if !late && !e.ending && ask(.ReadDraft { draft })? is .Draft { sheet } {
@@ -186,7 +198,8 @@ priv fn each(e: Errand, t: Today, mut got: Vec<Got>, ask: |actions.Call| -> Resu
                     return
                 }
             }
-            if ask(.SendDraft { draft, version: .Some(if late { 0 } else { version }), tell: e.ending })? is .Sending { leaving, .. } { got.push(.Sending { undo: leaving.undo }) }
+            let seen: Option<i64> = .Some(if late { 0 } else { version })
+            if ask(if at != 0 { .SendLater { draft, version: seen, at, tell: e.ending } } else { .SendDraft { draft, version: seen, tell: e.ending } })? is .Sending { leaving, .. } { got.push(.Sending { undo: leaving.undo }) }
             places(mut got, ask)?
         }
         .Undo { change, parts, .. } => {
@@ -259,7 +272,10 @@ priv fn places(mut got: Vec<Got>, ask: |actions.Call| -> Result<actions.Output, 
     let folders: Vec<store.Folder> = if ask(.ListFolders { account: .None })? is .Folders { list } { list.clone() } else { [] }
     let drafts: Vec<store.Draft> = if ask(.ListDrafts { account: .None })? is .Drafts { list } { list.clone() } else { [] }
     let signs: Vec<actions.Signatures> = if ask(.ListSignatures { account: .None })? is .Signatures { list } { list.clone() } else { [] }
-    got.push(.Places { accounts, folders, drafts, signs })
+    let snoozed: u64 = if ask(.ListSnoozed { account: .None, limit: MOST_COUNTED })? is .Threads { list } { list.len() } else { 0 }
+    let put_off: u64 = if ask(.ListScheduled { account: .None })? is .Scheduled { list } { list.len() } else { 0 }
+    let unanswered: u64 = if ask(.ListWaiting { account: .None, days: store.DAYS_TO_ANSWER, limit: MOST_COUNTED })? is .Waiting { owe, owed } { owe.len() + owed.len() } else { 0 }
+    got.push(.Places { accounts, folders, drafts, signs, snoozed, put_off, unanswered })
 }
 
 priv fn version_of(draft: i64, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Option<i64> {
@@ -310,7 +326,7 @@ priv fn as_saved(draft: i64, what: store.Edit, ask: |actions.Call| -> Result<act
     let d: store.Draft = sheet.draft
     let same: bool = same_line(what.to, d.to) && same_line(what.cc, d.cc) && same_line(what.bcc, d.bcc) && same_line(what.subject, d.subject)
         && (what.body is .None || core.clean_text(what.body ?? "") == d.body) && (what.account ?? d.account) == d.account
-        && (what.from ?? d.from) == d.from && (what.signed ?? d.signed) == d.signed
+        && (what.from ?? d.from) == d.from && (what.signed ?? d.signed) == d.signed && (what.remind ?? d.remind) == d.remind
     if same { .Some(store.Saved { draft, version: d.version, undo: .None }) } else { .None }
 }
 
@@ -345,6 +361,63 @@ priv fn line_of(r: store.Row, count: i64, unread: bool, here: Vec<i64>, t: Today
     }
 }
 
+/// How many snoozed threads are counted for the number beside their name.
+const MOST_COUNTED: u64 = 99
+/// The heading over what is snoozed, which is in the order it comes back.
+const PUT_AWAY: i64 = -1
+
+/// A thread as a line. One that was snoozed stands where it came back, and says why.
+priv fn thread_line(r: store.ThreadRow, t: Today) -> Item needs { std.sys.Clock } {
+    let out: Item = line_of(r.newest, r.count, r.unread > 0, r.here, t)
+    let .Some(z) = r.snoozed else { return out }
+    if z.why is .Asleep {
+        out.place = 0 - z.until
+        out.date = z.until
+        out.group = PUT_AWAY
+        out.when = core.when_text(z.until, t.seconds, { x => zone_at(x) })
+        return out
+    }
+    out.place = r.place()
+    out.date = r.place() / 1_048_576
+    let zone: i64 = zone_at(out.date)
+    out.group = group_of(out.date, zone, t)
+    out.when = short_when(out.date, zone, t)
+    out.why = if z.why is .Time { "Snoozed until now" } else { "Back with an answer" }
+    out
+}
+
+/// The headings over the threads where somebody waits.
+const OWE: i64 = -3
+const OWED: i64 = -4
+/// How many of each are shown.
+priv const MOST_WAITING: u64 = 200
+
+/// A thread where somebody waits, as a line. It stands where the store has it in its list. The one that the owner wrote in last shows who is to answer.
+priv fn waiting_line(r: store.ThreadRow, owed: bool, at: u64, t: Today) -> Item needs { std.sys.Clock } {
+    let out: Item = line_of(r.newest, r.count, r.unread > 0, r.here, t)
+    out.group = if owed { OWED } else { OWE }
+    out.place = ABOVE_ALL - at.to_i64() - (if owed { MOST_WAITING.to_i64() } else { 0 })
+    if owed && r.to.len() > 0 { out.who = "To ${short(r.to, 120)}" }
+    out
+}
+
+/// The heading over what leaves at a time.
+const LEAVES: i64 = -2
+/// Such lines are above all drafts, the first to leave at the top.
+priv const ABOVE_ALL: i64 = 1 << 62
+
+/// A message that waits for its time, among the drafts.
+priv fn leaving_line(m: store.Scheduled, t: Today) -> Item needs { std.sys.Clock } {
+    let names: Vec<str> = [short(a.label(), 60) for a in core.parse_addresses(m.to)]
+    let key: i64 = m.undo
+    Item {
+        message: key, thread: 0 - m.draft, account: m.account, date: m.at, group: LEAVES, when: core.when_text(m.at, t.seconds, { x => zone_at(x) }),
+        who: if names.len() > 0 { short(std.text.join(names, ", "), 120) } else { "Nobody yet" },
+        subject: if m.subject.len() > 0 { short(m.subject, 300) } else { "No subject" },
+        preview: "", unread: false, count: 1, files: 0, here: [key], place: ABOVE_ALL - m.at, why: if m.agent.len() > 0 { "Sent by ${short(m.agent, 40)}" } else { "" }, leaving: m.undo,
+    }
+}
+
 priv fn file_line(f: store.FileRow, t: Today) -> Item needs { std.sys.Clock } {
     let it: Item = line_of(f.message, 1, !f.message.seen, [f.message.id], t)
     let one: Vec<Filed> = filed([actions.File { name: f.name.clone(), kind: f.kind.clone(), size: std.num.max(f.size, 0i64).to_u64() }])
@@ -362,20 +435,27 @@ priv fn page(e: Errand, before: Option<i64>, t: Today, ask: |actions.Call| -> Re
         .Folder { id } => .ListThreads { folder: .Some(id), before, limit: PAGE },
         .Found => .SearchNewest { query: e.query.clone(), before, limit: PAGE },
         .Drafts => .ListDrafts { account: .None },
+        .Snoozed => .ListSnoozed { account: .None, limit: 500 },
+        .Waiting => .ListWaiting { account: .None, days: store.DAYS_TO_ANSWER, limit: MOST_WAITING },
         .Files => .ListFiles { query: e.query.clone(), account: .None, layout: e.layout, before, limit: PAGE },
     }
     let out: Vec<Item> = []
+    if e.place is .Drafts && ask(.ListScheduled { account: .None })? is .Scheduled { list } { for m in list { out.push(leaving_line(m, t)) } }
     match ask(call)? {
         .Threads { list } => {
-            for r in list { out.push(line_of(r.newest, r.count, r.unread > 0, r.here, t)) }
+            for r in list { out.push(thread_line(r, t)) }
         }
         .Messages { list, .. } => { for r in list { out.push(line_of(r, 1, !r.seen, [r.id], t)) } }
         .Drafts { list } => { for d in list { out.push(draft_line(d, t)) } }
+        .Waiting { owe, owed } => {
+            for i in 0..owe.len() { out.push(waiting_line(owe[i], false, i, t)) }
+            for i in 0..owed.len() { out.push(waiting_line(owed[i], true, i, t)) }
+        }
         .Files { list } => { for f in list { out.push(file_line(f, t)) } }
         _ => {}
     }
-    // All drafts come at once.
-    let full: bool = out.len() == PAGE && !(e.place is .Drafts)
+    // All drafts come at once, and so does what is snoozed and who waits.
+    let full: bool = out.len() == PAGE && !(e.place is .Drafts | .Snoozed | .Waiting)
     .Page { before, list: out, full }
 }
 
