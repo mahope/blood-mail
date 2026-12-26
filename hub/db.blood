@@ -6,9 +6,9 @@ namespace hub
 ///
 /// `seq` in an account counts every change of a piece, so a device asks for what came after the last that it has. `held` is the bytes in the
 /// pieces, and `listed` the number of the list. `day` is the day a device was last here. `tries` has who tried to get in, as a sum that only this
-/// server can make.
+/// server can make, and `account` when it is about one. In the settings `made` is how many accounts were made on that `day`.
 priv const STEP_1: str = """
-    CREATE TABLE settings(id INTEGER PRIMARY KEY, secret BLOB NOT NULL);
+    CREATE TABLE settings(id INTEGER PRIMARY KEY, secret BLOB NOT NULL, day INTEGER NOT NULL, made INTEGER NOT NULL);
     CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, account TEXT NOT NULL, salt BLOB NOT NULL, memory INTEGER NOT NULL, rounds INTEGER NOT NULL, lanes INTEGER NOT NULL, proof BLOB NOT NULL, locked BLOB NOT NULL, key INTEGER NOT NULL, listed INTEGER NOT NULL, list BLOB NOT NULL, seq INTEGER NOT NULL, pieces INTEGER NOT NULL, held INTEGER NOT NULL);
     CREATE UNIQUE INDEX accounts_name ON accounts(name);
     CREATE INDEX accounts_work ON accounts(memory, rounds, lanes);
@@ -20,26 +20,30 @@ priv const STEP_1: str = """
     CREATE INDEX pieces_seq ON pieces(account, seq);
     CREATE TABLE changes(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, number INTEGER NOT NULL, data BLOB NOT NULL);
     CREATE UNIQUE INDEX changes_number ON changes(account, number);
-    CREATE TABLE tries(id INTEGER PRIMARY KEY, who TEXT NOT NULL, fails INTEGER NOT NULL, at INTEGER NOT NULL, until INTEGER NOT NULL);
+    CREATE TABLE tries(id INTEGER PRIMARY KEY, who TEXT NOT NULL, account INTEGER NOT NULL, fails INTEGER NOT NULL, at INTEGER NOT NULL, until INTEGER NOT NULL);
     CREATE UNIQUE INDEX tries_who ON tries(who);
     CREATE INDEX tries_at ON tries(at);
+    CREATE INDEX tries_account ON tries(account);
     """
 
 priv fn steps() -> Vec<str> { [STEP_1.clone()] }
 
-/// The server without a network. Only one program can have its file open. `counts` is who asked how often in this `minute`.
-pub linear struct Hub { priv db: bsqlite.Database, priv lock: std.os.Fd, priv secret: Vec<u8>, priv invited: Option<[u8; 32]>, priv counts: Map<str, u64>, priv minute: i64 = 0 }
+/// The file never has more in it than this, for all accounts together. Then nobody can add anything, and a device can still be taken out.
+priv const MOST_BYTES: i64 = 8_589_934_592
 
-/// Opens the file at `path`, and makes it when it is not there. `invited` is the SHA-256 of the invitation that a new account needs. Without one
-/// nobody can make an account.
-pub fn Hub.open(path: str, invited: Option<[u8; 32]>) -> Hub needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
+/// The server without a network. Only one program can have its file open. `counts` is who asked how often in this `minute`.
+pub linear struct Hub { priv db: bsqlite.Database, priv lock: std.os.Fd, priv secret: Vec<u8>, priv folder: str, priv counts: Map<str, u64>, priv minute: i64 = 0, priv most: i64 = MOST_BYTES }
+
+/// Opens the database in this folder, and makes it when it is not there. The invitation to make an account is in the same folder.
+pub fn Hub.open(folder: str) -> Hub needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
+    let path: str = "$folder/hub.db"
     let lock: std.os.Fd = take_lock("$path.lock")?
     let made: Option<bsqlite.Database> = try bsqlite.Database.open_rw_trusted(path)
     let .Some(db) = move made else {
         std.sys.Fs.close(move lock) ?? ()
         fail .Failed
     }
-    let h: Hub = Hub { db: move db, lock: move lock, secret: [], invited, counts: Map.new() }
+    let h: Hub = Hub { db: move db, lock: move lock, secret: [], folder: folder.clone(), counts: Map.new() }
     let r: Result<(), Refusal> = try set_up(mut h)
     if r is .Err(e) {
         h.close()
@@ -78,10 +82,23 @@ priv fn set_up(mut h: Hub) needs { std.sys.Fs, std.sys.Random } fails { Refusal 
     }
     if rows(mut h, "SELECT id FROM settings", [])?.len() == 0 {
         let fresh: Vec<u8> = random(32)?
-        let _ = run(mut h, "INSERT INTO settings(id, secret) VALUES(1, ?)", [blob(fresh)])?
+        let _ = run(mut h, "INSERT INTO settings(id, secret, day, made) VALUES(1, ?, 0, 0)", [blob(fresh)])?
     }
     h.secret = data(rows(mut h, "SELECT secret FROM settings WHERE id = 1", [])?, 0, 0)
     if h.secret.len() != 32 { fail .Failed }
+}
+
+/// What is between two requests is never half done. If it is, going back failed, and what comes next could be lost with it.
+fn Hub.is_stuck(h: Hub) -> bool { h.db.is_in_transaction() || h.db.is_poisoned() }
+
+/// Whether anything more can be put in the file. What was deleted leaves room that is used again.
+fn Hub.has_room(mut h: Hub) -> bool needs { std.sys.Fs } fails { Refusal } {
+    let of: Vec<i64> = []
+    for what in ["page_count", "freelist_count", "page_size"] {
+        let r: Option<bsqlite.RowSet> = try h.db.returning("PRAGMA $what")
+        of.push(int(r ?? fail .Failed, 0, 0))
+    }
+    (of[0] - of[1]) * of[2] < h.most
 }
 
 fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Refusal } {

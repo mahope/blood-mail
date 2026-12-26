@@ -4,6 +4,8 @@ namespace hub
 
 /// Accounts on one server. It is for those whom somebody runs it for, and not for everybody.
 priv const MOST_ACCOUNTS: i64 = 1000
+/// New accounts in one day, for whoever has the invitation. It could have come further than it was meant to.
+priv const MOST_NEW: i64 = 20
 /// Tokens for one account. As many as there can be devices.
 priv const MOST_SIGNED_IN: i64 = 64
 /// A token that was not used for so many days is of no use any more.
@@ -70,26 +72,38 @@ fn Hub.work_for(mut h: Hub, name: str) -> share.Work needs { std.sys.Fs } fails 
 /// Makes an account, for who has the invitation. The same again from the same device gives a new token, because the first answer can have been lost.
 fn Hub.create(mut h: Hub, body: [u8], address: str, now: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
     let f: std.json.Value = read_form(body, ["invitation", "name", "account", "salt", "memory", "rounds", "lanes", "proof", "locked", "list", "mark"])?
-    let from: str = h.who("address", place_of(address))
-    h.may_try(from, now)?
-    let invited: bool = if h.invited is .Some(sum) { std.crypto.ct_eq(std.crypto.sha256(text(f, "invitation")?), sum) } else { false }
+    h.may_try(h.at_address(address), now)?
+    // It is read each time, so another one counts at once, and nobody is let in when it is taken away.
+    let invited: bool = if invitation("${h.folder}/invitation") is .Some(sum) { std.crypto.ct_eq(std.crypto.sha256(text(f, "invitation")?), sum) } else { false }
     if !invited {
-        h.was_wrong(from, now)?
+        h.was_wrong(h.at_address(address), 0, now)?
         fail .Invitation
     }
     let (name, account, mark): (str, str, str) = (sign_in_name(f)?, id(f, "account")?, id(f, "mark")?)
     let (salt, w, proof): (Vec<u8>, share.Work, Vec<u8>) = (some_bytes(f, "salt", 16)?, work(f)?, some_bytes(f, "proof", 32)?)
     let (locked, list): (Vec<u8>, Vec<u8>) = (bytes(f, "locked")?, bytes(f, "list")?)
     if share.locked_number(locked) != .Some(1) || !is_list(list, 1) { fail .Wrong }
+    // This tells whether a proof is right as well as signing in does, so whoever is wrong waits in the same way.
+    let gates: Vec<Gate> = h.at_name(name, address)
+    h.may_try(gates, now)?
     if account_where(mut h, "name", txt(name))? is .Some(a) {
-        if a.account != account || !fits(proof, a.proof) { fail .Taken }
+        if a.account != account || !fits(proof, a.proof) {
+            h.was_wrong(gates, a.id, now)?
+            fail .Taken
+        }
         begin(mut h)?
-        let r: Result<str, Refusal> = try h.let_device_in(a.id, mark, now)
+        let r: Result<str, Refusal> = try {
+            h.was_right(gates)?
+            h.let_device_in(a.id, mark, now)?
+        }
         return finish(mut h, r)?
     }
-    if int(rows(mut h, "SELECT count(*) FROM accounts", [])?, 0, 0) >= MOST_ACCOUNTS { fail .Full }
+    if int(rows(mut h, "SELECT count(*) FROM accounts", [])?, 0, 0) >= MOST_ACCOUNTS || !h.has_room()? { fail .Full }
+    let today: bsqlite.RowSet = rows(mut h, "SELECT made FROM settings WHERE day = ?", [num(now / DAY)])?
+    if int(today, 0, 0) >= MOST_NEW { fail .Wait { seconds: DAY - now % DAY } }
     begin(mut h)?
     let r: Result<str, Refusal> = try {
+        let _ = run(mut h, "UPDATE settings SET day = ?, made = ? WHERE id = 1", [num(now / DAY), num(int(today, 0, 0) + 1)])?
         let _ = run(mut h, "INSERT INTO accounts(name, account, salt, memory, rounds, lanes, proof, locked, key, listed, list, seq, pieces, held) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, 0, 0, 0)",
             [txt(name), txt(account), blob(salt), num(w.memory_kib.to_i64()), num(w.rounds.to_i64()), num(w.lanes.to_i64()), blob(share.proof_hash(proof)), blob(locked), blob(list)])?
         let made: i64 = h.db.last_insert_rowid()
@@ -121,8 +135,8 @@ priv fn token_sum(token: str) -> str { std.enc.hex_str(std.crypto.sha256(token))
 fn Hub.sign_in(mut h: Hub, body: [u8], address: str, now: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
     let f: std.json.Value = read_form(body, ["name", "proof", "mark"])?
     let (name, mark, proof): (str, str, Vec<u8>) = (sign_in_name(f)?, id(f, "mark")?, some_bytes(f, "proof", 32)?)
-    let (by, from): (str, str) = (h.who("name", name), h.who("address", place_of(address)))
-    for who in [by.clone(), from.clone()] { h.may_try(who, now)? }
+    let gates: Vec<Gate> = h.at_name(name, address)
+    h.may_try(gates, now)?
     let found: Option<Account> = account_where(mut h, "name", txt(name))?
     // Nobody can find a proof with this hash.
     let nobody: [u8; 32] = h.own_sum("nobody")
@@ -131,11 +145,10 @@ fn Hub.sign_in(mut h: Hub, body: [u8], address: str, now: i64) -> str needs { st
     begin(mut h)?
     let r: Result<Option<str>, Refusal> = try {
         if good && found is .Some(a) {
-            h.was_right(by)?
+            h.was_right(gates)?
             .Some(h.let_device_in(a.id, mark, now)?)
         } else {
-            h.was_wrong(by, now)?
-            h.was_wrong(from, now)?
+            h.was_wrong(gates, if found is .Some(a) { a.id } else { 0 }, now)?
             .None
         }
     }
@@ -157,15 +170,14 @@ fn Hub.who_is(mut h: Hub, token: str, now: i64) -> Who needs { std.sys.Fs } fail
 
 /// Fails when the owner did not just write the password. A thief with an open device can guess here too, so the device has to wait, and no other.
 fn Hub.prove(mut h: Hub, w: Who, a: Account, proof: [u8], now: i64) needs { std.sys.Fs } fails { Refusal } {
-    // By its mark, because the number of a row that is gone is given to another device.
     let mark: str = word(rows(mut h, "SELECT mark FROM devices WHERE id = ?", [num(w.device)])?, 0, 0)
-    let by: str = h.who("device", "${a.id}:$mark")
-    h.may_try(by, now)?
+    let gates: Vec<Gate> = h.at_device(a.id, mark)
+    h.may_try(gates, now)?
     if !fits(proof, a.proof) {
-        h.was_wrong(by, now)?
+        h.was_wrong(gates, a.id, now)?
         fail .Proof
     }
-    h.was_right(by)?
+    h.was_right(gates)?
 }
 
 /// How the account is, and the key that is locked. A new device begins with this.
@@ -219,9 +231,17 @@ fn Hub.delete_account(mut h: Hub, w: Who, body: [u8], now: i64) -> str needs { s
     h.prove(w, a, proof, now)?
     begin(mut h)?
     let r: Result<(), Refusal> = try {
-        for t in ["pieces", "changes", "devices"] { let _ = run(mut h, "DELETE FROM $t WHERE account = ?", [num(a.id)])? }
+        for t in ["pieces", "changes", "devices", "tries"] { let _ = run(mut h, "DELETE FROM $t WHERE account = ?", [num(a.id)])? }
         let _ = run(mut h, "DELETE FROM accounts WHERE id = ?", [num(a.id)])?
     }
     finish(mut h, r)?
     "{}"
+}
+
+/// The hash of what is in the file, without the space around it. A short one could be guessed, and then nobody is let in, as when there is none.
+fn invitation(path: str) -> Option<[u8; 32]> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let words: str = (text ?? return .None).trim().clone()
+    if words.len() < 20 { return .None }
+    .Some(std.crypto.sha256(words))
 }
