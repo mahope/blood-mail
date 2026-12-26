@@ -148,7 +148,7 @@ def main():
         check("still 0.1.0" in said, "a daemon tries a version that does not work, and comes back as it was", said)
         check("bad 0.1.2" in state() and not [n for n in os.listdir(home) if n.endswith(".before")], "that version is not tried again, and the store has its copy back", state())
         has("first")
-        twice = lambda: sorted(n for n in os.listdir(home) if n.startswith("mail.db.original"))
+        twice = lambda: sorted(n for n in os.listdir(home) if n.startswith("mail.db.original") and not n.endswith(".seen"))
         check(len(twice()) >= 1 and "new" not in "".join(twice()), "a second copy stays that nothing puts back", str(twice()))
         for name in twice():
             with sqlite3.connect(os.path.join(home, name)) as db:

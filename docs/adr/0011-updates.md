@@ -189,7 +189,7 @@ of the day it was installed. The ones until 0.1.3 do not look whether the log of
 not its own, and be spoiled. No program that was installed knows the second name, so none of them moves, changes or removes that file, however often it starts. It is not a hard link: that is the same file, and
 the version before would write in it. Two stores that are different have different names, so a second copy is never written over by another one.
 
-- It stays for seven days from the day a new version has worked. That is counted again for one from a trial that failed before: until then nobody had seen that all was well. So for a week there
+- It stays for seven days from the day a version that works has first seen it, which the time of an empty file beside it says, `mail.db.original-….seen`. That is counted again when a new version has worked. So for a week there
   are two copies. We first removed the second one at once, by comparing the times of the files, and a clock that was set back could then take the wrong one.
 - When no new version works, it stays. Versions until 0.1.3 do not know it, so then the owner has to remove it.
 - Only a name with exactly 16 of those characters is removed. The owner can have made a file with almost the same name.
