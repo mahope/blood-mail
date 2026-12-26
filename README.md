@@ -309,7 +309,10 @@ button, over TLS with a full check. When it does not work, the form says why and
 The password is drawn as dots, is not said by a screen reader and cannot be copied. The form works in a window of 360 by 640 points without a
 keyboard. Signing in with a browser is still [on the command line](#accounts-and-the-daemon).
 
-It has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
+**An account only reads until you say otherwise**: nothing is changed on its server, and nothing is sent. "Let an account send, or only read" opens it,
+and closes it again. With IMAP it first needs a server for sending, and signs in there once before anything is changed.
+
+The window has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
 system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
 
 **Android.** `scripts/build-android.sh --try` builds an app for phones with 64-bit ARM and Android 9 or newer. It is the same program with pages of its own, and
