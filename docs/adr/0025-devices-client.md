@@ -11,7 +11,7 @@ accounts wait for a password. Whether an account is read-only is said on each de
 
 - **The vault:** the account key, the code, the token and the secret halves of the device's keys, in one file with a number in its name. What is needed once, the password and the invitation, is in files of
   its own until the server has answered or 10 minutes have passed.
-- **The database, format 19:** `devices` has one row: the server, the name, *which file in the vault counts*, the number and the sum of the last key, the list that was said yes to, how far the pieces are read, the
+- **The database, format 20:** `devices` has one row: the server, the name, *which file in the vault counts*, the number and the sum of the last key, the list that was said yes to, how far the pieces are read, the
   errand and how it went. `device_pieces` has for each piece its number, its sum, what all agreed on and how it looked here then, so a change here is what differs from that. `device_gone` has the names that went.
   `device_questions` has what waits for the owner, with the sealed bytes that it is about.
 - **One step:** the new file in the vault is written first. Then one transaction points to it and changes the list, the sum and the names that went. If it stops before that, all is as before. The other file is deleted afterwards, or at the next start.
