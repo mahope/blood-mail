@@ -1,0 +1,157 @@
+namespace store
+
+// What is left in the file of an account that was removed. The rows are gone at once, but the engine keeps their bytes in pages that nothing
+// uses, and the search index only marks a message as deleted and keeps its words. So the index is made again from the mail that is still
+// here, in a pair of tables beside the one that is searched, a little at a time, and then the file is written anew. How far that has
+// come is in the store itself, so a program that ends in the middle goes on at the next start. See docs/adr/0025-what-a-removed-account-leaves.md.
+
+/// Rows in `draft_count`, the table for small numbers. Without the first one nothing is left.
+///
+/// It says that every message with this id or a larger one is in the new index. The largest number there is means that nothing has been done, and
+/// -1 that the new index is in use, and only the file is to be written anew.
+priv const LEFT: i64 = 2
+/// Whether the index in use is the second pair of tables.
+priv const SECOND: i64 = 3
+priv const NOTHING_DONE: i64 = std.i64.MAX
+priv const ONLY_FILE: i64 = -1
+
+/// So much is put in the new index at a time. Whoever asks for something waits no longer than that.
+priv const SLICE: u64 = 50
+priv const SLICE_BYTES: u64 = 4_000_000
+
+/// The engine writes the file anew in one piece, and takes 262,144 pages in one at most.
+priv const MOST_PAGES: i64 = 250_000
+
+/// What is still to be cleared away.
+@derive(Copy, Eq, Show)
+pub enum Left { Nothing, Index, File }
+
+pub fn Store.left_over(s: Store) -> Left {
+    match s.left {
+        .None => .Nothing,
+        .Some(n) => if n < 0 { .File } else { .Index },
+    }
+}
+
+/// What the owner is told as long as something is left, or nothing.
+pub fn Store.says_left(s: Store) -> str {
+    if s.left is .None { return "" }
+    "something of an account that was removed can still be read in the file with the mail. It is cleared away when the program is not being used${if s.why_left.len() > 0 { ". The last time that did not work: ${s.why_left}" } else { "" }}"
+}
+
+/// Notes why it did not work, and gives whether that is something new.
+pub fn Store.not_cleared(mut s: Store, why: str) -> bool {
+    let new: bool = s.why_left != why
+    s.why_left = why.clone()
+    new
+}
+
+priv fn words_table(second: bool) -> str { if second { "words_b" } else { "words" } }
+priv fn marks_table(second: bool) -> str { if second { "marks_b" } else { "marks" } }
+
+/// The names of the index in use.
+fn Store.words(s: Store) -> str { words_table(s.second) }
+fn Store.marks(s: Store) -> str { marks_table(s.second) }
+
+priv fn note_number(mut s: Store, id: i64, value: i64) needs { std.sys.Fs } fails { Error } { let _ = run(mut s, "INSERT OR REPLACE INTO draft_count(id, last) VALUES(?, ?)", [num(id), num(value)])? }
+
+/// The same as in the first step of the schema, which is never changed.
+priv fn index_tables(words: str, marks: str) -> str {
+    """
+    CREATE VIRTUAL TABLE $words USING fts5(subject, sender, recipients, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
+    CREATE VIRTUAL TABLE $marks USING fts5(mark, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
+    """
+}
+
+/// Reads how far it has come. An old format does not have the table.
+priv fn recall(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT count(*) FROM sqlite_schema WHERE name = 'draft_count'", [])? != [1] { return }
+    s.left = ints(mut s, "SELECT last FROM draft_count WHERE id = ?", [num(LEFT)])?.get_cloned(0)
+    s.second = ints(mut s, "SELECT last FROM draft_count WHERE id = ?", [num(SECOND)])?.get_cloned(0) == .Some(1)
+}
+
+/// What is to be cleared away after this account, asked before it is removed. One that never had mail is not in the index.
+priv fn leaves(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let new: bool = ints(mut s, "SELECT synced FROM servers WHERE account = ?", [num(account)])? == [0] && ints(mut s, "SELECT id FROM messages WHERE account = ? LIMIT 1", [num(account)])?.len() == 0
+    if new { s.left ?? ONLY_FILE } else { NOTHING_DONE }
+}
+
+/// Puts a message in the index in use, and in the new one when that has come so far.
+priv fn index(mut s: Store, id: i64, account: i64, files: bool, t: Searched) needs { std.sys.Fs } fails { Error } {
+    let second: bool = s.second
+    index_in(mut s, second, id, account, files, t)?
+    if s.left is .Some(n) && n >= 0 && id >= n { index_in(mut s, !second, id, account, files, t)? }
+}
+
+priv fn index_in(mut s: Store, second: bool, id: i64, account: i64, files: bool, t: Searched) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "INSERT INTO ${words_table(second)}(rowid, subject, sender, recipients, body) VALUES(?, ?, ?, ?, ?)", [num(id), txt(t.subject), txt(t.sender), txt(t.recipients), txt(t.body)])?
+    let _ = run(mut s, "INSERT INTO ${marks_table(second)}(rowid, mark) VALUES(?, ?)", [num(id), txt(marks_of(account, files, t))])?
+}
+
+/// Takes a message out of the index in use, and out of the new one when it is there.
+priv fn unindex(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    let second: bool = s.second
+    for t in [words_table(second), marks_table(second)] { let _ = run(mut s, "DELETE FROM $t WHERE rowid = ?", [num(id)])? }
+    if s.left is .Some(n) && n >= 0 && id >= n { for t in [words_table(!second), marks_table(!second)] { let _ = run(mut s, "DELETE FROM $t WHERE rowid = ?", [num(id)])? } }
+}
+
+/// Makes a part of the new index, the newest messages first. The old one is searched until the new one has everything, so nothing is missed
+/// meanwhile. `most` is how many messages.
+pub fn Store.index_again(mut s: Store, most: u64 = SLICE) needs { std.sys.Fs } fails { Error } {
+    let .Some(from) = s.left else { return }
+    if from < 0 { return }
+    let new: bool = !s.second
+    begin(mut s)?
+    let r: Result<i64, Error> = try index_below(mut s, from, new, most)
+    let done: i64 = finish(mut s, r)?
+    s.left = .Some(done)
+    if done == ONLY_FILE { s.second = new }
+}
+
+priv fn index_below(mut s: Store, from: i64, new: bool, most: u64) -> i64 needs { std.sys.Fs } fails { Error } {
+    if from == NOTHING_DONE {
+        // Something can be there from before another account was removed.
+        script(mut s, "DROP TABLE IF EXISTS ${words_table(new)}; DROP TABLE IF EXISTS ${marks_table(new)};")?
+        script(mut s, index_tables(words_table(new), marks_table(new)))?
+    }
+    let at: i64 = from
+    let bytes: u64 = 0
+    for id in ints(mut s, "SELECT id FROM messages WHERE id < ? ORDER BY id DESC LIMIT ?", [num(from), num(most.to_i64())])? {
+        if bytes > SLICE_BYTES { break }
+        let raw: Vec<u8> = s.raw(id)?
+        bytes += raw.len()
+        let r: bsqlite.RowSet = rows(mut s, "SELECT account, files FROM messages WHERE id = ?", [num(id)])?
+        let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+        // It was read when it came, so this is only in case.
+        let t: Searched = match parsed { .Ok(m) => searched(m, m.digest(raw).search), .Err(_) => Searched { subject: "", sender: "", recipients: "", body: "" } }
+        index_in(mut s, new, id, int(r, 0, 0), int(r, 0, 1) > 0, t)?
+        at = id
+    }
+    if at == from {
+        script(mut s, "DROP TABLE ${words_table(!new)}; DROP TABLE ${marks_table(!new)};")?
+        note_number(mut s, SECOND, if new { 1 } else { 0 })?
+        at = ONLY_FILE
+    }
+    note_number(mut s, LEFT, at)?
+    at
+}
+
+/// Writes the file anew with only what is in use, and empties the log. Until all of that has been done, something is left. Nobody else is
+/// answered meanwhile. It needs room for the mail twice, once in the log. `most` is the largest number of pages.
+pub fn Store.clear_file(mut s: Store, most: i64 = MOST_PAGES) needs { std.sys.Fs } fails { Error } {
+    if !(s.left_over() is .File) { return }
+    if s.held is .Some(_) { fail .Invalid { why: "a copy of the mail is being made" } }
+    if number(mut s, "page_count")? - number(mut s, "freelist_count")? > most { fail .Invalid { why: "the file with the mail is too large to be written anew. That can be done up to 1 GB" } }
+    empty_log(mut s)?
+    script(mut s, "VACUUM")?
+    // The engine does not say it when something was in the way of this.
+    empty_log(mut s)?
+    let _ = run(mut s, "DELETE FROM draft_count WHERE id = ?", [num(LEFT)])?
+    s.left = .None
+    s.why_left = ""
+}
+
+priv fn number(mut s: Store, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let r: Result<bsqlite.RowSet, bsqlite.Error> = try s.db.returning("PRAGMA $name")
+    match move r { .Ok(got) => int(got, 0, 0), .Err(e) => fail from_engine(e) }
+}

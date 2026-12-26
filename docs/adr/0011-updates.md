@@ -151,7 +151,7 @@ owner has to have a way back that does not wait for us. `mail update back` still
   new in it. A kill before that is written down leaves the copy, and one after it is brought to an end by the next start.
 - When the system has closed the key for the passwords, versions before 0.1.4 cannot read them. Then it says to open the key first.
 
-The copy has everything that was in the store then, also mail and accounts that the owner has removed since, and takes as much room. It goes at the first start or the first day after
+The copy has everything that was in the store then, also mail and accounts that the owner has removed since ([ADR 25](0025-what-a-removed-account-leaves.md)), and takes as much room. It goes at the first start or the first day after
 the seven days, counted from when it was made and not from when it was last looked at. Copies from before 0.1.3 are kept and removed in the same way, but cannot be gone back to: what waits in them
 has another form, and that has not been tried. A backup that the new version made cannot be read by the version before.
 

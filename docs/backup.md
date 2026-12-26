@@ -27,7 +27,7 @@ Until all of it has been written and read again, the name ends with `.unfinished
 says so, takes away what it had made, and ends with an error.
 
 Copies that are there already are never changed or removed, so an earlier one is as good as it was when a new one fails. They also take room until you
-delete them. `FOLDER` cannot be a copy, a folder in one, or a folder with a file named `COPY` in it.
+delete them, and have the mail of an account that you have removed since. `FOLDER` cannot be a copy, a folder in one, or a folder with a file named `COPY` in it.
 Keep the name of a copy: a folder inside one that was given another name is not known as such.
 
 `check` finds a file that is missing, cut off, changed, or that does not belong there. It only reads, so it can

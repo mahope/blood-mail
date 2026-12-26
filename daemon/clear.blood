@@ -1,0 +1,71 @@
+namespace daemon
+
+// Clearing away what is left in the file of an account that was removed. The index is made anew between the questions of the clients. Then the
+// file is written anew, and nobody is answered meanwhile, so that waits until nobody has asked for anything for a while. See
+// docs/adr/0025-what-a-removed-account-leaves.md.
+
+/// After it went wrong, it is tried again when so many seconds have gone, and when the program starts.
+priv const NEXT_TRY: i64 = 3600
+
+/// A larger file takes longer, so nobody may have asked for longer: a second more for each 10 MB.
+fn quiet_for(rest: i64, size: u64) -> i64 { rest + (size / 10_000_000).to_i64() }
+
+/// What stands in the way when a file of this size is to be written anew, or nothing. All of it is in the log too for a moment.
+fn too_little(size: u64, free: Option<u64>) -> str {
+    let needs: u64 = size * 2 + SPARE
+    // A system that does not say is asked when it is done, and then the file is as it was.
+    if free is .Some(n) && n < needs { "it needs ${needs / 1_000_000 + 1} MB of free room on the disk" } else { "" }
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    let has: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if has is .Some(st) { st.len } else { 0 }
+}
+
+priv fn write_anew(mut s: store.Store, path: str) needs { own.Guard, std.sys.Fs } fails { store.Error } {
+    let lacks: str = too_little(size_of(path), own.room(path))
+    if lacks.len() > 0 { fail .Invalid { why: lacks } }
+    s.clear_file()?
+}
+
+/// Writes in the log how it went. The same trouble is there once.
+priv fn note_clearing(mut s: store.Store, r: Result<(), store.Error>) needs { std.sys.Fs, std.sys.Clock } {
+    let ends: str = match r {
+        .Ok(_) => if s.left_over() is .Nothing { "ok" } else { "" },
+        .Err(e) => if s.not_cleared(e.text()) { "failed" } else { "" },
+    }
+    if ends.len() > 0 { let _ = try s.log("program", "clear-store", 0, ends, sync.wall_seconds()) }
+}
+
+/// All of it at once, for a command that has the store itself. What goes wrong is in [[store.Store.says_left]].
+pub fn clear_now(mut s: store.Store, path: str) needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    if s.left_over() is .Nothing { return }
+    let r: Result<(), store.Error> = try {
+        while s.left_over() is .Index { s.index_again()? }
+        write_anew(mut s, path)?
+    }
+    note_clearing(mut s, r)
+}
+
+/// When there is something to do next, or nothing while a copy is made. When that ends, the daemon looks again.
+fn Hall.clears_at(h: Hall) -> Option<i64> needs { std.sys.Fs } {
+    if h.copier is .Some(_) { return .None }
+    match h.store.left_over() {
+        .Nothing => .None,
+        .Index => .Some(h.clear),
+        .File => .Some(std.num.max(h.clear, h.used + quiet_for(h.config.pace.rest, size_of(h.config.store)))),
+    }
+}
+
+/// Does the next part when it is time, and gives whether there can be more at once.
+fn Hall.clear_up(mut h: Hall) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    // A version that is being tried leaves the store alone.
+    if h.trial is .Some(_) { return false }
+    let .Some(at) = h.clears_at() else { return false }
+    let now: i64 = sync.wall_seconds()
+    if now < at { return false }
+    let r: Result<(), store.Error> = if h.store.left_over() is .Index { try h.store.index_again() } else { try write_anew(mut h.store, h.config.store) }
+    if r is .Err(_) { h.clear = now + NEXT_TRY }
+    note_clearing(mut h.store, r)
+    r is .Ok(_) && !(h.store.left_over() is .Nothing)
+}
