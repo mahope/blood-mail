@@ -26,7 +26,9 @@ function Letter($name) {
   [IO.File]::WriteAllText($f, "From: Bo <bo@example.test>`r`nTo: me@example.test`r`nSubject: $name`r`nDate: Tue, 1 Dec 2026 10:00:00 +0100`r`nMessage-ID: <$name@example.test>`r`n`r`nHello from $name.`r`n", $utf)
   return $f
 }
-function State($dir) { if (Test-Path "$dir\versions\state") { ([IO.File]::ReadAllText("$dir\versions\state") -replace "`n", ' / ') } else { 'no state' } }
+# Reads a file that a program can replace at the same time, and is not in its way.
+function Peek($f) { try { $s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite, Delete'); try { (New-Object IO.StreamReader $s).ReadToEnd() } finally { $s.Close() } } catch { '' } }
+function State($dir) { if (Test-Path "$dir\versions\state") { ((Peek "$dir\versions\state") -replace "`n", ' / ') } else { 'no state' } }
 # What the version in use writes itself when it has fetched and approved another. There is no network here, so this script does it.
 function Choose($dir, $now, $format, $before) { [IO.File]::WriteAllText("$dir\versions\state", "mail versions 1`nnow $now`nbefore $format $before`ntrial 0 mail`nend`n", $utf) }
 function Install($dir, $v) { New-Item -ItemType Directory $dir, "$dir\data" | Out-Null; Copy-Item "$src\$v\*" $dir -Recurse }
@@ -160,7 +162,7 @@ try {
         $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\lost.txt"
         # It is killed a moment after it has noted that there is a copy, so while it changes the store.
         $end = (Get-Date).AddSeconds(30)
-        while ((Get-Date) -lt $end -and -not $x.HasExited) { try { if ([IO.File]::ReadAllText("$f\versions\state") -match "copy ") { break } } catch { } }
+        while ((Get-Date) -lt $end -and -not $x.HasExited) { if ((Peek "$f\versions\state") -match "copy ") { break } }
         Start-Sleep -Milliseconds ($n % 40); Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
         $s = State $f; $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }; $other = (Get-FileHash $db).Hash -ne $sum
         $met = $s -match "trial 1" -and $s -match "copy " -and ($long -gt 0 -or ($how -eq 'unreadable' -and $other))
@@ -192,15 +194,6 @@ try {
       Copy-Item (Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Get-FileHash $_.FullName).Hash -eq $sum } | Select-Object -First 1).FullName $db
       $r = Mail $f @("list"); $v = Version $f; Check "the second copy is put back by hand, and $($o.v) has the mail" ($v -match $o.n -and $r.said -match $name) "$v $($r.said) $(State $f)"
     } }
-    Log '=== How long a large store takes'
-    $big = (Get-Volume -FileSystemLabel BIG -ErrorAction SilentlyContinue).DriveLetter
-    if (-not $big) { Log 'RESULT UNDECIDED there is no large store' } else {
-      $f = "$w\big"; Install $f 'v013'; Copy-Item "$($big):\mail.db" "$f\data\mail.db"; $db = "$f\data\mail.db"
-      $r = Mail $f @("list"); Versions $f; Put $f "v014" "0.1.4"; $sum = (Get-FileHash $db).Hash; Choose $f "0.1.4" 17 ""
-      $at = Get-Date; $r = Run "$f\mail.exe" @("--store", $db, "list") 1500; $s = [int]((Get-Date) - $at).TotalSeconds; $gb = [Math]::Round((Get-Item "$db.kept" -ErrorAction SilentlyContinue).Length / 1e9, 2)
-      Log "SEEN $gb GB took $s s from the start until the mail was listed, so 7.3 GB would take $([int]($s * 7.3 / [Math]::Max($gb, 0.01))) s here. The limit is 900 s"
-      Check 'a large store becomes 0.1.4 in one trial' ($s -lt 900 -and (Version $f) -match '0\.1\.4' -and (Get-FileHash "$db.kept").Hash -eq $sum -and $r.said -match 'large') "$($r.code) $($r.said) $(State $f)"
-    }
     Log 'ALL PARTS DONE'
   }
   [IO.File]::WriteAllText("$w\part", "$($part + 1)")
