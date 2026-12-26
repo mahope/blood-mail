@@ -1,0 +1,79 @@
+namespace daemon
+
+/// What is found for an address when these are the answers. Each is a part of the question, a space, and what comes back.
+priv fn found(address: str, answers: Vec<(str, str)>) -> (Found, Vec<str>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(s) = move made else { return (Found { domain: "no server", servers: Servers {}, basis: .Unasked }, []) }
+    let url: str = s.url()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: Found = Found { domain: "", servers: Servers {}, basis: .Unasked }
+    let asked: Vec<str> = []
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, { q =>
+            for (part, body) in answers { if q.target.contains(part) { return if body == "down" { fake.answer(500, "", "") } else { fake.answer(200, "", body) } } }
+            if q.target.starts_with("/dns-query") { fake.answer(200, "", "{\"Status\":3}") } else { fake.answer(404, "", "") }
+        }) }
+        out = find_servers(address, .None, url)
+        stop.store(true, .Release)
+        asked = [q.target.clone() for q in std.tasks.Task.join_ok(move t)]
+    }
+    (out, asked)
+}
+
+priv fn says(kind: u64, data: str) -> str { "{\"Status\":0,\"Answer\":[{\"type\":$kind,\"data\":\"$data\"}]}" }
+
+test "finding servers: with somebody we know, as the domain says, and else a guess" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // With a company that runs the mail of many.
+        let (f, asked): (Found, Vec<str>) = found("Ida@Shop.example.com", [("shop.example.com&type=15", says(15, "5 mx1.hostinger.com."))])
+        assert f.domain == "shop.example.com" && f.basis == (Basis.With { host: "Hostinger" }) && f.servers.reads == "imap.hostinger.com" && f.servers.sends == "smtp.hostinger.com" && f.servers.name == "shop" && f.makes == "" && !f.browser
+        assert asked == ["/dns-query?name=shop.example.com&type=15"]
+        let google: Found = found("ida@shop.example.com", [("type=15", says(15, "1 aspmx.l.google.com."))]).0
+        assert google.servers.reads == "imap.gmail.com" && google.makes.len() > 0
+        assert found("ida@shop.example.com", [("type=15", says(15, "0 shop.mail.protection.outlook.com."))]).0.browser
+        // A name that only looks like theirs.
+        assert found("ida@shop.example.com", [("type=15", says(15, "1 mail.nothostinger.com."))]).0.basis is .Guess
+        // The domain says it: JMAP first, because then one server does all of it.
+        let ours: str = says(15, "10 mail.host.example.com.")
+        let (jmap, _): (Found, Vec<str>) = found("ida@shop.example.com", [("type=15", ours.clone()), ("_jmap._tcp.shop.example.com&type=33", says(33, "0 1 443 mail.host.example.com.")), ("_imaps", says(33, "0 1 993 mail.host.example.com."))])
+        assert jmap.basis is .Domain && jmap.servers.jmap && jmap.servers.web == "https://mail.host.example.com"
+        assert found("ida@shop.example.com", [("_jmap", says(33, "0 1 8443 mail.host.example.com."))]).0.servers.web == "https://mail.host.example.com:8443"
+        let (imap, _): (Found, Vec<str>) = found("ida@shop.example.com", [("type=15", ours.clone()), ("_imaps", says(33, "0 1 994 in.host.example.com.")), ("_submissions", says(33, "0 1 466 out.host.example.com."))])
+        assert imap.basis is .Domain && !imap.servers.jmap && imap.servers.reads == "in.host.example.com" && imap.servers.reads_port == "994" && imap.servers.sends == "out.host.example.com" && imap.servers.sends_port == "466"
+        let file: str = "<incomingServer type=\"imap\"><hostname>in.example.com</hostname><port>993</port><socketType>SSL</socketType><authentication>password-cleartext</authentication><username>%EMAILLOCALPART%</username></incomingServer>"
+        // Also when nobody answers about names.
+        for names in ["{}", "down"] {
+            let x: Found = found("ida@shop.example.com", [("/dns-query", names.clone()), ("/mail/config", file.clone())]).0
+            assert x.basis is .Domain && x.servers.reads == "in.example.com" && x.servers.sends == "in.example.com" && x.servers.short && !x.servers.sends_short
+        }
+        // It says nothing. Then it is what most have.
+        let none: Found = found("ida@shop.example.com", []).0
+        assert none.basis is .Guess && none.servers == servers_for("ida@shop.example.com")
+        let one: Found = found("ida@shop.example.com", [("name=mail.shop.example.com&type=1", says(1, "192.0.2.1"))]).0
+        assert one.basis is .Guess && one.servers.reads == "mail.shop.example.com" && one.servers.sends == "mail.shop.example.com"
+        assert found("ida@shop.example.com", [("/", "down")]).0.basis is .Unasked
+        // What is known is used, also when something else had no answer. And no answer is not a no.
+        let most: Found = found("ida@shop.example.com", [("_jmap", "down"), ("name=mail.shop.example.com&type=1", says(1, "192.0.2.1"))]).0
+        assert most.basis is .Unasked && most.servers.reads == "mail.shop.example.com"
+        assert found("ida@shop.example.com", [("name=imap.", "down"), ("name=mail.shop.example.com&type=1", says(1, "192.0.2.1"))]).0.servers.reads == "imap.shop.example.com"
+        // When only one question had no answer, it is not known that the domain says nothing.
+        for part in ["_jmap", "_imaps", "name=imap.", "name=mail."] { assert found("ida@shop.example.com", [(part.clone(), "down")]).0.basis is .Unasked }
+    }
+}
+
+test "finding servers: nobody hears of an address, and some domains need no question" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (_, asked): (Found, Vec<str>) = found("very.secret@shop.example.com", [])
+        assert asked.len() >= 6
+        for q in asked { assert !q.contains("secret") && !q.contains("@") && !q.contains("%40") }
+        for address in ["ida@gmail.com", "ida@icloud.com", "ida@outlook.com", "ida@aol.com"] {
+            let (f, none): (Found, Vec<str>) = found(address, [])
+            assert none.len() == 0 && f.basis is .With
+        }
+        assert found("ida", []).1.len() == 0
+    }
+    // Without a server for tests, nothing is asked about a domain that nobody has.
+    for address in ["ida@example.test", "ida@example.com", "ida@nas.local", "ida@søren.example.co.uk"] { assert known_without_asking(address) is .Some(f) && f.basis is .Unasked }
+    assert known_without_asking("ida@shop.example.co.uk") is .None && known_without_asking("ida") is .None
+    assert makes_passwords("imaps://imap.gmail.com") == "myaccount.google.com/apppasswords" && makes_passwords("smtp://smtp.mail.me.com:587").len() > 0 && makes_passwords("imaps://imap.example.com") == "" && makes_passwords("") == ""
+}

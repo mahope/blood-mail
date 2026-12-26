@@ -13,6 +13,9 @@ final class Bridge {
     static final int WAKE = 1, COPY = 2, BROWSE = 3, PICK = 4, OPEN = 5, TELL = 6, LOOK = 7, SAVE = 8, STOPPED = 9;
     static final int SAYS_LOOK = 1, SAYS_CLOCK = 2, SAYS_NEWS = 3, SAYS_FILES = 4, SAYS_LEAVES = 5, SAYS_STOPPED = 6;
 
+    /** What stands in the notification, for `tidings`. The numbers are the same in `main.blood`. */
+    static final int NONE_STANDS = 0, STANDS = 1, SEEN = 2;
+
     static final Handler main = new Handler(Looper.getMainLooper());
     private static boolean started;
     /** The window on the screen, if there is one. Only the main thread uses it. */
@@ -20,7 +23,7 @@ final class Bridge {
     /** Files the owner picked, while no window can take them. Only the main thread uses it. */
     private static final StringBuilder picked = new StringBuilder();
     /** The thread that has the store is gone, or the one that draws cannot go on. Nothing is saved any more. */
-    static boolean stopped;
+    static volatile boolean stopped;
 
     private Bridge() {}
 
@@ -28,6 +31,7 @@ final class Bridge {
     private static native void work(byte[] folder);
     private static native boolean waitForNews();
     private static native void carry();
+    private static native byte[] tidings(byte[] folder, byte[] kept, int how);
 
     static synchronized void start(Context c) {
         if (started) return;
@@ -35,7 +39,7 @@ final class Bridge {
         if (!begin()) throw new IllegalStateException("the library did not begin");
         started = true;
         Picked.forget(new File(c.getFilesDir(), "files"));
-        byte[] folder = c.getFilesDir().getPath().getBytes(StandardCharsets.UTF_8);
+        byte[] folder = folder(c);
         thread("mail", () -> {
             try { work(folder); } finally { main.post(Bridge::stop); }
         });
@@ -58,6 +62,15 @@ final class Bridge {
         t.setDaemon(true);
         t.start();
     }
+
+    /** What there is to tell, or nothing when that is not known. It can take a minute, so never on the main thread. */
+    static String tidings(Context c, String kept, int how) {
+        if (stopped) return "";
+        byte[] said = tidings(folder(c), kept.getBytes(StandardCharsets.UTF_8), how);
+        return said == null ? "" : new String(said, StandardCharsets.UTF_8);
+    }
+
+    private static byte[] folder(Context c) { return c.getFilesDir().getPath().getBytes(StandardCharsets.UTF_8); }
 
     static void news() {
         if (window != null) window.say(SAYS_NEWS, "");

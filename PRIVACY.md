@@ -16,6 +16,8 @@ put in your folder for downloads, or where you say, and stays there until you re
 | Who | What for | What they get |
 |---|---|---|
 | The mail servers of the accounts you add | Fetching, changing and sending mail | What a mail program has to send: your sign-in, your changes and the messages you send |
+| Cloudflare, when you add an account in the app | Finding the servers of your address, before you write the password | The part of the address after the "@", and your internet address. Never the whole address |
+| The domain of your address, when Cloudflare's answer does not say enough | The same, from a file with settings that some domains have | Your internet address, as with every page you visit |
 | Google, if you sign in to an account there with a browser | Letting you in, and renewing that while the account is here | Your address, the client id and secret that you made, and what Google gave the program when you signed in |
 | GitHub, only the programs in our releases | Asking for a new version, and fetching it. The app and a daemon ask once a day, and `mail update auto off` stops that | The name of this program, the version and system of what it fetches, and your internet address, as with every page you visit |
 

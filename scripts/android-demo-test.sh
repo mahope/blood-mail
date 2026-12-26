@@ -24,6 +24,7 @@ has badge "Blood Mail (demo)" || fail "the demo has no name that says so"
 if has badge "uses-permission" || has manifest "android.permission."; then fail "the demo asks for a permission"; fi
 if has manifest "sharedUserId" || has manifest "debuggable"; then fail "the demo is open to others"; fi
 if has manifest "\"$id.files\""; then fail "the demo has the name of the files of the real one"; fi
+if has manifest "News\""; then fail "the demo is started by Android to look for mail"; fi
 has files assets/demo.db || fail "the demo has no mail"
 has classes "DemoStore;" && has manifest "$id.DemoStore\"" && has manifest "\"$id.demo.store\"" || fail "the demo does not put its mail in place"
 echo "ok    $1: no permission at all, an identity of its own, and invented mail"
@@ -31,6 +32,7 @@ shift
 for one in "$@"; do
     look "$one"
     has badge "android.permission.INTERNET" || fail "$one: it cannot use the network, so it is not the ordinary app"
+    has manifest "News\"" || fail "$one: nothing looks for new mail while it is closed"
     if has badge "$id.demo" || has files demo || has classes DemoStore || has manifest DemoStore; then fail "$one: there is something of the demo in it"; fi
     echo "ok    $one: nothing of the demo is in it"
 done

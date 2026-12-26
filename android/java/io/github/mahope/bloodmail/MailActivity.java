@@ -59,6 +59,7 @@ public final class MailActivity extends Activity {
         super.onResume();
         shown = true;
         begin();
+        News.opened(this);
     }
 
     @Override protected void onPause() {
@@ -66,6 +67,7 @@ public final class MailActivity extends Activity {
         clock.removeCallbacksAndMessages(null);
         // After this Android can end the process without asking.
         if (attached) say(Bridge.SAYS_LEAVES, "");
+        News.left(getApplicationContext());
         super.onPause();
     }
 
@@ -216,6 +218,11 @@ public final class MailActivity extends Activity {
                 startActivity(new Intent(this, MailActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
                 Runtime.getRuntime().exit(0);
             }).setNegativeButton(R.string.not_now, null).show();
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] what, int[] answers) {
+        super.onRequestPermissionsResult(code, what, answers);
+        News.answered(this, answers);
     }
 
     @Override protected void onActivityResult(int code, int result, Intent i) {

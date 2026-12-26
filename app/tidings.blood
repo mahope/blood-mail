@@ -1,0 +1,200 @@
+namespace app
+
+// What the phone says about new mail while no window shows it. Android starts the program now and then, it asks the servers, and
+// this finds out what the owner has not heard of. Java keeps the mark between two times, and knows nothing of what is in it.
+
+/// What was in the inboxes the last time. The number of a message follows its date and not when it came, so the highest one says
+/// nothing about what is new.
+@derive(Eq)
+struct Noted {
+    /// The accounts that were fetched to the end once. What an account had before that is not new.
+    calm: Vec<i64>
+    /// Under this nothing was looked at. What comes up from there was only hidden by others.
+    floor: i64
+    known: Vec<i64>
+    /// What the owner was told of and has not looked at.
+    told: Vec<i64>
+}
+
+/// So many threads of the inboxes are looked at.
+const LOOKED_AT: u64 = 50
+/// So many messages of one thread are remembered.
+priv const OF_ONE: u64 = 100
+/// So many are told by name. The others are only counted.
+priv const BY_NAME: u64 = 5
+priv const LONGEST_LINE: u64 = 200
+
+/// How long the servers have, and how long one that does not work keeps the phone awake.
+priv const NEWS_NS: u64 = 60_000_000_000
+priv const NEWS_TROUBLE_NS: u64 = 15_000_000_000
+
+fn Noted.text(m: Noted) -> str { "1|${numbers(m.calm)}|${m.floor}|${numbers(m.known)}|${numbers(m.told)}" }
+
+priv fn numbers(list: Vec<i64>) -> str { std.text.join(["$n" for n in list], ",") }
+
+/// Nothing when it is from another version, or spoilt. Then it is as the first time.
+fn read_mark(text: str) -> Option<Noted> {
+    let parts: Vec<str> = text.split("|")
+    if parts.len() != 5 || parts[0] != "1" { return .None }
+    let floor: Option<i64> = try parts[2].parse_i64()
+    .Some(Noted { calm: read_numbers(parts[1])?, floor: floor?, known: read_numbers(parts[3])?, told: read_numbers(parts[4])? })
+}
+
+priv fn read_numbers(text: str) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    if text.len() == 0 { return .Some(out) }
+    for part in text.split(",") {
+        let n: Option<i64> = try part.parse_i64()
+        out.push(n?)
+    }
+    .Some(out)
+}
+
+/// What there is to tell: those of it that are new since the last time, and all that is still to be looked at.
+struct Tidings { mark: Noted, fresh: u64, rows: Vec<store.Row> }
+
+/// An account by its number and where it signs in, because the next account can get the number of one that was removed.
+priv fn account_key(h: actions.Health) -> i64 { std.hash.xxh64(std.bytes.of_str("${h.account}\n${h.url}\n${h.user}"), 0).to_i64() }
+
+/// Those of its messages in the inbox that are remembered.
+priv fn ids_in(t: store.ThreadRow) -> [i64] { t.here[0..std.num.min(t.here.len(), OF_ONE)] }
+
+/// Whether a message is to be told, if nobody has read it.
+priv fn Noted.is_open(m: Noted, stands: bool, id: i64) -> bool { id > m.floor && !m.known.contains(id) || stands && m.told.contains(id) }
+
+/// The list has only the newest message of each thread. These threads have others that can be new, such as one that was delayed on its way
+/// and has an older date than the answer to it.
+fn threads_to_read(before: Option<Noted>, stands: bool, threads: Vec<store.ThreadRow>) -> Vec<i64> {
+    let .Some(b) = before else { return [] }
+    [t.newest.thread for t in threads if t.unread > 0 && ids_in(t).any({ id => id != t.newest.id && b.is_open(stands, id) })]
+}
+
+/// `stands` is whether what was told the last time can still be read on the phone. `others` are the messages of [[threads_to_read]]. A thread
+/// that was put away and has come back is told of like one that is new, when it has not been read: that is why it comes back.
+fn tidings(before: Option<Noted>, stands: bool, threads: Vec<store.ThreadRow>, others: Vec<store.Row>, accounts: Vec<actions.Health>) -> Tidings {
+    let now: Noted = Noted { calm: [], floor: 0, known: [], told: [] }
+    // Those that were calm the last time, so that what has come since is new.
+    let calm: Vec<i64> = []
+    for h in accounts {
+        let key: i64 = account_key(h)
+        // One that has never been the same as its server is only just added.
+        if h.synced == 0 { continue }
+        let was: bool = before is .Some(b) && b.calm.contains(key)
+        if was { calm.push(h.account) }
+        if was || h.wanted == 0 { now.calm.push(key) }
+    }
+    let (fresh, rows): (u64, Vec<store.Row>) = (0, [])
+    for t in threads {
+        let ids: [i64] = ids_in(t)
+        if before is .Some(b) {
+            let all: Vec<store.Row> = [t.newest.clone()]
+            for r in others { if r.thread == t.newest.thread && r.id != t.newest.id && ids.any({ id => id == r.id }) { all.push(r.clone()) } }
+            for r in all {
+                if r.seen || !b.is_open(stands, r.id) { continue }
+                let new: bool = !b.told.contains(r.id)
+                if new && !calm.contains(r.account) { continue }
+                if new { fresh += 1 }
+                now.told.push(r.id)
+                rows.push(r.clone())
+            }
+        }
+        now.known.push(t.newest.id)
+        for id in ids { if id != t.newest.id { now.known.push(id) } }
+        // One that was put away stands where it came back, and says nothing about how far down the list goes.
+        if threads.len() >= LOOKED_AT && t.snoozed is .None && (now.floor == 0 || t.newest.id < now.floor) { now.floor = t.newest.id }
+    }
+    Tidings { mark: now, fresh, rows }
+}
+
+/// How many accounts there are, how many messages are new and how many are to be looked at. Then the mark, and then a line for who
+/// it is from and one for what it is about, for each that is told by name.
+fn Tidings.text(t: Tidings, accounts: u64) -> str {
+    let out: str = "$accounts ${t.fresh} ${t.rows.len()}\n${t.mark.text()}"
+    for i in 0..std.num.min(t.rows.len(), BY_NAME) {
+        let r: store.Row = t.rows[i].clone()
+        out.push("\n${a_line(if r.sender.len() > 0 { r.sender } else { r.address })}\n${a_line(r.subject)}")
+    }
+    out
+}
+
+priv fn a_line(s: str) -> str {
+    let out: str = ""
+    // Characters that nobody can see could turn the text around, or make it long.
+    for c in core.without_hidden(s).chars() {
+        if out.len() >= LONGEST_LINE { break }
+        if c == '\n' || c == '\r' { out.push(" ") } else { out.push_char(c) }
+    }
+    out
+}
+
+/// Why it is asked.
+pub enum Asked {
+    /// Android has started the program: the servers are asked first.
+    ByClock { stands: bool }
+    /// The owner has just had it open, and has seen what is there.
+    Seen
+}
+
+/// Asks the daemon in this program what there is to tell. `kept` is the second line of what it gave the last time. Empty when the
+/// daemon does not answer, and then nothing has changed.
+pub fn tell_news(folder: str, kept: str, why: Asked) -> str needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
+    news_of(store_in(own_folder(folder)), kept, why, std.sys.Clock.now() + NEWS_NS)
+}
+
+fn news_of(path: str, kept: str, why: Asked, end: u64) -> str needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
+    while std.sys.Clock.now() < end {
+        // The program can have been started a moment ago, and the daemon with it.
+        let found: Result<Option<daemon.Client>, actions.Refusal> = try daemon.Client.connect(path)
+        match move found {
+            .Ok(.Some(c)) => {
+                let r: Result<str, actions.Refusal> = ask_for(mut c, kept, why, end)
+                c.close()
+                if r is .Ok(text) { return text.clone() }
+            }
+            .Ok(.None) | .Err(_) => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    ""
+}
+
+priv fn ask_for(mut c: daemon.Client, kept: str, why: Asked, end: u64) -> Result<str, actions.Refusal> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    try {
+        let accounts: Vec<actions.Health> = states(mut c)?
+        if why is .ByClock && accounts.len() > 0 {
+            let _ = c.run(.Sync { account: .None })?
+            let tired: u64 = std.sys.Clock.now() + NEWS_TROUBLE_NS
+            // Each question is written down in the audit log, so it is not asked again before something has changed, and never at once.
+            let _ = c.watch()?
+            while true {
+                accounts = states(mut c)?
+                let now: u64 = std.sys.Clock.now()
+                if now >= end || !accounts.view_of().any({ h => holds(h, now < tired) }) { break }
+                let _ = c.changed(now + 1_000_000_000)?
+                std.sys.Clock.sleep(std.time.millis(300))
+            }
+        }
+        let threads: Vec<store.ThreadRow> = if c.run(.ListThreads { folder: .None, before: .None, limit: LOOKED_AT })? is .Threads { list } { list.clone() } else { [] }
+        let (before, stood): (Option<Noted>, bool) = (read_mark(kept), why is .ByClock { stands } && stands)
+        let others: Vec<store.Row> = []
+        if why is .ByClock {
+            for thread in threads_to_read(before, stood, threads) {
+                if c.run(.ReadThread { thread, near: .None })? is .Thread { list, .. } { for m in list { others.push(m.row.clone()) } }
+            }
+        }
+        let t: Tidings = tidings(before, stood, threads, others, accounts)
+        if why is .Seen {
+            t.mark.told = []
+            t.fresh = 0
+            t.rows = []
+        }
+        t.text(accounts.len())
+    }
+}
+
+/// Whether an account is worth waiting for. One that does not work gets a short while, and the phone sleeps again.
+fn holds(h: actions.Health, early: bool) -> bool { h.busy && (h.problem == "" || early) }
+
+priv fn states(mut c: daemon.Client) -> Vec<actions.Health> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { actions.Refusal } {
+    if c.run(.Status { account: .None })? is .Status { list, .. } { list.clone() } else { [] }
+}

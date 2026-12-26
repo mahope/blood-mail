@@ -302,7 +302,8 @@ New mail comes in while the app is open, without moving what you are looking at.
 is something to say: how much there is to fetch, that changes wait, or what is wrong. `Ctrl+K` has "Sync now".
 
 **An account is added in the window**, with an address and a password. The form is what the app shows when it is empty, and otherwise "Add an account"
-is in `Ctrl+K`. "Only read" is on from the start. The server is guessed from the address, and the form says which server the password goes to.
+is in `Ctrl+K`. "Only read" is on from the start. The servers are found from the domain of the address ([decision](docs/adr/0024-finding-servers.md)), and the form says which one the password goes to
+before it can be sent. If they cannot be found, or are wrong, you write them yourself.
 "The server is another one" shows the fields for it: IMAP, and SMTP for sending, or a JMAP address. The server is asked once each time you press the
 button, over TLS with a full check. When it does not work, the form says why and what to do, and keeps what you typed apart from the password.
 The password is drawn as dots, is not said by a screen reader and cannot be copied. The form works in a window of 360 by 640 points without a
@@ -312,7 +313,7 @@ It has been tried on Windows 11. On Linux its tests have run, and its pictures h
 system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
 
 **Android.** `scripts/build-android.sh --try` builds an app for phones with 64-bit ARM and Android 9 or newer. It is the same program with pages of its own, and
-keeps the mail on the phone ([decision](docs/adr/0022-android.md)). It has run in an emulator only, an account that signs in with a browser cannot be added in it, and it fetches mail only while it is open.
+keeps the mail on the phone ([decision](docs/adr/0022-android.md)). It has run in an emulator only, an account that signs in with a browser cannot be added in it, and while it is closed it looks for new mail only about every fifteen minutes.
 So it is not in the releases. `--demo` builds one to look around in: with invented mail, a name and an identity of its own, and without Android's
 permission to use the network, so it can fetch and send nothing. `scripts/android-demo-test.sh` looks in the finished files that this is so, and that nothing of the demo is in the others.
 

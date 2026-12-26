@@ -310,8 +310,8 @@ Each phase ends with something the owner can use.
 6. **Work for agents.** Summaries, search by meaning, translation and drafts in your style. The program has no language model of its
    own: an agent that the owner has let in does it, with the access it has.
 7. **macOS**.
-8. **Android** ([decision](docs/adr/0022-android.md)). The app runs in an emulator. Left: a real phone, setting up an account on it, fetching in
-   the background with notifications, the key in the Android Keystore, and the text size of the system.
+8. **Android** ([decision](docs/adr/0022-android.md)). The app runs in an emulator. It fetches in the background and tells of new mail. Left: a real
+   phone, and the text size of the system.
 9. **A server that keeps the accounts the same on all devices** ([proposal](docs/adr/0020-devices.md)). It has accounts, signatures and settings, encrypted, and never
    mail. You can run it yourself, and nothing needs it.
 
@@ -342,7 +342,7 @@ Three things come before them, because they are used every day:
 | Cards | 14. Invitations: what, when and where, and an answer with one key. |
 | | 15. A sign-in code copied from the list. Agents do not get codes. |
 | | 16. Everything about a person on one page. |
-| Setup | 17. Add an account in the window with an address and a password (built), and settings on one page. |
+| Setup | 17. Add an account in the window with an address and a password (built), with the servers found from the domain (built), and settings on one page. |
 | | 18. Notifications for each account, with quiet hours. |
 | Text | 19. A folder of Markdown files that keeps itself up to date, and a backup of the mail itself. |
 | | 20. Snippets with fields. A field without a value stops the sending. |

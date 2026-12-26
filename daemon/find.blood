@@ -1,0 +1,148 @@
+namespace daemon
+
+// Which servers an address belongs to, so that the owner writes only the address and the password. Nobody is asked before the
+// owner has written a whole address, and then only about the domain. What comes of it is shown before a password goes anywhere.
+// See docs/adr/0024-finding-servers.md.
+
+/// Who runs the mail of many domains, or gives addresses to everybody. All of it is what they say in their own help.
+priv struct Host {
+    name: str
+    /// Domains whose addresses are theirs.
+    own: Vec<str>
+    /// How the names of the computers end that take mail for the domains of others.
+    takes: str
+    reads: str
+    sends: str
+    sends_port: str = "465"
+    /// Where the owner makes a password for a program, when the usual one is not taken.
+    makes: str = ""
+    /// Only signing in with a browser works there.
+    browser: bool = false
+}
+
+priv fn hosts() -> Vec<Host> {
+    [
+        Host { name: "Google", own: ["gmail.com", "googlemail.com"], takes: "google.com googlemail.com", reads: "imap.gmail.com", sends: "smtp.gmail.com", makes: "myaccount.google.com/apppasswords" },
+        Host { name: "Microsoft", own: ["outlook.com", "hotmail.com", "live.com", "msn.com", "outlook.dk", "hotmail.dk", "live.dk"], takes: "protection.outlook.com", reads: "outlook.office365.com", sends: "smtp.office365.com", sends_port: "587", browser: true },
+        Host { name: "Apple", own: ["icloud.com", "me.com", "mac.com"], takes: "mail.icloud.com", reads: "imap.mail.me.com", sends: "smtp.mail.me.com", sends_port: "587", makes: "account.apple.com" },
+        Host { name: "Fastmail", own: ["fastmail.com", "fastmail.fm"], takes: "messagingengine.com", reads: "imap.fastmail.com", sends: "smtp.fastmail.com", makes: "app.fastmail.com/settings/security/apps" },
+        Host { name: "Yahoo", own: ["yahoo.com"], takes: "yahoodns.net", reads: "imap.mail.yahoo.com", sends: "smtp.mail.yahoo.com", makes: "login.yahoo.com/account/security" },
+        // Its mail is with Yahoo, and its servers have names of their own.
+        Host { name: "AOL", own: ["aol.com"], takes: "", reads: "imap.aol.com", sends: "smtp.aol.com", makes: "login.aol.com/account/security" },
+        Host { name: "Hostinger", own: [], takes: "hostinger.com", reads: "imap.hostinger.com", sends: "smtp.hostinger.com" },
+        Host { name: "one.com", own: [], takes: "one.com", reads: "imap.one.com", sends: "send.one.com" },
+    ]
+}
+
+priv fn Host.servers(h: Host, domain: str) -> Servers { Servers { name: name_for(domain), web: "https://$domain", reads: h.reads.clone(), sends: h.sends.clone(), sends_port: h.sends_port.clone() } }
+
+/// Who says where the mail is.
+@derive(Eq, Show)
+pub enum Basis {
+    /// It is with somebody whose servers are known.
+    With { host: str }
+    /// The domain says so.
+    Domain
+    /// The domain says nothing.
+    Guess
+    /// Nobody could be asked, or it is a domain that nobody has.
+    Unasked
+}
+
+/// The servers for the addresses in a domain, and what the owner has to know about them before writing a password.
+@derive(Eq, Show)
+pub struct Found { pub domain: str, pub servers: Servers, pub basis: Basis, pub makes: str = "", pub browser: bool = false }
+
+priv fn Found.at(h: Host, domain: str) -> Found { Found { domain: domain.clone(), servers: h.servers(domain), basis: .With { host: h.name.clone() }, makes: h.makes.clone(), browser: h.browser } }
+
+/// What is known without asking anybody. Nothing when somebody has to be asked.
+pub fn known_without_asking(address: str) -> Option<Found> {
+    if !is_address(address) { return .None }
+    let d: str = domain_of(address)
+    for h in hosts() { if h.own.contains(d) { return .Some(Found.at(h, d)) } }
+    // Letters that a name on the internet does not have are written in another way there, and that is not done here.
+    if net.is_reserved(d) || !net.is_host(d) { .Some(Found { domain: d.clone(), servers: guess(d), basis: .Unasked }) } else { .None }
+}
+
+/// How long all of it can take, and how long each question.
+priv const SEEK_NS: u64 = 9_000_000_000
+priv const EACH_MS: u64 = 3_000
+
+/// Asks one thing after another, until the time is up.
+priv struct Asker {
+    until: u64
+    limits: net.Limits
+    bell: Option<i32>
+    instead: str
+    /// Somebody did not answer, so it is not known what the domain says.
+    missed: bool = false
+}
+
+priv fn Asker.ask(q: Asker, name: str, about: net.About) -> Vec<net.Place> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { net.Error } {
+    net.ask_about(name, about, q.limits.until(q.until)?, q.bell, q.instead)?
+}
+
+/// Those that there are, also when nobody answers.
+priv fn Asker.list(mut q: Asker, name: str, about: net.About) -> Vec<net.Place> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let r: Option<Vec<net.Place>> = try q.ask(name, about)
+    if r is .None { q.missed = true }
+    r ?? []
+}
+
+/// Asks where the mail of this address is. Only the domain is said. Without `ask` it is
+/// only guessed. `instead` is only for tests: it is asked in place of all others.
+pub fn find_servers(address: str, bell: Option<i32> = .None, instead: str = "", ask: bool = true) -> Found needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if known_without_asking(address) is .Some(f) && !(f.basis is .Unasked && instead.len() > 0) { return f.clone() }
+    let d: str = domain_of(address)
+    let until: u64 = std.sys.Clock.now() + SEEK_NS
+    let limits: net.Limits = net.Limits { connect_ms: EACH_MS, total_ms: EACH_MS }
+    let nobody: Found = Found { domain: d.clone(), servers: guess(d), basis: .Unasked }
+    if !ask || !is_address(address) { return nobody }
+    let q: Asker = Asker { until, limits, bell, instead: instead.clone() }
+    let mail: Result<Vec<net.Place>, net.Error> = try q.ask(d, .Mail)
+    let answers: bool = mail is .Ok(_)
+    if mail is .Ok(all) {
+        // Everything there is has to be with them. One of several can be somebody who only looks for spam.
+        for h in hosts() { if all.len() > 0 && all.view_of().all({ p => h.takes.split(" ").any({ end => p.host.ends_with(".$end") }) }) { return Found.at(h, d) } }
+        let web: Vec<net.Place> = q.list("_jmap._tcp.$d", .Service)
+        if web.len() > 0 {
+            let w: net.Place = web[0].clone()
+            return Found { domain: d.clone(), servers: Servers { jmap: true, web: "https://${w.host}${if w.port == 443 { "" } else { ":${w.port}" }}", ..guess(d) }, basis: .Domain }
+        }
+        let reads: Vec<net.Place> = q.list("_imaps._tcp.$d", .Service)
+        if reads.len() > 0 {
+            let s: Servers = Servers { reads: reads[0].host.clone(), reads_port: "${reads[0].port}", ..guess(d) }
+            let sends: Vec<net.Place> = q.list("_submissions._tcp.$d", .Service)
+            if sends.len() > 0 {
+                s.sends = sends[0].host.clone()
+                s.sends_port = "${sends[0].port}"
+            } else { s.sends = s.reads.clone() }
+            return Found { domain: d.clone(), servers: s, basis: .Domain }
+        }
+    }
+    if net.settings_of(d, limits, until, bell, instead) is .Some(x) {
+        let s: Servers = Servers { reads: x.reads.host.clone(), reads_port: "${x.reads.port}", short: x.reads_short, sends: x.reads.host.clone(), sends_short: x.sends_short, ..guess(d) }
+        if x.sends is .Some(p) {
+            s.sends = p.host.clone()
+            s.sends_port = "${p.port}"
+        }
+        return Found { domain: d.clone(), servers: s, basis: .Domain }
+    }
+    // Many have one computer for all of it, and it is called this.
+    let s: Servers = guess(d)
+    let usual: Option<Vec<net.Place>> = try q.ask("imap.$d", .Computer)
+    if usual is .None { q.missed = true }
+    if usual is .Some(at) && at.len() == 0 && q.list("mail.$d", .Computer).len() > 0 {
+        s.reads = "mail.$d"
+        s.sends = "mail.$d"
+    }
+    Found { domain: d.clone(), servers: s, basis: if !answers || q.missed { .Unasked } else { .Guess } }
+}
+
+/// Where the owner makes a password for a program, when this server is with somebody who takes no other. Else it is empty.
+pub fn makes_passwords(url: str) -> str {
+    let r: Result<net.Address, net.Error> = try net.Address.parse(url)
+    let .Ok(a) = r else { return "" }
+    for h in hosts() { if a.is_at(h.reads) || a.is_at(h.sends) { return h.makes.clone() } }
+    ""
+}
