@@ -28,7 +28,7 @@ import java.util.concurrent.Executors;
 public final class News extends JobService {
     private static final int JOB = 1, SHOWN = 1;
     private static final long EVERY_MS = 15 * 60 * 1000;
-    private static final String CHANNEL = "mail", MARK = "mark", ACCOUNTS = "accounts", ASKED = "asked";
+    private static final String CHANNEL = "mail", MARK = "mark", ACCOUNTS = "accounts", ASKED = "asked", STOPPED = "stopped";
     /** Asking can take a minute, and an owner who leaves meanwhile does not wait for it. */
     private static final ExecutorService asking = own("tidings"), leaving = own("seen");
     /** Goes up each time the owner comes or goes. What was found out before that is old, and is not kept. Only the main thread uses it. */
@@ -91,6 +91,16 @@ public final class News extends JobService {
     private static boolean may(Context c) { return c.checkSelfPermission(Manifest.permission.INTERNET) == PackageManager.PERMISSION_GRANTED; }
 
     private static SharedPreferences kept(Context c) { return c.getSharedPreferences("news", Context.MODE_PRIVATE); }
+
+    /**
+     * Something ended that should not have. The next window says so, also in a program that was started since. It is on the disk at
+     * once, because this program can end right after.
+     */
+    static void stopped(Context c) { kept(c).edit().putBoolean(STOPPED, true).commit(); }
+
+    static boolean hasStopped(Context c) { return kept(c).getBoolean(STOPPED, false); }
+
+    static void stopIsTold(Context c) { if (hasStopped(c)) kept(c).edit().remove(STOPPED).commit(); }
 
     /** The app is on the screen. The owner sees for themselves what there is, and is asked once whether to be told when it is closed. */
     static void opened(Activity a) {
