@@ -1,0 +1,112 @@
+# Runs ONLY inside the disposable VM (computer name DISPOSABLE), as the ordinary user, with invented mail and no network.
+# The real old programs jump to the real 0.1.4. Windows is turned off between the parts, so every part is a cold start.
+# LAUNCHER: decided by the program that was installed, at every start. UPDATE: decided by the version in use.
+$ErrorActionPreference = 'Continue'
+if ($env:COMPUTERNAME -ne 'DISPOSABLE') { Write-Host 'Wrong machine, stopping.'; exit 1 }
+$src = Split-Path -Parent $MyInvocation.MyCommand.Path
+$w = "$env:USERPROFILE\bm5"
+if (-not (Test-Path $w)) { New-Item -ItemType Directory $w | Out-Null }
+$log = "$w\result-old.txt"
+$utf = New-Object Text.UTF8Encoding $false
+$script:bad = 0
+function Log($t) { $l = "$(Get-Date -Format HH:mm:ss) $t"; Write-Host $l; [IO.File]::AppendAllText($log, "$l`r`n", $utf); Copy-Item $log "$src\result-old.txt" -Force -ErrorAction SilentlyContinue }
+function Check($what, $ok, $more = '') { if ($ok) { Log "RESULT PASSED $what" } else { $script:bad++; Log "RESULT FAILED $what"; Log "   $more" } }
+function Run($exe, $list, $seconds = 90) {
+  $i = New-Object Diagnostics.ProcessStartInfo $exe
+  $i.Arguments = ($list | ForEach-Object { '"' + $_ + '"' }) -join ' '
+  $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true; $i.CreateNoWindow = $true
+  $i.StandardOutputEncoding = $utf; $i.StandardErrorEncoding = $utf
+  $x = [Diagnostics.Process]::Start($i); $o = $x.StandardOutput.ReadToEndAsync(); $e = $x.StandardError.ReadToEndAsync()
+  if (-not $x.WaitForExit($seconds * 1000)) { $x.Kill(); return @{ code = 'TIMEOUT'; said = '' } }
+  return @{ code = $x.ExitCode; said = ($o.Result + $e.Result).Trim() }
+}
+function Mail($dir, $list) { $r = Run "$dir\mail.exe" (@('--store', "$dir\data\mail.db") + $list); $t = $r.said -replace '\s+', ' '; Log "   mail $($list -join ' ') -> $($r.code): $($t.Substring(0, [Math]::Min(300, $t.Length)))"; return $r }
+function Letter($name) {
+  $f = "$w\$name.eml"
+  [IO.File]::WriteAllText($f, "From: Bo <bo@example.test>`r`nTo: me@example.test`r`nSubject: $name`r`nDate: Tue, 1 Dec 2026 10:00:00 +0100`r`nMessage-ID: <$name@example.test>`r`n`r`nHello from $name.`r`n", $utf)
+  return $f
+}
+function State($dir) { if (Test-Path "$dir\versions\state") { ([IO.File]::ReadAllText("$dir\versions\state") -replace "`n", ' / ') } else { 'no state' } }
+# What the version in use writes itself when it has fetched and approved another. There is no network here, so this script does it.
+function Choose($dir, $now, $format, $before) { [IO.File]::WriteAllText("$dir\versions\state", "mail versions 1`nnow $now`nbefore $format $before`ntrial 0 mail`nend`n", $utf) }
+function Install($dir, $v) { New-Item -ItemType Directory $dir, "$dir\data" | Out-Null; Copy-Item "$src\$v\*" $dir -Recurse }
+function Versions($dir) { [void](Mail $dir @('update', '--check')); if (-not (Test-Path "$dir\versions")) { New-Item -ItemType Directory "$dir\versions" | Out-Null; Log '   the folder for versions was made by this script' } }
+function Put($dir, $from, $version) { Copy-Item "$src\$from" "$dir\versions\$version" -Recurse }
+function Version($dir) { (Mail $dir @('version')).said }
+# The files of a version by their sums, to see that nothing was changed.
+function Sums($dir) { (Get-ChildItem $dir -Recurse -File | Sort-Object FullName | ForEach-Object { (Get-FileHash $_.FullName).Hash }) -join '' }
+
+# The old programs need the runtime of Visual C++, which this Windows does not have. It is found by the path, so no folder of a program gets a file more.
+$env:PATH = "$src\vc;$env:PATH"
+$old = @(@{ v = 'v010'; n = '0\.1\.0'; f = 14 }, @{ v = 'v011'; n = '0\.1\.1'; f = 15 }, @{ v = 'v012'; n = '0\.1\.2'; f = 15 }, @{ v = 'v013'; n = '0\.1\.3'; f = 17 })
+$part = 1; if (Test-Path "$w\part") { $part = [int][IO.File]::ReadAllText("$w\part") }
+$k = "$w\kept"
+try {
+  $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+  Log "=== PART $part, Windows started $($boot.ToString('HH:mm:ss')), network adapters=$(@(Get-NetAdapter -ErrorAction SilentlyContinue).Count), processor=$env:PROCESSOR_ARCHITECTURE"
+  if ($part -gt 1) { Check 'Windows has been off since the part before' ($boot.ToString('s') -ne [IO.File]::ReadAllText("$w\boot")) $boot }
+  [IO.File]::WriteAllText("$w\boot", $boot.ToString('s'))
+
+  if ($part -eq 1) {
+    foreach ($o in $old) {
+      Log "=== LAUNCHER $($o.v): straight to 0.1.4"
+      $d = "$w\$($o.v)"; Install $d $o.v; $own = (Get-FileHash "$d\mail.exe").Hash
+      Check "$($o.v) runs" ((Version $d) -match $o.n)
+      $r = Mail $d @('import', '--account', 'work', '--address', 'me@example.test', (Letter "mail$($o.v)")); Check 'mail is imported' ($r.code -eq 0) $r.said
+      Versions $d
+      # First without its signed text, then with one from somebody else, and last the real one.
+      Put $d 'v014' '0.1.4'; Remove-Item "$d\versions\0.1.4\update.txt"; Choose $d '0.1.4' $o.f ''
+      $r = Mail $d @('list'); $v = Version $d; Check 'LAUNCHER does not start 0.1.4 without a signature, and has its mail' ($v -match $o.n -and $r.said -match "mail$($o.v)") "$v $(State $d)"
+      $t = [IO.File]::ReadAllText("$src\v014\update.txt"); $c = if ($t[0] -eq 'a') { 'b' } else { 'a' }
+      [IO.File]::WriteAllText("$d\versions\0.1.4\update.txt", $c + $t.Substring(1), $utf); Choose $d '0.1.4' $o.f ''
+      $r = Mail $d @('list'); $v = Version $d; Check 'LAUNCHER does not start 0.1.4 with a wrong signature, and has its mail' ($v -match $o.n -and $r.said -match "mail$($o.v)") "$v $(State $d)"
+      Copy-Item "$src\v014\update.txt" "$d\versions\0.1.4\update.txt" -Force; Choose $d '0.1.4' $o.f ''
+      $r = Mail $d @('list'); $v = Version $d; Check 'LAUNCHER starts 0.1.4 that is signed with the spare, and the mail is there' ($v -match '0\.1\.4' -and $r.said -match "mail$($o.v)" -and (State $d) -notmatch 'trial') "$v $(State $d)"
+      Check 'the installed program is the same file as before' ((Get-FileHash "$d\mail.exe").Hash -eq $own)
+    }
+    Log '=== An installed 0.1.2 that became 0.1.3 as an update, with the text that was published then'
+    Install $k 'v012'; [void](Mail $k @('import', '--account', 'work', '--address', 'me@example.test', (Letter 'one')))
+    Versions $k; Put $k 'v013' '0.1.3'; Copy-Item "$src\v013.update.txt" "$k\versions\0.1.3\update.txt"; Choose $k '0.1.3' 15 ''
+    $r = Mail $k @('list'); $v = Version $k; Check 'LAUNCHER 0.1.2 starts the real 0.1.3' ($v -match '0\.1\.3' -and $r.said -match 'one' -and (State $k) -notmatch 'trial') "$v $(State $k)"
+    [void](Mail $k @('import', '--account', 'work', (Letter 'two')))
+  }
+  if ($part -eq 2) {
+    foreach ($o in $old) { $d = "$w\$($o.v)"; $r = Mail $d @('list'); $v = Version $d; Check "LAUNCHER $($o.v) starts 0.1.4 after a cold start, with the mail" ($v -match '0\.1\.4' -and $r.said -match "mail$($o.v)") "$v $(State $d)" }
+    $r = Mail $k @('list'); $v = Version $k; Check 'LAUNCHER 0.1.2 starts 0.1.3 after a cold start' ($v -match '0\.1\.3' -and $r.said -match 'one' -and $r.said -match 'two') "$v $(State $k)"
+    [IO.File]::WriteAllText("$w\sums", (Sums "$k\versions\0.1.3"))
+    Put $k 'v014' '0.1.4'; Choose $k '0.1.4' 17 '0.1.3'
+    $r = Mail $k @('list'); $v = Version $k; Check 'LAUNCHER 0.1.2 starts 0.1.4 after 0.1.3' ($v -match '0\.1\.4' -and $r.said -match 'two' -and (State $k) -notmatch 'trial') "$v $(State $k)"
+    [void](Mail $k @('import', '--account', 'work', (Letter 'three')))
+  }
+  if ($part -eq 3) {
+    $r = Mail $k @('list'); $v = Version $k; Check 'LAUNCHER 0.1.2 starts 0.1.4 after a cold start' ($v -match '0\.1\.4' -and $r.said -match 'three') "$v $(State $k)"
+    $day = ((Mail $k @('--json', 'update', 'back', 'copy')).said | ConvertFrom-Json).copy
+    $t = "$k\versions\0.1.3\update.txt"; $good = [IO.File]::ReadAllText($t)
+    [IO.File]::WriteAllText($t, ($good -replace '"version"', '"version" '), $utf)
+    $r = Mail $k @('update', 'back', 'copy', $day); $v = Version $k; $l = Mail $k @('list')
+    Check 'UPDATE 0.1.4 refuses the kept 0.1.3 when its text is not the one that was published' ($r.code -ne 0 -and $r.said -match 'damaged' -and $v -match '0\.1\.4' -and $l.said -match 'three') "$($r.said) $v"
+    [IO.File]::WriteAllText($t, $good, $utf)
+    Check 'the kept 0.1.3 is as it was' ((Sums "$k\versions\0.1.3") -eq [IO.File]::ReadAllText("$w\sums"))
+    $r = Mail $k @('update', 'back', 'copy', $day); $v = Version $k; $l = Mail $k @('list')
+    Check 'UPDATE 0.1.4 goes back to the kept 0.1.3, with the mail from before' ($r.code -eq 0 -and $v -match '0\.1\.3' -and $l.said -match 'two' -and $l.said -notmatch 'three') "$($r.said) $v $(State $k)"
+    [void](Mail $k @('import', '--account', 'work', (Letter 'four')))
+    foreach ($o in $old) {
+      $d = "$w\$($o.v)"; $j = (Mail $d @('--json', 'update', 'back', 'copy')).said; $day = try { ($j | ConvertFrom-Json).copy } catch { '' }
+      $r = Mail $d @('update', 'back', 'copy', "$day"); $v = Version $d; $l = Mail $d @('list')
+      Log "SEEN back from 0.1.4 to the installed $($o.v), which was skipped over: ended with $($r.code), now $v"
+      Check "UPDATE either goes back to the installed $($o.v) or refuses, and the mail is there" ((($r.code -eq 0 -and $v -match $o.n) -or ($r.code -ne 0 -and $v -match '0\.1\.4')) -and $l.said -match "mail$($o.v)") "$($r.said) $v $(State $d)"
+    }
+  }
+  if ($part -eq 4) {
+    $r = Mail $k @('list'); $v = Version $k; Check 'LAUNCHER 0.1.2 starts the kept 0.1.3 after a cold start' ($v -match '0\.1\.3' -and $r.said -match 'two' -and $r.said -match 'four') "$v $(State $k)"
+    if (-not (Test-Path "$k\versions\0.1.4\mail.exe")) { Put $k 'v014' '0.1.4' }
+    Choose $k '0.1.4' 17 '0.1.3'
+    $r = Mail $k @('list'); $v = Version $k; Check 'and forward to 0.1.4 again' ($v -match '0\.1\.4' -and $r.said -match 'two' -and $r.said -match 'four' -and (State $k) -notmatch 'trial') "$v $(State $k)"
+    Log 'ALL PARTS DONE'
+  }
+  [IO.File]::WriteAllText("$w\part", "$($part + 1)")
+  Log "DONE PART $part, $script:bad failed"
+} catch { Log "RESULT UNDECIDED, a fault in the script: $_ $($_.ScriptStackTrace)" }
+Get-Process mail, mail-app -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep 3
+Stop-Computer -Force

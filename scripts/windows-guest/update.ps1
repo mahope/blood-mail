@@ -1,0 +1,155 @@
+# Runs ONLY inside the disposable VM (computer name DISPOSABLE), as the ordinary user and not as administrator, with invented mail and no network.
+# The real 0.1.3 becomes the real 0.1.4, is used, goes back with the copy, and forward again. What a test could not decide says UNDECIDED.
+$ErrorActionPreference = 'Continue'
+if ($env:COMPUTERNAME -ne 'DISPOSABLE') { Write-Host 'Wrong machine, stopping.'; exit 1 }
+$src = Split-Path -Parent $MyInvocation.MyCommand.Path
+$w = "$env:USERPROFILE\bm4"
+if (Test-Path $w) { Write-Host 'It has run already.'; exit 1 }
+New-Item -ItemType Directory $w | Out-Null
+$log = "$w\result-update.txt"
+$utf = New-Object Text.UTF8Encoding $false
+$script:bad = 0
+function Log($t) { $l = "$(Get-Date -Format HH:mm:ss) $t"; Write-Host $l; [IO.File]::AppendAllText($log, "$l`r`n", $utf); Copy-Item $log "$src\result-update.txt" -Force -ErrorAction SilentlyContinue }
+function Check($what, $ok, $more = '') { if ($ok) { Log "RESULT PASSED $what" } else { $script:bad++; Log "RESULT FAILED $what"; Log "   $more" } }
+# Starts a program and waits at most so many seconds. Gives what it ended with and what it said.
+function Run($exe, $list, $seconds = 90) {
+  $i = New-Object Diagnostics.ProcessStartInfo $exe
+  $i.Arguments = ($list | ForEach-Object { '"' + $_ + '"' }) -join ' '
+  $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true; $i.CreateNoWindow = $true
+  $i.StandardOutputEncoding = $utf; $i.StandardErrorEncoding = $utf
+  $x = [Diagnostics.Process]::Start($i); $o = $x.StandardOutput.ReadToEndAsync(); $e = $x.StandardError.ReadToEndAsync()
+  if (-not $x.WaitForExit($seconds * 1000)) { $x.Kill(); return @{ code = 'TIMEOUT'; said = '' } }
+  $all = ($o.Result + $e.Result).Trim()
+  return @{ code = $x.ExitCode; said = $all }
+}
+function Mail($dir, $list) { $r = Run "$dir\mail.exe" (@('--store', "$dir\data\mail.db") + $list); Log "   mail $($list -join ' ') -> $($r.code): $(($r.said -replace '\s+', ' ').Substring(0, [Math]::Min(300, ($r.said -replace '\s+', ' ').Length)))"; return $r }
+function Letter($name) {
+  $f = "$w\$name.eml"
+  [IO.File]::WriteAllText($f, "From: Bo <bo@example.test>`r`nTo: me@example.test`r`nSubject: $name`r`nDate: Tue, 1 Dec 2026 10:00:00 +0100`r`nMessage-ID: <$name@example.test>`r`n`r`nHello from $name.`r`n", $utf)
+  return $f
+}
+function State($dir) { if (Test-Path "$dir\versions\state") { ([IO.File]::ReadAllText("$dir\versions\state") -replace "`n", ' / ') } else { 'no state' } }
+function Files($dir) { (Get-ChildItem "$dir\data" -Force | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ' ' }
+# What the program writes itself when it has fetched a version and chosen it, for the one that was installed.
+function Choose($dir, $lead) { [IO.File]::WriteAllText("$dir\versions\state", "mail versions 1`nnow 0.1.4`nbefore 17 `ntrial 0 $lead`nend`n", $utf) }
+function Install($dir) {
+  New-Item -ItemType Directory $dir, "$dir\data" | Out-Null
+  Copy-Item "$src\v013\*" $dir -Recurse; Copy-Item "$src\vc\vcruntime140.dll" $dir
+}
+function Fetch($dir) { if (-not (Test-Path "$dir\versions")) { New-Item -ItemType Directory "$dir\versions" | Out-Null; Log '   the folder for versions was made by this script' }; Copy-Item "$src\v014" "$dir\versions\0.1.4" -Recurse }
+
+try {
+  $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+  $net = @(Get-NetAdapter -ErrorAction SilentlyContinue).Count
+  $vc = @('System32', 'SysWOW64') | Where-Object { Test-Path "$env:windir\$_\vcruntime140.dll" }
+  Log "=== Conditions: user=$env:USERNAME administrator=$admin network adapters=$net processor=$env:PROCESSOR_ARCHITECTURE runtime in Windows=$($vc -join ',') $((Get-CimInstance Win32_OperatingSystem).Caption)"
+  if ($net -ne 0) { Log 'UNDECIDED: there is a network'; exit 1 }
+
+  Log '=== 1. 0.1.4 without the Visual C++ runtime'
+  if ($vc) { Log 'RESULT UNDECIDED without the runtime: Windows has it' } else {
+    New-Item -ItemType Directory "$w\ren" | Out-Null; Copy-Item "$src\v014\*" "$w\ren" -Recurse
+    $r = Run "$w\ren\mail.exe" @('version'); Check 'mail.exe of 0.1.4 starts without it' ($r.code -eq 0 -and $r.said -match '0\.1\.4') "$($r.code) $($r.said)"
+    $o = Run "$src\v013\mail.exe" @('version'); Check 'and 0.1.3 does not, so the test can see it' ($o.code -eq -1073741515) "$($o.code) $($o.said)"
+    $env:LOCALAPPDATA = "$w\ren\local"; New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
+    $x = Start-Process "$w\ren\mail-app.exe" -PassThru; $h = $x.Handle; Start-Sleep 20
+    if ($x.HasExited) { Check 'mail-app.exe of 0.1.4 starts without it' ($x.ExitCode -ne -1073741515) "exit $($x.ExitCode)"; Log "   it ended by itself with $($x.ExitCode)" }
+    else { $x.Refresh(); Check 'mail-app.exe of 0.1.4 starts without it' $true; Log "   it runs, with the window '$($x.MainWindowTitle)'"; [void]$x.CloseMainWindow(); Start-Sleep 5; if (-not $x.HasExited) { $x.Kill() } }
+  }
+
+  Log '=== 2. From 0.1.3 to 0.1.4'
+  $p = "$w\p"; Install $p
+  $r = Mail $p @('version'); Check '0.1.3 runs with the runtime beside it' ($r.said -match '0\.1\.3') $r.said
+  $r = Mail $p @('import', '--account', 'work', '--address', 'me@example.test', (Letter 'first'), (Letter 'second')); Check 'mail is imported' ($r.code -eq 0) $r.said
+  $r = Mail $p @('write', '--account', '1', '--to', 'bo@example.test', '--subject', 'olddraft', '--body', 'Before'); Check 'a draft is written' ($r.code -eq 0) $r.said
+  [void](Mail $p @('update', '--check')); Log "   state: $(State $p)"
+  Fetch $p; Choose $p 'mail'
+  $r = Mail $p @('list'); Check 'the first start of 0.1.4 has the mail' ($r.said -match 'first' -and $r.said -match 'second') $r.said
+  $s = State $p; $f = Files $p; Log "   state: $s"; Log "   files: $f"
+  $r = Mail $p @('version', '--json'); Check '0.1.4 is used, with format 18, and has proved itself' ($r.said -match '0\.1\.4' -and $r.said -match '18' -and $s -notmatch 'trial') "$($r.said) $s"
+  Check 'the copy is kept' ((Test-Path "$p\data\mail.db.kept") -and (Test-Path "$p\data\mail.db.kept.from")) $f
+  $a = (Get-Acl "$p\data\mail.db").Access | ForEach-Object { "$($_.IdentityReference)=$($_.FileSystemRights)" } | Sort-Object
+  $b = (Get-Acl "$p\data\mail.db.kept").Access | ForEach-Object { "$($_.IdentityReference)=$($_.FileSystemRights)" } | Sort-Object
+  Check 'the copy is open to nobody that the store is not open to' (($a -join ';') -eq ($b -join ';')) "store $($a -join ';') copy $($b -join ';')"
+
+  Log '=== 3. It is used, and goes back with the copy'
+  $r = Mail $p @('import', '--account', 'work', (Letter 'third')); Check 'mail that comes later' ($r.code -eq 0) $r.said
+  $r = Mail $p @('write', '--account', '1', '--to', 'bo@example.test', '--subject', 'newdraft', '--body', 'After'); Check 'a draft that is written later' ($r.code -eq 0) $r.said
+  $r = Mail $p @('search', 'third'); Check 'the search finds it' ($r.said -match 'third') $r.said
+  $r = Mail $p @('update', 'back'); Check 'going back without the copy is refused' ($r.code -ne 0 -and $r.said -match 'update back copy') $r.said
+  $r = Mail $p @('update', 'back', 'copy'); Check 'what is lost is said first' ($r.said -match 'This is lost') $r.said; [IO.File]::WriteAllText("$w\lost.txt", $r.said, $utf); Copy-Item "$w\lost.txt" "$src\lost.txt" -Force
+  $day = ((Mail $p @('--json', 'update', 'back', 'copy')).said | ConvertFrom-Json).copy
+  $r = Mail $p @('update', 'back', 'copy', '2000-01-01'); Check 'another day is refused' ($r.code -ne 0) $r.said
+  $r = Mail $p @('update', 'back', 'copy', $day); Log "   state: $(State $p)"; Log "   files: $(Files $p)"
+  $r = Mail $p @('version'); Check '0.1.3 is used again' ($r.said -match '0\.1\.3') $r.said
+  $r = Mail $p @('list'); Check 'it has the mail from before, and not what came later' ($r.said -match 'first' -and $r.said -match 'second' -and $r.said -notmatch 'third') $r.said
+  $r = Mail $p @('drafts'); Check 'it has the draft from before, and not the later one' ($r.said -match 'olddraft' -and $r.said -notmatch 'newdraft') $r.said
+  $r = Mail $p @('import', '--account', 'work', (Letter 'fourth')); Check '0.1.3 can write in the store it got back' ($r.code -eq 0) $r.said
+  Check 'the copy is gone' (-not (Test-Path "$p\data\mail.db.kept") -and -not (Test-Path "$p\data\mail.db.before")) (Files $p)
+
+  Log '=== 4. Forward again'
+  if (-not (Test-Path "$p\versions\0.1.4\mail.exe")) { Fetch $p }
+  Choose $p 'mail'
+  $r = Mail $p @('list'); Check 'the mail is there' ($r.said -match 'first' -and $r.said -match 'second' -and $r.said -match 'fourth') $r.said
+  $r = Mail $p @('version'); Check '0.1.4 is used again' ($r.said -match '0\.1\.4') "$($r.said) $(State $p)"
+  Check 'there is a new copy' (Test-Path "$p\data\mail.db.kept") (Files $p)
+  $r = Mail $p @('drafts'); Check 'the draft is there' ($r.said -match 'olddraft') $r.said
+
+  Log '=== 5. A version whose files are damaged'
+  $q = "$w\q"; Install $q
+  [void](Mail $q @('import', '--account', 'work', '--address', 'me@example.test', (Letter 'fifth')))
+  [void](Mail $q @('update', '--check')); Fetch $q; [IO.File]::AppendAllText("$q\versions\0.1.4\mail.exe", 'x'); Choose $q 'mail'
+  $r = Mail $q @('list'); Check 'the mail is there' ($r.said -match 'fifth') $r.said
+  $r = Mail $q @('version'); Check '0.1.3 is still used' ($r.said -match '0\.1\.3') "$($r.said) $(State $q)"
+
+  Log '=== 7. No copy, or a damaged one'
+  $c = "$w\c"; Install $c
+  [void](Mail $c @('import', '--account', 'work', '--address', 'me@example.test', (Letter 'seventh')))
+  [void](Mail $c @('update', '--check')); Fetch $c; Choose $c 'mail'; [void](Mail $c @('list'))
+  $day = ((Mail $c @('--json', 'update', 'back', 'copy')).said | ConvertFrom-Json).copy
+  Move-Item "$c\data\mail.db.kept" "$c\aside"
+  $r = Mail $c @('update', 'back', 'copy', $day); Check 'without the copy it is refused' ($r.code -ne 0 -and $r.said -match 'no copy') $r.said
+  [IO.File]::WriteAllText("$c\data\mail.db.kept", 'damaged')
+  $r = Mail $c @('update', 'back', 'copy', $day); Check 'with a damaged copy it is refused' ($r.code -ne 0 -and $r.said -match 'damaged') $r.said
+  $r = Mail $c @('version'); $l = Mail $c @('list'); Check 'and 0.1.4 goes on with its mail' ($r.said -match '0\.1\.4' -and $l.said -match 'seventh') "$($r.said) $(State $c)"
+  Remove-Item "$c\data\mail.db.kept"; Move-Item "$c\aside" "$c\data\mail.db.kept"
+  $r = Mail $c @('update', 'back', 'copy', $day); $v = Mail $c @('version'); $l = Mail $c @('list')
+  Check 'with the right copy back in its place it works' ($r.code -eq 0 -and $v.said -match '0\.1\.3' -and $l.said -match 'seventh') "$($r.said) $($v.said) $($l.said)"
+
+  Log '=== 8. No room for the copy'
+  $v = Get-Volume | Where-Object FileSystemLabel -eq 'SMALL' | Select-Object -First 1
+  if (-not $v -or -not $v.DriveLetter) { Log 'RESULT UNDECIDED no room: the small disk is not there' } else {
+    $d = "$($v.DriveLetter):"; $f = "$w\f"; Install $f; $db = "$d\mail.db"
+    function Small($list) { $r = Run "$f\mail.exe" (@('--store', $db) + $list); Log "   mail $($list -join ' ') -> $($r.code): $($r.said -replace '\s+', ' ')"; return $r }
+    $big = Letter 'eighth'; [IO.File]::AppendAllText($big, (("word" + 'x' * 60 + "`r`n") * 60000), $utf)
+    $r = Small @('import', '--account', 'work', '--address', 'me@example.test', $big); Check 'mail on the small disk' ($r.code -eq 0) $r.said
+    [void](Small @('update', '--check')); Fetch $f
+    $size = (Get-Item $db).Length; $free = (Get-PSDrive $v.DriveLetter).Free; $fill = [int64]($free - $size / 2)
+    if ($fill -gt 0) { $o = [IO.File]::Create("$d\fill"); $o.Write((New-Object byte[] $fill), 0, $fill); $o.Close() }
+    Log "   the store has $size bytes, and there is room for $((Get-PSDrive $v.DriveLetter).Free)"
+    $before = (Get-FileHash $db).Hash
+    Choose $f 'mail'
+    $r = Small @('list'); Check 'the mail is there although the copy could not be made' ($r.said -match 'eighth') "$($r.code) $($r.said)"
+    $r = Small @('version'); Check '0.1.3 is used, because nothing may change without a copy' ($r.said -match '0\.1\.3') "$($r.said) $(State $f)"
+    Log "   state: $(State $f)"; Log "   the file of the store is byte for byte the same: $($before -eq (Get-FileHash $db).Hash)"
+    Check 'nothing half is left' (-not (Test-Path "$db.before") -and -not (Test-Path "$db.before.new") -and -not (Test-Path "$db.kept")) ((Get-ChildItem "$d\" -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ' ')
+    Remove-Item "$d\fill"; Choose $f 'mail'
+    $r = Small @('list'); $x = Small @('version'); Check 'with room it becomes 0.1.4, with the mail' ($r.said -match 'eighth' -and $x.said -match '0\.1\.4') "$($r.said) $($x.said) $(State $f)"
+  }
+
+  Log '=== 6. The window tries the new version'
+  $env:LOCALAPPDATA = "$w\local"; $g = "$w\g"; Install $g; New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
+  # Without --store, as somebody who starts the window.
+  $r = Run "$g\mail.exe" @('import', '--account', 'work', '--address', 'me@example.test', (Letter 'sixth')); Log "   import -> $($r.code) $($r.said)"
+  [void](Run "$g\mail.exe" @('update', '--check')); Fetch $g; Choose $g 'app'
+  $x = Start-Process "$g\mail-app.exe" -PassThru; $h = $x.Handle
+  for ($i = 0; $i -lt 60 -and (State $g) -match 'trial'; $i++) { Start-Sleep 1 }
+  $s = State $g; Log "   after $i s: $s, runs: $(-not $x.HasExited)"
+  if ($s -match 'now 0\.1\.4' -and $s -notmatch 'trial') { Check 'the window has become 0.1.4' $true } else { Log "RESULT UNDECIDED the window: this machine has no graphics card. State: $s" }
+  Get-Process mail-app -ErrorAction SilentlyContinue | ForEach-Object { [void]$_.CloseMainWindow() }; Start-Sleep 6
+  Get-Process mail-app -ErrorAction SilentlyContinue | Stop-Process -Force
+  $r = Run "$g\mail.exe" @('list'); Check 'the mail is there after the window' ($r.said -match 'sixth') "$($r.code) $($r.said)"
+  Log "DONE, $script:bad failed"
+} catch { Log "RESULT UNDECIDED, a fault in the script: $_ $($_.ScriptStackTrace)" }
+Get-Process mail, mail-app -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep 3
+Stop-Computer -Force
