@@ -162,7 +162,7 @@ and the next version is taken instead.
 When the copy cannot have its new name on Windows, because another program holds it for more than a second, it is removed. A copy with its old name could be put back by itself. Then there is no
 copy, and `mail update back copy` says so.
 
-One way to a copy that is too new is left: 0.1.0, 0.1.1 or 0.1.2 was installed, and the files of the version that is used are damaged in the moment when the next one is on trial. The installed program
+One way to a copy that is too new is left: the program that was installed is older than the copy, today 0.1.0, 0.1.1 or 0.1.2, and the files of the version that is used are damaged in the moment when the next one is on trial. The installed program
 then forgets which version was used, and this one cannot see that. It takes the copy, and says that the store is too new. Nothing more is lost, and a newer version that is installed by hand can use it.
 
 **A version that could not try** does not open the store itself, because that would change it without a copy. It goes through the daemon that has the
