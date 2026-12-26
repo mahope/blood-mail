@@ -103,8 +103,18 @@ there are two branches, or a change was signed by a device that came while this 
 **the owner is asked before the key is taken**, and says yes to just what was shown, also when a known device is only gone: a thief can take out the others too.
 
 **Pieces can go for good with a new key.** What was removed leaves a mark, and marks would fill the account in the end. So a change can name up to 500 of them, and the server deletes those in the same step. The names are in what the
-device signs, where the server cannot see or change them. A device that follows compares what it knew with what came: a piece that is neither there nor named was left out by the server, and the owner is told (`left_out`). Only the mark
-of something that was removed may go, and its name is never used again. A new device knew nothing before, and believes the server about what there is.
+device signs, where the server cannot see or change them. Only the mark of something that was removed may go, and its name is never used again.
+
+**A device that follows deletes only what is removed there already.** A thief with a device who also knows the password, or runs the server, could otherwise name pieces that are in use, and all devices would throw them away without a word: the
+devices are the same, so nothing else asks. So when the change takes away a piece that is in use here, or one that this device never had, the owner is shown that **before the key is taken**, and says yes to just those. `share` gives neither the
+key nor the names without it. A device that was away can be asked about something that another one rightly removed. After a no it stays with the old key and keeps its pieces, as after any no.
+
+**A piece that the server leaves out is found**, when the device knew it: it did not come, and no change named it. The names from all changes since the last time that all pieces came are kept together with the key for this, so several changes in a
+row give no false alarm. A piece that comes although it went is refused. Three things are not found:
+
+- A piece that this device never heard of, whether the device is new or not. The server can keep quiet about what another device wrote.
+- After signing in again the changes in between cannot be read, and so nobody knows what they named. A piece that was here and does not come is then a question to the owner, and not a sign that the server lies. Nothing is deleted here before the answer.
+- A new device knew nothing before, and believes the server about what there is.
 
 A new password alone does not change the account key. When somebody can know the old one, the owner is offered a new key and a new code, which is the same change with nobody taken out.
 A token can also run out: after 90 days without being used. A device gets another one by signing in again, and then the old one ends.
@@ -209,12 +219,12 @@ same answer after the same work. Whoever is wrong has to wait, twice as long eac
 | What waits | Free | At most |
 |---|---|---|
 | An address, whatever it asks about | 10 | 1 hour |
-| The first 48 bits of an IPv6 address | 40 | 1 hour |
+| The first 48 bits of an IPv6 address | 40 | **1 minute** |
 | A name together with an address | 5 | 1 hour |
 | A name, wherever the others are | 5 | **1 minute** |
 | A device that is signed in and shows a wrong proof | 5 | 1 hour |
 
-**A name alone never waits long**, because anybody can make it wait, and the owner would be kept out by one wrong guess an hour. So somebody with many addresses can try one password a minute. That is no way in: the proof is made from the
+**A name alone never waits long, and neither does a whole network**, because anybody can make it wait, and the owner would be kept out by one wrong guess an hour. So somebody with many addresses can try one password a minute. That is no way in: the proof is made from the
 account code too, and nobody guesses 160 random bits. The code carries the security here, and the waits are for whoever has the code and not the password. Somebody who guesses all the time can still make a new device wait a minute, and has
 a chance to come first each time. Devices that are signed in notice nothing.
 
@@ -237,11 +247,16 @@ a chance to come first each time. Devices that are signed in notice nothing.
 - **Everything has a most**, and is measured before it is read: 1000 accounts, 64 devices, 2000 pieces and 8 MiB in each, 1000 changes of the key, and 12 MiB in one request.
 - **How often somebody asks is counted for each device**: 300 times a minute, and 3000 for all devices of an account. To refuse a token, to change the key and to delete the account have a most of their own, 20 a minute for the device that asks.
   So a device that was stolen cannot use up what the owner needs to take it out. It can change pieces all the time, and then a new key comes too late each time. That is why its token is refused first. Without a token it is 60 for an address and
-  240 for the first 48 bits of an IPv6 one.
+  240 for the first 48 bits of an IPv6 one. These numbers are only in memory, for 20 000 at a time, and begin again when there are more. Somebody with very many networks can make that happen.
 - **Few cannot take all the places.** There are 64 connections at a time. Without a token it is 32 for all, 8 for an address and 16 for its neighbours, with 5 seconds for what is sent. With one it is 4 for a device and 16 for an account, one new key at a
   time for a device and two for an account.
 - **The file has at most 8 GiB of content.** An account can come to about 30 MB: 8 MiB of pieces, and 1000 changes of at most 22 KB. So 1000 accounts that are all full do not fit. Then nothing is added, and there are no new accounts. A new key is still
   taken, so a device can always be taken out, and so the file can become a little larger than that. After 1000 changes of the key there is no new one. A token can still be refused, and the way on is a new account.
+- **The disk needs more than that: 12 GiB free from the start.** On top of the 8 GiB come what is written and not yet moved into the file, about as much as the largest request, and the new keys that are taken when it is full. Those are at most 22 MB for an
+  account, so 22 GB if each of 1000 accounts changed its key 1000 times. Nobody does that by accident, but whoever lets in people that they do not trust needs 32 GiB, or something that warns when the disk gets full. The file does not become smaller when something is
+  deleted, and the room in it is used again. When the disk is full, nothing is taken, and what is there stays.
+- **A program that is ended, and a loss of power, are tried on a disk in memory**, before and after each step of a new key (`hub/cut_tests.blood`). That is not a real disk: one that says that something is kept when it is not can lose what was answered. It has
+  not been tried with a real computer.
 - **All of it is in one SQLite file**, and one request is done at a time. What was answered is on the disk, and what was cut short is not there. When an account is deleted its rows go at once, but the bytes can stay in the file until
   something else is written there. They are as unreadable as before.
 - **When the database can neither finish something nor undo it, the server stops**, and says so. To go on could lose what it answers next.

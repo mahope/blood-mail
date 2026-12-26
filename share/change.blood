@@ -60,9 +60,45 @@ priv fn check_gone(gone: [[u8; 16]]) fails { Error } {
     for i in 0..gone.len { for j in 0..i { if gone[i] == gone[j] { fail .Damaged } } }
 }
 
-/// The pieces that the server should have given after a change and did not. `had` are those that this device knew, `gone` is from [[NewKey]], and `came`
-/// are those that it got with the new key. The server cannot leave one out and say that it went: the names of those are signed, and it does not see them there.
-pub fn left_out(had: [[u8; 16]], gone: [[u8; 16]], came: [[u8; 16]]) -> Vec<[u8; 16]> { [x for x in had if !gone.any({ g => g == x }) && !came.any({ c => c == x })] }
+/// A piece as this device has it.
+@derive(Eq)
+pub struct Held {
+    pub name: [u8; 16]
+    /// Only the mark of something that was removed is left of it here.
+    pub removed: bool
+}
+
+/// What a change takes away that is not removed here. The owner is asked about it, because a thief with a device can name pieces that are in use.
+@derive(Eq)
+pub struct Losses {
+    /// Pieces that this device has and uses.
+    pub in_use: Vec<[u8; 16]>
+    /// Pieces that it never had. They can have come and gone while it was away.
+    pub unheard: Vec<[u8; 16]>
+}
+
+pub fn Losses.none() -> Losses { Losses { in_use: [], unheard: [] } }
+pub fn Losses.is_empty(l: Losses) -> bool { l.in_use.len() + l.unheard.len() == 0 }
+
+/// The pieces that this device has, and the names of those that went with every change since it last got all pieces from the server. Only
+/// [[NewKey.take]] adds to those names, so none is forgotten when there were several changes. It is kept in the same step as the key.
+pub struct Pieces { priv held: Vec<Held>, priv gone: Vec<[u8; 16]> }
+
+/// As this device kept them. `gone` is empty again when all pieces have come and [[Pieces.left_out]] was looked at.
+pub fn Pieces.known(held: [Held], gone: [[u8; 16]]) -> Pieces { Pieces { held: held.to_vec(), gone: gone.to_vec() } }
+
+pub fn Pieces.held(p: Pieces) -> [Held] { p.held }
+pub fn Pieces.gone(p: Pieces) -> [[u8; 16]] { p.gone }
+
+/// The pieces that this device had and that the server should have given and did not. `came` are all that it gave for the newest key. It cannot leave one out and
+/// say that it went, because the names of those are signed. It fails when one came that went: then somebody lies.
+///
+/// It says nothing about a piece that this device never heard of. After signing in again the names from the changes in between are not known, so
+/// what is found then can have gone rightly. It is a question to the owner, and nothing is deleted before the answer.
+pub fn Pieces.left_out(p: Pieces, came: [[u8; 16]]) -> Vec<[u8; 16]> fails { Error } {
+    if p.gone.any({ g => came.any({ c => c == g }) }) { fail .Returned }
+    [h.name for h in p.held if !came.any({ c => c == h.name })]
+}
 
 /// What is signed. The key that it is checked with is in it, so a signature says who made it, and not only that somebody did.
 priv fn signed(account: [u8; 16], by: [u8; 32], body: [u8]) -> std.bytes.Bytes {
@@ -119,8 +155,8 @@ pub linear struct NewKey {
     pub by: Device
     /// Those that stay.
     pub devices: Vec<Device>
-    /// The pieces that went for good with this change. What this device knew under these names is gone here too. See [[left_out]].
-    pub gone: Vec<[u8; 16]>
+    /// The pieces that went for good with this change. Nobody outside gets them but through [[NewKey.losses]] and [[NewKey.take]].
+    priv gone: Vec<[u8; 16]>
     /// What that changes in the list that this device keeps.
     pub difference: Difference
     /// The sum of this change, to follow the next one with.
@@ -129,27 +165,45 @@ pub linear struct NewKey {
     priv list: u64
 }
 
-/// What the owner is told each time, also when no device has come or gone: the code that was kept is of no use any more.
-pub fn NewKey.notice(n: NewKey) -> str {
-    "${n.by.name} made a new account key and a new account code. The old code cannot be used any more. Keep the new one in its place"
+/// What the owner is told each time, also when no device has come or gone: the code that was kept is of no use any more. What would be lost is in it
+/// too, as numbers. Whoever shows it says which pieces those are, because the names here are random.
+pub fn NewKey.notice(n: NewKey, pieces: Pieces) -> str {
+    let l: Losses = n.losses(pieces)
+    let lost: str = if l.is_empty() { "" } else { ". It takes things away for good that were not removed here. In use here: ${l.in_use.len()}. Never seen here: ${l.unheard.len()}" }
+    "${n.by.name} made a new account key and a new account code. The old code cannot be used any more. Keep the new one in its place$lost"
+}
+
+/// What the owner has to say yes to before the key is taken, apart from the devices.
+pub fn NewKey.losses(n: NewKey, pieces: Pieces) -> Losses {
+    let l: Losses = Losses.none()
+    for name in n.gone {
+        if pieces.held.any({ h => h.name == name && h.removed }) { continue }
+        if pieces.held.any({ h => h.name == name }) { l.in_use.push(name) } else { l.unheard.push(name) }
+    }
+    l
 }
 
 /// Whether what the owner said yes to is still what would happen.
-priv fn NewKey.check(n: NewKey, seen: Difference, here: Here) fails { Error } {
+priv fn NewKey.check(n: NewKey, seen: Difference, lost: Losses, here: Here, pieces: Pieces) fails { Error } {
     if here.key != n.key.number() - 1 || here.list > n.list { fail .Overtaken }
     compare(here.known, n.devices).check(seen)?
+    if n.losses(pieces) != lost { fail .AskPieces }
 }
 
 /// The key and the code. `seen` is the difference that the owner was shown and said yes to, or `Difference.none()` when nobody was asked. It is looked
-/// at again with what this device has now, as in [[FetchedList.take]]. Read `here` and keep the key, the code and the devices in one step.
-pub fn NewKey.take(move n: NewKey, seen: Difference, here: Here) -> (AccountKey, Code) fails { Error } {
-    let r: Result<(), Error> = try n.check(seen, here)
-    let NewKey { key, code, .. } = move n
+/// at again with what this device has now, as in [[FetchedList.take]]. `lost` is the same for the pieces: what the owner was shown from [[NewKey.losses]] and said yes
+/// to, or `Losses.none()`. Only then do they go from `pieces`, and this device deletes no others. Read `here` and `pieces`, and keep the key, the code, the
+/// devices and the pieces, in one step.
+pub fn NewKey.take(move n: NewKey, seen: Difference, lost: Losses, here: Here, mut pieces: Pieces) -> (AccountKey, Code) fails { Error } {
+    let r: Result<(), Error> = try n.check(seen, lost, here, pieces)
+    let NewKey { key, code, gone, .. } = move n
     if r is .Err(e) {
         key.wipe()
         code.wipe()
         fail e
     }
+    pieces.held = [h.clone() for h in pieces.held if !gone.any({ g => g == h.name })]
+    for name in gone { pieces.gone.push(name) }
     (move key, move code)
 }
 
