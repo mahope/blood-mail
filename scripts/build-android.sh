@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Builds the Android app for arm64 on Linux: the library and Blood's Android host, the Java, and a signed APK of both.
-# Usage: scripts/build-android.sh [--try]
+# Usage: scripts/build-android.sh [--try | --demo]
 #   --try  another name and another identity, so it can be on a phone beside the real one, and its files can be looked at
+#   --demo another name and identity too, with invented mail in it and without the permission to use the network. Nothing of this is in
+#          the other two, and scripts/android-demo-test.sh looks that up in the finished files
 # It is signed with the keystore in ANDROID_KEYSTORE, whose password is read from the file in ANDROID_KEYSTORE_PASSWORD.
-# Without them, and always with --try, it is signed with a key made for this computer, which no phone takes an update from.
+# Without them, and always with --try and --demo, it is signed with a key made for this computer, which no phone takes an update from.
 # Needs an Android SDK (ANDROID_HOME, default ~/android-sdk) with an NDK, build tools and a platform, and a JDK.
-# Writes build/android/mail.apk, or build/android/mail-try.apk.
+# Writes build/android/mail.apk, build/android/mail-try.apk or build/android/mail-demo.apk.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail() { echo "build-android: $*" >&2; exit 1; }
-try=; [ "${1:-}" != --try ] || try=1
+kind=
+case "${1:-}" in "") ;; --try) kind=try ;; --demo) kind=demo ;; *) fail "unknown option: $1" ;; esac
 sdk=${ANDROID_HOME:-$HOME/android-sdk}
 newest() { find "$1" -mindepth 1 -maxdepth 1 -name "$2" 2>/dev/null | sort -V | tail -n 1; }
 ndk=${ANDROID_NDK_HOME:-$(newest "$sdk/ndk" '[0-9]*')}
@@ -20,15 +23,19 @@ for x in "$ndk" "$tools" "$platform"; do [ -d "$x" ] || fail "the SDK in $sdk ha
 command -v javac > /dev/null || fail "no JDK. Set JAVA_HOME"
 PATH="$(scripts/install-blood.sh):$PATH"
 export PATH ANDROID_NDK_HOME="$ndk"
-# Here it would take the place of the NDK's own Clang.
+# Here it would take the place of the NDK's own Clang. The demo also builds a program for this computer, and that needs it.
+host_cc=${BLOOD_CC:-}
 unset BLOOD_CC
 
-name=mail${try:+-try} id=io.github.mahope.bloodmail${try:+.try}
+name=mail${kind:+-$kind} id=io.github.mahope.bloodmail${kind:+.$kind}
 version=$(sed -n 's/^pub const VERSION: str = "\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' program/program.blood)
 [ -n "$version" ] || fail "no version in program/program.blood"
 IFS=. read -r major minor patch <<< "$version"
 code=$((major * 10000 + minor * 100 + patch))
 out=$PWD/build/android work=$PWD/build/android/work
+mkdir -p "$out"
+exec 9> "$out/lock"
+flock -n 9 || fail "another build is at work in this folder"
 # What was there goes first, so a build that fails leaves nothing to be mistaken for this one.
 rm -rf "$work" "$out/$name.apk"
 mkdir -p "$work/java" "$work/dex" "$work/apk/lib/arm64-v8a" "$work/assets/fonts"
@@ -49,18 +56,26 @@ blood --db build/db/android build phone --emit cdylib --target android-arm64 -o 
 
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"
 cp app/fonts/*.ttf app/fonts/OFL.txt "$work/assets/fonts/"
-more=()
-if [ -n "$try" ]; then
-    mkdir -p "$work/try/values"
-    printf '<resources><string name="name">Blood Mail (try)</string></resources>\n' > "$work/try/values/text.xml"
-    "$tools/aapt2" compile --dir "$work/try" -o "$work/try.zip"
-    more=(-R "$work/try.zip" --debug-mode --rename-manifest-package "$id")
+more=() java=(android/java)
+if [ -n "$kind" ]; then
+    mkdir -p "$work/$kind/values"
+    printf '<resources><string name="name">Blood Mail (%s)</string></resources>\n' "$kind" > "$work/$kind/values/text.xml"
+    "$tools/aapt2" compile --dir "$work/$kind" -o "$work/$kind.zip"
+    more=(-R "$work/$kind.zip" --rename-manifest-package "$id")
+    [ "$kind" != try ] || more+=(--debug-mode)
 fi
 sed "s/io\.github\.mahope\.bloodmail\.files/$id.files/" android/AndroidManifest.xml > "$work/AndroidManifest.xml"
+if [ "$kind" = demo ]; then
+    java+=(android/demo/java)
+    # Android itself then refuses it the network, whatever the program tries.
+    sed -i -e "/android\.permission\.INTERNET/d" -e "s|^    </application>|        <provider android:name=\".DemoStore\" android:authorities=\"$id.store\" android:exported=\"false\" />\n&|" "$work/AndroidManifest.xml"
+    env ${host_cc:+BLOOD_CC="$host_cc"} blood --db build/db/android-mail build cli --dev -o "$work/mail" > /dev/null
+    TMPDIR="$work" python3 -I scripts/demo-store.py "$work/mail" "$work/assets/demo.db"
+fi
 "$tools/aapt2" link -o "$work/bare.apk" --manifest "$work/AndroidManifest.xml" --version-code "$code" --version-name "$version" \
-    -I "$platform/android.jar" -A "$work/assets" -0 ttf --java "$work/java" --auto-add-overlay "$work/res.zip" "${more[@]}"
+    -I "$platform/android.jar" -A "$work/assets" -0 ttf -0 db --java "$work/java" --auto-add-overlay "$work/res.zip" "${more[@]}"
 
-find android/java "$ui_android/java" "$work/java" -name '*.java' -print0 |
+find "${java[@]}" "$ui_android/java" "$work/java" -name '*.java' -print0 |
     xargs -0 javac -Xlint:-options -Xlint:-deprecation -nowarn -source 17 -target 17 -encoding UTF-8 -classpath "$platform/android.jar" -d "$work/classes"
 find "$work/classes" -name '*.class' -print0 | xargs -0 "$tools/d8" --release --min-api 28 --lib "$platform/android.jar" --output "$work/dex"
 cp "$work/dex/classes.dex" "$work/apk/"
@@ -71,7 +86,7 @@ z.write("classes.dex", compress_type=zipfile.ZIP_DEFLATED)
 z.write("lib/arm64-v8a/libbloodmail.so", compress_type=zipfile.ZIP_STORED)' "$work/bare.apk")
 "$tools/zipalign" -f -P 16 4 "$work/bare.apk" "$work/ready.apk"
 
-if [ -n "${ANDROID_KEYSTORE:-}" ] && [ -z "$try" ]; then
+if [ -n "${ANDROID_KEYSTORE:-}" ] && [ -z "$kind" ]; then
     [ -r "${ANDROID_KEYSTORE_PASSWORD:-}" ] || fail "ANDROID_KEYSTORE_PASSWORD is the name of the file with the password"
     store=$ANDROID_KEYSTORE password=$ANDROID_KEYSTORE_PASSWORD
 else

@@ -311,7 +311,8 @@ system: dark or light, until `T` chooses the other one, and no movement when ani
 
 **Android.** `scripts/build-android.sh --try` builds an app for phones with 64-bit ARM and Android 9 or newer. It is the same program with pages of its own, and
 keeps the mail on the phone ([decision](docs/adr/0022-android.md)). It has run in an emulator only, an account that signs in with a browser cannot be added in it, and it fetches mail only while it is open.
-So it is not in the releases.
+So it is not in the releases. `--demo` builds one to look around in: with invented mail, a name and an identity of its own, and without Android's
+permission to use the network, so it can fetch and send nothing. `scripts/android-demo-test.sh` looks in the finished files that this is so, and that nothing of the demo is in the others.
 
 In a small window, what is beside an open message gives way: first the places, then the list. `Esc` brings them back.
 
