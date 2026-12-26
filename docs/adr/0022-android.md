@@ -67,6 +67,12 @@ app and the encryption of the phone protect it.
 It syncs while it is open. A message that comes in while it is closed is seen when it is opened. Fetching in the background and notifications need a service that
 Android can start, which is work of its own.
 
+### The demo is another app, not another mode
+
+Whoever wants to look around should not have to give away an account first. A switch in the app could be turned on by mistake, or in the wrong app. So the
+demo has an identity of its own, and its invented mail comes from a class that is only built into it. Its manifest does not ask for the network, and
+then Android refuses it to the whole program, whatever that tries. What is said about sending is what the program always says of an account without a server.
+
 ## What has been tried
 
 On Android 15 in an ARM emulator, against a test server that cannot reach the internet, with invented mail:
