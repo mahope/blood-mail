@@ -67,9 +67,14 @@ Each is tested against the published vectors for it.
 - **The list of devices** has their names and public halves, and the sum of the last change of the key. It is encrypted as a piece is, and has a purpose of its own, `blood-mail/1/devices`, in
   place of a random name, so nothing else can be given for it. The server cannot put in a device. **Whoever has the account key can**, also a thief with one of the devices.
   So each device keeps the list that it has accepted, and compares a new one with it by the keys. **Anything that is not as it was needs a yes from the owner
-  before the list here changes**: a new device, one that is gone, one with another name, and most of all a name that belonged to other keys, in large or small letters. The yes is for just the difference that was shown.
+  before the list here changes**: a new device, one that is gone, one with another name, and most of all a name that belonged to other keys, in large or small letters. The yes is for just the difference that was shown,
+  and it is looked at again when it comes: if this device has got another key, a newer list or other devices since the question, the yes does not count and the owner is asked again. Otherwise an old yes could put back a device that was taken out.
   A device that the owner has not said yes to here gets no new key from here, so one that a thief put in is left out at the next change even if nobody saw the message. A new device shows the whole list.
-- **The sum of the last change in that list is only for a device that just signed in.** All others compare it with their own and never take it over. If they differ, there are two branches.
+- **Two devices that change the list at once.** The second one fetches the list of the first, asks the owner about it, puts its own change on top, and tries again.
+- **After a no** the list here stays as it was, and this device writes no list under the same key. It does not ask again about the same list. It offers a new account key, which leaves out what got the no: only that shuts out
+  whoever wrote the list. After a no to a new account key, the device stays with the old one, and gets nothing new until the owner says yes or signs in again.
+- **The sum of the last change in that list is compared, and never taken over.** A device compares it with its own. One that just signed in works it out from the change that the server keeps for that key, so a false one is found at once, unless the server lies too.
+  Another sum means that there are two branches, **or that a thief with a device wrote a false list**. So the owner looks at the devices first. If they are all known, a device that is signed in writes the list again.
 - **Each piece is bound to its place.** The account, the name of the piece, its number, the number of the key and the version of the format are authenticated
   with it, so the server cannot give one for another, or an old one under a new number. The nonce is random and new each time.
 - **A device remembers the highest number of each piece, and its sum** (SHA-256 of what the server has). A lower number is refused. The same number with another sum means that there are two versions, and the owner is told.
@@ -92,8 +97,8 @@ change with that number: its own means that it goes on with the new key, and non
 If it is one that another device made, its own is thrown away, and it follows the other one as any device does. Then the owner takes the device out again, if it is still there. The server wants a new proof from the password for each change, and takes one for each number.
 
 **Another device takes the new key** only when a device that it knows has signed it, the number is the next one, and the sum of the change before is the one that it has. The first change has zeros there.
-It always says which device did it and that there is a new code to keep, also when no device came or went. A device that was away through several changes reads them one at a time, in order. If the server does not have one of them,
-or there are two branches, it says so, and the owner signs in again with the password and the code. The list that it had before is kept, and the new one is compared with that. If the list is not as this device knew it,
+It always says which device did it and that there is a new code to keep, also when no device came or went. A device that was away through several changes reads them one at a time, in order. If a change is missing on the server,
+there are two branches, or a change was signed by a device that came while this one was away and that it does not know, it says which, and the owner signs in again with the password and the newest code, which a device that did follow can show. The list that it had before is kept, and the new one is compared with that. If the list is not as this device knew it,
 **the owner is asked before the key is taken**, and says yes to just what was shown, also when a known device is only gone: a thief can take out the others too.
 
 A new password alone does not change the account key. When somebody can know the old one, the owner is offered a new key and a new code, which is the same change with nobody taken out.
