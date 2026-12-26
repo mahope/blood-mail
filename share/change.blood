@@ -1,0 +1,145 @@
+namespace share
+
+// When a device is taken out, another one makes a new account key, packs it for each device that stays, and signs all of it.
+//
+//     version 1 | number of the key 8 | how many devices 1 | an entry of 92 for each | the new list of devices | signature 64
+//
+// An entry is a public key that was made for it alone, a nonce, and the new account key with its tag. The list is encrypted with the new
+// key, so the server learns neither names nor keys of devices, and one that was taken out does not either. No entry says whose it
+// is: a device tries them all.
+
+priv const CHANGE_HEAD: u64 = 1 + 8 + 1
+priv const ENTRY: u64 = KEY + NONCE + KEY + TAG
+priv const SIGNATURE: u64 = 64
+/// A list of 64 devices with the longest names fits in this.
+priv const MOST_LIST: u64 = NONCE + 16_384 + TAG
+priv const LEAST_LIST: u64 = NONCE + SMALLEST + TAG
+
+/// The new key, for each of the devices that stay. `mine` are the keys of this device, which has to be one of them.
+pub fn write_change(next: AccountKey, account: str, mine: DeviceKeys, stay: [Device]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    if !has(stay, mine.device("")) { fail .SignerGone }
+    pack_change(next, account, mine, stay, stay)?
+}
+
+/// `to` are those that get the key, and `list` is what is said about who stays. Only a test gives two that differ.
+priv fn pack_change(next: AccountKey, account: str, mine: DeviceKeys, to: [Device], list: [Device]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let said: Vec<u8> = write_devices(list)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(VERSION)
+    out.push_u64_be(next.number)
+    out.push_byte(to.len.to_u8())
+    for d in to { pack_entry(next, account, d.open, mut out)? }
+    let filled: std.crypto.Secret<Vec<u8>> = fill(said)?
+    defer filled.wipe()
+    seal(next.bytes.expose_bytes(), list_place(account, next.number)?, filled.expose_bytes(), mut out)?
+    let signature: [u8; 64] = std.crypto.ed25519_sign_slice(mine.sign.expose_bytes(), signed(account, mine.device("").sign, out)?)
+    out.push_bytes(signature)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What is signed. The key that it is checked with is in it, so a signature says who made it, and not only that somebody did.
+priv fn signed(account: str, by: [u8; 32], body: [u8]) -> std.bytes.Bytes fails { Error } {
+    let b: std.bytes.Bytes = bound("blood-mail/1/new-key-signature", account)?
+    b.push_bytes(by)
+    b.push_bytes(body)
+    b
+}
+
+priv fn list_place(account: str, number: u64) -> std.bytes.Bytes fails { Error } {
+    let b: std.bytes.Bytes = bound("blood-mail/1/new-key-devices", account)?
+    b.push_u64_be(number)
+    b
+}
+
+priv fn entry_place(account: str, number: u64, once: [u8; 32], to: [u8; 32]) -> std.bytes.Bytes fails { Error } {
+    let b: std.bytes.Bytes = bound("blood-mail/1/new-key", account)?
+    b.push_u64_be(number)
+    b.push_bytes(once)
+    b.push_bytes(to)
+    b
+}
+
+priv fn pack_entry(next: AccountKey, account: str, to: [u8; 32], mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    let once: std.crypto.Secret<Vec<u8>> = random_secret(KEY)?
+    defer once.wipe()
+    let public: [u8; 32] = public_of(once.expose_bytes())
+    let place: std.bytes.Bytes = entry_place(account, next.number, public, to)?
+    let shared: std.crypto.Secret<Vec<u8>> = met(once.expose_bytes(), to)?
+    defer shared.wipe()
+    let key: std.crypto.Secret<Vec<u8>> = derived([], shared.expose_bytes(), place)?
+    defer key.wipe()
+    out.push_bytes(public)
+    seal(key.expose_bytes(), place, next.bytes.expose_bytes(), mut out)?
+}
+
+/// The new account key, if this entry is for the device with these keys.
+priv fn open_entry(entry: [u8], account: str, number: u64, mine: DeviceKeys) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let public: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut public, entry[0..KEY])
+    let place: std.bytes.Bytes = entry_place(account, number, public, public_of(mine.open.expose_bytes()))?
+    let shared: std.crypto.Secret<Vec<u8>> = met(mine.open.expose_bytes(), public)?
+    defer shared.wipe()
+    let key: std.crypto.Secret<Vec<u8>> = derived([], shared.expose_bytes(), place)?
+    defer key.wipe()
+    open(key.expose_bytes(), place, entry[KEY..])?
+}
+
+/// A new account key that this device has accepted.
+pub linear struct NewKey {
+    priv key: AccountKey
+    /// Those that stay. Somebody who was not known before can be among them, and the owner has to be told.
+    pub devices: Vec<Device>
+    /// The device that did it, as this one knew it before.
+    pub by: Device
+}
+
+/// The key itself, when the rest has been looked at.
+pub fn NewKey.take(move n: NewKey) -> AccountKey {
+    let NewKey { key, .. } = move n
+    key
+}
+
+/// Reads what [[write_change]] made on another device. `now` is the account key that this one has, and `known` the devices that it knew
+/// before. Nothing in it is believed until one of them is found to have signed it.
+pub fn read_change(change: [u8], account: str, now: AccountKey, mine: DeviceKeys, known: [Device]) -> NewKey fails { Error } {
+    check_version(change)?
+    if change.len > CHANGE_HEAD + MAX_DEVICES * ENTRY + MOST_LIST + SIGNATURE { fail .TooLong }
+    if change.len < CHANGE_HEAD { fail .Damaged }
+    let count: u64 = change[CHANGE_HEAD - 1].to_u64()
+    let list_at: u64 = CHANGE_HEAD + count * ENTRY
+    if change.len < list_at + LEAST_LIST + SIGNATURE { fail .Damaged }
+    let body: [u8] = change[0..change.len - SIGNATURE]
+    let signature: [u8] = change[change.len - SIGNATURE..]
+    let signer: Option<Device> = .None
+    for d in known {
+        if signer is .None && std.crypto.ed25519_verify_bytes(d.sign, signed(account, d.sign, body)?, signature) is .Valid { signer = .Some(d.clone()) }
+    }
+    let .Some(by) = move signer else { fail .UnknownSigner }
+    let number: u64 = std.bytes.load_u64_be(change, 1)
+    if number > MOST_NUMBER { fail .Damaged }
+    if number <= now.number { fail .Old }
+    let key: AccountKey = AccountKey { number, bytes: own_entry(change[CHANGE_HEAD..list_at], account, number, mine)? }
+    errdefer key.wipe()
+    let devices: Vec<Device> = said_devices(key, account, body[list_at..])?
+    if devices.len() != count { fail .Devices }
+    if !has(devices, by) { fail .SignerGone }
+    if !has(devices, mine.device("")) { fail .NotForUs }
+    NewKey { key: move key, devices: move devices, by: move by }
+}
+
+priv fn said_devices(key: AccountKey, account: str, sealed: [u8]) -> Vec<Device> fails { Error } {
+    let filled: std.crypto.Secret<Vec<u8>> = open(key.bytes.expose_bytes(), list_place(account, key.number)?, sealed)?
+    defer filled.wipe()
+    read_devices(unfill(filled.expose_bytes())?)?
+}
+
+priv fn own_entry(entries: [u8], account: str, number: u64, mine: DeviceKeys) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    for i in 0..entries.len / ENTRY {
+        let r: Result<std.crypto.Secret<Vec<u8>>, Error> = try open_entry(entries[i * ENTRY..(i + 1) * ENTRY], account, number, mine)
+        match move r {
+            .Ok(key) => return move key,
+            .Err(_) => {}
+        }
+    }
+    fail .NotForUs
+}
