@@ -131,7 +131,7 @@ try {
       Remove-Item "$f\data" -Recurse -Force; Copy-Item "$f\first" "$f\data" -Recurse; Choose $f "0.1.4" $o.f ""
       $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\killed.txt"
       Start-Sleep -Milliseconds (20 + 45 * $n); Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
-      $copy = Test-Path "$db.before"; $kept = Test-Path "$db.kept"; $noted = (State $f) -match "copy "; $same = $sum -eq (Get-FileHash $db).Hash
+      $copy = Test-Path "$db.before"; $kept = Test-Path "$db.kept"; $noted = (State $f) -match "copy "; $same = $sum -eq (Get-FileHash $db).Hash -and -not ((Test-Path "$db-wal") -and (Get-Item "$db-wal").Length -gt 0)
       $whole = ($copy -and (Get-FileHash "$db.before").Hash -eq $sum) -or ($kept -and (Get-FileHash "$db.kept").Hash -eq $sum)
       $seen["copy=$copy kept=$kept noted=$noted same=$same"]++
       if (-not $same -and -not $whole) { $changed++; Log "   $n`: the store was changed without a whole copy: $(State $f)" }
@@ -154,19 +154,23 @@ try {
       # Nothing can be written with this name, so 0.1.4 cannot end its trial after it has changed the store.
       New-Item -ItemType Directory "$db.kept.from" | Out-Null; [IO.File]::WriteAllText("$db.kept.from\x", "x")
       $hold = $null; $met = $false
+      [IO.File]::WriteAllBytes("$w\first.db", [IO.File]::ReadAllBytes($db))
+      for ($n = 0; $n -lt 120 -and -not $met; $n++) {
+        Get-ChildItem "$f\data" -Filter "mail.db*" -File | Remove-Item -Force; Copy-Item "$w\first.db" $db; Choose $f "0.1.4" $o.f ""
+        $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\lost.txt"
+        # It is killed a moment after it has noted that there is a copy, so while it changes the store.
+        $end = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $end -and -not $x.HasExited) { try { if ([IO.File]::ReadAllText("$f\versions\state") -match "copy ") { break } } catch { } }
+        Start-Sleep -Milliseconds ($n % 40); Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
+        $s = State $f; $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }; $other = (Get-FileHash $db).Hash -ne $sum
+        $met = $s -match "trial 1" -and $s -match "copy " -and ($long -gt 0 -or ($how -eq 'unreadable' -and $other))
+      }
+      Log "   killed $n times until it was on trial with a store that is being changed, with $long bytes in the log: $(State $f)"
       if ($how -eq 'log') {
-        # As a scanner does it: others can read and write the file, but not remove it.
-        $hold = [IO.File]::Open("$db-wal", "OpenOrCreate", "ReadWrite", "ReadWrite")
-        Choose $f "0.1.4" $o.f ""; $met = $true
+        # As after a second start that was killed too. The installed program puts the copy back now, and another program looks at the log: others can read and write it, but not remove it.
+        $t = [IO.File]::ReadAllText("$f\versions\state"); [IO.File]::WriteAllText("$f\versions\state", $t.Replace("trial 1 ", "trial 2 "), $utf)
+        if ($met) { $hold = [IO.File]::Open("$db-wal", "Open", "ReadWrite", "ReadWrite") }
       } else {
-        [IO.File]::WriteAllBytes("$w\first.db", [IO.File]::ReadAllBytes($db))
-        for ($n = 0; $n -lt 60 -and -not $met; $n++) {
-          Get-ChildItem "$f\data" -Filter "mail.db*" -File | Remove-Item -Force; Copy-Item "$w\first.db" $db; Choose $f "0.1.4" $o.f ""
-          $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\lost.txt"
-          Start-Sleep -Milliseconds (100 + 25 * $n); Stop-Process -Id $x.Id -Force -ErrorAction SilentlyContinue; Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
-          $s = State $f; $met = $s -match "trial" -and $s -match "copy " -and (Get-FileHash $db).Hash -ne $sum
-        }
-        Log "   killed $n times until it was on trial with a changed store: $(State $f)"
         $junk = New-Object byte[] 16384; for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 90 }
         $s = [IO.File]::Open($db, "Open", "Write", "None"); $s.Write($junk, 0, $junk.Length); $s.Close(); Remove-Item "$db-wal" -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory "$db.damaged" | Out-Null; [IO.File]::WriteAllText("$db.damaged\x", "x")
@@ -195,7 +199,7 @@ try {
       $r = Mail $f @("list"); Versions $f; Put $f "v014" "0.1.4"; $sum = (Get-FileHash $db).Hash; Choose $f "0.1.4" 17 ""
       $at = Get-Date; $r = Run "$f\mail.exe" @("--store", $db, "list") 1500; $s = [int]((Get-Date) - $at).TotalSeconds; $gb = [Math]::Round((Get-Item "$db.kept" -ErrorAction SilentlyContinue).Length / 1e9, 2)
       Log "SEEN $gb GB took $s s from the start until the mail was listed, so 7.3 GB would take $([int]($s * 7.3 / [Math]::Max($gb, 0.01))) s here. The limit is 900 s"
-      Check 'a large store becomes 0.1.4 in one trial' ((Version $f) -match '0\.1\.4' -and (Get-FileHash "$db.kept").Hash -eq $sum -and $r.said -match 'large') "$($r.code) $($r.said) $(State $f)"
+      Check 'a large store becomes 0.1.4 in one trial' ($s -lt 900 -and (Version $f) -match '0\.1\.4' -and (Get-FileHash "$db.kept").Hash -eq $sum -and $r.said -match 'large') "$($r.code) $($r.said) $(State $f)"
     }
     Log 'ALL PARTS DONE'
   }
