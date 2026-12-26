@@ -309,7 +309,10 @@ button, over TLS with a full check. When it does not work, the form says why and
 The password is drawn as dots, is not said by a screen reader and cannot be copied. The form works in a window of 360 by 640 points without a
 keyboard. Signing in with a browser is still [on the command line](#accounts-and-the-daemon).
 
-It has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
+**An account only reads until you say otherwise**: nothing is changed on its server, and nothing is sent. "Let an account send, or only read" opens it,
+and closes it again. With IMAP it first needs a server for sending, and signs in there once before anything is changed.
+
+The window has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
 system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
 
 **Android.** `scripts/build-android.sh --try` builds an app for phones with 64-bit ARM and Android 9 or newer. It is the same program with pages of its own, and
@@ -412,6 +415,21 @@ has a port on `127.0.0.1` instead, where both ends must prove that they can read
 is said ([why](docs/adr/0003-app-and-daemon.md)). `mail daemon --loopback` does that on Linux too.
 
 **On a Linux server** the daemon can run as a service, and an agent can have a user of its own: [docs/server.md](docs/server.md).
+
+**Which servers an address has** can be asked before there is an account:
+
+```sh
+build/mail account servers me@example.org                  # with `--json` for a program
+```
+
+It says the name and port of the servers for reading and sending, and the address to give to `account add`. It also says who runs the
+mail when that is known, where to make a password for apps when no other is taken, and whether only signing in with a browser works.
+No password is asked for, and nothing is kept or changed. Only the domain leaves this computer, never what is before the "@". It goes
+to `cloudflare-dns.com`, and perhaps to the domain itself and a server that it points to ([what is asked](docs/adr/0024-finding-servers.md)). Nobody is asked about an
+address whose servers the program knows, such as one at gmail.com.
+
+When the domain does not say where its mail is, the usual names are given as **a guess**, and called that. In JSON `found` is `false` then, and the
+names are in `guess` and not in `servers`. When only the server for reading is known, the one for sending is the guess, and the only one in `guess`. When there is no answer, or it is not a domain on the internet, it says why, and the exit code is not 0.
 
 **An account on an IMAP server** has one address for reading, and another for sending:
 

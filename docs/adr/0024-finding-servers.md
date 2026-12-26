@@ -38,6 +38,8 @@ the others. An account that is handed in meanwhile does not wait for the rest of
 An answer about a name can be false, also when the way to it is encrypted. So:
 
 - The form shows the name of the server before the password can be sent. Who presses the button before that is told to look, and to press again.
+- A domain with letters such as "ø" is looked up, and its servers are named, as it is written on the internet, with `xn--`. The form
+  shows the letters, apart from those that can be taken for others.
 - Only encrypted servers are used, and their certificate has to be for that name. The password is sent after that.
 - A name in an answer has to look like the name of a computer. A number address is not used, and neither is a file with settings that leads to
   this computer or the network beside it.
@@ -48,4 +50,6 @@ An answer about a name can be false, also when the way to it is encrypted. So:
   has no field for one, so that nobody goes on trying the right password. The same goes for who writes the server of Microsoft by hand.
 - **Google, Apple, Fastmail, Yahoo and AOL** take only a password that is made for apps. The form says so and has a button to
   the page where one is made.
-- A domain with letters such as "ø" is not looked up. The server can be written.
+- With letters such as "ø" in it, only the domain of the own address works. A recipient, and a server that is written by hand, have to be
+  written with `xn--`, and nothing before the "@" can have such letters. The account is kept with the address as servers know it, and that is
+  also the name it signs in with, until the owner writes another.

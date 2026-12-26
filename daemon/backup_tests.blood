@@ -1,0 +1,96 @@
+namespace daemon
+
+priv fn large(n: u64) -> Vec<u8> { std.bytes.of_str("From: bo@example.test\r\nMessage-ID: <large-$n@example.test>\r\nSubject: large $n\r\n\r\n${"x".repeat(600_000)}\r\n") }
+
+priv fn import_large(mut c: Client, n: u64) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if c.run(.Import { account: "home", address: "home@example.test", files: [large(n)], seen: false })? is .Imported { added, .. } { added.to_i64() } else { 0 }
+}
+
+/// How many messages there are when the file is copied now, and the sum of the copy.
+priv fn copied(w: World, name: str) -> (i64, Vec<u8>) needs { std.sys.Fs } fails { actions.Refusal } {
+    let to: str = "${w.dir}/$name"
+    let sum: Option<store.Sum> = try {
+        std.sys.Fs.write(to, [])?
+        store.copy_bytes("${w.dir}/mail.db", to)?
+    }
+    let .Some(s) = sum else { fail .Failed { why: "not copied" } }
+    let n: Result<store.Inside, store.Error> = try store.look_inside(to)
+    match n { .Ok(i) => (i.messages, s.sha256.clone()), .Err(e) => fail .Failed { why: e.text() } }
+}
+
+/// The daemon goes on for everybody else, and nobody else makes a copy at the same time.
+priv fn held_while_it_writes(mut other: Client, mut c: Client, w: World) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { actions.Refusal } {
+    let number: i64 = if other.run(.BeginBackup)? is .Held { number: n } { n } else { 0 }
+    let before: (i64, Vec<u8>) = copied(w, "a.db")?
+    for n in 0..10 { let _ = import_large(mut c, n)? }
+    let after: (i64, Vec<u8>) = copied(w, "b.db")?
+    let second: Result<actions.Output, actions.Refusal> = try c.run(.BeginBackup)
+    let fine: bool = before.0 == 1 && before == after && second is .Err(.Invalid(_))
+    let _ = other.run(.EndBackup { number })?
+    let again: i64 = if other.run(.BeginBackup)? is .Held { number: n } { n } else { 0 }
+    fine && again != number && copied(w, "c.db")?.0 == 11
+}
+
+test "the file can be copied while the daemon writes, and only as long as the one who asked is there" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, w, _, lines =>
+                try {
+                    let _ = local(mut c, "home", "one")?
+                    let .Some(other) = greet(take(lines)?)? else { fail actions.Refusal.Failed { why: "nobody answers" } }
+                    let r: Result<bool, actions.Refusal> = try held_while_it_writes(mut other, mut c, w)
+                    other.close()
+                    let well: bool = r?
+                    // The connection is gone in the middle of a copy. The hold goes with it, so there can be another.
+                    let next: Result<actions.Output, actions.Refusal> = try c.run(.BeginBackup)
+                    // It sees that between two answers.
+                    for _ in 0..2_000 { if next is .Err(_) { next = try c.run(.BeginBackup) } }
+                    well && next is .Ok(.Held(_))
+                }
+        })?
+    } }
+}
+
+test "no agent can hold the file, whatever it may do with every account" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
+                try {
+                    let (home, work): (i64, i64) = (local(mut c, "home", "one")?, local(mut c, "work", "two")?)
+                    hire(mut c, "helper", secret_number(1), [home, work], .Manage)?
+                    let number: i64 = if c.run(.BeginBackup)? is .Held { number: n } { n } else { 0 }
+                    let agent: Client = as_agent(lines, secret_number(1))?
+                    let begin: Result<actions.Output, actions.Refusal> = try agent.run(.BeginBackup)
+                    // Nor can it spoil the copy that the owner makes.
+                    let end: Result<actions.Output, actions.Refusal> = try agent.run(.EndBackup { number })
+                    agent.close()
+                    let _ = c.run(.EndBackup { number })?
+                    begin is .Err(.NotAllowed { needed, .. }) && needed is .Owner && end is .Err(.NotAllowed { needed: n2, .. }) && n2 is .Owner
+                }
+        })?
+    } }
+}
+
+test "a daemon does not end to become another version while the mail is copied" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let d: Daemon = Daemon.open(World { dir: dir.clone(), url: "" }.config())?
+        let Daemon { hall: h, listener } = move d
+        // The owner asked for the new version just now, so only the copy is in the way.
+        h.wished = true
+        let quiet: Vec<Option<bool>> = []
+        for copier in [Option<u64>.None, .Some(7), .None] {
+            h.copier = copier
+            quiet.push(try h.is_quiet())
+        }
+        let Hall { store: open, poll, peers, .. } = move h
+        for x in move peers { x.close() }
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Poll.close(mut poll) ?? ()
+        open.close()
+        assert quiet == [.Some(true), .Some(false), .Some(true)]
+    }
+}
