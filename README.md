@@ -535,6 +535,23 @@ Windows and a Mac they do not: a crash report there can have a password in it.
 **Building.** What you use, and what is released, is built with `--release`. A build with `--dev` is only for working on the
 code.
 
+## The same accounts on several devices
+
+This is new, and has only been used in tests. A server that you run yourself (the package `hub`) keeps your accounts, signatures and names the same on
+your devices. All of it is encrypted before it leaves a device, and the server has no key. **No mail and no password for mail travels.** A daemon has to run.
+
+```sh
+build/mail devices create https://sync.example.com me@example.com --device Desk     # asks for a password and the invitation, and shows a code
+build/mail devices sign-in https://sync.example.com me@example.com --device Laptop  # on the next one: the password and the code
+build/mail devices                       # how it goes, and what it asks you
+build/mail devices answer 1 yes
+build/mail devices new-key --without Laptop
+```
+
+Write the code down. Nobody can give you another one, and it is needed with the password on each new device. A new device shows you which devices are there
+before it takes anything, and the others ask you about the new one. An account that comes from another device is read-only and has no password there, until
+you give it one with `mail account password` and open it with `mail account read-only ACCOUNT off`. An agent sees only how it goes and how many questions wait.
+
 ## New versions
 
 This is about the programs from the [releases](https://github.com/mahope/blood-mail/releases). What you build yourself never asks the internet for a

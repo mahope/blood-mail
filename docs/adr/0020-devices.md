@@ -1,7 +1,7 @@
 # 20. One account for all your devices, and a server that has what makes them alike but cannot read it
 
 Date: 2026-12-25, changed 2026-12-26. Status: accepted, apart from what is last here. The first two steps of the order below are written, as the packages
-`share` and `hub`, and nothing uses them yet. The server has not been run outside tests. The daemon's part is planned in [ADR 25](0025-devices-client.md), which goes before this text where they differ. The window's is not built.
+`share` and `hub`. The server has not been run outside tests. The daemon and the command line use them as [ADR 25](0025-devices-client.md) says, which goes before this text where they differ. The window's part is not built.
 
 ## Context
 
