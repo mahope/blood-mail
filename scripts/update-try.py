@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -37,6 +38,11 @@ def check(ok, what, more=""):
     if not ok:
         raise SystemExit(f"FAIL: {what}\n{more}")
     print(f"ok    {what}", flush=True)
+
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -142,12 +148,23 @@ def main():
         check("still 0.1.0" in said, "a daemon tries a version that does not work, and comes back as it was", said)
         check("bad 0.1.2" in state() and not [n for n in os.listdir(home) if n.endswith(".before")], "that version is not tried again, and the store has its copy back", state())
         has("first")
+        twice = lambda: sorted(n for n in os.listdir(home) if n.startswith("mail.db.original"))
+        check(len(twice()) >= 1 and "new" not in "".join(twice()), "a second copy stays that nothing puts back", str(twice()))
+        for name in twice():
+            with sqlite3.connect(os.path.join(home, name)) as db:
+                check(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)] and db.execute("SELECT count(*) FROM messages").fetchone() == (1,), "it is whole, and has the mail")
+            db.close()
+            check(WINDOWS or os.stat(os.path.join(home, name)).st_mode & 0o777 == 0o600, "only the owner can read it")
+        failed = {n: digest(os.path.join(home, n)) for n in twice()}
+        # The times of files are compared in whole seconds.
+        time.sleep(1.1)
         add("second")
         publish(folder, "0.1.3")
         begin = time.time()
         said = run("update")
         check(said.endswith("Updated to 0.1.3\n"), f"the daemon comes back as a version that changed the store, in {time.time() - begin:.1f} s", said)
         check(daemon.poll() is None, "it is the same process, for whoever started it")
+        check({n: digest(os.path.join(home, n)) for n in twice()} == failed, "its own second copy is gone, and the one from the trial that failed is as it was", str(twice()))
         add("third")
         has("first", "second", "third")
         said = run("update", "back", well=False)

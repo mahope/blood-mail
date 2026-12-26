@@ -573,6 +573,7 @@ minutes and nothing is being sent. Then one line says it. Only you can do or see
 - **When the store changes, a copy is made first**, and kept beside it for seven days as `mail.db.kept`. You can go back to it, but what you wrote since is
   lost, and mail that waited to be sent is a draft again. Changes that a server had not got are not done. The copy also has what you have deleted since. When another
   version has come after that, or you came from a version before 0.1.3, the copy cannot be used.
+- **It needs room for two copies of your mail** while the store is changed. The second one goes when the new version works, and when it does not, it stays as a file with `original` in its name.
 - **Nothing is put in place** where another program or an administrator looks after the files. Then you are only told.
 
 What it does not do: whoever has the key and can change the release page can put bad code on your computer. On Linux releases have the command line and

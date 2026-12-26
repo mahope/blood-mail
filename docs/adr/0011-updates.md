@@ -135,7 +135,8 @@ A release says which format of the store it uses. When that is the same, going b
 always possible: by itself during the trial, and with `mail update back` later.
 
 When the format changes, the store is copied first. That happens in the new version, with the store locked, just before the change,
-so there is nothing that the copy does not have. The old version looks first if there is room for it, and waits and says so if there is not. Then:
+so there is nothing that the copy does not have. The old version looks first if there is room for it, and waits and says so if there is not. The new one looks again
+before it copies, because the old one can be from before two copies were made. Then:
 
 - **During the trial** going back is possible. The new version has written and sent nothing since it changed the store, and no other version
   can use a store that is changed. So nothing is lost and nothing can be sent twice. What is lost is the lines in the audit log about what was looked at.
@@ -143,7 +144,7 @@ so there is nothing that the copy does not have. The old version looks first if 
   store is looked at before anything is put back. If it is not newer than what the version before uses, the store stays and the copy is removed.
   If it is newer, that is written down first, because it cannot be seen any more when the work is half done.
 - **When nothing can read the store**, it gets its copy back, and the one that cannot be read stays beside it as `mail.db.damaged`. It can hold more
-  than the copy does, so a person has to decide about it.
+  than the copy does, so a person has to decide about it. If it cannot be moved there, nothing is put over it, and no empty store is made in its place.
 - **After the trial** nothing goes back by itself. The copy gets another name before the first change is written, so it cannot be put back
   by mistake. What was written since would be gone, and what was sent since would be waiting to be sent once more. A fault that is found later is corrected
   with a newer version, or by the owner as below.
@@ -182,6 +183,19 @@ copy, and `mail update back copy` says so.
 
 One way to a copy that is too new is left: the program that was installed is older than the copy, today 0.1.0, 0.1.1 or 0.1.2, and the files of the version that is used are damaged in the moment when the next one is on trial. The installed program
 then forgets which version was used, and this one cannot see that. It takes the copy, and says that the store is too new. Nothing more is lost, and a newer version that is installed by hand can use it.
+
+**A second copy is made at the same time**, as `mail.db.original-` and the start of its SHA-256. The installed program puts the first copy back, and nobody updates that program: it does it in the way
+of the day it was installed. The ones until 0.1.3 do not look whether the log of the changed store could be removed, and on Windows it cannot while another program holds it. The copy would then get a log that is
+not its own, and be spoiled. No program that was installed knows the second name, so none of them moves, changes or removes that file, however often it starts. It is not a hard link: that is the same file, and
+the version before would write in it. Two stores that are different have different names, so a second copy is never written over by another one.
+
+- When the new version has worked, the second copy goes, and only `mail.db.kept` is left.
+- When it has not worked, it stays, and the first version from 0.1.4 on that has the store removes it when it is seven days old. Older versions leave it until the owner removes it.
+- It needs as much room again: twice the store, a fifth more and 67 MB. When there is less, nothing is changed. A version until 0.1.3 asks only for one copy before it starts the trial. The trial then fails
+  before anything is changed, and after two of those the new version is called bad and the version before is used.
+
+To use it by hand: close the window and stop the daemon, move `mail.db` and `mail.db-wal` to another folder, copy the file with `original` in its name to `mail.db`, and start the version from before.
+A `mail.db-wal` that is left beside it would be read as a part of it.
 
 **A version that could not try** does not open the store itself, because that would change it without a copy. It goes through the daemon that has the
 store, or says that the same command is to be given once more.
