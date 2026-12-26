@@ -103,7 +103,12 @@ pub fn Place.state(p: Place) -> State needs { own.Guard, std.sys.Fs } { p.read_s
 
 /// Nothing when it is there and the system could not read it now. What is noted in it may not be lost by that.
 priv fn Place.read_state(p: Place) -> Option<State> needs { own.Guard, std.sys.Fs } {
-    if !(std.sys.Fs.exists(p.versions()) ?? return .None) || !p.is_used() { return .Some(State {}) }
+    if !(std.sys.Fs.exists(p.versions()) ?? return .None) { return .Some(State {}) }
+    match own.whose_folder(p.versions()) {
+        .Ours => {}
+        .Unknown => return .None,
+        _ => return .Some(State {}),
+    }
     let path: str = "${p.versions()}/state"
     let raw: Option<Vec<u8>> = small(path, MAX_STATE)
     let .Some(b) = move raw else { return if std.sys.Fs.exists(path) ?? true { .None } else { .Some(State {}) } }
@@ -126,7 +131,7 @@ priv fn replace(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
 fn Place.change(p: Place, work: |mut State| -> bool) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let lock: std.os.Fd = p.lock()?
     let read: Option<State> = p.read_state()
-    let r: Result<(), Trouble> = if read is .Some(s) { if work(mut s) { try p.save(s) } else { .Ok(()) } } else { .Err(trouble("cannot read ${p.versions()}/state")) }
+    let r: Result<(), Trouble> = if read is .Some(s) { if work(mut s) { try p.save(s) } else { .Ok(()) } } else { .Err(trouble("cannot read ${p.versions()}/state now, so nothing was changed. Try again in a moment. If it stays like this, look for a fault on the disk")) }
     std.sys.Fs.close(move lock) ?? ()
     r?
 }
@@ -464,7 +469,7 @@ fn originals_of(store: str) -> Vec<str> needs { std.sys.Fs } {
 
 priv fn is_original(ending: str) -> bool {
     if ending.starts_with(REPLACED) {
-        let end: u64 = if ending.ends_with(LOG) { ending.len() - LOG.len() } else { ending.len() }
+        let end: u64 = if ending.ends_with(LOG) && ending.len() > REPLACED.len() + LOG.len() { ending.len() - LOG.len() } else { ending.len() }
         let number: str = ending[REPLACED.len()..end].clone()
         let n: Option<u64> = try std.num.parse_u64(number)
         return n is .Some(k) && k >= 1 && k <= MOST_REPLACED && "$k" == number
@@ -692,7 +697,15 @@ fn Place.put_back(p: Place, look: |str| -> Found) -> bool needs { own.Guard, std
         s.restore = left.clone()
         let noted: Option<()> = try p.save(s)
         if noted is .None { return false }
-        s.restore = [r.clone() for r in left if r.format != 0 || !give_back(r.path, look, { from, to => rename_soon(from, to) })]
+        let waits: Vec<Restore> = []
+        for r in left {
+            let done: Option<str> = if r.format == 0 { give_back(r.path, look, { from, to => rename_soon(from, to) }) } else { .None }
+            match done {
+                .Some(moved) => s.note_moved(moved),
+                .None => waits.push(r.clone()),
+            }
+        }
+        s.restore = waits
         ok = s.restore.len() == 0
         true
     })
@@ -711,41 +724,51 @@ priv fn looked(store: str, look: |str| -> Found) -> Found needs { std.sys.Clock 
 }
 
 /// Puts the copy in the place of its store. It can have been done already, and only not been noted. Then there is no copy. `move_to` gives a file
-/// another name, and says whether it did.
-fn give_back(store: str, look: |str| -> Found, move_to: |str, str| -> bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if !(std.sys.Fs.exists(copy_of(store)) ?? true) { return true }
-    if (std.sys.Fs.exists(store) ?? true) && looked(store, look) is .Unknown { return false }
+/// another name, and says whether it did. Nothing when it could not be done, and otherwise where the store that was there is now, if there was one.
+fn give_back(store: str, look: |str| -> Found, move_to: |str, str| -> bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(copy_of(store)) ?? true) { return .Some("") }
+    if (std.sys.Fs.exists(store) ?? true) && looked(store, look) is .Unknown { return .None }
     let held: Option<std.os.Fd> = try lock_file("$store.lock", PATIENT)
-    let .Some(lock) = move held else { return false }
-    let r: bool = make_way(store, move_to) && move_to(copy_of(store), store)
+    let .Some(lock) = move held else { return .None }
+    let moved: Option<str> = make_way(store, move_to)
+    let r: bool = moved is .Some(_) && move_to(copy_of(store), store)
     let up: Option<str> = parent(store)
     let kept: Option<()> = try settle(up ?? ".")
     std.sys.Fs.close(move lock) ?? ()
-    r && kept is .Some(_)
+    if r && kept is .Some(_) { moved } else { .None }
+}
+
+/// Whether a name for a store that makes way is used. So it is by the note of when it was seen, or a new file would seem to have been seen then.
+priv fn is_taken(name: str) -> bool needs { std.sys.Fs } {
+    for x in [name.clone(), "$name$LOG", seen_of(name), seen_of("$name$LOG")] { if std.sys.Fs.exists(x) ?? true { return true } }
+    false
 }
 
 /// Moves a store and its log to names that nothing has. All of it can be done again until the copy is in place. The store goes first: without
-/// its log it can look whole, and nobody may go on with it then.
-priv fn make_way(store: str, move_to: |str, str| -> bool) -> bool needs { std.sys.Fs } {
+/// its log it can look whole, and nobody may go on with it then. Gives the new name, which is empty when no store was there.
+priv fn make_way(store: str, move_to: |str, str| -> bool) -> Option<str> needs { std.sys.Fs } {
     let n: u64 = 1
-    while (std.sys.Fs.exists(replaced_of(store, n)) ?? true) || (std.sys.Fs.exists("${replaced_of(store, n)}$LOG") ?? true) {
+    while is_taken(replaced_of(store, n)) {
         n += 1
-        if n > MOST_REPLACED { return false }
+        if n > MOST_REPLACED { return .None }
     }
+    let moved: str = ""
     let up: Option<str> = parent(store)
     let folder: str = up ?? "."
     if std.sys.Fs.exists(store) ?? true {
-        if !move_to(store, replaced_of(store, n)) { return false }
+        if !move_to(store, replaced_of(store, n)) { return .None }
+        moved = replaced_of(store, n)
         let safe: Option<()> = try settle(folder)
-        if safe is .None { return false }
-    } else if n > 1 && !(std.sys.Fs.exists("${replaced_of(store, n - 1)}$LOG") ?? true) {
+        if safe is .None { return .None }
+    } else if n > 1 && !(std.sys.Fs.exists("${replaced_of(store, n - 1)}$LOG") ?? true) && !(std.sys.Fs.exists(seen_of(replaced_of(store, n - 1))) ?? true) {
         // It was cut off between the two, and this is the log of the last one that was moved.
         n -= 1
+        moved = replaced_of(store, n)
     }
     // It would be read as a part of the copy.
-    if (std.sys.Fs.exists("$store$LOG") ?? true) && !move_to("$store$LOG", "${replaced_of(store, n)}$LOG") { return false }
+    if (std.sys.Fs.exists("$store$LOG") ?? true) && !move_to("$store$LOG", "${replaced_of(store, n)}$LOG") { return .None }
     // This one holds nothing: it is made again from the log.
     std.sys.Fs.remove("$store-shm") ?? ()
     let safe: Option<()> = try settle(folder)
-    safe is .Some(_)
+    if safe is .Some(_) { .Some(moved) } else { .None }
 }
