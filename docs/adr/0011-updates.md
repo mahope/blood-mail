@@ -196,12 +196,13 @@ the version before would write in it. Two stores that are different have differe
 - It needs as much room again: twice the store, a fifth more and 67 MB. When there is less, nothing is changed. A version until 0.1.3 asks only for one copy before it starts the trial. The new one
   then goes back before it copies anything or opens a window, and leaves a text with how much is missing, which the version before shows. It is not tried again, so the disk is not kept busy. The next version is, and it can be installed by hand when there
   is room. Windows says how much is free for a folder and not for a file, and until 0.1.3 we asked for the file, so those versions never saw that a disk was too full.
-- A version that is installed by hand is not on trial. It makes only the copy with `original` in its name, and does not change the store without it.
+- A version that is installed by hand is not on trial. It makes only the copy with `original` in its name, and does not change the store without it. When the store cannot be
+  changed after that, the window waits twenty times as long as it took before it tries again, so the disk is not kept busy with copies.
 - The installed program ends a trial after 15 minutes. When the first copy has been read again, that is written beside it with its SHA-256, and the next start uses it and only makes the second one. That one is
   read from the store itself, and has to be the same, so when the version before has fetched mail meanwhile the first copy is made again. A copy that is only half there has another name, and is removed first.
 
-To use it by hand, with the version from before, which is used by itself after a trial that failed: close the window and stop the daemon, and turn off the network. Move `mail.db` and `mail.db-wal` to another
-folder, because a log that is left there would be read as a part of the copy. Then copy the file with `original` in its name, the newest when there are more, to `mail.db`, and do not open that file itself. **What waited to be sent when the
+It is only needed when the mail is gone or cannot be opened after a trial that failed. As long as the version from before shows the mail, that store is the newest. To use the copy by hand with that version: close the window and stop the daemon, and turn off the network. Move `mail.db` and `mail.db-wal` to another
+folder, because a log that is left there would be read as a part of the copy. Then copy the file with `original` in its name, the newest when there are more, to `mail.db`. The right one ends in 16 numbers and letters, and not in `.seen` or `.new`. Copy it, and do not open that file itself. **What waited to be sent when the
 copy was made waits in it again.** If you have used your mail since, look at what waits and remove what has been sent, before you turn on the network. `mail update back copy` does that by itself, and this does not.
 
 **A version that could not try** does not open the store itself, because that would change it without a copy. It goes through the daemon that has the
