@@ -11,8 +11,8 @@ cp "$here"/*.ps1 "$here/go.cmd" "$here/Autounattend.xml" files/
 truncate -s 900M fire.img; mkfs.fat -F 32 -n FIRE fire.img >/dev/null
 sudo mount -o loop,uid="$(id -u)" fire.img usb; cp -r files/* usb/; sudo umount usb
 # A small disk, for the store that has no room for a copy of itself.
-truncate -s 64M small.img; mkfs.ntfs -F -Q -L SMALL small.img >/dev/null
-qemu-img create -q -f qcow2 hd.qcow2 40G
+truncate -s 256M small.img; mkfs.ntfs -F -Q -L SMALL small.img >/dev/null
+qemu-img create -q -f qcow2 hd.qcow2 60G
 cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
 mon() { printf "%s\n" "$1" | nc -U -N -w 2 mon.sock >/dev/null 2>&1 || true; }
 picture() { mon "screendump $PWD/s.ppm"; sleep 1; [ -s s.ppm ] && convert s.ppm "out/$1.png" || true; }
@@ -27,6 +27,7 @@ turn() {
         -drive if=none,id=hd,file=hd.qcow2,format=qcow2 -device nvme,serial=guest,drive=hd,bootindex=1 \
         -drive if=none,id=s,file=small.img,format=raw -device ide-hd,drive=s,bus=ide.1 \
         -drive if=none,id=t,file=fire.img,format=raw -device usb-storage,drive=t,removable=on \
+        -drive if=none,id=b,file=big.img,format=raw -device nvme,serial=big,drive=b \
         -display none -monitor unix:mon.sock,server,nowait "$@" > "out/qemu-$name.log" 2>&1 &
     local pid=$! start=$SECONDS
     # The disk is empty the first time, and then the installation asks for a key.
@@ -44,6 +45,6 @@ results() { sudo mount -o loop,ro fire.img usb; cp usb/*.txt out/ 2>/dev/null ||
 turn install 60 -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -device ide-cd,drive=cd,bus=ide.0,bootindex=2
 cat out/setup.txt
 turn update 40; cat out/result-update.txt
-for part in 1 2 3 4; do turn "old-$part" 25; done
+for part in 1 2 3 4 5; do turn "old-$part" 25; done
 cat out/result-old.txt
 grep -q "ALL PARTS DONE" out/result-old.txt && grep -q "^[0-9:]* DONE, 0 failed" out/result-update.txt && ! grep -h "RESULT FAILED" out/result-*.txt

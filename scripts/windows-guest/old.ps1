@@ -31,6 +31,7 @@ function State($dir) { if (Test-Path "$dir\versions\state") { ([IO.File]::ReadAl
 function Choose($dir, $now, $format, $before) { [IO.File]::WriteAllText("$dir\versions\state", "mail versions 1`nnow $now`nbefore $format $before`ntrial 0 mail`nend`n", $utf) }
 function Install($dir, $v) { New-Item -ItemType Directory $dir, "$dir\data" | Out-Null; Copy-Item "$src\$v\*" $dir -Recurse }
 function Versions($dir) { [void](Mail $dir @('update', '--check')); if (-not (Test-Path "$dir\versions")) { New-Item -ItemType Directory "$dir\versions" | Out-Null; Log '   the folder for versions was made by this script' } }
+function Files($dir) { (Get-ChildItem "$dir\data" -Force | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ' ' }
 function Put($dir, $from, $version) { Copy-Item "$src\$from" "$dir\versions\$version" -Recurse }
 function Version($dir) { (Mail $dir @('version')).said }
 # The files of a version by their sums, to see that nothing was changed.
@@ -119,6 +120,8 @@ try {
     Blocked "heldnew" "another program holds the unfinished copy" { param($f) $script:hold = [IO.File]::Open("$f\data\mail.db.before.new", "Create", "ReadWrite", "None"); $script:hold.WriteByte(1); $script:hold.Flush() } { param($f) $script:hold.Close() }
     Blocked "readonly" "nobody may write over an older copy" { param($f) $o = "$f\data\mail.db.before"; [IO.File]::WriteAllText($o, "older"); [void](& icacls $o /inheritance:r /grant "test:(R)"); [void](& icacls "$f\data" /deny "test:(DC)") } { param($f) [void](& icacls "$f\data" /remove:d "test"); [void](& icacls "$f\data\mail.db.before" /grant "test:(F)") }
 
+    Blocked "second" "a folder has the name of the unfinished second copy" { param($f) New-Item -ItemType Directory "$f\data\mail.db.original.new" | Out-Null; [IO.File]::WriteAllText("$f\data\mail.db.original.new\x", "x") } { param($f) Remove-Item "$f\data\mail.db.original.new" -Recurse }
+
     foreach ($o in @($old[3], $old[2])) {
     Log "=== The update from $($o.v) is killed at any moment"
     $f = "$w\killed$($o.v)"; Install $f $o.v; $big = Letter "killed"; [IO.File]::AppendAllText($big, (("word" + "x" * 60 + "`r`n") * 200000), $utf)
@@ -139,6 +142,60 @@ try {
     Check "UPDATE never changes the store before there is a whole copy, killed 40 times" ($changed -eq 0)
     Check "the mail is there after each of them" ($lost -eq 0)
     Check "the copy that is kept is always the store from before the first try" ($other -eq 0)
+    }
+  }
+  if ($part -eq 5) {
+    foreach ($o in $old) { foreach ($how in 'log', 'unreadable') {
+      Log "=== LAUNCHER $($o.v): the trial of 0.1.4 fails after it changed the store, and $(if ($how -eq 'log') { 'another program has the log' } else { 'nothing can read the store, and it cannot be moved' })"
+      $f = "$w\lost$($o.v)$how"; $name = "only$($o.v)$how"; $db = "$f\data\mail.db"
+      Install $f $o.v; [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", (Letter $name))); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
+      if (Test-Path "$db-wal") { Log "RESULT UNDECIDED there is a log before the update: $((Get-Item "$db-wal").Length)" }
+      $sum = (Get-FileHash $db).Hash
+      # Nothing can be written with this name, so 0.1.4 cannot end its trial after it has changed the store.
+      New-Item -ItemType Directory "$db.kept.from" | Out-Null; [IO.File]::WriteAllText("$db.kept.from\x", "x")
+      $hold = $null; $met = $false
+      if ($how -eq 'log') {
+        # As a scanner does it: others can read and write the file, but not remove it.
+        $hold = [IO.File]::Open("$db-wal", "OpenOrCreate", "ReadWrite", "ReadWrite")
+        Choose $f "0.1.4" $o.f ""; $met = $true
+      } else {
+        [IO.File]::WriteAllBytes("$w\first.db", [IO.File]::ReadAllBytes($db))
+        for ($n = 0; $n -lt 60 -and -not $met; $n++) {
+          Get-ChildItem "$f\data" -Filter "mail.db*" -File | Remove-Item -Force; Copy-Item "$w\first.db" $db; Choose $f "0.1.4" $o.f ""
+          $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\lost.txt"
+          Start-Sleep -Milliseconds (100 + 25 * $n); Stop-Process -Id $x.Id -Force -ErrorAction SilentlyContinue; Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
+          $s = State $f; $met = $s -match "trial" -and $s -match "copy " -and (Get-FileHash $db).Hash -ne $sum
+        }
+        Log "   killed $n times until it was on trial with a changed store: $(State $f)"
+        $junk = New-Object byte[] 16384; for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 90 }
+        $s = [IO.File]::Open($db, "Open", "Write", "None"); $s.Write($junk, 0, $junk.Length); $s.Close(); Remove-Item "$db-wal" -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory "$db.damaged" | Out-Null; [IO.File]::WriteAllText("$db.damaged\x", "x")
+      }
+      if (-not $met) { Check "the trial was made to fail for $($o.v), $how" $false (State $f) }
+      $all = $true
+      for ($n = 1; $n -le 5; $n++) {
+        $r = Mail $f @("list"); $got = @(Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Get-FileHash $_.FullName).Hash -eq $sum }).Count
+        Log "   start $n`: whole second copies=$got, the store is the original=$(try { (Get-FileHash $db -ErrorAction Stop).Hash -eq $sum } catch { 'cannot be read' }), log=$(if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 'none' }), mail=$($r.said -match $name), $(State $f)"
+        if ($got -lt 1) { $all = $false }
+      }
+      Check "a whole copy of the first store is there after each of five starts of $($o.v), $how" $all (Files $f)
+      Check "0.1.4 did fail with $($o.v), $how" ((State $f) -match 'bad 0\.1\.4') (State $f)
+      if ($hold) { $hold.Close() }
+      # By hand, as the notes say it.
+      Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force
+      New-Item -ItemType Directory "$f\away" | Out-Null
+      foreach ($e in '', '-wal') { if (Test-Path "$db$e") { Move-Item "$db$e" "$f\away" } }
+      Copy-Item (Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Get-FileHash $_.FullName).Hash -eq $sum } | Select-Object -First 1).FullName $db
+      $r = Mail $f @("list"); $v = Version $f; Check "the second copy is put back by hand, and $($o.v) has the mail" ($v -match $o.n -and $r.said -match $name) "$v $($r.said) $(State $f)"
+    } }
+    Log '=== How long a large store takes'
+    $big = (Get-Volume -FileSystemLabel BIG -ErrorAction SilentlyContinue).DriveLetter
+    if (-not $big) { Log 'RESULT UNDECIDED there is no large store' } else {
+      $f = "$w\big"; Install $f 'v013'; Copy-Item "$($big):\mail.db" "$f\data\mail.db"; $db = "$f\data\mail.db"
+      $r = Mail $f @("list"); Versions $f; Put $f "v014" "0.1.4"; $sum = (Get-FileHash $db).Hash; Choose $f "0.1.4" 17 ""
+      $at = Get-Date; $r = Run "$f\mail.exe" @("--store", $db, "list") 1500; $s = [int]((Get-Date) - $at).TotalSeconds; $gb = [Math]::Round((Get-Item "$db.kept" -ErrorAction SilentlyContinue).Length / 1e9, 2)
+      Log "SEEN $gb GB took $s s from the start until the mail was listed, so 7.3 GB would take $([int]($s * 7.3 / [Math]::Max($gb, 0.01))) s here. The limit is 900 s"
+      Check 'a large store becomes 0.1.4 in one trial' ((Version $f) -match '0\.1\.4' -and (Get-FileHash "$db.kept").Hash -eq $sum -and $r.said -match 'large') "$($r.code) $($r.said) $(State $f)"
     }
     Log 'ALL PARTS DONE'
   }
