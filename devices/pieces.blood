@@ -8,6 +8,17 @@ struct Outgoing { piece: store.DevicePiece, content: str }
 
 priv fn read(text: str) -> Fields { Fields.read(text) ?? Fields.none() }
 
+/// The server has room for 2000 pieces, and gives up to 200 at once. With more than this it has no end.
+priv const MOST_NAMES: u64 = 5000
+priv const MOST_PAGES: u64 = 100
+
+/// The next question about pieces begins where the store says that they are read to.
+fn Desk.from_start(mut d: Desk) {
+    d.after = 0
+    d.came = []
+    d.pages = 0
+}
+
 /// Takes in a page of pieces. After a new key all of them are read again, and that they were is kept only at the end.
 fn Desk.pieces_came(mut d: Desk, mut s: store.Store, w: store.Devices, v: std.json.Value, after: i64, now: i64) -> Option<()> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
     let (.Some(key), .Some(.List { items }), .Some(.Bool { value })) = (number_in(v, "key"), value_in(v, "pieces"), value_in(v, "more")) else { return .None }
@@ -18,60 +29,91 @@ fn Desk.pieces_came(mut d: Desk, mut s: store.Store, w: store.Devices, v: std.js
     }
     let .Some(k) = d.keys(mut s, w, now)? else { return .Some(()) }
     let last: i64 = after
-    let why: Result<str, store.Error> = try {
-        let trouble: str = ""
+    let why: Result<Option<share.Error>, store.Error> = try {
+        let trouble: Option<share.Error> = .None
         for i in 0..items.len() {
-            if trouble != "" { break }
-            match d.piece_came(mut s, k, items[i].clone(), now)? {
-                .Ok(seq) => { last = std.num.max(last, seq) }
-                .Err(e) => { trouble = e.text() }
+            if trouble is .Some(_) { break }
+            match d.piece_came(mut s, k, items[i].clone(), last, now)? {
+                .Ok(seq) => { last = seq }
+                .Err(e) => { trouble = .Some(e) }
             }
         }
         trouble
     }
     k.wipe()
-    let trouble: str = why?
-    if trouble != "" {
-        // It is read again from the same place.
-        d.problem(mut s, trouble)?
-        d.later(now, EVERY)
+    d.pages += 1
+    let trouble: Option<share.Error> = why?
+    if trouble is .None && more && (d.pages >= MOST_PAGES || d.came.len() >= MOST_NAMES) { trouble = .Some(.TooLong) }
+    if trouble is .Some(e) {
+        d.from_start()
+        if e is .Overtaken {
+            // A piece that was changed while it was read comes twice. More than now and then, it is the server that does not end.
+            d.again(now)
+            if d.turns > 5 { d.problem(mut s, ODD)? }
+        } else {
+            d.problem(mut s, e.text())?
+            d.later(now, EVERY)
+        }
         return .Some(())
     }
     // It would be the same page for ever.
     if more && last <= after { return .None }
     if !more && d.seen is .Some(x) { last = std.num.max(last, x.seq) }
     let w: store.Devices = s.devices()? ?? return .Some(())
-    if !w.compare { s.set_devices(store.Devices { seq: last, ..w.clone() })? } else if more { d.after = last } else { d.all_came(mut s, last, now)? }
+    if w.compare {
+        if more { d.after = last } else { d.all_came(mut s, last, now)? }
+    } else {
+        s.set_devices(store.Devices { seq: last, ..w.clone() })?
+        if !more { d.from_start() }
+    }
     .Some(())
 }
 
-/// Takes in one piece. Gives its place in the order of the server.
-priv fn Desk.piece_came(mut d: Desk, mut s: store.Store, k: Keys, v: std.json.Value, now: i64) -> Result<i64, share.Error> needs { std.sys.Fs } fails { store.Error } {
+/// Takes in one piece. Gives its place in the order of the server, which is after `last`. A piece that cannot be read is no trouble: one of the devices can
+/// be stolen, and must not be able to stop the others with it. Trouble is only what the server itself does wrong.
+priv fn Desk.piece_came(mut d: Desk, mut s: store.Store, k: Keys, v: std.json.Value, last: i64, now: i64) -> Result<i64, share.Error> needs { std.sys.Fs } fails { store.Error } {
     let name: str = text_in(v, "name") ?? ""
-    let (.Some(id), .Some(number), .Some(seq), .Some(sealed)) = (id_of(name), number_in(v, "number"), number_in(v, "seq"), bytes_in(v, "sealed")) else { return .Err(.Damaged) }
+    let (.Some(id), .Some(number), .Some(place), .Some(sealed)) = (id_of(name), number_in(v, "number"), number_in(v, "seq"), bytes_in(v, "sealed")) else { return .Err(.Damaged) }
+    let seq: i64 = place.to_i64()
+    if d.came.view_of().any({ c => c == id }) { return .Err(.Overtaken) }
+    if seq <= last || number == 0 { return .Err(.Damaged) }
     let old: store.DevicePiece = s.device_piece(name)? ?? store.DevicePiece { name: name.clone() }
     let sum: str = std.enc.hex_str(share.sum_of(sealed))
     let opened: Result<std.crypto.Secret<Vec<u8>>, share.Error> = try k.key.open(share.Place { account: k.account, name: id, number }, old.number.to_u64(), sealed)
     let text: Option<str> = .None
+    let why: str = "it is not text"
     match move opened {
         .Ok(x) => {
             text = try std.bytes.to_str(x.expose_bytes())
             x.wipe()
         }
-        .Err(e) => return .Err(e),
+        // The server has less than before.
+        .Err(.Old) => return .Err(.Old),
+        .Err(e) => { why = e.text() }
     }
     d.came.push(id)
-    if number.to_i64() == old.number { return if sum == old.sum { .Ok(seq.to_i64()) } else { .Err(.OtherBranch) } }
-    let new: store.DevicePiece = store.DevicePiece { number: number.to_i64(), sum, base: text ?? "", ..old.clone() }
+    if number.to_i64() == old.number {
+        if sum == old.sum { return .Ok(seq) }
+        text = .None
+        why = share.Error.OtherBranch.text()
+    }
+    let went: bool = s.device_gone()?.contains(name)
+    let .Some(content) = text else {
+        // What was known before stays, and that is what the next new key puts in its place.
+        s.set_device_piece(store.DevicePiece { number: number.to_i64(), sum, removed: old.removed || went, trouble: "something from another device cannot be used, and is left out: $why", ..old.clone() })?
+        d.moved = true
+        return .Ok(seq)
+    }
+    let new: store.DevicePiece = store.DevicePiece { number: number.to_i64(), sum, base: content, trouble: "", ..old.clone() }
     // One that went for good is not used. The next new key names it again.
-    if s.device_gone()?.contains(name) {
+    if went {
         s.set_device_piece(store.DevicePiece { removed: true, ..new.clone() })?
-        return .Ok(seq.to_i64())
+        return .Ok(seq)
     }
     d.moved = true
     let f: Option<Fields> = Fields.read(new.base)
     if f is .Some(x) && x.get("removed") != "" { d.was_removed(mut s, new, now)? } else if !old.removed && f is .Some(x) { d.place(mut s, new, x, now)? } else { s.set_device_piece(new)? }
-    .Ok(seq.to_i64())
+    .Ok(seq)
 }
 
 /// Another device removed it. An account with its mail does not go without a yes. What was removed does not come back, whatever is sent.
@@ -222,8 +264,7 @@ fn Desk.all_came(mut d: Desk, mut s: store.Store, seq: i64, now: i64) needs { st
         }
     }
     if s.devices()? is .Some(w) { s.set_devices(store.Devices { seq, compare: false, ..w.clone() })? }
-    d.after = 0
-    d.came = []
+    d.from_start()
     d.moved = true
 }
 

@@ -35,9 +35,10 @@ pub struct Desk {
     /// Which errand and which keys the question was asked with. An answer to another one is thrown away.
     priv for_errand: i64 = 0
     priv for_file: i64 = 0
-    /// All pieces are being read, up to here, and these came.
+    /// The pieces are being read: up to here when it is all of them, and these came, in so many pages.
     priv after: i64 = 0
     priv came: Vec<[u8; 16]> = []
+    priv pages: u64 = 0
     priv errands: i64 = 0
     priv failures: u64 = 0
     /// How often another device came first since the last time that all was well.
@@ -295,10 +296,13 @@ priv fn Desk.step(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, no
         return d.rest(now)
     }
     let waits: bool = is_asking(mut s)?
+    let turn: bool = w.errand == "new-key"
     if v.key > w.key {
         if waits || w.refused_key == w.key + 1 { return d.rest(now) }
         return d.say(w, k, .Change, "change", "{\"number\":${w.key + 1}}")
     }
+    // Whoever is to go gets nothing more from now on, and can write nothing. Nothing that it wrote is read before that, so nothing can be in the way.
+    if turn && w.without != "" && !w.shut { return d.with_password(mut s, w, k, .Refuse { user: w.user.clone(), marks: marks_in(w.without) })? }
     if waits { return d.rest(now) }
     let refused: bool = w.refused_list != 0 && w.refused_list == v.list
     if v.list > w.list && !refused { return d.say(w, k, .List, "list", "{}") }
@@ -316,7 +320,6 @@ priv fn Desk.step(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, no
             }
         }
     }
-    let turn: bool = w.errand == "new-key"
     // After a no to the list nothing is exchanged. For a new key that shuts out who got the no, all pieces have to be here.
     if refused && !turn { return d.rest(now) }
     if v.seq > w.seq {
@@ -329,7 +332,7 @@ priv fn Desk.step(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, no
         let name: [u8; 16] = id_of(o.piece.name) ?? [0; 16]
         match try k.key.seal(share.Place { account: k.account, name, number: o.piece.number.to_u64() + 1 }, o.content) {
             .Ok(sealed) => {
-                let after: store.DevicePiece = store.DevicePiece { number: o.piece.number + 1, sum: std.enc.hex_str(share.sum_of(sealed)), base: o.content.clone(), ..o.piece.clone() }
+                let after: store.DevicePiece = store.DevicePiece { number: o.piece.number + 1, sum: std.enc.hex_str(share.sum_of(sealed)), base: o.content.clone(), trouble: "", ..o.piece.clone() }
                 return d.say(w, k, .Put { piece: after }, "put", "{\"name\":\"${o.piece.name}\",\"was\":${o.piece.number},\"key\":${w.key},\"sealed\":\"${coded(sealed)}\"}")
             }
             .Err(e) => {
@@ -351,7 +354,7 @@ priv fn Desk.step(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, no
 /// All that a new key needs. The pieces are what all agreed on, and not what was changed here since.
 priv fn Desk.turn_job(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, v: Seen) -> Option<Job> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
     let known: Vec<share.Device> = list_of(w.known)
-    let marks: Vec<str> = [m.clone() for m in w.without.split(" ") if m != ""]
+    let marks: Vec<str> = marks_in(w.without)
     let t: Turn = Turn { user: w.user.clone(), known: known.clone(), out: [x.clone() for x in known if marks.contains(std.enc.hex_str(x.mark(k.account)))], last: last_of(w), list: v.list, seq: v.seq, pieces: [], held: [], gone: [] }
     if t.out.len() != marks.len() {
         d.end_errand(mut s, w, "a device that was to be taken out is not in the list any more. Look at the list again")?
@@ -365,16 +368,20 @@ priv fn Desk.turn_job(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys
             t.gone.push(name)
             continue
         }
-        if p.base == "" {
-            d.end_errand(mut s, w, "there is something from another device that this version of the program cannot read. Bring the program up to date first")?
-            return .None
-        }
-        t.pieces.push(Put { name, number: p.number.to_u64(), content: p.base.clone() })
+        // One that never could be read here cannot be read by anybody. Only the mark of something that was removed takes its place.
+        t.pieces.push(Put { name, number: p.number.to_u64(), content: if p.base == "" { removed_mark(if p.kind == "" { SIGNING } else { p.kind }).json() } else { p.base.clone() } })
     }
+    d.with_password(mut s, w, k, .Change { turn: t })?
+}
+
+fn marks_in(without: str) -> Vec<str> { [m.clone() for m in without.split(" ") if m != ""] }
+
+/// A part of the errand that needs the keys and the password.
+priv fn Desk.with_password(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, what: What) -> Option<Job> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
     match d.secret(owner_of(PASSWORD, w.url, w.user)) {
         .Ok(password) => {
             d.doing = .Errand
-            .Some(Job { url: w.url.clone(), keys: k.text(), password: password.clone(), what: .Change { turn: t } })
+            .Some(Job { url: w.url.clone(), keys: k.text(), password: password.clone(), what: what.clone() })
         }
         .Err(e) => {
             d.end_errand(mut s, w, e.text())?
@@ -408,6 +415,12 @@ pub fn Desk.heard(mut d: Desk, mut s: store.Store, got: Got, now: i64) needs { o
         .Joined { keys, work, key, sum } => d.joined(mut s, w, keys, work, key, sum, now)?,
         // It is followed like a change by any other device, from what the server keeps.
         .Changed => {
+            d.seen = .None
+            d.due = now
+        }
+        // The new key comes next, with all that these have written so far.
+        .Refused => {
+            s.set_devices(store.Devices { shut: true, ..w.clone() })?
             d.seen = .None
             d.due = now
         }
@@ -461,8 +474,7 @@ priv fn Desk.joined(mut d: Desk, mut s: store.Store, w: store.Devices, keys: str
     d.throw_words()
     d.throw_away(NEW_KEYS)
     if w.file > 0 { d.throw_away("keys ${w.file}") }
-    d.after = 0
-    d.came = []
+    d.from_start()
     d.seen = .None
     d.due = now
     d.moved = true
@@ -505,8 +517,10 @@ priv fn Desk.answer(mut d: Desk, mut s: store.Store, w: store.Devices, doing: Do
     if good is .None { d.odd(mut s, now)? }
 }
 
+const ODD: str = "the server gave an answer that cannot be used"
+
 priv fn Desk.odd(mut d: Desk, mut s: store.Store, now: i64) needs { std.sys.Fs } fails { store.Error } {
-    d.problem(mut s, "the server gave an answer that cannot be used")?
+    d.problem(mut s, ODD)?
     d.later(now, 0)
 }
 

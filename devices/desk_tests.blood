@@ -45,8 +45,10 @@ priv fn Box.work(mut b: Box, mut h: hub.Hub, now: i64) -> Vec<str> needs { own.G
     b.desk.due = 0
     for _ in 0..60 {
         let .Some(j) = b.desk.next(mut b.db, now)? else { return out }
-        if j.what is .Say { word, .. } { out.push(word.clone()) }
-        let got: Option<Got> = j.run({ word, token, body => .Ok(said(mut h, word, token, body, now)) })
+        let got: Option<Got> = j.run({ word, token, body =>
+            out.push(word.clone())
+            .Ok(said(mut h, word, token, body, now))
+        })
         let .Some(g) = got else { return out }
         b.desk.heard(mut b.db, g, now)?
     }
@@ -63,6 +65,12 @@ priv fn Box.up_to(mut b: Box, mut h: hub.Hub, wanted: str) -> Job needs { own.Gu
         if j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(g) { b.desk.heard(mut b.db, g, NOW)? }
     }
     fail .NotFound { what: wanted.clone() }
+}
+
+/// Where in the list this word is the first time, or its end.
+priv fn place_of(words: Vec<str>, word: str) -> u64 {
+    for i in 0..words.len() { if words[i] == word { return i } }
+    words.len()
 }
 
 /// The names of the pieces that are about an account.
@@ -391,6 +399,105 @@ test "a signature that comes for an account that was removed here a moment ago s
     } }
 }
 
+/// What a stolen device can write: it has the keys and a token, and does not follow the rules. Gives the answer of the server.
+priv fn Box.write(mut b: Box, mut h: hub.Hub, name: [u8; 16], was: i64, content: [u8], spoil: bool) -> u64 needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error } {
+    let w: store.Devices = b.db.devices()? ?? fail share.Error.Kept
+    let k: Keys = Keys.read(b.vault.read(file_of(w, w.file))?)?
+    defer k.wipe()
+    let sealed: Vec<u8> = k.key.seal(share.Place { account: k.account, name, number: was.to_u64() + 1 }, content)?
+    if spoil { sealed[sealed.len() - 1] = sealed[sealed.len() - 1] ^ 1 }
+    said(mut h, "put", k.token, std.bytes.of_str("{\"name\":\"${std.enc.hex_str(name)}\",\"was\":$was,\"key\":${w.key},\"sealed\":\"${coded(sealed)}\"}"), NOW).status
+}
+
+/// Another list that nobody can read.
+priv fn Box.spoil_list(mut b: Box, mut h: hub.Hub) -> u64 needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error } {
+    let w: store.Devices = b.db.devices()? ?? fail share.Error.Kept
+    let k: Keys = Keys.read(b.vault.read(file_of(w, w.file))?)?
+    defer k.wipe()
+    let sealed: Vec<u8> = k.key.seal_devices(k.account, w.list.to_u64() + 1, share.DeviceList { devices: list_of(w.known), last: last_of(w) })?
+    sealed[sealed.len() - 1] = sealed[sealed.len() - 1] ^ 1
+    said(mut h, "put-list", k.token, std.bytes.of_str("{\"was\":${w.list},\"key\":${w.key},\"sealed\":\"${coded(sealed)}\"}"), NOW).status
+}
+
+test "a piece that nobody can read is said and left out, and all that comes after it is read" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let id: i64 = mail_account(mut a.db)?
+        a.db.set_name(id, "", "Ida")?
+        let _ = two(mut h, mut a, mut b)?
+        let _ = b.work(mut h, NOW)?
+        let there: i64 = b.db.accounts()?[0].id
+        let signing: Vec<store.DevicePiece> = [p.clone() for p in a.db.device_pieces()? if p.kind == SIGNING]
+        assert signing.len() == 1
+        // One that does not open, in the place of one that was good, and one that is not text.
+        assert b.write(mut h, id_of(signing[0].name) ?? [0; 16], signing[0].number, std.bytes.of_str("{}"), true)? == 200
+        assert b.write(mut h, [7u8; 16], 0, [0xFFu8, 0xFE], false)? == 200
+        b.db.set_sender(there, "more@example.com", true)?
+        assert b.work(mut h, NOW)?.contains("put")
+        let _ = a.work(mut h, NOW)?
+        assert a.db.senders(id)?.contains("more@example.com") && a.db.signing(id)?.name == "Ida"
+        assert a.db.devices()? is .Some(w) && w.problem.contains("cannot be used, and is left out") && w.synced == NOW && b.db.devices()? is .Some(x) && x.seq == w.seq
+        // It is not read again and again.
+        assert a.work(mut h, NOW)? == ["state"]
+        // What the owner writes next takes its place, on what was known before.
+        a.db.set_sign(id, "", false, store.Sign { text: "Best wishes" })?
+        assert a.work(mut h, NOW)?.contains("put")
+        let _ = b.work(mut h, NOW)?
+        assert b.db.signing(there)?.name == "Ida" && b.db.signing(there)?.long.text == "Best wishes"
+        assert [p.trouble == "" for p in a.db.device_pieces()? if p.kind == SIGNING] == [true] && [p.trouble == "" for p in b.db.device_pieces()? if p.kind == SIGNING] == [true]
+    } }
+}
+
+priv fn a_page(name: [u8; 16], seq: i64, sealed: Vec<u8>) -> std.json.Value { json_of(std.bytes.of_str("{\"key\":1,\"pieces\":[{\"name\":\"${std.enc.hex_str(name)}\",\"number\":1,\"seq\":$seq,\"sealed\":\"${coded(sealed)}\"}],\"more\":true}")) }
+
+test "a server that gives the same piece again, or pieces without end, is not listened to for ever" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let _ = two(mut h, mut a, mut b)?
+        let w: store.Devices = a.db.devices()? ?? fail share.Error.Kept
+        let k: Keys = Keys.read(a.vault.read(file_of(w, w.file))?)?
+        defer k.wipe()
+        for all in [false, true] {
+            a.db.set_devices(store.Devices { compare: all, ..w.clone() })?
+            // The same bytes under a new place each time.
+            let name: [u8; 16] = [if all { 5u8 } else { 4u8 }; 16]
+            let sealed: Vec<u8> = k.key.seal(share.Place { account: k.account, name, number: 1 }, std.bytes.of_str("{\"kind\":\"new\"}"))?
+            a.desk = Desk.at(a.vault)
+            assert a.desk.pieces_came(mut a.db, w, a_page(name, w.seq + 1, sealed), w.seq, NOW)? is .Some(_) && a.desk.turns == 0
+            let next: store.Devices = a.db.devices()? ?? fail share.Error.Kept
+            assert a.desk.pieces_came(mut a.db, next, a_page(name, w.seq + 2, sealed), w.seq + 1, NOW)? is .Some(_) && a.desk.turns == 1 && a.desk.seen is .None
+            // Nor does it go backwards.
+            let _ = a.desk.pieces_came(mut a.db, next, a_page(name, w.seq + 3, sealed), w.seq + 3, NOW)?
+            assert a.desk.failures == 1 && a.desk.wait(NOW) is .Some(n) && n > 0
+        }
+        // Another one each time, which would fill the store.
+        a.db.set_devices(w)?
+        a.desk = Desk.at(a.vault)
+        let read: u64 = 0
+        for i in 0..200u64 {
+            let name: [u8; 16] = [9; 16]
+            name[0] = i.to_u8()
+            let sealed: Vec<u8> = k.key.seal(share.Place { account: k.account, name, number: 1 }, std.bytes.of_str("{\"kind\":\"new\"}"))?
+            let at: i64 = w.seq + i.to_i64()
+            let now: store.Devices = a.db.devices()? ?? fail share.Error.Kept
+            let _ = a.desk.pieces_came(mut a.db, now, a_page(name, at + 1, sealed), at, NOW)?
+            read += 1
+            if a.desk.failures > 0 { break }
+        }
+        assert read == 100 && a.db.devices()? is .Some(x) && x.problem != ""
+    } }
+}
+
 test "after a no to the list nothing is exchanged, and a server that has less than before is not believed" {
     provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
         let h: hub.Hub = a_hub()?
@@ -518,9 +625,17 @@ test "with a password: an account, a second device that is asked for the code, a
         let second: str = code_text(a.vault, URL, USER, d.file)?
         assert second != code && code_text(b.vault, URL, USER, z.file)? == second
         let marks: Vec<str> = [std.enc.hex_str(x.mark(id_of(d.account) ?? [0; 16])) for x in list_of(d.known) if x.name == "Phone"]
+        // The phone is stolen. It writes a list and pieces that nobody can read, which must not keep it in the account.
+        let known: store.DevicePiece = a.db.device_piece(a.shared_accounts()?[0])? ?? fail share.Error.Kept
+        assert b.spoil_list(mut h)? == 200 && b.write(mut h, id_of(known.name) ?? [0; 16], known.number, std.bytes.of_str("{}"), true)? == 200 && b.write(mut h, [7u8; 16], 0, [0xFFu8, 0xFE], false)? == 200
         a.vault.save(owner_of(PASSWORD, URL, USER), SECRET)?
         a.db.set_devices(store.Devices { errand: "new-key", without: std.text.join(marks, " "), errands: 3, began: NOW, ..d.clone() })?
-        let _ = a.work(mut h, NOW)?
+        let words: Vec<str> = a.work(mut h, NOW)?
+        // Its token goes before anything that it wrote is looked at.
+        assert place_of(words, "refuse") < place_of(words, "list") && place_of(words, "list") < place_of(words, "pieces") && place_of(words, "pieces") < place_of(words, "change-key") && place_of(words, "change-key") < words.len()
+        // What was known before is what is there now, and what never could be read is gone.
+        assert a.db.accounts()?.len() == 1 && a.db.device_piece(known.name)? is .Some(q) && q.base == known.base && q.trouble == "" && !q.removed && q.number > known.number + 1
+        assert a.db.device_piece(std.enc.hex_str([7u8; 16]))? is .Some(junk) && junk.removed && a.db.devices()? is .Some(clean) && clean.problem == ""
         let .Some(e) = a.db.devices()? else { fail share.Error.Kept }
         assert e.key == 3 && e.file == 3 && e.errand == "" && !e.compare && list_of(e.known).len() == 1 && a.db.device_questions()?.len() == 0
         assert code_text(a.vault, URL, USER, e.file)? != second && (try a.vault.read(file_of(d, 2))) is .Err(.Missing(_)) && (try a.vault.read(owner_of(PASSWORD, URL, USER))) is .Err(.Missing(_))
