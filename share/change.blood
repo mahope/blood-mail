@@ -4,30 +4,35 @@ namespace share
 //
 //     version 1 | number of the key 8 | sum of the change before 32 | how many devices 1 | an entry of 92 for each | the rest | signature 64
 //
-// An entry is a public key that was made for it alone, a nonce, and the new account key with its tag. The rest is the new code and the list of
-// those that stay, encrypted with the new key, so neither the server nor the device that was taken out can read it. No entry says whose it is: a
+// An entry is a public key that was made for it alone, a nonce, and the new account key with its tag. The rest is the new code, the list of
+// those that stay and the names of the pieces that go for good, 16 bytes each, encrypted with the new key, so neither the server nor the device that was taken out can read it. No entry says whose it is: a
 // device tries them all.
 
 priv const CHANGE_HEAD: u64 = 1 + 8 + 32 + 1
 priv const ENTRY: u64 = KEY + NONCE + KEY + TAG
 priv const SIGNATURE: u64 = 64
-/// The code and 64 devices with the longest names fit in this.
+/// The code, 64 devices with the longest names and [[MOST_GONE]] pieces fit in this.
 priv const MOST_REST: u64 = NONCE + 16_384 + TAG
 priv const LEAST_REST: u64 = NONCE + SMALLEST + TAG
+/// So many pieces can go for good with one change.
+pub const MOST_GONE: u64 = 500
+priv const PIECE_NAME: u64 = 16
 
 /// The new key and the new code, for all in `known` but those in `out`. `known` is the list that this device keeps and never one that was just
 /// fetched, because a thief can have put keys of its own in that. `last` is the sum of the change that this device read or made before, or zeros.
-/// Nobody in `out` is right when no device goes and the old key can have leaked.
-pub fn write_change(next: AccountKey, code: Code, account: [u8; 16], last: [u8; 32], mine: DeviceKeys, known: [Device], out: [Device]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+/// Nobody in `out` is right when no device goes and the old key can have leaked. `gone` are the pieces that the server takes away with this change.
+/// Only one that has just the mark of something that was removed may be there, and its name is never used again.
+pub fn write_change(next: AccountKey, code: Code, account: [u8; 16], last: [u8; 32], mine: DeviceKeys, known: [Device], out: [Device], gone: [[u8; 16]]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
     // Somebody to take out who is not there is a mistake, and the owner would believe that it was done.
     if without(out, known).len() > 0 { fail .Devices }
     let stay: Vec<Device> = without(known, out)
     if !has(stay, mine.device("")) { fail .SignerGone }
-    pack_change(next, code, account, last, mine, stay, stay)?
+    pack_change(next, code, account, last, mine, stay, stay, gone)?
 }
 
 /// `to` are those that get the key, and `list` is what is said about who stays. Only a test gives two that differ.
-priv fn pack_change(next: AccountKey, code: Code, account: [u8; 16], last: [u8; 32], mine: DeviceKeys, to: [Device], list: [Device]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+priv fn pack_change(next: AccountKey, code: Code, account: [u8; 16], last: [u8; 32], mine: DeviceKeys, to: [Device], list: [Device], gone: [[u8; 16]]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    check_gone(gone)?
     let devices: Vec<u8> = write_devices(list)?
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_byte(VERSION)
@@ -36,10 +41,11 @@ priv fn pack_change(next: AccountKey, code: Code, account: [u8; 16], last: [u8; 
     out.push_byte(to.len.to_u8())
     for d in to { pack_entry(next, account, d.open, mut out)? }
     // It has room for all of it from the start, so the code is in one place.
-    let said: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CODE + devices.len())
+    let said: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CODE + devices.len() + gone.len * PIECE_NAME)
     defer said.zeroize()
     said.push_bytes(code.expose())
     said.push_bytes(devices)
+    for name in gone { said.push_bytes(name) }
     let filled: std.crypto.Secret<Vec<u8>> = fill(said)?
     defer filled.wipe()
     seal(next.expose(), rest_place(account, next.number()), filled.expose_bytes(), mut out)?
@@ -47,6 +53,15 @@ priv fn pack_change(next: AccountKey, code: Code, account: [u8; 16], last: [u8; 
     out.push_bytes(signature)
     std.bytes.Bytes.into_vec(move out)
 }
+
+priv fn check_gone(gone: [[u8; 16]]) fails { Error } {
+    if gone.len > MOST_GONE { fail .TooLong }
+    for i in 0..gone.len { for j in 0..i { if gone[i] == gone[j] { fail .Damaged } } }
+}
+
+/// The pieces that the server should have given after a change and did not. `had` are those that this device knew, `gone` is from [[NewKey]], and `came`
+/// are those that it got with the new key. The server cannot leave one out and say that it went: the names of those are signed, and it does not see them there.
+pub fn left_out(had: [[u8; 16]], gone: [[u8; 16]], came: [[u8; 16]]) -> Vec<[u8; 16]> { [x for x in had if !gone.any({ g => g == x }) && !came.any({ c => c == x })] }
 
 /// What is signed. The key that it is checked with is in it, so a signature says who made it, and not only that somebody did.
 priv fn signed(account: [u8; 16], by: [u8; 32], body: [u8]) -> std.bytes.Bytes {
@@ -103,6 +118,8 @@ pub linear struct NewKey {
     pub by: Device
     /// Those that stay.
     pub devices: Vec<Device>
+    /// The pieces that went for good with this change. What this device knew under these names is gone here too. See [[left_out]].
+    pub gone: Vec<[u8; 16]>
     /// What that changes in the list that this device keeps.
     pub difference: Difference
     /// The sum of this change, to follow the next one with.
@@ -170,12 +187,20 @@ pub fn read_change(change: [u8], account: [u8; 16], now: AccountKey, last: [u8; 
     let said: std.crypto.Secret<Vec<u8>> = open_rest(key, account, body[rest_at..])?
     defer said.wipe()
     if said.expose_bytes().len < CODE { fail .Damaged }
-    let devices: Vec<Device> = read_devices(said.expose_bytes()[CODE..])?
+    let r: std.bytes.Reader = std.bytes.Reader.new(said.expose_bytes()[CODE..])
+    let devices: Vec<Device> = next_devices(mut r)?
+    let gone: Vec<[u8; 16]> = []
+    while !r.is_empty() {
+        let name: [u8; 16] = [0; 16]
+        let _ = std.slice.copy_bytes(mut name, r.take(PIECE_NAME) ?? fail .Damaged)
+        gone.push(name)
+    }
+    check_gone(gone)?
     if devices.len() != count { fail .Devices }
     if !has(devices, by) { fail .SignerGone }
     if !has(devices, mine.device("")) { fail .NotForUs }
     let code: Code = Code.known(said.expose_bytes()[0..CODE])?
-    NewKey { key: move key, code: move code, by: move by, difference: compare(known, devices), devices: move devices, sum: sum_of(change), list }
+    NewKey { key: move key, code: move code, by: move by, difference: compare(known, devices), devices: move devices, gone: move gone, sum: sum_of(change), list }
 }
 
 priv fn open_rest(key: AccountKey, account: [u8; 16], sealed: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Error } {
