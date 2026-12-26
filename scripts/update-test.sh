@@ -48,7 +48,7 @@ done
 put "$a" 0.1.3 again 11 > /dev/null; is 'one that starts itself again' "$(run "$a")" '0.1.3 has 11'
 is 'no copy is left that could be put back by itself' "$(ls "$a"/*.before 2> /dev/null || true)" ''; is 'and it is kept' "$(cat "$a/mail.db.kept")" 10
 is 'the owner goes back to it' "$("$a/standin" back "$a/mail.db")" 'back to 0.1.1'; is 'and the store is as it was' "$(run "$a")" '0.1.1 has 10'
-is 'only once' "$("$a/standin" back "$a/mail.db" || true)" 'not back: the version before can use the store as it is, so the copy is not needed'
+is 'only once' "$("$a/standin" back "$a/mail.db" || true)" 'not back: there is no copy to go back to'
 put "$a" 0.1.3 again 11 > /dev/null; is 'the same version can be taken again' "$(run "$a")" '0.1.3 has 11'
 cp "$a/versions/0.1.3/standin" "$dir/whole"
 printf x >> "$a/versions/0.1.3/standin"

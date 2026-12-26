@@ -159,7 +159,7 @@ def main():
             check("0.1.3" in run("version"), "and the next start is the new version")
             has("first", "second", "third")
             files = lambda: sorted(n for n in os.listdir(home) if n.startswith("mail.db.") and n.split(".")[2] in ("before", "kept"))
-            check(files() == ["mail.db.kept"] and os.stat(store + ".kept").st_mode & 0o777 == 0o600, "the copy is kept, and only the owner can read it", str(files()))
+            check(files() == ["mail.db.kept", "mail.db.kept.from"] and os.stat(store + ".kept").st_mode & 0o777 == 0o600, "the copy is kept, and only the owner can read it", str(files()))
             said = run("update", "back", "copy")
             check("This is lost" in said and "0.1.3" in run("version"), "what is lost is said first, and nothing is done", said)
             day = json.loads(run("update", "back", "copy", "--json"))["copy"]
@@ -170,7 +170,7 @@ def main():
             check("third" not in run("list") and files() == [], "what came since is gone, and so is the copy", str(files()))
             check("bad 0.1.3" not in state() and "only told about" in run("update", "auto"), "the new version is not called bad, and does not come by itself", state())
             said = run("update")
-            check(said.endswith("Updated to 0.1.3\n") and files() == ["mail.db.kept"], "it can be put in place again", said)
+            check(said.endswith("Updated to 0.1.3\n") and files() == ["mail.db.kept", "mail.db.kept.from"], "it can be put in place again", said)
             has("first", "second")
         print("\neverything held")
     finally:

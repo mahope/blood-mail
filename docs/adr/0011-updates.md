@@ -138,17 +138,25 @@ owner has to have a way back that does not wait for us. `mail update back` still
   no server has yet. There is no copy of the store as it was just before going back. `mail backup` makes one, and the text says so first.
 - **Not lost** is mail on the servers. It comes again.
 - **Nothing in the copy may happen by itself.** What waited to be sent then can have been sent since, so all of it is made drafts again, and the owner is told. A copy of such a
-  message on the server is left alone, because it can be the one that was sent. Agents are paused and their requests are over, because the owner can have stopped them since. An account
-  that was made read-only since can send again, so the owner is asked to look.
-- **The new version is not called bad.** New versions are only told about from then on, so it does not come back by itself, and `mail update` takes it again.
+  message on the server is left alone, because it can be the one that was sent. A draft from then that was sent since is a draft again. Changes that waited for a server, as a message to be
+  moved or a label to be removed, are taken back, because they can have been done since, and a second time can undo what the owner did later. Agents are paused and their requests are over,
+  because the owner can have stopped them since. An account that is read-only or gone today is read-only in the copy. One is the same only when its number and its user are.
+- **Nothing is only here when it goes.** While a message is being sent, or was sent and is not among the sent mail on the server yet, going back is refused. When the server has refused such a copy
+  three times, it holds nobody up.
+- **The new version is not called bad.** New versions are only told about from then on, so it does not come back by itself, and `mail update` takes it again. `mail update auto on` lets them
+  come by themselves again, and the text says so.
+- **Only the two versions that the copy is from use it.** `mail.db.kept.from` says which they are and when the copy was made. When a later version has come, or has come and failed, the version
+  before is another one, which can be too old for the copy. Then going back is refused before anything is done to the copy.
 - **The installed program puts the copy in place**, in the same way as after a trial that failed. It can be an older one, so the file that says which version is used has nothing
   new in it. A kill before that is written down leaves the copy, and one after it is brought to an end by the next start.
 - When the system has closed the key for the passwords, versions before 0.1.4 cannot read them. Then it says to open the key first.
 
 The copy has everything that was in the store then, also mail and accounts that the owner has removed since, and takes as much room. It goes at the first start or the first day after
-the seven days. The format of a store is a number, and only the version before that used it gets it: `mail update back copy` refuses when a later version has come between.
+the seven days, counted from when it was made and not from when it was last looked at. Copies from before 0.1.3 are kept and removed in the same way, but cannot be gone back to: what waits in them
+has another form, and that has not been tried. A backup that the new version made cannot be read by the version before.
 
-A copy that a killed version had not noted yet is removed when the next version is chosen.
+A copy that a killed version had not noted yet is removed when the next version is chosen, or after seven days. It never takes the place of the one that is kept. When the disk is too full to write
+down what a copy is from, the new version has not worked, and the copy is put back as after any other trial that failed.
 
 **A version that could not try** does not open the store itself, because that would change it without a copy. It goes through the daemon that has the
 store, or says that the same command is to be given once more.
