@@ -44,7 +44,7 @@ tests both in a few seconds, without building anything.
 
 | Folder | What it does | May use |
 |---|---|---|
-| `core` | Reads mail; writes text and Markdown; threads; search words. A time in words (`when.blood`), and whose turn it is after a message (`turn.blood`) | nothing outside itself |
+| `core` | Reads mail; writes text and Markdown; threads; search words; domains with other letters (`domain.blood`). A time in words (`when.blood`), and whose turn it is after a message (`turn.blood`) | nothing outside itself |
 | `safe` | Makes the HTML of a hostile mail safe to show, and that of a signature safe to send | nothing outside itself |
 | `compose` | Reads what the owner wrote, and makes the HTML, the text version, the Markdown that is stored and the lines on the screen from it. Writes the bytes of a message to send. Answers, forwards, and reads the lists of recipients | `core` |
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
