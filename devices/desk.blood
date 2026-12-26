@@ -49,12 +49,21 @@ pub struct Desk {
     priv tidied: bool = false
     /// Something is different that somebody can see.
     pub moved: bool = false
+    /// Accounts that are gone, or send through another server now. Whoever is signed in to one has to begin again.
+    pub touched: Vec<i64> = []
 }
 
 pub fn Desk.at(v: vault.Vault) -> Desk { Desk { vault: v.clone() } }
 
 /// Something was changed in the store. It can be something that the devices share.
 pub fn Desk.stir(mut d: Desk, now: i64) { if d.look == 0 { d.look = now + SOON } }
+
+/// The store would not have something. That is said, and it is tried again much later, so that nothing from outside stops the program.
+pub fn Desk.trip(mut d: Desk, mut s: store.Store, why: str, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    d.doing = .Nothing
+    d.problem(mut s, why)?
+    d.later(now, EVERY)
+}
 
 /// How many seconds there are until [[Desk.next]] can have something to do, or nothing while a job is being done.
 pub fn Desk.wait(d: Desk, now: i64) -> Option<i64> {
@@ -87,7 +96,14 @@ pub fn Desk.next(mut d: Desk, mut s: store.Store, now: i64) -> Option<Job> needs
     d.look = 0
     d.for_errand = w.errands
     d.for_file = w.file
-    if w.errand != "" && now - w.began > PATIENCE { d.end_errand(mut s, w, "it could not be done in time${if w.trouble == "" { "" } else { ": ${w.trouble}" }}")? }
+    if w.errand != "" && now - w.began > PATIENCE {
+        if w.errand == "leave" {
+            // The server did not hear it. The token is thrown away here all the same.
+            d.leave(mut s, w)?
+            return .None
+        }
+        d.end_errand(mut s, w, "it could not be done in time${if w.trouble == "" { "" } else { ": ${w.trouble}" }}")?
+    }
     let w: store.Devices = s.devices()? ?? return .None
     if w.errand != "" && w.errand != "new-key" { return d.errand(mut s, w, now)? }
     if w.file == 0 || w.out {
@@ -123,6 +139,13 @@ fn Desk.later(mut d: Desk, now: i64, least: i64) {
     d.failures += 1
     d.due = now + std.num.min(LONGEST, std.num.max(least, (5u64 << std.num.min(d.failures, 10)).to_i64()))
     d.seen = .None
+}
+
+/// Something came in between. It is asked again at once, but not for ever.
+fn Desk.again(mut d: Desk, now: i64) {
+    d.seen = .None
+    d.turns += 1
+    if d.turns > 5 { d.later(now, 0) }
 }
 
 /// All is well for now, or nothing can be done before something else happens.
@@ -195,7 +218,11 @@ priv fn Desk.errand(mut d: Desk, mut s: store.Store, w: store.Devices, now: i64)
             d.leave(mut s, w)?
             return .None
         }
-        let .Some(k) = d.keys(mut s, w, now)? else { return .None }
+        let .Some(k) = d.keys(mut s, w, now)? else {
+            // Without keys there is nothing to say to the server.
+            if s.devices()? is .Some(x) && x.out { d.leave(mut s, x)? }
+            return .None
+        }
         let j: Option<Job> = d.say(w, k, .Leave, "sign-out", "{}")
         k.wipe()
         return j
@@ -384,7 +411,8 @@ pub fn Desk.heard(mut d: Desk, mut s: store.Store, got: Got, now: i64) needs { o
             d.seen = .None
             d.due = now
         }
-        .Right => d.end_errand(mut s, w, "")?,
+        // Whoever asked for this looks at the code now.
+        .Right => d.end_errand(mut s, store.Devices { new_code: false, ..w.clone() }, "")?,
         .Answer { status, body } => d.answer(mut s, w, doing, status, json_of(body), now)?,
     }
 }
@@ -452,12 +480,12 @@ priv fn Desk.answer(mut d: Desk, mut s: store.Store, w: store.Devices, doing: Do
         }
         .List => {
             let (.Some(number), .Some(key), .Some(sealed)) = (number_in(v, "number"), number_in(v, "key"), bytes_in(v, "sealed")) else { return d.odd(mut s, now)? }
-            if key.to_i64() == w.key { d.list_came(mut s, w, number.to_i64(), sealed, .None, now)? } else { d.seen = .None }
+            if key.to_i64() == w.key { d.list_came(mut s, w, number.to_i64(), sealed, .None, now)? } else { d.again(now) }
             .Some(())
         }
         .PutList { known } => {
-            let .Some(number) = number_in(v, "number") else { return d.odd(mut s, now)? }
-            s.set_devices(store.Devices { known: known.clone(), list: number.to_i64(), ..w.clone() })?
+            if number_in(v, "number") != .Some(w.list.to_u64() + 1) { return d.odd(mut s, now)? }
+            s.set_devices(store.Devices { known: known.clone(), list: w.list + 1, ..w.clone() })?
             d.seen = .None
             d.moved = true
             .Some(())
@@ -465,7 +493,8 @@ priv fn Desk.answer(mut d: Desk, mut s: store.Store, w: store.Devices, doing: Do
         .Pieces { after } => d.pieces_came(mut s, w, v, after, now)?,
         .Put { piece } => {
             let (.Some(number), .Some(seq)) = (number_in(v, "number"), number_in(v, "seq")) else { return d.odd(mut s, now)? }
-            if number.to_i64() == piece.number { s.set_device_piece(piece)? }
+            if number.to_i64() != piece.number { return d.odd(mut s, now)? }
+            s.set_device_piece(piece)?
             // When another device wrote in between, that is read first, and this one comes again and is known.
             if seq.to_i64() == w.seq + 1 { s.set_devices(store.Devices { seq: w.seq + 1, ..w.clone() })? }
             if d.seen is .Some(x) { d.seen = .Some(Seen { seq: std.num.max(x.seq, seq.to_i64()), ..x }) }
@@ -495,9 +524,7 @@ priv fn Desk.refused(mut d: Desk, mut s: store.Store, w: store.Devices, doing: D
             // The server does not have the piece at all. It gets another name.
             let nothing: bool = value_in(v, "now") is .Some(.Null)
             if doing is .Put { piece } { if nothing { s.drop_device_piece(piece.name)? } }
-            d.seen = .None
-            d.turns += 1
-            if d.turns > 5 { d.later(now, 0) }
+            d.again(now)
         }
         "missing" if doing is .Change => {
             d.problem(mut s, share.Error.Missing.text())?
