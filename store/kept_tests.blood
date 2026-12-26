@@ -1,0 +1,114 @@
+namespace store
+
+/// A store of the format `n`, as a version that is as old as that left it, with a message in line, one that was sent, an agent, what
+/// that asked for, and changes that a server has not got.
+priv fn left_at(path: str, n: u64) needs { std.sys.Fs } fails { Error } {
+    let list: Vec<str> = steps()
+    while list.len() > n { let _ = try list.pop() }
+    let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), list)?
+    defer s.close()
+    let a: i64 = s.add_account("home", "me@example.com")?
+    script(mut s, """
+        INSERT INTO drafts(id, account, kind, about, recipients, copies, hidden, subject, body, quote, gone, version, changed, actor) VALUES(5, $a, 'new', 0, 'bo@example.test', '', '', 'Plan', 'The text', 0, 1, 2, $NOW, 'owner');
+        INSERT INTO undos(id, at, actor, action, done) VALUES(9, $NOW, 'owner', 'send-later', 0);
+        INSERT INTO posts(id, account, draft, undo, stage, due, message_id, sender, recipients, raw, remote, lost, tries, asks, rests, rounds) VALUES(3, $a, 5, 9, 'waiting', $NOW, 'k', 'me@example.com', 'bo@example.test', x'78', 'there', 1, 0, 0, 0, 0);
+        INSERT INTO posts(id, account, draft, undo, stage, due, message_id, sender, recipients, raw, remote, lost, tries, asks, rests, rounds) VALUES(4, $a, 0, 0, 'filing', $NOW, 'l', 'me@example.com', 'bo@example.test', x'78', '', 0, 0, 0, 0, 0);
+        INSERT INTO agents(id, name, hash, state, why, made, mark) VALUES(1, 'helper', 'x', 'open', '', $NOW, 0);
+        INSERT INTO agents(id, name, hash, state, why, made, mark) VALUES(2, 'other', 'y', 'paused', 'it did too much', $NOW, 0);
+        INSERT INTO requests(id, agent, account, draft, version, seal, at, state) VALUES(1, 1, $a, 5, 2, 'z', $NOW, 'waiting');
+        """)?
+    if n < OLDEST.to_u64() { return }
+    let b: i64 = copied(mut s)?
+    let (one, two): (i64, i64) = (local_id(mut s, b, "m1")?, local_id(mut s, b, "m2")?)
+    let being: i64 = s.change([one], .Seen { on: true }, "owner", "mark", NOW)? ?? 0
+    script(mut s, "UPDATE changes SET state = 'sending' WHERE undo = $being;")?
+    let _ = s.change([one, two], .Flagged { on: true }, "owner", "mark", NOW)?
+    let _ = s.change([two], .Move { folder: folder_called(mut s, b, "Projects")? }, "owner", "move", NOW)?
+    script(mut s, "INSERT INTO label_tasks(folder, account, what, was) VALUES(${folder_called(mut s, b, "Projects")?}, $b, 'remove', 'Projects');")?
+}
+
+/// Those who may send today.
+priv fn all_send() -> Vec<(i64, str)> { [(2, "alice")] }
+
+test "nothing in a copy happens by itself after going back to it, whatever format it has" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        for n in OLDEST.to_u64()..format() {
+            for (mode, expected) in [("", "tell"), ("auto", "tell"), ("tell", "tell"), ("off", "off")] {
+                let path: str = "/$n-$mode.kept"
+                left_at(path, n)?
+                {
+                    let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), [])?
+                    defer s.close()
+                    let u: Updates = s.updates()?
+                    u.mode = mode.clone()
+                    u.wish = "now"
+                    u.ready = "0.1.4"
+                    s.set_updates(u)?
+                }
+                // It can be cut off, and is then done again.
+                assert ready_to_go_back(path, NOW, all_send())? == n && ready_to_go_back(path, NOW, all_send())? == n
+                for end in ["-wal", "-shm", ".lock"] { assert !std.sys.Fs.exists("$path$end")? }
+                assert look_at(path) == .Format { number: n }
+                {
+                    let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), [])?
+                    defer s.close()
+                    assert ints(mut s, "SELECT id FROM posts", [])?.len() == 0
+                    let d: bsqlite.RowSet = rows(mut s, "SELECT gone, body FROM drafts WHERE id = 5", [])?
+                    assert int(d, 0, 0) == 0 && text(d, 0, 1) == "The text" && ints(mut s, "SELECT done FROM undos WHERE id = 9", [])? == [1]
+                    let told: bsqlite.RowSet = rows(mut s, "SELECT why FROM notices WHERE action = 'send-draft'", [])?
+                    assert told.len() == 1 && text(told, 0, 0).contains("can have been sent since")
+                    assert ints(mut s, "SELECT id FROM agents WHERE state <> 'paused'", [])?.len() == 0 && text(rows(mut s, "SELECT why FROM agents WHERE id = 2", [])?, 0, 0) == "it did too much"
+                    assert ints(mut s, "SELECT id FROM requests WHERE state = 'waiting'", [])?.len() == 0
+                    // The messages are as the server had them, and it is told nothing.
+                    let b: i64 = 2
+                    assert s.outbox_count(b)? == 0 && tasks(mut s, b)?.len() == 0 && s.server(b)? is .Some(v) && !v.read_only
+                    assert in_folder(mut s, b, "Inbox")? == ["m1", "m2", "m3"] && in_folder(mut s, b, "Projects")?.len() == 0
+                    assert ints(mut s, "SELECT id FROM messages WHERE seen <> 0 OR flagged <> 0", [])?.len() == 0
+                    assert ints(mut s, "SELECT account FROM notices WHERE action = 'undo-update'", [])? == [b]
+                    assert ints(mut s, "SELECT id FROM undos WHERE done = 0", [])?.len() == 0
+                    let u: Updates = s.updates()?
+                    assert "$mode ${u.mode}" == "$mode $expected" && u.wish == "" && u.ready == ""
+                }
+                // Only a store of today can be checked.
+                let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), steps())?
+                defer s.close()
+                assert s.check()? == []
+            }
+        }
+    }
+}
+
+test "an account that may not send today may not do it in the copy, also when its number has gone to another one" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let cases: Vec<(Vec<(i64, str)>, bool)> = [([], true), ([(1, "alice")], true), ([(2, "bob")], true), ([(1, "bob"), (2, "alice")], false)]
+        for (list, closed) in cases {
+            let path: str = "/${list.len()}-$closed-${std.text.join([b.clone() for (_, b) in list], "")}.kept"
+            left_at(path, OLDEST.to_u64())?
+            let _ = ready_to_go_back(path, NOW, list)?
+            let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), [])?
+            defer s.close()
+            assert s.server(2)? is .Some(v) && v.read_only == closed
+        }
+    }
+}
+
+test "one that is being filed holds up going back to a copy, until the server has refused it some times" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        assert !s.is_filing()?
+        script(mut s, "INSERT INTO posts(id, account, draft, undo, stage, due, message_id, sender, recipients, raw, remote, lost, tries, asks, rests, rounds) VALUES(4, $a, 0, 0, 'filing', $NOW, 'l', 'me@example.com', 'bo@example.test', x'78', '', 0, 2, 0, 0, 0);")?
+        assert s.is_filing()? && !s.has_post(NOW)?
+        script(mut s, "UPDATE posts SET tries = 3 WHERE id = 4;")?
+        assert !s.is_filing()?
+    }
+}
+
+test "only a copy that is older than this version, and knows about versions, can be gone back to" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        Store.open("/now.kept")?.close()
+        left_at("/old.kept", OLDEST.to_u64() - 1)?
+        assert (try { ready_to_go_back("/now.kept", NOW, [])? }) is .Err(.Newer(_)) && (try { ready_to_go_back("/old.kept", NOW, [])? }) is .Err(.Invalid(_))
+    }
+}

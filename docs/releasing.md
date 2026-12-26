@@ -63,7 +63,8 @@ gh release upload v0.1.1 --clobber /tmp/files/update.txt
 `--urgent` says that it closes a hole: then programs wait at most a day for a quiet moment.
 `--from` is the lowest version that can go straight to this one.
 
-If the format of the store changes, the description says so by itself. Programs then make a copy of the store before they change it.
+If the format of the store changes, the description says so by itself. Programs then make a copy of the store before they change it, and keep it for seven days. Before such a
+release, try the way back with the files from the draft: from the last release to the new one, use it, `mail update back copy`, and forward again.
 
 ## What is in it
 
@@ -76,7 +77,7 @@ Somebody who built the app on Linux and put it beside the command line is not up
 
 ## When something is wrong
 
-- **A bad version is out.** Do not delete it or go back: programs never take an older version. Make a new one with the fault corrected. Until it is there,
+- **A bad version is out.** Whoever has it can go back with `mail update back`, or with `mail update back copy` when it has changed the store. Do not delete it or go back: programs never take an older version. Make a new one with the fault corrected. Until it is there,
   take `update.txt` away from the release, and nobody else gets the bad one.
 - **The key is lost.** Sign with the spare. Before that, make a new key and put its public one in `update/release.keys` in place of the one that is
   lost. Leave the spare there, because the tool checks what it signed with the keys in that file. The release brings the new key, and the

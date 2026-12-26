@@ -78,7 +78,12 @@ job() {
     if [ "$code" = 2 ] && [ ${#filter[@]} -gt 0 ] && grep -qiE 'no (matching )?tests?|picked=0' "build/db/$name.log" && ! grep -q 'refused=[1-9]' "build/db/$name.log"; then code=0; fi
     echo "$code" > "build/db/$name.code"
     if [ "$code" = 0 ]; then trim "$name"; echo "ok    $name ($((SECONDS - start)) s) $(grep -o 'passed=[0-9]*' "build/db/$name.log" | tail -n 1 || true)"
-    else echo "FAIL  $name (exit $code)"; tail -n 60 "build/db/$name.log"; fi
+    else
+        echo "FAIL  $name (exit $code)"
+        # Only a warning stops the linter, and advice can fill the last lines.
+        if [ "$name" = lint ]; then grep -v ' advice lint' build/db/lint.log | head -n 60 || true
+        else tail -n 60 "build/db/$name.log"; fi
+    fi
 }
 
 for name in "${checks[@]}" "${packages[@]}"; do
