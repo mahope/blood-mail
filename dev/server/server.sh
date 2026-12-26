@@ -54,11 +54,16 @@ free_port() {
 }
 
 run() {
-    local port more=()
+    local port more=() volume
     port=$(free_port)
     if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then more=(-p 127.0.0.1::993 -p 127.0.0.1::143 -p 127.0.0.1::465 -p 127.0.0.1::25 -p 127.0.0.1::587); fi
+    # The labels say that this is a test that can be made again, and which job of the queue it belongs to, so what is left
+    # after a test that was cut off can be removed. Outside the queue there is no job, and nothing removes it.
+    volume=(--label "dk.mahope.genskab=dev/server/server.sh start")
+    if [[ "${KOE_JOB_ID:-}" =~ ^[A-Za-z0-9._-]+$ ]]; then volume+=(--label "dk.mahope.job=$KOE_JOB_ID"); fi
+    docker volume create "${volume[@]}" "$name" > /dev/null
     # There is no route to this address, so looking up a name fails at once instead of after 15 seconds.
-    docker run -d --name "$name" --dns 2001:db8::1 --memory 1g -e "STALWART_PUBLIC_URL=http://127.0.0.1:$port" \
+    docker run -d --name "$name" --label dk.mahope.engangs=true --dns 2001:db8::1 --memory 1g -e "STALWART_PUBLIC_URL=http://127.0.0.1:$port" \
         -v "$name:/var/lib/stalwart" -v "$dir/config:/etc/stalwart:ro" \
         -p "127.0.0.1:$port:8080" "${more[@]}" "$@" "$IMAGE" > /dev/null
     wait_ready
