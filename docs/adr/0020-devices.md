@@ -68,13 +68,14 @@ Each is tested against the published vectors for it.
   place of a random name, so nothing else can be given for it. The server cannot put in a device. **Whoever has the account key can**, also a thief with one of the devices.
   So each device keeps the list that it has accepted, and compares a new one with it by the keys. **Anything that is not as it was needs a yes from the owner
   before the list here changes**: a new device, one that is gone, one with another name, and most of all a name that belonged to other keys, in large or small letters. The yes is for just the difference that was shown,
-  and it is looked at again when it comes: if this device has got another key, a newer list or other devices since the question, the yes does not count and the owner is asked again. Otherwise an old yes could put back a device that was taken out.
+  and it is looked at again when it comes: if this device has got another key, a newer list that it could open, or other devices since the question, the yes does not count and the owner is asked again. Otherwise an old yes could put back a device that was taken out.
   A device that the owner has not said yes to here gets no new key from here, so one that a thief put in is left out at the next change even if nobody saw the message. A new device shows the whole list.
 - **Two devices that change the list at once.** The second one fetches the list of the first, asks the owner about it, puts its own change on top, and tries again.
 - **After a no** the list here stays as it was, and this device writes no list under the same key. It does not ask again about the same list. It offers a new account key, which leaves out what got the no: only that shuts out
   whoever wrote the list. After a no to a new account key, the device stays with the old one, and gets nothing new until the owner says yes or signs in again.
 - **The sum of the last change in that list is compared, and never taken over.** A device compares it with its own. One that just signed in works it out from the change that the server keeps for that key, so a false one is found at once, unless the server lies too.
   Another sum means that there are two branches, **or that a thief with a device wrote a false list**. So the owner looks at the devices first. If they are all known, a device that is signed in writes the list again.
+  **If no other device is left**, the new one does not need that list: it makes a new key and a new code for itself alone, after the newest change that the server keeps. The owner is told that nobody else gets the new key.
 - **Each piece is bound to its place.** The account, the name of the piece, its number, the number of the key and the version of the format are authenticated
   with it, so the server cannot give one for another, or an old one under a new number. The nonce is random and new each time.
 - **A device remembers the highest number of each piece, and its sum** (SHA-256 of what the server has). A lower number is refused. The same number with another sum means that there are two versions, and the owner is told.
