@@ -11,7 +11,7 @@ sheets and change colours in the dark.
 
 ## Decisions
 
-**A signature is kept for an address.** The account's own address has the empty name in the tables, so it follows when that address is
+**A signature is written at an address.** Others can use the same one, and one message can have any of them, since [ADR 19](0019-who-it-is-from.md). The account's own address has the empty name in the tables, so it follows when that address is
 changed. Another address has its own, that of the account, or none, and none is a choice: the signature is kept for another time. For
 each address, answers and forwards get the same, a short one, or none, or what the account's own address says. Writing a
 signature is choosing it. A short one that is kept for the address itself is used for its answers, also when its long one is that of the
@@ -21,10 +21,11 @@ given a short one: that is refused, and never kept without being used.
 **It is still not in the draft.** It is put in when a message is shown and when it is sent, by the same code. So a change of sender
 changes it, and an agent's message has the owner's. Every change to a signature or a name gives each draft in the account a new
 version: a yes from the owner, or a send, is for what was seen. That is also so for drafts from other addresses, which is more
-than is needed and easier to be sure of.
+than is needed and easier to be sure of. So do the drafts in other accounts that have it.
 
 **One message can go without it.** That is a field of the draft, so it lasts when the draft is opened, taken back, or changed by an
-agent. Only the owner can change it, since it is about who is said to have written the message.
+agent. Only the owner can change it, since it is about who is said to have written the message. It is taken back when the message is to go
+from another address.
 
 **HTML is cleaned by the same code as a stranger's mail** ([ADR 4](0004-safe-html.md)), with the same list of what is allowed. The
 differences are in one place, `safe/sign.blood`:
@@ -48,7 +49,8 @@ take out style sheets, so all styles are on the tags already. A page that says i
 in some programs, with the colours in it left alone. Dark letters from another program would then be gone. So a message
 whose signature has a colour does not say that it is ready, and the program that shows it does what it does with any other mail.
 
-**The program never fetches a picture.** The one who gets the mail does. The window shows a frame of the size that the HTML says, with the
+**The program never fetches a picture from a message.** The one who gets the mail does. The pictures of the owner's own signatures are fetched once by the daemon, to
+show them, since [ADR 19](0019-who-it-is-from.md). A picture that is not here is a frame of the size that the HTML says, with the
 alternative text in it. The text version is made without the pictures, unless there is nothing else.
 
 **The text version has the line `-- ` before the signature**, as mail programs know it (RFC 3676), and one that was written there by hand
@@ -67,7 +69,7 @@ identity is used.
 `show-signature`, which are the tool `read_signatures` over MCP. It can change none of it at any level, because a signature goes out with every message, also those that
 the owner writes.
 
-**The version of the protocol between the daemon and its clients went up to 5.** An older window would not know that a draft goes without its
+**The version of the protocol between the daemon and its clients went up to 5**, and to 6 with ADR 19. An older window would not know that a draft goes without its
 signature, or that there is HTML in it.
 
 ## The store
@@ -77,7 +79,7 @@ taken away: the old table stays and is not read. A program from before the step 
 
 ## What it does not do
 
-- The window shows the words of a signature in HTML, and frames for its pictures. It does not draw the table or the colours, as it does not for mail.
+- The window draws a signature in HTML since [ADR 19](0019-who-it-is-from.md). It does not draw the HTML of mail.
 - The window reads a file by its whole path, which is written or pasted. There is no list of files to choose from, and `~` is not understood.
 - In the window, a file becomes the short signature only when the draft has a short one already. `mail signature file 1 FILE --short` always can.
 - What the palette says about signatures is there while a message is being written, since it is about the address that it is sent from.

@@ -89,8 +89,11 @@ tests both in a few seconds, without building anything.
   store again for each request ([ADR 8](docs/adr/0008-agents.md)).
 - What an agent has no access to is "not found", in the same words as what does not exist. That is also so in lists, counts and errors.
 - A new action is in a tool in `mcp/tools.blood`, or in the list there of those left out.
-- HTML in a signature comes from `safe.clean_signature` and from nowhere else, and is cleaned again before it is shown or sent. Its pictures
-  are never fetched ([ADR 14](docs/adr/0014-signatures.md)).
+- HTML in a signature comes from `safe.clean_signature` and from nowhere else, and is cleaned again before it is shown or sent. Its pictures are fetched
+  by the daemon in `net/gather.blood`, once, when the owner keeps it, and by nothing else ([ADR 19](docs/adr/0019-who-it-is-from.md)).
+- Which signature a message has is the number in `Draft.sign`, or that of its address. `Store.signature_of` says it, and `actions.place_of` and `signature_place` say the
+  same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
+- No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
 - The audit log never holds addresses, subjects or text.
 - A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken
   ([ADR 5](docs/adr/0005-sending.md), and [ADR 9](docs/adr/0009-smtp-sending.md) for SMTP). Do not trust a search on

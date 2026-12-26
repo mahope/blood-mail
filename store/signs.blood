@@ -4,13 +4,15 @@ namespace store
 // send from several. See docs/adr/0014-signatures.md.
 
 /// A signature. `text` is Markdown, and all of it when there is no `html`. With `html`, that was made in another program and has
-/// come from `safe.clean_signature`, and `text` is for the text version.
+/// come from `safe.clean_signature`, and `text` is for the text version. `id` is 0 when it is not kept, and `name` empty when the owner has
+/// not given it one. `account`, `address` and `short` say where it was written.
 @derive(Eq, Show)
-pub struct Sign { pub text: str = "", pub html: str = "" }
+pub struct Sign { pub text: str = "", pub html: str = "", pub id: i64 = 0, pub name: str = "", pub account: i64 = 0, pub address: str = "", pub short: bool = false }
 
 pub fn Sign.is_empty(s: Sign) -> bool { s.text.len() == 0 && s.html.len() == 0 }
 
-/// Which signature an address has. `Account` is the one of the account's own address, and for that address it is its own.
+/// Which signature an address has. `Account` is the one of the account's own address, and for that address it is its own. `Own` is also
+/// one that belongs to another address and was chosen for this one.
 @derive(Copy, Eq, Show)
 pub enum Used { Account, Own, None }
 
@@ -41,10 +43,16 @@ pub struct Signing {
     pub own: bool
     /// The account can send from it. Something can be said about an address that it has no more.
     pub sends: bool = true
+    /// The account is read-only, so nothing is sent from it.
+    pub closed: bool = false
+    /// When mail was last sent from it, in seconds, as far as that is known, or 0.
+    pub last: i64 = 0
     pub used: Used = .Account
     pub answers: Answers = .Account
     pub long: Sign = Sign {}
     pub short: Sign = Sign {}
+    /// The one of another address that this one has in place of its long one. A change to it there is a change here.
+    pub lent: Sign = Sign {}
     /// The name that the owner has chosen, or empty.
     pub name: str = ""
     /// The name that is sent: the one above, or the one that the server has.
@@ -52,6 +60,9 @@ pub struct Signing {
     /// The signature that the server has, as long as the owner has not said what to do with it. Its HTML is not clean.
     pub offer: Sign = Sign {}
 }
+
+/// The one that it uses when it does not use that of the account.
+pub fn Signing.mine(x: Signing) -> Sign { if x.lent.id != 0 { x.lent.clone() } else { x.long.clone() } }
 
 /// The longest signature in HTML, after it was cleaned.
 pub const MAX_SIGNATURE_HTML: u64 = 65_536
@@ -81,18 +92,27 @@ priv fn sign_keys(mut s: Store, account: i64) -> Vec<str> needs { std.sys.Fs } f
 }
 
 priv fn sign_at(mut s: Store, account: i64, key: str, short: bool) -> Sign needs { std.sys.Fs } fails { Error } {
-    let r: bsqlite.RowSet = rows(mut s, "SELECT text, html FROM signs WHERE account = ? AND address = ? AND short = ?", [num(account), txt(key), flag(short)])?
-    Sign { text: text(r, 0, 0), html: text(r, 0, 1) }
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id FROM signs WHERE account = ? AND address = ? AND short = ?", [num(account), txt(key), flag(short)])?
+    s.sign(int(r, 0, 0))? ?? Sign {}
+}
+
+/// The signature with this number, wherever it belongs.
+pub fn Store.sign(mut s: Store, id: i64) -> Option<Sign> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT text, html, name, account, address, short FROM signs WHERE id = ?", [num(id)])?
+    if r.len() == 0 { return .None }
+    let address: str = text(r, 0, 4)
+    if address.len() == 0 { address = own_address(mut s, int(r, 0, 3))? }
+    .Some(Sign { text: text(r, 0, 0), html: text(r, 0, 1), id, name: text(r, 0, 2), account: int(r, 0, 3), address, short: int(r, 0, 5) != 0 })
 }
 
 /// What is said about an address, without what the server says.
 priv fn said_about(mut s: Store, account: i64, key: str) -> Signing needs { std.sys.Fs } fails { Error } {
-    let r: bsqlite.RowSet = rows(mut s, "SELECT used, answers, name FROM sign_uses WHERE account = ? AND address = ?", [num(account), txt(key)])?
+    let r: bsqlite.RowSet = rows(mut s, "SELECT used, answers, name, sign FROM sign_uses WHERE account = ? AND address = ?", [num(account), txt(key)])?
     let own: str = own_address(mut s, account)?
     Signing {
         account, address: if key.len() > 0 { key.clone() } else { own }, own: key.len() == 0,
         used: Used.from_name(text(r, 0, 0)) ?? .Account, answers: Answers.from_name(text(r, 0, 1)) ?? .Account, name: text(r, 0, 2),
-        long: sign_at(mut s, account, key, false)?, short: sign_at(mut s, account, key, true)?,
+        long: sign_at(mut s, account, key, false)?, short: sign_at(mut s, account, key, true)?, lent: s.sign(int(r, 0, 3))? ?? Sign {},
     }
 }
 
@@ -102,12 +122,13 @@ pub fn Store.signing(mut s: Store, account: i64, address: str = "") -> Signing n
     let key: str = if address.trim().len() == 0 { "" } else { sign_key(mut s, account, address)? }
     let out: Signing = said_about(mut s, account, key)?
     out.shown = out.name.clone()
-    out.sends = key.len() == 0
+    out.closed = is_closed(mut s, account)?
+    out.sends = key.len() == 0 && (out.closed || sends_own(mut s, account)?)
     if s.identity(account, key)? is .Some(i) {
         // As the server writes it, with its large letters.
         if key.len() > 0 && !i.address.starts_with("*") { out.address = i.address.clone() }
         out.shown = i.name.clone()
-        out.sends = true
+        out.sends = out.closed || takes_mail(mut s, account)?
         let asked: bool = ints(mut s, "SELECT asked FROM sign_uses WHERE account = ? AND address = ?", [num(account), txt(key)])?.get_cloned(0) == .Some(1)
         if !asked && out.long.is_empty() { out.offer = Sign { text: i.text_sign.clone(), html: i.html_sign.clone() } }
     }
@@ -126,8 +147,50 @@ pub fn Store.signings(mut s: Store, account: i64) -> Vec<Signing> needs { std.sy
         if !a.starts_with("*") && !keys.contains(key) { keys.push(key) }
     }
     let out: Vec<Signing> = []
-    for k in keys { out.push(s.signing(account, k)?) }
+    let used: Vec<(str, i64)> = last_from(mut s, account)?
+    for k in keys {
+        let one: Signing = s.signing(account, k)?
+        for (address, at) in used { if address == one.address.lower() { one.last = std.num.max(one.last, at) } }
+        out.push(one)
+    }
     out
+}
+
+/// How many of the newest messages in a folder with what was sent are looked at.
+priv const LATELY: u64 = 40
+
+/// The addresses that mail was sent from lately, and when. What was sent from another program counts too.
+priv fn last_from(mut s: Store, account: i64) -> Vec<(str, i64)> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<(str, i64)> = []
+    let waits: bsqlite.RowSet = rows(mut s, "SELECT sender, due FROM posts WHERE account = ? AND agent = 0", [num(account)])?
+    for i in 0..waits.len() { out.push((text(waits, i, 0).lower(), int(waits, i, 1))) }
+    for f in ints(mut s, "SELECT id FROM folders WHERE account = ? AND role = 'sent'", [num(account)])? {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT m.address, p.message FROM placed p JOIN messages m ON m.id = p.message WHERE p.folder = ? ORDER BY p.message DESC LIMIT $LATELY", [num(f)])?
+        // The number of a message begins with when it came.
+        for i in 0..r.len() { out.push((text(r, i, 0).lower(), int(r, i, 1) >> 20)) }
+    }
+    out
+}
+
+priv fn is_closed(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT read_only FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) == .Some(1) }
+
+/// Whether the server lets the account send at all. One that has not been asked yet can be written from.
+priv fn takes_mail(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT url, state, sends FROM servers WHERE account = ?", [num(account)])?
+    r.len() == 0 || needs_outlet(text(r, 0, 0)) || text(r, 0, 1).len() == 0 || int(r, 0, 2) != 0
+}
+
+/// The same for the account's own address.
+priv fn sends_own(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT url, state FROM servers WHERE account = ?", [num(account)])?
+    if r.len() == 0 || needs_outlet(text(r, 0, 0)) || text(r, 0, 1).len() == 0 { return true }
+    takes_mail(mut s, account)? && s.identity(account)? is .Some(_)
+}
+
+/// The signature under a draft: the one that was chosen for it, or that of its address.
+pub fn Store.signature_of(mut s: Store, d: Draft) -> Sign needs { std.sys.Fs } fails { Error } {
+    if d.sign != 0 && s.sign(d.sign)? is .Some(x) { return x.clone() }
+    s.signature_for(d.account, d.from, d.kind != .New)?
 }
 
 /// The signature under a message from this address. `answer`: it answers a message, or passes one on.
@@ -141,36 +204,52 @@ pub fn Store.signature_for(mut s: Store, account: i64, address: str, answer: boo
     if answer && how == .Short && !one.short.is_empty() { return one.short.clone() }
     let from: Signing = if one.used == .Own { one.clone() } else { first.clone() }
     if from.used == .None { return Sign {} }
-    if !answer || how == .Same || how == .Account { return from.long.clone() }
+    if !answer || how == .Same || how == .Account { return from.mine() }
     if how == .None { return Sign {} }
     // An address can say short where the account has no short one.
-    if from.short.is_empty() { from.long.clone() } else { from.short.clone() }
+    if from.short.is_empty() { from.mine() } else { from.short.clone() }
 }
 
-/// Another signature for an address. It is used from now on: the short one for answers. An empty one is taken away.
-pub fn Store.set_sign(mut s: Store, account: i64, address: str, short: bool, sign: Sign) needs { std.sys.Fs } fails { Error } {
+/// Another signature for an address. It is used from now on: the short one for answers. An empty one is taken away. With `edit`, only the
+/// words of one that is there are changed, and not who uses it.
+pub fn Store.set_sign(mut s: Store, account: i64, address: str, short: bool, sign: Sign, edit: bool = false) needs { std.sys.Fs } fails { Error } {
     let key: str = sign_key_of(mut s, account, address)?
-    let new: Sign = Sign { text: core.clean_text(sign.text), html: sign.html.clone() }
+    let now: Signing = said_about(mut s, account, key)?
+    let old: Sign = if short { now.short.clone() } else { now.long.clone() }
+    let new: Sign = Sign { text: core.clean_text(sign.text), html: sign.html.clone(), ..old.clone() }
     if new.text.len() > MAX_SIGNATURE || new.html.len() > MAX_SIGNATURE_HTML { fail .Invalid { why: "the signature is too long" } }
     if new.text.trim().len() == 0 { new.text = "" }
-    let now: Signing = said_about(mut s, account, key)?
     let gone: bool = new.is_empty()
+    if edit && old.id != 0 && !gone {
+        if short { now.short = new } else { now.long = new }
+        return put_signing(mut s, key, now, true)?
+    }
     if short {
         if !gone && now.used == .None { fail .Invalid { why: "${now.address} is to have no signature. Say first which one it uses" } }
         now.short = new
         now.answers = if !gone { .Short } else if now.answers == .Short { .Account } else { now.answers }
     } else {
         now.long = new
-        now.used = if !gone { .Own } else if now.used == .Own { .Account } else { now.used }
+        // Writing one is choosing it. When there is none to take away, it is the one of another address that is not used any more.
+        if !gone || old.id == 0 { now.lent = Sign {} }
+        now.used = if !gone { .Own } else if now.used == .Own && now.lent.id == 0 { .Account } else { now.used }
     }
     put_signing(mut s, key, now, true)?
 }
 
 /// Which signature an address has, and what answers get. What is not said stays. The owner has now answered what the server offered.
-pub fn Store.use_sign(mut s: Store, account: i64, address: str, used: Option<Used>, answers: Option<Answers>) needs { std.sys.Fs } fails { Error } {
+pub fn Store.use_sign(mut s: Store, account: i64, address: str, used: Option<Used>, answers: Option<Answers>, sign: Option<i64> = .None) needs { std.sys.Fs } fails { Error } {
     let key: str = sign_key_of(mut s, account, address)?
     let now: Signing = said_about(mut s, account, key)?
-    if used is .Some(.Own) && now.long.is_empty() { fail .Invalid { why: "${now.address} has no signature of its own yet" } }
+    if sign is .Some(n) {
+        if used is .Some(u) && u != .Own { fail .Invalid { why: "say either which signature it is, or that it is that of the account or none" } }
+        let there: Sign = s.sign(n)? ?? fail .Invalid { why: "there is no signature with the number $n" }
+        now.lent = if n == now.long.id { Sign {} } else { there }
+        now.used = .Own
+    }
+    // One that was turned off comes back as it was. Said again, it is the one that was written for the address.
+    if sign is .None && ((used is .Some(.Own) && now.used == .Own) || used is .Some(.Account)) { now.lent = Sign {} }
+    if used is .Some(.Own) && now.mine().is_empty() { fail .Invalid { why: "${now.address} has no signature of its own yet" } }
     now.used = used ?? now.used
     now.answers = answers ?? now.answers
     if answers is .Some(.Short) {
@@ -178,6 +257,14 @@ pub fn Store.use_sign(mut s: Store, account: i64, address: str, used: Option<Use
         if !there { fail .Invalid { why: "there is no short signature for ${now.address} yet" } }
     }
     put_signing(mut s, key, now, true)?
+}
+
+/// What a signature is called. Empty is the name that is made from its address.
+pub fn Store.name_sign(mut s: Store, id: i64, name: str) needs { std.sys.Fs } fails { Error } {
+    if s.sign(id)? is .None { fail .NotFound { what: "signature $id" } }
+    let new: str = core.clean_line(core.without_hidden(name)).trim().clone()
+    if new.len() > MAX_NAME { fail .Invalid { why: "the name is too long" } }
+    let _ = run(mut s, "UPDATE signs SET name = ? WHERE id = ?", [txt(new), num(id)])?
 }
 
 /// The name in front of an address. Empty is the one that the server has, or none.
@@ -189,21 +276,71 @@ pub fn Store.set_name(mut s: Store, account: i64, address: str, name: str) needs
     put_signing(mut s, key, now, false)?
 }
 
-/// Writes what is said about an address. Every draft in the account can say something else then, so each gets a new version: nobody can
+/// The drafts that can say something else when this is changed for an address: those of its account, those that one of these signatures was
+/// chosen for, and those of accounts that have one of them somewhere.
+priv fn drafts_with(mut s: Store, account: i64, signs: Vec<i64>) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<i64> = ints(mut s, "SELECT id FROM drafts WHERE account = ?", [num(account)])?
+    for n in signs {
+        if n == 0 { continue }
+        for d in ints(mut s, "SELECT id FROM drafts WHERE sign = ? OR account IN (SELECT account FROM sign_uses WHERE sign = ?)", [num(n), num(n)])? { if !out.contains(d) { out.push(d) } }
+    }
+    out
+}
+
+/// Takes a signature out of the store, and out of everything that has it. An address that had it has its own again, or that of its account.
+priv fn drop_sign(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    for u in ints(mut s, "SELECT id FROM sign_uses WHERE sign = ?", [num(id)])? {
+        let own: i64 = ints(mut s, "SELECT count(*) FROM signs g JOIN sign_uses u ON g.account = u.account AND g.address = u.address WHERE u.id = ? AND g.short = 0", [num(u)])?[0]
+        let _ = run(mut s, "UPDATE sign_uses SET sign = 0, used = CASE WHEN used = 'own' AND ? = 0 THEN 'account' ELSE used END WHERE id = ?", [num(own), num(u)])?
+    }
+    let _ = each(mut s, "UPDATE drafts SET sign = 0 WHERE id = ?", "SELECT id FROM drafts WHERE sign = ?", [num(id)])?
+    let _ = each(mut s, "UPDATE draft_undos SET sign = 0 WHERE undo = ?", "SELECT undo FROM draft_undos WHERE sign = ?", [num(id)])?
+    let _ = run(mut s, "DELETE FROM signs WHERE id = ?", [num(id)])?
+}
+
+/// The account goes away. A signature that an address of another account has, moves there. The others go.
+priv fn leave_signs(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    for id in ints(mut s, "SELECT id FROM signs WHERE account = ?", [num(account)])? {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, address FROM sign_uses WHERE sign = ? ORDER BY id", [num(id)])?
+        let to: Option<u64> = .None
+        for i in 0..r.len() {
+            if to is .None && int(r, i, 1) != account && sign_at(mut s, int(r, i, 1), text(r, i, 2), false)?.id == 0 { to = .Some(i) }
+        }
+        if to is .Some(i) {
+            let _ = run(mut s, "UPDATE signs SET account = ?, address = ?, short = 0 WHERE id = ?", [num(int(r, i, 1)), txt(text(r, i, 2)), num(id)])?
+            let _ = run(mut s, "UPDATE sign_uses SET sign = 0 WHERE id = ?", [num(int(r, i, 0))])?
+        } else {
+            for d in drafts_with(mut s, account, [id])? { new_version(mut s, d)? }
+            drop_sign(mut s, id)?
+        }
+    }
+}
+
+/// Writes what is said about an address. Every draft that can say something else then gets a new version: nobody can
 /// send one who has only seen it as it was before.
 priv fn put_signing(mut s: Store, key: str, now: Signing, answered: bool) needs { std.sys.Fs } fails { Error } {
     let account: i64 = now.account
     let asked: bool = ints(mut s, "SELECT asked FROM sign_uses WHERE account = ? AND address = ?", [num(account), txt(key)])?.get_cloned(0) == .Some(1)
-    let same: bool = said_about(mut s, account, key)? == now
+    let old: Signing = said_about(mut s, account, key)?
+    let same: bool = old == now
     if same && (asked || !answered) { return }
     begin(mut s)?
     let r: Result<(), Error> = try {
-        for t in ["signs", "sign_uses"] { let _ = each(mut s, "DELETE FROM $t WHERE id = ?", "SELECT id FROM $t WHERE account = ? AND address = ?", [num(account), txt(key)])? }
-        for (one, short) in [(now.long.clone(), false), (now.short.clone(), true)] {
-            if !one.is_empty() { let _ = run(mut s, "INSERT INTO signs(account, address, short, text, html) VALUES(?, ?, ?, ?, ?)", [num(account), txt(key), flag(short), txt(one.text), txt(one.html)])? }
+        if !same {
+            let changed: Vec<i64> = [if old.long != now.long { old.long.id } else { 0 }, if old.short != now.short { old.short.id } else { 0 }]
+            for d in drafts_with(mut s, account, changed)? { new_version(mut s, d)? }
         }
-        let _ = run(mut s, "INSERT INTO sign_uses(account, address, used, answers, name, asked) VALUES(?, ?, ?, ?, ?, ?)", [num(account), txt(key), txt(now.used.name()), txt(now.answers.name()), txt(now.name), flag(asked || answered)])?
-        if !same { for d in ints(mut s, "SELECT id FROM drafts WHERE account = ?", [num(account)])? { new_version(mut s, d)? } }
+        let _ = each(mut s, "DELETE FROM sign_uses WHERE id = ?", "SELECT id FROM sign_uses WHERE account = ? AND address = ?", [num(account), txt(key)])?
+        let _ = run(mut s, "INSERT INTO sign_uses(account, address, used, answers, name, asked, sign) VALUES(?, ?, ?, ?, ?, ?, ?)", [num(account), txt(key), txt(now.used.name()), txt(now.answers.name()), txt(now.name), flag(asked || answered), num(now.lent.id)])?
+        for (one, short) in [(now.long.clone(), false), (now.short.clone(), true)] {
+            if one.id != 0 {
+                // It keeps its number, since others can have it too.
+                if one.is_empty() { drop_sign(mut s, one.id)? } else { let _ = run(mut s, "UPDATE signs SET text = ?, html = ? WHERE id = ?", [txt(one.text), txt(one.html), num(one.id)])? }
+            } else if !one.is_empty() {
+                let _ = run(mut s, "UPDATE sign_count SET last = last + 1 WHERE id = 1", [])?
+                let _ = run(mut s, "INSERT INTO signs(id, account, address, short, text, html) SELECT last, ?, ?, ?, ?, ? FROM sign_count WHERE id = 1", [num(account), txt(key), flag(short), txt(one.text), txt(one.html)])?
+            }
+        }
     }
     finish(mut s, r)?
 }

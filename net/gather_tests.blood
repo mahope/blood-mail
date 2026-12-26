@@ -1,0 +1,100 @@
+namespace net
+
+/// What comes of asking for a picture at a server on this computer that answers with `script`, and what that was asked.
+priv fn fetched(ms: u64, script: fake.Request -> Vec<fake.Act>) -> (str, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(s) = move made else { return ("no server", []) }
+    let url: str = s.url()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: str = ""
+    let asked: Vec<fake.Request> = []
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, script) }
+        let r: Result<Vec<u8>, Error> = try picture("https://example.test/a/logo.png?x=1", Limits { connect_ms: ms, total_ms: ms }, .None, url)
+        out = match r { .Ok(b) => "${b.len()} ${std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 9u64)])}", .Err(e) => "$e" }
+        stop.store(true, .Release)
+        asked = std.tasks.Task.join_ok(move t)
+    }
+    (out, asked)
+}
+
+test "a picture is asked for with nothing about who asks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (got, asked): (str, Vec<fake.Request>) = fetched(2000, { _ => fake.answer(200, "Set-Cookie: a=b\r\n", "a picture") })
+        assert got == "9 a picture" && asked.len() == 1 && asked[0].target == "/a/logo.png?x=1" && asked[0].method == "GET"
+        let names: Vec<str> = [line[0..line.find(":") ?? 0].lower() for line in asked[0].head.lines() if line.contains(": ")]
+        assert names == ["host", "user-agent", "accept", "connection"] && asked[0].header("user-agent") == "mail"
+    }
+}
+
+test "a picture is followed where the server points, but never to another kind of address, and not for ever" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (got, asked): (str, Vec<fake.Request>) = fetched(2000, { r => if r.target == "/b" { fake.answer(200, "", "a picture") } else { fake.answer(302, "Location: /b\r\n", "") } })
+        assert got == "9 a picture" && asked.len() == 2
+        for to in ["http://example.test/a", "http://127.0.0.1:1/a", "https://127.0.0.1/a", "file:///etc/passwd", "imaps://example.test", "data:image/png;base64,AA"] {
+            let place: str = to.clone()
+            let (none, once): (str, Vec<fake.Request>) = fetched(2000, { r => if r.target.starts_with("/a/logo") { fake.answer(302, "Location: $place\r\n", "") } else { fake.answer(404, "", "") } })
+            assert "$to ${none.starts_with("9")}" == "$to false" && once.len() <= 2
+            if to.starts_with("http://127") || to.starts_with("https") || to.starts_with("imaps") { assert "$to $none".contains("Elsewhere") }
+        }
+        let (round, many): (str, Vec<fake.Request>) = fetched(2000, { _ => fake.answer(302, "Location: /a\r\n", "") })
+        assert round.contains("TooManyRedirects") && many.len() == 4
+    }
+}
+
+test "a picture that is missing, too large or slow is left" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert fetched(2000, { _ => fake.answer(404, "", "") }).0.contains("BadAnswer")
+        assert fetched(5000, { _ => fake.answer(200, "", std.text.repeat("a", MAX_PICTURE + 1)) }).0.contains("TooLarge")
+        assert fetched(5000, { _ => fake.answer(200, "", std.text.repeat("a", MAX_PICTURE)) }).0.starts_with("$MAX_PICTURE ")
+        assert fetched(300, { _ => [fake.send("HTTP/1.1 200 X\r\nContent-Length: 4\r\n\r\na"), fake.Act.Wait { ms: 1500 }, fake.send("bcd")] }).0.contains("TimedOut")
+    }
+}
+
+test "only encrypted pages have pictures, and nothing on this computer or beside it is asked" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A server that would answer, if it were asked.
+        let made: Option<fake.Server> = try fake.Server.open()
+        let .Some(s) = move made else { assert false }
+        let port: str = s.url()["http://127.0.0.1:".len()..].clone()
+        for bad in ["http://127.0.0.1:$port/a", "https://127.0.0.1:$port/a", "https://localhost:$port/a", "https://[::1]:$port/a", "https://10.0.0.1/a", "https://192.168.1.1/a", "https://169.254.169.254/latest", "imaps://example.com"] {
+            let r: Result<Vec<u8>, Error> = try picture(bad, Limits { connect_ms: 200, total_ms: 200 }, .None)
+            // A machine without this kind of address does not know the name.
+            assert "$bad ${r is .Err(.Elsewhere { .. }) || (bad.contains("localhost") && r is .Err(.Connect { .. }))}" == "$bad true"
+        }
+        // What tests use cannot be a way out either.
+        let r: Result<Vec<u8>, Error> = try picture("https://example.com/a", LIMITED, .None, "https://example.org")
+        assert r is .Err(.Elsewhere { .. })
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+        assert s.run(stop, { _ => fake.answer(200, "", "") }).len() == 0
+    }
+}
+
+priv const LIMITED: Limits = Limits { connect_ms: 200, total_ms: 200 }
+
+test "which addresses are on the internet" {
+    for good in ["1.1.1.1", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "126.255.255.255", "128.0.0.0", "172.15.255.255", "172.32.0.0", "192.0.1.0", "192.167.255.255", "192.169.0.0", "198.17.255.255", "198.20.0.0", "223.255.255.255", "2606:4700::1", "2001:4860::8888", "2a00::1"] {
+        assert "$good ${is_public(std.sys.IpAddr.parse(good)?)}" == "$good true"
+    }
+    for bad in [
+        "0.0.0.0", "0.1.2.3", "10.0.0.0", "10.255.255.255", "100.64.0.0", "100.127.255.255", "127.0.0.1", "127.9.9.9", "169.254.169.254", "172.16.0.0", "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.168.0.0", "192.168.255.255",
+        "198.18.0.0", "198.19.255.255", "198.51.100.1", "203.0.113.9", "224.0.0.1", "239.1.1.1", "240.0.0.1", "255.255.255.255",
+        "::", "::1", "::ffff:127.0.0.1", "::ffff:8.8.8.8", "64:ff9b::7f00:1", "fc00::1", "fd12::1", "fe80::1", "ff02::1", "2001::1", "2001:db8::1", "2002:7f00:1::1", "3fff::1",
+    ] {
+        assert "$bad ${is_public(std.sys.IpAddr.parse(bad)?)}" == "$bad false"
+    }
+}
+
+test "a name with one address that is not on the internet, or that is this computer, is refused whatever else it has" {
+    let good: std.sys.IpAddr = std.sys.IpAddr.parse("1.1.1.1")?
+    let six: std.sys.IpAddr = std.sys.IpAddr.parse("2606:4700::1")?
+    assert are_public([good, six], []) && !are_public([], [])
+    for bad in ["10.0.0.1", "127.0.0.1", "::1", "fd12::1"] {
+        let one: std.sys.IpAddr = std.sys.IpAddr.parse(bad)?
+        assert !are_public([good, one], []) && !are_public([one, six], [])
+    }
+    let .V4(own) = good else { assert false; return }
+    assert !are_public([six, good], [own])
+    // Where a server points is looked at in the same way as the first address.
+    for (to, far) in [("https://example.org/b", true), ("http://127.0.0.1/b", false), ("imaps://example.org", false)] { assert is_far(Address.parse(to)?) == far }
+}

@@ -1,0 +1,298 @@
+namespace app
+
+// The line that says who a message is from, the list under it, and which address is there from the start.
+
+/// Three accounts: one with many addresses, one that is read-only, and one that the server does not let send from its own address.
+fn shops() -> store.Store needs { std.sys.Fs } fails { store.Error } {
+    let db: store.Store = store.Store.open("/mail.db")?
+    let r: Result<(), store.Error> = try {
+        for (name, address, more) in [("Bakery", "me@example.com", "orders@example.com help@example.com"), ("Archive", "old@example.org", ""), ("Club", "club@example.test", "row@example.test")] {
+            let extra: Vec<str> = [x.clone() for x in more.split(" ") if x.len() > 0]
+            let a: i64 = db.add_server(name, address, store.Login { url: "https://mail.example.test", user: "me" }, name == "Archive")?
+            db.start_again(a, "s1")?
+            let all: Vec<store.Identity> = if name == "Club" { [] } else { [store.Identity { remote: "0", name: "Ida Berg", address: address.clone() }] }
+            for i in 0..extra.len() { all.push(store.Identity { remote: "${i + 1}", name: "", address: extra[i].clone() }) }
+            db.set_identities(a, true, all)?
+            let _ = db.set_folders(a, [store.RemoteFolder { remote: "I$a", path: "Inbox", role: "inbox" }, store.RemoteFolder { remote: "S$a", path: "Sent", role: "sent" }])?
+            db.set_sign(a, "", false, store.Sign { text: "$name\n\nStreet 1" })?
+        }
+    }
+    if r is .Err(e) { db.close(); fail e.clone() }
+    db
+}
+
+/// A message that the server has: "I" is the inbox, and "S" has what was sent.
+fn put_there(mut db: store.Store, account: str, folder: str, head: str, day: u64) needs { std.sys.Fs } fails { store.Error } {
+    for a in db.accounts()? {
+        if a.name != account { continue }
+        let _ = db.listed(a.id, ["m$day"], NOW)?
+        let seen: store.Seen = store.Seen { remote: "m$day", folders: ["$folder${a.id}"], seen: true, flagged: false, labels: [], rest: "" }
+        db.receive(a.id, [.Mail { seen, raw: std.bytes.of_str("$head\r\nSubject: s$day\r\nDate: 0$day Dec 2026 10:00:00 +0000\r\nMessage-ID: <s$day@example.test>\r\n\r\nx\r\n") }], NOW)?
+    }
+}
+
+/// Something that was sent from this address before.
+priv fn sent_from(mut db: store.Store, account: str, address: str, day: u64) needs { std.sys.Fs } fails { store.Error } { put_there(mut db, account, "S", "From: <$address>\r\nTo: bo@example.test", day)? }
+
+priv fn rows_of(s: State) -> Vec<str> {
+    let .Some(l) = s.listing else { return [] }
+    [match r { .Head { text } => "[$text]", .One { at } => l.all[l.shown[at]].text.clone() } for r in l.rows()]
+}
+
+priv fn account_of(s: State, name: str) -> i64 {
+    for a in s.accounts { if a.name == name { return a.id } }
+    0
+}
+
+priv fn inbox_of(s: State, name: str) -> Place {
+    for f in s.folders { if f.account == account_of(s, name) && f.role == "inbox" { return .Folder { id: f.id } } }
+    .Inboxes
+}
+
+test "from: those used last come first, then all by account, without those that the server does not take" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = shops()?
+        defer db.close()
+        sent_from(mut db, "Bakery", "help@example.com", 4)?
+        sent_from(mut db, "Club", "row@example.test", 5)?
+        // Nothing goes from there any more, so it is not among them.
+        sent_from(mut db, "Archive", "old@example.org", 6)?
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New, .Senders])
+        assert rows_of(s) == ["[Used last]", "row@example.test", "help@example.com", "[All addresses]", "me@example.com", "orders@example.com", "old@example.org"]
+        let .Some(l) = s.listing.clone() else { assert false; return }
+        assert [c.more.clone() for c in l.all] == ["Club, Street 1", "Bakery, Street 1", "Bakery, Street 1", "Bakery, Street 1", "Read-only"]
+        assert [c.about.clone() for c in l.all] == ["Club", "Bakery", "Bakery", "Bakery", "Archive"] && l.all[2].name == "Ida Berg"
+        // It begins at the one that is used, so Enter changes nothing.
+        assert s.sheet.from == "row@example.test" && l.pick == 0
+        play_all(mut s, mut db, [.TakeChoice { at: .None }])
+        assert s.listing is .None && s.sheet.from == "row@example.test"
+    }
+}
+
+test "from: any part of the address, the name, the account or the signature finds it, and a heading is gone then" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = shops()?
+        defer db.close()
+        sent_from(mut db, "Bakery", "help@example.com", 4)?
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New, .Senders])
+        for (typed, want) in [("RDERS", "orders@example.com"), ("berg bakery", "me@example.com"), ("club", "row@example.test"), ("archive", "old@example.org"), ("read-only", "old@example.org"), ("street help", "help@example.com"), ("zz", "")] {
+            send_all(mut s, [.TypeList { text: typed.clone() }])
+            assert std.text.join(rows_of(s), ",") == want
+        }
+        send_all(mut s, [.TakeChoice { at: .None }])
+        assert s.listing is .Some(_) && s.sheet.from == "help@example.com"
+        send_all(mut s, [.TypeList { text: " " }])
+        assert rows_of(s).len() == 7 && !s.awaits(.Find)
+    }
+}
+
+test "from: a read-only account is there, says so, and cannot be chosen" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = shops()?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New])
+        let was: i64 = s.sheet.account
+        play_all(mut s, mut db, [.Senders, .TypeList { text: "archive" }, .TakeChoice { at: .None }])
+        assert s.listing is .Some(_) && s.sheet.account == was && s.note == "Archive is read-only, so nothing is sent from it"
+        // Neither with the key that goes through them, and another one is chosen before it when there is one.
+        play_all(mut s, mut db, [.Back])
+        for _ in 0..5 {
+            play_all(mut s, mut db, [.Sender])
+            assert s.account_name(s.sheet.account) != "Archive"
+        }
+        play_all(mut s, mut db, [.Senders, .TypeList { text: "example" }])
+        assert s.listing is .Some(l) && l.all[l.shown[l.pick]].closed == ""
+    }
+}
+
+test "from: keys open it from a field, choose, and give the cursor back, and what was written stays" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = shops()?
+        defer db.close()
+        let s: State = started(mut db)
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        written(mut w, mut s, mut db, mut shell, mut clock, "Hello there")
+        press(mut w, mut s, .Left, ui.Mods {})
+        let held: ui.Mods = ui.Mods { ctrl: true, shift: true }
+        press(mut w, mut s, char("E"), held)
+        rest(mut w, mut s, mut shell, mut clock)
+        assert s.listing is .Some(_) && w.rect_of(list_id()) is .Some(card) && w.rect_of(sheet_id(s).child("from")) is .Some(from)
+            && card.y >= from.y + from.h - 2.0 && card.y <= from.y + from.h + 6.0 && card.x >= from.x && card.x + card.w <= 1280.0
+        // Letters go to the list, and not to the message.
+        write_in(mut w, mut s, mut shell, mut clock, "example.com")
+        press(mut w, mut s, .Down, ui.Mods {})
+        assert s.sheet.body.text == "Hello there" && s.listing is .Some(l) && l.typed == "example.com" && l.pick == 1
+        press(mut w, mut s, .Up, ui.Mods {})
+        press(mut w, mut s, .Down, ui.Mods {})
+        press(mut w, mut s, .Enter, ui.Mods {})
+        rest(mut w, mut s, mut shell, mut clock)
+        assert s.listing is .None && s.sheet.from == "orders@example.com" && s.sheet.body.focused
+        write_in(mut w, mut s, mut shell, mut clock, "!")
+        assert s.sheet.body.text == "Hello ther!e"
+        // Escape closes the list and not the message.
+        press(mut w, mut s, char("e"), held)
+        rest(mut w, mut s, mut shell, mut clock)
+        press(mut w, mut s, .Escape, ui.Mods {})
+        rest(mut w, mut s, mut shell, mut clock)
+        assert s.listing is .None && s.writing && s.sheet.from == "orders@example.com" && s.sheet.body.focused
+        // The same key closes it too.
+        press(mut w, mut s, char("e"), held)
+        press(mut w, mut s, char("e"), held)
+        assert s.listing is .None
+        pause(mut s, mut db)
+        assert every_draft(mut db)?[0].from == "orders@example.com" && every_draft(mut db)?[0].body == "Hello ther!e"
+    }
+}
+
+/// How far an open list is from its line, which is this part of the sheet. Over it or under it.
+priv fn apart(mut w: ui.Scene<Msg>, mut s: State, mut db: store.Store, open: Msg, part: str) -> f32 needs { std.sys.Clock, std.sys.Fs } {
+    let shell = ui.Window.headless(.Light)
+    let clock: u64 = 0
+    play_all(mut s, mut db, [open.clone()])
+    rest(mut w, mut s, mut shell, mut clock)
+    let (card, line): (Option<ui.Rect>, Option<ui.Rect>) = (w.rect_of(list_id()), w.rect_of(sheet_id(s).child(part)))
+    play_all(mut s, mut db, [.Back])
+    let (.Some(c), .Some(l)) = (card, line) else { return 999.0 }
+    std.num.max(c.y - (l.y + l.h), l.y - (c.y + c.h))
+}
+
+test "the lists lie by their lines, also when there is more above or between them" {
+    provide { std.sys.MemFs, Zone } {
+        // One that an agent wrote says so above.
+        let (db, a, id): (store.Store, i64, i64) = with_helper(false)?
+        defer db.close()
+        let theirs: store.Saved = drafts_one(mut db, id, a, "bo@example.test", "Theirs", "Words")?
+        let s: State = started(mut db)
+        news(mut s, mut db)
+        s.open_draft(theirs.draft)
+        settle(mut s, mut db)
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        assert s.author_height() > 0.0
+        assert std.f32.abs(apart(mut w, mut s, mut db, .Senders, "from")) <= 6.0
+        assert std.f32.abs(apart(mut w, mut s, mut db, .Signs, "which")) <= 6.0
+    }
+    provide { std.sys.MemFs, Zone } {
+        // An answer to one of several says whom it leaves out.
+        let db: store.Store = filled()?
+        defer db.close()
+        to_many(mut db, "Eva <eva@example.test>")?
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Open, .Answer { how: .One }])
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        assert s.sheet.beside_height() > 0.0
+        assert std.f32.abs(apart(mut w, mut s, mut db, .Signs, "which")) <= 6.0
+    }
+}
+
+test "from: a click opens it, a click on a line takes that one, and one beside it closes it and nothing else" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = shops()?
+        defer db.close()
+        let s: State = started(mut db)
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Dark)
+        let clock: u64 = 0
+        written(mut w, mut s, mut db, mut shell, mut clock, "Hello")
+        let who: ui.Id = sheet_id(s).child("from").child("in").child("who")
+        click(mut w, mut s, mut db, mut shell, mut clock, who)
+        assert s.listing is .Some(_)
+        click(mut w, mut s, mut db, mut shell, mut clock, list_id().child("ask"))
+        assert s.listing is .Some(_)
+        // The second line of all.
+        click(mut w, mut s, mut db, mut shell, mut clock, list_id().child("one").index(1).child("name"))
+        assert s.listing is .None && s.sheet.from == "orders@example.com"
+        click(mut w, mut s, mut db, mut shell, mut clock, who)
+        rest(mut w, mut s, mut shell, mut clock)
+        let send: ui.Rect = w.rect_of(sheet_id(s).child("bar").child("send")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        hand(mut w, mut s, .Down { x: send.x + 4.0, y: send.y + 4.0 })
+        hand(mut w, mut s, .Up { x: send.x + 4.0, y: send.y + 4.0 })
+        assert s.listing is .None && s.writing && s.note == ""
+    }
+}
+
+test "from: the list is inside the window in every size, and the chosen line is always in sight" {
+    for (width, high) in [(LEAST_W, LEAST_H), (911.0f32, 512.0f32), (1280.0, 800.0), (1680.0, 1050.0)] {
+        provide { std.sys.MemFs, Zone } {
+            let (db, a): (store.Store, i64) = two_addresses()?
+            defer db.close()
+            let all: Vec<store.Identity> = [store.Identity { remote: "i0", name: "Me", address: "me@example.com" }]
+            for n in 1..40 { all.push(store.Identity { remote: "i$n", name: "A name that is long enough to need more room than there is", address: "somebody.with.a.long.name.$n@department.of.something.example.test" }) }
+            db.set_identities(a, true, all)?
+            let s: State = started(mut db)
+            send_all(mut s, [.Size { w: width, h: high }])
+            let w: ui.Scene<Msg> = ui.Scene.open<Msg>(8192, width, high)
+            let shell = ui.Window.headless(.Light)
+            let clock: u64 = 0
+            written(mut w, mut s, mut db, mut shell, mut clock, "Hello")
+            play_all(mut s, mut db, [.Senders])
+            for by in [0i64, 1, 5, 40, -1, -7, -40, 13] {
+                send_all(mut s, [.MoveList { by }])
+                rest(mut w, mut s, mut shell, mut clock)
+                let card: ui.Rect = w.rect_of(list_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 9999.0 }
+                assert card.x > 0.0 && card.x + card.w <= width && card.y + card.h <= high && card.h <= LIST_HIGH + 1.0
+                let .Some(l) = s.listing.clone() else { assert false; return }
+                let row: ui.Rect = w.rect_of(list_id().child("one").index(l.shown[l.pick])) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+                assert row.h == LIST_LINE && row.y >= card.y && row.y + row.h <= card.y + card.h
+            }
+            // The wheel moves what is seen and not what is chosen, and stops at the ends.
+            for _ in 0..80 { send_all(mut s, [.RollList { by: 40.0 }]) }
+            let .Some(l) = s.listing.clone() else { assert false; return }
+            assert l.pick == 13 && l.top > 13 && l.top < 41 - 5
+            for _ in 0..80 { send_all(mut s, [.RollList { by: -40.0 }]) }
+            assert s.listing is .Some(x) && x.top == 0
+        }
+    }
+}
+
+test "from: a new message goes from the account that is open, and from the address used last when it is all inboxes" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = shops()?
+        defer db.close()
+        let s: State = started(mut db)
+        // Nothing was sent yet, so it is the first that can.
+        play_all(mut s, mut db, [.New])
+        assert s.sheet.account == account_of(s, "Bakery") && s.sheet.from == ""
+        sent_from(mut db, "Bakery", "me@example.com", 3)?
+        sent_from(mut db, "Bakery", "help@example.com", 4)?
+        sent_from(mut db, "Archive", "old@example.org", 6)?
+        play_all(mut s, mut db, [.Back, .Go { place: .Inboxes }, .New])
+        assert s.sheet.account == account_of(s, "Bakery") && s.sheet.from == "help@example.com" && s.sheet.sign.value() == "Bakery\n\nStreet 1"
+
+        // Whatever was used last in it, the account that is open is its own address.
+        play_all(mut s, mut db, [.Back, .Go { place: inbox_of(s, "Bakery") }, .New])
+        assert s.sheet.account == account_of(s, "Bakery") && s.sheet.from == ""
+        // The server does not take that of the club, so it is the first that it does take.
+        play_all(mut s, mut db, [.Back, .Go { place: inbox_of(s, "Club") }, .New])
+        assert s.sheet.account == account_of(s, "Club") && s.sheet.from == "row@example.test" && s.sheet.sign.value() == "Club\n\nStreet 1"
+        // Nothing is sent from there.
+        play_all(mut s, mut db, [.Back, .Go { place: inbox_of(s, "Archive") }, .New])
+        assert s.sheet.from == "help@example.com"
+        // What was sent just now is the last.
+        play_all(mut s, mut db, [.SendFrom { account: account_of(s, "Club"), address: "row@example.test" }, .Fill { which: .To, text: "bo@example.test" }, .Fill { which: .Subject, text: "s" }])
+        say_in(mut s, "Words")
+        play_all(mut s, mut db, [.Send, .Go { place: .Inboxes }, .New])
+        assert s.sheet.from == "row@example.test"
+        play_all(mut s, mut db, [.Fill { which: .Subject, text: "s" }])
+        pause(mut s, mut db)
+        assert every_draft(mut db)?[0].from == "row@example.test"
+    }
+}
+
+test "from: an answer goes from the address that the message came to, and the line says so" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = shops()?
+        defer db.close()
+        put_there(mut db, "Bakery", "I", "From: bo@example.test\r\nTo: eva@example.test\r\nCc: Orders@example.com", 3)?
+        for how in [core.AnswerKind.One, .All, .Forward] {
+            let s: State = started(mut db)
+            assert s.items.len() == 1
+            play_all(mut s, mut db, [.Answer { how }])
+            assert s.sheet.from == "orders@example.com" && s.sender_name() == "orders@example.com"
+        }
+    }
+}
