@@ -189,13 +189,17 @@ of the day it was installed. The ones until 0.1.3 do not look whether the log of
 not its own, and be spoiled. No program that was installed knows the second name, so none of them moves, changes or removes that file, however often it starts. It is not a hard link: that is the same file, and
 the version before would write in it. Two stores that are different have different names, so a second copy is never written over by another one.
 
-- When the new version has worked, the second copy goes, and only `mail.db.kept` is left.
-- When it has not worked, it stays, and the first version from 0.1.4 on that has the store removes it when it is seven days old. Older versions leave it until the owner removes it.
+- It stays for seven days from the day a new version has worked. That is counted again for one from a trial that failed before: until then nobody had seen that all was well. So for a week there
+  are two copies. We first removed the second one at once, by comparing the times of the files, and a clock that was set back could then take the wrong one.
+- When no new version works, it stays. Versions until 0.1.3 do not know it, so then the owner has to remove it.
+- Only a name with exactly 16 of those characters is removed. The owner can have made a file with almost the same name.
 - It needs as much room again: twice the store, a fifth more and 67 MB. When there is less, nothing is changed. A version until 0.1.3 asks only for one copy before it starts the trial. The trial then fails
-  before anything is changed, and after two of those the new version is called bad and the version before is used.
+  before anything is changed, and after two of those the new version is called bad and the version before is used. The next version is tried again.
+- The installed program gives a trial 15 minutes, and both copies are made in that time.
 
-To use it by hand: close the window and stop the daemon, move `mail.db` and `mail.db-wal` to another folder, copy the file with `original` in its name to `mail.db`, and start the version from before.
-A `mail.db-wal` that is left beside it would be read as a part of it.
+To use it by hand, with the version from before, which is used by itself after a trial that failed: close the window and stop the daemon, and turn off the network. Move `mail.db` and `mail.db-wal` to another
+folder, because a log that is left there would be read as a part of the copy. Then copy the file with `original` in its name to `mail.db`, and do not open that file itself. **What waited to be sent when the
+copy was made waits in it again.** If you have used your mail since, look at what waits and remove what has been sent, before you turn on the network. `mail update back copy` does that by itself, and this does not.
 
 **A version that could not try** does not open the store itself, because that would change it without a copy. It goes through the daemon that has the
 store, or says that the same command is to be given once more.

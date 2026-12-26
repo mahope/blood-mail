@@ -156,15 +156,13 @@ def main():
             db.close()
             check(WINDOWS or os.stat(os.path.join(home, name)).st_mode & 0o777 == 0o600, "only the owner can read it")
         failed = {n: digest(os.path.join(home, n)) for n in twice()}
-        # The times of files are compared in whole seconds.
-        time.sleep(1.1)
         add("second")
         publish(folder, "0.1.3")
         begin = time.time()
         said = run("update")
         check(said.endswith("Updated to 0.1.3\n"), f"the daemon comes back as a version that changed the store, in {time.time() - begin:.1f} s", said)
         check(daemon.poll() is None, "it is the same process, for whoever started it")
-        check({n: digest(os.path.join(home, n)) for n in twice()} == failed, "its own second copy is gone, and the one from the trial that failed is as it was", str(twice()))
+        check({n: digest(os.path.join(home, n)) for n in twice()}.items() >= failed.items() and len(twice()) == len(failed) + 1, "it has a second copy too, and the one from the trial that failed is as it was", str(twice()))
         add("third")
         has("first", "second", "third")
         said = run("update", "back", well=False)
