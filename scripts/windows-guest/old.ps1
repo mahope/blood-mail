@@ -102,6 +102,15 @@ try {
     if (-not (Test-Path "$k\versions\0.1.4\mail.exe")) { Put $k 'v014' '0.1.4' }
     Choose $k '0.1.4' 17 '0.1.3'
     $r = Mail $k @('list'); $v = Version $k; Check 'and forward to 0.1.4 again' ($v -match '0\.1\.4' -and $r.said -match 'two' -and $r.said -match 'four' -and (State $k) -notmatch 'trial') "$v $(State $k)"
+    Log "=== The copy cannot have its name, because something with that name is in the way"
+    $f = "$w\fails"; Install $f 'v013'; [void](Mail $f @('import', '--account', 'work', '--address', 'me@example.test', (Letter 'nine'))); [void](Mail $f @('list')); Versions $f; Put $f 'v014' '0.1.4'
+    New-Item -ItemType Directory "$f\data\mail.db.before" | Out-Null; [IO.File]::WriteAllText("$f\data\mail.db.before\x", 'in the way')
+    $sum = (Get-FileHash "$f\data\mail.db").Hash
+    Choose $f '0.1.4' 17 ''; $r = Mail $f @('list'); $v = Version $f
+    Check 'UPDATE does not go on without the copy: 0.1.3 is used, with the mail' ($v -match '0\.1\.3' -and $r.said -match 'nine') "$v $($r.said) $(State $f)"
+    Check 'and the store is byte for byte the same' ($sum -eq (Get-FileHash "$f\data\mail.db").Hash) (Get-ChildItem "$f\data" | ForEach-Object { "$($_.Name)=$($_.Length)" } | Out-String)
+    Remove-Item "$f\data\mail.db.before" -Recurse; Choose $f '0.1.4' 17 ''; $r = Mail $f @('list'); $v = Version $f
+    Check 'when nothing is in the way it becomes 0.1.4' ($v -match '0\.1\.4' -and $r.said -match 'nine') "$v $($r.said) $(State $f)"
     Log 'ALL PARTS DONE'
   }
   [IO.File]::WriteAllText("$w\part", "$($part + 1)")

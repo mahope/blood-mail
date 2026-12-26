@@ -130,7 +130,7 @@ try {
     Choose $f 'mail'
     $r = Small @('list'); Check 'the mail is there although the copy could not be made' ($r.said -match 'eighth') "$($r.code) $($r.said)"
     $r = Small @('version'); Check '0.1.3 is used, because nothing may change without a copy' ($r.said -match '0\.1\.3') "$($r.said) $(State $f)"
-    Log "   state: $(State $f)"; Log "   the file of the store is byte for byte the same: $($before -eq (Get-FileHash $db).Hash)"
+    Log "   state: $(State $f)"; Check 'the store is byte for byte the same' ($before -eq (Get-FileHash $db).Hash)
     Check 'nothing half is left' (-not (Test-Path "$db.before") -and -not (Test-Path "$db.before.new") -and -not (Test-Path "$db.kept")) ((Get-ChildItem "$d\" -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ' ')
     Remove-Item "$d\fill"; Choose $f 'mail'
     $r = Small @('list'); $x = Small @('version'); Check 'with room it becomes 0.1.4, with the mail' ($r.said -match 'eighth' -and $x.said -match '0\.1\.4') "$($r.said) $($x.said) $(State $f)"
