@@ -1,0 +1,88 @@
+namespace hub
+
+// Who has to wait. Those who guess are remembered in the database, so a restart does not help them. How often somebody asks is only in memory.
+
+/// So many can be wrong before it costs anything.
+priv const FREE: i64 = 5
+priv const FIRST_WAIT: i64 = 30
+priv const LONGEST_WAIT: i64 = 3600
+/// After this without a wrong one, it begins again.
+priv const FORGOTTEN: i64 = 86_400
+/// How many are remembered. The oldest goes first, and to push one out somebody has to be wrong this often.
+priv const MOST_REMEMBERED: i64 = 100_000
+/// How many requests a minute, from one address without a token and from one account with one.
+priv const FROM_ADDRESS: u64 = 60
+priv const FROM_ACCOUNT: u64 = 600
+/// Those that are counted at a time.
+priv const MOST_COUNTED: u64 = 20_000
+
+/// Who somebody is, for the table. The same for a name that is an account and one that is not, so the wait does not tell them apart.
+fn Hub.who(h: Hub, kind: str, what: str) -> str {
+    let sum: [u8; 32] = h.own_sum("try:$kind:$what")
+    std.enc.hex_str(sum[0..16])
+}
+
+/// Fails when this one still has to wait.
+fn Hub.may_try(mut h: Hub, who: str, now: i64) needs { std.sys.Fs } fails { Refusal } {
+    let r: bsqlite.RowSet = rows(mut h, "SELECT until FROM tries WHERE who = ?", [txt(who)])?
+    if r.len() == 0 { return }
+    // A clock that was set back would make it longer than anybody ever has to wait.
+    let left: i64 = std.num.min(int(r, 0, 0) - now, LONGEST_WAIT)
+    if left > 0 { fail .Wait { seconds: left } }
+}
+
+/// It was wrong.
+fn Hub.was_wrong(mut h: Hub, who: str, now: i64) needs { std.sys.Fs } fails { Refusal } {
+    let r: bsqlite.RowSet = rows(mut h, "SELECT id, fails, at FROM tries WHERE who = ?", [txt(who)])?
+    let fails_now: i64 = if r.len() > 0 && now - int(r, 0, 2) < FORGOTTEN { int(r, 0, 1) + 1 } else { 1 }
+    let until: i64 = if fails_now < FREE { 0 } else { now + wait_after(fails_now) }
+    if r.len() > 0 {
+        let _ = run(mut h, "UPDATE tries SET fails = ?, at = ?, until = ? WHERE id = ?", [num(fails_now), num(now), num(until), num(int(r, 0, 0))])?
+        return
+    }
+    let all: bsqlite.RowSet = rows(mut h, "SELECT count(*) FROM tries", [])?
+    if int(all, 0, 0) >= MOST_REMEMBERED {
+        let old: bsqlite.RowSet = rows(mut h, "SELECT id FROM tries ORDER BY at LIMIT 1", [])?
+        let _ = run(mut h, "DELETE FROM tries WHERE id = ?", [num(int(old, 0, 0))])?
+    }
+    let _ = run(mut h, "INSERT INTO tries(who, fails, at, until) VALUES(?, ?, ?, ?)", [txt(who), num(fails_now), num(now), num(until)])?
+}
+
+/// Twice as long each time, up to an hour.
+priv fn wait_after(fails_now: i64) -> i64 {
+    let wait: i64 = FIRST_WAIT
+    for _ in 0..std.num.min(fails_now - FREE, 10) { wait = std.num.min(wait * 2, LONGEST_WAIT) }
+    wait
+}
+
+/// It was right. Only for a name or a device: who has an account of their own could otherwise clear an address, and go on guessing at others.
+fn Hub.was_right(mut h: Hub, who: str) needs { std.sys.Fs } fails { Refusal } {
+    let _ = run(mut h, "DELETE FROM tries WHERE who = ?", [txt(who)])?
+}
+
+/// Counts one more request, and fails when there were too many in this minute.
+fn Hub.count(mut h: Hub, who: str, most: u64, now: i64) fails { Refusal } {
+    if now / 60 != h.minute || h.counts.len() >= MOST_COUNTED {
+        h.counts = Map.new()
+        h.minute = now / 60
+    }
+    let n: u64 = (h.counts.get_cloned(who) ?? 0) + 1
+    h.counts.insert(who.clone(), n)
+    if n > most { fail .Wait { seconds: 60 - now % 60 } }
+}
+
+/// Everybody who shares an address counts as one. With IPv6 that is the first half, which is what one customer gets. One that cannot be read is
+/// one address too, so a web server that does not say who asks makes everybody wait for each other.
+fn place_of(address: str) -> str {
+    let read: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(address)
+    match read {
+        .Some(.V4(ip)) => ip.text(),
+        .Some(.V6(ip)) => {
+            let all: [u8; 16] = ip.octets()
+            // An IPv4 address that is written as an IPv6 one.
+            let old: bool = all[0..10].all({ b => b == 0 }) && all[10] == 255 && all[11] == 255
+            if old { "${all[12]}.${all[13]}.${all[14]}.${all[15]}" } else { std.enc.hex_str(all[0..8]) }
+        }
+        .None => "unknown",
+    }
+}

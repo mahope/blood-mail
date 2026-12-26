@@ -1,0 +1,128 @@
+namespace hub
+
+// What can be asked for, and the loop that asks and answers. Everything is `POST /1/` and a word, with JSON in it and out of it. The 1 is the version
+// of what is said, and a server that does not know it says "missing".
+
+/// A request, when its head is here.
+pub struct Call { pub method: str, pub target: str, pub address: str, pub token: Option<str>, pub length: u64 }
+
+priv const SMALL: u64 = 65_536
+/// One piece, as it is written in JSON.
+priv const PIECE: u64 = 400_000
+/// All pieces of an account at once.
+priv const WHOLE: u64 = 12_582_912
+
+/// How long the rest may be, for those that say who they are with a token. None for a word that is not known.
+priv fn most_for(word: str) -> Option<u64> {
+    match word {
+        "state" | "list" | "put-list" | "pieces" | "change" | "refuse" | "sign-out" | "delete" => .Some(SMALL),
+        "put" => .Some(PIECE),
+        "change-key" => .Some(WHOLE),
+        _ => .None,
+    }
+}
+
+priv fn is_open(word: str) -> bool { word == "hello" || word == "sign-in" || word == "create" }
+
+priv fn word_of(c: Call) -> str fails { Refusal } {
+    if c.method != "POST" || !c.target.starts_with("/1/") { fail .Missing }
+    c.target[3..].clone()
+}
+
+/// Whether the rest of this is read at all. Nobody without a token gets to say much, and nobody gets to ask all the time.
+pub fn Hub.admit(mut h: Hub, c: Call, now: i64) needs { std.sys.Fs } fails { Refusal } {
+    let word: str = word_of(c)?
+    if is_open(word) {
+        h.count("address:${place_of(c.address)}", FROM_ADDRESS, now)?
+        if c.length > SMALL { fail .TooLong }
+        return
+    }
+    let most: u64 = most_for(word) ?? fail .Missing
+    let who: Result<Who, Refusal> = try h.who_is(c.token ?? "", now)
+    match who {
+        .Ok(w) => h.count("account:${w.account}", FROM_ACCOUNT, now)?,
+        .Err(e) => {
+            h.count("address:${place_of(c.address)}", FROM_ADDRESS, now)?
+            fail e.clone()
+        }
+    }
+    if c.length > most { fail .TooLong }
+}
+
+/// Does what is asked for. The token is looked at again, because it can have been taken back since the head came.
+pub fn Hub.run(mut h: Hub, c: Call, body: [u8], now: i64) -> str needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
+    let word: str = word_of(c)?
+    match word {
+        "hello" => return h.hello(body)?,
+        "sign-in" => return h.sign_in(body, c.address, now)?,
+        "create" => return h.create(body, c.address, now)?,
+        _ => {}
+    }
+    let w: Who = h.who_is(c.token ?? "", now)?
+    match word {
+        "state" => {
+            let _ = read_form(body, [])?
+            h.state(w)?
+        }
+        "list" => {
+            let _ = read_form(body, [])?
+            let a: Account = h.account(w.account)?
+            h.list_now(a)?
+        }
+        "put-list" => h.put_list(w, body)?,
+        "pieces" => h.pieces(w, body)?,
+        "put" => h.put(w, body)?,
+        "change" => h.change(w, body)?,
+        "change-key" => h.change_key(w, body, now)?,
+        "refuse" => h.refuse(w, body, now)?,
+        "sign-out" => {
+            let _ = read_form(body, [])?
+            h.sign_out(w)?
+        }
+        "delete" => h.delete_account(w, body, now)?,
+        _ => fail .Missing,
+    }
+}
+
+/// The web server before this one writes who asks in this header, and takes away what the one who asks wrote there.
+priv const ASKER: str = "x-real-ip"
+
+priv fn call_of(x: net.Head) -> Call {
+    let said: str = x.header("authorization") ?? ""
+    let token: Option<str> = if said.starts_with("Bearer ") { .Some(said[7..].clone()) } else { .None }
+    Call { method: x.method.clone(), target: x.target.clone(), address: x.header(ASKER) ?? "", token, length: x.length }
+}
+
+/// Answers until `stop` is set. Everything is done by one task, one request after the other, so two devices never do something at the same moment.
+/// `note` is told that the database failed, and never who asked or for what.
+pub fn Hub.serve(mut h: Hub, mut door: net.Door, stop: std.sync.Atomic<bool>, note: |str| -> ()) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { net.Error } {
+    // Those whose rest is on its way.
+    let calls: Map<u64, Call> = Map.new()
+    while !stop.load(.Acquire) {
+        for k in door.wait(500)? {
+            let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+            match k {
+                .Asks { head } => {
+                    let c: Call = call_of(head)
+                    let r: Result<(), Refusal> = try h.admit(c, now)
+                    if r is .Err(e) {
+                        if e is .Failed { note("the database failed") }
+                        door.answer(head.id, e.reply())
+                    } else if door.let_in(head.id) {
+                        calls.insert(head.id, c)
+                    } else {
+                        door.answer(head.id, Refusal.Busy.reply())
+                    }
+                }
+                .Said { id, body } => {
+                    let .Some(c) = calls.remove(id) else { continue }
+                    let r: Result<str, Refusal> = try h.run(c, body, now)
+                    if r is .Err(.Failed) { note("the database failed") }
+                    door.answer(id, match r { .Ok(json) => net.Reply { status: 200, json: json.clone() }, .Err(e) => e.reply() })
+                }
+            }
+        }
+        // Those who hung up on the way. There are never more here than there can be guests.
+        for id in calls.keys() { if !door.is_here(id) { let _ = calls.remove(id) } }
+    }
+}
