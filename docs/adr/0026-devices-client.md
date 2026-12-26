@@ -35,11 +35,12 @@ why, once.
 - `new-key --without` does not wait for an answer about a list, because the device can write another good one before each answer. It counts as a no to that list. Only a question about another key goes before it.
 - The server is told first to take nothing more from it, before this device reads the list or any piece. Then the pieces are read, and the new key is made. If it stops in between, the owner is told that the device is out and still has
   the old key, and asks again.
-- A list that cannot be read, or that has any difference, counts as one that got a no, and the new key comes with another list. A device that was added rightly in that time has to sign in again.
+- A list that cannot be read, or that has any difference, counts as one that got a no, and the new key comes with another list. The owner is told that such a list was passed over, and
+  that a device that was added rightly in that time has to sign in again.
 - A piece that cannot be read, or is not text, is left out and said, and the next ones are read. The number that the server gives for it proves nothing, so it is kept apart from the number that was read. The real piece is taken when it
   comes, also under the same number. No number can be higher than the place that the server gives, or it is not taken.
 - Before something is written over it, and before a new key, it is asked for once more, because it can have been spoilt on the way. If it still does not open, what was last known takes its place, or the mark of something removed when
-  nothing was known, and the owner is told what that was.
+  nothing was known, and the owner is told what that was. What does not come at all when it is asked for once more was made up by the server, and is forgotten.
 - What the store does not take is noted on the row of that piece, and the next ones go on.
 
 **When an account goes.** Nothing in the store keeps its number, because the next account can get the same. What was shared about it is a mark without its address until the others are told, and an account that is set up again is shared
