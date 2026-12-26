@@ -1,0 +1,119 @@
+namespace daemon
+
+priv const LOGO_FILE: str = "GIF89a and a picture"
+
+priv fn visitor(lines: std.sync.Mutex<Vec<Line>>, work: (mut Client) -> Result<bool, actions.Refusal>) -> Result<bool, actions.Refusal> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let found: Option<Client> = greet(take(lines)?)?
+        let .Some(c) = move found else { fail actions.Refusal.Failed { why: "nobody answers" } }
+        let x: Result<bool, actions.Refusal> = work(mut c)
+        c.close()
+        x?
+    }
+}
+
+/// Runs a daemon beside a server with pictures that answers with `script`, until `work` is done. Gives what that server was asked.
+priv fn with_pictures(dir: str, script: fake.Request -> Vec<fake.Act>, work: (mut Client) -> Result<bool, actions.Refusal>) -> (Result<bool, actions.Refusal>, Vec<str>) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let (.Some(page), .Some((stop_far, stop))) = (move made, wire(.Socket)) else { return (.Ok(false), []) }
+    let w: World = World { dir: dir.clone(), url: "" }
+    let config: Config = w.config()
+    config.stop = .Some(stop)
+    config.pictures = page.url()
+    let state: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let lines: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new<Vec<Line>>([])
+    let r: Result<bool, actions.Refusal> = .Ok(false)
+    let asked: Vec<str> = []
+    scope {
+        let pictures: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { page.run(over, script) }
+        let t: std.tasks.Task<Result<bool, actions.Refusal>, std.tasks.NoError> = fork {
+            while state.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let done: Result<bool, actions.Refusal> = visitor(lines, work)
+            poke(stop_far)
+            done
+        }
+        let ended: Result<(), actions.Refusal> = run_daemon(config, lines, state, 1)
+        state.store(2, .Release)
+        r = std.tasks.Task.join_ok(move t)
+        if ended is .Err(e) { r = .Err(e.clone()) }
+        over.store(true, .Release)
+        asked = [q.target.clone() for q in std.tasks.Task.join_ok(move pictures)]
+    }
+    for l in std.sync.Mutex.into_inner(move lines) { cut(l.fd) }
+    cut(stop_far)
+    cut(stop)
+    (r, asked)
+}
+
+/// Waits until this is known about the pictures of the first account's signature.
+priv fn pictures_are(mut c: Client, words: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        if c.run(.ListSignatures { account: .None })? is .Signatures { list } && std.text.join([p.found.clone() for p in list[0].long.pictures], " ") == words { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn logo(name: str) -> str { "<b>Ida</b><img src=\"https://example.test/$name\" width=\"9\" height=\"9\" alt=\"Logo\">" }
+
+/// A store with one account that has this signature, as a program that fetched nothing has left it.
+priv fn earlier(dir: str, html: str) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { store.Error } {
+    let s: store.Store = open_ours("$dir/mail.db")?
+    defer s.close()
+    let a: i64 = s.add_account("home", "me@example.com")?
+    s.set_sign(a, "", false, store.Sign { text: "Ida", html: html.clone() })?
+}
+
+priv fn answers(q: fake.Request) -> Vec<fake.Act> {
+    if q.target == "/gone.gif" { return fake.answer(404, "", "") }
+    if q.target == "/page.gif" { return fake.answer(200, "Content-Type: image/gif\r\n", "<html><body>Sign in</body></html>") }
+    fake.answer(200, "", LOGO_FILE)
+}
+
+test "the daemon fetches the pictures of the signatures that are there, once, and again only when the owner asks" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        earlier(dir, "${logo("a.gif")}${logo("gone.gif")}")?
+        let (r, asked): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { q => answers(q) }, { mut c =>
+            try {
+                let first: bool = pictures_are(mut c, "there failed")?
+                let .Signatures { list } = c.run(.ListSignatures { account: .None })? else { return .Ok(false) }
+                let a: i64 = list[0].account
+                let here: bool = c.run(.GetSignaturePicture { picture: "https://example.test/a.gif" })? is .File { bytes, .. } && bytes == std.bytes.of_str(LOGO_FILE)
+                // A new one is fetched as soon as it is kept. A page is not a picture.
+                let _ = c.run(.ImportSignature { account: a, address: "", short: false, html: .Some(logo("page.gif")), text: .None, keep: true })?
+                let page: bool = pictures_are(mut c, "failed")?
+                let _ = c.run(.FetchPictures { account: a, address: "", short: false })?
+                let again: bool = pictures_are(mut c, "failed")?
+                first && here && page && again
+            }
+        })
+        assert r == .Ok(true)
+        // The last one can still have been on its way when it was looked at.
+        assert asked == ["/a.gif", "/gone.gif", "/page.gif", "/page.gif"] || asked == ["/a.gif", "/gone.gif", "/page.gif"]
+        // Another start asks for nothing that was tried.
+        let (more, none): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { q => answers(q) }, { mut c => try { pictures_are(mut c, "failed")? } })
+        assert more == .Ok(true) && none.len() <= 1
+        let (last, quiet): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { q => answers(q) }, { mut c => try { pictures_are(mut c, "failed")? } })
+        assert last == .Ok(true) && quiet.len() == 0
+    }
+}
+
+test "the daemon ends at once also while a picture is on its way" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        earlier(dir, logo("slow.gif"))?
+        let begun: u64 = std.sys.Clock.now()
+        let (r, asked): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { _ => [fake.Act.Wait { ms: 1500 }, fake.send("HTTP/1.1 404 X\r\n\r\n")] }, { mut c =>
+            try {
+                pass_time(100)
+                pictures_are(mut c, "waits")?
+            }
+        })
+        assert r == .Ok(true) && asked == ["/slow.gif"] && std.sys.Clock.now() - begun < 2_900_000_000
+    }
+}

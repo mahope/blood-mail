@@ -123,14 +123,15 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .Reply { message, all, body } => {
             let m: core.Message = parsed(s.raw(message)?)?
             let own: str = address_of(mut s, accounts[0])?
-            let from: str = came_to(m, own, s.senders(accounts[0])?)
-            let a: core.Answer = m.answer(if all { .All } else { .One }, if from.len() > 0 { from.clone() } else { own })
+            let from: str = goes_from(mut s, m, accounts[0])?
+            let a: core.Answer = without_own(m.answer(if all { .All } else { .One }, if from.len() > 0 { from.clone() } else { own.clone() }), own)
             let what: store.Edit = store.Edit { from: .Some(from), to: .Some(a.to), cc: .Some(a.cc), subject: .Some(a.subject), body: .Some(body.clone()) }
             .Saved { saved: s.new_draft(accounts[0], .Reply, .Some(message), what, who.actor(), "reply", now)? }
         }
         .Forward { message, to, body } => {
             let m: core.Message = parsed(s.raw(message)?)?
-            let what: store.Edit = store.Edit { to: .Some(to.clone()), subject: .Some(m.answer(.Forward, "").subject), body: .Some(body.clone()) }
+            let from: str = goes_from(mut s, m, accounts[0])?
+            let what: store.Edit = store.Edit { from: .Some(from), to: .Some(to.clone()), subject: .Some(m.answer(.Forward, "").subject), body: .Some(body.clone()) }
             .Saved { saved: s.new_draft(accounts[0], .Forward, .Some(message), what, who.actor(), "forward", now)? }
         }
         .DeleteDraft { draft, version } => .Saved { saved: s.delete_draft(draft, version, who.actor(), "delete-draft", now)? },
@@ -167,25 +168,37 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .NewPassword { account } => .Account { account },
         .RemoveAccount { account } => {
             s.remove_account(account)?
+            need_pictures(mut s)?
             .Account { account }
         }
         .SetReadOnly { account, on } => {
             s.set_read_only(account, on)?
             .Account { account }
         }
-        .SetSignature { account, signature, address, short } => {
-            s.set_sign(account, address, short, store.Sign { text: signature.clone() })?
+        .SetSignature { account, signature, address, short, edit } => {
+            s.set_sign(account, address, short, store.Sign { text: signature.clone() }, edit)?
+            need_pictures(mut s)?
             .Account { account }
         }
-        .ListSignatures => list_signatures(mut s, accounts)?,
-        .ReadSignature { account, address } => .Signatures { list: [signatures_of(s.signing(account, address)?, true)] },
-        .ImportSignature { account, address, short, html, text, keep } => import_signature(mut s, account, address, short, html, text, keep)?,
-        .UseSignature { account, address, used, answers } => {
-            s.use_sign(account, address, used, answers)?
+        .ListSignatures => list_signatures(mut s, who, accounts)?,
+        .ReadSignature { account, address } => read_signature(mut s, who, account, address)?,
+        .ImportSignature { account, address, short, html, text, keep, edit } => import_signature(mut s, account, address, short, html, text, keep, edit)?,
+        .UseSignature { account, address, used, answers, sign } => {
+            s.use_sign(account, address, used, answers, sign)?
             .Account { account }
+        }
+        .NameSignature { sign, name } => {
+            s.name_sign(sign, name)?
+            .Account { account: accounts[0] }
         }
         .RemoveSignature { account, address, short } => {
             s.set_sign(account, address, short, store.Sign {})?
+            need_pictures(mut s)?
+            .Account { account }
+        }
+        .GetSignaturePicture { picture } => signature_picture(mut s, picture)?,
+        .FetchPictures { account, address, short } => {
+            fetch_pictures(mut s, account, address, short)?
             .Account { account }
         }
         .SetName { account, address, name } => {
@@ -357,12 +370,32 @@ priv fn address_of(mut s: store.Store, account: i64) -> str needs { std.sys.Fs }
     ""
 }
 
-/// The address of ours that a message came to, when it is one that the owner has added, and not the account's own.
-priv fn came_to(m: core.Message, own: str, added: Vec<str>) -> str {
+/// The address that an answer goes from, or empty for the account's own. When the server does not take that, it is the first one that
+/// it does take, as for a new message.
+priv fn goes_from(mut s: store.Store, m: core.Message, account: i64) -> str needs { std.sys.Fs } fails { store.Error } {
+    let others: Vec<str> = s.other_addresses(account)?
+    if others.len() == 0 || s.identity(account)? is .Some(_) { return came_to(m, address_of(mut s, account)?, others) }
+    let came: str = came_to(m, "", others)
+    if came.len() > 0 { came } else { others[0].clone() }
+}
+
+/// The account's own address does not get a copy of what goes from another one of it.
+priv fn without_own(a: core.Answer, own: str) -> core.Answer {
+    let to: Vec<core.Address> = core.left_out(a.to, own)
+    if to.len() == 0 { return a.clone() }
+    core.Answer { to: core.written_all(to), cc: core.written_all(core.left_out(a.cc, own)), subject: a.subject.clone() }
+}
+
+/// The address of ours that a message came to, also as a copy, or empty for the account's own. Of several, the one that is written
+/// first in it. One that we wrote ourselves is answered from the address that it was sent from.
+priv fn came_to(m: core.Message, own: str, others: Vec<str>) -> str {
     let there: Vec<str> = [a.addr.lower() for a in m.to]
     for a in m.cc { there.push(a.addr.lower()) }
-    if there.contains(own.lower()) { return "" }
-    for a in added { if there.contains(a.lower()) { return a.clone() } }
+    if m.from.len() > 0 { there.push(m.from[0].addr.lower()) }
+    for t in there {
+        if t == own.lower() { return "" }
+        for a in others { if t == a.lower() { return a.clone() } }
+    }
     ""
 }
 
@@ -370,7 +403,7 @@ priv fn came_to(m: core.Message, own: str, added: Vec<str>) -> str {
 /// owner's other accounts, as far as `who` sees them, are nobody else.
 priv fn beside(mut s: store.Store, who: Caller, m: core.Message, account: i64, from: str) -> (str, str) needs { std.sys.Fs } fails { store.Error } {
     let own: str = address_of(mut s, account)?
-    let came: str = if from.len() > 0 { from.clone() } else { came_to(m, own, s.senders(account)?) }
+    let came: str = if from.len() > 0 { from.clone() } else { goes_from(mut s, m, account)? }
     let a: core.Answer = m.beside(if came.len() > 0 { came } else { own })
     let mine: str = std.text.join([x.address.clone() for x in s.accounts()? if x.address.len() > 0 && who.sees(x.id)], ", ")
     (core.written_all(core.left_out(a.to, mine)), core.written_all(core.left_out(a.cc, mine)))
@@ -381,6 +414,8 @@ priv fn beside(mut s: store.Store, who: Caller, m: core.Message, account: i64, f
 priv fn shown_to(mut s: store.Store, who: Caller, draft: store.Draft) -> store.Draft needs { std.sys.Fs } fails { store.Error } {
     let out: store.Draft = draft.clone()
     if !who.owner && draft.about is .Some(about) && !who.sees(s.message(about)?.account) { out.about = .None }
+    // It can be the number of one that it does not see. The words are with the draft.
+    if !who.owner { out.sign = 0 }
     out
 }
 
@@ -389,7 +424,7 @@ priv fn sheet_of(mut s: store.Store, who: Caller, draft: store.Draft) -> Sheet n
     out.files = [p.file.clone() for p in pieces(mut s, out.draft)?]
     out.name = if s.identity(draft.account, draft.from)? is .Some(i) { i.name.clone() } else { "" }
     if draft.signed {
-        let sign: Signature = signature_of(s.signature_for(draft.account, draft.from, draft.kind != .New)?)
+        let sign: Signature = signature_of(s.signature_of(draft)?)
         if compose.takes_signature(compose.read(draft.body), compose.read(sign.text), sign.in_html) {
             out.signature = sign.text.clone()
             out.signature_html = sign.html.clone()

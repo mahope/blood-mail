@@ -30,7 +30,7 @@ These three are built first and polished most. There is one inbox for all accoun
 ### Not in version 1
 
 Calendar, chat, shared team inboxes, end-to-end encryption (PGP, S/MIME), a phone app, and a hosted service.
-The last two come later, as phase 8.
+The last two come later, as phases 8 and 9.
 Shared OAuth credentials: each user registers their own client id with Google or Microsoft.
 
 ## Architecture
@@ -213,7 +213,10 @@ follows direction 5, *Line*, in `spikes/inbox`.
 - **Waiting for you is first**, with the words that ask, and then the rest in order of time. One key moves a thread in or out. It is shown only when the rule is right
   often enough on real mail.
 - **An answer stands beside the message**, and what is asked for is marked while it is answered. What is typed goes to the answer.
-- **Who it is from, and which signature**, are chosen in the message, and the signature follows the address.
+- **Who it is from, and which signature**, are chosen in the message, and the signature follows the address. From is a line of its own with a
+  list under it, an answer goes from the address that the message came to, and a new message from the account that is open or the address
+  used last. Any signature can be chosen for one message, and another address takes its own again
+  ([decision](docs/adr/0019-who-it-is-from.md)).
 - **Undo stands beside what it undoes**, and Stop holds back everything an agent has written, also what is on its way.
 - **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads.
 - **Marks** are for doing one thing to many: `X`, `Shift` with a move or a click, `Ctrl` with a click, `Ctrl+A`. A mark belongs
@@ -237,9 +240,9 @@ follows direction 5, *Line*, in `spikes/inbox`.
   distances of a message that is read, and no marks are. A letter that is typed is that letter. Each kind of formatting has a key, and
   buttons show while something is chosen. The signature stands under the text and is changed there
   ([decision](docs/adr/0010-writing.md)).
-- **A signature belongs to an address**, with a short one or none for answers, and one key leaves it out of a message. One from an HTML
-  file is there too: cleaned, shown in both versions first, and then sent as it is ([decision](docs/adr/0014-signatures.md)). Not there
-  yet: drawing its table and colours in the window, choosing the file from a list, and trying it in other mail programs.
+- **A signature belongs to an address**, with a short one or none for answers, and one key leaves it out of a message. Several addresses can
+  have the same one. One from an HTML file is there too: cleaned, shown in both versions first, drawn as it will be seen, and then sent as it
+  is ([decision](docs/adr/0014-signatures.md)). Not there yet: choosing the file from a list, and trying it in other mail programs.
 - **What looks like a mistake is said once, before a message is sent**, a line for each: a file that was forgotten, no subject or text, a mistyped
   address, the wrong account. Sending again sends it ([decision](docs/adr/0016-check-before-sending.md)).
 - **Type**: Instrument Sans, two weights, upright and slanted. Dark and light are both designed, with WCAG AA contrast for text, also on a chosen line.

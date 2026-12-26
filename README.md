@@ -97,21 +97,24 @@ computer sleeps, its clock is changed or summer time starts.
 Each address that you send from can have its own signature, that of the account, or none, and a short one for answers and forwards:
 
 ```sh
-build/mail signature list                                  # every address, its name and its signature
+build/mail signature list                                  # every address and its signature, and then the signatures by number
 build/mail signature set 1 "The shop" --address sales@example.com
 build/mail signature set 1 "Ida" --short                   # for answers and forwards from now on
 build/mail signature answers 1 none                        # or same, short, account
 build/mail signature use 1 none --address sales@example.com # or own, account
+build/mail signature use 2 sales@example.com               # the same one for another address. A change to it is a change for both
+build/mail signature rename sales@example.com "The shop"   # what it is called in lists
 build/mail signature file 1 signature.html                 # shows both versions. With --keep it is used
 build/mail signature server 1                              # what a JMAP server has, if anything
 build/mail signature name 1 "Ida Berg"                     # in front of the address, also with IMAP
 build/mail signature remove 1 --short
-build/mail write 1 --signature off                         # only this message
+build/mail write 1 --signature "The shop"                  # only this message. Or a number, none, or on for that of the address
 ```
 
 A signature from an HTML file is sent as it was, with its tables, styles and pictures by `https` address. Scripts, forms, style sheets, hidden
-text and everything else that is not known to be harmless are left out, and you are told what. Its pictures are fetched by those who get the mail and never by this program.
-Only you can change a signature, and no agent. It has not been tried in other mail programs yet: the tests look at the bytes that
+text and everything else that is not known to be harmless are left out, and you are told what. Its pictures are fetched
+once when you keep it, to show them in the window, and again only with `mail signature fetch 1`. Whoever has them learns your internet address then. What is sent has only their address.
+Only you can choose or change a signature, and no agent. A message that goes from another address after all has the signature of that address. It has not been tried in other mail programs yet: the tests look at the bytes that
 are sent ([more](docs/adr/0014-signatures.md)).
 
 Drafts can be written, changed, deleted and put back, by you and by an agent with that access. They are only on this
@@ -231,16 +234,26 @@ While you write:
 | `Tab`, `Shift+Tab` in a list | A level deeper, or back |
 | `Alt+F10` | Shows the buttons for all this, and goes to them. They are also there while something is chosen |
 | `Ctrl+Shift+V` | Paste only the letters |
+| `Ctrl+Shift+E` | The addresses that you can send from |
+| `Ctrl+Shift+G` | All your signatures, to choose another one for this message |
 | `Ctrl+Shift+S` | Leaves the signature out of this message, or puts it back |
 | `Ctrl+Shift+F` | Add a file |
 
 You see the formatting and never the marks, and a `*` that you type is a `*`. What you paste is text, because `ui` does not give the
 formatting of what was copied in another program yet. An address that you paste on chosen words makes them a link.
 
-The signature of the address that you send from stands under the text. Click on it to change it. With `Ctrl+K` and the word
-"signature" you find the rest: bring one in from an HTML file, write one for this address alone or a short one for answers, use none,
-take over what the server has, and change your name. One from an HTML file is shown as its words, with a frame for each picture, and you
-see both versions before it is used. A click on the sender shows your addresses. Write a part of one to find it.
+The signature of the address that you send from stands under the text. One in HTML is drawn as it will be seen, with its table, logo and colours,
+and on a light card in the dark when it has colours. One that cannot be drawn is shown as its words. Click on one that you wrote here to change it.
+The line under it says which one it is, and opens the list of all of them, with how many addresses have each. The one that you choose is for this message only, also when
+you close the draft and open it again, until you choose another address to send from. In the same list you find none, write or change this one, bring one in
+from an HTML file, use this one always for the address, change what it is called, and fetch its pictures again. You see both versions of one from a file
+before it is used. With `Ctrl+K` and the word "signature" you find the rest: write one for this address alone or a short one for answers,
+take over what the server has, and change your name.
+
+From is the first line of a message. A click on it, or `Enter` when it has the focus, shows your addresses right under it: the five that you used last,
+and then all of them by account, each with its signature. Write a part of an address, a name or an account to find one. An account that is
+read-only is there and says so. An answer goes from the address that the message came to, also when that was a copy. A new message
+goes from the account that is open, and otherwise from the address that you used last ([more](docs/adr/0019-who-it-is-from.md)).
 
 HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
 headings itself. Colours, pictures and side-by-side layout are left out.
