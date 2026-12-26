@@ -66,6 +66,137 @@ test "fuzz: good mail with bytes changed, removed and cut" (seed: u64) {
     }
 }
 
+/// How many multiparts part `i` is inside.
+priv fn depth_of(m: Message, i: u64) -> u64 {
+    let (n, at): (u64, u64) = (0, i)
+    while m.parts[at].parent != at {
+        // One that comes before it, so this always ends.
+        assert m.parts[at].parent < at
+        at = m.parts[at].parent
+        n += 1
+    }
+    n
+}
+
+test "fuzz: parts in parts in parts, with boundaries that are wrong, missing or begin like each other" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let kinds: Vec<str> = "mixed|alternative|related|digest|signed|MIXED|x".split("|")
+    for _ in 0..20 {
+        let levels: u64 = 1 + r.below(60)
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ends: Vec<str> = []
+        for i in 0..levels {
+            // "b", "bb" and "bbb" begin like each other, and now and then two are the same.
+            let mark: str = if r.below(3) == 0 { "b".repeat(1 + r.below(4)) } else { "b$i" }
+            raw.push_str("Content-Type: multipart/${kinds[r.below(kinds.len())]}; boundary=\"$mark\"\r\n\r\n")
+            if r.below(4) == 0 { raw.push_str("--$mark\r\n\r\nBeside $i\r\n") }
+            if r.below(12) != 0 { raw.push_str("--$mark\r\n") }
+            ends.push(mark)
+        }
+        raw.push_str("Content-Type: text/plain\r\n\r\nThe innermost\r\n")
+        for i in 0..levels {
+            let mark: view str = ends[levels - 1 - i]
+            match r.below(4) {
+                0 => {}
+                1 => raw.push_str("--$mark\r\n\r\nAfter\r\n"),
+                _ => raw.push_str("--$mark--\r\n"),
+            }
+        }
+        let m: Message = parse(raw.view_of())?
+        assert m.parts.len() <= MAX_PARTS
+        for i in 0..m.parts.len() { assert depth_of(m, i) <= MAX_DEPTH + 1 }
+        let _ = read_all(raw.view_of())?
+    }
+}
+
+test "parts that go deeper than the limit are kept as a file, and say so" {
+    for levels in [MAX_DEPTH, MAX_DEPTH + 1, MAX_DEPTH + 2, 3000u64] {
+        let all: std.text.Builder = std.text.Builder.new()
+        for i in 0..levels { all.push_str("Content-Type: multipart/mixed; boundary=b$i\r\n\r\n--b$i\r\n") }
+        all.push_str("\r\nThe innermost\r\n")
+        let raw: Vec<u8> = std.bytes.of_str(all.finish())
+        let m: Message = parse(raw)?
+        let deep: bool = levels > MAX_DEPTH
+        assert m.cut == deep && m.attachments(raw).len() == (if deep { 1 } else { 0 })
+        assert m.text(raw).contains("The innermost") == !deep
+        assert m.parts.len() == std.num.min(levels, MAX_DEPTH) + 1
+    }
+    // Many in each, down to the limit, is still not more than the limit in all.
+    let wide: str = "x"
+    for i in 0..8 { wide = "Content-Type: multipart/mixed; boundary=b$i\r\n\r\n${"--b$i\r\n$wide\r\n".repeat(4)}--b$i--\r\n" }
+    let m: Message = parse(std.bytes.of_str(wide))?
+    assert m.parts.len() == MAX_PARTS && m.cut
+}
+
+test "fuzz: header fields that are very long, folded or many" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let names: Vec<str> = "Subject|From|To|Cc|References|Message-ID|Date|Content-Type|Content-Disposition|Content-ID|X-Other".split("|")
+    let pieces: Vec<str> = "a|\"|(|)|<|>|,|;|:|=|\\|<a@example.com>, |\"Ann\" <ann@example.com>,|=?utf-8?B?w6U=?= |=?utf-8?Q?=F3=A0?=|=?|; name*0*=utf-8''%C3|; name*999=x|; boundary=b|\u{E0061}|\u{FFF9}|\u{E6}".split("|")
+    for _ in 0..2 {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _ in 0..1 + r.below(3) {
+            raw.push_str(names[r.below(names.len())])
+            raw.push_str(": ")
+            // Around the limit, and far over it.
+            let size: u64 = if r.below(2) == 0 { MAX_HEADER_BYTES - 40 + r.below(80) } else { r.below(3 * MAX_HEADER_BYTES) }
+            let piece: str = pieces[r.below(pieces.len())].clone()
+            let fold: u64 = r.below(3)
+            let to: u64 = raw.len() + size
+            while raw.len() < to {
+                raw.push_str(piece)
+                if r.below(20) == 0 { raw.push_str(pieces[r.below(pieces.len())]) }
+                if fold == 1 && r.below(30) == 0 { raw.push_str("\r\n ") }
+            }
+            raw.push_str("\r\n")
+        }
+        raw.push_str("X-Last: here\r\n\r\nThe body\r\n")
+        let m: Message = parse(raw.view_of())?
+        for h in m.headers { assert h.value.len() <= MAX_HEADER_BYTES }
+        assert m.headers[m.headers.len() - 1].name == "x-last"
+        assert m.to.len() <= MAX_ADDRESSES && m.references.len() <= MAX_REFERENCES
+        let _ = read_all(raw.view_of())?
+    }
+}
+
+test "a header field ends at the limit, and what comes after it is read" {
+    for (over, kept) in [(0u64, MAX_HEADER_BYTES), (1u64, MAX_HEADER_BYTES), (2_000_000u64, MAX_HEADER_BYTES)] {
+        let raw: Vec<u8> = std.bytes.of_str("X-Long:${"a".repeat(MAX_HEADER_BYTES + over)}\r\nSubject: Hi\r\n\r\nBody")
+        let m: Message = parse(raw)?
+        assert m.headers[0].value.len() == kept && m.subject == "Hi" && m.text(raw) == "Body"
+    }
+    let folded: Vec<u8> = std.bytes.of_str("X-Long: a\r\n${" ${"b".repeat(99)}\r\n".repeat(20_000)}Subject: Hi\r\n\r\nBody")
+    let m: Message = parse(folded)?
+    assert m.headers[0].value.len() > MAX_HEADER_BYTES - 200 && m.headers[0].value.len() <= MAX_HEADER_BYTES && m.subject == "Hi"
+    let many: Vec<u8> = std.bytes.of_str("Subject: Hi\r\n${"X: y\r\n".repeat(50_000)}\r\nBody")
+    let n: Message = parse(many)?
+    assert n.headers.len() == MAX_HEADERS && n.subject == "Hi" && n.text(many) == "Body"
+}
+
+test "fuzz: character sets that are wrong, unknown or broken off" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let sets: Vec<str> = "utf-8|UTF8|iso-8859-1|iso-8859-15|windows-1252|utf-16|utf-7|gb18030|shift_jis|x-none||utf-8*da|\u{E6}|  utf-8  |${"a".repeat(3000)}".split("|")
+    // The start of a letter without the rest, one written too long, half a pair, one past the last, and the start of a tag.
+    let broken: [[u8]; 9] = [b"\xC3", b"\xC0\xAF", b"\xED\xA0\x80", b"\xF4\x90\x80\x80", b"\xF3\xA0", b"\xE2\x80", b"\xEF\xBF\xB9", b"\xFF\xFE", b"\x80\xA4\x1B"]
+    for _ in 0..60 {
+        let data: Vec<u8> = []
+        for _ in 0..r.below(30) {
+            match r.below(3) {
+                0 => data.push_bytes(broken[r.below(broken.len())]),
+                1 => data.push(r.below(256).to_u8()),
+                _ => data.push_bytes(b"<p>ab "),
+            }
+        }
+        let set: str = sets[r.below(sets.len())].clone()
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw.push_str("Subject: =?$set?B?${std.enc.base64_str(data, .Standard)}?=\r\nContent-Type: text/${if r.below(2) == 0 { "html" } else { "plain" }}; charset=\"$set\"\r\nContent-Transfer-Encoding: base64\r\n\r\n${std.enc.base64_str(data, .Standard)}")
+        let m: Message = parse(raw.view_of())?
+        for s in [m.subject.clone(), m.text(raw.view_of()), m.markdown(raw.view_of()), clean_text(without_hidden(decode_html_file(data)))] {
+            assert clean_text(s) == s && without_hidden(s) == s
+        }
+        let _ = read_all(raw.view_of())?
+    }
+}
+
 test "large hostile input is read in reasonable time" {
     // Each of these is slow in a parser that starts over for every open element.
     for piece in ["<div>", "<a href=", "<!--", "<svg>", "<table>", "<table><tr><th>", "<", "&", "=?a?Q?", "\"", "(", ">", "* ", "[", "</p>", "<p><ul><li>"] {
