@@ -141,8 +141,8 @@ owner has to have a way back that does not wait for us. `mail update back` still
   message on the server is left alone, because it can be the one that was sent. A draft from then that was sent since is a draft again. Changes that waited for a server, as a message to be
   moved or a label to be removed, are taken back, because they can have been done since, and a second time can undo what the owner did later. Agents are paused and their requests are over,
   because the owner can have stopped them since. An account that is read-only or gone today is read-only in the copy. One is the same only when its number and its user are.
-- **Nothing is only here when it goes.** While a message is being sent, or was sent and is not among the sent mail on the server yet, going back is refused. When the server has refused such a copy
-  three times, it holds nobody up.
+- **What was sent is not lost without a word.** While a message is being sent, or was sent and is not among the sent mail on the server yet, going back is refused. When the server has refused such a
+  copy three times, it holds nobody up. When the server cannot be reached, the owner can make a backup and close the account for sending. Then the message is only in the backup, and the text says so.
 - **The new version is not called bad.** New versions are only told about from then on, so it does not come back by itself, and `mail update` takes it again. `mail update auto on` lets them
   come by themselves again, and the text says so.
 - **Only the two versions that the copy is from use it.** `mail.db.kept.from` says which they are and when the copy was made. When a later version has come, or has come and failed, the version
@@ -156,7 +156,14 @@ the seven days, counted from when it was made and not from when it was last look
 has another form, and that has not been tried. A backup that the new version made cannot be read by the version before.
 
 A copy that a killed version had not noted yet is removed when the next version is chosen, or after seven days. It never takes the place of the one that is kept. When the disk is too full to write
-down what a copy is from, the new version has not worked, and the copy is put back as after any other trial that failed.
+down what a copy is from, the new version has not worked, and the copy is put back as after any other trial that failed. After two of those it is called bad, also when the disk has room again,
+and the next version is taken instead.
+
+When the copy cannot have its new name on Windows, because another program holds it for more than a second, it is removed. A copy with its old name could be put back by itself. Then there is no
+copy, and `mail update back copy` says so.
+
+One way to a copy that is too new is left: 0.1.0, 0.1.1 or 0.1.2 was installed, and the files of the version that is used are damaged in the moment when the next one is on trial. The installed program
+then forgets which version was used, and this one cannot see that. It takes the copy, and says that the store is too new. Nothing more is lost, and a newer version that is installed by hand can use it.
 
 **A version that could not try** does not open the store itself, because that would change it without a copy. It goes through the daemon that has the
 store, or says that the same command is to be given once more.
