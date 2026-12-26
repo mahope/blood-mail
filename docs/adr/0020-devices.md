@@ -113,16 +113,23 @@ The owner chooses for each account whether other devices may send what waits. If
 If they may, the finished message is a piece, encrypted as the others, byte for byte as it was approved. When its time comes, a device **asks the server for it, and the server
 gives it to the first one and to nobody else, ever**. The server cannot read what it gives away. So:
 
-- **Nothing is sent twice.** A device that stops after it got the message and before it has said how it went does not make it free again. It finishes when
-  it is back. After 12 hours the owner is told that nobody knows if it was sent, and it is never sent again by itself.
+- **Nothing is sent twice.** A device that stops after it got the message does not make it free again. When it is back, it looks for the `Message-ID` in the sent mail, as ADR 5
+  and ADR 9 do, and says what became of it. Another device that is on looks too, 15 minutes after it was given away. Found: it was sent, and all say so. Not found: the owner is
+  told that nobody knows, and it is never sent again by itself. Not being there is no proof, because some servers do not keep what was sent.
 - **A device that cannot send gives it back**, only when it has not begun: it has no password for that account, or the account is only read there.
-- **Taking it back** is the same question. Either the undo or the sending gets it first, and the other hears about it.
-- **Without a connection to our server it does not leave**, not even from the device where it was approved, because another one can have it. The window says so. After 12 hours it
-  is a draft again, as before.
+- **Taking it back and giving it away are one step on the server**, on the same row. Whoever comes first gets it. Who takes it back after that is told
+  "it is being sent", never "taken back". To change it is to take it back, write, and approve a new one.
+- **If no device was on, it does not leave late by itself.** Up to 12 hours is as ADR 18 has it. After that no device asks for it, it is a draft again, and the owner
+  chooses. The same when our server cannot be reached: it does not leave, not even from the device where it was approved, because another one can have it. The window says so.
+- **The moment is in UTC, as in ADR 18.** A device compares its clock with the one of our server each time it asks. When they are more than two minutes apart, it waits until both
+  say that the time has come, and tells the owner that a clock is wrong.
+- **The server is not told the time that was chosen.** It sees when a message was put there, how large it is, and when it was asked for, which is about when it was sent.
+- **A device that is taken out loses what waits.** Its token gets nothing more, and what waits is encrypted again with the new key. What it had been given and had not finished
+  counts as not known, and is looked for in the sent mail by another device.
 - It leaves by the mail server of the account, as always. Our server sends no mail.
 - An agent does not get more by this. The message was approved before it became a piece, and a device that takes it needs no agent.
 
-**To send while all computers and phones are off, something has to be on.** That can be a daemon on a server that the owner has let in as a device and given the
+**To send while all computers and phones are off, something has to be on.** The owner turns it on for each account, and it is off until then. It is a daemon on a server that the owner has let in as a device and given the
 password of that account: the next section. It can be the same computer as our server, but then who breaks into it has what that daemon has, so the owner is told
 that before. The server alone never can: it has neither the key nor the password.
 
