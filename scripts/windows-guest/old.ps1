@@ -151,7 +151,7 @@ try {
       Log "=== LAUNCHER $($o.v): the trial of 0.1.4 fails after it changed the store, and $(if ($how -eq 'log') { 'another program has the log' } else { 'nothing can read the store, and it cannot be moved' })"
       $f = "$w\lost$($o.v)$how"; $name = "only$($o.v)$how"; $db = "$f\data\mail.db"
       Install $f $o.v; [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", (Letter $name))); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
-      if (Test-Path "$db-wal") { Log "RESULT UNDECIDED there is a log before the update: $((Get-Item "$db-wal").Length)" }
+      if (Test-Path "$db-wal") { $l = (Get-Item "$db-wal").Length; Check "nothing is in the log before the update from $($o.v)" ($l -eq 0) "$l" }
       $sum = (Get-FileHash $db).Hash
       # Nothing can be written with this name, so 0.1.4 cannot end its trial after it has changed the store.
       New-Item -ItemType Directory "$db.kept.from" | Out-Null; [IO.File]::WriteAllText("$db.kept.from\x", "x")

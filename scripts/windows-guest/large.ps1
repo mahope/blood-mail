@@ -53,24 +53,35 @@ try {
     Fresh; Copy-Item "$big\mid.db" $db
     [void](Mail $d @('list')); Versions $d; Put $d 'v014' '0.1.4'; Copy-Item $db "$w\mid.db"; $sum = (Get-FileHash $db).Hash
     Log "=== 0.1.4 is killed by a program from outside at three places, with a store of $(Size $db) bytes"
-    foreach ($where in 'first', 'second', 'change') {
+    foreach ($where in 'first', 'named', 'second', 'change') {
       Get-ChildItem "$d\data" -File | Remove-Item -Force; Copy-Item "$w\mid.db" $db; Choose $d '0.1.4' 17 ''
       $x = Start-Process "$d\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\k.txt"
       $end = (Get-Date).AddSeconds(300); $hit = $false
       while ((Get-Date) -lt $end -and -not $hit -and -not $x.HasExited) {
-        $hit = switch ($where) { 'first' { (Size "$db.before.new") -gt 50MB } 'second' { (Size "$db.original.new") -gt 50MB } 'change' { (Peek "$d\versions\state") -match 'copy ' } }
+        $hit = switch ($where) { 'first' { (Size "$db.before.new") -gt 50MB } 'named' { Test-Path "$db.before" } 'second' { (Size "$db.original.new") -gt 50MB } 'change' { (Peek "$d\versions\state") -match 'copy ' } }
       }
       Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 300
       Log "   killed at '$where', hit=$hit: $(Files $d) $(State $d)"
       Check "the kill came at the right place: $where" $hit
-      $log = Size "$db-wal"; $same = (Get-FileHash $db).Hash -eq $sum
-      if ($where -eq 'change') { $o = Originals $db $sum; Check 'killed around the change: the store is as it was, or both copies are' (($same -and $log -eq 0) -or ($o -eq 1 -and (Get-FileHash "$db.before").Hash -eq $sum)) "same=$same log=$log second copies=$o" }
-      else { Check "killed in the $where copy: the store is byte for byte the same" ($same -and $log -eq 0) "same=$same log=$log"; Check "killed in the $where copy: what is half done does not count" ((State $d) -notmatch 'copy ' -and (Originals $db $sum) -eq 0) (State $d) }
+      $wal = Size "$db-wal"; $same = (Get-FileHash $db).Hash -eq $sum
+      if ($where -eq 'change') { $o = Originals $db $sum; Check 'killed around the change: the store is as it was, or both copies are' (($same -and $wal -eq 0) -or ($o -eq 1 -and (Get-FileHash "$db.before").Hash -eq $sum)) "same=$same log=$wal second copies=$o" }
+      else { Check "killed in the $where copy: the store is byte for byte the same" ($same -and $wal -eq 0) "same=$same log=$wal"; Check "killed in the $where copy: what is half done does not count" ((State $d) -notmatch 'copy ' -and (Originals $db $sum) -eq 0) (State $d) }
       if ($where -eq 'first') { Check 'the half first copy does not have the name of a copy' (-not (Test-Path "$db.before")) }
-      $r = Run "$d\mail.exe" @('--store', $db, 'list') 600; $v = Version $d
+      if ($where -eq 'named' -or $where -eq 'second') {
+        # The version before is used in between, and has new mail. The copy from the first start is whole then, but old.
+        Remove-Item "$d\versions\state"; $r = Mail $d @('import', '--account', 'work', '--address', 'me@example.test', (Letter "since$where"))
+        $v = Version $d; Check "0.1.3 has new mail between the two starts after '$where'" ($r.code -eq 0 -and $v -match '0\.1\.3' -and (Size "$db-wal") -eq 0) "$v $($r.said) $(Files $d)"
+        $was = $sum; $sum = (Get-FileHash $db).Hash; Choose $d '0.1.4' 17 ''
+        Check "the old copy is there and is not the store any more after '$where'" ((Test-Path "$db.before") -and (Get-FileHash "$db.before").Hash -eq $was -and $sum -ne $was) (Files $d)
+      }
+      $again = $false; $p = Start-Process "$d\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\k.txt"
+      while (-not $p.HasExited) { if (Test-Path "$db.before.new") { $again = $true } }
+      $r = @{ code = 0; said = [IO.File]::ReadAllText("$w\k.txt") }; $v = Version $d
+      if ($where -eq 'named' -or $where -eq 'second') { Check "the old copy was made again after '$where', and the new mail is there" ($again -and $r.said -match "since$where") $r.said; }
       Check "the next start after '$where' becomes 0.1.4 with the mail" ($v -match '0\.1\.4' -and $r.said -match 'large') "$v $($r.code) $($r.said) $(State $d)"
       Check "nothing half is left after '$where'" (-not (Test-Path "$db.before") -and -not (Test-Path "$db.before.new") -and -not (Test-Path "$db.original.new") -and -not (Test-Path "$db.before.sum")) (Files $d)
       Check "both copies are the store from before after '$where'" ((Get-FileHash "$db.kept").Hash -eq $sum -and (Originals $db $sum) -eq 1) (Files $d)
+      $sum = (Get-FileHash "$w\mid.db").Hash
     }
   }
   if ($part -eq 2 -or $part -eq 3) {
@@ -78,10 +89,11 @@ try {
     $sum = (Get-FileHash $db).Hash; Choose $d '0.1.4' 17 ''
     Log "=== A store of $(Size $db) bytes"
     $at = Get-Date; $p = Start-Process "$d\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\big.txt" -RedirectStandardError "$w\bigerr.txt"; $h = $p.Handle
-    $marks = @{}; $trials = 0
+    $marks = @{}; $trials = 0; $firsts = 0; $on = $false
     while (-not $p.HasExited -and ((Get-Date) - $at).TotalSeconds -lt 3000) {
       $s = [int]((Get-Date) - $at).TotalSeconds
       foreach ($e in '.before.new', '.before', '.before.sum', '.original.new', '.kept') { if (-not $marks[$e] -and (Test-Path "$db$e")) { $marks[$e] = $s; Log "   $e is there after $s s" } }
+      $is = Test-Path "$db.before.new"; if ($is -and -not $on) { $firsts++ }; $on = $is
       if ((State $d) -match 'trial (\d)') { if ([int]$Matches[1] -gt $trials) { $trials = [int]$Matches[1]; Log "   start $trials on trial after $s s" } }
       Start-Sleep -Milliseconds 500
     }
@@ -89,7 +101,7 @@ try {
     Log "SEEN $s s and $trials starts on trial, until the mail was listed. Each start may take 900 s. $(Files $d)"
     Check 'the large store became 0.1.4 with its mail' ((Version $d) -match '0\.1\.4' -and $said -match 'large') "$($p.ExitCode) $said $([IO.File]::ReadAllText("$w\bigerr.txt")) $(State $d)"
     Check 'both copies are the store from before' ((Get-FileHash "$db.kept").Hash -eq $sum -and (Originals $db $sum) -eq 1) (Files $d)
-    if ($part -eq 2) { Check 'one start is enough on this disk' ($trials -eq 1 -and $s -lt 900) } else { Check 'on the slower disk a second start was needed, and went on from the first' ($trials -eq 2) }
+    if ($part -eq 2) { Check 'one start is enough on this disk' ($trials -eq 1 -and $s -lt 900) } else { Check 'on the slower disk a second start was needed, and went on from the first' ($trials -eq 2 -and $firsts -eq 1) "starts=$trials, the first copy was made $firsts times" }
   }
   if ($part -eq 3) { Log 'ALL PARTS DONE' }
   [IO.File]::WriteAllText("$w\part", "$($part + 1)")

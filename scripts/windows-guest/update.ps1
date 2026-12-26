@@ -128,11 +128,19 @@ try {
     Log "   the store has $size bytes, and there is room for $((Get-PSDrive $v.DriveLetter).Free)"
     $before = (Get-FileHash $db).Hash
     Choose $f 'mail'
-    $r = Small @('list'); Check 'the mail is there although the copy could not be made' ($r.said -match 'eighth') "$($r.code) $($r.said)"
+    $r = Small @('list'); $said = $r.said; Check 'the mail is there although the copy could not be made' ($r.said -match 'eighth') "$($r.code) $($r.said)"
     $r = Small @('version'); Check '0.1.3 is used, because nothing may change without a copy' ($r.said -match '0\.1\.3') "$($r.said) $(State $f)"
-    Log "   state: $(State $f)"; Check 'the store is byte for byte the same' ($before -eq (Get-FileHash $db).Hash)
+    Check '0.1.4 is not tried again by itself, and says what is missing' ($said -match 'needs [0-9.]+ GB of free room to copy your mail first, and [0-9.]+ GB of it is missing' -and (State $f) -match 'bad 0\.1\.4' -and (State $f) -notmatch 'trial') "$said $(State $f)"
+    Check 'the store is byte for byte the same' ($before -eq (Get-FileHash $db).Hash)
     Check 'nothing half is left' (-not (Test-Path "$db.before") -and -not (Test-Path "$db.before.new") -and -not (Test-Path "$db.kept") -and -not (Test-Path "$db.original*")) ((Get-ChildItem "$d\" -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ' ')
-    Remove-Item "$d\fill"; Choose $f 'mail'
+    # The same version unpacked by hand, as the text says, copies the store too, and changes nothing without room.
+    $n = "$w\byhand"; Copy-Item "$src\v014" $n -Recurse
+    $r = Run "$n\mail.exe" @('--store', $db, 'list'); Check 'installed by hand without room it changes nothing' ($r.code -ne 0 -and $r.said -match 'no room' -and $before -eq (Get-FileHash $db).Hash) $r.said
+    Remove-Item "$d\fill"; Copy-Item $db "$w\eighth.db"
+    $r = Run "$n\mail.exe" @('--store', $db, 'list'); $c = @(Get-ChildItem "$d\" -Filter 'mail.db.original-*' -File | Where-Object { $_.Name -notmatch 'seen$' })
+    Check 'installed by hand with room it copies the store first' ($r.said -match 'eighth' -and $c.Count -eq 1 -and (Get-FileHash $c[0].FullName).Hash -eq $before -and (Get-FileHash $db).Hash -ne $before) "$($r.said) $($c.Count)"
+    Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Get-ChildItem "$d\" -Filter 'mail.db*' -File | Remove-Item -Force; Copy-Item "$w\eighth.db" $db
+    Choose $f 'mail'
     $r = Small @('list'); $x = Small @('version'); Check 'with room it becomes 0.1.4, with the mail' ($r.said -match 'eighth' -and $x.said -match '0\.1\.4') "$($r.said) $($x.said) $(State $f)"
   }
 
