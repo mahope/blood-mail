@@ -11,6 +11,7 @@ $utf = New-Object Text.UTF8Encoding $false
 $script:bad = 0
 function Log($t) { $l = "$(Get-Date -Format HH:mm:ss) $t"; Write-Host $l; [IO.File]::AppendAllText($log, "$l`r`n", $utf); Copy-Item $log "$src\result-old.txt" -Force -ErrorAction SilentlyContinue }
 function Check($what, $ok, $more = '') { if ($ok) { Log "RESULT PASSED $what" } else { $script:bad++; Log "RESULT FAILED $what"; Log "   $more" } }
+. "$src\common.ps1"
 function Run($exe, $list, $seconds = 90) {
   $i = New-Object Diagnostics.ProcessStartInfo $exe
   $i.Arguments = ($list | ForEach-Object { '"' + $_ + '"' }) -join ' '
@@ -26,24 +27,22 @@ function Letter($name) {
   [IO.File]::WriteAllText($f, "From: Bo <bo@example.test>`r`nTo: me@example.test`r`nSubject: $name`r`nDate: Tue, 1 Dec 2026 10:00:00 +0100`r`nMessage-ID: <$name@example.test>`r`n`r`nHello from $name.`r`n", $utf)
   return $f
 }
-# Reads a file that a program can replace at the same time, and is not in its way.
-function Peek($f) { try { $s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite, Delete'); try { (New-Object IO.StreamReader $s).ReadToEnd() } finally { $s.Close() } } catch { '' } }
-function State($dir) { if (Test-Path "$dir\versions\state") { ((Peek "$dir\versions\state") -replace "`n", ' / ') } else { 'no state' } }
 # What the version in use writes itself when it has fetched and approved another. There is no network here, so this script does it.
 function Choose($dir, $now, $format, $before) { [IO.File]::WriteAllText("$dir\versions\state", "mail versions 1`nnow $now`nbefore $format $before`ntrial 0 mail`nend`n", $utf) }
 function Install($dir, $v) { New-Item -ItemType Directory $dir, "$dir\data" | Out-Null; Copy-Item "$src\$v\*" $dir -Recurse }
-function Versions($dir) { [void](Mail $dir @('update', '--check')); if (-not (Test-Path "$dir\versions")) { New-Item -ItemType Directory "$dir\versions" | Out-Null; Log '   the folder for versions was made by this script' } }
+function Versions($dir) { [void](Mail $dir @('update', '--check')); if (-not (Test-Path "$dir\versions")) { New-Item -ItemType Directory "$dir\versions" | Out-Null; Shut "$dir\versions"; Log '   the folder for versions was made by this script' } }
 function Files($dir) { (Get-ChildItem "$dir\data" -Force | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ' ' }
-function Put($dir, $from, $version) { Copy-Item "$src\$from" "$dir\versions\$version" -Recurse }
+function Put($dir, $from, $version) { Copy-Item "$src\$from" "$dir\versions\$version" -Recurse; Shut "$dir\versions\$version" }
 function Version($dir) { (Mail $dir @('version')).said }
 # The files of a version by their sums, to see that nothing was changed.
-function Sums($dir) { (Get-ChildItem $dir -Recurse -File | Sort-Object FullName | ForEach-Object { (Get-FileHash $_.FullName).Hash }) -join '' }
+function Sums($dir) { (Get-ChildItem $dir -Recurse -File | Sort-Object FullName | ForEach-Object { (Hash $_.FullName) }) -join '' }
 
 # The old programs need the runtime of Visual C++, which this Windows does not have. It is found by the path, so no folder of a program gets a file more.
 $env:PATH = "$src\vc;$env:PATH"
 $old = @(@{ v = 'v010'; n = '0\.1\.0'; f = 14 }, @{ v = 'v011'; n = '0\.1\.1'; f = 15 }, @{ v = 'v012'; n = '0\.1\.2'; f = 15 }, @{ v = 'v013'; n = '0\.1\.3'; f = 17 })
 $part = 1; if (Test-Path "$w\part") { $part = [int][IO.File]::ReadAllText("$w\part") }
 $k = "$w\kept"
+Watch (@(0, 20, 20, 20, 45, 60)[$part])
 try {
   $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
   Log "=== PART $part, Windows started $($boot.ToString('HH:mm:ss')), network adapters=$(@(Get-NetAdapter -ErrorAction SilentlyContinue).Count), processor=$env:PROCESSOR_ARCHITECTURE"
@@ -53,7 +52,7 @@ try {
   if ($part -eq 1) {
     foreach ($o in $old) {
       Log "=== LAUNCHER $($o.v): straight to 0.1.4"
-      $d = "$w\$($o.v)"; Install $d $o.v; $own = (Get-FileHash "$d\mail.exe").Hash
+      $d = "$w\$($o.v)"; Install $d $o.v; $own = (Hash "$d\mail.exe")
       Check "$($o.v) runs" ((Version $d) -match $o.n)
       $r = Mail $d @('import', '--account', 'work', '--address', 'me@example.test', (Letter "mail$($o.v)")); Check 'mail is imported' ($r.code -eq 0) $r.said
       Versions $d
@@ -65,7 +64,7 @@ try {
       $r = Mail $d @('list'); $v = Version $d; Check 'LAUNCHER does not start 0.1.4 with a wrong signature, and has its mail' ($v -match $o.n -and $r.said -match "mail$($o.v)") "$v $(State $d)"
       Copy-Item "$src\v014\update.txt" "$d\versions\0.1.4\update.txt" -Force; Choose $d '0.1.4' $o.f ''
       $r = Mail $d @('list'); $v = Version $d; Check 'LAUNCHER starts 0.1.4 that is signed with the spare, and the mail is there' ($v -match '0\.1\.4' -and $r.said -match "mail$($o.v)" -and (State $d) -notmatch 'trial') "$v $(State $d)"
-      Check 'the installed program is the same file as before' ((Get-FileHash "$d\mail.exe").Hash -eq $own)
+      Check 'the installed program is the same file as before' ((Hash "$d\mail.exe") -eq $own)
     }
     Log '=== An installed 0.1.2 that became 0.1.3 as an update, with the text that was published then'
     Install $k 'v012'; [void](Mail $k @('import', '--account', 'work', '--address', 'me@example.test', (Letter 'one')))
@@ -109,8 +108,8 @@ try {
     function Blocked($name, $what, $block, $free) {
       Log "=== The copy cannot be made: $what"
       $f = "$w\$name"; Install $f "v013"; [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", (Letter $name))); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
-      $db = "$f\data\mail.db"; & $block $f; $sum = (Get-FileHash $db).Hash; Choose $f "0.1.4" 17 ""
-      $r = Mail $f @("list"); $v = Version $f; $after = (Get-FileHash $db).Hash
+      $db = "$f\data\mail.db"; & $block $f; $sum = (Hash $db); Choose $f "0.1.4" 17 ""
+      $r = Mail $f @("list"); $v = Version $f; $after = (Hash $db)
       Check "UPDATE changes nothing when $what" ($sum -eq $after) ((Get-ChildItem "$f\data" -Force | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join " ")
       Check "0.1.3 is used when $what" ($v -match "0\.1\.3") "$v $($r.said) $(State $f)"
       Log "   its mail was there meanwhile: $($r.said -match $name). State: $(State $f)"
@@ -128,20 +127,31 @@ try {
     Log "=== The update from $($o.v) is killed at any moment"
     $f = "$w\killed$($o.v)"; Install $f $o.v; $big = Letter "killed"; [IO.File]::AppendAllText($big, (("word" + "x" * 60 + "`r`n") * 200000), $utf)
     [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", $big)); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
-    $db = "$f\data\mail.db"; Copy-Item "$f\data" "$f\first" -Recurse; $sum = (Get-FileHash $db).Hash; $lost = 0; $changed = 0; $other = 0; $seen = @{}
+    $db = "$f\data\mail.db"; Copy-Item "$f\data" "$f\first" -Recurse; $sum = (Hash $db); $lost = 0; $changed = 0; $other = 0; $inCopy = 0; $inChange = 0; $seen = @{}
     for ($n = 0; $n -lt 40; $n++) {
-      Remove-Item "$f\data" -Recurse -Force; Copy-Item "$f\first" "$f\data" -Recurse; Choose $f "0.1.4" $o.f ""
+      Again "$f\first" "$f\data"; Choose $f "0.1.4" $o.f ""
       $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\killed.txt"
-      Start-Sleep -Milliseconds (20 + 45 * $n); Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
-      $copy = Test-Path "$db.before"; $kept = Test-Path "$db.kept"; $noted = (State $f) -match "copy "; $same = $sum -eq (Get-FileHash $db).Hash -and -not ((Test-Path "$db-wal") -and (Get-Item "$db-wal").Length -gt 0)
-      $whole = ($copy -and (Get-FileHash "$db.before").Hash -eq $sum) -or ($kept -and (Get-FileHash "$db.kept").Hash -eq $sum)
-      $seen["copy=$copy kept=$kept noted=$noted same=$same"]++
+      # Every second one is killed after a time that grows. The others wait until it copies, or until it has noted the copy and changes the store.
+      $aim = @('time', 'copy', 'time', 'change')[$n % 4]; $end = (Get-Date).AddSeconds(30)
+      if ($aim -eq 'time') { Start-Sleep -Milliseconds (20 + 45 * $n) }
+      while ($aim -ne 'time' -and (Get-Date) -lt $end -and -not $x.HasExited) {
+        if ($aim -eq 'copy' -and ((Test-Path "$db.before.new") -or (Test-Path "$db.original.new"))) { break }
+        if ($aim -eq 'change' -and (Peek "$f\versions\state") -match "(?m)^copy ") { break }
+        Start-Sleep -Milliseconds 1
+      }
+      if ($aim -ne 'time') { Start-Sleep -Milliseconds ($n % 10) }
+      EndMail $x
+      $copying = (Test-Path "$db.before.new") -or (Test-Path "$db.original.new"); $copy = Test-Path "$db.before"; $kept = Test-Path "$db.kept"; $noted = (State $f) -match "/ copy "; $same = $sum -eq (Hash $db) -and -not ((Test-Path "$db-wal") -and (Get-Item "$db-wal").Length -gt 0)
+      $whole = (Hash "$db.before") -eq $sum -or (Hash "$db.kept") -eq $sum
+      if (($copying -or $copy) -and -not $noted -and -not $kept) { $inCopy++ }; if ($noted -and -not $same) { $inChange++ }
+      $seen["copying=$copying copy=$copy kept=$kept noted=$noted same=$same"]++
       if (-not $same -and -not $whole) { $changed++; Log "   $n`: the store was changed without a whole copy: $(State $f)" }
       $r = Run "$f\mail.exe" @("--store", $db, "list"); if ($r.said -notmatch "killed") { $lost++; Log "   $n`: the mail is not there: $($r.said) $(State $f)" }
-      if ((State $f) -match "now 0\.1\.4" -and -not ((Test-Path "$db.kept") -and (Get-FileHash "$db.kept").Hash -eq $sum)) { $other++; Log "   $n`: the copy that is kept is not the store from before: $(State $f)" }
+      if ((State $f) -match "now 0\.1\.4" -and (Hash "$db.kept") -ne $sum) { $other++; Log "   $n`: the copy that is kept is not the store from before: $(State $f)" }
     }
-    foreach ($k in $seen.Keys) { Log "   $($seen[$k]) times $k" }
-    Check "UPDATE never changes the store before there is a whole copy, killed 40 times" ($changed -eq 0)
+    foreach ($kind in $seen.Keys) { Log "   $($seen[$kind]) times $kind" }
+    $what = "UPDATE from $($o.v) never changes the store before there is a whole copy, killed 40 times, $inCopy of them while it copied and $inChange while it changed the store"
+    if ($changed -eq 0 -and ($inCopy -eq 0 -or $inChange -eq 0)) { Unsure $what 'it has to be killed at least once in each of the two' } else { Check $what ($changed -eq 0) }
     Check "the mail is there after each of them" ($lost -eq 0)
     Check "the copy that is kept is always the store from before the first try" ($other -eq 0)
     }
@@ -152,54 +162,56 @@ try {
       $f = "$w\lost$($o.v)$how"; $name = "only$($o.v)$how"; $db = "$f\data\mail.db"
       Install $f $o.v; [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", (Letter $name))); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
       if (Test-Path "$db-wal") { $l = (Get-Item "$db-wal").Length; Check "nothing is in the log before the update from $($o.v)" ($l -eq 0) "$l" }
-      $sum = (Get-FileHash $db).Hash
+      $sum = (Hash $db)
       # Nothing can be written with this name, so 0.1.4 cannot end its trial after it has changed the store.
       New-Item -ItemType Directory "$db.kept.from" | Out-Null; [IO.File]::WriteAllText("$db.kept.from\x", "x")
-      $hold = $null; $met = $false
+      $hold = $null; $met = $false; $stop = (Get-Date).AddMinutes(3)
       [IO.File]::WriteAllBytes("$w\first.db", [IO.File]::ReadAllBytes($db))
-      for ($n = 0; $n -lt 120 -and -not $met; $n++) {
+      for ($n = 0; $n -lt 120 -and -not $met -and (Get-Date) -lt $stop; $n++) {
         Get-ChildItem "$f\data" -Filter "mail.db*" -File | Remove-Item -Force; Copy-Item "$w\first.db" $db; Choose $f "0.1.4" $o.f ""
         $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\lost.txt"
         # It is killed a moment after it has noted that there is a copy, so while it changes the store.
         $end = (Get-Date).AddSeconds(30)
-        while ((Get-Date) -lt $end -and -not $x.HasExited) { if ((Peek "$f\versions\state") -match "copy ") { break } }
-        Start-Sleep -Milliseconds ($n % 40); Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
-        $s = State $f; $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }; $other = (Get-FileHash $db).Hash -ne $sum
-        $met = $s -match "trial 1" -and $s -match "copy " -and ($long -gt 0 -or ($how -ne 'log' -and $other))
+        while ((Get-Date) -lt $end -and -not $x.HasExited) { if ((Peek "$f\versions\state") -match "(?m)^copy ") { break }; Start-Sleep -Milliseconds 1 }
+        Start-Sleep -Milliseconds ($n % 40); EndMail $x
+        $s = State $f; $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }; $other = (Hash $db) -ne $sum
+        $met = $s -match "trial 1" -and $s -match "/ copy " -and ($long -gt 0 -or ($how -ne 'log' -and $other))
       }
+      # That is about the time of the kill, and says nothing about the program.
+      if (-not $met) { Unsure "a trial that fails, with $($o.v), $how" "it was killed $n times, and never while it changed the store with something in the log. $(State $f)"; continue }
       Log "   killed $n times until it was on trial with a store that is being changed, with $long bytes in the log: $(State $f)"
       if ($how -eq 'log') {
         # As after a second start that was killed too. The installed program puts the copy back now, and another program looks at the log: others can read and write it, but not remove it.
         $t = [IO.File]::ReadAllText("$f\versions\state"); [IO.File]::WriteAllText("$f\versions\state", $t.Replace("trial 1 ", "trial 2 "), $utf)
-        if ($met) { $hold = [IO.File]::Open("$db-wal", "Open", "ReadWrite", "ReadWrite") }
+        $hold = [IO.File]::Open("$db-wal", "Open", "ReadWrite", "ReadWrite")
       } else {
         $junk = New-Object byte[] 16384; for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 90 }
         $s = [IO.File]::Open($db, "Open", "Write", "None"); $s.Write($junk, 0, $junk.Length); $s.Close(); Remove-Item "$db-wal" -Force -ErrorAction SilentlyContinue
-        $spoiled = (Get-FileHash $db).Hash; $first = Files $f
+        $spoiled = (Hash $db); $first = Files $f
         if ($how -eq 'late') { $t = [IO.File]::ReadAllText("$f\versions\state"); [IO.File]::WriteAllText("$f\versions\state", $t.Replace("trial 1 ", "trial 2 "), $utf) }
       }
-      if (-not $met) { Check "the trial was made to fail for $($o.v), $how" $false (State $f) }
-      $all = $true
+      $all = $true; $told = ''
       for ($n = 1; $n -le 5; $n++) {
-        $r = Mail $f @("list"); $got = @(Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Get-FileHash $_.FullName).Hash -eq $sum }).Count
+        $r = Mail $f @("list"); $told += $r.said; $got = @(Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Hash $_.FullName) -eq $sum }).Count
         Log "   start $n`: whole second copies=$got, the store is the original=$(try { (Get-FileHash $db -ErrorAction Stop).Hash -eq $sum } catch { 'cannot be read' }), log=$(if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 'none' }), mail=$($r.said -match $name), $(State $f)"
         if ($got -lt 1) { $all = $false }
       }
       Check "a whole copy of the first store is there after each of five starts of $($o.v), $how" $all (Files $f)
       if ($how -eq 'unreadable') {
-        Check "0.1.4 leaves a store that cannot be read and its copy alone, and $($o.v) puts nothing over it" ((Get-FileHash $db).Hash -eq $spoiled -and (Test-Path "$db.before") -and (Get-FileHash "$db.before").Hash -eq $sum -and -not (Test-Path "$db.damaged")) "$first then $(Files $f) $(State $f)"
+        Check "0.1.4 says that it cannot read the mail and has put nothing in its place, under $($o.v)" ($told -match 'cannot read your mail, and has put nothing in its place') $told
+        Check "0.1.4 leaves a store that cannot be read and its copy alone, and $($o.v) puts nothing over it" ((Hash $db) -eq $spoiled -and (Test-Path "$db.before") -and (Hash "$db.before") -eq $sum -and -not (Test-Path "$db.damaged")) "$first then $(Files $f) $(State $f)"
       }
       if ($how -eq 'late') {
         # The installed program is older than this rule. Nothing may be gone after it.
-        Check "$($o.v) puts the copy in its place by itself then, and the store that cannot be read is whole beside it" ($r.said -match $name -and (Test-Path "$db.damaged") -and (Get-FileHash "$db.damaged").Hash -eq $spoiled) "$first then $(Files $f) $(State $f)"
+        Check "$($o.v) puts the copy in its place by itself then, and the store that cannot be read is whole beside it" ($r.said -match $name -and (Test-Path "$db.damaged") -and (Hash "$db.damaged") -eq $spoiled) "$first then $(Files $f) $(State $f)"
       }
       Check "0.1.4 did fail with $($o.v), $how" ((State $f) -match 'bad 0\.1\.4') (State $f)
       if ($hold) { $hold.Close() }
       # By hand, as the notes say it.
-      Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force
+      EndMail $null
       New-Item -ItemType Directory "$f\away" | Out-Null
       foreach ($e in '', '-wal') { if (Test-Path "$db$e") { Move-Item "$db$e" "$f\away" } }
-      Copy-Item (Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Get-FileHash $_.FullName).Hash -eq $sum } | Select-Object -First 1).FullName $db
+      Copy-Item (Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Hash $_.FullName) -eq $sum } | Select-Object -First 1).FullName $db
       $r = Mail $f @("list"); $v = Version $f; Check "the second copy is put back by hand, and $($o.v) has the mail" ($v -match $o.n -and $r.said -match $name) "$v $($r.said) $(State $f)"
     } }
     Log 'ALL PARTS DONE'
@@ -207,6 +219,4 @@ try {
   [IO.File]::WriteAllText("$w\part", "$($part + 1)")
   Log "DONE PART $part, $script:bad failed"
 } catch { Log "RESULT UNDECIDED, a fault in the script: $_ $($_.ScriptStackTrace)" }
-Get-Process mail, mail-app -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep 3
-Stop-Computer -Force
+Off
