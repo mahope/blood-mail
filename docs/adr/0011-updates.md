@@ -193,9 +193,10 @@ the version before would write in it. Two stores that are different have differe
   are two copies. We first removed the second one at once, by comparing the times of the files, and a clock that was set back could then take the wrong one.
 - When no new version works, it stays. Versions until 0.1.3 do not know it, so then the owner has to remove it.
 - Only a name with exactly 16 of those characters is removed. The owner can have made a file with almost the same name.
-- It needs as much room again: twice the store, a fifth more and 67 MB. When there is less, nothing is changed. A version until 0.1.3 asks only for one copy before it starts the trial. The trial then fails
-  before anything is changed, and after two of those the new version is called bad and the version before is used. The next version is tried again.
-- The installed program gives a trial 15 minutes, and both copies are made in that time.
+- It needs as much room again: twice the store, a fifth more and 67 MB. When there is less, nothing is changed. A version until 0.1.3 asks only for one copy before it starts the trial. The new one
+  then goes back before it copies anything or opens a window, and leaves a text with how much is missing, which the version before shows. It is not tried again, so the disk is not kept busy. The next version is.
+- The installed program ends a trial after 15 minutes. When the first copy has been read again, that is written beside it with its SHA-256, and the next start uses it and only makes the second one. That one is
+  read from the store itself, and has to be the same, so a store that was changed meanwhile is seen. A copy that is only half there has another name, and is removed first.
 
 To use it by hand, with the version from before, which is used by itself after a trial that failed: close the window and stop the daemon, and turn off the network. Move `mail.db` and `mail.db-wal` to another
 folder, because a log that is left there would be read as a part of the copy. Then copy the file with `original` in its name to `mail.db`, and do not open that file itself. **What waited to be sent when the
