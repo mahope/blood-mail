@@ -46,8 +46,18 @@ together with a salt, and what comes out is mixed with the account code. From th
 the key for the account, and one proves to the server who you are. The server has the locked key and a hash of the proof. It never gets the password. After
 signing in, each device has a token of its own, so that one can be taken out without the others.
 
-When a device is taken out, the others make a new key, and the owner is told which mail passwords that device had. Only a new password at
-the mail server shuts it out from the mail.
+### When something is lost
+
+| What | What to do |
+|---|---|
+| The password | A device that is signed in sets a new one. It has the key, so nothing is lost. The code stays the same |
+| The code | A device that is signed in shows it, or makes a new one |
+| A device | Take it out from another. The server refuses its token from that moment, and the others make a new key for all that comes after |
+| All devices | Sign in on a new one with the password and the code |
+| All devices, and the password or the code | Make a new account. The server cannot help, and whoever runs it can only delete the old one. The mail is still at the mail servers |
+
+**A device that was stolen has what it had**, until it is wiped: its mail, and the mail passwords that it got. Taking it out does not change that. So the owner is
+told which passwords those are, and that only a new password at each mail server shuts it out from the mail.
 
 **Two devices that change something at once.** Each account, signature and setting is a piece of its own, with a number that the server counts up. A
 device says which number it changed. If another came first, it gets that, puts its own change on top, field by field, and tries
@@ -74,6 +84,24 @@ decided there, by the tokens of [ADR 8](0008-agents.md): being let in as a devic
 
 Everything works as now. The server is a program that anybody can run, and no device needs it to read or send.
 
+### What the server gets, and what it never gets
+
+| It gets | It never gets |
+|---|---|
+| The name of the account, a salt, the locked key and a hash of the proof | The password, the code, or the key |
+| Encrypted pieces with a random name, a number and a size that is rounded up | Which kind of piece it is, and the names, addresses, servers and mail passwords in it |
+| For each device a hash of its token, an encrypted name and when it was last there | Mail, subjects, who writes to whom, searches, or what an agent did |
+| The internet address that a device comes from, as every server does | |
+
+### One protocol, and agents can use all of it
+
+The window, the command line and the phone all have the daemon in them, and only the daemon speaks to the server: JSON over HTTPS, with a version in it, through `net` as
+all else. A server that is newer or older says so, and nothing is changed until both can.
+
+Each step is an action in the catalog, so it has a check, a line in the log and an answer in JSON, and works on a computer without a screen. An agent can do each of them when
+the owner has given it that. As with adding an account, no agent has it from the start, and none can give it to itself. The password
+and the code come from a pipe or a file that only the owner can read. They are never an argument, in an answer to an agent, or in the log.
+
 ## The order
 
 1. The pieces and their encryption, as a package without network and files, with tests for what is damaged, old or from somebody else.
@@ -85,5 +113,7 @@ Everything works as now. The server is a program that anybody can run, and no de
 
 - Which devices get the password of a mail account: all of them, or only those that are chosen. The plan is that the owner is asked once, when signing up, and
   that the answer is no until then. Without passwords, a new device asks for each.
+- Where the server runs, who has the backup of it, and what it costs. That is chosen when there is something to run. It needs little: some megabytes for each
+  account, and a backup is as unreadable as the server.
 - The cryptography. Blood's own has not been reviewed from outside, and [ADR 23](0023-key-store.md) uses it only for this computer. Before
   passwords for mail go to a server on the internet, the owner has to have said yes to that, or it has to be reviewed.
