@@ -19,7 +19,7 @@ build/release new-key main.key       # prints the public key
 build/release new-key spare.key
 ```
 
-Put the two public keys in `update/release.keys`, a line for each and the one in use first, and commit that. Move the secret ones out of
+Put the two public keys in `update/release.keys`, a line for each and the main one first, and commit that. Since 0.1.4 the spare signs, and never the main key alone: see below. Move the secret ones out of
 this folder: the first to a password manager, and the spare to another place, such as paper or a USB stick in a drawer. Never put
 them on GitHub, also not as a secret of a workflow. Then who gets into the repository still cannot make an update.
 
@@ -37,11 +37,12 @@ The first release with your keys has to be installed by hand, by everybody. Afte
    ```
 
 4. **Write what is new**, in at most six short lines, in a file. The first one is what people see.
-5. **Sign.** The key is read from standard input, so it is not in the history of your shell or in the list of programs:
+5. **Sign, with the spare.** The tool refuses the main key, because programs that were installed as 0.1.3 or older start nothing that only that one signed.
+   The key is read from standard input, so it is not in the history of your shell or in the list of programs:
 
    ```sh
-   scripts/release.sh sign --share 10 news.txt < main.key
-   some-password-manager get main-key | scripts/release.sh sign --share 10 news.txt
+   scripts/release.sh sign --share 10 news.txt < spare.key
+   some-password-manager get spare-key | scripts/release.sh sign --share 10 news.txt
    ```
 
    It downloads the draft, checks that it was built from the commit you have here, reads each archive as the program does, signs, and
@@ -56,7 +57,7 @@ in a folder, because the release is not a draft any more. Take the same options 
 
 ```sh
 gh release download v0.1.1 --pattern 'mail-*.tar.gz' --dir /tmp/files
-scripts/release.sh sign --folder /tmp/files --share 50 news.txt < main.key
+scripts/release.sh sign --folder /tmp/files --share 50 news.txt < spare.key
 gh release upload v0.1.1 --clobber /tmp/files/update.txt
 ```
 
@@ -80,9 +81,10 @@ Somebody who built the app on Linux and put it beside the command line is not up
 - **A bad version is out.** Whoever has it can go back with `mail update back`, or with `mail update back copy` when it has changed the store. Do not delete it or go back: programs never take an older version. Make a new one with the fault corrected. Until it is there,
   take `update.txt` away from the release, and nobody else gets the bad one.
 - **The key is lost.** Sign with the spare. Before that, make a new key and put its public one in `update/release.keys` in place of the one that is
-  lost. Leave the spare there, because the tool checks what it signed with the keys in that file. The release brings the new key, and the
-  next one is signed with it.
-- **The key is stolen.** Do the same at once, with `--urgent`. Until a program has the new keys, it accepts what the thief signs.
+  lost. Leave the spare there, because the tool checks what it signed with the keys in that file. The release brings the new key. A program that somebody installed before that never learns the new key, and starts only what the keys it was
+  built with have signed. So go on signing with the spare for as long as such programs are to be updated. [ADR 11](adr/0011-updates.md) says how that can end.
+  Put the SHA-256 of each `update.txt` that was published with the old key, also when it was signed again for a larger share, in `KNOWN` in `update/keys.blood`: then the owner can still go back to those versions.
+- **The key is stolen, or may be.** Do the same at once, with `--urgent` when it is known to be stolen. Until a program has the new keys, it accepts what the thief signs.
 
 ## Trying it without publishing
 
