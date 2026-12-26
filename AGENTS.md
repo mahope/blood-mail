@@ -83,6 +83,10 @@ tests both in a few seconds, without building anything.
 - **Mail is hostile.** The parser may not crash, hang or grow without limit on any input. Limits are in
   `core/limits.blood`. Text is cleaned of control characters in `core`, before anything shows or stores it.
 - Text from a message is returned only inside `from_message` in JSON.
+- JSON for a program has what a person can see: `Output.json` goes through `as_seen` in `actions/seen.blood`. `whole_json`, for the window, does not. A long text is
+  cleaned before it is cut in parts, and never after, because a joiner can be the first in a part. Drafts, messages with a chosen time and signatures
+  go through `as_seen` as they are written, because that is what is sent. For an agent `mcp/results.blood` cleans them, apart from the owner's own signatures.
+- A label is found by its exact name, and otherwise by the name that a person sees (`seen_as` in `store/labels.blood`). Two that look the same are refused.
 - What the owner writes is read by `compose.read` and by nothing else. The screen and both versions of the mail are made from the lines it
   gives ([ADR 10](docs/adr/0010-writing.md)). A new kind of formatting goes there first, and in the random tests of `compose` and `editor`.
 - Who is asking is decided by the connection, in `Hall.greet`, and nowhere else. No request may say it. An agent is read from the
