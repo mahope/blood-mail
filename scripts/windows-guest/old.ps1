@@ -96,7 +96,9 @@ try {
       $d = "$w\$($o.v)"; $j = (Mail $d @('--json', 'update', 'back', 'copy')).said; $day = try { ($j | ConvertFrom-Json).copy } catch { '' }
       $r = Mail $d @('update', 'back', 'copy', "$day"); $v = Version $d; $l = Mail $d @('list')
       Log "SEEN back from 0.1.4 to the installed $($o.v), which was skipped over: ended with $($r.code), now $v"
-      Check "UPDATE either goes back to the installed $($o.v) or refuses, and the mail is there" ((($r.code -eq 0 -and $v -match $o.n) -or ($r.code -ne 0 -and $v -match '0\.1\.4')) -and $l.said -match "mail$($o.v)") "$($r.said) $v $(State $d)"
+      # 0.1.4 cannot make a copy ready that has a format before 17, which is that of 0.1.3.
+      if ($o.f -lt 17) { Check "UPDATE refuses to go back to the installed $($o.v) with a copy from before 0.1.3, and goes on with the mail" ($r.code -ne 0 -and $r.said -match 'before 0\.1\.3' -and $v -match '0\.1\.4' -and $l.said -match "mail$($o.v)") "$($r.said) $v $(State $d)" }
+      else { Check "UPDATE goes back to the installed $($o.v) with the copy, and the mail is there" ($r.code -eq 0 -and $v -match $o.n -and $l.said -match "mail$($o.v)") "$($r.said) $v $(State $d)" }
     }
   }
   if ($part -eq 4) {
@@ -109,10 +111,12 @@ try {
       Log "=== The copy cannot be made: $what"
       $f = "$w\$name"; Install $f "v013"; [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", (Letter $name))); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
       $db = "$f\data\mail.db"; & $block $f; $sum = (Hash $db); Choose $f "0.1.4" 17 ""
-      $r = Mail $f @("list"); $v = Version $f; $after = (Hash $db)
-      Check "UPDATE changes nothing when $what" ($sum -eq $after) ((Get-ChildItem "$f\data" -Force | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join " ")
+      # This only tries the new version. A command that reads the mail also writes in the audit log of the store, so it comes after the sum.
+      $r = Mail $f @("update", "try"); $v = Version $f; $after = (Hash $db); $log4 = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }
+      $l = Mail $f @("list")
+      Check "UPDATE changes nothing when $what" ($sum -eq $after -and $log4 -eq 0) ("log=$log4 " + (Get-ChildItem "$f\data" -Force | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join " ")
       Check "0.1.3 is used when $what" ($v -match "0\.1\.3") "$v $($r.said) $(State $f)"
-      Log "   its mail was there meanwhile: $($r.said -match $name). State: $(State $f)"
+      Log "   its mail was there meanwhile: $($l.said -match $name). State: $(State $f)"
       & $free $f; $r = Mail $f @("list"); Check "the mail is there when it is over" ($r.said -match $name) "$($r.said) $(State $f)"
       Choose $f "0.1.4" 17 ""; $r = Mail $f @("list"); $v = Version $f; Check "and then it becomes 0.1.4" ($v -match "0\.1\.4" -and $r.said -match $name) "$v $($r.said) $(State $f)"
     }
@@ -126,21 +130,21 @@ try {
     foreach ($o in @($old[3], $old[2])) {
     Log "=== The update from $($o.v) is killed at any moment"
     $f = "$w\killed$($o.v)"; Install $f $o.v; $big = Letter "killed"; [IO.File]::AppendAllText($big, (("word" + "x" * 60 + "`r`n") * 200000), $utf)
-    [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", $big)); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
+    [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", $big))
+    # More of the same, so that a copy takes long enough to be seen on its way.
+    foreach ($m in 1..3) { $more = Letter "killed$m"; [IO.File]::AppendAllText($more, (("word" + "x" * 60 + "`r`n") * 200000), $utf); [void](Mail $f @("import", "--account", "work", $more)) }
+    [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
     $db = "$f\data\mail.db"; Copy-Item "$f\data" "$f\first" -Recurse; $sum = (Hash $db); $lost = 0; $changed = 0; $other = 0; $inCopy = 0; $inChange = 0; $seen = @{}
-    for ($n = 0; $n -lt 40; $n++) {
+    # At least 24 times, and then until it was hit in both of the places that matter.
+    $stop = (Get-Date).AddMinutes(12)
+    for ($n = 0; $n -lt 60 -and (Get-Date) -lt $stop -and ($n -lt 24 -or $inCopy -eq 0 -or $inChange -eq 0); $n++) {
       Again "$f\first" "$f\data"; Choose $f "0.1.4" $o.f ""
       $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\killed.txt"
       # Every second one is killed after a time that grows. The others wait until it copies, or until it has noted the copy and changes the store.
-      $aim = @('time', 'copy', 'time', 'change')[$n % 4]; $end = (Get-Date).AddSeconds(30)
-      if ($aim -eq 'time') { Start-Sleep -Milliseconds (20 + 45 * $n) }
-      while ($aim -ne 'time' -and (Get-Date) -lt $end -and -not $x.HasExited) {
-        if ($aim -eq 'copy' -and ((Test-Path "$db.before.new") -or (Test-Path "$db.original.new"))) { break }
-        if ($aim -eq 'change' -and (Peek "$f\versions\state") -match "(?m)^copy ") { break }
-        Start-Sleep -Milliseconds 1
-      }
-      if ($aim -ne 'time') { Start-Sleep -Milliseconds ($n % 10) }
-      EndMail $x
+      $aim = @('time', 'copy', 'time', 'change')[$n % 4]
+      if ($aim -eq 'time') { Start-Sleep -Milliseconds (20 + 45 * $n); Strike $x (Inner $x) }
+      if ($aim -eq 'copy') { [void](KillAt $x { (Test-Path "$db.before.new") -or (Test-Path "$db.original.new") } 30) }
+      if ($aim -eq 'change') { [void](KillAt $x { (Peek "$f\versions\state") -match "(?m)^copy " } 30 (($n - 3) % 32)) }
       $copying = (Test-Path "$db.before.new") -or (Test-Path "$db.original.new"); $copy = Test-Path "$db.before"; $kept = Test-Path "$db.kept"; $noted = (State $f) -match "/ copy "; $same = $sum -eq (Hash $db) -and -not ((Test-Path "$db-wal") -and (Get-Item "$db-wal").Length -gt 0)
       $whole = (Hash "$db.before") -eq $sum -or (Hash "$db.kept") -eq $sum
       if (($copying -or $copy) -and -not $noted -and -not $kept) { $inCopy++ }; if ($noted -and -not $same) { $inChange++ }
@@ -150,7 +154,7 @@ try {
       if ((State $f) -match "now 0\.1\.4" -and (Hash "$db.kept") -ne $sum) { $other++; Log "   $n`: the copy that is kept is not the store from before: $(State $f)" }
     }
     foreach ($kind in $seen.Keys) { Log "   $($seen[$kind]) times $kind" }
-    $what = "UPDATE from $($o.v) never changes the store before there is a whole copy, killed 40 times, $inCopy of them while it copied and $inChange while it changed the store"
+    $what = "UPDATE from $($o.v) never changes the store before there is a whole copy, killed $n times, $inCopy of them while it copied and $inChange while it changed the store"
     if ($changed -eq 0 -and ($inCopy -eq 0 -or $inChange -eq 0)) { Unsure $what 'it has to be killed at least once in each of the two' } else { Check $what ($changed -eq 0) }
     Check "the mail is there after each of them" ($lost -eq 0)
     Check "the copy that is kept is always the store from before the first try" ($other -eq 0)
@@ -167,13 +171,11 @@ try {
       New-Item -ItemType Directory "$db.kept.from" | Out-Null; [IO.File]::WriteAllText("$db.kept.from\x", "x")
       $hold = $null; $met = $false; $stop = (Get-Date).AddMinutes(3)
       [IO.File]::WriteAllBytes("$w\first.db", [IO.File]::ReadAllBytes($db))
-      for ($n = 0; $n -lt 120 -and -not $met -and (Get-Date) -lt $stop; $n++) {
+      for ($n = 0; $n -lt 60 -and -not $met -and (Get-Date) -lt $stop; $n++) {
         Get-ChildItem "$f\data" -Filter "mail.db*" -File | Remove-Item -Force; Copy-Item "$w\first.db" $db; Choose $f "0.1.4" $o.f ""
         $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\lost.txt"
         # It is killed a moment after it has noted that there is a copy, so while it changes the store.
-        $end = (Get-Date).AddSeconds(30)
-        while ((Get-Date) -lt $end -and -not $x.HasExited) { if ((Peek "$f\versions\state") -match "(?m)^copy ") { break }; Start-Sleep -Milliseconds 1 }
-        Start-Sleep -Milliseconds ($n % 40); EndMail $x
+        [void](KillAt $x { (Peek "$f\versions\state") -match "(?m)^copy " } 30 ($n % 40))
         $s = State $f; $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }; $other = (Hash $db) -ne $sum
         $met = $s -match "trial 1" -and $s -match "/ copy " -and ($long -gt 0 -or ($how -ne 'log' -and $other))
       }
@@ -193,7 +195,7 @@ try {
       $all = $true; $told = ''
       for ($n = 1; $n -le 5; $n++) {
         $r = Mail $f @("list"); $told += $r.said; $got = @(Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Hash $_.FullName) -eq $sum }).Count
-        Log "   start $n`: whole second copies=$got, the store is the original=$(try { (Get-FileHash $db -ErrorAction Stop).Hash -eq $sum } catch { 'cannot be read' }), log=$(if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 'none' }), mail=$($r.said -match $name), $(State $f)"
+        Log "   start $n`: whole second copies=$got, log=$(if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 'none' }), mail=$($r.said -match $name), $(State $f)"
         if ($got -lt 1) { $all = $false }
       }
       Check "a whole copy of the first store is there after each of five starts of $($o.v), $how" $all (Files $f)

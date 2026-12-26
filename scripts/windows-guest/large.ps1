@@ -55,26 +55,25 @@ try {
     Log "=== 0.1.4 is killed by a program from outside at four places, with a store of $(Size $db) bytes"
     foreach ($where in 'first', 'named', 'second', 'change') {
       # It goes on for a moment between the sign and the kill, and can be past the place then, or done. So it is seen afterwards where it was.
-      for ($go = 1; $go -le 8; $go++) {
+      $stop = (Get-Date).AddMinutes(4)
+      for ($go = 1; $go -le 60 -and ($go -eq 1 -or (Get-Date) -lt $stop); $go++) {
       $sum = $mid; Get-ChildItem "$d\data" -File | Remove-Item -Force; Copy-Item "$w\mid.db" $db -ErrorAction Stop; Choose $d '0.1.4' 17 ''
       $x = Start-Process "$d\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\k.txt"
-      $end = (Get-Date).AddSeconds(300); $hit = $false
-      while ((Get-Date) -lt $end -and -not $hit -and -not $x.HasExited) {
-        $hit = switch ($where) { 'first' { (Size "$db.before.new") -gt 50MB } 'named' { Test-Path "$db.before" } 'second' { (Size "$db.original.new") -gt 50MB } 'change' { (Peek "$d\versions\state") -match '(?m)^copy ' } }
-        Start-Sleep -Milliseconds 1
-      }
-      EndMail $x; $s = State $d; $noted = $s -match '/ copy '
+      $hit = KillAt $x { switch ($where) { 'first' { (Size "$db.before.new") -gt 50MB } 'named' { Test-Path "$db.before" } 'second' { (Size "$db.original.new") -gt 50MB } 'change' { (Peek "$d\versions\state") -match '(?m)^copy ' } } } 300
+      $s = State $d; $noted = $s -match '/ copy '
       $second = @(Get-ChildItem "$d\data" -Filter 'mail.db.original-*' -File).Count
       $there = switch ($where) {
         'first' { (Test-Path "$db.before.new") -and -not (Test-Path "$db.before") }
         'named' { (Test-Path "$db.before") -and $second -eq 0 -and -not $noted }
         'second' { (Test-Path "$db.original.new") -and $second -eq 0 -and -not $noted }
-        'change' { $noted -and $s -match 'trial 1' }
+        'change' { $noted }
       }
+      # When the installed program was quick enough to begin once more, this is not what was asked about.
+      $there = $there -and $s -match 'trial 1'
       Log "   killed at '$where', sign seen=$hit, was there=${there}: $(Files $d) $s"
       if ($hit -and $there) { break }
       }
-      if (-not ($hit -and $there)) { Unsure "killed at '$where'" 'it was never killed at that place, in 8 times'; continue }
+      if (-not ($hit -and $there)) { Unsure "killed at '$where'" "it was never killed at that place, in $($go - 1) tries"; continue }
       $wal = Size "$db-wal"; $same = (Hash $db) -eq $sum
       if ($where -eq 'change') { $o = Originals $db $sum; Check 'killed around the change: the store is as it was, or both copies are' (($same -and $wal -eq 0) -or ($o -eq 1 -and (Hash "$db.before") -eq $sum)) "same=$same log=$wal second copies=$o" }
       else { Check "killed in the $where copy: the store is byte for byte the same" ($same -and $wal -eq 0) "same=$same log=$wal"; Check "killed in the $where copy: what is half done does not count" ((State $d) -notmatch '/ copy ' -and (Originals $db $sum) -eq 0) (State $d) }
@@ -106,7 +105,7 @@ try {
     $n = "$w\byhand"; Copy-Item "$src\v014" $n -Recurse
     $x = Start-Process "$n\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\k.txt"
     $end = (Get-Date).AddSeconds(300); $hit = $false
-    while ((Get-Date) -lt $end -and -not $hit -and -not $x.HasExited) { $hit = (Size "$db.original.new") -gt 50MB }
+    while ((Get-Date) -lt $end -and -not $hit -and -not $x.HasExited) { $hit = (Size "$db.original.new") -gt 50MB; Start-Sleep -Milliseconds 5 }
     EndMail $x
     # Without that, what follows is about a whole copy, and not about half of one.
     $half = $hit -and (Test-Path "$db.original.new"); if (-not $half) { Unsure 'by hand: killed while it copied' "it was not killed there. $(Files $d)" }

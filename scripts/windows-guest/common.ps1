@@ -33,6 +33,25 @@ function EndMail($x) {
   foreach ($p in @(Get-Process mail, mail-app -ErrorAction SilentlyContinue)) { try { $p.Kill(); [void]$p.WaitForExit(10000) } catch { } }
   Start-Sleep -Milliseconds 150
 }
+# The version in versions\0.1.4 that the installed program $x has started, or nothing yet.
+function Inner($x) {
+  foreach ($c in [Diagnostics.Process]::GetProcessesByName('mail')) { try { if ($c.Id -ne $x.Id -and $c.MainModule.FileName -like '*\versions\0.1.4\*') { [void]$c.Handle; return $c } } catch { } }
+}
+# Ends the version on trial, and at once the installed program, before it can begin once more. Waiting in between would give it time for that.
+function Strike($x, $inner) { if ($inner) { try { $inner.Kill() } catch { } }; try { $x.Kill() } catch { }; EndMail $x }
+# Waits until $sign says that the version on trial is at the right place, and ends it there after $late ms. Says whether the sign was seen.
+# It rests between two looks, so that it is not in the way of files that are given another name.
+function KillAt($x, $sign, $seconds, $late = 0) {
+  [void]$x.Handle; $inner = $null; $seen = $false; $limit = (Get-Date).AddSeconds($seconds)
+  while (-not $seen -and (Get-Date) -lt $limit -and -not $x.HasExited) {
+    if (-not $inner) { $inner = Inner $x }
+    $seen = [bool](& $sign); if (-not $seen) { Start-Sleep -Milliseconds 5 }
+  }
+  if ($seen -and -not $inner) { $inner = Inner $x }
+  if ($seen -and $late -gt 0) { Start-Sleep -Milliseconds $late }
+  Strike $x $inner
+  return $seen
+}
 # Something that could not be decided here. It is not a fault in the program, and not a pass.
 function Unsure($what, $why) { Log "RESULT UNDECIDED ${what}: $why" }
 # Every way out of a script goes through this.

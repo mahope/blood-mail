@@ -6,7 +6,7 @@
 # WORK/files has v010 to v014, vc and v013.update.txt. WORK/win.iso is the evaluation of Windows 11. The results come in WORK/out.
 #
 # Each script in the guest has a time of its own, and says what it did not reach. Here it gets 12 minutes more, for Windows to start and end.
-# In minutes, `parts` can take 25 + 42 + 3 * 32 + 57 + 72 = 292, and `large` 25 + 52 + 72 + 102 = 251. The workflow has room for that.
+# In minutes, `parts` can take 40 + 42 + 3 * 32 + 57 + 72 = 307, and `large` 40 + 52 + 72 + 102 = 266. The workflow has room for that.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 what="${2:-parts}"
@@ -20,6 +20,8 @@ sudo mount -o loop,uid="$(id -u)" fire.img usb; cp -r files/* usb/; sudo umount 
 qemu-img create -q -f qcow2 hd.qcow2 80G
 cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
 mon() { printf "%s\n" "$1" | nc -U -N -w 2 mon.sock >/dev/null 2>&1 || true; }
+# How much was read from the disc, in MB. Nothing when QEMU does not say.
+read_from_disc() { printf 'info blockstats\n' | nc -U -N -w 2 mon.sock 2>/dev/null | tr -d '\r' | sed -n 's/^cd[ :].*rd_bytes=\([0-9]*\)[0-9]\{6\} .*/\1/p' | head -1 || true; }
 picture() { mon "screendump $PWD/s.ppm"; sleep 1; [ -s s.ppm ] && convert s.ppm "out/$1.png" || true; }
 
 # The last that is said, also when it ends early. What could not be tried is not hidden, and does not hide what went wrong.
@@ -43,13 +45,26 @@ turn() {
         -drive if=none,id=t,file=fire.img,format=raw -device usb-storage,drive=t,removable=on \
         -display none -monitor unix:mon.sock,server,nowait "$@" > "out/qemu-$name.log" 2>&1 &
     local pid=$! start=$SECONDS
-    # The disk is empty the first time, and then the disc asks for a key. Later keys would be answers to the installation itself.
-    if [ "$name" = install ]; then while [ $((SECONDS - start)) -lt 10 ]; do sleep 0.5; mon "sendkey ret"; done; fi
+    # The disk is empty the first time, and then the disc asks for a key. How soon differs, so it gets one for 30 seconds. It is enough when
+    # much is read from the disc, because that is Windows being loaded. Later keys would be for the installation itself.
+    if [ "$name" = install ]; then
+        local got
+        while [ $((SECONDS - start)) -lt 30 ]; do
+            sleep 0.5; mon "sendkey ret"; got=$(read_from_disc)
+            if [ "${got:-0}" -gt 100 ]; then break; fi
+        done
+        echo "install: the last key after $((SECONDS - start)) s, with ${got:-an unknown number of} MB read"
+    fi
     while kill -0 $pid 2>/dev/null; do
         if [ $((SECONDS - start)) -gt $((most * 60)) ]; then why="still on after $most minutes"; fi
         if [ "$name" = install ] && [ $((SECONDS - start)) -gt 600 ] && [ "$(du -m hd.qcow2 | cut -f1)" -lt 200 ]; then why="nothing was installed in 10 minutes"; fi
         if [ -n "$why" ]; then
             picture "$name-stuck"; echo "$name: $why. See $name-stuck.png" >&2
+            # Windows gets a minute to end by itself, so that what it has written is on the disks.
+            if [ "$name" != install ]; then
+                mon system_powerdown
+                for _ in $(seq 12); do kill -0 $pid 2>/dev/null || break; sleep 5; done
+            fi
             mon quit; sleep 5; kill $pid 2>/dev/null || true; wait $pid || true; results; return 1
         fi
         sleep 10; picture "$name"
@@ -58,13 +73,21 @@ turn() {
     echo "$name: off after $((SECONDS - start)) s"
     results
 }
-results() { sudo mount -o loop,ro fire.img usb; cp usb/*.txt out/ 2>/dev/null || true; sudo umount usb; }
+# Also after a machine that was cut off. What is missing then is found by `reached`, so nothing here ends the script.
+results() {
+    if ! sudo mount -o loop,ro fire.img usb; then
+        sudo fsck.fat -a fire.img || true
+        sudo mount -o loop,ro fire.img usb || { echo "the results cannot be read from fire.img" >&2; return 0; }
+    fi
+    cp usb/*.txt out/ 2>/dev/null || true
+    sudo umount usb || sudo umount -l usb || true
+}
 # Goes on only when this was reached, because the next part would begin where this one was.
 reached() { grep -q "$1" "$2" || { echo "$2 does not say: $1" >&2; cat "$2" out/result-disks.txt 2>/dev/null || true; return 1; }; }
-# Whether nothing in this file is wrong or undecided. Only the window may be left out, and update.ps1 says when.
-is_clean() { [ -s "$1" ] && ! grep -qE "RESULT (FAILED|UNDECIDED)" "$1" && ! grep -qP "RESULT NOT TRIED (?!the window: )" "$1"; }
+# Whether nothing in this file is wrong or undecided. Only the window and the runtime may be left out, and update.ps1 says when.
+is_clean() { [ -s "$1" ] && ! grep -qE "RESULT (FAILED|UNDECIDED)" "$1" && ! grep -qP "RESULT NOT TRIED (?!the window: |without the runtime: )" "$1"; }
 
-turn install 25 -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -device ide-cd,drive=cd,bus=ide.0,bootindex=2
+turn install 40 -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -device ide-cd,drive=cd,bus=ide.0,bootindex=2
 cat out/setup.txt; reached "^setup: done" out/setup.txt; rm win.iso
 if [ "$what" = parts ]; then
     # A small disk, for the store that has no room for a copy of itself.

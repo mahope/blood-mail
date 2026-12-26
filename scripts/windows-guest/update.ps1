@@ -1,6 +1,6 @@
 # Runs ONLY inside the disposable VM (computer name DISPOSABLE), as the ordinary user and not as administrator, with invented mail and no network.
 # The real 0.1.3 becomes the real 0.1.4, is used, goes back with the copy, and forward again. What a test could not decide says UNDECIDED.
-# NOT TRIED is only said about the window, and only when no version can open one in this machine. NOT COVERED is what these programs cannot show.
+# NOT TRIED is only said about the window, when no version can open one in this machine, and about the runtime, when Windows has it itself. NOT COVERED is what these programs cannot show.
 $ErrorActionPreference = 'Continue'
 if ($env:COMPUTERNAME -ne 'DISPOSABLE') { Write-Host 'Wrong machine, stopping.'; exit 1 }
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -50,14 +50,23 @@ try {
   $small = Drive 'SMALL'
 
   Log '=== 1. 0.1.4 without the Visual C++ runtime'
-  if ($vc) { Log 'RESULT UNDECIDED without the runtime: Windows has it' } else {
+  if ($vc) { Log 'RESULT NOT TRIED without the runtime: this Windows has it itself' } else {
+    # Without this, Windows shows a box about a file that is missing, and the program does not end before somebody answers.
+    Add-Type -Namespace Own -Name Errors -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'
+    [void][Own.Errors]::SetErrorMode(0x8003)
     New-Item -ItemType Directory "$w\ren" | Out-Null; Copy-Item "$src\v014\*" "$w\ren" -Recurse
-    $r = Run "$w\ren\mail.exe" @('version'); Check 'mail.exe of 0.1.4 starts without it' ($r.code -eq 0 -and $r.said -match '0\.1\.4') "$($r.code) $($r.said)"
-    $o = Run "$src\v013\mail.exe" @('version'); Check 'and 0.1.3 does not, so the test can see it' ($o.code -eq -1073741515) "$($o.code) $($o.said)"
+    $r = Run "$w\ren\mail.exe" @('version')
+    if ($r.code -eq 'TIMEOUT') { Unsure 'mail.exe of 0.1.4 without the runtime' 'it did not end, as when Windows shows a box' } else { Check 'mail.exe of 0.1.4 starts without it' ($r.code -eq 0 -and $r.said -match '0\.1\.4') "$($r.code) $($r.said)" }
+    $o = Run "$src\v013\mail.exe" @('version')
+    if ($o.code -eq 'TIMEOUT') { Unsure '0.1.3 without the runtime' 'it did not end, as when Windows shows a box' } else { Check 'and 0.1.3 does not, so the test can see it' ($o.code -eq -1073741515) "$($o.code) $($o.said)" }
     $env:LOCALAPPDATA = "$w\ren\local"; New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
-    $x = Start-Process "$w\ren\mail-app.exe" -PassThru; $h = $x.Handle; Start-Sleep 20
-    if ($x.HasExited) { Check 'mail-app.exe of 0.1.4 starts without it' ($x.ExitCode -ne -1073741515) "exit $($x.ExitCode)"; Log "   it ended by itself with $($x.ExitCode)" }
-    else { $x.Refresh(); Check 'mail-app.exe of 0.1.4 starts without it' $true; Log "   it runs, with the window '$($x.MainWindowTitle)'"; [void]$x.CloseMainWindow(); Start-Sleep 5; if (-not $x.HasExited) { $x.Kill() } }
+    $x = Start-Process "$w\ren\mail-app.exe" -PassThru; $h = $x.Handle; $has = $false
+    for ($n = 0; $n -lt 60 -and -not $has -and -not $x.HasExited; $n++) { Start-Sleep 1; try { $x.Refresh(); $has = $x.MainWindowHandle -ne [IntPtr]::Zero } catch { } }
+    # A process that is there is not enough: it can be waiting behind a box of Windows.
+    if ($x.HasExited -and $x.ExitCode -ne -1073741515) { Check 'mail-app.exe of 0.1.4 starts without it' $true; Log "   it ended by itself with $($x.ExitCode), which is not that a file is missing" }
+    elseif (-not $x.HasExited -and $has) { Check 'mail-app.exe of 0.1.4 starts without it' $true; Log "   it runs, with the window '$($x.MainWindowTitle)'"; [void]$x.CloseMainWindow(); Start-Sleep 5 }
+    else { Unsure 'mail-app.exe of 0.1.4 without the runtime' "after $n s it had no window, and $(if ($x.HasExited) { "ended with $($x.ExitCode)" } else { 'had not ended' })" }
+    EndMail $x
   }
 
   Log '=== 2. From 0.1.3 to 0.1.4'
@@ -141,13 +150,15 @@ try {
   Check 'Windows does not say how much is free for a file, and does for its folder' (-not $byfile -and $byfolder -and $n2 -gt 0) "file=$byfile folder=$byfolder $n2"
   $before = (Hash $db)
   Choose $f 'mail'
-  $r = Small @('list'); $said = $r.said; Check 'the mail is there although the copy could not be made' ($r.said -match 'eighth') "$($r.code) $($r.said)"
+  # This only tries the new version. A command that reads the mail also writes in the audit log of the store, so it comes after the sum.
+  $said = (Small @('update', 'try')).said; $after = (Hash $db); $wal = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }
   $r = Small @('version'); Check '0.1.3 is used, because nothing may change without a copy' ($r.said -match '0\.1\.3') "$($r.said) $(State $f)"
   Check '0.1.4 is not tried again by itself, and says what is missing' ($said -match 'needs [0-9.]+ GB of free room to copy your mail first, and [0-9.]+ GB of it is missing' -and (State $f) -match 'bad 0\.1\.4' -and (State $f) -notmatch 'trial') "$said $(State $f)"
-  Check 'the store is byte for byte the same' ($before -eq (Hash $db))
+  Check 'the store is byte for byte the same' ($before -eq $after -and $wal -eq 0) "log=$wal"
   Check 'nothing half is left' (-not (Test-Path "$db.before") -and -not (Test-Path "$db.before.new") -and -not (Test-Path "$db.kept") -and -not (Test-Path "$db.original*")) ((Get-ChildItem $q -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ' ')
+  $r = Small @('list'); Check 'the mail is there although the copy could not be made' ($r.said -match 'eighth') "$($r.code) $($r.said)"
   # The same version unpacked by hand, as the text says, copies the store too, and changes nothing without room.
-  $n = "$w\byhand"; Copy-Item "$src\v014" $n -Recurse
+  $n = "$w\byhand"; Copy-Item "$src\v014" $n -Recurse; $before = (Hash $db)
   $r = Run "$n\mail.exe" @('--store', $db, 'list'); Check 'installed by hand without room it changes nothing' ($r.code -ne 0 -and $r.said -match 'no room' -and $before -eq (Hash $db)) $r.said
   Remove-Item "$d\fill"; Copy-Item $db "$w\eighth.db"
   $r = Run "$n\mail.exe" @('--store', $db, 'list'); $c = @(Get-ChildItem $q -Filter 'mail.db.original-*' -File | Where-Object { $_.Name -notmatch 'seen$' })
