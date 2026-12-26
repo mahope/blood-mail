@@ -70,7 +70,13 @@ sudo -u bloodmail /usr/local/bin/mail account add post imaps://mail.example.com 
 sudo -u bloodmail /usr/local/bin/mail status
 ```
 
-The password is asked for. Do not put one in the command, in the unit or in a file for it: commands can be seen by other users and end in the log.
+If you do not know the servers of an address, ask first. It needs no password, adds nothing, and says when it can only guess:
+
+```sh
+sudo -u bloodmail /usr/local/bin/mail account servers me@example.org
+```
+
+The password is asked for by `account add`. Do not put one in the command, in the unit or in a file for it: commands can be seen by other users and end in the log.
 
 Whoever can use `sudo` like this can read all the mail. A file that you give the program, such as one to `import`, must be one that `bloodmail` can read.
 
