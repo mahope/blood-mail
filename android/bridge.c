@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "AndroidApp.h"
 
 int32_t blood_android_register_view(uint64_t java_vm);
@@ -11,6 +12,7 @@ bool mail_begin(void);
 void mail_work(const uint8_t *folder, size_t len);
 bool mail_wait(void);
 void mail_carry(void);
+uint64_t mail_tidings(const uint8_t *folder, size_t folder_len, const uint8_t *kept, size_t kept_len, uint32_t how, uint8_t *out, size_t room);
 // As in own/own.h.
 void mail_own_use_store(int64_t (*store)(int32_t what, const uint8_t *in, size_t length, uint8_t *out, size_t room));
 
@@ -107,14 +109,32 @@ static void carry(JNIEnv *env, jclass cls) {
     stopped("carry");
 }
 
+// Nothing when it is not known. The mark and a few names are far smaller than the room for them.
+static jbyteArray tidings(JNIEnv *env, jclass cls, jbyteArray folder, jbyteArray kept, jint how) {
+    (void)cls;
+    enum { ROOM = 256 << 10, PATH = 1024 };
+    jsize f = (*env)->GetArrayLength(env, folder), k = (*env)->GetArrayLength(env, kept);
+    if (f <= 0 || f > PATH || k > ROOM) return NULL;
+    uint8_t *all = malloc(PATH + 2 * (size_t)ROOM);
+    if (!all) return NULL;
+    uint8_t *mark = all + PATH, *out = mark + ROOM;
+    (*env)->GetByteArrayRegion(env, folder, 0, f, (jbyte *)all);
+    (*env)->GetByteArrayRegion(env, kept, 0, k, (jbyte *)mark);
+    uint64_t n = mail_tidings(all, (size_t)f, mark, (size_t)k, (uint32_t)how, out, ROOM);
+    jbyteArray said = NULL;
+    if (!stopped("tidings") && n > 0 && n <= ROOM && (said = (*env)->NewByteArray(env, (jsize)n))) (*env)->SetByteArrayRegion(env, said, 0, (jsize)n, (const jbyte *)out);
+    free(all);
+    return said;
+}
+
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *env = NULL;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
     jclass cls = (*env)->FindClass(env, "io/github/mahope/bloodmail/Bridge");
     if (!cls) return JNI_ERR;
-    const JNINativeMethod m[] = {{"begin", "()Z", begin}, {"work", "([B)V", work}, {"waitForNews", "()Z", wait_for_news}, {"carry", "()V", carry}};
-    if ((*env)->RegisterNatives(env, cls, m, 4) != JNI_OK) return JNI_ERR;
+    const JNINativeMethod m[] = {{"begin", "()Z", begin}, {"work", "([B)V", work}, {"waitForNews", "()Z", wait_for_news}, {"carry", "()V", carry}, {"tidings", "([B[BI)[B", tidings}};
+    if ((*env)->RegisterNatives(env, cls, m, sizeof m / sizeof m[0]) != JNI_OK) return JNI_ERR;
     g_order = (*env)->GetStaticMethodID(env, cls, "order", "(I[B)V");
     g_bridge = (*env)->NewGlobalRef(env, cls);
     jclass keys = (*env)->FindClass(env, "io/github/mahope/bloodmail/Keys");

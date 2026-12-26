@@ -1,0 +1,106 @@
+namespace net
+
+priv fn names(text: str, about: About) -> str {
+    let v: Option<std.json.Value> = try std.json.decode<std.json.Value>(text)
+    std.text.join(["${p.host}:${p.port}" for p in read_names(v ?? std.json.Value.Null, about)], " ")
+}
+
+priv fn answer(kind: u64, data: Vec<str>) -> str { "{\"Status\":0,\"Answer\":[${std.text.join(["{\"name\":\"x\",\"type\":$kind,\"TTL\":60,\"data\":\"$d\"}" for d in data], ",")}]}" }
+
+test "what is known about a name: the best first, and only what can be the name of a computer" {
+    assert names(answer(33, ["10 5 993 two.example.com.", "0 1 993 One.Example.com.", "10 9 994 more.example.com."]), .Service) == "one.example.com:993 more.example.com:994 two.example.com:993"
+    assert names(answer(15, ["20 b.example.com.", "10 a.example.com."]), .Mail) == "a.example.com:0 b.example.com:0"
+    // One that says that there is no such service.
+    assert names(answer(33, ["0 0 0 ."]), .Service) == "" && names(answer(15, ["0 ."]), .Mail) == ""
+    // The way to the answer is of another kind.
+    assert names(answer(5, ["mail.example.com."]), .Computer) == "" && names(answer(1, ["192.0.2.1"]), .Computer) == "192.0.2.1:0"
+    for bad in ["0 1 0 a.example.com.", "0 1 65536 a.example.com.", "0 1 993", "x 1 993 a.example.com.", "0 1 993 a.example.com. b", "-1 1 993 a.example.com.", "0 99999999999999999999 993 a.example.com.", "0 1 993 localhost.", "0 1 993 127.0.0.1", "0 1 993 a/b.example.com", "0 1 993 a@b.example.com", ""] { assert "$bad ${names(answer(33, [bad.clone()]), .Service)}" == "$bad " }
+    for bad in ["", "[]", "{}", "{\"Answer\":{}}", "{\"Answer\":[1,null,{}]}", "{\"Answer\":[{\"type\":\"33\",\"data\":\"0 1 993 a.example.com.\"}]}"] { assert names(bad, .Service) == "" }
+}
+
+test "which names can be on the internet, and which belong to nobody" {
+    for good in ["example.com", "a-b.example.co.uk", "xn--mlform-iua.example.dk", "1.example.com"] { assert "$good ${is_host(good)}" == "$good true" }
+    for bad in ["", "localhost", "a..b", ".a.b", "a.b.", "-a.example.com", "a-.example.com", "a b.example.com", "10.0.0.1", "a.1", "a_b.example.com", "søren.example.com", "${"a".repeat(64)}.example.com", "${"a.".repeat(127)}com"] { assert "$bad ${is_host(bad)}" == "$bad false" }
+    for d in ["example.com", "mail.example.org", "example.test", "box.local", "nas.home.arpa"] { assert is_reserved(d) }
+    for d in ["myexample.com", "test.example.co.uk", "local.example.co.uk"] { assert !is_reserved(d) }
+}
+
+/// A file with settings, as a domain has it.
+priv fn block(tag: str, kind: str, host: str, port: str, lock: str, user: str, how: str) -> str { "<$tag type=\"$kind\"><hostname>$host</hostname><port>$port</port><socketType>$lock</socketType><username>$user</username><authentication>$how</authentication></$tag>" }
+
+priv const PLAIN: str = "password-cleartext"
+priv const WHOLE: str = "%EMAILADDRESS%"
+
+test "the settings that a domain has: the first servers that are encrypted and take a password" {
+    let pop: str = block("incomingServer", "pop3", "pop.example.com", "995", "SSL", WHOLE, PLAIN)
+    let open: str = block("incomingServer", "imap", "open.example.com", "143", "plain", WHOLE, PLAIN)
+    let token: str = block("incomingServer", "imap", "token.example.com", "993", "SSL", WHOLE, "OAuth2")
+    let good: str = block("incomingServer", "imap", "Mail.Example.com", " 993 ", "SSL", "%EMAILLOCALPART%", PLAIN)
+    let soon: str = block("outgoingServer", "smtp", "soon.example.com", "587", "STARTTLS", WHOLE, PLAIN)
+    let sends: str = block("outgoingServer", "smtp", "out.example.com", "465", "SSL", WHOLE, PLAIN)
+    let all: Settings = Settings { reads: Place { host: "mail.example.com", port: 993 }, reads_short: true, sends: .Some(Place { host: "out.example.com", port: 465 }), sends_short: false }
+    assert read_settings("<?xml version=\"1.0\"?><clientConfig>$pop$open$token$good$soon$sends</clientConfig>") == .Some(all.clone())
+    all.sends = .Some(Place { host: "soon.example.com", port: 587 })
+    assert read_settings("$good$soon") == .Some(all.clone())
+    all.sends = .None
+    assert read_settings(good) == .Some(all.clone())
+    // A connection that begins in the open is only one on the port that everybody has for it.
+    assert read_settings("$good${block("outgoingServer", "smtp", "soon.example.com", "25", "STARTTLS", WHOLE, PLAIN)}") == .Some(all.clone())
+    for bad in ["", "<html><body>Not here</body></html>", open, token, pop, sends, good.replace("Mail.Example.com", "127.0.0.1"), good.replace("Mail.Example.com", "a/b@c.example.com"), good.replace(" 993 ", "0"), good.replace("</incomingServer>", ""), "<incomingServer".repeat(5000)] { assert read_settings(bad) is .None }
+}
+
+/// Answers as somebody who knows about names, and as a domain with settings.
+priv fn looked_up(name: str, about: About, script: fake.Request -> Vec<fake.Act>) -> (str, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(s) = move made else { return ("no server", []) }
+    let url: str = s.url()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: str = ""
+    let asked: Vec<fake.Request> = []
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, script) }
+        let r: Result<Vec<Place>, Error> = try ask_about(name, about, Limits { connect_ms: 2000, total_ms: 2000 }, .None, url)
+        out = match r { .Ok(all) => std.text.join(["${p.host}:${p.port}" for p in all], " "), .Err(e) => "$e" }
+        let x: Option<Settings> = settings_of(name, Limits { connect_ms: 2000, total_ms: 2000 }, std.sys.Clock.now() + 4_000_000_000, .None, url)
+        if x is .Some(f) { out = "$out ${f.reads.host}" }
+        stop.store(true, .Release)
+        asked = std.tasks.Task.join_ok(move t)
+    }
+    (out, asked)
+}
+
+test "only the domain is said, with nothing about who asks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (got, asked): (str, Vec<fake.Request>) = looked_up("mail.example.com", .Service, { q => if q.target.starts_with("/dns-query") { fake.answer(200, "", answer(33, ["0 1 443 web.example.com."])) } else if q.target.starts_with("/.well-known") { fake.answer(200, "", block("incomingServer", "imap", "in.example.com", "993", "SSL", WHOLE, PLAIN)) } else { fake.answer(404, "", "") } })
+        assert got == "web.example.com:443 in.example.com"
+        assert [q.target.clone() for q in asked] == ["/dns-query?name=mail.example.com&type=33", "/mail/config-v1.1.xml", "/.well-known/autoconfig/mail/config-v1.1.xml"]
+        for q in asked { assert [line[0..line.find(":") ?? 0].lower() for line in q.head.lines() if line.contains(": ")] == ["host", "user-agent", "accept", "connection"] && q.header("user-agent") == "mail" }
+        for (status, body) in [(500u64, ""), (200u64, "not JSON"), (200u64, "\u{0}"), (200u64, "{}"), (200u64, "{\"Status\":2}")] { assert looked_up("a.example.com", .Mail, { _ => fake.answer(status, "", body) }).0.contains("BadAnswer") }
+        assert looked_up("a.example.com", .Mail, { _ => fake.answer(200, "", "x".repeat(70_000)) }).0.contains("TooLarge")
+    }
+}
+
+test "where a computer is, without asking the system: the older kind of address first, and nothing after the time is up" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (one, two, want) in [("192.0.2.1", "2001:db8::1", "192.0.2.1:993"), ("", "2001:db8::1", "[2001:db8::1]:993"), ("mail.example.com", "", "none")] {
+            let s: fake.Server = fake.Server.open()?
+            let url: str = s.url()
+            let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let out: str = ""
+            let there: Address = Address.parse("imaps://in.example.com")?
+            scope {
+                let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, { q => fake.answer(200, "", if q.target.ends_with("type=28") { answer(28, [two.clone()]) } else { answer(1, [one.clone()]) }) }) }
+                let r: Result<Vec<std.sys.SocketAddr>, Error> = try places_told(there, Limits { connect_ms: 2000, total_ms: 2000 }, .None, url)
+                out = if r is .Ok(all) { std.text.join(["$a" for a in all], " ") } else { "none" }
+                stop.store(true, .Release)
+                let _ = std.tasks.Task.join_ok(move t)
+            }
+            assert out == want
+        }
+        let now: u64 = std.sys.Clock.now()
+        let l: Result<Limits, Error> = try Limits { connect_ms: 3000, total_ms: 3000 }.until(now)
+        assert l is .Err(.TimedOut)
+        let some: Limits = Limits { connect_ms: 3000, total_ms: 3000 }.until(now + 1_000_000_000)?
+        assert some.total_ms <= 1000 && some.connect_ms <= 1000
+    }
+}

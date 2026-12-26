@@ -1,0 +1,194 @@
+namespace net
+
+// Where the mail of a domain is, as the domain tells everybody. Only the domain is ever said, never whose address it is, and
+// every question is encrypted. The answers are written by strangers: a name in one is only used when it looks like the name of a
+// computer. See docs/adr/0024-finding-servers.md.
+
+/// Who is asked about names. It answers over HTTPS, in JSON.
+priv const NAMES: str = "https://cloudflare-dns.com/dns-query"
+
+/// Longer than any answer about one name.
+priv const MAX_NAMES: u64 = 65_536
+
+/// Longer than any file with settings.
+priv const MAX_SETTINGS: u64 = 65_536
+
+/// Where a service is, or who takes the mail of a domain. Then there is no port.
+@derive(Eq, Show)
+pub struct Place { pub host: str, pub port: u16 = 0 }
+
+/// What a name can be asked about.
+@derive(Copy, Eq, Show)
+pub enum About { Service, Mail, Computer, NewComputer }
+
+priv fn About.number(a: About) -> u64 {
+    match a {
+        .Service => 33,
+        .Mail => 15,
+        .Computer => 1,
+        // One with an address of the newer kind (IPv6).
+        .NewComputer => 28,
+    }
+}
+
+/// Whether this can be the name of a computer on the internet: letters, digits and "-" with dots between, and no number address.
+pub fn is_host(name: str) -> bool {
+    if name.len() == 0 || name.len() > 253 { return false }
+    let parts: Vec<str> = name.split(".")
+    if parts.len() < 2 { return false }
+    for p in parts {
+        let b: [u8] = p
+        if b.len() == 0 || b.len() > 63 || b[0] == '-' || b[b.len() - 1] == '-' || !b.all({ c => std.text.is_ascii_alnum(c) || c == '-' }) { return false }
+    }
+    let last: [u8] = parts[parts.len() - 1]
+    !last.all({ c => c >= '0' && c <= '9' })
+}
+
+/// Names that belong to nobody on the internet. Asking about one says something and gives nothing.
+pub fn is_reserved(domain: str) -> bool {
+    for end in ["test", "example", "invalid", "localhost", "local", "internal", "lan", "home.arpa", "example.com", "example.org", "example.net"] { if domain == end || domain.ends_with(".$end") { return true } }
+    false
+}
+
+/// What is known about a name, the best first. Nothing when there is none, or when it says that there is no such service.
+/// `instead` is only for tests, as in [[picture]].
+pub fn ask_about(name: str, about: About, limits: Limits, bell: Option<i32>, instead: str = "") -> Vec<Place> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let what: Wanted = Wanted { kinds: "application/dns-json", most: MAX_NAMES, none: "it does not answer about names" }
+    let body: Vec<u8> = open_page("$NAMES?name=${percent(name)}&type=${about.number()}", what, limits, bell, instead)?
+    let text: Option<str> = try std.bytes.to_str(body)
+    let v: Option<std.json.Value> = try std.json.decode<std.json.Value>(text ?? "")
+    let all: std.json.Value = v ?? fail wrong("it cannot be read")
+    // 0 is an answer, and 3 says that there is no such name. Everything else says that it is not known.
+    if !(field(all, "Status") is .Some(.Number { value }) && value.text == "0" || field(all, "Status") is .Some(.Number { value: none }) && none.text == "3") { fail wrong("it does not know") }
+    read_names(all, about)
+}
+
+/// Where a computer is, asked in the same way as the rest, so that the network here does not see the name either.
+fn places_told(a: Address, limits: Limits, bell: Option<i32>, instead: str = "") -> Vec<std.sys.SocketAddr> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let until: u64 = std.sys.Clock.now() + limits.total_ms * 1_000_000
+    for kind in [About.Computer, .NewComputer] {
+        let out: Vec<std.sys.SocketAddr> = []
+        for p in ask_about(a.bare_host(), kind, limits.until(until)?, bell, instead)? {
+            let r: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(p.host, a.port)
+            if r is .Some(x) { out.push(x) }
+        }
+        if out.len() > 0 { return out }
+    }
+    fail .Connect { host: a.bare_host() }
+}
+
+/// What is left of them until then.
+pub fn Limits.until(l: Limits, end: u64) -> Limits needs { std.sys.Clock } fails { Error } {
+    let now: u64 = std.sys.Clock.now()
+    if now + 1_000_000 > end { fail .TimedOut { reached: false } }
+    let left: u64 = (end - now) / 1_000_000
+    Limits { connect_ms: std.num.min(l.connect_ms, left), total_ms: std.num.min(l.total_ms, left), ..l }
+}
+
+priv fn field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } }
+    .None
+}
+
+priv fn read_names(v: std.json.Value, about: About) -> Vec<Place> {
+    // The place in the order comes first. Of two that are as good, the one that wants more of the work comes first.
+    let found: Vec<(u64, u64, Place)> = []
+    let .Some(.List { items }) = field(v, "Answer") else { return [] }
+    for i in 0..items.len() {
+        let item: std.json.Value = items[i].clone()
+        // The way there can have names of its own, of another kind.
+        if !(field(item, "type") is .Some(.Number { value }) && value.text == "${about.number()}") { continue }
+        let .Some(.Str { value: data }) = field(item, "data") else { continue }
+        let parts: Vec<str> = [p.clone() for p in data.trim().split(" ") if p.len() > 0]
+        let one: Option<(u64, u64, Place)> = match about {
+            .Service if parts.len() == 4 => if count(parts[0]) is .Some(at) && count(parts[1]) is .Some(share) && port_of(parts[2]) is .Some(port) { .Some((at, 65_535 - share, Place { host: bare(parts[3]), port })) } else { .None },
+            .Mail if parts.len() == 2 => if count(parts[0]) is .Some(at) { .Some((at, 0, Place { host: bare(parts[1]) })) } else { .None },
+            .Computer | .NewComputer if parts.len() == 1 => .Some((0, 0, Place { host: parts[0].clone() })),
+            _ => .None,
+        }
+        let .Some(new) = one else { continue }
+        if !(about is .Computer | .NewComputer) && !is_host(new.2.host) { continue }
+        let at: u64 = 0
+        while at < found.len() && (found[at].0 < new.0 || found[at].0 == new.0 && found[at].1 <= new.1) { at += 1 }
+        found.insert(at, new) ?? ()
+    }
+    [p.2.clone() for p in found]
+}
+
+/// A number as these answers have them.
+priv fn count(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    if n is .Some(x) && x < 65_536 { n } else { .None }
+}
+
+priv fn bare(name: str) -> str { (if name.ends_with(".") { name[0..name.len() - 1] } else { name[..] }).lower() }
+
+/// A port that can be asked.
+fn port_of(text: str) -> Option<u16> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    if n is .Some(p) && p > 0 && p < 65_536 { .Some(p.to_u16()) } else { .None }
+}
+
+/// The two servers in a file with settings, and whether one signs in with only the part of the address before the "@".
+@derive(Eq, Show)
+pub struct Settings { pub reads: Place, pub reads_short: bool, pub sends: Option<Place>, pub sends_short: bool }
+
+/// The settings that a domain has for mail programs, in the format that Thunderbird began with. The standard wants the whole
+/// address in the question. It is not said, so a server that has to know it is not found this way.
+pub fn settings_of(domain: str, limits: Limits, until: u64, bell: Option<i32>, instead: str = "") -> Option<Settings> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let what: Wanted = Wanted { kinds: "application/xml, text/xml", most: MAX_SETTINGS, quiet: true, none: "it has no settings" }
+    for url in ["https://autoconfig.$domain/mail/config-v1.1.xml", "https://$domain/.well-known/autoconfig/mail/config-v1.1.xml"] {
+        let left: Option<Limits> = try limits.until(until)
+        let body: Option<Vec<u8>> = try open_page(url, what, left ?? break, bell, instead)
+        let .Some(b) = body else { continue }
+        let text: Option<str> = try std.bytes.to_str(b)
+        if read_settings(text ?? "") is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+/// What lies between `<name` and `</name>`, beginning after the name. It is not a reader of XML: what is not written the usual way
+/// is not found.
+priv fn inside(text: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest: str = text.clone()
+    while out.len() < 32 {
+        let from: u64 = (rest.find("<$name") ?? return out) + name.len() + 1
+        let left: str = rest[from..].clone()
+        let to: u64 = left.find("</$name>") ?? return out
+        out.push(left[0..to].clone())
+        rest = left[to..].clone()
+    }
+    out
+}
+
+priv fn one(block: str, name: str) -> str {
+    let all: Vec<str> = inside(block, name)
+    if all.len() == 0 { return "" }
+    let at: u64 = all[0].find(">") ?? return ""
+    all[0][at + 1..].trim().clone()
+}
+
+fn read_settings(text: str) -> Option<Settings> {
+    let reads: (Place, bool) = server_in(text, "incomingServer", "imap", ["SSL"]) ?? return .None
+    let sends: Option<(Place, bool)> = server_in(text, "outgoingServer", "smtp", ["SSL", "STARTTLS"])
+    .Some(Settings { reads: reads.0, reads_short: reads.1, sends: if sends is .Some(s) { .Some(s.0.clone()) } else { .None }, sends_short: sends is .Some(s) && s.1 })
+}
+
+/// The first server of that kind that is encrypted and takes a password.
+priv fn server_in(text: str, name: str, kind: str, locks: [str]) -> Option<(Place, bool)> {
+    for lock in locks {
+        for b in inside(text, name) {
+            let head: str = b[0..b.find(">") ?? continue].clone()
+            if !head.contains("type=\"$kind\"") && !head.contains("type='$kind'") { continue }
+            if one(b, "socketType").upper() != lock || !b.contains("password-cleartext") { continue }
+            let port: Option<u16> = port_of(one(b, "port"))
+            let (host, p): (str, u16) = (one(b, "hostname").lower(), port ?? continue)
+            // A connection that begins in the open is only known by its port.
+            if !is_host(host) || lock == "STARTTLS" && p != 587 { continue }
+            return .Some((Place { host, port: p }, one(b, "username") == "%EMAILLOCALPART%"))
+        }
+    }
+    .None
+}

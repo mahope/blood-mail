@@ -2,7 +2,7 @@
 # Builds the Android app for arm64 on Linux: the library and Blood's Android host, the Java, and a signed APK of both.
 # Usage: scripts/build-android.sh [--try | --demo]
 #   --try  another name and another identity, so it can be on a phone beside the real one, and its files can be looked at
-#   --demo another name and identity too, with invented mail in it and without the permission to use the network. Nothing of this is in
+#   --demo another name and identity too, with invented mail in it and without any permission, so not for the network either. Nothing of this is in
 #          the other two, and scripts/android-demo-test.sh looks that up in the finished files
 # It is signed with the keystore in ANDROID_KEYSTORE, whose password is read from the file in ANDROID_KEYSTORE_PASSWORD.
 # Without them, and always with --try and --demo, it is signed with a key made for this computer, which no phone takes an update from.
@@ -67,8 +67,8 @@ fi
 sed "s/io\.github\.mahope\.bloodmail\.files/$id.files/" android/AndroidManifest.xml > "$work/AndroidManifest.xml"
 if [ "$kind" = demo ]; then
     java+=(android/demo/java)
-    # Android itself then refuses it the network, whatever the program tries.
-    sed -i -e "/android\.permission\.INTERNET/d" -e "s|^    </application>|        <provider android:name=\".DemoStore\" android:authorities=\"$id.store\" android:exported=\"false\" />\n&|" "$work/AndroidManifest.xml"
+    # Android itself then refuses it the network, whatever the program tries. Without that there is no news to look for either.
+    sed -i -e "/<uses-permission /d" -e "/<service android:name=\"\.News\"/d" -e "s|^    </application>|        <provider android:name=\".DemoStore\" android:authorities=\"$id.store\" android:exported=\"false\" />\n&|" "$work/AndroidManifest.xml"
     env ${host_cc:+BLOOD_CC="$host_cc"} blood --db build/db/android-mail build cli --dev -o "$work/mail" > /dev/null
     TMPDIR="$work" python3 -I scripts/demo-store.py "$work/mail" "$work/assets/demo.db"
 fi

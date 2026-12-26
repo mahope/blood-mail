@@ -52,7 +52,8 @@ save something are removed when the program starts, after a day.
 
 ### What Android lets others see
 
-- The app asks for one permission: the network. Files come through the system's chooser, so it needs none for files.
+- The app asks for the network, for being started when there is one and after the phone was, and for showing notifications. Files come through the system's
+  chooser, so it needs none for files.
 - The store and the key are in a folder of their own in the folder of the app. Android lets other apps go through the outer one, and
   `vault` keeps nothing where others can go. Other apps cannot open the inner one. **Backup is off**, because a copy of that folder has both.
 - Nothing without encryption, except to the phone itself, as everywhere else.
@@ -62,16 +63,25 @@ save something are removed when the program starts, after a day.
 The key for the passwords is closed by the Android Keystore, see [23](0023-key-store.md). The store with the mail is not encrypted: only the walls around the
 app and the encryption of the phone protect it.
 
-### Android is not told to start it
+### Android starts it now and then
 
-It syncs while it is open. A message that comes in while it is closed is seen when it is opened. Fetching in the background and notifications need a service that
-Android can start, which is work of its own.
+While the app is open it hears of new mail at once. When it is closed, Android starts it about every fifteen minutes if there is a network: that is the shortest time
+that Android gives, and it waits longer when the phone lies still. The app then asks the servers, waits a minute at most, and says what is new. To hear of it at once
+there would have to be a notification that never goes away, or a service of somebody else that is told about each message. Neither is made.
+
+What is new is found by looking at which messages were in the inboxes the last time. The number of a message follows its date, so one that was delayed on its way
+has a low number and would be missed otherwise. Only the first fifty threads are looked at, and one that is so late that it comes under those is not told of. Nothing is said about what an account had when it was added, about a message that was read elsewhere, or about old ones
+that come up in the list because others were archived. What was read on a computer meanwhile goes away from the notification too.
+A thread that was put away and comes back is told of when it has not been read.
+
+It shows who wrote and what it is about. On a locked screen that hides what is private there is only how many. Android asks the owner whether it may until there is an
+answer, and not before there is an account. Without a yes mail is still fetched. Java keeps the mark between two times and shows the notification. It takes no part in what is new.
 
 ### The demo is another app, not another mode
 
 Whoever wants to look around should not have to give away an account first. A switch in the app could be turned on by mistake, or in the wrong app. So the
-demo has an identity of its own, and its invented mail comes from a class that is only built into it. Its manifest does not ask for the network, and
-then Android refuses it to the whole program, whatever that tries. What is said about sending is what the program always says of an account without a server.
+demo has an identity of its own, and its invented mail comes from a class that is only built into it. Its manifest asks for no permission, so not for
+the network either, and then Android refuses that to the whole program, whatever it tries. What is said about sending is what the program always says of an account without a server.
 
 ## What has been tried
 
