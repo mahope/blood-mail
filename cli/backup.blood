@@ -1,0 +1,364 @@
+namespace terminal
+
+// A whole copy of what is only on this computer: the store, and the passwords as they lie there, encrypted. See docs/backup.md.
+//
+// Each copy is a folder of its own. Until everything in it has been read again, its name ends with `.unfinished`. Then it gets its
+// real name in one step, so a copy that was cut off never looks like a good one, and an earlier one is never touched. The file
+// `COPY` in it says what belongs there, with the length and SHA-256 of each file, and how many messages there are. From then on a copy is
+// only read. The database is never opened in it again: that makes files beside it, and fails where nothing can be written.
+//
+// The key for the passwords is never read here, and is not in the copy. Whether it lies open or is closed is as before.
+
+priv const HALF: str = ".unfinished"
+priv const LIST: str = "COPY"
+priv const MAIL: str = "mail.db"
+priv const SECRETS: str = "mail.db.passwords"
+priv const FIRST_LINE: str = "mail copy 1"
+/// The most that is read of `COPY`. There is a line for each password.
+priv const MOST_LIST: u64 = 16_777_216
+priv const MOST_COPIES: u64 = 100
+
+/// What `backup` was asked to do.
+@derive(Eq)
+enum BackupWish { Make { folder: str }, Check { folder: str } }
+
+fn backup_wish(words: Vec<str>) -> BackupWish fails { actions.Refusal } {
+    if words.len() == 1 && words[0] != "check" && words[0].len() > 0 { return .Make { folder: words[0].clone() } }
+    if words.len() == 2 && words[0] == "check" && words[1].len() > 0 { return .Check { folder: words[1].clone() } }
+    fail .Invalid { why: "say where: ${program.NAME} backup FOLDER, or ${program.NAME} backup check FOLDER" }
+}
+
+/// Without this, a copy of a new and empty store would be made for a path that is wrong.
+fn there_is_mail(at: Places) needs { std.sys.Fs } fails { actions.Refusal } {
+    if !(std.sys.Fs.exists(at.store) ?? false) { fail .NotFound { what: "a mail store at ${at.store}" } }
+}
+
+/// A file in a copy. The name is from the folder of the copy.
+@derive(Eq)
+priv struct Part { name: str, sum: store.Sum }
+
+/// What a copy is found to be. It is whole when there are no faults.
+priv struct Looked { made: i64, format: i64, messages: i64, passwords: u64, bytes: u64, faults: Vec<str> }
+
+// ---- making one
+
+fn back_up(mut d: Door, at: Places, folder: str, json: bool, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { actions.Refusal } {
+    make_place(folder)?
+    let .Held { number } = d.run(.BeginBackup, now)? else { fail .Failed { why: "the answer is about something else" } }
+    let begun: Result<str, actions.Refusal> = try begin_folder(folder, now)
+    let copied: Result<store.Sum, actions.Refusal> = match begun {
+        .Ok(half) => try copy_mail(at.store, half),
+        .Err(e) => .Err(e.clone()),
+    }
+    // The hold ends however the copying went, and only a hold that was there until now makes a copy good.
+    let ended: Result<actions.Output, actions.Refusal> = try d.run(.EndBackup { number }, now)
+    let half: str = begun?
+    let r: Result<Looked, actions.Refusal> = try {
+        finish(at, half, kept_sum(copied, ended)?, now)?
+    }
+    let l: Looked = match r {
+        .Ok(l) => l.clone(),
+        .Err(e) => {
+            // It was made here just now. When it cannot be removed, its name says what it is.
+            let gone: Option<()> = try std.sys.Fs.remove_tree(half)
+            fail .Failed { why: "no copy was made: ${e.text()}. Earlier copies are as they were${if gone is .None { ". What is left of this one is in $half" } else { "" }}" }
+        }
+    }
+    let done: str = half[0..half.len() - HALF.len()].clone()
+    let aside: str = if own.whose_folder(done) is .Ours { "" } else { "others who use this computer may be able to read the copy: the disk it is on does not keep files to one user\n" }
+    aside.push(leftovers(folder))
+    Said { text: if json { looked_json(done, l) } else { "a whole copy is in $done\n${contents_text(l)}" }, well: true, aside }
+}
+
+/// The copy of the mail counts only when the file was kept as it was until the end.
+priv fn kept_sum(copied: Result<store.Sum, actions.Refusal>, ended: Result<actions.Output, actions.Refusal>) -> store.Sum fails { actions.Refusal } {
+    if ended is .Err(e) { fail e.clone() }
+    match copied { .Ok(sum) => sum.clone(), .Err(e) => fail e.clone() }
+}
+
+/// Whether this is a copy, or a folder in one, by the names on the way to it. It does not have to be there yet.
+/// A `COPY` above it says nothing: a store that was put back can have one beside it, and copies can be kept there.
+priv fn in_a_copy(folder: str) -> bool needs { std.sys.Fs } {
+    let at: str = folder.clone()
+    while true {
+        // A link says nothing by its own name.
+        let real: Option<str> = try std.sys.Fs.resolve(at)
+        if real is .Some(r) { at = r.clone() }
+        while at.len() > 1 && at.ends_with("/") { at = at[0..at.len() - 1].clone() }
+        let name: str = keep.name_of(at)
+        if is_copy_name(name) || is_half_name(name) { return true }
+        let up: str = folder_above(at)
+        // Above the first folder of a path that is known there is nothing. Above that of another one is where the program runs.
+        if up == at || up == "." && real is .Some(_) || at == "." { return false }
+        at = up
+    }
+    false
+}
+
+/// The folder for the copies. One that is there is left as it is.
+priv fn make_place(folder: str) needs { own.Guard, std.sys.Fs } fails { actions.Refusal } {
+    let listed: Option<bool> = try std.sys.Fs.exists("$folder/$LIST")
+    if listed is .None { fail .Invalid { why: "cannot look in $folder. Name another folder, or see who may read this one" } }
+    if in_a_copy(folder) { fail .Invalid { why: "$folder is a copy, or in one, and a copy is never changed. Name the folder that it is in, or another one" } }
+    if listed == .Some(true) { fail .Invalid { why: "$folder has a $LIST in it, as a copy has, and a copy is never changed. Name another folder" } }
+    let r: Option<()> = try {
+        if !std.sys.Fs.exists(folder)? {
+            std.sys.Fs.make_dir_all(folder_above(folder))?
+            let _ = own.make_folder(folder)
+        }
+        // What it is now is what counts.
+        let _ = std.sys.Fs.list(folder)?
+    }
+    if r is .None { fail .Invalid { why: "cannot use $folder as a folder" } }
+}
+
+priv fn folder_above(path: str) -> str {
+    let up: Option<str> = try std.path.parent_in(std.path.host_flavor(), path)
+    if up is .Some(p) && p.len() > 0 { p } else { "." }
+}
+
+/// Makes the folder for a new copy, with the time in its name and `.unfinished` at the end. A name that is taken is never used again.
+priv fn begin_folder(folder: str, now: i64) -> str needs { own.Guard, std.sys.Fs } fails { actions.Refusal } {
+    for n in 1..=MOST_COPIES {
+        let name: str = keep.joined(folder, "${stamp(now)}${if n == 1 { "" } else { "-$n" }}")
+        if std.sys.Fs.exists(name) ?? true { continue }
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode("$name$HALF", 0o700)
+        match made {
+            // On Windows this is what closes it to others.
+            .Ok(_) => {
+                if own.make_folder("$name$HALF") { return "$name$HALF" }
+                let _ = try std.sys.Fs.remove_tree("$name$HALF")
+                fail .Failed { why: "cannot make a folder in $folder that only you can use" }
+            }
+            .Err(e) => { if !(e.kind is .Exists) { fail .Failed { why: "cannot make a folder in $folder" } } }
+        }
+    }
+    fail .Failed { why: "no name is free in $folder" }
+}
+
+/// Such as `mail-2026-12-26-053645`, in UTC, so that the names sort by time.
+priv fn stamp(now: i64) -> str {
+    let t: str = std.time.format_rfc3339(std.time.Timestamp { ns: now * 1_000_000_000 })
+    "mail-${t[0..10]}-${t[11..13]}${t[14..16]}${t[17..19]}"
+}
+
+/// Whether [[stamp]] made this name, with or without a number after it.
+priv fn is_copy_name(name: str) -> bool {
+    let b: [u8] = name
+    if !name.starts_with("mail-") || b.len() < 22 { return false }
+    b[5..].all({ c => c >= '0' && c <= '9' || c == '-' })
+}
+
+/// Copies the store while it is held.
+priv fn copy_mail(from: str, half: str) -> store.Sum needs { own.Guard, std.sys.Fs } fails { actions.Refusal } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(from)
+    let size: u64 = if st is .Some(s) { s.len } else { 0 }
+    // It is seen before minutes were spent on it. A system that does not say is asked by writing.
+    if own.room(half) is .Some(free) && free < size { fail .Failed { why: "there is no room for it. The mail needs ${core.size_text(size)}, and there is room for ${core.size_text(free)}" } }
+    let to: str = "$half/$MAIL"
+    if !own.make_file(to) { fail .Failed { why: "cannot make $to" } }
+    let r: Result<store.Sum, std.sys.IoError> = try store.copy_bytes(from, to)
+    match r { .Ok(sum) => sum.clone(), .Err(_) => fail .Failed { why: "the mail could not be copied. There may be no room for it" } }
+}
+
+/// Copies the passwords, writes down what belongs to the copy, reads all of it again, and gives it its name.
+priv fn finish(at: Places, half: str, mail: store.Sum, now: i64) -> Looked needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let parts: Vec<Part> = [Part { name: MAIL, sum: mail.clone() }]
+    for p in copy_secrets("${at.store}.passwords", half)? { parts.push(p.clone()) }
+    // While it is still called unfinished, because the engine makes files beside it.
+    let opened: Result<store.Inside, store.Error> = try store.look_inside("$half/$MAIL")
+    let inside: store.Inside = match opened { .Ok(i) => i, .Err(e) => fail .Failed { why: "the copy of the mail cannot be opened: ${e.text()}" } }
+    let r: Result<(), vault.Error> = try vault.write_private("$half/$LIST", std.bytes.of_str(list_text(Listed { made: now, inside, parts })))
+    if r is .Err(e) { fail .Failed { why: "${e.text()}. There may be no room for it" } }
+    let l: Looked = look_over(half)
+    if l.faults.len() > 0 { fail .Failed { why: "it is not the same when it is read again: ${std.text.join(l.faults, ", ")}" } }
+    let done: str = half[0..half.len() - HALF.len()].clone()
+    let named: Option<()> = try std.sys.Fs.rename(half, done)
+    if named is .None { fail .Failed { why: "cannot give the copy its name" } }
+    let kept: Option<()> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder_above(done)))
+    // Windows has no such thing.
+    if kept is .None && !(std.os.target() is .Windows) {
+        // With its old name it is taken away as one that did not go well.
+        let _ = try std.sys.Fs.rename(done, half)
+        fail .Failed { why: "the disk does not say that it keeps the copy" }
+    }
+    l
+}
+
+/// The files with passwords as they are. Nothing is opened, and no key is asked for.
+priv fn copy_secrets(from: str, half: str) -> Vec<Part> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let out: Vec<Part> = []
+    let list: Option<Vec<std.sys.DirEntry>> = try { if std.sys.Fs.exists(from)? { std.sys.Fs.list(from)? } else { [] } }
+    let .Some(files) = list else { fail .Failed { why: "cannot read $from" } }
+    if !files.view_of().any({ e => is_secret_name(e.name) }) { return out }
+    if !own.make_folder("$half/$SECRETS") { fail .Failed { why: "cannot make $half/$SECRETS" } }
+    for e in files {
+        if !is_secret_name(e.name) { continue }
+        let r: Result<Part, vault.Error> = try {
+            let b: std.bytes.Bytes = vault.read_private("$from/${e.name}")?
+            vault.write_private("$half/$SECRETS/${e.name}", b)?
+            Part { name: "$SECRETS/${e.name}", sum: store.Sum { length: b.len(), sha256: std.crypto.sha256(b).to_vec() } }
+        }
+        match r {
+            .Ok(p) => out.push(p.clone()),
+            .Err(why) => {
+                // The account was removed meanwhile.
+                if !(std.sys.Fs.exists("$from/${e.name}") ?? true) { continue }
+                fail .Failed { why: why.text() }
+            }
+        }
+    }
+    out
+}
+
+/// The name that `vault` gives a file with a password. One that is still being written has more after it.
+priv fn is_secret_name(name: str) -> bool {
+    let b: [u8] = name
+    b.len() == 32 && b.all({ c => c >= '0' && c <= '9' || c >= 'a' && c <= 'f' })
+}
+
+// ---- the list in it
+
+/// What `COPY` says: when it was made, what the store in it holds, and the files.
+@derive(Eq)
+priv struct Listed { made: i64, inside: store.Inside, parts: Vec<Part> }
+
+/// The last line is the SHA-256 of those before it.
+priv fn list_text(l: Listed) -> str {
+    let out: str = "$FIRST_LINE\nmade ${l.made}\nformat ${l.inside.format}\nmessages ${l.inside.messages}\n"
+    for p in l.parts { out.push("${std.enc.hex_str(p.sum.sha256)} ${p.sum.length} ${p.name}\n") }
+    "${out}end ${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(out)))}\n"
+}
+
+/// What the list says, or nothing when it is not exactly as it was written.
+priv fn read_list(text: str) -> Option<Listed> {
+    let lines: Vec<str> = text.split("\n")
+    if lines.len() < 7 || lines[0] != FIRST_LINE { return .None }
+    let (.Some(made), .Some(format), .Some(messages)) = (number_after(lines[1], "made "), number_after(lines[2], "format "), number_after(lines[3], "messages ")) else { return .None }
+    let parts: Vec<Part> = []
+    for line in lines.view_of()[4..lines.len() - 2] {
+        let words: Vec<str> = line.split(" ")
+        if words.len() != 3 { return .None }
+        let sha: Option<Vec<u8>> = try std.enc.hex_decode_vec(words[0])
+        let length: Option<u64> = try std.num.parse_u64(words[1])
+        let (.Some(sha256), .Some(n)) = (sha, length) else { return .None }
+        parts.push(Part { name: words[2].clone(), sum: store.Sum { length: n, sha256: sha256.clone() } })
+    }
+    let l: Listed = Listed { made, inside: store.Inside { messages, format }, parts }
+    // Written again it has to be the same to the last byte, and so has its own sum.
+    if l.parts[0].name != MAIL || !l.parts.view_of()[1..].all({ p => is_secret_part(p.name) }) || list_text(l) != text { return .None }
+    .Some(l)
+}
+
+priv fn number_after(line: str, word: str) -> Option<i64> {
+    if !line.starts_with(word) { return .None }
+    let n: Option<i64> = try std.num.parse_i64(line[word.len()..])
+    n
+}
+
+priv fn is_secret_part(name: str) -> bool { name.starts_with("$SECRETS/") && is_secret_name(name[SECRETS.len() + 1..]) }
+
+// ---- checking one
+
+fn check_copy(folder: str, json: bool) -> Said needs { own.Guard, std.sys.Fs } fails { actions.Refusal } {
+    let copy: str = find_copy(folder)?
+    let l: Looked = look_over(copy)
+    let whole: bool = l.faults.len() == 0
+    let when: str = if l.made > 0 { " from ${core.date_text(l.made, 0)}" } else { "" }
+    let text: str = if whole { "the copy$when in $copy is whole\n${contents_text(l)}" } else { "the copy$when in $copy is NOT whole. Do not use it\n${std.text.join(["  $f\n" for f in l.faults], "")}" }
+    Said { text: if json { looked_json(copy, l) } else { text }, well: whole, aside: if copy == folder { "" } else { leftovers(folder) } }
+}
+
+/// The copy that was meant: this folder, or the newest in it.
+priv fn find_copy(folder: str) -> str needs { std.sys.Fs } fails { actions.Refusal } {
+    let real: Option<str> = try std.sys.Fs.resolve(folder)
+    let name: str = keep.name_of(real ?? folder.clone())
+    if name.ends_with(HALF) { fail .Failed { why: "the copy in $folder was never finished, so it cannot be used" } }
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let .Some(list) = listed else { fail .NotFound { what: "a folder at $folder" } }
+    if is_copy_name(name) || list.view_of().any({ e => e.name == LIST }) { return folder.clone() }
+    let names: Vec<str> = [e.name.clone() for e in list if is_copy_name(e.name)]
+    if names.len() == 0 { fail .Failed { why: "there is no finished copy in $folder${if list.view_of().any({ e => is_half_name(e.name) }) { ", only one that was never finished" } else { "" }}" } }
+    names.sort()
+    keep.joined(folder, names[names.len() - 1])
+}
+
+priv fn is_half_name(name: str) -> bool { name.ends_with(HALF) && is_copy_name(name[0..name.len() - HALF.len()]) }
+
+/// What to say about copies that were cut off. They are not removed here, because another program can be making one now.
+priv fn leftovers(folder: str) -> str needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let names: Vec<str> = [e.name.clone() for e in listed ?? [] if is_half_name(e.name)]
+    names.sort()
+    if names.len() == 0 { "" } else { "not finished, and of no use when no copy is being made now: ${std.text.join(names, ", ")}\n" }
+}
+
+/// Reads all of a copy, and changes nothing.
+priv fn look_over(copy: str) -> Looked needs { std.sys.Fs } {
+    let l: Looked = Looked { made: 0, format: 0, messages: 0, passwords: 0, bytes: 0, faults: [] }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("$copy/$LIST", MOST_LIST)
+    let .Some(b) = raw else {
+        l.faults.push("$LIST is missing or cannot be read, so nothing says what belongs here")
+        return l
+    }
+    let .Some(list) = read_list(std.text.from_utf8_lossy(b)) else {
+        l.faults.push("$LIST was changed or cut off, so nothing says what belongs here")
+        return l
+    }
+    let parts: Vec<Part> = list.parts.clone()
+    l.made = list.made
+    l.format = list.inside.format
+    l.messages = list.inside.messages
+    for p in parts {
+        l.bytes += p.sum.length
+        if p.name != MAIL { l.passwords += 1 }
+        if fault_of("$copy/${p.name}", p) is .Some(why) { l.faults.push(why.clone()) }
+    }
+    // A log beside the mail would be taken for a part of it, so what does not belong is a fault too.
+    for (folder, before) in [(copy.clone(), ""), ("$copy/$SECRETS", "$SECRETS/")] {
+        if before.len() > 0 && l.passwords == 0 { continue }
+        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+        if listed is .None { l.faults.push("the names in ${if before.len() > 0 { SECRETS } else { "it" }} cannot be read, so there can be more than belongs here") }
+        for e in listed ?? [] {
+            let name: str = "$before${e.name}"
+            if name == LIST || name == SECRETS && l.passwords > 0 || parts.view_of().any({ p => p.name == name }) { continue }
+            l.faults.push("$name does not belong here")
+        }
+    }
+    l
+}
+
+/// What is wrong with a file, if anything is.
+priv fn fault_of(path: str, p: Part) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return .Some("${p.name} is missing") }
+    let r: Option<store.Sum> = try store.sum_of(path)
+    let .Some(got) = r else { return .Some("${p.name} cannot be read") }
+    if got.length < p.sum.length { return .Some("${p.name} is cut off: ${got.length} of ${p.sum.length} bytes are there") }
+    if got != p.sum { .Some("${p.name} was changed") } else { .None }
+}
+
+// ---- what is said
+
+priv fn contents_text(l: Looked) -> str {
+    let out: str = "${plural(l.messages.to_u64(), "message", "messages")}, ${plural(l.passwords, "encrypted password", "encrypted passwords")}, ${core.size_text(l.bytes)}\n"
+    if l.format > store.format().to_i64() { out.push("it was made by a newer version of ${program.NAME}, and this one cannot open it\n") }
+    out.push("the mail in it is not encrypted: whoever has the copy can read it\n")
+    out.push("the key for the passwords is not in it. On this computer it is where it was. For another one, see how it is kept with ${program.NAME} key, or write the passwords again there\n")
+    out
+}
+
+priv fn looked_json(copy: str, l: Looked) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("copy", copy)
+    w.field_bool("whole", l.faults.len() == 0)
+    w.field_i64("made", l.made)
+    w.field_i64("messages", l.messages)
+    w.field_u64("passwords", l.passwords)
+    w.field_u64("bytes", l.bytes)
+    w.field_bool("newer", l.format > store.format().to_i64())
+    w.field_bool("key", false)
+    w.field("faults", l.faults)
+    w.end_object()
+    "${w.finish()}\n"
+}
