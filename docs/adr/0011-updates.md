@@ -143,8 +143,12 @@ before it copies, because the old one can be from before two copies were made. T
 - **When the new version was killed before it changed the store**, the version before may have gone on with it for days. So the format of the
   store is looked at before anything is put back. If it is not newer than what the version before uses, the store stays and the copy is removed.
   If it is newer, that is written down first, because it cannot be seen any more when the work is half done.
-- **When nothing can read the store**, it gets its copy back, and the one that cannot be read stays beside it as `mail.db.damaged`. It can hold more
-  than the copy does, so a person has to decide about it. If it cannot be moved there, nothing is put over it, and no empty store is made in its place.
+- **When nothing can read the store**, nothing is done with it since 0.1.4. The version before can have fetched mail after the copy was made, so the copy can be older. The store, its log and the copy stay as they
+  are, the program says what the owner can do, and the copy comes in its place only when the owner has moved the store away. The new version looks for this at the start of each trial and then gives up, so that
+  the program that was installed has nothing noted to put back.
+  - The programs that were installed until 0.1.3 do it in the old way when the store becomes unreadable after the last start on trial has ended: they put the copy in its place, and move the store to
+    `mail.db.damaged` and its log to `mail.db.damaged-wal`. An older file with that name is written over. We cannot change those programs. What came since the copy is then not shown, and what waited
+    to be sent when it was made waits again.
 - **After the trial** nothing goes back by itself. The copy gets another name before the first change is written, so it cannot be put back
   by mistake. What was written since would be gone, and what was sent since would be waiting to be sent once more. A fault that is found later is corrected
   with a newer version, or by the owner as below.
