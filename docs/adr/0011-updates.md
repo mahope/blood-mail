@@ -194,6 +194,9 @@ copy is therefore made in the third way that SQLite describes as safe: the lock 
 all of the log is moved into the file, and then the file is copied. Then all of the
 copy is read again and has to be the same, by its SHA-256, before anything is changed. We first let the engine look at every page and index of the
 copy too. With 7 GB of mail that took 13 minutes on a laptop, and a store that is used every day and copied exactly needs no such look.
+When it has its name it is opened once more, to see that it is there, as long as it was, and of the right format. When any of this
+fails, also only the name, nothing is changed in the store. A copy from an earlier start of the same trial is not written over when
+the store has a newer format than it: a change of several steps was cut off then, and only that copy fits the version before.
 
 SQLite locks 512 bytes at 1 GiB in the file, and never has anything in the page where they are. On Windows nobody can read bytes that are locked, so the
 copy leaves them out. Without that no store of more than 1 GiB could be copied there.
