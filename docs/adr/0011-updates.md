@@ -47,6 +47,24 @@ same key, and the other way round. Nothing in the JSON is read before the signat
 can be replaced: the spare signs a release that has a new key beside it. If a key is stolen, the thief can sign until every program has a
 version without it. No list of withdrawn keys is fetched, because whoever can hold back a release can hold that back too.
 
+**0.1.4 has a new key, and the spare signed it.** The tool that signed 0.1.0 to 0.1.3 was built on a computer that more people could reach, and it
+read the key where it could also reach the network. Nothing says that the key was taken, and nothing can show that it was not. So the key was
+replaced. Those versions take 0.1.4 because they know the spare. Two things follow from how versions stand beside each other:
+
+- *Going back.* When the version before came as an update, its description is signed with the old key, and it is looked at again before the owner goes back
+  to it. The program does not know the old key any more. It knows the SHA-256 of the four descriptions that were published with it, and goes back to
+  exactly those. Whoever has the old key cannot make another one that it takes. A 0.1.3 that is used again after that knows the old key, as it always did.
+- *The program that was installed is never changed*, and it looks at the signature of the version that is used at every start, with the keys that it was
+  built with. One that was installed as 0.1.3 or older therefore only starts what one of the first two keys signed, however new the version it uses is.
+  So **no release may be signed with the new key alone** before there can be two signatures. Until then the spare signs, and the tool refuses the other.
+  Otherwise the version in use would take such a release and try it, and the installed program would call it damaged at the next start. When
+  it had changed the store by then, the owner would be left with an old program that cannot read it, until a newer one is installed by hand.
+
+*How the spare can go.* Both of the first keys were made by the same tool, so the spare is to be replaced too. Names in the description that a
+version does not know are left alone. So a later version can ask for a second signature inside the description, by the new key, over all the rest of
+it, while the first line is still signed with the spare. The programs that are installed go on starting what they know, somebody who skips versions
+still gets the newest one, and a stolen spare is no longer enough for a version that asks for both. This is a plan, and not made yet.
+
 **The keys in the repository are for tests**, and everybody can sign with them. A program with such a key never asks the internet
 about updates, and says so. It only takes one from this computer, for tests. The public keys of our releases are in
 `update/release.keys`. They are put in a copy of the source when a release is built or signed, so the tests can go on signing, and what
