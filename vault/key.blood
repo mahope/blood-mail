@@ -1,0 +1,495 @@
+namespace vault
+
+// The key for the passwords. Where the system has a key store, it closes the key, and `KEY.closed` and a copy of it are what is
+// on the disk. Where it has none, as on Linux, `KEY` is the key itself in a file that only this user can read. An installation
+// that had such a file keeps it until the owner asks for more: see docs/adr/0023-key-store.md.
+//
+// This keeps the key from who gets a copy of the files. It does not keep it from a program that runs as this user.
+
+priv const HEAD: str = "mailkey2"
+priv const SUM: u64 = 32
+priv const LONG: u64 = 32
+
+/// The second one is only for when the first is damaged.
+fn Vault.closed(v: Vault) -> [str; 2] { ["${v.key}.closed", "${v.key}.closed2"] }
+
+/// What a file with a closed key gave. `Refused` is that it cannot be opened, and `Silent` that nothing can be now, so nobody knows.
+priv enum Found { Key { bytes: std.bytes.Bytes }, None, Damaged, Refused, Silent, Unreadable { why: Error } }
+
+/// How the key is kept.
+@derive(Eq, Show)
+pub enum Keeping {
+    /// There is none yet.
+    Nothing
+    /// In a file that only this user can read.
+    Open
+    /// The system has closed it, and the open one is still there.
+    Both
+    Closed
+    /// The system has closed it, but only one of the two files is good, so there is none to spare.
+    Single
+    /// The key store works, and does not open it.
+    Lost
+    Damaged
+    /// The key store does not work now.
+    Shut
+}
+
+/// When the system does not say, it is not taken for a file that is missing: then a new key would be made.
+priv fn there(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: Option<bool> = try std.sys.Fs.exists(path)
+    r ?? fail .Files { path: path.clone() }
+}
+
+/// Whether the key store works at all, for this user and now. Without this question, a key that is lost looks the same as one that
+/// cannot be opened for a while.
+priv fn asked() -> own.Answers needs { own.Guard, std.sys.Random } {
+    let some: Option<Vec<u8>> = try random(LONG)
+    if some is .Some(b) { own.keeps(b) } else { .Silent }
+}
+
+/// The first bytes say what it is, and the next whether it is whole. Only what is whole can say that a key is lost.
+/// A file that cannot be read, as when another program holds it, says nothing about the key.
+priv fn Vault.look(path: str) -> Found needs { own.Guard, std.sys.Fs } {
+    let is_there: Result<bool, Error> = try there(path)
+    match is_there {
+        .Ok(false) => { return .None }
+        .Err(e) => { return .Unreadable { why: e.clone() } }
+        _ => {}
+    }
+    let read: Result<std.bytes.Bytes, Error> = try read_private(path)
+    let b: std.bytes.Bytes = match move read {
+        .Ok(b) => move b,
+        .Err(e) => { return .Unreadable { why: e.clone() } }
+    }
+    // It can be a key that lies open.
+    defer b.zeroize()
+    let all: [u8] = b
+    let start: u64 = HEAD.len() + SUM
+    if all.len() <= start || all[0..HEAD.len()] != std.bytes.of_str(HEAD).view_of() || all[HEAD.len()..start] != std.crypto.sha256(all[start..])[..] { return .Damaged }
+    match move own.unwrap(all[start..]) {
+        .Done { bytes } => {
+            if bytes.len() == LONG { return .Key { bytes: move bytes } }
+            bytes.zeroize()
+            .Refused
+        }
+        _ => .Refused,
+    }
+}
+
+/// The same, and when the system refuses, whether it does anything at all. It has to work both before and after another try, or a key
+/// store that was gone for a moment would be taken for one that does not know the key. Where there is none, another system closed it, and it is
+/// lost here.
+priv fn Vault.look_twice(path: str) -> Found needs { own.Guard, std.sys.Fs, std.sys.Random } {
+    let first: Found = Vault.look(path)
+    if !(first is .Refused) { return first }
+    match asked() {
+        .NoStore => .Refused,
+        .Silent => .Silent,
+        .Works => {
+            let second: Found = Vault.look(path)
+            if second is .Refused && asked() is .Silent { .Silent } else { second }
+        }
+    }
+}
+
+/// The key as it lies open, when it does.
+priv fn Vault.plain(v: Vault) -> Option<std.bytes.Bytes> needs { own.Guard, std.sys.Fs } fails { Error } {
+    if !there(v.key)? { return .None }
+    let b: std.bytes.Bytes = read_private(v.key)?
+    if b.len() != LONG {
+        b.zeroize()
+        return .None
+    }
+    .Some(move b)
+}
+
+/// Looks everywhere that a key can be, the closed ones first. `why` says what was wrong when there is none.
+priv fn Vault.find(v: Vault, mut into: [u8; 32], mut why: Keeping) -> bool needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    why = .Nothing
+    let held: Option<Error> = .None
+    let silent: bool = false
+    for path in v.closed() {
+        match move Vault.look_twice(path) {
+            .Key { bytes } => {
+                let _ = std.slice.copy_bytes(mut into, bytes)
+                bytes.zeroize()
+                return true
+            }
+            .None => {}
+            .Damaged => { if why is .Nothing { why = .Damaged } }
+            .Refused => { why = .Lost }
+            .Silent => { silent = true }
+            .Unreadable { why } => { if held is .None { held = .Some(why.clone()) } }
+        }
+    }
+    if move v.plain()? is .Some(b) {
+        let _ = std.slice.copy_bytes(mut into, b)
+        b.zeroize()
+        return true
+    }
+    // It can be the one that is good, so nothing is called lost, and no new key is made.
+    if held is .Some(e) { fail e.clone() }
+    if silent { why = .Shut }
+    if why is .Nothing && there(v.key)? { why = .Damaged }
+    false
+}
+
+priv fn failure(why: Keeping, name: str) -> Error { if why is .Lost { .Lost { name: name.clone() } } else if why is .Shut { .Shut } else { .Damaged { name: name.clone() } } }
+
+/// Puts the key in `into`. With `make`, a new one is made when there is none, or none that can be opened ever again. Then every password
+/// that was kept with the old one has to be written again, so that is only done when one is written.
+fn Vault.key(v: Vault, make: bool, name: str, mut into: [u8; 32]) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    let why: Keeping = .Nothing
+    if v.find(mut into, mut why)? {
+        // It can have ended last time after the first of the two was written. The password can be kept without the second one.
+        if make { let _: Option<()> = try v.mend(into) }
+        return
+    }
+    if !make || why is .Shut { fail failure(why, name) }
+    let lock: std.os.Fd = v.alone()?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Another program can have made one while this one waited.
+    if v.find(mut into, mut why)? { return }
+    if why is .Shut { fail .Shut }
+    let fresh: Vec<u8> = random(LONG)?
+    defer fresh.zeroize()
+    // Nothing is moved when the new one cannot be closed.
+    let _ = closed_up(fresh)?
+    // Windows can open the old one again if the old password comes back, so it is never removed.
+    for path in [v.key.clone(), v.closed()[0].clone(), v.closed()[1].clone()] { if there(path)? { v.aside(path)? } }
+    match v.shut(fresh)? {
+        true => {}
+        false => write_private(v.key, fresh)?,
+    }
+    let _ = std.slice.copy_bytes(mut into, fresh)
+}
+
+/// Writes the closed key again where it is not good, when there is only one that is. Nothing is done while the key lies open: that
+/// waits for the owner.
+priv fn Vault.mend(v: Vault, key: [u8]) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    if there(v.key)? || v.same_as(key) { return }
+    let lock: std.os.Fd = v.alone()?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Another program can have opened or changed it while this one waited.
+    let files: [str; 2] = v.closed()
+    if !there(v.key)? && (Vault.holds(files[0], key) || Vault.holds(files[1], key)) { let _ = v.shut(key)? }
+}
+
+/// Where another key can be than the one in use: an older version can have made one and saved a password with it, and one that could
+/// not be opened can be opened again when the old password of the system is back.
+fn Vault.others(v: Vault) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let folder: str = up(v.key)
+    let start: str = "${v.key[folder.len() + 1..]}.old-"
+    let out: Vec<str> = [v.key.clone()].to_vec()
+    for e in listed(folder)? { if e.name.starts_with(start) { out.push("$folder/${e.name}") } }
+    out
+}
+
+/// What is in a folder. One that cannot be listed is not taken for an empty one.
+priv fn listed(folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    let r: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    r ?? fail .Files { path: folder.clone() }
+}
+
+/// Whether a file is not larger than this, as far as the system says.
+priv fn can_be(path: str, most: u64) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if st is .Some(s) { s.len <= most } else { true }
+}
+
+/// Whether it is the name of what is still being written: 16 more letters after a dot, until it gets its own.
+priv fn is_half(name: [u8]) -> bool { name.len() > 17 && name[name.len() - 17] == 46 && is_hex(name[name.len() - 16..]) }
+
+priv fn is_hex(name: [u8]) -> bool { name.all({ c => c >= 48 && c <= 57 || c >= 97 && c <= 102 }) }
+
+/// Keys that lie open under another name than their own: one that was set aside, and what a program left that was stopped while it
+/// wrote one.
+fn Vault.loose(v: Vault) -> Vec<str> needs { own.Guard, std.sys.Fs } fails { Error } {
+    let folder: str = up(v.key)
+    let name: str = "${v.key[folder.len() + 1..]}."
+    let out: Vec<str> = []
+    for e in listed(folder)? {
+        if e.kind is .Dir || !e.name.starts_with(name) { continue }
+        let rest: str = e.name[name.len()..].clone()
+        // What is being written has 16 more letters after a dot, until it gets its name.
+        let half: bool = rest.len() == 16 && is_hex(rest) || rest.starts_with("old-") && is_half(rest)
+        if !half && !rest.starts_with("old-") { continue }
+        // Nothing longer was ever written of a key that lies open.
+        if !can_be("$folder/${e.name}", if half { MOST } else { LONG }) { continue }
+        // One that cannot be read can be an open key, so then nobody says that there is none.
+        let b: std.bytes.Bytes = read_private("$folder/${e.name}")?
+        // What was set aside and is no key at all stays where it is.
+        if !b.view_of().starts_with(std.bytes.of_str(HEAD)) && (half && b.len() < LONG || b.len() == LONG) { out.push("$folder/${e.name}") }
+        b.zeroize()
+    }
+    out
+}
+
+/// Puts the key of one such file in `into`, when it has one that opens.
+fn Vault.key_in(path: str, mut into: [u8; 32]) -> bool needs { own.Guard, std.sys.Fs } {
+    if move Vault.look(path) is .Key { bytes } {
+        let _ = std.slice.copy_bytes(mut into, bytes)
+        bytes.zeroize()
+        return true
+    }
+    let r: Result<std.bytes.Bytes, Error> = try read_private(path)
+    let .Ok(b) = move r else { return false }
+    let plain: bool = b.len() == LONG
+    if plain { let _ = std.slice.copy_bytes(mut into, b) }
+    b.zeroize()
+    plain
+}
+
+/// Why a password can be good though no key opens it: there is a closed key that is not opened now, in its place or set aside.
+fn Vault.unsure(v: Vault, name: str) -> Option<Error> needs { own.Guard, std.sys.Fs, std.sys.Random } {
+    let all: Vec<str> = v.closed()[..].to_vec()
+    let more: Result<Vec<str>, Error> = try v.others()
+    match more {
+        .Ok(list) => { for path in list { if can_be(path, MOST) { all.push(path.clone()) } } }
+        .Err(e) => { return .Some(e.clone()) }
+    }
+    for path in all {
+        match move Vault.look_twice(path) {
+            .Key { bytes } => bytes.zeroize(),
+            .Unreadable { why } => { return .Some(why.clone()) }
+            .Refused => { return .Some(.Lost { name: name.clone() }) }
+            .Silent => { return .Some(.Shut) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Only one program at a time makes or moves a key: this waits until no other does. Whoever gets it closes it. The system lets go of
+/// it too when a program ends, however it ends.
+priv fn Vault.alone(v: Vault) -> std.os.Fd needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    private_folder(up(v.key))?
+    let path: str = "${v.key}.lock"
+    let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)
+    let .Some(lock) = move made else { fail .Files { path } }
+    let held: Option<()> = try std.sys.Fs.lock(lock, .Exclusive)
+    if held is .None {
+        std.sys.Fs.close_quiet(move lock)
+        fail .Files { path }
+    }
+    lock
+}
+
+/// Gives a file with a key another name that is free, and never writes over one. It is a name that [[Vault.others]] finds, whether the key
+/// in it lies open or not.
+priv fn Vault.aside(v: Vault, path: str) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let to: str = "${v.key}.old-${std.enc.hex_str(random(4)?)}"
+    if there(to)? { fail .Files { path: to } }
+    let r: Option<()> = try {
+        std.sys.Fs.rename(path, to)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up(path)))?
+    }
+    if r is .None { fail .Files { path: path.clone() } }
+}
+
+/// Lets the system close `key` and writes it down twice. False when this system has no key store. One that is good is left alone, the
+/// next is not touched before the one before it has been read again and opened, and what cannot be opened is never written over. So
+/// a disk that has something else than it was given takes at most the one that was not good.
+priv fn Vault.shut(v: Vault, key: [u8]) -> bool needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    let files: [str; 2] = v.closed()
+    // The copy is first. If this ends in between, it is used and is the same.
+    for path in [files[1].clone(), files[0].clone()] {
+        if Vault.holds(path, key) { continue }
+        let .Some(all) = move closed_up(key)? else { return false }
+        if there(path)? { v.aside(path)? }
+        write_private(path, all)?
+        if !Vault.holds(path, key) { fail .Files { path: path.clone() } }
+    }
+    true
+}
+
+/// Whether this file, read from the disk now, is this key and opens.
+priv fn Vault.holds(path: str, key: [u8]) -> bool needs { own.Guard, std.sys.Fs } {
+    let .Key { bytes } = move Vault.look(path) else { return false }
+    let same: bool = bytes.view_of() == key
+    bytes.zeroize()
+    same
+}
+
+/// What is written of a closed key, after the system has opened it again here. Nothing when it has no key store.
+priv fn closed_up(key: [u8]) -> Option<std.bytes.Bytes> needs { own.Guard } fails { Error } {
+    match move own.wrap(key) {
+        .NoStore => .None,
+        .Failed => fail .Shut,
+        .Done { bytes } => {
+            let .Done { bytes: again } = move own.unwrap(bytes) else { fail .Shut }
+            let same: bool = again.view_of() == key
+            again.zeroize()
+            if !same { fail .Shut }
+            let all: std.bytes.Bytes = std.bytes.Bytes.new()
+            all.push_bytes(std.bytes.of_str(HEAD))
+            all.push_bytes(std.crypto.sha256(bytes))
+            all.push_bytes(bytes)
+            .Some(move all)
+        }
+    }
+}
+
+/// Whether both closed ones, read from the disk now, are this key.
+priv fn Vault.same_as(v: Vault, key: [u8]) -> bool needs { own.Guard, std.sys.Fs } {
+    for path in v.closed() { if !Vault.holds(path, key) { return false } }
+    true
+}
+
+/// How the key is kept now. Nothing is made or changed.
+pub fn Vault.keeping(v: Vault) -> Keeping needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    let why: Keeping = .Nothing
+    if !v.find(mut key, mut why)? { return why }
+    let good: u64 = 0
+    for path in v.closed() { if Vault.holds(path, key) { good += 1 } }
+    // The closed ones are not gone when the key store is only silent.
+    if good == 0 { for path in v.closed() { if Vault.look_twice(path) is .Silent { good += 1 } } }
+    if good == 0 { if there(v.key)? { .Open } else { .Shut } } else if there(v.key)? || v.loose()?.len() > 0 { .Both } else if good == 1 { .Single } else { .Closed }
+}
+
+/// The names of every file with a key, so that it can be told whether anything was moved or made.
+pub fn Vault.key_files(v: Vault) -> str needs { std.sys.Fs } fails { Error } {
+    let folder: str = up(v.key)
+    if !there(folder)? { return "" }
+    let name: str = v.key[folder.len() + 1..].clone()
+    let names: Vec<str> = [e.name.clone() for e in listed(folder)? if e.name.starts_with(name) && e.name != "$name.lock"]
+    names.sort()
+    std.text.join(names, "/")
+}
+
+/// Whether this system has a key store, and it works now for this user.
+pub fn can_close() -> bool needs { own.Guard, std.sys.Random } { asked() is .Works }
+
+priv fn no_key(why: Keeping) -> Error { if why is .Nothing { .Invalid { why: "there is no key yet. One is made when a password is written" } } else { failure(why, "") } }
+
+/// Lets the system close the key that there is. The open one stays. Nothing is changed when it is done already.
+pub fn Vault.close_key(v: Vault) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    if !can_close() { fail .Shut }
+    let lock: std.os.Fd = v.alone()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    let why: Keeping = .Nothing
+    if !v.find(mut key, mut why)? { fail no_key(why) }
+    let _ = v.shut(key)?
+    // An older version can have made another one, and have saved passwords with it. It is closed too, before the restart.
+    if move v.plain()? is .Some(b) {
+        defer b.zeroize()
+        if b.view_of() != key[..] { v.put_by(b)? }
+    }
+    for path in v.loose()? {
+        let b: std.bytes.Bytes = read_private(path)?
+        defer b.zeroize()
+        if b.len() == LONG && b.view_of() != key[..] { v.put_by(b)? }
+    }
+    // It is no key at all, so nobody can close it, and without this it would be said for ever that it has to go.
+    if there(v.key)? && v.plain()? is .None { v.aside(v.key)? }
+}
+
+/// Takes every open key away, each after the two closed ones of it have been read from the disk and are the same. It closes nothing itself. Do it
+/// in another start of the computer than [[Vault.close_key]]. False when an open one can be left.
+pub fn Vault.drop_open_key(v: Vault) -> bool needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    let lock: std.os.Fd = v.alone()?
+    defer std.sys.Fs.close_quiet(move lock)
+    if move v.plain()? is .Some(b) {
+        defer b.zeroize()
+        if !v.same_as(b) && v.copies(b)? < 2 { return false }
+        drop_file(v.key)?
+    }
+    for path in v.loose()? {
+        let b: std.bytes.Bytes = read_private(path)?
+        defer b.zeroize()
+        // Half of one never opened anything.
+        if b.len() == LONG && !v.same_as(b) && v.copies(b)? < 2 { return false }
+        drop_file(path)?
+    }
+    v.keeping()? is .Closed
+}
+
+/// How many closed ones there are of another key than the one in use, that are whole and open.
+priv fn Vault.copies(v: Vault, other: [u8]) -> u64 needs { own.Guard, std.sys.Fs } fails { Error } {
+    let n: u64 = 0
+    for path in v.others()? { if path != v.key && !is_half(path) && can_be(path, MOST) && Vault.holds(path, other) { n += 1 } }
+    n
+}
+
+/// Closes another key than the one in use, twice, under names of their own. The open one stays.
+priv fn Vault.put_by(v: Vault, other: [u8]) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    let have: u64 = v.copies(other)?
+    for _ in have..std.num.max(have, 2u64) {
+        let .Some(all) = move closed_up(other)? else { fail .Shut }
+        let path: str = "${v.key}.old-${std.enc.hex_str(random(4)?)}"
+        if there(path)? { fail .Files { path } }
+        write_private(path, all)?
+        if !Vault.holds(path, other) { fail .Files { path } }
+    }
+}
+
+/// The way back: the key lies open again, as versions before this need it. The closed ones go last, and only those that have been
+/// opened and are the same key. When the key store does not answer, a closed one can be the only key that opens some password. Keys that
+/// were set aside lie open afterwards too, under the names that they have.
+pub fn Vault.open_key(v: Vault) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    let lock: std.os.Fd = v.alone()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key)
+    let why: Keeping = .Nothing
+    if !v.find(mut key, mut why)? { fail no_key(why) }
+    let all: Vec<str> = v.others()?
+    let two: Vec<str> = v.closed()[..].to_vec()
+    for path in two { all.push(path.clone()) }
+    let opens: Vec<str> = []
+    for path in all {
+        if path == v.key || !can_be(path, MOST) { continue }
+        match move Vault.look_twice(path) {
+            .Key { bytes } => {
+                // Two copies of a store that were mixed can have two keys in the places of one.
+                if bytes.view_of() != key[..] || !two.contains(path) { opens.push(path.clone()) }
+                bytes.zeroize()
+            }
+            .Silent => fail .Shut,
+            .Unreadable { why } => fail why.clone(),
+            _ => {}
+        }
+    }
+    let now: Option<std.bytes.Bytes> = v.plain()?
+    let same: bool = now is .Some(b) && b.view_of() == key[..]
+    if move now is .Some(b) { b.zeroize() }
+    // Another key that lies there can have passwords of its own.
+    if !same && there(v.key)? { v.aside(v.key)? }
+    if !same { write_private(v.key, key)? }
+    let .Some(again) = move v.plain()? else { fail .Files { path: v.key.clone() } }
+    defer again.zeroize()
+    if again.view_of() != key[..] { fail .Files { path: v.key.clone() } }
+    // Every other key that opens here opens nowhere else, and can have passwords of its own.
+    for path in opens { v.lay_open(path)? }
+    for path in v.closed() { if Vault.holds(path, key) { drop_file(path)? } else if there(path)? { v.aside(path)? } }
+}
+
+/// Writes a closed key that is not in use as an open one, reads that again, and then takes the closed one away. It has been opened just
+/// before, so when it is not now, the key store has stopped.
+priv fn Vault.lay_open(v: Vault, path: str) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
+    let .Key { bytes } = move Vault.look(path) else { fail .Shut }
+    defer bytes.zeroize()
+    // There are two of it, and one lies open already.
+    for other in v.others()? {
+        // What was being written can be missing after a power cut.
+        if other == path || is_half(other) || !can_be(other, LONG) { continue }
+        let b: std.bytes.Bytes = read_private(other)?
+        defer b.zeroize()
+        if b.view_of() == bytes.view_of() { return drop_file(path)? }
+    }
+    let to: str = "${v.key}.old-${std.enc.hex_str(random(4)?)}"
+    if there(to)? { fail .Files { path: to } }
+    write_private(to, bytes)?
+    let again: std.bytes.Bytes = read_private(to)?
+    defer again.zeroize()
+    if again.view_of() != bytes.view_of() { fail .Files { path: to } }
+    drop_file(path)?
+}
+
+/// Whether the system says that the disk with the store is encrypted.
+pub fn Vault.disk_encrypted(v: Vault) -> Option<bool> needs { own.Guard } { own.disk_encrypted(up(v.folder)) }

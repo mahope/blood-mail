@@ -2,8 +2,11 @@
 #define COBJMACROS
 #include <windows.h>
 #include <aclapi.h>
+#include <dpapi.h>
 #include <objbase.h>
 #include <netlistmgr.h>
+#include <propsys.h>
+#include <shobjidl.h>
 
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
@@ -165,6 +168,55 @@ int32_t mail_own_costs(void) {
             out = (cost & (NLM_CONNECTION_COST_FIXED | NLM_CONNECTION_COST_VARIABLE | NLM_CONNECTION_COST_OVERDATALIMIT | NLM_CONNECTION_COST_ROAMING)) != 0;
         }
         INetworkCostManager_Release(costs);
+    }
+    if (SUCCEEDED(begun)) { CoUninitialize(); }
+    return out;
+}
+
+void mail_own_use_store(mail_own_store store) { (void)store; }
+
+/* For this user, and never for the whole computer: then every user of it could open it. It never asks anyone anything. */
+static int64_t through(int open, const uint8_t *in, size_t length, uint8_t *out, size_t room) {
+    DATA_BLOB from = {(DWORD)length, (BYTE *)in}, to = {0, NULL};
+    if (length == 0 || length > 65536) { return -1; }
+    BOOL ok = open ? CryptUnprotectData(&from, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &to)
+                   : CryptProtectData(&from, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &to);
+    if (!ok || to.pbData == NULL) { return -1; }
+    int64_t n = to.cbData > 0 && to.cbData <= room ? (int64_t)to.cbData : -1;
+    if (n > 0) { memcpy(out, to.pbData, (size_t)n); }
+    SecureZeroMemory(to.pbData, to.cbData);
+    LocalFree(to.pbData);
+    return n;
+}
+
+int64_t mail_own_wrap(const uint8_t *plain, size_t length, uint8_t *out, size_t room) { return through(0, plain, length, out, room); }
+int64_t mail_own_unwrap(const uint8_t *closed, size_t length, uint8_t *out, size_t room) { return through(1, closed, length, out, room); }
+int32_t mail_own_keeps(const uint8_t *some, size_t length) {
+    uint8_t closed[4096], again[4096];
+    int64_t n = length <= 256 ? through(0, some, length, closed, sizeof(closed)) : -1;
+    return n > 0 && through(1, closed, (size_t)n, again, sizeof(again)) == (int64_t)length && memcmp(some, again, length) == 0;
+}
+
+/* IID_IShellItem2. Not every set of Windows libraries has it. */
+static const GUID SHELL_ITEM = {0x7e9fb0d3, 0x919f, 0x4307, {0xab, 0x2e, 0x9b, 0x18, 0x60, 0x31, 0x0c, 0x93}};
+
+/* Explorer asks for this one to draw its padlock, and anyone may, while asking BitLocker itself takes an administrator. */
+int32_t mail_own_disk(const uint8_t *path, size_t length) {
+    WCHAR *name = wide(path, length), root[MAX_PATH + 1];
+    if (name == NULL) { return -1; }
+    BOOL found = GetVolumePathNameW(name, root, MAX_PATH + 1);
+    HeapFree(GetProcessHeap(), 0, name);
+    if (!found) { return -1; }
+    int32_t out = -1;
+    HRESULT begun = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IShellItem2 *disk = NULL;
+    PROPERTYKEY key;
+    int state = 0;
+    if (SUCCEEDED(PSGetPropertyKeyFromName(L"System.Volume.BitLockerProtection", &key))
+        && SUCCEEDED(SHCreateItemFromParsingName(root, NULL, &SHELL_ITEM, (void **)&disk))) {
+        /* 1 is on, 3 is on its way in, 5 is that it is encrypted but the key lies open, and 2 is off. The rest is not known. */
+        if (SUCCEEDED(IShellItem2_GetInt32(disk, &key, &state))) { out = state == 1 ? 1 : state == 2 || state == 3 || state == 5 ? 0 : -1; }
+        IShellItem2_Release(disk);
     }
     if (SUCCEEDED(begun)) { CoUninitialize(); }
     return out;

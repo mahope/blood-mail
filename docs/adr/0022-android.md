@@ -59,8 +59,8 @@ save something are removed when the program starts, after a day.
 - A file is given to another app through a provider that is closed to all others, for that file alone.
 - A picture of the screen can be taken, and the list of open apps shows the last page, as with most mail apps. A setting that stops both is not made yet.
 
-The key is a file, as on a computer, and not in the Android Keystore yet. So somebody who gets past the lock of the phone and into the folder of the app
-has the passwords.
+The key for the passwords is closed by the Android Keystore, see [23](0023-key-store.md). The store with the mail is not encrypted: only the walls around the
+app and the encryption of the phone protect it.
 
 ### Android is not told to start it
 

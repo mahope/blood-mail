@@ -111,10 +111,10 @@ pub fn NewAccount.ready(what: NewAccount, ask: |actions.Call| -> Result<actions.
 }
 
 /// Signs in with the passwords: the one for reading, and then the one for sending if it sends. Each is tried once.
-/// `bell` ends it when it becomes readable.
+/// `bell` ends it when it becomes readable. The second password can only be missing when it is [[NewAccount.renew]] that comes after.
 pub fn NewAccount.try_out(what: NewAccount, passwords: Vec<str>, limits: net.Limits, bell: Option<i32> = .None) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Failure } {
     try_reading(what, passwords[0], limits, bell)?
-    if what.send_url.len() > 0 { try_sending(sync.Outlet { url: what.send_url.clone(), user: what.send_user.clone(), password: passwords[1].clone() }, limits, bell)? }
+    if what.send_url.len() > 0 && passwords.len() > 1 { try_sending(sync.Outlet { url: what.send_url.clone(), user: what.send_user.clone(), password: passwords[1].clone() }, limits, bell)? }
 }
 
 /// An account that is there now. `but` is what did not work after it was added, so nobody adds it once more because of that.
@@ -154,6 +154,75 @@ pub fn NewAccount.keep(what: NewAccount, v: vault.Vault, passwords: Vec<str>) ne
         let _ = try v.forget(what.name)
         fail .Failed { why: e.text() }
     }
+}
+
+/// An account that is there already, to write its password again. It keeps its mail, its drafts and what waits to be sent.
+pub fn NewAccount.of(h: actions.Health) -> NewAccount fails { actions.Refusal } {
+    if h.url.len() == 0 { fail .Invalid { why: "this account has no server, so it has no password" } }
+    let sends: bool = !h.read_only && h.sends_at.len() > 0
+    if h.provider.len() > 0 { fail .Invalid { why: "this account signs in with a browser, and has no password${if sends && oauth.at_server(h.sends_at, []) is .None { ". The one that it sends with is written with: account sending" } else { "" }}" } }
+    // A password is bound to the name, and a daemon from before 0.1.4 does not say which that is.
+    if sends && h.sends_as.len() == 0 { fail .Failed { why: "the daemon is of an older version, and does not say as whom this account sends. Stop it and start it again" } }
+    NewAccount {
+        name: h.name.clone(), url: h.url.clone(), user: h.user.clone(), address: "", read_only: h.read_only,
+        send_url: if sends { h.sends_at.clone() } else { "" }, send_user: if sends { h.sends_as.clone() } else { "" },
+    }
+}
+
+/// Says no when the account is gone or is another one by now. It is asked before a server hears the password, and again before that is
+/// kept. The log has only the ones that were taken into use: a try changes nothing here, and the server has its own log of it.
+pub fn NewAccount.is_still(what: NewAccount, account: i64, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) fails { actions.Refusal } {
+    let .Status { list, .. } = ask(.Status { account: .Some(account) })? else { fail .Failed { why: "the daemon gave an answer that cannot be read" } }
+    if list.len() == 0 { fail .NotFound { what: "account $account" } }
+    let now: NewAccount = NewAccount.of(list[0])?
+    if now.name != what.name || now.url != what.url || now.user != what.user || now.send_url != what.send_url || now.send_user != what.send_user { fail .Failed { why: "the account was changed meanwhile, so its password was not. Try again" } }
+}
+
+/// Whether an account reads and sends with the same name at the same place, where it is the same password: at a provider we know,
+/// or on one computer. Two names that look alike can belong to strangers, so there the owner writes it twice.
+pub fn NewAccount.sends_the_same(what: NewAccount) -> bool {
+    if what.send_url.len() == 0 || what.send_user != what.user { return false }
+    if oauth.at_server(what.url, []) is .Some(p) { return oauth.at_server(what.send_url, []) is .Some(q) && p.name == q.name }
+    let (one, two): (Result<net.Address, net.Error>, Result<net.Address, net.Error>) = (try net.Address.parse(what.url), try net.Address.parse(what.send_url))
+    let (.Ok(a), .Ok(b)) = (one, two) else { return false }
+    a.same_host(b)
+}
+
+/// What goes to the servers of an account that is here, where `sending` is empty when the owner wrote nothing for that. Then it is the
+/// same password if [[NewAccount.sends_the_same]], and else the one that it sends with stays as it is and is not tried.
+pub fn NewAccount.both(what: NewAccount, reading: str, sending: str) -> Vec<str> {
+    if what.send_url.len() == 0 { return [reading.clone()] }
+    if sending.len() > 0 { return [reading.clone(), sending.clone()] }
+    if what.sends_the_same() { [reading.clone(), reading.clone()] } else { [reading.clone()] }
+}
+
+/// Puts new passwords in place of those that an account has, after [[NewAccount.try_out]]. `tried` is why that failed. When only
+/// the one for sending did, the one for reading is good, and an account that reads is better than one that does nothing. A
+/// password that was refused never takes the place of another, and nothing is kept for an account that is another one by now.
+pub fn NewAccount.renew(what: NewAccount, account: i64, v: vault.Vault, passwords: Vec<str>, tried: Option<Failure>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Added needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    if tried is .Some(f) && !f.sending { fail f.refusal() }
+    what.is_still(account, ask)?
+    let but: Option<actions.Refusal> = if tried is .Some(f) { .Some(.Failed { why: "the new password is kept for reading, but not for sending: ${f.why}" }) } else { .None }
+    let saved: Result<(), vault.Error> = try v.save(vault.Owner { name: what.name.clone(), url: what.url.clone(), user: what.user.clone() }, passwords[0])
+    if saved is .Err(e) { fail .Failed { why: e.text() } }
+    if what.send_url.len() > 0 && passwords.len() > 1 && but is .None {
+        let second: Result<(), vault.Error> = try v.save(vault.Owner.for_sending(what.name, what.send_url, what.send_user), passwords[1])
+        if second is .Err(e) { but = .Some(.Failed { why: "the new password is kept for reading, but not for sending: ${e.text()}" }) }
+    }
+    let told: Result<actions.Output, actions.Refusal> = ask(.NewPassword { account })
+    if told is .Err(e) {
+        // It was taken away just now, and then its password goes too, unless a new account has the name.
+        if e is .NotFound { .. } {
+            if ask(.Status { account: .None }) is .Ok(.Status { list, .. }) && !list.view_of().any({ h => h.name == what.name }) { let _ = try v.forget(what.name) }
+            fail e.clone()
+        }
+        // One from before this could be done.
+        if !e.is_unknown_action() { fail .Failed { why: "the new password is kept, but the daemon did not take it into use: ${e.text()}. Sync the account" } }
+        return Added { out: .Account { account }, but: .Some(.Failed { why: "the new password is kept, but the daemon is of an older version. Stop it and start it again" }) }
+    }
+    let out: actions.Output = told?
+    if ask(.Sync { account: .Some(account) }) is .Err(e) && but is .None { but = .Some(e.clone()) }
+    Added { out, but }
 }
 
 /// Where an account most likely is, and what to call it. It is a guess from the address alone, and no server is asked.

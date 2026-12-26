@@ -11,10 +11,14 @@ bool mail_begin(void);
 void mail_work(const uint8_t *folder, size_t len);
 bool mail_wait(void);
 void mail_carry(void);
+// As in own/own.h.
+void mail_own_use_store(int64_t (*store)(int32_t what, const uint8_t *in, size_t length, uint8_t *out, size_t room));
 
 static JavaVM *g_vm;
 static jclass g_bridge;
 static jmethodID g_order;
+static jclass g_keys;
+static jmethodID g_through;
 static _Atomic uint64_t g_kept[4];
 static _Atomic uint64_t g_turn;
 
@@ -34,6 +38,38 @@ void mail_order(uint32_t what, const uint8_t *data, size_t len) {
     (*env)->CallStaticVoidMethod(env, g_bridge, g_order, (jint)what, b);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     (*env)->DeleteLocalRef(env, b);
+}
+
+// To the key store and back. A thread of the library is not one of Java's until it says so.
+static int64_t through(int32_t what, const uint8_t *in, size_t length, uint8_t *out, size_t room) {
+    JNIEnv *env = NULL;
+    if (!g_vm || length == 0 || length > 65536) return -1;
+    jint is = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
+    if (is != JNI_OK && (is != JNI_EDETACHED || (*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK)) return -1;
+    int64_t n = -1;
+    jbyteArray got = NULL, b = (*env)->NewByteArray(env, (jsize)length);
+    if (b) {
+        (*env)->SetByteArrayRegion(env, b, 0, (jsize)length, (const jbyte *)in);
+        got = (jbyteArray)(*env)->CallStaticObjectMethod(env, g_keys, g_through, (jint)what, b);
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    else if (got) {
+        jsize many = (*env)->GetArrayLength(env, got);
+        if (many > 0 && (size_t)many <= room) {
+            (*env)->GetByteArrayRegion(env, got, 0, many, (jbyte *)out);
+            n = many;
+        }
+        // What was opened does not stay in Java's memory until that is tidied.
+        jbyte *all = (what & 1) ? (*env)->GetPrimitiveArrayCritical(env, got, NULL) : NULL;
+        if (all) {
+            for (jsize i = 0; i < many; i++) ((volatile jbyte *)all)[i] = 0;
+            (*env)->ReleasePrimitiveArrayCritical(env, got, all, 0);
+        }
+    }
+    if (got) (*env)->DeleteLocalRef(env, got);
+    if (b) (*env)->DeleteLocalRef(env, b);
+    if (is == JNI_EDETACHED) (*g_vm)->DetachCurrentThread(g_vm);
+    return n;
 }
 
 // Only the number: a message could hold words from a mail.
@@ -81,7 +117,13 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     if ((*env)->RegisterNatives(env, cls, m, 4) != JNI_OK) return JNI_ERR;
     g_order = (*env)->GetStaticMethodID(env, cls, "order", "(I[B)V");
     g_bridge = (*env)->NewGlobalRef(env, cls);
-    if (!g_order || !g_bridge) return JNI_ERR;
+    jclass keys = (*env)->FindClass(env, "io/github/mahope/bloodmail/Keys");
+    if (!g_order || !g_bridge || !keys) return JNI_ERR;
+    g_through = (*env)->GetStaticMethodID(env, keys, "through", "(I[B)[B");
+    g_keys = (*env)->NewGlobalRef(env, keys);
+    if (!g_through || !g_keys) return JNI_ERR;
     g_vm = vm;
+    // Before anything looks for a password.
+    mail_own_use_store(through);
     return blood_android_register_view((uint64_t)(uintptr_t)vm);
 }

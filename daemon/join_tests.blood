@@ -90,3 +90,88 @@ test "an account that is here already is said to be, before any server is asked"
         assert r is .Ok(_) == free && (free || r is .Err(why) && why.text().contains("is here already, and is called work"))
     }
 }
+
+@derive(Eq)
+priv struct Renewal { said: str, first: str, second: str }
+
+test "an account that is here: where nothing is written for sending, the password goes there only when it is the same sign-in" {
+    let work: NewAccount = NewAccount { name: "work", url: "imaps://mail.example.org", user: "a", address: "", read_only: false, send_url: "smtps://mail.example.org", send_user: "a" }
+    let google: NewAccount = NewAccount { url: "imaps://imap.gmail.com:993", send_url: "smtps://smtp.gmail.com:465", ..work.clone() }
+    for (what, same) in [
+        (work.clone(), true), (google.clone(), true), (NewAccount { send_user: "b", ..work.clone() }, false), (NewAccount { send_user: "b", ..google.clone() }, false),
+        // The password for Google does not go to anybody else, nor the other way.
+        (NewAccount { send_url: "smtps://smtp.example.org", ..google.clone() }, false), (NewAccount { send_url: google.send_url.clone(), ..work.clone() }, false),
+        (NewAccount { send_url: "smtps://smtp.example.org", ..work.clone() }, false),
+        (NewAccount { url: "imaps://one.co.uk", send_url: "smtps://two.co.uk", ..work.clone() }, false), (NewAccount { send_url: "", send_user: "", ..work.clone() }, false),
+    ] {
+        assert what.sends_the_same() == same
+        if what.send_url.len() == 0 {
+            assert what.both("one", "two") == ["one"]
+        } else { assert what.both("one", "two") == ["one", "two"] && what.both("one", "") == if same { ["one", "one"] } else { ["one"] } }
+    }
+}
+
+test "an account that cannot have a new password says why" {
+    let h: actions.Health = actions.Health { account: 7, name: "work", url: "imaps://imap.example.org", user: "alice", read_only: false, busy: false, synced: 0, problem: "", messages: 0, wanted: 0, skipped: 0, outbox: 0, sends_at: "smtps://smtp.example.org", sends_as: "alice", also_from: [] }
+    for (one, why) in [(actions.Health { url: "", ..h.clone() }, "no server"), (actions.Health { provider: "google", ..h.clone() }, "account sending"), (actions.Health { sends_as: "", ..h.clone() }, "older version")] {
+        let r: Result<NewAccount, actions.Refusal> = try NewAccount.of(one)
+        assert r is .Err(e) && e.text().contains(why)
+    }
+    let plain: Result<NewAccount, actions.Refusal> = try NewAccount.of(actions.Health { provider: "google", sends_at: "smtps://smtp.gmail.com:465", ..h.clone() })
+    assert plain is .Err(e) && !e.text().contains("account sending")
+    // One that only reads sends as nobody.
+    let reads: Result<NewAccount, actions.Refusal> = try NewAccount.of(actions.Health { read_only: true, sends_as: "", ..h.clone() })
+    assert reads is .Ok(a) && a.send_url == "" && a.send_user == ""
+}
+
+fn Renewal.has(r: Renewal, part: str, first: str, second: str) -> bool { r.said.contains(part) && r.first == first && r.second == second }
+
+/// What comes of new passwords for an account that is `now` when they are to be kept, with a daemon that answers so. Gives also the two
+/// passwords that are there afterwards.
+priv fn renewed(now: Vec<actions.Health>, tried: Option<Failure>, says: Option<actions.Refusal>, passwords: Vec<str> = ["one", "two"]) -> Renewal needs { own.Guard, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, vault.Error } {
+    let dir: str = "/tmp/join-test-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let v: vault.Vault = vault.Vault.at("$dir/passwords", "$dir/config/key")
+    let what: NewAccount = NewAccount { name: "work", url: "imaps://imap.example.org", user: "alice", address: "", read_only: false, send_url: "smtps://smtp.example.org", send_user: "alice" }
+    let first: vault.Owner = vault.Owner { name: "work", url: what.url.clone(), user: "alice" }
+    let second: vault.Owner = vault.Owner.for_sending("work", what.send_url, "alice")
+    v.save(first, "old one")?
+    v.save(second, "old two")?
+    let r: Result<Added, actions.Refusal> = try what.renew(7, v, passwords, tried, { call => match call {
+        // Everything that is there, when it is gone in the middle.
+        .Status { account: .None } => .Ok(.Status { list: [], notices: [], leaving: [], requests: [] }),
+        .Status { .. } => .Ok(.Status { list: now.clone(), notices: [], leaving: [], requests: [] }),
+        .NewPassword { account } => if says is .Some(e) { .Err(e.clone()) } else { .Ok(.Account { account }) },
+        _ => .Ok(.Asked { accounts: [7] }),
+    } })
+    let said: str = match r {
+        .Ok(a) => if a.but is .Some(e) { "kept, but ${e.text()}" } else { "kept" },
+        .Err(e) => e.text(),
+    }
+    Renewal { said, first: v.read(first) ?? "", second: v.read(second) ?? "" }
+}
+
+test "a new password is kept only for the account that it was tried for, and a refused one never takes the place of another" {
+    provide { own.Real, std.sys.Host } {
+        let same: actions.Health = actions.Health { account: 7, name: "work", url: "imaps://imap.example.org", user: "alice", read_only: false, busy: false, synced: 0, problem: "", messages: 0, wanted: 0, skipped: 0, outbox: 0, sends_at: "smtps://smtp.example.org", sends_as: "alice", also_from: [] }
+        assert renewed([same.clone()], .None, .None)? == (Renewal { said: "kept", first: "one", second: "two" })
+        // Only the one for reading. The other is not touched.
+        assert renewed([same.clone()], .None, .None, ["one"])? == (Renewal { said: "kept", first: "one", second: "old two" })
+        // It was taken away after it was looked at. Then nothing of it is left.
+        assert renewed([same.clone()], .None, .Some(.NotFound { what: "account 7" }))?.has("account 7", "", "")
+        // Meanwhile it was taken away, or became another one.
+        assert renewed([], .None, .None)?.has("account 7", "old one", "old two")
+        for other in [actions.Health { name: "home", ..same.clone() }, actions.Health { url: "imaps://other.example.org", ..same.clone() }, actions.Health { user: "bob", ..same.clone() }, actions.Health { sends_at: "smtps://other.example.org", ..same.clone() }, actions.Health { sends_as: "bob", ..same.clone() }] {
+            assert renewed([other.clone()], .None, .None)?.has("changed meanwhile", "old one", "old two")
+        }
+        assert renewed([same.clone()], .Some(Failure { snag: .Password, why: "no" }), .None)?.has("no", "old one", "old two")
+        assert renewed([same.clone()], .Some(Failure { snag: .Password, why: "no", sending: true }), .None)?.has("not for sending", "one", "old two")
+        // A daemon from before this could be done has the password in the vault, and has to be started again to read it.
+        let nothing: std.json.Value = std.json.decode<std.json.Value>("{}")?
+        let unknown: Result<actions.Call, actions.Refusal> = try actions.Call.from_json("no-such-thing", nothing)
+        let .Err(old) = unknown else { assert false }
+        assert renewed([same.clone()], .None, .Some(old.clone()))?.has("start it again", "one", "two")
+        assert renewed([same.clone()], .None, .Some(.Failed { why: "odd" }))?.has("the new password is kept, but the daemon did not take it into use: odd", "one", "two")
+    }
+}

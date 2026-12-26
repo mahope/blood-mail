@@ -115,6 +115,8 @@ enum Speaks { Imap, Jmap }
 /// What the owner does in the form.
 enum Joining {
     Open
+    /// A new password for an account that is here. 0 is the one that needs it most.
+    Again { account: i64 }
     Fill { which: Blank, text: str }
     /// In the password, or in the one for sending.
     Secret { sending: bool, change: ui.FieldChange }
@@ -135,6 +137,8 @@ enum Joining {
 struct Join {
     /// The owner asked for it. In a program without accounts it is there without that.
     wanted: bool = false
+    /// It is only for a new password of this account, and the rest of it is known.
+    again: Option<actions.Health> = .None
     /// It is on the screen, and its first field has had the cursor.
     shown: bool = false
     visit: u64 = 0
@@ -220,6 +224,10 @@ priv fn url_of(start: str, host: str, port: str) -> str {
 
 /// What the account is, as the form is now.
 fn Join.account(j: Join) -> daemon.NewAccount {
+    if j.again is .Some(h) {
+        let known: Option<daemon.NewAccount> = try daemon.NewAccount.of(h)
+        if known is .Some(a) { return a.clone() }
+    }
     let imap: bool = j.speaks is .Imap
     let sends: bool = imap && !j.only_read
     daemon.NewAccount {
@@ -230,11 +238,15 @@ fn Join.account(j: Join) -> daemon.NewAccount {
     }
 }
 
+/// Whether the password for sending of an account that is here stays as it is: nothing is written for it, and it is another one.
+priv fn Join.leaves_sending(j: Join, a: daemon.NewAccount) -> bool { j.again is .Some(_) && j.send_password.is_empty() && !a.sends_the_same() }
+
 /// Which servers the password goes to, or nothing when that is not clear yet.
 fn Join.goes_to(j: Join) -> Vec<str> {
     let a: daemon.NewAccount = j.account()
+    if j.leaves_sending(a) { a.send_url = "" }
     let out: Vec<str> = []
-    if !daemon.is_address(a.address) && !j.other { return out }
+    if j.again is .None && !daemon.is_address(a.address) && !j.other { return out }
     for url in [a.url, a.send_url] {
         if url.len() == 0 { continue }
         let r: Result<net.Address, net.Error> = try net.Address.parse(url)
@@ -243,6 +255,12 @@ fn Join.goes_to(j: Join) -> Vec<str> {
     }
     out
 }
+
+/// The accounts that have a password, so that can be written again.
+fn State.with_password(s: State) -> Vec<actions.Health> { [h.clone() for h in s.health if h.url.len() > 0 && h.provider.len() == 0] }
+
+/// Whether the errand is about an account that is here.
+fn is_again(what: Do) -> bool { what is .Join { account, .. } && account != 0 }
 
 /// Whether the form is what the window shows.
 fn State.joins(s: State) -> bool {
@@ -263,7 +281,7 @@ fn State.follow_join(mut s: State, was_covered: bool) {
     let now: bool = s.joins()
     if now && !s.join.shown {
         s.join.shown = true
-        s.aim = .Some(blank_id(.Address))
+        s.aim = .Some(if s.join.again is .Some(_) { secret_id(false) } else { blank_id(.Address) })
     } else if now && was_covered && !s.palette && s.aim is .None { s.aim = .Some(s.first_missing() ?? secret_id(false)) }
     if !now && s.join.shown && s.join.asking.len() == 0 { s.leave_join() }
 }
@@ -276,6 +294,8 @@ fn State.leave_join(mut s: State) {
     // The errand is still in the list, and has to find them.
     s.join.leaving = move old.leaving
     s.join.asking = move old.asking
+    // Who comes back meanwhile sees what is being asked about.
+    if s.join.asking.len() > 0 { s.join.again = old.again.clone() }
     s.join.stopping = old.stopping
 }
 
@@ -286,7 +306,7 @@ fn State.back_from_join(mut s: State) {
 }
 
 priv fn State.first_missing(s: State) -> Option<ui.Id> {
-    if !daemon.is_address(s.join.address) { return .Some(blank_id(.Address)) }
+    if s.join.again is .None && !daemon.is_address(s.join.address) { return .Some(blank_id(.Address)) }
     if s.join.password.is_empty() { return .Some(secret_id(false)) }
     .None
 }
@@ -295,14 +315,24 @@ fn State.join_with(mut s: State, move it: Joining) {
     let asks: bool = s.join.asking.len() > 0
     match move it {
         .Open => {
-            s.palette = false
-            s.close_sheet()
-            s.asked = .None
-            s.seeing = 0
-            s.open = false
-            s.join.wanted = true
-            s.join.visit = s.visit
+            // While a server is asked, there is only the form that it was asked with.
+            if s.join.again is .Some(_) && !asks { s.leave_join() }
+            s.open_join()
         }
+        .Again { account } => if !asks {
+            let all: Vec<actions.Health> = s.with_password()
+            let which: Option<actions.Health> = .None
+            for h in all { if which is .None && (h.account == account || account == 0 && h.problem.contains("password")) { which = .Some(h.clone()) } }
+            for h in all { if which is .None && account == 0 && h.problem.len() > 0 { which = .Some(h.clone()) } }
+            if which is .None && all.len() > 0 { which = .Some(all[0].clone()) }
+            // An older daemon does not say enough about it.
+            if which is .Some(h) && (try daemon.NewAccount.of(h)) is .Err(e) { s.say_for(ended(sentence(e.text())), 8000) } else if which is .Some(_) {
+                // What was typed was for another one.
+                s.leave_join()
+                s.join.again = which
+                s.open_join()
+            }
+        } else { s.open_join() }
         // While a server is asked, the form is what it was asked with.
         .Secret { sending, change } => if asks { std.text.zeroize(mut change.text) } else if sending { s.join.send_password.take(move change) } else { s.join.password.take(move change) }
         .Stop => s.join.stopping = asks
@@ -329,9 +359,19 @@ fn State.join_with(mut s: State, move it: Joining) {
     }
 }
 
+priv fn State.open_join(mut s: State) {
+    s.palette = false
+    s.close_sheet()
+    s.asked = .None
+    s.seeing = 0
+    s.open = false
+    s.join.wanted = true
+    s.join.visit = s.visit
+}
+
 /// Hands the form over, once. The next try is another press.
 priv fn State.try_join(mut s: State) {
-    if !daemon.is_address(s.join.address) { s.join.why = "Write the whole address, such as me@example.com." } else if s.join.password.is_empty() { s.join.why = "Write the password." } else { s.join.why = "" }
+    if s.join.again is .None && !daemon.is_address(s.join.address) { s.join.why = "Write the whole address, such as me@example.com." } else if s.join.password.is_empty() { s.join.why = "Write the password." } else { s.join.why = "" }
     if s.join.why.len() > 0 {
         s.aim = s.first_missing()
         return
@@ -344,35 +384,61 @@ priv fn State.try_join(mut s: State) {
     }
     let what: daemon.NewAccount = s.join.account()
     // Two accounts at the same provider would have the same name.
-    if s.join.name is .None && s.accounts.view_of().any({ a => a.name == what.name }) { what.name = what.address.clone() }
+    if s.join.again is .None && s.join.name is .None && s.accounts.view_of().any({ a => a.name == what.name }) { what.name = what.address.clone() }
     let first: str = s.join.password.give()
-    if what.send_url.len() > 0 { s.join.leaving = [first.clone(), if s.join.send_password.is_empty() { first.clone() } else { s.join.send_password.give() }] } else { s.join.leaving = [first.clone()] }
+    if s.join.again is .Some(_) {
+        let second: str = s.join.send_password.give()
+        s.join.leaving = what.both(first, second)
+        std.text.zeroize(mut second)
+    } else if what.send_url.len() > 0 { s.join.leaving = [first.clone(), if s.join.send_password.is_empty() { first.clone() } else { s.join.send_password.give() }] } else { s.join.leaving = [first.clone()] }
     std.text.zeroize(mut first)
     s.join.send_password.wipe()
     s.join.asking = std.text.join(to, " and ")
-    s.todo.push(.Join { what })
+    s.todo.push(.Join { what, account: if s.join.again is .Some(h) { h.account } else { 0 } })
 }
 
 /// What goes with this errand, and is in no copy of it.
 fn State.secrets_for(mut s: State, what: Do) -> Vec<str> { if what is .Join { .. } { std.mem.replace(mut s.join.leaving, []) } else { [] } }
 
-fn State.has_joined(mut s: State, name: str) {
+fn State.has_joined(mut s: State, name: str, again: bool) {
     s.join.asking = ""
     s.join.stopping = false
     s.leave_join()
-    s.say_for("$name is added", 4000)
+    s.say_for(if again { "$name has its new password" } else { "$name is added" }, 4000)
     if !s.todo.contains(.List) { s.todo.push(.List) }
     s.look()
 }
 
 /// What was typed stays, apart from the password. There is no `why` when the owner stopped it.
-fn State.not_joined(mut s: State, why: str) {
+fn State.not_joined(mut s: State, why: str, again: bool) {
     s.join.asking = ""
     s.join.stopping = false
     if s.joins() {
         s.join.why = why.clone()
         s.aim = .Some(secret_id(false))
-    } else if why.len() > 0 { s.say_for("The new account: $why", 8000) }
+        s.follow_account()
+        // What came of the try says more.
+        if why.len() > 0 && s.join.again is .Some(_) { s.join.why = why.clone() }
+        return
+    }
+    s.join.again = .None
+    if why.len() > 0 { s.say_for("The new ${if again { "password" } else { "account" }}: $why", 8000) }
+}
+
+/// The form for a new password is about an account as it is now. It can be changed or taken away somewhere else, and what was typed is
+/// not sent to another server because of that.
+fn State.follow_account(mut s: State) {
+    let .Some(old) = s.join.again.clone() else { return }
+    if s.join.asking.len() > 0 { return }
+    let now: Option<actions.Health> = .None
+    for h in s.with_password() { if h.account == old.account { now = .Some(h.clone()) } }
+    let .Some(h) = now else { return s.leave_join() }
+    let (was, is_now): (Option<daemon.NewAccount>, Option<daemon.NewAccount>) = (try daemon.NewAccount.of(old), try daemon.NewAccount.of(h))
+    s.join.again = .Some(h)
+    if was == is_now { return }
+    s.join.password.wipe()
+    s.join.send_password.wipe()
+    s.join.why = "The account was changed meanwhile. Write the password again."
 }
 
 /// What happened, and what to do about it.
@@ -398,18 +464,22 @@ priv const TOTAL_MS: u64 = 20_000
 
 /// An account on its way in. Only the middle part takes long, because a server is asked, so that has a task of its own, and what the
 /// owner does meanwhile does not wait behind it. The first and the last part ask the daemon.
-struct Tryout { errand: Errand, what: daemon.NewAccount, passwords: Vec<str>, done: bool = false, failed: Option<daemon.Failure> = .None }
+struct Tryout { errand: Errand, what: daemon.NewAccount, account: i64, passwords: Vec<str>, done: bool = false, failed: Option<daemon.Failure> = .None }
 
 /// Whether it can be added at all, before any server hears of it.
-fn begin_tryout(e: Errand, what: daemon.NewAccount, move passwords: Vec<str>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Result<Tryout, actions.Refusal> {
+fn begin_tryout(e: Errand, what: daemon.NewAccount, account: i64, move passwords: Vec<str>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Result<Tryout, actions.Refusal> {
     let r: Result<daemon.NewAccount, actions.Refusal> = try {
         if passwords.len() == 0 { fail actions.Refusal.Failed { why: "the password did not come along. Write it again" } }
-        what.ready(ask)?
+        if account != 0 {
+            // It is from when the form came, and that can be long ago.
+            what.is_still(account, ask)?
+            what.clone()
+        } else { what.ready(ask)? }
     }
     match r {
         .Ok(full) => {
             daemon.fit_passwords(full, mut passwords)
-            .Ok(Tryout { errand: e.clone(), what: full.clone(), passwords: move passwords })
+            .Ok(Tryout { errand: e.clone(), what: full.clone(), account, passwords: move passwords })
         }
         .Err(why) => {
             wipe_all(mut passwords)
@@ -432,18 +502,22 @@ fn not_wanted(move t: Tryout) -> Answer {
     Answer { errand: t.errand.clone(), got: [.NotJoined { why: "" }], failed: .None }
 }
 
+priv fn ended(text: str) -> str { if text.ends_with(".") { text.clone() } else { "$text." } }
+
 /// Adds what has been tried, unless the owner has said no since. The passwords are wiped before the answer is given.
 fn end_tryout(move t: Tryout, config: daemon.Config, unwanted: bool, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Answer needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if unwanted { return not_wanted(move t) }
-    let Tryout { errand, what, passwords, failed: snag, .. } = move t
+    let Tryout { errand, what, account, passwords, failed: snag, .. } = move t
     defer wipe_all(mut passwords)
     let got: Vec<Got> = []
     let r: Result<(), actions.Refusal> = try {
-        if snag is .Some(f) { got.push(.NotJoined { why: failure_says(f, what) }) } else {
-            let added: daemon.Added = what.add({ => try what.keep(config.vault, passwords) }, ask)?
+        // An account that is here goes on reading with a password that only the server for sending refuses.
+        if snag is .Some(f) && !(account != 0 && f.sending) { got.push(.NotJoined { why: failure_says(f, what) }) } else {
+            let tried: Option<daemon.Failure> = if snag is .Some(f) { .Some(daemon.Failure { why: failure_says(f, what), ..f.clone() }) } else { .None }
+            let added: daemon.Added = if account != 0 { what.renew(account, config.vault, passwords, tried, ask)? } else { what.add({ => try what.keep(config.vault, passwords) }, ask)? }
             got.push(.Joined { name: what.name.clone() })
             // It is there, so it is not offered to be added again.
-            if added.but is .Some(why) { got.push(.Said { text: "${sentence(why.text())}." }) }
+            if added.but is .Some(why) { got.push(.Said { text: ended(sentence(why.text())) }) }
             // Then the window has the account when it hears that it is added.
             places(mut got, ask)?
         }
@@ -467,8 +541,9 @@ fn join_form(s: State, mut v: ui.View<Msg>, k: Ink, pens: [ui.android.Editor]) {
     v.scroll("join", ui.Box { h: .Fill, align: .Center }) { mut v =>
         let pad: ui.StyleId = v.style(ui.Style { pad: ui.Insets.xy(if narrow { 16.0 } else { 24.0 }, if narrow { 14.0 } else { 40.0 }) })
         v.col("in", ui.Box { max_w: 460.0, gap: 12.0, style: pad }) { mut v =>
-            line(mut v, "title", "Add an account", 17.0, STRONG, k.ink)
+            line(mut v, "title", s.join_title(), 17.0, STRONG, k.ink)
             v.describe_heading()
+            if j.again is .Some(h) { again(s, mut v, h, high, k, pens) } else {
             blank(s, mut v, .Address, "Address", high, k, pens)
             if !j.other { password(s, mut v, high, k, pens) }
             switch(mut v, "read", "Only read", "Nothing is changed on the server, and nothing is sent.", j.only_read, high, k, .OnlyRead { on: !j.only_read })
@@ -478,16 +553,29 @@ fn join_form(s: State, mut v: ui.View<Msg>, k: Ink, pens: [ui.android.Editor]) {
                 servers(s, mut v, high, k, pens)
                 password(s, mut v, high, k, pens)
             }
+            }
             if s.broken.len() > 0 { para(mut v, "broken", s.broken, 13.5, REGULAR, k.ink) }
             if busy {
                 para(mut v, "asking", if j.stopping { "Stopping." } else { "Asking ${j.asking}. It can take half a minute." }, 13.5, STRONG, k.ink)
                 if !j.stopping { presses(mut v, "stop", "Stop", false, high, k, .Stop) }
-            } else { presses(mut v, "go", "Add the account", true, high, k, .Go) }
+            } else { presses(mut v, "go", if j.again is .Some(_) { "Use this password" } else { "Add the account" }, true, high, k, .Go) }
             if busy {} else if s.accounts.len() > 0 || s.items.len() > 0 { leave(mut v, high, k) } else if !s.touch {
                 para(mut v, "import", "To look around without an account, add saved messages from a terminal:\n${program.NAME} import a-folder-with-eml-files", 13.0, REGULAR, k.ink3)
             }
         }
     }
+}
+
+/// Only which account it is, and its passwords. Nothing else of it is changed here.
+priv fn again(s: State, mut v: ui.View<Msg>, h: actions.Health, high: f32, k: Ink, pens: [ui.android.Editor]) {
+    let all: Vec<actions.Health> = s.with_password()
+    if all.len() > 1 {
+        v.col("which", ui.Box { gap: 6.0 }) { mut v => for x in all { choice(mut v, "${x.account}", x.name, x.account == h.account, high, k, .Again { account: x.account }) } }
+    }
+    para(mut v, "whose", "${h.name} signs in as ${h.user}. Its mail, drafts and signatures stay as they are, and the password is only changed when the server takes it.", 13.5, REGULAR, k.ink2)
+    let a: daemon.NewAccount = s.join.account()
+    if a.send_url.len() > 0 { secret(s, mut v, true, if a.sends_the_same() { "Password for sending, if it is another one" } else { "Password for sending, if that is new too" }, high, k, pens) }
+    password(s, mut v, high, k, pens)
 }
 
 /// The password, where it goes, and what went wrong the last time. That is over it, so both are seen when it has to be written again.
@@ -621,4 +709,6 @@ priv fn switch(mut v: ui.View<Msg>, key: str, label: str, about: str, on: bool, 
 }
 
 /// What a screen reader hears when the form comes, when a server is asked, and when that went wrong.
-fn State.join_says(s: State) -> str { if s.join.stopping { "Stopping" } else if s.join.asking.len() > 0 { "Asking ${s.join.asking}" } else if s.join.why.len() > 0 { s.join.why.clone() } else { "Add an account" } }
+fn State.join_says(s: State) -> str { if s.join.stopping { "Stopping" } else if s.join.asking.len() > 0 { "Asking ${s.join.asking}" } else if s.join.why.len() > 0 { s.join.why.clone() } else { s.join_title() } }
+
+fn State.join_title(s: State) -> str { if s.join.again is .Some(_) { "A new password" } else { "Add an account" } }
