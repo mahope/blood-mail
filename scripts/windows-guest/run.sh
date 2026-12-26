@@ -48,7 +48,7 @@ turn install 60 -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -devic
 cat out/setup.txt; rm win.iso
 if [ "$what" = parts ]; then
     turn update 40; cat out/result-update.txt
-    for part in 1 2 3 4 5; do turn "old-$part" 40; done
+    for part in 1 2 3 4 5; do turn "old-$part" 60; done
     cat out/result-old.txt
     for part in 1 2 3 4 5; do grep -q "DONE PART $part, 0 failed" out/result-old.txt; done
     grep -q "ALL PARTS DONE" out/result-old.txt && grep -q "^[0-9:]* DONE, 0 failed" out/result-update.txt && ! grep -hE "RESULT (FAILED|UNDECIDED)" out/result-*.txt

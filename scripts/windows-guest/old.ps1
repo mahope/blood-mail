@@ -147,8 +147,8 @@ try {
     }
   }
   if ($part -eq 5) {
-    foreach ($o in $old) { foreach ($how in 'log', 'unreadable') {
-      Log "=== LAUNCHER $($o.v): the trial of 0.1.4 fails after it changed the store, and $(if ($how -eq 'log') { 'another program has the log' } else { 'nothing can read the store, and it cannot be moved' })"
+    foreach ($o in $old) { foreach ($how in 'log', 'unreadable', 'late') {
+      Log "=== LAUNCHER $($o.v): the trial of 0.1.4 fails after it changed the store, and $(switch ($how) { 'log' { 'another program has the log' } 'unreadable' { 'nothing can read the store when 0.1.4 begins once more' } 'late' { 'nothing can read the store after its last start' } })"
       $f = "$w\lost$($o.v)$how"; $name = "only$($o.v)$how"; $db = "$f\data\mail.db"
       Install $f $o.v; [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", (Letter $name))); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
       if (Test-Path "$db-wal") { $l = (Get-Item "$db-wal").Length; Check "nothing is in the log before the update from $($o.v)" ($l -eq 0) "$l" }
@@ -165,7 +165,7 @@ try {
         while ((Get-Date) -lt $end -and -not $x.HasExited) { if ((Peek "$f\versions\state") -match "copy ") { break } }
         Start-Sleep -Milliseconds ($n % 40); Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
         $s = State $f; $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }; $other = (Get-FileHash $db).Hash -ne $sum
-        $met = $s -match "trial 1" -and $s -match "copy " -and ($long -gt 0 -or ($how -eq 'unreadable' -and $other))
+        $met = $s -match "trial 1" -and $s -match "copy " -and ($long -gt 0 -or ($how -ne 'log' -and $other))
       }
       Log "   killed $n times until it was on trial with a store that is being changed, with $long bytes in the log: $(State $f)"
       if ($how -eq 'log') {
@@ -175,7 +175,8 @@ try {
       } else {
         $junk = New-Object byte[] 16384; for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 90 }
         $s = [IO.File]::Open($db, "Open", "Write", "None"); $s.Write($junk, 0, $junk.Length); $s.Close(); Remove-Item "$db-wal" -Force -ErrorAction SilentlyContinue
-        New-Item -ItemType Directory "$db.damaged" | Out-Null; [IO.File]::WriteAllText("$db.damaged\x", "x")
+        $spoiled = (Get-FileHash $db).Hash; $first = Files $f
+        if ($how -eq 'late') { $t = [IO.File]::ReadAllText("$f\versions\state"); [IO.File]::WriteAllText("$f\versions\state", $t.Replace("trial 1 ", "trial 2 "), $utf) }
       }
       if (-not $met) { Check "the trial was made to fail for $($o.v), $how" $false (State $f) }
       $all = $true
@@ -185,6 +186,13 @@ try {
         if ($got -lt 1) { $all = $false }
       }
       Check "a whole copy of the first store is there after each of five starts of $($o.v), $how" $all (Files $f)
+      if ($how -eq 'unreadable') {
+        Check "0.1.4 leaves a store that cannot be read and its copy alone, and $($o.v) puts nothing over it" ((Get-FileHash $db).Hash -eq $spoiled -and (Test-Path "$db.before") -and (Get-FileHash "$db.before").Hash -eq $sum -and -not (Test-Path "$db.damaged")) "$first then $(Files $f) $(State $f)"
+      }
+      if ($how -eq 'late') {
+        # The installed program is older than this rule. Nothing may be gone after it.
+        Check "$($o.v) puts the copy in its place by itself then, and the store that cannot be read is whole beside it" ($r.said -match $name -and (Test-Path "$db.damaged") -and (Get-FileHash "$db.damaged").Hash -eq $spoiled) "$first then $(Files $f) $(State $f)"
+      }
       Check "0.1.4 did fail with $($o.v), $how" ((State $f) -match 'bad 0\.1\.4') (State $f)
       if ($hold) { $hold.Close() }
       # By hand, as the notes say it.

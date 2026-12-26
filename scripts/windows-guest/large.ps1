@@ -89,6 +89,25 @@ try {
       Check "both copies are the store from before after '$where'" ((Get-FileHash "$db.kept").Hash -eq $sum -and (Originals $db $sum) -eq 1) (Files $d)
       $sum = (Get-FileHash "$w\mid.db").Hash
     }
+    Log '=== 0.1.4 is installed by hand over the mail of 0.1.3, and is ended while it copies'
+    Get-ChildItem "$d\data" -File | Remove-Item -Force; Copy-Item "$w\mid.db" $db; Remove-Item "$d\versions\state"
+    $n = "$w\byhand"; Copy-Item "$src\v014" $n -Recurse
+    $x = Start-Process "$n\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\k.txt"
+    $end = (Get-Date).AddSeconds(300); $hit = $false
+    while ((Get-Date) -lt $end -and -not $hit -and -not $x.HasExited) { $hit = (Size "$db.original.new") -gt 50MB }
+    Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 300
+    Check 'by hand: the kill came while it copied' $hit (Files $d)
+    Check 'by hand: the store is byte for byte the same' ((Get-FileHash $db).Hash -eq $sum -and (Size "$db-wal") -eq 0) (Files $d)
+    Check 'by hand: the half copy does not have the name of a copy' ((Test-Path "$db.original.new") -and (Originals $db $sum) -eq 0) (Files $d)
+    $r = Run "$n\mail.exe" @('--store', $db, 'list') 600
+    Check 'by hand: the next start makes one whole copy, and then the store is changed' ($r.code -eq 0 -and $r.said -match 'large' -and (Originals $db $sum) -eq 1 -and -not (Test-Path "$db.original.new") -and (Get-FileHash $db).Hash -ne $sum) "$($r.code) $($r.said) $(Files $d)"
+    $r = Mail $d @('list'); Check 'by hand: 0.1.3 says that the store is too new for it' ($r.code -ne 0 -and $r.said -match 'newer version') $r.said
+    # Back to 0.1.3, as the notes say it.
+    Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; New-Item -ItemType Directory "$d\away" | Out-Null
+    foreach ($e in '', '-wal') { if (Test-Path "$db$e") { Move-Item "$db$e" "$d\away" } }
+    $o = @(Get-ChildItem "$d\data" -Filter 'mail.db.original-*' -File | Where-Object { $_.Name -match '^mail\.db\.original-[0-9a-f]{16}$' } | Sort-Object LastWriteTime -Descending)[0].FullName; Copy-Item $o $db
+    $r = Mail $d @('list'); $v = Version $d; Check 'by hand: 0.1.3 has the mail again with the copy' ($r.code -eq 0 -and $r.said -match 'large' -and $v -match '0\.1\.3' -and (Get-FileHash $o).Hash -eq $sum) "$v $($r.said) $(Files $d)"
+    $r = Run "$n\mail.exe" @('--store', $db, 'list') 600; Check 'by hand: and 0.1.4 can use it once more' ($r.code -eq 0 -and $r.said -match 'large') "$($r.code) $($r.said)"
   }
   if ($part -eq 2 -or $part -eq 3) {
     Fresh; Copy-Item "$big\big.db" $db; [void](Run "$d\mail.exe" @('--store', $db, 'list') 600); Versions $d; Put $d 'v014' '0.1.4'
