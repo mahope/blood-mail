@@ -54,6 +54,9 @@ Each is tested against the published vectors for it.
 - **To sign in**, the password goes through Argon2id with a salt of 16 bytes. The result and the code go into HKDF-SHA256 (extract), and two keys come
   out of it (expand). `blood-mail/1/unlock`, with the account, opens the account key. `blood-mail/1/proof`, with the account and the name of the server, is shown to the
   server, which has a hash of it. So a proof that was given to a false server is of no use at the right one. When the server gets another name, a device that is signed in makes a new proof.
+  If there is none, the owner writes the old name of the server as well as the new address, and the device makes a new proof when it is in. **Only the owner says what the old name was.** The program never takes it from
+  the server or suggests one, because a false server would name the right one and get a proof that is good there. When nobody is let in, the error has the name of the server in it, and says that it can have had another.
+- **The server is given by its name, or by an IPv4 address.** An IPv6 address is refused with an error that says so: it has many spellings, and the proof needs one. `net` takes `[::1]`, so a test on one computer uses `127.0.0.1`.
 - **A new password has at least 10 characters.** One that is there already is only asked for. A letter such as `å` can be one character or two, and that differs between systems.
   Blood's library has nothing public that makes them alike (NFC), so a password where characters join is refused with a clear error, and never changed. That is also so for some
   scripts, such as Thai and Hindi, and for some pictures. A few signs with two spellings of one character each are not found. When the library has NFC, it takes the place of this.
@@ -63,7 +66,10 @@ Each is tested against the published vectors for it.
 - **Each device has two pairs of keys for each account**, X25519 to be sent something and Ed25519 to sign. The secret halves never leave it.
 - **The list of devices** has their names and public halves, and the sum of the last change of the key. It is encrypted as a piece is, and has a purpose of its own, `blood-mail/1/devices`, in
   place of a random name, so nothing else can be given for it. The server cannot put in a device. **Whoever has the account key can**, also a thief with one of the devices.
-  So each device keeps the list that it has accepted, and compares a new one with it by the keys. What is new, gone or renamed is told, and other keys under a known name are never taken without the owner.
+  So each device keeps the list that it has accepted, and compares a new one with it by the keys. **Anything that is not as it was needs a yes from the owner
+  before the list here changes**: a new device, one that is gone, one with another name, and most of all a name that belonged to other keys, in large or small letters. The yes is for just the difference that was shown.
+  A device that the owner has not said yes to here gets no new key from here, so one that a thief put in is left out at the next change even if nobody saw the message. A new device shows the whole list.
+- **The sum of the last change in that list is only for a device that just signed in.** All others compare it with their own and never take it over. If they differ, there are two branches.
 - **Each piece is bound to its place.** The account, the name of the piece, its number, the number of the key and the version of the format are authenticated
   with it, so the server cannot give one for another, or an old one under a new number. The nonce is random and new each time.
 - **A device remembers the highest number of each piece, and its sum** (SHA-256 of what the server has). A lower number is refused. The same number with another sum means that there are two versions, and the owner is told.
@@ -81,12 +87,14 @@ It takes the password, on a device that is signed in. That device
 7. encrypts the pieces again, and asks the owner to keep the new code. The old one opens nothing that is made from then on.
 
 **All of it is handed over at once:** the change, the new locked key, the salt, the hash of the new proof, the list of devices and every piece, encrypted again under its next number. The server takes all or
-nothing. Before it is sent, the device puts the new key and the new code beside the old ones, and it keeps the old ones until the server has said yes. If it stops in between, it asks the server for the
-change with that number: its own means that it goes on with the new key, and none means that it sends it again. The server wants a new proof from the password for each change, and takes one for each number.
+nothing, and keeps every change for as long as there is an account. Before it is sent, the device puts the new key and the new code beside the old ones, and it keeps the old ones until the server has said yes. If it stops in between, it asks the server for the
+change with that number: its own means that it goes on with the new key, and none means that it sends it again.
+If it is one that another device made, its own is thrown away, and it follows the other one as any device does. Then the owner takes the device out again, if it is still there. The server wants a new proof from the password for each change, and takes one for each number.
 
 **Another device takes the new key** only when a device that it knows has signed it, the number is the next one, and the sum of the change before is the one that it has. The first change has zeros there.
-It always says which device did it. If a change is missing, or there are two branches, it says so, and the owner signs in again with the password and the code. If the list is not as this device knew it,
-**the owner is asked before the key is taken**, also when a known device is only gone: a thief can take out the others too.
+It always says which device did it and that there is a new code to keep, also when no device came or went. A device that was away through several changes reads them one at a time, in order. If the server does not have one of them,
+or there are two branches, it says so, and the owner signs in again with the password and the code. The list that it had before is kept, and the new one is compared with that. If the list is not as this device knew it,
+**the owner is asked before the key is taken**, and says yes to just what was shown, also when a known device is only gone: a thief can take out the others too.
 
 A new password alone does not change the account key. When somebody can know the old one, the owner is offered a new key and a new code, which is the same change with nobody taken out.
 A token can also run out: after 90 days without being used, and each time it is renewed the old one ends.
@@ -106,7 +114,7 @@ A token can also run out: after 90 days without being used, and each time it is 
 | The password | A device that is signed in sets a new one. Without the old one it takes three days, and every other device says so and can stop it. Otherwise a thief with an open computer could shut the owner out at once |
 | The code | A device that is signed in shows it, when the password is written |
 | A device | Take it out from another. **There is a new code then, and it has to be kept in place of the old one** |
-| All devices | Sign in on a new one with the password and the code |
+| All devices | Sign in on a new one with the password and the code. If the server has got another name since the last device was signed in, its old name is needed too |
 | All devices, and the password or the code | Make a new account. The server cannot help, and whoever runs it can only delete the old one. The mail is still at the mail servers |
 
 **A device that was stolen has what it had**, until it is wiped: its mail, and the passwords for mail that were written there. Taking it out does not change that. So the owner is
@@ -180,7 +188,9 @@ Everything works as now. The server is a program that anybody can run, and no de
 ### Signing in to the server
 
 A new device says the name, and gets the 16 bytes of the account, the salt and how much work.
-An unknown name gets them too, made from the name and a secret of the server, so that they are the same each time. A wrong password, a wrong code and an unknown name get the
+An unknown name gets them too, made from the name and a secret of the server, so that they are the same each time.
+Accounts keep the work that they were made with until their owner makes a new proof. So when the server begins to ask for more, some of the unknown names still get the older work, about as many as among the
+accounts, and always the same names. The salt and the 16 bytes look alike for all. Otherwise an unknown name would be known by its new work. A wrong password, a wrong code and an unknown name get the
 same answer after the same work. After five that fail, a name and an internet address have to wait, longer each time up to an hour. Devices that are signed in are not touched by that,
 so somebody who guesses can only make a new device wait.
 
