@@ -19,11 +19,15 @@ END=; case "$SYSTEM" in linux-x64) ;; windows-x64) END=.exe ;; *) echo "build-re
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 blood pkg fetch
+# The linker adds what LINK says. Blood asks for the C runtime of Visual C++ as a library that Windows does not come with, so ours are put
+# before it: they go into the program. The C library of Windows itself stays outside. https://github.com/anomalyco/blood/issues/1470
+# (With - and not /, which Git Bash can take for a path.)
+if [ "$SYSTEM" = windows-x64 ]; then export LINK="libcmt.lib libvcruntime.lib -nodefaultlib:libucrt"; fi
 blood build cli --release -o "$STAGE/$NAME$END"
 if [ "$SYSTEM" = windows-x64 ]; then
-    # The linker adds what this variable says: the icon, and no console window for the app.
+    # Also the icon, and no console window for the app.
     (cd app/icon && MSYS_NO_PATHCONV=1 rc.exe /nologo /fo app.res app.rc)
-    LINK="$(cygpath -w "$PWD/app/icon/app.res") /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup" blood build app --release -o "$STAGE/$NAME-app$END"
+    LINK="$LINK $(cygpath -w "$PWD/app/icon/app.res") /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup" blood build app --release -o "$STAGE/$NAME-app$END"
 else
     blood build app --release -o "$STAGE/$NAME-app$END"
     # Without the headers of what `ui` draws with, it builds a program that cannot open a window, and says so in it.
@@ -36,6 +40,7 @@ if [ -f "$STAGE/$NAME-app$END" ]; then
     mkdir "$STAGE/fonts"
     cp app/fonts/*.ttf app/fonts/OFL.txt "$STAGE/fonts/"
 fi
+if [ "$SYSTEM" = windows-x64 ]; then python scripts/windows-imports.py "$STAGE/$NAME$END" "$STAGE/$NAME-app$END"; fi
 cp LICENSE "$STAGE/LICENSE.txt"
 [ "$("$STAGE/$NAME$END" --version)" = "$VERSION" ] || { echo "build-release: the program does not say $VERSION" >&2; exit 1; }
 for f in "$STAGE/$NAME$END" "$STAGE/$NAME-app$END"; do

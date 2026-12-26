@@ -46,7 +46,8 @@ The first release with your keys has to be installed by hand, by everybody. Afte
 
    It downloads the draft, checks that it was built from the commit you have here, reads each archive as the program does, signs, and
    puts `update.txt` in the draft. It prints what it signed.
-6. **Try the files** from the draft on a computer of your own.
+6. **Try the files** from the draft on a computer of your own. Your computer has more than a new one: the build looks at which libraries the
+   programs for Windows need, and stops at one that Windows does not come with. `scripts/windows-imports.py mail.exe mail-app.exe` does the same by hand.
 7. **Publish** with the command that it prints. It has to be the latest release, since that is the one programs ask for.
 
 `--share 10` gives it to about ten of a hundred users. To give it to more, sign the files that are published again, with a larger share. That is done

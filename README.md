@@ -20,6 +20,8 @@ server on the same computer, such as the test server. See [SPEC.md](SPEC.md) for
 
 **Download** the newest [release](https://github.com/mahope/blood-mail/releases/latest) and unpack it with `tar -xf`. For Windows it has the app,
 `mail-app.exe`, and the command line, `mail.exe`. Keep the `fonts` folder beside them. For Linux on x64 it has the command line, `mail`.
+Up to 0.1.3, the programs for Windows also need Microsoft's [Visual C++ runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) for
+x64. Many other programs bring it along, but a new Windows does not have it, and without it neither of them starts.
 The app gets later versions by itself. The command line looks when you say `mail update`. See [New versions](#new-versions).
 
 **Or build it.** Needs Linux or an Apple silicon Mac, and Clang 16 or newer. The script downloads Blood 0.0.23 and checks its
