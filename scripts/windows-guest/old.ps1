@@ -102,15 +102,40 @@ try {
     if (-not (Test-Path "$k\versions\0.1.4\mail.exe")) { Put $k 'v014' '0.1.4' }
     Choose $k '0.1.4' 17 '0.1.3'
     $r = Mail $k @('list'); $v = Version $k; Check 'and forward to 0.1.4 again' ($v -match '0\.1\.4' -and $r.said -match 'two' -and $r.said -match 'four' -and (State $k) -notmatch 'trial') "$v $(State $k)"
-    Log "=== The copy cannot have its name, because something with that name is in the way"
-    $f = "$w\fails"; Install $f 'v013'; [void](Mail $f @('import', '--account', 'work', '--address', 'me@example.test', (Letter 'nine'))); [void](Mail $f @('list')); Versions $f; Put $f 'v014' '0.1.4'
-    New-Item -ItemType Directory "$f\data\mail.db.before" | Out-Null; [IO.File]::WriteAllText("$f\data\mail.db.before\x", 'in the way')
-    $sum = (Get-FileHash "$f\data\mail.db").Hash
-    Choose $f '0.1.4' 17 ''; $r = Mail $f @('list'); $v = Version $f
-    Check 'UPDATE does not go on without the copy: 0.1.3 is used, with the mail' ($v -match '0\.1\.3' -and $r.said -match 'nine') "$v $($r.said) $(State $f)"
-    Check 'and the store is byte for byte the same' ($sum -eq (Get-FileHash "$f\data\mail.db").Hash) (Get-ChildItem "$f\data" | ForEach-Object { "$($_.Name)=$($_.Length)" } | Out-String)
-    Remove-Item "$f\data\mail.db.before" -Recurse; Choose $f '0.1.4' 17 ''; $r = Mail $f @('list'); $v = Version $f
-    Check 'when nothing is in the way it becomes 0.1.4' ($v -match '0\.1\.4' -and $r.said -match 'nine') "$v $($r.said) $(State $f)"
+    # In each of these the copy cannot be made. Nothing may be changed in the store, and the version before has to go on.
+    function Blocked($name, $what, $block, $free) {
+      Log "=== The copy cannot be made: $what"
+      $f = "$w\$name"; Install $f "v013"; [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", (Letter $name))); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
+      $db = "$f\data\mail.db"; & $block $f; $sum = (Get-FileHash $db).Hash; Choose $f "0.1.4" 17 ""
+      $r = Mail $f @("list"); $v = Version $f; $after = (Get-FileHash $db).Hash
+      Check "UPDATE changes nothing when $what" ($sum -eq $after) ((Get-ChildItem "$f\data" -Force | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join " ")
+      Check "0.1.3 is used when $what" ($v -match "0\.1\.3") "$v $($r.said) $(State $f)"
+      Log "   its mail was there meanwhile: $($r.said -match $name). State: $(State $f)"
+      & $free $f; $r = Mail $f @("list"); Check "the mail is there when it is over" ($r.said -match $name) "$($r.said) $(State $f)"
+      Choose $f "0.1.4" 17 ""; $r = Mail $f @("list"); $v = Version $f; Check "and then it becomes 0.1.4" ($v -match "0\.1\.4" -and $r.said -match $name) "$v $($r.said) $(State $f)"
+    }
+    Blocked "way" "a folder has the name of the copy" { param($f) New-Item -ItemType Directory "$f\data\mail.db.before" | Out-Null; [IO.File]::WriteAllText("$f\data\mail.db.before\x", "x") } { param($f) Remove-Item "$f\data\mail.db.before" -Recurse }
+    Blocked "held" "another program holds an older copy" { param($f) $script:hold = [IO.File]::Open("$f\data\mail.db.before", "Create", "ReadWrite", "None"); $script:hold.WriteByte(1); $script:hold.Flush() } { param($f) $script:hold.Close() }
+    Blocked "heldnew" "another program holds the unfinished copy" { param($f) $script:hold = [IO.File]::Open("$f\data\mail.db.before.new", "Create", "ReadWrite", "None"); $script:hold.WriteByte(1); $script:hold.Flush() } { param($f) $script:hold.Close() }
+    Blocked "readonly" "nobody may write over an older copy" { param($f) $o = "$f\data\mail.db.before"; [IO.File]::WriteAllText($o, "older"); [void](& icacls $o /inheritance:r /grant "test:(R)"); [void](& icacls "$f\data" /deny "test:(DC)") } { param($f) [void](& icacls "$f\data" /remove:d "test"); [void](& icacls "$f\data\mail.db.before" /grant "test:(F)") }
+
+    Log "=== The update is killed at any moment"
+    $f = "$w\killed"; Install $f "v013"; $big = Letter "killed"; [IO.File]::AppendAllText($big, (("word" + "x" * 60 + "`r`n") * 200000), $utf)
+    [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", $big)); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
+    $db = "$f\data\mail.db"; Copy-Item "$f\data" "$f\first" -Recurse; $sum = (Get-FileHash $db).Hash; $lost = 0; $changed = 0; $seen = @{}
+    for ($n = 0; $n -lt 40; $n++) {
+      Remove-Item "$f\data" -Recurse -Force; Copy-Item "$f\first" "$f\data" -Recurse; Choose $f "0.1.4" 17 ""
+      $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\killed.txt"
+      Start-Sleep -Milliseconds (20 + 45 * $n); Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
+      $copy = Test-Path "$db.before"; $kept = Test-Path "$db.kept"; $noted = (State $f) -match "copy "; $same = $sum -eq (Get-FileHash $db).Hash
+      $whole = ($copy -and (Get-FileHash "$db.before").Hash -eq $sum) -or ($kept -and (Get-FileHash "$db.kept").Hash -eq $sum)
+      $seen["copy=$copy kept=$kept noted=$noted same=$same"]++
+      if (-not $same -and -not $whole) { $changed++; Log "   $n`: the store was changed without a whole copy: $(State $f)" }
+      $r = Run "$f\mail.exe" @("--store", $db, "list"); if ($r.said -notmatch "killed") { $lost++; Log "   $n`: the mail is not there: $($r.said) $(State $f)" }
+    }
+    foreach ($k in $seen.Keys) { Log "   $($seen[$k]) times $k" }
+    Check "UPDATE never changes the store before there is a whole copy, killed 40 times" ($changed -eq 0)
+    Check "the mail is there after each of them" ($lost -eq 0)
     Log 'ALL PARTS DONE'
   }
   [IO.File]::WriteAllText("$w\part", "$($part + 1)")
