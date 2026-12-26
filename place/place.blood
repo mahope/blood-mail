@@ -99,11 +99,21 @@ priv fn small(path: str, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
 }
 
 /// Which version is used. One that cannot be read is as none, and then it is the program that was installed.
-pub fn Place.state(p: Place) -> State needs { own.Guard, std.sys.Fs } {
-    if !p.is_used() { return State {} }
-    let raw: Option<Vec<u8>> = small("${p.versions()}/state", MAX_STATE)
-    let text: Option<str> = if raw is .Some(b) { try std.text.from_utf8_slice(b) } else { .None }
-    if text is .Some(t) { State.read(t) ?? State {} } else { State {} }
+pub fn Place.state(p: Place) -> State needs { own.Guard, std.sys.Fs } { p.read_state() ?? State {} }
+
+/// Nothing when it is there and the system could not read it now. What is noted in it may not be lost by that.
+priv fn Place.read_state(p: Place) -> Option<State> needs { own.Guard, std.sys.Fs } {
+    if !(std.sys.Fs.exists(p.versions()) ?? return .None) { return .Some(State {}) }
+    match own.whose_folder(p.versions()) {
+        .Ours => {}
+        .Unknown => return .None,
+        _ => return .Some(State {}),
+    }
+    let path: str = "${p.versions()}/state"
+    let raw: Option<Vec<u8>> = small(path, MAX_STATE)
+    let .Some(b) = move raw else { return if std.sys.Fs.exists(path) ?? true { .None } else { .Some(State {}) } }
+    let text: Option<str> = try std.text.from_utf8_slice(b)
+    .Some(if text is .Some(t) { State.read(t) ?? State {} } else { State {} })
 }
 
 priv fn Place.save(p: Place, s: State) needs { std.sys.Fs } fails { Trouble } {
@@ -120,8 +130,8 @@ priv fn replace(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
 /// `work` says so.
 fn Place.change(p: Place, work: |mut State| -> bool) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let lock: std.os.Fd = p.lock()?
-    let s: State = p.state()
-    let r: Result<(), Trouble> = if work(mut s) { try p.save(s) } else { .Ok(()) }
+    let read: Option<State> = p.read_state()
+    let r: Result<(), Trouble> = if read is .Some(s) { if work(mut s) { try p.save(s) } else { .Ok(()) } } else { .Err(trouble("cannot read ${p.versions()}/state now, so nothing was changed. Try again in a moment. If it stays like this, look for a fault on the disk")) }
     std.sys.Fs.close(move lock) ?? ()
     r?
 }
@@ -299,9 +309,11 @@ pub fn Place.release(p: Place, version: str, keys: [str]) -> Option<update.Relea
 
 /// Whether every file of a version is there, and is what was signed.
 pub fn Place.is_whole(p: Place, version: str, keys: [str]) -> bool needs { std.sys.Fs } {
-    let r: Option<update.Release> = p.release(version, keys)
-    let f: Option<update.File> = if r is .Some(x) { x.file_for(update.system()) } else { .None }
-    let .Some(file) = f else { return false }
+    if p.release(version, keys) is .Some(r) { p.has_files_of(version, r) } else { false }
+}
+
+priv fn Place.has_files_of(p: Place, version: str, r: update.Release) -> bool needs { std.sys.Fs } {
+    let .Some(file) = r.file_for(update.system()) else { return false }
     for x in file.holds { if hash_of("${p.folder(version)}/${x.name}") != .Some((x.sha256.clone(), x.size)) { return false } }
     true
 }
@@ -314,13 +326,15 @@ pub fn Place.choose(p: Place, version: str, lead: Lead, keys: [str], here: str, 
     p.change({ mut s =>
         // What was chosen before this program was installed does not count.
         if is_older(s.now, here) { s = State { bad: s.bad.clone() } }
-        why = if s.trial is .Some(_) || s.restore.len() > 0 { "a version is being tried already" } else if s.bad.contains(version) { "$version did not work here" } else if s.now != p.inside { "another version is used already" } else { "" }
+        why = if s.trial is .Some(_) { "a version is being tried already" } else if s.restore.len() > 0 { UNDONE } else if s.bad.contains(version) { "$version did not work here" } else if s.now != p.inside { "another version is used already" } else { "" }
         if why.len() == 0 { s.choose(version, lead, p.inside, format) }
         why.len() == 0
     })?
     if why.len() > 0 { fail trouble(why) }
     p.tidy()
 }
+
+priv const UNDONE: str = "an update that failed is not cleared up yet. Close the program and start it again first"
 
 /// Notes that this store is about to be changed, and that there is a copy of it beside it.
 pub fn Place.note_copy(p: Place, store: str) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
@@ -335,30 +349,218 @@ pub fn Place.note_copy(p: Place, store: str) -> bool needs { own.Guard, std.sys.
     ok && r is .Some(_)
 }
 
+/// Whether the version on trial has made a copy of this store already, in a start before this one. Nothing when it cannot be seen: a
+/// version that is on trial always finds its trial.
+pub fn Place.has_noted(p: Place, store: str) -> Option<bool> needs { own.Guard, std.sys.Fs } {
+    let s: State = p.state()
+    if s.trial is .Some(_) { .Some(s.copies.contains(store)) } else { .None }
+}
+
+/// For the version that is on trial, before it has done anything: it cannot be used here, and `why` is told to the owner. False when that
+/// could not be written down. `leaves` is a store that nobody may put the copy back over.
+pub fn Place.refuse(p: Place, version: str, why: str, leaves: str = "") -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let done: bool = false
+    let r: Option<()> = try p.change({ mut s =>
+        // Another start can have noted a copy since. It can be needed then, unless it is to be left where it is.
+        done = s.trial is .Some(_) && s.now == version && (leaves != "" || s.copies.len() == 0)
+        if done {
+            s.copies = [c.clone() for c in s.copies if c != leaves]
+            s.refuse(why)
+        }
+        done
+    })
+    done && r is .Some(_)
+}
+
 /// The copy of a store from before it was changed.
 pub fn copy_of(store: str) -> str { "$store.before" }
 
-/// The version that is on trial has worked. The copies go first: one that is there can be put back.
+/// The same copy after the new version has worked. Nothing puts it back by itself. It stays for a while, because a fault can
+/// be found later.
+pub fn kept_of(store: str) -> str { "$store.kept" }
+
+/// How long it stays, in seconds. It has all of the mail in it, also what the owner has deleted since.
+pub const KEPT_FOR: i64 = 7 * 86_400
+
+/// What a database has beside its file.
+priv const BESIDE: [str; 4] = ["-wal", "-shm", "-journal", ".lock"]
+
+/// What a kept copy is from: the version that changed the store, the one before that can use the copy, and when it was made. It is in a
+/// file of its own, because an installed program that is older reads the state, and takes nothing in it that it does not know.
+@derive(Eq, Show)
+struct Origin { now: str, before: str, made: i64 }
+
+priv const ORIGIN: str = "mail copy 1"
+
+fn origin_of(store: str) -> str { "${kept_of(store)}.from" }
+
+fn Origin.text(o: Origin) -> str { "$ORIGIN\nnow ${o.now}\nbefore ${o.before}\nmade ${o.made}\n$LAST\n" }
+
+fn Origin.read(text: str) -> Option<Origin> {
+    let l: Vec<str> = [x.clone() for x in text.split("\n")]
+    if l.len() != 6 || l[0] != ORIGIN || !l[1].starts_with("now ") || !l[2].starts_with("before ") || !l[3].starts_with("made ") || l[4] != LAST || l[5] != "" { return .None }
+    let made: Option<u64> = try std.num.parse_u64(l[3][5..])
+    let o: Origin = Origin { now: l[1][4..].clone(), before: l[2][7..].clone(), made: (made ?? return .None).to_i64() }
+    if o.now != "" && is_version(o.now) && is_version(o.before) { .Some(o) } else { .None }
+}
+
+priv fn origin(store: str) -> Option<Origin> needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = small(origin_of(store), MAX_STATE)
+    let text: Option<str> = if raw is .Some(b) { try std.text.from_utf8_slice(b) } else { .None }
+    if text is .Some(t) { Origin.read(t) } else { .None }
+}
+
+/// Whether the versions that are used now are the ones that the copy is from. After another one has come or gone, the version before is
+/// another than the one that can use the copy.
+priv fn State.fits(s: State, store: str) -> bool needs { std.sys.Fs } { origin(store) is .Some(o) && o.now == s.now && o.before == s.before }
+
+priv fn seconds(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if st is .Some(x) { .Some(x.modified.ns / 1_000_000_000) } else { .None }
+}
+
+/// On Windows somebody who looks at a file, as a virus scanner does, can hold it for a moment.
+pub fn rename_soon(from: str, to: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..5u64 {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(200)) }
+        let r: Option<()> = try std.sys.Fs.rename(from, to)
+        if r is .Some(_) { return true }
+    }
+    false
+}
+
+/// Removes the kept copy and everything beside it. What it is from goes last, so that a copy that could not be removed is still known.
+priv fn drop_kept(store: str) -> bool needs { std.sys.Fs } {
+    let kept: str = kept_of(store)
+    for end in BESIDE { std.sys.Fs.remove("$kept$end") ?? () }
+    std.sys.Fs.remove(kept) ?? ()
+    if std.sys.Fs.exists(kept) ?? true { return false }
+    std.sys.Fs.remove(origin_of(store)) ?? ()
+    // A log that belongs to an older copy would be read as a part of the next one.
+    for end in BESIDE { if std.sys.Fs.exists("$kept$end") ?? true { return false } }
+    true
+}
+
+/// Gives the copy from before `s.now` changed the store the name that nothing puts back by itself, and notes what it is from. A copy that
+/// is kept already goes first. When this one cannot have the name, it goes too. False when it is still there under the name it had.
+priv fn set_aside(store: str, s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let from: str = copy_of(store)
+    if !(std.sys.Fs.exists(from) ?? true) { return true }
+    if drop_kept(store) {
+        let made: i64 = seconds(from) ?? return false
+        // When the disk is full, nothing has been done to the copy, and it can still be put back.
+        let written: Option<()> = try replace(origin_of(store), Origin { now: s.now.clone(), before: s.before.clone(), made }.text())
+        if written is .None { return false }
+        if !rename_soon(from, kept_of(store)) { std.sys.Fs.remove(origin_of(store)) ?? () }
+    }
+    std.sys.Fs.remove(from) ?? ()
+    settle(parent(store) ?? ".") ?? ()
+    !(std.sys.Fs.exists(from) ?? true)
+}
+
+/// The second copies of this store, which nothing puts back, and the stores that made way for their copy. See `store.ORIGINAL` and
+/// [[replaced_of]]. Only names that are made by us: the owner can have a file with almost the same one.
+fn originals_of(store: str) -> Vec<str> needs { std.sys.Fs } {
+    let folder: str = parent(store) ?? "."
+    let start: str = "${last(store)}."
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    ["$folder/${x.name}" for x in found ?? [] if x.name.starts_with(start) && is_original(x.name[start.len()..])]
+}
+
+priv fn is_original(ending: str) -> bool {
+    if ending.starts_with(REPLACED) {
+        let end: u64 = if ending.ends_with(LOG) && ending.len() > REPLACED.len() + LOG.len() { ending.len() - LOG.len() } else { ending.len() }
+        let number: str = ending[REPLACED.len()..end].clone()
+        let n: Option<u64> = try std.num.parse_u64(number)
+        return n is .Some(k) && k >= 1 && k <= MOST_REPLACED && "$k" == number
+    }
+    if ending == "original.new" { return true }
+    let all: [u8] = ending
+    ending.starts_with("original-") && all.len() == 25 && all[9..].all({ c => c >= 48 && c <= 57 || c >= 97 && c <= 102 })
+}
+
+/// The empty file whose time says since when a second copy has been seen by a version that works. The time of the copy itself says nothing:
+/// a trial can have failed long ago, and nobody has seen that all is well.
+fn seen_of(copy: str) -> str { "$copy.seen" }
+
+priv fn see(copy: str, now: i64) needs { std.sys.Fs } {
+    let at: std.sys.FileTime = .At { value: std.time.Timestamp { ns: now * 1_000_000_000 } }
+    // When it cannot be written, there is none, and then nothing is removed.
+    std.sys.Fs.remove(seen_of(copy)) ?? ()
+    std.sys.Fs.write(seen_of(copy), []) ?? ()
+    std.sys.Fs.set_times(seen_of(copy), at, at) ?? ()
+}
+
+/// Removes the second copies whose time is over. One that has not been seen before is only noted, and so is one whose time is ahead,
+/// because the clock was set back.
+priv fn tend_originals(store: str, now: i64) needs { std.sys.Fs } {
+    for path in originals_of(store) {
+        let since: Option<i64> = seconds(seen_of(path))
+        if since is .Some(at) && at <= now {
+            if now - at >= KEPT_FOR {
+                std.sys.Fs.remove(path) ?? ()
+                if !(std.sys.Fs.exists(path) ?? true) { std.sys.Fs.remove(seen_of(path)) ?? () }
+            }
+        } else { see(path, now) }
+    }
+}
+
+/// When the copy of this store was made, in seconds, if it is kept. The store has not been changed since.
+pub fn Place.kept(p: Place, store: str) -> Option<i64> needs { std.sys.Fs } {
+    let at: i64 = seconds(kept_of(store))?
+    // The file itself is written in when it is made ready to go back to.
+    .Some(if origin(store) is .Some(o) { o.made } else { at })
+}
+
+/// Removes a copy that is old enough. Only for the one who has the store open, so nobody is putting the copy back.
+pub fn Place.tend_copy(p: Place, store: str, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    if std.sys.Fs.exists(copy_of(store)) ?? false {
+        let _ = try p.change({ mut s =>
+            if s.trial is .None && s.copies.len() == 0 && s.restore.len() == 0 {
+                if s.fits(store) && !(std.sys.Fs.exists(kept_of(store)) ?? true) {
+                    // Going back was cut off before it was written down.
+                    let _ = rename_soon(copy_of(store), kept_of(store))
+                } else if is_old(seconds(copy_of(store)) ?? now, now) {
+                    // A version was killed before it had noted the copy. It never takes the place of one that is kept.
+                    std.sys.Fs.remove(copy_of(store)) ?? ()
+                }
+            }
+            false
+        })
+    }
+    if p.kept(store) is .Some(made) && is_old(made, now) { let _ = drop_kept(store) }
+    let s: State = p.state()
+    if s.trial is .None && s.copies.len() == 0 && s.restore.len() == 0 { tend_originals(store, now) }
+}
+
+/// A copy from a time that is far ahead was made before the clock was set back.
+priv fn is_old(made: i64, now: i64) -> bool { now - made >= KEPT_FOR || made - now >= KEPT_FOR }
+
+/// The version that is on trial has worked. The copies go out of the way first: one that has the old name can be put back.
 pub fn Place.prove(p: Place) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let failed: str = ""
+    let all: Vec<str> = p.state().copies
     p.change({ mut s =>
         for c in s.copies {
-            std.sys.Fs.remove(copy_of(c)) ?? ()
-            if std.sys.Fs.exists(copy_of(c)) ?? true { failed = copy_of(c) }
+            if !set_aside(c, s) { failed = copy_of(c) }
         }
         if failed.len() == 0 { s.prove() }
         failed.len() == 0
     })?
-    if failed.len() > 0 { fail trouble("cannot remove $failed") }
+    if failed.len() > 0 { fail trouble("cannot keep $failed under another name") }
+    // The seven days are counted from here, also for one from a trial that failed before.
+    let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+    for c in all { for x in originals_of(c) { see(x, now) } }
 }
 
 /// Goes back to the version before, when the owner asks. Only when it can use the store as it is now.
-pub fn Place.back(p: Place, format: u64) -> str needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+/// `kept` says that there is a copy from before it was changed.
+pub fn Place.back(p: Place, format: u64, kept: bool = false) -> str needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let why: str = ""
     let to: str = ""
     if !p.is_used() { fail trouble("there is no version to go back to") }
     p.change({ mut s =>
-        why = if s.trial is .Some(_) { "the new version is still being tried" } else if s.now == "" { "there is no version to go back to" } else if s.format != format { "the version before cannot use the store any more, because it was changed. Mail would be lost" } else { "" }
+        why = if s.trial is .Some(_) { "the new version is still being tried" } else if s.now == "" { "there is no version to go back to" } else if s.format != format { "the version before cannot use the store any more, because it was changed. Mail would be lost${if kept { ". There is a copy from before that. What going back to it means is said by: update back copy" } else { "" }}" } else { "" }
         if why.len() > 0 { return false }
         s.give_up()
         to = s.now.clone()
@@ -367,6 +569,63 @@ pub fn Place.back(p: Place, format: u64) -> str needs { own.Guard, std.sys.Fs, s
     })?
     if why.len() > 0 { fail trouble(why) }
     to
+}
+
+/// Why the owner cannot go back to the copy that is kept, or nothing. `format` is that of the copy.
+pub fn Place.why_no_copy(p: Place, store: str, format: u64, keys: [str]) -> str needs { own.Guard, std.sys.Fs } { p.why_not(p.state(), store, format, keys) }
+
+priv fn Place.why_not(p: Place, s: State, store: str, format: u64, keys: [str]) -> str needs { std.sys.Fs } {
+    if p.kept(store) is .None { return "there is no copy to go back to" }
+    if s.trial is .Some(_) { return "a version is being tried already" }
+    if s.restore.len() > 0 { return UNDONE }
+    if s.now == "" { return "there is no version to go back to" }
+    if s.now != p.inside { return "another version is used already" }
+    if s.format != 0 { return "the version before can use the store as it is, so the copy is not needed" }
+    if !s.fits(store) { return "the copy is from other versions than the ones that are here now, so none of them can use it" }
+    if s.before != "" && !p.can_use(s.before, format, keys, update.KNOWN) { return "the files of ${s.before} are damaged, or it uses another store than the copy" }
+    ""
+}
+
+/// Goes back to the version before with the copy that is kept of the store, when the owner asks. Everything since is lost. The
+/// copy has to be safe to go on with. It is put in place when the version before is started, as after a trial that failed: the
+/// installed program can be an older one, and knows how. This version is not called bad, so the owner can choose it again.
+/// Nobody has the store open but the one who asks.
+pub fn Place.back_to_copy(p: Place, store: str, format: u64, keys: [str]) -> str needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if !p.is_used() { fail trouble("there is no version to go back to") }
+    let why: str = ""
+    let to: str = ""
+    let moved: bool = false
+    let r: Result<(), Trouble> = try p.change({ mut s =>
+        why = p.why_not(s, store, format, keys)
+        if why.len() > 0 { return false }
+        moved = rename_soon(kept_of(store), copy_of(store))
+        let safe: Option<()> = if moved { try settle(parent(store) ?? ".") } else { .None }
+        if safe is .None {
+            why = "the copy could not be put in place"
+            return false
+        }
+        s.format = format
+        s.copies = [store.clone()]
+        s.go_back("")
+        to = s.now.clone()
+        true
+    })
+    if why.len() == 0 && r is .Err(e) { why = e.why.clone() }
+    if why.len() > 0 {
+        // It was not written down, so the copy is only kept again. What this did not move can belong to another version.
+        if moved && p.state().restore.len() == 0 { let _ = rename_soon(copy_of(store), kept_of(store)) }
+        fail trouble(why)
+    }
+    std.sys.Fs.remove(origin_of(store)) ?? ()
+    to
+}
+
+/// Whether a version that was used before stands here whole, and uses this format. `known` is for those that no key in use signed.
+fn Place.can_use(p: Place, version: str, format: u64, keys: [str], known: [str]) -> bool needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = small("${p.folder(version)}/${update.MANIFEST}", update.MAX_MANIFEST)
+    let .Some(text) = move got else { return false }
+    let r: Option<update.Release> = try update.Release.read_before(text, keys, known)
+    r is .Some(x) && x.version.text() == version && x.store == format && p.has_files_of(version, x)
 }
 
 /// What the owner has not been told, once.
@@ -401,35 +660,52 @@ pub enum Found {
     Unknown
 }
 
-/// Where a store goes that nothing can read, when it gets its copy back. It may hold more than the copy does.
-pub fn damaged_of(store: str) -> str { "$store.damaged" }
+priv const REPLACED: str = "replaced-"
+
+priv const LOG: str = "-wal"
+
+/// More than this are never there: each is from an update that failed, and is removed after a while.
+priv const MOST_REPLACED: u64 = 99
+
+/// Where a store goes that gets its copy back. It can hold more than the copy does, so it is not removed at once, and never written over.
+/// Its log goes beside it, and then the two are a store that can be opened.
+fn replaced_of(store: str, n: u64) -> str { "$store.$REPLACED$n" }
 
 /// Ends what a version left behind that is not used any more. A store that it changed gets its copy back. One that it did not
-/// change stays as it is, because the version before may have written in it since, and then the copy goes. False when that
-/// could not be done now. `look` says what a store is.
+/// change stays as it is, because the version before may have written in it since, and then the copy goes. One that nothing can
+/// read stays too, and its copy beside it. False when it could not be ended now. `look` says what a store is.
 fn Place.put_back(p: Place, look: |str| -> Found) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
     let ok: bool = false
     let r: Option<()> = try p.change({ mut s =>
         let left: Vec<Restore> = []
         for r in s.restore {
             let found: Found = if r.format == 0 { .Unknown } else { looked(r.path, look) }
+            let there: bool = std.sys.Fs.exists(r.path) ?? true
             match found {
                 .Format { number } if number <= r.format => {
                     std.sys.Fs.remove(copy_of(r.path)) ?? ()
                     if std.sys.Fs.exists(copy_of(r.path)) ?? true { left.push(r.clone()) }
                 }
                 .Unknown if r.format != 0 => left.push(r.clone()),
-                _ => {
-                    if found is .Damaged { for end in ["", "-wal"] { std.sys.Fs.rename("${r.path}$end", "${damaged_of(r.path)}$end") ?? () } }
-                    left.push(Restore { format: 0, path: r.path.clone() })
-                }
+                // The version before can have written in it since the copy was made, and then the copy is older. So the owner decides: when it
+                // has been moved away, the copy comes.
+                .Damaged if r.format != 0 && there => left.push(r.clone()),
+                _ => left.push(Restore { format: 0, path: r.path.clone() }),
             }
         }
         // What was seen is on the disk before anything is done to the store. Halfway through, it cannot be seen any more.
         s.restore = left.clone()
         let noted: Option<()> = try p.save(s)
         if noted is .None { return false }
-        s.restore = [r.clone() for r in left if r.format != 0 || !give_back(r.path)]
+        let waits: Vec<Restore> = []
+        for r in left {
+            let done: Option<str> = if r.format == 0 { give_back(r.path, look, { from, to => rename_soon(from, to) }) } else { .None }
+            match done {
+                .Some(moved) => s.note_moved(moved),
+                .None => waits.push(r.clone()),
+            }
+        }
+        s.restore = waits
         ok = s.restore.len() == 0
         true
     })
@@ -447,16 +723,52 @@ priv fn looked(store: str, look: |str| -> Found) -> Found needs { std.sys.Clock 
     found
 }
 
-/// It can have been done already, and only not been noted. Then there is no copy.
-priv fn give_back(store: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if !(std.sys.Fs.exists(copy_of(store)) ?? true) { return true }
+/// Puts the copy in the place of its store. It can have been done already, and only not been noted. Then there is no copy. `move_to` gives a file
+/// another name, and says whether it did. Nothing when it could not be done, and otherwise where the store that was there is now, if there was one.
+fn give_back(store: str, look: |str| -> Found, move_to: |str, str| -> bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(copy_of(store)) ?? true) { return .Some("") }
+    if (std.sys.Fs.exists(store) ?? true) && looked(store, look) is .Unknown { return .None }
     let held: Option<std.os.Fd> = try lock_file("$store.lock", PATIENT)
-    let .Some(lock) = move held else { return false }
-    // What is in these belongs to the changed store. While the copy is there, all of this can be done again.
-    for end in ["-wal", "-shm"] { std.sys.Fs.remove("$store$end") ?? () }
-    let r: Option<()> = try std.sys.Fs.rename(copy_of(store), store)
+    let .Some(lock) = move held else { return .None }
+    let moved: Option<str> = make_way(store, move_to)
+    let r: bool = moved is .Some(_) && move_to(copy_of(store), store)
     let up: Option<str> = parent(store)
     let kept: Option<()> = try settle(up ?? ".")
     std.sys.Fs.close(move lock) ?? ()
-    r is .Some(_) && kept is .Some(_)
+    if r && kept is .Some(_) { moved } else { .None }
+}
+
+/// Whether a name for a store that makes way is used. So it is by the note of when it was seen, or a new file would seem to have been seen then.
+priv fn is_taken(name: str) -> bool needs { std.sys.Fs } {
+    for x in [name.clone(), "$name$LOG", seen_of(name), seen_of("$name$LOG")] { if std.sys.Fs.exists(x) ?? true { return true } }
+    false
+}
+
+/// Moves a store and its log to names that nothing has. All of it can be done again until the copy is in place. The store goes first: without
+/// its log it can look whole, and nobody may go on with it then. Gives the new name, which is empty when no store was there.
+priv fn make_way(store: str, move_to: |str, str| -> bool) -> Option<str> needs { std.sys.Fs } {
+    let n: u64 = 1
+    while is_taken(replaced_of(store, n)) {
+        n += 1
+        if n > MOST_REPLACED { return .None }
+    }
+    let moved: str = ""
+    let up: Option<str> = parent(store)
+    let folder: str = up ?? "."
+    if std.sys.Fs.exists(store) ?? true {
+        if !move_to(store, replaced_of(store, n)) { return .None }
+        moved = replaced_of(store, n)
+        let safe: Option<()> = try settle(folder)
+        if safe is .None { return .None }
+    } else if n > 1 && !(std.sys.Fs.exists("${replaced_of(store, n - 1)}$LOG") ?? true) && !(std.sys.Fs.exists(seen_of(replaced_of(store, n - 1))) ?? true) {
+        // It was cut off between the two, and this is the log of the last one that was moved.
+        n -= 1
+        moved = replaced_of(store, n)
+    }
+    // It would be read as a part of the copy.
+    if (std.sys.Fs.exists("$store$LOG") ?? true) && !move_to("$store$LOG", "${replaced_of(store, n)}$LOG") { return .None }
+    // This one holds nothing: it is made again from the log.
+    std.sys.Fs.remove("$store-shm") ?? ()
+    let safe: Option<()> = try settle(folder)
+    if safe is .Some(_) { .Some(moved) } else { .None }
 }

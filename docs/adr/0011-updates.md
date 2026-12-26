@@ -47,6 +47,24 @@ same key, and the other way round. Nothing in the JSON is read before the signat
 can be replaced: the spare signs a release that has a new key beside it. If a key is stolen, the thief can sign until every program has a
 version without it. No list of withdrawn keys is fetched, because whoever can hold back a release can hold that back too.
 
+**0.1.4 has a new key, and the spare signed it.** The tool that signed 0.1.0 to 0.1.3 was built on a computer that more people could reach, and it
+read the key where it could also reach the network. Nothing says that the key was taken, and nothing can show that it was not. So the key was
+replaced. Those versions take 0.1.4 because they know the spare. Two things follow from how versions stand beside each other:
+
+- *Going back.* When the version before came as an update, its description is signed with the old key, and it is looked at again before the owner goes back
+  to it. The program does not know the old key any more. It knows the SHA-256 of the four descriptions that were published with it, and goes back to
+  exactly those. Whoever has the old key cannot make another one that it takes. A 0.1.3 that is used again after that knows the old key, as it always did.
+- *The program that was installed is never changed*, and it looks at the signature of the version that is used at every start, with the keys that it was
+  built with. One that was installed as 0.1.3 or older therefore only starts what one of the first two keys signed, however new the version it uses is.
+  So **no release may be signed with the new key alone** before there can be two signatures. Until then the spare signs, and the tool refuses the other.
+  Otherwise the version in use would take such a release and try it, and the installed program would call it damaged at the next start. When
+  it had changed the store by then, the owner would be left with an old program that cannot read it, until a newer one is installed by hand.
+
+*How the spare can go.* Both of the first keys were made by the same tool, so the spare is to be replaced too. Names in the description that a
+version does not know are left alone. So a later version can ask for a second signature inside the description, by the new key, over all the rest of
+it, while the first line is still signed with the spare. The programs that are installed go on starting what they know, somebody who skips versions
+still gets the newest one, and a stolen spare is no longer enough for a version that asks for both. This is a plan, and not made yet.
+
 **The keys in the repository are for tests**, and everybody can sign with them. A program with such a key never asks the internet
 about updates, and says so. It only takes one from this computer, for tests. The public keys of our releases are in
 `update/release.keys`. They are put in a copy of the source when a release is built or signed, so the tests can go on signing, and what
@@ -117,20 +135,81 @@ A release says which format of the store it uses. When that is the same, going b
 always possible: by itself during the trial, and with `mail update back` later.
 
 When the format changes, the store is copied first. That happens in the new version, with the store locked, just before the change,
-so there is nothing that the copy does not have. The old version looks first if there is room for it, and waits and says so if there is not. Then:
+so there is nothing that the copy does not have. The old version looks first if there is room for it, and waits and says so if there is not. The new one looks again
+before it copies, because the old one can be from before two copies were made. Then:
 
 - **During the trial** going back is possible. The new version has written and sent nothing since it changed the store, and no other version
   can use a store that is changed. So nothing is lost and nothing can be sent twice. What is lost is the lines in the audit log about what was looked at.
 - **When the new version was killed before it changed the store**, the version before may have gone on with it for days. So the format of the
   store is looked at before anything is put back. If it is not newer than what the version before uses, the store stays and the copy is removed.
   If it is newer, that is written down first, because it cannot be seen any more when the work is half done.
-- **When nothing can read the store**, it gets its copy back, and the one that cannot be read stays beside it as `mail.db.damaged`. It can hold more
-  than the copy does, so a person has to decide about it.
-- **After the trial** it is not possible, neither by itself nor when it is asked for. The copy is removed before the first change is written,
-  so it cannot be put back by mistake. What was written and sent since would be gone, and what was sent since would be waiting to be sent once more. A fault
-  that is found later is corrected with a newer version.
+- **A store that gets its copy back is moved, and not removed** (since 0.1.4), to `mail.db.replaced-1`, or the first number that is free, and its log beside it. Nothing is written over, so what is in it can
+  be found if it was more than the copy has. The window tells the owner its name. It is removed as the second copy below, seven days after a version that works has first seen it.
+- **When nothing can read the store**, nothing is done with it since 0.1.4. The version before can have fetched mail after the copy was made, so the copy can be older. The store, its log and the copy stay as they
+  are, the program says what the owner can do, and the copy comes in its place only when the owner has moved the store away. The new version looks for this at the start of each trial and then gives up, so that
+  the program that was installed has nothing noted to put back.
+  - The programs that were installed until 0.1.3 do it in the old way when the store becomes unreadable after the last start on trial has ended: they put the copy in its place, and move the store to
+    `mail.db.damaged` and its log to `mail.db.damaged-wal`. An older file with that name is written over. We cannot change those programs. What came since the copy is then not shown, and what waited
+    to be sent when it was made waits again.
+- **After the trial** nothing goes back by itself. The copy gets another name before the first change is written, so it cannot be put back
+  by mistake. What was written since would be gone, and what was sent since would be waiting to be sent once more. A fault that is found later is corrected
+  with a newer version, or by the owner as below.
 
-A copy that a killed version had not noted yet is removed when the next version is chosen.
+**The copy is kept for seven days** as `mail.db.kept` (since 0.1.4), in the same folder and only for the owner, as the store. A new version is put in place by itself, so the
+owner has to have a way back that does not wait for us. `mail update back` still refuses when the store has changed, and says that there is a copy.
+`mail update back copy` says what is lost, and does it only with the day of the copy after it, when no window or daemon has the store:
+
+- **Lost** is what is only on this computer and came since: drafts, messages that wait for their time, signatures, accounts and choices, what was put off, and changes that
+  no server has yet. There is no copy of the store as it was just before going back. `mail backup` makes one, and the text says so first.
+- **Not lost** is mail on the servers. It comes again.
+- **Nothing in the copy may happen by itself.** What waited to be sent then can have been sent since, so all of it is made drafts again, and the owner is told. A copy of such a
+  message on the server is left alone, because it can be the one that was sent. A draft from then that was sent since is a draft again. Changes that waited for a server, as a message to be
+  moved or a label to be removed, are taken back, because they can have been done since, and a second time can undo what the owner did later. Agents are paused and their requests are over,
+  because the owner can have stopped them since. An account that is read-only or gone today is read-only in the copy. One is the same only when its number and its user are.
+- **What was sent is not lost without a word.** While a message is being sent, or was sent and is not among the sent mail on the server yet, going back is refused. When the server has refused such a
+  copy three times, it holds nobody up. When the server cannot be reached, the owner can make a backup and close the account for sending. Then the message is only in the backup, and the text says so.
+- **The new version is not called bad.** New versions are only told about from then on, so it does not come back by itself, and `mail update` takes it again. `mail update auto on` lets them
+  come by themselves again, and the text says so.
+- **Only the two versions that the copy is from use it.** `mail.db.kept.from` says which they are and when the copy was made. When a later version has come, or has come and failed, the version
+  before is another one, which can be too old for the copy. Then going back is refused before anything is done to the copy.
+- **The installed program puts the copy in place**, in the same way as after a trial that failed. It can be an older one, so the file that says which version is used has nothing
+  new in it. A kill before that is written down leaves the copy, and one after it is brought to an end by the next start.
+- When the system has closed the key for the passwords, versions before 0.1.4 cannot read them. Then it says to open the key first.
+
+The copy has everything that was in the store then, also mail and accounts that the owner has removed since, and takes as much room. It goes at the first start or the first day after
+the seven days, counted from when it was made and not from when it was last looked at. Copies from before 0.1.3 are kept and removed in the same way, but cannot be gone back to: what waits in them
+has another form, and that has not been tried. A backup that the new version made cannot be read by the version before.
+
+A copy that a killed version had not noted yet is removed when the next version is chosen, or after seven days. It never takes the place of the one that is kept. When the disk is too full to write
+down what a copy is from, the new version has not worked, and the copy is put back as after any other trial that failed. After two of those it is called bad, also when the disk has room again,
+and the next version is taken instead.
+
+When the copy cannot have its new name on Windows, because another program holds it for more than a second, it is removed. A copy with its old name could be put back by itself. Then there is no
+copy, and `mail update back copy` says so.
+
+One way to a copy that is too new is left: the program that was installed is older than the copy, today 0.1.0, 0.1.1 or 0.1.2, and the files of the version that is used are damaged in the moment when the next one is on trial. The installed program
+then forgets which version was used, and this one cannot see that. It takes the copy, and says that the store is too new. Nothing more is lost, and a newer version that is installed by hand can use it.
+
+**A second copy is made at the same time**, as `mail.db.original-` and the start of its SHA-256. The installed program puts the first copy back, and nobody updates that program: it does it in the way
+of the day it was installed. The ones until 0.1.3 do not look whether the log of the changed store could be removed, and on Windows it cannot while another program holds it. The copy would then get a log that is
+not its own, and be spoiled. No program that was installed knows the second name, so none of them moves, changes or removes that file, however often it starts. It is not a hard link: that is the same file, and
+the version before would write in it. Two stores that are different have different names, so a second copy is never written over by another one.
+
+- It stays for seven days from the day a version that works has first seen it, which the time of an empty file beside it says, `mail.db.original-….seen`. That is counted again when a new version has worked. So for a week there
+  are two copies. We first removed the second one at once, by comparing the times of the files, and a clock that was set back could then take the wrong one.
+- When no new version works, it stays. Versions until 0.1.3 do not know it, so then the owner has to remove it.
+- Only a name with exactly 16 of those characters is removed. The owner can have made a file with almost the same name.
+- It needs as much room again: twice the store, a fifth more and 67 MB. When there is less, nothing is changed. A version until 0.1.3 asks only for one copy before it starts the trial. The new one
+  then goes back before it copies anything or opens a window, and leaves a text with how much is missing, which the version before shows. It is not tried again, so the disk is not kept busy. The next version is, and it can be installed by hand when there
+  is room. Windows says how much is free for a folder and not for a file, and until 0.1.3 we asked for the file, so those versions never saw that a disk was too full.
+- A version that is installed by hand is not on trial. It makes only the copy with `original` in its name, and does not change the store without it. When the store cannot be
+  changed after that, the window waits twenty times as long as it took before it tries again, so the disk is not kept busy with copies.
+- The installed program ends a trial after 15 minutes. When the first copy has been read again, that is written beside it with its SHA-256, and the next start uses it and only makes the second one. That one is
+  read from the store itself, and has to be the same, so when the version before has fetched mail meanwhile the first copy is made again. A copy that is only half there has another name, and is removed first.
+
+It is only needed when the mail is gone or cannot be opened after a trial that failed. As long as the version from before shows the mail, that store is the newest. To use the copy by hand with that version: close the window and stop the daemon, and turn off the network. Move `mail.db` and `mail.db-wal` to another
+folder, because a log that is left there would be read as a part of the copy. Then copy the file with `original` in its name, the newest when there are more, to `mail.db`. The right one ends in 16 numbers and letters, and not in `.seen` or `.new`. Copy it, and do not open that file itself. **What waited to be sent when the
+copy was made waits in it again.** If you have used your mail since, look at what waits and remove what has been sent, before you turn on the network. `mail update back copy` does that by itself, and this does not.
 
 **A version that could not try** does not open the store itself, because that would change it without a copy. It goes through the daemon that has the
 store, or says that the same command is to be given once more.
@@ -143,6 +222,9 @@ copy is therefore made in the third way that SQLite describes as safe: the lock 
 all of the log is moved into the file, and then the file is copied. Then all of the
 copy is read again and has to be the same, by its SHA-256, before anything is changed. We first let the engine look at every page and index of the
 copy too. With 7 GB of mail that took 13 minutes on a laptop, and a store that is used every day and copied exactly needs no such look.
+When it has its name it is opened once more, to see that it is there, as long as it was, and of the right format. When any of this
+fails, also only the name, nothing is changed in the store. A copy from an earlier start of the same trial is not written over when
+the store has a newer format than it: a change of several steps was cut off then, and only that copy fits the version before.
 
 SQLite locks 512 bytes at 1 GiB in the file, and never has anything in the page where they are. On Windows nobody can read bytes that are locked, so the
 copy leaves them out. Without that no store of more than 1 GiB could be copied there.
@@ -156,6 +238,6 @@ copy leaves them out. Without that no store of more than 1 GiB could be copied t
   check is written in the log, and `mail update` says when the last good answer came.
 - **A program that runs as the owner** can change the installed program, the choice of version, and everything else that is the owner's.
 - **A stolen key** can sign a bad version until all have one without that key.
-- **A version that works during the trial and fails later** stays, if it has changed the store.
+- **A version that works during the trial and fails later** stays, if it has changed the store, until the owner goes back to the copy.
 - **The installed program is as old as the day it was installed**, and starts the others. If the store has a newer format than it knows, and the versions
   beside it are gone or damaged, it says so and does not touch the store. Installing the newest version again helps, and no mail is lost.

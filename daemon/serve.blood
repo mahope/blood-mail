@@ -106,12 +106,79 @@ pub fn in_use() -> str { "the store is in use. Is the daemon running already?" }
 /// How often a store is opened to get its files closed to others. A folder on a disk that knows no owners never gets there.
 priv const OPENINGS: u64 = 3
 
+/// Opens the store for a version that is on trial.
+priv fn try_store(path: str, p: place.Place) -> store.Store needs { own.Guard, std.sys.Clock, std.sys.Fs } fails { store.Error } {
+    store.Store.open_to_try(
+        path,
+        { x => p.has_noted(x) },
+        { most => has_room(path, most) },
+        { new => own.make_file(new) },
+        { from, to => name_soon(from, to) },
+        { changed => p.note_copy(changed) },
+    )?
+}
+
+/// When the system does not say how much is free, the store is not changed.
+priv fn has_room(path: str, most: u64) -> bool needs { own.Guard } { if own.room(path) is .Some(n) { n >= most } else { false } }
+
+/// Asked by a version on trial before it opens the store or a window. When it cannot go on, it says why, and the version before is used again
+/// and tells the owner. That is so when there is no room for the copies. It is also so when a start before this one has noted a copy, and nothing
+/// can read the store now: the version before can have been used since, so the copy can be old, and then nobody may put it back but the owner.
+///
+/// It is not tried once more, so nothing is copied again and again. `free` is what is free.
+/// When a start before this one has noted a copy, the store can be changed by now, and then [[store.Store.open_to_try]] sees to it.
+pub fn refuse_trial(path: str, p: place.Place, version: str, free: Option<u64>) -> str needs { own.Guard, std.sys.Clock, std.sys.Fs } {
+    let looks: store.Looks = store.look_at(path)
+    let known: bool = p.has_noted(path) ?? return ""
+    if known {
+        if !(looks is .Damaged) || !(std.sys.Fs.exists(path) ?? false) { return "" }
+        let why: str = "cannot read your mail, and has put nothing in its place. An older copy ends in .before, beside mail.db"
+        return if p.refuse(version, why, path) { "$version $why" } else { "" }
+    }
+    if !(looks is .Format { number } && number < store.format()) { return "" }
+    let most: u64 = store.room_needed(path, false)
+    if free is .Some(n) && n >= most { return "" }
+    let lacks: str = if free is .Some(n) { "${gigabytes(most - n)} GB of it is missing. Make room, and then install it by hand" } else { "the system does not say how much there is. Nothing was changed. Your mail has to be on another disk first" }
+    let why: str = "needs ${gigabytes(most)} GB of free room to copy your mail first, and $lacks"
+    if !p.refuse(version, why) { return "" }
+    store.drop_unfinished(path)
+    "$version $why"
+}
+
+/// With one decimal, and never less than it is.
+fn gigabytes(n: u64) -> str {
+    let tenths: u64 = (n + 99_999_999) / 100_000_000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// Gives a copy its name, and waits a moment while somebody else is looking at it, as a virus scanner does with a file that is new.
+priv fn name_soon(from: str, to: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if !place.rename_soon(from, to) { return false }
+    for _ in 0..10u64 {
+        if !(store.look_at(to) is .Unknown) { break }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    true
+}
+
+/// Why no store may be made or opened here, or nothing. Asked before anybody does. A copy that is still beside the store can be older than it.
+pub fn waits_for_copy(path: str) -> str needs { std.sys.Fs } {
+    let copy: str = place.copy_of(path)
+    if (std.sys.Fs.exists(copy) ?? false) && (std.sys.Fs.exists(path) ?? false) && store.look_at(path) is .Damaged {
+        return "$path cannot be read, so nothing is done with it. There is a copy from before an update, $copy, but it can be older, and what came since is not in it. Make a copy of the whole folder first. To use the older copy, move $path and $path-wal to another folder, and then make a copy of $copy with the name $path. What waited to be sent when it was made waits in it again"
+    }
+    if !(std.sys.Fs.exists(path) ?? true) && (std.sys.Fs.exists(copy) ?? false) { "$path is not there, and its copy $copy could not be put in its place yet. Another program can be using it. Try again in a moment. If that does not help, move $path-wal to another folder first, if it is there, and then make a copy of $copy with the name $path" } else { "" }
+}
+
 /// Opens the store with its files for this user only. Every program opens it with this. `trial` is for a version that is tried.
 pub fn open_ours(path: str, trial: Option<place.Place> = .None) -> store.Store needs { own.Guard, std.sys.Clock, std.sys.Fs } fails { store.Error } {
+    // Its copy is still to be put in its place. An empty store here would look like the mail is gone.
+    let waits: str = waits_for_copy(path)
+    if waits.len() > 0 { fail .Invalid { why: waits } }
     for i in 1..=OPENINGS {
         // On Windows a file can go away while it is closed to others.
         if !own.make_store(path) { continue }
-        let s: store.Store = if trial is .Some(p) { store.Store.open_to_try(path, { new => own.make_file(new) }, { changed => p.note_copy(changed) })? } else { store.Store.open(path)? }
+        let s: store.Store = if trial is .Some(p) { try_store(path, p)? } else { store.Store.open_with_copy(path, { most => has_room(path, most) }, { new => own.make_file(new) }, { from, to => name_soon(from, to) })? }
         if i == OPENINGS || own.beside_is_ours(path) { return s }
         // The program that had it took them away meanwhile. Only a change of format can have written in the new ones.
         s.close()
@@ -268,7 +335,13 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
             let more: bool = false
             // Set when a program with a window is closing. Then only what is to be sent is waited for.
             let end: Option<u64> = .None
+            let tended: i64 = 0
             while true {
+                let day: i64 = sync.wall_seconds() / 86_400
+                if h.trial is .None && day != tended && keeping is .Some(k) && k.upkeep.place is .Some(p) {
+                    tended = day
+                    p.tend_copy(h.config.store, sync.wall_seconds())
+                }
                 if h.due && h.config.renews && (h.wished || std.sys.Clock.now() > looked + LOOKS) {
                     looked = std.sys.Clock.now()
                     if h.is_quiet()? {

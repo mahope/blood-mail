@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -37,6 +38,11 @@ def check(ok, what, more=""):
     if not ok:
         raise SystemExit(f"FAIL: {what}\n{more}")
     print(f"ok    {what}", flush=True)
+
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -142,22 +148,45 @@ def main():
         check("still 0.1.0" in said, "a daemon tries a version that does not work, and comes back as it was", said)
         check("bad 0.1.2" in state() and not [n for n in os.listdir(home) if n.endswith(".before")], "that version is not tried again, and the store has its copy back", state())
         has("first")
+        twice = lambda: sorted(n for n in os.listdir(home) if n.startswith("mail.db.original") and not n.endswith(".seen"))
+        check(len(twice()) >= 1 and "new" not in "".join(twice()), "a second copy stays that nothing puts back", str(twice()))
+        for name in twice():
+            with sqlite3.connect(os.path.join(home, name)) as db:
+                check(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)] and db.execute("SELECT count(*) FROM messages").fetchone() == (1,), "it is whole, and has the mail")
+            db.close()
+            check(WINDOWS or os.stat(os.path.join(home, name)).st_mode & 0o777 == 0o600, "only the owner can read it")
+        failed = {n: digest(os.path.join(home, n)) for n in twice()}
         add("second")
         publish(folder, "0.1.3")
         begin = time.time()
         said = run("update")
         check(said.endswith("Updated to 0.1.3\n"), f"the daemon comes back as a version that changed the store, in {time.time() - begin:.1f} s", said)
         check(daemon.poll() is None, "it is the same process, for whoever started it")
+        check({n: digest(os.path.join(home, n)) for n in twice()}.items() >= failed.items() and len(twice()) == len(failed) + 1, "it has a second copy too, and the one from the trial that failed is as it was", str(twice()))
         add("third")
         has("first", "second", "third")
         said = run("update", "back", well=False)
-        check("cannot use the store any more" in said, "there is no way back from a changed store, and it says why", said)
+        check("cannot use the store any more" in said and "update back copy" in said, "a changed store cannot be used by the version before, and it says so and that there is a copy", said)
         has("first", "second", "third")
         if not WINDOWS:
             daemon.send_signal(signal.SIGTERM)
             check(daemon.wait(20) == 0, "the daemon stops when it is told to")
             check("0.1.3" in run("version"), "and the next start is the new version")
             has("first", "second", "third")
+            files = lambda: sorted(n for n in os.listdir(home) if n.startswith("mail.db.") and n.split(".")[2] in ("before", "kept") and not n.endswith(".lock"))
+            check(files() == ["mail.db.kept", "mail.db.kept.from"] and os.stat(store + ".kept").st_mode & 0o777 == 0o600, "the copy is kept, and only the owner can read it", str(files()))
+            said = run("update", "back", "copy")
+            check("This is lost" in said and "0.1.3" in run("version"), "what is lost is said first, and nothing is done", said)
+            day = json.loads(run("update", "back", "copy", "--json"))["copy"]
+            run("update", "back", "copy", "2000-01-01", well=False)
+            said = run("update", "back", "copy", day)
+            check(said.endswith("the version that was installed is used again\n") and "0.1.0" in run("version"), "the owner goes back to the copy", said)
+            has("first", "second")
+            check("third" not in run("list") and files() == [], "what came since is gone, and so is the copy", str(files()))
+            check("bad 0.1.3" not in state() and "only told about" in run("update", "auto"), "the new version is not called bad, and does not come by itself", state())
+            said = run("update")
+            check(said.endswith("Updated to 0.1.3\n") and files() == ["mail.db.kept", "mail.db.kept.from"], "it can be put in place again", said)
+            has("first", "second")
         print("\neverything held")
     finally:
         if daemon and daemon.poll() is None:
