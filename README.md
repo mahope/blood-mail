@@ -433,7 +433,7 @@ names are in `guess` and not in `servers`. When only the server for reading is k
 
 **Removing an account** (`mail account remove ACCOUNT`, or "Remove an account" in the app) is not the same as deleting mail. Deleting moves a message to the trash, also on the server.
 Removing an account takes only the copy on this computer away, with its drafts and passwords. Nothing goes to the trash, and nothing is changed on the server.
-The account is gone at once. What is left of its text in the file is cleared away a little later, when nobody uses the program, and `build/mail status` says so until it is
+The account is gone at once. What is left of its text in the file is cleared away a little later, when nobody uses the program. It needs free room on the disk, and cannot be done with more than about 1 GB of mail. The app and `build/mail status` say so until it is
 done ([how, and what can stand in the way](docs/adr/0025-what-a-removed-account-leaves.md)). Copies made with `build/mail backup` still have it, and so has the one that is kept for seven days after an update.
 
 **An account on an IMAP server** has one address for reading, and another for sending:

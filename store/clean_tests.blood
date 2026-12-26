@@ -189,7 +189,7 @@ test "when the file cannot be written anew the mail is whole, something is still
             if r is .Err(e) { said = e.text() }
         }
         // The same trouble is only new once.
-        assert said.len() > 0 && s.not_cleared(said) && !s.not_cleared(said) && s.says_left().ends_with(said)
+        assert said.len() > 0 && s.not_cleared(said, NOW) && !s.not_cleared(said, NOW + 1) && s.says_left().ends_with(said) && s.tries_again() == NOW + 1
         assert kept_of(mut s, b, CAROL)? == was
         s.clear_file()?
         assert s.says_left() == "" && !on_disk("/mail.db", ALICE.body)? && kept_of(mut s, b, CAROL)? == was && s.check()? == []
@@ -222,7 +222,7 @@ test "a full disk while the file is written anew loses no mail, and it is done w
     } }
 }
 
-test "another account that is removed meanwhile makes it begin again, and one that never had mail does not" {
+test "another account that is removed meanwhile makes it begin again, also one that looks as if it never had mail" {
     provide { std.sys.MemFs } {
         let s: Store = Store.open("/mail.db")?
         defer s.close()
@@ -234,11 +234,137 @@ test "another account that is removed meanwhile makes it begin again, and one th
         s.remove_account(b)?
         clear_all(mut s)?
         for word in all_of(CAROL) { assert !on_disk("/mail.db", word)? }
-        let empty: i64 = s.add_server("nobody", "nobody@example.test", Login { url: "http://127.0.0.1/", user: "nobody" }, false)?
-        s.remove_account(empty)?
-        assert s.left_over() is .File
+        // Its mail was here and went again before all of it had come.
+        let c: i64 = moved_in(mut s, ALICE)?
+        s.receive(c, [.Gone { remote: "m1" }, .Gone { remote: "m2" }, .Gone { remote: "m3" }], NOW)?
+        script(mut s, "UPDATE servers SET synced = 0")?
+        assert s.count()? == 0 && on_disk("/mail.db", ALICE.body.lower())?
+        s.remove_account(c)?
         clear_all(mut s)?
+        for word in all_of(ALICE) { assert !on_disk("/mail.db", word)? }
         assert s.says_left() == "" && s.check()? == []
+    }
+}
+
+/// A disk that is full for what has this word in it, as long as there is a file `flag`. The engine then gives up the store.
+priv layer Stuffed(move flag: str, move word: str): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if has(bytes, std.bytes.of_str(word)) && std.sys.Fs.exists(flag)? { fail std.sys.io(std.sys.IoKind.Denied, "") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "after the disk was full in the middle the store that is open goes on, and it is done later" {
+    provide { std.sys.MemFs } {
+        // The index has the word in small letters. Only the message itself has it in capital ones.
+        for (word, stage) in [(CAROL.body.lower(), Left.Index), (CAROL.body.clone(), .File)] {
+            let path: str = "/${stage == .File}.db"
+            provide { std.sys.Fs = Stuffed("$path.full", word.clone()) } {
+                let s: Store = Store.open(path)?
+                defer s.close()
+                let (a, b): (i64, i64) = (moved_in(mut s, ALICE)?, moved_in(mut s, CAROL)?)
+                let was: Kept = kept_of(mut s, b, CAROL)?
+                s.remove_account(a)?
+                if stage == .File { while s.left_over() is .Index { s.index_again()? } }
+                empty_log(mut s)?
+                std.sys.Fs.write("$path.full", [])?
+                for _ in 0..2 {
+                    let r: Result<(), Error> = if stage == .File { try s.clear_file() } else { try s.index_again() }
+                    // Without opening it again nobody could read mail.
+                    assert r is .Err(_) && (stage == .File || (try s.count()) is .Err(_))
+                    s.mend(path)?
+                    assert s.left_over() == stage && s.says_left().len() > 0 && kept_of(mut s, b, CAROL)? == was && s.check()? == []
+                }
+                assert s.not_cleared("the disk is full", NOW) && s.says_left().ends_with("the disk is full")
+                // It is still known after the program was started again.
+                s.rest = Rest {}
+                recall(mut s)?
+                assert s.tries_again() == NOW && s.says_left().ends_with("the disk is full")
+                std.sys.Fs.remove("$path.full")?
+                clear_all(mut s)?
+                assert s.says_left() == "" && s.tries_again() == 0 && !on_disk(path, ALICE.body)? && !on_disk(path, ALICE.body.lower())? && kept_of(mut s, b, CAROL)? == was && s.check()? == []
+            }
+        }
+    }
+}
+
+test "a new index that lacks a message, or has one too many, is not used, and is made again" {
+    for bad in ["DELETE FROM words_b WHERE rowid = ID", "DELETE FROM marks_b WHERE rowid = ID", "INSERT INTO words_b(rowid, subject, sender, recipients, body) VALUES(7, 'x', '', '', '')"] { provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, b): (i64, i64) = (moved_in(mut s, ALICE)?, moved_in(mut s, CAROL)?)
+        s.remove_account(a)?
+        s.index_again()?
+        assert s.left_over() is .Index
+        script(mut s, bad.replace("ID", "${held_id(mut s, b, "m2")?}"))?
+        assert (try s.index_again()) is .Err(.Invalid(_)) && s.left_over() is .Index && s.words() == "words"
+        assert s.search_ids(core.parse_query(CAROL.body), [b])?.len() == 3
+        clear_all(mut s)?
+        assert s.words() == "words_b" && s.search_ids(core.parse_query(CAROL.body), [b])?.len() == 3 && s.check()? == []
+    } }
+}
+
+test "a message that cannot be read any more stops nothing, and is still found by what is in the list" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, b): (i64, i64) = (moved_in(mut s, ALICE)?, moved_in(mut s, CAROL)?)
+        let bad: i64 = held_id(mut s, b, "m2")?
+        script(mut s, "DELETE FROM raw WHERE id = $bad")?
+        s.remove_account(a)?
+        clear_all(mut s)?
+        assert s.left_over() is .Nothing && s.search_ids(core.parse_query(CAROL.body), [b])?.len() == 2
+        assert s.search_ids(core.parse_query("subject:${CAROL.subject.lower()} from:bo"), [b])?.contains(bad)
+    }
+}
+
+/// The formats that a version without all this knows.
+priv fn of_before() -> Vec<str> {
+    let list: Vec<str> = steps()
+    while list.len() > 18 { let _ = try list.pop() }
+    list
+}
+
+test "a store of format 18 goes on with its index, and the copy from before can be used by the version that made it" {
+    provide { std.sys.MemFs } {
+        let b: i64 = 0
+        let was: Option<Kept> = .None
+        {
+            let s: Store = opened(take_lock("/mail.db")?, try bsqlite.Database.open_rw_trusted("/mail.db"), of_before())?
+            defer s.close()
+            let _ = moved_in(mut s, ALICE)?
+            b = moved_in(mut s, CAROL)?
+            was = .Some(kept_of(mut s, b, CAROL)?)
+            assert version(mut s)? == 18
+        }
+        {
+            let s: Store = Store.open_to_try("/mail.db", { p => empty_file(p) }, { _ => true })?
+            defer s.close()
+            assert version(mut s)? == format().to_i64() && s.left_over() is .Nothing && was == .Some(kept_of(mut s, b, CAROL)?)
+            s.remove_account(s.accounts()?[0].id)?
+            clear_all(mut s)?
+            assert s.words() == "words_b" && was == .Some(kept_of(mut s, b, CAROL)?) && s.check()? == []
+        }
+        // It would look in an index that is not there any more, so it has to say no.
+        assert opens(of_before(), "/mail.db") is .Some(.Newer { .. })
+        std.sys.Fs.rename("/mail.db.before", "/mail.db.kept")?
+        assert ready_to_go_back("/mail.db.kept", NOW, [])? == 18 && opens(of_before(), "/mail.db.kept") is .None
+        // Going back brings the account back. That is said where one is removed.
+        assert on_disk("/mail.db.kept", ALICE.body)?
+    }
+}
+
+/// Why a version with these formats cannot use a store, or nothing.
+priv fn opens(list: Vec<str>, path: str) -> Option<Error> needs { std.sys.Fs } {
+    let r: Result<Store, Error> = try { opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), list)? }
+    match move r {
+        .Err(e) => .Some(e.clone()),
+        .Ok(s) => {
+            s.close()
+            .None
+        }
     }
 }
 
