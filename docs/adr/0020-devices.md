@@ -29,7 +29,7 @@ What is lost then is only what the server had. The mail is still where it was.
 
 ### Each device fetches its own mail
 
-From the mail server, as now. **The server between them never has mail**, no subject and no address of a person that was written to. A device that is lost or new fetches
+From the mail server, as now. **The server between them never has mail that it can read**, and none at all apart from a message that waits to leave, as below. A device that is lost or new fetches
 again. A phone keeps the last months, and asks the mail server for what is older.
 
 ### What the server has
@@ -38,7 +38,8 @@ again. A phone keeps the last months, and asks the mail server for what is older
 |---|---|
 | Accounts: name, address, servers, read-only or not | Encrypted on the device |
 | Signatures, names, settings | Encrypted on the device |
-| Passwords, app passwords, tokens and all else that one signs in with | **Not at all**, and neither in the log nor in an error. It can be added later for each account, if the owner decides so |
+| Passwords, app passwords, tokens and all else that one signs in with | **Not at all, until the owner turns it on for that one account.** Then encrypted on the device, as a piece of its own. Never in the log or in an error |
+| A message that leaves later, if the owner lets other devices send it | Encrypted on the device, and gone when it has left or was taken back |
 | Snoozed threads, reminders, what is marked as needing no answer | Encrypted on the device, by message id |
 
 ### The keys
@@ -99,11 +100,31 @@ without being shown. When the server for an account changes on one device, the o
 
 Signing in with Google is done on each device: what Google gives belongs to one program in one place, and can then be taken back for that one alone.
 
-### A message that leaves later belongs to one device
+### Snoozing is the same on all devices
 
-It is in the queue of the device where it was approved, and leaves from there. If two devices had it, both could send it, and [ADR 18](0018-later.md)
-says that nothing is sent twice. The other devices show that it waits, and where. Somebody who wants it to leave while the computer is off approves it on a device that is
-always on.
+The row of [ADR 18](0018-later.md) is a piece: the account, the `Message-ID` of the newest message in the thread, the moment and why it is or is not away. Each device puts the
+thread away when it has that message, and brings it back by its own clock, also without a connection. When two devices choose a time for the same thread, the later choice
+counts. When one brings it back, because somebody wrote or the owner did it, it comes back on all. Reminders and "Needs no answer" go the same way.
+
+### A message that leaves later can be sent by any device that is on, and only by one
+
+The owner chooses for each account whether other devices may send what waits. If not, it is as in ADR 18: it leaves from the device where it was approved.
+
+If they may, the finished message is a piece, encrypted as the others, byte for byte as it was approved. When its time comes, a device **asks the server for it, and the server
+gives it to the first one and to nobody else, ever**. The server cannot read what it gives away. So:
+
+- **Nothing is sent twice.** A device that stops after it got the message and before it has said how it went does not make it free again. It finishes when
+  it is back. After 12 hours the owner is told that nobody knows if it was sent, and it is never sent again by itself.
+- **A device that cannot send gives it back**, only when it has not begun: it has no password for that account, or the account is only read there.
+- **Taking it back** is the same question. Either the undo or the sending gets it first, and the other hears about it.
+- **Without a connection to our server it does not leave**, not even from the device where it was approved, because another one can have it. The window says so. After 12 hours it
+  is a draft again, as before.
+- It leaves by the mail server of the account, as always. Our server sends no mail.
+- An agent does not get more by this. The message was approved before it became a piece, and a device that takes it needs no agent.
+
+**To send while all computers and phones are off, something has to be on.** That can be a daemon on a server that the owner has let in as a device and given the
+password of that account: the next section. It can be the same computer as our server, but then who breaks into it has what that daemon has, so the owner is told
+that before. The server alone never can: it has neither the key nor the password.
 
 ### An agent is a device
 
@@ -120,8 +141,8 @@ Everything works as now. The server is a program that anybody can run, and no de
 | It gets | It never gets |
 |---|---|
 | The name of the account, a salt, the locked key and a hash of the proof | The password, the code, or the key |
-| Encrypted pieces with a random name, a number and a size that is rounded up | Which kind of piece it is, and the names, addresses and servers in it. No password for mail is in any |
-| For each device a hash of its token, an encrypted name and when it was last there | Mail, subjects, who writes to whom, searches, or what an agent did |
+| Encrypted pieces with a random name, a number and a size that is rounded up | Which kind of piece it is, and the names, addresses and servers in it. That some piece is a password or a message can be guessed from its size and when it comes and goes |
+| For each device a hash of its token, an encrypted name and when it was last there | Subjects, who writes to whom, searches, or what an agent did |
 | The internet address that a device comes from, as every server does | |
 
 ### Signing in to the server
@@ -145,11 +166,11 @@ and the code come from a pipe or a file that only the owner can read. They are n
    else. Somebody who did not write it reads it before the server is built.
 2. The server: accounts, tokens, pieces and numbers, with limits for how much and how often. It is tested against a client that lies.
 3. The daemon and the command line. Two daemons and one server on one computer show that an account and a signature made in one come to the other.
-4. The window, and then the phone, with the same errand.
+4. Snoozing and what leaves later. The kill test of ADR 18 is run with two devices: 300 messages, both killed at random, and none may come twice.
+5. The window, and then the phone, with the same errand.
 
 ## What is still to be decided
 
-- Whether the password of a mail account can come with it, chosen for each account. Until that is decided it does not, and a new device asks for each.
 - Where the server runs, who has the backup of it, and what it costs. That is chosen when there is something to run. It needs little: some megabytes for each
   account, and a backup is as unreadable as the server.
 - The cryptography. Blood's own has not been reviewed from outside, and [ADR 23](0023-key-store.md) uses it only for this computer. Before
