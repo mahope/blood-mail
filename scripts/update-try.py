@@ -158,7 +158,7 @@ def main():
             check(daemon.wait(20) == 0, "the daemon stops when it is told to")
             check("0.1.3" in run("version"), "and the next start is the new version")
             has("first", "second", "third")
-            files = lambda: sorted(n for n in os.listdir(home) if n.startswith("mail.db.") and n.split(".")[2] in ("before", "kept"))
+            files = lambda: sorted(n for n in os.listdir(home) if n.startswith("mail.db.") and n.split(".")[2] in ("before", "kept") and not n.endswith(".lock"))
             check(files() == ["mail.db.kept", "mail.db.kept.from"] and os.stat(store + ".kept").st_mode & 0o777 == 0o600, "the copy is kept, and only the owner can read it", str(files()))
             said = run("update", "back", "copy")
             check("This is lost" in said and "0.1.3" in run("version"), "what is lost is said first, and nothing is done", said)
