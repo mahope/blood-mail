@@ -1,7 +1,9 @@
 #ifndef _WIN32
 #define _GNU_SOURCE
 #include "own.h"
+#include <dirent.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -9,6 +11,7 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/sysmacros.h>
 
 /* The limit stops a core file. It does not count when the system gives the dump to a program, as systemd does, and then
    the mark on the process does. The mark also keeps other programs of the same user from reading its memory. */
@@ -61,6 +64,65 @@ void mail_own_ignore_breaks(void) {
 
 /* On Linux only a service on D-Bus knows, and not every computer has it. */
 int32_t mail_own_costs(void) { return -1; }
+
+static mail_own_store asked;
+void mail_own_use_store(mail_own_store store) { asked = store; }
+int64_t mail_own_wrap(const uint8_t *plain, size_t length, uint8_t *out, size_t room) { return asked ? asked(0, plain, length, out, room) : 0; }
+int64_t mail_own_unwrap(const uint8_t *closed, size_t length, uint8_t *out, size_t room) { return asked ? asked(1, closed, length, out, room) : 0; }
+int32_t mail_own_keeps(const uint8_t *some, size_t length) {
+    uint8_t closed[512], again[512];
+    if (asked == NULL) { return -1; }
+    int64_t n = length > 0 && length <= 256 ? asked(2, some, length, closed, sizeof(closed)) : -1;
+    return n > 0 && asked(3, closed, (size_t)n, again, sizeof(again)) == (int64_t)length && memcmp(some, again, length) == 0;
+}
+
+#if defined(__linux__) && !defined(__ANDROID__)
+/* A disk can lie on others: a volume on an encrypted one is encrypted. All that it lies on have to be. */
+/* The same family has kinds that only check what is read, and those hide nothing. */
+static const char *const HIDES[] = {"CRYPT-LUKS", "CRYPT-PLAIN-", "CRYPT-TCRYPT-", "CRYPT-BITLK-", "CRYPT-FVAULT2-", "CRYPT-LOOPAES-"};
+
+static int32_t is_encrypted(const char *disk, int deep) {
+    char path[600], text[17] = {0};
+    if (deep > 8) { return -1; }
+    snprintf(path, sizeof(path), "%s/dm/uuid", disk);
+    FILE *f = fopen(path, "r");
+    if (f != NULL) {
+        size_t n = fread(text, 1, 16, f);
+        fclose(f);
+        for (size_t i = 0; n > 0 && i < sizeof(HIDES) / sizeof(HIDES[0]); i++) {
+            if (strncmp(text, HIDES[i], strlen(HIDES[i])) == 0) { return 1; }
+        }
+    }
+    snprintf(path, sizeof(path), "%s/slaves", disk);
+    DIR *d = opendir(path);
+    /* A part of a disk has no such folder, and lies on nothing. */
+    if (d == NULL) { return 0; }
+    int32_t out = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') { continue; }
+        snprintf(path, sizeof(path), "/sys/class/block/%.250s", e->d_name);
+        out = is_encrypted(path, deep + 1);
+        if (out != 1) { break; }
+    }
+    closedir(d);
+    return out;
+}
+
+int32_t mail_own_disk(const uint8_t *path, size_t length) {
+    char name[4096];
+    struct stat st;
+    if (length == 0 || length >= sizeof(name) || memchr(path, 0, length) != NULL) { return -1; }
+    memcpy(name, path, length);
+    name[length] = 0;
+    if (stat(name, &st) != 0) { return -1; }
+    snprintf(name, sizeof(name), "/sys/dev/block/%u:%u", major(st.st_dev), minor(st.st_dev));
+    /* What is not on one disk, as a folder of a container or over the network, is not known here. */
+    return access(name, F_OK) == 0 ? is_encrypted(name, 0) : -1;
+}
+#else
+int32_t mail_own_disk(const uint8_t *path, size_t length) { (void)path; (void)length; return -1; }
+#endif
 
 int64_t mail_own_hold(const uint8_t *path, size_t length) { (void)path; (void)length; return 0; }
 void mail_own_let_go(int64_t handle) { (void)handle; }

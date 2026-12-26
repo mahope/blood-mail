@@ -56,8 +56,8 @@ tests both in a few seconds, without building anything.
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
 | `oauth` | Signing in at a provider with a browser: the port, the state, the tokens and the one keeper of them for each account. What is known about each provider is in `provider.blood` | `net`, randomness |
 | `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP, `labels` for a server whose folders are labels, `token` for signing in without a password, and `post` for SMTP | the store, `net`, `jmap`, `imap`, `smtp`, `oauth` |
-| `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, and asks what a connection costs. In C, one file for Windows and one for the rest | the system, files |
-| `vault` | Passwords, encrypted in files of their own | `own`, files, randomness |
+| `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, asks what a connection costs, and lets the key store of the system close and open a few bytes. In C, one file for Windows and one for the rest | the system, files |
+| `vault` | Passwords, encrypted in files of their own. `key.blood` is the key for them, and moves it so that a good copy is always left: see ADR 23 | `own`, files, randomness |
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
 | `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
 | `keep` | The owner's files, for the command line and the window: saves without writing over anything, marks what came from the internet on Windows, opens only what may be opened, and reads what goes in a draft | `core`, files, other programs |

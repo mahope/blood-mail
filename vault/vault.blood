@@ -2,7 +2,7 @@ namespace vault
 
 // One file for each account, encrypted with ChaCha20-Poly1305 (RFC 8439) under a key that lies in
 // another folder. Someone who gets hold of the mail folder alone, as in a backup, cannot read the
-// passwords. Someone who can read both, as this user can, is not stopped by this.
+// passwords. How the key itself is kept is in `key.blood`.
 //
 // Blood's cryptography has been reviewed by us, and by nobody independent. Where the files can be
 // kept to this user, a password for a server on another computer is taken: see `refuses`.
@@ -16,6 +16,10 @@ pub enum Error {
     Missing { name: str }
     /// The file or the key was changed or is damaged, or belongs to something else.
     Damaged { name: str }
+    /// The system can not open the key again, though its key store works: another computer or user, or its own key is gone.
+    Lost { name: str }
+    /// The key store of the system does not work now. That says nothing about the key.
+    Shut
     /// Other users can read it.
     Open { path: str }
     /// It belongs to another user, who can let anyone read it.
@@ -31,7 +35,11 @@ pub fn Error.text(e: Error) -> str {
         .Missing { name } => if name.ends_with(SIGNED_IN) { "the account ${plain(name)} is not signed in" } else if name.ends_with(CLIENT) { "there is no client id for ${plain(name)}" } else { "there is no password for the account ${name.replace("\n", " ")}" },
         .Damaged { name } if name.ends_with(SIGNED_IN) => "what the account ${plain(name)} is signed in with cannot be read. Sign in again",
         .Damaged { name } if name.ends_with(CLIENT) => "the secret of the client id for ${plain(name)} cannot be read. Set it again",
-        .Damaged { name } => "the password for the account ${name.replace("\n", " ")} cannot be read. ${if name.ends_with(SENDING) { "Give the account its address for sending again" } else { "Remove the account and add it again" }}",
+        .Damaged { name } => "the password for the account ${name.replace("\n", " ")} cannot be read. Write it again. Its mail stays here",
+        .Lost { name } if name.ends_with(SIGNED_IN) => "this user on this computer cannot open the key for the passwords. Sign in again with the account ${plain(name)}. Its mail stays here",
+        .Lost { name } if name.ends_with(CLIENT) => "this user on this computer cannot open the key for the passwords. Set the secret of the client id for ${plain(name)} again",
+        .Lost { name } => "this user on this computer cannot open the key for the passwords. Write the password for the account ${name.replace("\n", " ")} again. Its mail stays here",
+        .Shut => "the key store of this system does not work now, so no password can be opened. Nothing is changed, and it is tried again",
         .Open { path } => "other users can read $path, so it is not used",
         .Theirs { path } => "$path belongs to another user, so it is not used",
         .Invalid { why } => why.clone(),
@@ -40,7 +48,7 @@ pub fn Error.text(e: Error) -> str {
 }
 
 /// Where the passwords are, and the file with the key.
-pub struct Vault { priv folder: str, priv key: str }
+pub struct Vault { folder: str, key: str }
 
 /// What a password belongs to. It opens with exactly the same, so a file cannot be moved to another
 /// account, and an account cannot be pointed at another server, without the password being refused.
@@ -146,7 +154,8 @@ pub fn Vault.read(v: Vault, o: Owner) -> str needs { own.Guard, std.sys.Fs, std.
     if !(std.sys.Fs.exists(path) ?? false) { fail .Missing { name: o.name.clone() } }
     let key: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero(mut key)
-    v.key(false, o.name, mut key)?
+    // When the key in use does not open, one that was set aside still can.
+    let found: Result<(), Error> = try v.key(false, o.name, mut key)
     let b: std.bytes.Bytes = read_private(path)?
     let damaged: Error = .Damaged { name: o.name.clone() }
     if b.len() <= 1 + NONCE || b.view_of()[0] != VERSION { fail damaged }
@@ -154,8 +163,20 @@ pub fn Vault.read(v: Vault, o: Owner) -> str needs { own.Guard, std.sys.Fs, std.
     let _ = std.slice.copy_bytes(mut nonce, b.view_of()[1..1 + NONCE])
     let clear: std.bytes.Bytes = std.bytes.Bytes.with_capacity(most_of(o) + STEP)
     defer clear.zeroize()
-    let opened: Option<()> = try std.crypto.chacha20_poly1305_open(key, nonce, bound(o), b.view_of()[1 + NONCE..], mut clear)
-    if opened is .None { fail damaged }
+    let opened: Option<()> = if found is .Ok(_) { try std.crypto.chacha20_poly1305_open(key, nonce, bound(o), b.view_of()[1 + NONCE..], mut clear) } else { .None }
+    if opened is .None {
+        let more: Result<Vec<str>, Error> = try v.others()
+        if more is .Err(e) && !(found is .Err(_)) { fail e.clone() }
+        // Two copies of a store that were mixed can have two keys where the copies of one belong.
+        let list: Vec<str> = v.closed()[..].to_vec()
+        if more is .Ok(l) { for other in l { list.push(other.clone()) } }
+        for other in list { if opened is .None && Vault.key_in(other, mut key) { opened = try std.crypto.chacha20_poly1305_open(key, nonce, bound(o), b.view_of()[1 + NONCE..], mut clear) } }
+    }
+    if opened is .None {
+        // A key that was being replaced can be set aside already, and then the reason lies there.
+        if found is .Err(e) && !(e is .Damaged(_)) { fail e.clone() }
+        fail v.unsure(o.name) ?? damaged
+    }
     let p: [u8] = clear
     let end: u64 = p.find_byte(0, p.len(), 0)
     let text: Option<str> = try std.bytes.to_str(p[0..end])
@@ -172,38 +193,17 @@ pub fn Vault.forget(v: Vault, name: str) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-priv fn drop_file(path: str) needs { std.sys.Fs } fails { Error } {
-    if !(std.sys.Fs.exists(path) ?? false) { return }
-    let gone: Option<()> = try std.sys.Fs.remove(path)
+fn drop_file(path: str) needs { std.sys.Fs } fails { Error } {
+    if !there(path)? { return }
+    let gone: Option<()> = try {
+        std.sys.Fs.remove(path)?
+        // Without this it can be back after a power cut.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up(path)))?
+    }
     if gone is .None { fail .Files { path: path.clone() } }
 }
 
-/// Puts the key in `into`. With `make` it is made when it is not there.
-priv fn Vault.key(v: Vault, make: bool, name: str, mut into: [u8; 32]) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { Error } {
-    if !(std.sys.Fs.exists(v.key) ?? false) {
-        if !make { fail .Damaged { name: name.clone() } }
-        private_folder(up(v.key))?
-        // Two programs can do this at the same time. The second one waits here, and then finds the key of the first.
-        // The system lets go of the lock when a program ends, however it ends.
-        let path: str = "${v.key}.lock"
-        let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)
-        let .Some(lock) = move made else { fail .Files { path } }
-        defer std.sys.Fs.close_quiet(move lock)
-        let held: Option<()> = try std.sys.Fs.lock(lock, .Exclusive)
-        if held is .None { fail .Files { path } }
-        if !(std.sys.Fs.exists(v.key) ?? false) {
-            let fresh: Vec<u8> = random(32)?
-            defer fresh.zeroize()
-            write_private(v.key, fresh)?
-        }
-    }
-    let b: std.bytes.Bytes = read_private(v.key)?
-    defer b.zeroize()
-    if b.len() != 32 { fail .Damaged { name: name.clone() } }
-    let _ = std.slice.copy_bytes(mut into, b)
-}
-
-priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
     let r: Option<Vec<u8>> = try std.sys.Random.bytes(n)
     if move r is .Some(b) { if b.len() == n { return move b } }
     fail .Invalid { why: "the system gives no random numbers" }
@@ -220,7 +220,7 @@ priv fn only_ours(k: own.Kept, path: str) fails { Error } {
 }
 
 /// The folder that something is in.
-priv fn up(path: str) -> str {
+fn up(path: str) -> str {
     let b: [u8] = path
     let end: u64 = b.len()
     while end > 0 && b[end - 1] != '/' && !(std.os.target() is .Windows && b[end - 1] == '\\') { end -= 1 }

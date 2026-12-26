@@ -486,6 +486,15 @@ command line. It is kept in a file only you can read, encrypted with a key in an
 (`~/.config/mail/key`). That protects a copy of the mail folder, not against programs that run as you. A file that
 others can read, or that belongs to somebody else, is not used.
 
+On Windows the system closes that key. In a new installation it is so from the start, and where there was a key before, after `mail key close`. Then a copy of the files of Blood Mail is not enough to read the passwords. A copy of everything that is yours on
+the computer has the keys of Windows in it too, and they open with your password for Windows, so take a long one. `mail key` says how it is
+now, and whether the disk is encrypted. A program that runs as you can still use the key ([ADR 23](docs/adr/0023-key-store.md)). Before you
+take a copy of your mail, or move it to another computer, read [how](docs/backup.md).
+
+When a password has changed, `mail account password 1` takes the new one, or "Write the password of an account again" in the window. It is tried at the
+server first. Mail, drafts and what waits to be sent stay. If the account sends through another server or with another name, the second
+line is for that password, and when it is empty that one stays as it is and is not tried.
+
 **A server on another computer.** Only over TLS 1.3, and for now only on Linux and Windows. On a Mac the program refuses to
 save the password, because the check that others cannot read the files has not been tried there. Without encryption it
 only talks to `127.0.0.1` and `::1`. No setting changes any of this. A certificate that is not right is always refused, and
