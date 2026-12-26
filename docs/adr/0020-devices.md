@@ -103,14 +103,15 @@ there are two branches, or a change was signed by a device that came while this 
 **the owner is asked before the key is taken**, and says yes to just what was shown, also when a known device is only gone: a thief can take out the others too.
 
 **Pieces can go for good with a new key.** What was removed leaves a mark, and marks would fill the account in the end. So a change can name up to 500 of them, and the server deletes those in the same step. The names are in what the
-device signs, where the server cannot see or change them. Only the mark of something that was removed may go, and its name is never used again.
+device signs, where the server cannot see or change them. Only the mark of something that was removed may go, and its name is never used again. The device that makes the change refuses to name anything that is not removed there.
 
 **A device that follows deletes only what is removed there already.** A thief with a device who also knows the password, or runs the server, could otherwise name pieces that are in use, and all devices would throw them away without a word: the
 devices are the same, so nothing else asks. So when the change takes away a piece that is in use here, or one that this device never had, the owner is shown that **before the key is taken**, and says yes to just those. `share` gives neither the
 key nor the names without it. A device that was away can be asked about something that another one rightly removed. After a no it stays with the old key and keeps its pieces, as after any no.
 
 **A piece that the server leaves out is found**, when the device knew it: it did not come, and no change named it. The names from all changes since the last time that all pieces came are kept together with the key for this, so several changes in a
-row give no false alarm. A piece that comes although it went is refused. Three things are not found:
+row give no false alarm. A piece that comes although it went is not used, and what else came is. The server cannot
+make one, so a device did, by a mistake or because it is stolen, and the next change can name it again. Three things are not found:
 
 - A piece that this device never heard of, whether the device is new or not. The server can keep quiet about what another device wrote.
 - After signing in again the changes in between cannot be read, and so nobody knows what they named. A piece that was here and does not come is then a question to the owner, and not a sign that the server lies. Nothing is deleted here before the answer.
@@ -284,6 +285,14 @@ all else. A server that is newer or older says so, and nothing is changed until 
 Each step is an action in the catalog, so it has a check, a line in the log and an answer in JSON, and works on a computer without a screen. An agent can do each of them when
 the owner has given it that. As with adding an account, no agent has it from the start, and none can give it to itself. The password
 and the code come from a pipe or a file that only the owner can read. They are never an argument, in an answer to an agent, or in the log.
+
+**What the daemon has to see to**, because `share` cannot:
+
+- It keeps the new key, the code, the pieces with the names of those that went, and the list of devices **in one step**. If it stops in between, all of it is as before or all of it is new. A device that has the new key and forgot which pieces went
+  would believe that the server left them out.
+- **It waits for the owner itself.** When a change needs a yes, it keeps the change and the question, also through a new start, and goes on with the old key. It never says yes because nobody answers.
+- That is so without a screen too. A daemon on a server says in its state, on the command line and as JSON, that something waits and what it is, and the owner answers there. An agent can see that something waits, and cannot say yes. Until then that device gets nothing new.
+- When the yes comes, it is looked at again with what the device has at that moment, in the same step as the key is kept.
 
 ## The order
 
