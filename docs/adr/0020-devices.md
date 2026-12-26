@@ -88,7 +88,7 @@ It takes the password, on a device that is signed in. That device
 2. makes a new account key **and a new code**, because the one that is gone can know both,
 3. finds who stays **from the list that it keeps itself**, never from one that it just fetched. A thief can have put keys of its own in that one, or made it impossible to read,
 4. packs the new key for each device that stays: X25519 with a pair made for this one time, HKDF-SHA256 over both public halves, the account and the number of the key, and AES-256-GCM,
-5. encrypts the new code and the list of those that stay with the new key, so the others can show the code,
+5. encrypts the new code, the list of those that stay and the names of the pieces that go for good with the new key, so the others can show the code,
 6. signs all of it, with the sum of the change before, with its own Ed25519 key,
 7. encrypts the pieces again, and asks the owner to keep the new code. The old one opens nothing that is made from then on.
 
@@ -102,12 +102,17 @@ It always says which device did it and that there is a new code to keep, also wh
 there are two branches, or a change was signed by a device that came while this one was away and that it does not know, it says which, and the owner signs in again with the password and the newest code, which a device that did follow can show. The list that it had before is kept, and the new one is compared with that. If the list is not as this device knew it,
 **the owner is asked before the key is taken**, and says yes to just what was shown, also when a known device is only gone: a thief can take out the others too.
 
+**Pieces can go for good with a new key.** What was removed leaves a mark, and marks would fill the account in the end. So a change can name up to 500 of them, and the server deletes those in the same step. The names are in what the
+device signs, where the server cannot see or change them. A device that follows compares what it knew with what came: a piece that is neither there nor named was left out by the server, and the owner is told (`left_out`). Only the mark
+of something that was removed may go, and its name is never used again. A new device knew nothing before, and believes the server about what there is.
+
 A new password alone does not change the account key. When somebody can know the old one, the owner is offered a new key and a new code, which is the same change with nobody taken out.
 A token can also run out: after 90 days without being used. A device gets another one by signing in again, and then the old one ends.
 
 **What none of this prevents:**
 
 - Until it is taken out, a stolen device is one of them. It reads and changes what the others do, and what it read it has. If the thief also runs the server, it can keep the news of the removal from the others.
+- A thief with a device that also knows the password can delete the whole account on the server, at once and for good. The devices keep what they have, and the way back is a new account.
 - A thief with a device that also knows the password can take out the owner's devices. The others ask before they follow, but the server has the new key then. The way back is a new account.
 - **A server that lies can show two devices a version each of the same number.** Both must have been made by a device, because the server cannot make one. Neither device sees it alone. For a piece it is
   found only when the server shows one of them what the other got. For a change of the key it is also found at the next one, which names the one before. A server that keeps them apart for good is not found.
@@ -189,7 +194,9 @@ Everything works as now. The server is a program that anybody can run, and no de
 | The name of the account and its 16 bytes, a salt, how much work, the locked key and a hash of the proof | The password, the code, or the key |
 | Encrypted pieces with a random name, a number and a size that is rounded up, and the list of devices in the same way, but known as that | Which kind of piece it is, and the names, addresses and servers in it. That some piece is a password or a message can be guessed from its size and when it comes and goes |
 | For each device a hash of its token, a mark and the day when it was last there | Subjects, who writes to whom, searches, or what an agent did |
-| The internet address that a device comes from, as every server does | |
+| Which device writes a piece or the list, and when. Which device makes a new key and when, who stays then, how many go, and which pieces go for good | Why, and what the devices are called |
+| The invitation, when an account is made. It is the same for all who have it | |
+| The internet address that a device comes from, as every server does. When something was wrong, it keeps a sum of the address and of the name for a day or until there are others, made with a secret in the same file. Whoever has the file can try addresses and names against it | |
 
 ### Signing in to the server
 
@@ -197,28 +204,60 @@ A new device says the name, and gets the 16 bytes of the account, the salt and h
 An unknown name gets them too, made from the name and a secret of the server, so that they are the same each time.
 Accounts keep the work that they were made with until their owner makes a new proof. So when the server begins to ask for more, some of the unknown names still get the older work, about as many as among the
 accounts, and always the same names. The salt and the 16 bytes look alike for all. Otherwise an unknown name would be known by its new work. A wrong password, a wrong code and an unknown name get the
-same answer after the same work. After five that fail, a name and an internet address have to wait, longer each time up to an hour. Devices that are signed in are not touched by that,
-so somebody who guesses can only make a new device wait.
+same answer after the same work. Whoever is wrong has to wait, twice as long each time, from 30 seconds:
+
+| What waits | Free | At most |
+|---|---|---|
+| An address, whatever it asks about | 10 | 1 hour |
+| The first 48 bits of an IPv6 address | 40 | 1 hour |
+| A name together with an address | 5 | 1 hour |
+| A name, wherever the others are | 5 | **1 minute** |
+| A device that is signed in and shows a wrong proof | 5 | 1 hour |
+
+**A name alone never waits long**, because anybody can make it wait, and the owner would be kept out by one wrong guess an hour. So somebody with many addresses can try one password a minute. That is no way in: the proof is made from the
+account code too, and nobody guesses 160 random bits. The code carries the security here, and the waits are for whoever has the code and not the password. Somebody who guesses all the time can still make a new device wait a minute, and has
+a chance to come first each time. Devices that are signed in notice nothing.
+
+**Making an account says that a name is taken.** So whoever has the invitation can find out which names there are, and nobody else can. A wrong proof for a name that is there counts as a wrong password, with the same waits.
 
 ### The server is one small program
 
 `hub FOLDER PORT` is all of it. Where this text could be read in two ways, the simplest was chosen:
 
-- **It speaks HTTP on 127.0.0.1 only.** A web server on the same computer has the certificate, and says who asks in `X-Real-IP`, which it has to write itself each time. We have read through Blood's
-  TLS as a client, and not as a server. Without that header all count as one address, and wait for each other.
-- **Making an account needs an invitation**, a line of at least 20 characters in a file in the folder. Without the file nobody can make one. Otherwise a server that anybody can reach would have to keep things for everybody.
+- **It speaks HTTP on 127.0.0.1 only.** A web server on the same computer has the certificate. We have read through Blood's TLS as a client, and not as a server. What the web server has to do is in a list below.
+- **Making an account needs an invitation**, a line of at least 20 characters in a file in the folder. Without the file nobody can make one. It is read each time, so another one counts at once. There are at most 20 new accounts a day, if it came further than it was meant to. Otherwise a server that anybody can reach would have to keep things for everybody.
 - **The name to sign in with** has the letters a to z, digits and `. - _ + @`, and large letters are small ones. So there is one way to write each.
 - **A device is known by a mark**, 16 bytes of a hash of the account and its two public keys. The others work it out from the list, so they know whose token to have refused, and the server needs no
   name, also not an encrypted one. A device that signs in again takes the place of itself.
 - **A change of the key names those who stay**, by their marks. All other tokens end in the same step, also one of a device that signed in and is in no list.
-- **A piece that was removed is still a piece.** The mark that it leaves is inside, where the server cannot see it. It counts among the 2000.
+- **A piece that was removed is still a piece** until a new key names it as gone. The mark that it leaves is inside, where the server cannot see it. It counts among the 2000.
 - **What is asked for twice is done once.** A device that did not get the answer asks for exactly the same again, and is told that it is done.
-- **The wait after wrong passwords** is kept for names that are no account too, so it tells nothing. A right one clears the name and not the address: who has an account could otherwise go on guessing at others. A device that is
-  signed in and shows a wrong proof waits by itself, and no other does. An IPv6 address counts as its first half.
-- **Everything has a most**, and is measured before it is read: 1000 accounts, 64 devices, 2000 pieces and 8 MiB in each, 1000 changes of the key, 12 MiB in one request, 64 connections, 60 requests a minute from an address and 600 from an account.
+- **The wait after wrong passwords** is kept for names that are no account too, so it tells nothing. A right one clears the name and not the address: who has an account could otherwise go on guessing at others. An IPv6 address counts as its first half, and
+  together with its neighbours.
+- **Everything has a most**, and is measured before it is read: 1000 accounts, 64 devices, 2000 pieces and 8 MiB in each, 1000 changes of the key, and 12 MiB in one request.
+- **How often somebody asks is counted for each device**: 300 times a minute, and 3000 for all devices of an account. To refuse a token, to change the key and to delete the account have a most of their own, 20 a minute for the device that asks.
+  So a device that was stolen cannot use up what the owner needs to take it out. It can change pieces all the time, and then a new key comes too late each time. That is why its token is refused first. Without a token it is 60 for an address and
+  240 for the first 48 bits of an IPv6 one.
+- **Few cannot take all the places.** There are 64 connections at a time. Without a token it is 32 for all, 8 for an address and 16 for its neighbours, with 5 seconds for what is sent. With one it is 4 for a device and 16 for an account, one new key at a
+  time for a device and two for an account.
+- **The file has at most 8 GiB of content.** An account can come to about 30 MB: 8 MiB of pieces, and 1000 changes of at most 22 KB. So 1000 accounts that are all full do not fit. Then nothing is added, and there are no new accounts. A new key is still
+  taken, so a device can always be taken out, and so the file can become a little larger than that. After 1000 changes of the key there is no new one. A token can still be refused, and the way on is a new account.
 - **All of it is in one SQLite file**, and one request is done at a time. What was answered is on the disk, and what was cut short is not there. When an account is deleted its rows go at once, but the bytes can stay in the file until
   something else is written there. They are as unreadable as before.
-- **It writes down nothing about anybody.** Whoever runs it is told that the database failed, and no more. The web server before it has its own log, and whoever sets it up has to think of that.
+- **When the database can neither finish something nor undo it, the server stops**, and says so. To go on could lose what it answers next.
+- **Another version** of what is said, such as `/2/`, gets the answer `version` with the one that this server speaks, before anything is read or changed.
+- **It writes down nothing about anybody.** Whoever runs it is told that the database failed, or that the web server does not say who asks, and no more. The web server before it has its own log, and whoever sets it up has to think of that.
+
+**What the web server before it has to do:**
+
+- Have the certificate, and take only HTTPS.
+- Write `X-Real-IP` itself for each request, over whatever came from outside. Without it all count as one address and wait for each other. The server says so once, at the first request without it.
+- Take in the whole request before it passes it on, with its own time for that, and send it on with `Content-Length` and not in chunks. This server lets go of whoever is slow, and would let go of the web server.
+- Refuse more than 12 MiB, and have a most of its own for connections from one address. What fills the web server never comes to this one.
+- Keep `Authorization` and what is in the requests out of its log.
+
+**Other programs on the same computer** can ask this server directly and write any address in `X-Real-IP`. So they can get around what is counted for an address, or make somebody else's wait. They get no further than that: a token, or a password
+and a code, is needed as from outside. The computer should run nothing for people who are not trusted with that.
 
 Not there yet: a new password or a new name for the server without a new key, a new password without the old one after three days, and what is under "Snoozing" and "A message that leaves later".
 

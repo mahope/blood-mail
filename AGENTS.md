@@ -115,7 +115,7 @@ tests both in a few seconds, without building anything.
   been `sending` is said again.
 - `core`, `compose`, `imap` and `smtp` stay pure: no files, no network, no clock. The time, ids and names are passed in.
 - `hub` says and logs nothing about anybody: no name, address, token, key or content, also not in an error. Whoever runs it is told that the database
-  failed, and no more. Everything that comes in has a size, a number of values and a time before it is read, and a change of several rows is one transaction.
+  failed or that `X-Real-IP` is missing, and no more. Everything that comes in has a size, a number of values and a time before it is read, and a change of several rows is one transaction.
 - No network code outside `net`, apart from the daemon's own socket and the test programs in `live`. No setting turns off a check of TLS.
 - We have reviewed Blood's TLS client and cryptography ourselves, and nobody independent has. Say it like that. `vault` takes a
   password for a server on another computer only on Linux and Windows, and only over TLS. Do not lift that for a system where the check
