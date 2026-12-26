@@ -44,6 +44,8 @@ An answer about a name can be false, also when the way to it is encrypted. So:
 
 ## What does not work yet
 
-- **Microsoft** lets programs in only when the owner signs in with a browser. The form says so before a password is written.
-- **Google, Apple, Fastmail, Yahoo and AOL** take only a password that is made for apps. The form says where to make one.
+- **Microsoft** lets programs in only when the owner signs in with a browser. The form says so before a password is written, and
+  has no field for one, so that nobody goes on trying the right password. The same goes for who writes the server of Microsoft by hand.
+- **Google, Apple, Fastmail, Yahoo and AOL** take only a password that is made for apps. The form says so and has a button to
+  the page where one is made.
 - A domain with letters such as "ø" is not looked up. The server can be written.
