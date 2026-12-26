@@ -123,7 +123,7 @@ priv fn index_below(mut s: Store, from: Rest, most: u64) -> Rest needs { std.sys
         if bytes > SLICE_BYTES { break }
         let r: bsqlite.RowSet = rows(mut s, "SELECT account, files, subject, sender, address, size FROM messages WHERE id = ?", [num(id)])?
         bytes += int(r, 0, 5).to_u64()
-        index_in(mut s, new, id, int(r, 0, 0), int(r, 0, 1) > 0, read_again(mut s, id, r))?
+        index_in(mut s, new, id, int(r, 0, 0), int(r, 0, 1) > 0, read_again(mut s, id, r)?)?
         out.below = id
     }
     if out.below == from.below {
@@ -140,11 +140,25 @@ priv fn index_below(mut s: Store, from: Rest, most: u64) -> Rest needs { std.sys
     out
 }
 
+/// The message itself, or nothing when it is gone or damaged, which it will be the next time too. Anything else can pass.
+priv fn still_there(mut s: Store, id: i64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let got: Result<bsqlite.RowSet, bsqlite.Error> = try s.db.query_params("SELECT data FROM raw WHERE id = ?", [num(id)])
+    match move got {
+        .Err(e) => {
+            if found_wrong(e) is .Damaged { return .None }
+            fail from_engine(e)
+        }
+        .Ok(r) => {
+            if r.cell(0, 0) is .Some(v) && v.as_blob() is .Some(b) { return .Some(b.to_vec()) }
+            .None
+        }
+    }
+}
+
 /// What is searched in a message. One that cannot be read any more is no reason to stop, and is found by what is in the list.
-priv fn read_again(mut s: Store, id: i64, r: bsqlite.RowSet) -> Searched needs { std.sys.Fs } {
+priv fn read_again(mut s: Store, id: i64, r: bsqlite.RowSet) -> Searched needs { std.sys.Fs } fails { Error } {
     let listed: Searched = Searched { subject: core.compose(text(r, 0, 2)), sender: core.compose("${text(r, 0, 3)} ${text(r, 0, 4)} "), recipients: "", body: "" }
-    let kept: Result<Vec<u8>, Error> = try s.raw(id)
-    let .Ok(raw) = kept else { return listed }
+    let .Some(raw) = still_there(mut s, id)? else { return listed }
     let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
     if parsed is .Ok(m) { searched(m, m.digest(raw).search) } else { listed }
 }
@@ -174,24 +188,32 @@ priv fn number(mut s: Store, name: str) -> i64 needs { std.sys.Fs } fails { Erro
     match move r { .Ok(got) => int(got, 0, 0), .Err(e) => fail from_engine(e) }
 }
 
-/// Opens the file again when the engine has given it up, as it does after a commit that could not be written. Nothing can be read then
-/// either, but what was saved before is whole.
-pub fn Store.mend(mut s: Store, path: str) needs { std.sys.Fs } fails { Error } {
-    if !s.db.is_poisoned() { return }
-    // The engine must never have the same file open twice, so an empty one takes its place in between.
+/// Whether the engine has given up the file, as it does after a commit that could not be written, or the file was put down and is not open
+/// again yet. Nothing can be read then, but what was saved before is whole.
+pub fn Store.is_lost(s: Store) -> bool { s.away || s.db.is_poisoned() }
+
+/// Closes the file and keeps the lock, so that [[Store.take_up]] can open it again. The engine must never have the same file open twice, so an
+/// empty one takes its place.
+pub fn Store.put_down(mut s: Store) needs { std.sys.Fs } fails { Error } {
     let made: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_memory_rw()
     match move made {
         .Err(e) => fail from_engine(e),
         .Ok(empty) => bsqlite.Database.close(std.mem.replace(mut s.db, move empty)),
     }
+    s.away = true
+    // Closing it can have moved the log into the file, so a copy that is being made is worth nothing.
+    s.held = .None
+}
+
+/// Opens the file that was put down. When that does not work, the store is still lost, and this can be tried again after [[Store.put_down]].
+pub fn Store.take_up(mut s: Store, path: str) needs { std.sys.Fs } fails { Error } {
     let again: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_rw_trusted(path)
     match move again {
         .Err(e) => fail from_engine(e),
         .Ok(db) => bsqlite.Database.close(std.mem.replace(mut s.db, move db)),
     }
-    // Closing it can have moved the log into the file, so a copy that is being made is worth nothing.
-    s.held = .None
     let why: Rest = s.rest.clone()
     set_up(mut s, [])?
     if s.rest.left != .Nothing && why.why.len() > 0 { s.rest.why = why.why.clone(); s.rest.again = why.again }
+    s.away = false
 }

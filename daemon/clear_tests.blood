@@ -98,20 +98,37 @@ priv layer Cramped: own.Guard needs { own.Guard } {
     fn disk(path: [u8]) -> i32 { own.Guard.disk(path) }
 }
 
+/// A clock that is so many seconds ahead.
+priv layer Ahead(by: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + by * 1_000_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
 test "without room on the disk the file is left as it is, that is said, and noted in the log once" {
-    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+    // A command waits as long as the daemon does, but not when another account was removed since.
+    for another in [false, true] { provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
         cut_off("/mail.db")?
         let s: store.Store = store.Store.open("/mail.db")?
         defer s.close()
-        provide { own.Guard = Cramped } { for _ in 0..2 { clear_now(mut s, "/mail.db") } }
+        provide { own.Guard = Cramped } {
+            clear_now(mut s, "/mail.db")
+            provide { std.sys.Clock = Ahead(3_700) } { clear_now(mut s, "/mail.db") }
+        }
         assert s.left_over() is .Index && s.says_left().contains("68 MB of free room on the disk") && is_left("/mail.db", "QXJORVIK")?
         let failed: u64 = 0
         for e in s.audit(9)? { if e.action == "clear-store" && e.outcome == "failed" { failed += 1 } }
         assert failed == 1
-        clear_now(mut s, "/mail.db")
-        assert s.says_left() == "" && !is_left("/mail.db", "QXJORVIK")? && s.count()? == 1
+        provide { std.sys.Clock = Ahead(3_800) } { clear_now(mut s, "/mail.db") }
+        assert s.left_over() is .Index
+        if another {
+            s.remove_account(s.accounts()?[0].id)?
+            clear_now(mut s, "/mail.db")
+        } else { provide { std.sys.Clock = Ahead(7_400) } { clear_now(mut s, "/mail.db") } }
+        assert s.says_left() == "" && !is_left("/mail.db", "QXJORVIK")? && s.count()? == if another { 0 } else { 1 }
         assert s.audit(1)?[0].action == "clear-store" && s.audit(1)?[0].outcome == "ok"
-    } }
+    } } }
 }
 
 /// A disk that is full for what has this word in it, as long as there is a file `flag`. The engine then gives up the store.
@@ -150,8 +167,49 @@ test "a daemon that cannot write goes on, says why, and does not try again befor
         let tried: u64 = 0
         for e in s.audit(500)? { if e.action == "clear-store" { tried += 1 } }
         assert tried == 1 && s.tries_again() > sync.wall_seconds()
-        clear_now(mut s, "$dir/mail.db")
+        provide { std.sys.Clock = Ahead(3_700) } { clear_now(mut s, "$dir/mail.db") }
         assert s.says_left() == "" && !is_left("$dir/mail.db", "QXJORVIK")? && s.count()? == 1
+    }
+}
+
+test "a store that the engine gave up is opened again for this user only, also when that did not work the first time" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        cut_off(path)?
+        provide { std.sys.Fs = Stuffed("$dir/full", "xwbrixot") } {
+            let s: store.Store = open_ours(path)?
+            defer s.close()
+            std.sys.Fs.write("$dir/full", [])?
+            assert (try s.index_again()) is .Err(_) && s.is_lost()
+            // Here it stopped the first time, with the file closed.
+            s.put_down()?
+            assert s.is_lost() && (try s.count()) is .Err(_)
+            mend(mut s, path)?
+            assert !s.is_lost() && s.count()? == 1 && s.left_over() is .Index && modes(path) == [0o600u16, 0o600, 0o600, 0o600]
+        }
+    }
+}
+
+test "a clock that is set back does not put the clearing off" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        cut_off("$dir/mail.db")?
+        let d: Daemon = Daemon.open(World { dir: dir.clone(), url: "" }.config())?
+        let Daemon { hall: h, listener } = move d
+        for _ in 0..9 { if h.store.left_over() is .Index { let _ = h.clear_up() } }
+        let ready: bool = h.store.left_over() is .File
+        h.used = sync.wall_seconds() + 86_400
+        let _ = h.clear_up()
+        let done: bool = h.store.left_over() is .Nothing
+        let Hall { store: open, poll, peers, .. } = move h
+        for x in move peers { x.close() }
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Poll.close(mut poll) ?? ()
+        open.close()
+        assert ready && done
     }
 }
 
