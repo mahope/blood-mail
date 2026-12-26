@@ -119,12 +119,13 @@ try {
     Blocked "heldnew" "another program holds the unfinished copy" { param($f) $script:hold = [IO.File]::Open("$f\data\mail.db.before.new", "Create", "ReadWrite", "None"); $script:hold.WriteByte(1); $script:hold.Flush() } { param($f) $script:hold.Close() }
     Blocked "readonly" "nobody may write over an older copy" { param($f) $o = "$f\data\mail.db.before"; [IO.File]::WriteAllText($o, "older"); [void](& icacls $o /inheritance:r /grant "test:(R)"); [void](& icacls "$f\data" /deny "test:(DC)") } { param($f) [void](& icacls "$f\data" /remove:d "test"); [void](& icacls "$f\data\mail.db.before" /grant "test:(F)") }
 
-    Log "=== The update is killed at any moment"
-    $f = "$w\killed"; Install $f "v013"; $big = Letter "killed"; [IO.File]::AppendAllText($big, (("word" + "x" * 60 + "`r`n") * 200000), $utf)
+    foreach ($o in @($old[3], $old[2])) {
+    Log "=== The update from $($o.v) is killed at any moment"
+    $f = "$w\killed$($o.v)"; Install $f $o.v; $big = Letter "killed"; [IO.File]::AppendAllText($big, (("word" + "x" * 60 + "`r`n") * 200000), $utf)
     [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", $big)); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
-    $db = "$f\data\mail.db"; Copy-Item "$f\data" "$f\first" -Recurse; $sum = (Get-FileHash $db).Hash; $lost = 0; $changed = 0; $seen = @{}
+    $db = "$f\data\mail.db"; Copy-Item "$f\data" "$f\first" -Recurse; $sum = (Get-FileHash $db).Hash; $lost = 0; $changed = 0; $other = 0; $seen = @{}
     for ($n = 0; $n -lt 40; $n++) {
-      Remove-Item "$f\data" -Recurse -Force; Copy-Item "$f\first" "$f\data" -Recurse; Choose $f "0.1.4" 17 ""
+      Remove-Item "$f\data" -Recurse -Force; Copy-Item "$f\first" "$f\data" -Recurse; Choose $f "0.1.4" $o.f ""
       $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\killed.txt"
       Start-Sleep -Milliseconds (20 + 45 * $n); Get-Process mail -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 150
       $copy = Test-Path "$db.before"; $kept = Test-Path "$db.kept"; $noted = (State $f) -match "copy "; $same = $sum -eq (Get-FileHash $db).Hash
@@ -132,10 +133,13 @@ try {
       $seen["copy=$copy kept=$kept noted=$noted same=$same"]++
       if (-not $same -and -not $whole) { $changed++; Log "   $n`: the store was changed without a whole copy: $(State $f)" }
       $r = Run "$f\mail.exe" @("--store", $db, "list"); if ($r.said -notmatch "killed") { $lost++; Log "   $n`: the mail is not there: $($r.said) $(State $f)" }
+      if ((State $f) -match "now 0\.1\.4" -and -not ((Test-Path "$db.kept") -and (Get-FileHash "$db.kept").Hash -eq $sum)) { $other++; Log "   $n`: the copy that is kept is not the store from before: $(State $f)" }
     }
     foreach ($k in $seen.Keys) { Log "   $($seen[$k]) times $k" }
     Check "UPDATE never changes the store before there is a whole copy, killed 40 times" ($changed -eq 0)
     Check "the mail is there after each of them" ($lost -eq 0)
+    Check "the copy that is kept is always the store from before the first try" ($other -eq 0)
+    }
     Log 'ALL PARTS DONE'
   }
   [IO.File]::WriteAllText("$w\part", "$($part + 1)")
