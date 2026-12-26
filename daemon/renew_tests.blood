@@ -165,15 +165,15 @@ priv fn ready_store(dir: str, wish: str, mode: str = "") -> str needs { own.Guar
 }
 
 /// Puts a message in line at an account that nobody can reach. Gives what takes it back.
-priv fn put_in_line(path: str, wait: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
+priv fn put_in_line(path: str, wait: i64, name: str = "far") -> i64 needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
     let s: store.Store = store.Store.open(path)?
     defer s.close()
     let now: i64 = sync.wall_seconds()
-    let a: i64 = s.add_server("far", "me@example.com", store.Login { url: "http://127.0.0.1:1", user: "me" }, false)?
+    let a: i64 = s.add_server(name, "me@example.com", store.Login { url: "http://127.0.0.1:1", user: "me" }, false)?
     s.start_again(a, "s1")?
     s.set_identities(a, true, [store.Identity { remote: "i1", name: "Me", address: "me@example.com" }])?
     let d: store.Saved = s.new_draft(a, .New, .None, store.Edit { to: .Some("bo@example.test") }, "owner", "write-draft", now)?
-    s.send_draft(d.draft, d.version, store.Letter { key: "k@example.com", sender: "me@example.com", to: ["bo@example.test"], raw: [120u8] }, "owner", "send-draft", now, now + wait)?.undo
+    s.send_draft(d.draft, d.version, store.Letter { key: "k@example.com", sender: "me@example.com", to: ["bo@example.test"], raw: [120u8] }, "owner", "send-draft", now, now + wait, .None, if wait > 3600 { now + wait } else { 0 })?.undo
 }
 
 priv fn wish_for(path: str, wish: str) needs { std.sys.Fs } fails { store.Error } {
@@ -396,12 +396,16 @@ test "a new version is not fetched over a connection that costs money, unless th
     }
 }
 
-test "a daemon with a message in line does not go away until it can" {
+test "a daemon with a message in line does not go away until it can, and removes a copy that is old" {
     provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let path: str = ready_store(dir, "now")?
         let undo: i64 = put_in_line(path, 500)?
+        // A copy that is too old goes, also when nobody ends the daemon.
+        let old: std.sys.FileTime = .At { value: std.time.Timestamp { ns: 1_000_000_000 } }
+        std.sys.Fs.write("$path.kept", [1])?
+        std.sys.Fs.set_times("$path.kept", old, old)?
         let c: Config = config_in(dir)
         c.upkeep = .Some(keep_at(dir, "http://127.0.0.1:1"))
         c.renews = true
@@ -415,7 +419,7 @@ test "a daemon with a message in line does not go away until it can" {
                 there
             }
         })
-        assert ok == .Ok(true) && left == .Ok(true)
+        assert ok == .Ok(true) && left == .Ok(true) && !std.sys.Fs.exists("$path.kept")?
     }
 }
 
@@ -470,4 +474,83 @@ test "a version on trial connects to no server and does nothing for an agent, un
         assert "$by_window $ok $left" == "$by_window ${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
         assert p.state().now == "0.1.4" && p.state().trial is .None
     } }
+}
+
+test "the owner goes back to the copy, and what waited then is not sent by itself" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let _ = put_in_line(path, 86_400)?
+        let k: Upkeep = keep_at(dir, "http://127.0.0.1:1")
+        assert renew(path, k, .Mail) == .Chosen { version: "0.1.4" }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        // The store as it was, and one that a new version has changed.
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let _ = s.hold()?
+            std.sys.Fs.write(place.copy_of(path), std.sys.Fs.read(path)?)?
+        }
+        assert p.note_copy(path)
+        // The number of the format is at 60 in the file, with the highest byte first.
+        let copy: Vec<u8> = std.sys.Fs.read(place.copy_of(path))?
+        assert copy[63].to_u64() == store.format()
+        copy[63] = copy[63] - 1
+        std.sys.Fs.write(place.copy_of(path), copy)?
+        p.prove()?
+        let here: Upkeep = k.clone()
+        here.place = .Some(place.Place { root: dir.clone(), inside: "0.1.4" })
+        let _ = put_in_line(path, 0, "near")?
+        let busy: Result<str, place.Trouble> = back_now(path, here)
+        assert busy == .Err(place.Trouble { why: "a message is being sent" }) && p.kept(path) is .Some(_)
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            for a in s.accounts()? { s.posts_back(a.id, "", "", sync.wall_seconds())? }
+        }
+        let look: str = "$dir/look.db"
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            for a in s.accounts()? { if a.name == "far" { s.set_read_only(a.id, true)? } }
+        }
+        let kept: Vec<u8> = std.sys.Fs.read(place.kept_of(path))?
+        let of_others: Upkeep = here.clone()
+        of_others.place = .Some(p.clone())
+        assert back_now(path, of_others) == .Err(place.Trouble { why: "another version is used already" }) && std.sys.Fs.read(place.kept_of(path))? == kept
+        // The format of 0.1.2.
+        let old: Vec<u8> = kept.clone()
+        old[63] = 15
+        std.sys.Fs.write(place.kept_of(path), old)?
+        assert back_now(path, here) == .Err(place.Trouble { why: store.TOO_OLD.clone() })
+        std.sys.Fs.write(place.kept_of(path), kept)?
+        assert back_now(path, here) == .Ok("")
+        {
+            let bytes: Vec<u8> = std.sys.Fs.read(place.copy_of(path))?
+            bytes[63] = bytes[63] + 1
+            std.sys.Fs.write(look, bytes)?
+            let s: store.Store = store.Store.open(look)?
+            defer s.close()
+            let all: Vec<store.Account> = s.accounts()?
+            // It was closed for sending after the copy was made.
+            assert all.len() == 1 && s.posts_count(all[0].id)? == 0 && s.server(all[0].id)? is .Some(v) && v.read_only
+            assert s.drafts()?.len() == 1 && s.notices(9)?.len() == 1 && s.updates()?.mode == "tell"
+        }
+        let s: place.State = p.state()
+        assert s.now == "" && s.bad.len() == 0 && s.restore == [place.Restore { format: store.format() - 1, path: path.clone() }] && p.kept(path) is .None
+        assert back_now(path, here) == .Err(place.Trouble { why: "there is no copy to go back to" })
+    }
+}
+
+priv fn back_now(path: str, k: Upkeep) -> Result<str, place.Trouble> needs { own.Guard, std.sys.Clock, std.sys.Fs } {
+    let made: Result<store.Store, store.Error> = try store.Store.open(path)
+    match move made {
+        .Err(e) => .Err(place.Trouble { why: e.text() }),
+        .Ok(s) => {
+            let r: Result<str, place.Trouble> = try go_back(mut s, path, k, sync.wall_seconds())
+            s.close()
+            r
+        }
+    }
 }
