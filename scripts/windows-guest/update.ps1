@@ -60,12 +60,15 @@ try {
     $o = Run "$src\v013\mail.exe" @('version')
     if ($o.code -eq 'TIMEOUT') { Unsure '0.1.3 without the runtime' 'it did not end, as when Windows shows a box' } else { Check 'and 0.1.3 does not, so the test can see it' ($o.code -eq -1073741515) "$($o.code) $($o.said)" }
     $env:LOCALAPPDATA = "$w\ren\local"; New-Item -ItemType Directory $env:LOCALAPPDATA | Out-Null
-    $x = Start-Process "$w\ren\mail-app.exe" -PassThru; $h = $x.Handle; $has = $false
+    # With an output that goes to a file it is started without the shell, and then it has the error mode of this script.
+    $x = Start-Process "$w\ren\mail-app.exe" -PassThru -RedirectStandardError "$w\ren\said.txt"; $h = $x.Handle; $has = $false
     for ($n = 0; $n -lt 60 -and -not $has -and -not $x.HasExited; $n++) { Start-Sleep 1; try { $x.Refresh(); $has = $x.MainWindowHandle -ne [IntPtr]::Zero } catch { } }
-    # A process that is there is not enough: it can be waiting behind a box of Windows.
-    if ($x.HasExited -and $x.ExitCode -ne -1073741515) { Check 'mail-app.exe of 0.1.4 starts without it' $true; Log "   it ended by itself with $($x.ExitCode), which is not that a file is missing" }
-    elseif (-not $x.HasExited -and $has) { Check 'mail-app.exe of 0.1.4 starts without it' $true; Log "   it runs, with the window '$($x.MainWindowTitle)'"; [void]$x.CloseMainWindow(); Start-Sleep 5 }
-    else { Unsure 'mail-app.exe of 0.1.4 without the runtime' "after $n s it had no window, and $(if ($x.HasExited) { "ended with $($x.ExitCode)" } else { 'had not ended' })" }
+    # A window needs more than the runtime, and section 6 is about that. Here only a missing file is a failure, or a fault of the system.
+    if (-not $x.HasExited) {
+      Check 'mail-app.exe of 0.1.4 starts without it' $true; Log "   it runs, $(if ($has) { "with the window '$($x.MainWindowTitle)'" } else { "and has no window after $n s" })"
+      if ($has) { [void]$x.CloseMainWindow(); Start-Sleep 5 }
+    } elseif ($x.ExitCode -eq -1073741515 -or $x.ExitCode -ge 0) { Check 'mail-app.exe of 0.1.4 starts without it' ($x.ExitCode -ge 0) "exit $($x.ExitCode)"; Log "   it ended by itself with $($x.ExitCode)" }
+    else { Unsure 'mail-app.exe of 0.1.4 without the runtime' "it ended with $($x.ExitCode)" }
     EndMail $x
   }
 
