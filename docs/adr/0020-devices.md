@@ -13,7 +13,7 @@ them can help. It can also become the one place where all mail and all passwords
 
 A **Blood Mail account** is on a server that runs our program: your own, or one that somebody runs for you. It is not a mail account. On a new
 device you give the address of the server, your name there, your password and the **account code**. Then your mail accounts, signatures and settings come,
-and the device begins to fetch mail by itself. It is the same code in the daemon for all three, so what works in one works in the others:
+and the device fetches the mail of each account when the password for that one is written there. It is the same code in the daemon for all three, so what works in one works in the others:
 
 | Step | In the window and on a phone | On the command line |
 |---|---|---|
@@ -38,31 +38,61 @@ again. A phone keeps the last months, and asks the mail server for what is older
 |---|---|
 | Accounts: name, address, servers, read-only or not | Encrypted on the device |
 | Signatures, names, settings | Encrypted on the device |
-| Passwords | Encrypted on the device, apart from the rest, and only if the owner turns it on |
+| Passwords, app passwords, tokens and all else that one signs in with | **Not at all**, and neither in the log nor in an error. It can be added later for each account, if the owner decides so |
 | Snoozed threads, reminders, what is marked as needing no answer | Encrypted on the device, by message id |
 
-**The keys.** A random key for the account is made on the first device, and everything is encrypted with it. The password goes through Argon2id
-together with a salt, and what comes out is mixed with the account code. From that come two keys that say nothing about each other: one opens
-the key for the account, and one proves to the server who you are. The server has the locked key and a hash of the proof. It never gets the password. After
-signing in, each device has a token of its own, so that one can be taken out without the others.
+### The keys
+
+Only what Blood's own library has is used, put together in ways that are known, and nothing is invented: Argon2id, HKDF-SHA256, AES-256-GCM, X25519 and Ed25519.
+Each is tested against the published vectors for it.
+
+- **The account key** is 32 random bytes from the first device, and has a number. It encrypts all pieces.
+- **The account code** is 160 random bits, written as 32 letters and digits in groups, and some more that find a slip in writing.
+- **To sign in**, the password goes through Argon2id with a salt of 16 bytes. The result and the code go into HKDF-SHA256 (extract), and two keys come
+  out of it (expand), with a name each: `blood-mail/1/unlock` opens the account key, and `blood-mail/1/proof` is shown to the server. The server has a hash of the proof.
+- **The server says which salt and how much work**, so a device has its own least: 64 MiB, 3 rounds, 4 lanes. Less is refused, and so is more than 1 GiB or 10
+  rounds, which could stop a phone. Neither the password nor anything made from it is sent then.
+- **Each device has two pairs of keys of its own**, X25519 to be sent something and Ed25519 to sign. The secret halves never leave it. The list of
+  devices, with their public halves, is a piece like the others, so only who has the account key can add to it, and the server cannot put in a device of
+  its own. When there is a new device, all others say so.
+- **Each piece is bound to its place.** The account, the name of the piece, its number, the number of the key and the version of the format are authenticated
+  with it, so the server cannot give one for another, or an old one as new. The nonce is random and new each time.
+
+### When a device is taken out
+
+It takes the password, on a device that is signed in. That device
+
+1. tells the server to refuse the token of the one that goes, which it does from that moment,
+2. makes a new account key **and a new code**, because the one that is gone can know both,
+3. packs the new key for each device that stays: X25519 with a pair made for this one time, HKDF-SHA256 over both public halves, the account and the number of the key, and AES-256-GCM,
+4. signs all of it, with the new list of devices, with its own Ed25519 key,
+5. encrypts the pieces again, and asks the owner to keep the new code. The old one opens nothing from then on.
+
+The new key is never locked with the old one. Another device takes it only when a device that it knows has signed it and the number is higher, and it says which device did it.
+A token can also run out: after 90 days without being used, and each time it is renewed the old one ends.
+
+**What this does not stop:** until it is taken out, a stolen device is one of them. If the thief also runs the server, it can keep the news of the removal from the others.
 
 ### When something is lost
 
 | What | What to do |
 |---|---|
-| The password | A device that is signed in sets a new one. It has the key, so nothing is lost. The code stays the same |
-| The code | A device that is signed in shows it, or makes a new one |
-| A device | Take it out from another. The server refuses its token from that moment, and the others make a new key for all that comes after |
+| The password | A device that is signed in sets a new one. Without the old one it takes three days, and every other device says so and can stop it. Otherwise a thief with an open computer could shut the owner out at once |
+| The code | A device that is signed in shows it, when the password is written |
+| A device | Take it out from another. **There is a new code then, and it has to be kept in place of the old one** |
 | All devices | Sign in on a new one with the password and the code |
 | All devices, and the password or the code | Make a new account. The server cannot help, and whoever runs it can only delete the old one. The mail is still at the mail servers |
 
-**A device that was stolen has what it had**, until it is wiped: its mail, and the mail passwords that it got. Taking it out does not change that. So the owner is
-told which passwords those are, and that only a new password at each mail server shuts it out from the mail.
+**A device that was stolen has what it had**, until it is wiped: its mail, and the passwords for mail that were written there. Taking it out does not change that. So the owner is
+told which accounts it had, and that only a new password at each mail server shuts it out from the mail.
+
+### Changes, and a server that is set back
 
 **Two devices that change something at once.** Each account, signature and setting is a piece of its own, with a number that the server counts up. A
 device says which number it changed. If another came first, it gets that, puts its own change on top, field by field, and tries
 again. What was removed leaves a mark, so an old device does not bring it back. A device remembers the highest number that it has seen, and says so if the
-server later has less: then the server was set back, by a fault or on purpose.
+server later has less: then the server was set back, by a fault or on purpose. **A new device has no number to compare with and cannot see it.** It says when
+the newest change was made and by which device, and the next device that is signed in finds it, and then all of them say so.
 
 **What never comes from the server:** that an agent may read or send, that a program may send by itself, and the servers that a password goes to
 without being shown. When the server for an account changes on one device, the others show the new name before they send a password there.
@@ -77,7 +107,8 @@ always on.
 
 ### An agent is a device
 
-A daemon on a server, for agents, is let in as a device, with only the accounts that the owner chose for it. It has mail for those and no others. What it may do is
+A daemon on a server, for agents, is let in as a device, with only the accounts that the owner chose for it. It has mail for those and no others. It has the account key too, so
+**whoever controls that computer can read the names, addresses, servers and signatures of all accounts**, and the owner is told so before it is let in. What an agent may do is
 decided there, by the tokens of [ADR 8](0008-agents.md): being let in as a device gives no agent any access.
 
 ### Without the server
@@ -89,9 +120,15 @@ Everything works as now. The server is a program that anybody can run, and no de
 | It gets | It never gets |
 |---|---|
 | The name of the account, a salt, the locked key and a hash of the proof | The password, the code, or the key |
-| Encrypted pieces with a random name, a number and a size that is rounded up | Which kind of piece it is, and the names, addresses, servers and mail passwords in it |
+| Encrypted pieces with a random name, a number and a size that is rounded up | Which kind of piece it is, and the names, addresses and servers in it. No password for mail is in any |
 | For each device a hash of its token, an encrypted name and when it was last there | Mail, subjects, who writes to whom, searches, or what an agent did |
 | The internet address that a device comes from, as every server does | |
+
+### Signing in to the server
+
+An unknown name gets a salt too, made from the name and a secret of the server, so that it is the same each time. A wrong password, a wrong code and an unknown name get the
+same answer after the same work. After five that fail, a name and an internet address have to wait, longer each time up to an hour. Devices that are signed in are not touched by that,
+so somebody who guesses can only make a new device wait.
 
 ### One protocol, and agents can use all of it
 
@@ -104,15 +141,15 @@ and the code come from a pipe or a file that only the owner can read. They are n
 
 ## The order
 
-1. The pieces and their encryption, as a package without network and files, with tests for what is damaged, old or from somebody else.
+1. The pieces and their encryption, as a package without network and files, with published vectors, and tests for what is damaged, old, in the wrong place or from somebody
+   else. Somebody who did not write it reads it before the server is built.
 2. The server: accounts, tokens, pieces and numbers, with limits for how much and how often. It is tested against a client that lies.
 3. The daemon and the command line. Two daemons and one server on one computer show that an account and a signature made in one come to the other.
 4. The window, and then the phone, with the same errand.
 
 ## What is still to be decided
 
-- Which devices get the password of a mail account: all of them, or only those that are chosen. The plan is that the owner is asked once, when signing up, and
-  that the answer is no until then. Without passwords, a new device asks for each.
+- Whether the password of a mail account can come with it, chosen for each account. Until that is decided it does not, and a new device asks for each.
 - Where the server runs, who has the backup of it, and what it costs. That is chosen when there is something to run. It needs little: some megabytes for each
   account, and a backup is as unreadable as the server.
 - The cryptography. Blood's own has not been reviewed from outside, and [ADR 23](0023-key-store.md) uses it only for this computer. Before
