@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault update place keep daemon mcp terminal bench live program release look editor app phone
+blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
@@ -52,13 +52,14 @@ tests both in a few seconds, without building anything.
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
 | `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
-| `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock | the network |
+| `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock. `door.blood` is where others connect to `hub` | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
 | `oauth` | Signing in at a provider with a browser: the port, the state, the tokens and the one keeper of them for each account. What is known about each provider is in `provider.blood` | `net`, randomness |
 | `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP, `labels` for a server whose folders are labels, `token` for signing in without a password, and `post` for SMTP | the store, `net`, `jmap`, `imap`, `smtp`, `oauth` |
 | `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, asks what a connection costs, and lets the key store of the system close and open a few bytes. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own. `key.blood` is the key for them, and moves it so that a good copy is always left: see ADR 23 | `own`, files, randomness |
 | `share` | What makes the devices of one owner alike, encrypted so that a server between them cannot read it: the account code, the keys to sign in with, pieces, devices, and a new key when one is taken out. See [ADR 20](docs/adr/0020-devices.md) | `core`, randomness |
+| `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
 | `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
 | `keep` | The owner's files, for the command line and the window: saves without writing over anything, marks what came from the internet on Windows, opens only what may be opened, and reads what goes in a draft | `core`, files, other programs |
@@ -113,6 +114,8 @@ tests both in a few seconds, without building anything.
 - With SMTP the dot that ends a message is a step of its own. `sending` is in the store before it is said, and nothing that has
   been `sending` is said again.
 - `core`, `compose`, `imap` and `smtp` stay pure: no files, no network, no clock. The time, ids and names are passed in.
+- `hub` says and logs nothing about anybody: no name, address, token, key or content, also not in an error. Whoever runs it is told that the database
+  failed, and no more. Everything that comes in has a size, a number of values and a time before it is read, and a change of several rows is one transaction.
 - No network code outside `net`, apart from the daemon's own socket and the test programs in `live`. No setting turns off a check of TLS.
 - We have reviewed Blood's TLS client and cryptography ourselves, and nobody independent has. Say it like that. `vault` takes a
   password for a server on another computer only on Linux and Windows, and only over TLS. Do not lift that for a system where the check

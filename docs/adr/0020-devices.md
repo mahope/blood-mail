@@ -1,7 +1,7 @@
 # 20. One account for all your devices, and a server that has what makes them alike but cannot read it
 
-Date: 2026-12-25, changed 2026-12-26. Status: accepted, apart from what is last here. The first step of the order below is written, as the package `share`,
-and nothing uses it yet. The server, the daemon's part and the window's are not built.
+Date: 2026-12-25, changed 2026-12-26. Status: accepted, apart from what is last here. The first two steps of the order below are written, as the packages
+`share` and `hub`, and nothing uses them yet. The server has not been run outside tests. The daemon's part and the window's are not built.
 
 ## Context
 
@@ -103,7 +103,7 @@ there are two branches, or a change was signed by a device that came while this 
 **the owner is asked before the key is taken**, and says yes to just what was shown, also when a known device is only gone: a thief can take out the others too.
 
 A new password alone does not change the account key. When somebody can know the old one, the owner is offered a new key and a new code, which is the same change with nobody taken out.
-A token can also run out: after 90 days without being used, and each time it is renewed the old one ends.
+A token can also run out: after 90 days without being used. A device gets another one by signing in again, and then the old one ends.
 
 **What none of this prevents:**
 
@@ -188,7 +188,7 @@ Everything works as now. The server is a program that anybody can run, and no de
 |---|---|
 | The name of the account and its 16 bytes, a salt, how much work, the locked key and a hash of the proof | The password, the code, or the key |
 | Encrypted pieces with a random name, a number and a size that is rounded up, and the list of devices in the same way, but known as that | Which kind of piece it is, and the names, addresses and servers in it. That some piece is a password or a message can be guessed from its size and when it comes and goes |
-| For each device a hash of its token, an encrypted name and when it was last there | Subjects, who writes to whom, searches, or what an agent did |
+| For each device a hash of its token, a mark and the day when it was last there | Subjects, who writes to whom, searches, or what an agent did |
 | The internet address that a device comes from, as every server does | |
 
 ### Signing in to the server
@@ -199,6 +199,28 @@ Accounts keep the work that they were made with until their owner makes a new pr
 accounts, and always the same names. The salt and the 16 bytes look alike for all. Otherwise an unknown name would be known by its new work. A wrong password, a wrong code and an unknown name get the
 same answer after the same work. After five that fail, a name and an internet address have to wait, longer each time up to an hour. Devices that are signed in are not touched by that,
 so somebody who guesses can only make a new device wait.
+
+### The server is one small program
+
+`hub FOLDER PORT` is all of it. Where this text could be read in two ways, the simplest was chosen:
+
+- **It speaks HTTP on 127.0.0.1 only.** A web server on the same computer has the certificate, and says who asks in `X-Real-IP`, which it has to write itself each time. We have read through Blood's
+  TLS as a client, and not as a server. Without that header all count as one address, and wait for each other.
+- **Making an account needs an invitation**, a line of at least 20 characters in a file in the folder. Without the file nobody can make one. Otherwise a server that anybody can reach would have to keep things for everybody.
+- **The name to sign in with** has the letters a to z, digits and `. - _ + @`, and large letters are small ones. So there is one way to write each.
+- **A device is known by a mark**, 16 bytes of a hash of the account and its two public keys. The others work it out from the list, so they know whose token to have refused, and the server needs no
+  name, also not an encrypted one. A device that signs in again takes the place of itself.
+- **A change of the key names those who stay**, by their marks. All other tokens end in the same step, also one of a device that signed in and is in no list.
+- **A piece that was removed is still a piece.** The mark that it leaves is inside, where the server cannot see it. It counts among the 2000.
+- **What is asked for twice is done once.** A device that did not get the answer asks for exactly the same again, and is told that it is done.
+- **The wait after wrong passwords** is kept for names that are no account too, so it tells nothing. A right one clears the name and not the address: who has an account could otherwise go on guessing at others. A device that is
+  signed in and shows a wrong proof waits by itself, and no other does. An IPv6 address counts as its first half.
+- **Everything has a most**, and is measured before it is read: 1000 accounts, 64 devices, 2000 pieces and 8 MiB in each, 1000 changes of the key, 12 MiB in one request, 64 connections, 60 requests a minute from an address and 600 from an account.
+- **All of it is in one SQLite file**, and one request is done at a time. What was answered is on the disk, and what was cut short is not there. When an account is deleted its rows go at once, but the bytes can stay in the file until
+  something else is written there. They are as unreadable as before.
+- **It writes down nothing about anybody.** Whoever runs it is told that the database failed, and no more. The web server before it has its own log, and whoever sets it up has to think of that.
+
+Not there yet: a new password or a new name for the server without a new key, a new password without the old one after three days, and what is under "Snoozing" and "A message that leaves later".
 
 ### One protocol, and agents can use all of it
 
