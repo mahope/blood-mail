@@ -118,20 +118,21 @@ another user, files that are damaged or cannot be read, the way back, and a [cop
 The same has been tried with real programs and real files on Linux, on 2026-12-26, with a small program that is not kept here: nine at a time closed, opened, removed, wrote and read one key for 25
 seconds, and 507 of them were killed in the middle. All 27,671 readings gave the password.
 
-A made up key store shows nothing about the real ones. These have to be tried by hand before a release, and the result is written here:
+A made up key store shows nothing about the real ones. These have to be tried by hand, and the result is written here. 0.1.4 is released without what is planned or
+not known below: an update never closes a key, and in a new installation the worst is that the passwords have to be written again.
 
 | What | Android emulator, 2026-12-26 | Windows 11, 2026-12-26 |
 |---|---|---|
 | A process ended at any moment, then started again | mail comes, after 12 times | the password is there, after 40 times in the middle of moving the key |
-| Power gone while the key is moved | | the password is there, after 5 of 5 |
+| Power gone while the key is moved | | the password is there, 5 of 5 times. Two were surely in the middle |
 | Restart | mail comes | the password is there |
 | A new version over the old one | mail comes, also over a build that had named its keys in Android in another way | planned |
-| Another password for Windows, set by an administrator | | the key cannot be opened. It says so, and a new one can be made. With the first password again it opens |
+| Another password for Windows, set by an administrator | | the key cannot be opened, and it says so. A new one can be made in a new folder. With the first password again the old one opens |
 | Another password for Windows, changed by its user | | **not known**: two tries failed because of the test itself |
-| Another computer, another user, a restored copy | a copy in a new installation: it says that the password has to be written again. All mail is there, and no file with a key was changed | planned |
+| Another computer, another user, a restored copy | a copy in a new installation: it says that the password has to be written again. All mail is there, and no file with a key was changed | another user: **not known**. The rest: planned |
 | The same, and the password written again | a wrong one changes nothing. With the right one mail comes, and the old keys are set aside | planned |
-| One closed key damaged, or missing | the other is used | planned |
-| Both damaged | it says so, takes nothing away, and mail comes again when they are put back | planned |
+| One closed key damaged, or missing | the other is used | damaged: the other is used. Missing: planned |
+| Both damaged | it says so, takes nothing away, and mail comes again when they are put back | it says so, and the password is there when they are put back |
 | Locked screen | mail comes, also when the app is started then. After a restart nothing can be read before the first unlock, as Android has it | the password is there, 7 of 7 times |
 | The way back, and then version 0.1.3 | not released | planned |
 
@@ -139,9 +140,9 @@ A new installation on Android never has an open key: there were only the two clo
 
 This was on Android 15. Older versions have not been tried.
 
-On Windows it was the small program with the code of `vault`, and not Blood Mail itself, in a virtual machine for ARM64 without a network. The power was taken by resetting the
-machine: what Windows had in its memory was lost, and what it had given to the disk was not. After two of them in a row Windows showed its own page for repairs, and started
-when it was told to. A copy that another user has was tried twice, and both tries failed because of the test, so that is **not known** either.
+On Windows it was a small program with the code of `vault`, from shortly before key close said what it left, and not Blood Mail itself, in a virtual machine for ARM64 without a network.
+The power was taken by resetting the machine a few seconds after Windows had been asked to write everything to the disk, so this is milder than a real power cut. Once
+Windows then showed its own page for repairs, and started when it was told to. What is **not known** was tried twice, and the test itself failed both times.
 
 Only with invented accounts, on copies. An emulator has no hardware for keys, so that part needs a real phone.
 

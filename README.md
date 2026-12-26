@@ -560,6 +560,7 @@ build/mail version
 build/mail update --check                # only asks
 build/mail update                        # puts the newest one in place
 build/mail update back                   # uses the one before again, while it can use the store
+build/mail update back copy              # when it cannot: says what going back to the copy of the store means
 build/mail update auto on                # by itself; `tell` only says that there is one, `off` never asks
 ```
 
@@ -569,7 +570,8 @@ minutes and nothing is being sent. Then one line says it. Only you can do or see
 
 - **What is installed is never changed.** A new version stands beside it, and is used when its signature and every file are right.
 - **A new version is tried first.** If it fails twice, the one before is used again by itself. Nothing is sent or changed before it has worked.
-- **When the store changes, a copy is made first.** After the new version has worked, there is no way back, because mail would be lost.
+- **When the store changes, a copy is made first**, and kept beside it for seven days as `mail.db.kept`. You can go back to it, but what you wrote since is
+  lost, and mail that waited to be sent is a draft again. The copy also has what you have deleted since.
 - **Nothing is put in place** where another program or an administrator looks after the files. Then you are only told.
 
 What it does not do: whoever has the key and can change the release page can put bad code on your computer. On Linux releases have the command line and
