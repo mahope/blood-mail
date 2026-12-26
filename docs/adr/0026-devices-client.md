@@ -1,4 +1,4 @@
-# 25. What the daemon keeps and does for one account on several devices
+# 26. What the daemon keeps and does for one account on several devices
 
 Date: 2026-12-26. Status: the third step of [ADR 20](0020-devices.md), built for the daemon and the command line. The window and the phone are not in it.
 
