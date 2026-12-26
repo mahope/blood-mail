@@ -1,0 +1,392 @@
+namespace devices
+
+// Two devices and the real server, all in memory. Only one test works with a password, because that takes long: the others begin where a device is
+// signed in already, with a proof that is invented.
+
+priv const URL: str = "https://sync.example.com"
+priv const USER: str = "ida@example.test"
+priv const SECRET: str = "correct horse battery staple"
+priv const INVITED: str = "a long invitation for tests"
+priv const NOW: i64 = 1_800_000_000
+
+/// A device: its store, its vault and what decides. Each has a letter in the names of its files.
+priv linear struct Box { db: store.Store, desk: Desk, vault: vault.Vault }
+
+priv fn a_box(letter: str) -> Box needs { std.sys.Fs } fails { store.Error } {
+    let v: vault.Vault = vault.Vault.at("/$letter/passwords", "/$letter-key/key")
+    Box { db: store.Store.open("/$letter.db")?, desk: Desk.at(v), vault: v }
+}
+priv fn Box.close(move b: Box) needs { std.sys.Fs } {
+    let Box { db, .. } = move b
+    db.close()
+}
+
+priv fn a_hub() -> hub.Hub needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, hub.Refusal } {
+    std.sys.Fs.write("/invitation", std.bytes.of_str(INVITED))?
+    hub.Hub.open("")?
+}
+
+/// Asks the server without a network.
+priv fn said(mut h: hub.Hub, word: str, token: str, body: [u8], now: i64) -> Heard needs { std.sys.Fs, std.sys.Random } {
+    let c: hub.Call = hub.Call { method: "POST", target: "/1/$word", address: "192.0.2.1", token: if token == "" { .None } else { .Some(token.clone()) }, length: body.len }
+    let r: Result<str, hub.Refusal> = try h.run(c, body, now)
+    match r {
+        .Ok(json) => Heard { status: 200, body: std.bytes.of_str(json) },
+        .Err(e) => {
+            let x: net.Reply = e.reply()
+            Heard { status: x.status, body: std.bytes.of_str(x.json) }
+        }
+    }
+}
+
+/// Lets the device do all that it has to do. Gives which words it said to the server.
+priv fn Box.work(mut b: Box, mut h: hub.Hub, now: i64) -> Vec<str> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let out: Vec<str> = []
+    b.desk.due = 0
+    for _ in 0..60 {
+        let .Some(j) = b.desk.next(mut b.db, now)? else { return out }
+        if j.what is .Say { word, .. } { out.push(word.clone()) }
+        let got: Option<Got> = j.run({ word, token, body => .Ok(said(mut h, word, token, body, now)) })
+        let .Some(g) = got else { return out }
+        b.desk.heard(mut b.db, g, now)?
+    }
+    out.push("it never ends")
+    out
+}
+
+/// Goes on until the device wants to say this word, and gives that question without asking it.
+priv fn Box.up_to(mut b: Box, mut h: hub.Hub, wanted: str) -> Job needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    b.desk.due = 0
+    for _ in 0..60 {
+        let j: Job = b.desk.next(mut b.db, NOW)? ?? fail .NotFound { what: wanted.clone() }
+        if j.what is .Say { word, .. } && word == wanted { return j.clone() }
+        if j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(g) { b.desk.heard(mut b.db, g, NOW)? }
+    }
+    fail .NotFound { what: wanted.clone() }
+}
+
+/// The names of the pieces that are about an account.
+priv fn Box.shared_accounts(mut b: Box) -> Vec<str> needs { std.sys.Fs } fails { store.Error } { [p.name.clone() for p in b.db.device_pieces()? if p.kind == ACCOUNT && !p.removed] }
+
+/// A device that is signed in. The first one makes the account. `with` are the devices that it knows, and itself.
+priv fn Box.put_in(mut b: Box, mut h: hub.Hub, name: str, key: share.AccountKey, account: [u8; 16], first: bool) -> share.Device needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error } {
+    let mine: share.DeviceKeys = share.DeviceKeys.fresh()?
+    defer mine.wipe()
+    let me: share.Device = mine.device(name)
+    let mark: str = std.enc.hex_str(me.mark(account))
+    let proof: str = coded([7u8; 32])
+    let locked: Vec<u8> = [0u8; 69].to_vec()
+    locked[0] = 1
+    locked[8] = 1
+    let list: Vec<u8> = key.seal_devices(account, 1, share.DeviceList { devices: [me.clone()], last: [0; 32] })?
+    let body: str = if first {
+        "{\"invitation\":\"$INVITED\",\"name\":\"$USER\",\"account\":\"${std.enc.hex_str(account)}\",\"salt\":\"${coded([5u8; 16])}\",\"memory\":65536,\"rounds\":3,\"lanes\":4,\"proof\":\"$proof\",\"locked\":\"${coded(locked)}\",\"list\":\"${coded(list)}\",\"mark\":\"$mark\"}"
+    } else { "{\"name\":\"$USER\",\"proof\":\"$proof\",\"mark\":\"$mark\"}" }
+    let token: str = text_in(json_of(said(mut h, if first { "create" } else { "sign-in" }, "", std.bytes.of_str(body), NOW).body), "token") ?? ""
+    assert token != ""
+    let k: Keys = Keys { account, key: share.AccountKey.known(1, key.expose())?, code: share.Code.known([9u8; 20])?, mine: share.DeviceKeys.known(mine.expose_open(), mine.expose_sign())?, token }
+    let text: str = k.text()
+    k.wipe()
+    let d: store.Devices = store.Devices { url: URL, user: USER, device: name.clone(), account: std.enc.hex_str(account), file: 1, key: 1, known: if first { list_json([me.clone()], account) } else { "[]" }, list: if first { 1 } else { 0 } }
+    b.vault.save(file_of(d, 1), text)?
+    b.db.begin_devices(d)?
+    me
+}
+
+/// Says the same to every question that is open, and gives them.
+priv fn Box.reply(mut b: Box, yes: bool) -> Vec<store.DeviceQuestion> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<store.DeviceQuestion> = [q.clone() for q in b.db.device_questions()? if q.reply is .Open]
+    for q in out { b.db.answer_devices(q.id, yes)? }
+    out
+}
+
+/// The desk and the phone, which know each other, and have nothing yet.
+priv fn two(mut h: hub.Hub, mut a: Box, mut b: Box) -> [u8; 16] needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error } {
+    let account: [u8; 16] = share.new_id()?
+    let key: share.AccountKey = share.AccountKey.first()?
+    defer key.wipe()
+    let _ = a.put_in(mut h, "Desk", key, account, true)?
+    let _ = b.put_in(mut h, "Phone", key, account, false)?
+    let _ = b.work(mut h, NOW)?
+    assert b.reply(true)?.len() == 1
+    let _ = b.work(mut h, NOW)?
+    let _ = a.work(mut h, NOW)?
+    let asked: Vec<store.DeviceQuestion> = a.reply(true)?
+    assert asked.len() == 1 && asked[0].kind == "list" && asked[0].words.contains("New: Phone")
+    let _ = a.work(mut h, NOW)?
+    account
+}
+
+priv fn mail_account(mut s: store.Store) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    let id: i64 = s.add_server("work", "me@example.com", store.Login { url: "imaps://mail.example.test", user: "me" }, false)?
+    s.set_outlet(id, store.Login { url: "smtps://mail.example.test", user: "me" })?
+    s.set_sender(id, "sales@example.com", true)?
+    id
+}
+
+test "a new device shows who is there before anything comes, and then the account and its signatures do, read-only and without a password" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let id: i64 = mail_account(mut a.db)?
+        a.db.set_sign(id, "", false, store.Sign { text: "Best wishes, Ida" })?
+        a.db.set_name(id, "sales@example.com", "Shop")?
+        let account: [u8; 16] = share.new_id()?
+        let key: share.AccountKey = share.AccountKey.first()?
+        defer key.wipe()
+        let _ = a.put_in(mut h, "Desk", key, account, true)?
+        assert a.work(mut h, NOW)?.contains("put")
+        let _ = b.put_in(mut h, "Phone", key, account, false)?
+        // Only the list is asked for. Until the owner has said yes, nothing is taken and nothing is given.
+        assert b.work(mut h, NOW)? == ["state", "list"] && b.db.accounts()?.len() == 0
+        assert b.work(mut h, NOW + 400)? == ["state"]
+        let asked: Vec<store.DeviceQuestion> = b.reply(true)?
+        assert asked.len() == 1 && asked[0].words.contains("Desk")
+        let _ = b.work(mut h, NOW)?
+        let there: Vec<store.Account> = b.db.accounts()?
+        assert there.len() == 1 && there[0].name == "work" && there[0].address == "me@example.com"
+        let .Some(v) = b.db.server(there[0].id)? else { fail share.Error.Kept }
+        assert v.read_only && v.url == "imaps://mail.example.test" && b.db.senders(there[0].id)? == ["sales@example.com"] && b.db.outlet(there[0].id)? is .Some(_)
+        assert !there[0].agents_send && (try b.vault.read(vault.Owner { name: "work", url: v.url, user: v.user })) is .Err(.Missing(_))
+        assert b.db.signature_for(there[0].id, "", false)?.text == "Best wishes, Ida" && b.db.signing(there[0].id, "sales@example.com")?.name == "Shop"
+        // Nothing goes back and forth afterwards.
+        let _ = b.work(mut h, NOW)?
+        let _ = a.work(mut h, NOW)?
+        let _ = a.reply(true)?
+        let _ = a.work(mut h, NOW)?
+        assert !a.work(mut h, NOW)?.contains("put") && !b.work(mut h, NOW)?.contains("put") && a.db.server(id)? is .Some(x) && !x.read_only
+    } }
+}
+
+test "what two devices change at the same time is there on both, and an account that both had is one account" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        // The same mail account was set up on both before.
+        let (x, y): (i64, i64) = (mail_account(mut a.db)?, mail_account(mut b.db)?)
+        let _ = two(mut h, mut a, mut b)?
+        for _ in 0..3 {
+            let _ = a.work(mut h, NOW)?
+            let _ = b.work(mut h, NOW)?
+        }
+        assert a.db.accounts()?.len() == 1 && b.db.accounts()?.len() == 1 && b.db.server(y)? is .Some(v) && !v.read_only
+        a.db.set_name(x, "", "Ida Sand")?
+        let _ = a.work(mut h, NOW)?
+        let _ = b.work(mut h, NOW)?
+        assert b.db.signing(y)?.name == "Ida Sand"
+        // One text each of the same piece, while neither has heard of the other.
+        a.db.set_name(x, "", "Ida")?
+        b.db.set_sign(y, "", false, store.Sign { text: "From the phone" })?
+        for _ in 0..3 {
+            let _ = a.work(mut h, NOW)?
+            let _ = b.work(mut h, NOW)?
+        }
+        for (s, account) in [(a.db.signing(x)?, x), (b.db.signing(y)?, y)] { assert s.name == "Ida" && s.long.text == "From the phone" && s.account == account }
+        assert !a.work(mut h, NOW)?.contains("put") && !b.work(mut h, NOW)?.contains("put")
+        let one: Vec<str> = a.shared_accounts()?
+        assert one.len() == 1 && b.shared_accounts()? == one
+        // Both add another account at once: the phone has made its question before it hears of the one from the desk. One of the two pieces goes.
+        let login: store.Login = store.Login { url: "imaps://mail.example.org", user: "ida" }
+        let _ = a.db.add_server("home", "ida@example.org", login, false)?
+        let _ = b.db.add_server("private", "ida@example.org", login, false)?
+        let put: Job = b.up_to(mut h, "put")?
+        assert a.work(mut h, NOW)?.contains("put")
+        let got: Option<Got> = put.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) })
+        if got is .Some(g) { b.desk.heard(mut b.db, g, NOW)? }
+        for _ in 0..3 {
+            let _ = b.work(mut h, NOW)?
+            let _ = a.work(mut h, NOW)?
+        }
+        let left: Vec<str> = a.shared_accounts()?
+        assert left.len() == 2
+        for name in b.shared_accounts()? { assert left.contains(name) }
+        assert a.db.accounts()?.len() == 2 && b.db.accounts()?.len() == 2 && b.shared_accounts()?.len() == 2 && a.db.device_questions()?.len() == 0 && b.db.device_questions()?.len() == 0
+    } }
+}
+
+test "an account that is removed on one device, and another server for sending, are questions on the other" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let id: i64 = mail_account(mut a.db)?
+        let _ = two(mut h, mut a, mut b)?
+        let _ = b.work(mut h, NOW)?
+        let there: i64 = b.db.accounts()?[0].id
+        a.db.set_outlet(id, store.Login { url: "smtps://other.example.test", user: "me" })?
+        let _ = a.work(mut h, NOW)?
+        let _ = b.work(mut h, NOW)?
+        // It is not used before the yes, and not sent back either.
+        assert b.db.outlet(there)? is .Some(o) && o.url == "smtps://mail.example.test" && !b.work(mut h, NOW)?.contains("put")
+        let asked: Vec<store.DeviceQuestion> = b.reply(true)?
+        assert asked.len() == 1 && asked[0].kind == "sending" && asked[0].words.contains("smtps://other.example.test")
+        let _ = b.work(mut h, NOW)?
+        assert b.db.outlet(there)? is .Some(p) && p.url == "smtps://other.example.test"
+        // Removed on the desk, and kept on the phone.
+        a.db.remove_account(id)?
+        let _ = a.work(mut h, NOW)?
+        let _ = b.work(mut h, NOW)?
+        assert b.db.accounts()?.len() == 1 && b.reply(false)?[0].kind == "account"
+        let _ = b.work(mut h, NOW)?
+        let _ = a.work(mut h, NOW)?
+        assert b.db.accounts()?.len() == 1 && a.db.accounts()?.len() == 0 && !b.work(mut h, NOW)?.contains("put")
+        // Another one, and this time it goes on both.
+        let second: i64 = a.db.add_server("home", "me@example.org", store.Login { url: "imaps://mail.example.org", user: "me" }, true)?
+        let _ = a.work(mut h, NOW)?
+        let _ = b.work(mut h, NOW)?
+        assert b.db.accounts()?.len() == 2
+        a.db.remove_account(second)?
+        let _ = a.work(mut h, NOW)?
+        let _ = b.work(mut h, NOW)?
+        let _ = b.reply(true)?
+        let _ = b.work(mut h, NOW)?
+        assert [x.name.clone() for x in b.db.accounts()?] == ["work"]
+    } }
+}
+
+test "after a no to the list nothing is exchanged, and a server that has less than before is not believed" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let account: [u8; 16] = share.new_id()?
+        let key: share.AccountKey = share.AccountKey.first()?
+        defer key.wipe()
+        let _ = a.put_in(mut h, "Desk", key, account, true)?
+        let _ = b.put_in(mut h, "Phone", key, account, false)?
+        let _ = b.work(mut h, NOW)?
+        let _ = b.reply(true)?
+        let _ = b.work(mut h, NOW)?
+        let _ = a.work(mut h, NOW)?
+        let _ = mail_account(mut a.db)?
+        assert a.reply(false)?.len() == 1 && a.work(mut h, NOW)? == ["state"]
+        // It does not ask about the same list again.
+        assert a.work(mut h, NOW + 400)? == ["state"] && a.db.device_questions()?.len() == 0 && a.db.devices()? is .Some(w) && w.refused_list == 2 && w.list == 1
+        // The phone has seen more than there is.
+        let .Some(x) = b.db.devices()? else { fail share.Error.Kept }
+        b.db.set_devices(store.Devices { seq: 9, ..x.clone() })?
+        assert b.work(mut h, NOW)? == ["state"] && b.db.devices()? is .Some(y) && y.problem.contains("set back")
+    } }
+}
+
+test "an answer that is lost on the way makes nothing twice, and a file with keys that never counted is thrown away" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let id: i64 = mail_account(mut a.db)?
+        let _ = two(mut h, mut a, mut b)?
+        for name in ["Ida", "Ida Sand"] {
+            a.db.set_name(id, "", name)?
+            let j: Job = a.up_to(mut h, "put")?
+            // The server takes it, and nobody hears that it did.
+            let got: Option<Got> = j.run({ word, token, body =>
+                let _ = said(mut h, word, token, body, NOW)
+                .Err(.Broken { reached: true })
+            })
+            assert got is .Some(.Trouble { again, .. }) && again
+            if got is .Some(g) { a.desk.heard(mut a.db, g, NOW)? }
+            assert a.desk.wait(NOW) is .Some(n) && n > 0
+            let _ = a.work(mut h, NOW)?
+            assert !a.work(mut h, NOW)?.contains("put")
+            let _ = b.work(mut h, NOW)?
+            let there: i64 = b.db.accounts()?[0].id
+            assert b.db.accounts()?.len() == 1 && b.db.signing(there)?.name == name
+        }
+        // The program ended after it wrote the file of another key, and before the store said that it counts.
+        let .Some(w) = a.db.devices()? else { fail share.Error.Kept }
+        a.vault.save(file_of(w, w.file + 1), "nothing")?
+        a.desk = Desk.at(a.vault)
+        assert a.work(mut h, NOW)? == ["state"] && (try a.vault.read(file_of(w, w.file + 1))) is .Err(.Missing(_)) && a.vault.read(file_of(w, w.file))? != ""
+    } }
+}
+
+test "what another device sends is not more trusted than a mail: no script in a signature, and no server that a password may not go to" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let b: Box = a_box("b")?
+        defer b.close()
+        let good: Fields = Fields.of([("kind", ACCOUNT), ("name", "work"), ("address", "me@example.com"), ("url", "imaps://mail.example.test"), ("user", "me"), ("senders", "sales@example.com\nnot an address"), ("send_url", "http://mail.example.test")])
+        for (name, value) in [("url", "imap://mail.example.test"), ("url", "http://mail.example.test"), ("url", "smtps://mail.example.test"), ("url", "nothing"), ("user", ""), ("user", "me\nyou"), ("address", "me\u{7}@example.com"), ("provider", "nobody")] {
+            let bad: Fields = good.clone()
+            bad.set(name, value)
+            assert (try make_account(mut b.db, bad)) is .Err(.Invalid(_))
+        }
+        assert b.db.accounts()?.len() == 0
+        let id: i64 = make_account(mut b.db, good)?
+        assert b.db.senders(id)? == ["sales@example.com"] && b.db.outlet(id)? is .None && b.db.server(id)? is .Some(v) && v.read_only
+        let sign: str = Fields.of([("text", "Ida"), ("html", "<p onclick=\"steal()\">Ida<script>steal()</script></p>")]).json()
+        assert put_signing(mut b.db, id, "", Fields.of([("long", sign), ("name", "Ida"), ("used", "own"), ("lent", "nothing here")]), [])?
+        let now: store.Signing = b.db.signing(id)?
+        assert now.name == "Ida" && now.long.html.contains("Ida") && !now.long.html.contains("steal")
+        assert !put_signing(mut b.db, id, "other@example.com", Fields.none(), [])?
+    } }
+}
+
+test "with a password: an account, a second device that is asked for the code, a new key that it follows, and one that takes it out" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let _ = mail_account(mut a.db)?
+        a.vault.save(owner_of(PASSWORD, URL, USER), SECRET)?
+        a.vault.save(owner_of(INVITATION, URL, USER), INVITED)?
+        a.db.begin_devices(store.Devices { url: URL, user: USER, device: "Desk", errand: "make", errands: 1, began: NOW })?
+        assert a.work(mut h, NOW)?.contains("put")
+        let .Some(w) = a.db.devices()? else { fail share.Error.Kept }
+        assert w.file == 1 && w.errand == "" && w.trouble == "" && w.new_code && (try a.vault.read(owner_of(PASSWORD, URL, USER))) is .Err(.Missing(_))
+        let code: str = code_text(a.vault, w)?
+        b.vault.save(owner_of(PASSWORD, URL, USER), SECRET)?
+        b.vault.save(owner_of(CODE, URL, USER), code)?
+        b.db.begin_devices(store.Devices { url: URL, user: USER, device: "Phone", errand: "sign-in", errands: 1, began: NOW })?
+        let _ = b.work(mut h, NOW)?
+        assert b.reply(true)?.len() == 1
+        let _ = b.work(mut h, NOW)?
+        assert b.db.accounts()?.len() == 1
+        let _ = a.work(mut h, NOW)?
+        assert a.reply(true)?.len() == 1
+        let _ = a.work(mut h, NOW)?
+        // A new key with the same devices is nothing to ask about, and the phone gets the new code too.
+        let .Some(c) = a.db.devices()? else { fail share.Error.Kept }
+        a.vault.save(owner_of(PASSWORD, URL, USER), SECRET)?
+        a.db.set_devices(store.Devices { errand: "new-key", errands: 2, began: NOW, ..c.clone() })?
+        let _ = a.work(mut h, NOW)?
+        let _ = b.work(mut h, NOW)?
+        for x in [a.db.devices()?, b.db.devices()?] { assert x is .Some(y) && y.key == 2 && y.file == 2 && y.errand == "" && y.trouble == "" && y.problem == "" && !y.compare && !y.out }
+        assert a.db.device_questions()?.len() == 0 && b.db.device_questions()?.len() == 0 && b.db.accounts()?.len() == 1
+        // The desk takes the phone out. It is not asked about what it was told to do.
+        let .Some(d) = a.db.devices()? else { fail share.Error.Kept }
+        let .Some(z) = b.db.devices()? else { fail share.Error.Kept }
+        let second: str = code_text(a.vault, d)?
+        assert second != code && code_text(b.vault, z)? == second
+        let marks: Vec<str> = [std.enc.hex_str(x.mark(id_of(d.account) ?? [0; 16])) for x in list_of(d.known) if x.name == "Phone"]
+        a.vault.save(owner_of(PASSWORD, URL, USER), SECRET)?
+        a.db.set_devices(store.Devices { errand: "new-key", without: std.text.join(marks, " "), errands: 3, began: NOW, ..d.clone() })?
+        let _ = a.work(mut h, NOW)?
+        let .Some(e) = a.db.devices()? else { fail share.Error.Kept }
+        assert e.key == 3 && e.file == 3 && e.errand == "" && !e.compare && list_of(e.known).len() == 1 && a.db.device_questions()?.len() == 0
+        assert code_text(a.vault, e)? != second && (try a.vault.read(file_of(d, 2))) is .Err(.Missing(_)) && (try a.vault.read(owner_of(PASSWORD, URL, USER))) is .Err(.Missing(_))
+        // The phone is out, and keeps what it has.
+        let _ = b.work(mut h, NOW)?
+        assert b.db.devices()? is .Some(f) && f.out && b.db.accounts()?.len() == 1
+    } }
+}
