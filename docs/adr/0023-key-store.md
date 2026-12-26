@@ -57,7 +57,8 @@ It is never done by an update. The owner says so, twice, with a restart between:
 2. `mail key close --remove-old`, after the computer was started again, reads and compares once more. Only when both are the same, `key` is removed.
    So is every other key that lies open. An older version can have made one, and the first command closes that too, twice, under names of their own. So is what
    a program left that was stopped while it wrote. The second command closes nothing itself. Until then
-   `mail key` says that an open one is there.
+   `mail key` says that an open one is there. The second command says whether no key lay open, all of them are gone, or one is left. When one is left and none is in use, or
+   the one in use is lost or damaged, the system has nothing to close: a password that is written again makes a key, and then the first command closes both.
 
 The bytes are the same, so everything that `key` opens is opened by the closed ones. No file with a password is written.
 
