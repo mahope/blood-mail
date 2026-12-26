@@ -144,7 +144,7 @@ before it copies, because the old one can be from before two copies were made. T
   store is looked at before anything is put back. If it is not newer than what the version before uses, the store stays and the copy is removed.
   If it is newer, that is written down first, because it cannot be seen any more when the work is half done.
 - **A store that gets its copy back is moved, and not removed** (since 0.1.4), to `mail.db.replaced-1`, or the first number that is free, and its log beside it. Nothing is written over, so what is in it can
-  be found if it was more than the copy has. The owner is told its name. It is removed as the second copy below, seven days after a version that works has first seen it.
+  be found if it was more than the copy has. The window tells the owner its name. It is removed as the second copy below, seven days after a version that works has first seen it.
 - **When nothing can read the store**, nothing is done with it since 0.1.4. The version before can have fetched mail after the copy was made, so the copy can be older. The store, its log and the copy stay as they
   are, the program says what the owner can do, and the copy comes in its place only when the owner has moved the store away. The new version looks for this at the start of each trial and then gives up, so that
   the program that was installed has nothing noted to put back.
