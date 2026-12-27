@@ -145,10 +145,12 @@ before it copies, because the old one can be from before two copies were made. T
   If it is newer, that is written down first, because it cannot be seen any more when the work is half done.
 - **A store that gets its copy back is moved, and not removed** (since 0.1.4), to `mail.db.replaced-1`, or the first number that is free, and its log beside it. Nothing is written over, so what is in it can
   be found if it was more than the copy has. The window tells the owner its name. It is removed as the second copy below, seven days after a version that works has first seen it.
-  The new name is written to the state before anything is moved, so that the owner is told it also when the computer stopped halfway. It is noted as one more
+  The new name is written to the state before anything is moved, so that this program can tell it also when the computer stopped halfway. It is noted as one more
   `copy` line, because the programs from before read those and would refuse a state with a line that they do not know. A log goes to the store with the name that was
   noted. When an older program stopped between the store and its log and noted no name, the log gets a number of its own, and the owner is not told where the store is.
-  Nothing is removed then either.
+  This program removes neither of them then.
+  - It cannot be promised when a program from before 0.1.4 is started after such a stop and does the rest. That one does not tell the name, and when the log was not moved
+    yet, it removes the log, and what was changed last goes with it. The store that was moved stays where it is.
 - **When nothing can read the store**, nothing is done with it since 0.1.4. The version before can have fetched mail after the copy was made, so the copy can be older. The store, its log and the copy stay as they
   are, the program says what the owner can do, and the copy comes in its place only when the owner has moved the store away. The new version looks for this at the start of each trial and then gives up, so that
   the program that was installed has nothing noted to put back.
