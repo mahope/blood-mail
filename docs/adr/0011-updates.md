@@ -136,10 +136,14 @@ A new version is *on trial* from when it is chosen until it has opened the store
   started. Then the copy is put back. A daemon that is started later in the same window does not open the store, neither before nor after that.
 - **A changed store that waits for its copy is not opened** by a version that knows this, also not by the command line or by a newer version that was installed by hand. The versions until 0.1.3 do not
   know it, but cannot use a store that was changed either. One thing is left: when the system cannot read which version is used, a program that is not on trial opens the store.
-- **A store is noted with its whole path**, because the next start can be from another folder. When the system does not say which folder that is, nothing is noted, and then the store is not changed. The
-  socket keeps the path as it was written, because the path of a socket can only be short, and a daemon that runs already has to be found. The versions until 0.1.4 noted the path as it was written. When the
-  copy of such a store is not seen from the folder where the program is started, nothing is concluded from that: the trial goes on, and a store that is to get its copy back waits for a start from its own
-  folder. Until then no new version can be chosen, and the reason names the path. An installed program until 0.1.4 does not know this, and forgets that store.
+- **A store is noted with its whole path**, because the next start can be from another folder. The
+  socket keeps the path as it was written, because the path of a socket can only be short, and a daemon that runs already has to be found. The versions until 0.1.4 noted the path as it was written. When a
+  version that has to change the store cannot say where it is, it copies nothing and asks for the whole path, and that start does not count.
+- **A store that was noted without its whole path** can be in another folder than the one where the program is started. When its copy is not seen from there, a trial goes on, and a store that is to get its
+  copy back waits for a start from its own folder. Until then no new version can be chosen, and the reason names the path. A store with the same file name and a copy beside it is taken for the one that waits: it
+  is not opened when it was changed, and nothing is put back in it from there. When the store itself is seen, has no copy and was not changed, there is nothing to put back, and it is forgotten. That can be another
+  store with the same name. Then the one that waited keeps its copy beside it, and nothing puts that back by itself. When the store was changed and its copy is gone, the owner is told which file to remove, so
+  that it is forgotten. An installed program until 0.1.4 does not know any of this, and forgets such a store at once.
 - **A version on trial that somebody starts from its own folder does not open the store.** The trial would not see what it writes and sends. It says that the program that was installed is to be started. When the
   version has worked, it can be started in that way again.
 - **What stops the end of a trial is said in the window**, where it says what is wrong with an account: that no mail is fetched or sent yet, and why.
