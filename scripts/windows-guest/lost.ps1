@@ -14,7 +14,7 @@ $script:bad = 0
 # Each line goes out of the machine at once, by the first serial port. What is on the disks can be gone when the machine is cut off.
 function Tell($t) {
   $p = $null
-  try { $p = New-Object IO.Ports.SerialPort 'COM1', 115200; $p.WriteTimeout = 3000; $p.Encoding = $utf; $p.Open(); $p.Write("$t`n"); while ($p.BytesToWrite -gt 0) { Start-Sleep -Milliseconds 5 } } catch { } finally { if ($p) { $p.Dispose() } }
+  try { $p = New-Object IO.Ports.SerialPort 'COM1', 115200; $p.WriteTimeout = 3000; $p.Encoding = $utf; $p.Open(); $p.Write("$t`n"); for ($i = 0; $i -lt 300 -and $p.BytesToWrite -gt 0; $i++) { Start-Sleep -Milliseconds 10 } } catch { } finally { if ($p) { $p.Dispose() } }
 }
 function Log($t) { $l = "$(Get-Date -Format HH:mm:ss) $($t -replace '\s+', ' ')"; Write-Host $l; Tell $l; [IO.File]::AppendAllText($log, "$l`r`n", $utf); Copy-Item $log "$src\result-lost.txt" -Force -ErrorAction SilentlyContinue }
 function Check($what, $ok, $more = '') { if ($ok) { Log "RESULT PASSED $what" } else { $script:bad++; Log "RESULT FAILED $what. $more" } }
@@ -44,7 +44,7 @@ function Files($dir) { (Get-ChildItem "$dir\data" -Force | Sort-Object Name | Fo
 function Put($dir, $from, $version) { Copy-Item "$src\$from" "$dir\versions\$version" -Recurse; Shut "$dir\versions\$version" }
 function Version($dir) { (Mail $dir @('version')).said }
 # Is on the disk itself when it comes back, not only in the memory of Windows.
-function Keep($f, $t) { $b = $utf.GetBytes("$t"); $s = New-Object IO.FileStream $f, 'Create', 'Write', 'Read', 4096, 'WriteThrough'; try { $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() } }
+function Keep($f, $t) { $b = $utf.GetBytes("$t"); $s = New-Object IO.FileStream $f, ([IO.FileMode]::Create), ([IO.FileAccess]::Write), ([IO.FileShare]::Read), 4096, ([IO.FileOptions]::WriteThrough); try { $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() } }
 
 # The old programs need the runtime of Visual C++, which this Windows does not have. It is found by the path, so no folder of a program gets a file more.
 $env:PATH = "$src\vc;$env:PATH"
@@ -74,6 +74,14 @@ function Lost($o, $how, $f) {
   Check "the second copy of an update that goes well has the mail, opened with $($o.v), $how" ($r.said -match $name) $r.said
   EndMail $null
 
+  # Whether the installed program finds no mail when the log lies beside the copy. $m is for a folder of its own.
+  function Spoils($m) {
+    if (-not (Test-Path "$db-wal") -or (Get-Item "$db-wal").Length -eq 0) { return $false }
+    $p = "$f-spoils$m"; Install $p $o.v; Copy-Item $copy[0].FullName "$p\data\mail.db"; Copy-Item "$db-wal" "$p\data\mail.db-wal"
+    $r = Mail $p @('list'); EndMail $null
+    return ($r.code -ne 'TIMEOUT' -and $r.said -notmatch $name)
+  }
+
   # Nothing can be written with this name, so 0.1.4 cannot end its trial after it has changed the store.
   New-Item -ItemType Directory "$db.kept.from" | Out-Null; [IO.File]::WriteAllText("$db.kept.from\x", 'x')
   $hold = $null; $met = $false; $stop = (Get-Date).AddMinutes(3)
@@ -92,13 +100,16 @@ function Lost($o, $how, $f) {
   Start-Sleep 2
   $t = [IO.File]::ReadAllText("$f\versions\state")
   if ($how -eq 'log') {
-    # A log that is not empty is the danger: it would be read as a part of the copy. When the kill came after it was emptied, one of another store takes its place.
-    $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }
-    if ($long -eq 0) {
-      $i = "$f-other"; Install $i 'v010'; [void](Mail $i @('import', '--account', 'other', '--address', 'other@example.test', (Letter "other$($o.v)"))); EndMail $null
-      Copy-Item "$i\data\mail.db-wal" "$db-wal" -Force; $long = (Get-Item "$db-wal").Length; Log "   the log is from another store, with $long bytes"
+    # The danger is a log that spoils the copy when it lies beside it. When the kill left none, 0.1.4 makes one: it writes in the changed store, and is killed at that.
+    for ($m = 1; $m -le 20 -and -not (Spoils $m); $m++) {
+      $i = "$f-more$m"; Install $i 'v014'; Copy-Item $db "$i\data\mail.db"; $more = @(foreach ($j in 1..6) { $l = Letter "more$j"; [IO.File]::AppendAllText($l, (("word" + "x" * 60 + "`r`n") * 20000), $utf); "`"$l`"" }) -join ' '
+      $x = Start-Process "$i\mail.exe" -ArgumentList "--store `"$i\data\mail.db`" import --account more --address more@example.test $more" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$i\more.txt"
+      [void](KillAt $x { (Test-Path "$i\data\mail.db-wal") -and (Get-Item "$i\data\mail.db-wal").Length -gt 100000 } 30 ($m * 10))
+      if (Test-Path "$i\data\mail.db-wal") { Copy-Item "$i\data\mail.db-wal" "$db-wal" -Force; Copy-Item "$i\data\mail.db" $db -Force }
     }
-    if ($long -eq 0) { Unsure "the log, with $($o.v)" 'there was nothing in it'; return }
+    $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }
+    if ($m -gt 20) { Unsure "the log, with $($o.v)" "there was none that would spoil the copy. $(Files $f)"; return }
+    Log "   the log would spoil the copy: $long bytes, made by 0.1.4 $($m - 1) times"
     # As after a second start that was killed too. The installed program puts the copy back now, and another program looks at the log: others can read and write it, but not remove it.
     [IO.File]::WriteAllText("$f\versions\state", $t.Replace('trial 1 ', 'trial 2 '), $utf)
     $hold = [IO.File]::Open("$db-wal", 'Open', 'ReadWrite', 'ReadWrite')

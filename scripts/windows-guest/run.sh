@@ -88,7 +88,8 @@ turn() {
             now=$(stat -c %s serial.raw 2>/dev/null || echo 0)
             # What it says is shown here at once, so it is there also when all of this is cut off.
             if [ "$now" -gt "$shown" ]; then tail -c "+$((shown + 1))" serial.raw | head -c $((now - shown)) | plain; shown=$now; fi
-            now=$(stat -c %s beat.raw 2>/dev/null || echo 0)
+            # The firmware can write to this port too, and that is no sign of Windows.
+            now=$(grep -ac ' alive, ' beat.raw 2>/dev/null || true); now=${now:-0}
             if [ "$now" != "$beat" ]; then beat=$now; since=$SECONDS; fi
             if [ "$beat" -gt 0 ] && [ $((SECONDS - since)) -ge 240 ]; then
                 again=$((again + 1)); echo "STOOD STILL $again: nothing from Windows for $((SECONDS - since)) s, after $((SECONDS - start)) s. See still-$again.txt and .png" | tee -a out/stood-still.txt
