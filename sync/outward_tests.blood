@@ -89,13 +89,13 @@ test "a message is sent as it was written, to everybody it is for, and only when
 
 /// Sends one message to a server that is wrong in this way, and gives how many times it was sent, how many drafts
 /// there are here, why, and what is on the server.
-priv fn spoiled(b: std.sync.Mutex<fake.Box>, url: str, bad: str, steps: u64) -> (u64, u64, str, Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+priv fn spoiled(b: std.sync.Mutex<fake.Box>, url: str, bad: str, steps: u64, total_ms: u64 = 2000) -> (u64, u64, str, Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
     let s: store.Store = store.Store.open("/mail.db")?
     defer s.close()
     let a: i64 = ready(mut s, b, url)?
     fake.spoil(b, bad)
     let _ = post(mut s, a, 1)?
-    let _ = run(mut s, a, url, steps)?
+    let _ = run(mut s, a, url, steps, total_ms)?
     let said: Vec<store.Notice> = s.notices(9)?
     (fake.sent(b).len(), s.drafts()?.len(), if said.len() > 0 { "${said[0].action}: ${said[0].why}" } else { "" }, kept(b))
 }
@@ -244,12 +244,16 @@ test "a server that sends, never answers and forgets is not asked to send it aga
 }
 
 test "a server that shows nothing it sent before this one is not believed when it says that it did not send it" {
-    // What is about to leave or was canceled can be forgotten when it leaves, and what is newer can be forgotten when it is older.
-    for (how, at) in [("pending", LONG_AGO), ("canceled", LONG_AGO), ("final", "2027-01-15T08:00:00Z"), ("final", "2027-01-15T08:00:01Z"), ("final", "2027-01-15T07:30:00-01:00"), ("final", ""), ("final", "yesterday")] {
+    // What is about to leave or was canceled can be forgotten when it leaves, and what is newer can be forgotten when it is older. One that
+    // waits for somebody is not forgotten before that is over, and when nothing is said about them, nobody knows.
+    for (how, at, last) in [
+        ("pending", LONG_AGO, "yes"), ("canceled", LONG_AGO, "yes"), ("final", "2027-01-15T08:00:00Z", "yes"), ("final", "2027-01-15T08:00:01Z", "yes"), ("final", "2027-01-15T07:30:00-01:00", "yes"), ("final", "", "yes"), ("final", "yesterday", "yes"),
+        ("final", LONG_AGO, "queued"), ("final", LONG_AGO, ""),
+    ] {
         provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
             assert with_box(1, { b, url =>
                 try {
-                    fake.sent_before(b, how, at)
+                    fake.sent_before(b, how, at, last)
                     spoiled(b, url, "mute", 80)? == (0, 1, "sent-unknown: $UNKEPT", [])
                 }
             })
@@ -258,9 +262,11 @@ test "a server that shows nothing it sent before this one is not believed when i
 }
 
 test "the oldest that a server remembers is what counts, however many it has sent since then" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    // Also for a server that cannot choose, as long as nothing else is older. One that can is not asked about what was canceled.
+    for (canceled, after) in [(0u64, ""), (0, "unfiltered"), (30, "")] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
         assert with_box(1, { b, url =>
             try {
+                for _ in 0..canceled { fake.sent_before(b, "canceled", LONG_AGO) }
                 // One second is enough.
                 fake.sent_before(b, "final", "2027-01-15T07:59:59Z")
                 for _ in 0..30 { fake.sent_before(b, "final", "2027-01-15T09:00:00Z") }
@@ -270,12 +276,131 @@ test "the oldest that a server remembers is what counts, however many it has sen
                 fake.spoil(b, "mute")
                 let _ = post(mut s, a, 1)?
                 let asked: bool = until_job(mut s, a, url, QUICK, NOW, true, { j => j is .Errand { e: .Submit { .. } } })?
-                fake.spoil(b, "")
+                fake.spoil(b, after)
                 let idle: bool = run(mut s, a, url, 80)?
                 asked && idle && fake.sent(b).len() == 1 && s.drafts()?.len() == 0 && s.notices(9)?.len() == 0 && kept(b) == ["f3 $$seen"]
             }
         })
+    } } }
+}
+
+/// How a server can fail at only the questions that a server without a memory made necessary, and how long it is waited for.
+priv const FAR: [(str, u64); 6] = [("sick", 2000), ("cut", 2000), ("gone", 2000), ("unable", 2000), ("busy", 2000), ("mute", 300)]
+
+test "a server that never can say what it keeps does not hold a message for ever, and the owner hears what is certain" {
+    // In the first case nobody got it, and in the other everybody did. The copy is gone in both, and nobody here can see which it is.
+    for (bad, sent) in [("mute", 0u64), ("loses", 1)] { for (how, ms) in FAR {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_box(1, { b, url =>
+                try {
+                    fake.fail_far(b, how)
+                    spoiled(b, url, bad, 400, ms)? == (sent, 1, "sent-unknown: $UNKEPT", [])
+                }
+            })
+        } }
     } }
+}
+
+/// Goes on with a new program each time, which dies after ten jobs. True when one of them had nothing more to do.
+priv fn in_parts(a: i64, url: str, parts: u64, total_ms: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    for _ in 0..parts {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        if run(mut s, a, url, 10, total_ms)? { return true }
+    }
+    false
+}
+
+test "how often a server could not say what it keeps is remembered by the next program" {
+    for (how, ms) in FAR {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_box(1, { b, url =>
+                try {
+                    fake.fail_far(b, how)
+                    let a: i64 = 0
+                    {
+                        let s: store.Store = store.Store.open("/mail.db")?
+                        defer s.close()
+                        a = ready(mut s, b, url)?
+                        fake.spoil(b, "mute")
+                        let _ = post(mut s, a, 1)?
+                    }
+                    let idle: bool = in_parts(a, url, 40, ms)?
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let said: Vec<store.Notice> = s.notices(9)?
+                    idle && s.posts_count(a)? == 0 && s.drafts()?.len() == 1 && said.len() == 1 && said[0].why == UNKEPT && fake.sent(b).len() == 0
+                }
+            })
+        } }
+    }
+}
+
+test "only a server that was reached uses up the tries to find out what became of a message" {
+    let away: Vec<jmap.Error> = [.Net { e: .Connect { host: "mail.example.test" } }, .Net { e: .TimedOut { reached: false } }, .Net { e: .Broken { reached: false } }]
+    let there: Vec<jmap.Error> = [.Net { e: .Broken { reached: true } }, .Net { e: .TimedOut { reached: true } }, .Status { code: 500 }, .Bad { why: "it is cut" }, .Wait { seconds: 0 }]
+    // What failed, how often, and whether that is enough.
+    let cases: Vec<(jmap.Error, u64, bool)> = [(.Method { kind: .Unavailable }, MOST_POSTS, false), (.Method { kind: .Unavailable }, MOST_POSTS + 1, true)]
+    for e in away { cases.push((e.clone(), 40, false)) }
+    for e in there {
+        cases.push((e.clone(), MOST_DOUBTS, false))
+        cases.push((e.clone(), MOST_DOUBTS + 1, true))
+    }
+    for (e, times, enough) in cases {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_box(1, { b, url =>
+                try {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let a: i64 = ready(mut s, b, url)?
+                    fake.spoil(b, "mute")
+                    let _ = post(mut s, a, 1)?
+                    let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits { connect_ms: 2000, total_ms: 2000 }, .None, .None)
+                    let .Some(l) = move made else { return .Ok(false) }
+                    defer l.close()
+                    let p: Progress = Progress.new(a, QUICK)
+                    let (n, told): (u64, bool) = (0, false)
+                    for _ in 0..800 {
+                        if n == times { break }
+                        let job: Job = p.next(mut s, std.sys.Clock.now(), NOW)?
+                        let pulls: bool = job is .Errand { e: .Pull { .. } }
+                        let (done, more): (Done, Told) = if pulls { (Done.Came { c: .Gone { e: e.clone() } }, Told {}) } else { l.perform(job) }
+                        let new: bool = p.apply(mut s, done, more, std.sys.Clock.now(), NOW)?
+                        if pulls {
+                            n += 1
+                            told = new
+                        }
+                    }
+                    let said: Vec<store.Notice> = s.notices(9)?
+                    let waits: bool = s.next_post(a, NOW)? is .Some(x) && x.stage is .Pulling
+                    n == times && told == enough && waits == !enough && s.drafts()?.len() == (if enough { 1 } else { 0 }) && said.len() == (if enough { 1 } else { 0 }) && (!enough || said[0].why == UNKEPT)
+                }
+            })
+        } }
+    }
+}
+
+test "the owner is told that a copy is left on the server only when it can be" {
+    // How the server is wrong after the copy was to be taken away `pulls` times, and what is there then.
+    for (after, pulls, why, left) in [("sticky", 0u64, LEFT, 1u64), ("stuck", 0, LEFT, 1), ("sticky", 1, UNKEPT, 0), ("read-only", 0, LEFT, 1), ("read-only", 1, UNKEPT, 0)] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_box(1, { b, url =>
+                try {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let a: i64 = ready(mut s, b, url)?
+                    fake.spoil(b, "mute")
+                    let _ = post(mut s, a, 1)?
+                    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+                    let there: bool = until_job(mut s, a, url, QUICK, NOW, false, { j => j is .Errand { e: .Pull { .. } } && seen.fetch_add(1, .Relaxed) == pulls })?
+                    if after == "read-only" { s.set_read_only(a, true)? } else { fake.spoil(b, after) }
+                    let idle: bool = run(mut s, a, url, 400)?
+                    let said: Vec<store.Notice> = s.notices(9)?
+                    there && idle && s.posts_count(a)? == 0 && s.drafts()?.len() == 1 && said.len() == 1 && said[0].action == "sent-unknown" && said[0].why == why && fake.items(b).len() == left && fake.sent(b).len() == 0
+                }
+            })
+        } }
+    }
 }
 
 /// Sends one message to a server that is wrong in this way, with a program that dies at its errand number `last`, which is done and
@@ -635,13 +760,59 @@ test "a copy that is far down among the drafts is found, and not put there once 
                 let a: i64 = ready(mut s, b, url)?
                 let _ = post(mut s, a, 1)?
                 let died: bool = until_job(mut s, a, url, QUICK, NOW, true, { j => j is .Errand { e: .Place { .. } } })?
-                // More than the server lists at a time, and one of them has almost the same name.
-                for n in 0..60 { let _ = fake.add(b, std.bytes.of_str("Subject: other $n\r\nMessage-ID: <k1${n}@example.test>\r\n\r\nNo.\r\n"), 3000, "f2") }
+                // More than the server lists at a time. One of them has a name that ours is a part of, so the server finds that one too.
+                for n in 0..60 { let _ = fake.add(b, std.bytes.of_str("Subject: other $n\r\nMessage-ID: <${if n == 0 { "kk1" } else { "x$n" }}@example.test>\r\n\r\nNo.\r\n"), 3000, "f2") }
                 let idle: bool = run(mut s, a, url, 400)?
                 died && idle && subjects(b) == ["mail 1"] && fake.items(b).len() == 61 && [k.clone() for k in kept(b) if k.starts_with("f3")] == ["f3 $$seen"]
             }
         })
     } }
+}
+
+test "a server that never can look for a copy does not hold a message for ever" {
+    // The copy is among sixty others, and the server is asked to look for it: before it is put there, to delete it, and in sent mail.
+    for (what, folder) in [("place", "f2"), ("drop", "f2"), ("file", "f3")] { for (how, ms) in FAR { for whole in [true, false] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_box(1, { b, url =>
+                try {
+                    let a: i64 = 0
+                    let died: bool = true
+                    {
+                        let s: store.Store = store.Store.open("/mail.db")?
+                        defer s.close()
+                        a = ready(mut s, b, url)?
+                        let _ = post(mut s, a, 1)?
+                        if what == "file" {
+                            // It was sent, and somebody deleted it before the answer came.
+                            fake.spoil(b, "silent")
+                            died = until_job(mut s, a, url, QUICK, NOW, true, { j => j is .Errand { e: .Submit { .. } } })?
+                            for x in fake.items(b) { fake.destroy(b, x.id) }
+                            fake.spoil(b, "")
+                        } else { died = until_job(mut s, a, url, QUICK, NOW, true, { j => j is .Errand { e: .Place { .. } } })? }
+                        if what == "drop" {
+                            s.set_read_only(a, true)?
+                            let _ = run(mut s, a, url, 200)?
+                            s.set_read_only(a, false)?
+                        }
+                    }
+                    for n in 0..60 { let _ = fake.add(b, std.bytes.of_str("Subject: other $n\r\nMessage-ID: <x$n@example.test>\r\n\r\nNo.\r\n"), 3000, folder) }
+                    fake.fail_far(b, how)
+                    let idle: bool = in_parts(a, url, if whole { 0 } else { 90 }, ms)?
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    if whole { idle = run(mut s, a, url, 900, ms)? }
+                    let over: bool = died && idle && s.next_post(a, NOW)? is .None
+                    // One copy too many is the price, and nobody gets it twice.
+                    let there: u64 = [k.clone() for k in kept(b) if k == "f3 $$seen"].len()
+                    match what {
+                        "place" => over && subjects(b) == ["mail 1"] && s.drafts()?.len() == 0 && s.notices(9)?.len() == 0 && there == 1 && fake.items(b).len() == 62,
+                        "drop" => over && fake.sent(b).len() == 0 && s.drafts()?.len() == 1 && fake.items(b).len() == 61,
+                        _ => over && subjects(b) == ["mail 1"] && s.drafts()?.len() == 0 && s.notices(9)?.len() == 0 && there == 1 && fake.items(b).len() == 61,
+                    }
+                }
+            })
+        } }
+    } } }
 }
 
 test "a server that cannot send now is left alone for a while" {

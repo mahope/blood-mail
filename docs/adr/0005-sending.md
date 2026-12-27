@@ -35,14 +35,27 @@ the server cannot say, the draft comes back, and the owner is told to look in se
 
 **That a server does not know of a message is no proof when it forgets.** RFC 8621 lets a server forget what it has sent, at once or
 after some time, and then it says the same as one that was never asked. So when it says so after the copy is gone, it is also asked for the oldest that it
-remembers sending, whatever that was. It is believed only when one of those is `final` and has a `sendAt` from before the owner sent this message: a server
-that still has something older would have this one too. What is about to leave, was canceled, is newer, or has a time that cannot
-be read, is no proof. Neither is a server that does not answer the question. Without a proof the message is not sent again. The draft comes back, and the
+remembers sending, whatever that was. It is believed only when one of those is `final`, has a `sendAt` from before this message can have left, and waits for
+nobody. A server may only forget a message when it is done with it, and `final` alone does not say that: it says that somebody has got it, and one that still
+waits for somebody else is kept for as long as that takes. A server that forgets in the order that it was done with them, and still has something
+that was done before this message was sent, would have this one too. What is about to leave, was canceled, is newer, or has a time that cannot
+be read, is no proof. Neither is one that says nothing about those it was for. Without a proof the message is not sent again. The draft comes back, and the
 owner is told that it can have been sent although it is not in sent mail, because the copy was taken away. Only the last answer counts, so a
 program that dies has nothing to remember.
 
-The price is paid by an account that has not sent anything before, or whose server keeps nothing: when just that answer is lost, the
-owner has to decide, also when the message was not sent.
+This message can have left when the owner sent it, or, when a time was chosen, at that time. The later of the two counts, because it is held here
+until then. So what was sent in between is a proof too.
+
+Those that can be a proof are asked for by status and time. A server that cannot choose, or that finds none, is asked for the ten oldest of all,
+once. With more than ten that prove nothing before the first that does, the owner has to decide.
+
+The price is paid by an account that has not sent anything before, or whose server keeps nothing, never says who has got a message, or says `queued` for
+ever: when just that answer is lost, the owner has to decide, also when the message was not sent.
+
+**A question that never gets an answer does not hold a message for ever.** When the copy is gone, and the server then fails 12 times to say what became of the
+message, which takes more than twenty minutes, the draft comes back in the same way. A server that says each time that it could not answer gets eight tries. The
+tries are counted in the store, so a new program goes on from there. A server that cannot be reached is not counted, and neither is a program that is told to
+stop. The owner is told to look for a copy that is left on the server only when it could not be deleted.
 
 **Told to stop is not a lost answer.** When the program is told to stop before a single byte of the question was sent, that is written down,
 and the next one asks the server to send it without finding out anything first.
@@ -93,7 +106,8 @@ message, also not in the copy in sent mail. The draft here had them, and the sto
   just been put there, not even after five seconds, so some messages were in sent mail twice. Now the newest
   messages in the folder are read, which takes a few milliseconds. The search is only used when it is not among them. What it finds is
   read too, and it is ours only when the `Message-ID` is. That it finds nothing is no proof, so a copy can still be there twice when
-  many others came to the folder meanwhile and the server is behind.
+  many others came to the folder meanwhile and the server is behind. The same goes when the step has failed four times, because then the server is not asked to
+  search any more: one copy too many is better than a message that never leaves.
 - The first version kept in memory how long it had waited. A program that was killed every second then waited forever.
   That time is in the store now.
 - Our scripted server did none of this. A test against a real server that kills the program over and over found all three.
@@ -117,5 +131,10 @@ again and again, and counts what each of two people got, one of them hidden, and
   that answers wrongly when it is asked about one message.
 - The time of the proof is compared with the clock of this computer. If that was ahead when the owner sent the message, something newer can
   count as older. It matters only for a server that forgets after a time, and only when the program was away for about that long.
+- A server can count the time from when it was done with a message, and does not say when that was. Something older that took days to reach its last
+  recipient can then be remembered longer than this message, although nobody waits for it any more. That takes a lost answer, and a program that was away for
+  about as long as the server remembers.
+- Before the copy is taken away, a server that answers with an error each time it is asked what it did is asked again for as long as it does that. The
+  account says why, and the message cannot be taken back meanwhile.
 - A message can be refused later, by the server of the person it is for. That comes back as mail, like everywhere else.
 - Sending at a time that was chosen came afterwards, with the same queue ([ADR 18](0018-later.md)). Files are in [ADR 15](0015-files.md).
