@@ -1,0 +1,335 @@
+namespace net
+
+// Where other computers come in: HTTP/1.1 for a server that is always on. It listens on 127.0.0.1 only. A web server on the same computer
+// stands before it, with the certificate and the encryption, and says who asks. See docs/adr/0020-devices.md.
+//
+// Nobody can make it grow or wait: one request on each connection, a length that is known before anything is read, a time for each part, and
+// a most for all of them together. Whoever uses it sees the head first, and decides whether the rest is read at all.
+
+/// What a door puts up with. The web server before it takes in all of a request before it asks here, so nobody far away can be slow here.
+@derive(Copy)
+pub struct Manners {
+    /// Connections at a time.
+    pub guests: u64 = 64
+    /// Bytes of requests and answers at a time, for all of them together.
+    pub held: u64 = 67_108_864
+    /// How long the head may take, and then the rest, and then the answer.
+    pub head_ms: u64 = 5_000
+    pub body_ms: u64 = 60_000
+    pub answer_ms: u64 = 60_000
+}
+
+pub linear struct Door { priv listener: std.os.Fd, priv poll: std.sys.Poller, priv port: u16, priv callers: Vec<Caller>, priv next: u64, priv manners: Manners }
+
+/// The head of a request. `id` is for what is said to it.
+pub struct Head {
+    pub id: u64
+    pub method: str
+    pub target: str
+    /// How long the rest is.
+    pub length: u64
+    priv headers: Vec<(str, str)>
+}
+
+/// The header with this name, which is written in lower case. Nothing when it is there twice.
+pub fn Head.header(h: Head, name: str) -> Option<str> { one_header(h.headers, name) }
+
+priv fn one_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    let all: Vec<str> = [h.1.clone() for h in headers if h.0 == name]
+    if all.len() == 1 { .Some(all[0].clone()) } else { .None }
+}
+
+/// What happened at the door.
+pub enum Knock {
+    /// Somebody wants something. Nothing more is read before [[Door.let_in]], or [[Door.answer]] ends it.
+    Asks { head: Head }
+    /// All of what was let in is here.
+    Said { id: u64, body: Vec<u8> }
+}
+
+/// What to say.
+pub struct Reply { pub status: u64, pub json: str, pub wait: Option<u64> = .None }
+
+priv const AT_THE_DOOR: std.sys.Token = std.sys.Token { raw: 1 }
+priv const FIRST_CALLER: u64 = 100
+priv const MAX_CALL: u64 = 16_384
+priv const MOST_HEADERS: u64 = 64
+/// Read or written at a time, so that the others get their turn.
+priv const PART: u64 = 262_144
+/// After an answer to something that was not read, so much of it is read and thrown away, for so long, and from so many at a time. Whoever still writes
+/// would otherwise see a broken connection, and not the answer.
+priv const MOST_THROWN: u64 = 1_048_576
+priv const THROW_MS: u64 = 1_000
+priv const MOST_THROWERS: u64 = 16
+
+priv enum Stage {
+    Head
+    /// Its head was given away, and nobody has decided yet.
+    Asked { length: u64 }
+    Body { length: u64 }
+    /// The rest was given away, and the answer is being made.
+    Thought
+    Answer
+    /// The answer is sent, and so much may still come of what nobody wanted.
+    Thrown { left: u64 }
+}
+
+priv linear struct Caller { fd: std.os.Fd, id: u64, stage: Stage, rx: std.bytes.Bytes, tx: std.bytes.Bytes, until: u64, unread: u64 = 0 }
+
+priv fn Caller.close(move c: Caller) needs { std.sys.Net } {
+    let Caller { fd, rx, tx, .. } = move c
+    // A token can be in it.
+    rx.zeroize()
+    tx.zeroize()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// A door on 127.0.0.1. With 0 the system chooses the port.
+pub fn Door.open(port: u16, manners: Manners) -> Door needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let made: Option<std.os.Fd> = try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port), std.sys.ListenOptions {})
+    let .Some(fd) = move made else { fail .Connect { host: "127.0.0.1" } }
+    let at: Option<u16> = try std.sys.Net.local_port(fd)
+    let poll: Option<std.sys.Poller> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, fd.borrow(), AT_THE_DOOR, std.sys.Interest.of(.Readable))?
+        p
+    }
+    let .Some(p) = move poll else {
+        std.sys.Net.close_quiet(move fd)
+        fail .Connect { host: "127.0.0.1" }
+    }
+    Door { listener: move fd, poll: p, port: at ?? 0, callers: [], next: FIRST_CALLER, manners }
+}
+
+pub fn Door.port(d: Door) -> u16 { d.port }
+
+pub fn Door.close(move d: Door) needs { std.sys.Net, std.sys.Poll } {
+    let Door { listener, poll, callers, .. } = move d
+    for c in move callers { c.close() }
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// How many are here, for tests.
+fn Door.guests(d: Door) -> u64 { d.callers.len() }
+
+/// Waits for `ms` at most, does what can be done without waiting for anybody, and says what happened.
+pub fn Door.wait(mut d: Door, ms: u64) -> Vec<Knock> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    // Those who say nothing at all are looked at once a second.
+    let nap: u64 = if d.callers.len() > 0 { std.num.min(ms, 1000u64) } else { ms }
+    // What came together with the head is no news to the system.
+    for c in d.callers { if c.is_full() { nap = 0 } }
+    let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut d.poll, mut events, .Some(nap * 1_000_000))
+    if got is .Err(e) && !e.is_interrupted() { fail .Broken { reached: false } }
+    let ready: Set<u64> = Set.new()
+    for e in events { ready.insert(e.token.raw) }
+    let out: Vec<Knock> = []
+    let now: u64 = std.sys.Clock.now()
+    let throwers: u64 = 0
+    for c in d.callers { if c.stage is .Thrown { .. } { throwers += 1 } }
+    let left: Vec<Caller> = []
+    let all: Vec<Caller> = std.mem.replace(mut d.callers, [])
+    for c in move all {
+        if c.is_full() { c.give(mut out) }
+        let stays: bool = now < c.until && (!ready.contains(c.id) || c.turn(d.manners, mut out) || c.throws(mut throwers))
+        if stays && watch(mut d.poll, c) { left.push(move c) } else {
+            std.sys.Poll.deregister_fd(mut d.poll, c.fd.borrow()) ?? ()
+            c.close()
+        }
+    }
+    for c in move left { d.callers.push(move c) }
+    if ready.contains(AT_THE_DOOR.raw) { d.greet() }
+    out
+}
+
+/// Waits for what comes next from this one, and for nothing while somebody else has to decide.
+priv fn watch(mut poll: std.sys.Poller, c: Caller) -> bool needs { std.sys.Poll } {
+    let what: std.sys.Interest = match c.stage {
+        .Head | .Body { .. } | .Thrown { .. } => std.sys.Interest.of(.Readable),
+        .Answer => std.sys.Interest.of(.Writable),
+        .Asked { .. } | .Thought => return true,
+    }
+    let r: Option<()> = try std.sys.Poll.modify_fd(mut poll, c.fd.borrow(), std.sys.Token { raw: c.id }, what)
+    r is .Some(_)
+}
+
+/// Lets in those who wait outside, while there is room.
+priv fn Door.greet(mut d: Door) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..d.manners.guests {
+        let r: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(d.listener)
+        let .Some(fd) = move r else { return }
+        let id: u64 = d.next
+        d.next += 1
+        let set: Option<()> = if d.callers.len() >= d.manners.guests { .None } else {
+            try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                std.sys.Poll.register_fd(mut d.poll, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
+            }
+        }
+        if set is .None {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        d.callers.push(move Caller { fd: move fd, id, stage: .Head, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), until: std.sys.Clock.now() + d.manners.head_ms * 1_000_000 })
+    }
+}
+
+/// One part for this caller. False when it is over.
+priv fn Caller.turn(mut c: Caller, m: Manners, mut out: Vec<Knock>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    match c.stage {
+        .Head => c.hear_head(m, mut out),
+        .Body { length } => {
+            // One byte more than was said is one too many.
+            if !c.hear(length + 1) || c.rx.len() > length { return false }
+            if c.rx.len() == length { c.give(mut out) }
+            true
+        }
+        // It hung up, or says more than it was asked for.
+        .Asked { .. } | .Thought => true,
+        .Answer => c.speak(),
+        .Thrown { left } => {
+            if !c.hear(std.num.min(left, PART)) { return false }
+            let n: u64 = c.rx.len()
+            c.rx.zeroize()
+            c.rx = std.bytes.Bytes.new()
+            c.stage = .Thrown { left: left - n }
+            left > n
+        }
+    }
+}
+
+/// Whether there is still something to throw away, when the answer is sent.
+priv fn Caller.throws(mut c: Caller, mut throwers: u64) -> bool needs { std.sys.Clock } {
+    if !(c.stage is .Answer) || c.tx.len() > 0 || c.unread == 0 || throwers >= MOST_THROWERS { return false }
+    throwers += 1
+    c.stage = .Thrown { left: std.num.min(c.unread, MOST_THROWN) }
+    c.until = std.sys.Clock.now() + THROW_MS * 1_000_000
+    true
+}
+
+/// All of the rest is here, and was not given away yet.
+priv fn Caller.is_full(c: Caller) -> bool { if c.stage is .Body { length } { c.rx.len() == length } else { false } }
+
+priv fn Caller.give(mut c: Caller, mut out: Vec<Knock>) {
+    c.stage = .Thought
+    let all: std.bytes.Bytes = std.mem.replace(mut c.rx, std.bytes.Bytes.new())
+    out.push(.Said { id: c.id, body: std.bytes.Bytes.into_vec(move all) })
+}
+
+/// Reads a part, and never has more than `most`. False when the other end is gone.
+priv fn Caller.hear(mut c: Caller, most: u64) -> bool needs { std.sys.Net } {
+    if c.rx.len() >= most { return true }
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut c.rx, std.num.min(most - c.rx.len(), PART))
+    match r {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .WouldBlock || e.is_interrupted(),
+    }
+}
+
+priv fn Caller.hear_head(mut c: Caller, m: Manners, mut out: Vec<Knock>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if !c.hear(MAX_CALL) { return false }
+    let b: [u8] = c.rx
+    let end: u64 = b.find(0, b.len(), b"\r\n\r\n")
+    if end == b.len() {
+        if b.len() < MAX_CALL { return true }
+        c.unread = MOST_THROWN
+        c.say(Reply { status: 431, json: "{\"error\":\"too-large\"}" }, m)
+        return true
+    }
+    let read: Option<Head> = read_head(b[0..end], c.id)
+    let .Some(h) = read else {
+        c.unread = MOST_THROWN
+        c.say(Reply { status: 400, json: "{\"error\":\"wrong\"}" }, m)
+        return true
+    }
+    c.rx.consume(end + 4)
+    c.stage = .Asked { length: h.length }
+    // Whoever decides does it at once.
+    c.until = std.sys.Clock.now() + m.body_ms * 1_000_000
+    out.push(.Asks { head: h.clone() })
+    true
+}
+
+/// A head that can be understood in one way. The one before this server and this one could otherwise read two different requests.
+priv fn read_head(head: [u8], id: u64) -> Option<Head> {
+    if !head.all({ c => (c >= ' ' && c < 127) || c == '\r' || c == '\n' }) { return .None }
+    let lines: Vec<str> = std.text.from_utf8_lossy(head).split("\r\n")
+    if lines.len() > MOST_HEADERS + 1 { return .None }
+    let first: Vec<str> = lines[0].split(" ")
+    if first.len() != 3 || !(first[2] == "HTTP/1.1" || first[2] == "HTTP/1.0") || !first[1].starts_with("/") { return .None }
+    let headers: Vec<(str, str)> = []
+    for i in 0..lines.len() {
+        // A line that ends in another way.
+        if lines[i].contains("\r") || lines[i].contains("\n") { return .None }
+        if i == 0 { continue }
+        let cut: u64 = lines[i].find(":") ?? return .None
+        let name: str = lines[i][0..cut].lower()
+        let letters: [u8] = name
+        if letters.len() == 0 || !letters.all({ c => std.text.is_ascii_alnum(c) || c == '-' || c == '_' }) { return .None }
+        headers.push((name, lines[i][cut + 1..].trim().clone()))
+    }
+    let said: Vec<str> = [h.1.clone() for h in headers if h.0 == "content-length"]
+    if said.len() > 1 || headers.any({ h => h.0 == "transfer-encoding" }) { return .None }
+    let length: u64 = 0
+    if said.len() == 1 {
+        let digits: [u8] = said[0]
+        if digits.len() == 0 || digits.len() > 12 || !digits.all({ c => c >= '0' && c <= '9' }) { return .None }
+        length = std.num.parse_u64(said[0]) ?? return .None
+    }
+    .Some(Head { id, method: first[0].clone(), target: first[1].clone(), length, headers })
+}
+
+/// Reads the rest of what this one says, for `ms` at most. False when there is no room for it now, and then it has to be answered.
+pub fn Door.let_in(mut d: Door, id: u64, ms: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let held: u64 = 0
+    // What came of this one together with its head is part of `length` below, and is not counted twice.
+    for c in d.callers { if c.id != id { held += c.tx.len() + (if c.stage is .Body { length } { length } else { c.rx.len() }) } }
+    let i: u64 = d.place_of(id) ?? return false
+    let .Asked { length } = d.callers[i].stage else { return false }
+    if held + length > d.manners.held || d.callers[i].rx.len() > length { return false }
+    d.callers[i].stage = .Body { length }
+    d.callers[i].until = std.sys.Clock.now() + std.num.min(ms, d.manners.body_ms) * 1_000_000
+    watch(mut d.poll, d.callers[i])
+}
+
+/// Whether this one has not hung up.
+pub fn Door.is_here(d: Door, id: u64) -> bool { d.place_of(id) is .Some(_) }
+
+priv fn Door.place_of(d: Door, id: u64) -> Option<u64> {
+    for i in 0..d.callers.len() { if d.callers[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Says this and hangs up. Nothing happens when that one is gone.
+pub fn Door.answer(mut d: Door, id: u64, r: Reply) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let i: u64 = d.place_of(id) ?? return
+    d.callers[i].say(r, d.manners)
+    let _ = watch(mut d.poll, d.callers[i])
+}
+
+priv fn Caller.say(mut c: Caller, r: Reply, m: Manners) needs { std.sys.Clock } {
+    if c.stage is .Asked { length } { c.unread = if length > c.rx.len() { length - c.rx.len() } else { 0 } }
+    c.stage = .Answer
+    c.rx.zeroize()
+    c.rx = std.bytes.Bytes.new()
+    let wait: str = if r.wait is .Some(n) { "Retry-After: $n\r\n" } else { "" }
+    c.tx.push_str("HTTP/1.1 ${r.status} ${if r.status == 200 { "OK" } else { "No" }}\r\nContent-Type: application/json\r\nContent-Length: ${r.json.len()}\r\n${wait}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    c.tx.push_str(r.json)
+    c.until = std.sys.Clock.now() + m.answer_ms * 1_000_000
+}
+
+/// Sends a part. False when all of it is sent, or the other end is gone.
+priv fn Caller.speak(mut c: Caller) -> bool needs { std.sys.Net } {
+    let end: u64 = std.num.min(c.tx.len(), PART)
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(c.fd, c.tx.view_of()[0..end], b"")
+    match r {
+        .Ok(n) => {
+            c.tx.consume(n)
+            if c.tx.len() == 0 { std.sys.Net.shutdown_write(c.fd) ?? () }
+            c.tx.len() > 0
+        }
+        .Err(e) => e.kind is .WouldBlock || e.is_interrupted(),
+    }
+}

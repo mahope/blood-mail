@@ -1,0 +1,267 @@
+namespace hub
+
+// The whole way with real keys, as two devices of one owner go it, and then over a connection.
+
+priv const PASSWORD: str = "correct horse battery staple"
+priv const SERVER: str = "sync.example.com"
+priv const SECRET_TEXT: str = "Best wishes, Ida at ida@example.test"
+
+/// What a device keeps between two questions.
+priv linear struct Own { keys: share.DeviceKeys, key: share.AccountKey, token: str, known: Vec<share.Device>, last: [u8; 32], listed: u64, seq: u64 }
+
+priv fn Own.wipe(move o: Own) {
+    let Own { keys, key, .. } = move o
+    keys.wipe()
+    key.wipe()
+}
+
+/// Puts another key in the place of the one that a device had.
+priv fn Own.follow(mut o: Own, move key: share.AccountKey, sum: [u8; 32], devices: Vec<share.Device>, listed: u64) {
+    let old: share.AccountKey = std.mem.replace(mut o.key, move key)
+    old.wipe()
+    o.last = sum
+    o.known = devices.clone()
+    o.listed = listed
+}
+
+priv fn home(account: [u8; 16]) -> share.Home { share.Home { account, server: SERVER } }
+priv fn mark_of(d: share.Device, account: [u8; 16]) -> str { std.enc.hex_str(d.mark(account)) }
+priv fn unpacked(json: str, name: str) -> Vec<u8> { std.enc.base64_decode_vec(said(json, name), .Standard) ?? [] }
+priv fn numbered(json: str, name: str) -> u64 {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes(json, 8)
+    if v is .Some(form) { number(form, name) ?? 0 } else { 0 }
+}
+
+/// The first piece in an answer.
+priv fn first_piece(json: str) -> std.json.Value fails { Refusal } {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes(json, 8)
+    list(v ?? fail .Wrong, "pieces", 10)?[0].clone()
+}
+
+/// What is in the files of the server, as a thief finds it.
+priv fn all_files() -> str needs { std.sys.Fs } {
+    let out: str = ""
+    for path in ["/hub.db", "/hub.db-wal"] {
+        let b: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        if b is .Some(all) { out.push(std.enc.hex_str(all)) }
+    }
+    out
+}
+
+test "two devices: an account, a signature that both change, a new key that one makes and the other follows, and then one is taken out" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let account: [u8; 16] = share.new_id()?
+        let salt: Vec<u8> = share.new_salt()?
+        let code: share.Code = share.Code.fresh()?
+        defer code.wipe()
+        let place: share.Place = share.Place { account, name: share.new_id()?, number: 1 }
+        let piece: str = std.enc.hex_str(place.name)
+        let secrets: Vec<str> = [std.enc.hex_str(SECRET_TEXT), std.enc.hex_str(PASSWORD), std.enc.hex_str(code.expose()), std.enc.hex_str(INVITATION)]
+        {
+            let h: Hub = a_hub()?
+            defer h.close()
+
+            // The desk makes the account.
+            let desk: Own = Own { keys: share.DeviceKeys.fresh()?, key: share.AccountKey.first()?, token: "", known: [], last: [0; 32], listed: 1, seq: 0 }
+            defer desk.wipe()
+            desk.known = [desk.keys.device("Desk")]
+            let me: share.SignIn = share.SignIn.with_new_password(PASSWORD, code, home(account), salt, share.LEAST_WORK, share.MOST_WORK)?
+            defer me.wipe()
+            let listed: Vec<u8> = desk.key.seal_devices(account, 1, share.DeviceList { devices: desk.known.clone(), last: desk.last })?
+            let desk_mark: str = mark_of(desk.known[0], account)
+            let made: str = ask(mut h, "create", "", "{\"invitation\":\"$INVITATION\",\"name\":\"ida@example.test\",\"account\":\"${std.enc.hex_str(account)}\",\"salt\":\"${coded(salt)}\",$WORK,\"proof\":\"${coded(me.proof())}\",\"locked\":\"${coded(desk.key.lock(account, me)?)}\",\"list\":\"${coded(listed)}\",\"mark\":\"$desk_mark\"}")?
+            desk.token = said(made, "token")
+            secrets.push(std.enc.hex_str(desk.token))
+            secrets.push(std.enc.hex_str(me.proof()))
+            secrets.push(std.enc.hex_str(desk.key.expose()))
+            secrets.push(std.enc.hex_str("Desk"))
+            let first: Vec<u8> = desk.key.seal(place, SECRET_TEXT)?
+            assert ask(mut h, "put", desk.token, "{\"name\":\"$piece\",\"was\":0,\"key\":1,\"sealed\":\"${coded(first)}\"}")? == "{\"number\":1,\"seq\":1}"
+
+            // The phone knows the name, the password and the code, and gets the rest.
+            let told: str = ask(mut h, "hello", "", "{\"name\":\"ida@example.test\"}")?
+            assert said(told, "account") == std.enc.hex_str(account) && unpacked(told, "salt") == salt
+            let work: share.Work = share.Work { memory_kib: numbered(told, "memory").to_u32(), rounds: numbered(told, "rounds").to_u32(), lanes: numbered(told, "lanes").to_u32() }
+            let phone_me: share.SignIn = share.SignIn.from(PASSWORD, code, home(account), unpacked(told, "salt"), work, share.MOST_WORK)?
+            defer phone_me.wipe()
+            let keys: share.DeviceKeys = share.DeviceKeys.fresh()?
+            defer keys.wipe()
+            let phone_is: share.Device = keys.device("Phone")
+            let entered: str = ask(mut h, "sign-in", "", "{\"name\":\"ida@example.test\",\"proof\":\"${coded(phone_me.proof())}\",\"mark\":\"${mark_of(phone_is, account)}\"}")?
+            let token: str = said(entered, "token")
+            let tel: Own = Own { keys: share.DeviceKeys.known(keys.expose_open(), keys.expose_sign())?, key: share.AccountKey.unlock(unpacked(entered, "locked"), account, phone_me, 1)?, token, known: [], last: [0; 32], listed: 0, seq: 0 }
+            defer tel.wipe()
+            // It sees the whole list, and puts itself on it.
+            let now: str = ask(mut h, "list", tel.token, "{}")?
+            let got: share.FetchedList = tel.key.open_devices(account, numbered(now, "number"), 0, [], tel.last, unpacked(now, "sealed"))?
+            let seen: share.Difference = got.difference.clone()
+            assert seen.added == desk.known
+            tel.known = got.take(seen, share.Here { known: [], key: 1, list: 0 })?.devices.clone()
+            tel.known.push(phone_is.clone())
+            let longer: Vec<u8> = tel.key.seal_devices(account, 2, share.DeviceList { devices: tel.known.clone(), last: tel.last })?
+            assert ask(mut h, "put-list", tel.token, "{\"was\":1,\"key\":1,\"sealed\":\"${coded(longer)}\"}")? == "{\"number\":2}"
+            tel.listed = 2
+
+            // The signature that was written on the desk is on the phone.
+            let p: std.json.Value = first_piece(ask(mut h, "pieces", tel.token, "{\"after\":0}")?)?
+            let opened: std.crypto.Secret<Vec<u8>> = tel.key.open(place, 0, bytes(p, "sealed")?)?
+            assert std.text.from_utf8_lossy(opened.expose_bytes()) == SECRET_TEXT
+            opened.wipe()
+            // Both write another one. The phone is second, gets what the desk wrote, and puts its own on top.
+            let by_desk: Vec<u8> = desk.key.seal(share.Place { number: 2, ..place }, "from the desk")?
+            let by_phone: Vec<u8> = tel.key.seal(share.Place { number: 2, ..place }, "from the phone")?
+            assert ask(mut h, "put", desk.token, "{\"name\":\"$piece\",\"was\":1,\"key\":1,\"sealed\":\"${coded(by_desk)}\"}") is .Ok(_)
+            let r: Result<str, Refusal> = ask(mut h, "put", tel.token, "{\"name\":\"$piece\",\"was\":1,\"key\":1,\"sealed\":\"${coded(by_phone)}\"}")
+            let .Err(.Changed { now: theirs }) = r else { fail Refusal.Wrong }
+            assert numbered(theirs, "number") == 2 && unpacked(theirs, "sealed") == by_desk
+            let on_top: Vec<u8> = tel.key.seal(share.Place { number: 3, ..place }, "from both")?
+            assert ask(mut h, "put", tel.token, "{\"name\":\"$piece\",\"was\":2,\"key\":1,\"sealed\":\"${coded(on_top)}\"}")? == "{\"number\":3,\"seq\":3}"
+
+            // The desk sees the phone, and its owner says yes.
+            let now: str = ask(mut h, "list", desk.token, "{}")?
+            let got: share.FetchedList = desk.key.open_devices(account, numbered(now, "number"), desk.listed, desk.known, desk.last, unpacked(now, "sealed"))?
+            let seen: share.Difference = got.difference.clone()
+            assert seen.added == [phone_is.clone()] && seen.gone.len() == 0
+            desk.known = got.take(seen, share.Here { known: desk.known.clone(), key: 1, list: desk.listed })?.devices.clone()
+            desk.listed = 2
+
+            // Something else was removed, and only the mark of it is left.
+            let removed: share.Place = share.Place { account, name: share.new_id()?, number: 1 }
+            let its_mark: Vec<u8> = desk.key.seal(removed, "removed")?
+            assert ask(mut h, "put", desk.token, "{\"name\":\"${std.enc.hex_str(removed.name)}\",\"was\":0,\"key\":1,\"sealed\":\"${coded(its_mark)}\"}")? == "{\"number\":1,\"seq\":4}"
+
+            // It makes a new key and a new code, and both stay. The mark goes for good.
+            let next: share.AccountKey = desk.key.next()?
+            defer next.wipe()
+            let new_code: share.Code = share.Code.fresh()?
+            defer new_code.wipe()
+            let both: Vec<share.Held> = [share.Held { name: place.name, removed: false }, share.Held { name: removed.name, removed: true }]
+            let (change, desk_has): (Vec<u8>, share.Pieces) = share.write_change(next, new_code, account, desk.last, desk.keys, desk.known, [], share.Pieces.known(both, []), [removed.name])?
+            let sum: [u8; 32] = share.sum_of(change)
+            let list_3: Vec<u8> = next.seal_devices(account, 3, share.DeviceList { devices: desk.known.clone(), last: sum })?
+            let again: Vec<u8> = next.seal(share.Place { number: 4, ..place }, "from both")?
+            // The new proof is invented: to work out a real one takes long, and the server cannot tell.
+            let turn: str = "{\"key\":2,\"at\":4,\"was\":2,\"proof\":\"${coded(me.proof())}\",\"change\":\"${coded(change)}\",\"salt\":\"${coded(salt)}\",$WORK,\"new\":\"${proof(2)}\",\"locked\":\"${coded(next.lock(account, me)?)}\",\"list\":\"${coded(list_3)}\",\"stay\":[\"$desk_mark\",\"${mark_of(phone_is, account)}\"],\"pieces\":[{\"name\":\"$piece\",\"sealed\":\"${coded(again)}\"}],\"gone\":[\"${std.enc.hex_str(removed.name)}\"]}"
+            assert ask(mut h, "change-key", desk.token, turn)? == "{\"key\":2}"
+            desk.follow(share.AccountKey.known(2, next.expose())?, sum, desk.known.clone(), 3)
+
+            // The phone is told that there is another key, asks for the change, and follows it.
+            assert why(ask(mut h, "put", tel.token, "{\"name\":\"$piece\",\"was\":4,\"key\":1,\"sealed\":\"${coded(on_top)}\"}")) == .Some(.Key)
+            let kept: Vec<u8> = unpacked(ask(mut h, "change", tel.token, "{\"number\":2}")?, "change")
+            let read: share.NewKey = share.read_change(kept, account, tel.key, tel.last, tel.keys, tel.known, tel.listed)?
+            assert read.by == desk.known[0] && read.difference.is_empty()
+            // The mark is on the phone too, so nobody has to be asked about it.
+            let has: share.Pieces = share.Pieces.known(both, [])
+            assert read.losses(has).is_empty()
+            let (devices, followed): (Vec<share.Device>, [u8; 32]) = (read.devices.clone(), read.sum)
+            let (key, its_code) = read.take(share.Difference.none(), share.Losses.none(), share.Here { known: tel.known.clone(), key: 1, list: tel.listed }, mut has)?
+            assert std.slice.eq(its_code.expose(), new_code.expose())
+            its_code.wipe()
+            tel.follow(move key, followed, devices, 3)
+            // The server gives only one of the two pieces now, and the change says why.
+            assert has.gone() == [removed.name] && desk_has.gone() == has.gone() && has.compared([place.name]) == share.Compared { left_out: [], returned: [] }
+            let p: std.json.Value = first_piece(ask(mut h, "pieces", tel.token, "{\"after\":3}")?)?
+            let opened: std.crypto.Secret<Vec<u8>> = tel.key.open(share.Place { number: number(p, "number")?, ..place }, 4, bytes(p, "sealed")?)?
+            assert std.text.from_utf8_lossy(opened.expose_bytes()) == "from both"
+            opened.wipe()
+            let now: str = ask(mut h, "list", tel.token, "{}")?
+            let got: share.FetchedList = tel.key.open_devices(account, numbered(now, "number"), tel.listed, tel.known, tel.last, unpacked(now, "sealed"))?
+            assert got.difference.is_empty() && numbered(now, "number") == 3
+
+            // The phone is stolen. Its token goes at once, and then there is a key that it does not get.
+            assert ask(mut h, "refuse", desk.token, "{\"mark\":\"${mark_of(phone_is, account)}\",\"proof\":\"${proof(2)}\"}")? == "{}"
+            assert why(ask(mut h, "pieces", tel.token, "{\"after\":0}")) == .Some(.Token)
+            let last_key: share.AccountKey = desk.key.next()?
+            defer last_key.wipe()
+            let (change, _): (Vec<u8>, share.Pieces) = share.write_change(last_key, code, account, desk.last, desk.keys, desk.known, [phone_is.clone()], desk_has, [])?
+            let alone: Vec<u8> = last_key.seal_devices(account, 4, share.DeviceList { devices: share.without(desk.known, [phone_is.clone()]), last: share.sum_of(change) })?
+            let again: Vec<u8> = last_key.seal(share.Place { number: 5, ..place }, "from both")?
+            let turn: str = "{\"key\":3,\"at\":5,\"was\":3,\"proof\":\"${proof(2)}\",\"change\":\"${coded(change)}\",\"salt\":\"${coded(salt)}\",$WORK,\"new\":\"${proof(3)}\",\"locked\":\"${coded(last_key.lock(account, me)?)}\",\"list\":\"${coded(alone)}\",\"stay\":[\"$desk_mark\"],\"pieces\":[{\"name\":\"$piece\",\"sealed\":\"${coded(again)}\"}],\"gone\":[]}"
+            assert ask(mut h, "change-key", desk.token, turn)? == "{\"key\":3}"
+            // With the old password it is a stranger, and the change says that there is nothing in it for the phone.
+            assert why(ask(mut h, "sign-in", "", "{\"name\":\"ida@example.test\",\"proof\":\"${coded(phone_me.proof())}\",\"mark\":\"${mark_of(phone_is, account)}\"}")) == .Some(.SignIn)
+            let r: Option<share.NewKey> = try share.read_change(unpacked(ask(mut h, "change", desk.token, "{\"number\":3}")?, "change"), account, tel.key, tel.last, tel.keys, tel.known, tel.listed)
+            if move r is .Some(k) {
+                k.wipe()
+                assert false
+            }
+        }
+        // Whoever has the files of the server has nothing of what is in them, and nothing to sign in with.
+        let files: str = all_files()
+        assert files.contains(std.enc.hex_str("ida@example.test"))
+        for s in secrets { assert !files.contains(s) }
+    }
+}
+
+/// What came back from a server that really listens, for each of `texts`, and what it told whoever runs it.
+priv fn over_a_line(texts: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Refusal } {
+    let h: Hub = a_hub()?
+    defer h.close()
+    let door: net.Door = net.Door.open(0, net.Manners {}) ?? fail .Failed
+    defer door.close()
+    let port: u16 = door.port()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let notes: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    let answers: Vec<str> = []
+    scope {
+        let t: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork {
+            let out: Vec<str> = [fake.knock(port, x) ?? "nobody" for x in texts]
+            stop.store(true, .Release)
+            out
+        }
+        let _ = h.serve(mut door, stop, { why => notes.with({ mut l => l.push(why.clone()) }) }) ?? false
+        answers = std.tasks.Task.join_ok(move t)
+    }
+    (answers, std.sync.Mutex.into_inner(move notes))
+}
+
+priv fn request(word: str, more: str, body: str) -> str { "POST /1/$word HTTP/1.1\r\nHost: $SERVER\r\nX-Real-IP: $HERE\r\n${more}Content-Length: ${body.len()}\r\n\r\n$body" }
+
+test "over a connection: the server answers, asks who it is before it reads, and says nothing about anybody" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Fs = std.sys.MemFs } {
+            let (got, notes): (Vec<str>, Vec<str>) = over_a_line([
+                request("create", "", new_account("ida", IDA, 1)),
+                request("hello", "", "{\"name\":\"ida\"}"),
+                request("state", "", "{}"),
+                request("state", "Authorization: Bearer nothing\r\n", "{}"),
+                // The rest never comes, and nobody waits for it.
+                "POST /1/put HTTP/1.1\r\nContent-Length: 400000\r\n\r\n",
+                "POST /1/hello HTTP/1.1\r\nContent-Length: 65537\r\n\r\n",
+                "GET / HTTP/1.1\r\n\r\n",
+                request("sign-in", "", "{"),
+            ])?
+            assert got[0].starts_with("HTTP/1.1 200 ") && got[0].contains("{\"token\":\"")
+            assert got[1].contains("\"account\":\"$IDA\"")
+            for i in 2..5 { assert got[i].starts_with("HTTP/1.1 401 ") && got[i].ends_with("{\"error\":\"token\"}") }
+            assert got[5].starts_with("HTTP/1.1 413 ") && got[6].starts_with("HTTP/1.1 404 ") && got[7].starts_with("HTTP/1.1 400 ")
+            // Three of them did not say where they came from, and that is said once.
+            assert notes.len() == 1 && notes[0].contains("X-Real-IP") && !notes[0].contains(HERE)
+        }
+    }
+}
+
+test "a server whose database is in the middle of something stops at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Fs = std.sys.MemFs } {
+            let h: Hub = a_hub()?
+            defer h.close()
+            let door: net.Door = net.Door.open(0, net.Manners {})?
+            defer door.close()
+            begin(mut h)?
+            assert !h.serve(mut door, std.sync.Atomic.new<bool>(false), { _ => () })?
+        }
+    }
+}
+
+test "the invitation is read from a file, without the space around it, and a short one is none" {
+    provide { std.sys.MemFs } {
+        assert invitation("/invitation") is .None
+        invite("  $INVITATION\n")?
+        assert invitation("/invitation") == .Some(std.crypto.sha256(INVITATION))
+        for short in ["", "\n", "a short one"] {
+            invite(short)?
+            assert invitation("/invitation") is .None
+        }
+    }
+}

@@ -1,0 +1,136 @@
+namespace hub
+
+// Pieces, and a new account key. The server counts, and knows which of two came first. What is in a piece it cannot know.
+
+/// Pieces in one account. One that was removed still counts, because its mark is a piece like any other to the server. It goes with a change of the key
+/// that names it.
+priv const MOST_PIECES: u64 = 2000
+/// Bytes in the pieces of one account, sealed.
+priv const MOST_HELD: i64 = 8_388_608
+/// An account keeps every change of its key, and nobody needs this many. After the last one a token can still be taken back, and the way on is a new account.
+priv const MOST_CHANGES: i64 = 1000
+/// How much is in one answer, before the last piece in it.
+priv const PAGE: i64 = 1_048_576
+priv const PAGE_PIECES: i64 = 200
+
+priv fn piece_now(mut h: Hub, id: i64) -> str needs { std.sys.Fs } fails { Refusal } {
+    let r: bsqlite.RowSet = rows(mut h, "SELECT name, number, seq, data FROM pieces WHERE id = ?", [num(id)])?
+    "{\"name\":\"${word(r, 0, 0)}\",\"number\":${int(r, 0, 1)},\"seq\":${int(r, 0, 2)},\"sealed\":\"${coded(data(r, 0, 3))}\"}"
+}
+
+/// What came after `after`, the oldest first. With `more` there is more to ask for. When `key` is another one than the device has, there was a
+/// change of the key, and it asks for all of them again when it has followed that.
+fn Hub.pieces(mut h: Hub, w: Who, body: [u8]) -> str needs { std.sys.Fs } fails { Refusal } {
+    let f: std.json.Value = read_form(body, ["after"])?
+    let after: i64 = number(f, "after")?.to_i64()
+    let a: Account = h.account(w.account)?
+    let r: bsqlite.RowSet = rows(mut h, "SELECT id, seq, size FROM pieces WHERE account = ? AND seq > ? ORDER BY seq LIMIT ?", [num(a.id), num(after), num(PAGE_PIECES)])?
+    let out: Vec<str> = []
+    let (size, last): (i64, i64) = (0, after)
+    for i in 0..r.len() {
+        if size >= PAGE { break }
+        out.push(piece_now(mut h, int(r, i, 0))?)
+        size += int(r, i, 2)
+        last = int(r, i, 1)
+    }
+    "{\"key\":${a.key},\"pieces\":[${std.text.join(out, ",")}],\"more\":${last < a.seq && out.len() > 0}}"
+}
+
+/// Another version of a piece, or a new one when `was` is 0. If another device came first, it is told what is there now.
+fn Hub.put(mut h: Hub, w: Who, body: [u8]) -> str needs { std.sys.Fs } fails { Refusal } {
+    let f: std.json.Value = read_form(body, ["name", "was", "key", "sealed"])?
+    let (name, was, key, sealed): (str, i64, i64, Vec<u8>) = (id(f, "name")?, number(f, "was")?.to_i64(), number(f, "key")?.to_i64(), bytes(f, "sealed")?)
+    let a: Account = h.account(w.account)?
+    if key != a.key { fail .Key }
+    if share.sealed_with(sealed) != .Some(key.to_u64()) { fail .Wrong }
+    let r: bsqlite.RowSet = rows(mut h, "SELECT id, number, size, seq FROM pieces WHERE account = ? AND name = ?", [num(a.id), txt(name)])?
+    let have: i64 = int(r, 0, 1)
+    // The same again: the first answer can have been lost.
+    if r.len() > 0 && was + 1 == have && data(rows(mut h, "SELECT data FROM pieces WHERE id = ?", [num(int(r, 0, 0))])?, 0, 0) == sealed {
+        return "{\"number\":$have,\"seq\":${int(r, 0, 3)}}"
+    }
+    if was != have { fail .Changed { now: if r.len() > 0 { piece_now(mut h, int(r, 0, 0))? } else { "null" } } }
+    let (new, held): (bool, i64) = (r.len() == 0, a.held - int(r, 0, 2) + sealed.len().to_i64())
+    if held > MOST_HELD || (new && a.pieces >= MOST_PIECES.to_i64()) || (sealed.len().to_i64() > int(r, 0, 2) && !h.has_room()?) { fail .Full }
+    let seq: i64 = a.seq + 1
+    begin(mut h)?
+    let done: Result<(), Refusal> = try {
+        if new {
+            let _ = run(mut h, "INSERT INTO pieces(account, name, number, seq, size, data) VALUES(?, ?, 1, ?, ?, ?)", [num(a.id), txt(name), num(seq), num(sealed.len().to_i64()), blob(sealed)])?
+        } else {
+            let _ = run(mut h, "UPDATE pieces SET number = ?, seq = ?, size = ?, data = ? WHERE id = ?", [num(was + 1), num(seq), num(sealed.len().to_i64()), blob(sealed), num(int(r, 0, 0))])?
+        }
+        let _ = run(mut h, "UPDATE accounts SET seq = ?, pieces = ?, held = ? WHERE id = ?", [num(seq), num(if new { a.pieces + 1 } else { a.pieces }), num(held), num(a.id)])?
+    }
+    finish(mut h, done)?
+    "{\"number\":${was + 1},\"seq\":$seq}"
+}
+
+/// The change that made the key with this number.
+fn Hub.change(mut h: Hub, w: Who, body: [u8]) -> str needs { std.sys.Fs } fails { Refusal } {
+    let f: std.json.Value = read_form(body, ["number"])?
+    let n: i64 = number(f, "number")?.to_i64()
+    let kept: Vec<u8> = h.change_at(w.account, n)? ?? fail .Missing
+    "{\"number\":$n,\"change\":\"${coded(kept)}\"}"
+}
+
+priv fn Hub.change_at(mut h: Hub, account: i64, n: i64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Refusal } {
+    let r: bsqlite.RowSet = rows(mut h, "SELECT data FROM changes WHERE account = ? AND number = ?", [num(account), num(n)])?
+    if r.len() == 0 { .None } else { .Some(data(r, 0, 0)) }
+}
+
+/// A new account key, with everything that belongs to it, or nothing at all. `at` is the `seq` that the device knew, and `list` the number of the
+/// list, so nothing that another device did since is lost. Only devices in `stay` keep their tokens. The pieces in `gone` go for good. The other devices do not
+/// take that from here: the names are in the change too, where the server cannot see or change them.
+fn Hub.change_key(mut h: Hub, w: Who, body: [u8], now: i64) -> str needs { std.sys.Fs } fails { Refusal } {
+    let f: std.json.Value = read_form(body, ["key", "at", "was", "proof", "change", "salt", "memory", "rounds", "lanes", "new", "locked", "list", "stay", "pieces", "gone"])?
+    let (key, change): (i64, Vec<u8>) = (number(f, "key")?.to_i64(), bytes(f, "change")?)
+    let a: Account = h.account(w.account)?
+    // The answer was lost. It is this device's own change, because no other has the same bytes.
+    if key == a.key && h.change_at(a.id, key)? == .Some(change.clone()) { return "{\"key\":$key}" }
+    if key != a.key + 1 || number(f, "at")?.to_i64() != a.seq || number(f, "was")?.to_i64() != a.listed { fail .Changed { now: h.state(w)? } }
+    h.prove(w, a, some_bytes(f, "proof", 32)?, now)?
+    let last: [u8; 32] = if h.change_at(a.id, a.key)? is .Some(b) { share.sum_of(b) } else { [0; 32] }
+    if share.change_head(change) != .Some((key.to_u64(), last)) { fail .Wrong }
+    let (salt, w_new, proof): (Vec<u8>, share.Work, Vec<u8>) = (some_bytes(f, "salt", 16)?, work(f)?, some_bytes(f, "new", 32)?)
+    let (locked, sealed): (Vec<u8>, Vec<u8>) = (bytes(f, "locked")?, bytes(f, "list")?)
+    if share.locked_number(locked) != .Some(key.to_u64()) || !is_list(sealed, key) { fail .Wrong }
+    let stay: Vec<str> = names_in(f, "stay", share.MAX_DEVICES)?
+    let devices: bsqlite.RowSet = rows(mut h, "SELECT id, mark FROM devices WHERE account = ?", [num(a.id)])?
+    for i in 0..devices.len() { if int(devices, i, 0) == w.device && !stay.contains(word(devices, i, 1)) { fail .Wrong } }
+    let given: Vec<std.json.Value> = list(f, "pieces", MOST_PIECES)?
+    let gone: Vec<str> = names_in(f, "gone", share.MOST_GONE)?
+    // Each piece that there is, once, and no other.
+    if (given.len() + gone.len()).to_i64() != a.pieces { fail .Wrong }
+    if int(rows(mut h, "SELECT count(*) FROM changes WHERE account = ?", [num(a.id)])?, 0, 0) >= MOST_CHANGES { fail .Full }
+    begin(mut h)?
+    let r: Result<(), Refusal> = try {
+        let held: i64 = 0
+        let seq: i64 = a.seq
+        for v in given {
+            only(v, ["name", "sealed"])?
+            let b: Vec<u8> = bytes(v, "sealed")?
+            if share.sealed_with(b) != .Some(key.to_u64()) { fail .Wrong }
+            let one: bsqlite.RowSet = rows(mut h, "SELECT id, number, seq FROM pieces WHERE account = ? AND name = ?", [num(a.id), txt(id(v, "name")?)])?
+            // One that has a new place already was in it twice.
+            if one.len() == 0 || int(one, 0, 2) > a.seq { fail .Wrong }
+            seq += 1
+            held += b.len().to_i64()
+            if held > MOST_HELD { fail .Full }
+            let _ = run(mut h, "UPDATE pieces SET number = ?, seq = ?, size = ?, data = ? WHERE id = ?", [num(int(one, 0, 1) + 1), num(seq), num(b.len().to_i64()), blob(b), num(int(one, 0, 0))])?
+        }
+        for name in gone {
+            let one: bsqlite.RowSet = rows(mut h, "SELECT id, seq FROM pieces WHERE account = ? AND name = ?", [num(a.id), txt(name)])?
+            if one.len() == 0 || int(one, 0, 1) > a.seq { fail .Wrong }
+            let _ = run(mut h, "DELETE FROM pieces WHERE id = ?", [num(int(one, 0, 0))])?
+        }
+        let _ = run(mut h, "UPDATE accounts SET salt = ?, memory = ?, rounds = ?, lanes = ?, proof = ?, locked = ?, key = ?, listed = ?, list = ?, seq = ?, pieces = ?, held = ? WHERE id = ?",
+            [blob(salt), num(w_new.memory_kib.to_i64()), num(w_new.rounds.to_i64()), num(w_new.lanes.to_i64()), blob(share.proof_hash(proof)), blob(locked), num(key), num(a.listed + 1), blob(sealed), num(seq), num(given.len().to_i64()), num(held), num(a.id)])?
+        let _ = run(mut h, "INSERT INTO changes(account, number, data) VALUES(?, ?, ?)", [num(a.id), num(key), blob(change)])?
+        for i in 0..devices.len() {
+            if !stay.contains(word(devices, i, 1)) { let _ = run(mut h, "DELETE FROM devices WHERE id = ?", [num(int(devices, i, 0))])? }
+        }
+    }
+    finish(mut h, r)?
+    "{\"key\":$key}"
+}
