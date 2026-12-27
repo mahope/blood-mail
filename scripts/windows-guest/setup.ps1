@@ -16,6 +16,9 @@ $a = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c for %d in (D E F G
 $t = New-ScheduledTaskTrigger -AtLogOn -User "test"; $t.Delay = "PT20S"
 $p = New-ScheduledTaskPrincipal -UserId "test" -LogonType Interactive -RunLevel Limited
 $out += Register-ScheduledTask -TaskName go -Action $a -Trigger $t -Principal $p -Settings $s 2>&1 | Out-String
+# A machine that was cut off starts as always, and does not ask what is to be done.
+$out += bcdedit /set "{default}" recoveryenabled no 2>&1 | Out-String
+$out += bcdedit /set "{default}" bootstatuspolicy ignoreallfailures 2>&1 | Out-String
 $out += "processor: $((Get-CimInstance Win32_Processor).Name), $env:PROCESSOR_ARCHITECTURE, $((Get-CimInstance Win32_OperatingSystem).Caption)"
 if (@(Get-ScheduledTask -TaskName disks, go -ErrorAction SilentlyContinue).Count -eq 2 -and (Test-Path "$env:ProgramData\guest\disks.ps1")) { $out += "setup: done" }
 $out | Set-Content "$here\setup.txt"

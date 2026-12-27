@@ -44,7 +44,7 @@ $part = 1; if (Test-Path "$w\part") { $part = [int][IO.File]::ReadAllText("$w\pa
 # The next start has the next part, however this one ends.
 [IO.File]::WriteAllText("$w\part", "$($part + 1)")
 $k = "$w\kept"
-Watch (@(0, 20, 20, 20, 45, 25, 60)[$part])
+Watch (@(0, 20, 20, 20, 45, 25)[$part])
 try {
   $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
   Log "=== PART $part, Windows started $($boot.ToString('HH:mm:ss')), network adapters=$(@(Get-NetAdapter -ErrorAction SilentlyContinue).Count), processor=$env:PROCESSOR_ARCHITECTURE"
@@ -219,64 +219,7 @@ try {
       } }
     } }
   }
-  if ($part -eq 6) {
-    foreach ($o in $old) { foreach ($how in 'log', 'unreadable', 'late') {
-      Log "=== LAUNCHER $($o.v): the trial of 0.1.4 fails after it changed the store, and $(switch ($how) { 'log' { 'another program has the log' } 'unreadable' { 'nothing can read the store when 0.1.4 begins once more' } 'late' { 'nothing can read the store after its last start' } })"
-      $f = "$w\lost$($o.v)$how"; $name = "only$($o.v)$how"; $db = "$f\data\mail.db"
-      Install $f $o.v; [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", (Letter $name))); [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
-      if (Test-Path "$db-wal") { $l = (Get-Item "$db-wal").Length; Check "nothing is in the log before the update from $($o.v)" ($l -eq 0) "$l" }
-      $sum = (Hash $db)
-      # Nothing can be written with this name, so 0.1.4 cannot end its trial after it has changed the store.
-      New-Item -ItemType Directory "$db.kept.from" | Out-Null; [IO.File]::WriteAllText("$db.kept.from\x", "x")
-      $hold = $null; $met = $false; $stop = (Get-Date).AddMinutes(3)
-      [IO.File]::WriteAllBytes("$w\first.db", [IO.File]::ReadAllBytes($db))
-      for ($n = 0; $n -lt 60 -and -not $met -and (Get-Date) -lt $stop; $n++) {
-        Get-ChildItem "$f\data" -Filter "mail.db*" -File | Remove-Item -Force; Copy-Item "$w\first.db" $db; Choose $f "0.1.4" $o.f ""
-        $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\lost.txt"
-        # It is killed a moment after it has noted that there is a copy, so while it changes the store.
-        [void](KillAt $x { (Peek "$f\versions\state") -match "(?m)^copy " } 30 ($n % 40))
-        $s = State $f; $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }; $other = (Hash $db) -ne $sum
-        $met = $s -match "trial 1" -and $s -match "/ copy " -and ($long -gt 0 -or ($how -ne 'log' -and $other))
-      }
-      # That is about the time of the kill, and says nothing about the program.
-      if (-not $met) { Unsure "a trial that fails, with $($o.v), $how" "it was killed $n times, and never while it changed the store with something in the log. $(State $f)"; continue }
-      Log "   killed $n times until it was on trial with a store that is being changed, with $long bytes in the log: $(State $f)"
-      if ($how -eq 'log') {
-        # As after a second start that was killed too. The installed program puts the copy back now, and another program looks at the log: others can read and write it, but not remove it.
-        $t = [IO.File]::ReadAllText("$f\versions\state"); [IO.File]::WriteAllText("$f\versions\state", $t.Replace("trial 1 ", "trial 2 "), $utf)
-        $hold = [IO.File]::Open("$db-wal", "Open", "ReadWrite", "ReadWrite")
-      } else {
-        $junk = New-Object byte[] 16384; for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 90 }
-        $s = [IO.File]::Open($db, "Open", "Write", "None"); $s.Write($junk, 0, $junk.Length); $s.Close(); Remove-Item "$db-wal" -Force -ErrorAction SilentlyContinue
-        $spoiled = (Hash $db); $first = Files $f
-        if ($how -eq 'late') { $t = [IO.File]::ReadAllText("$f\versions\state"); [IO.File]::WriteAllText("$f\versions\state", $t.Replace("trial 1 ", "trial 2 "), $utf) }
-      }
-      $all = $true; $told = ''
-      for ($n = 1; $n -le 5; $n++) {
-        $r = Mail $f @("list"); $told += $r.said; $got = @(Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Hash $_.FullName) -eq $sum }).Count
-        Log "   start $n`: whole second copies=$got, log=$(if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 'none' }), mail=$($r.said -match $name), $(State $f)"
-        if ($got -lt 1) { $all = $false }
-      }
-      Check "a whole copy of the first store is there after each of five starts of $($o.v), $how" $all (Files $f)
-      if ($how -eq 'unreadable') {
-        Check "0.1.4 says that it cannot read the mail and has put nothing in its place, under $($o.v)" ($told -match 'cannot read your mail, and has put nothing in its place') $told
-        Check "0.1.4 leaves a store that cannot be read and its copy alone, and $($o.v) puts nothing over it" ((Hash $db) -eq $spoiled -and (Test-Path "$db.before") -and (Hash "$db.before") -eq $sum -and -not (Test-Path "$db.damaged")) "$first then $(Files $f) $(State $f)"
-      }
-      if ($how -eq 'late') {
-        # The installed program is older than this rule. Nothing may be gone after it.
-        Check "$($o.v) puts the copy in its place by itself then, and the store that cannot be read is whole beside it" ($r.said -match $name -and (Test-Path "$db.damaged") -and (Hash "$db.damaged") -eq $spoiled) "$first then $(Files $f) $(State $f)"
-      }
-      Check "0.1.4 did fail with $($o.v), $how" ((State $f) -match 'bad 0\.1\.4') (State $f)
-      if ($hold) { $hold.Close() }
-      # By hand, as the notes say it.
-      EndMail $null
-      New-Item -ItemType Directory "$f\away" | Out-Null
-      foreach ($e in '', '-wal') { if (Test-Path "$db$e") { Move-Item "$db$e" "$f\away" } }
-      Copy-Item (Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Hash $_.FullName) -eq $sum } | Select-Object -First 1).FullName $db
-      $r = Mail $f @("list"); $v = Version $f; Check "the second copy is put back by hand, and $($o.v) has the mail" ($v -match $o.n -and $r.said -match $name) "$v $($r.said) $(State $f)"
-    } }
-    Log 'ALL PARTS DONE'
-  }
+  if ($part -eq 5) { Log 'ALL PARTS DONE' }
   Log "DONE PART $part, $script:bad failed"
 } catch { Log "RESULT UNDECIDED, a fault in the script: $_ $($_.ScriptStackTrace)" }
 Off

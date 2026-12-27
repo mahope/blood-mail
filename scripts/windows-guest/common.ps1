@@ -30,8 +30,14 @@ function Shut($folder) {
 # Ends the program that was started, and then the one that it started, so that the first does not see the other end and begin once more.
 function EndMail($x) {
   if ($x) { try { $x.Kill(); [void]$x.WaitForExit(10000) } catch { } }
-  foreach ($p in @(Get-Process mail, mail-app -ErrorAction SilentlyContinue)) { try { $p.Kill(); [void]$p.WaitForExit(10000) } catch { } }
-  Start-Sleep -Milliseconds 150
+  # One that was just being started is not in the first list, so it looks until there are none two times.
+  $none = 0
+  for ($i = 0; $i -lt 50 -and $none -lt 2; $i++) {
+    $all = @(Get-Process mail, mail-app -ErrorAction SilentlyContinue)
+    foreach ($p in $all) { try { $p.Kill(); [void]$p.WaitForExit(10000) } catch { } }
+    if ($all.Count -eq 0) { $none++ } else { $none = 0 }
+    Start-Sleep -Milliseconds 75
+  }
 }
 # The version in versions\0.1.4 that the installed program $x has started, or nothing yet.
 function Inner($x) {
