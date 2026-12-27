@@ -1,0 +1,164 @@
+namespace app
+
+test "dark or light: what the owner chose is there the next time, and only this user can read it" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_place()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = look_path("$dir/mail.db")
+        assert kept_look(path) is .None
+        // One from an earlier version, that others can read.
+        std.sys.Fs.write(path, std.bytes.of_str("dark"))?
+        assert kept_look(path) == .Some(true)
+        for chosen in [Option<bool>.Some(false), .Some(true), .None] {
+            keep_look(path, chosen)
+            assert kept_look(path) == chosen
+            assert std.os.target() is .Windows || std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        }
+        // Nothing else is left there.
+        assert std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+test "dark or light: a file that is spoilt, too large or no file means that the system decides" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_place()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = look_path("$dir/mail.db")
+        for text in ["", "Dark", "darkness", "light\u{0}", "dark".repeat(100_000)] {
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+            assert kept_look(path) is .None
+        }
+        std.sys.Fs.write(path, [0xffu8, 0xfeu8, 0u8])?
+        assert kept_look(path) is .None
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+        assert kept_look(path) is .None
+        // It cannot be kept there, and nothing comes of that.
+        keep_look(path, .Some(true))
+        assert kept_look(path) is .None
+    }
+}
+
+/// Waits until the file says this. False after ten seconds.
+priv fn is_kept(path: str, want: Option<bool>) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        if kept_look(path) == want { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn hangs_up(move l: Line) needs { std.sys.Net } {
+    l.inward.close()
+    l.outward.close()
+    l.release()
+}
+
+test "dark or light: it is written down without a daemon, also when the window closes right after" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_place()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let config: daemon.Config = daemon.Config { store: "$dir/mail.db", vault: vault.Vault.at("$dir/mail.db.passwords", "$dir/config/key"), pace: PACE, limits: net.Limits {}, transport: .Socket }
+        let path: str = look_path(config.store)
+        // Another program has the store, so there is no connection all the time.
+        let held: store.Store = store.Store.open(config.store)?
+        let .Some(l) = Line.new() else { assert false }
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let (post, inward, outward): (std.sync.Shared<std.sync.Mutex<Post>>, daemon.Bell, daemon.Bell) = (l.post.share(), l.inward, l.outward)
+        let p: Pocket = Pocket.new()
+        p.s.todo = []
+        let kept: bool = false
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { clerk(config, Here { home: dir.clone(), folder: .Some(dir.clone()), phone: true }, leave, post, inward, outward) }
+            let _ = host_says(mut p, TOLD_LOOK, "0")
+            p.take(.Theme)
+            let _ = p.carry(l)
+            kept = p.s.dark && is_kept(path, .Some(true))
+            // Back to what the system has. Whoever writes it down is asleep by now.
+            p.take(.Theme)
+            let _ = p.carry(l)
+            kept = kept && !p.s.dark && is_kept(path, .None)
+            // Once more, and then the window is gone.
+            p.take(.Theme)
+            finish(mut p.s, post, inward, outward)
+            leave.store(true, .Release)
+            inward.ring()
+            std.tasks.Task.join_ok(move t)
+        }
+        held.close()
+        std.sync.Shared.release_mutex(move post)
+        hangs_up(move l)
+        assert kept
+        assert kept_look(path) == .Some(true)
+    }
+}
+
+test "dark or light: a phone has it again after a new start, and what the owner chooses meanwhile is newer" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_place()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let store: str = "$dir/mail.db"
+        keep_look(look_path(store), .Some(true))
+        // The system is light. The first picture can be too.
+        let .Some(l) = Line.new() else { assert false }
+        let p: Pocket = Pocket.new()
+        p.s.todo = []
+        let _ = host_says(mut p, TOLD_LOOK, "0")
+        assert !p.s.dark && !p.carry(l)
+        recall_look(l.post, l.outward, store)
+        assert p.carry(l) && p.s.dark
+        let _ = host_says(mut p, TOLD_LOOK, "0")
+        assert p.s.dark && !p.carry(l)
+        // What was only read is not written again.
+        assert l.post.with_mutex({ mut x => x.look is .None })
+        hangs_up(move l)
+        // The owner is quicker than the file: before it is read, and before the window hears of it.
+        for asked in [true, false] {
+            let .Some(l) = Line.new() else { assert false }
+            let p: Pocket = Pocket.new()
+            p.s.todo = []
+            let _ = host_says(mut p, TOLD_LOOK, "1")
+            p.take(.Theme)
+            if asked { let _ = p.carry(l) }
+            recall_look(l.post, l.outward, store)
+            let _ = p.carry(l)
+            let _ = p.carry(l)
+            assert !p.s.dark && l.post.with_mutex({ mut x => x.look == .Some(.Some(false)) })
+            hangs_up(move l)
+        }
+    }
+}
+
+/// Ends the work when a window has something to take, or after ten seconds.
+priv fn ends_then(post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, leave: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Net } {
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end && post.with_mutex({ mut p => p.kept is .None }) { std.sys.Clock.sleep(std.time.millis(2)) }
+    leave.store(true, .Release)
+    inward.ring()
+}
+
+test "dark or light: the part of the phone that has the store reads it by itself" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_place()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        keep_look(look_path(store_in(own_folder(dir))), .Some(true))
+        let .Some(l) = Line.new() else { assert false }
+        let window: Line = l.share()
+        let (post, inward): (std.sync.Shared<std.sync.Mutex<Post>>, daemon.Bell) = (l.post.share(), l.inward)
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { ends_then(post, inward, leave) }
+            l.work_until(dir, leave)
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Shared.release_mutex(move post)
+        let p: Pocket = Pocket.new()
+        p.s.todo = []
+        let _ = host_says(mut p, TOLD_LOOK, "0")
+        let _ = p.carry(window)
+        let dark: bool = p.s.dark
+        hangs_up(move window)
+        assert dark
+    }
+}

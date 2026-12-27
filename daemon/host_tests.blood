@@ -119,6 +119,51 @@ test "what is left of a daemon that was killed does not keep the window waiting"
     }
 }
 
+/// Looks for a daemon while ours is still opening the store, for as long as nobody says that it is up.
+priv fn waits_for_ours(path: str, leave: std.sync.Atomic<bool>, own: std.sync.Mutex<Own>, want: i32) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    tend(path, leave, own, want, { mut _ => }, { _ => })
+}
+
+/// Whether somebody connects there in this time.
+priv fn is_asked_within(ns: u64, port: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < end {
+        let r: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(port)
+        if move r is .Some(c) {
+            std.sys.Net.close_quiet(move c)
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "however long our own daemon needs to open the store, nobody is asked at the port of one that was killed" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let config: Config = config_at(dir)
+        vault.private_folder(socket_folder(config.store))?
+        let (silent, _): (std.os.Fd, Secret) = open_port(config.store)?
+        let (want_far, want): (i32, i32) = wire(.Socket) ?? (0, 0)
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        // Nobody runs it, so it is as one that is not done yet.
+        let own: std.sync.Mutex<Own> = std.sync.Mutex.new<Own>(Own { runs: false, up: false, why: "" })
+        let asked: bool = false
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { waits_for_ours(config.store, leave, own, want_far) }
+            asked = is_asked_within(SILENCE + 2_000_000_000, silent)
+            leave.store(true, .Release)
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sys.Net.close_quiet(move silent)
+        cut(want_far)
+        cut(want)
+        let after: Own = std.sync.Mutex.into_inner(move own)
+        assert after.runs && !after.up && !asked
+    }
+}
+
 /// Another program that is the daemon.
 priv fn other_daemon(config: Config) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let own: std.sync.Mutex<Own> = std.sync.Mutex.new<Own>(Own { runs: true, up: false, why: "" })
@@ -188,11 +233,12 @@ test "a daemon that ends with a fault after hours is begun again at once, and on
         for (worked, came, least, most) in [(3_600 * SECOND, true, 0u64, SECOND), (20 * SECOND, false, 400 * SECOND, 401 * SECOND)] {
             let own: std.sync.Mutex<Own> = std.sync.Mutex.new<Own>(Own { runs: true, up: false, why: "" })
             let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
-            let (runs, ended, waited): (u64, u64, u64) = (0, 0, 0)
+            let (runs, ended, waited, rests): (u64, u64, u64, bool) = (0, 0, 0, true)
             stand_in({ =>
                 runs += 1
                 if runs == 2 {
                     waited = std.sys.Clock.now() - ended
+                    rests = own.with({ mut o => o.rests })
                     leave.store(true, .Release)
                 } else {
                     std.sys.Clock.Test.advance(std.time.nanos(worked))
@@ -206,9 +252,102 @@ test "a daemon that ends with a fault after hours is begun again at once, and on
                 })
             }, own, leave, 0)
             let _ = std.sync.Mutex.into_inner(move own)
-            assert runs == 2 && waited >= least && waited <= most
+            assert runs == 2 && waited >= least && waited <= most && !rests
         }
     } }
+}
+
+/// The clock of a task beside the one that moves [[std.sys.Clock.Test]]. To sleep is to wait until the other has moved it so far,
+/// so the two go through the same hours together, however fast each of them is. It needs the real clock under it.
+priv layer Beside: std.sys.Clock needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.TestControl.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.TestControl.reading().to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        let until: u64 = std.sys.Clock.TestControl.reading() + d.ns.to_u64()
+        while std.sys.Clock.TestControl.reading() < until { std.sys.Clock.sleep(std.time.nanos(50_000)) }
+    }
+}
+
+/// Waits until one of them is set, and says whether it was the first.
+priv fn is_wanted(wanted: std.sync.Atomic<bool>, leave: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
+    while !wanted.load(.Acquire) && !leave.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+    wanted.load(.Acquire)
+}
+
+/// Moves [[std.sys.Clock.Test]] on, a little at a time, until the task beside is done.
+priv fn go_on_until(done: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    while !done.load(.Acquire) {
+        std.sys.Clock.TestControl.advance(std.time.millis(20))
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "while a daemon of our own rests after it failed, that of another program is found, and the window can close" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (stop_far, stop): (i32, i32) = wire(.Socket) ?? (0, 0)
+        let (want_far, want): (i32, i32) = wire(.Socket) ?? (0, 0)
+        let bell: Bell = Bell.new() ?? Bell { near: 0, far: 0 }
+        let theirs: Config = config_at(dir)
+        theirs.stop = .Some(stop)
+        let path: str = theirs.store.clone()
+        let own: std.sync.Mutex<Own> = std.sync.Mutex.new<Own>(Own { runs: false, up: false, why: "" })
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let other: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let begun: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        let said: Vec<str> = []
+        let (told, found, closed, rung): (u64, u64, u64, bool) = (0, 0, 0, false)
+        scope {
+            // Another program is started when the owner has read what is wrong.
+            let d: std.tasks.Task<(), std.tasks.NoError> = fork { if is_wanted(other, leave) { other_daemon(theirs) } }
+            provide { std.sys.Clock.Test } { scope {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { provide { std.sys.Clock.Live, Beside } {
+                    stand_in({ =>
+                        // Ours needs 20 seconds to find out that it cannot begin, and rests for 400. The test is over before the second.
+                        if begun.fetch_add(1, .AcqRel) > 0 { leave.store(true, .Release) }
+                        std.sys.Clock.TestControl.advance(std.time.nanos(20 * SECOND))
+                        own.with({ mut o =>
+                            o.runs = false
+                            o.why = "the disk is full"
+                        })
+                    }, own, leave, want)
+                    done.store(true, .Release)
+                } }
+                tend(path, leave, own, want_far, { mut c =>
+                    found = std.sys.Clock.now()
+                    // The bell is heard as always.
+                    bell.ring()
+                    provide { std.sys.Clock = std.sys.Clock.Live } { for _ in 0..3 { if !rung { rung = (try c.idle(bell, std.sys.Clock.now() + SECOND)) is .Ok(.Rung) } } }
+                    leave.store(true, .Release)
+                }, { why =>
+                    said.push(why.clone())
+                    if why.len() > 0 && !other.load(.Acquire) {
+                        told = std.sys.Clock.now()
+                        other.store(true, .Release)
+                        provide { std.sys.Clock = std.sys.Clock.Live } { wait_for_daemon(path) }
+                    }
+                })
+                // Nearly all of the rest is left, and it ends soon all the same.
+                let from: u64 = std.sys.Clock.now()
+                poke(want_far)
+                provide { std.sys.Clock = std.sys.Clock.Live } { go_on_until(done) }
+                closed = std.sys.Clock.now() - from
+                std.tasks.Task.join_ok(move t)
+            } }
+            poke(stop_far)
+            std.tasks.Task.join_ok(move d)
+        }
+        bell.close()
+        for fd in [stop_far, stop, want_far, want] { cut(fd) }
+        let after: Own = std.sync.Mutex.into_inner(move own)
+        assert begun.load(.Acquire) == 1 && told > 0 && found >= told && found - told < 60 * SECOND
+        // What was wrong is taken back when there is a connection.
+        assert said.len() >= 2 && said[0] == "the disk is full" && said[said.len() - 1] == ""
+        assert rung && !after.rests && closed < 100 * SECOND
+    }
 }
 
 test "it is known of a daemon that ended whether it had begun" {
