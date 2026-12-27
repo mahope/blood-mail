@@ -31,6 +31,11 @@ echo "ok    $1: no permission at all, an identity of its own, and invented mail"
 shift
 for one in "$@"; do
     look "$one"
+    # The one to try is beside the real one, so it has to say which it is.
+    case $one in
+        *-try.apk) has badge "package: name='$id.try'" && has badge "Blood Mail (try)" || fail "$one: it does not say that it is only to try" ;;
+        *) has badge "package: name='$id'" || fail "$one: it has another identity" ;;
+    esac
     has badge "android.permission.INTERNET" || fail "$one: it cannot use the network, so it is not the ordinary app"
     has manifest "News\"" || fail "$one: nothing looks for new mail while it is closed"
     if has badge "$id.demo" || has files demo || has classes DemoStore || has manifest DemoStore; then fail "$one: there is something of the demo in it"; fi
