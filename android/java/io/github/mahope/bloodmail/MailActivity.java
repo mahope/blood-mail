@@ -245,7 +245,7 @@ public final class MailActivity extends Activity {
             }).setNegativeButton(R.string.not_now, null).show();
     }
 
-    /** It stopped while there was no window, and has begun again since. It is told until the owner has pressed. */
+    /** Something stopped while there was no window. In a new program it has begun again, in the same one maybe not. It is told until the owner has pressed. */
     private void past() {
         past = new AlertDialog.Builder(this).setTitle(R.string.had_stopped).setMessage(R.string.had_stopped_why).setCancelable(false)
             .setPositiveButton(android.R.string.ok, (d, n) -> {
