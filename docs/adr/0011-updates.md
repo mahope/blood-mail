@@ -127,7 +127,8 @@ A new version is *on trial* from when it is chosen until it has opened the store
 - A version whose files are not what was signed is not started. The version before is used, when it can use the store, and this one can be fetched again. If the
   version before cannot, the choice stays as it is, and the installed program says that the store is too new.
 - **During the trial nothing is written or sent.** No server is connected to, agents are asked to wait, and the first thing the
-  owner changes ends the trial first. When the trial cannot be ended, that change is refused and nothing of it is written. So when the new version
+  owner changes ends the trial first. When the trial cannot be ended, that change is refused and nothing of it is written. When it is the window that has worked, the daemon tries again every second
+  to write down that the trial has ended, and until then nothing is written or sent. So when the new version
   has changed the store and fails two times, the copy that is put back lacks nothing that the owner wrote, and nothing in it was sent by the new version. A store that nothing can read is another matter,
   see below. What is to be logged about looking at mail waits in memory, see [the store](#the-store-and-when-it-is-possible-to-go-back).
 - **An agent does not end the trial.** It is asked to wait, also when it only wants to read. A program that asks for mail every few seconds would otherwise
@@ -195,8 +196,9 @@ the seven days, counted from when the new version had worked and not from when i
 has another form, and that has not been tried. A backup that the new version made cannot be read by the version before.
 
 A copy that a killed version had not noted yet is removed when the next version is chosen, or after seven days. It never takes the place of the one that is kept. When the disk is too full to write
-down what a copy is from, the new version has not worked, and the copy is put back as after any other trial that failed. After two of those it is called bad, also when the disk has room again,
-and the next version is taken instead.
+down what a copy is from, the trial cannot end. A command has then failed, and the copy is put back as after any other trial that failed. After two of those the version is called bad, also when the
+disk has room again, and the next version is taken instead. A window tries again every second, and the trial ends by itself when there is room again. One that is closed before that was ended by
+the owner, and one that takes longer than a trial may has failed.
 
 When the copy cannot have its new name on Windows, because another program holds it for more than a second, it is removed. A copy with its old name could be put back by itself. Then there is no
 copy, and `mail update back copy` says so.
@@ -231,8 +233,8 @@ whatever asks for it:
 - The access check and the lines in the audit log come before the action as always, but the lines are kept in memory. Right after the trial has ended, and before anything else is written, they are written in their order and with
   the times they had. When that fails before anything is written, as when another program has the store, the change that ended the trial is refused, the lines are kept, and the daemon tries again every second. Until it has
   worked, the owner can only look at mail.
-- When the write itself fails, as on a full disk, the engine gives the file up, and then nothing can be read either until the store is opened again. So the daemon ends, and the next start opens it. Those lines
-  can be lost. No mail is, and the version stays the one that is used.
+- When the write itself fails, as on a full disk, the engine gives the file up, and then nothing can be read either until the store is opened again. So the daemon ends, and the window starts another, which opens it. That one reads
+  first whether the trial has ended, and then works as always. When it cannot be read, it does not start, and the window tries again. Those lines can be lost. No mail is, and the version stays the one that is used.
 - When the program is killed or closed before they are written, those lines are lost. They say only what the owner looked at, or was refused.
 - There is room for 1,000 lines. After that the owner cannot look at more until the trial has ended. It does not end by itself then, because a window that works
   has ended it long before.

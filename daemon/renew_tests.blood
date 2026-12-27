@@ -1051,15 +1051,18 @@ priv fn log_of(path: str) -> u64 needs { std.sys.Fs } {
     if st is .Some(x) { x.len } else { 0 }
 }
 
-test "a daemon whose store the engine has given up on after a trial ends, and the store can be opened again" {
+test "a daemon whose store the engine has given up on after a trial ends, and the next one works at once" {
     provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let path: str = ready_store(dir, "")?
+        let token: str = token_of([5u8; 32])
         {
             let s: store.Store = store.Store.open(path)?
             defer s.close()
-            let _ = s.add_account("home", "alice@example.test")?
+            let home: i64 = s.add_account("home", "alice@example.test")?
+            let agent: i64 = s.add_agent("helper", std.crypto.sha256(token), sync.wall_seconds())?
+            s.allow(agent, home, "read", false, sync.wall_seconds())?
         }
         let (old, _): (Vec<str>, Vec<i64>) = logged(path)?
         let p: place.Place = place.Place { root: dir.clone(), inside: "" }
@@ -1079,10 +1082,26 @@ test "a daemon whose store the engine has given up on after a trial ends, and th
                 std.sys.Clock.now() < end
             }
         }) }
-        cut(proves)
-        cut(proved)
         assert ok == .Ok(true) && left is .Err(.Failed { why }) && why.contains("has to be opened again")
         assert p.state().trial is .None && p.state().now == "0.1.4"
+        // The window goes on, and starts another with the same configuration. The owner changes nothing. It works also when the bell is silent.
+        let .Some((quiet_far, quiet)) = wire(.Socket) else { assert false }
+        for bell in [quiet, proved] {
+            c.trial = .Some(Trial { place: p.clone(), proved: bell })
+            let (after, served): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, b => gets_answer(b, token) })
+            assert after == .Ok(false) && served == .Ok(true)
+        }
+        cut(quiet_far)
+        cut(quiet)
+        // It is not known whether the trial has ended when that cannot be read, so no daemon starts. This is longer than any state is.
+        let state: str = "${p.versions()}/state"
+        let was: Vec<u8> = std.sys.Fs.read(state)?
+        std.sys.Fs.write(state, [10u8 for _ in 0..70_000u64])?
+        let (blind, _): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, _b => .Ok(true) })
+        std.sys.Fs.write(state, was)?
+        assert blind is .Err(.Failed { why }) && why.contains("cannot be read now")
+        cut(proves)
+        cut(proved)
         // The lines can be there or not. Everything from before is.
         let (new, _): (Vec<str>, Vec<i64>) = logged(path)?
         assert new[0..old.len()] == old
@@ -1090,6 +1109,92 @@ test "a daemon whose store the engine has given up on after a trial ends, and th
         defer s.close()
         assert s.accounts()?.len() == 1
     }
+}
+
+/// Whether an agent gets an answer the first time it asks.
+priv fn gets_answer(b: Line, token: str) -> Result<bool, actions.Refusal> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let found: Option<Client> = greet(b, .Some(token.clone()))?
+        let .Some(agent) = move found else { fail actions.Refusal.Failed { why: "no agent" } }
+        defer agent.close()
+        let got: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+        got is .Ok(_)
+    }
+}
+
+/// Counts how often somebody waits for something to happen.
+priv layer Counted(move waits: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        waits.with_mutex({ mut n => n += 1 })
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "a trial that cannot be ended when the window has drawn ends by itself later, also in the next daemon" {
+    for by_next in [false, true] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let token: str = token_of([5u8; 32])
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let home: i64 = s.add_account("home", "alice@example.test")?
+            let agent: i64 = s.add_agent("helper", std.crypto.sha256(token), sync.wall_seconds())?
+            s.allow(agent, home, "read", false, sync.wall_seconds())?
+        }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format() - 1)?
+        std.sys.Fs.write(place.copy_of(path), [3u8])?
+        assert p.note_copy(path)
+        // A folder has the name of what the trial has to write to end, so it cannot end.
+        let way: str = "${place.kept_of(path)}.from"
+        std.sys.Fs.create_dir_mode(way, 0o700)?
+        std.sys.Fs.write("$way/x", [1u8])?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let waits: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = provide { std.sys.Poll = Counted(waits.share()) } { stand(c, true, { mut mine, b =>
+            try {
+                let found: Option<Client> = greet(b, .Some(token.clone()))?
+                let .Some(agent) = move found else { fail actions.Refusal.Failed { why: "no agent" } }
+                defer agent.close()
+                poke(proves)
+                // The answer comes after the first try.
+                let early: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                let before: u64 = waits.with_mutex({ mut n => n })
+                pass_time(1500)
+                // It looks again now and then, and not all the time.
+                let calm: bool = waits.with_mutex({ mut n => n }) < before + 200
+                let still: bool = early is .Err(.Failed { why }) && why.contains("is starting") && mine.run(.ListAccounts)? is .Accounts { .. } && p.state().trial is .Some(_)
+                if by_next { return .Ok(calm && still) }
+                std.sys.Fs.remove_tree(way) ?? fail actions.Refusal.Failed { why: "it stays" }
+                let alone: bool = has_ended(p)
+                calm && still && alone && (try agent.run(.ListAccounts)) is .Ok(_)
+            }
+        }) }
+        std.sync.Shared.release_mutex(move waits)
+        assert "$by_next $ok $left" == "$by_next ${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
+        if by_next {
+            assert p.state().trial is .Some(_)
+            std.sys.Fs.remove_tree(way)?
+            // The bell rang for the daemon before.
+            let (after, served): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, b => if has_ended(p) { gets_answer(b, token) } else { .Ok(false) } })
+            assert after == .Ok(false) && served == .Ok(true)
+        }
+        cut(proves)
+        cut(proved)
+        assert p.state().trial is .None && p.state().now == "0.1.4" && !std.sys.Fs.exists(place.copy_of(path))?
+    } }
+}
+
+/// Waits until the trial has ended, without asking the daemon for anything: that would wake it.
+priv fn has_ended(p: place.Place) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while p.has_trial() != .Some(false) && std.sys.Clock.now() < end { pass_time(20) }
+    p.has_trial() == .Some(false)
 }
 
 priv fn drafts_in(mut mine: Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
