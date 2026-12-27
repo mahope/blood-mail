@@ -143,6 +143,8 @@ try {
     Log "SEEN $s s and $trials starts on trial, until the mail was listed. The first start took $one s, and each may take 900 s. $(Files $d)"
     if (-not $done) { Unsure 'the large store' "it was not done in 3000 s. $is" } elseif (-not $new -and $late) { Unsure 'the large store' "both starts used all of their time in this machine, so it is too slow to tell. $is" } else {
     Check 'the large store became 0.1.4 with its mail' ($new -and $said -match 'large') "$($p.ExitCode) $said $(Text "$w\bigerr.txt") $is"
+    $leaves = [IO.File]::ReadAllText("$src\leaves.txt").Trim(); $drafts = Subjects $d 'drafts' 'drafts'; $waits = Subjects $d 'scheduled' 'scheduled'
+    Check 'EXACT in the large store: the draft and the waiting message once, and no other' ($drafts -ceq 'olddraft=Before' -and $waits -ceq "queued=$leaves") "$drafts $waits"
     Check 'both copies are the store from before' ((Hash "$db.kept") -eq $sum -and (Originals $db $sum) -eq 1) (Files $d)
     if ($trials -eq 1) {
       Check 'one start was enough, and it was inside its time' ($one -le 930) "$one s"

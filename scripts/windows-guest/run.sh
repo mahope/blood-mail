@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Installs a clean Windows in a virtual machine without a network, and tries there how an installed program becomes a new version and
 # goes back. The machine is turned off between the parts. Only for a disposable computer with KVM, such as a runner of GitHub.
-#   scripts/windows-guest/run.sh WORK [chain|parts|large]
+#   scripts/windows-guest/run.sh WORK [chain|parts|large] [MINUTES]
+# After MINUTES the machine is turned off, and what was reached is told.
 # `chain` is only the way from 0.1.3 to 0.1.4, back and forward again.
 # `large` takes a store of 7.5 GB on a disk that gives 100 MB a second, and then 40 MB, as old hard disks do. It needs WORK/big.img.
 # WORK/files has v010 to v014, vc and v013.update.txt. WORK/win.iso is the evaluation of Windows 11. The results come in WORK/out.
 #
 # Each script in the guest has a time of its own, and says what it did not reach. Here it gets 12 minutes more, for Windows to start and end.
-# In minutes, `chain` can take 40 + 42 = 82, `parts` 40 + 42 + 3 * 32 + 57 + 72 = 307, and `large` 40 + 52 + 72 + 102 = 266. The workflow has room for that.
+# In minutes, `chain` can take 40 + 42 = 82, `parts` 40 + 42 + 3 * 32 + 57 + 37 + 72 = 344, and `large` 40 + 52 + 72 + 102 = 266. It is far less when all goes well, so the workflow gives less, as MINUTES.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-what="${2:-parts}"
+what="${2:-parts}"; end=$((SECONDS + ${3:-600} * 60))
 cd "$1"
 mkdir -p out usb
 cp "$here"/*.ps1 "$here/go.cmd" "$here/Autounattend.xml" files/
@@ -30,7 +31,7 @@ summary() {
     echo "--- What went wrong, or was not decided"
     grep -hE -A1 "RESULT (FAILED|UNDECIDED)" out/result-*.txt 2>/dev/null || echo "Nothing that was written down"
     echo "--- What was NOT TRIED, and is not known"
-    grep -hE "RESULT NOT TRIED|NOT COVERED" out/result-*.txt 2>/dev/null || echo "Nothing that was written down"
+    grep -hE "RESULT NOT TRIED|NOT COVERED|RISK SEEN" out/result-*.txt 2>/dev/null || echo "Nothing that was written down"
 }
 trap summary EXIT
 
@@ -58,6 +59,7 @@ turn() {
     fi
     while kill -0 $pid 2>/dev/null; do
         if [ $((SECONDS - start)) -gt $((most * 60)) ]; then why="still on after $most minutes"; fi
+        if [ $SECONDS -gt $end ]; then why="the time for all of it is over"; fi
         if [ "$name" = install ] && [ $((SECONDS - start)) -gt 600 ] && [ "$(du -m hd.qcow2 | cut -f1)" -lt 200 ]; then why="nothing was installed in 10 minutes"; fi
         if [ -n "$why" ]; then
             picture "$name-stuck"; echo "$name: $why. See $name-stuck.png" >&2
@@ -95,18 +97,18 @@ if [ "$what" != large ]; then
     "$here/disk.sh" make small.img 256M SMALL
     turn update 42 -drive if=none,id=s,file=small.img,format=raw -device ide-hd,drive=s,bus=ide.1
     reached "=== Conditions" out/result-update.txt; cat out/result-update.txt
+    [ "$(grep -c 'RESULT PASSED EXACT' out/result-update.txt)" = 10 ] || { echo "not every step was counted" >&2; exit 1; }
     if [ "$what" = chain ]; then
         reached "^[0-9:]* DONE, 0 failed" out/result-update.txt
-        [ "$(grep -c 'RESULT PASSED EXACT' out/result-update.txt)" = 10 ] || { echo "not every step was counted" >&2; exit 1; }
         is_clean out/result-update.txt; exit
     fi
     part=0
-    for most in 32 32 32 57 72; do
+    for most in 32 32 32 57 37 72; do
         part=$((part + 1))
         turn "old-$part" "$most"; reached "DONE PART $part," out/result-old.txt
     done
     cat out/result-old.txt
-    for part in 1 2 3 4 5; do reached "DONE PART $part, 0 failed" out/result-old.txt; done
+    for part in 1 2 3 4 5 6; do reached "DONE PART $part, 0 failed" out/result-old.txt; done
     reached "ALL PARTS DONE" out/result-old.txt; reached "^[0-9:]* DONE, 0 failed" out/result-update.txt
     is_clean out/result-update.txt && is_clean out/result-old.txt
 else

@@ -42,7 +42,7 @@ $env:PATH = "$src\vc;$env:PATH"
 $old = @(@{ v = 'v010'; n = '0\.1\.0'; f = 14 }, @{ v = 'v011'; n = '0\.1\.1'; f = 15 }, @{ v = 'v012'; n = '0\.1\.2'; f = 15 }, @{ v = 'v013'; n = '0\.1\.3'; f = 17 })
 $part = 1; if (Test-Path "$w\part") { $part = [int][IO.File]::ReadAllText("$w\part") }
 $k = "$w\kept"
-Watch (@(0, 20, 20, 20, 45, 60)[$part])
+Watch (@(0, 20, 20, 20, 45, 25, 60)[$part])
 try {
   $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
   Log "=== PART $part, Windows started $($boot.ToString('HH:mm:ss')), network adapters=$(@(Get-NetAdapter -ErrorAction SilentlyContinue).Count), processor=$env:PROCESSOR_ARCHITECTURE"
@@ -129,10 +129,11 @@ try {
 
     foreach ($o in @($old[3], $old[2])) {
     Log "=== The update from $($o.v) is killed at any moment"
-    $f = "$w\killed$($o.v)"; Install $f $o.v; $big = Letter "killed"; [IO.File]::AppendAllText($big, (("word" + "x" * 60 + "`r`n") * 200000), $utf)
-    [void](Mail $f @("import", "--account", "work", "--address", "me@example.test", $big))
+    $rich = $o.f -eq 17; $odd = 0; $box = "work"
+    $f = "$w\killed$($o.v)"; Install $f $o.v; if ($rich) { $box = "bulk"; Copy-Item "$src\queued.db" "$f\data\mail.db" }; $big = Letter "killed"; [IO.File]::AppendAllText($big, (("word" + "x" * 60 + "`r`n") * 200000), $utf)
+    [void](Mail $f @("import", "--account", $box, "--address", "$box@example.test", $big))
     # More of the same, so that a copy takes long enough to be seen on its way.
-    foreach ($m in 1..3) { $more = Letter "killed$m"; [IO.File]::AppendAllText($more, (("word" + "x" * 60 + "`r`n") * 200000), $utf); [void](Mail $f @("import", "--account", "work", $more)) }
+    foreach ($m in 1..3) { $more = Letter "killed$m"; [IO.File]::AppendAllText($more, (("word" + "x" * 60 + "`r`n") * 200000), $utf); [void](Mail $f @("import", "--account", $box, $more)) }
     [void](Mail $f @("list")); Versions $f; Put $f "v014" "0.1.4"
     $db = "$f\data\mail.db"; Copy-Item "$f\data" "$f\first" -Recurse; $sum = (Hash $db); $lost = 0; $changed = 0; $other = 0; $inCopy = 0; $inChange = 0; $seen = @{}
     # At least 24 times, and then until it was hit in both of the places that matter.
@@ -151,16 +152,69 @@ try {
       $seen["copying=$copying copy=$copy kept=$kept noted=$noted same=$same"]++
       if (-not $same -and -not $whole) { $changed++; Log "   $n`: the store was changed without a whole copy: $(State $f)" }
       $r = Run "$f\mail.exe" @("--store", $db, "list"); if ($r.said -notmatch "killed") { $lost++; Log "   $n`: the mail is not there: $($r.said) $(State $f)" }
+      if ($rich) { $is = "$(Subjects $f 'list' 'threads')|$(Subjects $f 'drafts' 'drafts')|$(Subjects $f 'scheduled' 'scheduled')"; if ($is -cne "first,killed,killed1,killed2,killed3,second|olddraft=Before|queued=$([IO.File]::ReadAllText("$src\leaves.txt").Trim())") { $odd++; Log "   $n`: something is missing or there twice: $is" } }
       if ((State $f) -match "now 0\.1\.4" -and (Hash "$db.kept") -ne $sum) { $other++; Log "   $n`: the copy that is kept is not the store from before: $(State $f)" }
     }
     foreach ($kind in $seen.Keys) { Log "   $($seen[$kind]) times $kind" }
     $what = "UPDATE from $($o.v) never changes the store before there is a whole copy, killed $n times, $inCopy of them while it copied and $inChange while it changed the store"
     if ($changed -eq 0 -and ($inCopy -eq 0 -or $inChange -eq 0)) { Unsure $what 'it has to be killed at least once in each of the two' } else { Check $what ($changed -eq 0) }
     Check "the mail is there after each of them" ($lost -eq 0)
+    if ($rich) { Check "EXACT after each of $n kills: each message, draft and waiting message once, and no other" ($odd -eq 0 -and $n -gt 0) "$odd times" }
     Check "the copy that is kept is always the store from before the first try" ($other -eq 0)
     }
   }
   if ($part -eq 5) {
+    $leaves = [IO.File]::ReadAllText("$src\leaves.txt").Trim(); $sum = (Hash "$src\queued.db")
+    # The first store, on trial with 0.1.4, which was killed for the first time while it changed the store. It has made its copies itself.
+    function Cut($f, $before) {
+      $db = "$f\data\mail.db"; $stop = (Get-Date).AddMinutes(3)
+      # Nothing can be written with this name, so 0.1.4 cannot end its trial after it has changed the store.
+      New-Item -ItemType Directory "$db.kept.from" | Out-Null; [IO.File]::WriteAllText("$db.kept.from\x", "x")
+      for ($n = 0; $n -lt 60 -and (Get-Date) -lt $stop; $n++) {
+        Get-ChildItem "$f\data" -Filter "mail.db*" -File | Remove-Item -Force; Copy-Item "$src\queued.db" $db; Choose $f "0.1.4" 17 $before
+        $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\cut.txt"
+        [void](KillAt $x { (Peek "$f\versions\state") -match "(?m)^copy " } 30 ($n % 40))
+        $s = State $f; $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }
+        if ($s -match "trial 1" -and $s -match "/ copy " -and ($long -gt 0 -or (Hash $db) -ne $sum)) { Log "   killed $($n + 1) times until it was changing the store: $s"; return $true }
+      }
+      return $false
+    }
+    foreach ($who in "0.1.3 installed", "0.1.3 after an installed 0.1.2") { foreach ($how in "killed twice", "newer and whole", "newer and unreadable") {
+      $what = "$who, $how"; Log "=== The trial of 0.1.4 fails: $what"
+      $f = "$w\own" + ($what -replace '[^a-z0-9]', ''); $db = "$f\data\mail.db"; $before = ""
+      if ($who -eq "0.1.3 installed") { Install $f "v013"; Versions $f } else { Install $f "v012"; Versions $f; Put $f "v013" "0.1.3"; Copy-Item "$src\v013.update.txt" "$f\versions\0.1.3\update.txt"; $before = "0.1.3" }
+      Put $f "v014" "0.1.4"
+      if (-not (Cut $f $before)) { Unsure $what "it was never killed while it changed the store. $(State $f)"; continue }
+      $new = $null
+      if ($how -eq "killed twice") {
+        $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\cut.txt"
+        [void](KillAt $x { (Peek "$f\versions\state") -match "(?m)^trial 2 " } 30 40)
+        if ((State $f) -notmatch "trial 2") { Unsure $what "it was not killed during its second start. $(State $f)"; continue }
+      } else {
+        # What 0.1.4 can have done before its last start failed: a new message and a new draft, and the message that waited was sent.
+        Get-ChildItem "$f\data" -Filter "mail.db-*" -File | Where-Object { $_.Name -match '-(wal|shm)$' } | Remove-Item -Force; Copy-Item "$src\after.db" $db -Force
+        if ($how -eq "newer and unreadable") { $junk = New-Object byte[] 16384; for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 90 }; $s = [IO.File]::Open($db, "Open", "Write", "None"); $s.Write($junk, 0, $junk.Length); $s.Close() }
+        $t = [IO.File]::ReadAllText("$f\versions\state"); [IO.File]::WriteAllText("$f\versions\state", $t.Replace("trial 1 ", "trial 2 "), $utf); $new = (Hash $db)
+      }
+      Remove-Item "$db.kept.from" -Recurse -Force; Log "   before: $(State $f) $(Files $f)"
+      $told = ""; for ($n = 0; $n -lt 3; $n++) { $told += (Mail $f @("list")).said + " / " }
+      $v = Version $f; Log "   after: $(State $f) $(Files $f)"
+      Check "0.1.3 goes on by itself: $what" ($v -match "0\.1\.3" -and (State $f) -match "bad 0\.1\.4") "$v $(State $f)"
+      Exact "in the copy that was put back by itself: $what" $f "first,second" "olddraft=Before" "queued=$leaves"
+      if ($new) {
+        $at = @(Get-ChildItem "$f\data" -File | Where-Object { (Hash $_.FullName) -eq $new } | ForEach-Object { $_.Name })
+        Log "RISK SEEN ${what}: the later message and the later draft are not shown, and the message that had been sent waits to be sent again. The later store is $(if ($at) { "kept as $($at -join ',')" } else { 'not kept anywhere' }). The owner was told: $($told -replace '\s+', ' ')"
+        if ($how -eq "newer and unreadable") { Check "the store that nothing can read is whole beside it: $what" ($at -contains "mail.db.damaged") (Files $f) }
+      }
+      $copy = @(Get-ChildItem "$f\data" -Filter "mail.db.original-*" -File | Where-Object { (Hash $_.FullName) -eq $sum })
+      Check "the extra copy is the store from before, byte for byte: $what" ($copy.Count -eq 1) (Files $f)
+      if ($copy.Count -eq 1) { foreach ($p in "v013", "v014") {
+        $g = "$f\look$p"; Install $g $p; Copy-Item $copy[0].FullName "$g\data\mail.db"
+        Exact "in the extra copy, opened with ${p}: $what" $g "first,second" "olddraft=Before" "queued=$leaves"
+      } }
+    } }
+  }
+  if ($part -eq 6) {
     foreach ($o in $old) { foreach ($how in 'log', 'unreadable', 'late') {
       Log "=== LAUNCHER $($o.v): the trial of 0.1.4 fails after it changed the store, and $(switch ($how) { 'log' { 'another program has the log' } 'unreadable' { 'nothing can read the store when 0.1.4 begins once more' } 'late' { 'nothing can read the store after its last start' } })"
       $f = "$w\lost$($o.v)$how"; $name = "only$($o.v)$how"; $db = "$f\data\mail.db"

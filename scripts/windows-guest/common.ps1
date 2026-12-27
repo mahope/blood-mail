@@ -68,3 +68,22 @@ function Watch($minutes) {
   $list = '-NoProfile -ExecutionPolicy Bypass -File "{0}\watch.ps1" {1} {2} "{3}" "{0}\{4}"' -f $src.TrimEnd('\'), $PID, $minutes, $log, (Split-Path -Leaf $log)
   Start-Process powershell.exe -ArgumentList $list -WindowStyle Hidden
 }
+# What a command lists, sorted: subjects, for a draft also its text, and for a message that waits also when it leaves. One that is there twice
+# is said twice, a thread of more than one message says how many, and another receiver than the right one is said.
+function Subjects($dir, $command, $field) {
+  $r = Mail $dir @($command, '--json')
+  $line = @($r.said -split "`r?`n" | Where-Object { $_.StartsWith('{') })
+  if ($r.code -ne 0 -or $line.Count -ne 1) { return "$command did not answer: $($r.code) $($r.said)" }
+  $rows = @(($line[0] | ConvertFrom-Json).$field | Where-Object { $_ })
+  $names = foreach ($row in $rows) {
+    if ($field -eq 'threads') { $name = $row.from_message.subject; if ($row.count -ne 1) { $name += "*$($row.count)" }; $name; continue }
+    if ($field -eq 'drafts') { $name = "$($row.from_message.subject)=$($row.from_message.body.Trim())"; $to = $row.from_message.to } else { $name = "$($row.subject)=$($row.leaves)"; $to = $row.to }
+    if ($to -cne 'bo@example.test') { $name += " to $to" }; $name
+  }
+  return (@($names) | Sort-Object) -join ','
+}
+# Exactly these messages, drafts and messages that wait to be sent: nothing is gone, and nothing is there twice.
+function Exact($when, $dir, $threads, $drafts, $waits) {
+  $t = Subjects $dir 'list' 'threads'; $d = Subjects $dir 'drafts' 'drafts'; $s = Subjects $dir 'scheduled' 'scheduled'
+  Check "EXACT ${when}: each message, draft and waiting message once, and no other" ($t -ceq $threads -and $d -ceq $drafts -and $s -ceq $waits) "messages: $t (not $threads), drafts: $d (not $drafts), waiting: $s (not $waits)"
+}
