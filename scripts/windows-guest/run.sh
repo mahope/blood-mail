@@ -120,6 +120,8 @@ results() {
         sudo mount -o loop,ro fire.img usb || { echo "the results cannot be read from fire.img" >&2; return 0; }
     fi
     cp usb/*.txt out/ 2>/dev/null || true
+    # A file that was being written when the machine was cut off can have zeros in it, and then it is not text to anybody who looks.
+    for f in out/*.txt; do if plain < "$f" > plain.tmp; then cat plain.tmp > "$f"; fi; done
     sudo umount usb || sudo umount -l usb || true
 }
 # Goes on only when this was reached, because the next part would begin where this one was.

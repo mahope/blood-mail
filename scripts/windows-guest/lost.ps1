@@ -43,6 +43,8 @@ function Versions($dir) { [void](Mail $dir @('update', '--check')); if (-not (Te
 function Files($dir) { (Get-ChildItem "$dir\data" -Force | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ' ' }
 function Put($dir, $from, $version) { Copy-Item "$src\$from" "$dir\versions\$version" -Recurse; Shut "$dir\versions\$version" }
 function Version($dir) { (Mail $dir @('version')).said }
+# How a file begins, or nothing. Each log begins in its own way, so this tells one from another.
+function Head($f) { try { $s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite, Delete'); try { $b = New-Object byte[] 32; $n = $s.Read($b, 0, 32); [BitConverter]::ToString($b, 0, $n) } finally { $s.Close() } } catch { '' } }
 # Is on the disk itself when it comes back, not only in the memory of Windows.
 function Keep($f, $t) { $b = $utf.GetBytes("$t"); $s = New-Object IO.FileStream $f, ([IO.FileMode]::Create), ([IO.FileAccess]::Write), ([IO.FileShare]::Read), 4096, ([IO.FileOptions]::WriteThrough); try { $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() } }
 
@@ -78,7 +80,7 @@ function Lost($o, $how, $f) {
   function Spoils($m) {
     if (-not (Test-Path "$db-wal") -or (Get-Item "$db-wal").Length -eq 0) { return $false }
     $p = "$f-spoils$m"; Install $p $o.v; Copy-Item $copy[0].FullName "$p\data\mail.db"; Copy-Item "$db-wal" "$p\data\mail.db-wal"
-    $r = Mail $p @('list'); EndMail $null
+    $r = Mail $p @('list'); EndMail $null; $script:answer = "$($r.code): $($r.said)"
     return ($r.code -ne 'TIMEOUT' -and $r.said -notmatch $name)
   }
 
@@ -100,18 +102,21 @@ function Lost($o, $how, $f) {
   Start-Sleep 2
   $t = [IO.File]::ReadAllText("$f\versions\state")
   if ($how -eq 'log') {
-    # The danger is a log that spoils the copy when it lies beside it. When the kill left none, 0.1.4 makes one: it writes in the changed store, and is killed at that.
-    for ($m = 1; $m -le 20 -and -not (Spoils $m); $m++) {
-      $i = "$f-more$m"; Install $i 'v014'; Copy-Item $db "$i\data\mail.db"; $more = @(foreach ($j in 1..6) { $l = Letter "more$j"; [IO.File]::AppendAllText($l, (("word" + "x" * 60 + "`r`n") * 20000), $utf); "`"$l`"" }) -join ' '
+    # The danger is a log that spoils the copy when it lies beside it. When the kill left none, 0.1.4 makes one: it writes in the changed store, and is killed at that. Each try has mail of its own, because mail that is there already is not written again.
+    $stop = (Get-Date).AddMinutes(2); $can = $false
+    for ($m = 1; $m -le 20 -and (Get-Date) -lt $stop; $m++) {
+      $can = Spoils $m; if ($can) { break }
+      $i = "$f-more$m"; Install $i 'v014'; Copy-Item $db "$i\data\mail.db"; $more = @(foreach ($j in 1..6) { $l = Letter "more$m-$j"; [IO.File]::AppendAllText($l, (("word" + "x" * 60 + "`r`n") * 20000), $utf); "`"$l`"" }) -join ' '
       $x = Start-Process "$i\mail.exe" -ArgumentList "--store `"$i\data\mail.db`" import --account more --address more@example.test $more" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$i\more.txt"
       [void](KillAt $x { (Test-Path "$i\data\mail.db-wal") -and (Get-Item "$i\data\mail.db-wal").Length -gt 100000 } 30 ($m * 10))
-      if (Test-Path "$i\data\mail.db-wal") { Copy-Item "$i\data\mail.db-wal" "$db-wal" -Force; Copy-Item "$i\data\mail.db" $db -Force }
+      if ((Test-Path "$i\data\mail.db-wal") -and (Get-Item "$i\data\mail.db-wal").Length -gt 0) { Copy-Item "$i\data\mail.db-wal" "$db-wal" -Force; Copy-Item "$i\data\mail.db" $db -Force }
     }
     $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }
-    if ($m -gt 20) { Unsure "the log, with $($o.v)" "there was none that would spoil the copy. $(Files $f)"; return }
-    Log "   the log would spoil the copy: $long bytes, made by 0.1.4 $($m - 1) times"
+    if (-not $can) { Unsure "the log, with $($o.v)" "in $($m - 1) tries there was none that would spoil the copy. $(Files $f)"; return }
+    Log "   the log would spoil the copy: $long bytes, made by 0.1.4 $($m - 1) times. The installed program says then: $($script:answer)"
     # As after a second start that was killed too. The installed program puts the copy back now, and another program looks at the log: others can read and write it, but not remove it.
     [IO.File]::WriteAllText("$f\versions\state", $t.Replace('trial 1 ', 'trial 2 '), $utf)
+    $head = Head "$db-wal"; if (-not $head) { Unsure "the log, with $($o.v)" 'it could not be read'; return }
     $hold = [IO.File]::Open("$db-wal", 'Open', 'ReadWrite', 'ReadWrite')
   } else {
     $junk = New-Object byte[] 16384; for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 90 }
@@ -126,6 +131,21 @@ function Lost($o, $how, $f) {
       $r = Mail $f @('list'); $told += $r.said; $got = @(Get-ChildItem "$f\data" -Filter 'mail.db.original-*' -File | Where-Object { (Hash $_.FullName) -eq $sum }).Count
       Log "   start $n`: whole second copies=$got, log=$(if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 'none' }), mail=$($r.said -match $name), $(State $f)"
       if ($got -lt 1) { $all = $false }
+      # Which way the installed program went. Only the first one is the danger that is meant here, and it is not a fault of 0.1.4 that the others happen.
+      if ($how -eq 'log' -and $n -eq 1) {
+        $long = if (Test-Path "$db-wal") { (Get-Item "$db-wal").Length } else { 0 }
+        if (Test-Path "$db.before") { $way = "NOT COVERED: it did not put the copy back while the log was held" }
+        elseif ((Head "$db-wal") -ne $head) { $way = "NOT COVERED: it put the copy back, and the log of the other store is empty, gone or made anew" }
+        else { $way = "RISK SEEN: it put the copy back beside the log of the other store" }
+        Log "$way, with $($o.v). Mail is shown=$($r.said -match $name), log=$long bytes, $(State $f)"
+      }
+    }
+    if ($how -eq 'log' -and (State $f) -match '/ restore ') {
+      # It waits for the other program. What it does when that one lets go belongs to this too.
+      $hold.Close(); $hold = $null; $r = Mail $f @('list')
+      Log "   the log is let go of: mail=$($r.said -match $name), $(Files $f), $(State $f)"
+      if ((State $f) -match '/ restore ') { Unsure "the copy, with $($o.v)" "it was never put back, not even when nobody had the log. $(State $f)" }
+      if (@(Get-ChildItem "$f\data" -Filter 'mail.db.original-*' -File | Where-Object { (Hash $_.FullName) -eq $sum }).Count -lt 1) { $all = $false }
     }
     Check "a whole copy of the first store is there after each of five starts of $($o.v), $how" $all (Files $f)
     if ($how -eq 'unreadable') {

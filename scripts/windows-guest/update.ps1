@@ -97,7 +97,7 @@ try {
   Exact 'after use with 0.1.4' $p 'first,second,third' 'newdraft=After,olddraft=Before' ''
   $r = Mail $p @('search', 'third'); Check 'the search finds it' ($r.said -match 'third') $r.said
   $r = Mail $p @('update', 'back'); Check 'going back without the copy is refused' ($r.code -ne 0 -and $r.said -match 'update back copy') $r.said
-  $r = Mail $p @('update', 'back', 'copy'); Check 'what is lost is said first' ($r.said -match 'This is lost') $r.said; [IO.File]::WriteAllText("$w\lost.txt", $r.said, $utf); Copy-Item "$w\lost.txt" "$src\lost.txt" -Force
+  $r = Mail $p @('update', 'back', 'copy'); Check 'what is lost is said first' ($r.said -match 'This is lost') $r.said; [IO.File]::WriteAllText("$w\lost.txt", $r.said, $utf); Copy-Item "$w\lost.txt" "$src\what-is-lost.txt" -Force
   $day = ((Mail $p @('--json', 'update', 'back', 'copy')).said | ConvertFrom-Json).copy
   $r = Mail $p @('update', 'back', 'copy', '2000-01-01'); Check 'another day is refused' ($r.code -ne 0) $r.said
   $r = Mail $p @('update', 'back', 'copy', $day); Log "   state: $(State $p)"; Log "   files: $(Files $p)"
