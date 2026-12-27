@@ -22,9 +22,9 @@ Every place where an account can be removed says so.
 ## What is done
 
 1. The rows go in one transaction, as before, and the same transaction writes down in the table `remains` that something is left. From then on the account is gone for everybody.
-2. The search index is made again from the mail that is still here, 50 messages at a time, in a second pair of tables. The first pair is searched until the
+2. The search index is made again from the mail that is still here, at most 50 messages at a time and fewer when they are large, in a second pair of tables. The first pair is searched until the
    second has everything. New mail goes in both. Then the first pair is dropped, in the transaction that says that the second is used. Before that the second must have
-   exactly the messages that are here. If not, it is made again from the beginning. A message that is gone or damaged is found by its subject and sender only. When one
+   exactly the messages that are here. That is looked at in one piece, by the numbers of all messages, so with much mail this last part takes longer than the others. If not, it is made again from the beginning. A message that is gone or damaged is found by its subject and sender only. When one
    cannot be read for another reason, the part is not done, and is tried again later.
 3. The file is written anew with `VACUUM`, and the log is emptied. Only then is the note removed.
 
@@ -47,7 +47,7 @@ The account is removed in any case. The window, the phone and `mail status` say 
 |---|---|
 | The program is closed or killed, or the power goes | It goes on from there at the next start. Without a daemon, at the next `mail sync`, when it is time |
 | The disk is too full. Each part of step 2 needs 64 MB, and step 3 twice what is in use and 64 MB | That is looked at before each part, and the file is as it was. It is tried again after an hour. When that is, is in the store, so starting again does not try sooner, and neither does `mail sync`. Removing another account begins anew, at once |
-| Writing fails all the same | The engine gives up the file, and nothing can be read. So the file is opened again at once, for this user only as always, the owner goes on reading, and it is tried again after an hour. When it cannot be opened, that is tried again too. `mail account remove` says that something can be left when it cannot see it |
+| Writing fails all the same | The engine gives up the file, and nothing can be read. So the file is opened again at once, for this user only as always, the owner goes on reading, and it is tried again after an hour. Opening it is tried twice. When it still cannot be opened, the daemon ends, as it does whenever it cannot read the store, and the system or the app starts it again. `mail account remove` says that something can be left when it cannot see it |
 | The clock is set back | It does not wait longer for that |
 | A backup is being made, or something else reads the file | The same, or as soon as the backup has ended |
 | More than about 1 GB is in use. The engine takes at most 262,144 pages in one piece | The words are out of the index, but the text can be in pages that are not used. It is tried again, and works when there is less mail |
