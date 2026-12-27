@@ -40,7 +40,7 @@ at all. With the number it says that the store is too new, a copy is made before
 ## When it does not work
 
 The account is removed in any case. The window, the phone and `mail status` say that something can still be read, and why, until step 3 has ended. The audit log has `clear-store` with
-`ok` or `failed`. An agent is not told.
+`ok` or `failed`, once for the same trouble, also when the room that it needs has changed since. An agent is not told.
 
 | What happens | Then |
 |---|---|
