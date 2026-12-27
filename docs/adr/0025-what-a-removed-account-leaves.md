@@ -29,7 +29,8 @@ Every place where an account can be removed says so.
 3. The file is written anew with `VACUUM`, and the log is emptied. Only then is the note removed.
 
 The daemon does this. Step 2 goes on between the questions of the window and other programs. Nobody is answered during step 3, so it waits until
-nobody has asked for anything for five seconds, and a second more for each 10 MB that is in use. Without a daemon `mail account remove` does all of it before it ends.
+nobody has asked for anything for five seconds, and a second more for each 10 MB that is in use. After a day it waits no longer for that, because a program can ask for
+something all the time. The day is counted from when step 2 ended, and again from the start of the daemon. Without a daemon `mail account remove` does all of it before it ends.
 
 The two pairs are `words` and `marks`, and `words_b` and `marks_b`, because such a table cannot be given another name safely. A later step in the schema has to ask which
 pair is used.
