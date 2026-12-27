@@ -129,7 +129,10 @@ A new version is *on trial* from when it is chosen until it has opened the store
 - **During the trial nothing is written or sent.** No server is connected to, agents are asked to wait, and the first thing the
   owner changes ends the trial first. When the trial cannot be ended, that change is refused and nothing of it is written. So when the new version
   has changed the store and fails two times, the copy that is put back lacks nothing that the owner wrote, and nothing in it was sent by the new version. A store that nothing can read is another matter,
-  see below. Only looking at mail adds lines to the audit log.
+  see below. What is to be logged about looking at mail waits in memory, see [the store](#the-store-and-when-it-is-possible-to-go-back).
+- **An agent does not end the trial.** It is asked to wait, also when it only wants to read. A program that asks for mail every few seconds would otherwise
+  end the trial before the window has been drawn, and then a version with a window that does not work could not go back by itself. Nothing is done
+  for the agent, so no line about it is lost.
 
 ## The store, and when it is possible to go back
 
@@ -215,8 +218,16 @@ Wherever this stops, `mail.db` is the whole store from before or the whole chang
 the program and by a loss of power, and then does what the old programs do. What is left of `mail.db.next` goes at the next start of a trial, when a version is chosen, and when the program is used and no version is on trial. The
 versions until 0.1.3 do not know that name, so with those it can stay until the next update.
 
-One thing is not covered. When the owner looks at mail in the time from this change until the trial has ended, that is written in the audit log, and so in `mail.db-wal`. A version that is killed then leaves a log of its
-own beside the store, as before.
+**From then until the trial has ended nothing is written in the store**, so there is no log beside it that the copy could get. The store itself refuses to write,
+whatever asks for it:
+
+- The access check and the lines in the audit log come before the action as always, but the lines are kept in memory. Right after the trial has ended, and before anything else is written, they are written in their order and with
+  the times they had. When that fails, the change that ended the trial is refused, and they are kept for the next try.
+- When the program is killed or closed before that, those lines are lost. They say only what the owner looked at, or was refused.
+- There is room for 1,000 lines. After that the owner cannot look at more until the trial has ended. It does not end by itself then, because a window that works
+  has ended it long before.
+- "Sync now" and the start of a backup write in the store too, so they end the trial first, as a change does.
+- A thread that was put away comes back when the trial has ended. A request from an agent that is out of date is marked as that the next time it is opened.
 
 **A second copy is made at the same time**, as `mail.db.original-` and the start of its SHA-256. The installed program puts the first copy back, and nobody updates that program: it does it in the way
 of the day it was installed. The ones until 0.1.3 do not look whether the log of the changed store could be removed, and on Windows it cannot while another program holds it. The copy would then get a log that is
@@ -227,10 +238,10 @@ the version before would write in it. Two stores that are different have differe
   are two copies. We first removed the second one at once, by comparing the times of the files, and a clock that was set back could then take the wrong one.
 - When no new version works, it stays. Versions until 0.1.3 do not know it, so then the owner has to remove it.
 - Only a name with exactly 16 of those characters is removed. The owner can have made a file with almost the same name.
-- It needs as much room again. With the copy that is changed that is twice the store, a fifth more and 67 MB, and three times the store where a file cannot have two names. When there is less, nothing is changed. A version until 0.1.3 asks only for one copy before it starts the trial. The new one
+- It needs as much room again. With the copy that is changed that is twice the store, and a fifth of it and 67 MB more. Where a file cannot have two names it is three times the store, and a fifth and 67 MB more. When there is less, nothing is changed. A version until 0.1.3 asks only for one copy before it starts the trial. The new one
   then goes back before it copies anything or opens a window, and leaves a text with how much is missing, which the version before shows. It is not tried again, so the disk is not kept busy. The next version is, and it can be installed by hand when there
   is room. Windows says how much is free for a folder and not for a file, and until 0.1.3 we asked for the file, so those versions never saw that a disk was too full.
-- A version that is installed by hand is not on trial. It makes only the copy with `original` in its name, and does not change the store without it. The change is made beside the store there too, so it needs the same room. When the store cannot be
+- A version that is installed by hand is not on trial. It makes only the copy with `original` in its name, and does not change the store without it. The change is made beside the store there too, so it needs twice the store, and a fifth of it and 67 MB more, on every disk: there is no `mail.db.before` then. When the store cannot be
   changed after that, the window waits twenty times as long as it took before it tries again, so the disk is not kept busy with copies.
 - The installed program ends a trial after 15 minutes. When the second copy has been read again, that is written in `mail.db.original.sum` with its SHA-256, and the next start uses it and only makes the one that is changed. That one is
   read from the store itself, and has to be the same, so when the version before has fetched mail meanwhile there is one more second copy. A copy that is only half there has another name, and is removed first. A change

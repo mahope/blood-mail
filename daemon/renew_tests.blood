@@ -796,6 +796,110 @@ test "nothing is written or sent before a trial has ended, also when it cannot b
     }
 }
 
+/// What ends a trial, and what does not.
+@derive(Copy, Eq, Show)
+priv enum Ends { Window, Change, Sync, Backup, Nothing }
+
+/// What is in the audit log, the oldest first, and the times.
+priv fn logged(path: str) -> (Vec<str>, Vec<i64>) needs { std.sys.Fs } fails { store.Error } {
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    let list: Vec<store.Entry> = s.audit(100)?
+    list.reverse()
+    ([ "${e.actor} ${e.action} ${e.outcome}" for e in list], [e.at for e in list])
+}
+
+/// Whether the store is as it was, and nothing is in a log beside it.
+priv fn is_untouched(path: str, was: Vec<u8>) -> bool needs { std.sys.Fs } {
+    for end in ["-wal", "-journal"] {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$path$end")
+        if st is .Some(x) && x.len > 0 { return false }
+    }
+    let now: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    now is .Some(b) && b == was
+}
+
+test "looking at mail writes nothing in the store before a trial has ended, and is in the audit log after it" {
+    for ends in [Ends.Window, Ends.Change, Ends.Sync, Ends.Backup, Ends.Nothing] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let token: str = token_of([5u8; 32])
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let now: i64 = sync.wall_seconds()
+            let home: i64 = s.add_account("home", "alice@example.test")?
+            let folder: i64 = [f.id for f in s.folders(.Some(home))? if f.role == "inbox"][0]
+            let _ = s.add(folder, [letter(1), letter(2)], false, now)?
+            // One was put away, and its time has come. To bring it back is to write.
+            let _ = s.snooze([s.threads(.Inboxes { accounts: [home] }, .None, 9)?[0].newest.thread], now - 60, "owner", "snooze", now - 120)?
+            let agent: i64 = s.add_agent("helper", std.crypto.sha256(token), now)?
+            s.allow(agent, home, "read", false, now)?
+        }
+        let (old, _): (Vec<str>, Vec<i64>) = logged(path)?
+        let was: Vec<u8> = std.sys.Fs.read(path)?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format() - 1)?
+        std.sys.Fs.write(place.copy_of(path), [3u8])?
+        assert p.note_copy(path)
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let looked: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+        let (shown, refused, untouched, allowed): (std.sync.Atomic<bool>, std.sync.Atomic<bool>, std.sync.Atomic<bool>, std.sync.Atomic<bool>) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false))
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, b =>
+            try {
+                let found: Option<Client> = greet(b, .Some(token.clone()))?
+                let .Some(agent) = move found else { fail actions.Refusal.Failed { why: "no agent" } }
+                defer agent.close()
+                let _ = mine.run(.ListAccounts)?
+                let few: u64 = inbox(mut mine)?.len()
+                let _ = mine.run(.Search { query: "letter", before: .None, limit: 5 })?
+                let none: Result<actions.Output, actions.Refusal> = try mine.run(.Read { message: 999 })
+                shown.store(few == 1 && none is .Err(.NotFound { .. }), .Release)
+                let early: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                refused.store(early is .Err(.Failed { why }) && why.contains("is starting") && p.state().trial is .Some(_), .Release)
+                untouched.store(is_untouched(path, was), .Release)
+                looked.store(sync.wall_seconds(), .Release)
+                if ends == .Nothing { return .Ok(true) }
+                // So that the times say when it was, and not when it was written.
+                pass_time(1100)
+                match ends {
+                    .Window => poke(proves),
+                    .Change => { let _ = mine.run(.AddAccount { name: "local", address: "a@example.test", url: "", user: "", read_only: false })? }
+                    .Sync => { let _ = mine.run(.Sync { account: .None })? }
+                    .Backup => if mine.run(.BeginBackup)? is .Held { number } { let _ = mine.run(.EndBackup { number })? },
+                    .Nothing => {}
+                }
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while p.state().trial is .Some(_) && std.sys.Clock.now() < end { pass_time(5) }
+                // The other thread is back too.
+                let all: u64 = inbox(mut mine)?.len()
+                let late: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                allowed.store(all == 2 && late is .Ok(_) && p.state().trial is .None, .Release)
+                true
+            }
+        })
+        cut(proves)
+        cut(proved)
+        assert "$ends $ok $left" == "$ends ${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
+        assert shown.load(.Acquire)
+        assert refused.load(.Acquire)
+        assert untouched.load(.Acquire)
+        assert allowed.load(.Acquire) == (ends != .Nothing)
+        // A trial that has not ended leaves the store as it was, also when the program closes it.
+        assert is_untouched(path, was) == (ends == .Nothing) && (p.state().trial is .Some(_)) == (ends == .Nothing)
+        let (new, times): (Vec<str>, Vec<i64>) = logged(path)?
+        if ends == .Nothing { assert new == old } else {
+            assert new[0..old.len()] == old
+            assert new[old.len()..old.len() + 4] == ["owner list-accounts done", "owner list-threads done", "owner search done", "owner read refused"]
+            assert times[old.len() + 3] <= looked.load(.Acquire)
+            assert new.len() > old.len() + 5 && new[new.len() - 1] == "agent:helper list-accounts done" && times[new.len() - 1] > looked.load(.Acquire)
+        }
+    } }
+}
+
 priv fn drafts_in(mut mine: Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
     if mine.run(.ListDrafts { account: .None })? is .Drafts { list } { list.len() } else { 0 }
 }

@@ -130,6 +130,8 @@ tests both in a few seconds, without building anything.
   announced from there too. `app/voice_tests.blood` listens. No text is smaller than `SMALLEST`, and no button lower than `LEAST_HIGH`.
 - Nothing in a line of the list moves when the pointer comes. What shows then has a place of its own before.
 - Only one process opens the store. Everything else asks the daemon, also the window.
+- While a version is on trial the store refuses to write (`store/trial.blood`). An action that only reads but still writes something has to end the trial
+  first, in `Hall.act`, or leave that for later.
 - The window never waits for the store or the network, and an answer never replaces what the owner did after the question.
 - Both ways to the daemon, the socket and the port, go through the same tests. Nothing is said on the port before both ends
   have proved that they know the key, and the key is never sent. The store is never held while the network works.

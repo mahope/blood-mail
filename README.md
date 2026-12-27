@@ -573,11 +573,12 @@ a day, and sends nothing about you or your computer. It fetches slowly, and chan
 minutes and nothing is being sent. Then one line says it. Only you can do or see any of this, and no agent.
 
 - **What is installed is never changed.** A new version stands beside it, and is used when its signature and every file are right.
-- **A new version is tried first.** If it fails twice, the one before is used again by itself. Nothing is sent or changed before it has worked.
+- **A new version is tried first.** If it fails twice, the one before is used again by itself. Nothing is sent or changed before it has worked. If it is stopped before that, the audit log does not say
+  what you looked at meanwhile.
 - **When the store changes, a copy is made first**, and kept beside it for seven days as `mail.db.kept`. You can go back to it, but what you wrote since is
   lost, and mail that waited to be sent is a draft again. Changes that a server had not got are not done. The copy also has what you have deleted since. When another
   version has come after that, or you came from a version before 0.1.3, the copy cannot be used.
-- **It needs room for two copies of your mail** while the store is changed, and for three on a disk where a file cannot have two names. The second one has `original` in its name, and no version puts it back by itself. It goes seven days after a new version has worked. If the new version did not work and you stay with 0.1.3 or older, it stays until you remove it.
+- **It needs room for two copies of your mail** while the store is changed, and a fifth of one and 67 MB more. On a disk where a file cannot have two names it is three copies, but not for a version that you install by hand. The second one has `original` in its name, and no version puts it back by itself. It goes seven days after a new version has worked. If the new version did not work and you stay with 0.1.3 or older, it stays until you remove it.
 - **Nothing is put in place** where another program or an administrator looks after the files. Then you are only told.
 
 What it does not do: whoever has the key and can change the release page can put bad code on your computer. On Linux releases have the command line and
