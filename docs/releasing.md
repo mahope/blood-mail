@@ -40,6 +40,23 @@ The first release with your keys has to be installed by hand, by everybody. Afte
    your computer, and is removed when the command ends or is stopped. Then, or when the build fails, start again: nobody can open those files any more.
    Only when the computer stops in the middle, or the command is killed with `kill -9`, the key stays in its folder for temporary files, where only you can read it.
 
+   A key that stayed is in a folder with `key` and `certificate` in it. Look for it before you start again:
+
+   ```sh
+   ls -d "${TMPDIR:-/tmp}"/tmp.*/key
+   ```
+
+   See that no `scripts/release.sh build` is running, because it needs its key. Then:
+
+   - Do not use the key again, do not copy it, and do not open the files of that build with it. They are not tried, and a new build makes its own.
+   - Stop the build on GitHub if it still runs: `gh run list --workflow release.yml`, and `gh run cancel` with its number. What it keeps is removed after a day.
+   - Look at the certificate beside it, `openssl x509 -in certificate -noout -subject`. It says `release build`. Then remove that one folder.
+   - Look whether there is a draft of this version. If the build was stopped while it made the draft, a file can be missing. Remove it before the
+     next build, which stops when it finds one.
+
+   The key opens only the files of that one build. If somebody else may have read it, only what is in those files is known before it is published:
+   it signs nothing, and nothing that is installed trusts it.
+
 4. **Write what is new**, in at most six short lines, in a file. The first one is what people see.
 5. **Sign, with the spare.** The tool refuses the main key, because programs that were installed as 0.1.3 or older start nothing that only that one signed.
    The key is read from standard input, so it is not in the history of your shell or in the list of programs:
