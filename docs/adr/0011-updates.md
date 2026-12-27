@@ -144,7 +144,10 @@ A new version is *on trial* from when it is chosen until it has opened the store
   installed an older program later, that one gave the trial up and put the old copy over all that came since, and what had been sent was sent again. The installed program can use the store as it is, and one
   from before this was done can have used it already. So nothing is put back: the copy gets the name of one that is kept, and only then the trial is taken out of the state. When it stops between the two, the next
   start does the rest, and there is no copy under the name that is put back. A store that another program has, or that nothing can read, keeps its copy and the trial, and is not opened. The same holds when
-  the disk is too full to write it down, and when the installed program would change a store while a newer version is still on trial with a copy of it.
+  the disk is too full to write it down, and when the installed program would change a store while a newer version is still on trial with a copy of it. Only the part that began the trial, the window or the
+  command line, can bring that to its end. So the owner is told which one it was, and that installing that version or a newer one by hand ends it too.
+  - The copy from such a trial can only be put back by hand, and not with `mail update back copy`: nobody knows any more which versions were used when it was made. When it cannot get the name of
+    one that is kept, as when a file with that name cannot be removed, it is removed itself, as after a trial that went well. The store is one that can be read then. So the copy is not always there afterwards.
   - **The installed programs until 0.1.4 cannot be changed.** When the owner goes back to one of them after this, it finds no trial and puts nothing back. When it is too old for the store, it says so. That helps them too.
     But one of them that is itself installed over an older version on trial leaves that trial as it is, and uses the store. When a still older one is installed right after it, the old copy goes over the store,
     and what was sent since is sent again. If a program that knows this is started once between the two, that cannot happen.
