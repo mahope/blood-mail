@@ -64,7 +64,8 @@ priv const MOST_POSTS: u64 = 8
 /// How many times a step can fail before the server is not asked any more to look for a copy that is not among the newest. Failing at
 /// that must not keep the message here. What can come of it is one copy too many, and never a message that is sent twice.
 priv const LOOKED_ENOUGH: u64 = 4
-/// How many times it can go wrong to find out what became of a message whose copy is taken away. It takes more than twenty minutes.
+/// How many times it can go wrong to find out what became of a message, or to take its copy away, and be tried once more. It takes more
+/// than twenty minutes. The answer that was lost when the server was asked to send it is one of them.
 /// A server that is not reached at all does not count.
 priv const MOST_DOUBTS: u64 = 12
 
@@ -170,7 +171,13 @@ fn Progress.next_errand(mut p: Progress, mut s: store.Store, read_only: bool, wa
     }
     p.post = .Some(x.id)
     p.step = x.stage
-    p.gone = false
+    p.gone = x.stage is .Pulling && (x.lost || x.asks > 0)
+    p.searching = x.tries < LOOKED_ENOUGH && match x.stage {
+        .Waiting => x.lost,
+        .Placing | .Filing => true,
+        .Dropping => x.remote.len() == 0,
+        _ => false,
+    }
     p.post_tries = x.tries
     p.post_asks = x.asks
     p.post_rounds = x.rounds
@@ -278,11 +285,18 @@ fn Progress.errand_failed(mut p: Progress, mut s: store.Store, e: jmap.Error, wa
     let .Some(id) = p.post else { return false }
     p.post = .None
     p.dirty = true
-    // One that is told to wait each time, and only when it asks this, would else wait for ever.
-    if e.maybe_done() || (p.gone && e is .Wait { .. }) {
+    if p.step is .Pulling && p.gone { s.post_gone(id)? }
+    // A server can say that we must wait each time it is asked one of these, and never when it is asked something else.
+    let counts: bool = e is .Wait { .. } && (p.asking || p.searching || p.step is .Pulling)
+    if e.maybe_done() || counts {
         if p.step is .Placing { s.post_waits(id, true)? }
-        if p.step is .Pulling && p.post_tries >= MOST_DOUBTS {
-            s.post_unknown(id, p.doubt(), wall)?
+        if p.step is .Sending && !p.asking {
+            // How often the server had no time to send it says nothing about how well it answers now.
+            s.post_tried_once(id)?
+            p.post_tries = 0
+        }
+        if (p.asking || p.step is .Pulling) && p.post_tries >= MOST_DOUBTS {
+            p.give_up(mut s, id, wall)?
             return true
         }
         p.post_later(mut s, id, wall)?
@@ -326,9 +340,16 @@ fn Progress.errand_stopped(mut p: Progress, mut s: store.Store) needs { std.sys.
     if p.step is .Sending && !p.asking && p.post is .Some(id) { s.post_at(id, .Placed)? }
 }
 
-/// Why nobody can say whether it was sent, when it is given up to find out. The copy can only be sent from the server while it is there,
-/// and the server has only been asked anything after it was taken away.
-priv fn Progress.doubt(p: Progress) -> str { if p.gone || p.post_asks > 0 { UNKEPT } else { LEFT } }
+/// Nobody can say whether it was sent, and it is given up to find out. Nothing is sent or deleted because of that. The owner hears that a
+/// copy is left which can be sent only when that can be true.
+priv fn Progress.give_up(mut p: Progress, mut s: store.Store, id: i64, wall: i64) needs { std.sys.Fs } fails { store.Error } {
+    if p.step is .Taken {
+        // It said yes, and that is believed as long as it does not say something else.
+        s.post_sent(id, .AmongDrafts, "", wall)?
+        return
+    }
+    s.post_unknown(id, if p.asking { UNKNOWN } else if p.gone { UNKEPT } else { LEFT }, wall)?
+}
 
 /// The server certainly did not do it.
 priv fn Progress.not_done(mut p: Progress, mut s: store.Store, id: i64, wall: i64) -> bool needs { std.sys.Fs } fails { store.Error } {
@@ -338,9 +359,13 @@ priv fn Progress.not_done(mut p: Progress, mut s: store.Store, id: i64, wall: i6
             return false
         }
         if p.step is .Pulling {
-            s.post_unknown(id, p.doubt(), wall)?
+            p.give_up(mut s, id, wall)?
             return true
         }
+    }
+    if p.asking && p.post_tries >= MOST_DOUBTS {
+        p.give_up(mut s, id, wall)?
+        return true
     }
     p.is_back(mut s, id)?
     p.post_later(mut s, id, wall)?
