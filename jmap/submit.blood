@@ -171,8 +171,9 @@ pub struct Missed {
     pub later: bool
 }
 
-/// What became of a message. `asked` is true when the server has been asked to send it, by us or by anybody.
-pub struct Fate { pub asked: bool, pub missed: Vec<Missed> }
+/// What became of a message. `asked` is true when the server has been asked to send it, by us or by anybody. When `sure` is false, the server
+/// did not say what came of every time, so somebody in `missed` can have got it.
+pub struct Fate { pub asked: bool, pub missed: Vec<Missed>, pub sure: bool }
 
 /// What the server did with a message for the people in `to`. It can say yes to sending and then no to each of them.
 pub fn Session.fate(s: Session, mut c: net.Client, email: str, to: Vec<str>) -> Fate needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
@@ -182,13 +183,18 @@ pub fn Session.fate(s: Session, mut c: net.Client, email: str, to: Vec<str>) -> 
     let ids: Vec<str> = [email.clone()]
     w.field("emailIds", ids)
     w.end_object()
-    w.field_u64("limit", 10)
+    // One more than is looked at, to know whether there are more.
+    let limit: u64 = MOST_TRIES + 1
+    w.field_u64("limit", limit)
     let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "EmailSubmission/query", args: done(move w) }])?
     let found: Vec<str> = ids_of(r[0], "ids")?
-    if found.len() == 0 { return Fate { asked: false, missed: [] } }
+    // Not `Bad`, because it would only say the same when it is asked again.
+    if found.len() > limit { fail .Method { kind: .Other } }
+    if found.len() == 0 { return Fate { asked: false, missed: [], sure: true } }
+    let some: Vec<str> = [found[i].clone() for i in 0..std.num.min(found.len(), std.num.min(MOST_TRIES, s.limits.get))]
     let g: std.json.Writer = arguments(s)
-    g.field("ids", found)
-    let wanted: Vec<str> = ["emailId", "undoStatus", "deliveryStatus"]
+    g.field("ids", some)
+    let wanted: Vec<str> = ["id", "emailId", "undoStatus", "deliveryStatus"]
     g.field("properties", wanted)
     let got: Result<Vec<std.json.Value>, Error> = try s.ask(mut c, [Method { name: "EmailSubmission/get", args: done(move g) }])
     match got {
@@ -197,17 +203,24 @@ pub fn Session.fate(s: Session, mut c: net.Client, email: str, to: Vec<str>) -> 
             let ours: Vec<std.json.Value> = [x.clone() for x in list if !is_about_another(x, email)]
             // A server that does not look at what we asked about cannot say that ours is not there.
             if ours.len() == 0 && list.len() > 0 { fail .Method { kind: .Other } }
+            // One that it says nothing about, or that there was no room to ask about, can have come to everybody.
+            let known: Set<str> = Set.new()
+            for x in list { let _ = known.insert(text_or(x, "id")) }
+            let sure: bool = found.view_of().all({ i => known.contains(i) })
             let sent: Vec<std.json.Value> = [x.clone() for x in ours if text_or(x, "undoStatus") != "canceled"]
-            if ours.len() > 0 && sent.len() == 0 { return Fate { asked: true, missed: [Missed { who: who.clone(), why: "it was canceled on the server", later: false } for who in to] } }
-            Fate { asked: true, missed: missed_in(sent, to) }
+            if ours.len() > 0 && sent.len() == 0 { return Fate { asked: true, missed: [Missed { who: who.clone(), why: "it was canceled on the server", later: false } for who in to], sure } }
+            Fate { asked: true, missed: missed_in(sent, to), sure }
         }
         // It was sent, and the server cannot say more than that.
-        .Err(.Method { kind: .Other }) => Fate { asked: true, missed: [] },
+        .Err(.Method { kind: .Other }) => Fate { asked: true, missed: [], sure: false },
         .Err(e) => fail e,
     }
 }
 
 priv fn is_about_another(x: std.json.Value, email: str) -> bool { field(x, "emailId") is .Some(.Str { value }) && value != email }
+
+/// How many times one message can have been sent, among those that are looked at.
+priv const MOST_TRIES: u64 = 10
 
 /// Those that no submission was taken for. A server that says nothing about somebody has not said no.
 priv fn missed_in(list: Vec<std.json.Value>, to: Vec<str>) -> Vec<Missed> {
@@ -217,12 +230,14 @@ priv fn missed_in(list: Vec<std.json.Value>, to: Vec<str>) -> Vec<Missed> {
         let taken: bool = false
         for x in list {
             let said: std.json.Value = field(x, "deliveryStatus") ?? std.json.Value.Null
-            let one: Option<std.json.Value> = .None
-            if said is .Object { keys, values } { for i in 0..keys.len() { if keys[i].lower() == who.lower() { one = .Some(values[i].clone()) } } }
-            if one is .Some(d) && text_or(d, "delivered") == "no" {
-                let reply: str = core.clean_line(text_or(d, "smtpReply"))
-                no = .Some(Missed { who: who.clone(), why: reply[0..reply.floor_char_boundary(std.num.min(reply.len(), MAX_REPLY))].clone(), later: reply.starts_with("4") })
-            } else { taken = true }
+            let words: Vec<std.json.Value> = if said is .Object { keys, values } { [values[i].clone() for i in 0..keys.len() if keys[i].lower() == who.lower()] } else { [] }
+            if words.len() == 0 { taken = true }
+            for d in words {
+                if text_or(d, "delivered") == "no" {
+                    let reply: str = core.clean_line(text_or(d, "smtpReply"))
+                    no = .Some(Missed { who: who.clone(), why: reply[0..reply.floor_char_boundary(std.num.min(reply.len(), MAX_REPLY))].clone(), later: reply.starts_with("4") })
+                } else { taken = true }
+            }
         }
         if !taken && no is .Some(m) { out.push(m) }
     }
@@ -244,17 +259,25 @@ pub fn Session.own_copies(s: Session, mut c: net.Client, key: str, folder: str) 
     newest_first(mut w)
     w.field_u64("limit", limit)
     let r: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Email/query", args: done(move w) }])?
-    let ids: Vec<str> = ids_of(r[0], "ids")?
+    let all_ids: Vec<str> = ids_of(r[0], "ids")?
+    let ids: Vec<str> = [all_ids[i].clone() for i in 0..std.num.min(all_ids.len(), limit)]
     if ids.len() == 0 { return [] }
     let g: std.json.Writer = arguments(s)
     g.field("ids", ids)
-    let wanted: Vec<str> = ["messageId"]
+    let wanted: Vec<str> = ["id", "messageId"]
     g.field("properties", wanted)
     let all: Vec<std.json.Value> = s.ask(mut c, [Method { name: "Email/get", args: done(move g) }])?
+    let asked: Set<str> = Set.new()
+    for i in ids { let _ = asked.insert(i.clone()) }
     let out: Vec<str> = []
+    // Something we did not ask for, or the same twice, is not used, because what is found here can be deleted.
     for x in list_of(all[0], "list")? {
+        let id: str = text_or(x, "id")
+        if !asked.remove(id) { continue }
         let .Some(.List { items }) = field(x, "messageId") else { continue }
-        for k in 0..items.len() { if items[k] is .Str { value } && value == key { out.push(id_of(x, "id")?) } }
+        let ours: bool = false
+        for k in 0..items.len() { if items[k] is .Str { value } && value == key { ours = true } }
+        if ours { out.push(id) }
     }
     out
 }
