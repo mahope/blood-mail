@@ -59,8 +59,7 @@ for i in /proc/self/fd/*; do
     i=${i##*/}
     if [ "$i" -gt 2 ] && [ "$i" != 255 ]; then exec {i}>&-; fi
 done
-# The server listens on 143 and 587 too, which takes a right that is worth nothing outside of the room.
-bwrap --unshare-all --die-with-parent --new-session --cap-add CAP_NET_BIND_SERVICE --clearenv \
+bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv LANG C.UTF-8 --setenv BIN /bin-of-mail \
     --setenv BLOOD_MAIL_PROGRAM /server/stalwart --setenv BLOOD_MAIL_FOLDER /tmp/server \
     --ro-bind /usr /usr --ro-bind /etc /etc "${system[@]}" --proc /proc --dev /dev --tmpfs /run \

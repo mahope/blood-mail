@@ -24,6 +24,8 @@ IMAGE=stalwartlabs/stalwart:v1.3.1@sha256:da0483a0799aee8ceba5233e85c89ca7aff26a
 label=${BLOOD_MAIL_SERVER:-default}
 name="blood-mail-test-$(printf '%s' "$PWD/$label" | sha256sum | cut -c1-10)"
 program=${BLOOD_MAIL_PROGRAM:-}
+# Ports under 1024 are not for an ordinary program, so 143 is 1143 there.
+up=0; [ -z "$program" ] || up=1000
 # The other place only counts where the program runs, because this folder is removed.
 dir=$PWD/build/server/$label
 [ -z "$program" ] || dir=${BLOOD_MAIL_FOLDER:-$PWD/build/server}/$label
@@ -37,10 +39,10 @@ case $label in "" | -* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 # The process that this script started, and no other with the same number.
 alive() { [ -s "$dir/process" ] && [ "$(readlink "/proc/$(cat "$dir/process")/exe" 2> /dev/null)" = "$(readlink -f "$program")" ]; }
 port_of() {
-    if [ -n "$program" ]; then if alive; then echo "$1"; fi; return; fi
+    if [ -n "$program" ]; then if alive; then echo "$(($1 + up))"; fi; return; fi
     docker port "$name" "$1/tcp" 2> /dev/null | sed -n 's/^127\.0\.0\.1://p'
 }
-port_now() { port_of 8080; }
+port_now() { if [ -n "$program" ]; then if alive; then echo 8080; fi; else port_of 8080; fi; }
 # Ends it, and keeps its data.
 end() {
     if [ -z "$program" ]; then docker rm -f "$name" > /dev/null 2>&1 || true; return; fi
@@ -157,8 +159,8 @@ make() {
     [ -n "${BLOOD_MAIL_LIMITS:-}" ] || no_limits
     # IMAP and SMTP without encryption, which the program takes only from this computer.
     if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
-        calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:143":true},"protocol":"imap","useTls":false,"implicitTls":false},
-                "s":{"name":"smtp-here","bind":{"[::]:587":true},"protocol":"smtp","useTls":false,"implicitTls":false}}},"0"],
+        calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:'$((143 + up))'":true},"protocol":"imap","useTls":false,"implicitTls":false},
+                "s":{"name":"smtp-here","bind":{"[::]:'$((587 + up))'":true},"protocol":"smtp","useTls":false,"implicitTls":false}}},"0"],
             ["x:MtaStageAuth/set",{"update":{"singleton":{"saslMechanisms":{"match":{"0":{"if":"local_port != 25","then":"[plain, login]"}},"else":"false"}}}},"2"],
             ["x:Imap/set",{"update":{"singleton":{"allowPlainTextAuth":true,"rateLimit":null,"maxConcurrentConnections":64}}},"1"]' | manage > /dev/null
     fi
@@ -168,10 +170,9 @@ make() {
     echo "$SETUP" > "$dir/ready"
 }
 
-# The certificate is read inside the container, so nobody else can have answered. Without one nobody else is there.
+# The certificate is read inside the container, so nobody else can have answered.
 certificate() {
-    local where=(docker exec "$name"); [ -z "$program" ] || where=()
-    "${where[@]}" sh -c 'openssl s_client -connect 127.0.0.1:993 < /dev/null 2> /dev/null | openssl x509 -outform DER' > "$dir/certificate.der"
+    docker exec "$name" sh -c 'openssl s_client -connect 127.0.0.1:993 < /dev/null 2> /dev/null | openssl x509 -outform DER' > "$dir/certificate.der"
     [ -s "$dir/certificate.der" ] || fail "it has no certificate"
 }
 
@@ -206,13 +207,16 @@ case "${1:-}" in
         echo "MAIL_TEST_URL=http://127.0.0.1:$(port_now)"
         echo "MAIL_TEST_PASSWORDS=$dir/passwords"
         if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
-            certificate
-            echo "MAIL_TEST_CERTIFICATE=$dir/certificate.der"
-            echo "MAIL_TEST_IMAPS=$(port_of 993)"
+            # Those with encryption are ports under 1024, and only scripts/imap-test.sh needs them.
+            if [ -z "$program" ]; then
+                certificate
+                echo "MAIL_TEST_CERTIFICATE=$dir/certificate.der"
+                echo "MAIL_TEST_IMAPS=$(port_of 993)"
+                echo "MAIL_TEST_SMTPS=$(port_of 465)"
+                echo "MAIL_TEST_SMTP=$(port_of 25)"
+            fi
             echo "MAIL_TEST_IMAP=imap://127.0.0.1:$(port_of 143)"
             echo "MAIL_TEST_SEND=smtp://127.0.0.1:$(port_of 587)"
-            echo "MAIL_TEST_SMTPS=$(port_of 465)"
-            echo "MAIL_TEST_SMTP=$(port_of 25)"
         fi ;;
     *) sed -n '2,/^set /p' "$0" | sed '/^set /d; s/^# \{0,1\}//' >&2; exit 2 ;;
 esac
