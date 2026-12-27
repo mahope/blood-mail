@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs a clean Windows in a virtual machine without a network, and tries there how an installed program becomes a new version and
 # goes back. The machine is turned off between the parts. Only for a disposable computer with KVM, such as a runner of GitHub.
-#   scripts/windows-guest/run.sh WORK [parts|large]
+#   scripts/windows-guest/run.sh WORK [chain|parts|large]
+# `chain` is only the way from 0.1.3 to 0.1.4, back and forward again.
 # `large` takes a store of 7.5 GB on a disk that gives 100 MB a second, and then 40 MB, as old hard disks do. It needs WORK/big.img.
 # WORK/files has v010 to v014, vc and v013.update.txt. WORK/win.iso is the evaluation of Windows 11. The results come in WORK/out.
 #
@@ -89,11 +90,16 @@ is_clean() { [ -s "$1" ] && ! grep -qE "RESULT (FAILED|UNDECIDED)" "$1" && ! gre
 
 turn install 40 -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -device ide-cd,drive=cd,bus=ide.0,bootindex=2
 cat out/setup.txt; reached "^setup: done" out/setup.txt; rm win.iso
-if [ "$what" = parts ]; then
+if [ "$what" != large ]; then
     # A small disk, for the store that has no room for a copy of itself.
     "$here/disk.sh" make small.img 256M SMALL
     turn update 42 -drive if=none,id=s,file=small.img,format=raw -device ide-hd,drive=s,bus=ide.1
     reached "=== Conditions" out/result-update.txt; cat out/result-update.txt
+    if [ "$what" = chain ]; then
+        reached "^[0-9:]* DONE, 0 failed" out/result-update.txt
+        [ "$(grep -c 'RESULT PASSED EXACT' out/result-update.txt)" = 9 ] || { echo "not every step was counted" >&2; exit 1; }
+        is_clean out/result-update.txt; exit
+    fi
     part=0
     for most in 32 32 32 57 72; do
         part=$((part + 1))

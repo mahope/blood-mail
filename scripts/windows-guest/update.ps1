@@ -32,6 +32,23 @@ function Letter($name) {
   [IO.File]::WriteAllText($f, "From: Bo <bo@example.test>`r`nTo: me@example.test`r`nSubject: $name`r`nDate: Tue, 1 Dec 2026 10:00:00 +0100`r`nMessage-ID: <$name@example.test>`r`n`r`nHello from $name.`r`n", $utf)
   return $f
 }
+# The subjects that a command lists, sorted. One that is there twice is said twice, and a thread of more than one message says how many.
+function Subjects($dir, $command, $field) {
+  $r = Mail $dir @($command, '--json')
+  $line = @($r.said -split "`r?`n" | Where-Object { $_.StartsWith('{') })
+  if ($r.code -ne 0 -or $line.Count -ne 1) { return "$command did not answer: $($r.code) $($r.said)" }
+  $rows = @(($line[0] | ConvertFrom-Json).$field | Where-Object { $_ })
+  $names = foreach ($row in $rows) {
+    $name = if ($field -eq 'scheduled') { $row.subject } else { $row.from_message.subject }
+    if ($field -eq 'threads' -and $row.count -ne 1) { "$name*$($row.count)" } else { "$name" }
+  }
+  return (@($names) | Sort-Object) -join ','
+}
+# Exactly these messages, drafts and messages that wait to be sent: nothing is gone, and nothing is there twice.
+function Exact($when, $dir, $threads, $drafts, $waits) {
+  $t = Subjects $dir 'list' 'threads'; $d = Subjects $dir 'drafts' 'drafts'; $s = Subjects $dir 'scheduled' 'scheduled'
+  Check "EXACT ${when}: each message, draft and waiting message once, and no other" ($t -ceq $threads -and $d -ceq $drafts -and $s -ceq $waits) "messages: $t (not $threads), drafts: $d (not $drafts), waiting: $s (not $waits)"
+}
 function Files($dir) { (Get-ChildItem "$dir\data" -Force | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ' ' }
 # What the program writes itself when it has fetched a version and chosen it, for the one that was installed.
 function Choose($dir, $lead) { [IO.File]::WriteAllText("$dir\versions\state", "mail versions 1`nnow 0.1.4`nbefore 17 `ntrial 0 $lead`nend`n", $utf) }
@@ -78,11 +95,15 @@ try {
   $r = Mail $p @('import', '--account', 'work', '--address', 'me@example.test', (Letter 'first'), (Letter 'second')); Check 'mail is imported' ($r.code -eq 0) $r.said
   $r = Mail $p @('write', '--account', '1', '--to', 'bo@example.test', '--subject', 'olddraft', '--body', 'Before'); Check 'a draft is written' ($r.code -eq 0) $r.said
   [void](Mail $p @('update', '--check')); Log "   state: $(State $p)"
+  Exact 'with 0.1.3' $p 'first,second' 'olddraft' ''
+  $sum = Hash "$p\data\mail.db"; $log3 = if (Test-Path "$p\data\mail.db-wal") { (Get-Item "$p\data\mail.db-wal").Length } else { 0 }
   Fetch $p; Choose $p 'mail'
   $r = Mail $p @('list'); Check 'the first start of 0.1.4 has the mail' ($r.said -match 'first' -and $r.said -match 'second') $r.said
   $s = State $p; $f = Files $p; Log "   state: $s"; Log "   files: $f"
   $r = Mail $p @('version', '--json'); Check '0.1.4 is used, with format 18, and has proved itself' ($r.said -match '0\.1\.4' -and $r.said -match '18' -and $s -notmatch 'trial') "$($r.said) $s"
   Check 'the copy is kept' ((Test-Path "$p\data\mail.db.kept") -and (Test-Path "$p\data\mail.db.kept.from")) $f
+  if ($log3 -eq 0) { Check 'the copy is byte for byte the store from before' ((Hash "$p\data\mail.db.kept") -eq $sum) $f } else { Unsure 'whether the copy is the store from before' "the log had $log3 bytes" }
+  Exact 'after the first update to 0.1.4' $p 'first,second' 'olddraft' ''
   $a = (Get-Acl "$p\data\mail.db").Access | ForEach-Object { "$($_.IdentityReference)=$($_.FileSystemRights)" } | Sort-Object
   $b = (Get-Acl "$p\data\mail.db.kept").Access | ForEach-Object { "$($_.IdentityReference)=$($_.FileSystemRights)" } | Sort-Object
   Check 'the copy is open to nobody that the store is not open to' (($a -join ';') -eq ($b -join ';')) "store $($a -join ';') copy $($b -join ';')"
@@ -90,6 +111,7 @@ try {
   Log '=== 3. It is used, and goes back with the copy'
   $r = Mail $p @('import', '--account', 'work', (Letter 'third')); Check 'mail that comes later' ($r.code -eq 0) $r.said
   $r = Mail $p @('write', '--account', '1', '--to', 'bo@example.test', '--subject', 'newdraft', '--body', 'After'); Check 'a draft that is written later' ($r.code -eq 0) $r.said
+  Exact 'after use with 0.1.4' $p 'first,second,third' 'newdraft,olddraft' ''
   $r = Mail $p @('search', 'third'); Check 'the search finds it' ($r.said -match 'third') $r.said
   $r = Mail $p @('update', 'back'); Check 'going back without the copy is refused' ($r.code -ne 0 -and $r.said -match 'update back copy') $r.said
   $r = Mail $p @('update', 'back', 'copy'); Check 'what is lost is said first' ($r.said -match 'This is lost') $r.said; [IO.File]::WriteAllText("$w\lost.txt", $r.said, $utf); Copy-Item "$w\lost.txt" "$src\lost.txt" -Force
@@ -100,10 +122,12 @@ try {
   $way = "$p\data\mail.db.replaced-1"; New-Item -ItemType Directory "$w\way" | Out-Null
   if (Test-Path $way) { Copy-Item $way "$w\way\mail.db"; if (Test-Path "$way-wal") { Copy-Item "$way-wal" "$w\way\mail.db-wal" } }
   $r = Run "$src\v014\mail.exe" @('--store', "$w\way\mail.db", 'list'); Check 'the store that made way for the copy is kept as mail.db.replaced-1, with what came later' ((Test-Path $way) -and $r.said -match 'third') "$($r.said) $(Files $p)"
+  $l = Run "$src\v014\mail.exe" @('--store', "$w\way\mail.db", 'drafts'); Check 'and the draft that was written later is in it' ($l.said -match 'newdraft' -and $l.said -match 'olddraft') $l.said
   Log 'NOT COVERED: an update that fails is ended by the installed program. 0.1.0 to 0.1.3 do not know the name mail.db.replaced-1, so what 0.1.4 and later do as the installed program is not shown here'
   $r = Mail $p @('version'); Check '0.1.3 is used again' ($r.said -match '0\.1\.3') $r.said
   $r = Mail $p @('list'); Check 'it has the mail from before, and not what came later' ($r.said -match 'first' -and $r.said -match 'second' -and $r.said -notmatch 'third') $r.said
   $r = Mail $p @('drafts'); Check 'it has the draft from before, and not the later one' ($r.said -match 'olddraft' -and $r.said -notmatch 'newdraft') $r.said
+  Exact 'after going back to 0.1.3' $p 'first,second' 'olddraft' ''
   $r = Mail $p @('import', '--account', 'work', (Letter 'fourth')); Check '0.1.3 can write in the store it got back' ($r.code -eq 0) $r.said
   Check 'the copy is gone' (-not (Test-Path "$p\data\mail.db.kept") -and -not (Test-Path "$p\data\mail.db.before")) (Files $p)
 
@@ -114,6 +138,24 @@ try {
   $r = Mail $p @('version'); Check '0.1.4 is used again' ($r.said -match '0\.1\.4') "$($r.said) $(State $p)"
   Check 'there is a new copy' (Test-Path "$p\data\mail.db.kept") (Files $p)
   $r = Mail $p @('drafts'); Check 'the draft is there' ($r.said -match 'olddraft') $r.said
+  Exact 'after the second update to 0.1.4' $p 'first,fourth,second' 'olddraft' ''
+
+  Log '=== 4b. A message that waits to be sent, there and back'
+  # The store was made with 0.1.3 before Windows began. Its account has a server that does not exist, there is no network, and the message leaves in 30 days.
+  $m = "$w\m"; Install $m; Copy-Item "$src\queued.db" "$m\data\mail.db"
+  $r = Mail $m @('version'); Check 'it begins with 0.1.3' ($r.said -match '0\.1\.3') $r.said
+  Exact 'waiting, with 0.1.3' $m 'first,second' 'olddraft' 'queued'
+  [void](Mail $m @('update', '--check')); Fetch $m; Choose $m 'mail'; [void](Mail $m @('list'))
+  $r = Mail $m @('version'); Check 'then it is 0.1.4' ($r.said -match '0\.1\.4') "$($r.said) $(State $m)"
+  Exact 'waiting, after the first update to 0.1.4' $m 'first,second' 'olddraft' 'queued'
+  $r = Mail $m @('write', '--account', '1', '--to', 'bo@example.test', '--subject', 'newdraft', '--body', 'After'); Check 'a draft is written with 0.1.4' ($r.code -eq 0) $r.said
+  $day = ((Mail $m @('--json', 'update', 'back', 'copy')).said | ConvertFrom-Json).copy
+  $r = Mail $m @('update', 'back', 'copy', $day); $v = Mail $m @('version'); Check 'it goes back to 0.1.3 with the copy' ($r.code -eq 0 -and $v.said -match '0\.1\.3') "$($r.said) $($v.said) $(State $m)"
+  # It can have been sent since the copy was made, so it may not wait any longer. It is a draft, and the owner decides.
+  Exact 'waiting, after going back to 0.1.3' $m 'first,second' 'olddraft,queued' ''
+  if (-not (Test-Path "$m\versions\0.1.4\mail.exe")) { Fetch $m }
+  Choose $m 'mail'; [void](Mail $m @('list')); $v = Mail $m @('version'); Check 'and forward to 0.1.4 again' ($v.said -match '0\.1\.4') "$($v.said) $(State $m)"
+  Exact 'waiting, after the second update to 0.1.4' $m 'first,second' 'olddraft,queued' ''
 
   Log '=== 5. A version whose files are damaged'
   $q = "$w\q"; Install $q
