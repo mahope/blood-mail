@@ -127,7 +127,8 @@ A new version is *on trial* from when it is chosen until it has opened the store
 - A version whose files are not what was signed is not started. The version before is used, when it can use the store, and this one can be fetched again. If the
   version before cannot, the choice stays as it is, and the installed program says that the store is too new.
 - **During the trial nothing is written or sent.** No server is connected to, agents are asked to wait, and the first thing the
-  owner changes ends the trial first. Only looking at mail adds lines to the audit log.
+  owner changes ends the trial first. When the trial cannot be ended, that change is refused and nothing of it is written. So a copy that is put back after two failed starts
+  has all that the owner wrote, and nothing in it was sent by the new version. Only looking at mail adds lines to the audit log.
 
 ## The store, and when it is possible to go back
 
@@ -154,7 +155,7 @@ before it copies, because the old one can be from before two copies were made. T
   - When it was stopped before the store was moved, a program from before 0.1.4 puts the copy over the store. The changed store and its log are gone then, and there is no name to tell.
 - **When nothing can read the store**, nothing is done with it since 0.1.4. The version before can have fetched mail after the copy was made, so the copy can be older. The store, its log and the copy stay as they
   are, the program says what the owner can do, and the copy comes in its place only when the owner has moved the store away. The new version looks for this at the start of each trial and then gives up, so that
-  the program that was installed has nothing noted to put back.
+  the program that was installed has nothing noted to put back. A program that was killed can have the store for a moment more, so it looks again for up to two seconds (since 0.1.5).
   - The programs that were installed until 0.1.3 do it in the old way when the store becomes unreadable after the last start on trial has ended: they put the copy in its place, and move the store to
     `mail.db.damaged` and its log to `mail.db.damaged-wal`. An older file with that name is written over. We cannot change those programs. What came since the copy is then not shown, and what waited
     to be sent when it was made waits again.
