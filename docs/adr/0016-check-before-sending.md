@@ -33,8 +33,11 @@ taken away by writing.
 
 - **"Send" and `Ctrl+Enter` are never that choice, however often they come.** At first the second press was. But the sheet is there again after a few hundredths of
   a second, with the button in the same place, so a double click sent the message a second time before anybody could have read why not. A key that is held
-  down did the same. The new button is lower than the one that sends, in a window of any size. A waiting time would not have been enough for somebody who
+  down did the same. A waiting time would not have been enough for somebody who
   clicks slowly, and `ui` does not say whether a key is held down, so the key is another one. To send an ordinary message is as quick as before.
+- **The button is right under the bar, on the left.** At first it was under the text with the other findings, and there it fell out of a low window when
+  Cc, Bcc and a file were there too. Now it is always in the window. "Send" is higher and on the right, and the times to choose between in "Send this message later"
+  are lower, so a double click on one of those does not press it. While it is there, that line does not say who wrote the draft.
 - **It is about one time.** The mark in the draft has a number, and the choice names the one that the owner has read about. If the draft was sent from somewhere else
   meanwhile, and nobody knows what came of that either, the choice does not count, and it has to be made again.
 - **When the choice did not send it**, because of that or because something new was found, there is no button in the line until "Send" has been pressed once
@@ -57,6 +60,7 @@ did other work too.
 
 ## What is left out
 
+- On a telephone the button is still under the text, where one has to scroll to it when the message is long.
 - Two mistakes in one address, and an address that is right but belongs to somebody else.
 - When the window is closing, nobody can answer, so what waits is sent without this check, except a draft that can have been sent before.
 - What was said is forgotten when the window closes, so it can be said once more after that.
