@@ -30,7 +30,7 @@ Every place where an account can be removed says so.
 
 The daemon does this. Step 2 goes on between the questions of the window and other programs. Nobody is answered during step 3, so it waits until
 nobody has asked for anything for five seconds, and a second more for each 10 MB that is in use. After a day it waits no longer for that, because a program can ask for
-something all the time. The day is counted from when step 2 ended, and again from the start of the daemon. Without a daemon `mail account remove` does all of it before it ends.
+something all the time. The day is counted from when step 2 ended, again from the start of the daemon, and again from when step 3 went wrong. So where it says below that step 3 is tried again after an hour, it waits for a quiet moment then too, for a day at most. Without a daemon `mail account remove` does all of it before it ends.
 
 The two pairs are `words` and `marks`, and `words_b` and `marks_b`, because such a table cannot be given another name safely. A later step in the schema has to ask which
 pair is used.
@@ -51,7 +51,7 @@ The account is removed in any case. The window, the phone and `mail status` say 
 | The clock is set back | It does not wait longer for that |
 | A backup is being made, or something else reads the file | The same, or as soon as the backup has ended |
 | More than about 1 GB is in use. The engine takes at most 262,144 pages in one piece | The words are out of the index, but the text can be in pages that are not used. It is tried again, and works when there is less mail |
-| A message is damaged in the file. Step 2 goes on without its text, but step 3 reads the same pages | The engine does not say what it does with such a page. When it refuses, the file is as it was, the reason is said, and it is tried again each hour. The rest of the mail can be read and searched, and the words of the account are out of the index. But its text can be in pages that nothing uses for as long as the message is damaged. When it does not refuse, we do not know whether the rest of the damaged message is still there. We do not take the damaged message away to get done: it is the owner's, and can be the only copy |
+| A message is damaged in the file. Step 2 goes on without its text, but step 3 reads the same pages | The engine does not say what it does with such a page. When it refuses, the file is as it was, the reason is said, and it is tried again after an hour. The rest of the mail can be read and searched, and the words of the account are out of the index. But its text can be in pages that nothing uses for as long as the message is damaged. When it does not refuse, we do not know whether the rest of the damaged message is still there. We do not take the damaged message away to get done: it is the owner's, and can be the only copy |
 | A new version is on trial | Nothing is done before it has worked |
 
 ## What still has the account
