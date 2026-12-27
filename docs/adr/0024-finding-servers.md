@@ -19,6 +19,10 @@ When the owner goes on from the address to the password, these are tried until o
 4. **A file with settings** at `autoconfig.` before the domain, or under `/.well-known/autoconfig/` on it, over HTTPS.
 5. **A guess**: `imap.` and `smtp.`, or `mail.` when only that is there. The form says that it is a guess.
 
+A domain can say where mail is read and not where it is sent. Then the same server is taken for sending, and that is a guess too. The form
+names which server is the guess, also over the fields for the servers and when an account that only read may begin to send. A
+server that the owner wrote is not called a guess. One that was shown before the domain answered is, unless the domain names the same.
+
 All of it can take nine seconds. That is without the system's own search for the one that is asked, which cannot be stopped.
 What the owner writes in a field always comes before what was found, and from the first letter in one of them nothing that is found changes
 the others. An account that is handed in meanwhile does not wait for the rest of the questions.
