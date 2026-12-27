@@ -136,7 +136,8 @@ A new version is *on trial* from when it is chosen until it has opened the store
   started. Then the copy is put back. A daemon that is started later in the same window does not open the store, neither before nor after that.
 - **A changed store that waits for its copy is not opened** by a version that knows this, also not by the command line or by a newer version that was installed by hand. The versions until 0.1.3 do not know
   it, but cannot use a store that was changed either. The same holds for a store that was not changed, when the program that opens it would change it: until the copy is cleared away, a later start could
-  put it back, and what was sent meanwhile would be sent once more. The next start of the program clears it away as soon as nobody else has the store. Two things are left. When the system cannot read which
+  put it back, and what was sent meanwhile would be sent once more. The next start of the program clears it away as soon as nobody else has the store. So the program that was installed asks to be
+  closed and started again, and a version beside it asks for the installed one. Two things are left. When the system cannot read which
   version is used, a program that is not on trial opens the store. And a store that was noted without its whole path is only known by its file name and its copy from another folder, so one that has got
   another name, as through a link, is opened.
 - **A store is noted with its whole path**, because the next start can be from another folder. The socket keeps the path as it was written, because the path of a socket can only be short, and a daemon that
