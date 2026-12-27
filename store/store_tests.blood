@@ -676,10 +676,14 @@ test "a second copy that was read again is used by the next start, and is made a
             if copy == "other" { std.sys.Fs.write(first, [7u8 for _ in 0..was.len()])? }
             if copy == "half" { std.sys.Fs.write(first, was[0..4096].to_vec())? }
             let made: Vec<str> = []
-            Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p =>
+            let r: Result<Store, Error> = try Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p =>
                 made.push(p.clone())
                 empty_file(p)
-            }, { from, to => renamed(from, to) }, { from, to => linked(from, to) }, { _ => true })?.close()
+            }, { from, to => renamed(from, to) }, { from, to => linked(from, to) }, { _ => true })
+            let is_changed_now: bool = r is .Ok(_)
+            match move r { .Ok(s) => s.close(), .Err(_) => {} }
+            // One that is not like the store any more is no reason to stop.
+            assert is_changed_now
             assert made.contains("/mail.db.original.new") == !(summed && copy == "" && mail == "") && made.contains("/mail.db.next")
             let second: Vec<Vec<u8>> = [std.sys.Fs.read("/$x")? for x in originals()?]
             let now: Vec<u8> = std.sys.Fs.read("/mail.db.before")?
@@ -1139,6 +1143,23 @@ test "a disk that gets full while a store is copied, or fails once, never costs 
     } }
 }
 
+test "a store whose name is a link is not used, and neither the link nor the file is changed" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/far")?
+        older("/far/mail.db")?
+        let was: Vec<u8> = std.sys.Fs.read("/far/mail.db")?
+        std.sys.Fs.symlink("/far/mail.db", "/mail.db")?
+        // An ordinary file, a folder and one that is not there are no links.
+        assert is_link("/mail.db") && !is_link("/far/mail.db") && !is_link("/far") && !is_link("/none.db")
+        let tried: Result<Store, Error> = try Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { from, to => linked(from, to) }, { _ => true })
+        match move tried { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text() == "/mail.db $LINKED" } }
+        let by_hand: Result<Store, Error> = try Store.open_with_copy("/mail.db", { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) })
+        match move by_hand { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text() == "/mail.db $LINKED" } }
+        assert is_link("/mail.db") && std.sys.Fs.read("/far/mail.db")? == was
+        for x in std.sys.Fs.list("/")? { assert x.name == "far" || x.name == "mail.db" }
+    }
+}
+
 test "a store of the same format is not copied" {
     provide { std.sys.Fs = std.sys.MemFs } {
         Store.open("/mail.db")?.close()
@@ -1160,36 +1181,41 @@ test "a version on trial writes nothing in the store until it has worked, and th
             {
                 let s: Store = Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { from, to => linked(from, to) }, { _ => true })?
                 defer s.close()
-                is_quiet_store(mut s)?
+                let wrong: str = wrong_on_trial(mut s)?
+                assert wrong == ""
             }
             for x in std.sys.Fs.list("/")? { std.sys.Fs.remove("/${x.name}")? }
         }
     }
 }
 
-priv fn is_quiet_store(mut s: Store) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+/// What a version on trial does wrong in this store, or nothing. The test that asks says that it is to be nothing.
+priv fn wrong_on_trial(mut s: Store) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let was: Vec<u8> = std.sys.Fs.read("/mail.db")?
-    let first: i64 = s.log("owner", "read", 1, "started", 5)?
-    let second: i64 = s.log("owner", "search", 0, "started", 7)?
+    let one: Result<i64, Error> = try s.log("owner", "read", 1, "started", 5)
+    let two: Result<i64, Error> = try s.log("owner", "search", 0, "started", 7)
+    let (.Ok(first), .Ok(second)) = (one, two) else { return "what is to be logged is refused, and not kept until later" }
+    if first == second || first >= 0 || second >= 0 { return "a line that is kept until later has the number of one in the store" }
     s.log_outcome(second, "failed")?
     s.log_outcome(first, "done")?
-    assert first != second && first < 0 && second < 0
     // Nothing else is written, and it does not look as if it was.
-    let refused: Vec<Result<(), Error>> = [
-        try { let _ = s.add_account("work", "work@example.com")? },
-        try { s.set_updates(s.updates()?)? },
-        try { let _ = s.hold()? },
-        try { s.set_problem(1, "x")? },
+    let refused: Vec<(str, Result<(), Error>)> = [
+        ("an account", try { let _ = s.add_account("work", "work@example.com")? }),
+        ("what is known about versions", try { s.set_updates(s.updates()?)? }),
+        ("a hold", try { let _ = s.hold()? }),
+        ("a problem", try { s.set_problem(1, "x")? }),
     ]
-    for r in refused { assert r is .Err(.Invalid { why }) && why.contains("still being tried") }
-    assert s.accounts()?.len() == 1 && s.audit(9)?.len() == 1
-    assert std.sys.Fs.read("/mail.db")? == was && length_of("/mail.db-wal") == 0
+    for (what, r) in refused { if !(r is .Err(.Invalid { why }) && why.contains("still being tried")) { return "$what is not refused" } }
+    if s.accounts()?.len() != 1 || s.audit(9)?.len() != 1 { return "something can be read that was not to be written" }
+    if std.sys.Fs.read("/mail.db")? != was || length_of("/mail.db-wal") != 0 { return "the file or its log was written in" }
     s.begin_work()?
-    assert [(e.at, e.action.clone(), e.account, e.outcome.clone()) for e in s.audit(9)?] == [(7, "search", 0, "failed"), (5, "read", 1, "done"), (4, "list-accounts", 0, "done")]
+    let list: Vec<(i64, str, i64, str)> = [(e.at, e.action.clone(), e.account, e.outcome.clone()) for e in s.audit(9)?]
+    if list != [(7, "search", 0, "failed"), (5, "read", 1, "done"), (4, "list-accounts", 0, "done")] { return "what was to be logged is not written as it was" }
     // Once, and from now on as always.
     s.begin_work()?
     let _ = s.log("owner", "read", 1, "started", 9)?
-    assert s.audit(9)?.len() == 4 && s.add_account("work", "work@example.com")? > 1
+    if s.audit(9)?.len() != 4 || s.add_account("work", "work@example.com")? <= 1 { return "it does not go on as always" }
+    ""
 }
 
 test "when the disk is full as a trial ends, the store has to be opened again, and nothing in it is lost" {
