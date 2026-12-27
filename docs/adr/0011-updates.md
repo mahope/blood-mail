@@ -132,11 +132,13 @@ A new version is *on trial* from when it is chosen until it has opened the store
   has changed the store and fails two times, the copy that is put back lacks nothing that the owner wrote, and nothing in it was sent by the new version. A store that nothing can read is another matter,
   see below. The next point says what is done when that happens while the new version still runs. What is to be logged about looking at mail waits in memory, see [the store](#the-store-and-when-it-is-possible-to-go-back).
 - **A version can be given up while it runs**, when the owner starts the program again and that is one start too many. A trial ends only when the version is still on trial, and both are decided under
-  the same lock. So a version that finds that it was given up has not worked: it writes and sends nothing, lets go of the store, and the window says that the program is to be closed and opened again. Then the
-  copy is put back. A daemon that is started later in the same window does not open the store, neither before nor after that.
+  the same lock. So a version that finds that it was given up has not worked: it writes and sends nothing, lets go of the store, and the window says that it is to be closed, and the program that was installed is to be
+  started. Then the copy is put back. A daemon that is started later in the same window does not open the store, neither before nor after that.
 - **A changed store that waits for its copy is not opened** by a version that knows this, also not by the command line or by a newer version that was installed by hand. The versions until 0.1.3 do not
-  know it, but cannot use a store that was changed either. Two things are left: when the system cannot read which version is used, a program that is not on trial opens the store, and so does a version that somebody starts
-  by its own path while the same version is on trial. What that one writes and sends is not seen by the trial.
+  know it, but cannot use a store that was changed either. Two things are left: when the system cannot read which version is used, a program that is not on trial opens the store, and a store that was named by
+  a path that is not whole is looked for in the folder where the program is started.
+- **A version on trial that somebody starts from its own folder does not open the store.** The trial would not see what it writes and sends. It says that the program that was installed is to be started. When the
+  version has worked, it can be started in that way again.
 - **What stops the end of a trial is said in the window**, where it says what is wrong with an account: that no mail is fetched or sent yet, and why.
 - **An agent does not end the trial.** It is asked to wait, also when it only wants to read. A program that asks for mail every few seconds would otherwise
   end the trial before the window has been drawn, and then a version with a window that does not work could not go back by itself. Nothing is done
@@ -241,7 +243,7 @@ whatever asks for it:
   the times they had. When that fails before anything is written, as when another program has the store, the change that ended the trial is refused, the lines are kept, and the daemon tries again every second. Until it has
   worked, the owner can only look at mail.
 - When the write itself fails, as on a full disk, the engine gives the file up, and then nothing can be read either until the store is opened again. So the daemon ends, and the window starts another, which opens it. That one reads
-  first whether the trial has ended, and then works as always. When it cannot be read for a second, it does not start. Those lines can be lost. No mail is, and the version stays the one that is used.
+  first whether the trial has ended, and then works as always. When it cannot be read for three seconds, it does not start, and the next one tries at once. Those lines can be lost. No mail is, and the version stays the one that is used.
 - When the program is killed or closed before they are written, those lines are lost. They say only what the owner looked at, or was refused.
 - There is room for 1,000 lines. After that the owner cannot look at more until the trial has ended. It does not end by itself then, because a window that works
   has ended it long before.

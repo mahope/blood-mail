@@ -1312,9 +1312,10 @@ test "a store that waits for its copy is opened by nobody, and one that was not 
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let path: str = ready_store(dir, "now")?
         let k: Upkeep = keep_at(dir, "http://127.0.0.1:1")
-        let p: place.Place = k.place ?? place.Place { root: dir.clone(), inside: "" }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        // Nobody asks for new versions here, as in a program without upkeep.
         let c: Config = config_in(dir)
-        c.upkeep = .Some(k.clone())
+        c.here = .Some(p.clone())
         for (format, waits) in [(store.format() - 1, true), (store.format(), false)] {
             std.sys.Fs.write("${p.versions()}/state", std.bytes.of_str("mail versions 1\nnow \nbefore 0 \nbad 0.1.5\nrestore $format $path\nend\n"))?
             // While another program has it, that is what is said.
@@ -1330,6 +1331,62 @@ test "a store that waits for its copy is opened by nobody, and one that was not 
             })
             if waits { assert left == .Err(failed(place.GIVEN_UP)) && renew(path, k, .Mail) == .Same } else { assert left == .Ok(false) && ok == .Ok(true) }
         }
+    }
+}
+
+test "a version that is still being tried does not open the store when it is started from its own folder" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "now")?
+        let was: Vec<u8> = std.sys.Fs.read(path)?
+        let (tried, worked): (str, str) = ("before ${store.format() - 1} 0.1.3\ntrial 1 app\ncopy $path\n", "before 0 0.1.3\n")
+        // The program that was installed is not stopped, and neither is a version that has worked.
+        for (inside, rest, opens) in [("0.1.4", tried.clone(), false), ("", tried.clone(), true), ("0.1.4", worked.clone(), true)] {
+            let p: place.Place = place.Place { root: dir.clone(), inside: inside.clone() }
+            std.sys.Fs.write("${p.versions()}/state", std.bytes.of_str("mail versions 1\nnow 0.1.4\n${rest}end\n"))?
+            let why: str = p.started_alone()
+            assert (why == "") == opens && (opens || why.contains("start the program that was installed, in the folder $dir"))
+            let r: Result<store.Store, store.Error> = try open_ours(path, .None, .Some(p.clone()))
+            match move r { .Ok(s) => { s.close(); assert opens }, .Err(e) => { assert !opens && e.text() == why } }
+            let c: Config = config_in(dir)
+            c.here = .Some(p.clone())
+            let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, other =>
+                std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+                .Ok(true)
+            })
+            if opens { assert left == .Ok(false) && ok == .Ok(true) } else { assert left == .Err(failed(why)) && is_untouched(path, was) }
+        }
+    }
+}
+
+test "a daemon that hears from a change by the owner that its version was given up ends at once" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.4" }
+        place.Place { root: dir.clone(), inside: "" }.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format() - 1)?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let was: Vec<u8> = std.sys.Fs.read(path)?
+        let given: Vec<u8> = std.bytes.of_str("mail versions 1\nnow \nbefore 0 \nbad 0.1.4\nrestore ${store.format() - 1} $path\nend\n")
+        // The bell never rings.
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, other =>
+            std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+            try {
+                std.sys.Fs.write("${p.versions()}/state", given) ?? fail actions.Refusal.Failed { why: "no state" }
+                let r: Result<actions.Output, actions.Refusal> = try mine.run(.AddAccount { name: "local", address: "a@example.test", url: "", user: "", read_only: false })
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while (try mine.run(.ListAccounts)) is .Ok(_) && std.sys.Clock.now() < end { pass_time(20) }
+                // The owner is told why, and then it is gone.
+                r is .Err(e) && e == failed(place.GIVEN_UP) && std.sys.Clock.now() < end
+            }
+        })
+        cut(proves)
+        cut(proved)
+        assert ok == .Ok(true) && left == .Err(failed(place.GIVEN_UP)) && is_untouched(path, was)
     }
 }
 
@@ -1366,19 +1423,16 @@ test "the daemon answers while another program changes which version is used, an
     }
 }
 
-/// The first times that somebody reads the file, the system cannot.
-priv layer Dim(move file: str, move times: std.sync.Atomic<u32>): std.sys.Fs needs { std.sys.Fs } {
+/// Until then the system cannot read the file.
+priv layer Dim(move file: str, until: u64): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if path == file && times.load(.Acquire) > 0 {
-            let _ = times.fetch_sub(1, .AcqRel)
-            fail std.sys.IoError { kind: .WouldBlock, path: "" }
-        }
+        if path == file && std.sys.Clock.now() < until { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
         std.sys.Fs.open(path, how)?
     }
     ..
 }
 
-test "a daemon reads once more whether its version is on trial when that cannot be read at first" {
+test "a daemon goes on trying to read whether its version is on trial when that takes more than a second" {
     provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
@@ -1388,7 +1442,7 @@ test "a daemon reads once more whether its version is on trial when that cannot 
         let .Some((proves, proved)) = wire(.Socket) else { assert false }
         let c: Config = config_in(dir)
         c.trial = .Some(Trial { place: p.clone(), proved })
-        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = provide { std.sys.Fs = Dim("${p.versions()}/state", std.sync.Atomic.new<u32>(3)) } { stand(c, true, { mut _mine, other =>
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = provide { std.sys.Fs = Dim("${p.versions()}/state", std.sys.Clock.now() + 1_500_000_000) } { stand(c, true, { mut _mine, other =>
             std.sys.Net.close_quiet(std.os.from_raw(other.fd))
             .Ok(true)
         }) }
