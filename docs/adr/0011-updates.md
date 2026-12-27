@@ -151,6 +151,7 @@ before it copies, because the old one can be from before two copies were made. T
   This program removes neither of them then.
   - It cannot be promised when a program from before 0.1.4 is started after such a stop and does the rest. That one does not tell the name, and when the log was not moved
     yet, it removes the log, and what was changed last goes with it. The store that was moved stays where it is.
+  - When it was stopped before the store was moved, a program from before 0.1.4 puts the copy over the store. The changed store and its log are gone then, and there is no name to tell.
 - **When nothing can read the store**, nothing is done with it since 0.1.4. The version before can have fetched mail after the copy was made, so the copy can be older. The store, its log and the copy stay as they
   are, the program says what the owner can do, and the copy comes in its place only when the owner has moved the store away. The new version looks for this at the start of each trial and then gives up, so that
   the program that was installed has nothing noted to put back.
