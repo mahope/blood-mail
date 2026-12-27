@@ -205,8 +205,8 @@ test "what the provider says wrong when it changes the code" {
     }
 }
 
-/// Asks a keeper for tokens at a scripted provider.
-priv fn kept(bad: str, refresh: str, work: (std.sync.Mutex<Keeper>, std.sync.Mutex<fake.Desk>) -> bool) -> (bool, Vec<str>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// Asks a keeper for tokens at a scripted provider. That one writes to `rings` when it has done what a form asks, and only then answers.
+priv fn kept(bad: str, refresh: str, work: (std.sync.Mutex<Keeper>, std.sync.Mutex<fake.Desk>) -> bool, limits: net.Limits = QUICK, bell: Option<i32> = .None, rings: Option<i32> = .None) -> (bool, Vec<str>) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let made: Option<fake.Server> = try fake.Server.open()
     let .Some(server) = move made else { return (false, []) }
     let d: std.sync.Mutex<fake.Desk> = fake.desk()
@@ -216,8 +216,12 @@ priv fn kept(bad: str, refresh: str, work: (std.sync.Mutex<Keeper>, std.sync.Mut
     let out: bool = false
     let url: str = server.url()
     scope {
-        let far: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run(stop, { r => fake.tokens(d, r) }) }
-        let k: std.sync.Mutex<Keeper> = keep(provider(url), app(), refresh.clone(), QUICK, .None)
+        let far: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run(stop, { r =>
+            let said: Vec<fake.Act> = fake.tokens(d, r)
+            if rings is .Some(fd) { ring(fd) }
+            said
+        }) }
+        let k: std.sync.Mutex<Keeper> = keep(provider(url), app(), refresh.clone(), limits, bell)
         out = work(k, d)
         let_go(move k)
         stop.store(true, .Release)
@@ -284,6 +288,62 @@ test "a new refresh token is used from then on, and is given to be saved once" {
             one == .Some("access-1") && two == .Some("access-2") && renewed(k) == .Some("refresh-2") && renewed(k) is .None
         })
         assert well && [fake.field_of(f, "refresh_token") for f in forms] == ["refresh-0", "refresh-1"]
+    }
+}
+
+/// Asks for a token, and rings the bell as soon as the provider has given one. The answer comes `late` milliseconds after that. Gives
+/// how long it took in milliseconds too.
+priv fn rung_meanwhile(k: std.sync.Mutex<Keeper>, d: std.sync.Mutex<fake.Desk>, late: u64, far: i32) -> (Result<str, Fault>, u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    fake.hold(d, late)
+    let out: Result<str, Fault> = .Err(.TimedOut)
+    let from: u64 = std.sys.Clock.now()
+    scope {
+        let t: std.tasks.Task<Result<str, Fault>, std.tasks.NoError> = fork { try token(k) }
+        while fake.given(d) == 0 && std.sys.Clock.now() < from + 60_000_000_000 { std.sys.Clock.sleep(std.time.millis(1)) }
+        from = std.sys.Clock.now()
+        ring(far)
+        out = std.tasks.Task.join_ok(move t)
+    }
+    (move out, (std.sys.Clock.now() - from) / 1_000_000)
+}
+
+priv fn ring(far: i32) needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(far)
+    let _ = std.sys.Net.send_vectored2(f, b"!", b"") ?? 0
+    let _ = std.os.into_raw(move f)
+}
+
+test "the bell does not lose a new refresh token that is on its way, and nothing more is asked for after it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (bell, far): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move bell)
+        defer std.sys.Net.close_quiet(move far)
+        // The bell rings after the old token is worth nothing, and before a word of the answer is said.
+        let (well, forms): (bool, Vec<str>) = kept("turns", "refresh-0", { k, d =>
+            fake.say_at_length(d)
+            let one: Result<str, Fault> = try token(k)
+            let saved: Option<str> = renewed(k)
+            refuse(k, "access-1")
+            let two: Result<str, Fault> = try token(k)
+            if saved != .Some("refresh-1") { dbg("$one $saved") }
+            // Whoever asked goes no further. What there is to save is there all the same.
+            saved == .Some("refresh-1") && one is .Err(.Net { e: .Stopped }) && two is .Err(.Net { e: .Stopped })
+        }, net.Limits { connect_ms: 20_000, total_ms: 60_000 }, .Some(bell.borrow().raw_fd()), .Some(far.borrow().raw_fd()))
+        assert well && forms.len() == 1
+    }
+}
+
+test "a provider that does not answer holds up the end for ten seconds, and not for as long as it may take otherwise" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (bell, far): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move bell)
+        defer std.sys.Net.close_quiet(move far)
+        let far_now: i32 = far.borrow().raw_fd()
+        let (well, _): (bool, Vec<str>) = kept("turns", "refresh-0", { k, d =>
+            let (one, took): (Result<str, Fault>, u64) = rung_meanwhile(k, d, 200_000, far_now)
+            one is .Err(.Net { e: .TimedOut { .. } }) && took >= 9_900 && took < 60_000
+        }, net.Limits { connect_ms: 20_000, total_ms: 120_000 }, .Some(bell.borrow().raw_fd()))
+        assert well
     }
 }
 

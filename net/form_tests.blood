@@ -1,0 +1,124 @@
+namespace net
+
+// A form is sent once, and its answer can be given only once. What the bell does meanwhile.
+
+/// What came of a form, how many milliseconds it took from the bell, and how many forms the server got.
+priv struct Posted { r: Result<Answer, Error>, took: u64, forms: u64 }
+
+/// Sends a form to a server that answers with `script`. The bell rings before the form when `early`, and otherwise when the server has got it.
+priv fn posted(early: bool, after_bell: u64, script: Vec<fake.Act>, total_ms: u64 = 60_000) -> Posted needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError, Error } {
+    let s: fake.Server = fake.Server.open()?
+    let a: Address = Address.parse("${s.url()}/token")?
+    let (bell, far): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move bell)
+    defer std.sys.Net.close_quiet(move far)
+    let hears: i32 = bell.borrow().raw_fd()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let got: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: Posted = Posted { r: .Err(.Stopped), took: 0, forms: 0 }
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork {
+            s.run(stop, { _ =>
+                got.store(true, .Release)
+                script.clone()
+            })
+        }
+        if early { let _ = std.sys.Net.send_vectored2(far, b"!", b"") ?? 0 }
+        let from: u64 = std.sys.Clock.now()
+        let form: std.tasks.Task<Result<Answer, Error>, std.tasks.NoError> = fork { try post_form(a, [("a", "b")], Limits { connect_ms: 20_000, total_ms }, .Some(hears), 1000, after_bell) }
+        if !early {
+            while !got.load(.Acquire) && std.sys.Clock.now() < from + 20_000_000_000 { std.sys.Clock.sleep(std.time.millis(1)) }
+            from = std.sys.Clock.now()
+            let _ = std.sys.Net.send_vectored2(far, b"!", b"") ?? 0
+        }
+        out.r = std.tasks.Task.join_ok(move form)
+        out.took = (std.sys.Clock.now() - from) / 1_000_000
+        stop.store(true, .Release)
+        out.forms = std.tasks.Task.join_ok(move t).len()
+    }
+    out
+}
+
+test "a bell that has rung before the form is sent ends it, and the server gets nothing" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: Posted = posted(true, 30_000, fake.answer(200, "", "hello"))?
+        assert p.r is .Err(.Stopped) && p.forms == 0
+    }
+}
+
+test "a bell that rings after the form is sent leaves time for the answer, when that is asked for" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // All of it comes later, or it comes in parts.
+        let whole: Vec<fake.Act> = [.Wait { ms: 200 }, fake.answer(200, "", "hello")[0].clone()]
+        let parts: Vec<fake.Act> = [fake.send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe"), .Wait { ms: 100 }, fake.send("l"), .Wait { ms: 100 }, fake.send("lo")]
+        for script in [whole, parts] {
+            let p: Posted = posted(false, 30_000, script)?
+            assert p.r is .Ok(a) && a.body == std.bytes.of_str("hello") && p.forms == 1
+        }
+        // As it is for everything else.
+        let p: Posted = posted(false, 0, [fake.Act.Wait { ms: 200_000 }])?
+        assert p.r is .Err(.Broken { reached: true })
+    }
+}
+
+/// The bell rings while a part of the answer is here, and has not been read. The rest comes later. With `paper` it is encrypted.
+priv fn half_read(after_bell: u64, paper: Option<Paper> = .None) -> Result<str, Error> needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Error } {
+    let s: fake.Server = if paper is .Some(p) { fake.Server.open_tls(p.identity)? } else { fake.Server.open()? }
+    let a: Address = Address.parse("${s.url().replace("127.0.0.1", if paper is .Some(_) { "localhost" } else { "127.0.0.1" })}/token")?
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    if paper is .Some(p) { roots.insert_der(p.issuer) ?? () }
+    let (bell, far): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move bell)
+    defer std.sys.Net.close_quiet(move far)
+    // Long, when it is not waited for, so that it cannot be there after all on a computer that is busy.
+    let rest: u64 = if after_bell > 0 { 400 } else { 200_000 }
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: Result<str, Error> = .Err(.Stopped)
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, { _ => [fake.send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe"), fake.Act.Wait { ms: rest }, fake.send("llo")] }) }
+        let deadline: u64 = std.sys.Clock.now() + 60_000_000_000
+        let made: Result<Conn, Error> = try Conn.open(a, Terms { roots }, .Some(bell.borrow().raw_fd()), deadline)
+        if move made is .Ok(conn) {
+            let r: Reader = Reader.new(100)
+            let done: Result<bool, Error> = try {
+                if after_bell > 0 { conn.see_it_through(after_bell)? }
+                conn.write(b"GET / HTTP/1.1\r\n\r\n", deadline)?
+                let _ = conn.wait(false, deadline)?
+                let _ = std.sys.Net.send_vectored2(far, b"!", b"") ?? 0
+                read_answer(mut conn, mut r, deadline)?
+            }
+            conn.close()
+            out = match done { .Ok(_) => .Ok(std.text.from_utf8_lossy(r.body)), .Err(e) => .Err(e.clone()) }
+        }
+        stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+    out
+}
+
+test "the bell is also heard, or is not, when a part of the answer is here already" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let open: Option<Paper> = .None
+        for p in [open, .Some(paper("localhost", 1, -1, 1)?)] {
+            assert half_read(30_000, p)? is .Ok(text) && text == "hello"
+            assert half_read(0, p)? is .Err(.Broken { reached: true })
+        }
+    }
+}
+
+test "a server that does not answer after the bell, or never comes to an end, is not waited for longer than that" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: Posted = posted(false, 300, [fake.Act.Wait { ms: 200_000 }])?
+        assert p.r is .Err(.TimedOut { reached: true }) && p.took >= 290 && p.took < 30_000
+        // The bell does not give more time than there was.
+        let short: Posted = posted(false, 100_000, [fake.Act.Wait { ms: 200_000 }], 5000)?
+        assert short.r is .Err(.TimedOut { reached: true }) && short.took < 60_000
+        let drip: Vec<fake.Act> = [fake.send("HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n")]
+        for _ in 0..800 {
+            drip.push(.Wait { ms: 50 })
+            drip.push(fake.send("a"))
+        }
+        let q: Posted = posted(false, 300, drip)?
+        assert q.r is .Err(.TimedOut { reached: true }) && q.took >= 290 && q.took < 30_000
+    }
+}

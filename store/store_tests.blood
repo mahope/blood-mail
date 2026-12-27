@@ -468,9 +468,15 @@ priv fn empty_file(p: str) -> bool needs { std.sys.Fs } {
 }
 
 /// A store of the format before this one, with one account in it.
-priv fn older(path: str) needs { std.sys.Fs } fails { Error } {
+priv fn renamed(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let r: Option<()> = try std.sys.Fs.rename(from, to)
+    r is .Some(_)
+}
+
+/// A store as it was `steps_back` formats ago.
+priv fn older(path: str, steps_back: u64 = 1) needs { std.sys.Fs } fails { Error } {
     let list: Vec<str> = steps()
-    let _ = try list.pop()
+    for _ in 0..steps_back { let _ = try list.pop() }
     let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), list)?
     defer s.close()
     let _ = s.add_account("home", "me@example.com")?
@@ -513,19 +519,38 @@ test "a copy that is not the same is not taken" {
 test "a store is copied and checked before a version on trial changes it" {
     provide { std.sys.Fs = std.sys.MemFs } {
         older("/mail.db")?
+        let first: bsqlite.Database = bsqlite.Database.open_rw("/mail.db")?
+        let emptied: Option<bsqlite.RowSet> = try first.returning("PRAGMA wal_checkpoint(TRUNCATE)")
+        bsqlite.Database.close(move first)
+        assert emptied is .Some(_)
+        let was: Vec<u8> = std.sys.Fs.read("/mail.db")?
         // What cannot be noted is not changed, and neither is what cannot be copied.
-        for (made, noted) in [(false, true), (true, false)] {
-            let r: Result<Store, Error> = try Store.open_to_try("/mail.db", { p => made && empty_file(p) }, { _ => noted })
-            match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e is .Database { .. } } }
-        }
         let told: Vec<str> = []
-        let s: Store = Store.open_to_try("/mail.db", { p => empty_file(p) }, { p =>
+        for (roomy, made, named, noted) in [(false, true, true, true), (true, false, true, true), (true, true, false, true), (true, true, true, false)] {
+            let r: Result<Store, Error> = try Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => roomy }, { p => made && empty_file(p) }, { from, to => named && renamed(from, to) }, { _ =>
+                told.push("noted")
+                noted
+            })
+            match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e is .Database { .. } } }
+            assert std.sys.Fs.read("/mail.db")? == was
+        }
+        assert told == ["noted"]
+        for name in ["/mail.db.before", "/mail.db.before.new", "/mail.db.original.new"] { std.sys.Fs.remove(name) ?? () }
+        // These belong to an older copy.
+        std.sys.Fs.write("/mail.db.before", std.bytes.of_str("older"))?
+        std.sys.Fs.write("/mail.db.before-wal", std.bytes.of_str("older"))?
+        told.clear()
+        let s: Store = Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { p =>
             told.push(p.clone())
             std.sys.Fs.exists("$p$BEFORE") ?? false
         })?
         let now: Option<i64> = try version(mut s)
         s.close()
         assert told == ["/mail.db"] && now == .Some(format().to_i64()) && !std.sys.Fs.exists("/mail.db.before.new")?
+        for end in ["-wal", "-shm", "-journal", ".lock"] { assert !std.sys.Fs.exists("/mail.db.before$end")? }
+        assert std.sys.Fs.read("/mail.db.before")? == was
+        let second: Vec<str> = originals()?
+        assert second.len() == 1 && std.sys.Fs.read("/${second[0]}")? == was && !std.sys.Fs.exists("/mail.db.original.new")?
         // The copy is the store as it was.
         std.sys.Fs.rename("/mail.db.before", "/mail.db")?
         std.sys.Fs.remove("/mail.db-wal") ?? ()
@@ -534,6 +559,321 @@ test "a store is copied and checked before a version on trial changes it" {
         let old: Store = opened(take_lock("/mail.db")?, try bsqlite.Database.open_rw("/mail.db"), list)?
         defer old.close()
         assert version(mut old)? == format().to_i64() - 1 && text(rows(mut old, "SELECT name FROM accounts", [])?, 0, 0) == "home"
+    }
+}
+
+/// The names of the second copies.
+priv fn originals() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [x.name.clone() for x in std.sys.Fs.list("/")? if x.name.starts_with("mail.db.original")] }
+
+test "a store that nobody could copy twice is not changed, and the first copy goes unless it was noted" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        for (fails, known) in [("make", false), ("name", false), ("name", true)] {
+            older("/mail.db")?
+            if known { std.sys.Fs.write("/mail.db.before", std.bytes.of_str("half"))? }
+            let told: u64 = 0
+            let r: Result<Store, Error> = try Store.open_to_try(
+                "/mail.db",
+                { p => .Some(known && p == "/mail.db") },
+                { _ => true },
+                { p => !(fails == "make" && p.contains("original")) && empty_file(p) },
+                { from, to => !(fails == "name" && to.contains("original")) && renamed(from, to) },
+                { _ =>
+                    told += 1
+                    true
+                },
+            )
+            match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e is .Database { .. } } }
+            // One that is noted and gone would mean that the new version has worked.
+            assert told == 0 && look_at("/mail.db") == .Format { number: format() - 1 } && std.sys.Fs.exists("/mail.db.before")? == known && originals()?.len() == 0
+            for name in ["/mail.db", "/mail.db-wal", "/mail.db.before"] { std.sys.Fs.remove(name) ?? () }
+        }
+    }
+}
+
+test "a second copy is never written over by one that is different" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { _ => true })?.close()
+        let first: Vec<str> = originals()?
+        let was: Vec<u8> = std.sys.Fs.read("/${first[0]}")?
+        // The version before had the store again, and its owner went on.
+        std.sys.Fs.rename("/mail.db.before", "/mail.db")?
+        std.sys.Fs.remove("/mail.db-wal") ?? ()
+        let list: Vec<str> = steps()
+        let _ = try list.pop()
+        let s: Store = opened(take_lock("/mail.db")?, try bsqlite.Database.open_rw_trusted("/mail.db"), list)?
+        let added: Result<i64, Error> = try s.add_account("work", "work@example.com")
+        s.close()
+        assert added is .Ok(_)
+        for _ in 0..2u64 {
+            Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { _ => true })?.close()
+            let now: Vec<str> = originals()?
+            assert now.len() == 2 && now.contains(first[0]) && std.sys.Fs.read("/${first[0]}")? == was
+            // The same store once more is the same copy.
+            std.sys.Fs.rename("/mail.db.before", "/mail.db")?
+            std.sys.Fs.remove("/mail.db-wal") ?? ()
+        }
+    }
+}
+
+test "what a start left half done does not take the room, and nothing is done when it cannot be seen what was noted" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        std.sys.Fs.write("/mail.db.before", std.bytes.of_str("one"))?
+        let unseen: Result<Store, Error> = try Store.open_to_try("/mail.db", { _ => .None }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { _ => true })
+        match move unseen { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text().contains("cannot be seen") } }
+        assert std.sys.Fs.exists("/mail.db.before")? && look_at("/mail.db") == .Format { number: format() - 1 }
+        for known in [false, true] {
+            for name in ["/mail.db.before", "/mail.db.before.new", "/mail.db.original.new"] { std.sys.Fs.write(name, std.bytes.of_str("half"))? }
+            let there: Vec<bool> = []
+            let r: Result<Store, Error> = try Store.open_to_try("/mail.db", { _ => .Some(known) }, { _ =>
+                for name in ["/mail.db.before", "/mail.db.before.new", "/mail.db.original.new"] { there.push(std.sys.Fs.exists(name) ?? true) }
+                false
+            }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { _ => true })
+            match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text().contains("no room") } }
+            // One that was noted stays, whatever is in it.
+            assert there == [known, false, false] && std.sys.Fs.exists("/mail.db.before")? == known
+        }
+    }
+}
+
+test "a first copy that was read again is used by the next start, and is made again when the store is not the same any more" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let have: i64 = format().to_i64() - 1
+        // Whether that start had written down what it read, what is done with the copy, and where the mail is that came since.
+        for (summed, copy, mail) in [(true, "", ""), (true, "", "file"), (true, "", "log"), (true, "other", ""), (true, "half", ""), (false, "", ""), (false, "", "file"), (false, "", "log")] {
+            older("/mail.db")?
+            std.sys.Fs.write("/copy", [])?
+            let sum: Sum = copy_bytes("/mail.db", "/copy")?
+            let was: Vec<u8> = std.sys.Fs.read("/mail.db")?
+            std.sys.Fs.rename("/copy", "/mail.db.before")?
+            if summed { keep_sum("/mail.db.before", sum) }
+            assert read_before("/mail.db.before", have) == if summed { sum.text() } else { "" }
+            assert read_before("/mail.db.before", have + 1) == ""
+            if mail.len() > 0 {
+                let list: Vec<str> = steps()
+                let _ = try list.pop()
+                let s: Store = opened(take_lock("/mail.db")?, try bsqlite.Database.open_rw_trusted("/mail.db"), list)?
+                let added: Result<i64, Error> = try s.add_account("work", "work@example.com")
+                let file: Vec<u8> = std.sys.Fs.read("/mail.db") ?? []
+                let log: Vec<u8> = std.sys.Fs.read("/mail.db-wal") ?? []
+                s.close()
+                assert added is .Ok(_)
+                if mail == "log" {
+                    // As when the version before was ended: the file is as it was, and the new mail is only in the log.
+                    assert file == was && log.len() > 0
+                    std.sys.Fs.write("/mail.db", file)?
+                    std.sys.Fs.write("/mail.db-wal", log)?
+                }
+            }
+            if copy == "other" { std.sys.Fs.write("/mail.db.before", [7u8 for _ in 0..was.len()])? }
+            if copy == "half" { std.sys.Fs.write("/mail.db.before", was[0..4096].to_vec())? }
+            let made: Vec<str> = []
+            Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p =>
+                made.push(p.clone())
+                empty_file(p)
+            }, { from, to => renamed(from, to) }, { _ => true })?.close()
+            assert made.contains("/mail.db.before.new") == !(summed && copy == "" && mail == "") && made.contains("/mail.db.original.new")
+            let second: Vec<str> = originals()?
+            let now: Vec<u8> = std.sys.Fs.read("/mail.db.before")?
+            assert second.len() == 1 && std.sys.Fs.read("/${second[0]}")? == now && (now == was) == (mail == "") && !std.sys.Fs.exists("/mail.db.before.sum")?
+            // The copy that goes back has what came since.
+            std.sys.Fs.write("/back", now)?
+            let db: bsqlite.Database = bsqlite.Database.open_rw("/back")?
+            let names: Option<bsqlite.RowSet> = try db.returning("SELECT name FROM accounts")
+            bsqlite.Database.close(move db)
+            assert names is .Some(r) && r.len() == if mail == "" { 1 } else { 2 }
+            for x in std.sys.Fs.list("/")? { std.sys.Fs.remove("/${x.name}") ?? () }
+        }
+    }
+}
+
+test "what was read in the first copy is only believed of the file as it was then" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        std.sys.Fs.write("/mail.db.before", [])?
+        let sum: Sum = copy_bytes("/mail.db", "/mail.db.before")?
+        keep_sum("/mail.db.before", sum)
+        let have: i64 = format().to_i64() - 1
+        let kept: str = std.sys.Fs.read_text("/mail.db.before.sum")?
+        assert read_before("/mail.db.before", have) == sum.text()
+        // The same copy, written at another time. The text is as long as it was.
+        let digit: str = if kept.ends_with("1\n") { "2" } else { "1" }
+        let other: str = "${kept[0..kept.len() - 2]}$digit\n"
+        assert other.len() == kept.len() && other != kept
+        std.sys.Fs.write("/mail.db.before.sum", std.bytes.of_str(other))?
+        assert read_before("/mail.db.before", have) == ""
+        std.sys.Fs.write("/mail.db.before.sum", std.bytes.of_str(kept))?
+        assert read_before("/mail.db.before", have) == sum.text()
+    }
+}
+
+test "a copy that was noted, and has the format of the store, is made again with what came since" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        std.sys.Fs.write("/mail.db.before", std.sys.Fs.read("/mail.db")?)?
+        let list: Vec<str> = steps()
+        let _ = try list.pop()
+        let s: Store = opened(take_lock("/mail.db")?, try bsqlite.Database.open_rw_trusted("/mail.db"), list)?
+        let added: Result<i64, Error> = try s.add_account("work", "work@example.com")
+        s.close()
+        assert added is .Ok(_)
+        Store.open_to_try("/mail.db", { _ => .Some(true) }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { _ => true })?.close()
+        std.sys.Fs.write("/back", std.sys.Fs.read("/mail.db.before")?)?
+        let db: bsqlite.Database = bsqlite.Database.open_rw("/back")?
+        let names: Option<bsqlite.RowSet> = try db.returning("SELECT name FROM accounts")
+        bsqlite.Database.close(move db)
+        assert names is .Some(r) && r.len() == 2
+        assert look_at("/mail.db.before") == .Format { number: format() - 1 }
+    }
+}
+
+test "a store that is not the same in both copies is not changed" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        let told: u64 = 0
+        let r: Result<Store, Error> = try Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p =>
+            if p.contains("original") {
+                // Something that asks for no lock writes between the two. SQLite does not use this byte, so both copies can be read.
+                let bytes: Vec<u8> = std.sys.Fs.read("/mail.db") ?? []
+                bytes[71] = bytes[71] ^ 1
+                std.sys.Fs.write("/mail.db", bytes) ?? ()
+            }
+            empty_file(p)
+        }, { from, to => renamed(from, to) }, { _ =>
+            told += 1
+            true
+        })
+        match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text().contains("are not the same") } }
+        assert told == 0 && look_at("/mail.db") == .Format { number: format() - 1 }
+        assert !std.sys.Fs.exists("/mail.db.before")? && !std.sys.Fs.exists("/mail.db.before.sum")?
+    }
+}
+
+test "a store that is opened by a version that is not on trial is copied too, and not changed when it cannot be" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        let was: Vec<u8> = std.sys.Fs.read("/mail.db")?
+        let asked: Vec<u64> = []
+        for fails in ["room", "make", "name", ""] {
+            let r: Result<Store, Error> = try Store.open_with_copy("/mail.db", { n =>
+                asked.push(n)
+                fails != "room"
+            }, { p => fails != "make" && empty_file(p) }, { from, to => fails != "name" && renamed(from, to) })
+            match move r {
+                .Ok(s) => {
+                    s.close()
+                    assert fails == ""
+                }
+                .Err(e) => { assert fails != "" && e is .Database { .. } && std.sys.Fs.read("/mail.db")? == was && originals()?.len() == 0 }
+            }
+        }
+        assert asked == [was.len() + was.len() / 5 + SPARE for _ in 0..4u64]
+        let copies: Vec<str> = originals()?
+        assert copies.len() == 1 && std.sys.Fs.read("/${copies[0]}")? == was && look_at("/mail.db") == .Format { number: format() } && !std.sys.Fs.exists("/mail.db.before")?
+        // One that has the format already is only opened.
+        Store.open_with_copy("/mail.db", { _ => false }, { _ => false }, { _, _ => false })?.close()
+        assert originals()? == copies
+        // And so is one that is new.
+        Store.open_with_copy("/new.db", { _ => false }, { _ => false }, { _, _ => false })?.close()
+        assert look_at("/new.db") == .Format { number: format() }
+    }
+}
+
+test "what is left of the copies goes, unless another program has the store" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        let all: Vec<str> = [".before", ".before.new", ".before.sum", ".original.new"].to_vec()
+        for end in all { std.sys.Fs.write("/mail.db$end", [1])? }
+        std.sys.Fs.write("/mail.db.original-0123456789abcdef", [1])?
+        let lock: std.os.Fd = take_lock("/mail.db")?
+        drop_unfinished("/mail.db")
+        let there: Vec<bool> = [std.sys.Fs.exists("/mail.db$end") ?? false for end in all]
+        std.sys.Fs.close(move lock)?
+        assert there == [true, true, true, true]
+        drop_unfinished("/mail.db")
+        for end in all { assert !std.sys.Fs.exists("/mail.db$end")? }
+        assert std.sys.Fs.exists("/mail.db.original-0123456789abcdef")? && std.sys.Fs.exists("/mail.db")?
+    }
+}
+
+test "what is written already is not asked for again" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        std.sys.Fs.write("/mail.db", [1u8 for _ in 0..5000u64])?
+        let all: u64 = room_to_change(5000)
+        assert room_needed("/mail.db", false) == all
+        for (name, size) in [("/mail.db.before.new", 100u64), ("/mail.db.original.new", 20), ("/mail.db.before", 3)] { std.sys.Fs.write(name, [1u8 for _ in 0..size])? }
+        assert room_needed("/mail.db", false) == all - 123 && room_needed("/mail.db", true) == all - 120
+        std.sys.Fs.write("/mail.db-wal", [1u8 for _ in 0..10u64])?
+        assert room_needed("/mail.db", true) == room_to_change(5010) - 120
+    }
+}
+
+test "room is asked for two copies, and for what the changed store can be larger" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        let asked: Vec<u64> = []
+        Store.open_to_try("/mail.db", { _ => .Some(false) }, { n =>
+            asked.push(n)
+            true
+        }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { _ => true })?.close()
+        let size: u64 = std.sys.Fs.read("/mail.db.before")?.len()
+        assert asked == [room_to_change(size)] && room_to_change(1_000_000_000) == 2_267_108_864
+    }
+}
+
+test "a copy is opened under the name that it is found by" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        older("/mail.db")?
+        let db: bsqlite.Database = bsqlite.Database.open_rw("/mail.db")?
+        let emptied: Option<bsqlite.RowSet> = try db.returning("PRAGMA wal_checkpoint(TRUNCATE)")
+        bsqlite.Database.close(move db)
+        assert emptied is .Some(_)
+        std.sys.Fs.write("/copy", [])?
+        let sum: Sum = copy_bytes("/mail.db", "/copy")?
+        let have: i64 = format().to_i64() - 1
+        is_there("/copy", sum, have)?
+        assert (try { is_there("/none", sum, have)? }) is .Err(_) && (try { is_there("/copy", sum, have + 1)? }) is .Err(_)
+        let bytes: Vec<u8> = std.sys.Fs.read("/copy")?
+        // One with a page more still has the right format.
+        for _ in 0..4096u64 { bytes.push(0) }
+        std.sys.Fs.write("/copy", bytes)?
+        assert (try { is_there("/copy", sum, have)? }) is .Err(_)
+    }
+}
+
+test "a copy from before a change that was cut off between two steps is not written over" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let have: u64 = format()
+        for (noted, kept) in [(true, true), (false, false)] {
+            older("/first.db", 3)?
+            older("/mail.db", 1)?
+            std.sys.Fs.rename("/first.db", "/mail.db.before")?
+            Store.open_to_try("/mail.db", { _ => .Some(noted) }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { _ => true })?.close()
+            assert look_at("/mail.db") == .Format { number: have }
+            // One that was not noted is from another time, and is not one to go back to.
+            assert look_at("/mail.db.before") == .Format { number: if kept { have - 3 } else { have - 1 } }
+            for name in ["/mail.db", "/mail.db-wal", "/mail.db.before", "/mail.db.before-wal", "/first.db-wal"] { std.sys.Fs.remove(name) ?? () }
+        }
+        // One that is noted, and gone or useless, is made again.
+        older("/mail.db", 1)?
+        std.sys.Fs.write("/mail.db.before", std.bytes.of_str("half"))?
+        Store.open_to_try("/mail.db", { _ => .Some(true) }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { _ => true })?.close()
+        assert look_at("/mail.db.before") == .Format { number: have - 1 }
+    }
+}
+
+test "a copy that cannot have its name is an error on every system" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        for windows in [false, true] {
+            // There is nothing that can have the name, as when somebody else holds the file.
+            assert (try { name_copy("/none", "/mail.db.before", windows, { from, to => renamed(from, to) })? }) is .Err(_)
+            assert !std.sys.Fs.exists("/mail.db.before")?
+            std.sys.Fs.write("/new", std.bytes.of_str("a copy"))?
+            name_copy("/new", "/mail.db.before", windows, { from, to => renamed(from, to) })?
+            assert std.text.from_utf8_slice(std.sys.Fs.read("/mail.db.before")?)? == "a copy" && !std.sys.Fs.exists("/new")?
+            std.sys.Fs.remove("/mail.db.before")?
+        }
     }
 }
 
@@ -554,11 +894,51 @@ test "the format of a store is seen without changing it, and one that nothing ca
     }
 }
 
+test "a disk that gets full while a store is copied, or fails once, never costs the store and both copies" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        older("/r/mail.db")?
+        let was: Vec<u8> = std.sys.Fs.read("/r/mail.db")?
+        let (stopped, untouched): (u64, u64) = (0, 0)
+        for full in [true, false] {
+            let done: bool = false
+            for n in 1..400u64 {
+                // A fault that does no harm is not the end: the next one can.
+                if done || !full && n > 150 { break }
+                for x in std.sys.Fs.list("/r")? { std.sys.Fs.remove("/r/${x.name}")? }
+                std.sys.Fs.write("/r/mail.db", was)?
+                let noted: bool = false
+                std.sim.Disk.faults(if full { std.sim.SimFsFaults { eio_at: 0, space: n * 4_096 } } else { std.sim.SimFsFaults { eio_at: n, space: 0 } })
+                let r: Result<Store, Error> = try Store.open_to_try("/r/mail.db", { _ => .Some(false) }, { _ => true }, { p => empty_file(p) }, { from, to => renamed(from, to) }, { _ =>
+                    noted = true
+                    true
+                })
+                let failed: bool = r is .Err(_)
+                match move r { .Ok(s) => s.close(), .Err(_) => {} }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                done = full && !failed
+                if failed { stopped += 1 }
+                if noted {
+                    let second: Vec<str> = [x.name.clone() for x in std.sys.Fs.list("/r")? if x.name.starts_with("mail.db.original-")]
+                    assert second.len() == 1 && std.sys.Fs.read("/r/${second[0]}")? == was && std.sys.Fs.read("/r/mail.db.before")? == was
+                } else {
+                    untouched += 1
+                    assert failed && std.sys.Fs.read("/r/mail.db")? == was
+                    // Also what is only in the log would be seen here.
+                    assert look_at("/r/mail.db") == .Format { number: format() - 1 }
+                }
+            }
+            assert done == full
+        }
+        assert stopped > 10 && untouched > 10
+    } }
+}
+
 test "a store of the same format is not copied" {
     provide { std.sys.Fs = std.sys.MemFs } {
         Store.open("/mail.db")?.close()
-        Store.open_to_try("/mail.db", { _ => false }, { _ => false })?.close()
-        Store.open_to_try("/new.db", { _ => false }, { _ => false })?.close()
+        Store.open_to_try("/mail.db", { _ => .None }, { _ => false }, { _ => false }, { _, _ => false }, { _ => false })?.close()
+        Store.open_to_try("/new.db", { _ => .None }, { _ => false }, { _ => false }, { _, _ => false }, { _ => false })?.close()
         assert !std.sys.Fs.exists("/mail.db.before")?
     }
 }

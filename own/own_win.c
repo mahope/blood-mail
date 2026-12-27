@@ -132,6 +132,13 @@ int64_t mail_own_room(const uint8_t *path, size_t length) {
     ULARGE_INTEGER mine;
     if (name == NULL) { return -1; }
     BOOL known = GetDiskFreeSpaceExW(name, &mine, NULL, NULL);
+    if (!known) {
+        /* It takes a folder, and says no to the name of a file. */
+        WCHAR *end = NULL;
+        for (WCHAR *at = name; *at != 0; at++) { if (*at == L'\\' || *at == L'/' || *at == L':') { end = at; } }
+        if (end != NULL) { end[1] = 0; }
+        known = GetDiskFreeSpaceExW(end != NULL ? name : L".", &mine, NULL, NULL);
+    }
     HeapFree(GetProcessHeap(), 0, name);
     if (!known) { return -1; }
     return mine.QuadPart > INT64_MAX ? INT64_MAX : (int64_t)mine.QuadPart;
