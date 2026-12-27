@@ -157,7 +157,8 @@ before it copies, because the old one can be from before two copies were made. T
 - **When nothing can read the store**, nothing is done with it since 0.1.4. The version before can have fetched mail after the copy was made, so the copy can be older. The store, its log and the copy stay as they
   are, the program says what the owner can do, and the copy comes in its place only when the owner has moved the store away. The new version looks for this at the start of each trial and then gives up, so that
   the program that was installed has nothing noted to put back. While another program has the store, nobody can say what it is. A program that was killed can have it for a moment
-  more, so the new version looks again for up to two seconds, and after that the start does not count (since 0.1.5).
+  more, so the new version looks again for up to five seconds, and after that the start does not count (since 0.1.5). When the store cannot be looked at for another reason, as a disk that
+  fails, the start counts, so that a trial always ends.
   - The programs that were installed until 0.1.3 do it in the old way when the store becomes unreadable after the last start on trial has ended: they put the copy in its place, and move the store to
     `mail.db.damaged` and its log to `mail.db.damaged-wal`. An older file with that name is written over. We cannot change those programs. What came since the copy is then not shown, and what waited
     to be sent when it was made waits again.

@@ -659,7 +659,7 @@ test "nobody says what a store is while another program has it, and one that can
         std.sys.Fs.write("$path.before", [3u8])?
         let lock: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreateNoFollow, 0o600)?
         let held: Result<(), std.sys.IoError> = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
-        let hidden: bool = held is .Ok(_) && store.look_at(path) is .Unknown
+        let hidden: bool = held is .Ok(_) && store.look_at(path) is .Unknown && store.is_held(path)
         // All the time: that is no start that failed, and nothing is decided.
         let first: Chance = refuse_trial(path, p, "0.1.5", .Some(1_000_000_000_000))
         let undecided: bool = p.state().trial is .Some(_) && p.state().now == "0.1.5" && p.state().copies == [path.clone()]
@@ -687,13 +687,46 @@ test "nobody says what a store is while another program has it, and one that can
     }
 }
 
+test "a store that cannot be looked at, and that nobody has, is a start that counts" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.5" }
+        std.sys.Fs.create_dir_mode("$dir/versions", 0o700)?
+        let path: str = "$dir/mail.db"
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str("mail versions 1\nnow 0.1.5\nbefore 17 0.1.4\ntrial 2 app\ncopy $path\nend\n"))?
+        store.Store.open(path)?.close()
+        assert !store.is_held(path)
+        // The file for the lock cannot be opened.
+        let _ = try std.sys.Fs.remove("$path.lock")
+        std.sys.Fs.create_dir_mode("$path.lock", 0o700)?
+        assert store.look_at(path) is .Unknown && !store.is_held(path)
+        assert refuse_trial(path, p, "0.1.5", .Some(1_000_000_000_000)) is .Go
+    }
+}
+
 test "nothing is written or sent before a trial has ended, also when it cannot be ended" {
     provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
-        let path: str = ready_store(dir, "")?
-        // It is to leave now.
-        let _ = put_in_line(path, 0)?
+        let path: str = "$dir/mail.db"
+        let server: fake.Server = fake.Server.open()?
+        let c: Config = config_in(dir)
+        let account: i64 = 0
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let now: i64 = sync.wall_seconds()
+            account = s.add_server("work", "alice@example.test", store.Login { url: server.url(), user: "alice" }, false)?
+            s.start_again(account, "s1")?
+            s.set_identities(account, true, [store.Identity { remote: "i2", name: "Alice", address: "alice@example.test" }])?
+            // It is to leave now.
+            let d: store.Saved = s.new_draft(account, .New, .None, store.Edit { to: .Some("bo@example.test"), subject: .Some("waits") }, "owner", "write-draft", now)?
+            let raw: Vec<u8> = std.bytes.of_str("From: alice@example.test\r\nTo: bo@example.test\r\nSubject: waits\r\nMessage-ID: <k1@example.test>\r\n\r\nIt waits.\r\n")
+            let _ = s.send_draft(d.draft, d.version, store.Letter { key: "k1@example.test", sender: "alice@example.test", to: ["bo@example.test"], raw }, "owner", "send-draft", now, now)?
+        }
+        let saved: Option<()> = try c.vault.save(vault.Owner { name: "work", url: server.url(), user: "alice" }, "correct horse")
+        assert saved is .Some(_)
         let p: place.Place = place.Place { root: dir.clone(), inside: "" }
         // The version before has an older format, so the copy is put back when the trial fails.
         p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format() - 1)?
@@ -704,29 +737,56 @@ test "nothing is written or sent before a trial has ended, also when it cannot b
         std.sys.Fs.create_dir_mode(way, 0o700)?
         std.sys.Fs.write("$way/x", [1u8])?
         let .Some((proves, proved)) = wire(.Socket) else { assert false }
-        let c: Config = config_in(dir)
         c.trial = .Some(Trial { place: p.clone(), proved })
-        let edit: actions.Call = .WriteDraft { draft: .None, version: .None, what: store.Edit { to: .Some("bo@example.test"), subject: .Some("newer") } }
-        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, b =>
-            std.sys.Net.close_quiet(std.os.from_raw(b.fd))
-            try {
-                let before: u64 = drafts_in(mut mine)?
-                let refused: Result<actions.Output, actions.Refusal> = try mine.run(edit)
-                let why: str = if refused is .Err(.Failed { why }) { why.clone() } else { "" }
-                pass_time(50)
-                let calm: actions.Health = health(mut mine, 1)?
-                let held: bool = why.contains("cannot begin to work") && drafts_in(mut mine)? == before && calm.problem == "" && p.state().trial is .Some(_) && p.state().copies == [path.clone()] && (std.sys.Fs.exists(place.copy_of(path)) ?? false)
-                // Now it can. What is written stays, because nothing can put the copy back by itself any more.
-                let _ = try std.sys.Fs.remove_tree(way)
-                let _ = mine.run(edit)?
-                let s: place.State = p.state()
-                // Only from here on it tries to reach the server, which is not there.
-                let tried: bool = until(mut mine, 1, { h => h.problem != "" })?
-                held && tried && drafts_in(mut mine)? == before + 1 && s.trial is .None && s.copies.len() == 0 && s.restore.len() == 0 && !(std.sys.Fs.exists(place.copy_of(path)) ?? true)
+        let edit: actions.Call = .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(account), to: .Some("bo@example.test"), subject: .Some("newer") } }
+        let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        // How often the server was asked for anything.
+        let asked: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = (.Ok(false), .Ok(false))
+        let (untouched, whole, ended, written): (std.sync.Atomic<bool>, std.sync.Atomic<bool>, std.sync.Atomic<bool>, std.sync.Atomic<bool>) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false))
+        let b: std.sync.Mutex<fake.Box> = fake.mail_box(1)
+        let _ = fake.make_place(b, "Drafts", "drafts")
+        let _ = fake.make_place(b, "Sent", "sent")
+        let url: str = server.url()
+        scope {
+            let post: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork {
+                server.run(over, { q =>
+                    let _ = asked.fetch_add(1, .AcqRel)
+                    fake.reply(b, url, q)
+                })
             }
-        })
+            let (end, did): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, other =>
+                std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+                try {
+                    let before: u64 = drafts_in(mut mine)?
+                    let refused: Result<actions.Output, actions.Refusal> = try mine.run(edit)
+                    let why: str = if refused is .Err(.Failed { why }) { why.clone() } else { "" }
+                    // Long enough for an account that is used to have asked its server.
+                    pass_time(500)
+                    let h: actions.Health = health(mut mine, account)?
+                    untouched.store(why.contains("cannot begin to work") && drafts_in(mut mine)? == before && h.outbox == 1 && asked.load(.Acquire) == 0 && fake.sent(b).len() == 0, .Release)
+                    whole.store(p.state().trial is .Some(_) && p.state().copies == [path.clone()] && (std.sys.Fs.exists(place.copy_of(path)) ?? false), .Release)
+                    // Now it can end. What is written stays, because nothing can put the copy back by itself any more.
+                    let _ = try std.sys.Fs.remove_tree(way)
+                    let _ = mine.run(edit)?
+                    let s: place.State = p.state()
+                    ended.store(s.trial is .None && s.copies.len() == 0 && s.restore.len() == 0 && !(std.sys.Fs.exists(place.copy_of(path)) ?? true), .Release)
+                    written.store(drafts_in(mut mine)? == before + 1, .Release)
+                    until(mut mine, account, { h => h.outbox == 0 })? && fake.sent(b).len() == 1
+                }
+            })
+            left = end
+            ok = did
+            over.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move post)
+        }
         cut(proves)
         cut(proved)
+        let _ = std.sync.Mutex.into_inner(move b)
+        assert untouched.load(.Acquire)
+        assert whole.load(.Acquire)
+        assert ended.load(.Acquire)
+        assert written.load(.Acquire)
         assert "$ok $left" == "${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
     }
 }
