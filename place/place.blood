@@ -514,6 +514,7 @@ pub fn Place.kept(p: Place, store: str) -> Option<i64> needs { std.sys.Fs } {
 
 /// Removes a copy that is old enough. Only for the one who has the store open, so nobody is putting the copy back.
 pub fn Place.tend_copy(p: Place, store: str, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    p.end_names(store)
     if std.sys.Fs.exists(copy_of(store)) ?? false {
         let _ = try p.change({ mut s =>
             if s.trial is .None && s.copies.len() == 0 && s.restore.len() == 0 {
@@ -679,6 +680,8 @@ fn Place.put_back(p: Place, look: |str| -> Found) -> bool needs { own.Guard, std
     let r: Option<()> = try p.change({ mut s =>
         let left: Vec<Restore> = []
         for r in s.restore {
+            // Nothing has been moved yet, so a name from before is not from now.
+            if r.format != 0 { s.forget_names(r.path) }
             let found: Found = if r.format == 0 { .Unknown } else { looked(r.path, look) }
             let there: bool = std.sys.Fs.exists(r.path) ?? true
             match found {
@@ -697,19 +700,41 @@ fn Place.put_back(p: Place, look: |str| -> Found) -> bool needs { own.Guard, std
         s.restore = left.clone()
         let noted: Option<()> = try p.save(s)
         if noted is .None { return false }
-        let waits: Vec<Restore> = []
         for r in left {
-            let done: Option<str> = if r.format == 0 { give_back(r.path, look, { from, to => rename_soon(from, to) }) } else { .None }
-            match done {
-                .Some(moved) => s.note_moved(moved),
-                .None => waits.push(r.clone()),
+            if r.format != 0 { continue }
+            let names: Vec<str> = [c.clone() for c in s.copies if is_name_for(c, r.path)]
+            let done: Option<str> = give_back(r.path, names, look, { from, to => rename_soon(from, to) }, { to =>
+                s.copies.push(to.clone())
+                let safe: Option<()> = try p.save(s)
+                safe is .Some(_)
+            })
+            if done is .Some(moved) {
+                s.note_moved(moved)
+                s.forget_names(r.path)
+                s.restore = [x.clone() for x in s.restore if x != r]
             }
         }
-        s.restore = waits
         ok = s.restore.len() == 0
         true
     })
     ok && r is .Some(_)
+}
+
+/// Whether this is a name that the store was to be moved to.
+priv fn is_name_for(name: str, store: str) -> bool { name.starts_with("$store.$REPLACED") }
+
+priv fn State.forget_names(mut s: State, store: str) { s.copies = [c.clone() for c in s.copies if !is_name_for(c, store)] }
+
+/// An installed program that is older can have ended what this one began. It leaves the names, and has not told where the store is.
+priv fn Place.end_names(p: Place, store: str) needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    if !p.state().copies.view_of().any({ c => is_name_for(c, store) }) { return }
+    let _ = try p.change({ mut s =>
+        if s.trial is .Some(_) || s.restore.len() > 0 { return false }
+        let moved: str = moved_to([c.clone() for c in s.copies if is_name_for(c, store)]) ?? return false
+        s.note_moved(moved)
+        s.forget_names(store)
+        true
+    })
 }
 
 /// Another program can have it for a moment.
@@ -723,19 +748,26 @@ priv fn looked(store: str, look: |str| -> Found) -> Found needs { std.sys.Clock 
     found
 }
 
-/// Puts the copy in the place of its store. It can have been done already, and only not been noted. Then there is no copy. `move_to` gives a file
-/// another name, and says whether it did. Nothing when it could not be done, and otherwise where the store that was there is now, if there was one.
-fn give_back(store: str, look: |str| -> Found, move_to: |str, str| -> bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    if !(std.sys.Fs.exists(copy_of(store)) ?? true) { return .Some("") }
+/// Puts the copy in the place of its store. It can have been done already, and only not been noted. Then there is no copy. `names` are those that
+/// were noted for this store before. `move_to` gives a file another name, and says whether it did. `note` writes a name down before it is used,
+/// and says whether it could. Nothing when it could not be done, and otherwise where the store that was there is now, if there was one.
+fn give_back(store: str, names: Vec<str>, look: |str| -> Found, move_to: |str, str| -> bool, note: |str| -> bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(copy_of(store)) ?? true) { return moved_to(names) }
     if (std.sys.Fs.exists(store) ?? true) && looked(store, look) is .Unknown { return .None }
     let held: Option<std.os.Fd> = try lock_file("$store.lock", PATIENT)
     let .Some(lock) = move held else { return .None }
-    let moved: Option<str> = make_way(store, move_to)
+    let moved: Option<str> = make_way(store, names, move_to, note)
     let r: bool = moved is .Some(_) && move_to(copy_of(store), store)
     let up: Option<str> = parent(store)
     let kept: Option<()> = try settle(up ?? ".")
     std.sys.Fs.close(move lock) ?? ()
     if r && kept is .Some(_) { moved } else { .None }
+}
+
+/// The first of the noted names that a store was moved to. Each was free when it was noted, so what an update before this one left never has it.
+priv fn moved_to(names: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for x in names { if std.sys.Fs.exists(x) ?? return .None { return .Some(x.clone()) } }
+    .Some("")
 }
 
 /// Whether a name for a store that makes way is used. So it is by the note of when it was seen, or a new file would seem to have been seen then.
@@ -744,31 +776,44 @@ priv fn is_taken(name: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// The first name for a store that makes way that nothing has.
+priv fn free_name(store: str) -> Option<str> needs { std.sys.Fs } {
+    for n in 1..=MOST_REPLACED { if !is_taken(replaced_of(store, n)) { return .Some(replaced_of(store, n)) } }
+    .None
+}
+
 /// Moves a store and its log to names that nothing has. All of it can be done again until the copy is in place. The store goes first: without
-/// its log it can look whole, and nobody may go on with it then. Gives the new name, which is empty when no store was there.
-priv fn make_way(store: str, move_to: |str, str| -> bool) -> Option<str> needs { std.sys.Fs } {
-    let n: u64 = 1
-    while is_taken(replaced_of(store, n)) {
-        n += 1
-        if n > MOST_REPLACED { return .None }
+/// its log it can look whole, and nobody may go on with it then. Its name is noted before that, because what is on the disk afterwards does not say
+/// which one was moved last. Gives the new name, which is empty when no store was there.
+priv fn make_way(store: str, names: Vec<str>, move_to: |str, str| -> bool, note: |str| -> bool) -> Option<str> needs { std.sys.Fs } {
+    let all: Vec<str> = names.clone()
+    // The last name that was noted, and the last one that a store was moved to.
+    let (name, to): (str, str) = ("", "")
+    for x in names {
+        name = x.clone()
+        if std.sys.Fs.exists(x) ?? return .None { to = x.clone() }
     }
-    let moved: str = ""
     let up: Option<str> = parent(store)
     let folder: str = up ?? "."
     if std.sys.Fs.exists(store) ?? true {
-        if !move_to(store, replaced_of(store, n)) { return .None }
-        moved = replaced_of(store, n)
+        if name == "" || is_taken(name) {
+            name = free_name(store)?
+            if !note(name) { return .None }
+            all.push(name.clone())
+        }
+        if !move_to(store, name) { return .None }
+        to = name.clone()
         let safe: Option<()> = try settle(folder)
         if safe is .None { return .None }
-    } else if n > 1 && !(std.sys.Fs.exists("${replaced_of(store, n - 1)}$LOG") ?? true) && !(std.sys.Fs.exists(seen_of(replaced_of(store, n - 1))) ?? true) {
-        // It was cut off between the two, and this is the log of the last one that was moved.
-        n -= 1
-        moved = replaced_of(store, n)
     }
     // It would be read as a part of the copy.
-    if (std.sys.Fs.exists("$store$LOG") ?? true) && !move_to("$store$LOG", "${replaced_of(store, n)}$LOG") { return .None }
+    if std.sys.Fs.exists("$store$LOG") ?? true {
+        // It goes to the store that was moved last, unless that has one. When none was, it is alone.
+        if to == "" || (std.sys.Fs.exists("$to$LOG") ?? true) { to = free_name(store)? }
+        if !move_to("$store$LOG", "$to$LOG") { return .None }
+    }
     // This one holds nothing: it is made again from the log.
     std.sys.Fs.remove("$store-shm") ?? ()
     let safe: Option<()> = try settle(folder)
-    if safe is .Some(_) { .Some(moved) } else { .None }
+    if safe is .Some(_) { moved_to(all) } else { .None }
 }
