@@ -41,6 +41,8 @@ function Sums($dir) { (Get-ChildItem $dir -Recurse -File | Sort-Object FullName 
 $env:PATH = "$src\vc;$env:PATH"
 $old = @(@{ v = 'v010'; n = '0\.1\.0'; f = 14 }, @{ v = 'v011'; n = '0\.1\.1'; f = 15 }, @{ v = 'v012'; n = '0\.1\.2'; f = 15 }, @{ v = 'v013'; n = '0\.1\.3'; f = 17 })
 $part = 1; if (Test-Path "$w\part") { $part = [int][IO.File]::ReadAllText("$w\part") }
+# The next start has the next part, however this one ends.
+[IO.File]::WriteAllText("$w\part", "$($part + 1)")
 $k = "$w\kept"
 Watch (@(0, 20, 20, 20, 45, 25, 60)[$part])
 try {
@@ -188,7 +190,10 @@ try {
       $new = $null
       if ($how -eq "killed twice") {
         $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\cut.txt"
-        [void](KillAt $x { (Peek "$f\versions\state") -match "(?m)^trial 2 " } 30 40)
+        # Until the program on trial is there for the second time, or for two seconds after that was noted.
+        $script:noted = $null; $script:ran = $false
+        [void](KillAt $x { if (-not $script:noted -and (Peek "$f\versions\state") -match "(?m)^trial 2 ") { $script:noted = Get-Date }; if ($script:noted) { $script:ran = [bool](Inner $x); $script:ran -or ((Get-Date) - $script:noted).TotalSeconds -gt 2 } } 30 40)
+        Log "   0.1.4 was seen running when it was killed the second time: $script:ran"
         if ((State $f) -notmatch "trial 2") { Unsure $what "it was not killed during its second start. $(State $f)"; continue }
       } else {
         # What 0.1.4 can have done before its last start failed: a new message and a new draft, and the message that waited was sent.
@@ -272,7 +277,6 @@ try {
     } }
     Log 'ALL PARTS DONE'
   }
-  [IO.File]::WriteAllText("$w\part", "$($part + 1)")
   Log "DONE PART $part, $script:bad failed"
 } catch { Log "RESULT UNDECIDED, a fault in the script: $_ $($_.ScriptStackTrace)" }
 Off

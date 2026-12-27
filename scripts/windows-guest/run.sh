@@ -90,6 +90,10 @@ reached() { grep -q "$1" "$2" || { echo "$2 does not say: $1" >&2; cat "$2" out/
 # Whether nothing in this file is wrong or undecided. Only the window and the runtime may be left out, and update.ps1 says when.
 is_clean() { [ -s "$1" ] && ! grep -qE "RESULT (FAILED|UNDECIDED)" "$1" && ! grep -qP "RESULT NOT TRIED (?!the window: |without the runtime: )" "$1"; }
 
+# A part that did not end does not stop the next one, unless there is no time left. It is still wrong.
+stuck=""
+late() { stuck="$stuck $1"; echo "$1 did not end by itself" >&2; [ $SECONDS -lt $end ] || { echo "the time is over at $1" >&2; exit 1; }; }
+
 turn install 40 -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -device ide-cd,drive=cd,bus=ide.0,bootindex=2
 cat out/setup.txt; reached "^setup: done" out/setup.txt; rm win.iso
 if [ "$what" != large ]; then
@@ -97,17 +101,19 @@ if [ "$what" != large ]; then
     "$here/disk.sh" make small.img 256M SMALL
     turn update 42 -drive if=none,id=s,file=small.img,format=raw -device ide-hd,drive=s,bus=ide.1
     reached "=== Conditions" out/result-update.txt; cat out/result-update.txt
-    [ "$(grep -c 'RESULT PASSED EXACT' out/result-update.txt)" = 10 ] || { echo "not every step was counted" >&2; exit 1; }
+    # What went wrong here is told at the end, so that the parts are tried too.
+    exact() { [ "$(grep -c 'RESULT PASSED EXACT' out/result-update.txt)" = 10 ] || { echo "not every step was counted" >&2; return 1; }; }
     if [ "$what" = chain ]; then
+        exact
         reached "^[0-9:]* DONE, 0 failed" out/result-update.txt
         is_clean out/result-update.txt; exit
     fi
     part=0
     for most in 32 32 32 57 37 72; do
         part=$((part + 1))
-        turn "old-$part" "$most"; reached "DONE PART $part," out/result-old.txt
+        turn "old-$part" "$most" || late "old-$part"; reached "=== PART $part," out/result-old.txt
     done
-    cat out/result-old.txt
+    cat out/result-old.txt; [ -z "$stuck" ]; exact
     for part in 1 2 3 4 5 6; do reached "DONE PART $part, 0 failed" out/result-old.txt; done
     reached "ALL PARTS DONE" out/result-old.txt; reached "^[0-9:]* DONE, 0 failed" out/result-update.txt
     is_clean out/result-update.txt && is_clean out/result-old.txt
@@ -117,10 +123,10 @@ else
     for speed in 200 100 40; do
         part=$((part + 1)); most=52; [ $part != 2 ] || most=72; [ $part != 3 ] || most=102
         turn "large-$part" "$most" -drive if=none,id=b,file=big.img,format=raw -device nvme,serial=big,drive=b \
-            -drive "if=none,id=l,file=slow.img,format=raw,cache=none,throttling.bps-total=$((speed * 1000000))" -device nvme,serial=slow,drive=l
+            -drive "if=none,id=l,file=slow.img,format=raw,cache=none,throttling.bps-total=$((speed * 1000000))" -device nvme,serial=slow,drive=l || late "large-$part"
         reached "=== PART $part," out/result-large.txt
     done
-    cat out/result-large.txt
+    cat out/result-large.txt; [ -z "$stuck" ]
     for part in 1 2 3; do reached "DONE PART $part, 0 failed" out/result-large.txt; done
     reached "ALL PARTS DONE" out/result-large.txt; is_clean out/result-large.txt
 fi
