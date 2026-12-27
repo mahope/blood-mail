@@ -32,7 +32,9 @@ pub struct Box {
     /// What was sent, oldest first.
     priv sent: Vec<Sending>
     /// How it went with what was sent before the test began, and when that was, oldest first. Only with JMAP.
-    priv past: Vec<(str, str)>
+    priv past: Vec<(str, str, str)>
+    /// How it answers when it is asked to look further than it has to, or empty when it does that well.
+    priv far: str
     /// What it was asked to send, and has not done yet.
     priv waits: Option<std.json.Value>
     /// What it has read, and is still busy sending.
@@ -77,7 +79,7 @@ priv const GONE: u8 = 2
 /// A server with an inbox and one more folder, and no archive.
 pub fn mail_box(seed: u64) -> std.sync.Mutex<Box> {
     let places: Vec<Place> = [Place { id: "f0", name: "Inbox", role: "inbox" }, Place { id: "f1", name: "Projects", role: "" }]
-    std.sync.Mutex.new(Box { items: [], places, log: [], shifts: 0, oldest: 0, next: 0, faults: 0, luck: seed | 1, refuse: 0, lose: false, bad: "", cut: false, late: 0, before: [], writes: 0, get: 50, tells: false, files: [], sent: [], past: [], waits: .None, busy: [], post: new_post(), carrier: new_carrier(), room: 4, guests: 0, dull: false, open: 0, most: 0, turned: 0, found: 0, tokens: .None, ends_listening: .None, ends_sending: false, ended: 0, ways: no_labels() })
+    std.sync.Mutex.new(Box { items: [], places, log: [], shifts: 0, oldest: 0, next: 0, faults: 0, luck: seed | 1, refuse: 0, lose: false, bad: "", cut: false, late: 0, before: [], writes: 0, get: 50, tells: false, files: [], sent: [], past: [], far: "", waits: .None, busy: [], post: new_post(), carrier: new_carrier(), room: 4, guests: 0, dull: false, open: 0, most: 0, turned: 0, found: 0, tokens: .None, ends_listening: .None, ends_sending: false, ended: 0, ways: no_labels() })
 }
 
 /// Out of 100 requests, about this many go wrong, in different ways.
@@ -137,8 +139,19 @@ pub fn places(b: std.sync.Mutex<Box>) -> Vec<Place> { b.with { i => i.places.clo
 pub fn sent(b: std.sync.Mutex<Box>) -> Vec<Sending> { b.with { i => i.sent.clone() } }
 
 /// The server has a submission from before the test, with this `undoStatus` and `sendAt`. The oldest comes first. What is sent
-/// in the test itself is newer than all of them.
-pub fn sent_before(b: std.sync.Mutex<Box>, status: str, at: str) { b.with { mut i => i.past.push((status.clone(), at.clone())) } }
+/// in the test itself is newer than all of them. `delivered` is what it says about the one person that it was for, or empty when it
+/// says nothing.
+pub fn sent_before(b: std.sync.Mutex<Box>, status: str, at: str, delivered: str = "yes") { b.with { mut i => i.past.push((status.clone(), at.clone(), delivered.clone())) } }
+
+/// Everything works but two questions: what it has sent, when no message is named, and where a Message-ID is. `how` is:
+///
+/// - `sick`: it answers 500
+/// - `cut`: the answer ends in the middle
+/// - `gone`: it hangs up
+/// - `mute`: it never answers
+/// - `unable`: it says that it failed
+/// - `busy`: it says that we must wait, for no time at all
+pub fn fail_far(b: std.sync.Mutex<Box>, how: str) { b.with { mut i => i.far = how.clone() } }
 
 /// Who has got something, once for each time that they did.
 pub fn got(b: std.sync.Mutex<Box>) -> Vec<str> {
@@ -243,6 +256,8 @@ pub fn reply(b: std.sync.Mutex<Box>, url: str, r: Request) -> Vec<Act> { b.with 
 /// - `canceled`: it says yes, and then somebody cancels it there
 /// - `stuck`: it refuses the message with the subject "mail 1", and never deletes anything
 /// - `full`: it answers 500 when that message is put there
+/// - `unfiltered`: it cannot choose among what it has sent, only say what it did with a message
+/// - `sticky`: it answers 500 when it is asked to delete something
 pub fn spoil(b: std.sync.Mutex<Box>, how: str) { b.with { mut i => i.bad = how.clone() } }
 
 /// The rest of a stream of events. `heard` is what the client has heard about, as `Box.now` gives it.
@@ -352,6 +367,17 @@ fn Box.right(mut i: Box, url: str, r: Request) -> Vec<Act> {
     if i.bad == "wait" && r.body.contains("Email/set") { return answer(503, "Retry-After: 0\r\n", "") }
     if i.bad == "later-asked" && (r.body.contains("EmailSubmission/query") || r.body.contains("EmailSubmission/get")) { return answer(503, "Retry-After: 0\r\n", "") }
     if i.bad == "busy" { return answer(429, "Retry-After: 0\r\n", "") }
+    if i.bad == "sticky" && r.body.contains("\"destroy\":[") { return answer(500, "", "") }
+    if i.far.len() > 0 && (r.body.contains("\"header\":[") || (r.body.contains("EmailSubmission/query") && !r.body.contains("emailIds"))) {
+        match i.far {
+            "sick" => { return answer(500, "", "") }
+            "cut" => { return [send("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"method"), .Drop] }
+            "gone" => { return [.Drop] }
+            "mute" => { return [] }
+            "busy" => { return answer(503, "Retry-After: 0\r\n", "") }
+            _ => { return json("{\"methodResponses\":[[\"error\",{\"type\":\"serverFail\"},\"0\"]],\"sessionState\":\"0\"}") }
+        }
+    }
     let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(r.body)
     let calls: Vec<std.json.Value> = list_at(parsed ?? std.json.Value.Null, "methodCalls")
     let updated: Vec<str> = []
@@ -429,10 +455,10 @@ fn Box.method(mut i: Box, name: str, args: std.json.Value, mut updated: Vec<str>
         "Email/query" => {
             if i.bad == "list" { return (name.clone(), "{\"queryState\":\"$state\",\"position\":0,\"ids\":[\"ghost\"]}") }
             let within: str = text_at(at(args, "filter"), "inMailbox")
-            // What is in a header, after its name.
+            // What is in a header, after its name. A part of it is enough, as RFC 8621 says.
             let named: Option<std.json.Value> = list_at(at(args, "filter"), "header").get_cloned(1)
             let key: str = if named is .Some(.Str { value }) { value.clone() } else { "" }
-            let order: Vec<(i64, str)> = [(x.received, x.id.clone()) for x in i.items if (within.len() == 0 || x.folders.contains(within)) && (key.len() == 0 || key_of(x.raw).contains(key))]
+            let order: Vec<(i64, str)> = [(x.received, x.id.clone()) for x in i.items if (within.len() == 0 || x.folders.contains(within)) && (key.len() == 0 || key_of(x.raw).view_of().any({ k => k.contains(key) }))]
             order.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
             let anchor: str = text_at(args, "anchor")
             let from: u64 = 0
@@ -473,9 +499,11 @@ fn Box.method(mut i: Box, name: str, args: std.json.Value, mut updated: Vec<str>
             if i.bad == "unasked" { return error("unknownMethod") }
             if i.bad == "forgets" { return (name.clone(), "{\"queryState\":\"0\",\"position\":0,\"ids\":[]}") }
             let kept: u64 = if i.bad == "loses" { 0 } else { i.sent.len() }
-            if at(args, "filter") is .Null {
-                let all: Vec<str> = ["p$n" for n in 0..i.past.len()]
-                for n in 0..kept { all.push("s$n") }
+            let filter: std.json.Value = at(args, "filter")
+            if at(filter, "emailIds") is .Null {
+                if i.bad == "unfiltered" && !(filter is .Null) { return error("unsupportedFilter") }
+                let all: Vec<str> = ["p$n" for n in 0..i.past.len() if is_chosen(filter, i.past[n].0, i.past[n].1)]
+                for n in 0..kept { if is_chosen(filter, "final", SENT_AT) { all.push("s$n") } }
                 let up: bool = list_at(args, "sort").get_cloned(0) is .Some(by) && text_at(by, "property") == "sentAt" && at(by, "isAscending") is .Bool { value: true }
                 if !up { all.reverse() }
                 return (name.clone(), "{\"queryState\":\"0\",\"position\":0,\"ids\":${names([all[n].clone() for n in 0..std.num.min(all.len(), number_at(args, "limit"))])}}")
@@ -502,13 +530,13 @@ fn Box.method(mut i: Box, name: str, args: std.json.Value, mut updated: Vec<str>
                 let .Str { value } = x else { continue }
                 if value.starts_with("p") {
                     let k: u64 = std.num.parse_u64(value[1..]) ?? 999
-                    if k < i.past.len() { list.push("{\"id\":\"$value\",\"emailId\":\"gone\",\"undoStatus\":${quoted(i.past[k].0)},\"sendAt\":${quoted(i.past[k].1)}}") }
+                    if k < i.past.len() { list.push("{\"id\":\"$value\",\"emailId\":\"gone\",\"undoStatus\":${quoted(i.past[k].0)},\"sendAt\":${quoted(i.past[k].1)},\"deliveryStatus\":${if i.past[k].2.len() > 0 { "{\"bo@example.org\":{\"smtpReply\":\"250 OK\",\"delivered\":${quoted(i.past[k].2)},\"displayed\":\"unknown\"}}" } else { "null" }}}") }
                     continue
                 }
                 let n: u64 = std.num.parse_u64(value.replace("s", "")) ?? 999
                 if n >= i.sent.len() { continue }
                 let to: Vec<str> = ["\"${i.sent[n].to[k].upper()}\":{\"smtpReply\":\"${i.sent[n].replies[k]}\",\"delivered\":\"${if i.sent[n].replies[k].starts_with("2") { "queued" } else { "no" }}\",\"displayed\":\"unknown\"}" for k in 0..i.sent[n].to.len()]
-                list.push("{\"id\":\"$value\",\"emailId\":${quoted(i.sent[n].email)},\"sendAt\":\"2027-01-15T08:00:00Z\",\"undoStatus\":\"${if i.bad == "canceled" { "canceled" } else { "final" }}\",\"deliveryStatus\":${if i.bad == "quiet" { "null" } else { "{${std.text.join(to, ",")}}" }}}")
+                list.push("{\"id\":\"$value\",\"emailId\":${quoted(i.sent[n].email)},\"sendAt\":\"$SENT_AT\",\"undoStatus\":\"${if i.bad == "canceled" { "canceled" } else { "final" }}\",\"deliveryStatus\":${if i.bad == "quiet" { "null" } else { "{${std.text.join(to, ",")}}" }}}")
             }
             (name.clone(), "{\"state\":\"0\",\"list\":[${std.text.join(list, ",")}],\"notFound\":[]}")
         }
@@ -620,6 +648,19 @@ fn Box.set(mut i: Box, args: std.json.Value) -> (str, str) {
         } else { not.push("${quoted(id)}:{\"type\":\"notFound\"}") }
     }
     ("Email/set", "{\"destroyed\":${names(gone)},\"notDestroyed\":{${std.text.join(not, ",")}},\"oldState\":\"$before\",\"newState\":\"${i.log.len()}\",\"updated\":{${std.text.join(yes, ",")}},\"notUpdated\":{${std.text.join(no, ",")}}}")
+}
+
+/// When everything in a test is sent.
+priv const SENT_AT: str = "2027-01-15T08:00:00Z"
+
+/// Whether something that was sent is among those that `filter` asks for, by its status and the time.
+priv fn is_chosen(filter: std.json.Value, status: str, sent: str) -> bool {
+    let (wanted, before): (str, str) = (text_at(filter, "undoStatus"), text_at(filter, "before"))
+    if wanted.len() > 0 && wanted != status { return false }
+    if before.len() == 0 { return true }
+    let one: Option<std.time.Timestamp> = try std.time.parse_rfc3339(sent)
+    let other: Option<std.time.Timestamp> = try std.time.parse_rfc3339(before)
+    one is .Some(a) && other is .Some(b) && a.ns < b.ns
 }
 
 /// The Message-ID of a message, without what is around it.
