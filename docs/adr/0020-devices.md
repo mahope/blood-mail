@@ -296,7 +296,7 @@ and the code come from a pipe or a file that only the owner can read. They are n
 
 - It keeps the new key, the code, the pieces with the names of those that went, and the list of devices **in one step**. If it stops in between, all of it is as before or all of it is new. A device that has the new key and forgot which pieces went
   would believe that the server left them out.
-- It forgets the locked key as soon as it has opened it, and does not keep it with the rest. Whether a password is right is asked of the server.
+- It forgets the locked key as soon as it has opened it, and does not keep it with the rest. One that it made itself it keeps until the server has taken it. Whether a password is right is asked of the server.
 - **It waits for the owner itself.** When a change needs a yes, it keeps the change and the question, also through a new start, and goes on with the old key. It never says yes because nobody answers.
 - That is so without a screen too. A daemon on a server says in its state, on the command line and as JSON, that something waits and what it is, and the owner answers there. An agent can see that something waits, and cannot say yes. Until then that device gets nothing new.
 - When the yes comes, it is looked at again with what the device has at that moment, in the same step as the key is kept.
