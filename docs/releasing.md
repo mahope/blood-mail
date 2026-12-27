@@ -36,6 +36,10 @@ The first release with your keys has to be installed by hand, by everybody. Afte
    scripts/release.sh build
    ```
 
+   The jobs of the build pass files to each other through GitHub, and everybody who is signed in there can get those until the last job, `clean`,
+   removes them. Look that `clean` is green too. If it is not, remove them on the page of the run.
+   When a job fails, run all jobs again, and not only the one that failed: the files it needs are gone.
+
 4. **Write what is new**, in at most six short lines, in a file. The first one is what people see.
 5. **Sign, with the spare.** The tool refuses the main key, because programs that were installed as 0.1.3 or older start nothing that only that one signed.
    The key is read from standard input, so it is not in the history of your shell or in the list of programs:
