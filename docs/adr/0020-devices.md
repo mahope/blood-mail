@@ -125,7 +125,8 @@ A token can also run out: after 90 days without being used. A device gets anothe
 **What none of this prevents:**
 
 - Until it is taken out, a stolen device is one of them. It reads and changes what the others do, and what it read it has. If the thief also runs the server, it can keep the news of the removal from the others.
-- A thief with a device has the code. **The password is all that is left then**, so the server gives the locked key only to somebody who shows a right proof, and a device forgets it when it has opened it. Who has the files of the server as well has the
+- A thief with a device has the code. **The password is all that is left then**, so the server gives the locked key only to somebody who shows a right proof, and a device forgets it when it has opened it, or when the server has taken the one that it made. The thief can still try
+  passwords by signing in, about one a minute from many addresses, so a stolen device is to be taken out soon. Who has the files of the server as well has the
   locked key, and can try passwords as fast as they like.
 - A thief with a device that also knows the password can delete the whole account on the server, at once and for good. The devices keep what they have, and the way back is a new account.
 - A thief with a device that also knows the password can take out the owner's devices. The others ask before they follow, but the server has the new key then. The way back is a new account.
@@ -230,7 +231,7 @@ same answer after the same work. Whoever is wrong has to wait, twice as long eac
 | A device that is signed in and shows a wrong proof | 5 | 1 hour |
 
 **A name alone never waits long, and neither does a whole network**, because anybody can make it wait, and the owner would be kept out by one wrong guess an hour. So somebody with many addresses can try one password a minute. That is no way in: the proof is made from the
-account code too, and nobody guesses 160 random bits. The code carries the security here, and the waits are for whoever has the code and not the password. Somebody who guesses all the time can still make a new device wait a minute, and has
+account code too, and nobody guesses 160 random bits. Only a thief with a device has the code already, as said above. The code carries the security here, and the waits are for whoever has the code and not the password. Somebody who guesses all the time can still make a new device wait a minute, and has
 a chance to come first each time. Devices that are signed in notice nothing.
 
 **Making an account says that a name is taken.** So whoever has the invitation can find out which names there are. Nobody else can by asking once. Somebody who asks for the same name for weeks can: the salt of an account is another one after each
