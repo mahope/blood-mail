@@ -7,8 +7,11 @@ addresses, not how you use it, and no reports of errors. There are no advertisem
 
 Your mail, your drafts, your list of people and the log of what agents did are in a store in your own user folder. The store is not encrypted, but its files are closed
 to other users of the computer. Passwords, and what you get when you sign in with a browser, are encrypted in files of their own.
-[README](README.md) says where they are. The mail follows the server: what is gone there is removed here too. Removing an account removes its mail and its
-passwords from this computer, but not the lines in the log, which hold no addresses, subjects or text. A file that you save or open from a message is
+[README](README.md) says where they are. The mail follows the server: what is gone there is removed here too. Removing an account removes its mail from
+the store, and its passwords, but not the lines in the log, which hold no addresses, subjects or text. What is left of its text in the file is cleared away a little later,
+when there is room for that, and not with more than about 1 GB of mail. The program says so until it is done. Backups that you made still have its mail, and so have the copies that
+an update made beside the store. Most of those go after about seven days, but on Android they stay until you clear the app's data or uninstall the app
+([which, and for how long](docs/adr/0025-what-a-removed-account-leaves.md#what-still-has-the-account)). A file that you save or open from a message is
 put in your folder for downloads, or where you say, and stays there until you remove it.
 
 ## Who the program talks to

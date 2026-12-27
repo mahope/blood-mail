@@ -198,7 +198,8 @@ The program keeps itself up to date without a question, and never leaves its own
 | 3 | Gmail, Google Workspace | App password, or OAuth with the user's own client id | Both are there, and labels are folders ([ADR 12](docs/adr/0012-provider-sign-in.md), [ADR 13](docs/adr/0013-labels.md)). Not tried with a real account yet. A client id in "testing" signs out after 7 days |
 | 4 | Microsoft 365 | OAuth through Graph with the user's own client id | Work accounts often need an administrator's consent |
 
-A server that cannot speak TLS 1.3 is refused with an explanation.
+A server that cannot speak TLS 1.3 is refused with an explanation. One that only hangs up does not get the blame for its
+version: then the text says what else it can be.
 
 ## Design
 

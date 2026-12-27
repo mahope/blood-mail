@@ -1,0 +1,219 @@
+namespace store
+
+// What is left in the file of an account that was removed. The rows are gone at once, but the engine keeps their bytes in pages that nothing
+// uses, and the search index only marks a message as deleted and keeps its words. So the index is made again from the mail that is still
+// here, in a pair of tables beside the one that is searched, a little at a time, and then the file is written anew. How far that has
+// come is in the table `remains`, so a program that ends in the middle goes on at the next start. See docs/adr/0025-what-a-removed-account-leaves.md.
+
+/// Everything is still to be done. Later it is the smallest id that is in the new index.
+priv const NOTHING_DONE: i64 = std.i64.MAX
+
+/// So much is put in the new index at a time. Whoever asks for something waits no longer than that.
+priv const SLICE: u64 = 50
+priv const SLICE_BYTES: u64 = 4_000_000
+
+/// The engine writes the file anew in one piece, and takes 262,144 pages in one at most.
+priv const MOST_PAGES: i64 = 250_000
+
+/// What is still to be cleared away.
+@derive(Copy, Eq, Show)
+pub enum Left { Nothing, Index, File }
+
+/// The one row in `remains`. Every message with the id `below` or a larger one is in the new index. `second` says that the index in use is
+/// the second pair of tables. After it went wrong, `why` says how, and it is not tried again before `again`.
+@derive(Eq)
+priv struct Rest { left: Left = .Nothing, below: i64 = NOTHING_DONE, second: bool = false, again: i64 = 0, why: str = "" }
+
+pub fn Store.left_over(s: Store) -> Left { s.rest.left }
+
+/// When it may be tried again. 0 is at once.
+pub fn Store.tries_again(s: Store) -> i64 { s.rest.again }
+
+/// What the owner is told as long as something is left, or nothing.
+pub fn Store.says_left(s: Store) -> str {
+    if s.rest.left is .Nothing { return "" }
+    "something of a removed account can still be read in the file with the mail. ${if s.rest.why.len() > 0 { "It could not be cleared away yet: ${s.rest.why}" } else { "It is cleared away when the program is not being used" }}"
+}
+
+/// Notes why it did not work and when to try again, and gives whether that is something new. When the disk does not take that either, it is
+/// known only until the store is closed.
+pub fn Store.not_cleared(mut s: Store, why: str, again: i64) -> bool needs { std.sys.Fs } {
+    let new: bool = s.rest.why != why
+    let r: Rest = s.rest.clone()
+    r.why = why.clone()
+    r.again = again
+    s.rest = r.clone()
+    let _ = try write_rest(mut s, r)
+    new
+}
+
+priv fn words_table(second: bool) -> str { if second { "words_b" } else { "words" } }
+priv fn marks_table(second: bool) -> str { if second { "marks_b" } else { "marks" } }
+
+/// The names of the index in use.
+fn Store.words(s: Store) -> str { words_table(s.rest.second) }
+fn Store.marks(s: Store) -> str { marks_table(s.rest.second) }
+
+priv fn write_rest(mut s: Store, r: Rest) needs { std.sys.Fs } fails { Error } {
+    let left: str = match r.left { .Nothing => "nothing", .Index => "index", .File => "file" }
+    let _ = run(mut s, "UPDATE remains SET stage = ?, below = ?, second = ?, again = ?, why = ? WHERE id = 1", [txt(left), num(r.below), flag(r.second), num(r.again), txt(r.why)])?
+}
+
+/// The same as in the first step of the schema, which is never changed.
+priv fn index_tables(words: str, marks: str) -> str {
+    """
+    CREATE VIRTUAL TABLE $words USING fts5(subject, sender, recipients, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
+    CREATE VIRTUAL TABLE $marks USING fts5(mark, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
+    """
+}
+
+/// Reads how far it has come. An older format does not have the table.
+priv fn recall(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT count(*) FROM sqlite_schema WHERE name = 'remains'", [])? != [1] { return }
+    let r: bsqlite.RowSet = rows(mut s, "SELECT stage, below, second, again, why FROM remains WHERE id = 1", [])?
+    let left: Left = match text(r, 0, 0) { "index" => .Index, "file" => .File, _ => .Nothing }
+    s.rest = Rest { left, below: int(r, 0, 1), second: int(r, 0, 2) != 0, again: int(r, 0, 3), why: text(r, 0, 4) }
+}
+
+/// Whether a message with this id is in the new index too.
+priv fn is_in_new(s: Store, id: i64) -> bool { s.rest.left is .Index && id >= s.rest.below }
+
+/// Puts a message in the index in use, and in the new one when that has come so far.
+priv fn index(mut s: Store, id: i64, account: i64, files: bool, t: Searched) needs { std.sys.Fs } fails { Error } {
+    let second: bool = s.rest.second
+    index_in(mut s, second, id, account, files, t)?
+    if is_in_new(s, id) { index_in(mut s, !second, id, account, files, t)? }
+}
+
+priv fn index_in(mut s: Store, second: bool, id: i64, account: i64, files: bool, t: Searched) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "INSERT INTO ${words_table(second)}(rowid, subject, sender, recipients, body) VALUES(?, ?, ?, ?, ?)", [num(id), txt(t.subject), txt(t.sender), txt(t.recipients), txt(t.body)])?
+    let _ = run(mut s, "INSERT INTO ${marks_table(second)}(rowid, mark) VALUES(?, ?)", [num(id), txt(marks_of(account, files, t))])?
+}
+
+/// Takes a message out of the index in use, and out of the new one when it is there.
+priv fn unindex(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    let second: bool = s.rest.second
+    for t in [words_table(second), marks_table(second)] { let _ = run(mut s, "DELETE FROM $t WHERE rowid = ?", [num(id)])? }
+    if is_in_new(s, id) { for t in [words_table(!second), marks_table(!second)] { let _ = run(mut s, "DELETE FROM $t WHERE rowid = ?", [num(id)])? } }
+}
+
+/// Makes a part of the new index, the newest messages first. The old one is searched until the new one has everything, so nothing is missed
+/// meanwhile. `most` is how many messages.
+pub fn Store.index_again(mut s: Store, most: u64 = SLICE) needs { std.sys.Fs } fails { Error } {
+    if !(s.rest.left is .Index) { return }
+    let from: Rest = s.rest.clone()
+    begin(mut s)?
+    let r: Result<Rest, Error> = try index_below(mut s, from, most)
+    let done: Rest = finish(mut s, move r)?
+    s.rest = done.clone()
+    if done.left is .Index && done.below == NOTHING_DONE { fail .Invalid { why: "the new search index was not the same as the mail, and is made again" } }
+}
+
+priv fn index_below(mut s: Store, from: Rest, most: u64) -> Rest needs { std.sys.Fs } fails { Error } {
+    let new: bool = !from.second
+    let (words, marks): (str, str) = (words_table(new), marks_table(new))
+    if from.below == NOTHING_DONE {
+        // Something can be there from before another account was removed.
+        script(mut s, "DROP TABLE IF EXISTS $words; DROP TABLE IF EXISTS $marks;")?
+        script(mut s, index_tables(words, marks))?
+    }
+    let out: Rest = Rest { left: .Index, below: from.below, second: from.second }
+    let bytes: u64 = 0
+    for id in ints(mut s, "SELECT id FROM messages WHERE id < ? ORDER BY id DESC LIMIT ?", [num(from.below), num(most.to_i64())])? {
+        if bytes > SLICE_BYTES { break }
+        let r: bsqlite.RowSet = rows(mut s, "SELECT account, files, subject, sender, address, size FROM messages WHERE id = ?", [num(id)])?
+        bytes += int(r, 0, 5).to_u64()
+        index_in(mut s, new, id, int(r, 0, 0), int(r, 0, 1) > 0, read_again(mut s, id, r)?)?
+        out.below = id
+    }
+    if out.below == from.below {
+        // What is not in the new one would never be found again, so it is only used when it has the same messages.
+        let ids: Vec<i64> = ints(mut s, "SELECT id FROM messages ORDER BY id", [])?
+        let same: bool = true
+        for t in [words, marks] { if ints(mut s, "SELECT rowid FROM $t ORDER BY rowid", [])? != ids { same = false } }
+        if !same { out.below = NOTHING_DONE } else {
+            script(mut s, "DROP TABLE ${words_table(!new)}; DROP TABLE ${marks_table(!new)};")?
+            out = Rest { left: .File, second: new }
+        }
+    }
+    write_rest(mut s, out)?
+    out
+}
+
+/// The message itself, or nothing when it is gone or damaged, which it will be the next time too. Anything else can pass.
+priv fn still_there(mut s: Store, id: i64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let got: Result<bsqlite.RowSet, bsqlite.Error> = try s.db.query_params("SELECT data FROM raw WHERE id = ?", [num(id)])
+    match move got {
+        .Err(e) => {
+            if found_wrong(e) is .Damaged { return .None }
+            fail from_engine(e)
+        }
+        .Ok(r) => {
+            if r.cell(0, 0) is .Some(v) && v.as_blob() is .Some(b) { return .Some(b.to_vec()) }
+            .None
+        }
+    }
+}
+
+/// What is searched in a message. One that cannot be read any more is no reason to stop, and is found by what is in the list.
+priv fn read_again(mut s: Store, id: i64, r: bsqlite.RowSet) -> Searched needs { std.sys.Fs } fails { Error } {
+    let listed: Searched = Searched { subject: core.compose(text(r, 0, 2)), sender: core.compose("${text(r, 0, 3)} ${text(r, 0, 4)} "), recipients: "", body: "" }
+    let .Some(raw) = still_there(mut s, id)? else { return listed }
+    let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+    if parsed is .Ok(m) { searched(m, m.digest(raw).search) } else { listed }
+}
+
+/// Writes the file anew with only what is in use, and empties the log. Until all of that has been done, something is left. Nobody else is
+/// answered meanwhile. It needs room for the mail twice, once in the log. `most` is the largest number of pages.
+pub fn Store.clear_file(mut s: Store, most: i64 = MOST_PAGES) needs { std.sys.Fs } fails { Error } {
+    if !(s.rest.left is .File) { return }
+    if s.held is .Some(_) { fail .Invalid { why: "a copy of the mail is being made" } }
+    if used_pages(mut s)? > most { fail .Invalid { why: "there is more than 1 GB of mail, and that is too much to write anew" } }
+    empty_log(mut s)?
+    script(mut s, "VACUUM")?
+    // The engine does not say it when something was in the way of this.
+    empty_log(mut s)?
+    let done: Rest = Rest { second: s.rest.second }
+    write_rest(mut s, done)?
+    s.rest = done
+}
+
+/// How many bytes of the file are in use. The rest is room that the engine uses again.
+pub fn Store.size_in_use(mut s: Store) -> u64 needs { std.sys.Fs } fails { Error } { (used_pages(mut s)? * number(mut s, "page_size")?).to_u64() }
+
+priv fn used_pages(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } { number(mut s, "page_count")? - number(mut s, "freelist_count")? }
+
+priv fn number(mut s: Store, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let r: Result<bsqlite.RowSet, bsqlite.Error> = try s.db.returning("PRAGMA $name")
+    match move r { .Ok(got) => int(got, 0, 0), .Err(e) => fail from_engine(e) }
+}
+
+/// Whether the engine has given up the file, as it does after a commit that could not be written, or the file was put down and is not open
+/// again yet. Nothing can be read then, but what was saved before is whole.
+pub fn Store.is_lost(s: Store) -> bool { s.away || s.db.is_poisoned() }
+
+/// Closes the file and keeps the lock, so that [[Store.take_up]] can open it again. The engine must never have the same file open twice, so an
+/// empty one takes its place.
+pub fn Store.put_down(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    let made: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_memory_rw()
+    match move made {
+        .Err(e) => fail from_engine(e),
+        .Ok(empty) => bsqlite.Database.close(std.mem.replace(mut s.db, move empty)),
+    }
+    s.away = true
+    // Closing it can have moved the log into the file, so a copy that is being made is worth nothing.
+    s.held = .None
+}
+
+/// Opens the file that was put down. When that does not work, the store is still lost, and this can be tried again after [[Store.put_down]].
+pub fn Store.take_up(mut s: Store, path: str) needs { std.sys.Fs } fails { Error } {
+    let again: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_rw_trusted(path)
+    match move again {
+        .Err(e) => fail from_engine(e),
+        .Ok(db) => bsqlite.Database.close(std.mem.replace(mut s.db, move db)),
+    }
+    let why: Rest = s.rest.clone()
+    set_up(mut s, [])?
+    if s.rest.left != .Nothing && why.why.len() > 0 { s.rest.why = why.why.clone(); s.rest.again = why.again }
+    s.away = false
+}

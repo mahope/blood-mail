@@ -1,0 +1,95 @@
+namespace daemon
+
+// Clearing away what is left in the file of an account that was removed. The index is made anew between the questions of the clients. Then the
+// file is written anew, and nobody is answered meanwhile, so that waits until nobody has asked for anything for a while. See
+// docs/adr/0025-what-a-removed-account-leaves.md.
+
+/// After it went wrong, it is tried again when so many seconds have gone. That is in the store, so a program that is started again and again
+/// does not try each time.
+priv const NEXT_TRY: i64 = 3600
+
+/// More mail takes longer, so nobody may have asked for longer: a second more for each 10 MB.
+fn quiet_for(rest: i64, size: u64) -> i64 { rest + (size / 10_000_000).to_i64() }
+
+/// What stands in the way when so much is to be written anew, or nothing. All of it is in the log too for a moment.
+fn too_little(size: u64, free: Option<u64>) -> str {
+    let needs: u64 = size * 2 + SPARE
+    // A system that does not say is asked when it is done, and then the file is as it was.
+    if free is .Some(n) && n < needs { "it needs ${needs / 1_000_000 + 1} MB of free room on the disk" } else { "" }
+}
+
+/// Does the next part. A part of the index is small, but on a full disk it could not be written either.
+priv fn do_part(mut s: store.Store, path: str) needs { own.Guard, std.sys.Fs } fails { store.Error } {
+    let indexes: bool = s.left_over() is .Index
+    let lacks: str = too_little(if indexes { 0 } else { s.size_in_use()? }, own.room(path))
+    if lacks.len() > 0 { fail .Invalid { why: lacks } }
+    if indexes { s.index_again()? } else { s.clear_file()? }
+}
+
+/// Opens the file again when the engine has given it up. The same as [[open_ours]] does, with a store that this program has already. When
+/// it does not work, the store is still lost, so the next time it is tried again.
+fn mend(mut s: store.Store, path: str) needs { own.Guard, std.sys.Fs } fails { store.Error } {
+    if !s.is_lost() { return }
+    for i in 1..=OPENINGS {
+        // The engine takes files away when it closes the store, so they are made after that.
+        s.put_down()?
+        if !own.make_store(path) { continue }
+        s.take_up(path)?
+        if i == OPENINGS || own.beside_is_ours(path) { return }
+    }
+    fail .Invalid { why: "cannot make $path, or keep it to this user" }
+}
+
+/// When the next part may be done. A clock that was wrong when this was noted does not put it off for longer.
+priv fn may_try(s: store.Store, now: i64) -> i64 { if s.tries_again() > now + NEXT_TRY { 0 } else { s.tries_again() } }
+
+/// Writes in the log how it went, and gives whether the owner is told something else now. The same trouble is there once.
+priv fn note_clearing(mut s: store.Store, path: str, r: Result<(), store.Error>) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let now: i64 = sync.wall_seconds()
+    let ends: str = match r {
+        .Ok(_) => if s.left_over() is .Nothing { "ok" } else { "" },
+        .Err(e) => {
+            // The engine can have given up the file. Without it nobody could read mail, and nothing could be noted.
+            let _ = try mend(mut s, path)
+            if s.not_cleared(e.text(), now + NEXT_TRY) { "failed" } else { "" }
+        }
+    }
+    if ends.len() > 0 { let _ = try s.log("program", "clear-store", 0, ends, now) }
+    // To write that down can go wrong in the same way.
+    let _ = try mend(mut s, path)
+    ends.len() > 0
+}
+
+/// All of it at once, for a command that has the store itself. What goes wrong is in [[store.Store.says_left]]. After that it waits as the
+/// daemon does, but not when another account was removed since: that begins anew.
+pub fn clear_now(mut s: store.Store, path: str) needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    if s.left_over() is .Nothing { return }
+    let now: i64 = sync.wall_seconds()
+    if now < may_try(s, now) { return }
+    let r: Result<(), store.Error> = try { while !(s.left_over() is .Nothing) { do_part(mut s, path)? } }
+    let _ = note_clearing(mut s, path, r)
+}
+
+/// When there is something to do next, or nothing while a copy is made. When that ends, the daemon looks again.
+fn Hall.clears_at(mut h: Hall) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    if h.copier is .Some(_) || h.store.left_over() is .Nothing { return .None }
+    let now: i64 = sync.wall_seconds()
+    let again: i64 = may_try(h.store, now)
+    // Nobody has asked later than now. The clock was set back.
+    if h.used > now { h.used = now }
+    if h.store.left_over() is .Index { return .Some(again) }
+    let size: Option<u64> = try h.store.size_in_use()
+    .Some(std.num.max(again, h.used + quiet_for(h.config.pace.rest, size ?? 0)))
+}
+
+/// Does the next part when it is time, and gives whether there can be more at once.
+fn Hall.clear_up(mut h: Hall) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    // A version that is being tried leaves the store alone.
+    if h.trial is .Some(_) { return false }
+    let .Some(at) = h.clears_at() else { return false }
+    if sync.wall_seconds() < at { return false }
+    let r: Result<(), store.Error> = try do_part(mut h.store, h.config.store)
+    let well: bool = r is .Ok(_)
+    if note_clearing(mut h.store, h.config.store, r) { h.changed() }
+    well && !(h.store.left_over() is .Nothing)
+}

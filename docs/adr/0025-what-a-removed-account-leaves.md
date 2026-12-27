@@ -1,0 +1,97 @@
+# 25. What a removed account leaves
+
+Status: accepted. Date: 2026-12-26.
+
+## Why
+
+Removing an account took its rows, its drafts and its passwords away, and said that they were off the device. The text of the mail could still
+be read in `mail.db`, for two reasons:
+
+- SQLite does not wipe a row that is deleted. Its bytes stay in pages that nothing uses, until something else is written there.
+- The search index has no copy of the text (`content=''`, `contentless_delete=1`). Deleting a message only marks its number as deleted there. The words and
+  their places stay in the index until the engine happens to merge that part of it. Writing the file anew does not help, because the engine sees the index as in use.
+
+## Removing an account is not deleting mail
+
+- **Deleting a message** moves it to the trash, here and on the server, and can be undone.
+- **Removing an account** takes the copy on this device away. Nothing goes to the trash, nothing is sent or put in the queue, and nothing is changed on the server.
+  Changes that still waited for the server are dropped with it. The mail comes back when the account is added again, but drafts that were only here do not.
+
+Every place where an account can be removed says so.
+
+## What is done
+
+1. The rows go in one transaction, as before, and the same transaction writes down in the table `remains` that something is left. From then on the account is gone for everybody.
+2. The search index is made again from the mail that is still here, 50 messages at a time, in a second pair of tables. The first pair is searched until the
+   second has everything. New mail goes in both. Then the first pair is dropped, in the transaction that says that the second is used. Before that the second must have
+   exactly the messages that are here. If not, it is made again from the beginning. A message that is gone or damaged is found by its subject and sender only. When one
+   cannot be read for another reason, the part is not done, and is tried again later.
+3. The file is written anew with `VACUUM`, and the log is emptied. Only then is the note removed.
+
+The daemon does this. Step 2 goes on between the questions of the window and other programs. Nobody is answered during step 3, so it waits until
+nobody has asked for anything for five seconds, and a second more for each 10 MB that is in use. Without a daemon `mail account remove` does all of it before it ends.
+
+The two pairs are `words` and `marks`, and `words_b` and `marks_b`, because such a table cannot be given another name safely. A later step in the schema has to ask which
+pair is used.
+
+**This is format 19 of the store.** The table alone would not need a new number. But a version that knows only `words` would write new mail in an index that is not used, or find none
+at all. With the number it says that the store is too new, a copy is made before the change, and the way back is that copy ([ADR 11](0011-updates.md)).
+
+## When it does not work
+
+The account is removed in any case. The window, the phone and `mail status` say that something can still be read, and why, until step 3 has ended. The audit log has `clear-store` with
+`ok` or `failed`. An agent is not told.
+
+| What happens | Then |
+|---|---|
+| The program is closed or killed, or the power goes | It goes on from there at the next start. Without a daemon, at the next `mail sync`, when it is time |
+| The disk is too full. Each part of step 2 needs 64 MB, and step 3 twice what is in use and 64 MB | That is looked at before each part, and the file is as it was. It is tried again after an hour. When that is, is in the store, so starting again does not try sooner, and neither does `mail sync`. Removing another account begins anew, at once |
+| Writing fails all the same | The engine gives up the file, and nothing can be read. So the file is opened again at once, for this user only as always, the owner goes on reading, and it is tried again after an hour. When it cannot be opened, that is tried again too. `mail account remove` says that something can be left when it cannot see it |
+| The clock is set back | It does not wait longer for that |
+| A backup is being made, or something else reads the file | The same, or as soon as the backup has ended |
+| More than about 1 GB is in use. The engine takes at most 262,144 pages in one piece | The words are out of the index, but the text can be in pages that are not used. It is tried again, and works when there is less mail |
+| A new version is on trial | Nothing is done before it has worked |
+
+## What still has the account
+
+- **The copies from before an update**, beside the store ([ADR 11](0011-updates.md)). They have all of the mail that was there when they were made. They are the only way back from a version that turns out
+  to be bad, for the other accounts too, so removing an account neither removes nor changes them. Going back to one brings the account back. `mail update back copy` does that without its password and only for reading.
+
+  | File | From | Goes |
+  |---|---|---|
+  | `mail.db.before` | A new version that is on trial | It is `mail.db.kept` when the version has worked. It is put back, or removed, when the version has not. One that was never noted goes after seven days, and one beside a store that nothing can read stays until the owner has done something |
+  | `mail.db.kept` | The same, after the trial | Seven days after it was made |
+  | `mail.db.original-` and 16 numbers and letters | The second copy of a trial, and the only one when a version was installed by hand | Seven days after a version that works has first seen it. That is counted again when another new version has changed the store and worked |
+  | `mail.db.replaced-1`, or a higher number, and the same with `-wal` | A store that a version had changed, when its copy was put back | The same |
+  | `mail.db.original.new`, `mail.db.before.new` | A copy that was cut off | The first as the other second copies. **The other not after a while:** when a new version is chosen or is tried and copies the store, or when there is no room for its copies |
+  | `mail.db.damaged`, and the same with `-wal` | A program that was installed as 0.1.3 or older, which put a copy in the place of a store that it could not read | **Never by itself.** The owner has to remove it |
+
+  Seven days means the first start after that, or the first day while the program runs. It is only done by a program that knows where its versions are: a daemon or an app from our releases, or a command that opens the
+  store itself. **Two never do it:**
+  - *The app on Android.* It makes one `mail.db.original-…` each time an update changes the store, and nothing takes that away. The owner cannot reach the file, only clear the data of the app or uninstall it, which takes every account.
+  - *An app or a daemon that somebody built without our keys.* The files can be removed by hand, or go when a command is used while no daemon runs.
+- **Copies that the owner has made** with `mail backup`. The program does not know where they are, and never changes them. One that is made before step 3 has ended can have the remains too.
+- **Files that the owner has saved or opened from a message.** They are in the folder for downloads, or where the owner said.
+- **The disk itself.** A file system does not wipe what a file no longer uses, and neither do most disks. Only encrypting the disk helps against somebody who takes it.
+- **The audit log**, which has numbers and names of actions, and never addresses, subjects or text.
+
+The window, the phone and the command line say the first two before or when the account is removed. When the store has been cleared, `mail status` says nothing more, also when there are copies.
+
+## Mail that disappears for good
+
+When the trash is emptied on the server, the message is deleted here too, and leaves the same remains. They are not cleared away on their own: it would mean making the whole index and the
+whole file again for each message. They go along the next time an account is removed. Nothing says that they are gone.
+
+## Accounts that were removed before this
+
+Versions before format 19 did not clear anything away, and did not note it. This version does not look for that. It goes the next time an account is removed.
+
+## What we did not choose
+
+- **`secure_delete`**, which wipes a row when it is deleted. Blood's `bsqlite` 0.0.23 does not have it.
+- **`optimize` or `rebuild` of the index.** It has neither, and `rebuild` could not work without a copy of the text in the index.
+- **A database for each account.** Then a file could simply be deleted. Searching, threads and the numbers of messages go across accounts, so that is another store.
+- **Wiping the free pages ourselves.** That writes in the file behind the engine's back.
+- **Waiting for it in the window.** With much mail it takes long, and the account is out of the app at once either way.
+
+How long step 3 takes with much mail has not been measured.
