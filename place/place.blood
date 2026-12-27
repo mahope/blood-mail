@@ -129,15 +129,15 @@ priv fn replace(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
 
 /// Lets one program at a time change something here, and gives the state to change. What it is after `work` is saved when
 /// `work` says so.
-fn Place.change(p: Place, work: |mut State| -> bool) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
-    let lock: std.os.Fd = p.lock()?
+fn Place.change(p: Place, work: |mut State| -> bool, patience: u64 = PATIENT) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let lock: std.os.Fd = p.lock(patience)?
     let read: Option<State> = p.read_state()
     let r: Result<(), Trouble> = if read is .Some(s) { if work(mut s) { try p.save(s) } else { .Ok(()) } } else { .Err(trouble("cannot read ${p.versions()}/state now, so nothing was changed. Try again in a moment. If it stays like this, look for a fault on the disk")) }
     std.sys.Fs.close(move lock) ?? ()
     r?
 }
 
-priv fn Place.lock(p: Place) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { Trouble } { lock_file("${p.versions()}/lock", PATIENT)? }
+priv fn Place.lock(p: Place, patience: u64 = PATIENT) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { Trouble } { lock_file("${p.versions()}/lock", patience)? }
 
 priv fn lock_file(path: str, patience: u64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)
@@ -350,10 +350,40 @@ pub fn Place.note_copy(p: Place, store: str) -> bool needs { own.Guard, std.sys.
     ok && r is .Some(_)
 }
 
-/// Whether the version that runs is on trial, and not one that was chosen after it. Nothing when the system could not read it now, because that is not a no.
-pub fn Place.has_trial(p: Place) -> Option<bool> needs { own.Guard, std.sys.Fs } {
+/// How it is with a version that was started on trial.
+@derive(Copy, Eq, Show)
+pub enum Standing {
+    OnTrial
+    /// It has worked. Another version can have been chosen after it.
+    Passed
+    /// It is not used any more, or a store is still to get its copy back.
+    GivenUp
+}
+
+/// What the owner is told by a version that finds that out while it runs.
+pub const GIVEN_UP: str = "this version is not used any more, and writes and sends nothing. Close the program and open it again"
+
+priv fn Place.standing_in(p: Place, s: State) -> Standing {
+    if s.restore.len() > 0 { return .GivenUp }
+    let is_used: bool = p.inside == "" || s.now == p.inside
+    if is_used && s.trial is .Some(_) { .OnTrial } else if is_used || s.before == p.inside { .Passed } else { .GivenUp }
+}
+
+/// How it is with the version that runs. Nothing when the system could not read it now.
+pub fn Place.standing(p: Place) -> Option<Standing> needs { own.Guard, std.sys.Fs } {
     let s: Option<State> = p.read_state()
-    if s is .Some(x) { .Some(x.trial is .Some(_) && (p.inside == "" || x.now == p.inside)) } else { .None }
+    if s is .Some(x) { .Some(p.standing_in(x)) } else { .None }
+}
+
+/// Whether this store was changed by a version that was given up, and has not got its copy back yet. What is written in it then is lost, and
+/// what is sent can be sent once more. Nothing when another program has it, so that nobody can say.
+pub fn Place.awaits_copy(p: Place, store: str, look: |str| -> Found) -> Option<bool> needs { own.Guard, std.sys.Fs } {
+    for r in p.state().restore {
+        if r.path != store { continue }
+        if r.format == 0 { return .Some(true) }
+        return match look(store) { .Format { number } => .Some(number > r.format), .Unknown => .None, .Damaged => .Some(false) }
+    }
+    .Some(false)
 }
 
 /// Whether the version on trial has made a copy of this store already, in a start before this one. Nothing when it cannot be seen: a
@@ -559,17 +589,28 @@ pub fn Place.tend_copy(p: Place, store: str, now: i64) needs { own.Guard, std.sy
 /// A copy from a time that is far ahead was made before the clock was set back.
 priv fn is_old(made: i64, now: i64) -> bool { now - made >= KEPT_FOR || made - now >= KEPT_FOR }
 
-/// The version that is on trial has worked. The copies go out of the way first: one that has the old name can be put back.
-pub fn Place.prove(p: Place) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+/// The version that is on trial has worked. The copies go out of the way first: one that has the old name can be put back. It fails with
+/// [[GIVEN_UP]] when the version was given up meanwhile. Without `waits` it fails at once when another program changes something here.
+pub fn Place.prove(p: Place, waits: bool = true) needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let failed: str = ""
+    let gone: bool = false
     let all: Vec<str> = p.state().copies
     p.change({ mut s =>
+        match p.standing_in(s) {
+            .GivenUp => {
+                gone = true
+                return false
+            }
+            .Passed => return false,
+            .OnTrial => {}
+        }
         for c in s.copies {
             if !set_aside(c, s) { failed = copy_of(c) }
         }
         if failed.len() == 0 { s.prove() }
         failed.len() == 0
-    })?
+    }, if waits { PATIENT } else { 0 })?
+    if gone { fail trouble(GIVEN_UP) }
     if failed.len() > 0 { fail trouble("cannot keep $failed under another name") }
     // The seven days are counted from here, also for one from a trial that failed before.
     let now: i64 = std.sys.Clock.wall().ns / 1_000_000_000
