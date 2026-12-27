@@ -49,14 +49,18 @@ case "$1 $2" in
             f="$to/windows-x64/$NAME-$VERSION-windows-x64.tar.gz.sealed"; end=$(($(wc -c < "$f") - 8))
             { head -c "$end" "$f"; echo changed; } > "$f.new"; mv "$f.new" "$f"
         fi
+        # Somebody else was faster.
+        case "$MODE" in theirs) mkdir "$HUB/draft1"; echo "true 0123456789" > "$HUB/about" ;; published) mkdir "$HUB/draft1"; echo "false $HEAD" > "$HUB/about" ;; esac
         if grep -rq "the program for" "$to"; then echo "a file can be read without the key" >&2; touch "$HUB/open"; fi ;;
     "release create")
         # The first time it fails: in `late` before the draft is there, and otherwise after.
         if [ "$MODE" = late ] && first create; then exit 1; fi
-        n=1; while [ -e "$HUB/draft$n" ]; do n=$((n + 1)); done; mkdir "$HUB/draft$n"
+        n=1; while [ -e "$HUB/draft$n" ]; do n=$((n + 1)); done; mkdir "$HUB/draft$n"; echo "true $HEAD" > "$HUB/about"
         if first create; then exit 1; fi ;;
+    "release view") if first about-asked; then exit 1; fi; cat "$HUB/about" ;;
     "release upload")
         [ "$MODE" != full ] || exit 1
+        [ "$MODE" != second ] || mkdir -p "$HUB/draft2"
         for a in "$@"; do case "$a" in *.tar.gz)
             [[ "$*" == *--clobber* ]] || [ ! -e "$HUB/draft1/${a##*/}" ] || exit 1
             cp "$a" "$HUB/draft1/"
@@ -93,6 +97,9 @@ for mode in good late; do
 done
 [ "$(grep -c '^workflow run' "$dir/hub/log")" = 1 ] || fail "it did not start one build"
 no full 'the draft does not have its files'
+no theirs 'or it is not the only one'
+no published 'or it is not the only one'
+if try second; then fail "it did not see the other draft"; fi
 no twice "there is a draft of $version already"; [ ! -e "$dir/hub/id" ] || fail "it built before it saw the draft"
 no red 'did not end well: completed failure'
 no other 'built another commit'

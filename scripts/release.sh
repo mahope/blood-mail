@@ -95,8 +95,10 @@ case "${1:-}" in
             sleep "$PAUSE"
         done
         for n in 1 2 3 4 5; do
-            gh release upload "v$VERSION" -R "$REPO" --clobber "$work/files"/* && break
-            [ "$n" != 5 ] || stop "the draft does not have its files. Remove it, and start again"
+            # Another build can have made a draft or a release of this version since, and then its files are not touched.
+            [ "$(gh release view "v$VERSION" -R "$REPO" --json isDraft,targetCommitish --jq '"\(.isDraft) \(.targetCommitish)"' || true)" = "true $head" ] &&
+                gh release upload "v$VERSION" -R "$REPO" --clobber "$work/files"/* && [ "$(made || true)" = 1 ] && break
+            [ "$n" != 5 ] || stop "the draft does not have its files, or it is not the only one. Look at what there is of $VERSION, and start again"
             sleep "$PAUSE"
         done
         echo "the draft of $VERSION was made from run $run"
