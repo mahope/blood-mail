@@ -44,6 +44,9 @@ program that dies has nothing to remember.
 The price is paid by an account that has not sent anything before, or whose server keeps nothing: when just that answer is lost, the
 owner has to decide, also when the message was not sent.
 
+**Told to stop is not a lost answer.** When the program is told to stop before a single byte of the question was sent, that is written down,
+and the next one asks the server to send it without finding out anything first.
+
 A server that only fails, and can be believed, gets five such rounds with more and more time between them, about five minutes in all. Then the draft
 comes back too.
 
