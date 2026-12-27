@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Makes a release ready, on the computer that has the key. docs/releasing.md goes through it.
-#   scripts/release.sh build                    starts the build on GitHub for the newest commit on main
+#   scripts/release.sh build                    builds the newest commit on main on GitHub, waits, and makes a draft of it
 #   scripts/release.sh sign [OPTIONS] NEWS      downloads the draft, checks it, signs it with the key on standard
 #                                               input, and puts the signed description in the draft
 #     --share N     for how many of 100 users (100)     --from V      the lowest version that can go to it (0.1.0)
@@ -12,6 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 stop() { echo "release: $*" >&2; exit 1; }
+PAUSE="${RELEASE_PAUSE:-20}" # seconds between two questions to GitHub
 
 VERSION="$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' program/program.blood)"
 NAME="$(sed -n 's/^pub const NAME: str = "\(.*\)"$/\1/p' program/program.blood)"
@@ -34,8 +35,53 @@ case "${1:-}" in
         [ -z "$(git status --porcelain)" ] || stop "there are changes that are not committed"
         git fetch -q "https://github.com/$REPO" main
         [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ] || stop "this is not the newest commit on main"
-        gh workflow run release.yml -R "$REPO" --ref main
-        echo "building $VERSION. Follow it with: gh run watch -R $REPO"
+        head="$(git rev-parse HEAD)"
+        umask 077
+        work="$(mktemp -d)"
+        trap 'rm -rf "$work"' EXIT
+        # The key is for this one build, and is gone when this ends. After that nobody can open what GitHub still has.
+        # Git Bash would take the name for a path.
+        MSYS2_ARG_CONV_EXCL=/CN= openssl req -x509 -newkey rsa:3072 -nodes -keyout "$work/key" -out "$work/certificate" -days 2 -subj "/CN=release build" 2>/dev/null ||
+            stop "cannot make a key with openssl"
+        { scripts/seal.sh lock "$work/certificate" "$work/tried" LICENSE >/dev/null &&
+            scripts/seal.sh open "$work/key" "$work/certificate" "$work/again" "$work/tried/LICENSE.sealed" &&
+            cmp LICENSE "$work/again/LICENSE"; } || stop "cannot lock and open a file here. openssl has to be version 3"
+        id="$(openssl rand -hex 8)"
+        gh workflow run release.yml -R "$REPO" --ref main -f id="$id" -f certificate="$(cat "$work/certificate")"
+        echo "building $VERSION. This waits until it is done, about ten minutes: nothing else can open the files"
+        # A question without an answer is asked again, because the key is lost when this gives up.
+        run= state=
+        for _ in $(seq 450); do
+            sleep "$PAUSE"
+            [ -n "$run" ] || run="$(gh run list -R "$REPO" --workflow release.yml --limit 20 --json databaseId,displayTitle \
+                --jq ".[] | select(.displayTitle == \"release $id\") | .databaseId" || true)"
+            [ -n "$run" ] || continue
+            state="$(gh run view "$run" -R "$REPO" --json status,conclusion,headSha --jq '"\(.status) \(.conclusion) \(.headSha)"' || true)"
+            case "$state" in completed*) break ;; esac
+        done
+        [ -n "$run" ] || stop "cannot find the build on GitHub"
+        case "$state" in
+            "completed success $head") ;;
+            "completed success "*) stop "run $run built another commit than the one here" ;;
+            *) stop "run $run did not end well: ${state:-no answer}. Start again when you know why" ;;
+        esac
+        for n in 1 2 3 4 5; do
+            # A folder for each attempt, so that half a download is not used.
+            gh run download "$run" -R "$REPO" --pattern '*-x64' --dir "$work/locked-$n" && break
+            [ "$n" != 5 ] || stop "cannot get the files of run $run. Start again"
+            sleep "$PAUSE"
+        done
+        scripts/seal.sh open "$work/key" "$work/certificate" "$work/files" "$work/locked-$n"/*/*.sealed
+        [ "$(cd "$work/files" && echo *)" = "$NAME-$VERSION-linux-x64.tar.gz $NAME-$VERSION-windows-x64.tar.gz" ] ||
+            stop "run $run did not give one file for each system"
+        (cd "$work/files" && sha256sum -- *)
+        # When this fails, gh takes away what it had made of the draft.
+        for n in 1 2 3 4 5; do
+            gh release create "v$VERSION" -R "$REPO" --draft --target "$head" --title "$VERSION" --notes "" "$work/files"/* && break
+            [ "$n" != 5 ] || stop "cannot make the draft. Look whether there is a part of one, and start again"
+            sleep "$PAUSE"
+        done
+        echo "the draft of $VERSION was made from run $run"
         ;;
     sign)
         shift

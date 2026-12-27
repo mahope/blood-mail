@@ -3,7 +3,7 @@
 A release is a file for each system and `update.txt`, which describes them and is signed. Programs that are installed take a new
 version only when that signature is right. [ADR 11](adr/0011-updates.md) says why it is like this.
 
-You need `gh`, signed in as somebody who can write to the repository, and what is needed to build this project.
+You need `gh`, signed in as somebody who can write to the repository, OpenSSL 3 with its latest fixes, and what is needed to build this project.
 
 ## Once: the keys
 
@@ -30,15 +30,15 @@ The first release with your keys has to be installed by hand, by everybody. Afte
 1. **Choose the version.** It is in `program/program.blood` and nowhere else. The last number goes up by one: 0.1.0, 0.1.1, 0.1.2. It never goes
    down, and a number that has been published is never used again.
 2. **Look at what changed** since the last release. The signature says that you stand behind it. Run `scripts/test.sh`, and commit.
-3. **Build** on GitHub's machines. This makes a draft that nobody else sees:
+3. **Build** on GitHub's machines. This waits for the build, and then makes a draft that nobody else sees:
 
    ```sh
    scripts/release.sh build
    ```
 
-   The jobs of the build pass files to each other through GitHub, and everybody who is signed in there can get those until the last job, `clean`,
-   removes them. Look that `clean` is green too. If it is not, remove them on the page of the run.
-   When a job fails, run all jobs again, and not only the one that failed: the files it needs are gone.
+   Everybody who is signed in to GitHub can get what a build there keeps, so the files are locked with a key that is made for this one build. The key is only on
+   your computer, and is removed when the command ends or is stopped. Then, or when the build fails, start again: nobody can open those files any more.
+   Only when the computer stops in the middle, the key stays in its folder for temporary files, where only you can read it.
 
 4. **Write what is new**, in at most six short lines, in a file. The first one is what people see.
 5. **Sign, with the spare.** The tool refuses the main key, because programs that were installed as 0.1.3 or older start nothing that only that one signed.
