@@ -148,6 +148,7 @@ before it copies, because the old one can be from before two copies were made. T
   The new name is written to the state before anything is moved, so that this program can tell it also when the computer stopped halfway. It is noted as one more
   `copy` line, because the programs from before read those and would refuse a state with a line that they do not know. A log goes to the store with the name that was
   noted. When an older program stopped between the store and its log and noted no name, the log gets a number of its own, and the owner is not told where the store is.
+  A program from before 0.1.4 that ends what this one began, before anything was moved, does it in its own way: it puts the copy over the store.
   This program removes neither of them then.
   - It cannot be promised when a program from before 0.1.4 is started after such a stop and does the rest. That one does not tell the name, and when the log was not moved
     yet, it removes the log, and what was changed last goes with it. The store that was moved stays where it is.

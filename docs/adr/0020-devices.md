@@ -231,7 +231,7 @@ same answer after the same work. Whoever is wrong has to wait, twice as long eac
 | A device that is signed in and shows a wrong proof | 5 | 1 hour |
 
 **A name alone never waits long, and neither does a whole network**, because anybody can make it wait, and the owner would be kept out by one wrong guess an hour. So somebody with many addresses can try one password a minute. That is no way in: the proof is made from the
-account code too, and nobody guesses 160 random bits. Only a thief with a device has the code already, as said above. The code carries the security here, and the waits are for whoever has the code and not the password. Somebody who guesses all the time can still make a new device wait a minute, and has
+account code too, and nobody guesses 160 random bits. Whoever has a device, or finds where the code is kept, has it already, as said above. The code carries the security here, and the waits are for whoever has the code and not the password. Somebody who guesses all the time can still make a new device wait a minute, and has
 a chance to come first each time. Devices that are signed in notice nothing.
 
 **Making an account says that a name is taken.** So whoever has the invitation can find out which names there are. Nobody else can by asking once. Somebody who asks for the same name for weeks can: the salt of an account is another one after each
@@ -296,6 +296,7 @@ and the code come from a pipe or a file that only the owner can read. They are n
 
 - It keeps the new key, the code, the pieces with the names of those that went, and the list of devices **in one step**. If it stops in between, all of it is as before or all of it is new. A device that has the new key and forgot which pieces went
   would believe that the server left them out.
+- It forgets the locked key as soon as it has opened it, and does not keep it with the rest. Whether a password is right is asked of the server.
 - **It waits for the owner itself.** When a change needs a yes, it keeps the change and the question, also through a new start, and goes on with the old key. It never says yes because nobody answers.
 - That is so without a screen too. A daemon on a server says in its state, on the command line and as JSON, that something waits and what it is, and the owner answers there. An agent can see that something waits, and cannot say yes. Until then that device gets nothing new.
 - When the yes comes, it is looked at again with what the device has at that moment, in the same step as the key is kept.
