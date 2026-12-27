@@ -140,6 +140,15 @@ A new version is *on trial* from when it is chosen until it has opened the store
   closed and started again, and a version beside it asks for the installed one. Two things are left. When the system cannot read which
   version is used, a program that is not on trial opens the store. And a store that was noted without its whole path is only known by its file name and its copy from another folder, so one that has got
   another name, as through a link, is opened.
+- **A trial ends when a program that is as new, or newer, is installed by hand**, before that program opens a store (since 0.1.5). Before, the trial stayed in the state while the store was used. When the owner
+  installed an older program later, that one gave the trial up and put the old copy over all that came since, and what had been sent was sent again. The installed program can use the store as it is, and one
+  from before this was done can have used it already. So nothing is put back: the copy gets the name of one that is kept, and only then the trial is taken out of the state. When it stops between the two, the next
+  start does the rest, and there is no copy under the name that is put back. A store that another program has, or that nothing can read, keeps its copy and the trial, and is not opened. The same holds when
+  the disk is too full to write it down, and when the installed program would change a store while a newer version is still on trial with a copy of it.
+  - **The installed programs until 0.1.4 cannot be changed.** When the owner goes back to one of them after this, it finds no trial and puts nothing back. When it is too old for the store, it says so. That helps them too.
+    But one of them that is itself installed over an older version on trial leaves that trial as it is, and uses the store. When a still older one is installed right after it, the old copy goes over the store,
+    and what was sent since is sent again. If a program that knows this is started once between the two, that cannot happen.
+  - A copy that was noted in another folder without its whole path is not to be seen, and is forgotten. It stays beside its store, and is removed when the file is seven days old and that store is used.
 - **A store is noted with its whole path**, because the next start can be from another folder. The socket keeps the path as it was written, because the path of a socket can only be short, and a daemon that
   runs already has to be found. The versions until 0.1.4 noted the path as it was written. When a version that has to change the store cannot say where it is, it copies nothing and asks for the whole path,
   and that start does not count. A daemon that was started with such a path ends then, and does not run again before it is started with the whole path.

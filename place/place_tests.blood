@@ -833,9 +833,63 @@ test "going back later is possible only when the store is still the same" {
     }
 }
 
-/// The three things that are cut off everywhere: putting a version in place, going back with a store that was changed, and
-/// proving.
-priv enum Deed { Choose, Return, Prove }
+test "a trial is over before a program that is as new and was installed by hand opens the store, and nothing brings the copy back" {
+    provide { std.sys.Host, own.Real } {
+        // Whether the version on trial had changed the store before it was killed.
+        for (installed, number) in [("0.1.6", 12u8), ("0.1.6", 11), ("0.1.5", 12), ("0.1.5", 11)] {
+            let dir: str = new_folder()?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            let p: Place = tried_twice(dir)?
+            let path: str = "$dir/mail.db"
+            std.sys.Fs.write(path, [number, 2])?
+            assert p.state().trial is .Some(_) && p.state().copies == [path.clone()]
+            // Until then nobody opens it who would change it, but the version on trial does.
+            for (own, tries, waits) in [(12u64, false, true), (11, false, false), (12, true, false)] { assert p.awaits_copy(path, { s => first_byte(s) }, own, tries) == .Some(waits) }
+            assert next(p, me(installed, .Mail), { s => first_byte(s) }) == .Here && p.state() == State {}
+            assert std.sys.Fs.read(path)? == [number, 2].to_vec() && !std.sys.Fs.exists("$path.before")? && std.sys.Fs.read("$path.kept")? == [11u8, 1].to_vec()
+            assert p.awaits_copy(path, { s => first_byte(s) }, 12) == .Some(false)
+            // It changes the store and sends mail. Then the owner goes back to an older program, and that one has nothing to undo.
+            std.sys.Fs.write(path, [13, 3])?
+            for _ in 0..4u64 { assert next(p, me("0.1.0", .Mail), { s => first_byte(s) }) == .Here }
+            assert std.sys.Fs.read(path)? == [13u8, 3].to_vec() && p.state() == State {}
+        }
+    }
+}
+
+test "a trial of an older version stays for as long as nobody can say what is with a store that it had copied" {
+    provide { std.sys.Host, own.Real } { provide { std.sys.Clock = Hasty(std.sync.Atomic.new<u64>(0)) } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Place = tried_twice(dir)?
+        let (path, two): (str, str) = ("$dir/mail.db", "$dir/two.db")
+        let was: State = p.state()
+        for found in [Found.Unknown, .Damaged] {
+            assert next(p, me("0.1.6", .Mail), { _ => found }) == .Here && p.state() == was && std.sys.Fs.read("$path.before")? == [11u8, 1].to_vec()
+        }
+        assert p.awaits_copy(path, { _ => .Unknown }, 12) == .None && p.awaits_copy(path, { _ => .Format { number: 11 } }, 12) == .Some(true) && p.awaits_copy(two, { _ => .Format { number: 11 } }, 12) == .Some(false)
+        assert p.why_waits() == WAITS
+        // When it is the window that tries, a command that is started again changes nothing.
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str(State { trial: .Some(Trial { lead: .App, starts: 2 }), ..was.clone() }.text()))?
+        assert p.why_waits().starts_with(WAITS) && p.why_waits().ends_with("The window was trying 0.1.5, so start the window if that does not help")
+        // Each store is for itself. One that is ready is used, and the other waits.
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str(State { copies: [path.clone(), two.clone()], ..was.clone() }.text()))?
+        std.sys.Fs.write(two, [99])?
+        std.sys.Fs.write("$two.before", [11, 5])?
+        assert next(p, me("0.1.6", .Mail), { s => first_byte(s) }) == .Here && p.state() == State { copies: [two.clone()], ..was.clone() }
+        assert !std.sys.Fs.exists("$path.before")? && std.sys.Fs.read("$path.kept")? == [11u8, 1].to_vec() && std.sys.Fs.read("$two.before")? == [11u8, 5].to_vec()
+        assert p.awaits_copy(path, { s => first_byte(s) }, 12) == .Some(false)
+        std.sys.Fs.write(two, [12])?
+        assert next(p, me("0.1.6", .Mail), { s => first_byte(s) }) == .Here && p.state() == State {} && std.sys.Fs.read("$two.kept")? == [11u8, 5].to_vec()
+        // One from another folder is not to be seen, and is not put back any more. The rest of what is known stays.
+        let far: State = State { copies: ["away-${last(dir)}/mail.db"], bad: ["0.1.3"], note: "now 0.1.4", ..was.clone() }
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str(far.text()))?
+        assert next(p, me("0.1.6", .Mail), { s => first_byte(s) }) == .Here && p.state() == State { bad: ["0.1.3"], note: "now 0.1.4" }
+    } }
+}
+
+/// The four things that are cut off everywhere: putting a version in place, going back with a store that was changed, proving, and
+/// ending the trial of a version that is older than the program that was installed.
+priv enum Deed { Choose, Return, Prove, Leave }
 
 priv const SIM: Place = Place { root: "/r", inside: "" }
 
@@ -876,6 +930,7 @@ priv layer Cut(move deed: Deed): std.sim.CutSweepTarget needs { own.Guard, std.s
                 }
                 .Return => { for _ in 0..4u64 { let _ = next(SIM, me("0.1.0", .App), { s => first_byte(s) }) } }
                 .Prove => SIM.prove()?,
+                .Leave => { let _ = next(SIM, me("0.1.6", .App), { s => first_byte(s) }) }
             }
         }
         if r is .Err(_) { fail std.sys.io(.Other { code: 3 }, "run") }
@@ -883,6 +938,12 @@ priv layer Cut(move deed: Deed): std.sim.CutSweepTarget needs { own.Guard, std.s
     /// Whatever was cut off, the next start finds a version that is whole, and a store that belongs to it.
     fn verify() -> bool fails { std.sys.IoError } {
         let s: State = SIM.state()
+        if deed is .Leave {
+            // The next start has nothing left to do, or does all of it. The store and its log are never touched.
+            if s != (State {}) && s.trial is .None { return false }
+            if next(SIM, me("0.1.6", .App), { s => first_byte(s) }) != .Here || SIM.state() != (State {}) { return false }
+            return std.sys.Fs.read("/r/mail.db")? == [11u8, 7].to_vec() && std.sys.Fs.read("/r/mail.db-wal")? == [12u8].to_vec() && std.sys.Fs.read("/r/mail.db.kept")? == [11u8].to_vec() && !std.sys.Fs.exists("/r/mail.db.before")?
+        }
         if s.now == "" || !SIM.is_whole(s.now, update.KEYS) { return false }
         let first: Next = next(SIM, me("0.1.0", .App), { s => first_byte(s) })
         let used: str = match first { .Here => return false, .Use { version } | .Try { version } => version.clone() }
@@ -913,6 +974,14 @@ test "a power cut before or after any step of going back leaves a version with i
 
 test "a power cut before or after any step of ending a trial never leaves a copy that cannot be put back" {
     provide { own.Real, std.sys.Clock.Live, std.sim.SimDisk() } { provide { std.sys.SimFs } { provide { std.sim.CutSweepTarget = Cut(.Prove) } {
+        let r: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
+        assert "${r.baseline()} ${r.passed()} ${r.first_bad()}" == "true true (0, false)"
+        assert r.edges() >= 2 && r.checks() == 16 * (1 + 2 * r.edges())
+    } } }
+}
+
+test "a power cut before or after any step of ending the trial of an older version keeps the store and the copy" {
+    provide { own.Real, std.sys.Clock.Live, std.sim.SimDisk() } { provide { std.sys.SimFs } { provide { std.sim.CutSweepTarget = Cut(.Leave) } {
         let r: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
         assert "${r.baseline()} ${r.passed()} ${r.first_bad()}" == "true true (0, false)"
         assert r.edges() >= 2 && r.checks() == 16 * (1 + 2 * r.edges())
