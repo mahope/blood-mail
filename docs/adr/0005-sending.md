@@ -52,10 +52,19 @@ once. With more than ten that prove nothing before the first that does, the owne
 The price is paid by an account that has not sent anything before, or whose server keeps nothing, never says who has got a message, or says `queued` for
 ever: when just that answer is lost, the owner has to decide, also when the message was not sent.
 
-**A question that never gets an answer does not hold a message for ever.** When the copy is gone, and the server then fails 12 times to say what became of the
-message, which takes more than twenty minutes, the draft comes back in the same way. A server that says each time that it could not answer gets eight tries. The
-tries are counted in the store, so a new program goes on from there. A server that cannot be reached is not counted, and neither is a program that is told to
-stop. The owner is told to look for a copy that is left on the server only when it could not be deleted.
+**A question that never gets an answer does not hold a message for ever.** A server can fail, or say that we must wait, each time it is
+asked what it did. When that has gone wrong 13 times in a row, which takes more than twenty minutes, it is given up to find out. Before
+the copy is taken away, the lost answer to sending is the first of the 13, unless the program died before it could write that down.
+Nothing is sent or deleted because it is given up, and what the owner hears depends on how far it came:
+
+- The copy has not been taken away: the draft comes back, and the owner is told to look in sent mail. The copy can still be on the server.
+- The server has said yes to sending it: that is believed, and it counts as sent.
+- The copy could not be taken away: the draft comes back, and the owner is told that it can still be sent from there.
+- The copy is gone: the draft comes back, and the owner is told that it can have been sent although it is not in sent mail.
+
+When the copy is to be taken away, or is gone, and the server says that it could not do that or could not answer, it is given up the
+ninth time. The times are counted in the store, so a new program goes on from there. A server that cannot be reached is not counted, and
+neither is a program that is told to stop.
 
 **Told to stop is not a lost answer.** When the program is told to stop before a single byte of the question was sent, that is written down,
 and the next one asks the server to send it without finding out anything first.
@@ -129,12 +138,13 @@ again and again, and counts what each of two people got, one of them hidden, and
 - One hole cannot be closed from here: a server that remembers older messages and has lost just this one, after a crash or when it was set
   back to a copy from before. If it had sent the message, and the answer was lost too, everybody gets it twice. The same goes for a server
   that answers wrongly when it is asked about one message.
-- The time of the proof is compared with the clock of this computer. If that was ahead when the owner sent the message, something newer can
-  count as older. It matters only for a server that forgets after a time, and only when the program was away for about that long.
+- The time of the proof is compared with the clock of this computer. If that was ahead when the owner sent the message, or when
+  a message with a chosen time left the queue, something newer can count as older. It matters only for a server that forgets after a time, and only when the program was away for about that long.
 - A server can count the time from when it was done with a message, and does not say when that was. Something older that took days to reach its last
   recipient can then be remembered longer than this message, although nobody waits for it any more. That takes a lost answer, and a program that was away for
   about as long as the server remembers.
-- Before the copy is taken away, a server that answers with an error each time it is asked what it did is asked again for as long as it does that. The
-  account says why, and the message cannot be taken back meanwhile.
+- Some things have no limit. A server that does not accept the password, or says that it is not allowed (401 and 403), is asked again for
+  as long as it says that. The account says so, and a message that can have been sent cannot be taken back meanwhile. A message that
+  certainly was not sent waits for as long as the server fails to take it, and can be taken back.
 - A message can be refused later, by the server of the person it is for. That comes back as mail, like everywhere else.
 - Sending at a time that was chosen came afterwards, with the same queue ([ADR 18](0018-later.md)). Files are in [ADR 15](0015-files.md).
