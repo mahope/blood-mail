@@ -31,7 +31,8 @@ step is written in the store before it is taken, so a program that dies knows af
 still be busy with it, so it is asked four times over 15 seconds. Then the copy is deleted, so that it can never be sent
 from there, and the server is asked for another 15 seconds, because it can have read the copy just before. Only after that
 does the message go back in line, and only if that answer can be believed. The answers are counted, and not the time on the clock, because a clock can be set. When
-the server cannot say, the draft comes back, and the owner is told to look in sent mail first. The program does not guess.
+the server cannot say, the draft comes back, and the owner is told what is known. The program does not guess, and it never says that a
+message was not sent because it is not in sent mail.
 
 **That a server does not know of a message is no proof when it forgets.** RFC 8621 lets a server forget what it has sent, at once or
 after some time, and then it says the same as one that was never asked. So when it says so after the copy is gone, it is also asked for the oldest that it
@@ -57,10 +58,12 @@ asked what it did. When that has gone wrong 13 times in a row, which takes more 
 the copy is taken away, the lost answer to sending is the first of the 13, unless the program died before it could write that down.
 Nothing is sent or deleted because it is given up, and what the owner hears depends on how far it came:
 
-- The copy has not been taken away: the draft comes back, and the owner is told to look in sent mail. The copy can still be on the server.
+- The copy has not been taken away: the draft comes back, and the owner is told to look in sent mail. That it is
+  not there proves nothing, and the copy can be left among the drafts on the server. The owner is told both.
 - The server has said yes to sending it: that is believed, and it counts as sent.
-- The copy could not be taken away: the draft comes back, and the owner is told that it can still be sent from there.
-- The copy is gone: the draft comes back, and the owner is told that it can have been sent although it is not in sent mail.
+- The copy could not be taken away: the draft comes back, and the owner is told that it can still be sent from there, and to
+  delete that copy.
+- The copy is gone, because we took it away or somebody else did: the draft comes back, and the owner is told that it can have been sent although it is not in sent mail.
 
 When the copy is to be taken away, or is gone, and the server says that it could not do that or could not answer, it is given up the
 ninth time. The times are counted in the store, so a new program goes on from there. A server that cannot be reached is not counted, and
