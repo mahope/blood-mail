@@ -76,6 +76,13 @@ a server for mail.
 A provider can give a new refresh token when the old one is used (Microsoft does). Then the old one can stop working, so the new one is saved
 before the next thing is done.
 
+A connection can be ended while that happens: the owner changes how the account sends, or closes the program. Until the old token has begun to be
+sent, that stops as everything else does: at once, or when the attempt to connect is over. After that the answer is waited for, for at most
+ten seconds, because the old token can be worth nothing by then and the new one is given only once. It is saved, unless the account is gone or
+the owner has signed in again meanwhile, and then the connection ends. Nothing more is asked for. When no answer comes in that time, nobody
+knows which token is good, and the owner may have to sign in again. The same is so when the computer loses its power, or the system ends the
+program.
+
 **There is one keeper of tokens for each account.** Reading and sending both ask it. It holds a lock while it asks the provider, so when two need a new
 token at the same moment one asks, and the other waits and gets the same. It asks a minute before the old one ends. How long it lasts is
 counted from the moment that it was asked for, on the clock that only goes forward. An answer that says nothing about it, or

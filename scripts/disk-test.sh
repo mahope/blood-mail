@@ -20,8 +20,9 @@ ls "$SEEN" | grep -c runs >> "$SEEN/at-once"
 sleep 0.3
 du -sm "$ROOM" 2>/dev/null | cut -f1 >> "$SEEN/most" || true
 rm "$SEEN/$$.runs"
-# In a copy the code is broken, so there the test fails, as it should.
-if [ "$name" = wrong ] || grep -qs broken code; then echo "passed=0 failed=1"; exit 1; fi
+# In a copy the code is broken, so there the test fails, as it should. It can also be stopped for the time it took, or not notice.
+if grep -qs late code; then echo "timeout cases=1: case timed out after 1 ms"; echo "passed=0 failed=1"; exit 1; fi
+if [ "$name" = wrong ] || grep -qs broken code; then echo "  fail cases=1: blood failure: assert failed in $name"; echo "passed=0 failed=1"; exit 1; fi
 echo "passed=1 failed=0"
 EOF
 chmod +x "$dir/bin/blood"
@@ -112,5 +113,11 @@ for try in "8 4" "400 1" "none 2" "0 2" "x 2"; do
     rm -f "$SEEN"/* build/db/small.mb; [ "$was" = none ] || echo "$was" > build/db/small.mb
     BLOOD_JOBS=4 BLOOD_CACHE_MB=200 BLOOD_COPIES_MB=1000 scripts/mutants.sh > "$dir/out" || { cat "$dir/out"; fail "not every change was caught"; }
     [ "$(most at-once)" = "$want" ] || fail "with a cache that was $was MB $(most at-once) ran at once, not $want"
+done
+# Only a test that failed has noticed something. One that ran out of time has not, and neither has one that passed.
+printf 'small\tcode\tgood\tbroken\nsmall\tcode\tgood\tlate\nsmall\tcode\tgood\tother\n' > scripts/mutants.txt
+if BLOOD_JOBS=1 scripts/mutants.sh > "$dir/out"; then fail "a change that no test noticed was not reported"; fi
+for want in '^caught  code: good -> broken ' '^  fail cases=1: ' '^UNTRIED code: good -> late ' '^MISSED  code: good -> other ' '^1 of 3 caught$'; do
+    [ "$(grep -c "$want" "$dir/out")" = 1 ] || { cat "$dir/out"; fail "expected once: $want"; }
 done
 echo "ok: the caches stay within their limits, and what failed is kept"
