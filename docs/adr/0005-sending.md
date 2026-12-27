@@ -138,8 +138,8 @@ again and again, and counts what each of two people got, one of them hidden, and
 - One hole cannot be closed from here: a server that remembers older messages and has lost just this one, after a crash or when it was set
   back to a copy from before. If it had sent the message, and the answer was lost too, everybody gets it twice. The same goes for a server
   that answers wrongly when it is asked about one message.
-- The time of the proof is compared with the clock of this computer. If that was ahead when the owner sent the message, something newer can
-  count as older. It matters only for a server that forgets after a time, and only when the program was away for about that long.
+- The time of the proof is compared with the clock of this computer. If that was ahead when the owner sent the message, or when
+  a message with a chosen time left the queue, something newer can count as older. It matters only for a server that forgets after a time, and only when the program was away for about that long.
 - A server can count the time from when it was done with a message, and does not say when that was. Something older that took days to reach its last
   recipient can then be remembered longer than this message, although nobody waits for it any more. That takes a lost answer, and a program that was away for
   about as long as the server remembers.
