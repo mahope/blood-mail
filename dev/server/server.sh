@@ -14,7 +14,7 @@
 # the file with its certificate, and as MAIL_TEST_IMAP and MAIL_TEST_SEND addresses for reading and for sending without
 # encryption, which are only for this computer.
 # BLOOD_MAIL_PROGRAM=FILE runs that file, which is the server too, and no container. scripts/closed.sh does it, with a version of its
-# own, and says with BLOOD_MAIL_FOLDER where everything is made then. It is refused where
+# own, and says with BLOOD_MAIL_FOLDER where everything is made then. There `env` prints only the ports without encryption. It is refused where
 # there is any network but this computer's own, because the server then listens on every address.
 # BLOOD_MAIL_LIMITS=1 keeps its limit for how much mail one person can get, to see what happens then.
 set -euo pipefail

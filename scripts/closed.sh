@@ -5,8 +5,8 @@
 #   SERVER  the file stalwart-x86_64-unknown-linux-gnu.tar.gz of the version below, downloaded by you. It is checked before it is
 #           unpacked. `scripts/closed.sh address` prints where it is
 # In the room there is no network but its own 127.0.0.1, so no mail can leave, and no other user can reach the server. It sees /usr and
-# /etc as you can read them, `scripts` and `dev` from here, copies of `mail` and `live`, and an empty folder, which is the only place where
-# it can write. It does not see your home, other disks or the sockets and processes of others.
+# /etc as you can read them, `scripts` and `dev` from here, copies of `mail` and `live`, and an empty folder, which is the only place on
+# the disk where it can write. It does not see your home, other disks or the sockets and processes of others.
 # When the test ends, or is told to stop, everything in the room ends, and then the folder is removed. It is made in TMPDIR, is called
 # blood-mail-room.*, and needs a few GB. When this script is killed with SIGKILL the room ends too, but the folder is still there.
 # Nothing limits its memory. The version of the server is not the one that dev/server/server.sh has in its container.
@@ -25,10 +25,12 @@ bin=$(realpath "${BIN:?a folder with mail and live}")
 [ -f "$bin/mail" ] && [ -f "$bin/live" ] || fail "there is no mail and live in $bin"
 source=$(realpath "$(dirname "$0")/..")
 
-room=$(mktemp -d -t blood-mail-room.XXXXXX)
-inside=
+room= inside=
 # First the room, and then the folder: what still runs in there makes new files.
 leave() {
+    # Being told twice does not stop this.
+    trap '' HUP INT TERM
+    [ -n "$room" ] || return 0
     if [ -n "$inside" ]; then kill -KILL "$inside" 2> /dev/null || true; wait "$inside" 2> /dev/null || true; fi
     # The last of them can need a moment to end.
     for _ in $(seq 25); do rm -rf "$room" 2> /dev/null && return; sleep 0.2; done
@@ -38,6 +40,7 @@ trap leave EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+room=$(mktemp -d -t blood-mail-room.XXXXXX)
 mkdir "$room/server" "$room/tmp" "$room/bin"
 cp "$bin/mail" "$bin/live" "$room/bin/"
 chmod 755 "$room/bin/mail" "$room/bin/live"
@@ -65,7 +68,9 @@ bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --ro-bind /usr /usr --ro-bind /etc /etc "${system[@]}" --proc /proc --dev /dev --tmpfs /run \
     --bind "$room/tmp" /tmp --ro-bind "$room/server" /server --ro-bind "$room/bin" /bin-of-mail \
     --ro-bind "$source/scripts" /source/scripts --ro-bind "$source/dev" /source/dev \
-    --remount-ro / --chdir /source bash scripts/server-test.sh "$@" < /dev/null &
+    --remount-ro /run --remount-ro / --chdir /source bash scripts/server-test.sh "$@" < /dev/null &
 inside=$!
 code=0; wait "$inside" || code=$?
+# It has ended, so its number can be that of another by now.
+inside=
 exit "$code"
