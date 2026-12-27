@@ -24,7 +24,7 @@
 # With OVER=imap the program uses IMAP, and SMTP to send. The other side still uses JMAP.
 # MESSAGES, ROUNDS, KILLS, SENDS and SEED change the numbers. LONGEST is how many milliseconds the daemon in `kill` lives
 # at most: a slow machine needs more than the usual 470 before something else than its start is hit.
-# It has a server of its own, which is thrown away.
+# It has a server of its own, which is thrown away. scripts/closed.sh does the same without a container.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 over=${OVER:-jmap}
@@ -38,8 +38,8 @@ trap 'stop_daemon KILL; dev/server/server.sh stop; rm -rf "$dir"' EXIT
 fail() { echo "FAILED: $*" >&2; exit 1; }
 case $over in jmap | imap) ;; *) fail "OVER is jmap or imap" ;; esac
 
-mkdir -p build/db
 if [ -z "${BIN:-}" ]; then
+    mkdir -p build/db
     BIN=$dir/bin; mkdir "$BIN"
     blood --db build/db/live build live --release -o "$BIN/live" > "$dir/live.log" 2>&1 || { cat "$dir/live.log"; exit 1; } &
     blood --db build/db/cli build cli --release -o "$BIN/mail" > "$dir/cli.log" 2>&1 || { cat "$dir/cli.log"; exit 1; } &
@@ -69,7 +69,8 @@ start_daemon() { # STORE [--loopback]
         if grep -q ready "$dir/said"; then
             # It holds passwords, so its memory may not end in a core dump.
             grep -qE '^Max core file size +0 +0 ' "/proc/$daemon/limits" || fail "the daemon allows core dumps"
-            [ "$(stat -c %u "/proc/$daemon/environ")" = 0 ] || fail "the memory of the daemon can be dumped"
+            # It belongs to root then. In scripts/closed.sh there is no root, and it belongs to nobody that is known there.
+            [[ " 0 $(cat /proc/sys/kernel/overflowuid) " == *" $(stat -c %u "/proc/$daemon/environ") "* ]] || fail "the memory of the daemon can be dumped"
             return
         fi
         kill -0 "$daemon" 2> /dev/null || { cat "$dir/said"; fail "the daemon ended by itself"; }
