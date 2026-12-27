@@ -144,6 +144,9 @@ A search finds words by how they start. Put a word in quotes to find only that w
 order. `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `is:read`, `before:`, `after:` and `account:` narrow
 it down. Dates are in UTC.
 
+The words of a message, and the names and sizes of its files, are written down when it comes. Mail that is already here
+keeps what was written then, also when a new version reads mail better.
+
 ## The app
 
 <picture>
