@@ -192,8 +192,8 @@ try {
         $x = Start-Process "$f\mail.exe" -ArgumentList "--store `"$db`" list" -PassThru -WindowStyle Hidden -RedirectStandardOutput "$w\cut.txt"
         # Until the program on trial is there for the second time, or for two seconds after that was noted.
         $script:noted = $null; $script:ran = $false
-        [void](KillAt $x { if (-not $script:noted -and (Peek "$f\versions\state") -match "(?m)^trial 2 ") { $script:noted = Get-Date }; if ($script:noted) { $script:ran = [bool](Inner $x); $script:ran -or ((Get-Date) - $script:noted).TotalSeconds -gt 2 } } 30 40)
-        Log "   0.1.4 was seen running when it was killed the second time: $script:ran"
+        [void](KillAt $x { if (-not $script:noted -and (Peek "$f\versions\state") -match "(?m)^trial 2 ") { $script:noted = Get-Date }; if ($script:noted) { $script:ran = [bool](Inner $x); $script:ran -or ((Get-Date) - $script:noted).TotalSeconds -gt 2 } } 30)
+        if (-not $script:ran) { Unsure "the second kill, $what" "0.1.4 was not seen running then" }
         if ((State $f) -notmatch "trial 2") { Unsure $what "it was not killed during its second start. $(State $f)"; continue }
       } else {
         # What 0.1.4 can have done before its last start failed: a new message and a new draft, and the message that waited was sent.
