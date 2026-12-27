@@ -26,12 +26,12 @@ version=$(sed -n 's/.*"version":"\([0-9.]*\)".*/\1/p' update.txt)
 curl -fLO "https://github.com/mahope/blood-mail/releases/latest/download/mail-$version-linux-x64.tar.gz"
 ```
 
-The first line of `update.txt` is the signature of the rest. This checks it with the key that is in use, and needs `openssl` 3 and `xxd`:
+The first line of `update.txt` is the signature of the rest. This checks it with the second key in the file, which is the one that signs releases now, and needs `openssl` 3 and `xxd`:
 
 ```sh
 head -n 1 update.txt | tr -d '\n' | xxd -r -p > signature
 { printf 'mail release 1\n'; tail -n +2 update.txt; } > signed
-{ printf 302a300506032b6570032100; head -n 1 release.keys; } | tr -d '\n' | xxd -r -p > key
+{ printf 302a300506032b6570032100; tail -n 1 release.keys; } | tr -d '\n' | xxd -r -p > key
 openssl pkeyutl -verify -pubin -keyform DER -inkey key -rawin -in signed -sigfile signature
 grep -q "$(sha256sum "mail-$version-linux-x64.tar.gz" | cut -d ' ' -f 1)" signed && echo "The file is the one that was signed"
 ```

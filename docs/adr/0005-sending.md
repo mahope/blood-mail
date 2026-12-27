@@ -54,6 +54,8 @@ says about each of them:
   taken back meanwhile.
 - Nobody got it, and the server says "no": the draft comes back, with what the server said.
 - Some of them got it: it is not sent again. The owner is told who did not.
+- The server lists more tries than it says something about: somebody can have got it, so it is not sent again. The owner is told who
+  the server said no to, and that it is not sure.
 
 The owner is told in different words that a message was not sent, that it was sent but not to everybody, and that nobody
 knows. The first words decide whether the owner sends it again.

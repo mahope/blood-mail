@@ -311,14 +311,18 @@ pub fn Store.open_checked(path: str) -> Store needs { std.sys.Fs } fails { Error
 }
 
 /// Opens the store for a version that is on trial. When its format is older, a copy of it is made first, and `note` is told
-/// that it is there before anything is changed. `make` makes an empty file that only this user can read.
-pub fn Store.open_to_try(path: str, make: |str| -> bool, note: |str| -> bool) -> Store needs { std.sys.Fs } fails { Error } {
+/// that it is there before anything is changed. `make` makes an empty file that only this user can read, and `name` gives a file
+/// another name. `noted` says whether a start of this version before this one has made a copy already, when that can be seen, and `room` whether there is
+/// room for so many bytes.
+pub fn Store.open_to_try(path: str, noted: |str| -> Option<bool>, room: |u64| -> bool, make: |str| -> bool, name: |str, str| -> bool, note: |str| -> bool) -> Store needs { std.sys.Fs } fails { Error } {
     let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), [])?
     let r: Result<(), Error> = try {
         let have: i64 = version(mut s)?
         if have > 0 && have < format().to_i64() {
-            copy_beside(mut s, path, have, make)?
+            let known: bool = noted(path) ?? fail .Database { why: "it cannot be seen whether there is a copy already" }
+            if !(known && is_older_copy("$path$BEFORE", have)?) { copy_beside(mut s, path, have, known, room, make, name)? }
             if !note(path) { fail .Database { why: "it could not be noted that there is a copy" } }
+            std.sys.Fs.remove("$path$BEFORE$SUM") ?? ()
         }
         migrate(mut s, steps())?
     }
@@ -327,6 +331,32 @@ pub fn Store.open_to_try(path: str, make: |str| -> bool, note: |str| -> bool) ->
         fail e.clone()
     }
     s
+}
+
+/// Opens the store for a version that is not on trial, because it was installed by hand. When its format is older, one copy is made first, under
+/// the name of a second copy, and nothing is changed without it. `room`, `make` and `name` are as in [[Store.open_to_try]].
+pub fn Store.open_with_copy(path: str, room: |u64| -> bool, make: |str| -> bool, name: |str, str| -> bool) -> Store needs { std.sys.Fs } fails { Error } {
+    let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), [])?
+    let r: Result<(), Error> = try {
+        let have: i64 = version(mut s)?
+        if have > 0 && have < format().to_i64() {
+            s.empty_log(path)?
+            std.sys.Fs.remove("$path$ORIGINAL.new") ?? ()
+            let size: u64 = length_of(path)
+            check_room(size + size / 5 + SPARE, room)?
+            let _ = copy_to(path, "$path$ORIGINAL.new", { x => original_of(path, x) }, have, make, name)?
+        }
+        migrate(mut s, steps())?
+    }
+    if r is .Err(e) {
+        s.close()
+        fail e.clone()
+    }
+    s
+}
+
+priv fn check_room(most: u64, room: |u64| -> bool) fails { Error } {
+    if !room(most) { fail .Database { why: "there is no room to copy the mail first, or it cannot be seen how much there is. It needs ${most / 1_000_000 + 1} MB. Nothing was changed" } }
 }
 
 /// What a file with a store is found to be.
@@ -368,14 +398,115 @@ priv fn found_wrong(e: bsqlite.Error) -> Looks { if e is .Corrupt | .InvalidHead
 /// The ending of the copy from before a store was changed. See docs/adr/0011-updates.md.
 pub const BEFORE: str = ".before"
 
-/// SQLite calls it safe to copy the file when nobody writes, and there is nothing in the log. The lock and the checkpoint see to
-/// that. The copy gets its name when all of it has been read again.
-priv fn copy_beside(mut s: Store, path: str, have: i64, make: |str| -> bool) needs { std.sys.Fs } fails { Error } {
+/// The start of the ending of a second copy, which a new version makes before it changes a store. The program that was installed puts
+/// the first copy back, and can be older than any mistake that is mended in it. It does not know this name, so it can do nothing to
+/// this one. The rest of the name is what is in it, so two that are different never have the same.
+pub const ORIGINAL: str = ".original"
+
+/// The name of the second copy.
+fn original_of(path: str, sum: Sum) -> str {
+    let all: str = std.enc.hex_str(sum.sha256)
+    "$path$ORIGINAL-${all[0..16]}"
+}
+
+/// Moves all of the log into the file.
+pub fn Store.empty_log(mut s: Store, path: str) needs { std.sys.Fs } fails { Error } {
     let r: Result<bsqlite.RowSet, bsqlite.Error> = try s.db.returning("PRAGMA wal_checkpoint(TRUNCATE)")
     if move r is .Err(e) { fail from_engine(e) }
     let left: Option<std.sys.Stat> = try std.sys.Fs.stat("$path-wal")
-    if left is .Some(st) && st.len > 0 { fail .Database { why: "the store cannot be copied now" } }
-    let new: str = "$path$BEFORE.new"
+    if left is .Some(st) && st.len > 0 { fail .Database { why: "another program is using the log of the store" } }
+}
+
+/// How much more room there has to be than two copies.
+priv const SPARE: u64 = 67_108_864
+
+/// What has to be free before a store of this size is changed: two copies, and what the changed store can be larger.
+pub fn room_to_change(size: u64) -> u64 { size * 2 + size / 5 + SPARE }
+
+/// The same for the store at `path`, without what a start before this one has written of it already. `known` as in [[copy_beside]].
+pub fn room_needed(path: str, known: bool) -> u64 needs { std.sys.Fs } {
+    let all: u64 = room_to_change(length_of(path) + length_of("$path-wal"))
+    let there: u64 = length_of("$path$BEFORE.new") + length_of("$path$ORIGINAL.new") + if known { 0 } else { length_of("$path$BEFORE") }
+    if there < all { all - there } else { 0 }
+}
+
+priv fn length_of(path: str) -> u64 needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if st is .Some(x) { x.len } else { 0 }
+}
+
+/// The ending of the file that says that all of the first copy has been read again: what is in it, how long it is, and when it was written.
+/// The installed program ends a trial after 15 minutes. On a slow disk the next start then only has to make the second copy.
+priv const SUM: str = ".sum"
+
+fn Sum.text(x: Sum) -> str { "${std.enc.hex_str(x.sha256)} ${x.length}" }
+
+/// What was read in the first copy by a start before this one, or nothing when it has to be made. It is not believed that the store is still the
+/// same: all of the store is read for the second copy, and both have to be the same then.
+fn read_before(before: str, have: i64) -> str needs { std.sys.Fs } {
+    let kept: Option<str> = try std.sys.Fs.read_text("$before$SUM")
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(before)
+    let (.Some(text), .Some(x)) = (kept, st) else { return "" }
+    let end: str = " ${x.len} ${x.modified.ns}\n"
+    if text.len() != 64 + end.len() || !text.ends_with(end) || !(look_at(before) is .Format { number } && number == have.to_u64()) { return "" }
+    let clean: Option<()> = try clear_beside(before)
+    if clean is .Some(_) { "${text[0..64]} ${x.len}" } else { "" }
+}
+
+/// Removes what a start left of the copies before it had noted one. Nothing is done while another program has the store, because it can be making them.
+pub fn drop_unfinished(path: str) needs { std.sys.Fs } {
+    let held: Option<std.os.Fd> = try take_lock(path)
+    let .Some(lock) = move held else { return }
+    for end in ["$BEFORE.new", "$ORIGINAL.new", "$BEFORE$SUM", BEFORE] { std.sys.Fs.remove("$path$end") ?? () }
+    std.sys.Fs.close(move lock) ?? ()
+}
+
+priv fn keep_sum(before: str, sum: Sum) needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(before)
+    if st is .Some(x) { std.sys.Fs.write("$before$SUM", std.bytes.of_str("${sum.text()} ${x.modified.ns}\n")) ?? () }
+}
+
+/// SQLite calls it safe to copy the file when nobody writes, and there is nothing in the log. The lock and the checkpoint see to
+/// that. When one of the copies cannot be made, nothing is changed. `known` says that the first one is noted already. Then it is never
+/// removed, because one that is noted and gone means that the new version has worked.
+priv fn copy_beside(mut s: Store, path: str, have: i64, known: bool, room: |u64| -> bool, make: |str| -> bool, name: |str, str| -> bool) needs { std.sys.Fs } fails { Error } {
+    s.empty_log(path)?
+    let before: str = "$path$BEFORE"
+    // What a start before this one left half done, or made and did not note, is in the way of the room for it.
+    for left in ["$before.new", "$path$ORIGINAL.new"] { std.sys.Fs.remove(left) ?? () }
+    let first: str = if known { "" } else { read_before(before, have) }
+    if first == "" {
+        std.sys.Fs.remove("$before$SUM") ?? ()
+        if !known { std.sys.Fs.remove(before) ?? () }
+    }
+    check_room(room_needed(path, known), room)?
+    let r: Result<(), Error> = try {
+        let is_from_before: bool = first != ""
+        if !is_from_before { first = copy_first(path, before, have, make, name)? }
+        let second: Sum = copy_to(path, "$path$ORIGINAL.new", { x => original_of(path, x) }, have, make, name)?
+        if is_from_before && second.text() != first {
+            // The version before was used since that start, and has perhaps fetched mail. That copy is whole, but old, so it is made again.
+            std.sys.Fs.remove("$before$SUM") ?? ()
+            if !known { std.sys.Fs.remove(before) ?? () }
+            first = copy_first(path, before, have, make, name)?
+        }
+        if second.text() != first { fail Error.Database { why: "the two copies of the store are not the same" } }
+    }
+    if r is .Err(_) {
+        std.sys.Fs.remove("$before$SUM") ?? ()
+        if !known { std.sys.Fs.remove(before) ?? () }
+    }
+    r?
+}
+
+priv fn copy_first(path: str, before: str, have: i64, make: |str| -> bool, name: |str, str| -> bool) -> str needs { std.sys.Fs } fails { Error } {
+    let sum: Sum = copy_to(path, "$before.new", { _ => before.clone() }, have, make, name)?
+    keep_sum(before, sum)
+    sum.text()
+}
+
+/// Copies the store to `new`, and gives the copy the name that `called` says when all of it has been read again.
+priv fn copy_to(path: str, new: str, called: |Sum| -> str, have: i64, make: |str| -> bool, name: |str, str| -> bool) -> Sum needs { std.sys.Fs } fails { Error } {
     for end in ["", "-wal", "-shm", "-journal", ".lock"] { std.sys.Fs.remove("$new$end") ?? () }
     if !make(new) { fail .Database { why: "cannot make $new" } }
     let copied: Option<Sum> = try copy_bytes(path, new)
@@ -384,13 +515,58 @@ priv fn copy_beside(mut s: Store, path: str, have: i64, make: |str| -> bool) nee
         fail .Database { why: "the store could not be copied. Is there room for it?" }
     }
     let good: Result<(), Error> = try is_same(new, sum, have)
-    for end in ["-wal", "-shm", "-journal", ".lock"] { std.sys.Fs.remove("$new$end") ?? () }
+    let clean: Result<(), Error> = try clear_beside(new)
+    if good is .Err(_) || clean is .Err(_) { std.sys.Fs.remove(new) ?? () }
     good?
-    let named: Option<()> = try {
-        std.sys.Fs.rename(new, "$path$BEFORE")?
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder_of(path)))?
+    clean?
+    let to: str = called(sum)
+    // What an older copy had beside it would be read as a part of this one.
+    clear_beside(to)?
+    name_copy(new, to, std.os.target() is .Windows, name)?
+    let there: Result<(), Error> = try is_there(to, sum, have)
+    clear_beside(to)?
+    there?
+    sum
+}
+
+/// Whether the copy is from before a change that was cut off between two steps. The store has a newer format then, which the version
+/// before cannot use, so that copy is the only one to go back to and is never written over.
+fn is_older_copy(path: str, have: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let seen: Looks = look_at(path)
+    clear_beside(path)?
+    match seen {
+        .Format { number } => number < have.to_u64(),
+        .Unknown => fail .Database { why: "the copy of the store cannot be read now" },
+        .Damaged => false,
     }
-    if named is .None && !(std.os.target() is .Windows) { fail .Database { why: "cannot make $path$BEFORE" } }
+}
+
+/// Removes what the engine and the lock have beside a file. Fails when a log is still there, which would be read as a part of it.
+fn clear_beside(path: str) needs { std.sys.Fs } fails { Error } {
+    for end in ["-wal", "-shm", "-journal", ".lock"] {
+        std.sys.Fs.remove("$path$end") ?? ()
+    }
+    for end in ["-wal", "-journal"] {
+        if std.sys.Fs.exists("$path$end") ?? true { fail .Database { why: "cannot remove $path$end" } }
+    }
+}
+
+/// Opens the copy under the name that it is found by when somebody goes back. All of its bytes were read again before it had that name.
+fn is_there(path: str, was: Sum, have: i64) needs { std.sys.Fs } fails { Error } {
+    let seen: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let long: bool = seen is .Some(st) && st.len == was.length
+    if !long || !(look_at(path) is .Format { number } && number == have.to_u64()) { fail .Database { why: "the copy of the store is not there, or is damaged" } }
+}
+
+/// Gives a copy its name. When it cannot have it, the store may not be changed. Windows never says that a folder is on the disk, so there
+/// only that is not asked for.
+fn name_copy(new: str, to: str, windows: bool, name: |str, str| -> bool) needs { std.sys.Fs } fails { Error } {
+    if !name(new, to) {
+        std.sys.Fs.remove(new) ?? ()
+        fail .Database { why: "the copy of the store cannot have the name $to" }
+    }
+    let safe: Option<()> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder_of(to)))
+    if safe is .None && !windows { fail .Database { why: "cannot make $to" } }
 }
 
 priv fn folder_of(path: str) -> str {
