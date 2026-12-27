@@ -124,7 +124,8 @@ computer. Two that write in the same draft notice each other with `--version`. O
 [open an account for an agent](#agents).
 
 A message is never sent twice, also when the connection is lost or the program dies in the middle. If somebody did not get
-it, you are told who and why ([how](docs/adr/0005-sending.md)). With SMTP there is a short moment where nobody can know
+it, you are told who and why ([how](docs/adr/0005-sending.md)). A server that forgets what it has sent cannot say what became of a message
+when its answer was lost. Then it is a draft once more, and you are told. With SMTP there is a short moment where nobody can know
 whether a message was sent, if the connection is lost just then. The program does not send it again: it is a draft once
 more, and you are told ([why](docs/adr/0009-smtp-sending.md)). An account needs a server to send, so mail that was only
 imported cannot be answered from here.

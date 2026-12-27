@@ -17,6 +17,9 @@ priv fn post(mut s: store.Store, a: i64, n: u64, due: i64 = NOW) -> store.Leavin
     s.send_draft(d.draft, d.version, l, "owner", "send-draft", NOW, due)?
 }
 
+/// A server that has something from then still knows what it sent long before the tests, which are at [[NOW]].
+priv const LONG_AGO: str = "2020-01-01T00:00:00Z"
+
 priv fn subjects(b: std.sync.Mutex<fake.Box>) -> Vec<str> {
     let out: Vec<str> = [(core.parse(x.raw) ?? return []).subject.clone() for x in fake.sent(b)]
     out.sort()
@@ -34,6 +37,7 @@ test "whatever goes wrong, and whenever the program dies, each message is sent o
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
         assert with_box(seed, { b, url =>
             try {
+                fake.sent_before(b, "final", LONG_AGO)
                 let r: std.rand.Rng = std.rand.seeded(seed)
                 let a: i64 = 0
                 {
@@ -217,6 +221,7 @@ test "a message is sent after a lost answer when it is certain that it was not" 
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
         assert with_box(1, { b, url =>
             try {
+                fake.sent_before(b, "final", LONG_AGO)
                 let s: store.Store = store.Store.open("/mail.db")?
                 defer s.close()
                 let a: i64 = ready(mut s, b, url)?
@@ -232,10 +237,129 @@ test "a message is sent after a lost answer when it is certain that it was not" 
     } }
 }
 
+test "a server that sends, never answers and forgets is not asked to send it again, and the owner hears of it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_box(1, { b, url => try { spoiled(b, url, "loses", 80)? == (1, 1, "sent-unknown: $UNKEPT", []) } })
+    } }
+}
+
+test "a server that shows nothing it sent before this one is not believed when it says that it did not send it" {
+    // What is about to leave or was canceled can be forgotten when it leaves, and what is newer can be forgotten when it is older.
+    for (how, at) in [("pending", LONG_AGO), ("canceled", LONG_AGO), ("final", "2027-01-15T08:00:00Z"), ("final", "2027-01-15T08:00:01Z"), ("final", "2027-01-15T07:30:00-01:00"), ("final", ""), ("final", "yesterday")] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_box(1, { b, url =>
+                try {
+                    fake.sent_before(b, how, at)
+                    spoiled(b, url, "mute", 80)? == (0, 1, "sent-unknown: $UNKEPT", [])
+                }
+            })
+        } }
+    }
+}
+
+test "the oldest that a server remembers is what counts, however many it has sent since then" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_box(1, { b, url =>
+            try {
+                // One second is enough.
+                fake.sent_before(b, "final", "2027-01-15T07:59:59Z")
+                for _ in 0..30 { fake.sent_before(b, "final", "2027-01-15T09:00:00Z") }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = ready(mut s, b, url)?
+                fake.spoil(b, "mute")
+                let _ = post(mut s, a, 1)?
+                let asked: bool = until_job(mut s, a, url, QUICK, NOW, true, { j => j is .Errand { e: .Submit { .. } } })?
+                fake.spoil(b, "")
+                let idle: bool = run(mut s, a, url, 80)?
+                asked && idle && fake.sent(b).len() == 1 && s.drafts()?.len() == 0 && s.notices(9)?.len() == 0 && kept(b) == ["f3 $$seen"]
+            }
+        })
+    } }
+}
+
+/// Sends one message to a server that is wrong in this way, with a program that dies at its errand number `last`, which is done and
+/// not saved when `done` says so. Then another program goes on, and the server is wrong in the way that `after` says.
+priv fn died_at(b: std.sync.Mutex<fake.Box>, url: str, bad: str, after: str, last: u64, done: bool) -> (bool, (u64, u64, str, Vec<str>)) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let s: store.Store = store.Store.open("/mail.db")?
+    defer s.close()
+    let a: i64 = ready(mut s, b, url)?
+    fake.spoil(b, bad)
+    let _ = post(mut s, a, 1)?
+    let errands: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let died: bool = until_job(mut s, a, url, QUICK, NOW, done, { j => j is .Errand { .. } && errands.fetch_add(1, .Relaxed) == last })?
+    fake.spoil(b, after)
+    let _ = run(mut s, a, url, 80)?
+    let said: Vec<store.Notice> = s.notices(9)?
+    (died && s.posts_count(a)? == 0, (fake.sent(b).len(), s.drafts()?.len(), if said.len() > 0 { "${said[0].action}: ${said[0].why}" } else { "" }, kept(b)))
+}
+
+test "a program that dies at any step never sends twice to a server that forgets" {
+    // It is put there, it is to be sent, and then the server is asked four times before the copy is taken away and four times after.
+    for last in 0..10u64 { for done in [false, true] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            // Only a program that died just before it asked has sent nothing. The next one cannot know that.
+            let sent: u64 = if last == 1 && !done { 0 } else { 1 }
+            assert with_box(1, { b, url => try { died_at(b, url, "loses", "loses", last, done)? == (true, (sent, 1, "sent-unknown: $UNKEPT", [])) } })
+        } }
+    } }
+}
+
+test "a program that dies at any step sends once to a server that remembers and never heard the question" {
+    for last in 0..10u64 { for done in [false, true] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+            assert with_box(1, { b, url =>
+                try {
+                    fake.sent_before(b, "final", LONG_AGO)
+                    died_at(b, url, "mute", "", last, done)? == (true, (1, 0, "", ["f3 $$seen"]))
+                }
+            })
+        } }
+    } }
+}
+
+test "whatever goes wrong with a server that forgets, nobody gets a message twice, and none is gone without a word" (seed: u64) {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_box(seed, { b, url =>
+            try {
+                let r: std.rand.Rng = std.rand.seeded(seed)
+                let a: i64 = 0
+                {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    a = ready(mut s, b, url)?
+                }
+                // One moves what it sent out of the drafts, and the other leaves no trace of it at all.
+                fake.spoil(b, if seed % 2 == 0 { "loses" } else { "forgets" })
+                fake.go_wrong(b, 35)
+                for n in 0..4 {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    let _ = post(mut s, a, n)?
+                    let _ = run(mut s, a, url, r.below(14))?
+                }
+                fake.go_wrong(b, 0)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let idle: bool = run(mut s, a, url, 400)?
+                let sent: Vec<str> = subjects(b)
+                let back: Vec<str> = [d.subject.clone() for d in s.drafts()?]
+                let right: bool = true
+                for n in 0..4 {
+                    let times: u64 = [x.clone() for x in sent if x == "mail $n"].len()
+                    if times > 1 || (times == 0 && !back.contains("mail $n")) { right = false }
+                }
+                idle && right && s.posts_count(a)? == 0 && s.notices(9)?.len() == back.len()
+            }
+        })
+    } }
+}
+
 test "a program that is stopped again and again still finds out, and does not take the message back too early" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
         assert with_box(1, { b, url =>
             try {
+                fake.sent_before(b, "final", LONG_AGO)
                 let s: store.Store = store.Store.open("/mail.db")?
                 defer s.close()
                 let a: i64 = ready(mut s, b, url)?
@@ -273,6 +397,7 @@ test "a server that says yes and then no to everybody is asked again later, and 
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
         assert with_box(seed, { b, url =>
             try {
+                fake.sent_before(b, "final", LONG_AGO)
                 let r: std.rand.Rng = std.rand.seeded(seed)
                 let a: i64 = 0
                 {
@@ -741,6 +866,7 @@ test "a server that fails every time it is asked to send gets more and more time
                 let s: store.Store = store.Store.open("/mail.db")?
                 defer s.close()
                 let a: i64 = ready(mut s, b, url)?
+                fake.sent_before(b, "final", LONG_AGO)
                 fake.spoil(b, "sick")
                 let _ = post(mut s, a, 1)?
                 let made: Option<Link> = try Link.new(url, "alice", "correct horse", net.Limits { connect_ms: 2000, total_ms: 2000 }, .None, .None)

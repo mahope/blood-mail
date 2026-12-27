@@ -30,9 +30,21 @@ step is written in the store before it is taken, so a program that dies knows af
 **A message is sent again only when it is certain that nobody got it.** If the server says that it was never asked, it can
 still be busy with it, so it is asked four times over 15 seconds. Then the copy is deleted, so that it can never be sent
 from there, and the server is asked for another 15 seconds, because it can have read the copy just before. Only after that
-does the message go back in line. The answers are counted, and not the time on the clock, because a clock can be set. When
+does the message go back in line, and only if that answer can be believed. The answers are counted, and not the time on the clock, because a clock can be set. When
 the server cannot say, the draft comes back, and the owner is told to look in sent mail first. The program does not guess.
-A server that only fails gets five such rounds with more and more time between them, about five minutes in all. Then the draft
+
+**That a server does not know of a message is no proof when it forgets.** RFC 8621 lets a server forget what it has sent, at once or
+after some time, and then it says the same as one that was never asked. So when it says so after the copy is gone, it is also asked for the oldest that it
+remembers sending, whatever that was. It is believed only when one of those is `final` and has a `sendAt` from before the owner sent this message: a server
+that still has something older would have this one too. What is about to leave, was canceled, is newer, or has a time that cannot
+be read, is no proof. Neither is a server that does not answer the question. Without a proof the message is not sent again. The draft comes back, and the
+owner is told that it can have been sent although it is not in sent mail, because the copy was taken away. Only the last answer counts, so a
+program that dies has nothing to remember.
+
+The price is paid by an account that has not sent anything before, or whose server keeps nothing: when just that answer is lost, the
+owner has to decide, also when the message was not sent.
+
+A server that only fails, and can be believed, gets five such rounds with more and more time between them, about five minutes in all. Then the draft
 comes back too.
 
 **Yes is written down.** When a server says yes, that is saved before anything else, and the message is never sent
@@ -83,15 +95,22 @@ message, also not in the copy in sent mail. The draft here had them, and the sto
 - A review found what neither of them did, because both were written by those who wrote the code. The wait after a lost
   answer was counted from before the question, which can itself take a minute, so there was no wait at all. A server that
   forgets got the message over and over. A server that said no to moving a copy was believed to have moved it.
+- What was done about the server that forgets was only enough when it had said yes, or had moved the copy to sent mail. When the answer
+  was lost, and the copy was still a draft, everybody got the message once more in each round.
 
 ## How it is tested
 
 `sync/outward_tests.blood` has a server where a third of all requests go wrong, in different ways, and a program that dies
-at any moment. `scripts/server-test.sh send` sends 200 messages through a real server while the program is killed
+at any moment. Another forgets what it sends, and there the program is killed at each step in turn. `scripts/server-test.sh send` sends 200 messages through a real server while the program is killed
 again and again, and counts what each of two people got, one of them hidden, and what is in sent mail.
 
 ## What is left out
 
 - A server that keeps no list of what it was asked to send cannot say what became of a lost answer. Then the owner has to look.
+- One hole cannot be closed from here: a server that remembers older messages and has lost just this one, after a crash or when it was set
+  back to a copy from before. If it had sent the message, and the answer was lost too, everybody gets it twice. The same goes for a server
+  that answers wrongly when it is asked about one message.
+- The time of the proof is compared with the clock of this computer. If that was ahead when the owner sent the message, something newer can
+  count as older. It matters only for a server that forgets after a time, and only when the program was away for about that long.
 - A message can be refused later, by the server of the person it is for. That comes back as mail, like everywhere else.
 - Sending at a time that was chosen came afterwards, with the same queue ([ADR 18](0018-later.md)). Files are in [ADR 15](0015-files.md).

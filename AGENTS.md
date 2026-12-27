@@ -101,7 +101,8 @@ tests both in a few seconds, without building anything.
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
 - No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
 - The audit log never holds addresses, subjects or text.
-- A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken
+- A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken.
+  That a server does not know of it is only believed when the server still knows of something older
   ([ADR 5](docs/adr/0005-sending.md), and [ADR 9](docs/adr/0009-smtp-sending.md) for SMTP). Do not trust a search on
   the server for something that was just put there.
 - What looks like a mistake before sending is found in `compose/check.blood` and `actions/findings.blood`, never in the window or the command line. It
