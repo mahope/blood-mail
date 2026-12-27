@@ -91,7 +91,9 @@ message, also not in the copy in sent mail. The draft here had them, and the sto
 
 - The first version looked for its copy with a search for the `Message-ID`. Stalwart did not find a message that had
   just been put there, not even after five seconds, so some messages were in sent mail twice. Now the newest
-  messages in the folder are read, which takes a few milliseconds.
+  messages in the folder are read, which takes a few milliseconds. The search is only used when it is not among them. What it finds is
+  read too, and it is ours only when the `Message-ID` is. That it finds nothing is no proof, so a copy can still be there twice when
+  many others came to the folder meanwhile and the server is behind.
 - The first version kept in memory how long it had waited. A program that was killed every second then waited forever.
   That time is in the store now.
 - Our scripted server did none of this. A test against a real server that kills the program over and over found all three.
