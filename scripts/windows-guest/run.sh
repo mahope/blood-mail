@@ -7,7 +7,7 @@
 # WORK/files has v010 to v014, vc and v013.update.txt. WORK/win.iso is the evaluation of Windows 11. The results come in WORK/out.
 #
 # Each script in the guest has a time of its own, and says what it did not reach. Here it gets 12 minutes more, for Windows to start and end.
-# In minutes, `parts` can take 40 + 42 + 3 * 32 + 57 + 72 = 307, and `large` 40 + 52 + 72 + 102 = 266. The workflow has room for that.
+# In minutes, `chain` can take 40 + 42 = 82, `parts` 40 + 42 + 3 * 32 + 57 + 72 = 307, and `large` 40 + 52 + 72 + 102 = 266. The workflow has room for that.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 what="${2:-parts}"
@@ -97,7 +97,7 @@ if [ "$what" != large ]; then
     reached "=== Conditions" out/result-update.txt; cat out/result-update.txt
     if [ "$what" = chain ]; then
         reached "^[0-9:]* DONE, 0 failed" out/result-update.txt
-        [ "$(grep -c 'RESULT PASSED EXACT' out/result-update.txt)" = 9 ] || { echo "not every step was counted" >&2; exit 1; }
+        [ "$(grep -c 'RESULT PASSED EXACT' out/result-update.txt)" = 10 ] || { echo "not every step was counted" >&2; exit 1; }
         is_clean out/result-update.txt; exit
     fi
     part=0
