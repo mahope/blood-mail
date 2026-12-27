@@ -13,7 +13,8 @@
 # With BLOOD_MAIL_PORTS=1 it also listens for IMAP and SMTP on 127.0.0.1, and `env` prints those ports, the name of
 # the file with its certificate, and as MAIL_TEST_IMAP and MAIL_TEST_SEND addresses for reading and for sending without
 # encryption, which are only for this computer.
-# BLOOD_MAIL_PROGRAM=FILE runs that file, which is the same server, and no container. scripts/closed.sh does it. It is refused where
+# BLOOD_MAIL_PROGRAM=FILE runs that file, which is the server too, and no container. scripts/closed.sh does it, with a version of its
+# own, and says with BLOOD_MAIL_FOLDER where everything is made then. It is refused where
 # there is any network but this computer's own, because the server then listens on every address.
 # BLOOD_MAIL_LIMITS=1 keeps its limit for how much mail one person can get, to see what happens then.
 set -euo pipefail
@@ -22,8 +23,10 @@ cd "$(dirname "$0")/../.."
 IMAGE=stalwartlabs/stalwart:v1.3.1@sha256:da0483a0799aee8ceba5233e85c89ca7aff26ad07c4b14aeab4c56a2e37d402a
 label=${BLOOD_MAIL_SERVER:-default}
 name="blood-mail-test-$(printf '%s' "$PWD/$label" | sha256sum | cut -c1-10)"
-dir=${BLOOD_MAIL_FOLDER:-$PWD/build/server}/$label
 program=${BLOOD_MAIL_PROGRAM:-}
+# The other place only counts where the program runs, because this folder is removed.
+dir=$PWD/build/server/$label
+[ -z "$program" ] || dir=${BLOOD_MAIL_FOLDER:-$PWD/build/server}/$label
 
 # How the server is set up. Count it up when `make` does something else, so that nobody goes on with an older one.
 SETUP=2
@@ -42,9 +45,10 @@ port_now() { port_of 8080; }
 end() {
     if [ -z "$program" ]; then docker rm -f "$name" > /dev/null 2>&1 || true; return; fi
     alive || return 0
-    kill "$(cat "$dir/process")"
+    # It can end by itself meanwhile.
+    kill "$(cat "$dir/process")" 2> /dev/null || true
     for _ in $(seq 100); do alive || return 0; sleep 0.1; done
-    kill -KILL "$(cat "$dir/process")"
+    kill -KILL "$(cat "$dir/process")" 2> /dev/null || true
     for _ in $(seq 50); do alive || return 0; sleep 0.1; done
     fail "it does not end"
 }
