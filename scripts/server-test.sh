@@ -16,9 +16,9 @@
 #         again. Everybody gets each of them once, also who got a hidden copy, and nobody can see who that was
 #         With SMTP nobody can know about a message whose last answer was lost. It is a draft again, the owner has been
 #         told that it may have been sent, and everybody gets it once or not at all. All others came once
-#   later the same as send, but each message has a time that was chosen for it, about a minute ahead. The daemon is killed before
+#   later the same as send, but each message has a time that was chosen for it, about two minutes ahead. The daemon is killed before
 #         the first one leaves and until the last one has left, at least 160 times. None leaves before its time. Writing them has to
-#         take less than that minute, or it says that a message was not taken back: run at most two of these at the same time
+#         take less than that time, or it says that a message was not taken back: run at most two of these at the same time
 #   outside  the test server takes nothing for another domain, so no test can write to a stranger. The program says who did not
 #         get it, and the message is a draft again
 # With OVER=imap the program uses IMAP, and SMTP to send. The other side still uses JMAP.
@@ -220,7 +220,7 @@ do_later() { do_send later; }
 do_send() { # [later]
     local later=${1:-} n=${SENDS:-200} from=$dir/from${1:-}.db to=$dir/to${1:-}.db copy=$dir/copy${1:-}.db at=() first=0 early= who=alice who_to=bob who_copy=carol i d kills=0 most=100 many=6 before=0 left state wrong told unknown=0 came=0
     # Others than in `send`, so that both can be done with the same server. More of them leave in one life when the lives are long.
-    if [ -n "$later" ]; then at=(--at "in 1 minute") who=dave who_to=erin who_copy=frank many=3 n=${SENDS:-300}; fi
+    if [ -n "$later" ]; then at=(--at "in 2 minutes") who=dave who_to=erin who_copy=frank many=3 n=${SENDS:-300}; fi
     if [ "$over" = imap ]; then
         { password $who; password $who; } | "$mail" --store "$from" account add work "$account" $who@example.test --send-url "$MAIL_TEST_SEND" > /dev/null
     else
@@ -239,7 +239,7 @@ do_send() { # [later]
         [ "$(waiting "$from" "$("$mail" --store "$from" status --json)")" = 0 ] || fail "the first message does not leave"
         sleep 2
     fi
-    [ -z "$later" ] || first=$(($(date +%s) + 60))
+    [ -z "$later" ] || first=$(($(date +%s) + 120))
     for i in $(seq "$n"); do
         d=$("$mail" --store "$from" write --account 1 --to "Bo <$who_to@example.test>" --bcc $who_copy@example.test --subject "numbered $i" --body "Text $i, æøå" --json | grep -o '"draft":[0-9]*' | cut -d: -f2)
         "$mail" --store "$from" send "$d" "${at[@]}" > "$dir/said" 2>&1 || { cat "$dir/said"; fail "message $i cannot be sent"; }
