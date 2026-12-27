@@ -100,6 +100,24 @@ says about each of them:
 The owner is told in different words that a message was not sent, that it was sent but not to everybody, and that nobody
 knows. The first words decide whether the owner sends it again.
 
+**A draft that can have been sent says so itself**, and not only the notice, which goes away when it has been read. When nobody knows, the
+draft is marked. It says so in the list of drafts and where it is open, and in JSON it has `"sent":"unknown"`, which agents read too. Nobody sends such
+a draft without choosing it: `send-draft`, `send-later` and a yes to `answer-request` are refused until the call has `again`. The check is in `actions.run`, so it is the same for
+the window, the command line and agents. The log says `refused`, and nothing about the message. In the window it takes one press more
+([ADR 16](0016-check-before-sending.md)), and on the command line `--again`. For an agent the choice comes after everything that [ADR 8](0008-agents.md)
+asks for, and gives it nothing more.
+
+The mark stays as long as the draft does:
+
+- Changing the text, the recipients or the account does not take it away, because the first message can have arrived all the same.
+- Sending it once more and taking that back, or hearing no from the server, does not either. That says nothing about the first time.
+- A draft that is deleted has it still when it is put back. After 30 days both are gone.
+- When it is known to be sent, the draft is gone, and the mark with it.
+- There is no way to copy a draft. Somebody who writes the same text in a new draft has a new message without the mark.
+
+It is a row among what was done with the draft, with the action `sent-unknown`, done already and without any text. So the store has no new format. An older
+version finds nothing in the row that it uses, and sends the draft as it always did.
+
 **An account that is made read-only sends nothing more.** What waited there is a draft again. What the server had already been
 asked to send is still asked about, because that changes nothing. When there is a copy that has to be taken away first, that is
 not possible any more, so the draft comes back, and the owner is told about the copy. An account cannot be removed while a message waits in it.
@@ -137,6 +155,8 @@ again and again, and counts what each of two people got, one of them hidden, and
 
 ## What is left out
 
+- A draft that came back before drafts were marked has no mark, and neither has one that comes back because the owner goes to an older version. Only the
+  notice says it.
 - A server that keeps no list of what it was asked to send cannot say what became of a lost answer. Then the owner has to look.
 - One hole cannot be closed from here: a server that remembers older messages and has lost just this one, after a crash or when it was set
   back to a copy from before. If it had sent the message, and the answer was lost too, everybody gets it twice. The same goes for a server

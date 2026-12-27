@@ -58,6 +58,8 @@ never make one, and we only do after a yes. So nobody is told that it was not se
   what we have seen.
 - The account has no folder for sent mail: it could not be looked for anywhere, and it can have arrived.
 
+The draft says it too, and is sent again only by somebody who chooses to ([ADR 5](0005-sending.md)).
+
 Those who were refused before the dot are written down together with `placed`, so the owner hears about them also when the
 answer was lost and the copy was found.
 

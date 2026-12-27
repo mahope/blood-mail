@@ -291,6 +291,10 @@ Danish), there is no subject or text, an address is nearly one that you often wr
 came to. `Ctrl+Enter` again sends it, and the same is not said twice about a draft. `mail draft` and `mail send` say the same, and `mail send` sends it
 all the same ([ADR 16](docs/adr/0016-check-before-sending.md)).
 
+When the connection is lost while a message is sent, and nobody can find out whether it was, the draft comes back and says so, in the list and where it
+is open. Such a draft is not sent again by itself, and by nobody who has not chosen it: a second `Ctrl+Enter`, `mail send 1 --again`, or `again` in the call of an
+agent that may send ([ADR 5](docs/adr/0005-sending.md)).
+
 When a message went to others too, "Reply to all" is there and stands first. If you answer only the one who wrote, a line says who is
 left out, and a click takes them in. A draft that an agent wrote or changed last says so, in the list and over the text, and so does one that waits for
 your yes.

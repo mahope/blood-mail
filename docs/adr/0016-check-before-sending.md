@@ -26,6 +26,11 @@ also when the draft is closed and opened again. What the owner has done somethin
 **The command line and agents are told, and not stopped.** A program that calls `send-draft` has decided. The message waits ten
 seconds, and can be taken back.
 
+**One thing does stop.** A draft that can have been sent before is no mistake in the message, but it is found in the same place, as `maybe-sent`, and is
+said first. Without `again` in the call it is not sent, by anybody ([ADR 5](0005-sending.md)). In the window the second `Ctrl+Enter` is that choice. It
+counts for one time: if nobody knows what came of that either, it is asked for again. It is not taken off the line by writing. When the window is
+closing it is not sent, and the owner is told the next time. What an agent asks to send takes two presses in the same way.
+
 **Words about a file are a list**, one line for each language, now English and Danish. Only the owner's own words count: not what is quoted, code,
 the signature or the address of a page.
 
@@ -39,8 +44,8 @@ did other work too.
 ## What is left out
 
 - Two mistakes in one address, and an address that is right but belongs to somebody else.
-- When the window is closing, nobody can answer, so what waits is sent without this check.
+- When the window is closing, nobody can answer, so what waits is sent without this check, except a draft that can have been sent before.
 - What was said is forgotten when the window closes, so it can be said once more after that.
 - For a message to more than 50 people, addresses are not compared.
 - The sheet closes and opens again when something is found, because the check is a part of sending. That takes a few hundredths of a second.
-- The window does not show the findings when an agent asks the owner to send something. They are in the answer to `read-request`.
+- The window does not show the other findings when an agent asks the owner to send something. They are in the answer to `read-request`.

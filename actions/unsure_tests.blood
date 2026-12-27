@@ -1,0 +1,176 @@
+namespace actions
+
+// A draft that has been sent, and nobody knows whether it was. Nobody sends it again without choosing to.
+
+/// Sends a draft, and loses what came of it.
+priv fn lose(mut s: store.Store, a: i64, draft: i64) needs { std.sys.Fs } fails { store.Error, Refusal } {
+    let _ = run(mut s, Caller.owner(), .SendDraft { draft, version: .None, tell: false, again: true }, NOW)?
+    let .Some(p) = s.next_post(a, NOW + WAITS)? else { return }
+    s.post_at(p.id, .Sending)?
+    s.post_unknown(p.id, "the line was cut", NOW)?
+}
+
+/// Whether the owner and the agent are both refused, now and at a time, with nothing in line and nothing in the log but that.
+priv fn is_held(mut s: store.Store, a: i64, agent: i64, d: i64) -> bool needs { std.sys.Fs } fails { store.Error } {
+    let version: Option<i64> = .Some(s.draft(d)?.version)
+    for c in [Call.SendDraft { draft: d, version, tell: false }, .SendLater { draft: d, version, at: NOW + 5_000, tell: false }] {
+        for owner in [true, false] {
+            let r: Result<Output, Refusal> = if owner { try run(mut s, Caller.owner(), c, NOW) } else { try ask(mut s, agent, c) }
+            if !(r is .Err(.Invalid { why }) && why.contains("not known whether this was sent") && why.contains("with again")) { return false }
+            let e: store.Entry = s.audit(1)?[0].clone()
+            if e != (store.Entry { id: e.id, at: NOW, actor: if owner { "owner" } else { "agent:helper" }, action: c.action().spec().name, account: 0, outcome: "refused" }) { return false }
+        }
+    }
+    s.posts_count(a)? == 0 && s.draft(d)?.unsure
+}
+
+test "unsure: a draft that can have been sent is not sent again by anybody who has not chosen it, whatever is done with it" {
+    provide { std.sys.MemFs } {
+        let (a, agent, d, other): (i64, i64, i64, i64) = (0, 0, 0, 0)
+        for round in 0..2 {
+            // The second time it is a new program with the same file.
+            let s: store.Store = store.Store.open("/mail.db")?
+            defer s.close()
+            let me: Caller = Caller.owner()
+            if round == 0 {
+                let (x, _, y): (i64, i64, i64) = trusted(mut s)?
+                a = x
+                agent = y
+                d = draft_to(mut s, agent, a, "bo@example.test")?
+                other = draft_to(mut s, agent, a, "bo@example.test")?
+                assert !s.draft(d)?.unsure
+                lose(mut s, a, d)?
+                assert is_held(mut s, a, agent, d)?
+                for n in s.notices(9)? { let _ = run(mut s, me, .DismissNotice { notice: n.id }, NOW)? }
+                assert s.notices(9)?.len() == 0 && is_held(mut s, a, agent, d)?
+                let _ = run(mut s, me, .WriteDraft { draft: .Some(d), version: .None, what: store.Edit { to: .Some("eva@example.test"), subject: .Some("Other"), body: .Some("New words") } }, NOW)?
+                assert is_held(mut s, a, agent, d)?
+                let .Saved { saved } = run(mut s, me, .DeleteDraft { draft: d, version: .None }, NOW)? else { assert false; return }
+                let _ = run(mut s, me, .Undo { change: saved.undo, partly: false }, NOW)?
+            }
+            assert is_held(mut s, a, agent, d)?
+            // Nothing else is held.
+            let list: Vec<store.Draft> = s.drafts()?
+            assert list.len() == 2 && list.view_of().all({ x => x.unsure == (x.id == d) })
+            if round == 0 { continue }
+            let .Sending { leaving, .. } = ask(mut s, agent, send_one(other))? else { assert false; return }
+            let _ = ask(mut s, agent, .Undo { change: .Some(leaving.undo), partly: false })?
+        }
+    }
+}
+
+test "unsure: with the choice it is sent, and one that is taken back has to be chosen again" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let d: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        lose(mut s, a, d)?
+        for later in [false, true] {
+            for owner in [true, false] {
+                let version: Option<i64> = .Some(s.draft(d)?.version)
+                let c: Call = if later { .SendLater { draft: d, version, at: NOW + 5_000, tell: false, again: true } } else { .SendDraft { draft: d, version, tell: false, again: true } }
+                let .Sending { leaving, findings } = (if owner { run(mut s, Caller.owner(), c, NOW)? } else { ask(mut s, agent, c)? }) else { assert false; return }
+                assert findings.contains(.MaybeSent) && s.posts_count(a)? == 1
+                let _ = run(mut s, Caller.owner(), .Undo { change: .Some(leaving.undo), partly: false }, NOW)?
+                assert is_held(mut s, a, agent, d)?
+            }
+        }
+        // When it is known to be sent, the draft is gone, and what is written after it is a new message.
+        let _ = run(mut s, Caller.owner(), .SendDraft { draft: d, version: .None, tell: false, again: true }, NOW)?
+        let .Some(p) = s.next_post(a, NOW + WAITS)? else { assert false; return }
+        s.post_sent(p.id, .InSent)?
+        assert s.drafts()?.len() == 0
+        let new: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        assert new != d && !s.draft(new)?.unsure
+        let _ = run(mut s, Caller.owner(), send_one(new), NOW)?
+        assert s.posts_count(a)? == 1
+    }
+}
+
+test "unsure: the choice gives an agent nothing more: not an account that is closed, a version it does not say, or a message past its limit" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let (d, other): (i64, i64) = (draft_to(mut s, agent, a, "bo@example.test")?, draft_to(mut s, agent, a, "bo@example.test")?)
+        lose(mut s, a, d)?
+        let version: Option<i64> = .Some(s.draft(d)?.version)
+        let bare: Result<Output, Refusal> = try ask(mut s, agent, .SendDraft { draft: d, version: .None, tell: false, again: true })
+        assert bare is .Err(.Invalid { why }) && why.contains("which version")
+        let _ = run(mut s, me, .LimitAgent { agent: "helper", account: a, hour: .Some(1), day: .None, recipients: .None, new: .None }, NOW)?
+        let _ = ask(mut s, agent, send_one(other))?
+        let more: Result<Output, Refusal> = try ask(mut s, agent, .SendDraft { draft: d, version, tell: false, again: true })
+        assert more is .Err(.Limit { .. }) && s.posts_count(a)? == 1
+        let _ = run(mut s, me, .SetAgentsSend { account: a, on: false }, NOW)?
+        for again in [false, true] {
+            // It hears that the account is closed, and not what is wrong with the draft.
+            let r: Result<Output, Refusal> = try ask(mut s, agent, .SendDraft { draft: d, version, tell: false, again })
+            assert r is .Err(.Closed { .. })
+        }
+    }
+}
+
+test "unsure: a yes to what an agent asks for is a choice too, and the request waits until it is made" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s, .Draft, false)?
+        let d: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        lose(mut s, a, d)?
+        let .Requested { request, findings } = ask(mut s, agent, .RequestSend { draft: d, version: s.draft(d)?.version })? else { assert false; return }
+        assert findings[0] == .MaybeSent
+        let seal: str = s.requests()?[0].seal.clone()
+        let r: Result<Output, Refusal> = try run(mut s, me, yes_to(request, seal), NOW)
+        assert r is .Err(.Invalid { why }) && why.contains("with again") && s.audit(1)?[0].outcome == "refused"
+        assert s.posts_count(a)? == 0 && s.requests()?.len() == 1
+        let out: Output = run(mut s, me, .AnswerRequest { request, yes: true, seal: .Some(seal), again: true }, NOW)?
+        assert out is .Sending { .. } && s.posts_count(a)? == 1 && s.requests()?.len() == 0
+    }
+}
+
+test "unsure: the owner who does not wait for the answer finds a notice, once" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let d: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        lose(mut s, a, d)?
+        for n in s.notices(9)? { let _ = run(mut s, Caller.owner(), .DismissNotice { notice: n.id }, NOW)? }
+        for tell in [false, true] {
+            let r: Result<Output, Refusal> = try run(mut s, Caller.owner(), .SendDraft { draft: d, version: .None, tell }, NOW)
+            assert r is .Err(.Invalid { .. }) && s.notices(9)?.len() == (if tell { 1 } else { 0 }) && s.posts_count(a)? == 0
+        }
+        assert s.notices(9)?[0].action == "send-draft" && s.notices(9)?[0].why == UNSURE
+    }
+}
+
+test "unsure: a draft says it in JSON, the others say nothing, and the choice comes through" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let (d, other): (i64, i64) = (draft_to(mut s, agent, a, "bo@example.test")?, draft_to(mut s, agent, a, "bo@example.test")?)
+        lose(mut s, a, d)?
+        let one: Output = run(mut s, me, .ReadDraft { draft: d }, NOW)?
+        assert one.json().contains("\"sent\":\"unknown\"") && one.json().contains("\"finding\":\"maybe-sent\"")
+        let .Draft { sheet } = Output.from_json(.ReadDraft, std.json.decode_value_bytes(one.whole_json(), 32)?)? else { assert false; return }
+        assert sheet.draft.unsure && sheet.findings == [.MaybeSent]
+        assert !run(mut s, me, .ReadDraft { draft: other }, NOW)?.json().contains("\"sent\"")
+        let all: Output = run(mut s, me, .ListDrafts { account: .None }, NOW)?
+        assert all.json().split("\"sent\":\"unknown\"").len() == 2
+        let .Drafts { list } = Output.from_json(.ListDrafts, std.json.decode_value_bytes(all.whole_json(), 32)?)? else { assert false; return }
+        assert list.len() == 2 && list.view_of().all({ x => x.unsure == (x.id == d) })
+        for again in [false, true] {
+            for c in [Call.SendDraft { draft: 1, version: .Some(2), tell: false, again }, .SendLater { draft: 1, version: .None, at: NOW, tell: true, again }, .AnswerRequest { request: 1, yes: true, seal: .Some("x"), again }] {
+                let (name, json): (str, str) = c.to_json()
+                // An older daemon does not know the word, so it is only said when it is chosen.
+                assert json.contains("again") == again
+                assert Call.from_json(name, std.json.decode_value_bytes(json, 32)?)? == c
+            }
+        }
+    }
+}
