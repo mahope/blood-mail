@@ -38,7 +38,7 @@ The first release with your keys has to be installed by hand, by everybody. Afte
 
    Everybody who is signed in to GitHub can get what a build there keeps, so the files are locked with a key that is made for this one build. The key is only on
    your computer, and is removed when the command ends or is stopped. Then, or when the build fails, start again: nobody can open those files any more.
-   Only when the computer stops in the middle, the key stays in its folder for temporary files, where only you can read it.
+   Only when the computer stops in the middle, or the command is killed with `kill -9`, the key stays in its folder for temporary files, where only you can read it.
 
 4. **Write what is new**, in at most six short lines, in a file. The first one is what people see.
 5. **Sign, with the spare.** The tool refuses the main key, because programs that were installed as 0.1.3 or older start nothing that only that one signed.

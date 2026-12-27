@@ -29,9 +29,19 @@ not_used() {
     [ -z "$last" ] || newer "$VERSION" "$last" || stop "$VERSION is not newer than $last, which is published. Change program/program.blood"
 }
 
+# How many releases and drafts there are of this version. GitHub lets several drafts have the same name, and then nobody knows which one is
+# meant. Nothing is printed when GitHub does not answer.
+made() {
+    local all
+    all="$(gh release list -R "$REPO" --limit 100 --json tagName --jq '.[].tagName')" || return 1
+    grep -cxF "v$VERSION" <<< "$all" || true
+}
+
 case "${1:-}" in
     build)
         not_used
+        there="$(made)" || stop "GitHub does not answer"
+        [ "$there" = 0 ] || stop "there is a draft of $VERSION already. Remove it first, if it is not to be used"
         [ -z "$(git status --porcelain)" ] || stop "there are changes that are not committed"
         git fetch -q "https://github.com/$REPO" main
         [ "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" ] || stop "this is not the newest commit on main"
@@ -75,10 +85,18 @@ case "${1:-}" in
         [ "$(cd "$work/files" && echo *)" = "$NAME-$VERSION-linux-x64.tar.gz $NAME-$VERSION-windows-x64.tar.gz" ] ||
             stop "run $run did not give one file for each system"
         (cd "$work/files" && sha256sum -- *)
-        # When this fails, gh takes away what it had made of the draft.
+        # The answer can be lost after the draft was made, and then it is not made again.
         for n in 1 2 3 4 5; do
-            gh release create "v$VERSION" -R "$REPO" --draft --target "$head" --title "$VERSION" --notes "" "$work/files"/* && break
-            [ "$n" != 5 ] || stop "cannot make the draft. Look whether there is a part of one, and start again"
+            case "$(made || true)" in
+                0) gh release create "v$VERSION" -R "$REPO" --draft --target "$head" --title "$VERSION" --notes "" && break ;;
+                1) break ;;
+            esac
+            [ "$n" != 5 ] || stop "cannot make the draft. Remove what there is of it, and start again"
+            sleep "$PAUSE"
+        done
+        for n in 1 2 3 4 5; do
+            gh release upload "v$VERSION" -R "$REPO" --clobber "$work/files"/* && break
+            [ "$n" != 5 ] || stop "the draft does not have its files. Remove it, and start again"
             sleep "$PAUSE"
         done
         echo "the draft of $VERSION was made from run $run"

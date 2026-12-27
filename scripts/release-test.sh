@@ -25,7 +25,9 @@ echo "$*" >> "$HUB/log"
 # Whether this is the first time that somebody asks for $1.
 first() { [ ! -e "$HUB/$1" ] && touch "$HUB/$1"; }
 case "$1 $2" in
-    "release list") echo v0.0.1 ;;
+    "release list")
+        if [ -e "$HUB/id" ] && [ -e "$HUB/draft1" ] && first list-drafts; then exit 1; fi
+        echo v0.0.1; [[ "$*" == *--exclude-drafts* ]] || for d in "$HUB"/draft*; do [ ! -d "$d" ] || echo "v$VERSION"; done ;;
     "workflow run") for a in "$@"; do case "$a" in id=*) echo "${a#id=}" > "$HUB/id" ;; certificate=*) echo "${a#certificate=}" > "$HUB/certificate" ;; esac; done ;;
     "run list") if first list; then exit 1; elif first list-2; then exit 0; fi; [[ "$*" == *"\"release $(cat "$HUB/id")\""* ]] && echo 77 ;;
     "run view")
@@ -48,7 +50,18 @@ case "$1 $2" in
             { head -c "$end" "$f"; echo changed; } > "$f.new"; mv "$f.new" "$f"
         fi
         if grep -rq "the program for" "$to"; then echo "a file can be read without the key" >&2; touch "$HUB/open"; fi ;;
-    "release create") if first create; then exit 1; fi; mkdir "$HUB/draft"; for a in "$@"; do case "$a" in *.tar.gz) cp "$a" "$HUB/draft/" ;; esac; done ;;
+    "release create")
+        # The first time it fails: in `late` before the draft is there, and otherwise after.
+        if [ "$MODE" = late ] && first create; then exit 1; fi
+        n=1; while [ -e "$HUB/draft$n" ]; do n=$((n + 1)); done; mkdir "$HUB/draft$n"
+        if first create; then exit 1; fi ;;
+    "release upload")
+        [ "$MODE" != full ] || exit 1
+        for a in "$@"; do case "$a" in *.tar.gz)
+            [[ "$*" == *--clobber* ]] || [ ! -e "$HUB/draft1/${a##*/}" ] || exit 1
+            cp "$a" "$HUB/draft1/"
+            if first upload; then echo half > "$HUB/draft1/${a##*/}"; exit 1; fi ;;
+        esac; done ;;
     *) echo "gh: unknown $*" >&2; exit 1 ;;
 esac
 EOF
@@ -60,21 +73,27 @@ openssl req -x509 -newkey rsa:3072 -nodes -keyout "$dir/stranger-key" -out "$dir
 # try MODE: a build that goes as MODE says. What it prints is in $dir/said.
 try() {
     MODE="$1"; rm -rf "$dir/hub"; mkdir "$dir/hub"
+    [ "$MODE" != twice ] || mkdir "$dir/hub/draft1"
     local code=0; "$dir/work/scripts/release.sh" build > "$dir/said" 2>&1 || code=$?
     [ -z "$(ls -A "$dir/tmp")" ] || fail "$1: it left something behind, and that can be the key"
     if grep -rq "PRIVATE KEY" "$dir/hub"; then fail "$1: the key was sent"; fi
     [ ! -e "$dir/hub/open" ] || fail "$1: the files were not locked"
     return "$code"
 }
-no() { # no MODE WORDS: it stops, says why, and makes no draft
+no() { # no MODE WORDS: it stops, says why, and makes no draft with files
     if try "$1"; then fail "$1: it went on"; fi
     grep -q "$2" "$dir/said" || fail "$1: it did not say \"$2\""
-    [ ! -e "$dir/hub/draft" ] || fail "$1: there is a draft"
+    [ -z "$(ls -A "$dir/hub/draft1" 2>/dev/null)" ] || fail "$1: there is a draft"
 }
-try good || fail "a good build gives no draft"
-for system in linux windows; do cmp "$dir/hub/draft/$name-$version-$system-x64.tar.gz" "$dir/hub/$name-$version-$system-x64.tar.gz" || fail "the file for $system is another one"; done
-grep -q "^release create v$version -R $repo --draft --target $HEAD " "$dir/hub/log" || fail "it is not a draft of this commit"
+for mode in good late; do
+    try "$mode" || fail "$mode: a good build gives no draft"
+    [ "$(cd "$dir/hub" && echo draft*)" = draft1 ] || fail "$mode: there is more than one draft"
+    for system in linux windows; do cmp "$dir/hub/draft1/$name-$version-$system-x64.tar.gz" "$dir/hub/$name-$version-$system-x64.tar.gz" || fail "$mode: the file for $system is another one"; done
+    grep -q "^release create v$version -R $repo --draft --target $HEAD " "$dir/hub/log" || fail "$mode: it is not a draft of this commit"
+done
 [ "$(grep -c '^workflow run' "$dir/hub/log")" = 1 ] || fail "it did not start one build"
+no full 'the draft does not have its files'
+no twice "there is a draft of $version already"; [ ! -e "$dir/hub/id" ] || fail "it built before it saw the draft"
 no red 'did not end well: completed failure'
 no other 'built another commit'
 no damaged 'cannot open .*windows'
