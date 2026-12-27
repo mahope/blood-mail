@@ -683,6 +683,12 @@ test "a damaged store that has the name of its first copy too is not what the ow
     }
 }
 
+test "a copy is known by its name, however the folder is written" {
+    let end: str = ".original-0123456789abcdef"
+    assert ending("./mail.db$end", "mail.db") == end && ending("C:\\mail/mail.db$end", "C:\\mail\\mail.db") == end && ending("/m/mail.db$end", "/m/mail.db") == end
+    assert ending("./other.db$end", "mail.db") == "" && ending("mail.db", "mail.db") == ""
+}
+
 test "a store that is a link to a file in another place is not used, and the owner is told why" {
     provide { own.Real, std.sys.Host } {
         let dir: str = new_folder()?
@@ -703,7 +709,7 @@ test "a store that is a link to a file in another place is not used, and the own
         assert store.is_link(path) && !store.is_link(far)
         // Also when it is installed by hand.
         let r: Result<store.Store, store.Error> = try open_ours(path)
-        match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text().contains("is a link") } }
+        match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text().contains("is a link") && e.text().contains("Close the program first") && e.text().contains("-wal") } }
         assert why_not(refuse_trial(path, p, "0.1.5", { => .Some(1_000_000_000_000) })).contains("is a link") && p.state().now == "0.1.4"
         assert store.is_link(path) && std.sys.Fs.read(far)? == bytes
         // A link to the folder is as good as the folder.
@@ -965,8 +971,88 @@ test "looking at mail writes nothing in the store before a trial has ended, and 
     } }
 }
 
-test "what was looked at in a trial is kept while it cannot be written, and the daemon goes on" {
+/// While there is a file at `busy`, somebody else holds the lock to write in the store. While there is one at `full`, a change cannot be put on the disk.
+priv layer Hindered(move busy: str, move full: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        // The byte that everybody who writes in an SQLite file with a log has to lock.
+        if how is .RangeExclusive { start, len } && start == 120 && len == 1 && (std.sys.Fs.exists(busy) ?? false) { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        // Only the end of a change is written to the disk in this way.
+        if how is .Ordered && (std.sys.Fs.exists(full) ?? false) { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "what was looked at in a trial is kept while it cannot be written, and the daemon writes it later by itself" {
+    // On Windows the engine has the whole file, and there is no such lock.
+    if std.os.target() is .Windows { return }
     for by_window in [true, false] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let token: str = token_of([5u8; 32])
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let home: i64 = s.add_account("home", "alice@example.test")?
+            let agent: i64 = s.add_agent("helper", std.crypto.sha256(token), sync.wall_seconds())?
+            s.allow(agent, home, "read", false, sync.wall_seconds())?
+        }
+        let (old, _): (Vec<str>, Vec<i64>) = logged(path)?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format())?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let edit: actions.Call = .AddAccount { name: "local", address: "a@example.test", url: "", user: "", read_only: false }
+        let busy: str = "$dir/busy"
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = provide { std.sys.Fs = Hindered(busy.clone(), "$dir/full") } { stand(c, true, { mut mine, b =>
+            try {
+                let found: Option<Client> = greet(b, .Some(token.clone()))?
+                let .Some(agent) = move found else { fail actions.Refusal.Failed { why: "no agent" } }
+                defer agent.close()
+                let _ = mine.run(.ListAccounts)?
+                std.sys.Fs.write(busy, [1u8]) ?? fail actions.Refusal.Failed { why: "no file" }
+                let early: Result<actions.Output, actions.Refusal> = if by_window {
+                    poke(proves)
+                    .Err(.Failed { why: "cannot begin to work" })
+                } else { try mine.run(edit) }
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while p.state().trial is .Some(_) && std.sys.Clock.now() < end { pass_time(5) }
+                // The answer comes after the first try, because the daemon does one thing at a time. An agent never ends a trial, so it is still waiting.
+                let waits: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                // The owner can look at mail meanwhile.
+                let there: bool = mine.run(.ListAccounts)? is .Accounts { .. } && p.state().trial is .None && log_of(path) == 0
+                std.sys.Fs.remove(busy) ?? fail actions.Refusal.Failed { why: "it stays" }
+                // Nobody asks for anything now, so nothing but the daemon itself can write it. A question would wake it.
+                end = std.sys.Clock.now() + 10_000_000_000
+                while log_of(path) == 0 && std.sys.Clock.now() < end { pass_time(20) }
+                let alone: bool = log_of(path) > 0
+                let allowed: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                let _ = mine.run(edit)?
+                early is .Err(.Failed { why }) && why.contains("cannot begin to work") && waits is .Err(.Failed { why }) && why.contains("is starting") && there && alone && allowed is .Ok(_)
+            }
+        }) }
+        cut(proves)
+        cut(proved)
+        assert "$by_window $ok $left" == "$by_window ${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
+        let (new, _): (Vec<str>, Vec<i64>) = logged(path)?
+        assert new.len() > old.len() + 3 && new[0..old.len()] == old
+        assert new[old.len()..old.len() + 4] == ["owner list-accounts done", "owner list-accounts done", "agent:helper list-accounts done", "owner add-account done"]
+    } }
+}
+
+/// How much there is in the log beside the store.
+priv fn log_of(path: str) -> u64 needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$path-wal")
+    if st is .Some(x) { x.len } else { 0 }
+}
+
+test "a daemon whose store the engine has given up on after a trial ends, and the store can be opened again" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let path: str = ready_store(dir, "")?
@@ -976,44 +1062,34 @@ test "what was looked at in a trial is kept while it cannot be written, and the 
             let _ = s.add_account("home", "alice@example.test")?
         }
         let (old, _): (Vec<str>, Vec<i64>) = logged(path)?
-        let until: i64 = sync.wall_seconds() + 5
-        {
-            // As when the disk is full for a while: no line can be written in the log until then.
-            let db: bsqlite.Database = bsqlite.Database.open_rw(path)?
-            let made: Result<bsqlite.Outcome, bsqlite.Error> = try db.exec("CREATE TRIGGER no_room BEFORE INSERT ON audit WHEN unixepoch('now') < $until BEGIN SELECT RAISE(ABORT, 'full'); END;")
-            bsqlite.Database.close(move db)
-            assert made is .Ok(_)
-        }
         let p: place.Place = place.Place { root: dir.clone(), inside: "" }
         p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format())?
         let .Some((proves, proved)) = wire(.Socket) else { assert false }
         let c: Config = config_in(dir)
         c.trial = .Some(Trial { place: p.clone(), proved })
-        let edit: actions.Call = .AddAccount { name: "local", address: "a@example.test", url: "", user: "", read_only: false }
-        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, other =>
+        let full: str = "$dir/full"
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = provide { std.sys.Fs = Hindered("$dir/busy", full.clone()) } { stand(c, true, { mut mine, other =>
             std.sys.Net.close_quiet(std.os.from_raw(other.fd))
             try {
                 let _ = mine.run(.ListAccounts)?
-                if by_window { poke(proves) }
-                let early: Result<actions.Output, actions.Refusal> = if by_window { .Err(.Failed { why: "cannot begin to work" }) } else { try mine.run(edit) }
-                let end: u64 = std.sys.Clock.now() + 3_000_000_000
-                while p.state().trial is .Some(_) && std.sys.Clock.now() < end { pass_time(5) }
-                // The owner can look at mail meanwhile.
-                let there: bool = mine.run(.ListAccounts)? is .Accounts { .. } && p.state().trial is .None
-                // It ends by itself, with nobody asking.
-                pass_time(std.num.max(until + 3 - sync.wall_seconds(), 1) * 1000)
-                let _ = mine.run(edit)?
-                early is .Err(.Failed { why }) && why.contains("cannot begin to work") && there
+                std.sys.Fs.write(full, [1u8]) ?? fail actions.Refusal.Failed { why: "no file" }
+                poke(proves)
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while (try mine.run(.ListAccounts)) is .Ok(_) && std.sys.Clock.now() < end { pass_time(20) }
+                std.sys.Clock.now() < end
             }
-        })
+        }) }
         cut(proves)
         cut(proved)
-        assert "$by_window $ok $left" == "$by_window ${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
-        let (new, times): (Vec<str>, Vec<i64>) = logged(path)?
-        assert new.len() > old.len() + 2 && new[0..old.len()] == old
-        assert new[old.len()..old.len() + 2] == ["owner list-accounts done", "owner list-accounts done"]
-        assert times[old.len()] < until && times[old.len() + 1] < until && new[old.len() + 2].starts_with("owner add-account")
-    } }
+        assert ok == .Ok(true) && left is .Err(.Failed { why }) && why.contains("has to be opened again")
+        assert p.state().trial is .None && p.state().now == "0.1.4"
+        // The lines can be there or not. Everything from before is.
+        let (new, _): (Vec<str>, Vec<i64>) = logged(path)?
+        assert new[0..old.len()] == old
+        let s: store.Store = store.Store.open(path)?
+        defer s.close()
+        assert s.accounts()?.len() == 1
+    }
 }
 
 priv fn drafts_in(mut mine: Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {

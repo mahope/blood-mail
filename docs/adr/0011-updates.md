@@ -229,8 +229,10 @@ versions until 0.1.3 do not know that name, so with those it can stay until the 
 whatever asks for it:
 
 - The access check and the lines in the audit log come before the action as always, but the lines are kept in memory. Right after the trial has ended, and before anything else is written, they are written in their order and with
-  the times they had. When that fails, as on a full disk, the change that ended the trial is refused, the lines are kept, and the daemon tries again every second. Until it has
+  the times they had. When that fails before anything is written, as when another program has the store, the change that ended the trial is refused, the lines are kept, and the daemon tries again every second. Until it has
   worked, the owner can only look at mail.
+- When the write itself fails, as on a full disk, the engine gives the file up, and then nothing can be read either until the store is opened again. So the daemon ends, and the next start opens it. Those lines
+  can be lost. No mail is, and the version stays the one that is used.
 - When the program is killed or closed before they are written, those lines are lost. They say only what the owner looked at, or was refused.
 - There is room for 1,000 lines. After that the owner cannot look at more until the trial has ended. It does not end by itself then, because a window that works
   has ended it long before.
