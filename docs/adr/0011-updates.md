@@ -191,7 +191,7 @@ owner has to have a way back that does not wait for us. `mail update back` still
 - When the system has closed the key for the passwords, versions before 0.1.4 cannot read them. Then it says to open the key first.
 
 The copy has everything that was in the store then, also mail and accounts that the owner has removed since, and takes as much room. It goes at the first start or the first day after
-the seven days, counted from when it was made and not from when it was last looked at. Copies from before 0.1.3 are kept and removed in the same way, but cannot be gone back to: what waits in them
+the seven days, counted from when the new version had worked and not from when it was last looked at. Copies from before 0.1.3 are kept and removed in the same way, but cannot be gone back to: what waits in them
 has another form, and that has not been tried. A backup that the new version made cannot be read by the version before.
 
 A copy that a killed version had not noted yet is removed when the next version is chosen, or after seven days. It never takes the place of the one that is kept. When the disk is too full to write
@@ -214,20 +214,31 @@ was not its own, and could not be opened. We cannot change those programs, so th
 4. The store gets one more name, `mail.db.before`. That is a hard link, so it takes no room. A disk that cannot do that gets one more copy, and the room for it is asked for before anything is made. The name is noted.
 5. `mail.db.next` gets the name `mail.db`. That is one step of the system: the name is never without a store. What was the store has the name `mail.db.before` left.
 
-Wherever this stops, `mail.db` is the whole store from before or the whole changed one, there is nothing of the new version in a log, and a store that is changed always has a noted copy. A test stops it at every step, by ending
-the program and by a loss of power, and then does what the old programs do. What is left of `mail.db.next` goes at the next start of a trial, when a version is chosen, and when the program is used and no version is on trial. The
+Wherever this stops, `mail.db` is the whole store from before or the whole changed one, and there is nothing of the new version in a log. When the program is ended, a store that is changed always has a noted copy too. A test stops it at every step, by ending
+the program and by a loss of power, and then does what the old programs do.
+
+After a loss of power that is not promised everywhere. The name of the copy and the note that there is one are written to the disk before the store is changed, but Windows does not let us write the names in a folder
+to the disk, so there the order can be another one. It is the same when the program and the mail are on two disks, and one of them keeps what it was told to write in its own memory. Then the changed store can be there
+without a noted copy, and the version before cannot use it and says so. The mail is whole then, and the second copy has another name, so nothing is lost, but nothing goes back by itself: the new version has to be
+used, or the second copy by hand. The test has one disk, which does what it is told.
+
+What is left of `mail.db.next` goes at the next start of a trial, before it is seen how much room there is, when a version is chosen, and when the program is used and no version is on trial. The
 versions until 0.1.3 do not know that name, so with those it can stay until the next update.
 
 **From then until the trial has ended nothing is written in the store**, so there is no log beside it that the copy could get. The store itself refuses to write,
 whatever asks for it:
 
 - The access check and the lines in the audit log come before the action as always, but the lines are kept in memory. Right after the trial has ended, and before anything else is written, they are written in their order and with
-  the times they had. When that fails, the change that ended the trial is refused, and they are kept for the next try.
-- When the program is killed or closed before that, those lines are lost. They say only what the owner looked at, or was refused.
+  the times they had. When that fails, as on a full disk, the change that ended the trial is refused, the lines are kept, and the daemon tries again every second. Until it has
+  worked, the owner can only look at mail.
+- When the program is killed or closed before they are written, those lines are lost. They say only what the owner looked at, or was refused.
 - There is room for 1,000 lines. After that the owner cannot look at more until the trial has ended. It does not end by itself then, because a window that works
   has ended it long before.
 - "Sync now" and the start of a backup write in the store too, so they end the trial first, as a change does.
 - A thread that was put away comes back when the trial has ended. A request from an agent that is out of date is marked as that the next time it is opened.
+
+**A store that is a link to a file in another place is not used.** The changed file would take the place of the link, and the mail would move to another disk without a word. The engine does not open such a file either, but only says that
+it could not. So a version on trial says why and is not tried again, and one that is installed by hand says the same. A link to the whole folder works.
 
 **A second copy is made at the same time**, as `mail.db.original-` and the start of its SHA-256. The installed program puts the first copy back, and nobody updates that program: it does it in the way
 of the day it was installed. The ones until 0.1.3 do not look whether the log of the changed store could be removed, and on Windows it cannot while another program holds it. The copy would then get a log that is
