@@ -135,15 +135,22 @@ A release says which format of the store it uses. When that is the same, going b
 always possible: by itself during the trial, and with `mail update back` later.
 
 When the format changes, the store is copied first. That happens in the new version, with the store locked, just before the change,
-so there is nothing that the copy does not have. The old version looks first if there is room for it, and waits and says so if there is not. Then:
+so there is nothing that the copy does not have. The old version looks first if there is room for it, and waits and says so if there is not. The new one looks again
+before it copies, because the old one can be from before two copies were made. Then:
 
 - **During the trial** going back is possible. The new version has written and sent nothing since it changed the store, and no other version
   can use a store that is changed. So nothing is lost and nothing can be sent twice. What is lost is the lines in the audit log about what was looked at.
 - **When the new version was killed before it changed the store**, the version before may have gone on with it for days. So the format of the
   store is looked at before anything is put back. If it is not newer than what the version before uses, the store stays and the copy is removed.
   If it is newer, that is written down first, because it cannot be seen any more when the work is half done.
-- **When nothing can read the store**, it gets its copy back, and the one that cannot be read stays beside it as `mail.db.damaged`. It can hold more
-  than the copy does, so a person has to decide about it.
+- **A store that gets its copy back is moved, and not removed** (since 0.1.4), to `mail.db.replaced-1`, or the first number that is free, and its log beside it. Nothing is written over, so what is in it can
+  be found if it was more than the copy has. The window tells the owner its name. It is removed as the second copy below, seven days after a version that works has first seen it.
+- **When nothing can read the store**, nothing is done with it since 0.1.4. The version before can have fetched mail after the copy was made, so the copy can be older. The store, its log and the copy stay as they
+  are, the program says what the owner can do, and the copy comes in its place only when the owner has moved the store away. The new version looks for this at the start of each trial and then gives up, so that
+  the program that was installed has nothing noted to put back.
+  - The programs that were installed until 0.1.3 do it in the old way when the store becomes unreadable after the last start on trial has ended: they put the copy in its place, and move the store to
+    `mail.db.damaged` and its log to `mail.db.damaged-wal`. An older file with that name is written over. We cannot change those programs. What came since the copy is then not shown, and what waited
+    to be sent when it was made waits again.
 - **After the trial** nothing goes back by itself. The copy gets another name before the first change is written, so it cannot be put back
   by mistake. What was written since would be gone, and what was sent since would be waiting to be sent once more. A fault that is found later is corrected
   with a newer version, or by the owner as below.
@@ -183,6 +190,27 @@ copy, and `mail update back copy` says so.
 One way to a copy that is too new is left: the program that was installed is older than the copy, today 0.1.0, 0.1.1 or 0.1.2, and the files of the version that is used are damaged in the moment when the next one is on trial. The installed program
 then forgets which version was used, and this one cannot see that. It takes the copy, and says that the store is too new. Nothing more is lost, and a newer version that is installed by hand can use it.
 
+**A second copy is made at the same time**, as `mail.db.original-` and the start of its SHA-256. The installed program puts the first copy back, and nobody updates that program: it does it in the way
+of the day it was installed. The ones until 0.1.3 do not look whether the log of the changed store could be removed, and on Windows it cannot while another program holds it. The copy would then get a log that is
+not its own, and be spoiled. No program that was installed knows the second name, so none of them moves, changes or removes that file, however often it starts. It is not a hard link: that is the same file, and
+the version before would write in it. Two stores that are different have different names, so a second copy is never written over by another one.
+
+- It stays for seven days from the day a version that works has first seen it, which the time of an empty file beside it says, `mail.db.original-….seen`. That is counted again when a new version has worked. So for a week there
+  are two copies. We first removed the second one at once, by comparing the times of the files, and a clock that was set back could then take the wrong one.
+- When no new version works, it stays. Versions until 0.1.3 do not know it, so then the owner has to remove it.
+- Only a name with exactly 16 of those characters is removed. The owner can have made a file with almost the same name.
+- It needs as much room again: twice the store, a fifth more and 67 MB. When there is less, nothing is changed. A version until 0.1.3 asks only for one copy before it starts the trial. The new one
+  then goes back before it copies anything or opens a window, and leaves a text with how much is missing, which the version before shows. It is not tried again, so the disk is not kept busy. The next version is, and it can be installed by hand when there
+  is room. Windows says how much is free for a folder and not for a file, and until 0.1.3 we asked for the file, so those versions never saw that a disk was too full.
+- A version that is installed by hand is not on trial. It makes only the copy with `original` in its name, and does not change the store without it. When the store cannot be
+  changed after that, the window waits twenty times as long as it took before it tries again, so the disk is not kept busy with copies.
+- The installed program ends a trial after 15 minutes. When the first copy has been read again, that is written beside it with its SHA-256, and the next start uses it and only makes the second one. That one is
+  read from the store itself, and has to be the same, so when the version before has fetched mail meanwhile the first copy is made again. A copy that is only half there has another name, and is removed first.
+
+It is only needed when the mail is gone or cannot be opened after a trial that failed. As long as the version from before shows the mail, that store is the newest. To use the copy by hand with that version: close the window and stop the daemon, and turn off the network. Move `mail.db` and `mail.db-wal` to another
+folder, because a log that is left there would be read as a part of the copy. Then copy the file with `original` in its name, the newest when there are more, to `mail.db`. The right one ends in 16 numbers and letters, and not in `.seen` or `.new`. Copy it, and do not open that file itself. **What waited to be sent when the
+copy was made waits in it again.** If you have used your mail since, look at what waits and remove what has been sent, before you turn on the network. `mail update back copy` does that by itself, and this does not.
+
 **A version that could not try** does not open the store itself, because that would change it without a copy. It goes through the daemon that has the
 store, or says that the same command is to be given once more.
 
@@ -194,6 +222,9 @@ copy is therefore made in the third way that SQLite describes as safe: the lock 
 all of the log is moved into the file, and then the file is copied. Then all of the
 copy is read again and has to be the same, by its SHA-256, before anything is changed. We first let the engine look at every page and index of the
 copy too. With 7 GB of mail that took 13 minutes on a laptop, and a store that is used every day and copied exactly needs no such look.
+When it has its name it is opened once more, to see that it is there, as long as it was, and of the right format. When any of this
+fails, also only the name, nothing is changed in the store. A copy from an earlier start of the same trial is not written over when
+the store has a newer format than it: a change of several steps was cut off then, and only that copy fits the version before.
 
 SQLite locks 512 bytes at 1 GiB in the file, and never has anything in the page where they are. On Windows nobody can read bytes that are locked, so the
 copy leaves them out. Without that no store of more than 1 GiB could be copied there.

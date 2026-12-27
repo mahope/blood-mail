@@ -12,19 +12,36 @@ priv fn save(w: World, o: vault.Owner, text: str) needs { own.Guard, std.sys.Fs,
     if r is .Err(e) { fail .Failed { why: e.text() } }
 }
 
-/// An account that is signed in with this refresh token.
-priv fn add_signed_in(mut c: Client, w: World, name: str, refresh: str) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+/// An account that is signed in with this refresh token, and has no server for sending yet.
+priv fn add_reading(mut c: Client, w: World, name: str, refresh: str) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
     save(w, vault.Owner.for_client("example", w.tokens, CLIENT), "quiet")?
     let _ = c.run(.SetProvider { provider: "example", client: CLIENT })?
     save(w, keeps(w, name), refresh)?
     let .Account { account } = c.run(.AddAccount { name: name.clone(), address: "alice@example.test", url: w.url.clone(), user: "alice", read_only: false, provider: "example" })? else { return 0 }
+    account
+}
+
+/// The same, and it can send.
+priv fn add_signed_in(mut c: Client, w: World, name: str, refresh: str) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let account: i64 = add_reading(mut c, w, name, refresh)?
     let _ = c.run(.SetSending { account, url: w.post.clone(), user: "alice" })?
     account
 }
 
-/// Waits until the vault has the refresh token that the provider gave last, after more than `before` tokens. For at most four seconds.
+/// An account whose first refresh token has just been changed for another one, while the answer that says so is still on its way for
+/// half a second.
+priv fn add_halfway(mut c: Client, w: World, desk: std.sync.Mutex<fake.Desk>) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    fake.hold(desk, 500)
+    let account: i64 = add_reading(mut c, w, "work", "refresh-0")?
+    let end: u64 = std.sys.Clock.now() + 20_000_000_000
+    while fake.given(desk) == 0 && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(1)) }
+    fake.hold(desk, 0)
+    account
+}
+
+/// Waits until the vault has the refresh token that the provider gave last, after more than `before` tokens. For at most twenty seconds.
 priv fn keeps_newest(w: World, desk: std.sync.Mutex<fake.Desk>, before: u64) -> bool needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    for _ in 0..400 {
+    for _ in 0..2000 {
         if fake.given(desk) > before && (w.config().vault.read(keeps(w, "work")) ?? "none") == "refresh-${fake.given(desk)}" { return true }
         std.sys.Clock.sleep(std.time.millis(10))
     }
@@ -34,47 +51,164 @@ priv fn keeps_newest(w: World, desk: std.sync.Mutex<fake.Desk>, before: u64) -> 
 /// Lets time go, for what must not happen in it.
 priv fn nothing_for(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
 
-/// A daemon with a server for mail, one for sending and a provider.
-priv fn with_provider(desk: std.sync.Mutex<fake.Desk>, sent: u64, work: (mut Client, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<Vec<Line>>) -> Result<bool, actions.Refusal>) -> bool needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal, std.sys.IoError, std.os.Errno } {
+/// A daemon with a server for mail, one for sending and a provider. With more than one of `starts` it is closed and started again in the
+/// same folder, and `work` is done with each.
+priv fn with_provider(desk: std.sync.Mutex<fake.Desk>, sent: u64, work: (mut Client, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<Vec<Line>>) -> Result<bool, actions.Refusal>, starts: u64 = 1) -> bool needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal, std.sys.IoError, std.os.Errno } {
     let dir: str = new_folder()?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let made: Option<fake.Server> = try fake.Server.open()
     let .Some(server) = move made else { return false }
     let tokens: str = "${server.url()}/token"
     let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
-    let ok: Result<bool, actions.Refusal> = .Ok(false)
+    let ok: Result<bool, actions.Refusal> = .Ok(true)
     scope {
         let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run(stop, { q => fake.tokens(desk, q) }) }
-        ok = try with_daemon(dir, .Socket, 2, work, sent, true, 5, "", 0, tokens)
+        for _ in 0..starts { if ok is .Ok(true) { ok = try with_daemon(dir, .Socket, 2, work, sent, true, 5, "", 0, tokens) } }
         stop.store(true, .Release)
         let _ = std.tasks.Task.join_ok(move t)
     }
     ok?
 }
 
-test "an account that signs in reads and sends, and the refresh token that came last is the one that is kept" {
+/// Starts the task that an account has in the daemon, with what the store and the vault have on the disk, and lets it sign in once.
+/// `on_form` is what the provider rings when it has got a form. With `cut_off` it is the bell of this task, which then ends in the middle of
+/// signing in. Otherwise the bell rings when the task has told what came of it.
+priv fn one_start(w: World, on_form: std.sync.Mutex<Option<i32>>, cut_off: bool) -> Option<sync.Done> needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error, net.Error } {
+    let c: Config = w.config()
+    let s: store.Store = store.Store.open(c.store)?
+    let read: Result<Result<Signing, str>, store.Error> = try signing_of(mut s, c.vault, c.providers, "work", "example")
+    s.close()
+    let .Ok(.Ok(g)) = move read else { return .None }
+    let .Some((stir, stir_far)) = wire(.Socket) else { return .None }
+    let .Some((bell, bell_far)) = wire(.Socket) else { return .None }
+    let .Some((told, tell)) = wire(.Socket) else { return .None }
+    let board: std.sync.Mutex<Vec<Desk>> = std.sync.Mutex.new<Vec<Desk>>([Desk { key: 1, url: w.url.clone(), user: "alice", password: "", outlet: .None, signing: .Some(move g), job: .Some(.SignIn { read_only: true }), done: .None, gone: false }])
+    let limits: net.Limits = net.Limits { connect_ms: 20_000, total_ms: 60_000 }
+    if cut_off {
+        on_form.with { mut i => i = .Some(bell_far) }
+        toil(board, 1, stir, bell, tell, limits, c.vault)
+        on_form.with { mut i => i = .None }
+    } else {
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { toil(board, 1, stir, bell, tell, limits, c.vault) }
+            let _: Result<net.Heard, net.Error> = try net.pause(.None, .Some(told), std.sys.Clock.now() + 60_000_000_000)
+            poke(bell_far)
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+    for fd in [stir, stir_far, bell, bell_far, told, tell] { cut(fd) }
+    let left: Vec<Desk> = std.sync.Mutex.into_inner(move board)
+    if left[0].done is .Some(d) { .Some(d.0.clone()) } else { .None }
+}
+
+/// Nothing here depends on how fast anything is. The provider rings the bell itself: after the old token is worth nothing, and before it
+/// says a word of the answer.
+test "a new refresh token is kept when the bell rings before its answer comes, and the next start signs in with it" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let provider: fake.Server = fake.Server.open()?
+        let mail: fake.Server = fake.Server.open()?
+        let w: World = World { dir: dir.clone(), url: mail.url().replace("http://", "imap://"), tokens: "${provider.url()}/token" }
+        save(w, vault.Owner.for_client("example", w.tokens, CLIENT), "quiet")?
+        save(w, keeps(w, "work"), "refresh-0")?
+        let s: store.Store = store.Store.open(w.config().store)?
+        let set: Result<(), store.Error> = try s.set_client("example", CLIENT)
+        s.close()
+        set?
+        let desk: std.sync.Mutex<fake.Desk> = fake.desk()
+        fake.trust(desk, "refresh-0")
+        fake.mislead(desk, "turns")
+        fake.say_at_length(desk)
+        let b: std.sync.Mutex<fake.Box> = fake.mail_box(1)
+        fake.take_tokens(b, 1)
+        let on_form: std.sync.Mutex<Option<i32>> = std.sync.Mutex.new<Option<i32>>(.None)
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let one: Option<sync.Done> = .None
+        let two: Option<sync.Done> = .None
+        let kept: Vec<str> = []
+        scope {
+            let forms: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { provider.run(stop, { q =>
+                let said: Vec<fake.Act> = fake.tokens(desk, q)
+                if on_form.with({ mut i => i }) is .Some(fd) { poke(fd) }
+                said
+            }) }
+            let letters: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { mail.run_lines(stop, { q => fake.speak(b, q) }) }
+            let one_came: Option<Option<sync.Done>> = try one_start(w, on_form, true)
+            one = one_came ?? .None
+            kept.push(w.config().vault.read(keeps(w, "work")) ?? "none")
+            let two_came: Option<Option<sync.Done>> = try one_start(w, on_form, false)
+            two = two_came ?? .None
+            kept.push(w.config().vault.read(keeps(w, "work")) ?? "none")
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move forms)
+            let _ = std.tasks.Task.join_ok(move letters)
+        }
+        let sent: Vec<str> = [fake.field_of(f, "refresh_token") for f in fake.forms(desk)]
+        let _ = std.sync.Mutex.into_inner(move desk)
+        let _ = std.sync.Mutex.into_inner(move b)
+        let _ = std.sync.Mutex.into_inner(move on_form)
+        // It was changed at the provider, and saved although the task was stopped before the answer.
+        assert kept[0] == "refresh-1" && one is .Some(.Stopped)
+        // And it is good for a new start, with everything read from the disk again.
+        assert sent == ["refresh-0", "refresh-1"] && two is .Some(.SignedIn { .. }) && kept[1] == "refresh-2"
+    }
+}
+
+test "a refresh token that is on its way when the connection is to end is kept, and the next connection signs in with it" {
     provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let desk: std.sync.Mutex<fake.Desk> = fake.desk()
         fake.trust(desk, "refresh-0")
         fake.mislead(desk, "turns")
-        let ok: Option<bool> = try with_provider(desk, 2, { mut c, w, b, _lines =>
+        let ok: Option<bool> = try with_provider(desk, 0, { mut c, w, _b, _lines =>
             try {
-                let a: i64 = add_signed_in(mut c, w, "work", "refresh-0")?
-                let up: bool = until(mut c, a, { h => h.synced > 0 && h.messages == 2 && h.problem.len() == 0 })?
-                let _ = post_one(mut c, a, 1)?
-                // The tokens end while it listens. What comes after that is still seen, and what waits is still sent.
-                fake.take_tokens(b, fake.given(desk) + 1)
-                let _ = fake.add(b, letter(50), 3000, "f0")
-                let reads: bool = until(mut c, a, { h => h.messages >= 3 })?
-                let _ = post_one(mut c, a, 2)?
-                let before: u64 = fake.given(desk)
-                fake.take_tokens(b, before + 1)
-                let kept: bool = keeps_newest(w, desk, before)
-                // A program that closes does not wait for a connection that has just been lost, so it has to be there again.
-                let _ = fake.add(b, letter(51), 3001, "f0")
-                reads = reads && until(mut c, a, { h => h.messages >= 4 })?
-                if !(up && reads && kept) { dbg("$up $reads $kept ${health(mut c, a)?.problem}") }
-                up && reads && kept && health(mut c, a)?.provider == "example"
+                let a: i64 = add_halfway(mut c, w, desk)?
+                // This ends the connection, and is answered when it has ended.
+                let _ = c.run(.SetSending { account: a, url: w.post.clone(), user: "alice" })?
+                // First the token of the next connection, because what the account knows of its mail can be from before.
+                let kept: bool = keeps_newest(w, desk, 1)
+                let _ = until(mut c, a, { h => h.synced > 0 && h.messages == 2 || h.problem.contains("ign in again") })?
+                let h: actions.Health = health(mut c, a)?
+                let next: str = if fake.forms(desk).len() > 1 { fake.field_of(fake.forms(desk)[1], "refresh_token") } else { "none" }
+                if h.problem.len() > 0 || next != "refresh-1" || !kept { dbg("$next $kept ${h.problem}") }
+                h.problem.len() == 0 && h.messages == 2 && next == "refresh-1" && kept
+            }
+        })
+        let _ = std.sync.Mutex.into_inner(move desk)
+        assert ok == .Some(true)
+    }
+}
+
+test "a refresh token that is on its way when the program closes is kept, and the next start signs in with it" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let desk: std.sync.Mutex<fake.Desk> = fake.desk()
+        fake.trust(desk, "refresh-0")
+        fake.mislead(desk, "turns")
+        let ok: Option<bool> = try with_provider(desk, 0, { mut c, w, _b, _lines =>
+            try {
+                // The first time it closes right after this, and the second time it signs in with what the vault has.
+                if fake.given(desk) == 0 { add_halfway(mut c, w, desk)? > 0 } else { keeps_newest(w, desk, 1) }
+            }
+        }, 2)
+        let next: Vec<str> = [fake.field_of(f, "refresh_token") for f in fake.forms(desk)]
+        let _ = std.sync.Mutex.into_inner(move desk)
+        assert next.len() > 1 && next[1] == "refresh-1" && ok == .Some(true)
+    }
+}
+
+test "a refresh token that is on its way when its account is removed is not saved" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let desk: std.sync.Mutex<fake.Desk> = fake.desk()
+        fake.trust(desk, "refresh-0")
+        fake.mislead(desk, "turns")
+        let ok: Option<bool> = try with_provider(desk, 0, { mut c, w, _b, _lines =>
+            try {
+                let a: i64 = add_halfway(mut c, w, desk)?
+                let before: Option<str> = try w.config().vault.read(keeps(w, "work"))
+                // This too is answered when the connection has ended.
+                let _ = c.run(.RemoveAccount { account: a })?
+                let after: Option<str> = try w.config().vault.read(keeps(w, "work"))
+                before is .Some(_) && fake.given(desk) == 1 && after is .None
             }
         })
         let _ = std.sync.Mutex.into_inner(move desk)

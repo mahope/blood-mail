@@ -27,7 +27,9 @@ for kind in crash late hang copies; do
     is "one that does this: $kind" "$(run "$a")" '0.1.1 has 10'
     is "the store after $kind" "$(cat "$a/mail.db")" 10
     is "the copy after $kind" "$(ls "$a"/*.before 2> /dev/null || true)" ''
-    is "the note after $kind" "$(grep note "$a/versions/state")" 'note back 0.1.2'
+    # The first and the last of these have not changed the store.
+    case $kind in late|hang) note='note back 0.1.2 had changed your mail, and that file is kept for seven days as mail.db.replaced-N. 0.1.2';; *) note='note back 0.1.2';; esac
+    is "the note after $kind" "$(grep note "$a/versions/state" | sed 's/replaced-[0-9]*/replaced-N/')" "$note"
     is "again after $kind" "$(put "$a" 0.1.2 good 11 || true)" 'not put: 0.1.2 did not work here'
     sed -i '/^bad /d' "$a/versions/state"
 done
@@ -38,7 +40,8 @@ for n in 1 2; do
     is "Ctrl+C, $n" "$(grep -E 'trial|stopped' "$a/versions/state" | tr '\n' ' ')" "trial $n mail stopped $n "
 done
 is 'after Ctrl+C twice' "$(run "$a")" '0.1.1 has 10'
-is 'it is not called bad' "$(grep -E 'bad|note' "$a/versions/state")" 'note stopped 0.1.2'
+is 'it is not called bad' "$(grep -E 'bad|note' "$a/versions/state" | sed 's/replaced-[0-9]*/replaced-N/')" 'note stopped 0.1.2 had changed your mail, and that file is kept for seven days as mail.db.replaced-N. 0.1.2'
+is 'every store that made way is there' "$(cat "$a"/mail.db.replaced-? | tr '\n' ' ')" '111111'
 for kind in early busy; do
     put "$a" 0.1.2 $kind 11 > /dev/null
     for _ in 1 2 3 4; do run "$a" > /dev/null; done

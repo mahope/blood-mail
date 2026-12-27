@@ -36,7 +36,8 @@ be seen stays where it is, and an open thread is not changed: a line above it sa
 further down are read again when they are about to be seen. News is read at most every 300 ms.
 
 **Closing the window ends the daemon in it.** The changes that the owner has made are given to the daemon first, for up to
-ten seconds. They are in the store then. What has not reached the server is sent the next time a daemon runs.
+ten seconds. They are in the store then. What has not reached the server is sent the next time a daemon runs. The program can stay for
+ten seconds more after the window is gone, when a new refresh token is on its way. See [ADR 12](0012-provider-sign-in.md).
 
 ### The connection
 

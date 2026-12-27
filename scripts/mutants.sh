@@ -4,13 +4,16 @@
 # a part of it. In it, ⏎ stands for a line break. A text that is in more than one place of its file is not tried: only one
 # of them would be broken, and nobody would hear about the others.
 # ONLY=TEXT runs only the tests with that text, which is faster: what they catch, all of them catch.
-# BLOOD_JOBS sets how many run at once (default 4), and MUTANT_SECONDS how long each may take (default 300).
+# BLOOD_JOBS sets how many run at once (default 4), and MUTANT_SECONDS how long each may take (default
+# 900). That includes building it, so it is longer than one test may take.
 # Each works on a copy of the cache of its package, which can be gigabytes. Fewer run at once when the copies would together
 # be larger than BLOOD_COPIES_MB (default 6000). One always runs.
 # The working copy is not changed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
+# As in scripts/test.sh. A test that only ran out of time has not noticed anything.
+export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-300000}
 mkdir -p "$root/build"
 # What a run left behind that was killed. The name ends with the number of the process that made it.
 for old in "$root"/build/mutants.*; do
@@ -56,12 +59,14 @@ one() {
     # A warm cache of the same code makes each run several times faster.
     if [ -d "$root/build/db/$package" ]; then cp -r "$root/build/db/$package" "$copy/db" 2>/dev/null || rm -rf "$copy/db"; fi
     OLD=$old NEW=$new perl -0777 -pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/' "$copy/$file"
-    (cd "$copy" && timeout "${MUTANT_SECONDS:-300}" blood --db "$copy/db" test "$package" ${ONLY:+-k "$ONLY"}) > "$work/$n.log" 2>&1 || code=$?
-    # Only a test that ran and failed counts, not code that does not build.
-    if [ "$code" != 0 ] && grep -qE ' failed=[1-9]' "$work/$n.log" && ! grep -qE ' refused=[1-9]' "$work/$n.log"; then
-        echo "caught  $file: $4 -> $5 ($((SECONDS - start)) s, $(grep -oE 'failed=[0-9]+' "$work/$n.log" | tail -n 1))"
+    (cd "$copy" && timeout "${MUTANT_SECONDS:-900}" blood --db "$copy/db" test "$package" ${ONLY:+-k "$ONLY"}) > "$work/$n.log" 2>&1 || code=$?
+    # Only a test that ran and failed counts, not code that does not build, and not one that was stopped for the time it took.
+    if [ "$code" != 0 ] && grep -qE '^ *fail cases=' "$work/$n.log" && grep -qE ' failed=[1-9]' "$work/$n.log" && ! grep -qE ' refused=[1-9]' "$work/$n.log"; then
+        # In one piece, so that the names of another one do not come in between.
+        printf '%s\n' "caught  $file: $4 -> $5 ($((SECONDS - start)) s, $(grep -oE 'failed=[0-9]+' "$work/$n.log" | tail -n 1))
+$(grep -E '^ *fail cases=' "$work/$n.log" | cut -c1-240)"
         echo ok > "$work/$n.result"
-    elif [ "$code" = 137 ] || [ "$code" = 124 ]; then
+    elif [ "$code" = 137 ] || [ "$code" = 124 ] || grep -q 'case timed out' "$work/$n.log"; then
         # Killed, mostly because the memory was full, or stopped for the time it took. That says nothing about the tests.
         echo "UNTRIED $file: $4 -> $5 (exit $code)"
         echo bad > "$work/$n.result"
