@@ -19,6 +19,17 @@ pub enum Handover {
     File { key: str, folder: str, raw: Vec<u8>, deep: bool }
 }
 
+/// Why a message was not found where it was looked for.
+@derive(Copy, Eq, Show)
+pub enum Unseen {
+    /// The folder was looked through, and it is not there.
+    Absent
+    /// The server did not look for it.
+    Shut
+    /// The server does not have the folder.
+    NoFolder
+}
+
 pub enum Posted {
     /// The largest message that the server takes, when it says so.
     Size { largest: Option<u64> }
@@ -35,7 +46,7 @@ pub enum Posted {
     /// The dot was said, and the answer was lost.
     Unknown
     Found
-    NotFound
+    NotFound { how: Unseen }
     /// Sent mail could not be read.
     CannotLook
     Filed
@@ -361,30 +372,32 @@ priv fn say_the_dot(move h: Postman) -> Posted needs { std.sys.Net, std.sys.Poll
 
 // ---- the copy in sent mail
 
-/// Whether the message is in the folder. When it is not among the newest, the server is asked to look for it, if `deep` says so.
-priv fn is_there(mut w: Wire, mut b: Book, folder: str, key: str, deep: bool = true) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
-    let .Some(f) = b.folder(folder) else { return false }
+/// Looks for the message in the folder, and gives nothing when it is there. When it is not among the newest, the server is asked to look for
+/// it, if `deep` says so.
+priv fn look_for(mut w: Wire, mut b: Book, folder: str, key: str, deep: bool = true) -> Option<Unseen> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let .Some(f) = b.folder(folder) else { return .Some(.NoFolder) }
     // It is opened again each time, so that what came since is seen.
     match w.enter(f, .None, false)? {
-        .Away => false,
+        .Away => .Some(.NoFolder),
         .Closed => fail .Method { kind: .Unavailable },
         .Open { o, .. } => {
-            if o.messages == 0 { return false }
+            if o.messages == 0 { return .Some(.Absent) }
             // They are asked for by number. A server can say that a search found nothing when it is there.
             let next: u64 = o.uid_next ?? {
                 let all: Vec<u64> = numbers(w.there()?)
-                if all.len() == 0 { return false }
+                if all.len() == 0 { return .Some(.Absent) }
                 all[all.len() - 1] + 1
             }
             let from: u64 = if next > NEWEST { next - NEWEST } else { 1 }
-            if has_one(mut w, [imap.Range { from, to: imap.MAX_UID }], key)? { return true }
-            if !deep { return false }
-            if from == 1 { return false }
+            if has_one(mut w, [imap.Range { from, to: imap.MAX_UID }], key)? { return .None }
+            if !deep { return .Some(.Absent) }
+            if from == 1 { return .Some(.Absent) }
             let r: Reply = w.ask(try w.s.search(.MessageId { id: key.clone() }))?
-            let .Yes { got, events } = move r else { return false }
+            let .Yes { got, events } = move r else { return .Some(.Shut) }
             w.same_folder(events)?
             // What is found is read too. A server that finds everything has not looked.
-            imap.count(got.found) <= MOST_ALIKE && has_one(mut w, got.found, key)?
+            if imap.count(got.found) > MOST_ALIKE { return .Some(.Shut) }
+            if has_one(mut w, got.found, key)? { .None } else { .Some(.Absent) }
         }
     }
 }
@@ -401,8 +414,8 @@ fn look_among_all(mut w: Wire, mut b: Book, e: Handover) -> Posted needs { std.s
     b.must_show()?
     let all: str = b.racks[ALL].key.clone()
     match e {
-        .Look { key, .. } => if is_there(mut w, mut b, all, key)? { .Found } else { .NotFound },
-        .File { key, .. } => if is_there(mut w, mut b, all, key)? { .Filed } else { .NoCopy { why: "the server has not put a copy in sent mail", later: true } },
+        .Look { key, .. } => if look_for(mut w, mut b, all, key)? is .Some(how) { .NotFound { how } } else { .Found },
+        .File { key, .. } => if look_for(mut w, mut b, all, key)? is .None { .Filed } else { .NoCopy { why: "the server has not put a copy in sent mail", later: true } },
         _ => fail .Missing,
     }
 }
@@ -411,12 +424,12 @@ fn look_among_all(mut w: Wire, mut b: Book, e: Handover) -> Posted needs { std.s
 priv fn look_or_file(mut w: Wire, mut b: Book, e: Handover) -> Posted needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
     match e {
         .Look { key, folder } => {
-            let there: bool = is_there(mut w, mut b, folder, key)?
-            if there { b.read_soon(folder) }
-            if there { .Found } else { .NotFound }
+            if look_for(mut w, mut b, folder, key)? is .Some(how) { return .NotFound { how } }
+            b.read_soon(folder)
+            .Found
         }
         .File { key, folder, raw, deep } => {
-            if is_there(mut w, mut b, folder, key, deep)? {
+            if look_for(mut w, mut b, folder, key, deep)? is .None {
                 b.read_soon(folder)
                 return .Filed
             }
@@ -565,12 +578,14 @@ fn Progress.posted(mut p: Progress, mut s: store.Store, r: Posted, wall: i64) ->
             s.post_sent(id, .InSent, partly, wall)?
             true
         }
-        .NotFound => {
+        .NotFound { how } => {
             if p.post_asks < MOST_ASKS {
                 s.post_later(id, wall + p.pace.grace, true)?
                 return false
             }
-            s.post_unknown(id, NOT_THERE, wall)?
+            // How often it is looked for is the same for all of them. Only what the owner reads is not, and that is about the last time.
+            let why: str = match how { .Absent => NOT_THERE, .Shut => NOT_LOOKED, .NoFolder => NO_PLACE }
+            s.post_unknown(id, why, wall)?
             true
         }
         .CannotLook => {

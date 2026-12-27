@@ -54,9 +54,9 @@ draft comes back with the notice `sent-unknown`. That there is no copy proves no
 never make one, and we only do after a yes. So nobody is told that it was not sent, and the owner hears what was really done:
 
 - It was looked for and is not there: it can have arrived all the same, and the safest is to ask somebody it is for.
-- Sent mail could not be looked through, nine times in a row: the same, and the owner is asked to look there. Nothing is said about
-  what we have seen.
-- The account has no folder for sent mail: it could not be looked for anywhere, and it can have arrived.
+- Sent mail could not be looked through, nine times in a row, or the server did not search when it was asked to: the same, and the owner is asked to look there.
+  Nothing is said about what we have seen.
+- The account has no folder for sent mail, or the server says that it is gone: it could not be looked for anywhere, and it can have arrived.
 
 The draft says it too, and is sent again only by somebody who chooses to ([ADR 5](0005-sending.md)).
 
