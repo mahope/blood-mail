@@ -154,6 +154,7 @@ tests both in a few seconds, without building anything.
 - What cannot be read now is not damaged. Only what is not what was signed is, and only a version that failed is bad.
 - The keys in `update/keys.blood` are for tests. Those of our releases are in `update/release.keys` and are put in a copy when a release is built. No secret key is ever in the repository or on GitHub.
 - The program's name is in `program/program.blood` and nowhere else in the code.
+- An address never loses its end, because the end says who runs it. Draw it with `app/address.blood`.
 - No code from GPL or AGPL projects, not even as a model.
 
 ## Blood, learned the hard way
