@@ -311,6 +311,10 @@ def change(store, trial, state):
     """Changes a copy, and puts it in the place of the store in one step. Gives why it could not, or nothing."""
     free, two_names = disk(store)
     before = store + ".before"
+    # What a start before this one left half done goes when the log has been emptied, also when the second copy of that start is used again.
+    for end in ".before.new", ".next", ".next-wal", ".next-shm", ".next-journal", ".next.lock", ".original.new":
+        if FAULT != "noempty" or end != ".original.new":
+            remove(store + end)
     used = read_second(store)
     # A copy that is noted stays: one that is noted and gone means that the new version has worked.
     to_note = trial and not state.has("copy")
@@ -322,6 +326,8 @@ def change(store, trial, state):
         os.link(store, before + ".new")
     if FAULT != "nocopy" and not used:
         second(store)
+    # With noempty this file hides that the log is empty, so it stays until there is a second copy.
+    remove(store + ".original.new")
     following = store + ".next"
     copy_file(store, following)
     if used and sum_of(following) != used:
