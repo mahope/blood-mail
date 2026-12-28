@@ -226,6 +226,18 @@ do_send() { # [later]
         password $who | "$mail" --store "$from" account add work "$account" $who@example.test > /dev/null
     fi
     timeout 60 "$mail" --store "$from" sync > /dev/null
+    if [ "$over" = jmap ]; then
+        # That the server did not send something is only believed when it still knows of something older. So there is one.
+        d=$("$mail" --store "$from" write --account 1 --to "$who@example.test" --subject "the first" --body "Text" --json | grep -o '"draft":[0-9]*' | cut -d: -f2)
+        "$mail" --store "$from" send "$d" > /dev/null 2>&1
+        for _ in $(seq 60); do
+            timeout 60 "$mail" --store "$from" sync > /dev/null
+            [ "$(waiting "$from" "$("$mail" --store "$from" status --json)")" != 0 ] || break
+            sleep 0.5
+        done
+        [ "$(waiting "$from" "$("$mail" --store "$from" status --json)")" = 0 ] || fail "the first message does not leave"
+        sleep 2
+    fi
     [ -z "$later" ] || first=$(($(date +%s) + 60))
     for i in $(seq "$n"); do
         d=$("$mail" --store "$from" write --account 1 --to "Bo <$who_to@example.test>" --bcc $who_copy@example.test --subject "numbered $i" --body "Text $i, æøå" --json | grep -o '"draft":[0-9]*' | cut -d: -f2)
