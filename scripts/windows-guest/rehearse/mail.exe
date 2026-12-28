@@ -1,0 +1,510 @@
+#!/usr/bin/python3 -I
+"""NOT the program. It behaves as mail does from the outside, for the rehearsal on Linux, so that the scripts of the trial can be tried.
+
+It reads which version it is from the file `version` beside it. The steps of an update are the ones of docs/adr/0011-updates.md, in the same
+order and with the same names of files, with a short pause at each. The older versions start the newer one, count its starts, and put the
+store back, as they do. Its stores are those of rehearse/stores.py.
+
+FAKE_FAULT makes the new version wrong in one way: lost, twice, missing, half, nocopy, never, hang, standstill.
+"""
+import datetime
+import email
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(sys.argv[0]))
+ME = open(os.path.join(HERE, "version")).read().strip()
+FORMAT = {"0.1.0": 14, "0.1.1": 15, "0.1.2": 15, "0.1.3": 17, "0.1.5": 18}
+NEW = "0.1.5"
+FAULT = os.environ.get("FAKE_FAULT", "") if ME == NEW else ""
+STARTED = os.environ.get("FAKE_STARTED", "")
+SPARE = 67108864
+WEEK = 7 * 86400
+
+
+def rest():
+    time.sleep(float(os.environ.get("FAKE_PAUSE", "0.04")))
+
+
+def out(text, code=0):
+    print(text, flush=True)
+    return code
+
+
+def bad(text, code=1):
+    print(text, file=sys.stderr, flush=True)
+    return code
+
+
+# ---- files, with somebody else who holds one of them
+
+def held(*paths):
+    return any(os.path.exists(p + ".held") for p in paths)
+
+
+def rename(a, b):
+    """As on Windows: a file that another program has open cannot be renamed or replaced. It tries for a second."""
+    for n in range(5):
+        if not held(a, b):
+            os.rename(a, b)
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def remove(path):
+    if os.path.exists(path) and not held(path):
+        os.remove(path)
+
+
+def size(path):
+    return os.path.getsize(path) if os.path.exists(path) else 0
+
+
+def sum_of(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def look(path):
+    """The format, 0 for something that is no store, and -1 for nothing."""
+    if not os.path.exists(path):
+        return -1
+    with open(path, "rb") as f:
+        head = f.read(100)
+    if len(head) < 100 or not head.startswith(b"SQLite format 3\0"):
+        return 0
+    return int.from_bytes(head[60:64], "big")
+
+
+def disk(path):
+    """What the rehearsal says about the disk: how much is free, and whether a file can have two names."""
+    free, names, at = 10**12, True, os.path.dirname(path)
+    while at != "/":
+        if os.path.exists(os.path.join(at, ".free")):
+            free = int(open(os.path.join(at, ".free")).read())
+        if os.path.basename(at) == "EXFAT":
+            names = False
+        at = os.path.dirname(at)
+    return free, names
+
+
+# ---- which version is used, and whether it is on trial
+
+class State:
+    def __init__(self, folder):
+        self.path = os.path.join(folder, "versions", "state")
+        self.now, self.format, self.before, self.trial, self.lead, self.lines = "", 0, "", None, "mail", []
+        if not os.path.exists(self.path):
+            return
+        for line in open(self.path).read().splitlines()[1:]:
+            word, _, more = line.partition(" ")
+            if word == "now":
+                self.now = more
+            elif word == "before":
+                number, _, self.before = more.partition(" ")
+                self.format = int(number)
+            elif word == "trial":
+                number, self.lead = more.split(" ")
+                self.trial = int(number)
+            elif word != "end":
+                self.lines.append(line)
+
+    def has(self, word):
+        return [x.split(" ", 1)[1] for x in self.lines if x.startswith(word + " ")]
+
+    def drop(self, word):
+        self.lines = [x for x in self.lines if not x.startswith(word + " ")]
+
+    def save(self):
+        text = f"mail versions 1\nnow {self.now}\nbefore {self.format} {self.before}\n"
+        if self.trial is not None:
+            text += f"trial {self.trial} {self.lead}\n"
+        with open(self.path + ".new", "w") as f:
+            f.write(text + "".join(x + "\n" for x in self.lines) + "end\n")
+        return rename(self.path + ".new", self.path)
+
+    def give_up(self, version):
+        self.now, self.trial = self.before, None
+        self.drop("copy")
+        self.lines.append("bad " + version)
+
+
+def is_approved(folder, version):
+    """The text has the sum of the program in it, and stands for the signature too."""
+    try:
+        return open(os.path.join(folder, "update.txt")).read().strip() == sum_of(os.path.join(folder, "mail.exe"))
+    except FileNotFoundError:
+        return False
+
+
+def start(root, version, trial):
+    env = dict(os.environ, FAKE_STARTED="trial" if trial else "yes", FAKE_ROOT=root)
+    return subprocess.run([os.path.join(root, "versions", version, "mail.exe"), *sys.argv[1:]], env=env).returncode
+
+
+def put_back(state, store):
+    """The copy takes the place of a store that is too new or cannot be read."""
+    now, copy = look(store), store + ".before"
+    if not os.path.exists(copy):
+        state.drop("restore")
+        return
+    if 0 < now <= state.format:
+        remove(copy)
+        state.drop("restore")
+        return
+    if now == 0:
+        for end in "", "-wal":
+            if os.path.exists(store + end):
+                rename(store + end, store + ".damaged" + end)
+    if rename(copy, store):
+        for end in "-wal", "-shm":
+            remove(store + end)
+        state.drop("restore")
+    elif not state.has("restore"):
+        state.lines.append(f"restore {state.format} {store}")
+
+
+def launch(store):
+    """What an installed version does before anything else. None when it is to do the work itself."""
+    while True:
+        s = State(HERE)
+        if s.has("restore"):
+            put_back(s, store)
+            s.save()
+        if not s.now or s.now == ME:
+            return None
+        if s.trial is None:
+            return start(HERE, s.now, False)
+        version, older = s.now, (lambda: start(HERE, s.before, False) if s.before else None)
+        if s.trial >= 2:
+            copied = s.has("copy")
+            s.give_up(version)
+            if copied:
+                put_back(s, store)
+            s.save()
+            continue
+        s.trial += 1
+        s.save()
+        if not is_approved(os.path.join(HERE, "versions", version), version):
+            s.give_up(version)
+            s.save()
+            return older()
+        code = start(HERE, version, True)
+        if code == 0:
+            return 0
+        if code == 77:
+            return older()
+
+
+# ---- an update, step by step
+
+def needs(length, copies):
+    return length * copies + length // 5 + SPARE
+
+
+def copy_file(a, b):
+    with open(a, "rb") as f, open(b, "wb") as t:
+        data = f.read()
+        t.write(data[: len(data) // 2])
+        t.flush()
+        rest()
+        t.write(data[len(data) // 2:])
+    rest()
+
+
+def migrate(path):
+    db = sqlite3.connect(path, isolation_level=None)
+    have = db.execute("PRAGMA user_version").fetchone()[0]
+    db.execute("PRAGMA wal_autocheckpoint = 0")
+    db.execute("BEGIN")
+    if have < 16 <= FORMAT[ME]:
+        db.execute("ALTER TABLE posts ADD COLUMN at INTEGER NOT NULL DEFAULT 0")
+    db.execute(f"CREATE TABLE IF NOT EXISTS step_{FORMAT[ME]}(id INTEGER PRIMARY KEY)")
+    if FAULT == "lost":
+        db.execute("DELETE FROM messages WHERE subject = 'second'")
+    if FAULT == "twice":
+        db.execute("INSERT INTO raw(id, data) SELECT 900, data FROM raw WHERE id = 1")
+        db.execute("INSERT INTO messages(id, subject) SELECT 900, subject FROM messages WHERE id = 1")
+        db.execute("INSERT INTO placed(message) VALUES (900)")
+    db.execute(f"PRAGMA user_version = {FORMAT[ME]}")
+    db.execute("COMMIT")
+    rest()
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db.close()
+
+
+def empty_log(store):
+    db = sqlite3.connect(store)
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db.close()
+
+
+def second(store):
+    """The second copy, or the one that a start before this has made."""
+    note = store + ".original.sum"
+    if os.path.exists(note):
+        s = open(note).read()
+        path = f"{store}.original-{s[:16]}"
+        if os.path.exists(path) and s == sum_of(store) == sum_of(path):
+            return
+    copy_file(store, store + ".original.new")
+    s = sum_of(store + ".original.new")
+    os.rename(store + ".original.new", f"{store}.original-{s[:16]}")
+    with open(note, "w") as f:
+        f.write(s)
+    rest()
+
+
+def change(store, trial, state):
+    """Changes a copy, and puts it in the place of the store in one step."""
+    _, two_names = disk(store)
+    if FAULT != "nocopy":
+        second(store)
+    following = store + ".next"
+    copy_file(store, following)
+    if FAULT == "never":
+        # The step `changing` cannot be seen from outside.
+        shutil.copyfile(following, store + ".elsewhere")
+        migrate(store + ".elsewhere")
+        os.rename(store + ".elsewhere", following)
+    else:
+        for end in "-wal", "-shm":
+            open(following + end, "wb").close()
+        migrate(following)
+    rest()
+    if trial:
+        before = store + ".before"
+        remove(before)
+        if two_names:
+            os.link(store, before + ".new")
+        else:
+            copy_file(store, before + ".new")
+        if not rename(before + ".new", before):
+            return False
+        rest()
+        if not state.has("copy"):
+            state.lines.append("copy " + store)
+        if not state.save():
+            return False
+        rest()
+    if FAULT == "missing":
+        os.remove(store)
+        time.sleep(0.3)
+    if FAULT == "half":
+        with open(following, "rb") as f, open(store, "r+b") as t:
+            data = f.read()
+            t.write(data[: len(data) // 2])
+            t.flush()
+            time.sleep(0.3)
+            t.write(data[len(data) // 2:])
+        os.remove(following)
+    elif not rename(following, store):
+        remove(following)
+        return False
+    rest()
+    remove(store + ".original.sum")
+    return True
+
+
+def prove(store, state):
+    kept = store + ".kept"
+    if os.path.isdir(kept + ".from"):
+        return False
+    if os.path.exists(store + ".before"):
+        with open(kept + ".from", "w") as f:
+            f.write(f"mail copy 1\nnow {state.now}\nbefore {state.before or VERSION_BEFORE.get(state.format, '')}\nmade {int(time.time())}\nend\n")
+        if not rename(store + ".before", kept):
+            return False
+    state.trial = None
+    state.drop("copy")
+    if not state.save():
+        return False
+    for path in originals(store):
+        open(path + ".seen", "w").close()
+    return True
+
+
+VERSION_BEFORE = {14: "0.1.0", 15: "0.1.2", 17: "0.1.3"}
+
+
+def originals(store):
+    folder = os.path.dirname(store)
+    return [os.path.join(folder, n) for n in os.listdir(folder) if re.fullmatch(r"mail\.db\.original-[0-9a-f]{16}", n)]
+
+
+def on_trial(store):
+    """The number that it ends with when it cannot go on, or None when the store can be used and the trial is over."""
+    root = os.environ["FAKE_ROOT"]
+    s = State(root)
+    if FAULT == "hang":
+        time.sleep(3600)
+    if FAULT == "standstill":
+        stand_still()
+    have, noted = look(store), bool(s.has("copy"))
+    if noted and have <= 0:
+        s.give_up(ME)
+        s.save()
+        return bad(f"{ME} cannot read your mail, and has put nothing in its place. An older copy ends in .before, beside mail.db", 77)
+    if 0 < have < FORMAT[ME]:
+        length = size(store) + size(store + "-wal")
+        for end in ".original.new", ".before.new", ".next", ".next-wal", ".next-shm":
+            remove(store + end)
+        if not noted:
+            remove(store + ".before")
+        free, two_names = disk(store)
+        most = needs(length, 2 if two_names else 3)
+        if ME == NEW and free < most:
+            s.give_up(ME)
+            s.save()
+            return bad(f"{ME} needs {most / 1e9:.1f} GB of free room to copy your mail first, and {(most - free) / 1e9:.1f} GB of it is missing. Make room, and then install it by hand", 77)
+        rest()
+        empty_log(store)
+        rest()
+        if size(store + "-wal") or not change(store, True, s):
+            return 1
+    return None if prove(store, State(root)) else 1
+
+
+def stand_still():
+    """Once: everything in the machine stops, and nothing says so. rehearse/machine.sh leads the group, and is what the host talks to."""
+    mark = os.path.join(os.environ["GUEST_HOME"], "stood")
+    if os.path.exists(mark):
+        return
+    open(mark, "w").close()
+    group = os.getpgid(0)
+    for name in os.listdir("/proc"):
+        if name.isdigit() and int(name) not in (group, os.getpid()):
+            try:
+                if os.getpgid(int(name)) == group:
+                    os.kill(int(name), signal.SIGSTOP)
+            except ProcessLookupError:
+                pass
+    os.kill(os.getpid(), signal.SIGSTOP)
+
+
+def tend(store):
+    """The copies go after seven days."""
+    note = store + ".kept.from"
+    if os.path.isfile(note) and int(re.search(r"(?m)^made (\d+)", open(note).read())[1]) < time.time() - WEEK:
+        remove(store + ".kept")
+        remove(note)
+    for path in originals(store):
+        if os.path.exists(path + ".seen") and os.path.getmtime(path + ".seen") < time.time() - WEEK:
+            remove(path)
+            remove(path + ".seen")
+
+
+# ---- what a command does
+
+def go_back(store, root, words, as_json):
+    s, note = State(root), store + ".kept.from"
+    if words[2:3] != ["copy"]:
+        return bad("the store is too new for the version before. Say `mail update back copy` to use the copy")
+    if not os.path.isfile(note) or not os.path.exists(store + ".kept"):
+        return bad("there is no copy")
+    text = open(note).read()
+    before, day = re.search(r"(?m)^before (.*)", text)[1], datetime.date.fromtimestamp(int(re.search(r"(?m)^made (\d+)", text)[1])).isoformat()
+    if look(store + ".kept") < FORMAT["0.1.3"]:
+        return bad("that copy cannot be used, because it is from before 0.1.3")
+    if len(words) < 4:
+        return out(json.dumps({"copy": day}) if as_json else f"The copy is from {day}, and from {before}. This is lost: what came later")
+    if words[3] != day:
+        return bad(f"the copy is from {day}")
+    empty_log(store)
+    os.rename(store, store + ".replaced-1")
+    os.rename(store + ".kept", store)
+    remove(note)
+    db = sqlite3.connect(store)
+    db.execute("UPDATE drafts SET gone = 0 WHERE id IN (SELECT draft FROM posts)")
+    db.execute("DELETE FROM posts")
+    db.commit()
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db.close()
+    s.now = s.before
+    s.lines.append("back " + NEW)
+    s.save()
+    return out(f"{before} is used again")
+
+
+def work(store, args, trial_code=None):
+    as_json = "--json" in args
+    words = [a for a in args if a != "--json"]
+    if words == ["version"]:
+        return out(f"mail {ME}")
+    root = os.environ.get("FAKE_ROOT", HERE)
+    if words[0] == "update" and (ME != NEW or words[1:2] != ["back"]):
+        return out("there is nothing to try")
+    have = look(store)
+    if have > FORMAT[ME]:
+        return bad("the store was made by a newer version of this program")
+    if have == 0:
+        return bad("the store cannot be read")
+    if 0 < have < FORMAT[ME]:
+        # Installed by hand, over the mail of an older version.
+        most = needs(size(store) + size(store + "-wal"), 2)
+        if disk(store)[0] < most:
+            return bad(f"there is no room to copy the mail first, or it cannot be seen how much there is. It needs {most // 1000000 + 1} MB. Nothing was changed")
+        empty_log(store)
+        if not change(store, False, None):
+            return bad("the store could not be changed")
+    if ME == NEW and STARTED:
+        tend(store)
+        if words[0] == "update":
+            return go_back(store, root, words, as_json)
+    db = sqlite3.connect(store)
+    db.execute("INSERT INTO audit(what) VALUES (?)", (words[0],))
+    if words[0] == "list":
+        found = [s for (s,) in db.execute("SELECT subject FROM messages ORDER BY id DESC LIMIT 50")]
+        text = json.dumps({"threads": [{"count": 1, "from_message": {"subject": s}} for s in found]}) if as_json else "\n".join(found)
+    elif words[0] == "drafts":
+        text = json.dumps({"drafts": [{"draft": n, "from_message": {"to": t, "subject": s, "body": b + "\n"}} for n, t, s, b in db.execute("SELECT id, recipients, subject, body FROM drafts WHERE gone = 0")]})
+    elif words[0] == "scheduled":
+        text = json.dumps({"scheduled": [{"leaves": a, "to": t, "subject": s} for a, t, s in db.execute("SELECT p.at, p.recipients, d.subject FROM posts p JOIN drafts d ON d.id = p.draft WHERE p.at <> 0")]})
+    elif words[0] == "import":
+        text = "imported"
+        for path in [w for w in words if w.endswith(".eml")]:
+            data = open(path, "rb").read()
+            n = db.execute("INSERT INTO messages(subject) VALUES (?)", (email.message_from_bytes(data)["Subject"],)).lastrowid
+            db.execute("INSERT INTO raw(id, data) VALUES (?, ?)", (n, data))
+            db.execute("INSERT INTO placed(message) VALUES (?)", (n,))
+    elif words[0] == "write":
+        given = dict(zip(words[1::2], words[2::2]))
+        db.execute("INSERT INTO drafts(subject, body, recipients, gone) VALUES (?, ?, ?, 0)", (given["--subject"], given["--body"], given["--to"]))
+        text = "saved"
+    else:
+        return bad(f"there is no command {words[0]}", 2)
+    db.commit()
+    out(text)
+    if ME in ("0.1.0", "0.1.1"):
+        # They leave what they wrote in the log.
+        os._exit(0)
+    db.close()
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] != ["--store"]:
+        return work("", args)
+    store, args = args[1], args[2:]
+    if not STARTED and os.path.exists(os.path.join(HERE, "versions", "state")):
+        code = launch(store)
+        if code is not None:
+            return code
+    if STARTED == "trial":
+        code = on_trial(store)
+        if code is not None:
+            return code
+    return work(store, args)
+
+
+sys.exit(main())

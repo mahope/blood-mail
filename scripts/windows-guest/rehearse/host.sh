@@ -1,0 +1,28 @@
+# The machine of the rehearsal: not a Windows in QEMU, but guest.ps1 in PowerShell 7 beside this script, and folders for disks.
+# Read by run.sh, which goes the same way through the cases with this as with the real one.
+export GUEST_REHEARSAL=yes GUEST_HOME="$PWD/home" GUEST_DISKS="$PWD/disks"
+picture() { :; }
+look_at() { ps -o pid,stat,args -g "$pid" > "out/$1.txt" 2>&1 || true; }
+stick() { mkdir -p home disks; }
+from_stick() { :; }
+room() { :; }
+install_windows() { tell "SEEN this is a rehearsal, with programs that only look like ours"; }
+make_disks() { mkdir -p disks/OUT disks/SMALL disks/EXFAT disks/SLOW disks/BIG; if [ "$what" = C ]; then cp big.db disks/BIG/; fi; }
+choose_disks() { extra=(); }
+open_disk() { rmdir "$2" && ln -s "disks/${1^^}" "$2"; }
+close_disk() { rm "$2" && mkdir "$2"; }
+# What it is given are the two serial ports: -serial file:X -serial file:Y.
+boot() {
+    GUEST_SERIAL="$PWD/${3#file:}" GUEST_BEAT="$PWD/${5#file:}" setsid "$here/rehearse/machine.sh" > "out/$1.log" 2>&1 &
+    pid=$!
+}
+# All of the machine but the script that leads it, which begins it once more.
+start_again() { touch again; for p in $(pgrep -g "$pid"); do if [ "$p" != "$pid" ]; then kill -9 "$p" 2>/dev/null || true; fi; done; }
+turn_off() { kill -9 -- "-$pid" 2>/dev/null || true; }
+if [ "${HOST_FAULT:-}" = nocut ]; then
+    # As if the host never saw what the guest asks for.
+    cp -r "$here" nocut
+    printf 'import time\ntime.sleep(3600)\n' > nocut/cutter.py; here="$PWD/nocut"
+fi
+# A file of the trial itself is not there.
+if [ "${HOST_FAULT:-}" = nostore ]; then rm files/v013.db; fi

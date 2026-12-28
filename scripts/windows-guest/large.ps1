@@ -25,7 +25,8 @@ function Case-large($part) {
 # Ended at each step. The second copy stays from one time to the next, as it does for somebody whose computer is turned off, so only the
 # first round makes it.
 function LargeKills($f, $sum) {
-  $db = $f.db; $reached = @{}
+  # One of 7 GB is ended about a second and a half later for each try, and a small one of the rehearsal at once.
+  $db = $f.db; $reached = @{}; $part = [int]((Size $db) / 5MB)
   foreach ($step in ($steps | Where-Object { $_ -ne 'emptied' })) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     for ($n = 0; $n -lt 8 -and -not $reached[$step] -and $clock.Elapsed.TotalMinutes -lt 13; $n++) {
@@ -33,7 +34,7 @@ function LargeKills($f, $sum) {
       if ((FormatOf $db) -eq $FORMAT) { if ((Size "$db.before") -le 0) { Load $f } else { Remove-Item $db; [IO.File]::Move("$db.before", $db) } }
       foreach ($e in '.before', '.next', '.next-wal', '.next-shm', '-wal', '-shm') { if (There "$db$e") { Remove-Item "$db$e" -Force } }
       # In the middle of a copy and of the change, and not at their beginning.
-      $late = switch ($step) { 'second' { 1500 * ($n + 1) } 'copying' { 1500 * ($n + 1) } 'changing' { 400 * $n } default { 0 } }
+      $late = switch ($step) { 'second' { $part * ($n + 1) } 'copying' { $part * ($n + 1) } 'changing' { $part * $n / 4 } default { 0 } }
       if ($step -eq 'second') { foreach ($o in @(Originals $f) + "$db.original.sum" + "$db.original.new") { if (There $o) { Remove-Item $o -Force } } }
       Choose $f; [void](KillAt $f (Sign $step) 600 $late $(if ($n -ge 2) { Holder $f $step })); $at = Step $f; $reached[$at] = 1 + [int]$reached[$at]; $form = FormatOf $db
       Log "   wanted $step, ended at ${at}: $(Tale $f)"
@@ -50,14 +51,14 @@ function LargeKills($f, $sum) {
 
 # The update as it is for its owner. Every start on trial is given 15 minutes by the installed version, and the second goes on from the copy.
 function LargeUpdate($f, $sum, $size, $top, $speed) {
-  $db = $f.db; $first = Room $top; $least = $first; Choose $f; $marks = @{}; $began = @{}; $trials = 0; $seconds = 0; $on = $false; $most = Cap 3300
+  $db = $f.db; $first = Room $top; $least = $first; Choose $f; $marks = @{}; $began = @{}; $trials = 0; $seconds = 0; $on = $false; $most = Cap 3300; $wait = if ($size -gt 1GB) { 200 } else { 10 }
   $p = Launch $f.exe @('--store', $db, 'list'); [void]$p.x.Handle; $clock = [Diagnostics.Stopwatch]::StartNew()
   while (-not $p.x.HasExited -and $clock.Elapsed.TotalSeconds -lt $most) {
     $s = [int]$clock.Elapsed.TotalSeconds; $free = Room $top; if ($free -lt $least) { $least = $free }
     foreach ($e in '.original.new', '.original.sum', '.next', '.next-wal', '.before', '.kept') { if ($null -eq $marks[$e] -and (There "$db$e")) { $marks[$e] = $s; Log "   $e is there after $s s, with $free bytes free" } }
     $is = There "$db.original.new"; if ($is -and -not $on) { $seconds++ }; $on = $is
     if ((State $f) -match ' trial (\d+)' -and [int]$Matches[1] -gt $trials) { $trials = [int]$Matches[1]; $began[$trials] = $s; Log "   start $trials on trial after $s s" }
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds $wait
   }
   $s = [int]$clock.Elapsed.TotalSeconds; $done = $p.x.HasExited; $r = Finish $p 5 'the update of the large store'
   $one = if ($trials -ge 2) { $began[2] - $began[1] } elseif ($trials -eq 1) { $s - $began[1] } else { 0 }

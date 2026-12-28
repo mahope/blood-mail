@@ -101,7 +101,7 @@ choose_disks() {
 open_disk() { "$here/disk.sh" open "$1.img" "$2"; }
 close_disk() { "$here/disk.sh" close "$1.img" "$2"; }
 # How much room is left here, and how much of it Windows and the disks have taken.
-room() { tell "SEEN room on the host: $(df -h --output=avail / /mnt 2>/dev/null | tr -s ' \n' ' '), $(du -m ./*.img ./*.qcow2 2>/dev/null | tr -s '\t\n' ' ')"; }
+room() { tell "SEEN room on the host: $(df -h --output=avail / /mnt 2>/dev/null | tr -s ' \n' ' '), $(du -Lm ./*.img ./*.qcow2 2>/dev/null | tr -s '\t\n' ' ')"; }
 if [ -n "${REHEARSAL:-}" ]; then . "$REHEARSAL"; fi
 
 # ---- the way through the cases
