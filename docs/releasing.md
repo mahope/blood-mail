@@ -116,3 +116,29 @@ echo 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f | scripts/
 ```
 
 This signs with a key for tests, and needs an archive for both systems in the folder.
+
+### In Windows, in a short time
+
+`windows-short` under Actions tries one commit in Windows. It is started by hand, has no secrets and keeps no program. The commit has to be on
+GitHub, and the workflow on `main`. `scripts/windows-short.py` lets each version that is out become the new one: as an update, and with the new
+files put in place by hand, also with a log that is not in the store yet. It looks at the mail, the copies, who can read each file, going back,
+and an update that is ended in the middle. All cases are run, also after one that went wrong.
+
+- That a store is copied and left byte for byte is shown by the case `by-hand`. An old version that updates itself writes in its store before the new
+  one begins, so `signed` only shows that nothing has changed since the new one made its copy.
+- Each draft and each message that waits is compared by every column that it has: who it is for, when it leaves, its text and its files. The log
+  has a sum of each, before and after. On Linux the case `finds` changes one at a time, and each has to be found.
+- `scripts/windows-tests.py` runs the tests of `store`, `place`, `own` and `daemon` that are named in `scripts/windows-tests.txt`, and prints the
+  names of all others as not tried. Those need files, modes or folders that Windows does not have. A name that is not run is an error.
+- It is not known how long it takes. `TOO LITTLE TIME` and `NOT SEEN` are red, but do not say that the program is wrong. `WRONG` does.
+- Try the scripts first with `scripts/windows-short-linux.sh FOLDER COMMIT`, which uses real programs on Linux. It says nothing about Windows, and
+  its last line says so. Only a line that begins with `WHOLE` or `TESTED` is from Windows.
+- Some of it is a stand-in. The page is on the same computer. Both versions are built there with the keys for tests, because what is out takes only
+  what our own keys sign. The archive that is out is used too, but there the new files are put in its place by hand. The mail is invented, and
+  the server it would be sent through does not exist. The message that waits is put in
+  line by 0.1.3 itself. For 0.1.0, 0.1.1 and 0.1.2 the trial writes it in the store, so there it is not from the queue of the program. The log and the
+  summary of each version say which it was.
+- With `is-busy` it shows that it can find a fault. `aabd5385f72d623f67fc57946769ec2f3d3a61cc` has to fail with the known message, and leave the store as it was.
+  Six tests of the update have to fail there too, each with an error of the store, and one more shows that the message is the known one.
+- It does not show: a clean Windows without the files of Visual C++, Windows 11, the window, a loss of power, many ends at many places, a large
+  store, other programs that hold the files, the seven days, disks without hard links, and the files that are signed and sent out.
