@@ -95,8 +95,8 @@ sent again.
 
 What this costs: something has to run at that time. The window says so before the time is chosen, and the command line after.
 
-`scripts/server-test.sh later` sends 300 messages through a real server, about a minute ahead, and kills the program from before the first one leaves until all have.
-On 2026-12-25:
+`scripts/server-test.sh later` sends 300 messages through a real server, about two minutes ahead, and kills the program from before the first one leaves until all have.
+On 2026-12-25, when it was one minute:
 
 | Over | Kills | Before the first left | Came once to both people | Came twice | Came too early | Nobody can know |
 |---|---|---|---|---|---|---|
