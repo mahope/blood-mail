@@ -142,7 +142,8 @@ function Case-exfat($part) {
   $top = Drive 'EXFAT'; $store = 'v013-kill'; $f = Place "exfat-$part" 'v013' (J $top 'data'); $db = $f.db; FreeRoom $top; Install $f; Put $f
   try {
     if ($win) { $kind = (New-Object IO.DriveInfo $top).DriveFormat; if ($kind -ne 'exFAT') { throw "the disk is $kind" } }
-    if ($part -eq 'short') { Fill $f $store; $sum = Hash $db; LeaveRoom $top ((Needs $f 2) + 24MB); Choose $f; $r = Say $f @('update', 'try'); Refused $f $r $sum $store }
+    # Room for two copies and not for three, also when a copy is less than 24 MB, as in the rehearsal.
+    if ($part -eq 'short') { Fill $f $store; $sum = Hash $db; LeaveRoom $top ([int64]((Needs $f 2) + [Math]::Min(24MB, (Size $db) / 2))); Choose $f; $r = Say $f @('update', 'try'); Refused $f $r $sum $store }
     if ($part -eq 'enough') {
       Fill $f $store; $sum = Hash $db; LeaveRoom $top ((Needs $f 3) + 24MB); Choose $f; $r = Say $f @('update', 'try') 300; Must 'becomes' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT) "$($r.said) $(Tale $f)"
       Must 'three-copies' ((Hash "$db.kept") -eq $sum -and @(Originals $f | Where-Object { (Hash $_) -eq $sum }).Count -eq 1) (Files $f); Has $f (Expected $store); Keep $f 'enough' $store
