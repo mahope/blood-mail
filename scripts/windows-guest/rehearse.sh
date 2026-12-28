@@ -174,7 +174,40 @@ clock() {
     if [ "$got" = "$1" ]; then echo "right clock: $got"; else wrong=$((wrong + 1)); echo "WRONG clock: $got and not $1, for $2 and $3"; fi
 }
 t=1800000000
-clock 272 $t $t; clock 272 $t $((t + 58 * 60)); clock 271 $t $((t + 58 * 60 + 1)); clock 60 $t $((t + 270 * 60)); clock no $t $((t + 270 * 60 + 1))
+clock 272 $t $t; clock 272 $t $((t + 57 * 60)); clock 271 $t $((t + 57 * 60 + 1)); clock 60 $t $((t + 269 * 60)); clock no $t $((t + 269 * 60 + 1))
 clock no $t $((t - 1)); clock no "" $t; clock no 0 $t; clock no "$t;ls" $t
+# What the workflow does when a machine is ended because of another one: it tells only the first process. SIGNAL is what comes to that one. With
+# KILL it can pass nothing on, and then the step after it has to find the machine.
+outside() {
+    case "$only" in all|faults|outside) ;; *) return 0 ;; esac
+    local at="$work/outside" first pid run k said=; rm -rf "$at"; cp -r "$base" "$at"; grep -E '^B +letters ' "$here/cases.txt" > "$at/files/cases.txt"
+    env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 HOST_FAULT=endless "$here/try.sh" "$at" B 5 > "$at.txt" 2>&1 & first=$!
+    for k in $(seq 300); do [ ! -s "$at/machine.pid" ] || ! grep -q ' BEGINS ' "$at/out/lines.txt" || break; sleep 0.2; done
+    pid=$(cat "$at/machine.pid" 2>/dev/null || true); run=$(cat "$at/run.pid" 2>/dev/null || true)
+    if [ -z "$pid" ] || ! pgrep -g "$pid" > /dev/null; then said="the machine was never on"; fi
+    kill -s "$1" "$first"; k=0; wait "$first" 2>/dev/null || k=$?
+    if [ "$1" = KILL ]; then
+        if ! pgrep -g "${pid:-1}" > /dev/null; then said="${said:-the machine was off by itself, so this shows nothing}"; fi
+        REHEARSAL=yes "$here/try.sh" off "$at" || said="${said:-off did not turn it off}"
+    fi
+    sleep 0.5
+    if [ $k = 0 ]; then said="${said:-it ended with 0}"; fi
+    if pgrep -g "${pid:-1}" > /dev/null; then said="${said:-the machine still runs}"; kill -9 -- "-$pid" 2>/dev/null || true; fi
+    if kill -0 "${run:-1}" 2>/dev/null; then said="${said:-run.sh still runs}"; kill -9 "$run" 2>/dev/null || true; fi
+    if grep -qE '^(HELD|GREEN)' "$at/out/verdict.txt"; then said="${said:-it says that it held}"; fi
+    if [ -n "$said" ]; then wrong=$((wrong + 1)); echo "WRONG outside $1: $said. See $at.txt"; else echo "right outside $1: $k, and nothing runs any more"; rm -rf "$at"; fi
+}
+outside TERM; outside HUP; outside KILL
+# What the end of run.sh means for the step: step CODE BREACH CASE [NAME=VALUE...].
+step() {
+    local want=$1 breach=$2 name=$3 at code=0 got; shift 3
+    case "$only" in all|faults|step) ;; *) return 0 ;; esac
+    at="$work/step-$name"; rm -rf "$at"; cp -r "$base" "$at"; grep -E "^B +$name " "$here/cases.txt" > "$at/files/cases.txt"
+    env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 LOOK=1 STILL=20 GITHUB_OUTPUT="$at/output" "$@" "$here/try.sh" "$at" B 20 > "$at.txt" 2>&1 || code=$?
+    got=$(cat "$at/output" 2>/dev/null || true)
+    if [ $code = "$want" ] && [ "$got" = "$breach" ]; then echo "right step $name: $code ${got:-and nothing more}"; rm -rf "$at"
+    else wrong=$((wrong + 1)); echo "WRONG step $name: $code and not $want, with '$got' and not '$breach'. See $at.txt"; fi
+}
+step 0 "" letters; step 0 "" link FAKE_FAULT=link; step 1 breach=yes letters HOST_FAULT=network; step 30 "" letters GUEST_CASE=3 FAKE_PAUSE=2
 if [ $wrong -gt 0 ]; then echo "The rehearsal is RED: $wrong went another way than they had to"; exit 1; fi
 echo "The rehearsal is GREEN"

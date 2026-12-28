@@ -18,7 +18,7 @@
 # machine takes 1.5. A: 216 + 25 + 18 x 1.5 = 268. B: 186 + 25 + 2 x 1.5 + 7 for what is only looked at = 221. C: 203 + 25 + 3 x 1.5 + 15 for the count
 # = 248. To ask QEMU about a network takes 3 seconds for each start, and that is a minute in A. To read the large store after a fault takes 4 in
 # C. The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the disks
-# are closed at 13. The steps together may take 340 minutes, and the job 350, so there are 10 left. A limit that is reached is red.
+# are closed at 13. The steps together may take 341 minutes, and the job 345, so there are 4 left. A limit that is reached is red.
 # All of the trial, from the first job to the last, is over in 6 hours. A machine that had to wait gets less than 272. See clock.sh.
 #
 # Whatever may mean that the guest is not closed off, or that its files are not the right ones, ends this machine without a picture and without
@@ -55,7 +55,12 @@ look_at() {
     {
         for k in 1 2; do
             if suspects; then break; fi
-            echo "=== $k, $(date +%T)"; ask "info status"; ask "info cpus"; ask "info registers -a" | grep -E "^CPU#|RIP=|HLT="; ask "info blockstats"
+            echo "=== $k, $(date +%T)"
+            for i in "info status" "info cpus" "info registers -a" "info blockstats"; do
+                if suspects; then break; fi
+                ask "$i" | if [ "$i" = "info registers -a" ]; then grep -E "^CPU#|RIP=|HLT="; else cat; fi
+            done
+            if suspects; then break; fi
             echo "--- the threads of QEMU"; top -b -H -n 1 -p "$pid" | head -30
             for i in $(seq "${LOOK:-20}"); do if suspects; then break; fi; sleep 1; done
         done
@@ -78,7 +83,7 @@ boot() {
         -drive if=none,id=hd,file=hd.qcow2,format=qcow2 -device nvme,serial=guest,drive=hd,bootindex=1 \
         -drive if=none,id=t,file=fire.img,format=raw -device usb-storage,drive=t,removable=on \
         -display none -monitor unix:mon.sock,server,nowait "$@" > "out/qemu-$name.log" 2>&1 &
-    pid=$!
+    pid=$!; echo "$pid" > machine.pid
 }
 start_again() { mon system_reset; }
 # Ends all of it now, and says why where the workflow looks for it.
