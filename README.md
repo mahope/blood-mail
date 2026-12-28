@@ -38,6 +38,7 @@ build/mail search "from:anna invoice has:attachment after:2026-01-01"
 build/mail search boat --threads         # each thread once, with the words around what was found
 build/mail people anna                   # the addresses of those you write with
 build/mail read 1885266562394960
+build/mail read 1885266562394960 --html > page.html     # the HTML it came with, made safe. Nothing is fetched
 build/mail markdown --thread 1885266562394960          # several numbers make one text
 build/mail markdown --search "from:anna offer" --out notes # a file for each thread
 build/mail save 1885266562394960 --out papers          # the files of a message
@@ -264,7 +265,9 @@ read-only is there and says so. An answer goes from the address that the message
 goes from the account that is open, and otherwise from the address that you used last ([more](docs/adr/0019-who-it-is-from.md)).
 
 HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
-headings itself. Colours, pictures and side-by-side layout are left out.
+headings itself. Colours, pictures and side-by-side layout are left out. `mail read --html` gives the HTML that a message came with, made safe
+to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
+where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
 The address of a link is taken out of the text, and ↗ stands where it was. `L` lists the links with who
 each one goes to and its address, and a click on a paragraph lists those in it. A name with letters of another alphabet is written out as `xn--`, apart from

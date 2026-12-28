@@ -130,6 +130,28 @@ nobody sees, but it is fetched if the reader asks for images.
 shown on white. Any other can follow the theme. It errs towards white: a reply where a program has written
 `color:black` everywhere counts.
 
+## How it is asked for
+
+The action `get-html` gives the HTML of one message, cleaned each time. Reading a message still gives its text and nothing else. The access and the
+log are those of reading, nothing is marked as read, and nothing is kept in the store. The answer says when the message has no HTML, and when there
+is too much of it to clean.
+
+**What comes with it.** The links with the address of each, at most 1,000, and how many more there are. How many pictures are on other computers, but not
+their addresses. How many trackers were taken out. Whether something was cut, and whether it must be shown on white. What the sender wrote is inside
+`from_message`, as everywhere else. `safe` calls a link misleading, and that word is beside the link it is about.
+
+**Pictures in the message.** `cid:NAME` is the part of the same message with that Content-ID, when the sender calls it PNG, JPEG, GIF or WebP and its
+first bytes say that it is one of them. Which one is said by the bytes. A message inside the message is not looked in. When several parts have the name, it
+is the one in the closest `multipart/related` around the HTML. When there are two there as well, or the HTML is in several parts, none is given and it is
+counted as missing: a guess could show another picture than the sender's own program does. At most 100 pictures and 16 MiB of them are given. The
+bytes are only for the window. Others get the number that `get-attachment` takes.
+
+**HTML in several parts**, with text between them, is one page in their order. The text is escaped before it is cleaned with the rest.
+
+**What an agent must know.** The HTML can hold words that a person does not see. So `read` gives the text, and HTML only when it is asked for.
+
+An older daemon answers that it does not know the action, in words that a newer program recognises. So the number of the protocol is the same.
+
 ## Limits
 
 16 MiB in and out, 100 open elements, 100,000 elements, 100 attributes on one, 100 declarations in a rule,

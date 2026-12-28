@@ -158,7 +158,7 @@ any account are left out. An agent with access to nothing gets `overview`, which
 |---|---|---|
 | `overview` | list-agents, list-accounts, list-folders, status | What a model needs first: which accounts, what may be done there, which folders |
 | `find` | search, list-threads | Both give messages, newest first. Without words it is the inbox |
-| `read` | read, read-thread | One thing to read, with one number |
+| `read` | read, read-thread, get-html | One thing to read, with one number. HTML only when it is asked for, in parts, and never the bytes of its pictures |
 | `read_attachment` | get-attachment | Only files that are text. Others are named, with kind and size |
 | `find_files` | list-files | Each line is a file and not a message, and there are other words to narrow it |
 | `find_people` | find-people | |

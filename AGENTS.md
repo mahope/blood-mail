@@ -98,6 +98,8 @@ tests both in a few seconds, without building anything.
 - A new action is in a tool in `mcp/tools.blood`, or in the list there of those left out.
 - HTML in a signature comes from `safe.clean_signature` and from nowhere else, and is cleaned again before it is shown or sent. Its pictures are fetched
   by the daemon in `net/gather.blood`, once, when the owner keeps it, and by nothing else ([ADR 19](docs/adr/0019-who-it-is-from.md)).
+- The HTML of a message comes out of the program only through `get-html`, which gives what `safe.clean` has written, and only when somebody asks for it.
+  A picture for `cid:` is always a part of the same message ([ADR 4](docs/adr/0004-safe-html.md)).
 - Which signature a message has is the number in `Draft.sign`, or that of its address. `Store.signature_of` says it, and `actions.place_of` and `signature_place` say the
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
 - No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
