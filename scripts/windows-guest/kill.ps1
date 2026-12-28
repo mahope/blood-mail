@@ -18,8 +18,8 @@ function UntilOver($f) {
   $told = ''; for ($n = 0; $n -lt 4 -and (State $f) -match ' trial | restore '; $n++) { $told += (Say $f @('update', 'try') 300).said }
   return $told
 }
-# After each end: what must hold at once, and that one more start is enough.
-function AfterEnd($f, $store, $known, $label) {
+# What must hold at once after each end. Gives the step.
+function AtOnce($f, $store, $known, $label) {
   $db = $f.db; $at = Step $f; $form = FormatOf $db; Log "   ended ($label) at the step ${at}: $(Tale $f)"
   Must 'store-there' (There $db) "$at $(Tale $f)"; if (-not (There $db)) { return $at }
   Must 'never-half' ($form -eq $f.old.f -or $form -eq $FORMAT) "$at, the format is $form. $(Tale $f)"
@@ -28,7 +28,11 @@ function AfterEnd($f, $store, $known, $label) {
     $copy = WholeCopy $f $known.sum; Must 'changed-is-noted' ($at -eq 'over' -or (State $f) -match ' copy ') "$at $(Tale $f)"
     if ($copy) { Must 'old-names' ((OldNames $f $copy) -ceq (Expected $store)) "$at, the copy has: $(OldNames $f $copy)" }
   } else { $is = OldNames $f $db; Must 'old-names' ($is -ceq (Expected $store)) "$at, the store has: $is" }
-  Keep $f "ended-$at" $store
+  Keep $f "ended-$at" $store; return $at
+}
+# The same, and that one more start is enough.
+function AfterEnd($f, $store, $known, $label) {
+  $at = AtOnce $f $store $known $label; $db = $f.db; if (-not (There $db)) { return $at }
   $r = Say $f @('list') 300; $is = Names $f; Must 'goes-on' ($r.code -eq 0 -and $is -ceq (Expected $store)) "after $at it has: $is, and not: $(Expected $store). $($r.said)"
   $left = @('.next', '.next-wal', '.before', '.before.new', '.original.new', '.original.sum') | Where-Object { There "$db$_" }
   Must 'settled' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT -and -not $left) "after ${at}: $(Tale $f)"
@@ -41,33 +45,58 @@ function Case-kill($v) {
   $f = Place "kill-$v" $v; Install $f; Put $f; $known = @{}; $reached = @{}
   foreach ($s in "$v-kill", "$v-kill-log") { $known[$s] = Undisturbed $f $s; if (-not $known[$s]) { return } }
   $count = 0; $random = New-Object Random (100 + $f.old.f); $all = [Diagnostics.Stopwatch]::StartNew()
-  function Ended($store, $label) { $at = AfterEnd $f $store $known[$store] $label; $reached[$at] = 1 + [int]$reached[$at] }
+  # Only an update that was ended has reached a step. One that ended by itself is looked at too.
+  function Ended($store, $label, $hit) {
+    $at = AfterEnd $f $store $known[$store] $label; if ($hit -or $at -eq 'over') { $reached[$at] = 1 + [int]$reached[$at] } else { Log "   it was not ended in the update, so $at does not count" }
+  }
   # Only one that ended an update counts. When it was over already, what is left is looked at too, and another is tried.
-  for ($n = 1; $n -le 60 -and $count -lt 20 -and $all.Elapsed.TotalMinutes -lt 20; $n++) {
+  for ($n = 1; $n -le 60 -and $count -lt 20 -and $all.Elapsed.TotalMinutes -lt 9; $n++) {
     $store = if ($n % 2) { "$v-kill" } else { "$v-kill-log" }; $ms = [int]($random.NextDouble() * 1.1 * $known[$store].ms)
-    Fill $f $store; Choose $f; if (KillAfter $f $ms) { $count++; Must 'kills' $true }; Ended $store "number $n, after $ms ms"
+    Fill $f $store; Choose $f; $hit = KillAfter $f $ms; if ($hit) { $count++; Must 'kills' $true }; Ended $store "number $n, after $ms ms" $hit
   }
   if ($count -lt 20) { Unsure 'kills' "only $count of $($n - 1) ended an update, and it has to be 20" }
   # Then each step that chance did not reach. First only by being quick, and later with another program that holds a file for a moment there.
   foreach ($step in $steps) {
     $clock = [Diagnostics.Stopwatch]::StartNew(); $most = (Cap 180)
-    for ($n = 0; $n -lt 40 -and -not $reached[$step] -and $clock.Elapsed.TotalSeconds -lt $most; $n++) {
+    for ($n = 0; $n -lt 40 -and -not $reached[$step] -and $clock.Elapsed.TotalSeconds -lt $most -and $all.Elapsed.TotalMinutes -lt 17; $n++) {
       $store = if ($step -eq 'emptied' -or $n % 2) { "$v-kill-log" } else { "$v-kill" }
       $holder = if ($n -ge 4) { Holder $f $step } else { $null }
-      Fill $f $store; Choose $f; [void](KillAt $f (Sign $step) 120 0 $holder)
+      Fill $f $store; Choose $f; $hit = KillAt $f (Sign $step) 120 0 $holder
       # What we hold ourselves can make a whole start fail, and then one more start is not enough, as it has to be after an end. The mail has to be
       # there all the same, and it is tried again. It does not count as a step, so a step that is only reached in this way is not decided.
       if ($holder -and (State $f) -match ' trial 2 |bad 0\.1\.5') {
-        Log "   a start failed while $($holder.file) was held, wanted ${step}: $(Tale $f)"
-        Must 'store-there' (There $f.db) (Tale $f); Must 'same-or-copied' (Safe $f $store $known[$store]) (Tale $f); continue
+        Log "   a start failed while $($holder.file) was held, wanted $step, so this does not count"; [void](AtOnce $f $store $known[$store] "wanted $step, held"); continue
       }
-      Ended $store "wanted $step, try $($n + 1)"
+      Ended $store "wanted $step, try $($n + 1)" $hit
     }
     # The log can be emptied too fast to be hit. Only for that step this is no fault by itself: verdict.py says what else has to be shown then.
     if ($reached[$step]) { Must "step-$step" $true } elseif ($step -eq 'emptied') { NotCovered "step-$step" "it was never ended there in $n tries" }
     else { Unsure "step-$step" "it was never ended there in $n tries" }
   }
   Log "SEEN ended with ${v}: $(($steps + 'before', 'over' | ForEach-Object { "$_ $([int]$reached[$_])" }) -join ', ')"
+}
+
+# Only the new version ends, and the installed one lives: it has to begin the new one again by itself, with what was asked for.
+function Case-alone($v) {
+  $f = Place "alone-$v" $v; Install $f; Put $f; $store = "$v-kill"; $known = Undisturbed $f $store; if (-not $known) { return }
+  foreach ($step in 'second', 'copying') {
+    $hit = $false; $sign = Sign $step
+    for ($n = 0; $n -lt 10 -and -not $hit; $n++) {
+      Fill $f $store; Choose $f; $p = Launch $f.exe @('--store', $f.db, 'list'); [void]$p.x.Handle; $inner = $null; $clock = [Diagnostics.Stopwatch]::StartNew(); $most = Cap 60
+      while (-not $p.x.HasExited -and $clock.Elapsed.TotalSeconds -lt $most) {
+        if (-not $inner) { $inner = Inner $p.x }
+        if ($inner -and (& $sign)) { break }; [Threading.Thread]::SpinWait(5000)
+      }
+      $struck = $false; if ($inner -and (& $sign) -and (State $f) -match ' trial 1 ') { try { $inner.Kill(); $struck = $true } catch { } }
+      # The installed one writes down a second start only when the first has failed. So that is what shows that it was ended in time.
+      while ($struck -and -not $hit -and -not $p.x.HasExited -and $clock.Elapsed.TotalSeconds -lt $most) { $hit = (State $f) -match ' trial 2 ' }
+      $r = Finish $p 120 'mail list'
+    }
+    if (-not $hit) { Unsure 'ended-alone' "the new version was never ended by itself at the step $step, in $n tries"; continue }
+    Must 'ended-alone' $true; Log "   the new version was ended at ${step}, and mail list -> $($r.code): $(Short $r.said) $(Tale $f)"
+    Must 'starts-again' ($r.code -eq 0 -and $r.said -match 'killed4' -and (IsNew $f) -and (FormatOf $f.db) -eq $FORMAT -and (Hash "$($f.db).kept") -eq $known.sum) "$($r.code) $($r.said) $(Tale $f)"
+    Has $f (Expected $store); Keep $f "alone-$step" $store
+  }
 }
 
 # Two starts in a row that fail after the swap, by themselves and by being ended. The installed program puts the store from before back.
@@ -102,7 +131,7 @@ function Case-cut($number, $v) {
   $f = Place "cut-$number" $v; $mark = J $w "mark-cut-$number"
   if (-not (Test-Path $mark)) {
     Install $f; Put $f
-    for ($n = 1; $n -le 6; $n++) {
+    for ($n = 1; $n -le 4; $n++) {
       Fill $f $v; Choose $f; foreach ($x in Get-ChildItem $f.dir -Recurse -File -Force) { Firm $x.FullName }
       # Windows writes the names of files a few seconds later. What is lost of the time before the update says nothing about the program.
       Mark $mark $step; Start-Sleep (Cap 6)

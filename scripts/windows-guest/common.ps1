@@ -86,7 +86,8 @@ function Off { EndAll; Start-Sleep 3; if ($win) { Stop-Computer -Force; Start-Sl
 # ---- what is said
 
 $log = J $w 'result.txt'
-function Log($t) { $l = "$(Get-Date -Format HH:mm:ss) $("$t" -replace '\s*[\r\n]+\s*', ' ')"; Write-Host $l; [IO.File]::AppendAllText($log, "$l`n", $utf); Tell $l }
+# With $only it is the one that is only looked at, and nothing that it says may count. See cases.txt.
+function Log($t) { if ($script:only) { $t = "SEEN only looked at: $t" }; $l = "$(Get-Date -Format HH:mm:ss) $("$t" -replace '\s*[\r\n]+\s*', ' ')"; Write-Host $l; [IO.File]::AppendAllText($log, "$l`n", $utf); Tell $l }
 function Short($t, $most = 400) { $t = "$t" -replace '\s+', ' '; $t.Substring(0, [Math]::Min($most, $t.Length)) }
 # Looks at one point. It can be looked at many times, and `Points` says at the end that it held.
 function Must($point, $ok, $why = '') {
@@ -156,7 +157,7 @@ function Finish($p, $seconds, $what) {
     EndAll $p.x; Must 'answers' $false "$what did not end in $(Cap $seconds) s"; return @{ code = 'HUNG'; said = '' }
   }
   # A program that it started can still have the other end, and then there would be no end to this.
-  if (-not ($p.o.Wait(20000) -and $p.e.Wait(20000))) { return @{ code = 'HUNG'; said = '' } }
+  if (-not ($p.o.Wait(20000) -and $p.e.Wait(20000))) { Unsure 'answers' "$what ended, and something that it started did not, so what it said is not known"; return @{ code = 'HUNG'; said = '' } }
   return @{ code = $p.x.ExitCode; said = ($p.o.Result + $p.e.Result).Trim(); out = $p.o.Result }
 }
 function Say($f, $list, $seconds = 120) {
@@ -341,8 +342,9 @@ function Holder($f, $step) {
   }
 }
 # Starts the installed program, waits until $sign says that the new version is at the right place, and ends both there after $late ms, or does
-# $then instead. With $holder another program holds a file meanwhile. Says whether the sign was seen. An update that takes longer is a fault of
-# the program, but not with $slow: the large store can take all of the time on a slow disk.
+# $then instead. With $holder another program holds a file meanwhile. Says whether the update was ended there: the sign was seen, and the
+# installed program still ran. An update that takes longer is a fault of the program, but not with $slow: the large store can take all of the
+# time on a slow disk. GUEST_MISS is for the rehearsal, and makes every one of them come when the update has ended by itself.
 function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null, $slow = $false) {
   $p = Launch $f.exe @('--store', $f.db, 'update', 'try'); [void]$p.x.Handle; $inner = $null; $seen = $false; $held = $null
   $clock = [Diagnostics.Stopwatch]::StartNew(); $most = (Cap $seconds) * 1000
@@ -355,22 +357,24 @@ function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null, 
     if ($seen -and -not $inner) { $inner = Inner $p.x }
     if ($seen -and $late -gt 0) { [Threading.Thread]::Sleep($late) }
     if ($seen -and $then) { & $then }
+    if ($seen -and $env:GUEST_MISS) { [void]$p.x.WaitForExit(20000) }
     $ended = $p.x.HasExited; Strike $p.x $inner
     if (-not $seen -and -not $ended) {
       $why = "the update did not end or get to the step in $($most / 1000) s: $(Tale $f)"
       if ($slow) { Log "   $why" } else { Must 'answers' $false $why }
     }
   } finally { LetGo $held }
-  return $seen
+  return $seen -and -not $ended
 }
-# Starts the installed program and ends both after so many ms. Says whether there still was an update to end: the program ran, and its trial was
-# not over. GUEST_LATE is for the rehearsal, and makes every one of them too late.
+# Starts the installed program and ends both after so many ms. Says whether there was an update to end: the program ran, it had written down that
+# the new version is started, and the trial was not over. Before that nothing of the update has been done, so to end it there shows nothing.
+# GUEST_LATE is for the rehearsal, and makes every one of them too late, or too early when it is less than 0.
 function KillAfter($f, $ms) {
   $p = Launch $f.exe @('--store', $f.db, 'update', 'try'); [void]$p.x.Handle; $inner = $null; $clock = [Diagnostics.Stopwatch]::StartNew()
   $ms += [int]$env:GUEST_LATE
   while ($clock.ElapsedMilliseconds -lt $ms -and -not $p.x.HasExited) { if (-not $inner) { $inner = Inner $p.x }; [Threading.Thread]::Sleep(1) }
   $ran = -not $p.x.HasExited; Strike $p.x $inner
-  return $ran -and (Step $f) -ne 'over'
+  return $ran -and (State $f) -match ' trial 1 '
 }
 # An update that nothing disturbs, to learn how long it takes and what the store is when its log has been emptied.
 function Undisturbed($f, $store) {

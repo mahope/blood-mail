@@ -88,7 +88,7 @@ function Case-runtime {
   $exe = @(Get-ChildItem $d -Recurse -Filter 'mail.exe' -File); $same = $exe.Count -eq 1
   if ($same) { $at = $exe[0].DirectoryName; foreach ($x in Get-ChildItem $at -Recurse -File) { if ((Hash $x.FullName) -ne (Hash (J $src 'v015' $x.FullName.Substring($at.Length + 1)))) { $same = $false } } }
   Must 'unpacks' $same "$t $($exe.Count)"; if (-not $same) { return }
-  if ($vc) { foreach ($p in 'mail-starts', 'app-starts', 'old-does-not') { NotCovered $p 'this Windows has the runtime itself' }; return }
+  if ($vc) { foreach ($p in 'mail-starts', 'app-starts', 'old-does-not') { Unsure $p 'this Windows has the runtime itself' }; return }
   $r = Finish (Launch (J $at 'mail.exe') @('version')) 60 'mail.exe version'; Must 'mail-starts' ($r.code -eq 0 -and $r.said -match '0\.1\.5') "$($r.code) $($r.said)"
   # So this can see that something is missing.
   $r = Finish (Launch (J $src 'v013' 'mail.exe') @('version')) 60 '0.1.3 version'; Must 'old-does-not' ($r.code -eq -1073741515) "$($r.code) $($r.said)"
@@ -97,7 +97,7 @@ function Case-runtime {
   for ($n = 0; $n -lt 60 -and -not $has -and -not $p.x.HasExited; $n++) { Start-Sleep 1; try { $p.x.Refresh(); $has = $p.x.MainWindowHandle -ne [IntPtr]::Zero } catch { } }
   # Here only a file that is missing is a fault. Whether it can open a window in this machine is for the case `window`.
   if ($p.x.HasExited -and $p.x.ExitCode -eq -1073741515) { Must 'app-starts' $false 'a file is missing' }
-  elseif ($p.x.HasExited -and $p.x.ExitCode -lt 0) { NotCovered 'app-starts' "it ended with $($p.x.ExitCode)" } else { Must 'app-starts' $true; Log "   it runs: $(-not $p.x.HasExited), a window: $has, after $n s" }
+  elseif ($p.x.HasExited -and $p.x.ExitCode -lt 0) { Unsure 'app-starts' "it ended with $($p.x.ExitCode)" } else { Must 'app-starts' $true; Log "   it runs: $(-not $p.x.HasExited), a window: $has, after $n s" }
   EndAll $p.x
 }
 
@@ -125,7 +125,7 @@ function Case-link {
   $real = Place 'real' 'v013'; Install $real; Fill $real 'v013'; $sum = Hash $real.db; $f = Place 'link' 'v013'; Install $f; Put $f
   $t = & cmd.exe /c mklink "$($f.db)" "$($real.db)" 2>&1
   if (Test-Path $f.db) { Choose $f; $r = Say $f @('update', 'try'); Must 'file-refused' ($r.said -match 'is a link to a file in another place' -and -not (IsNew $f)) "$($r.said) $(Tale $f)"; Must 'unchanged' ((Hash $real.db) -eq $sum) (Files $real); Remove-Item $f.db }
-  else { NotCovered 'file-refused' "this Windows does not let a user make such a link: $t"; NotCovered 'unchanged' 'there was no link' }
+  else { Unsure 'file-refused' "this Windows does not let a user make such a link: $t"; Unsure 'unchanged' 'there was no link' }
   Remove-Item $f.data -Recurse -Force; [void](New-Item -ItemType Junction -Path $f.data -Target $real.data); Choose $f; [void](Say $f @('list') 300)
   Must 'folder-works' (IsNew $f) (Tale $f); Has $f (Expected 'v013') 'folder-works'
 }
@@ -146,7 +146,7 @@ function Case-window {
   if ($s -match 'now 0\.1\.5 ' -and $s -notmatch 'trial') { Must 'becomes' $true } elseif ($s -match 'trial') { Must 'becomes' $false "it was still on trial after $i s. $s" } else {
     # It was given up. That is only the fault of this machine when 0.1.3, which is known to work, cannot open a window here either.
     $was = Opens 'v013'; $is = Opens 'v015'
-    if (-not $was.window -and -not $is.window -and $was.began -and $is.began) { NotCovered 'becomes' 'no version can open a window in this machine' } else { Must 'becomes' $false $s }
+    if (-not $was.window -and -not $is.window -and $was.began -and $is.began) { Unsure 'becomes' 'no version can open a window in this machine' } else { Must 'becomes' $false $s }
   }
   Has $f (Expected 'v013')
 }

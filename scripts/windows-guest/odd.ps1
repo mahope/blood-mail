@@ -12,21 +12,22 @@ function Case-held($what, $v) {
   $known = Undisturbed $f $store; if (-not $known) { return }
   # Both starts fail by themselves, and then the first is ended in the middle of it, which can leave more in the log.
   foreach ($how in 'fails', 'killed') {
-    Fill $f $store; Put $f; Choose $f; if ($what -eq 'log' -or $what -eq 'before') { Block $f }
-    $h = $null; $file = switch ($what) { 'log' { "$db-wal" } 'store' { $db } 'next' { "$db.next" } 'before' { "$db.before" } }
+    Put $f; $h = $null; $hit = $false; $file = switch ($what) { 'log' { "$db-wal" } 'store' { $db } 'next' { "$db.next" } 'before' { "$db.before" } }
     try {
-      if ($what -eq 'log' -or $what -eq 'store') { $h = Hold $file; if ($how -eq 'killed') { [void](KillAt $f (Sign $(if ($what -eq 'log') { 'swapped' } else { 'changed' })) 120 5) } }
-      else {
+      # It can be there for a very short time only, or the update is over before it is ended. Then it is tried again.
+      for ($n = 1; $n -le 6 -and -not $hit; $n++) {
+        LetGo $h; $h = $null; EndAll; Fill $f $store; Choose $f; if ($what -eq 'log' -or $what -eq 'before') { Block $f }
+        if ($what -eq 'log' -or $what -eq 'store') { $h = Hold $file; $hit = if ($how -eq 'killed') { KillAt $f (Sign $(if ($what -eq 'log') { 'swapped' } else { 'changed' })) 120 5 } else { $true }; continue }
         $most = Cap 300; $p = Launch $f.exe @('--store', $db, 'update', 'try'); [void]$p.x.Handle; $clock = [Diagnostics.Stopwatch]::StartNew()
         while (-not $p.x.HasExited -and $clock.Elapsed.TotalSeconds -lt $most) {
           if (-not $h -and (There $file)) { try { $h = Hold $file } catch { } }
-          if ($h -and $how -eq 'killed') { [Threading.Thread]::Sleep(20); Strike $p.x (Inner $p.x); break }
+          if ($h -and $how -eq 'killed') { [Threading.Thread]::Sleep(20); $hit = -not $p.x.HasExited; Strike $p.x (Inner $p.x); $hit = $hit -and (State $f) -match ' trial [12] '; break }
           [Threading.Thread]::SpinWait(5000)
         }
-        if ($how -eq 'fails') { [void](Finish $p 5 'update try') }
-        # It can be there for a very short time only. Then there is nothing to look at in this round.
-        if (-not $h) { Unsure 'forward' "$file was never seen, so it was not held"; EndAll; continue }
+        if ($how -eq 'fails') { [void](Finish $p 5 'update try'); $hit = [bool]$h }
       }
+      if (-not $hit) { Unsure 'held' "$how, in $($n - 1) tries: $file was never held while the update ran, or that was not ended then. $(Tale $f)"; EndAll; continue }
+      Must 'held' $true
       [void](UntilOver $f); Log "   while $what is held: $(Tale $f)"
       Must 'store-there' (There $db) (Tale $f); Must 'same-or-copied' (Safe $f $store $known) (Tale $f)
       # This is what went wrong with the method before: the log of the new store lay beside the old one.
@@ -41,7 +42,7 @@ function Case-held($what, $v) {
 function Case-unreadable($when, $v) {
   $f = Place "unreadable-$when-$v" $v; $db = $f.db; Install $f; Put $f; $all = Expected $v; $known = Undisturbed $f $v; if (-not $known) { return }
   $met = $false
-  for ($n = 0; $n -lt 20 -and -not $met; $n++) { Fill $f $v; Choose $f; Block $f; [void](KillAt $f (Sign 'swapped') 120 0 $(if ($n -ge 4) { Holder $f 'swapped' })); $met = (State $f) -match ' trial 1 ' -and (Step $f) -eq 'swapped' }
+  for ($n = 0; $n -lt 20 -and -not $met; $n++) { Fill $f $v; Choose $f; Block $f; $hit = KillAt $f (Sign 'swapped') 120 0 $(if ($n -ge 4) { Holder $f 'swapped' }); $met = $hit -and (State $f) -match ' trial 1 ' -and (Step $f) -eq 'swapped' }
   if (-not $met) { Unsure 'by-hand' "it was never ended after the swap in the first start: $(Tale $f)"; return }
   # Not earlier: until the swap .before is another name of the same file, and would be spoiled too.
   $junk = New-Object byte[] 16384; for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 90 }
@@ -107,24 +108,24 @@ function Case-room($v) {
 # Ended after the second copy was made, then the version before writes a draft, and then the update goes on. The second copy is old now, so there
 # has to be one more, and the program asks for room again when .next is there already. Here there is room for the first question only.
 function Case-again {
-  $top = Drive 'SMALL'; $f = Place 'again' 'v013' (J $top 'data'); $db = $f.db; $store = 'v013-kill'; FreeRoom $top; Install $f; Put $f
+  $top = Drive 'SMALL'; $f = Place 'again' 'v013' (J $top 'data'); $db = $f.db; $store = 'v013-kill-again'; FreeRoom $top; Install $f; Put $f
   # 0.1.3 from another folder. The installed one would go on with the update before it writes.
   $g = @{ name = 'between'; exe = (J $src 'v013' 'mail.exe'); db = $db; data = $f.data; state = $f.state; old = $f.old; v = $f.v }
   function Draft($name) { return (Say $g @('write', '--account', '1', '--to', 'bo@example.test', '--subject', $name, '--body', 'Text')).code -eq 0 }
   try {
-    # A draft can make the store longer, and then the first question is already for two copies. That depends on what was written before, so the
-    # next try begins with one draft more.
-    $met = $false; $early = @()
-    for ($n = 0; $n -lt 8 -and -not $met; $n++) {
-      Fill $f $store; if ($n -gt 0) { $early += "early$n" }; foreach ($x in $early) { [void](Draft $x) }
-      Choose $f; [void](KillAt $f (Sign 'copying') 120); $o = @(Originals $f)
-      $met = (Step $f) -eq 'copying' -and (State $f) -match ' trial 1 ' -and $o.Count -eq 1 -and (There "$db.original.sum") -and (Draft 'between') -and (Size $db) -eq (Size $o[0]) -and (Size "$db-wal") -le 0
+    $met = $false
+    for ($n = 0; $n -lt 10 -and -not $met; $n++) {
+      Fill $f $store; Choose $f; $hit = KillAt $f (Sign 'copying') 120; $o = @(Originals $f)
+      $met = $hit -and (Step $f) -eq 'copying' -and (State $f) -match ' trial 1 ' -and $o.Count -eq 1 -and (There "$db.original.sum")
     }
-    if (-not $met) { Unsure 'asks-again' "it was never ended with a second copy that is as long as the store after the draft, in $n tries. $(Tale $f)"; return }
-    $names = $early + 'between'; $all = Expected $store @() @($names | ForEach-Object { "$_=Text" }); $rule = "same$(($names | ForEach-Object { " +draft:$_=Text" }) -join '')"
+    if (-not $met) { Unsure 'asks-again' "it was never ended after the second copy, in $n tries. $(Tale $f)"; return }
+    # A draft that makes the store longer would make the first question one for two copies. This store has free pages for it. See stores.sh.
+    if (-not (Draft 'between')) { throw "0.1.3 did not write the draft: $(Tale $f)" }
+    if ((Size $db) -ne (Size $o[0]) -or (Size "$db-wal") -gt 0) { throw "the draft made the store longer, or is in its log: $(Tale $f)" }
+    $all = Expected $store @() @('between=Text'); $rule = 'same +draft:between=Text'
     $sum = Hash $db; $first = Hash $o[0]
     # What was half done is the first thing that the next start removes, so it is not in the way of the count.
-    foreach ($e in '', '-wal', '-shm', '.lock') { if (There "$db.next$e") { Remove-Item "$db.next$e" -Force } }
+    foreach ($e in '', '-wal', '-shm', '.lock') { Gone "$db.next$e" }
     LeaveRoom $top ([int64]((Needs $f 1) + (Size $db) / 2)); $r = Say $f @('update', 'try') 300
     Must 'asks-again' ($r.said -match 'there is no room to copy the mail first.* It needs \d+ MB\. Nothing was changed' -and $r.said -notmatch $asks) "$($r.said) $(Tale $f)"
     # The one that was ended and this one are the two starts that it gets, so it is given up at once, and not only refused.
@@ -137,11 +138,22 @@ function Case-again {
   } finally { EndAll; FreeRoom $top; Remove-Item $f.data -Recurse -Force }
 }
 
-# A disk where a file cannot have two names, so there are three copies.
+# Only looked at: what 0.1.3 and the new version say about a store on exFAT. Windows says there that everybody owns each file, and own/own_win.c
+# makes no store of a file that is not of the user. Nothing that is said here counts. See cases.txt.
+function Case-owners {
+  $top = Drive 'EXFAT'; if ($win) { Log "the disk is $((New-Object IO.DriveInfo $top).DriveFormat)" }
+  foreach ($v in 'v013', 'v015') {
+    $f = Place "owners-$v" $v (J $top "owners-$v"); Install $f; CopyFirm (J $src 'v013.db') $f.db; if ($win) { Log "the owner of the store is $((Get-Acl $f.db).Owner)" }
+    $r = Say $f @('list') 40; Log "$v on this disk ended with $($r.code), and said: $($r.said)"
+  }
+}
+
+# A disk where a file cannot have two names, so there are three copies. Only in the rehearsal, because no version uses a store on such a disk of
+# Windows. See rehearse/three.txt.
 function Case-exfat($part) {
+  if ($win) { throw 'this is only for the rehearsal' }
   $top = Drive 'EXFAT'; $store = 'v013-kill'; $f = Place "exfat-$part" 'v013' (J $top 'data'); $db = $f.db; FreeRoom $top; Install $f; Put $f
   try {
-    if ($win) { $kind = (New-Object IO.DriveInfo $top).DriveFormat; if ($kind -ne 'exFAT') { throw "the disk is $kind" } }
     # Room for two copies and not for three, also when a copy is less than 24 MB, as in the rehearsal.
     if ($part -eq 'short') { Fill $f $store; $sum = Hash $db; LeaveRoom $top ([int64]((Needs $f 2) + [Math]::Min(24MB, (Size $db) / 2))); Choose $f; $r = Say $f @('update', 'try'); Refused $f $r $sum $store }
     if ($part -eq 'enough') {
