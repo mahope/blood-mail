@@ -192,6 +192,13 @@ def launch(store):
             return None
         if s.trial is None:
             return start(HERE, s.now, False)
+        if any(not os.path.exists(c + ".before") for c in s.has("copy")):
+            # A copy that was noted and is gone has its last name, so the version had worked, and was ended before that was written down.
+            s.trial = None
+            s.drop("copy")
+            if not s.save():
+                return None
+            continue
         version, older = s.now, (lambda: start(HERE, s.before, False) if s.before else None)
         if s.trial >= 2:
             copied = s.has("copy")
@@ -259,33 +266,57 @@ def empty_log(store):
     db.close()
 
 
-def second(store):
-    """The second copy, or the one that a start before this has made."""
+def read_second(store):
+    """The sum of the second copy that a start before this one has made, or nothing. The store can have changed since, and that is seen later."""
     note = store + ".original.sum"
-    if os.path.exists(note):
-        s = open(note).read()
-        path = f"{store}.original-{s[:16]}"
-        if os.path.exists(path) and s == sum_of(store) == sum_of(path):
-            return
+    if not os.path.exists(note):
+        return ""
+    s, _, length = open(note).read().partition(" ")
+    path = f"{store}.original-{s[:16]}"
+    return s if os.path.exists(path) and f"{size(path)}" == length == f"{size(store)}" else ""
+
+
+def second(store):
+    note = store + ".original.sum"
     copy_file(store, store + ".original.new")
     s = sum_of(store + ".original.new")
     os.rename(store + ".original.new", f"{store}.original-{s[:16]}")
     with open(note, "w") as f:
-        f.write(s)
+        f.write(f"{s} {size(store)}")
     rest()
 
 
+def no_room(store, most, free):
+    """Nothing when there is room. Otherwise what is half done goes, and this is said."""
+    if free >= most:
+        return ""
+    for end in ".original.new", ".before.new", ".next", ".next-wal", ".next-shm", ".next.lock":
+        remove(store + end)
+    return f"there is no room to copy the mail first, or it cannot be seen how much there is. It needs {most // 1000000 + 1} MB. Nothing was changed"
+
+
 def change(store, trial, state):
-    """Changes a copy, and puts it in the place of the store in one step."""
-    _, two_names = disk(store)
+    """Changes a copy, and puts it in the place of the store in one step. Gives why it could not, or nothing."""
+    free, two_names = disk(store)
     before = store + ".before"
-    if trial and two_names:
+    used = read_second(store)
+    # A copy that is noted stays: one that is noted and gone means that the new version has worked.
+    to_note = trial and not state.has("copy")
+    third = 1 if to_note and not two_names else 0
+    if why := no_room(store, needs(size(store), (1 if used else 2) + third), free):
+        return why
+    if to_note and two_names:
         # Another name of the store, from the beginning. It takes no room.
         os.link(store, before + ".new")
-    if FAULT != "nocopy":
+    if FAULT != "nocopy" and not used:
         second(store)
     following = store + ".next"
     copy_file(store, following)
+    if used and sum_of(following) != used:
+        # The version before was used since. That copy is whole, but old, so there has to be one more, and .next has taken room already.
+        if why := no_room(store, needs(size(store), 1 + third), free - size(following)):
+            return why
+        second(store)
     if FAULT == "never":
         # The step `changing` cannot be seen from outside.
         shutil.copyfile(following, store + ".elsewhere")
@@ -300,17 +331,16 @@ def change(store, trial, state):
         migrate(following)
         os.remove(following + ".lock")
     rest()
-    if trial:
+    if to_note:
         remove(before)
         if not two_names:
             copy_file(store, before + ".new")
         if not rename(before + ".new", before):
-            return False
+            return "the copy could not have its name"
         rest()
-        if not state.has("copy"):
-            state.lines.append("copy " + store)
+        state.lines.append("copy " + store)
         if not state.save():
-            return False
+            return "it could not be noted that there is a copy"
         rest()
     if FAULT == "missing":
         os.remove(store)
@@ -325,10 +355,10 @@ def change(store, trial, state):
         os.remove(following)
     elif not rename(following, store):
         remove(following)
-        return False
+        return "the changed copy could not take the place of the store"
     rest()
     remove(store + ".original.sum")
-    return True
+    return ""
 
 
 def prove(store, state):
@@ -379,8 +409,9 @@ def on_trial(store):
         if not noted:
             remove(store + ".before")
         free, two_names = disk(store)
-        most = needs(length, 2 if two_names else 3)
+        most = needs(length, (1 if read_second(store) else 2) + (0 if two_names else 1))
         if ME == NEW and free < most:
+            remove(store + ".original.sum")
             s.give_up(ME)
             s.save()
             return bad(f"{ME} needs {most / 1e9:.1f} GB of free room to copy your mail first, and {(most - free) / 1e9:.1f} GB of it is missing. Make room, and then install it by hand", 77)
@@ -389,8 +420,10 @@ def on_trial(store):
             open(store + ".original.new", "wb").close()
         empty_log(store)
         rest()
-        if size(store + "-wal") or not change(store, True, s):
-            return 1
+        if size(store + "-wal"):
+            return bad("the log could not be emptied")
+        if why := change(store, True, s):
+            return bad(why)
     return None if prove(store, State(root)) else 1
 
 
@@ -411,8 +444,15 @@ def stand_still():
     os.kill(os.getpid(), signal.SIGSTOP)
 
 
-def tend(store):
-    """The copies go after seven days."""
+def tend(store, root):
+    """What the new version does each time that it has opened the store: what a trial left half done goes, and the copies after seven days."""
+    s = State(root)
+    if s.trial is None and not s.has("copy") and not s.has("restore"):
+        for end in ".next", ".next-wal", ".next-shm", ".next-journal", ".next.lock", ".original.sum":
+            remove(store + end)
+        for path in originals(store):
+            if not os.path.exists(path + ".seen"):
+                open(path + ".seen", "w").close()
     note = store + ".kept.from"
     if os.path.isfile(note) and int(re.search(r"(?m)^made (\d+)", open(note).read())[1]) < time.time() - WEEK:
         remove(store + ".kept")
@@ -470,15 +510,12 @@ def work(store, args, trial_code=None):
         return bad("the store cannot be read")
     if 0 < have < FORMAT[ME]:
         # Installed by hand, over the mail of an older version.
-        most = needs(size(store) + size(store + "-wal"), 2)
-        if disk(store)[0] < most:
-            return bad(f"there is no room to copy the mail first, or it cannot be seen how much there is. It needs {most // 1000000 + 1} MB. Nothing was changed")
         empty_log(store)
-        if not change(store, False, None):
-            return bad("the store could not be changed")
-    if ME == NEW and STARTED:
-        tend(store)
-        if words[0] == "update":
+        if why := change(store, False, None):
+            return bad(why)
+    if ME == NEW:
+        tend(store, root)
+        if STARTED and words[0] == "update":
             return go_back(store, root, words, as_json)
     db = sqlite3.connect(store)
     db.execute("INSERT INTO audit(what) VALUES (?)", (words[0],))

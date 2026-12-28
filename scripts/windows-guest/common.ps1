@@ -130,7 +130,13 @@ function FormatOf($f) {
 # Copies a file, and has it on the disk itself when it comes back. A machine that is cut off loses what is only in the memory of Windows, and
 # that would look like a fault of the program.
 function CopyFirm($from, $to) { [IO.File]::Copy($from, $to, $true); Firm $to }
-function Firm($f) { $s = New-Object IO.FileStream $f, ([IO.FileMode]::Open), ([IO.FileAccess]::ReadWrite), ([IO.FileShare]::ReadWrite); try { $s.Flush($true) } finally { $s.Close() } }
+function Firm($f) {
+  # A program that has just ended can be held for a moment.
+  for ($i = 1; ; $i++) {
+    try { $s = New-Object IO.FileStream $f, ([IO.FileMode]::Open), ([IO.FileAccess]::ReadWrite), ([IO.FileShare]::ReadWrite); try { $s.Flush($true) } finally { $s.Close() }; return }
+    catch { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 300 }
+  }
+}
 function Mark($f, $t) { Write-Text $f "$t"; Firm $f }
 
 # ---- the programs
@@ -170,8 +176,9 @@ function EndAll($x) {
 }
 # The new version that the installed program $x has started, or nothing yet.
 function Inner($x) { foreach ($c in Ours) { if ($c.Id -ne $x.Id -and (PathOf $c) -match 'versions[\\/]0\.1\.5[\\/]') { [void]$c.Handle; return $c } } }
-# Ends the new version, and at once the installed one, before that can begin once more.
-function Strike($x, $inner) { if ($inner) { try { $inner.Kill() } catch { } }; try { $x.Kill() } catch { }; EndAll $x }
+# Ends the installed version, and at once the new one, as when a computer is turned off. Not the other way round: the installed one sees that the
+# new one has ended, and can note its second start before it is ended itself. Then it was ended in both starts, and is given up by right.
+function Strike($x, $inner) { try { $x.Kill() } catch { }; if ($inner) { try { $inner.Kill() } catch { } }; EndAll $x }
 
 # ---- a folder with an installed program, and its mail
 
@@ -179,9 +186,21 @@ function Place($name, $v, $data = '') {
   $dir = J $w $name; if (-not $data) { $data = J $dir 'data' }
   return @{ name = $name; dir = $dir; data = $data; db = (J $data 'mail.db'); exe = (J $dir 'mail.exe'); versions = (J $dir 'versions'); state = (J $dir 'versions' 'state'); log = $false; old = $old[$v]; v = $v }
 }
+# Removes a folder. Windows can hold a program for a moment after it has ended. A link to another folder goes first, and not what is in that.
+function Gone($folder) {
+  $why = ''
+  for ($i = 0; $i -lt 20; $i++) {
+    if (-not (Test-Path $folder)) { return }
+    try {
+      foreach ($x in @(Get-ChildItem $folder -Force)) { if ($x.PSIsContainer -and ($x.Attributes -band [IO.FileAttributes]::ReparsePoint)) { [IO.Directory]::Delete($x.FullName) } }
+      Remove-Item $folder -Recurse -Force -ErrorAction Stop; return
+    } catch { $why = $_; Start-Sleep -Milliseconds 300 }
+  }
+  throw "$folder could not be removed: $why"
+}
 function Install($f, $v = '') {
   if (-not $v) { $v = $f.v }
-  if (Test-Path $f.dir) { Remove-Item $f.dir -Recurse -Force }
+  Gone $f.dir
   foreach ($d in $f.dir, $f.data) { [void](New-Item -ItemType Directory $d -Force) }
   Copy-Item (J $src $v '*') $f.dir -Recurse
 }
@@ -200,7 +219,7 @@ function Fill($f, $store) {
 # The files of a version, where the program puts what it has fetched.
 function Put($f, $from = 'v015', $version = $NEW) {
   if (-not (Test-Path $f.versions)) { [void](New-Item -ItemType Directory $f.versions); Shut $f.versions }
-  $to = J $f.versions $version; if (Test-Path $to) { Remove-Item $to -Recurse -Force }
+  $to = J $f.versions $version; Gone $to
   Copy-Item (J $src $from) $to -Recurse; Shut $to
 }
 # What the version in use writes itself when it has fetched and approved another. There is no network here, so this script does it.

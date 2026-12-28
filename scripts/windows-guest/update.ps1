@@ -84,7 +84,7 @@ function Case-runtime {
   $vc = @('System32', 'SysWOW64') | Where-Object { Test-Path "$env:windir\$_\vcruntime140.dll" }
   # Without this, Windows shows a box about a file that is missing, and the program does not end before somebody answers.
   Add-Type -Namespace Own -Name Errors -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'; [void][Own.Errors]::SetErrorMode(0x8003)
-  $d = J $w 'unpacked'; [void](New-Item -ItemType Directory $d); $t = & "$env:windir\System32\tar.exe" -xf (J $src 'new.tar.gz') -C $d 2>&1
+  $d = J $w 'unpacked'; Gone $d; [void](New-Item -ItemType Directory $d); $t = & "$env:windir\System32\tar.exe" -xf (J $src 'new.tar.gz') -C $d 2>&1
   $exe = @(Get-ChildItem $d -Recurse -Filter 'mail.exe' -File); $same = $exe.Count -eq 1
   if ($same) { $at = $exe[0].DirectoryName; foreach ($x in Get-ChildItem $at -Recurse -File) { if ((Hash $x.FullName) -ne (Hash (J $src 'v015' $x.FullName.Substring($at.Length + 1)))) { $same = $false } } }
   Must 'unpacks' $same "$t $($exe.Count)"; if (-not $same) { return }
@@ -92,7 +92,7 @@ function Case-runtime {
   $r = Finish (Launch (J $at 'mail.exe') @('version')) 60 'mail.exe version'; Must 'mail-starts' ($r.code -eq 0 -and $r.said -match '0\.1\.5') "$($r.code) $($r.said)"
   # So this can see that something is missing.
   $r = Finish (Launch (J $src 'v013' 'mail.exe') @('version')) 60 '0.1.3 version'; Must 'old-does-not' ($r.code -eq -1073741515) "$($r.code) $($r.said)"
-  $env:LOCALAPPDATA = J $w 'nothing'; [void](New-Item -ItemType Directory $env:LOCALAPPDATA)
+  $env:LOCALAPPDATA = J $w 'nothing'; [void](New-Item -ItemType Directory $env:LOCALAPPDATA -Force)
   $p = Launch (J $at 'mail-app.exe') @(); $has = $false
   for ($n = 0; $n -lt 60 -and -not $has -and -not $p.x.HasExited; $n++) { Start-Sleep 1; try { $p.x.Refresh(); $has = $p.x.MainWindowHandle -ne [IntPtr]::Zero } catch { } }
   # Here only a file that is missing is a fault. Whether it can open a window in this machine is for the case `window`.

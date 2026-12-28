@@ -54,7 +54,14 @@ function Case-kill($v) {
     for ($n = 0; $n -lt 40 -and -not $reached[$step] -and $clock.Elapsed.TotalSeconds -lt $most; $n++) {
       $store = if ($step -eq 'emptied' -or $n % 2) { "$v-kill-log" } else { "$v-kill" }
       $holder = if ($n -ge 4) { Holder $f $step } else { $null }
-      Fill $f $store; Choose $f; [void](KillAt $f (Sign $step) 120 0 $holder); Ended $store "wanted $step, try $($n + 1)"
+      Fill $f $store; Choose $f; [void](KillAt $f (Sign $step) 120 0 $holder)
+      # What we hold ourselves can make a whole start fail, and then one more start is not enough, as it has to be after an end. The mail has to be
+      # there all the same, and it is tried again. It does not count as a step, so a step that is only reached in this way is not decided.
+      if ($holder -and (State $f) -match ' trial 2 |bad 0\.1\.5') {
+        Log "   a start failed while $($holder.file) was held, wanted ${step}: $(Tale $f)"
+        Must 'store-there' (There $f.db) (Tale $f); Must 'same-or-copied' (Safe $f $store $known[$store]) (Tale $f); continue
+      }
+      Ended $store "wanted $step, try $($n + 1)"
     }
     # The log can be emptied too fast to be hit. Only for that step this is no fault by itself: verdict.py says what else has to be shown then.
     if ($reached[$step]) { Must "step-$step" $true } elseif ($step -eq 'emptied') { NotCovered "step-$step" "it was never ended there in $n tries" }
@@ -91,7 +98,8 @@ function Case-twice($v) {
 # Of the ten, 6 are meant for before the swap and 4 for after it. Case-cuts sees where they really were.
 function Case-cut($number, $v) {
   $signs = 'changed', 'swapped', 'named', 'noted', 'swapped'; $step = $signs[([int]$number - 1) % $signs.Count]
-  $f = Place "cut-$number" $v; $mark = J $w "cut-$number"
+  # The mark is a file beside the folder of the case, so it cannot have the name of that.
+  $f = Place "cut-$number" $v; $mark = J $w "mark-cut-$number"
   if (-not (Test-Path $mark)) {
     Install $f; Put $f
     for ($n = 1; $n -le 6; $n++) {
@@ -114,7 +122,7 @@ function Case-cut($number, $v) {
   $r = Say $f @('list') 300; $is = Names $f
   if ($is -cne $all) {
     # After a power cut the second copy may have to be put back by hand. See docs/adr/0011-updates.md. The mail has to be whole then.
-    Log "SEEN the second copy is needed after the cut at ${step}. It has: $is. $($r.said)"; EndAll; $away = J $f.dir 'away'; [void](New-Item -ItemType Directory $away)
+    Log "SEEN the second copy is needed after the cut at ${step}. It has: $is. $($r.said)"; EndAll; $away = J $f.dir 'away'; [void](New-Item -ItemType Directory $away -Force)
     foreach ($e in '', '-wal', '-shm') { if (There "$($f.db)$e") { Move-Item "$($f.db)$e" $away } }
     if ($known.Count -gt 0) { [IO.File]::Copy($known[0], $f.db); if (Test-Path $f.state) { Remove-Item $f.state }; $is = Names $f }
   }

@@ -54,6 +54,8 @@ function LargeKills($f, $sum) {
     if ($reached[$step]) { Must "step-$step" $true } else { Unsure "step-$step" "it was never ended there in $n tries, $([int]$clock.Elapsed.TotalMinutes) minutes after the first of all" }
   }
   if ((State $f) -notmatch ' trial ') { Choose $f }
+  # Two starts are all that it gets, and what we held can have used one of them. The last update has to have one left.
+  if ((State $f) -match ' trial 2 ') { Write-Text $f.state ((Text $f.state) -replace '(?m)^trial 2 ', 'trial 1 ') }
   $p = Launch $f.exe @('--store', $db, 'list'); [void]$p.x.Handle; $done = $p.x.WaitForExit((Cap 1200) * 1000)
   if ($done) { [void](Finish $p 5 'the last update of the large store') } else { EndAll $p.x }
   Log "SEEN the kills in the large store took $([int]$clock.Elapsed.TotalMinutes) minutes: $(($steps + 'before', 'over' | ForEach-Object { "$_ $([int]$reached[$_])" }) -join ', ')"
