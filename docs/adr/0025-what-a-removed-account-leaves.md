@@ -30,7 +30,8 @@ Every place where an account can be removed says so.
 
 The daemon does this. Step 2 goes on between the questions of the window and other programs. Nobody is answered during step 3, so it waits until
 nobody has asked for anything for five seconds, and a second more for each 10 MB that is in use. After a day it waits no longer for that, because a program can ask for
-something all the time. The day is counted from when step 2 ended, again from the start of the daemon, and again from when step 3 went wrong. So where it says below that step 3 is tried again after an hour, it waits for a quiet moment then too, for a day at most. Without a daemon `mail account remove` does all of it before it ends.
+something all the time. The day is counted from when step 2 ended, again from the start of the daemon, and again from when step 3 went wrong. So where it says below that step 3 is tried again after an hour, it waits for a quiet moment then too, for a day at most. Without a daemon `mail account remove` does all of it before it ends. While that command or `mail sync` clears away without a daemon,
+it has the store, so another command or a daemon that starts then can be told that the store is in use, and for a version on trial that does not count as a start.
 
 The two pairs are `words` and `marks`, and `words_b` and `marks_b`, because such a table cannot be given another name safely. A later step in the schema has to ask which
 pair is used.
