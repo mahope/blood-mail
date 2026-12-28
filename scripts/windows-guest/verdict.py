@@ -25,6 +25,8 @@ NOT_HERE = [
     "files of the new version that are damaged while it is on trial, with 0.1.0 to 0.1.2 installed",
     "a virus scanner, the room and the speed of a real computer, and a disk that loses what it said was written",
     "Linux and Android",
+    "a disk where a file cannot have two names, such as exFAT, so that there have to be three copies. Windows says there that everybody owns each file, and 0.1.3 and 0.1.5 use no store that is not only of the user. Three copies were only tried with programs that look like ours. What the two say on such a disk is under Seen, when it could be looked at",
+    "that the installed version begins the new one again by itself when only that one ends after the swap. It is tried while the copies are made",
 ]
 
 # So many times a case has to be ended by chance before a point with a ? may be missing.
@@ -67,8 +69,10 @@ with open(cases, encoding="utf-8") as f:
         if not part or part[0] != machine:
             continue
         name, flags, points = part[1], part[3].split(","), part[4:]
+        if "look" in flags:
+            continue
         tried += 1
-        missing = [p for p in points if not p.endswith("?") and not passed[name, p] and not ("maybe" in flags and (name, p) in open_points)]
+        missing = [p for p in points if not p.endswith("?") and not passed[name, p]]
         # See cases.txt about the ?. All of the others have to be there, and with them those that count the mail.
         for p in (p.rstrip("?") for p in points if p.endswith("?")):
             if passed[name, p]:

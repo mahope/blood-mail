@@ -8,6 +8,10 @@
 #
 # How it ends: 0 all that had to be shown was shown, and held. 10 the program did something wrong. 20 this trial went wrong itself. 30 the machine stood still, or
 # the time was over. 40 something was not decided or not tried. Only 0 is green. verdict.py says all of them, and the first that is there counts.
+#
+# The time, at the worst. Each start of a case ends at its limit in cases.txt, Windows is installed in at most 25 minutes, and a start of the
+# machine takes 1.5. A: 216 + 25 + 18 x 1.5 = 268. B: 186 + 25 + 2 x 1.5 + 7 for what is only looked at = 221. C: 203 + 25 + 3 x 1.5 + 15 for the count
+# = 248. The workflow gives 272. Its steps together may take 338 minutes, and the job 358, so there are 20 left. A limit that is reached is red.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 what="${2:-}"; end=$((SECONDS + ${3:-340} * 60)); still="${STILL:-240}"; slow_start="${SLOW_START:-900}"
@@ -76,7 +80,7 @@ install_windows() {
         sleep 0.5; mon "sendkey ret"; got=$(read_from_disc); if [ "${got:-0}" -gt 100 ]; then break; fi
     done
     while kill -0 "$pid" 2>/dev/null; do
-        if [ $((SECONDS - start)) -gt 2400 ]; then why="it was not done in 40 minutes"; fi
+        if [ $((SECONDS - start)) -gt 1500 ]; then why="it was not done in 25 minutes"; fi
         if [ $((SECONDS - start)) -gt 600 ] && [ "$(du -m hd.qcow2 | cut -f1)" -lt 200 ]; then why="nothing was installed in 10 minutes"; fi
         if [ -n "$why" ]; then picture install-stuck; turn_off; tell "LATE install Windows was not installed: $why. See install-stuck.png"; exit 1; fi
         sleep 10; picture install
@@ -86,18 +90,21 @@ install_windows() {
 }
 make_disks() {
     "$here/disk.sh" make out.img 60G OUT
-    if [ "$what" = B ]; then "$here/disk.sh" make small.img 512M SMALL; "$here/disk.sh" make exfat.img 512M EXFAT exfat; fi
+    if [ "$what" = B ]; then "$here/disk.sh" make small.img 512M SMALL; fi
     if [ "$what" = C ]; then "$here/disk.sh" make slow.img 27G SLOW; fi
 }
 # The disks for this start, in $extra. $1 is how many MB a second the one with the large store gives, and 0 for as many as it can.
 choose_disks() {
     extra=(-drive if=none,id=o,file=out.img,format=raw -device nvme,serial=out,drive=o)
-    if [ "$what" = B ]; then extra+=(-drive if=none,id=s,file=small.img,format=raw -device ide-hd,drive=s,bus=ide.1 -drive if=none,id=e,file=exfat.img,format=raw -device ide-hd,drive=e,bus=ide.2); fi
+    if [ "$what" = B ]; then extra+=(-drive if=none,id=s,file=small.img,format=raw -device ide-hd,drive=s,bus=ide.1); fi
+    # Only there for what is only looked at.
+    if [ -e exfat.img ]; then extra+=(-drive if=none,id=e,file=exfat.img,format=raw -device ide-hd,drive=e,bus=ide.2); fi
     if [ "$what" = C ]; then
         local limit=; [ "$1" = 0 ] || limit=",throttling.bps-total=$(($1 * 1000000))"
         extra+=(-drive if=none,id=b,file=big.img,format=raw -device nvme,serial=big,drive=b -drive "if=none,id=l,file=slow.img,format=raw,cache=none$limit" -device nvme,serial=slow,drive=l)
     fi
 }
+make_look() { "$here/disk.sh" make exfat.img 512M EXFAT exfat; }
 open_disk() { "$here/disk.sh" open "$1.img" "$2"; }
 close_disk() { "$here/disk.sh" close "$1.img" "$2"; }
 # How much room is left here, and how much of it Windows and the disks have taken.
@@ -155,6 +162,16 @@ turn() {
     sleep 0.2; cutter_off; [ -z "$why" ]
 }
 
+# What is only looked at gets a start of its own, when all cases are over and counted. What the machine and this script say in it goes to
+# look.txt, and only the lines that say so themselves are added to the others. So it can neither make this red nor hide something.
+look() {
+    grep -qE "^$what .* look$" files/cases.txt && grep -q " ALL CASES DONE" out/lines.txt && [ $((end - SECONDS)) -gt 600 ] || return 0
+    cp out/lines.txt lines.keep; cp out/host.txt host.keep
+    ( set +e; trap - EXIT; end=$((SECONDS + 300)); still=9999; make_look && turn look; [ -z "${pid:-}" ] || ! kill -0 "$pid" 2>/dev/null || turn_off ) > out/look.txt 2>&1 || true
+    tail -n "+$(($(wc -l < lines.keep) + 1))" out/lines.txt | grep -E '^[0-9:]+ SEEN only looked at: ' > look.keep || echo "$(date +%T) SEEN only looked at: nothing came of it, see look.txt" > look.keep
+    cat lines.keep look.keep > out/lines.txt; mv host.keep out/host.txt; cat look.keep
+}
+
 cp "$here"/{guest,common,update,kill,odd,large,beat,disks,setup}.ps1 "$here/go.cmd" "$here/Autounattend.xml" files/
 [ -e files/cases.txt ] || cp "$here/cases.txt" files/
 echo "$what" > files/what.txt
@@ -177,3 +194,4 @@ for n in $(seq "$most"); do
     next=$(sed -n 's/^[0-9:]* NEXT \([a-z0-9-]*\).*/\1/p' out/lines.txt | tail -1)
     case "$next" in large-kill|"") speed=0 ;; large-*) speed=${next#large-} ;; esac
 done
+look

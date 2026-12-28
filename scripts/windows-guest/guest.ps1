@@ -8,7 +8,7 @@ if ($env:COMPUTERNAME -ne 'DISPOSABLE' -and -not ($env:OS -ne 'Windows_NT' -and 
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
 $w = if ($env:OS -eq 'Windows_NT') { "$env:USERPROFILE\bm15" } else { $env:GUEST_HOME }
 if (-not (Test-Path $w)) { [void](New-Item -ItemType Directory $w) }
-$script:case = $Case
+$script:case = $Case; $script:only = $Case -eq 'owners'
 foreach ($x in 'common', 'update', 'kill', 'odd', 'large') { . ([IO.Path]::Combine($src, "$x.ps1")) }
 
 # The old programs need the runtime of Visual C++, which this Windows does not have. It is found by the path, so no folder of a program gets
@@ -31,6 +31,9 @@ function Script($file, $list) {
 [void](Script 'beat.ps1' $PID)
 $machine = (Text (J $src 'what.txt')).Trim()
 $all = @((Text (J $src 'cases.txt')) -split "`r?`n" | Where-Object { $_ -match '^[ABC]\s' } | ForEach-Object { $p = $_.Trim() -split '\s+'; @{ machine = $p[0]; name = $p[1]; minutes = [int]$p[2]; flags = $p[3] -split ',' } } | Where-Object { $_.machine -eq $machine })
+$looks = @($all | Where-Object { $_.flags -contains 'look' }); $all = @($all | Where-Object { $_.flags -notcontains 'look' })
+# When all of them were over before this start, it is the one for what is only looked at. See run.sh.
+$again = $all.Count -gt 0 -and @($all | Where-Object { (Peek (J $w "turn-$($_.name)")).Trim() -ne '9' }).Count -eq 0
 try {
   if ($win) {
     $net = @(Get-NetAdapter -ErrorAction SilentlyContinue).Count; Log "SEEN machine $machine, network adapters: $net, $((Get-CimInstance Win32_OperatingSystem).Caption), $env:PROCESSOR_ARCHITECTURE, started $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('HH:mm:ss'))"
@@ -57,5 +60,6 @@ try {
     if ($c.flags -contains 'off' -and $next -ne 'nothing') { Log "NEXT $next"; Off }
   }
   Log 'ALL CASES DONE'
+  if ($again) { foreach ($c in $looks) { $x = Script 'guest.ps1' "-Case $($c.name)"; [void]$x.Handle; if (-not $x.WaitForExit($c.minutes * 60000)) { EndAll $x; Log "SEEN only looked at: $($c.name) was not done after $($c.minutes) minutes" } } }
 } catch { Log "BROKEN everything $(Short $_ 600) $(Short $_.ScriptStackTrace 300)" }
 Off
