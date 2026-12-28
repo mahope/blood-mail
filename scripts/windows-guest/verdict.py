@@ -25,7 +25,7 @@ NOT_HERE = [
     "files of the new version that are damaged while it is on trial, with 0.1.0 to 0.1.2 installed",
     "a virus scanner, the room and the speed of a real computer, and a disk that loses what it said was written",
     "Linux and Android",
-    "a disk where a file cannot have two names, such as exFAT, so that there have to be three copies. Windows says there that everybody owns each file, and 0.1.3 and 0.1.5 use no store that is not only of the user. Three copies were only tried with programs that look like ours. What the two say on such a disk is under Seen, when it could be looked at",
+    "a disk where a file cannot have two names, such as exFAT, so that there have to be three copies. According to the code, 0.1.3 and 0.1.5 use no store there at all, because Windows says that everybody owns each file on it. That was only read, and not tried. Three copies were only tried with programs that look like ours. What the two say on such a disk is under Seen, when it could be looked at",
     "that the installed version begins the new one again by itself when only that one ends after the swap. It is tried while the copies are made",
 ]
 
@@ -45,7 +45,7 @@ def lines(name):
 
 said = lines("lines.txt") + lines("host.txt") + lines("count.txt")
 found, passed, open_points = collections.defaultdict(list), collections.Counter(), set()
-times, not_hit = {}, []
+times, not_hit, refused = {}, [], set()
 for line in said:
     m = re.match(r"\d\d:\d\d:\d\d (.*)", line)
     if not m:
@@ -60,9 +60,11 @@ for line in said:
         times[m[1], m[2]] = int(m[3] or 1)
     if m := re.match(r"NOT COVERED (\S+) ([a-z0-9-]+)", text):
         open_points.add((m[1], m[2]))
+    if m := re.match(r"NOT TRIED (\S+) ([a-z0-9-]+) ", text):
+        refused.add((m[1], m[2]))
 
 ended = {m[1] for x in said if (m := re.match(r"[\d:]+ ENDED (\S+)$", x))}
-tried = 0
+tried, not_tried = 0, []
 with open(cases, encoding="utf-8") as f:
     for line in f:
         part = line.split()
@@ -72,7 +74,13 @@ with open(cases, encoding="utf-8") as f:
         if "look" in flags:
             continue
         tried += 1
-        missing = [p for p in points if not p.endswith("?") and not passed[name, p]]
+        missing = [p for p in points if p[-1] not in "?~" and not passed[name, p]]
+        # Windows itself did not let us do what this needs. Its words are under NOT COVERED. See cases.txt about the ~.
+        for p in (p.rstrip("~") for p in points if p.endswith("~")):
+            if (name, p) in refused and not passed[name, p]:
+                not_tried.append(f"{name} {p}")
+            elif not passed[name, p]:
+                missing.append(p)
         # See cases.txt about the ?. All of the others have to be there, and with them those that count the mail.
         for p in (p.rstrip("?") for p in points if p.endswith("?")):
             if passed[name, p]:
@@ -104,7 +112,7 @@ for number, title, words in KINDS:
     if all_of and not answer:
         answer = number
 print("--- NOT COVERED by this")
-for x in sorted({x for x in said if " NOT COVERED " in x}):
+for x in sorted({x for x in said if re.match(r"[\d:]+ NOT (COVERED|TRIED) ", x)}):
     print(f"    {x[9:]}")
 for x in not_hit + NOT_HERE:
     print(f"    {x}")
@@ -112,5 +120,10 @@ print("--- Seen")
 for x in said:
     if re.match(r"[\d:]+ SEEN ", x):
         print(f"    {x[:400]}")
-print({0: f"GREEN: every point that machine {machine} has to show was shown and held{', but for ' + str(len(not_hit)) + ' that may be missing' if not_hit else ''}. What is under NOT COVERED was not tried", 10: "RED, 10: a fault of the program", 20: "RED, 20: a fault of the trial", 30: "RED, 30: the machine stood still or was too slow", 40: "RED, 40: something is not decided"}[answer])
+open_ones = len(not_hit) + len(not_tried)
+# GREEN is a word for all three machines, and only result.py says it.
+print({
+    0: f"HELD, machine {machine}: every point that it has to show was shown and held{f', but for {open_ones} that may be missing: ' + ', '.join([x.split(':')[0] for x in not_hit] + not_tried) if open_ones else ''}. What is under NOT COVERED was not tried. This is one machine of three",
+    10: "RED, 10: a fault of the program", 20: "RED, 20: a fault of the trial", 30: "RED, 30: the machine stood still or was too slow", 40: "RED, 40: something is not decided",
+}[answer])
 sys.exit(answer)

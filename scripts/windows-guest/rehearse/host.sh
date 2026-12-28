@@ -15,8 +15,12 @@ close_disk() { rm "$2" && mkdir "$2"; }
 # What it is given are the two serial ports: -serial file:X -serial file:Y.
 boot() {
     GUEST_SERIAL="$PWD/${3#file:}" GUEST_BEAT="$PWD/${5#file:}" setsid "$here/rehearse/machine.sh" > "out/$1.log" 2>&1 &
-    pid=$!
+    pid=$!; echo "$pid" > machine.pid
 }
+if [ "${HOST_FAULT:-}" = dead ]; then
+    # It is turned on, and nothing ever comes from it.
+    boot() { setsid sleep 3600 > /dev/null 2>&1 & pid=$!; echo "$pid" > machine.pid; }
+fi
 # All of the machine but the script that leads it, which begins it once more.
 start_again() { touch again; for p in $(pgrep -g "$pid"); do if [ "$p" != "$pid" ]; then kill -9 "$p" 2>/dev/null || true; fi; done; }
 turn_off() { kill -9 -- "-$pid" 2>/dev/null || true; }
@@ -24,6 +28,9 @@ if [ "${HOST_FAULT:-}" = nocut ]; then
     # As if the host never saw what the guest asks for.
     cp -r "$here" nocut
     printf 'import time\ntime.sleep(3600)\n' > nocut/cutter.py; here="$PWD/nocut"
+fi
+if [ "${HOST_FAULT:-}" = slowcount ]; then
+    cp -r "$here" slowcount; printf 'import time\ntime.sleep(3600)\n' > slowcount/count.py; here="$PWD/slowcount"
 fi
 if [ "${HOST_FAULT:-}" = latecut ]; then
     # Each machine is cut off, but long after it was at the step.

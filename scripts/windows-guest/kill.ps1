@@ -55,6 +55,8 @@ function Case-kill($v) {
     Fill $f $store; Choose $f; $hit = KillAfter $f $ms; if ($hit) { $count++; Must 'kills' $true }; Ended $store "number $n, after $ms ms" $hit
   }
   if ($count -lt 20) { Unsure 'kills' "only $count of $($n - 1) ended an update, and it has to be 20" }
+  # Ended before anything of the update could be seen from outside. They count, and whoever reads the result can see how many they are.
+  Log "SEEN ended by chance with ${v}: $count, and $([int]$reached['before']) of these before the first step"
   # Then each step that chance did not reach. First only by being quick, and later with another program that holds a file for a moment there.
   foreach ($step in $steps) {
     $clock = [Diagnostics.Stopwatch]::StartNew(); $most = (Cap 180)
@@ -89,7 +91,7 @@ function Case-alone($v) {
       }
       $struck = $false; if ($inner -and (& $sign) -and (State $f) -match ' trial 1 ') { try { $inner.Kill(); $struck = $true } catch { } }
       # The installed one writes down a second start only when the first has failed. So that is what shows that it was ended in time.
-      while ($struck -and -not $hit -and -not $p.x.HasExited -and $clock.Elapsed.TotalSeconds -lt $most) { $hit = (State $f) -match ' trial 2 ' }
+      while ($struck -and -not $hit -and -not $p.x.HasExited -and $clock.Elapsed.TotalSeconds -lt $most) { $hit = (State $f) -match ' trial 2 '; if (-not $hit) { [Threading.Thread]::Sleep(20) } }
       $r = Finish $p 120 'mail list'
     }
     if (-not $hit) { Unsure 'ended-alone' "the new version was never ended by itself at the step $step, in $n tries"; continue }

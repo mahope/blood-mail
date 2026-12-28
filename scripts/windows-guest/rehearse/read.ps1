@@ -46,6 +46,8 @@ foreach ($line in Get-Content (Join-Path $folder 'cases.txt') | Where-Object { $
   foreach ($point in $p[4..($p.Count - 1)]) {
     # Only this one may be missing. See cases.txt.
     if ($point.EndsWith('?')) { $point = $point.TrimEnd('?'); if ($point -ne 'step-emptied') { "$($p[1]) lets $point be missing"; $bad++ } }
+    # And only these two may be refused by Windows.
+    if ($point.EndsWith('~')) { $point = $point.TrimEnd('~'); if ($p[1] -ne 'link' -or $point -notin 'file-refused', 'unchanged') { "$($p[1]) lets $point be refused"; $bad++ } }
     # Some are put together, as step-X and fails-X, and two come from the host.
     if ($point -in 'counted', 'landed' -or $text.Contains("'$point'")) { continue }
     if ($point -match '^step-(\w+)$' -and $text.Contains("'$($Matches[1])'")) { continue }

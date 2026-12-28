@@ -7,16 +7,27 @@
 # WORK/win.iso is the evaluation of Windows 11. C needs WORK/big.img too. The results come in WORK/out.
 #
 # How it ends: 0 all that had to be shown was shown, and held. 10 the program did something wrong. 20 this trial went wrong itself. 30 the machine stood still, or
-# the time was over. 40 something was not decided or not tried. Only 0 is green. verdict.py says all of them, and the first that is there counts.
+# the time was over. 40 something was not decided or not tried. Only 0 is good. verdict.py says all of them, and the first that is there counts.
 #
 # The time, at the worst. Each start of a case ends at its limit in cases.txt, Windows is installed in at most 25 minutes, and a start of the
 # machine takes 1.5. A: 216 + 25 + 18 x 1.5 = 268. B: 186 + 25 + 2 x 1.5 + 7 for what is only looked at = 221. C: 203 + 25 + 3 x 1.5 + 15 for the count
-# = 248. The workflow gives 272. Its steps together may take 338 minutes, and the job 358, so there are 20 left. A limit that is reached is red.
+# = 248. The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the
+# disks are closed at 13. The steps together may take 338 minutes, and the job 358, so there are 20 left. A limit that is reached is red.
+#
+# Who says so when the time is over:
+#   a case           guest.ps1 ends it and says LATE. That is 30
+#   this machine     `turn` turns it off and says LATE, also when all cases are over and it only does not turn off. That is 30
+#   the count        `count` ends it and says LATE. That is 30, and the point `counted` is missing too
+#   the step         GitHub ends this script. verdict.txt says RED from the first second, and is only written over at the end
+#   the job          GitHub keeps nothing then, and result.py is without a machine
+# No machine says GREEN by itself. Only result.py does, when it has seen all three.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 what="${2:-}"; end=$((SECONDS + ${3:-340} * 60)); still="${STILL:-240}"; slow_start="${SLOW_START:-900}"
 case "$what" in A|B|C) ;; *) echo "run.sh: A, B or C" >&2; exit 2 ;; esac
 cd "$1"; mkdir -p out usb mount slow; : > out/lines.txt; : > out/host.txt
+# What is known until the end, also when this is ended without a warning.
+echo "RED, 40: machine $what was not finished, so nothing is known" > out/verdict.txt
 tell() { echo "$(date +%T) $*" | tee -a out/host.txt; }
 # Only text. The firmware writes to the first serial port too, with signs that move a cursor.
 plain() { tr -cd '\11\12\40-\176'; }
@@ -105,8 +116,8 @@ choose_disks() {
     fi
 }
 make_look() { "$here/disk.sh" make exfat.img 512M EXFAT exfat; }
-open_disk() { "$here/disk.sh" open "$1.img" "$2"; }
-close_disk() { "$here/disk.sh" close "$1.img" "$2"; }
+open_disk() { timeout 60 "$here/disk.sh" open "$1.img" "$2"; }
+close_disk() { timeout 120 "$here/disk.sh" close "$1.img" "$2"; }
 # How much room is left here, and how much of it Windows and the disks have taken.
 room() { tell "SEEN room on the host: $(df -h --output=avail / /mnt 2>/dev/null | tr -s ' \n' ' '), $(du -Lm ./*.img ./*.qcow2 2>/dev/null | tr -s '\t\n' ' ')"; }
 if [ -n "${REHEARSAL:-}" ]; then . "$REHEARSAL"; fi
@@ -116,16 +127,29 @@ if [ -n "${REHEARSAL:-}" ]; then . "$REHEARSAL"; fi
 cutter=; cutter_off() { if [ -n "$cutter" ]; then kill "$cutter" 2>/dev/null || true; wait "$cutter" 2>/dev/null || true; cutter=; fi; }
 # Always at the end, also after a fault. What could not be tried is not hidden, and does not hide what went wrong.
 finish() {
-    local code=$?; trap - EXIT; set +e; cutter_off
-    python3 "$here/verdict.py" files/cases.txt "$what" out "$code" | tee out/verdict.txt; exit "${PIPESTATUS[0]}"
+    local code=$?; trap - EXIT; trap '' INT TERM HUP; set +e; cutter_off
+    # Only the last line of this script says that all of it was done.
+    if [ -z "$all_done" ] && [ "$code" = 0 ]; then code=1; fi
+    python3 "$here/verdict.py" files/cases.txt "$what" out "$code" | tee verdict.tmp; code=${PIPESTATUS[0]}
+    mv verdict.tmp out/verdict.txt; exit "$code"
 }
-trap finish EXIT
+# Ended from outside, as by GitHub at the limit of the step. Nothing that comes after this is a result.
+stopped() {
+    trap '' INT TERM HUP; tell "LATE everything: this script was ended from outside before it was done"
+    [ -z "${pid:-}" ] || kill -9 -- "-$pid" 2>/dev/null || true
+    exit 1
+}
+all_done=; trap finish EXIT; trap stopped INT TERM HUP
 
-# Lets count.py read what the guest has given. The machine is off, and ended by itself.
+# Lets count.py read what the guest has given. The machine is off. It has to be over ${GRACE:-400} s after the time for all of it, so that it cannot use
+# up the limit of the step, and then nobody would say how it went.
 count() {
+    local left code=0
     if ! open_disk out mount; then tell "BROKEN the disk with the stores cannot be opened"; return; fi
     if [ "$what" = C ] && ! open_disk slow slow; then tell "BROKEN the disk with the large store cannot be opened"; fi
-    python3 "$here/count.py" look mount known slow > count.tmp || tell "BROKEN count.py ended in the middle"
+    left=$((end + ${GRACE:-400} - SECONDS)); if [ $left -lt 60 ]; then left=60; fi
+    timeout "$left" python3 "$here/count.py" look mount known slow > count.tmp || code=$?
+    if [ $code = 124 ]; then tell "LATE the count was not done after $left s, and was ended"; elif [ $code != 0 ]; then tell "BROKEN count.py ended in the middle"; fi
     tee -a out/count.txt < count.tmp
     if [ "$what" = C ]; then close_disk slow slow || true; fi
     close_disk out mount
@@ -195,3 +219,4 @@ for n in $(seq "$most"); do
     case "$next" in large-kill|"") speed=0 ;; large-*) speed=${next#large-} ;; esac
 done
 look
+all_done=yes

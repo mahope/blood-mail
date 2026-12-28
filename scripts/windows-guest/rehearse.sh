@@ -24,25 +24,30 @@ python3 -I "$here/rehearse/stores.py" "$base/files" "$base/known" "$base/big.db"
 
 wrong=0
 # rehearse NAME MACHINE CASES CODE REASON [NAME=VALUE...]: CASES are words of grep, or - for all. The end has to be CODE, and REASON in what is said.
+# With `limit` before it, all of it has so many minutes. With `stop`, run.sh is ended from outside after so many seconds, with the signal `with`.
 rehearse() {
-    local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0; shift 5
+    local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0 limit="${limit:-120}" stop="${stop:-}" with="${with:-TERM}" end_it=(); shift 5
+    [ -z "$stop" ] || end_it=(timeout --preserve-status -s "$with" "$stop")
     case "$only" in all|"$name") ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
     at="$work/$name"; rm -rf "$at"; cp -r "$base" "$at"
     # What only Windows can do is left out.
     awk -v m="$machine" -v c="$cases" '$1 == m && $4 !~ /windows/ && (c == "-" || $2 ~ c)' "$here/cases.txt" "$here/rehearse/three.txt" > "$at/files/cases.txt"
     echo "=== $name: $(wc -l < "$at/files/cases.txt") cases, from $(date +%T)"
-    env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 STILL=20 SLOW_START=60 GUEST_MOST=20 "$@" "$here/run.sh" "$at" "$machine" 120 > "$at.txt" 2>&1 || code=$?
+    env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 STILL=20 SLOW_START=60 GUEST_MOST=20 "$@" ${end_it[@]+"${end_it[@]}"} "$here/run.sh" "$at" "$machine" "$limit" > "$at.txt" 2>&1 || code=$?
+    # What run.sh could not turn off itself.
+    if [ -n "$stop" ] && [ -e "$at/machine.pid" ]; then kill -9 -- "-$(cat "$at/machine.pid")" 2>/dev/null || true; sleep 1; fi
     # A line that went to a file with another name than the right one, as when a function hides the name of the log.
     stray=$(find "$at" -maxdepth 1 -type f -size +0 | grep -E '/([0-9a-f]{64}|none)$' || true)
     if [ -n "$stray" ]; then wrong=$((wrong + 1)); echo "WRONG $name: lines were written in $stray"
+    elif [ "$want" != 0 ] && grep -qE '^(HELD|GREEN)' "$at/out/verdict.txt"; then wrong=$((wrong + 1)); echo "WRONG $name: it says that it held. See $at.txt"
     elif [ "$code" != "$want" ] || ! grep -qE "$reason" "$at/out/verdict.txt"; then
         wrong=$((wrong + 1)); echo "WRONG $name: it ended with $code and not $want, or did not say: $reason. See $at.txt"; tail -n 60 "$at/out/verdict.txt" 2>/dev/null || tail -n 30 "$at.txt"
     else echo "right $name: $code, $(grep -m1 -oE "$reason" "$at/out/verdict.txt")"; rm -rf "$at"; fi
 }
-rehearse green-A A - 0 '^GREEN'
-rehearse green-B B - 0 '^GREEN'
+rehearse green-A A - 0 '^HELD, machine A: '
+rehearse green-B B - 0 '^HELD, machine B: .* was shown and held\. '
 # A start on trial gets 5 seconds here, so that the slower disk needs two, as it does with 900 seconds and the real store.
-rehearse green-C C - 0 '^GREEN' FAKE_PROVING=5
+rehearse green-C C - 0 '^HELD, machine C: ' FAKE_PROVING=5
 rehearse lost B '^letters$' 10 'FAIL letters counted .*LOST the message second' FAKE_FAULT=lost
 rehearse twice B '^letters$' 10 'FAIL letters counted .*TWICE the message first' FAKE_FAULT=twice
 rehearse missing A '^kill-v013$' 10 'FAIL kill-v013 store-there' FAKE_FAULT=missing
@@ -54,6 +59,23 @@ rehearse never A '^kill-v013$' 40 'UNSURE kill-v013 step-changing' FAKE_FAULT=ne
 rehearse hang B '^letters$' 10 'FAIL letters answers .*did not end' FAKE_FAULT=hang
 rehearse standstill B '^letters$' 30 'STOOD STILL' FAKE_FAULT=standstill
 rehearse slow B '^letters$' 30 'LATE letters it was not done after 3 s' GUEST_CASE=3 FAKE_PAUSE=2
+# Windows refuses to make the link itself. That is not red, and its words are in the result. But any other way to be without a link is, and so is a
+# link that was made and not refused by the program.
+rehearse linkrefused B '^link$' 0 'NOT TRIED link file-refused Windows itself refused to make the link, with 1: You do not have sufficient privilege' GUEST_LINK=refused
+rehearse linkother B '^link$' 40 'UNSURE link file-refused .*The system cannot find the path' GUEST_LINK=other
+rehearse linklost B '^link$' 40 'UNSURE link unchanged there is no link' GUEST_LINK=lost
+rehearse linkwrong B '^link$' 10 'FAIL link file-refused' FAKE_FAULT=link
+# The time for all of it is over in the middle of the cases.
+limit=1 rehearse overtime A - 30 'LATE the (start [0-9]+: the time for all of it is over|time was over after the start)'
+# All was shown and nothing was wrong, but the machine is never off.
+limit=1 rehearse endless B '^letters$' 30 'LATE the start 1: the time for all of it is over' HOST_FAULT=endless
+# Nothing ever comes from the machine.
+rehearse dead B '^letters$' 30 'LATE the start 1: nothing came from Windows' HOST_FAULT=dead
+# The count would never end.
+limit=1 rehearse slowcount B '^letters$' 30 'LATE the count was not done after' HOST_FAULT=slowcount GRACE=1
+# What GitHub does at the limit of the step: first it asks, and then it ends it without a word.
+stop=40 rehearse stopped A - 30 'LATE everything: this script was ended from outside'
+stop=40 with=KILL rehearse killed A - 137 '^RED, 40: machine A was not finished'
 # Every random kill comes when the update is over, so none of them says anything.
 rehearse late A '^kill-v013$' 40 'UNSURE kill-v013 kills only 0 of 60' GUEST_LATE=9000
 # And here every one comes before the new version is started.
@@ -69,11 +91,33 @@ rehearse emptied-late A '^kill-v013$' 40 'kill-v013 did not show: kills step-emp
 # Every power cut comes too late.
 rehearse latecut A '^cut' 40 'UNSURE cuts enough-before' HOST_FAULT=latecut
 # The first two times that a line is said, the port does not work. And then all three times.
-rehearse deaf A '^cut-01-v013$' 0 '^GREEN' GUEST_DEAF=2
+rehearse deaf A '^cut-01-v013$' 0 '^HELD, machine A: ' GUEST_DEAF=2
 rehearse deafer B '^letters$' 30 'LATE the start 1 ended, and no case was begun in it' GUEST_DEAF=3
 # A disk that is too slow for the large store is no fault of the program.
 rehearse slowdisk C '^large-kill$' 40 'UNSURE large-kill becomes it was not done in its time' GUEST_MOST=1 FAKE_PAUSE=1
 rehearse nocut A '^cut-01-v013$' 40 'UNSURE cut-01-v013 landed' HOST_FAULT=nocut
 rehearse trial B '^letters$' 20 'BROKEN letters' HOST_FAULT=nostore
+
+# The word for all three machines, with results that are written by hand. whole CODE REASON ENDED A B C: `none` is a machine that gave nothing.
+whole() {
+    local want=$1 reason=$2 ended=$3 m code=0; shift 3
+    case "$only" in all|faults|whole) ;; *) return 0 ;; esac
+    rm -rf "$work/whole"; mkdir "$work/whole"
+    for m in A B C; do
+        if [ "$1" != none ]; then mkdir "$work/whole/results-$m"; printf 'something before\n%s\n' "$1" > "$work/whole/results-$m/verdict.txt"; fi; shift
+    done
+    python3 -I "$here/result.py" "$work/whole" "$ended" > "$work/whole.txt" || code=$?
+    if [ $code != "$want" ] || ! tail -n 1 "$work/whole.txt" | grep -qE "$reason" || { [ "$want" != 0 ] && grep -q '^GREEN' "$work/whole.txt"; }; then
+        wrong=$((wrong + 1)); echo "WRONG whole: it ended with $code and not $want, or did not say: $reason"; cat "$work/whole.txt"
+    else echo "right whole: $code, $(tail -n 1 "$work/whole.txt")"; fi
+}
+a="HELD, machine A: x"; b="HELD, machine B: x"; c="HELD, machine C: x"
+whole 0 '^GREEN: ' success "$a" "$b" "$c"
+whole 1 '^RED: 2 of 3 ' success "$a" none "$c"
+whole 1 '^RED: 2 of 3 ' failure "$a" "$b" "RED, 40: machine C was not finished, so nothing is known"
+whole 1 '^RED: 2 of 3 ' success "$a" "$a" "$c"
+# All of them held, but a job did not end well, as when something was published meanwhile.
+whole 1 '^RED: 3 of 3 .*failure' failure "$a" "$b" "$c"
+whole 1 '^RED: 3 of 3 .*cancelled' cancelled "$a" "$b" "$c"
 if [ $wrong -gt 0 ]; then echo "The rehearsal is RED: $wrong went another way than they had to"; exit 1; fi
 echo "The rehearsal is GREEN"

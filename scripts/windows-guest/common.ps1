@@ -7,6 +7,7 @@
 #   UNSURE CASE POINT    it could not be decided here. That is no pass
 #   BROKEN CASE          this trial went wrong itself, and says nothing about the program
 #   LATE CASE            it was not done in its time, and was ended
+#   NOT TRIED CASE POINT Windows itself refused to do what the case needs first. Only a point with a ~ in cases.txt may end so
 #   NOT COVERED CASE POINT, SEEN, and lines that begin with three spaces are for whoever reads it
 
 $ErrorActionPreference = 'Continue'
@@ -97,6 +98,7 @@ function Must($point, $ok, $why = '') {
 }
 function Unsure($point, $why) { $wrong[$point] = 1; if ($null -eq $tally[$point]) { $tally[$point] = 0 }; Log "UNSURE $script:case $point $(Short $why 900)" }
 function NotCovered($point, $why) { Log "NOT COVERED $script:case $point $(Short $why)" }
+function NotTried($point, $why) { Log "NOT TRIED $script:case $point $(Short $why)" }
 function Points { foreach ($p in ($tally.Keys | Sort-Object)) { if ($wrong[$p] -eq 0 -and $tally[$p] -gt 0) { Log "PASS $script:case $p, $($tally[$p]) times" } } }
 
 # ---- files
@@ -240,6 +242,19 @@ function Unblock($f) { $b = "$($f.db).kept.from"; if (Test-Path $b -PathType Con
 function Originals($f) { @(Get-ChildItem $f.data -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^mail\.db\.original-[0-9a-f]{16}$' } | ForEach-Object { $_.FullName }) }
 # A copy of the store from before, whole and byte for byte, or nothing.
 function WholeCopy($f, $sum) { foreach ($c in @(Originals $f) + @("$($f.db).before", "$($f.db).kept")) { if ((Hash $c) -eq $sum) { return $c } } }
+
+# Makes $link a link to a file, and gives how that ended and what was said about it. In the rehearsal GUEST_LINK can be `refused`, as Windows says to
+# a user without the right to do it, `other` for another fault, or `lost` when nothing is said and nothing is made.
+function LinkFile($link, $target) {
+  if ($win) { $t = & cmd.exe /c mklink $link $target 2>&1; return @{ code = $LASTEXITCODE; said = (Short "$t") } }
+  switch ($env:GUEST_LINK) {
+    'refused' { return @{ code = 1; said = 'You do not have sufficient privilege to perform this operation.' } }
+    'other' { return @{ code = 1; said = 'The system cannot find the path specified.' } }
+    'lost' { return @{ code = 0; said = '' } }
+  }
+  [void](New-Item -ItemType SymbolicLink -Path $link -Target $target); return @{ code = 0; said = 'made' }
+}
+function IsLink($f) { try { [bool]([IO.File]::GetAttributes($f) -band [IO.FileAttributes]::ReparsePoint) } catch { $false } }
 
 # ---- which mail there is, as a program says it. count.py counts it too, without a program.
 

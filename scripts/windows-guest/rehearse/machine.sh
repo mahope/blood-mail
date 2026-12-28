@@ -7,3 +7,5 @@ while :; do
     pwsh -NoProfile -NonInteractive -File files/guest.ps1
     [ -e again ] || break
 done
+# With this fault the guest has done all of it, and its beat goes on, but the machine is never off.
+while [ "${HOST_FAULT:-}" = endless ]; do echo "$(date +%T) alive, and not off" >> "$GUEST_BEAT"; sleep 1; done

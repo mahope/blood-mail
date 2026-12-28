@@ -408,6 +408,11 @@ def originals(store):
     return [os.path.join(folder, n) for n in os.listdir(folder) if re.fullmatch(r"mail\.db\.original-[0-9a-f]{16}", n)]
 
 
+def linked(store):
+    """The new version uses no store that is only a link to a file. A link to its folder does no harm."""
+    return f"{store} is a link to a file in another place, and a store like that cannot be used" if os.path.islink(store) and FAULT != "link" else ""
+
+
 def on_trial(store):
     """The number that it ends with when it cannot go on, or None when the store can be used and the trial is over."""
     root = os.environ["FAKE_ROOT"]
@@ -416,6 +421,8 @@ def on_trial(store):
         time.sleep(3600)
     if FAULT == "standstill":
         stand_still()
+    if why := linked(store):
+        return bad(why)
     have, noted = look(store), bool(s.has("copy"))
     if noted and have <= 0:
         s.give_up(ME)
