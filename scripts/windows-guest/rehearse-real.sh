@@ -5,6 +5,7 @@
 # WORK is a new or empty folder. Each MAIL is the program itself. UPDATE.TXT is the signed text of exactly that 0.1.5. When the programs were
 # built with the keys for tests, it is signed with those. Without it, only the update by hand is tried.
 # The large store is a small one, unless FULL=yes: then it is the one of 7.4 GB, and WORK needs 40 GB. Otherwise about 6 GB.
+# After a fault it goes on with all that does not need what was wrong, so one time shows as many of them as it can.
 # It ends with 0 when all of it held, 1 when something was wrong, and 3 when nothing was wrong but UPDATE.TXT was not given.
 # It needs Python 3.9, jq, sfdisk and blkid. It uses no network, no root and no virtual machine.
 set -euo pipefail
@@ -29,16 +30,24 @@ for f in "${@:2:5}"; do
 done
 if [ -n "$update" ]; then cp "$update" "$work/run/v015/update.txt"; fi
 
-echo "=== The stores, from $(date +%T)"
-if [ "${FULL:-}" = yes ]; then ORDINARY=20000 LARGE=815; else ORDINARY="${ORDINARY:-300}" LARGE="${LARGE:-5}"; fi
-export ORDINARY LARGE
-"$here/stores.sh" "$work" large > "$work/stores.txt" 2>&1 || { echo "WRONG stores.sh ended with a fault:"; tail -n 20 "$work/stores.txt" | cut -c1-300; exit 1; }
-echo "ok    stores.sh made all of them, also the large one of $(stat -c %s "$work/big.db") bytes"
-
-echo "=== The disks, without root"
 wrong=0; untried=()
 right() { echo "ok    $*"; }
 bad() { echo "WRONG $*"; wrong=$((wrong + 1)); }
+
+echo "=== The stores, from $(date +%T)"
+if [ "${FULL:-}" = yes ]; then ORDINARY=20000 LARGE=815; else ORDINARY="${ORDINARY:-300}" LARGE="${LARGE:-5}"; fi
+export ORDINARY LARGE
+# One part after the other, so that a fault in one does not hide those in the others. The workflow makes all of them with the same functions.
+for part in v010 v011 v012 v013 big; do
+    if [ $part = big ] && [ ! -e "$work/files/v013.db" ]; then untried+=("the large store: it is made from that of 0.1.3, which could not be made"); continue; fi
+    if "$here/stores.sh" "$work" $part > "$work/stores-$part.txt" 2>&1; then right "stores.sh made $part"; else
+        bad "stores.sh ended with a fault in $part, so nothing is tried with it:"; tail -n 20 "$work/stores-$part.txt" | cut -c1-300
+        # What is half done is not tried.
+        rm -rf "$work/files/$part"* "$work/known/$part"* "$work/lin"; [ $part != big ] || rm -f "$work/big.db"; [ $part != v013 ] || rm -f "$work/files/leaves.txt"
+    fi
+done
+
+echo "=== The disks, without root"
 # The sizes are those of run.sh and the workflow. The files take no room before something is in them.
 for size in 60G 512M 27G 9G; do
     f="$work/disk.img"

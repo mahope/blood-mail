@@ -539,13 +539,19 @@ def work(store, args, trial_code=None):
     db = sqlite3.connect(store)
     db.execute("INSERT INTO audit(what) VALUES (?)", (words[0],))
     if words[0] == "list":
-        found = [s for (s,) in db.execute("SELECT subject FROM messages ORDER BY id DESC LIMIT 50")]
+        found = [s for (s,) in db.execute("SELECT subject FROM messages ORDER BY id DESC LIMIT 30")]
         text = json.dumps({"threads": [{"count": 1, "from_message": {"subject": s}} for s in found]}) if as_json else "\n".join(found)
     elif words[0] == "drafts":
         text = json.dumps({"drafts": [{"draft": n, "from_message": {"to": t, "subject": s, "body": b + "\n"}} for n, t, s, b in db.execute("SELECT id, recipients, subject, body FROM drafts WHERE gone = 0")]})
     elif words[0] == "scheduled":
         text = json.dumps({"scheduled": [{"leaves": a, "to": t, "subject": s} for a, t, s in db.execute("SELECT p.at, p.recipients, d.subject FROM posts p JOIN drafts d ON d.id = p.draft WHERE p.at <> 0")]})
     elif words[0] == "import":
+        name = dict(zip(words[1::2], words[2::2])).get("--account", "local")
+        have = db.execute("SELECT id FROM accounts WHERE name = ?", (name,)).fetchall()
+        if have and db.execute("SELECT account FROM servers WHERE account = ?", have[0]).fetchall():
+            return bad("this account belongs to a server, so mail cannot be added to it here")
+        if not have:
+            db.execute("INSERT INTO accounts(name) VALUES (?)", (name,))
         text = "imported"
         for path in [w for w in words if w.endswith(".eml")]:
             data = open(path, "rb").read()

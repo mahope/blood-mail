@@ -2,7 +2,8 @@
 
 # What `mail update back copy` calls the day of the copy.
 function CopyDay($f) { try { ((Say $f @('--json', 'update', 'back', 'copy')).out | ConvertFrom-Json).copy } catch { '' } }
-function Bring($f, $name) { $r = Say $f @('import', '--account', 'work', (Letter $name)); return $r.code -eq 0 }
+# To an account of its own: that of the stores of 0.1.3 has a server, and then no version adds mail to it.
+function Bring($f, $name) { $r = Say $f @('import', '--account', 'later', '--address', 'later@example.test', (Letter $name)); return $r.code -eq 0 }
 function Becomes($f, $point = 'becomes') { $r = Say $f @('list') 300; Must $point ((Version $f) -eq $NEW -and (IsNew $f) -and (FormatOf $f.db) -eq $FORMAT) "$($r.said) $(Tale $f)" }
 function Has($f, $expected, $point = 'names') { $is = Names $f; Must $point ($is -ceq $expected) "it has: $is, and not: $expected" }
 # Who may use a file, as text.

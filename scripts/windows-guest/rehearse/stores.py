@@ -26,6 +26,9 @@ def make(path, version, more, megabytes):
         CREATE TABLE placed(id INTEGER PRIMARY KEY, folder INTEGER NOT NULL DEFAULT 1, message INTEGER NOT NULL);
         CREATE TABLE drafts(id INTEGER PRIMARY KEY, subject TEXT NOT NULL, body TEXT NOT NULL, recipients TEXT NOT NULL, gone INTEGER NOT NULL);
         CREATE TABLE posts(id INTEGER PRIMARY KEY, draft INTEGER NOT NULL, recipients TEXT NOT NULL{', at INTEGER NOT NULL DEFAULT 0' if version > 15 else ''});
+        CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE servers(account INTEGER PRIMARY KEY);
+        INSERT INTO accounts VALUES (1, 'work');
         CREATE TABLE audit(id INTEGER PRIMARY KEY, what TEXT NOT NULL);
         PRAGMA user_version = {version};
     """)
@@ -37,7 +40,9 @@ def make(path, version, more, megabytes):
     db.execute("INSERT INTO drafts VALUES (1, 'olddraft', 'Before', 'bo@example.test', 0), (2, 'queued', 'Waits', 'bo@example.test', 1)")
     db.execute("INSERT INTO posts(draft, recipients) VALUES (2, 'bo@example.test')")
     if version > 15:
+        # As in stores.sh: only an account with a server can let a message wait for its time.
         db.execute("UPDATE posts SET at = ?", (leaves,))
+        db.execute("INSERT INTO servers VALUES (1)")
     db.commit()
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     db.close()

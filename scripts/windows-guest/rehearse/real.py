@@ -3,6 +3,7 @@
 WORK has what stores.sh made, and the programs in run/v010 to v015. COUNT is count.py. LARGE is how many messages the large store has to have.
 What is right is known in two ways that do not depend on each other: the numbers that are written here, and what the programs say.
 At the end stores are spoiled on purpose, because a count that finds nothing wrong in those is worth nothing.
+Each part is tried also when one before it went wrong.
 """
 import collections
 import hashlib
@@ -15,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import traceback
 
 work, counter, large = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 files, known = os.path.join(work, "files"), os.path.join(work, "known")
@@ -22,7 +24,8 @@ OLD = {"v010": ("0.1.0", 14), "v011": ("0.1.1", 15), "v012": ("0.1.2", 15), "v01
 NEW, FORMAT = "0.1.5", 18
 KILLED = ["killed1", "killed2", "killed3", "killed4"]
 signed = os.path.exists(os.path.join(work, "run", "v015", "update.txt"))
-leaves = open(os.path.join(files, "leaves.txt")).read().strip()
+at = os.path.join(files, "leaves.txt")
+leaves = open(at).read().strip() if os.path.exists(at) else "nothing"
 wrong = 0
 
 
@@ -34,6 +37,14 @@ def check(ok, what, more=""):
         wrong += 1
         print(f"WRONG {what}\n      {str(more)[:900]}", flush=True)
     return ok
+
+
+def part(what, do, *given):
+    """Does one part. When that cannot go on, it is wrong, and the next one is tried all the same."""
+    try:
+        do(*given)
+    except Exception:
+        check(False, f"{what} came to its end", traceback.format_exc()[-900:])
 
 
 def sum_of(path):
@@ -161,78 +172,102 @@ def held(said, given):
 
 # ---- before anything is done: the numbers themselves
 
-for v in OLD:
+# What stores.sh could not make is wrong, and is told here once. The rest is tried.
+for v in list(OLD):
+    if not all(os.path.exists(os.path.join(known, store + ".json")) for store in (v, v + "-kill", v + "-kill-log")):
+        check(False, f"there are stores of {OLD.pop(v)[0]}", "nothing is tried with them")
+is_large = check(os.path.exists(os.path.join(work, "big.db")) and os.path.exists(os.path.join(known, "big.json")), "there is a large store", "nothing is tried with it")
+
+
+def numbers(v):
     for store in v, v + "-kill", v + "-kill-log":
         k = json.load(open(os.path.join(known, store + ".json")))
         mail, drafts, _ = expected(store)
         have = collections.Counter(m.rsplit(" ", 1)[0] for m, _ in k["mail"])
         check(k["format"] == OLD[v][1] and have == collections.Counter(mail) and all(n >= 1 for _, n in k["mail"]) and k["drafts"] == [d + " to bo@example.test" for d in drafts]
               and k["posts"] == ["queued=Waits to bo@example.test"] and k["spare"] == 0 and k["sound"], f"{store} has {len(mail)} messages, one draft and one that waits, each one time", k)
-k = json.load(open(os.path.join(known, "big.json")))
-check(len(k["mail"]) == large and len(k["drafts"]) == 1 and len(k["posts"]) == 1 and k["spare"] == 0 and k["sound"], f"the large store has {large} messages", f"{len(k['mail'])} {k['drafts']} {k['posts']} {k['spare']}")
-check(sum_of(os.path.join(work, "big.db")) == open(os.path.join(files, "big.sum")).read().strip(), "big.sum is the sum of the large store")
+
+
+def numbers_of_large():
+    k = json.load(open(os.path.join(known, "big.json")))
+    check(len(k["mail"]) == large and len(k["drafts"]) == 1 and len(k["posts"]) == 1 and k["spare"] == 0 and k["sound"], f"the large store has {large} messages", f"{len(k['mail'])} {k['drafts']} {k['posts']} {k['spare']}")
+    check(sum_of(os.path.join(work, "big.db")) == open(os.path.join(files, "big.sum")).read().strip(), "big.sum is the sum of the large store")
+
+
+for v in OLD:
+    part(f"the numbers of {v}", numbers, v)
+if is_large:
+    part("the numbers of the large store", numbers_of_large)
 
 # ---- a real update, by hand and by the installed version
 
 count = Count("out")
+def one(v, number, form, store):
+    p = Place("before", v)
+    p.fill(store)
+    count.give(f"{store}-before", p.db, store)
+    said = p.names(v == "v013")
+    check(said == expected(store), f"{number} sees in {store} what is counted there", said)
+    count.give(f"{store}-asked", p.db, store)
+
+    # Installed by hand: the new program itself, over the mail of the old one.
+    p = Place("hand", "v015")
+    p.fill(store)
+    said = p.names(True)
+    check(said == expected(store) and format_of(p.db) == FORMAT, f"{NEW} by hand has the same in {store}", f"{said} {p.tale()}")
+    count.give(f"{store}-by-hand", p.db, store)
+    both = p.originals()
+    if check(len(both) == 1 and format_of(both[0]) == form and sum_of(both[0]).startswith(both[0][-16:]), f"{store} has one second copy, in the format of {number}", p.tale()):
+        count.give(f"{store}-second-copy", both[0], store)
+
+    if not signed:
+        return
+    p = Place("update", v)
+    p.fill(store)
+    p.choose()
+    said = p.run("update", "try")
+    if not check(p.is_new() and format_of(p.db) == FORMAT, f"{number} becomes {NEW} with {store}", f"{said} {p.tale()}"):
+        return
+    said = p.names(True)
+    check(said == expected(store), f"and has the same in {store}", said)
+    count.give(f"{store}-updated", p.db, store)
+    both = p.originals()
+    if check(os.path.exists(p.db + ".kept") and len(both) == 1 and sum_of(p.db + ".kept") == sum_of(both[0]), "and its two copies are the same", p.tale()):
+        count.give(f"{store}-kept", p.db + ".kept", store)
+    left = [n for n in os.listdir(p.data) if re.search(r"\.(next|before|original\.new|original\.sum)", n)]
+    check(not left, "and nothing half is left", left)
+    if store == "v013":
+        code, out, error = p.run("--json", "update", "back", "copy")
+        day = json.loads(out).get("copy", "") if code == 0 else ""
+        code, out, error = p.run("update", "back", "copy", day)
+        said = p.names(True)
+        check(code == 0 and said == expected(store, True), f"going back gives {number} its copy, and what waited is a draft", f"{code} {out} {error} {said}")
+        count.give(f"{store}-went-back", p.db, store, "back")
+
+
+def gives_up(v, number, form):
+    # Both starts of the new version fail after the swap, because it cannot write what the copy is from.
+    p = Place("twice", v)
+    p.fill(v)
+    p.choose()
+    os.makedirs(p.db + ".kept.from/x")
+    told = []
+    for _ in range(4):
+        told.append(p.run("update", "try"))
+        if not re.search(r"(?m)^(trial|restore) ", open(p.state).read()):
+            break
+    check(f"bad {NEW}" in open(p.state).read() and format_of(p.db) == form, f"{number} puts its store back when {NEW} fails two times", f"{told} {p.tale()}")
+    said = p.names(v == "v013")
+    check(said == expected(v), f"and {number} has the same as before", said)
+    count.give(f"{v}-given-up", p.db, v)
+
+
 for v, (number, form) in OLD.items():
     for store in v, v + "-kill", v + "-kill-log":
-        p = Place("before", v)
-        p.fill(store)
-        count.give(f"{store}-before", p.db, store)
-        said = p.names(v == "v013")
-        check(said == expected(store), f"{number} sees in {store} what is counted there", said)
-        count.give(f"{store}-asked", p.db, store)
-
-        # Installed by hand: the new program itself, over the mail of the old one.
-        p = Place("hand", "v015")
-        p.fill(store)
-        said = p.names(True)
-        check(said == expected(store) and format_of(p.db) == FORMAT, f"{NEW} by hand has the same in {store}", f"{said} {p.tale()}")
-        count.give(f"{store}-by-hand", p.db, store)
-        both = p.originals()
-        if check(len(both) == 1 and format_of(both[0]) == form and sum_of(both[0]).startswith(both[0][-16:]), f"{store} has one second copy, in the format of {number}", p.tale()):
-            count.give(f"{store}-second-copy", both[0], store)
-
-        if not signed:
-            continue
-        p = Place("update", v)
-        p.fill(store)
-        p.choose()
-        said = p.run("update", "try")
-        if not check(p.is_new() and format_of(p.db) == FORMAT, f"{number} becomes {NEW} with {store}", f"{said} {p.tale()}"):
-            continue
-        said = p.names(True)
-        check(said == expected(store), f"and has the same in {store}", said)
-        count.give(f"{store}-updated", p.db, store)
-        both = p.originals()
-        if check(os.path.exists(p.db + ".kept") and len(both) == 1 and sum_of(p.db + ".kept") == sum_of(both[0]), "and its two copies are the same", p.tale()):
-            count.give(f"{store}-kept", p.db + ".kept", store)
-        left = [n for n in os.listdir(p.data) if re.search(r"\.(next|before|original\.new|original\.sum)", n)]
-        check(not left, "and nothing half is left", left)
-        if store == "v013":
-            code, out, error = p.run("--json", "update", "back", "copy")
-            day = json.loads(out).get("copy", "") if code == 0 else ""
-            code, out, error = p.run("update", "back", "copy", day)
-            said = p.names(True)
-            check(code == 0 and said == expected(store, True), f"going back gives {number} its copy, and what waited is a draft", f"{code} {out} {error} {said}")
-            count.give(f"{store}-went-back", p.db, store, "back")
-
+        part(f"the update of {store}", one, v, number, form, store)
     if signed:
-        # Both starts of the new version fail after the swap, because it cannot write what the copy is from.
-        p = Place("twice", v)
-        p.fill(v)
-        p.choose()
-        os.makedirs(p.db + ".kept.from/x")
-        told = []
-        for _ in range(4):
-            told.append(p.run("update", "try"))
-            if not re.search(r"(?m)^(trial|restore) ", open(p.state).read()):
-                break
-        check(f"bad {NEW}" in open(p.state).read() and format_of(p.db) == form, f"{number} puts its store back when {NEW} fails two times", f"{told} {p.tale()}")
-        said = p.names(v == "v013")
-        check(said == expected(v), f"and {number} has the same as before", said)
-        count.give(f"{v}-given-up", p.db, v)
+        part(f"the update of {v} that fails two times", gives_up, v, number, form)
+
 
 def again():
     """Ended after the second copy was made, then 0.1.3 writes a draft, and then the update goes on. As the case `again`, but with enough room."""
@@ -276,26 +311,34 @@ def again():
             count.give("v013-kill-again-new-copy", path, "v013-kill-again", "same +draft:between=Text")
 
 
-if signed:
-    again()
+if signed and "v013" in OLD:
+    part("the update that 0.1.3 comes between", again)
 
 # The large store is counted where it is, as in machine C.
 slow = os.path.join(work, "slow")
-p = Place("large", "v013" if signed else "v015")
-os.mkdir(slow)
-shutil.move(p.data, os.path.join(slow, "data"))
-p.data, p.db = os.path.join(slow, "data"), os.path.join(slow, "data", "mail.db")
-shutil.copyfile(os.path.join(work, "big.db"), p.db)
-if signed:
-    p.choose()
-code, out, error = p.run("list", limit=3600)
-check(code == 0 and format_of(p.db) == FORMAT and (not signed or p.is_new()), "the large store is changed", f"{code} {error} {p.tale()}")
-count.line("large-updated", "@SLOW:data/mail.db", "-", "big", "same")
-held(count.look(slow), count.given)
+
+
+def large_store():
+    p = Place("large", "v013" if signed else "v015")
+    os.mkdir(slow)
+    shutil.move(p.data, os.path.join(slow, "data"))
+    p.data, p.db = os.path.join(slow, "data"), os.path.join(slow, "data", "mail.db")
+    shutil.copyfile(os.path.join(work, "big.db"), p.db)
+    if signed:
+        p.choose()
+    code, out, error = p.run("list", limit=3600)
+    check(code == 0 and format_of(p.db) == FORMAT and (not signed or p.is_new()), "the large store is changed", f"{code} {error} {p.tale()}")
+    count.line("large-updated", "@SLOW:data/mail.db", "-", "big", "same")
+
+
+if is_large:
+    part("the update of the large store", large_store)
+part("the count", lambda: held(count.look(slow), count.given))
 
 # ---- stores that are spoiled on purpose
 
 spoiled = Count("spoiled")
+os.makedirs(os.path.join(work, "try"), exist_ok=True)
 faults = {
     "a message is gone": ("DELETE FROM messages WHERE subject = 'second'", "LOST the message second"),
     "a message has another text": ("UPDATE raw SET data = x'00' WHERE id = (SELECT id FROM messages WHERE subject = 'first')", "LOST the message first"),
@@ -305,7 +348,8 @@ faults = {
     "what waits is gone": ("DELETE FROM posts", "LOST the waiting message queued"),
     "what waits is there twice": ("twice posts", "TWICE the waiting message queued"),
 }
-for v in "v010", "v013":
+spoil = [v for v in ("v010", "v013") if v in OLD]
+for v in spoil:
     for what, (sql, _) in faults.items():
         path = os.path.join(work, "try", "spoiled.db")
         shutil.copyfile(os.path.join(files, v + ".db"), path)
@@ -324,7 +368,7 @@ for v in "v010", "v013":
         check(isinstance(changed, int) and changed >= 1, f"{v} is spoiled: {what}", changed)
         spoiled.give(f"{v}:{what.replace(' ', '-')}", path, v)
 said = spoiled.look()
-for v in "v010", "v013":
+for v in spoil:
     for what, (_, right) in faults.items():
         name = f"{v}:{what.replace(' ', '-')}"
         found = [x for x in said.splitlines() if f" FAIL {name} counted" in x]
