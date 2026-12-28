@@ -349,16 +349,19 @@ account. The arrows go from row to row, `Tab` from choice to choice, and `Enter`
   asks first. Letting agents send from an account takes one more yes.
 - **Signatures and names:** the name, the signature, and what answers get, for each address you send from. "Change the text" opens a new message
   with the signature open for writing, and the page is there again when you close it. Not on a phone.
-- **Agents:** what each can reach, and a pause. What it can reach is changed with `mail agent allow`.
-- **New versions:** by themselves, only told about, or never asked for. A program that cannot update itself says why.
+- **Agents:** what each can reach, and whether it goes on or is paused. What it can reach is changed with `mail agent allow`.
+- **New versions:** by themselves, only told about, or never asked for. Nothing is marked until you have chosen. A program that cannot update
+  itself says why.
 - **The keys:** all of them.
 
-A choice is kept at once. If it could not be, the page says why and shows how it is.
+A choice is kept at once. If it could not be, the page says why and shows how it is. Without a connection its row says that it waits.
 
 ```sh
-build/mail settings                      # the same as text, each with the command that changes it
+build/mail settings                      # the same as text, each with a command that changes it
 build/mail settings --json
 ```
+
+Words in capitals in a command, such as `NAME`, are for you to fill in. New versions can be `on`, `tell` or `off`.
 
 An agent that asks sees only the accounts it has access to and itself, and no commands.
 
