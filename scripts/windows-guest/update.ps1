@@ -127,7 +127,7 @@ function Case-link {
   $made = LinkFile $f.db $real.db; Log "   the link to the file: $($made.code) $($made.said)"
   if (IsLink $f.db) { Choose $f; $r = Say $f @('update', 'try'); Must 'file-refused' ($r.said -match 'is a link to a file in another place' -and -not (IsNew $f)) "$($r.said) $(Tale $f)"; Must 'unchanged' ((Hash $real.db) -eq $sum) (Files $real); Remove-Item $f.db }
   # Only when it was the making of the link itself that Windows refused, for want of the right to do it. All else that is missing is not decided.
-  elseif ($made.code -ne 0 -and $made.said -match 'privilege|Access is denied' -and (There $real.db) -and -not (Test-Path $f.db)) {
+  elseif ($made.code -ne 0 -and $made.said -match 'privilege' -and (There $real.db) -and -not (Test-Path $f.db)) {
     $why = "Windows itself refused to make the link, with $($made.code): $($made.said)"; NotTried 'file-refused' $why; NotTried 'unchanged' $why
   } else { foreach ($x in 'file-refused', 'unchanged') { Unsure $x "there is no link, and Windows did not refuse to make it: $($made.code) $($made.said)" } }
   Remove-Item $f.data -Recurse -Force; [void](New-Item -ItemType $(if ($win) { 'Junction' } else { 'SymbolicLink' }) -Path $f.data -Target $real.data); Choose $f; [void](Say $f @('list') 300)

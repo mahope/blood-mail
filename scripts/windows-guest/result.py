@@ -9,6 +9,7 @@ import sys
 
 folder, ended = sys.argv[1], sys.argv[2]
 held = 0
+print(f"--- What was tried is {os.environ.get('GITHUB_SHA', 'not said')}")
 for machine in "ABC":
     try:
         with open(os.path.join(folder, f"results-{machine}", "verdict.txt"), encoding="utf-8", errors="replace") as f:
@@ -23,7 +24,7 @@ for machine in "ABC":
         if re.match(r"    NOT TRIED ", x):
             print(x)
 if held == 3 and ended == "success":
-    print("GREEN: all three machines came to their end, and all that they have to show was shown and held")
+    print("GREEN: all three machines came to their end, and all that they have to show was shown and held, apart from what stands as NOT TRIED")
     sys.exit(0)
 print(f"RED: {held} of 3 machines held, and GitHub says that their jobs ended with: {ended or 'nothing'}")
 sys.exit(1)
