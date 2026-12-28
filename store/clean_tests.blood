@@ -215,6 +215,54 @@ test "when the file cannot be written anew the mail is whole, something is still
     }
 }
 
+/// Somebody who begins to read right before the first bytes of a new log are written, once. What they read is in the file as it was then, so the
+/// engine cannot move the log into it before they have ended.
+priv layer Joined(reader: std.sync.Shared<std.sync.Mutex<bsqlite.Database>>, joins: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        // Each log begins with these.
+        if at == 0 && bytes.len() >= 32 && bytes[0] == 0x37 && bytes[1] == 0x7f && bytes[2] == 0x06 && joins.with_mutex({ mut n => n == 0 }) {
+            let reads: bool = reader.with_mutex { mut db => (try db.exec("BEGIN")) is .Ok(_) && (try db.query("SELECT count(*) FROM messages")) is .Ok(_) }
+            if reads { joins.with_mutex { mut n => n += 1 } }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "somebody who begins to read while the file is written anew keeps the old one in use, so something is still left, and it is done later" {
+    // On Windows nobody else can have the file open.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, b): (i64, i64) = (moved_in(mut s, ALICE)?, moved_in(mut s, CAROL)?)
+        let was: Kept = kept_of(mut s, b, CAROL)?
+        s.remove_account(a)?
+        while s.left_over() is .Index { s.index_again()? }
+        let reader: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = std.sync.Shared.new_mutex(bsqlite.Database.open("/mail.db")?)
+        defer std.sync.Shared.release_mutex_with(move reader) { move db => bsqlite.Database.close(move db) }
+        let joins: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move joins)
+        // The log is empty before, so the first one that begins now is that of the new file.
+        empty_log(mut s)?
+        let r: Result<(), Error> = provide { std.sys.Fs = Joined(reader, joins) } { try s.clear_file() }
+        assert joins.with_mutex({ mut n => n == 1 }) && length_of("/mail.db-wal") > 0
+        // All of the new file is in the log, and the old one is as it was.
+        let old: Vec<u8> = std.sys.Fs.read("/mail.db")?
+        assert has(old, std.bytes.of_str(ALICE.body))
+        assert r is .Err(_) && !s.is_lost() && s.left_over() is .File && s.says_left().len() > 0
+        // It is the same in the file, so also after a new start.
+        s.rest = Rest {}
+        recall(mut s)?
+        assert s.left_over() is .File && kept_of(mut s, b, CAROL)? == was
+        reader.with_mutex({ mut db => try db.exec("COMMIT") })?
+        s.clear_file()?
+        assert s.left_over() is .Nothing && s.says_left() == "" && !is_any_left("/mail.db")?
+        assert kept_of(mut s, b, CAROL)? == was && s.check()? == []
+    }
+}
+
 /// A store where all but the last part of the new index is made, all of it in the file. With it the number of the account that stays, and what it has.
 priv fn nearly_indexed() -> (Vec<u8>, i64, Kept) fails { Error, core.BadQuery, std.sys.IoError } {
     provide { std.sys.MemFs } {
