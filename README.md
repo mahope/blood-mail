@@ -525,7 +525,7 @@ build/mail folder remove 12                                # the mail stays. Thi
 ### All accounts
 
 `mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes
-anything. It never connects to a server for sending.
+anything. You can read all of its mail. What nobody has read stays unread, and the window says so over the message. It never connects to a server for sending.
 
 **Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
 command line. It is kept in a file only you can read, encrypted with a key in another folder
