@@ -302,6 +302,85 @@ priv fn read_all(mut s: store.Store, agent: i64, tool: str, what: str) -> (str, 
     ("endless", n)
 }
 
+/// Puts a message with this HTML and one picture in the first account, and gives its number.
+priv fn bring_html(mut s: store.Store, h: Home, html: str) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    let raw: Vec<u8> = std.bytes.of_str("From: Bo <bo@mine.example.test>\nSubject: html\nMIME-Version: 1.0\nContent-Type: multipart/related; boundary=b\n\n--b\nContent-Type: text/html; charset=utf-8\n\n$html\n--b\nContent-Type: image/gif\nContent-ID: <logo@example.com>\n\nGIF89a and a picture\n--b--\n")
+    s.receive(h.mine, [.Mail { seen: store.Seen { remote: "m2", folders: ["I"], seen: false, flagged: false, labels: [], rest: "" }, raw }], NOW)?
+    let id: i64 = 0
+    for r in s.messages(.Inboxes { accounts: [h.mine] }, .None, 5)? { if r.id != h.message { id = r.id } }
+    id
+}
+
+test "each part of the HTML has the links that begin in it, those that mislead first, and all are counted" {
+    let html: str = ""
+    for i in 0..60 { html.push("<a href=\"https://example.com/$i\">x</a> ") }
+    html.push("<a href=\"https://evil.example.test/first\">https://bank.example.com/</a><p>${"word ".repeat(6_000)}</p>")
+    html.push("<a href=\"https://example.com/ok\">x</a> <a href=\"https://evil.example.test/?a=1&amp;b='2'\">https://bank.example.com/</a><img src=\"cid:logo@example.com\">")
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let h: Home = set_up(mut s, "read", false)?
+        let id: i64 = bring_html(mut s, h, html)?
+        let .Page { page } = actions.run(mut s, actions.Caller.owner(), .GetHtml { message: id, pictures: true }, NOW)? else { assert false; return }
+        let first: str = html_page(page, 0)
+        assert first.count("\"address\":") == 50 && first.contains("\"more_links\":11") && first.contains("\"misleading_links\":2") && !first.contains("https://example.com/ok")
+        assert (first.find("evil.example.test/first\",\"host\"") ?? first.len()) < (first.find("\"address\":\"https://example.com/0\"") ?? 0)
+        let second: str = html_page(page, 20_000)
+        assert second.count("\"address\":") == 2 && second.count("\"misleading\":true") == 1 && second.contains("\"more_links\":0") && second.contains("\"misleading_links\":2") && !second.contains("/first")
+        // The bytes are not given, also when somebody has them.
+        assert page.pictures.len() == 1 && page.pictures[0].bytes.len() > 0 && first.contains("\"cid\":\"logo@example.com\"") && !first.contains("\"bytes\"")
+        // Nothing is left out in silence.
+        assert !first.contains("\"cut\":true") && !second.contains("\"cut\":true")
+    }
+}
+
+test "a link after the last in the list is counted in the part where it is" {
+    let html: str = ""
+    for i in 0..actions.MOST_PAGE_LINKS + 9 { html.push("<a href=\"https://example.com/$i\">x</a> ") }
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let h: Home = set_up(mut s, "read", false)?
+        let id: i64 = bring_html(mut s, h, html)?
+        let .Page { page } = actions.run(mut s, actions.Caller.owner(), .GetHtml { message: id, pictures: false }, NOW)? else { assert false; return }
+        let (n, offset, parts): (u64, u64, u64) = (0, 0, 0)
+        while parts < 20 {
+            let v: std.json.Value = std.json.decode_value_bytes(html_page(page, offset), 32)?
+            let more: i64 = whole(field(v, "more_links") ?? .Null) ?? 0
+            n += more.to_u64()
+            if field(v, "from_message") is .Some(m) && field(m, "links") is .Some(.List { items }) { n += items.len() }
+            parts += 1
+            if field(v, "next") is .Some(next) { offset = (whole(next) ?? 0).to_u64() } else { break }
+        }
+        assert parts > 2 && n == actions.MOST_PAGE_LINKS + 9
+    }
+}
+
+test "an agent gets only so much of the HTML of one message, and is told that there was more" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let h: Home = set_up(mut s, "read", false)?
+        let id: i64 = bring_html(mut s, h, "<p>${"æ word ".repeat(60_000)}</p>")?
+        let .Page { page } = actions.run(mut s, actions.Caller.owner(), .GetHtml { message: id, pictures: false }, NOW)? else { assert false; return }
+        assert page.html.len() > MOST_HTML && !page.cut
+        let (size, offset, n): (u64, u64, u64) = (0, 0, 0)
+        while n < 50 {
+            let v: std.json.Value = std.json.decode_value_bytes(html_page(page, offset), 32)?
+            assert field(v, "cut") is .Some(.Bool { value }) && value
+            if field(v, "from_message") is .Some(m) { size += (text_in(m, "html") ?? "").len() }
+            n += 1
+            if field(v, "next") is .Some(next) { offset = (whole(next) ?? 0).to_u64() } else { break }
+        }
+        assert n < 25 && size <= MOST_HTML && size + 4 > MOST_HTML
+        // Beyond that the message is not even read.
+        let before: u64 = s.audit(100)?.len()
+        let r: str = use_tool(mut s, h.agent, "read", "{\"message\":$id,\"html\":true,\"offset\":$MOST_HTML}")
+        assert r.contains("\"isError\":true") && r.contains("invalid") && s.audit(100)?.len() == before
+        assert !use_tool(mut s, h.agent, "read", "{\"message\":$id,\"offset\":$MOST_HTML}").contains("\"isError\":true")
+    }
+}
+
 test "the HTML of a message is given only when it is asked for, in parts, with its links and pictures first and no bytes" {
     let long: str = "Ord \u{1F468}\u{200D}\u{1F469} æ. ".repeat(3_000)
     let html: str = "<p>Zeb\u{2063}ra <a href=\"https://evil.example.test/\">https://good.example.com/</a><img src=\"cid:logo@example.com\"><img src=\"https://pictures.example.test/one.gif\" width=\"90\" height=\"90\"></p><p>$long</p>"
@@ -309,11 +388,8 @@ test "the HTML of a message is given only when it is asked for, in parts, with i
         let s: store.Store = store.Store.open("/mail.db")?
         defer s.close()
         let h: Home = set_up(mut s, "read", false)?
-        let raw: Vec<u8> = std.bytes.of_str("From: Bo <bo@mine.example.test>\nSubject: html\nMIME-Version: 1.0\nContent-Type: multipart/related; boundary=b\n\n--b\nContent-Type: text/html; charset=utf-8\n\n$html\n--b\nContent-Type: image/gif\nContent-ID: <logo@example.com>\n\nGIF89a and a picture\n--b--\n")
-        s.receive(h.mine, [.Mail { seen: store.Seen { remote: "m2", folders: ["I"], seen: false, flagged: false, labels: [], rest: "" }, raw }], NOW)?
-        let id: i64 = 0
-        for r in s.messages(.Inboxes { accounts: [h.mine] }, .None, 5)? { if r.id != h.message { id = r.id } }
-        let .Page { page } = actions.run(mut s, actions.Caller.owner(), .GetHtml { message: id }, NOW)? else { assert false; return }
+        let id: i64 = bring_html(mut s, h, html)?
+        let .Page { page } = actions.run(mut s, actions.Caller.owner(), .GetHtml { message: id, pictures: true }, NOW)? else { assert false; return }
         let (all, offset, n): (str, i64, u64) = ("", 0, 0)
         while n < 50 {
             let said: str = inside(use_tool(mut s, h.agent, "read", "{\"message\":$id,\"html\":true,\"offset\":$offset}"))

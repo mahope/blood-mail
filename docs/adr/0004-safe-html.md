@@ -55,7 +55,8 @@ nothing is drawn outside it.
 - **What moves things out of their place:** `position` and all that belongs to it, `transform`, margins below zero, and what
   turns the boxes of `flex` around or gives them another order.
 - **What changes over time or adds text:** animations, transitions, `content`, `::before`.
-- **What hides a value:** `var()`, `env()`, `attr()`, and `calc()` with anything but numbers. In a margin `calc()` is lost, since it can come to
+- **What hides a value:** `var()`, `env()`, `attr()`, and `calc()` with anything but numbers. Each product in it has exactly one
+  length, as a browser wants it: what a browser throws away must not hide the size of a tracker. In a margin `calc()` is lost, since it can come to
   less than zero, and in the size of text too, since it could hide a word from the reader and not from us.
 - **Selectors that read attributes** and functions such as `:has()` and `:not()`. They are how text is stolen with CSS.
 - **Rules for dark mode.** The app decides, see below. `@media print` is left out as well.
@@ -92,7 +93,7 @@ rare, and we would rather mark it than miss a real one. The mark is a reason to 
 
 The mark can still be avoided, since we do not lay out the page. We do not see:
 
-- what a rule in a `style` element hides or puts on one line,
+- what a rule in a `style` element hides, or puts on one line without `flex`,
 - text that is transparent or in the colour of what is behind it, or a box with no size that cuts off what is in it,
 - letters and spaces drawn on top of each other with `letter-spacing` or `word-spacing`, or lines with `line-height` or `height`,
 - words that are seen apart in one that is written together, with a large `letter-spacing`, or on two lines with `wbr` in a narrow box,
@@ -115,11 +116,15 @@ comes first in the `style` element. It is limited to the message with `:where`, 
 
 **Pictures behind something.** One on another computer has a number in the same list. In the HTML there is `none` in its place, so other layers
 keep theirs, and `url('remote:N')` when the reader asks for images. An attribute with one is left out until then. One behind something that
-is hidden in its own or an outer `style` is a tracker. One behind a very small box is not taken for one, because the box can grow with what is
+is hidden in its own or an outer `style` is a tracker. In a rule with `:hover`, `:active` or `:visited`, or in an `@media` that asks for a width, one on another
+computer is `none` also when the reader asks for images, and still has its number in the list. It would be fetched later, and tell the sender what the reader does. One behind a very small box is not taken for one, because the box can grow with what is
 in it. A rule that is left out has no pictures.
 
 **Boxes beside each other.** The space between two elements directly in one with `flex` is not shown, so in a link their words touch, as those of
-two cells do. With `flex-direction:column` they are on lines of their own. As with the rest, a rule in a `style` element is not seen here.
+two cells do. With `flex-direction:column` they are on lines of their own, but only when the column cannot wrap: with little height, one that can goes on
+in a new column beside the first. A `flex-flow` with two directions is left out, as a browser does. We do not work out which elements a rule in a `style`
+element is about. So when any rule in the message has `flex` in it, or says how such boxes stand, every link is also read as if each element in it was a box beside
+the next. In such a message an honest link with `Shipped.` and `Track` in two elements is marked too.
 
 **Trackers.** Images of two pixels or less, in any unit that the CSS reader keeps, with a width or height below one pixel, or hidden in their own or an outer `style`
 are left out and counted. One hidden by a rule in a `style` element is not noticed, nor one with a size that is left out, such as `1q` or
@@ -136,7 +141,7 @@ The action `get-html` gives the HTML of one message, cleaned each time. Reading 
 log are those of reading, nothing is marked as read, and nothing is kept in the store. The answer says when the message has no HTML, and when there
 is too much of it to clean.
 
-**What comes with it.** The links with the address of each, at most 1,000, and how many more there are. How many pictures are on other computers, but not
+**What comes with it.** The links with the address of each, at most 1,000, how many more there are, and how many of them all are misleading. How many pictures are on other computers, but not
 their addresses. How many trackers were taken out. Whether something was cut, and whether it must be shown on white. What the sender wrote is inside
 `from_message`, as everywhere else. `safe` calls a link misleading, and that word is beside the link it is about.
 
@@ -144,11 +149,13 @@ their addresses. How many trackers were taken out. Whether something was cut, an
 first bytes say that it is one of them. Which one is said by the bytes. A message inside the message is not looked in. When several parts have the name, it
 is the one in the closest `multipart/related` around the HTML. When there are two there as well, or the HTML is in several parts, none is given and it is
 counted as missing: a guess could show another picture than the sender's own program does. At most 100 pictures and 16 MiB of them are given. The
-bytes are only for the window. Others get the number that `get-attachment` takes.
+bytes are only for a program that shows them, and come only when it asks with `pictures`. Others get the name, kind and size, and the number that `get-attachment` takes.
 
 **HTML in several parts**, with text between them, is one page in their order. The text is escaped before it is cleaned with the rest.
 
-**What an agent must know.** The HTML can hold words that a person does not see. So `read` gives the text, and HTML only when it is asked for.
+**What an agent must know.** The HTML can hold words that a person does not see. So `read` gives the text, and HTML only when it is asked for. The message is cleaned again for each
+part, since nothing of it is remembered: an agent can lose its access between two parts. So an agent gets at most the first 400,000 bytes, and `cut` says when there was
+more. Each part has the links that begin in it, at most 50 with the misleading ones first, and how many more it has.
 
 An older daemon answers that it does not know the action, in words that a newer program recognises. So the number of the protocol is the same.
 
@@ -183,4 +190,6 @@ Every step reads forward only, and looking back goes no further than the 100 ope
 - Hosts are not normalised as fully as in a browser (no NFKC). The address is written in ASCII, so a link still goes
   where we say, but a rare one can lead nowhere. An address of a computer that is written in another way than `192.0.2.1`, for
   example as one number, is no link.
+- A picture behind something that a rule hides at first and shows later can be fetched when it is shown. So the app should fetch all the images it was asked for at
+  once, and not each when the view wants it.
 - Hidden text is not removed. It is in the text version too, and is a question for what an agent is shown.

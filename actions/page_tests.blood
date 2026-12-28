@@ -31,7 +31,7 @@ priv fn html_for(raw: Vec<u8>) -> Output fails { store.Error, Refusal } {
         let s: store.Store = store.Store.open("/mail.db")?
         defer s.close()
         let id: i64 = bring(mut s, raw)?
-        run(mut s, Caller.owner(), .GetHtml { message: id }, NOW)?
+        run(mut s, Caller.owner(), .GetHtml { message: id, pictures: true }, NOW)?
     }
 }
 
@@ -93,7 +93,7 @@ test "the pictures that came with a message are given once each, and nothing tha
         let s: store.Store = store.Store.open("/mail.db")?
         defer s.close()
         let id: i64 = bring(mut s, mail_with(html, parts))?
-        let out: Output = run(mut s, Caller.owner(), .GetHtml { message: id }, NOW)?
+        let out: Output = run(mut s, Caller.owner(), .GetHtml { message: id, pictures: true }, NOW)?
         let .Page { page: p } = out else { assert false; return }
         let names: Vec<str> = [x.name.clone() for x in p.pictures]
         names.sort()
@@ -106,6 +106,10 @@ test "the pictures that came with a message are given once each, and nothing tha
         // The bytes are only for a program that shows it, and come through whole.
         let packed: str = std.enc.base64_str(std.bytes.of_str(A_GIF), .Standard)
         assert !out.json().contains(packed) && out.whole_json().contains(packed) && out.json().contains("\"cid\":\"logo@example.com\"")
+        // They are given only when they are asked for. The rest is the same.
+        let few: Output = run(mut s, Caller.owner(), .GetHtml { message: id, pictures: false }, NOW)?
+        assert !few.whole_json().contains("\"bytes\"") && few.json() == out.json() && few is .Page { page: q } && q.pictures.view_of().all({ x => x.bytes.len() == 0 && x.size == A_GIF.len() })
+        assert Call.from_json("get-html", std.json.decode_value_bytes("{\"message\":1}", 32)?)? is .GetHtml { pictures, .. } && !pictures
         let back: Output = Output.from_json(.GetHtml, std.json.decode_value_bytes(out.whole_json(), 32)?)?
         assert back.whole_json() == out.whole_json() && back is .Page { page: q } && [x.bytes.clone() for x in q.pictures] == [x.bytes.clone() for x in p.pictures]
     }
@@ -120,17 +124,47 @@ test "there is a limit to how many pictures are given with a message, to how lar
     }
     let p: Page = page_from(mail_with(html, parts))?
     assert p.pictures.len() == MOST_PAGE_PICTURES && p.missing == 3
-    let large: str = "GIF89a${"a".repeat(MOST_PAGE_BYTES / 2)}"
-    let two: Page = page_from(mail_with("<img src=\"cid:a@example.com\"><img src=\"cid:b@example.com\"><img src=\"cid:c@example.com\">", [a_picture("a@example.com", "image/gif", large), a_picture("b@example.com", "image/gif", large), a_picture("c@example.com", "image/gif", A_GIF)]))?
+    // Two of these are more than there is room for here, and one after them is small enough.
+    let large: str = "GIF89a${"a".repeat(1_500)}"
+    let raw: Vec<u8> = mail_with("<img src=\"cid:a@example.com\"><img src=\"cid:b@example.com\"><img src=\"cid:c@example.com\">", [a_picture("a@example.com", "image/gif", large), a_picture("b@example.com", "image/gif", large), a_picture("c@example.com", "image/gif", A_GIF)])
+    let two: Page = page_of(1, raw, parsed(raw)?, false, 1_000, 3_000)
     assert [x.name.clone() for x in two.pictures] == ["a@example.com", "c@example.com"] && two.missing == 1
+    assert page_of(1, raw, parsed(raw)?, false, 1_000, 3_100).pictures.len() == 3
     let many: Page = page_from(html_mail("<a href=\"https://example.com/\">x</a> ".repeat(MOST_PAGE_LINKS + 2)))?
-    assert many.links.len() == MOST_PAGE_LINKS && many.more_links == 2
+    assert many.links.len() == MOST_PAGE_LINKS && many.more_links == 2 && many.misleading_links == 0
+    // Those that are not in the list are counted when they mislead.
+    let hidden: Page = page_from(html_mail("${"<a href=\"https://example.com/\">x</a> ".repeat(MOST_PAGE_LINKS)}${"<a href=\"https://evil.example.test/\">https://bank.example.com/</a> ".repeat(3)}"))?
+    assert hidden.links.len() == MOST_PAGE_LINKS && !hidden.links.view_of().any({ l => l.misleading }) && hidden.misleading_links == 3
+}
+
+test "there is a limit to how many names of pictures are looked for" {
+    let named: str = ""
+    for i in 0..MOST_NAMES { named.push("<img src=\"cid:n$i@example.com\">") }
+    let all: Page = page_from(html_mail("$named<img src=\"cid:n0@example.com\">"))?
+    assert !all.cut && all.missing == MOST_NAMES
+    let more: Page = page_from(html_mail("$named<img src=\"cid:one@example.com\"><img src=\"cid:two@example.com\">"))?
+    assert more.cut && more.missing == MOST_NAMES
+}
+
+test "an address, a host and the name of a picture keep a mark where something is hidden" {
+    let p: Page = Page {
+        message: 1, has_html: true, links: [safe.Link { text: "a\u{2063}b", address: "https://a\u{2063}b.example/", host: "a\u{2063}b.example", misleading: false }],
+        pictures: [PagePicture { name: "a\u{2063}b", kind: "image/gif", number: 1, size: 1, bytes: [] }],
+    }
+    let seen: Page = seen_page(p)
+    assert seen.links[0].text == "ab" && seen.links[0].address == "https://a\u{FFFD}b.example/" && seen.links[0].host == "a\u{FFFD}b.example" && seen.pictures[0].name == "a\u{FFFD}b"
 }
 
 test "a message without HTML and one with too much of it say so" {
     let none: Output = html_for(mail("plain@example.test", "", "Only text"))?
     assert none is .Page { page } && !page.has_html && !page.too_large && page.html.len() == 0
     assert none.json().contains("\"has_html\":false") && !none.json().contains("Only text")
+    for (size, large) in [(900u64, false), (1_100u64, true)] {
+        let raw: Vec<u8> = html_mail("a".repeat(size))
+        let p: Page = page_of(1, raw, parsed(raw)?, false, 1_000, 1_000)
+        assert p.has_html && p.too_large == large && p.html.contains("aaa") != large
+    }
+    // Once with the real limit.
     let much: Page = page_from(html_mail(" ".repeat(safe.MAX_BYTES + 1)))?
     assert much.has_html && much.too_large && much.html.len() == 0
 }
@@ -155,7 +189,7 @@ test "asking for the HTML marks nothing, works where nothing may be changed, is 
         let id: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 1)?[0].id
         for (who, ok) in [(Caller.owner(), true), (Caller.with("reader", [(a, .Read)]), true), (Caller.with("other", [(a, .Nothing)]), false), (Caller.with("stranger", [(a + 1, .Manage)]), false)] {
             let before: u64 = s.audit(100)?.len()
-            let r: Result<Output, Refusal> = try run(mut s, who, .GetHtml { message: id }, NOW)
+            let r: Result<Output, Refusal> = try run(mut s, who, .GetHtml { message: id, pictures: true }, NOW)
             assert if ok { r is .Ok(.Page { page }) && page.html.contains("Quiet") } else { r is .Err(.NotFound(_)) }
             let log: Vec<store.Entry> = s.audit(100)?
             let e: store.Entry = log[0].clone()
