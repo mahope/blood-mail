@@ -6,6 +6,11 @@
 # WORK/files has v010 to v013, v016, vc, v013.update.txt and what stores.sh has made, and WORK/known what is in the stores.
 # WORK/win.iso is the evaluation of Windows 11. C needs WORK/big.img too. The results come in WORK/out.
 #
+# A fault of the program ends the case that it is in, and those that need it are skipped. The others are independent, and go on after a cold start with
+# files that were compared. It is red all the same. Everything else that is not as it has to be ends all of it at once: something that says that the
+# guest has a network, a sum that is wrong, a case that broke, stood still, was late or could not be decided. Then there is out/stopped.txt, and the
+# workflow ends the other two machines.
+#
 # How it ends: 0 all that had to be shown was shown, and held. 10 the program did something wrong. 20 this trial went wrong itself. 30 the machine stood still, or
 # the time was over. 40 something was not decided or not tried. Only 0 is good. verdict.py says all of them, and the first that is there counts.
 #
@@ -69,6 +74,22 @@ boot() {
     pid=$!
 }
 start_again() { mon system_reset; }
+# Ends all of it now, and says why where the workflow looks for it.
+stop_all() { tell "STOPPED all of it: $1"; [ -e out/stopped.txt ] || echo "$1" > out/stopped.txt; [ -z "${pid:-}" ] || kill -9 -- "-$pid" 2>/dev/null || true; exit 1; }
+# Whether something was said that is no fault of the program and no pass either. A fault of the program does not stop the other cases.
+watch() {
+    local bad; bad=$(grep -hE '^[0-9:]+ (BROKEN|LATE|UNSURE|STOOD STILL) ' out/lines.txt out/host.txt out/count.txt 2>/dev/null | head -n 1 || true)
+    if [ -n "$bad" ]; then stop_all "${bad:0:300}"; fi
+}
+# The guest has no way out of this machine: QEMU is started without a network. This asks QEMU itself, after it has been started.
+escaped() { tell "BROKEN everything $1"; stop_all "$1"; }
+closed_off() {
+    local k said=
+    for k in 1 2 3 4 5; do said=$(ask "info network"); [[ "$said" != *"(qemu)"* ]] || break; kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
+    if grep -q "index=" <<< "$said"; then escaped "QEMU says that the guest has a network"; fi
+    if ls -l "/proc/$pid/fd" 2>/dev/null | grep -q "/dev/net/tun"; then escaped "QEMU has a network of this computer open"; fi
+    if [[ "$said" != *"(qemu)"* ]]; then tell "SEEN QEMU did not say whether there is a network. It was started without one, and the guest looks too"; fi
+}
 # Windows gets a minute to end by itself, so that what it has written is on the disks.
 turn_off() {
     mon system_powerdown; for _ in $(seq 12); do kill -0 "$pid" 2>/dev/null || return 0; sleep 5; done
@@ -90,6 +111,8 @@ install_windows() {
     local start=$SECONDS got why=
     # The disks for the stores are not here: Autounattend.xml installs on disk 0, and that has to be the one of Windows.
     boot install -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -device ide-cd,drive=cd,bus=ide.0,bootindex=2
+    closed_off &
+    local seen=$!
     # The disk is empty the first time, and then the disc asks for a key. How soon differs, so it gets one for 30 seconds. It is enough when
     # much is read from the disc, because that is Windows being loaded. Later keys would be for the installation itself.
     while [ $((SECONDS - start)) -lt 30 ]; do
@@ -101,6 +124,7 @@ install_windows() {
         if [ -n "$why" ]; then picture install-stuck; turn_off; tell "LATE install Windows was not installed: $why. See install-stuck.png"; exit 1; fi
         sleep 10; picture install
     done
+    wait "$seen" || true; [ ! -e out/stopped.txt ] || exit 1
     from_stick; rm win.iso; tell "SEEN Windows was installed in $((SECONDS - start)) s, and its disk takes $(du -m hd.qcow2 | cut -f1) MB"
     grep -q "^setup: done" out/setup.txt || { tell "BROKEN install setup.ps1 was not done, see setup.txt"; exit 1; }
 }
@@ -109,6 +133,8 @@ make_disks() {
     if [ "$what" = B ]; then "$here/disk.sh" make small.img 512M SMALL; fi
     if [ "$what" = C ]; then "$here/disk.sh" make slow.img 27G SLOW; fi
 }
+# Puts a file on the stick while the machine is off.
+put_on_stick() { sudo mount -o "loop,uid=$(id -u)" fire.img usb && cp "$1" usb/ && sudo umount usb; }
 # The disks for this start, in $extra. $1 is how many MB a second the one with the large store gives, and 0 for as many as it can.
 choose_disks() {
     extra=(-drive if=none,id=o,file=out.img,format=raw -device nvme,serial=out,drive=o)
@@ -135,7 +161,9 @@ finish() {
     local code=$?; trap - EXIT; trap '' INT TERM HUP; set +e; cutter_off
     # Only the last line of this script says that all of it was done.
     if [ -z "$all_done" ] && [ "$code" = 0 ]; then code=1; fi
+    if [ -z "$all_done" ] && [ ! -e out/stopped.txt ]; then echo "it ended before all of it was done" > out/stopped.txt; fi
     python3 "$here/verdict.py" files/cases.txt "$what" out "$code" | tee verdict.tmp; code=${PIPESTATUS[0]}
+    if [ "$code" != 0 ] && [ "$code" != 10 ] && [ ! -e out/stopped.txt ]; then echo "it ended with $code" > out/stopped.txt; fi
     mv verdict.tmp out/verdict.txt; exit "$code"
 }
 # Ended from outside, as by GitHub at the limit of the step. Nothing that comes after this is a result.
@@ -150,7 +178,7 @@ all_done=; trap finish EXIT; trap stopped INT TERM HUP
 # up the limit of the step, and then nobody would say how it went.
 count() {
     local left code=0
-    if ! open_disk out mount; then tell "BROKEN the disk with the stores cannot be opened"; return; fi
+    if ! open_disk out mount; then tell "BROKEN the disk with the stores cannot be opened"; watch; return; fi
     if [ "$what" = C ] && ! open_disk slow slow; then tell "BROKEN the disk with the large store cannot be opened"; fi
     left=$((end + ${GRACE:-400} - SECONDS)); if [ $left -lt 60 ]; then left=60; fi
     timeout "$left" python3 "$here/count.py" look mount known slow > count.tmp || code=$?
@@ -159,7 +187,10 @@ count() {
     # Which stores the guest gave, with the sum of each. The disk itself is not kept.
     if [ -e mount/list.txt ]; then plain < mount/list.txt > out/sums.txt; fi
     if [ "$what" = C ]; then close_disk slow slow || true; fi
-    close_disk out mount
+    close_disk out mount; watch
+    # The guest skips what needs a case that has a fault, also one that only the count has found.
+    sed -n 's/^[0-9:]* FAIL \([a-z0-9-]*\) .*/\1/p' out/lines.txt out/count.txt | sort -u > failed.txt
+    if [ -s failed.txt ] && ! put_on_stick failed.txt; then stop_all "the guest could not be told which cases have a fault"; fi
 }
 # The lines that the guest has written since the last time.
 shown=0
@@ -173,16 +204,19 @@ turn() {
     : > "$raw"; : > "beat-$n.raw"; shown=0; choose_disks "$speed"; boot "turn-$n" "${extra[@]}" -serial "file:$raw" -serial "file:beat-$n.raw"
     # This cuts the machine off a moment after the guest has asked for it. The loop below would be too slow.
     python3 "$here/cutter.py" "$raw" "$pid" out/host.txt & cutter=$!
+    closed_off
     while kill -0 "$pid" 2>/dev/null; do
         show "$raw"
+        if grep -q " there is a network in this machine" out/lines.txt; then escaped "the guest has found a network"; fi
+        watch
         # The firmware can write to this port too, and that is no sign of Windows.
         now=$(grep -ac ' alive, ' "beat-$n.raw" 2>/dev/null || true); now=${now:-0}
         if [ "$now" != "$beat" ]; then beat=$now; since=$SECONDS; fi
         if [ $SECONDS -gt $end ]; then why="the time for all of it is over"; fi
         if [ "$beat" = 0 ] && [ $((SECONDS - since)) -ge "$slow_start" ]; then why="nothing came from Windows in $slow_start s"; fi
         if [ "$beat" != 0 ] && [ $((SECONDS - since)) -ge "$still" ]; then
-            stood=$((stood + 1)); tell "STOOD STILL in the start $n: nothing for $((SECONDS - since)) s. See still-$n-$stood.txt and .png"; look_at "still-$n-$stood"
-            # It gets longer now, because it has to start first.
+            stood=$((stood + 1)); tell "STOOD STILL in the start $n: nothing for $((SECONDS - since)) s. See still-$n-$stood.txt and .png"; look_at "still-$n-$stood"; watch
+            # Only the rehearsal comes here. It gets longer now, because it has to start first.
             if [ $stood -gt 1 ]; then why="it stood still two times in one start"; else start_again; since=$((SECONDS + still)); fi
         fi
         if [ -n "$why" ]; then picture "stuck-$n"; tell "LATE the start $n: $why. See stuck-$n.png"; turn_off; break; fi
@@ -190,7 +224,7 @@ turn() {
     done
     wait "$pid" 2>/dev/null || true; show "$raw"
     # The last thing that it was asked for can still be on its way into the log.
-    sleep 0.2; cutter_off; [ -z "$why" ]
+    sleep 0.2; cutter_off; watch; [ -z "$why" ]
 }
 
 # What is only looked at gets a start of its own, when all cases are over and counted. What the machine and this script say in it goes to
@@ -198,14 +232,17 @@ turn() {
 look() {
     grep -qE "^$what .* look$" files/cases.txt && grep -q " ALL CASES DONE" out/lines.txt && [ $((end - SECONDS)) -gt 600 ] || return 0
     cp out/lines.txt lines.keep; cp out/host.txt host.keep
-    ( set +e; trap - EXIT; end=$((SECONDS + 300)); still=9999; make_look && turn look; [ -z "${pid:-}" ] || ! kill -0 "$pid" 2>/dev/null || turn_off ) > out/look.txt 2>&1 || true
+    ( set +e; trap - EXIT; watch() { :; }; end=$((SECONDS + 300)); still=9999; make_look && turn look; [ -z "${pid:-}" ] || ! kill -0 "$pid" 2>/dev/null || turn_off ) > out/look.txt 2>&1 || true
     tail -n "+$(($(wc -l < lines.keep) + 1))" out/lines.txt | grep -E '^[0-9:]+ SEEN only looked at: ' > look.keep || echo "$(date +%T) SEEN only looked at: nothing came of it, see look.txt" > look.keep
     cat lines.keep look.keep > out/lines.txt; mv host.keep out/host.txt; cat look.keep
+    # Nothing of this counts, but a guest that has a network is another thing.
+    [ ! -e out/stopped.txt ] || stop_all "$(cat out/stopped.txt)"
 }
 
 cp "$here"/{guest,common,update,kill,odd,large,beat,disks,setup}.ps1 "$here/go.cmd" "$here/Autounattend.xml" files/
 [ -e files/cases.txt ] || cp "$here/cases.txt" files/
 echo "$what" > files/what.txt
+(cd files && find . -type f ! -name sums.txt ! -name failed.txt -printf '%P\n' | sort | xargs -d '\n' sha256sum) > sums.txt; cp sums.txt files/
 stick; install_windows; make_disks; room
 # Each start goes on where the one before ended. There are more of them than cases only when something is wrong.
 speed=0; most=$(($(grep -c "^$what " files/cases.txt) + 6)); idle=0
@@ -215,13 +252,13 @@ for n in $(seq "$most"); do
     # A disk that was in use when the machine was cut off is not read before Windows has seen to it.
     if [ -e "cut-$pid" ]; then tell "SEEN the start $n was cut off"; rm "cut-$pid"; else
         count; room
-        if [ "$(grep -cE " NEXT | ALL CASES DONE" out/lines.txt || true)" = "$over" ]; then tell "LATE the start $n ended in the middle, and nobody asked for it"; fi
+        if [ "$(grep -cE " NEXT | ALL CASES DONE" out/lines.txt || true)" = "$over" ]; then tell "LATE the start $n ended in the middle, and nobody asked for it"; watch; fi
     fi
     if grep -q " ALL CASES DONE" out/lines.txt; then break; fi
     if [ "$(grep -c " BEGINS " out/lines.txt || true)" = "$began" ]; then
-        idle=$((idle + 1)); from_stick; tell "LATE the start $n ended, and no case was begun in it"; if [ $idle -gt 1 ]; then break; fi
+        idle=$((idle + 1)); from_stick; tell "LATE the start $n ended, and no case was begun in it"; watch; if [ $idle -gt 1 ]; then break; fi
     fi
-    if [ $SECONDS -gt $end ]; then tell "LATE the time was over after the start $n"; break; fi
+    if [ $SECONDS -gt $end ]; then tell "LATE the time was over after the start $n"; watch; break; fi
     next=$(sed -n 's/^[0-9:]* NEXT \([a-z0-9-]*\).*/\1/p' out/lines.txt | tail -1)
     case "$next" in large-kill|"") speed=0 ;; large-*) speed=${next#large-} ;; esac
 done

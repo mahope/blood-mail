@@ -30,18 +30,28 @@ wrong=0
 # many seconds, with the signal `with`.
 rehearse() {
     local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0 limit="${limit:-120}" stop="${stop:-}" with="${with:-TERM}" never="${never:-}" end_it=(); shift 5
+    local has="${has:-}" lacks="${lacks:-}" stops="${stops:-}" on= x said=
+    # One fault at a time is to be told in full here, so both sides go on after it. What has to stop is tried by itself, further down.
+    if [ "$want" != 0 ]; then on=yes; fi
     [ -z "$stop" ] || end_it=(timeout --preserve-status -s "$with" "$stop")
     case "$only" in all|"$name") ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
     at="$work/$name"; rm -rf "$at"; cp -r "$base" "$at"
     # What only Windows can do is left out.
     awk -v m="$machine" -v c="$cases" '$1 == m && $4 !~ /windows/ && (c == "-" || $2 ~ c)' "$here/cases.txt" "$here/rehearse/three.txt" > "$at/files/cases.txt"
     echo "=== $name: $(wc -l < "$at/files/cases.txt") cases, from $(date +%T)"
-    env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 LOOK=1 STILL=20 SLOW_START=60 GUEST_MOST=20 "$@" ${end_it[@]+"${end_it[@]}"} "$here/run.sh" "$at" "$machine" "$limit" > "$at.txt" 2>&1 || code=$?
+    env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 LOOK=1 STILL=20 SLOW_START=60 GUEST_MOST=20 HOST_GOES_ON=$on GUEST_GOES_ON=$on "$@" ${end_it[@]+"${end_it[@]}"} "$here/run.sh" "$at" "$machine" "$limit" > "$at.txt" 2>&1 || code=$?
     # What run.sh could not turn off itself.
     if [ -n "$stop" ] && [ -e "$at/machine.pid" ]; then kill -9 -- "-$(cat "$at/machine.pid")" 2>/dev/null || true; sleep 1; fi
     # A line that went to a file with another name than the right one, as when a function hides the name of the log.
     stray=$(find "$at" -maxdepth 1 -type f -size +0 | grep -E '/([0-9a-f]{64}|none)$' || true)
-    if [ -n "$stray" ]; then wrong=$((wrong + 1)); echo "WRONG $name: lines were written in $stray"
+    # The workflow ends the other machines when there is this file. A fault of the program alone does not make it.
+    if [ "$want" != 0 ] && [ "$want" != 10 ] && [ "$want" != 137 ]; then stops=yes; fi
+    if [ -n "$stops" ] && [ ! -e "$at/out/stopped.txt" ]; then said="there is no stopped.txt"; fi
+    if [ -z "$stops" ] && [ -e "$at/out/stopped.txt" ]; then said="there is a stopped.txt: $(cat "$at/out/stopped.txt")"; fi
+    if [ -n "$has" ]; then while read -r -d '|' x; do grep -qF "$x" "$at/out/lines.txt" || said="nothing says: $x"; done <<< "$has|"; fi
+    if [ -n "$lacks" ] && grep -qE "$lacks" "$at/out/lines.txt"; then said="it says $(grep -m1 -oE "$lacks" "$at/out/lines.txt")"; fi
+    if [ -n "$said" ]; then wrong=$((wrong + 1)); echo "WRONG $name: $said. See $at.txt"
+    elif [ -n "$stray" ]; then wrong=$((wrong + 1)); echo "WRONG $name: lines were written in $stray"
     elif [ -n "$never" ] && grep -qE "$never" "$at/out/verdict.txt"; then wrong=$((wrong + 1)); echo "WRONG $name: it says $(grep -m1 -oE "$never" "$at/out/verdict.txt"). See $at.txt"
     elif [ "$want" != 0 ] && grep -qE '^(HELD|GREEN)' "$at/out/verdict.txt"; then wrong=$((wrong + 1)); echo "WRONG $name: it says that it held. See $at.txt"
     elif [ "$code" != "$want" ] || ! grep -qE "$reason" "$at/out/verdict.txt"; then
@@ -105,6 +115,20 @@ rehearse deafer B '^letters$' 30 'LATE the start 1 ended, and no case was begun 
 # A disk that is too slow for the large store is no fault of the program.
 rehearse slowdisk C '^large-kill$' 40 'UNSURE large-kill becomes it was not done in its time' GUEST_MOST=1 FAKE_PAUSE=1
 rehearse nocut A '^cut-01-v013$' 40 'UNSURE cut-01-v013 landed' HOST_FAULT=nocut
+# What a fault stops, and what goes on. Here nothing goes on that would not in Windows. The case after it is independent, and is tried.
+strict="HOST_GOES_ON= GUEST_GOES_ON="
+has='STOPPED link at its first fault|ENDED path' lacks='(PASS|FAIL) link folder-works' rehearse nextgoes B '^(link|path)$' 10 'FAIL link file-refused' FAKE_FAULT=link $strict
+has='SKIPPED chain-2,|SKIPPED chain-3,|SKIPPED chain-4,|BEGINS cut-01-v013' lacks='BEGINS chain-[234]' rehearse skips A '^(chain-.|cut-01-v013)$' 10 'chain-4 does not count, because it needs chain-3' \
+    FAKE_FAULT=lost $strict
+# Only the host finds this fault, when the machine is off.
+has='ENDED chain-1|SKIPPED chain-2,|SKIPPED chain-4,' lacks='BEGINS chain-[234]' rehearse countskips A '^chain-.$' 10 'FAIL chain-1 counted' FAKE_FAULT=quiet $strict
+# What is no fault of the program ends all of it, and the case after it is never begun.
+lacks='BEGINS path' rehearse unsurestops B '^(link|path)$' 40 'UNSURE link file-refused' GUEST_LINK=other $strict
+lacks='BEGINS week|turn 2' rehearse stillstops B '^(letters|week)$' 30 'STOOD STILL' FAKE_FAULT=standstill $strict
+lacks='BEGINS week' rehearse latestops B '^(letters|week)$' 30 'LATE letters it was not done after 3 s' GUEST_CASE=3 FAKE_PAUSE=2 $strict
+stops=yes has='v010.db is not what it was before the fault' lacks='BEGINS path' rehearse spoiled B '^(link|path)$' 10 'BROKEN everything v010.db is not' FAKE_FAULT=link HOST_FAULT=spoiled $strict
+lacks='BEGINS' rehearse network B '^letters$' 20 'BROKEN everything QEMU says that the guest has a network' HOST_FAULT=network $strict
+lacks='BEGINS' rehearse netguest B '^letters$' 20 'BROKEN everything (the guest has found|there is) a network' GUEST_NET=yes $strict
 rehearse trial B '^letters$' 20 'BROKEN letters' HOST_FAULT=nostore
 
 # The word for all three machines, with results that are written by hand. whole CODE REASON ENDED A B C: `none` is a machine that gave nothing.

@@ -7,7 +7,7 @@ store back, as they do. Its stores are those of rehearse/stores.py.
 
 A disk with a file `.speed` is as slow as that says, if it is not 0. FAKE_PROVING is how many seconds a version on trial gets, instead of 900.
 
-FAKE_FAULT makes the new version wrong in one way: lost, twice, missing, half, nocopy, noask, never, hang, standstill. With noempty it is right, but
+FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, standstill. With noempty it is right, but
 the moment when its log is emptied cannot be seen from outside.
 """
 import datetime
@@ -258,6 +258,9 @@ def migrate(path):
     db.execute(f"CREATE TABLE IF NOT EXISTS step_{FORMAT[ME]}(id INTEGER PRIMARY KEY)")
     if FAULT == "lost":
         db.execute("DELETE FROM messages WHERE subject = 'second'")
+    # Only the count can see this one.
+    if FAULT == "quiet":
+        db.execute("UPDATE raw SET data = data || x'0a' WHERE id = (SELECT min(id) FROM raw)")
     if FAULT == "twice":
         db.execute("INSERT INTO raw(id, data) SELECT 900, data FROM raw WHERE id = 1")
         db.execute("INSERT INTO messages(id, subject) SELECT 900, subject FROM messages WHERE id = 1")

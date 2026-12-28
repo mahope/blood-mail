@@ -64,7 +64,8 @@ for line in said:
         refused.add((m[1], m[2]))
 
 ended = {m[1] for x in said if (m := re.match(r"[\d:]+ ENDED (\S+)$", x))}
-tried, not_tried = 0, []
+tried, not_tried, held = 0, [], {}
+faults = {m[1] for x in said if (m := re.match(r"[\d:]+ (?:FAIL|UNSURE|BROKEN|LATE|SKIPPED) ([a-z0-9-]+)", x))}
 with open(cases, encoding="utf-8") as f:
     for line in f:
         part = line.split()
@@ -89,7 +90,12 @@ with open(cases, encoding="utf-8") as f:
                 missing.append(p)
             else:
                 not_hit.append(f"{name} {p}: not hit in Windows; every file operation was cut off one by one on Linux")
-        if name not in ended:
+        # What needs another case that did not hold, says nothing, also when the host found that out later.
+        lacks = [x for f in flags if f.startswith("needs:") for x, good in held.items() if not good and (x == f[6:] or x.startswith(f[6:] + "-"))]
+        held[name] = name in ended and not missing and not lacks and name not in faults
+        if lacks:
+            found["MISSING"].append(f"{name} does not count, because it needs {' '.join(lacks)}, and that did not hold")
+        elif name not in ended:
             found["MISSING"].append(f"{name} did not come to its end. Not shown: {' '.join(missing) or 'nothing'}")
         elif missing:
             found["MISSING"].append(f"{name} did not show: {' '.join(missing)}")

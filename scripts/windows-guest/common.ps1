@@ -3,7 +3,8 @@
 #
 # What is said, one line for each thing, and what it means. verdict.py reads it.
 #   PASS CASE POINT      it held each time that it was looked at
-#   FAIL CASE POINT      the program did something wrong
+#   FAIL CASE POINT      the program did something wrong. The case ends there, and is STOPPED
+#   SKIPPED CASE         it needs another case that did not hold, so it was not begun
 #   UNSURE CASE POINT    it could not be decided here. That is no pass
 #   BROKEN CASE          this trial went wrong itself, and says nothing about the program
 #   LATE CASE            it was not done in its time, and was ended
@@ -102,12 +103,33 @@ function Short($t, $most = 400) { $t = "$t" -replace '\s+', ' '; $t.Substring(0,
 function Must($point, $ok, $why = '') {
   if ($null -eq $tally[$point]) { $tally[$point] = 0; $wrong[$point] = 0 }
   $tally[$point]++
-  if (-not $ok) { $wrong[$point]++; Log "FAIL $script:case $point $(Short $why 900)" }
+  if (-not $ok) {
+    $wrong[$point]++; Log "FAIL $script:case $point $(Short $why 900)"
+    # What comes after a fault has another store before it than it thinks. The rehearsal can go on, to see more than one of them.
+    if (-not $script:only -and ($win -or -not $env:GUEST_GOES_ON)) { $script:stopped = $true; throw 'the case ends at its first fault' }
+  }
 }
 function Unsure($point, $why) { $wrong[$point] = 1; if ($null -eq $tally[$point]) { $tally[$point] = 0 }; Log "UNSURE $script:case $point $(Short $why 900)" }
 function NotCovered($point, $why) { Log "NOT COVERED $script:case $point $(Short $why)" }
 function NotTried($point, $why) { Log "NOT TRIED $script:case $point $(Short $why)" }
 function Points { foreach ($p in ($tally.Keys | Sort-Object)) { if ($wrong[$p] -eq 0 -and $tally[$p] -gt 0) { Log "PASS $script:case $p, $($tally[$p]) times" } } }
+
+# ---- from one case to the next
+
+# Sees that a case begins with nothing left of another: no program of ours, and nothing on the small disk. After a fault the files on the stick,
+# which all cases take their programs and stores from, have to be the ones that the host gave too. If not, nothing more is tried.
+function Fresh($machine, $faults) {
+  EndAll; $left = @(Ours); if ($left.Count) { throw "$($left.Count) programs of ours still run between two cases" }
+  if ($machine -eq 'B') { $top = Drive 'SMALL'; foreach ($n in 'data', 'fill', '.free') { if (Test-Path (J $top $n)) { throw "$n is left on the small disk between two cases" } } }
+  if (-not $faults) { return }
+  $n = 0
+  foreach ($line in (Text (J $src 'sums.txt')) -split "`r?`n") {
+    if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { continue }
+    $sum = $Matches[1]; $file = $Matches[2]; $n++; if ((Hash (J $src $file)) -ne $sum) { throw "$file is not what it was before the fault" }
+  }
+  if ($n -lt 10) { throw "only $n files could be compared after the fault" }
+  Log "SEEN $n files are as they were before the fault"
+}
 
 # ---- files
 

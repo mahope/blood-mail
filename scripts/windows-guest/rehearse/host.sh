@@ -3,10 +3,13 @@
 export GUEST_REHEARSAL=yes GUEST_HOME="$PWD/home" GUEST_DISKS="$PWD/disks"
 picture() { :; }
 # look_at is the real one, so that what it does to run.sh is tried too. There is only nobody here who answers as QEMU does.
-ask() { :; }
+ask() { echo "(qemu) "; [ "${HOST_FAULT:-}" != network ] || echo "e1000.0: index=0,type=nic,model=e1000"; }
 stick() { mkdir -p home disks; }
 from_stick() { :; }
 room() { :; }
+put_on_stick() { cp "$1" files/; if [ "${HOST_FAULT:-}" = spoiled ]; then echo x >> files/v010.db; fi; }
+# To see all that is said about one fault, and not only the first of it.
+if [ -n "${HOST_GOES_ON:-}" ]; then watch() { :; }; fi
 install_windows() { tell "SEEN this is a rehearsal, with programs that only look like ours"; }
 make_disks() { mkdir -p disks/OUT disks/SMALL disks/EXFAT disks/SLOW disks/BIG; if [ "$what" = C ]; then cp big.db disks/BIG/; fi; }
 choose_disks() { extra=(); echo "$1" > disks/SLOW/.speed; }

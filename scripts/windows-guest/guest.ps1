@@ -8,7 +8,7 @@ if ($env:COMPUTERNAME -ne 'DISPOSABLE' -and -not ($env:OS -ne 'Windows_NT' -and 
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
 $w = if ($env:OS -eq 'Windows_NT') { "$env:USERPROFILE\bm15" } else { $env:GUEST_HOME }
 if (-not (Test-Path $w)) { [void](New-Item -ItemType Directory $w) }
-$script:case = $Case; $script:only = $Case -eq 'owners'
+$script:case = $Case; $script:only = $Case -eq 'owners'; $script:stopped = $false
 foreach ($x in 'common', 'update', 'kill', 'odd', 'large') { . ([IO.Path]::Combine($src, "$x.ps1")) }
 
 # The old programs need the runtime of Visual C++, which this Windows does not have. It is found by the path, so no folder of a program gets
@@ -21,7 +21,7 @@ $env:PATH = "$folder$sep$script:plain"
 if ($Case) {
   $part = $Case -split '-'; $name = $part[0]; $rest = @($part | Select-Object -Skip 1)
   try { & "Case-$name" @rest; Points; EndAll; Log "ENDED $Case" }
-  catch { Points; EndAll; Log "BROKEN $Case $(Short $_ 600) $(Short $_.ScriptStackTrace 300)" }
+  catch { Points; EndAll; if ($script:stopped) { Log "STOPPED $Case at its first fault" } else { Log "BROKEN $Case $(Short $_ 600) $(Short $_.ScriptStackTrace 300)" } }
   exit
 }
 
@@ -42,25 +42,35 @@ try {
     $net = @(Get-NetAdapter -ErrorAction SilentlyContinue).Count; Log "SEEN machine $machine, network adapters: $net, $((Get-CimInstance Win32_OperatingSystem).Caption), $env:PROCESSOR_ARCHITECTURE, started $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('HH:mm:ss'))"
     if ($net -ne 0) { throw 'there is a network in this machine, so nothing is tried' }
   }
+  if ($env:GUEST_NET -and -not $win) { throw 'there is a network in this machine, so nothing is tried' }
   if ($all.Count -eq 0) { throw "there are no cases for machine $machine" }
   for ($i = 0; $i -lt $all.Count; $i++) {
     $c = $all[$i]; $name = $c.name; $mark = J $w "turn-$name"; $cut = $c.flags -contains 'cut'
     # How often it was begun. 9 is for one that is over.
     $t = 0; if (Test-Path $mark) { [void][int]::TryParse((Peek $mark), [ref]$t) }
     if ($t -eq 9) { continue }
+    # What the host found when it counted counts too.
+    $faults = @($all | Where-Object { Test-Path (J $w "fault-$($_.name)") } | ForEach-Object { $_.name }) + @((Peek (J $src 'failed.txt')) -split "`r?`n" | Where-Object { $_ })
+    # The cases that it needs have all been over and without a fault. One that is not among those of this machine is not asked about.
+    $needs = @($c.flags | Where-Object { $_ -like 'needs:*' } | ForEach-Object { $_.Substring(6) })
+    $lacks = @($all | Where-Object { $x = $_.name; @($needs | Where-Object { $x -eq $_ -or $x.StartsWith("$_-") }).Count -and ($faults -contains $x -or -not (Test-Path (J $w "good-$x"))) } | ForEach-Object { $_.name })
+    if ($lacks.Count) { Log "SKIPPED $name, because it needs $($lacks -join ' '), and that did not hold"; Mark (J $w "fault-$name") 1; Mark $mark 9; continue }
     # One that is cut off on purpose begins two times, and once more when the machine stood still besides.
     if ($t -ge $(if ($cut) { 3 } else { 2 })) { Log "LATE $name the machine stood still or was cut off in it $t times, so it is not tried again" }
     else {
       if ($t -gt 0 -and -not $cut) { Log "LATE $name the machine started again in the middle of it, and it is tried once more" }
+      Fresh $machine $faults.Count
       Mark $mark ($t + 1); Log "BEGINS $name turn $($t + 1)"
       $x = Script 'guest.ps1' "-Case $name"; [void]$x.Handle
       $most = $c.minutes * 60; if ($env:GUEST_CASE) { $most = [int]$env:GUEST_CASE }
       if (-not $x.WaitForExit($most * 1000)) { EndAll $x; Log "LATE $name it was not done after $most s, and was ended" }
-      elseif ((Peek $log) -notmatch "(?m)^[\d:]+ (ENDED|BROKEN) $name\b") { EndAll; Log "BROKEN $name its process ended with $($x.ExitCode), and did not say how it went" }
+      elseif ((Peek $log) -notmatch "(?m)^[\d:]+ (ENDED|BROKEN|STOPPED) $name\b") { EndAll; Log "BROKEN $name its process ended with $($x.ExitCode), and did not say how it went" }
     }
     # The host reads which one is next, because that can need another speed of the disk.
+    $fault = (Peek $log) -match "(?m)^[\d:]+ (FAIL|UNSURE|BROKEN|LATE) $name\b"; Mark (J $w "$(if ($fault) { 'fault' } else { 'good' })-$name") 1
     Mark $mark 9; $next = if ($i + 1 -lt $all.Count) { $all[$i + 1].name } else { 'nothing' }
-    if ($c.flags -contains 'off' -and $next -ne 'nothing') { Log "NEXT $next"; Off }
+    # After a fault the next one gets a cold start too, so that nothing in the memory of Windows is left of it.
+    if (($c.flags -contains 'off' -or $fault) -and $next -ne 'nothing') { Log "NEXT $next"; Off }
   }
   Log 'ALL CASES DONE'
   if ($again) { foreach ($c in $looks) { $x = Script 'guest.ps1' "-Case $($c.name)"; [void]$x.Handle; if (-not $x.WaitForExit($c.minutes * 60000)) { EndAll $x; Log "SEEN only looked at: $($c.name) was not done after $($c.minutes) minutes" } } }
