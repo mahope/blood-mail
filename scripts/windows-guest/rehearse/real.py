@@ -238,7 +238,7 @@ def again():
     """Ended after the second copy was made, then 0.1.3 writes a draft, and then the update goes on. As the case `again`, but with enough room."""
     for _ in range(40):
         p = Place("again", "v013")
-        p.fill("v013-kill")
+        p.fill("v013-kill-again")
         p.choose()
         x = subprocess.Popen([os.path.join(p.root, "mail"), "--store", p.db, "update", "try"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         while x.poll() is None and not (size(p.db + ".next") and os.path.exists(p.db + ".original.sum")):
@@ -257,21 +257,23 @@ def again():
         return
     # Not the installed one, because that would go on with the update before it writes.
     r = subprocess.run([os.path.join(work, "run", "v013", "mail"), "--store", p.db, "write", "--account", "1", "--to", "bo@example.test", "--subject", "between", "--body", "Text"], capture_output=True, text=True, timeout=600)
-    same, was = size(p.db) == size(first[0]), sum_of(first[0])
+    was = sum_of(first[0])
     check(r.returncode == 0, "0.1.3 writes a draft after 0.1.5 was ended in the middle", r.stderr)
+    # Machine B needs this: only then is room asked for again after .next was made.
+    check(size(p.db) == size(first[0]) and size(p.db + "-wal") == 0, "and that does not make the store longer", p.tale() + f" {size(p.db)} {size(first[0])} {size(p.db + '-wal')}")
     said = p.run("update", "try")
     both = p.originals()
     check(p.is_new() and format_of(p.db) == FORMAT and len(both) == 2 and first[0] in both and sum_of(first[0]) == was,
-          f"the update goes on, and makes one more second copy. The first was {'as long as' if same else 'shorter than'} the store", f"{said} {p.tale()}")
-    right = expected("v013-kill")
+          "the update goes on, and makes one more second copy", f"{said} {p.tale()}")
+    right = expected("v013-kill-again")
     right[1] = sorted(right[1] + ["between=Text"])
     said = p.names(True)
     check(said == right, "and has all of the mail, and the draft", said)
-    count.give("v013-kill-again", p.db, "v013-kill", "same +draft:between=Text")
-    count.give("v013-kill-again-first-copy", first[0], "v013-kill")
+    count.give("v013-kill-again", p.db, "v013-kill-again", "same +draft:between=Text")
+    count.give("v013-kill-again-first-copy", first[0], "v013-kill-again")
     for path in both:
         if path != first[0]:
-            count.give("v013-kill-again-new-copy", path, "v013-kill", "same +draft:between=Text")
+            count.give("v013-kill-again-new-copy", path, "v013-kill-again", "same +draft:between=Text")
 
 
 if signed:

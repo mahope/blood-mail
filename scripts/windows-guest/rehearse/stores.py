@@ -52,6 +52,11 @@ for name, version in ("v010", 14), ("v011", 15), ("v012", 15), ("v013", 17):
     tool("queued.py", "log", copy, f"{files}/{name}-kill-log")
     tool("count.py", "know", copy, f"{known}/{name}-kill-log.json")
     os.remove(copy)
+    if name == "v013":
+        with open(f"{files}/{name}-kill.db", "rb") as f, open(f"{files}/{name}-kill-again.db", "wb") as t:
+            t.write(f.read())
+        tool("queued.py", "space", f"{files}/{name}-kill-again.db")
+        tool("count.py", "know", f"{files}/{name}-kill-again.db", f"{known}/{name}-kill-again.json")
     for store in name, name + "-kill":
         tool("count.py", "know", f"{files}/{store}.db", f"{known}/{store}.json")
 make(big, 17, ["large"], 30)

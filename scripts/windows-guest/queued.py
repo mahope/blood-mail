@@ -4,6 +4,7 @@ queued.py server STORE         gives the first account a server that does not ex
 queued.py wait STORE SUBJECT   lets this draft wait to be sent, as Store.send_draft does. The versions before 0.1.3 cannot wait for a time, and
                                the account has no server, so it stays there
 queued.py log STORE TO         gives TO.db and TO.wal: the same store, and a log that is not in it yet, with another text in the draft
+queued.py space STORE          makes free pages in the store, so that a draft more does not make it longer
 queued.py close STORE          puts everything in the store itself, so that its log is empty
 """
 import shutil
@@ -39,8 +40,15 @@ elif what == "log":
     store.commit()
     shutil.copyfile(path, sys.argv[3] + ".db")
     shutil.copyfile(path + "-wal", sys.argv[3] + ".wal")
+elif what == "space":
+    store.execute("CREATE TABLE room(data BLOB)")
+    store.execute("INSERT INTO room VALUES (zeroblob(4000000))")
+    store.commit()
+    store.execute("DROP TABLE room")
+    store.commit()
+    assert store.execute("PRAGMA freelist_count").fetchone()[0] > 200
 elif what != "close":
-    sys.exit("queued: server, wait, log or close")
+    sys.exit("queued: server, wait, log, space or close")
 store.commit()
 store.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 store.close()

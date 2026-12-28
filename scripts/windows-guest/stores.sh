@@ -6,6 +6,7 @@
 #   v01x.db                two messages, a draft, and one that waits
 #   v01x-kill.db           the same and four messages with something large, so that a copy takes a moment
 #   v01x-kill-log.db .wal  the same, and a log that is not in it yet: the draft has another text there
+#   v013-kill-again.db     as v013-kill, with free pages, so that a draft more does not make it longer
 # WORK/files/leaves.txt    when the one of 0.1.3 leaves
 # WORK/big.db, files/big.sum   with `large`: the first of 0.1.3 with 7.4 GB of mail
 set -euo pipefail
@@ -42,8 +43,13 @@ for v in v010 v011 v012 v013; do
     cp files/$v-kill-log.db lin/$v/log.db; cp files/$v-kill-log.wal lin/$v/log.db-wal
     has lin/$v/log.db first,killed1,killed2,killed3,killed4,second "olddraft=In the log"; closed lin/$v/log.db; known lin/$v/log.db $v-kill-log
     cp files/$v-kill-log.db lin/$v/without.db; has lin/$v/without.db first,killed1,killed2,killed3,killed4,second olddraft=Before
+    more=
+    if [ $v = v013 ]; then
+        more=$v-kill-again; cp files/$v-kill.db lin/$v/again.db; python3 "$here/queued.py" space lin/$v/again.db; test ! -s lin/$v/again.db-wal
+        cp lin/$v/again.db files/$more.db; known files/$more.db $more
+    fi
     # One post each, and nothing has been sent.
-    for f in $v $v-kill $v-kill-log; do jq -e '.posts == ["queued=Waits to bo@example.test"] and (.drafts | length) == 1 and .spare == 0' known/$f.json > /dev/null || { echo "$f is not as it has to be" >&2; exit 1; }; done
+    for f in $v $v-kill $v-kill-log $more; do jq -e '.posts == ["queued=Waits to bo@example.test"] and (.drafts | length) == 1 and .spare == 0' known/$f.json > /dev/null || { echo "$f is not as it has to be" >&2; exit 1; }; done
 done
 ls -l files/*.db files/*.wal
 
