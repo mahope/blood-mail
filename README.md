@@ -38,6 +38,7 @@ build/mail search "from:anna invoice has:attachment after:2026-01-01"
 build/mail search boat --threads         # each thread once, with the words around what was found
 build/mail people anna                   # the addresses of those you write with
 build/mail read 1885266562394960
+build/mail read 1885266562394960 --html > page.html     # the HTML it came with, made safe. Nothing is fetched
 build/mail markdown --thread 1885266562394960          # several numbers make one text
 build/mail markdown --search "from:anna offer" --out notes # a file for each thread
 build/mail save 1885266562394960 --out papers          # the files of a message
@@ -208,6 +209,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `T` | Light or dark |
 | `V` | Update now, when there is a new version |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
+| `Ctrl+,` | [Settings](#settings) |
 
 `H` and `Ctrl+Shift+Enter` offer four times that fit the hour, and you can type another one, such as "fri 9". The line under what you type says how it was
 understood. A thread that has come back says why in its row: "Snoozed until now", or "Back with an answer". This is kept [on this computer only](#until-later).
@@ -264,7 +266,9 @@ read-only is there and says so. An answer goes from the address that the message
 goes from the account that is open, and otherwise from the address that you used last ([more](docs/adr/0019-who-it-is-from.md)).
 
 HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
-headings itself. Colours, pictures and side-by-side layout are left out.
+headings itself. Colours, pictures and side-by-side layout are left out. `mail read --html` gives the HTML that a message came with, made safe
+to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
+where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
 The address of a link is taken out of the text, and ↗ stands where it was. `L` lists the links with who
 each one goes to and its address, and a click on a paragraph lists those in it. A name with letters of another alphabet is written out as `xn--`, apart from
@@ -336,6 +340,33 @@ In a small window, what is beside an open message gives way: first the places, t
 Each line, button and field has a name for a screen reader that says what it is, such as "Unread, Ida Vinther, The boat hall
 drawings, 3 messages, 1 file, 08:21, Studio", and what happens is announced. The tests read those names. Nobody has listened to them with a
 screen reader yet. `ui` has no screen reader on Linux, and the text you write is one part to it, so the place of the cursor in it is not told.
+
+### Settings
+
+Everything that can be chosen is on one page. The wheel at the bottom of the left side opens it, and so do `Ctrl+,` and "Settings" in `Ctrl+K`. On a
+phone it is the last line under the places. `Esc` closes it. What you type at the top leaves the rows that match: "dark", "password", or the name of an
+account. The arrows go from row to row, `Tab` from choice to choice, and `Enter` does it.
+
+- **Appearance:** light, dark, or what the system has. `T` changes the same.
+- **Accounts:** what each may do, and the forms to add one, give a new password, or remove it. An account that only reads is opened in its form, which
+  asks first. Letting agents send from an account takes one more yes.
+- **Signatures and names:** the name, the signature, and what answers get, for each address you send from. "Change the text" opens a new message
+  with the signature open for writing, and the page is there again when you close it. Not on a phone.
+- **Agents:** what each can reach, and whether it goes on or is paused. What it can reach is changed with `mail agent allow`.
+- **New versions:** by themselves, only told about, or never asked for. Nothing is marked until you have chosen. A program that cannot update
+  itself says why.
+- **The keys:** all of them.
+
+A choice is kept at once. If it could not be, the page says why and shows how it is. Without a connection its row says that it waits.
+
+```sh
+build/mail settings                      # the same as text, each with a command that changes it
+build/mail settings --json
+```
+
+Words in capitals in a command, such as `NAME`, are for you to fill in. New versions can be `on`, `tell` or `off`.
+
+An agent that asks sees only the accounts it has access to and itself, and no commands.
 
 ## Agents
 
@@ -531,7 +562,7 @@ build/mail folder remove 12                                # the mail stays. Thi
 ### All accounts
 
 `mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes
-anything. It never connects to a server for sending.
+anything. You can read all of its mail. What nobody has read stays unread, and the window says so over the message. Such an account never connects to a server for sending.
 
 **Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
 command line. It is kept in a file only you can read, encrypted with a key in another folder
