@@ -1,0 +1,113 @@
+# The cases where the update is ended before it is done. Read by guest.ps1 after common.ps1.
+
+# Whether nothing is lost in this moment, looked at from outside. The store has to be as it was, or a whole copy of it has to be there.
+# $known is what Undisturbed found for the store with the name $store.
+function Safe($f, $store, $known) {
+  $db = $f.db; if (-not (There $db)) { return $false }
+  $is = Hash $db; $log = if ((Size "$db-wal") -gt 0) { Hash "$db-wal" } else { 'none' }
+  if ($is -eq $known.sum -and $log -eq 'none') { return $true }
+  $wal = J $src "$store.wal"; $was = if (There $wal) { Hash $wal } else { 'none' }
+  if ($is -eq (Hash (J $src "$store.db")) -and $log -eq $was) { return $true }
+  # Ended while the log went into the store. The log is whole, and is used again by whoever opens the store.
+  if ($was -ne 'none' -and $log -eq $was -and (FormatOf $db) -eq $f.old.f -and (OldNames $f $db) -ceq (Expected $store)) { return $true }
+  return [bool](WholeCopy $f $known.sum)
+}
+# Starts the update until the installed version has given it up, or it went well.
+function UntilOver($f) {
+  $told = ''; for ($n = 0; $n -lt 4 -and (State $f) -match ' trial | restore '; $n++) { $told += (Say $f @('update', 'try') 300).said }
+  return $told
+}
+# After each end: what must hold at once, and that one more start is enough.
+function AfterEnd($f, $store, $known, $label) {
+  $db = $f.db; $at = Step $f; $form = FormatOf $db; Log "   ended ($label) at the step ${at}: $(Tale $f)"
+  Must 'store-there' (There $db) "$at $(Tale $f)"; if (-not (There $db)) { return $at }
+  Must 'never-half' ($form -eq $f.old.f -or $form -eq $FORMAT) "$at, the format is $form. $(Tale $f)"
+  Must 'same-or-copied' (Safe $f $store $known) "$at $(Tale $f)"
+  if ($form -eq $FORMAT) {
+    $copy = WholeCopy $f $known.sum; Must 'changed-is-noted' ($at -eq 'over' -or (State $f) -match ' copy ') "$at $(Tale $f)"
+    if ($copy) { Must 'old-names' ((OldNames $f $copy) -ceq (Expected $store)) "$at, the copy has: $(OldNames $f $copy)" }
+  } else { $is = OldNames $f $db; Must 'old-names' ($is -ceq (Expected $store)) "$at, the store has: $is" }
+  Keep $f "ended-$at" $store
+  $r = Say $f @('list') 300; $is = Names $f; Must 'goes-on' ($r.code -eq 0 -and $is -ceq (Expected $store)) "after $at it has: $is, and not: $(Expected $store). $($r.said)"
+  $left = @('.next', '.next-wal', '.before', '.before.new', '.original.new', '.original.sum') | Where-Object { There "$db$_" }
+  Must 'settled' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT -and -not $left) "after ${at}: $(Tale $f)"
+  Must 'kept-is-store' ((Hash "$db.kept") -eq $known.sum -and [bool](@(Originals $f) | Where-Object { (Hash $_) -eq $known.sum })) "after ${at}: $(Files $f)"
+  Keep $f "after-$at" $store
+  return $at
+}
+
+function Case-kill($v) {
+  $f = Place "kill-$v" $v; Install $f; Put $f; $known = @{}; $reached = @{}
+  foreach ($s in "$v-kill", "$v-kill-log") { $known[$s] = Undisturbed $f $s; if (-not $known[$s]) { return } }
+  $count = 0; $random = New-Object Random (100 + $f.old.f)
+  function Once($store, $label, $how) {
+    Fill $f $store; Choose $f; & $how; $at = AfterEnd $f $store $known[$store] $label
+    $reached[$at] = 1 + [int]$reached[$at]
+  }
+  for ($n = 1; $n -le 20; $n++) {
+    $store = if ($n % 2) { "$v-kill" } else { "$v-kill-log" }; $ms = [int]($random.NextDouble() * 1.1 * $known[$store].ms)
+    Once $store "number $n, after $ms ms" { KillAfter $f $ms }; $count++
+  }
+  Must 'kills' ($count -eq 20) "$count"
+  # Then each step that chance did not reach. First only by being quick, and later with another program that holds a file for a moment there.
+  foreach ($step in $steps) {
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $most = (Cap 180)
+    for ($n = 0; $n -lt 40 -and -not $reached[$step] -and $clock.Elapsed.TotalSeconds -lt $most; $n++) {
+      $store = if ($step -eq 'emptied' -or $n % 2) { "$v-kill-log" } else { "$v-kill" }
+      $late = if ($step -eq 'changing') { ($n * 7) % 60 } else { 0 }; $holder = if ($n -ge 4) { Holder $f $step } else { $null }
+      Once $store "wanted $step, try $($n + 1)" { [void](KillAt $f (Sign $step) 120 $late $holder) }
+    }
+    if ($reached[$step]) { Must "step-$step" $true } else { Unsure "step-$step" "it was never ended there in $n tries" }
+  }
+  Log "SEEN ended with ${v}: $(($steps + 'before', 'over' | ForEach-Object { "$_ $([int]$reached[$_])" }) -join ', ')"
+}
+
+# Two starts in a row that fail after the swap, by themselves and by being ended. The installed program puts the store from before back.
+function Case-twice($v) {
+  $f = Place "twice-$v" $v; Install $f; Put $f; $known = Undisturbed $f $v; if (-not $known) { return }
+  foreach ($how in 'fails', 'killed') {
+    Fill $f $v; Choose $f; Block $f
+    if ($how -eq 'killed') {
+      $one = KillAt $f (Sign 'swapped') 120; $s = State $f
+      $two = KillAt $f { (Peek $f.state) -match '(?m)^trial 2 ' -and (Inner $p.x) } 120
+      if (-not $one -or -not $two) { Unsure "$how-given-up" "it was not ended in both starts: $one $two $s $(Tale $f)" }
+    }
+    [void](UntilOver $f); $s = State $f
+    # Nothing has asked the old version for mail yet, so the bytes are those of the copy.
+    Must "$how-back-bytes" ((Hash $f.db) -eq $known.sum -and (Size "$($f.db)-wal") -le 0) (Tale $f)
+    Must "$how-given-up" ($s -match 'bad 0\.1\.5' -and (Version $f) -eq $f.old.n) $s
+    Must "$how-extra-copy" ([bool](@(Originals $f) | Where-Object { (Hash $_) -eq $known.sum })) (Files $f)
+    Has $f (Expected $v) "$how-names"; Keep $f "$how-back" $v
+    Unblock $f; Choose $f; [void](Say $f @('list') 300); Must 'forward' (IsNew $f) (Tale $f); Has $f (Expected $v) 'forward'; Keep $f "$how-forward" $v
+  }
+}
+
+# The machine is cut off by the host as soon as it is told that a step is reached. What is left is looked at in the next start.
+function Case-cut($number, $v) {
+  $signs = 'changed', 'named', 'noted', 'swapped'; $step = $signs[([int]$number - 1) % $signs.Count]
+  $f = Place "cut-$number" $v; $mark = J $w "cut-$number"
+  if (-not (Test-Path $mark)) {
+    Install $f; Put $f
+    for ($n = 1; $n -le 6; $n++) {
+      Fill $f $v; Choose $f; foreach ($x in Get-ChildItem $f.dir -Recurse -File -Force) { Firm $x.FullName }
+      # Windows writes the names of files a few seconds later. What is lost of the time before the update says nothing about the program.
+      Mark $mark $step; Start-Sleep (Cap 6)
+      $holder = if ($n -ge 2) { Holder $f $step } else { $null }
+      [void](KillAt $f (Sign $step) 120 0 $holder { Tell "$(Get-Date -Format HH:mm:ss) CUT $script:case $step"; Start-Sleep (Cap 30) })
+      # Only a machine that was not cut off comes here.
+      Log "   not cut off at $step, try ${n}: $(Tale $f)"
+    }
+    Remove-Item $mark; Unsure 'landed' "the step $step was not seen, or the host did not cut the machine off"; return
+  }
+  Log "SEEN after the cut at ${step}: it is at $(Step $f), $(Tale $f)"
+  Must 'store-there' (There $f.db) (Tale $f); $all = Expected $v; $known = @(Originals $f)
+  if (There $f.db) { Keep $f 'found' $v 'look' }
+  $r = Say $f @('list') 300; $is = Names $f
+  if ($is -cne $all) {
+    # After a power cut the second copy may have to be put back by hand. See docs/adr/0011-updates.md. The mail has to be whole then.
+    Log "SEEN the second copy is needed after the cut at ${step}. It has: $is. $($r.said)"; EndAll; $away = J $f.dir 'away'; [void](New-Item -ItemType Directory $away)
+    foreach ($e in '', '-wal', '-shm') { if (There "$($f.db)$e") { Move-Item "$($f.db)$e" $away } }
+    if ($known.Count -gt 0) { [IO.File]::Copy($known[0], $f.db); if (Test-Path $f.state) { Remove-Item $f.state }; $is = Names $f }
+  }
+  Must 'mail-whole' ($is -ceq $all) "after the cut at $step it has: $is, and not: $all. $(Tale $f)"; Keep $f 'after' $v
+}

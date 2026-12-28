@@ -13,11 +13,11 @@ if ($Wait) {
     if ((Test-Path $mark) -and (Get-Item $mark).LastWriteTimeUtc -gt $since) { exit 0 }
     Start-Sleep 2
   }
-  [IO.File]::AppendAllText("$here\result-disks.txt", "$(Get-Date -Format HH:mm:ss) RESULT UNDECIDED the disks: nothing was said about them in 5 minutes, so nothing was tried in this start`r`n")
+  [IO.File]::AppendAllText("$here\disks-late.txt", "$(Get-Date -Format HH:mm:ss) nothing was said about the disks in 5 minutes, so nothing was tried in this start`r`n")
   exit 1
 }
 
-$known = 'SMALL', 'BIG', 'SLOW'
+$known = 'OUT', 'SMALL', 'EXFAT', 'BIG', 'SLOW'
 # Windows can need a moment to find them. Its own disk and the stick are not counted.
 $end = (Get-Date).AddSeconds(90)
 do {
@@ -41,6 +41,8 @@ foreach ($label in $known) {
   }
   if ("$($v.DriveLetter)" -notmatch '^[A-Z]$') { $out += "$label has no letter"; continue }
   $root = "$($v.DriveLetter):\"
+  # Everybody can write on a disk that knows no rights.
+  if ("$($v.FileSystem)" -ne 'NTFS') { $out += "$label is $root $($v.FileSystem) $($v.Size)"; continue }
   $acl = Get-Acl $root
   $right = $acl.AreAccessRulesProtected -and @($acl.Access | Where-Object { "$($_.IdentityReference)" -like '*\test' -and "$($_.FileSystemRights)" -eq 'FullControl' }).Count -gt 0
   if (-not $right) { $out += & icacls $root /inheritance:r /grant "test:(OI)(CI)F" /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>&1 | Out-String }

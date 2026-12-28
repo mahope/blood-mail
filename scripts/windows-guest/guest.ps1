@@ -1,0 +1,61 @@
+# Runs ONLY inside the disposable machine (computer name DISPOSABLE), as the ordinary user, with invented mail and no network. Or in the
+# rehearsal on Linux, with programs that only look like ours. See run.sh and rehearse.sh.
+# Goes through the cases of cases.txt for this machine. Each runs in a process of its own with a time of its own, and what is reached is on
+# the disk before it begins. So a machine that stood still can be started again, and goes on. The same case is then tried once more, and never again.
+param([string]$Case = '')
+$ErrorActionPreference = 'Continue'
+if ($env:COMPUTERNAME -ne 'DISPOSABLE' -and -not ($env:OS -ne 'Windows_NT' -and $env:GUEST_REHEARSAL -eq 'yes')) { Write-Host 'Wrong machine, stopping.'; exit 1 }
+$src = Split-Path -Parent $MyInvocation.MyCommand.Path
+$w = if ($env:OS -eq 'Windows_NT') { "$env:USERPROFILE\bm15" } else { $env:GUEST_HOME }
+if (-not (Test-Path $w)) { [void](New-Item -ItemType Directory $w) }
+$script:case = $Case
+foreach ($x in 'common', 'update', 'kill', 'odd', 'large') { . ([IO.Path]::Combine($src, "$x.ps1")) }
+
+# The old programs need the runtime of Visual C++, which this Windows does not have. It is found by the path, so no folder of a program gets
+# a file more. The case `runtime` is without it.
+$script:plain = $env:PATH; if ($win) { $env:PATH = "$src\vc;$env:PATH" }
+
+if ($Case) {
+  $part = $Case -split '-'; $name = $part[0]; $rest = @($part | Select-Object -Skip 1)
+  try { & "Case-$name" @rest; Points; EndAll; Log "ENDED $Case" }
+  catch { Points; EndAll; Log "BROKEN $Case $(Short $_ 600) $(Short $_.ScriptStackTrace 300)" }
+  exit
+}
+
+# Another PowerShell with a script of this folder.
+function Script($file, $list) {
+  $i = New-Object Diagnostics.ProcessStartInfo $(if ($win) { "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" } else { (Get-Process -Id $PID).Path })
+  $i.Arguments = "-NoProfile $(if ($win) { '-ExecutionPolicy Bypass ' })-File `"$(J $src $file)`" $list"; $i.UseShellExecute = $false; $i.CreateNoWindow = $true
+  return [Diagnostics.Process]::Start($i)
+}
+[void](Script 'beat.ps1' $PID)
+$machine = (Text (J $src 'what.txt')).Trim()
+$all = @((Text (J $src 'cases.txt')) -split "`r?`n" | Where-Object { $_ -match '^[ABC]\s' } | ForEach-Object { $p = $_.Trim() -split '\s+'; @{ machine = $p[0]; name = $p[1]; minutes = [int]$p[2]; flags = $p[3] -split ',' } } | Where-Object { $_.machine -eq $machine })
+try {
+  if ($win) {
+    $net = @(Get-NetAdapter -ErrorAction SilentlyContinue).Count; Log "SEEN machine $machine, network adapters: $net, $((Get-CimInstance Win32_OperatingSystem).Caption), $env:PROCESSOR_ARCHITECTURE, started $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('HH:mm:ss'))"
+    if ($net -ne 0) { throw 'there is a network in this machine, so nothing is tried' }
+  }
+  if ($all.Count -eq 0) { throw "there are no cases for machine $machine" }
+  for ($i = 0; $i -lt $all.Count; $i++) {
+    $c = $all[$i]; $name = $c.name; $mark = J $w "turn-$name"; $cut = $c.flags -contains 'cut'
+    # How often it was begun. 9 is for one that is over.
+    $t = 0; if (Test-Path $mark) { [void][int]::TryParse((Peek $mark), [ref]$t) }
+    if ($t -eq 9) { continue }
+    # One that is cut off on purpose begins two times, and once more when the machine stood still besides.
+    if ($t -ge $(if ($cut) { 3 } else { 2 })) { Log "LATE $name the machine stood still or was cut off in it $t times, so it is not tried again" }
+    else {
+      if ($t -gt 0 -and -not $cut) { Log "SEEN the machine was cut off in $name. It is tried once more" }
+      Mark $mark ($t + 1); Log "BEGINS $name turn $($t + 1)"
+      $x = Script 'guest.ps1' "-Case $name"; [void]$x.Handle
+      $most = $c.minutes * 60; if ($env:GUEST_CASE) { $most = [int]$env:GUEST_CASE }
+      if (-not $x.WaitForExit($most * 1000)) { EndAll $x; Log "LATE $name it was not done after $most s, and was ended" }
+      elseif ((Peek $log) -notmatch "(?m)^[\d:]+ (ENDED|BROKEN) $name\b") { EndAll; Log "BROKEN $name its process ended with $($x.ExitCode), and did not say how it went" }
+    }
+    # The host reads which one is next, because that can need another speed of the disk.
+    Mark $mark 9; $next = if ($i + 1 -lt $all.Count) { $all[$i + 1].name } else { 'nothing' }
+    if ($c.flags -contains 'off' -and $next -ne 'nothing') { Log "NEXT $next"; Off }
+  }
+  Log 'ALL CASES DONE'
+} catch { Log "BROKEN everything $(Short $_ 600) $(Short $_.ScriptStackTrace 300)" }
+Off
