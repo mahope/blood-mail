@@ -1,95 +1,337 @@
-# What the scripts for the parts share. Each of them reads it with a dot after it has made $src, $w, $log, Log and Check.
+# What the cases share. guest.ps1 reads it with a dot, and has made $src (the stick), $w (a folder of the user) and $script:case before that.
+# It runs in the PowerShell 5.1 of Windows, and in PowerShell 7 on Linux for the rehearsal. What differs is in the first part.
+#
+# What is said, one line for each thing, and what it means. verdict.py reads it.
+#   PASS CASE POINT      it held each time that it was looked at
+#   FAIL CASE POINT      the program did something wrong
+#   UNSURE CASE POINT    it could not be decided here. That is no pass
+#   BROKEN CASE          this trial went wrong itself, and says nothing about the program
+#   LATE CASE            it was not done in its time, and was ended
+#   NOT COVERED CASE POINT, SEEN, and lines that begin with three spaces are for whoever reads it
 
-# All of a file that a program can replace at the same time, with as little as possible in its way: whoever asks again and again rests in between. Text fails when it cannot be read, and Peek says nothing then.
-function Text($f) { $s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite, Delete'); try { (New-Object IO.StreamReader $s).ReadToEnd() } finally { $s.Close() } }
-function Peek($f) { try { Text $f } catch { '' } }
-function State($dir) {
-  for ($i = 0; $i -lt 20; $i++) {
-    if (-not (Test-Path "$dir\versions\state")) { return 'no state' }
-    $t = Peek "$dir\versions\state"; if ($t) { return ($t -replace "`n", ' / ') }
-    Start-Sleep -Milliseconds 50
-  }
-  return 'the state cannot be read'
+$ErrorActionPreference = 'Continue'
+$win = $env:OS -eq 'Windows_NT'
+$utf = New-Object Text.UTF8Encoding $false
+$NEW = '0.1.5'; $FORMAT = 18; $SPARE = 67108864
+$old = @{ v010 = @{ v = 'v010'; n = '0.1.0'; f = 14 }; v011 = @{ v = 'v011'; n = '0.1.1'; f = 15 }; v012 = @{ v = 'v012'; n = '0.1.2'; f = 15 }; v013 = @{ v = 'v013'; n = '0.1.3'; f = 17 } }
+$tally = @{}; $wrong = @{}
+
+# ---- what is another thing in the rehearsal
+
+function J { [IO.Path]::Combine([string[]]$args) }
+# How long something may take. The rehearsal does not wait as long for a program that hangs.
+function Cap($seconds) { if ($env:GUEST_MOST) { [Math]::Min([int]$env:GUEST_MOST, $seconds) } else { $seconds } }
+# Each line goes out of the machine at once, by the first serial port. What is on the disks can be gone when the machine is cut off.
+function Tell($t) {
+  if (-not $win) { [IO.File]::AppendAllText($env:GUEST_SERIAL, "$t`n", $utf); return }
+  $p = $null
+  try { $p = New-Object IO.Ports.SerialPort 'COM1', 115200; $p.WriteTimeout = 3000; $p.Encoding = $utf; $p.Open(); $p.Write("$t`n"); for ($i = 0; $i -lt 300 -and $p.BytesToWrite -gt 0; $i++) { Start-Sleep -Milliseconds 10 } } catch { } finally { if ($p) { $p.Dispose() } }
 }
-# The sum of a file, or 'none'. A virus scanner can hold it for a moment. A sum that is not known is never compared.
-function Hash($f) {
-  if (-not (Test-Path $f -PathType Leaf)) { return 'none' }
-  for ($i = 0; $i -lt 20; $i++) { $h = (Get-FileHash $f -ErrorAction SilentlyContinue).Hash; if ($h) { return $h }; Start-Sleep -Milliseconds 300 }
-  throw "$f cannot be read, so it cannot be compared"
-}
-# Makes a folder what another one is.
-function Again($from, $to) {
-  for ($i = 0; $i -lt 10; $i++) { try { if (Test-Path $to) { Remove-Item $to -Recurse -Force -ErrorAction Stop }; Copy-Item $from $to -Recurse -ErrorAction Stop; return } catch { Start-Sleep -Milliseconds 300 } }
-  throw "$to could not be put back as it was"
-}
+# All programs of ours that run now.
+function Ours { foreach ($n in $(if ($win) { 'mail', 'mail-app' } else { 'mail.exe', 'mail-app.exe' })) { [Diagnostics.Process]::GetProcessesByName($n) } }
+function PathOf($p) { try { if ($win) { $p.MainModule.FileName } else { [IO.File]::ReadAllText("/proc/$($p.Id)/cmdline").Replace([char]0, ' ') } } catch { '' } }
 # Closes a folder to others, as the program does with those that it makes. It uses no version from a folder that has its rights from the one above.
 function Shut($folder) {
-  [void](& icacls $folder /inheritance:r /grant:r "test:(OI)(CI)F" /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" 2>&1)
+  if (-not $win) { [void](& chmod 700 $folder); return }
+  [void](& icacls $folder /inheritance:r /grant:r 'test:(OI)(CI)F' /grant:r '*S-1-5-18:(OI)(CI)F' /grant:r '*S-1-5-32-544:(OI)(CI)F' 2>&1)
   if (-not (Get-Acl $folder).AreAccessRulesProtected) { throw "$folder could not be closed to others" }
 }
-# Ends the program that was started, and then the one that it started, so that the first does not see the other end and begin once more.
-function EndMail($x) {
+# The folder at the top of a disk with this name. disks.ps1 has given it a letter.
+function Drive($label) {
+  if (-not $win) { return (J $env:GUEST_DISKS $label) }
+  $found = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -eq $label })
+  if ($found.Count -ne 1) { throw "there are $($found.Count) disks with the name $label, and there has to be one. $((Peek "$env:ProgramData\guest\disks.txt") -replace '\s+', ' ')" }
+  return $found[0].Name
+}
+# How many bytes are free. In the rehearsal a file says it, or else it is a large number without what is in the folder.
+function Room($top) {
+  if ($win) { return (New-Object IO.DriveInfo $top).AvailableFreeSpace }
+  $f = J $top '.free'; if (Test-Path $f) { return [int64](Text $f) }
+  return 1000000000000 - [int64]((& du -sb $top) -split '\s')[0]
+}
+# Leaves this much room on a disk, with a file that takes the rest.
+function LeaveRoom($top, $bytes) {
+  if (-not $win) { [IO.File]::WriteAllText((J $top '.free'), "$bytes"); return }
+  FreeRoom $top; $fill = (Room $top) - $bytes; if ($fill -le 0) { throw "$top has only $(Room $top) bytes free, and $bytes are asked for" }
+  $s = [IO.File]::Create((J $top 'fill')); try { $s.SetLength($fill) } finally { $s.Close() }
+  $is = Room $top; if ([Math]::Abs($is - $bytes) -gt 4MB) { throw "$is bytes are free on $top, and not $bytes" }
+}
+function FreeRoom($top) { foreach ($n in 'fill', '.free') { $f = J $top $n; if (Test-Path $f) { Remove-Item $f -Force } } }
+# Has a file open as a virus scanner or a backup does that lets others read and write, and not remove or rename. There is no such thing on
+# Linux, so there a file beside it tells the program of the rehearsal.
+function Hold($file) {
+  $s = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
+  if (-not $win) { [IO.File]::WriteAllText("$file.held", '') }
+  return @{ s = $s; mark = "$file.held" }
+}
+function LetGo($h) { if ($h) { $h.s.Close(); if (-not $win -and (Test-Path $h.mark)) { Remove-Item $h.mark -Force } } }
+# Turns the machine off. In the rehearsal this script only ends.
+function Off { EndAll; Start-Sleep 3; if ($win) { Stop-Computer -Force; Start-Sleep 60 }; exit }
+
+# ---- what is said
+
+$log = J $w 'result.txt'
+function Log($t) { $l = "$(Get-Date -Format HH:mm:ss) $("$t" -replace '\s*[\r\n]+\s*', ' ')"; Write-Host $l; [IO.File]::AppendAllText($log, "$l`n", $utf); Tell $l }
+function Short($t, $most = 400) { $t = "$t" -replace '\s+', ' '; $t.Substring(0, [Math]::Min($most, $t.Length)) }
+# Looks at one point. It can be looked at many times, and `Points` says at the end that it held.
+function Must($point, $ok, $why = '') {
+  if ($null -eq $tally[$point]) { $tally[$point] = 0; $wrong[$point] = 0 }
+  $tally[$point]++
+  if (-not $ok) { $wrong[$point]++; Log "FAIL $script:case $point $(Short $why 900)" }
+}
+function Unsure($point, $why) { $wrong[$point] = 1; if ($null -eq $tally[$point]) { $tally[$point] = 0 }; Log "UNSURE $script:case $point $(Short $why 900)" }
+function NotCovered($point, $why) { Log "NOT COVERED $script:case $point $(Short $why)" }
+function Points { foreach ($p in ($tally.Keys | Sort-Object)) { if ($wrong[$p] -eq 0 -and $tally[$p] -gt 0) { Log "PASS $script:case $p, $($tally[$p]) times" } } }
+
+# ---- files
+
+# All of a file that a program can replace at the same time, with as little as possible in its way. Text fails when it cannot be read, and Peek says nothing then.
+function Text($f) { $s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite, Delete'); try { (New-Object IO.StreamReader $s).ReadToEnd() } finally { $s.Close() } }
+function Peek($f) { try { Text $f } catch { '' } }
+function Write-Text($f, $t) { [IO.File]::WriteAllText($f, $t, $utf) }
+function There($f) { [IO.File]::Exists($f) }
+# -1 for no file.
+function Size($f) { try { $i = New-Object IO.FileInfo $f; if ($i.Exists) { return $i.Length } } catch { }; return -1 }
+# The sum of a file, or 'none'. A virus scanner can hold it for a moment. A sum that is not known is never compared.
+function Hash($f) {
+  if (-not (There $f)) { return 'none' }
+  for ($i = 0; $i -lt 20; $i++) {
+    try {
+      $s = New-Object IO.FileStream $f, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]'ReadWrite, Delete'), 4194304
+      $a = [Security.Cryptography.SHA256]::Create()
+      try { return ([BitConverter]::ToString($a.ComputeHash($s)) -replace '-', '').ToLower() } finally { $s.Close(); $a.Dispose() }
+    } catch { Start-Sleep -Milliseconds 300 }
+  }
+  throw "$f cannot be read, so it cannot be compared"
+}
+# The number of the format in the first page of a store, read from the file itself. 0 when it is no store.
+function FormatOf($f) {
+  try {
+    $s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite, Delete')
+    try { $b = New-Object byte[] 64; if ($s.Read($b, 0, 64) -lt 64 -or [Text.Encoding]::ASCII.GetString($b, 0, 15) -ne 'SQLite format 3') { return 0 } } finally { $s.Close() }
+    return ([int]$b[60] -shl 24) + ([int]$b[61] -shl 16) + ([int]$b[62] -shl 8) + [int]$b[63]
+  } catch { return 0 }
+}
+# Copies a file, and has it on the disk itself when it comes back. A machine that is cut off loses what is only in the memory of Windows, and
+# that would look like a fault of the program.
+function CopyFirm($from, $to) { [IO.File]::Copy($from, $to, $true); Firm $to }
+function Firm($f) { $s = New-Object IO.FileStream $f, ([IO.FileMode]::Open), ([IO.FileAccess]::ReadWrite), ([IO.FileShare]::ReadWrite); try { $s.Flush($true) } finally { $s.Close() } }
+function Mark($f, $t) { Write-Text $f "$t"; Firm $f }
+
+# ---- the programs
+
+# Starts a program. What it says is read all the time, because one that nobody reads stands still.
+function Launch($exe, $list) {
+  $i = New-Object Diagnostics.ProcessStartInfo $exe
+  $i.Arguments = ($list | ForEach-Object { '"' + $_ + '"' }) -join ' '
+  $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true; $i.CreateNoWindow = $true
+  $i.StandardOutputEncoding = $utf; $i.StandardErrorEncoding = $utf
+  $x = [Diagnostics.Process]::Start($i)
+  return @{ x = $x; o = $x.StandardOutput.ReadToEndAsync(); e = $x.StandardError.ReadToEndAsync() }
+}
+# Waits for it. One that does not end is a fault of the program: the machine is alive, or this would not be said.
+function Finish($p, $seconds, $what) {
+  if (-not $p.x.WaitForExit((Cap $seconds) * 1000)) {
+    EndAll $p.x; Must 'answers' $false "$what did not end in $(Cap $seconds) s"; return @{ code = 'HUNG'; said = '' }
+  }
+  # A program that it started can still have the other end, and then there would be no end to this.
+  if (-not ($p.o.Wait(20000) -and $p.e.Wait(20000))) { return @{ code = 'HUNG'; said = '' } }
+  return @{ code = $p.x.ExitCode; said = ($p.o.Result + $p.e.Result).Trim(); out = $p.o.Result }
+}
+function Say($f, $list, $seconds = 120) {
+  $r = Finish (Launch $f.exe (@('--store', $f.db) + $list)) $seconds "mail $($list -join ' ')"
+  Log "   $($f.name): mail $($list -join ' ') -> $($r.code): $(Short $r.said 260)"; return $r
+}
+# Ends the program that was started, and then all others, so that the first does not see another end and begin once more.
+function EndAll($x) {
   if ($x) { try { $x.Kill(); [void]$x.WaitForExit(10000) } catch { } }
   # One that was just being started is not in the first list, so it looks until there are none two times.
   $none = 0
   for ($i = 0; $i -lt 50 -and $none -lt 2; $i++) {
-    $all = @(Get-Process mail, mail-app -ErrorAction SilentlyContinue)
-    foreach ($p in $all) { try { $p.Kill(); [void]$p.WaitForExit(10000) } catch { } }
+    $all = @(Ours); foreach ($p in $all) { try { $p.Kill(); [void]$p.WaitForExit(10000) } catch { } }
     if ($all.Count -eq 0) { $none++ } else { $none = 0 }
     Start-Sleep -Milliseconds 75
   }
 }
-# The version in versions\0.1.4 that the installed program $x has started, or nothing yet.
-function Inner($x) {
-  foreach ($c in [Diagnostics.Process]::GetProcessesByName('mail')) { try { if ($c.Id -ne $x.Id -and $c.MainModule.FileName -like '*\versions\0.1.4\*') { [void]$c.Handle; return $c } } catch { } }
+# The new version that the installed program $x has started, or nothing yet.
+function Inner($x) { foreach ($c in Ours) { if ($c.Id -ne $x.Id -and (PathOf $c) -match 'versions[\\/]0\.1\.5[\\/]') { [void]$c.Handle; return $c } } }
+# Ends the new version, and at once the installed one, before that can begin once more.
+function Strike($x, $inner) { if ($inner) { try { $inner.Kill() } catch { } }; try { $x.Kill() } catch { }; EndAll $x }
+
+# ---- a folder with an installed program, and its mail
+
+function Place($name, $v, $data = '') {
+  $dir = J $w $name; if (-not $data) { $data = J $dir 'data' }
+  return @{ name = $name; dir = $dir; data = $data; db = (J $data 'mail.db'); exe = (J $dir 'mail.exe'); versions = (J $dir 'versions'); state = (J $dir 'versions' 'state'); log = $false; old = $old[$v]; v = $v }
 }
-# Ends the version on trial, and at once the installed program, before it can begin once more. Waiting in between would give it time for that.
-function Strike($x, $inner) { if ($inner) { try { $inner.Kill() } catch { } }; try { $x.Kill() } catch { }; EndMail $x }
-# Waits until $sign says that the version on trial is at the right place, and ends it there after $late ms. Says whether the sign was seen.
-# It rests between two looks, so that it is not in the way of files that are given another name.
-function KillAt($x, $sign, $seconds, $late = 0) {
-  [void]$x.Handle; $inner = $null; $seen = $false; $limit = (Get-Date).AddSeconds($seconds)
-  while (-not $seen -and (Get-Date) -lt $limit -and -not $x.HasExited) {
-    if (-not $inner) { $inner = Inner $x }
-    $seen = [bool](& $sign); if (-not $seen) { Start-Sleep -Milliseconds 5 }
+function Install($f, $v = '') {
+  if (-not $v) { $v = $f.v }
+  if (Test-Path $f.dir) { Remove-Item $f.dir -Recurse -Force }
+  foreach ($d in $f.dir, $f.data) { [void](New-Item -ItemType Directory $d -Force) }
+  Copy-Item (J $src $v '*') $f.dir -Recurse
+}
+# The mail that a case begins with. The files are from stores.sh, and .wal is a log that is not in the store yet.
+function Fill($f, $store) {
+  $f.log = There (J $src "$store.wal"); $why = ''
+  for ($i = 0; $i -lt 10; $i++) {
+    try {
+      Get-ChildItem $f.data -Force | Remove-Item -Recurse -Force -ErrorAction Stop
+      CopyFirm (J $src "$store.db") $f.db; if (There (J $src "$store.wal")) { CopyFirm (J $src "$store.wal") "$($f.db)-wal" }
+      return
+    } catch { $why = $_; Start-Sleep -Milliseconds 300 }
   }
-  if ($seen -and -not $inner) { $inner = Inner $x }
-  if ($seen -and $late -gt 0) { Start-Sleep -Milliseconds $late }
-  Strike $x $inner
+  throw "$($f.data) could not be put back as it was: $why"
+}
+# The files of a version, where the program puts what it has fetched.
+function Put($f, $from = 'v015', $version = $NEW) {
+  if (-not (Test-Path $f.versions)) { [void](New-Item -ItemType Directory $f.versions); Shut $f.versions }
+  $to = J $f.versions $version; if (Test-Path $to) { Remove-Item $to -Recurse -Force }
+  Copy-Item (J $src $from) $to -Recurse; Shut $to
+}
+# What the version in use writes itself when it has fetched and approved another. There is no network here, so this script does it.
+function Choose($f, $now = $NEW, $format = 0, $before = '', $lead = 'mail') { if (-not $format) { $format = $f.old.f }; Write-Text $f.state "mail versions 1`nnow $now`nbefore $format $before`ntrial 0 $lead`nend`n" }
+function State($f) {
+  if (-not (Test-Path $f.state)) { return 'no state' }
+  for ($i = 0; $i -lt 20; $i++) { $t = Peek $f.state; if ($t) { return ($t.Trim() -replace "`n", ' / ') }; Start-Sleep -Milliseconds 50 }
+  return 'the state cannot be read'
+}
+function Files($f) { (Get-ChildItem $f.data -Force -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "$($_.Name)=$(if ($_.PSIsContainer) { 'folder' } else { $_.Length })" }) -join ' ' }
+function Tale($f) { "$(State $f) | $(Files $f)" }
+function IsNew($f) { $s = State $f; $s -match "now 0\.1\.5 " -and $s -notmatch 'trial' }
+# While there is a folder with this name, the new version can change the store and cannot end its trial. So both of its starts fail then.
+function Block($f) { $b = "$($f.db).kept.from"; if (-not (Test-Path $b)) { [void](New-Item -ItemType Directory $b); Write-Text (J $b 'x') 'x' } }
+function Unblock($f) { $b = "$($f.db).kept.from"; if (Test-Path $b -PathType Container) { Remove-Item $b -Recurse -Force } }
+# The second copies, which nothing puts back.
+function Originals($f) { @(Get-ChildItem $f.data -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^mail\.db\.original-[0-9a-f]{16}$' } | ForEach-Object { $_.FullName }) }
+# A copy of the store from before, whole and byte for byte, or nothing.
+function WholeCopy($f, $sum) { foreach ($c in @(Originals $f) + @("$($f.db).before", "$($f.db).kept")) { if ((Hash $c) -eq $sum) { return $c } } }
+
+# ---- which mail there is, as a program says it. count.py counts it too, without a program.
+
+function Letter($name) {
+  $f = J $w "$name.eml"
+  Write-Text $f "From: Bo <bo@example.test>`r`nTo: me@example.test`r`nSubject: $name`r`nDate: Tue, 1 Dec 2026 10:00:00 +0100`r`nMessage-ID: <$name@example.test>`r`n`r`nHello from $name.`r`n"; return $f
+}
+function Sorted($list) { $a = [string[]]@($list | Where-Object { $_ }); [Array]::Sort($a, [StringComparer]::Ordinal); return $a -join ',' }
+# Subjects, for a draft also its text, and for a message that waits when it leaves. One that is there twice is said twice, a thread of more
+# than one message says how many, and another receiver than the right one is said.
+function Subjects($f, $command, $field) {
+  $r = Say $f @($command, '--json'); $line = @($r.said -split "`r?`n" | Where-Object { $_.StartsWith('{') })
+  if ($r.code -ne 0 -or $line.Count -ne 1) { return "$command did not answer: $($r.code) $($r.said)" }
+  $names = foreach ($row in @(($line[0] | ConvertFrom-Json).$field | Where-Object { $_ })) {
+    if ($field -eq 'threads') { $n = $row.from_message.subject; if ($row.count -ne 1) { $n += "*$($row.count)" }; $n; continue }
+    if ($field -eq 'drafts') { $n = "$($row.from_message.subject)=$($row.from_message.body.Trim())"; $to = $row.from_message.to } else { $n = "$($row.subject)=$($row.leaves)"; $to = $row.to }
+    if ($to -cne 'bo@example.test') { $n += " to $to" }; $n
+  }
+  return Sorted $names
+}
+# What each store of stores.sh has: messages, drafts and what waits to be sent, as `Names` says them. Before 0.1.3 no program lists what waits.
+function Expected($store, $more = @(), $drafts = @(), $back = $false) {
+  $v = $store.Substring(0, 4); $m = @('first', 'second'); if ($store -match '-kill') { $m += 'killed1', 'killed2', 'killed3', 'killed4' }
+  $d = @($(if ($store -match '-log') { 'olddraft=In the log' } else { 'olddraft=Before' })); $s = @()
+  if ($back) { $d += 'queued=Waits' } elseif ($v -eq 'v013') { $s = @("queued=$((Text (J $src 'leaves.txt')).Trim())") }
+  return "$(Sorted ($m + $more)) | $(Sorted ($d + $drafts)) | $(Sorted $s)"
+}
+function Names($f) {
+  $t = Subjects $f 'list' 'threads'; $d = Subjects $f 'drafts' 'drafts'; $s = ''
+  if ($f.old.f -ge 17 -or (Version $f) -eq $NEW) { $s = Subjects $f 'scheduled' 'scheduled' }
+  return "$t | $d | $s"
+}
+function Version($f) { $r = Say $f @('version'); if ($r.said -match '\b(\d+\.\d+\.\d+)\b') { $Matches[1] } else { "nothing: $($r.said)" } }
+# The names in a copy, opened with the program that was installed, in a folder of its own. The same bytes are asked about once.
+$asked = @{}
+function OldNames($f, $db) {
+  $wal = "$db-wal"; $key = "$(Hash $db) $(if ((Size $wal) -gt 0) { Hash $wal })"
+  if (-not $asked[$key]) {
+    $g = Place 'look' $f.v; Install $g; [IO.File]::Copy($db, $g.db); if ((Size $wal) -gt 0) { [IO.File]::Copy($wal, "$($g.db)-wal") }
+    $asked[$key] = Names $g
+  }
+  return $asked[$key]
+}
+
+# ---- what the host is to count
+
+# Gives the host a store to look at after the machine is off. $base is the one of stores.sh that it came from. $rule is `same`, or `back` when
+# what waited is to be drafts, and then what is to be there besides: +message:SUBJECT and +draft:SUBJECT=TEXT.
+function Keep($f, $label, $base, $rule = 'same', $db = '') {
+  if (-not $db) { $db = $f.db }; $out = Drive 'OUT'; $sums = @()
+  foreach ($file in $db, "$db-wal") {
+    if ((Size $file) -le 0) { $sums += '-'; continue }
+    $sum = Hash $file; $to = J $out $sum; if ((Size $to) -ne (Size $file)) { CopyFirm $file $to }; $sums += $sum
+  }
+  $line = "$script:case`t$label`t$($sums -join "`t")`t$base`t$rule`n"
+  $s = New-Object IO.FileStream (J $out 'list.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes($line); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
+}
+
+# ---- where the new version is in its work, seen from the files
+
+# In this order: the log is emptied, the second copy is made, .next is copied, changed, and done, the store gets the name .before too, that is
+# noted, and .next takes the name of the store. See docs/adr/0011-updates.md.
+$steps = 'emptied', 'second', 'copying', 'changing', 'changed', 'named', 'noted', 'swapped'
+function Step($f) {
+  $db = $f.db; $s = State $f; $before = There "$db.before"; $next = Size "$db.next"
+  if ($s -notmatch ' trial ') { return 'over' }
+  if ($before) { if ((FormatOf $db) -eq $FORMAT) { return 'swapped' }; if ($s -match ' copy ') { return 'noted' }; return 'named' }
+  if ($next -ge 0) { if ((Size "$db.next-wal") -gt 0) { return 'changing' }; if ((FormatOf "$db.next") -eq $FORMAT) { return 'changed' }; return 'copying' }
+  if ((There "$db.original.new") -or @(Originals $f).Count -gt 0) { return 'second' }
+  # A store that had no log from the start says nothing about this step.
+  if ($f.log -and (Size "$db-wal") -le 0) { return 'emptied' }
+  return 'before'
+}
+# The same for whoever waits for one of them: as little work as possible, because some are over in a few milliseconds.
+# KillAt runs these, and $f is the one that it has.
+function Sign($step) {
+  switch ($step) {
+    'emptied' { return { (Size "$($f.db)-wal") -le 0 -and -not (There "$($f.db).original.new") } }
+    'second' { return { (Size "$($f.db).original.new") -gt 0 } }
+    'copying' { return { (Size "$($f.db).next") -gt 0 } }
+    'changing' { return { (Size "$($f.db).next-wal") -ge 0 } }
+    'changed' { return { (FormatOf "$($f.db).next") -eq $FORMAT } }
+    'named' { return { There "$($f.db).before" } }
+    'noted' { return { (There "$($f.db).before") -and (Peek $f.state) -match '(?m)^copy ' } }
+    'swapped' { return { (There "$($f.db).before") -and -not (There "$($f.db).next") } }
+  }
+  throw "no such step: $step"
+}
+# What another program can hold to make the new version wait for a second at this step, and when it has to begin. It tries again five times then.
+function Holder($f, $step) {
+  switch ($step) {
+    'changed' { return @{ when = (Sign 'copying'); file = $f.db } }
+    'named' { return @{ when = (Sign 'changed'); file = $f.state } }
+    'noted' { return @{ when = (Sign 'named'); file = $f.db } }
+  }
+}
+# Starts the installed program, waits until $sign says that the new version is at the right place, and ends both there after $late ms, or does
+# $then instead. With $holder another program holds a file meanwhile. Says whether the sign was seen.
+function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null) {
+  $p = Launch $f.exe @('--store', $f.db, 'update', 'try'); [void]$p.x.Handle; $inner = $null; $seen = $false; $held = $null
+  $clock = [Diagnostics.Stopwatch]::StartNew(); $most = (Cap $seconds) * 1000
+  try {
+    while (-not $seen -and $clock.ElapsedMilliseconds -lt $most -and -not $p.x.HasExited) {
+      if (-not $inner) { $inner = Inner $p.x }
+      if ($holder -and -not $held -and (& $holder.when)) { try { $held = Hold $holder.file } catch { } }
+      $seen = [bool](& $sign); if (-not $seen) { [Threading.Thread]::SpinWait(5000) }
+    }
+    if ($seen -and -not $inner) { $inner = Inner $p.x }
+    if ($seen -and $late -gt 0) { [Threading.Thread]::Sleep($late) }
+    if ($seen -and $then) { & $then }
+    $ended = $p.x.HasExited; Strike $p.x $inner
+    if (-not $seen -and -not $ended) { Must 'answers' $false "the update did not end or get to the step in $($most / 1000) s: $(Tale $f)" }
+  } finally { LetGo $held }
   return $seen
 }
-# Something that could not be decided here. It is not a fault in the program, and not a pass.
-function Unsure($what, $why) { Log "RESULT UNDECIDED ${what}: $why" }
-# Every way out of a script goes through this.
-function Off { EndMail $null; Start-Sleep 3; Stop-Computer -Force; exit }
-# The letter of a disk with this name, as in 'E:'. disks.ps1 has given it one. Without a letter there is nothing to try.
-function Drive($label) {
-  $found = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -eq $label })
-  if ($found.Count -eq 1 -and $found[0].Name -match '^[A-Z]:\\$') { return $found[0].Name.Substring(0, 2) }
-  Unsure "the disk $label" "there are $($found.Count) with a letter, and there has to be one. $((Peek "$env:ProgramData\guest\disks.txt") -replace '\s+', ' ')"
-  Off
+# Starts the installed program and ends both after so many ms.
+function KillAfter($f, $ms) {
+  $p = Launch $f.exe @('--store', $f.db, 'update', 'try'); [void]$p.x.Handle; $inner = $null; $clock = [Diagnostics.Stopwatch]::StartNew()
+  while ($clock.ElapsedMilliseconds -lt $ms -and -not $p.x.HasExited) { if (-not $inner) { $inner = Inner $p.x }; [Threading.Thread]::Sleep(1) }
+  Strike $p.x $inner
 }
-# Another process ends this one when its time is over, says so in the log, and turns the machine off. It does that also when this one waits.
-function Watch($minutes) {
-  $list = '-NoProfile -ExecutionPolicy Bypass -File "{0}\watch.ps1" {1} {2} "{3}" "{0}\{4}"' -f $src.TrimEnd('\'), $PID, $minutes, $log, (Split-Path -Leaf $log)
-  Start-Process powershell.exe -ArgumentList $list -WindowStyle Hidden
-}
-# What a command lists, sorted: subjects, for a draft also its text, and for a message that waits also when it leaves. One that is there twice
-# is said twice, a thread of more than one message says how many, and another receiver than the right one is said.
-function Subjects($dir, $command, $field) {
-  $r = Mail $dir @($command, '--json')
-  $line = @($r.said -split "`r?`n" | Where-Object { $_.StartsWith('{') })
-  if ($r.code -ne 0 -or $line.Count -ne 1) { return "$command did not answer: $($r.code) $($r.said)" }
-  $rows = @(($line[0] | ConvertFrom-Json).$field | Where-Object { $_ })
-  $names = foreach ($row in $rows) {
-    if ($field -eq 'threads') { $name = $row.from_message.subject; if ($row.count -ne 1) { $name += "*$($row.count)" }; $name; continue }
-    if ($field -eq 'drafts') { $name = "$($row.from_message.subject)=$($row.from_message.body.Trim())"; $to = $row.from_message.to } else { $name = "$($row.subject)=$($row.leaves)"; $to = $row.to }
-    if ($to -cne 'bo@example.test') { $name += " to $to" }; $name
-  }
-  return (@($names) | Sort-Object) -join ','
-}
-# Exactly these messages, drafts and messages that wait to be sent: nothing is gone, and nothing is there twice.
-function Exact($when, $dir, $threads, $drafts, $waits) {
-  $t = Subjects $dir 'list' 'threads'; $d = Subjects $dir 'drafts' 'drafts'; $s = Subjects $dir 'scheduled' 'scheduled'
-  Check "EXACT ${when}: each message, draft and waiting message once, and no other" ($t -ceq $threads -and $d -ceq $drafts -and $s -ceq $waits) "messages: $t (not $threads), drafts: $d (not $drafts), waiting: $s (not $waits)"
+# An update that nothing disturbs, to learn how long it takes and what the store is when its log has been emptied.
+function Undisturbed($f, $store) {
+  Fill $f $store; Choose $f; $clock = [Diagnostics.Stopwatch]::StartNew(); $r = Say $f @('update', 'try') 300; $ms = $clock.ElapsedMilliseconds
+  $o = @(Originals $f); $good = (IsNew $f) -and $o.Count -eq 1 -and (FormatOf $f.db) -eq $FORMAT
+  Must 'undisturbed' $good "$($r.said) $(Tale $f)"; if (-not $good) { return $null }
+  $sum = Hash $o[0]; Must 'undisturbed' ($sum -eq (Hash "$($f.db).kept") -and $o[0].EndsWith($sum.Substring(0, 16))) "the two copies are not the same: $(Tale $f)"
+  Must 'undisturbed' ((OldNames $f $o[0]) -ceq (Expected $store)) "the copy has other mail than the store had: $(OldNames $f $o[0])"
+  return @{ sum = $sum; ms = $ms }
 }
