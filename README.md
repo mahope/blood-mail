@@ -202,6 +202,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Q` | Show or hide the quoted text at the end |
 | `G` | All inboxes |
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
+| `Ctrl+Shift+Y` | Send once more what can have arrived already, after the window has said so. Also while you write |
 | `B` | Take back what an agent is sending |
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
@@ -290,6 +291,11 @@ When you send something that looks like a mistake, it stays, and a line for each
 Danish), there is no subject or text, an address is nearly one that you often write to, or an answer goes from another account than the one it
 came to. `Ctrl+Enter` again sends it, and the same is not said twice about a draft. `mail draft` and `mail send` say the same, and `mail send` sends it
 all the same ([ADR 16](docs/adr/0016-check-before-sending.md)).
+
+When the connection is lost while a message is sent, and nobody can find out whether it was, the draft comes back and says so, in the list and where it
+is open. Such a draft is not sent again by itself, and by nobody who has not chosen it: "Send again" or `Ctrl+Shift+Y` in the window, `mail send 1 --again`, or
+`again` in the call of an agent that may send ([ADR 5](docs/adr/0005-sending.md)). In the window that is there when you have pressed "Send" and read why nothing
+was sent. To press "Send" or `Ctrl+Enter` once more is never that choice.
 
 When a message went to others too, "Reply to all" is there and stands first. If you answer only the one who wrote, a line says who is
 left out, and a click takes them in. A draft that an agent wrote or changed last says so, in the list and over the text, and so does one that waits for

@@ -21,8 +21,8 @@ server.
 | What became of a lost answer is found out | nearly always | only if the server puts a copy in sent mail itself |
 
 So with SMTP there is a moment where a lost connection, or a program that is killed, leaves a message that **may have been
-sent**. The program does not guess, and does not send it again. The draft comes back, and the owner is told to look in sent
-mail first, in the same words as for JMAP. Sending twice is worse than asking, and losing one without a word is worse still.
+sent**. The program does not guess, and does not send it again. The draft comes back, and the owner is told what was
+done to find out, and to ask somebody it is for before it is sent again. Sending twice is worse than asking, and losing one without a word is worse still.
 
 What can be done is to make that moment short.
 
@@ -50,7 +50,15 @@ makes the uncertain moment itself. The account does nothing else meanwhile.
 
 First sent mail is looked through for the `Message-ID`, because some servers put a copy there themselves. That is done four
 times over 15 seconds, because such a copy can come a little later. If it is there, the message was sent. If it is not, the
-draft comes back with the notice `sent-unknown`. That there is no copy proves nothing, so nobody is told that it was not sent.
+draft comes back with the notice `sent-unknown`. That there is no copy proves nothing: many servers
+never make one, and we only do after a yes. So nobody is told that it was not sent, and the owner hears what was really done:
+
+- It was looked for and is not there: it can have arrived all the same, and the safest is to ask somebody it is for.
+- Sent mail could not be looked through, nine times in a row, or the server did not search when it was asked to: the same, and the owner is asked to look there.
+  Nothing is said about what we have seen.
+- The account has no folder for sent mail, or the server says that it is gone: it could not be looked for anywhere, and it can have arrived.
+
+The draft says it too, and is sent again only by somebody who chooses to ([ADR 5](0005-sending.md)).
 
 Those who were refused before the dot are written down together with `placed`, so the owner hears about them also when the
 answer was lost and the copy was found.
