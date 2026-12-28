@@ -1,6 +1,6 @@
 """Lets count.py count real stores before and after a real update on Linux, for rehearse-real.sh: real.py WORK COUNT LARGE
 
-WORK has what stores.sh made, and the programs in run/v010 to v015. COUNT is count.py. LARGE is how many messages the large store has to have.
+WORK has what stores.sh made, and the programs in run/v010 to v016. COUNT is count.py. LARGE is how many messages the large store has to have.
 What is right is known in two ways that do not depend on each other: the numbers that are written here, and what the programs say.
 At the end stores are spoiled on purpose, because a count that finds nothing wrong in those is worth nothing.
 Each part is tried also when one before it went wrong.
@@ -21,9 +21,9 @@ import traceback
 work, counter, large = os.path.abspath(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 files, known = os.path.join(work, "files"), os.path.join(work, "known")
 OLD = {"v010": ("0.1.0", 14), "v011": ("0.1.1", 15), "v012": ("0.1.2", 15), "v013": ("0.1.3", 17)}
-NEW, FORMAT = "0.1.5", 18
+NEW, FORMAT = "0.1.6", 18
 KILLED = ["killed1", "killed2", "killed3", "killed4"]
-signed = os.path.exists(os.path.join(work, "run", "v015", "update.txt"))
+signed = os.path.exists(os.path.join(work, "run", "v016", "update.txt"))
 at = os.path.join(files, "leaves.txt")
 leaves = open(at).read().strip() if os.path.exists(at) else "nothing"
 wrong = 0
@@ -84,7 +84,7 @@ class Place:
         """The new version is there, and is tried at the next start. The one in use writes this when it has fetched another."""
         to = os.path.join(self.root, "versions", NEW)
         os.makedirs(os.path.dirname(to), 0o700, exist_ok=True)
-        shutil.copytree(os.path.join(work, "run", "v015"), to)
+        shutil.copytree(os.path.join(work, "run", "v016"), to)
         for folder in os.path.dirname(to), to:
             os.chmod(folder, 0o700)
         with open(self.state, "w") as f:
@@ -211,7 +211,7 @@ def one(v, number, form, store):
     count.give(f"{store}-asked", p.db, store)
 
     # Installed by hand: the new program itself, over the mail of the old one.
-    p = Place("hand", "v015")
+    p = Place("hand", "v016")
     p.fill(store)
     said = p.names(True)
     check(said == expected(store) and format_of(p.db) == FORMAT, f"{NEW} by hand has the same in {store}", f"{said} {p.tale()}")
@@ -288,12 +288,12 @@ def again():
         if "\ntrial 1 mail\n" in open(p.state).read() and format_of(p.db) == 17 and len(first) == 1 and size(p.db + ".next") and not os.path.exists(p.db + ".before"):
             break
     else:
-        check(False, "0.1.5 is ended after its second copy was made", "it was never ended there in 40 tries")
+        check(False, "0.1.6 is ended after its second copy was made", "it was never ended there in 40 tries")
         return
     # Not the installed one, because that would go on with the update before it writes.
     r = subprocess.run([os.path.join(work, "run", "v013", "mail"), "--store", p.db, "write", "--account", "1", "--to", "bo@example.test", "--subject", "between", "--body", "Text"], capture_output=True, text=True, timeout=600)
     was = sum_of(first[0])
-    check(r.returncode == 0, "0.1.3 writes a draft after 0.1.5 was ended in the middle", r.stderr)
+    check(r.returncode == 0, "0.1.3 writes a draft after 0.1.6 was ended in the middle", r.stderr)
     # Machine B needs this: only then is room asked for again after .next was made.
     check(size(p.db) == size(first[0]) and size(p.db + "-wal") == 0, "and that does not make the store longer", p.tale() + f" {size(p.db)} {size(first[0])} {size(p.db + '-wal')}")
     said = p.run("update", "try")
@@ -319,7 +319,7 @@ slow = os.path.join(work, "slow")
 
 
 def large_store():
-    p = Place("large", "v013" if signed else "v015")
+    p = Place("large", "v013" if signed else "v016")
     os.mkdir(slow)
     shutil.move(p.data, os.path.join(slow, "data"))
     p.data, p.db = os.path.join(slow, "data"), os.path.join(slow, "data", "mail.db")

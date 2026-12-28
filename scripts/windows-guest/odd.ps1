@@ -94,7 +94,7 @@ function Case-room($v) {
     $r = Say $f @('list'); Must 'not-tried-again' ((State $f) -match 'bad 0\.1\.5' -and $r.said -notmatch $asks -and -not (There "$($f.db).next")) "$($r.said) $(Tale $f)"
     # The new version from a folder of its own, as somebody has unpacked it.
     $g = @{ name = 'by hand'; exe = (J $w "hand-$v" 'mail.exe'); db = $f.db; data = $f.data; state = $f.state; old = $f.old; v = $f.v }
-    if (-not (Test-Path (J $w "hand-$v"))) { Copy-Item (J $src 'v015') (J $w "hand-$v") -Recurse }
+    if (-not (Test-Path (J $w "hand-$v"))) { Copy-Item (J $src 'v016') (J $w "hand-$v") -Recurse }
     $r = Say $g @('list'); Must 'hand-refused' ($r.code -ne 0 -and (FormatOf $f.db) -eq $f.old.f) "$($r.code) $(Tale $f)"; Has $f $all 'hand-refused'
     Must 'hand-says' ($r.said -match 'It needs \d+ MB\. Nothing was changed') $r.said
     FreeRoom $top; LeaveRoom $top ($needs + 24MB)
@@ -142,7 +142,7 @@ function Case-again {
 # makes no store of a file that is not of the user. Nothing that is said here counts. See cases.txt.
 function Case-owners {
   $top = Drive 'EXFAT'; if ($win) { Log "the disk is $((New-Object IO.DriveInfo $top).DriveFormat)" }
-  foreach ($v in 'v013', 'v015') {
+  foreach ($v in 'v013', 'v016') {
     $f = Place "owners-$v" $v (J $top "owners-$v"); Install $f; CopyFirm (J $src 'v013.db') $f.db; if ($win) { Log "the owner of the store is $((Get-Acl $f.db).Owner)" }
     $r = Say $f @('list') 40; Log "$v on this disk ended with $($r.code), and said: $($r.said)"
   }

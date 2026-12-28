@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Installs a clean Windows in a virtual machine without a network, and tries there how an installed program becomes 0.1.5 and goes back.
+# Installs a clean Windows in a virtual machine without a network, and tries there how an installed program becomes 0.1.6 and goes back.
 # Only for a disposable computer with KVM, such as a runner of GitHub. rehearse.sh runs the same without Windows.
 #   scripts/windows-guest/run.sh WORK A|B|C [MINUTES]
 # cases.txt says what each machine tries. After MINUTES the machine is turned off, and what was not reached is told.
-# WORK/files has v010 to v013, v015, vc, v013.update.txt and what stores.sh has made, and WORK/known what is in the stores.
+# WORK/files has v010 to v013, v016, vc, v013.update.txt and what stores.sh has made, and WORK/known what is in the stores.
 # WORK/win.iso is the evaluation of Windows 11. C needs WORK/big.img too. The results come in WORK/out.
 #
 # How it ends: 0 all that had to be shown was shown, and held. 10 the program did something wrong. 20 this trial went wrong itself. 30 the machine stood still, or

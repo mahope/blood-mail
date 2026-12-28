@@ -20,12 +20,12 @@ NOT_HERE = [
     "what is new in the window itself: the settings, adding an account, what is said when it is not known whether a message was sent, and the choice of who it is from",
     "a backup and putting it back",
     "that an update is found and fetched over the network, and its signature read from there. Here the files are put in place without a network",
-    "that 0.1.5, once it is installed, takes the version after it. That needs a later version",
+    "that 0.1.6, once it is installed, takes the version after it. That needs a later version",
     "a store that cannot be read already before the swap",
     "files of the new version that are damaged while it is on trial, with 0.1.0 to 0.1.2 installed",
     "a virus scanner, the room and the speed of a real computer, and a disk that loses what it said was written",
     "Linux and Android",
-    "a disk where a file cannot have two names, such as exFAT, so that there have to be three copies. According to the code, 0.1.3 and 0.1.5 use no store there at all, because Windows says that everybody owns each file on it. That was only read, and not tried. Three copies were only tried with programs that look like ours. What the two say on such a disk is under Seen, when it could be looked at",
+    "a disk where a file cannot have two names, such as exFAT, so that there have to be three copies. According to the code, 0.1.3 and 0.1.6 use no store there at all, because Windows says that everybody owns each file on it. That was only read, and not tried. Three copies were only tried with programs that look like ours. What the two say on such a disk is under Seen, when it could be looked at",
     "that the installed version begins the new one again by itself when only that one ends after the swap. It is tried while the copies are made",
 ]
 

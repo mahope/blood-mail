@@ -34,7 +34,7 @@ function Case-chain($part) {
     $r = Say $f @('update', 'back', 'copy', $day); Must 'goes-back' ($r.code -eq 0 -and (Version $f) -eq '0.1.3' -and -not (There "$db.kept") -and -not (There "$db.before")) "$($r.said) $(Tale $f)"
     # The store that made way still has what came later. The new version reads it in a copy.
     $way = "$db.replaced-1"; Must 'replaced-kept' (There $way) (Files $f)
-    if (There $way) { $g = Place 'way' 'v015'; $g.old = $old.v013; Install $g; [IO.File]::Copy($way, $g.db); if ((Size "$way-wal") -gt 0) { [IO.File]::Copy("$way-wal", "$($g.db)-wal") }; Has $g $was 'replaced-kept' }
+    if (There $way) { $g = Place 'way' 'v016'; $g.old = $old.v013; Install $g; [IO.File]::Copy($way, $g.db); if ((Size "$way-wal") -gt 0) { [IO.File]::Copy("$way-wal", "$($g.db)-wal") }; Has $g $was 'replaced-kept' }
     # What waited can have been sent since the copy was made, so it is a draft, and the owner decides.
     Has $f (Expected 'v013' @() @() $true); Keep $f 'back' 'v013' 'back'
   }
@@ -86,7 +86,7 @@ function Case-runtime {
   Add-Type -Namespace Own -Name Errors -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'; [void][Own.Errors]::SetErrorMode(0x8003)
   $d = J $w 'unpacked'; Gone $d; [void](New-Item -ItemType Directory $d); $t = & "$env:windir\System32\tar.exe" -xf (J $src 'new.tar.gz') -C $d 2>&1
   $exe = @(Get-ChildItem $d -Recurse -Filter 'mail.exe' -File); $same = $exe.Count -eq 1
-  if ($same) { $at = $exe[0].DirectoryName; foreach ($x in Get-ChildItem $at -Recurse -File) { if ((Hash $x.FullName) -ne (Hash (J $src 'v015' $x.FullName.Substring($at.Length + 1)))) { $same = $false } } }
+  if ($same) { $at = $exe[0].DirectoryName; foreach ($x in Get-ChildItem $at -Recurse -File) { if ((Hash $x.FullName) -ne (Hash (J $src 'v016' $x.FullName.Substring($at.Length + 1)))) { $same = $false } } }
   Must 'unpacks' $same "$t $($exe.Count)"; if (-not $same) { return }
   # Everywhere that Windows looks for it. Where it is there, nothing here would say anything.
   $has = @(Runtimes $env:PATH @("$env:windir\System32", "$env:windir\SysWOW64", $env:windir, $at, (J $src 'v013')))
@@ -158,7 +158,7 @@ function Case-window {
   }
   if ($s -match 'now 0\.1\.5 ' -and $s -notmatch 'trial') { Must 'becomes' $true } elseif ($s -match 'trial') { Must 'becomes' $false "it was still on trial after $i s. $s" } else {
     # It was given up. That is only the fault of this machine when 0.1.3, which is known to work, cannot open a window here either.
-    $was = Opens 'v013'; $is = Opens 'v015'
+    $was = Opens 'v013'; $is = Opens 'v016'
     if (-not $was.window -and -not $is.window -and $was.began -and $is.began) { Unsure 'becomes' 'no version can open a window in this machine' } else { Must 'becomes' $false $s }
   }
   Has $f (Expected 'v013')

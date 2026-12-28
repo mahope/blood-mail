@@ -13,7 +13,7 @@
 $ErrorActionPreference = 'Continue'
 $win = $env:OS -eq 'Windows_NT'
 $utf = New-Object Text.UTF8Encoding $false
-$NEW = '0.1.5'; $FORMAT = 18; $SPARE = 67108864
+$NEW = '0.1.6'; $FORMAT = 18; $SPARE = 67108864
 $old = @{ v010 = @{ v = 'v010'; n = '0.1.0'; f = 14 }; v011 = @{ v = 'v011'; n = '0.1.1'; f = 15 }; v012 = @{ v = 'v012'; n = '0.1.2'; f = 15 }; v013 = @{ v = 'v013'; n = '0.1.3'; f = 17 } }
 $tally = @{}; $wrong = @{}
 
@@ -226,7 +226,7 @@ function Fill($f, $store) {
   throw "$($f.data) could not be put back as it was: $why"
 }
 # The files of a version, where the program puts what it has fetched.
-function Put($f, $from = 'v015', $version = $NEW) {
+function Put($f, $from = 'v016', $version = $NEW) {
   if (-not (Test-Path $f.versions)) { [void](New-Item -ItemType Directory $f.versions); Shut $f.versions }
   $to = J $f.versions $version; Gone $to
   Copy-Item (J $src $from) $to -Recurse; Shut $to

@@ -25,8 +25,8 @@ import time
 
 HERE = os.path.dirname(os.path.realpath(sys.argv[0]))
 ME = open(os.path.join(HERE, "version")).read().strip()
-FORMAT = {"0.1.0": 14, "0.1.1": 15, "0.1.2": 15, "0.1.3": 17, "0.1.5": 18}
-NEW = "0.1.5"
+FORMAT = {"0.1.0": 14, "0.1.1": 15, "0.1.2": 15, "0.1.3": 17, "0.1.6": 18}
+NEW = "0.1.6"
 FAULT = os.environ.get("FAKE_FAULT", "") if ME == NEW else ""
 STARTED = os.environ.get("FAKE_STARTED", "")
 SPARE = 67108864

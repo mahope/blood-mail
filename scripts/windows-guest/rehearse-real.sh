@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tries what the trial does on the host, with the real programs for Linux and without Windows: stores.sh, queued.py, letters.py, count.py, and what
 # disk.sh can do without root. rehearse.sh has programs that only look like ours, so it cannot see whether these understand a real store.
-#   scripts/windows-guest/rehearse-real.sh WORK MAIL-0.1.0 MAIL-0.1.1 MAIL-0.1.2 MAIL-0.1.3 MAIL-0.1.5 [UPDATE.TXT]
-# WORK is a new or empty folder. Each MAIL is the program itself. UPDATE.TXT is the signed text of exactly that 0.1.5. When the programs were
+#   scripts/windows-guest/rehearse-real.sh WORK MAIL-0.1.0 MAIL-0.1.1 MAIL-0.1.2 MAIL-0.1.3 MAIL-0.1.6 [UPDATE.TXT]
+# WORK is a new or empty folder. Each MAIL is the program itself. UPDATE.TXT is the signed text of exactly that 0.1.6. When the programs were
 # built with the keys for tests, it is signed with those. Without it, only the update by hand is tried.
 # The large store is a small one, unless FULL=yes: then it is the one of 7.4 GB, and WORK needs 40 GB. Otherwise about 6 GB.
 # After a fault it goes on with all that does not need what was wrong, so one time shows as many of them as it can.
@@ -21,14 +21,14 @@ update=; [ $# = 6 ] || update="$(readlink -f "$7")"
 # The programs find nothing of whoever runs this, and nobody is asked for a newer version.
 mkdir "$work/home" "$work/run"
 export HOME="$work/home" XDG_CONFIG_HOME="$work/home/config" XDG_STATE_HOME="$work/home/state" XDG_DATA_HOME="$work/home/data" MAIL_UPDATE_FROM="http://127.0.0.1:9/update.txt"
-versions=(0.1.0 0.1.1 0.1.2 0.1.3 0.1.5); n=0
+versions=(0.1.0 0.1.1 0.1.2 0.1.3 0.1.6); n=0
 for f in "${@:2:5}"; do
     v="${versions[$n]}"; to="$work/run/v${v//./}"; n=$((n + 1)); mkdir "$to"; cp "$f" "$to/mail"; chmod 700 "$to/mail"
     # What a release has beside the program, when it is there.
     for x in mail-app LICENSE.txt fonts; do if [ -e "$(dirname "$f")/$x" ]; then cp -r "$(dirname "$f")/$x" "$to/"; fi; done
     said="$("$to/mail" version)"; case "$said" in *"$v"*) ;; *) echo "WRONG the program that was given for $v says: $said"; exit 1 ;; esac
 done
-if [ -n "$update" ]; then cp "$update" "$work/run/v015/update.txt"; fi
+if [ -n "$update" ]; then cp "$update" "$work/run/v016/update.txt"; fi
 
 wrong=0; untried=()
 right() { echo "ok    $*"; }

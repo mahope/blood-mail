@@ -14,13 +14,13 @@ pwsh -NoProfile -NonInteractive -File "$here/rehearse/read.ps1" "$here"
 rm -rf "$work/places"; mkdir "$work/places"; pwsh -NoProfile -NonInteractive -File "$here/rehearse/places.ps1" "$here" "$work/places"; rm -r "$work/places"
 
 base="$work/base"; rm -rf "$base"; mkdir -p "$base/files" "$base/known"
-for v in 0 1 2 3 5; do
+for v in 0 1 2 3 6; do
     d="$base/files/v01$v"; mkdir "$d"; cp "$here/rehearse/fake.py" "$d/mail.exe"; chmod 700 "$d/mail.exe"; echo "0.1.$v" > "$d/version"
 done
 # Only the name of this one counts.
 mkdir "$base/files/vc"; echo x > "$base/files/vc/vcruntime140.dll"
 # The text of a release: here it is only the sum of the program.
-sha256sum "$base/files/v015/mail.exe" | cut -d' ' -f1 > "$base/files/v015/update.txt"
+sha256sum "$base/files/v016/mail.exe" | cut -d' ' -f1 > "$base/files/v016/update.txt"
 sha256sum "$base/files/v013/mail.exe" | cut -d' ' -f1 > "$base/files/v013.update.txt"
 python3 -I "$here/rehearse/stores.py" "$base/files" "$base/known" "$base/big.db"
 
