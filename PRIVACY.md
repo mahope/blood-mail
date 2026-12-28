@@ -11,7 +11,7 @@ to other users of the computer. Passwords, and what you get when you sign in wit
 the store, and its passwords, but not the lines in the log, which hold no addresses, subjects or text. What is left of its text in the file is cleared away a little later,
 when there is room for that, and not with more than about 1 GB of mail. The program says so until it is done. Backups that you made still have its mail, and so have the copies that
 an update made beside the store. Most of those go after about seven days, but on Android they stay until you clear the app's data or uninstall the app
-([which, and for how long](docs/adr/0025-what-a-removed-account-leaves.md#what-still-has-the-account)). A file that you save or open from a message is
+([which, and for how long](docs/adr/0026-what-a-removed-account-leaves.md#what-still-has-the-account)). A file that you save or open from a message is
 put in your folder for downloads, or where you say, and stays there until you remove it.
 
 ## Who the program talks to

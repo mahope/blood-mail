@@ -21,6 +21,16 @@ int32_t mail_look_still(void) {
     return moves ? 0 : 1;
 }
 
+/* "Text size" under "Accessibility" in the settings of Windows. Until the owner has moved it, there is no value. How large the screen itself is
+   set to is another setting, and `ui` follows that one. */
+int32_t mail_look_size(void) {
+    DWORD percent = 100, size = sizeof(percent);
+    LSTATUS r = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility", L"TextScaleFactor", RRF_RT_REG_DWORD, NULL, &percent, &size);
+    if (r == ERROR_FILE_NOT_FOUND) { return 100; }
+    if (r != ERROR_SUCCESS || percent < 100 || percent > 225) { return -1; }
+    return (int32_t)percent;
+}
+
 /* The driver takes 200 to 300 ms to open the graphics card. Windows has one device for each card in a program, so the
    one that is opened here, while the rest starts, is the one that `ui` gets when it asks for the same card. */
 static DWORD WINAPI open_card(LPVOID nothing) {

@@ -28,7 +28,7 @@ says so, takes away what it had made, and ends with an error.
 
 Copies that are there already are never changed or removed, so an earlier one is as good as it was when a new one fails. They also take room until you
 delete them, and have the mail of an account that you have removed since. The copies that an update makes beside the store have it too
-([which, and for how long](adr/0025-what-a-removed-account-leaves.md#what-still-has-the-account)). `FOLDER` cannot be a copy, a folder in one, or a folder with a file named `COPY` in it.
+([which, and for how long](adr/0026-what-a-removed-account-leaves.md#what-still-has-the-account)). `FOLDER` cannot be a copy, a folder in one, or a folder with a file named `COPY` in it.
 Keep the name of a copy: a folder inside one that was given another name is not known as such.
 
 `check` finds a file that is missing, cut off, changed, or that does not belong there. It only reads, so it can

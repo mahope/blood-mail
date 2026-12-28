@@ -1,4 +1,4 @@
-# 25. What a removed account leaves
+# 26. What a removed account leaves
 
 Status: accepted. Date: 2026-12-26.
 
