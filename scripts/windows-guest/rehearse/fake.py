@@ -260,7 +260,7 @@ def migrate(path):
         db.execute("DELETE FROM messages WHERE subject = 'second'")
     # Only the count can see this one.
     if FAULT == "quiet":
-        db.execute("UPDATE raw SET data = data || x'0a' WHERE id = (SELECT min(id) FROM raw)")
+        db.execute("UPDATE raw SET data = CAST(data || x'0a' AS BLOB) WHERE id = (SELECT min(id) FROM raw)")
     if FAULT == "twice":
         db.execute("INSERT INTO raw(id, data) SELECT 900, data FROM raw WHERE id = 1")
         db.execute("INSERT INTO messages(id, subject) SELECT 900, subject FROM messages WHERE id = 1")

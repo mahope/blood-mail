@@ -103,7 +103,8 @@ if not tried:
     found["BROKEN"].append(f"there are no cases for the machine {machine}")
 if not any(" ALL CASES DONE" in x for x in said):
     found["MISSING"].append("the guest did not say that all cases are done")
-if code and not any(found[w] for _, _, words in KINDS[:3] for w in words):
+# UNSURE says why too, because run.sh ends all of it for that. Something that is only missing does not.
+if code and not found["UNSURE"] and not any(found[w] for _, _, words in KINDS[:3] for w in words):
     found["BROKEN"].append(f"run.sh ended with {code}, and nothing says why")
 
 print(f"\n=== Machine {machine}: {tried} cases, {len(passed)} points were shown")
