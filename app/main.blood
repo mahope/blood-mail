@@ -13,7 +13,7 @@ fn fonts() -> str needs { std.os.Libc, std.sys.Fs } {
 }
 
 /// `app [STORE]`
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Net, std.sys.Poll, std.sys.ProcSys, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix } {
     // First of all it finds out which version is used. See docs/adr/0011-updates.md.
     let me: place.Me = place.Me { name: "${program.NAME}-app", lead: .App, version: program.VERSION, keys: [k.clone() for k in update.KEYS], args: [a.clone() for a in std.os.args()] }
     let own_place: Option<place.Place> = .None
@@ -46,13 +46,20 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env
         .Ok(p) => {
             // The same key as the command line uses.
             let key: str = if std.sys.config_dir() is .Some(dir) { "$dir/${program.NAME}/key" } else { "" }
-            if trial && (provide { own.Real } { is_served(p) }) { return place.NOT_NOW }
+            if trial && (provide { own.Real } { daemon.is_served(p) }) { return place.NOT_NOW }
             // Before there is a window. The version before opens one, and says it there.
             if trial && own_place is .Some(at) {
-                let lacks: str = provide { own.Real } { daemon.refuse_trial(p, at, program.VERSION, own.room(p)) }
-                if lacks.len() > 0 {
-                    std.sys.Stdio.eprintln("${program.NAME}: $lacks")
-                    return place.AGAIN
+                match provide { own.Real } { daemon.refuse_trial(p, at, program.VERSION, { => own.room(p) }) } {
+                    .Go => {}
+                    .NotNow => return place.NOT_NOW,
+                    .Unclear { why } => {
+                        std.sys.Stdio.eprintln("${program.NAME}: $why")
+                        return place.NOT_NOW
+                    }
+                    .Refused { why } => {
+                        std.sys.Stdio.eprintln("${program.NAME}: $why")
+                        return place.AGAIN
+                    }
                 }
             }
             let kept: str = "$p.view"
@@ -60,13 +67,14 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env
             s.heard = small_text("$looks.heard") ?? ""
             // A program built with keys for tests has no upkeep.
             let upkeep: Option<daemon.Upkeep> = if daemon.upkeep(program.VERSION, update.KEYS, .Auto, std.sys.Env.var("MAIL_UPDATE_FROM") ?? "") is .Ok(u) { .Some(daemon.Upkeep { place: own_place.clone(), ..u }) } else { .None }
-            let config: daemon.Config = daemon.Config { version: program.VERSION, upkeep: upkeep.clone(), store: p.clone(), vault: vault.Vault.at("$p.passwords", key), pace: sync.Pace {}, limits: net.Limits {}, transport: daemon.Transport.here() }
+            let config: daemon.Config = config_of(p, key, own_place, upkeep)
             let (.Some(inward), .Some(outward), .Some(proved)) = (daemon.Bell.new(), daemon.Bell.new(), daemon.Bell.new()) else {
                 std.sys.Stdio.eprintln("${program.NAME}: cannot make a pair of sockets")
                 return 1
             }
             if trial && own_place is .Some(at) { config.trial = .Some(daemon.Trial { place: at.clone(), proved: proved.fd() }) }
             let rang: bool = false
+            let passed: bool = false
             let view: Option<View> = provide { look.Sys, ui.WindowHost, ui.desktop.Host.Live, own.Real, std.tasks.Tasks = std.tasks.PoolTasks } {
                 beside(mut s, looks, config, inward, outward, { mut s =>
                     if trial && !rang {
@@ -75,8 +83,9 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env
                         proved.ring()
                     }
                     let .Some(at) = own_place else { return true }
+                    if trial && at.standing() != .Some(.Passed) { return false }
+                    passed = true
                     let now: place.State = at.state()
-                    if trial && now.trial is .Some(_) { return false }
                     std.sys.Fs.remove(kept) ?? ()
                     let r: Option<update.Release> = if at.inside.len() > 0 { at.release(at.inside, update.KEYS) } else { .None }
                     s.has_changed(if now.note.len() > 0 { at.told() } else { "" }, if r is .Some(x) { x.news.clone() } else { [] })
@@ -87,8 +96,8 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env
             outward.close()
             proved.close()
             provide { own.Real } {
-                if trial && own_place is .Some(at) && at.state().trial is .Some(_) {
-                    // It has not shown the mail. When the owner closed it before that, it has not failed.
+                if trial && own_place is .Some(at) && !has_passed(passed, at.standing()) {
+                    // It has not shown the mail, or was given up. When the owner closed it before that, it has not failed.
                     return if s.broken.len() == 0 { 0 } else if daemon.is_with_another(s.broken) { place.NOT_NOW } else { 1 }
                 }
                 let .Some(k) = upkeep else { return 0 }
@@ -104,18 +113,14 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Dns, std.sys.Env
     0
 }
 
-/// Whether a daemon that is not ours has the store.
-priv fn is_served(path: str) -> bool needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
-    let r: Result<Option<daemon.Client>, actions.Refusal> = try daemon.Client.connect(path)
-    match move r {
-        .Ok(.Some(c)) => {
-            c.close()
-            true
-        }
-        .Ok(.None) => false,
-        .Err(_) => true,
-    }
+/// What the daemon in the window is told. It has to know where this version stands: see [[place.Place.started_alone]].
+fn config_of(store: str, key: str, here: Option<place.Place>, upkeep: Option<daemon.Upkeep>) -> daemon.Config {
+    daemon.Config { version: program.VERSION, here: here.clone(), upkeep: upkeep.clone(), store: store.clone(), vault: vault.Vault.at("$store.passwords", key), pace: sync.Pace {}, limits: net.Limits {}, transport: daemon.Transport.here() }
 }
+
+/// Whether a version that was on trial has worked. What was `seen` while the window was open counts only when it cannot be read any more: the
+/// version can have been given up since.
+fn has_passed(seen: bool, now: Option<place.Standing>) -> bool { if now is .Some(s) { s == .Passed } else { seen } }
 
 priv fn small_text(path: str) -> Option<str> needs { std.sys.Fs } {
     let r: Option<str> = try std.sys.Fs.read_text(path)

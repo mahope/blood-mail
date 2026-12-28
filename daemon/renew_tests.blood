@@ -340,8 +340,9 @@ test "a daemon fetches a version when the owner asks for it, and ends to come ba
         let u: store.Updates = known("$dir/mail.db")?
         assert u.ready == "0.1.4" && u.wish == "now"
         // A copy that nobody has noted holds all of the mail, and is not left there.
-        std.sys.Fs.write("$dir/mail.db.before", [1])?
+        for end in [".before", ".next", ".next-wal"] { std.sys.Fs.write("$dir/mail.db$end", [1])? }
         assert renew("$dir/mail.db", keep_at(dir, "http://127.0.0.1:1", .Tell), .Mail) == .Chosen { version: "0.1.4" } && !std.sys.Fs.exists("$dir/mail.db.before")?
+        assert !std.sys.Fs.exists("$dir/mail.db.next")? && !std.sys.Fs.exists("$dir/mail.db.next-wal")?
     }
 }
 
@@ -582,31 +583,80 @@ test "a version without room for the copies goes back at once, and the version b
         let path: str = "$dir/mail.db"
         store.Store.open(path)?.close()
         // This store is not changed, so it needs no copy.
-        assert refuse_trial(path, p, "0.1.5", .Some(0)) == ""
+        assert refuse_trial(path, p, "0.1.5", { => .Some(0) }) is .Go
         // Byte 63 is the end of the number of the format.
         let bytes: Vec<u8> = std.sys.Fs.read(path)?
         bytes[63] = bytes[63] - 1
         std.sys.Fs.write(path, bytes)?
-        let most: u64 = store.room_needed(path, false)
-        assert refuse_trial(path, p, "0.1.5", .Some(most)) == "" && p.state().trial is .Some(_)
+        let most: u64 = store.room_needed(path, store.format() - 1, { from, to => is_linked(from, to) })
+        assert refuse_trial(path, p, "0.1.5", { => .Some(most) }) is .Go && p.state().trial is .Some(_)
+        // What a start that was ended left half done takes room, and goes before it is seen how much there is.
+        for end in [".next", ".original.new"] { std.sys.Fs.write("$path$end", [1u8 for _ in 0..300_000u64])? }
+        let cleaned: Chance = refuse_trial(path, p, "0.1.5", { =>
+            let left: bool = (std.sys.Fs.exists("$path.next") ?? true) || (std.sys.Fs.exists("$path.original.new") ?? true)
+            .Some(if left { most - 1 } else { most })
+        })
+        assert cleaned is .Go && p.state().trial is .Some(_)
         // With a copy that is noted the store can be changed already, and is not left like that.
         std.sys.Fs.write("$dir/versions/state", std.bytes.of_str(state.replace("trial 1 app\n", "trial 1 app\ncopy $path\n")))?
-        assert p.has_noted(path) == .Some(true) && refuse_trial(path, p, "0.1.5", .Some(0)) == "" && p.state().trial is .Some(_)
+        assert p.has_noted(path) == .Some(true) && refuse_trial(path, p, "0.1.5", { => .Some(0) }) is .Go && p.state().trial is .Some(_)
         std.sys.Fs.write("$dir/versions/state", std.bytes.of_str(state))?
         // What a start that was ended has left does not stay on a disk that is full.
-        for end in [".before", ".before.new", ".before.sum", ".original.new", ".original-0123456789abcdef"] { std.sys.Fs.write("$path$end", [1])? }
-        assert refuse_trial(path, p, "0.1.5", .Some(most - 60_000_000)) == "0.1.5 needs 0.1 GB of free room to copy your mail first, and 0.1 GB of it is missing. Make room, and then install it by hand"
-        for end in [".before", ".before.new", ".before.sum", ".original.new"] { assert !std.sys.Fs.exists("$path$end")? }
+        for end in [".before", ".before.new", ".original.sum", ".original.new", ".next", ".original-0123456789abcdef"] { std.sys.Fs.write("$path$end", [1])? }
+        assert refuse_trial(path, p, "0.1.5", { => .Some(most - 60_000_000) }) == .Refused { why: "0.1.5 needs 0.1 GB of free room to copy your mail first, and 0.1 GB of it is missing. Make room, and then install it by hand" }
+        for end in [".before", ".before.new", ".original.sum", ".original.new", ".next"] { assert !std.sys.Fs.exists("$path$end")? }
         assert std.sys.Fs.exists("$path.original-0123456789abcdef")?
         let s: place.State = p.state()
         assert s.now == "0.1.4" && s.trial is .None && s.bad == ["0.1.5"] && s.restore.len() == 0
         assert s.note == "back 0.1.5 needs 0.1 GB of free room to copy your mail first, and 0.1 GB of it is missing. Make room, and then install it by hand. 0.1.5"
         assert std.sys.Fs.read(path)? == bytes
         // It is not on trial any more.
-        assert refuse_trial(path, p, "0.1.5", .Some(0)) == ""
+        assert refuse_trial(path, p, "0.1.5", { => .Some(0) }) is .Go
         std.sys.Fs.write("$dir/versions/state", std.bytes.of_str(state))?
-        let unseen: str = refuse_trial(path, p, "0.1.5", .None)
+        let unseen: str = why_not(refuse_trial(path, p, "0.1.5", { => .None }))
         assert unseen.contains("the system does not say how much there is. Nothing was changed") && !unseen.contains("Make room") && p.state().bad == ["0.1.5"]
+    }
+}
+
+priv fn why_not(c: Chance) -> str { if c is .Refused { why } { why.clone() } else { "" } }
+
+test "a version that cannot say where the store is copies nothing, and is not called bad" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.5" }
+        std.sys.Fs.create_dir_mode("$dir/versions", 0o700)?
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str("mail versions 1\nnow 0.1.5\nbefore 17 0.1.4\ntrial 1 app\nend\n"))?
+        let was: place.State = p.state()
+        let path: str = "$dir/mail.db"
+        store.Store.open(path)?.close()
+        // There is nothing above the top, so this is the same file from every folder.
+        let near: str = path[1..].clone()
+        for _ in 0..40u64 { near = "../$near" }
+        // This store is not changed, so nothing has to be noted.
+        assert refuse_trial(near, p, "0.1.5", { => .Some(1_000_000_000_000) }) is .Go
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        bytes[63] = bytes[63] - 1
+        std.sys.Fs.write(path, bytes)?
+        assert refuse_trial(near, p, "0.1.5", { => .Some(1_000_000_000_000) }) is .Unclear { why } && why.contains("Write the whole path")
+        assert p.state() == was && is_untouched(path, bytes)
+        let known: place.Place = place.Place { cwd: "/tmp", ..p.clone() }
+        assert refuse_trial(near, known, "0.1.5", { => .Some(1_000_000_000_000) }) is .Go
+    }
+}
+
+test "a store that was named from another folder is not opened while its copy waits" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "now")?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        std.sys.Fs.write("${p.versions()}/state", std.bytes.of_str("mail versions 1\nnow \nbefore 0 \nbad 0.1.4\nrestore ${store.format() - 1} away/mail.db\nend\n"))?
+        for waits in [true, false] {
+            if waits { std.sys.Fs.write(place.copy_of(path), [1])? } else { std.sys.Fs.remove(place.copy_of(path))? }
+            let r: Result<store.Store, store.Error> = try open_ours(path, .None, .Some(p.clone()))
+            match move r { .Ok(s) => { s.close(); assert !waits }, .Err(e) => { assert waits && is_given_up(e.text()) && e.text().contains("start it again. It has to be started in the folder that away/mail.db was named from") } }
+        }
     }
 }
 
@@ -622,7 +672,7 @@ test "a store that cannot be read any more is left alone, and so is the copy tha
         let junk: Vec<u8> = [90u8 for _ in 0..8192u64]
         for (name, bytes) in [(path.clone(), junk.clone()), ("$path-wal", [1u8, 2].to_vec()), ("$path.before", [3u8].to_vec())] { std.sys.Fs.write(name, bytes)? }
         assert store.look_at(path) is .Damaged
-        let why: str = refuse_trial(path, p, "0.1.5", .Some(1_000_000_000_000))
+        let why: str = why_not(refuse_trial(path, p, "0.1.5", { => .Some(1_000_000_000_000) }))
         assert why.starts_with("0.1.5 cannot read your mail, and has put nothing in its place")
         // The program that was installed puts back only what is noted, so it does not touch this copy.
         let s: place.State = p.state()
@@ -640,8 +690,827 @@ test "a store that cannot be read any more is left alone, and so is the copy tha
         // One that is gone is not one that cannot be read.
         std.sys.Fs.write("$dir/versions/state", std.bytes.of_str(state))?
         std.sys.Fs.remove(path)?
-        assert refuse_trial(path, p, "0.1.5", .Some(1_000_000_000_000)) == "" && waits_for_copy(path).contains("is not there")
+        assert refuse_trial(path, p, "0.1.5", { => .Some(1_000_000_000_000) }) is .Go && waits_for_copy(path).contains("is not there")
     }
+}
+
+test "a damaged store that has the name of its first copy too is not what the owner is told to use" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.5" }
+        std.sys.Fs.create_dir_mode("$dir/versions", 0o700)?
+        let path: str = "$dir/mail.db"
+        let state: str = "mail versions 1\nnow 0.1.5\nbefore 17 0.1.4\ntrial 1 app\ncopy $path\nend\n"
+        std.sys.Fs.write(path, [90u8 for _ in 0..8192u64])?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$path.before"))?
+        assert store.is_one_file(path, "$path.before") && store.look_at(path) is .Damaged
+        let none: Vec<str> = []
+        for (names, best) in [(none, ""), (["$path.original-0123456789abcdef", "$path.original-ffffffffffffffff"].to_vec(), "$path.original-0123456789abcdef")] {
+            std.sys.Fs.write("$dir/versions/state", std.bytes.of_str(state))?
+            for i in 0..names.len() {
+                let at: std.sys.FileTime = .At { value: std.time.Timestamp { ns: (2_000_000 - i.to_i64()) * 1_000_000_000 } }
+                std.sys.Fs.write(names[i], [3u8])?
+                std.sys.Fs.set_times(names[i], at, at)?
+            }
+            let why: str = why_not(refuse_trial(path, p, "0.1.5", { => .Some(1_000_000_000_000) }))
+            let waits: str = waits_for_copy(path)
+            assert why.starts_with("0.1.5 cannot read your mail") && !why.contains("ends in .before") && waits.contains("cannot be read")
+            if best == "" { assert why.contains("There is no copy") && waits.contains("the same file") } else {
+                assert why.contains("ends in .original-0123456789abcdef") && waits.contains("make a copy of $best") && !waits.contains("$path.before")
+            }
+        }
+    }
+}
+
+test "a copy is known by its name, however the folder is written" {
+    let end: str = ".original-0123456789abcdef"
+    assert ending("./mail.db$end", "mail.db") == end && ending("C:\\mail/mail.db$end", "C:\\mail\\mail.db") == end && ending("/m/mail.db$end", "/m/mail.db") == end
+    assert ending("./other.db$end", "mail.db") == "" && ending("mail.db", "mail.db") == ""
+}
+
+test "a store that is a link to a file in another place is not used, and the owner is told why" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // On Windows a store could never be a link, and not everybody may make one.
+        if std.os.target() is .Windows { return }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.5" }
+        std.sys.Fs.create_dir_mode("$dir/versions", 0o700)?
+        std.sys.Fs.create_dir_mode("$dir/far", 0o700)?
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str("mail versions 1\nnow 0.1.5\nbefore 17 0.1.4\ntrial 1 app\nend\n"))?
+        let (path, far): (str, str) = ("$dir/mail.db", "$dir/far/mail.db")
+        store.Store.open(far)?.close()
+        // Byte 63 is the end of the number of the format.
+        let bytes: Vec<u8> = std.sys.Fs.read(far)?
+        bytes[63] = bytes[63] - 1
+        std.sys.Fs.write(far, bytes)?
+        std.sys.Fs.symlink(far, path)?
+        assert store.is_link(path) && !store.is_link(far)
+        // Also when it is installed by hand.
+        let r: Result<store.Store, store.Error> = try open_ours(path)
+        match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text().contains("is a link") && e.text().contains("Close the program first") && e.text().contains("-wal") } }
+        assert why_not(refuse_trial(path, p, "0.1.5", { => .Some(1_000_000_000_000) })).contains("is a link") && p.state().now == "0.1.4"
+        assert store.is_link(path) && std.sys.Fs.read(far)? == bytes
+        // A link to the folder is as good as the folder.
+        std.sys.Fs.symlink("$dir/far", "$dir/near")?
+        assert !store.is_link("$dir/near/mail.db")
+    }
+}
+
+test "nobody says what a store is while another program has it, and one that cannot be read is left alone after that" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.5" }
+        std.sys.Fs.create_dir_mode("$dir/versions", 0o700)?
+        let path: str = "$dir/mail.db"
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str("mail versions 1\nnow 0.1.5\nbefore 17 0.1.4\ntrial 2 app\ncopy $path\nend\n"))?
+        let junk: Vec<u8> = [90u8 for _ in 0..8192u64]
+        std.sys.Fs.write(path, junk)?
+        std.sys.Fs.write("$path.before", [3u8])?
+        let lock: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreateNoFollow, 0o600)?
+        let held: Result<(), std.sys.IoError> = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
+        let hidden: bool = held is .Ok(_) && store.look_at(path) is .Unknown && store.is_held(path)
+        // All the time: that is no start that failed, and nothing is decided.
+        let first: Chance = refuse_trial(path, p, "0.1.5", { => .Some(1_000_000_000_000) })
+        let undecided: bool = p.state().trial is .Some(_) && p.state().now == "0.1.5" && p.state().copies == [path.clone()]
+        // For a moment more, after it was asked.
+        let begun: str = "$dir/begun"
+        let seen: bool = false
+        let why: str = ""
+        scope {
+            let t: std.tasks.Task<str, std.tasks.NoError> = fork {
+                std.sys.Fs.write(begun, [1u8]) ?? ()
+                why_not(refuse_trial(path, p, "0.1.5", { => .Some(1_000_000_000_000) }))
+            }
+            let end: u64 = std.sys.Clock.now() + 20_000_000_000
+            while !(std.sys.Fs.exists(begun) ?? false) && std.sys.Clock.now() < end { pass_time(5) }
+            seen = std.sys.Fs.exists(begun) ?? false
+            pass_time(200)
+            std.sys.Fs.close(move lock) ?? ()
+            why = std.tasks.Task.join_ok(move t)
+        }
+        assert hidden && first is .NotNow && undecided && seen
+        assert why.starts_with("0.1.5 cannot read your mail, and has put nothing in its place")
+        let s: place.State = p.state()
+        assert s.now == "0.1.4" && s.copies.len() == 0 && s.restore.len() == 0
+        assert std.sys.Fs.read(path)? == junk && std.sys.Fs.read("$path.before")? == [3u8].to_vec()
+    }
+}
+
+test "a store that cannot be looked at, and that nobody has, is a start that counts" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.5" }
+        std.sys.Fs.create_dir_mode("$dir/versions", 0o700)?
+        let path: str = "$dir/mail.db"
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str("mail versions 1\nnow 0.1.5\nbefore 17 0.1.4\ntrial 2 app\ncopy $path\nend\n"))?
+        store.Store.open(path)?.close()
+        assert !store.is_held(path)
+        // The file for the lock cannot be opened.
+        let _ = try std.sys.Fs.remove("$path.lock")
+        std.sys.Fs.create_dir_mode("$path.lock", 0o700)?
+        assert store.look_at(path) is .Unknown && !store.is_held(path) && p.has_noted(path) == .Some(true)
+        assert refuse_trial(path, p, "0.1.5", { => .Some(1_000_000_000_000) }) is .Go
+        // What comes after that fails too, and not as something to try later.
+        let r: Result<store.Store, store.Error> = try open_ours(path, .Some(p.clone()))
+        match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert !(e is .Busy) } }
+        assert p.state().trial is .Some(_)
+    }
+}
+
+/// Adds an account at a server, and a message there that is to leave now.
+priv fn post_waits(path: str, url: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    let now: i64 = sync.wall_seconds()
+    let account: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, false)?
+    s.start_again(account, "s1")?
+    s.set_identities(account, true, [store.Identity { remote: "i2", name: "Alice", address: "alice@example.test" }])?
+    let d: store.Saved = s.new_draft(account, .New, .None, store.Edit { to: .Some("bo@example.test"), subject: .Some("waits") }, "owner", "write-draft", now)?
+    let raw: Vec<u8> = std.bytes.of_str("From: alice@example.test\r\nTo: bo@example.test\r\nSubject: waits\r\nMessage-ID: <k1@example.test>\r\n\r\nIt waits.\r\n")
+    let _ = s.send_draft(d.draft, d.version, store.Letter { key: "k1@example.test", sender: "alice@example.test", to: ["bo@example.test"], raw }, "owner", "send-draft", now, now)?
+    account
+}
+
+test "nothing is written or sent before a trial has ended, also when it cannot be ended" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let server: fake.Server = fake.Server.open()?
+        let c: Config = config_in(dir)
+        let account: i64 = post_waits(path, server.url())?
+        let saved: Option<()> = try c.vault.save(vault.Owner { name: "work", url: server.url(), user: "alice" }, "correct horse")
+        assert saved is .Some(_)
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        // The version before has an older format, so the copy is put back when the trial fails.
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format() - 1)?
+        std.sys.Fs.write(place.copy_of(path), [3u8])?
+        assert p.note_copy(path)
+        // A folder has the name of what the trial has to write to end, so it cannot end.
+        let way: str = "${place.kept_of(path)}.from"
+        std.sys.Fs.create_dir_mode(way, 0o700)?
+        std.sys.Fs.write("$way/x", [1u8])?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let edit: actions.Call = .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(account), to: .Some("bo@example.test"), subject: .Some("newer") } }
+        let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        // How often the server was asked for anything.
+        let asked: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = (.Ok(false), .Ok(false))
+        let (untouched, whole, ended, written): (std.sync.Atomic<bool>, std.sync.Atomic<bool>, std.sync.Atomic<bool>, std.sync.Atomic<bool>) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false))
+        let b: std.sync.Mutex<fake.Box> = fake.mail_box(1)
+        let _ = fake.make_place(b, "Drafts", "drafts")
+        let _ = fake.make_place(b, "Sent", "sent")
+        let url: str = server.url()
+        scope {
+            let post: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork {
+                server.run(over, { q =>
+                    let _ = asked.fetch_add(1, .AcqRel)
+                    fake.reply(b, url, q)
+                })
+            }
+            let (end, did): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, other =>
+                std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+                try {
+                    let before: u64 = drafts_in(mut mine)?
+                    let refused: Result<actions.Output, actions.Refusal> = try mine.run(edit)
+                    let why: str = if refused is .Err(.Failed { why }) { why.clone() } else { "" }
+                    // Long enough for an account that is used to have asked its server.
+                    pass_time(500)
+                    let h: actions.Health = health(mut mine, account)?
+                    untouched.store(why.contains("cannot begin to work") && drafts_in(mut mine)? == before && h.outbox == 1 && asked.load(.Acquire) == 0 && fake.sent(b).len() == 0, .Release)
+                    whole.store(p.state().trial is .Some(_) && p.state().copies == [path.clone()] && (std.sys.Fs.exists(place.copy_of(path)) ?? false), .Release)
+                    // Now it can end. What is written stays, because nothing can put the copy back by itself any more.
+                    let _ = try std.sys.Fs.remove_tree(way)
+                    let _ = mine.run(edit)?
+                    let s: place.State = p.state()
+                    ended.store(s.trial is .None && s.copies.len() == 0 && s.restore.len() == 0 && !(std.sys.Fs.exists(place.copy_of(path)) ?? true), .Release)
+                    written.store(drafts_in(mut mine)? == before + 1, .Release)
+                    until(mut mine, account, { h => h.outbox == 0 })? && fake.sent(b).len() == 1
+                }
+            })
+            left = end
+            ok = did
+            over.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move post)
+        }
+        cut(proves)
+        cut(proved)
+        let _ = std.sync.Mutex.into_inner(move b)
+        assert untouched.load(.Acquire)
+        assert whole.load(.Acquire)
+        assert ended.load(.Acquire)
+        assert written.load(.Acquire)
+        assert "$ok $left" == "${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
+    }
+}
+
+/// What ends a trial, and what does not.
+@derive(Copy, Eq, Show)
+priv enum Ends { Window, Change, Sync, Backup, Nothing }
+
+/// What is in the audit log, the oldest first, and the times.
+priv fn logged(path: str) -> (Vec<str>, Vec<i64>) needs { std.sys.Fs } fails { store.Error } {
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    let list: Vec<store.Entry> = s.audit(100)?
+    list.reverse()
+    ([ "${e.actor} ${e.action} ${e.outcome}" for e in list], [e.at for e in list])
+}
+
+/// Whether the store is as it was, and nothing is in a log beside it.
+priv fn is_untouched(path: str, was: Vec<u8>) -> bool needs { std.sys.Fs } {
+    for end in ["-wal", "-journal"] {
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$path$end")
+        if st is .Some(x) && x.len > 0 { return false }
+    }
+    let now: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    now is .Some(b) && b == was
+}
+
+test "looking at mail writes nothing in the store before a trial has ended, and is in the audit log after it" {
+    for ends in [Ends.Window, Ends.Change, Ends.Sync, Ends.Backup, Ends.Nothing] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let token: str = token_of([5u8; 32])
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let now: i64 = sync.wall_seconds()
+            let home: i64 = s.add_account("home", "alice@example.test")?
+            let folder: i64 = [f.id for f in s.folders(.Some(home))? if f.role == "inbox"][0]
+            let _ = s.add(folder, [letter(1), letter(2)], false, now)?
+            // One was put away, and its time has come. To bring it back is to write.
+            let _ = s.snooze([s.threads(.Inboxes { accounts: [home] }, .None, 9)?[0].newest.thread], now - 60, "owner", "snooze", now - 120)?
+            let agent: i64 = s.add_agent("helper", std.crypto.sha256(token), now)?
+            s.allow(agent, home, "read", false, now)?
+        }
+        let (old, _): (Vec<str>, Vec<i64>) = logged(path)?
+        let was: Vec<u8> = std.sys.Fs.read(path)?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format() - 1)?
+        std.sys.Fs.write(place.copy_of(path), [3u8])?
+        assert p.note_copy(path)
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let looked: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+        let (shown, refused, untouched, allowed): (std.sync.Atomic<bool>, std.sync.Atomic<bool>, std.sync.Atomic<bool>, std.sync.Atomic<bool>) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false))
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, b =>
+            try {
+                let found: Option<Client> = greet(b, .Some(token.clone()))?
+                let .Some(agent) = move found else { fail actions.Refusal.Failed { why: "no agent" } }
+                defer agent.close()
+                let _ = mine.run(.ListAccounts)?
+                let few: u64 = inbox(mut mine)?.len()
+                let _ = mine.run(.Search { query: "letter", before: .None, limit: 5 })?
+                let none: Result<actions.Output, actions.Refusal> = try mine.run(.Read { message: 999 })
+                shown.store(few == 1 && none is .Err(.NotFound { .. }), .Release)
+                let early: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                refused.store(early is .Err(.Failed { why }) && why.contains("is starting") && p.state().trial is .Some(_), .Release)
+                untouched.store(is_untouched(path, was), .Release)
+                looked.store(sync.wall_seconds(), .Release)
+                if ends == .Nothing { return .Ok(true) }
+                // So that the times say when it was, and not when it was written.
+                pass_time(1100)
+                match ends {
+                    .Window => poke(proves),
+                    .Change => { let _ = mine.run(.AddAccount { name: "local", address: "a@example.test", url: "", user: "", read_only: false })? }
+                    .Sync => { let _ = mine.run(.Sync { account: .None })? }
+                    .Backup => if mine.run(.BeginBackup)? is .Held { number } { let _ = mine.run(.EndBackup { number })? },
+                    .Nothing => {}
+                }
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while p.state().trial is .Some(_) && std.sys.Clock.now() < end { pass_time(5) }
+                // The other thread is back too.
+                let all: u64 = inbox(mut mine)?.len()
+                let late: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                allowed.store(all == 2 && late is .Ok(_) && p.state().trial is .None, .Release)
+                true
+            }
+        })
+        cut(proves)
+        cut(proved)
+        assert "$ends $ok $left" == "$ends ${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
+        assert shown.load(.Acquire)
+        assert refused.load(.Acquire)
+        assert untouched.load(.Acquire)
+        assert allowed.load(.Acquire) == (ends != .Nothing)
+        // A trial that has not ended leaves the store as it was, also when the program closes it.
+        assert is_untouched(path, was) == (ends == .Nothing) && (p.state().trial is .Some(_)) == (ends == .Nothing)
+        let (new, times): (Vec<str>, Vec<i64>) = logged(path)?
+        if ends == .Nothing { assert new == old } else {
+            assert new[0..old.len()] == old
+            assert new[old.len()..old.len() + 4] == ["owner list-accounts done", "owner list-threads done", "owner search done", "owner read refused"]
+            assert times[old.len() + 3] <= looked.load(.Acquire)
+            assert new.len() > old.len() + 5 && new[new.len() - 1] == "agent:helper list-accounts done" && times[new.len() - 1] > looked.load(.Acquire)
+        }
+    } }
+}
+
+/// While there is a file at `busy`, somebody else holds the lock to write in the store. While there is one at `full`, a change cannot be put on the disk.
+priv layer Hindered(move busy: str, move full: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        // The byte that everybody who writes in an SQLite file with a log has to lock.
+        if how is .RangeExclusive { start, len } && start == 120 && len == 1 && (std.sys.Fs.exists(busy) ?? false) { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        // Only the end of a change is written to the disk in this way.
+        if how is .Ordered && (std.sys.Fs.exists(full) ?? false) { fail std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "" } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "what was looked at in a trial is kept while it cannot be written, and the daemon writes it later by itself" {
+    // On Windows the engine has the whole file, and there is no such lock.
+    if std.os.target() is .Windows { return }
+    for by_window in [true, false] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let token: str = token_of([5u8; 32])
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let home: i64 = s.add_account("home", "alice@example.test")?
+            let agent: i64 = s.add_agent("helper", std.crypto.sha256(token), sync.wall_seconds())?
+            s.allow(agent, home, "read", false, sync.wall_seconds())?
+        }
+        let (old, _): (Vec<str>, Vec<i64>) = logged(path)?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format())?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let edit: actions.Call = .AddAccount { name: "local", address: "a@example.test", url: "", user: "", read_only: false }
+        let busy: str = "$dir/busy"
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = provide { std.sys.Fs = Hindered(busy.clone(), "$dir/full") } { stand(c, true, { mut mine, b =>
+            try {
+                let found: Option<Client> = greet(b, .Some(token.clone()))?
+                let .Some(agent) = move found else { fail actions.Refusal.Failed { why: "no agent" } }
+                defer agent.close()
+                let _ = mine.run(.ListAccounts)?
+                std.sys.Fs.write(busy, [1u8]) ?? fail actions.Refusal.Failed { why: "no file" }
+                let early: Result<actions.Output, actions.Refusal> = if by_window {
+                    poke(proves)
+                    .Err(.Failed { why: "cannot begin to work" })
+                } else { try mine.run(edit) }
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while p.state().trial is .Some(_) && std.sys.Clock.now() < end { pass_time(5) }
+                // The answer comes after the first try, because the daemon does one thing at a time. An agent never ends a trial, so it is still waiting.
+                let waits: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                // The owner can look at mail meanwhile.
+                let there: bool = mine.run(.ListAccounts)? is .Accounts { .. } && p.state().trial is .None && log_of(path) == 0
+                std.sys.Fs.remove(busy) ?? fail actions.Refusal.Failed { why: "it stays" }
+                // Nobody asks for anything now, so nothing but the daemon itself can write it. A question would wake it.
+                end = std.sys.Clock.now() + 10_000_000_000
+                while log_of(path) == 0 && std.sys.Clock.now() < end { pass_time(20) }
+                let alone: bool = log_of(path) > 0
+                let allowed: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                let _ = mine.run(edit)?
+                early is .Err(.Failed { why }) && why.contains("cannot begin to work") && waits is .Err(.Failed { why }) && why.contains("is starting") && there && alone && allowed is .Ok(_)
+            }
+        }) }
+        cut(proves)
+        cut(proved)
+        assert "$by_window $ok $left" == "$by_window ${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
+        let (new, _): (Vec<str>, Vec<i64>) = logged(path)?
+        assert new.len() > old.len() + 3 && new[0..old.len()] == old
+        assert new[old.len()..old.len() + 4] == ["owner list-accounts done", "owner list-accounts done", "agent:helper list-accounts done", "owner add-account done"]
+    } }
+}
+
+/// How much there is in the log beside the store.
+priv fn log_of(path: str) -> u64 needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$path-wal")
+    if st is .Some(x) { x.len } else { 0 }
+}
+
+test "a daemon whose store the engine has given up on after a trial ends, and the next one works at once" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let token: str = token_of([5u8; 32])
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let home: i64 = s.add_account("home", "alice@example.test")?
+            let agent: i64 = s.add_agent("helper", std.crypto.sha256(token), sync.wall_seconds())?
+            s.allow(agent, home, "read", false, sync.wall_seconds())?
+        }
+        let (old, _): (Vec<str>, Vec<i64>) = logged(path)?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format())?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let full: str = "$dir/full"
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = provide { std.sys.Fs = Hindered("$dir/busy", full.clone()) } { stand(c, true, { mut mine, other =>
+            std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+            try {
+                let _ = mine.run(.ListAccounts)?
+                std.sys.Fs.write(full, [1u8]) ?? fail actions.Refusal.Failed { why: "no file" }
+                poke(proves)
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while (try mine.run(.ListAccounts)) is .Ok(_) && std.sys.Clock.now() < end { pass_time(20) }
+                std.sys.Clock.now() < end
+            }
+        }) }
+        assert ok == .Ok(true) && left is .Err(.Failed { why }) && why.contains("has to be opened again")
+        assert p.state().trial is .None && p.state().now == "0.1.4"
+        // The window goes on, and starts another with the same configuration. The owner changes nothing. It works also when the bell is silent.
+        let .Some((quiet_far, quiet)) = wire(.Socket) else { assert false }
+        for bell in [quiet, proved] {
+            c.trial = .Some(Trial { place: p.clone(), proved: bell })
+            let (after, served): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, b => gets_answer(b, token) })
+            assert after == .Ok(false) && served == .Ok(true)
+        }
+        cut(quiet_far)
+        cut(quiet)
+        // It is not known whether the trial has ended when that cannot be read, so no daemon starts. This is longer than any state is.
+        let state: str = "${p.versions()}/state"
+        let was: Vec<u8> = std.sys.Fs.read(state)?
+        std.sys.Fs.write(state, [10u8 for _ in 0..70_000u64])?
+        let (blind, _): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, _b => .Ok(true) })
+        std.sys.Fs.write(state, was)?
+        assert blind is .Err(.Failed { why }) && why.contains("cannot be read now")
+        cut(proves)
+        cut(proved)
+        // The lines can be there or not. Everything from before is.
+        let (new, _): (Vec<str>, Vec<i64>) = logged(path)?
+        assert new[0..old.len()] == old
+        let s: store.Store = store.Store.open(path)?
+        defer s.close()
+        assert s.accounts()?.len() == 1
+    }
+}
+
+/// Whether an agent gets an answer the first time it asks.
+priv fn gets_answer(b: Line, token: str) -> Result<bool, actions.Refusal> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let found: Option<Client> = greet(b, .Some(token.clone()))?
+        let .Some(agent) = move found else { fail actions.Refusal.Failed { why: "no agent" } }
+        defer agent.close()
+        let got: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+        got is .Ok(_)
+    }
+}
+
+/// Counts how often somebody waits for something to happen.
+priv layer Counted(move waits: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        waits.with_mutex({ mut n => n += 1 })
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "a trial that cannot be ended when the window has drawn ends by itself later, also in the next daemon" {
+    for by_next in [false, true] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let token: str = token_of([5u8; 32])
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            let home: i64 = s.add_account("home", "alice@example.test")?
+            let agent: i64 = s.add_agent("helper", std.crypto.sha256(token), sync.wall_seconds())?
+            s.allow(agent, home, "read", false, sync.wall_seconds())?
+        }
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format() - 1)?
+        std.sys.Fs.write(place.copy_of(path), [3u8])?
+        assert p.note_copy(path)
+        // A folder has the name of what the trial has to write to end, so it cannot end.
+        let way: str = "${place.kept_of(path)}.from"
+        std.sys.Fs.create_dir_mode(way, 0o700)?
+        std.sys.Fs.write("$way/x", [1u8])?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let waits: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = provide { std.sys.Poll = Counted(waits.share()) } { stand(c, true, { mut mine, b =>
+            try {
+                let found: Option<Client> = greet(b, .Some(token.clone()))?
+                let .Some(agent) = move found else { fail actions.Refusal.Failed { why: "no agent" } }
+                defer agent.close()
+                poke(proves)
+                // The answer comes after the first try.
+                let early: Result<actions.Output, actions.Refusal> = try agent.run(.ListAccounts)
+                let before: u64 = waits.with_mutex({ mut n => n })
+                pass_time(1500)
+                // It looks again now and then, and not all the time.
+                let calm: bool = waits.with_mutex({ mut n => n }) < before + 20
+                let still: bool = early is .Err(.Failed { why }) && why.contains("is starting") && mine.run(.ListAccounts)? is .Accounts { .. } && p.state().trial is .Some(_)
+                if by_next { return .Ok(calm && still) }
+                std.sys.Fs.remove_tree(way) ?? fail actions.Refusal.Failed { why: "it stays" }
+                let alone: bool = has_ended(p)
+                calm && still && alone && (try agent.run(.ListAccounts)) is .Ok(_)
+            }
+        }) }
+        std.sync.Shared.release_mutex(move waits)
+        assert "$by_next $ok $left" == "$by_next ${Result<bool, actions.Refusal>.Ok(true)} ${Result<bool, actions.Refusal>.Ok(false)}"
+        if by_next {
+            assert p.state().trial is .Some(_)
+            std.sys.Fs.remove_tree(way)?
+            // The bell rang for the daemon before.
+            let (after, served): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, b => if has_ended(p) { gets_answer(b, token) } else { .Ok(false) } })
+            assert after == .Ok(false) && served == .Ok(true)
+        }
+        cut(proves)
+        cut(proved)
+        assert p.state().trial is .None && p.state().now == "0.1.4" && !std.sys.Fs.exists(place.copy_of(path))?
+    } }
+}
+
+/// Waits until the trial has ended, without asking the daemon for anything: that would wake it.
+priv fn has_ended(p: place.Place) -> bool needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while p.standing() != .Some(.Passed) && std.sys.Clock.now() < end { pass_time(20) }
+    p.standing() == .Some(.Passed)
+}
+
+/// Keeps others from changing which version is used, as a program does while it changes that.
+priv fn hold_versions(p: place.Place) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
+    let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${p.versions()}/lock"), .ReadWriteCreateNoFollow, 0o600)
+    let .Some(fd) = move made else { fail actions.Refusal.Failed { why: "no lock" } }
+    for _ in 0..200u64 {
+        let r: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        if r is .Some(_) { return move fd }
+        pass_time(10)
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    fail actions.Refusal.Failed { why: "the lock is held" }
+}
+
+test "a version that is given up while it cannot end its trial fetches, sends and writes nothing, and neither does the next daemon" {
+    for gives_up in [true, false] { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let server: fake.Server = fake.Server.open()?
+        let c: Config = config_in(dir)
+        let account: i64 = post_waits(path, server.url())?
+        let saved: Option<()> = try c.vault.save(vault.Owner { name: "work", url: server.url(), user: "alice" }, "correct horse")
+        assert saved is .Some(_)
+        let root: place.Place = place.Place { root: dir.clone(), inside: "" }
+        root.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format() - 1)?
+        std.sys.Fs.write(place.copy_of(path), [3u8])?
+        assert root.note_copy(path)
+        // A folder has the name of what the trial has to write to end, so it cannot end.
+        let way: str = "${place.kept_of(path)}.from"
+        std.sys.Fs.create_dir_mode(way, 0o700)?
+        std.sys.Fs.write("$way/x", [1u8])?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.4" }
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let was: Vec<u8> = std.sys.Fs.read(path)?
+        let state: str = "${p.versions()}/state"
+        // What another start writes when it gives the version up while the store is held, and when the copy is in its place.
+        let given: Vec<u8> = std.bytes.of_str("mail versions 1\nnow \nbefore 0 \nbad 0.1.4\nrestore ${store.format() - 1} $path\nnote back 0.1.4\nend\n")
+        let over_with: Vec<u8> = std.bytes.of_str("mail versions 1\nnow \nbefore 0 \nbad 0.1.4\nend\n")
+        let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let asked: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = (.Ok(false), .Ok(false))
+        let later: Vec<Result<bool, actions.Refusal>> = []
+        let b: std.sync.Mutex<fake.Box> = fake.mail_box(1)
+        let _ = fake.make_place(b, "Drafts", "drafts")
+        let _ = fake.make_place(b, "Sent", "sent")
+        let url: str = server.url()
+        scope {
+            let post: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork {
+                server.run(over, { q =>
+                    let _ = asked.fetch_add(1, .AcqRel)
+                    fake.reply(b, url, q)
+                })
+            }
+            let (end, did): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, other =>
+                std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+                try {
+                    poke(proves)
+                    // The owner is told where it is said what is wrong with an account.
+                    let told: bool = until(mut mine, account, { h => h.problem.contains("no mail is fetched or sent yet") && h.problem.contains("cannot begin to work") })?
+                    if gives_up {
+                        let lock: std.os.Fd = hold_versions(p)?
+                        let wrote: Option<()> = try std.sys.Fs.write(state, given)
+                        std.sys.Fs.close(move lock) ?? ()
+                        if wrote is .None { fail actions.Refusal.Failed { why: "no state" } }
+                    }
+                    // Nothing else is in the way now.
+                    std.sys.Fs.remove_tree(way) ?? fail actions.Refusal.Failed { why: "it stays" }
+                    if gives_up {
+                        let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                        while (try mine.run(.ListAccounts)) is .Ok(_) && std.sys.Clock.now() < end { pass_time(20) }
+                        told && std.sys.Clock.now() < end
+                    } else { told && until(mut mine, account, { h => h.outbox == 0 && h.problem == "" })? && fake.sent(b).len() == 1 }
+                }
+            })
+            left = end
+            ok = did
+            if gives_up {
+                // The window goes on, and starts another with the same configuration. Before and after the copy has been put back.
+                for text in [given, over_with] {
+                    std.sys.Fs.write(state, text) ?? ()
+                    let (r, _): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, other =>
+                        std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+                        // Long enough for an account that is used to have asked its server.
+                        pass_time(500)
+                        .Ok(true)
+                    })
+                    later.push(r)
+                }
+            }
+            over.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move post)
+        }
+        cut(proves)
+        cut(proved)
+        let sent: u64 = fake.sent(b).len()
+        let _ = std.sync.Mutex.into_inner(move b)
+        let no: Result<bool, actions.Refusal> = .Err(failed(place.GIVEN_UP))
+        assert ok == .Ok(true)
+        if gives_up {
+            assert left == no && later == [no.clone(), no.clone()]
+            assert asked.load(.Acquire) == 0 && sent == 0
+            assert is_untouched(path, was) && std.sys.Fs.read(place.copy_of(path))? == [3u8].to_vec()
+        } else { assert left == .Ok(false) && asked.load(.Acquire) > 0 && sent == 1 && !is_untouched(path, was) }
+    } }
+}
+
+test "a store that waits for its copy is opened by nobody, and one that was not changed is" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "now")?
+        let k: Upkeep = keep_at(dir, "http://127.0.0.1:1")
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        // Nobody asks for new versions here, as in a program without upkeep.
+        let c: Config = config_in(dir)
+        c.here = .Some(p.clone())
+        for (format, waits) in [(store.format() - 1, true), (store.format(), false)] {
+            std.sys.Fs.write("${p.versions()}/state", std.bytes.of_str("mail versions 1\nnow \nbefore 0 \nbad 0.1.5\nrestore $format $path\nend\n"))?
+            // While another program has it, that is what is said.
+            let busy: store.Store = store.Store.open(path)?
+            let held: Result<store.Store, store.Error> = try open_ours(path, .None, .Some(p.clone()))
+            busy.close()
+            match move held { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e is .Busy } }
+            let r: Result<store.Store, store.Error> = try open_ours(path, .None, .Some(p.clone()))
+            match move r { .Ok(s) => { s.close(); assert !waits }, .Err(e) => { assert waits && e.text() == place.WAITS && is_given_up(e.text()) } }
+            let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, other =>
+                std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+                .Ok(true)
+            })
+            if waits { assert left == .Err(failed(place.WAITS)) && renew(path, k, .Mail) == .Same } else { assert left == .Ok(false) && ok == .Ok(true) }
+        }
+    }
+}
+
+test "a version that is still being tried does not open the store when it is started from its own folder" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "now")?
+        let was: Vec<u8> = std.sys.Fs.read(path)?
+        let (tried, worked): (str, str) = ("trial 1 app\ncopy $path\n", "before 0 0.1.3\n")
+        // The program that was installed is not stopped when it changes nothing, and neither is a version that has worked.
+        for (inside, rest, opens) in [("0.1.4", "before ${store.format() - 1} 0.1.3\n$tried", false), ("", "before ${store.format()} 0.1.3\n$tried", true), ("0.1.4", worked.clone(), true)] {
+            let p: place.Place = place.Place { root: dir.clone(), inside: inside.clone() }
+            std.sys.Fs.write("${p.versions()}/state", std.bytes.of_str("mail versions 1\nnow 0.1.4\n${rest}end\n"))?
+            let why: str = p.started_alone()
+            assert (why == "") == opens && (opens || why.contains("start the program that was installed, in the folder $dir") && why.contains("install the same version or a newer one"))
+            let r: Result<store.Store, store.Error> = try open_ours(path, .None, .Some(p.clone()))
+            match move r { .Ok(s) => { s.close(); assert opens }, .Err(e) => { assert !opens && e.text() == why } }
+            let c: Config = config_in(dir)
+            c.here = .Some(p.clone())
+            let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut _mine, other =>
+                std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+                .Ok(true)
+            })
+            if opens { assert left == .Ok(false) && ok == .Ok(true) } else { assert left == .Err(failed(why)) && is_untouched(path, was) }
+        }
+    }
+}
+
+test "the installed program does not change a store while the copy of a version on trial can still come back" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "now")?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        // The trial could not be ended, as on a disk that is full.
+        std.sys.Fs.write("${p.versions()}/state", std.bytes.of_str("mail versions 1\nnow 0.1.4\nbefore ${store.format() - 1} 0.1.3\ntrial 2 app\ncopy $path\nend\n"))?
+        let was: Vec<u8> = std.sys.Fs.read(path)?
+        let r: Result<store.Store, store.Error> = try open_ours(path, .None, .Some(p.clone()))
+        match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert is_given_up(e.text()) && e.text().contains("start the window") } }
+        assert is_untouched(path, was)
+        std.sys.Fs.write("${p.versions()}/state", std.bytes.of_str("mail versions 1\nnow \nbefore 0 \nend\n"))?
+        open_ours(path, .None, .Some(p.clone()))?.close()
+    }
+}
+
+test "a daemon that hears from a change by the owner that its version was given up ends at once" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = ready_store(dir, "")?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.4" }
+        place.Place { root: dir.clone(), inside: "" }.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format() - 1)?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let was: Vec<u8> = std.sys.Fs.read(path)?
+        let given: Vec<u8> = std.bytes.of_str("mail versions 1\nnow \nbefore 0 \nbad 0.1.4\nrestore ${store.format() - 1} $path\nend\n")
+        // The bell never rings.
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, other =>
+            std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+            try {
+                std.sys.Fs.write("${p.versions()}/state", given) ?? fail actions.Refusal.Failed { why: "no state" }
+                let r: Result<actions.Output, actions.Refusal> = try mine.run(.AddAccount { name: "local", address: "a@example.test", url: "", user: "", read_only: false })
+                let end: u64 = std.sys.Clock.now() + 5_000_000_000
+                while (try mine.run(.ListAccounts)) is .Ok(_) && std.sys.Clock.now() < end { pass_time(20) }
+                // The owner is told why, and then it is gone.
+                r is .Err(e) && e == failed(place.GIVEN_UP) && std.sys.Clock.now() < end
+            }
+        })
+        cut(proves)
+        cut(proved)
+        assert ok == .Ok(true) && left == .Err(failed(place.GIVEN_UP)) && is_untouched(path, was)
+    }
+}
+
+test "the daemon answers while another program changes which version is used, and then ends the trial" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let _ = ready_store(dir, "")?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format())?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, other =>
+            std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+            try {
+                let lock: std.os.Fd = hold_versions(p)?
+                let began: u64 = std.sys.Clock.now()
+                poke(proves)
+                let first: Result<actions.Output, actions.Refusal> = try mine.run(.ListAccounts)
+                // The next try is after a second.
+                pass_time(1200)
+                let next: Result<actions.Output, actions.Refusal> = try mine.run(.ListAccounts)
+                let took: u64 = std.sys.Clock.now() - began
+                let still: bool = p.state().trial is .Some(_)
+                std.sys.Fs.close(move lock) ?? ()
+                // One that waits for the lock does that for ten seconds.
+                first is .Ok(_) && next is .Ok(_) && took < 6_000_000_000 && still && has_ended(p)
+            }
+        })
+        cut(proves)
+        cut(proved)
+        assert ok == .Ok(true) && left == .Ok(false)
+    }
+}
+
+/// Until then the system cannot read the file.
+priv layer Dim(move file: str, until: u64): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == file && std.sys.Clock.now() < until { fail std.sys.IoError { kind: .WouldBlock, path: "" } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "a daemon goes on trying to read whether its version is on trial when that takes more than a second" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let _ = ready_store(dir, "")?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "" }
+        p.choose("0.1.4", .App, update.KEYS, "0.1.3", store.format())?
+        let .Some((proves, proved)) = wire(.Socket) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = provide { std.sys.Fs = Dim("${p.versions()}/state", std.sys.Clock.now() + 1_500_000_000) } { stand(c, true, { mut _mine, other =>
+            std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+            .Ok(true)
+        }) }
+        cut(proves)
+        cut(proved)
+        assert ok == .Ok(true) && left == .Ok(false)
+    }
+}
+
+priv fn drafts_in(mut mine: Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if mine.run(.ListDrafts { account: .None })? is .Drafts { list } { list.len() } else { 0 }
 }
 
 test "a store that is damaged beside a real log is left alone too" {
@@ -662,7 +1531,7 @@ test "a store that is damaged beside a real log is left alone too" {
         std.sys.Fs.write(path, junk)?
         std.sys.Fs.write("$path-wal", log)?
         std.sys.Fs.write("$path.before", [3])?
-        assert refuse_trial(path, p, "0.1.5", .Some(1_000_000_000_000)).contains("cannot read your mail") && p.state().restore.len() == 0
+        assert why_not(refuse_trial(path, p, "0.1.5", { => .Some(1_000_000_000_000) })).contains("cannot read your mail") && p.state().restore.len() == 0
         let r: Result<store.Store, store.Error> = try open_ours(path)
         match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text().contains("can be older") } }
         assert std.sys.Fs.read(path)? == junk && std.sys.Fs.read("$path-wal")? == log && std.sys.Fs.read("$path.before")? == [3u8].to_vec()
@@ -721,6 +1590,18 @@ test "a version that was installed by hand copies the store too before it change
         match move r { .Ok(s) => s.close(), .Err(_) => {} }
         let copies: Vec<str> = ["$dir/${x.name}" for x in std.sys.Fs.list(dir)? if x.name.contains(".original")]
         assert copies.len() == 1 && std.sys.Fs.read(copies[0])? == bytes
+    }
+}
+
+test "a file gets one more name, and never one that is used" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for (name, byte) in [("a", 1u8), ("b", 2)] { std.sys.Fs.write("$dir/$name", [byte])? }
+        assert is_linked("$dir/a", "$dir/c") && !is_linked("$dir/a", "$dir/b") && !is_linked("$dir/none", "$dir/d")
+        // Another file in its place takes only that name away from it.
+        std.sys.Fs.rename("$dir/b", "$dir/a")?
+        assert std.sys.Fs.read("$dir/a")? == [2u8].to_vec() && std.sys.Fs.read("$dir/c")? == [1u8].to_vec()
     }
 }
 
