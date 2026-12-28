@@ -318,6 +318,9 @@ the store has a newer format than it: a version that changed the store itself wa
 SQLite locks 512 bytes at 1 GiB in the file, and never has anything in the page where they are. On Windows nobody can read bytes that are locked, so the
 copy leaves them out. Without that no store of more than 1 GiB could be copied there.
 
+The database has a second file beside a store, `-shm`, on Linux and macOS and never on Windows. An empty one that is there on Windows stops the first
+change of the store, as if another program were using it. So none is made there for the copy that is changed.
+
 ## What this does not stop
 
 - **Whoever controls the repository can put bad code in the program before it is built.** The signature says that the owner of the key
