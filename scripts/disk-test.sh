@@ -12,6 +12,14 @@ cp scripts/test.sh scripts/mutants.sh "$dir/work/scripts/"
 cat > "$dir/bin/blood" <<'EOF'
 #!/usr/bin/env bash
 shift; db=$1; name=${3:-$2}
+# The code is looked at before the tests run. What is `odd` or `partly` so is accepted then, and turned down when the tests are built.
+if [ "$2" = check ]; then
+    if grep -qs slow code; then exit 124; fi
+    if grep -qs unbuilt code; then echo "[load] rejected syntax_error: expected a brace"; exit 1; fi
+    exit 0
+fi
+if grep -qs odd code; then echo "refused request: [load] rejected unbound_name: f"; exit 2; fi
+if grep -qs partly code; then echo "rejected unbound_name: f"; echo "ok listed=0 passed=1 failed=0 skipped=0 refused=1"; exit 1; fi
 mkdir -p "$db"
 mb=8; [ "$name" != large ] || mb=30
 [ -s "$db/cache" ] || head -c "${mb}M" /dev/zero > "$db/cache"
@@ -120,4 +128,25 @@ if BLOOD_JOBS=1 scripts/mutants.sh > "$dir/out"; then fail "a change that no tes
 for want in '^caught  code: good -> broken ' '^  fail cases=1: ' '^UNTRIED code: good -> late ' '^MISSED  code: good -> other ' '^1 of 3 caught$'; do
     [ "$(grep -c "$want" "$dir/out")" = 1 ] || { cat "$dir/out"; fail "expected once: $want"; }
 done
+# Broken code that does not build is not a change that no test noticed. The run fails, also when all the others are caught.
+for bad in unbuilt odd partly; do
+    printf 'small\tcode\tgood\tbroken\nsmall\tcode\tgood\t%s\n' "$bad" > scripts/mutants.txt
+    if BLOOD_JOBS=1 scripts/mutants.sh > "$dir/out"; then fail "code that does not build was not reported: $bad"; fi
+    for want in "^BROKEN  code: good -> $bad " 'rejected' '^caught  code: good -> broken ' '^1 of 2 caught$'; do
+        [ "$(grep -c "$want" "$dir/out")" = 1 ] || { cat "$dir/out"; fail "expected once: $want"; }
+    done
+    if grep -q '^MISSED' "$dir/out"; then cat "$dir/out"; fail "code that does not build was called missed"; fi
+done
+# --check finds it without running a test, goes on after it, and leaves nothing behind.
+printf 'small\tcode\tgood\tunbuilt\nsmall\tcode\tgood\tother\nsmall\tcode\tgood\tslow\nsmall\tcode\tnowhere\tx\nlarge\tcode\tgood\tbroken\n' > scripts/mutants.txt
+rm -f "$SEEN"/*
+if scripts/mutants.sh --check > "$dir/out"; then fail "--check did not report code that does not build"; fi
+for want in '^BROKEN  code: good -> unbuilt ' '^UNTRIED code: good -> slow ' '^STALE   code: ' '^2 of 5 can be built$'; do
+    [ "$(grep -c "$want" "$dir/out")" = 1 ] || { cat "$dir/out"; fail "expected once: $want"; }
+done
+[ -z "$(ls "$SEEN")" ] || fail "--check ran a test"
+if ls build | grep -q mutants; then fail "--check left its copy behind"; fi
+[ "$(cat code)" = good ] || fail "--check changed the working copy"
+scripts/mutants.sh --check large > "$dir/out" || { cat "$dir/out"; fail "--check of one package"; }
+grep -q '^1 of 1 can be built$' "$dir/out" || { cat "$dir/out"; fail "--check looked at another package"; }
 echo "ok: the caches stay within their limits, and what failed is kept"
