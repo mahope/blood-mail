@@ -5,6 +5,8 @@ It reads which version it is from the file `version` beside it. The steps of an 
 order and with the same names of files, with a short pause at each. The older versions start the newer one, count its starts, and put the
 store back, as they do. Its stores are those of rehearse/stores.py.
 
+A disk with a file `.speed` is as slow as that says, if it is not 0. FAKE_PROVING is how many seconds a version on trial gets, instead of 900.
+
 FAKE_FAULT makes the new version wrong in one way: lost, twice, missing, half, nocopy, noask, never, hang, standstill. With noempty it is right, but
 the moment when its log is emptied cannot be seen from outside.
 """
@@ -156,7 +158,10 @@ def is_approved(folder, version):
 
 def start(root, version, trial):
     env = dict(os.environ, FAKE_STARTED="trial" if trial else "yes", FAKE_ROOT=root)
-    return subprocess.run([os.path.join(root, "versions", version, "mail.exe"), *sys.argv[1:]], env=env).returncode
+    try:
+        return subprocess.run([os.path.join(root, "versions", version, "mail.exe"), *sys.argv[1:]], env=env, timeout=int(os.environ.get("FAKE_PROVING", "900")) if trial else None).returncode
+    except subprocess.TimeoutExpired:
+        return 1
 
 
 def put_back(state, store):
@@ -230,11 +235,15 @@ def needs(length, copies):
 
 
 def copy_file(a, b):
+    speed = os.path.join(os.path.dirname(os.path.dirname(a)), ".speed")
+    speed = int(open(speed).read()) if os.path.exists(speed) else 0
+    slow = size(a) / (speed * 250000) if speed else 0
     with open(a, "rb") as f, open(b, "wb") as t:
         data = f.read()
         t.write(data[: len(data) // 2])
         t.flush()
         rest()
+        time.sleep(slow)
         t.write(data[len(data) // 2:])
     rest()
 

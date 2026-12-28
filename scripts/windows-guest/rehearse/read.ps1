@@ -41,7 +41,7 @@ foreach ($a in $all) {
 }
 # Every case has a function, and each of its points is looked at somewhere.
 $text = ($all | ForEach-Object { $_.tree.Extent.Text }) -join "`n"
-foreach ($line in Get-Content (Join-Path $folder 'cases.txt') | Where-Object { $_ -match '^[ABC]\s' }) {
+foreach ($line in Get-Content (Join-Path $folder 'cases.txt') | Where-Object { $_ -match '^[ABC]\s' -and $_ -notmatch '\slook$' }) {
   $p = $line.Trim() -split '\s+'; $case = ($p[1] -split '-')[0]; if (-not $made["Case-$case"]) { "nobody has made Case-$case"; $bad++ }
   foreach ($point in $p[4..($p.Count - 1)]) {
     # Only this one may be missing. See cases.txt.

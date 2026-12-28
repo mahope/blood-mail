@@ -8,7 +8,8 @@ from_stick() { :; }
 room() { :; }
 install_windows() { tell "SEEN this is a rehearsal, with programs that only look like ours"; }
 make_disks() { mkdir -p disks/OUT disks/SMALL disks/EXFAT disks/SLOW disks/BIG; if [ "$what" = C ]; then cp big.db disks/BIG/; fi; }
-choose_disks() { extra=(); }
+choose_disks() { extra=(); echo "$1" > disks/SLOW/.speed; }
+make_look() { :; }
 open_disk() { rmdir "$2" && ln -s "disks/${1^^}" "$2"; }
 close_disk() { rm "$2" && mkdir "$2"; }
 # What it is given are the two serial ports: -serial file:X -serial file:Y.

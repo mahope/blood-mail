@@ -29,7 +29,7 @@ rehearse() {
     case "$only" in all|"$name") ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
     at="$work/$name"; rm -rf "$at"; cp -r "$base" "$at"
     # What only Windows can do is left out.
-    awk -v m="$machine" -v c="$cases" '$1 == m && $4 !~ /windows/ && (c == "-" || $2 ~ c)' "$here/cases.txt" > "$at/files/cases.txt"
+    awk -v m="$machine" -v c="$cases" '$1 == m && $4 !~ /windows/ && (c == "-" || $2 ~ c)' "$here/cases.txt" "$here/rehearse/three.txt" > "$at/files/cases.txt"
     echo "=== $name: $(wc -l < "$at/files/cases.txt") cases, from $(date +%T)"
     env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 STILL=20 SLOW_START=60 GUEST_MOST=20 "$@" "$here/run.sh" "$at" "$machine" 120 > "$at.txt" 2>&1 || code=$?
     # A line that went to a file with another name than the right one, as when a function hides the name of the log.
@@ -41,7 +41,8 @@ rehearse() {
 }
 rehearse green-A A - 0 '^GREEN'
 rehearse green-B B - 0 '^GREEN'
-rehearse green-C C - 0 '^GREEN'
+# A start on trial gets 5 seconds here, so that the slower disk needs two, as it does with 900 seconds and the real store.
+rehearse green-C C - 0 '^GREEN' FAKE_PROVING=5
 rehearse lost B '^letters$' 10 'FAIL letters counted .*LOST the message second' FAKE_FAULT=lost
 rehearse twice B '^letters$' 10 'FAIL letters counted .*TWICE the message first' FAKE_FAULT=twice
 rehearse missing A '^kill-v013$' 10 'FAIL kill-v013 store-there' FAKE_FAULT=missing
@@ -55,6 +56,13 @@ rehearse standstill B '^letters$' 30 'STOOD STILL' FAKE_FAULT=standstill
 rehearse slow B '^letters$' 30 'LATE letters it was not done after 3 s' GUEST_CASE=3 FAKE_PAUSE=2
 # Every random kill comes when the update is over, so none of them says anything.
 rehearse late A '^kill-v013$' 40 'UNSURE kill-v013 kills only 0 of 60' GUEST_LATE=9000
+# And here every one comes before the new version is started.
+rehearse early A '^kill-v013$' 40 'UNSURE kill-v013 kills only 0 of' GUEST_LATE=-9000
+# Everything that was to be ended had ended by itself.
+rehearse miss A '^kill-v013$' 40 'UNSURE kill-v013 step-copying' GUEST_MISS=yes GUEST_LATE=9000
+rehearse missheld B '^held-(log|store)-v013$' 40 'UNSURE held-store-v013 held' GUEST_MISS=yes
+# One start is enough for the large store, so nobody sees the second.
+rehearse onestart C '^large-40$' 40 'UNSURE large-40 second-start'
 # The log is emptied where nobody can see it. That alone is not red, and it is said. Without 20 kills it is red too.
 rehearse emptied A '^kill-v013$' 0 'kill-v013 step-emptied: not hit in Windows; every file operation was cut off one by one on Linux' FAKE_FAULT=noempty
 rehearse emptied-late A '^kill-v013$' 40 'kill-v013 did not show: kills step-emptied' FAKE_FAULT=noempty GUEST_LATE=9000
