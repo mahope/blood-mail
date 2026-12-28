@@ -47,6 +47,8 @@ rehearse twice B '^letters$' 10 'FAIL letters counted .*TWICE the message first'
 rehearse missing A '^kill-v013$' 10 'FAIL kill-v013 store-there' FAKE_FAULT=missing
 rehearse half A '^kill-v013$' 10 'FAIL kill-v013 undisturbed the two copies are not the same' FAKE_FAULT=half
 rehearse nocopy A '^twice-v013$' 10 'FAIL twice-v013 undisturbed' FAKE_FAULT=nocopy
+# The new version does not ask for room again when the version before was used in between.
+rehearse noask B '^again$' 10 'FAIL again asks-again' FAKE_FAULT=noask
 rehearse never A '^kill-v013$' 40 'UNSURE kill-v013 step-changing' FAKE_FAULT=never
 rehearse hang B '^letters$' 10 'FAIL letters answers .*did not end' FAKE_FAULT=hang
 rehearse standstill B '^letters$' 30 'STOOD STILL' FAKE_FAULT=standstill

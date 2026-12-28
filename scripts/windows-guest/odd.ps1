@@ -104,6 +104,39 @@ function Case-room($v) {
   } finally { EndAll; FreeRoom $top; Remove-Item $f.data -Recurse -Force }
 }
 
+# Ended after the second copy was made, then the version before writes a draft, and then the update goes on. The second copy is old now, so there
+# has to be one more, and the program asks for room again when .next is there already. Here there is room for the first question only.
+function Case-again {
+  $top = Drive 'SMALL'; $f = Place 'again' 'v013' (J $top 'data'); $db = $f.db; $store = 'v013-kill'; FreeRoom $top; Install $f; Put $f
+  # 0.1.3 from another folder. The installed one would go on with the update before it writes.
+  $g = @{ name = 'between'; exe = (J $src 'v013' 'mail.exe'); db = $db; data = $f.data; state = $f.state; old = $f.old; v = $f.v }
+  function Draft($name) { return (Say $g @('write', '--account', '1', '--to', 'bo@example.test', '--subject', $name, '--body', 'Text')).code -eq 0 }
+  try {
+    # A draft can make the store longer, and then the first question is already for two copies. That depends on what was written before, so the
+    # next try begins with one draft more.
+    $met = $false; $early = @()
+    for ($n = 0; $n -lt 8 -and -not $met; $n++) {
+      Fill $f $store; if ($n -gt 0) { $early += "early$n" }; foreach ($x in $early) { [void](Draft $x) }
+      Choose $f; [void](KillAt $f (Sign 'copying') 120); $o = @(Originals $f)
+      $met = (Step $f) -eq 'copying' -and (State $f) -match ' trial 1 ' -and $o.Count -eq 1 -and (There "$db.original.sum") -and (Draft 'between') -and (Size $db) -eq (Size $o[0]) -and (Size "$db-wal") -le 0
+    }
+    if (-not $met) { Unsure 'asks-again' "it was never ended with a second copy that is as long as the store after the draft, in $n tries. $(Tale $f)"; return }
+    $names = $early + 'between'; $all = Expected $store @() @($names | ForEach-Object { "$_=Text" }); $rule = "same$(($names | ForEach-Object { " +draft:$_=Text" }) -join '')"
+    $sum = Hash $db; $first = Hash $o[0]
+    # What was half done is the first thing that the next start removes, so it is not in the way of the count.
+    foreach ($e in '', '-wal', '-shm', '.lock') { if (There "$db.next$e") { Remove-Item "$db.next$e" -Force } }
+    LeaveRoom $top ([int64]((Needs $f 1) + (Size $db) / 2)); $r = Say $f @('update', 'try') 300
+    Must 'asks-again' ($r.said -match 'there is no room to copy the mail first.* It needs \d+ MB\. Nothing was changed' -and $r.said -notmatch $asks) "$($r.said) $(Tale $f)"
+    # The one that was ended and this one are the two starts that it gets, so it is given up at once, and not only refused.
+    Must 'given-up' ((State $f) -match 'bad 0\.1\.5') (Tale $f); Must 'unchanged' ((Hash $db) -eq $sum -and (FormatOf $db) -eq $f.old.f) (Tale $f)
+    $left = @('.next', '.next-wal', '.before', '.before.new', '.original.new', '.kept') | Where-Object { There "$db$_" }; Must 'nothing-left' (-not $left) (Tale $f)
+    Must 'extra-copy' (@(Originals $f).Count -eq 1 -and (Hash $o[0]) -eq $first) (Files $f); Must 'goes-on' ((Version $f) -eq $f.old.n) (Tale $f); Has $f $all 'goes-on'; Keep $f 'refused' $store $rule
+    # With room it works, and then there are two second copies: the old one, and one with the draft.
+    FreeRoom $top; Choose $f; [void](Say $f @('list') 300); Must 'forward' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT -and @(Originals $f).Count -eq 2) (Tale $f)
+    Has $f $all 'forward'; Keep $f 'forward' $store $rule
+  } finally { EndAll; FreeRoom $top; Remove-Item $f.data -Recurse -Force }
+}
+
 # A disk where a file cannot have two names, so there are three copies.
 function Case-exfat($part) {
   $top = Drive 'EXFAT'; $store = 'v013-kill'; $f = Place "exfat-$part" 'v013' (J $top 'data'); $db = $f.db; FreeRoom $top; Install $f; Put $f

@@ -66,6 +66,7 @@ code=0; python3 -I "$here/rehearse/real.py" "$work" "$here/count.py" $((ORDINARY
 [ -n "$update" ] || untried+=("the update by the installed version, two starts that fail, and going back to the copy: UPDATE.TXT was not given")
 echo "=== NOT TRIED here"
 for x in ${untried[@]+"${untried[@]}"} \
+    "too little room, also when it is asked for again after the version before was used in between: a disk that is that small needs root. The case \`again\` of machine B tries it" \
     "disk.sh make, open and close: losetup, a partition as a device, mkfs on it, and mount with ntfs-3g and allow_other. They need root" \
     "the loop mount of the stick, and fsck.fat on it. They need root" \
     "run.sh with QEMU: KVM, the firmware, qemu-img, the installation, the serial ports, the pictures, the limit of the disk, and being cut off" \

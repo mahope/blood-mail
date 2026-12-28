@@ -5,7 +5,7 @@ It reads which version it is from the file `version` beside it. The steps of an 
 order and with the same names of files, with a short pause at each. The older versions start the newer one, count its starts, and put the
 store back, as they do. Its stores are those of rehearse/stores.py.
 
-FAKE_FAULT makes the new version wrong in one way: lost, twice, missing, half, nocopy, never, hang, standstill. With noempty it is right, but
+FAKE_FAULT makes the new version wrong in one way: lost, twice, missing, half, nocopy, noask, never, hang, standstill. With noempty it is right, but
 the moment when its log is emptied cannot be seen from outside.
 """
 import datetime
@@ -205,10 +205,13 @@ def launch(store):
             s.give_up(version)
             if copied:
                 put_back(s, store)
-            s.save()
+            if not s.save():
+                return older()
             continue
         s.trial += 1
-        s.save()
+        if not s.save():
+            # What cannot be written down is not tried.
+            return older()
         if not is_approved(os.path.join(HERE, "versions", version), version):
             s.give_up(version)
             s.save()
@@ -314,7 +317,8 @@ def change(store, trial, state):
     copy_file(store, following)
     if used and sum_of(following) != used:
         # The version before was used since. That copy is whole, but old, so there has to be one more, and .next has taken room already.
-        if why := no_room(store, needs(size(store), 1 + third), free - size(following)):
+        why = no_room(store, needs(size(store), 1 + third), free - size(following)) if FAULT != "noask" else ""
+        if why:
             return why
         second(store)
     if FAULT == "never":
