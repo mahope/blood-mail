@@ -38,6 +38,11 @@ taken away by writing.
 - **The button is right under the bar, on the left.** At first it was under the text with the other findings, and there it fell out of a low window when
   Cc, Bcc and a file were there too. Now it is always in the window. "Send" is higher and on the right, and the times to choose between in "Send this message later"
   are lower, so a double click on one of those does not press it. While it is there, that line does not say who wrote the draft.
+- **On a phone it is under the row at the top, on the left**, and does not scroll away. The first of the times and actions to choose between would be there, so
+  while a draft or a request is open those begin a row lower. The page says that nobody knows before anything is pressed, as the window does.
+  With the keyboard up on a low screen only the button is there, in the same place, so that the field that is written in can be seen.
+- **What lies over the draft or the request takes the choice away.** The palette and the lists are closed by a click beside them, and the second click of two would
+  land on the button. So "Send" has to be pressed once more after they have been open.
 - **It is about one time.** The mark in the draft has a number, and the choice names the one that the owner has read about. If the draft was sent from somewhere else
   meanwhile, and nobody knows what came of that either, the choice does not count, and it has to be made again.
 - **When the choice did not send it**, because of that or because something new was found, there is no button in the line until "Send" has been pressed once
@@ -60,10 +65,10 @@ did other work too.
 
 ## What is left out
 
-- On a telephone the button is still under the text, where one has to scroll to it when the message is long.
 - Two mistakes in one address, and an address that is right but belongs to somebody else.
 - When the window is closing, nobody can answer, so what waits is sent without this check, except a draft that can have been sent before.
 - What was said is forgotten when the window closes, so it can be said once more after that.
 - For a message to more than 50 people, addresses are not compared.
 - The sheet closes and opens again when something is found, because the check is a part of sending. That takes a few hundredths of a second.
+  The list is there meanwhile. A press that is meant for the list in the moment when the sheet comes back lands on the sheet, and can be on "Send again".
 - The window does not show the other findings when an agent asks the owner to send something. They are in the answer to `read-request`.
