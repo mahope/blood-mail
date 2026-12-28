@@ -512,11 +512,72 @@ test "a copy that is not the same is not taken" {
         let sum: Sum = copy_bytes("/mail.db", "/copy")?
         is_same("/copy", sum, format().to_i64() - 1)?
         assert (try { is_same("/copy", sum, format().to_i64())? }) is .Err(_)
-        let bytes: Vec<u8> = std.sys.Fs.read("/copy")?
-        let last: u64 = bytes.len() - 1
-        bytes[last] = bytes[last] ^ 1
-        std.sys.Fs.write("/copy", bytes)?
+        std.sys.Fs.write("/copy", with_other_byte(std.sys.Fs.read("/copy")?))?
+        // Only the sum says it. What is in the last bytes of a store is another thing in each format, so it is not one of those.
+        assert look_at("/copy") == .Format { number: format() - 1 }
         assert (try { is_same("/copy", sum, format().to_i64() - 1)? }) is .Err(_)
+    }
+}
+
+/// The same store with one bit changed in a number that SQLite only keeps for others, so it can be opened and has the same format.
+priv fn with_other_byte(file: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = file.to_vec()
+    out[71] = out[71] ^ 1
+    out
+}
+
+/// A disk that writes something else than it was given in the first bytes of a store, once, when there is a file `flag`. It says that all went well.
+priv layer Wrong(move flag: str): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at != 0 || bytes.len() < 100 || !std.sys.Fs.exists(flag)? { return std.sys.Fs.write_at(fd, at, bytes)? }
+        std.sys.Fs.remove(flag)?
+        std.sys.Fs.write_at(fd, at, with_other_byte(bytes))?
+    }
+    ..
+}
+
+/// Makes an empty file, and when it is `hit`, the disk writes the next thing wrong.
+priv fn made_for(p: str, hit: str) -> bool needs { std.sys.Fs } { empty_file(p) && (p != hit || empty_file("/wrong")) }
+
+test "a copy that the disk wrote wrong stops the change, also when it can be opened, and the mail is as it was" {
+    // Which copy it is, whether the version is on trial, whether a file can have two names, and how many second copies there are then.
+    for (copy, tried, two_names, seconds) in [("original.new", true, true, 0u64), ("next", true, true, 1), ("before.new", true, false, 1), ("original.new", false, true, 0), ("next", false, true, 1)] {
+        provide { std.sys.MemFs } { provide { std.sys.Fs = Wrong("/wrong") } {
+            older("/mail.db")?
+            let was: Vec<u8> = std.sys.Fs.read("/mail.db")?
+            // Such a copy looks good, and is as long as the store.
+            std.sys.Fs.write("/looks", with_other_byte(was))?
+            assert look_at("/looks") == .Format { number: format() - 1 }
+            for wrong in [true, false] {
+                let told: u64 = 0
+                let hit: str = if wrong { "/mail.db.$copy" } else { "" }
+                let r: Result<Store, Error> = if tried {
+                    try Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p => made_for(p, hit) }, { from, to => renamed(from, to) }, { from, to => two_names && linked(from, to) }, { _ =>
+                        told += 1
+                        true
+                    })
+                } else { try Store.open_with_copy("/mail.db", { _ => true }, { p => made_for(p, hit) }, { from, to => renamed(from, to) }) }
+                match move r {
+                    .Ok(s) => {
+                        s.close()
+                        assert !wrong
+                    }
+                    .Err(e) => { assert wrong && e.text().contains("the copy of the store is damaged") }
+                }
+                // The disk did that.
+                assert !std.sys.Fs.exists("/wrong")?
+                if wrong {
+                    // What was read in the second copy can be noted beside it.
+                    let kept: Vec<str> = [x.clone() for x in originals()? if x.starts_with("mail.db.original-")]
+                    assert told == 0 && std.sys.Fs.read("/mail.db")? == was && kept.len() == seconds
+                    for x in kept { assert std.sys.Fs.read("/$x")? == was }
+                    for end in [".before", ".before.new", ".original.new", ".next"] { assert !std.sys.Fs.exists("/mail.db$end")? }
+                }
+            }
+            // The next start does it, with the same mail.
+            assert look_at("/mail.db") == .Format { number: format() } && accounts_in("/mail.db")? == 1
+        } }
     }
 }
 
@@ -822,26 +883,26 @@ test "a copy that was noted, and has the format of the store, is made again with
     }
 }
 
-test "a store that is not the same in both copies is not changed" {
-    provide { std.sys.Fs = std.sys.MemFs } {
+test "a store that is not the same in all copies is not changed" {
+    // The third copy is only made where a file cannot have two names.
+    for (copy, two_names) in [("/mail.db.next", true), ("/mail.db.before.new", false)] { provide { std.sys.Fs = std.sys.MemFs } {
         older("/mail.db")?
         let told: u64 = 0
         let r: Result<Store, Error> = try Store.open_to_try("/mail.db", { _ => .Some(false) }, { _ => true }, { p =>
-            if p == "/mail.db.next" {
-                // Something that asks for no lock writes between the two. SQLite does not use this byte, so both copies can be read.
+            if p == copy {
+                // Something that asks for no lock writes between the two, and both copies can be read.
                 let bytes: Vec<u8> = std.sys.Fs.read("/mail.db") ?? []
-                bytes[71] = bytes[71] ^ 1
-                std.sys.Fs.write("/mail.db", bytes) ?? ()
+                std.sys.Fs.write("/mail.db", with_other_byte(bytes)) ?? ()
             }
             empty_file(p)
-        }, { from, to => renamed(from, to) }, { from, to => linked(from, to) }, { _ =>
+        }, { from, to => renamed(from, to) }, { from, to => two_names && linked(from, to) }, { _ =>
             told += 1
             true
         })
         match move r { .Ok(s) => { s.close(); assert false }, .Err(e) => { assert e.text().contains("are not the same") } }
         assert told == 0 && look_at("/mail.db") == .Format { number: format() - 1 }
         assert !std.sys.Fs.exists("/mail.db.before")? && !std.sys.Fs.exists("/mail.db.next")?
-    }
+    } }
 }
 
 test "a store that is opened by a version that is not on trial is copied too, and not changed when it cannot be" {
