@@ -167,6 +167,8 @@ tests both in a few seconds, without building anything.
 - A package that uses `own` through another one also needs `allow_ffi: true` on that one, in every `package.blood` on the way.
   Otherwise the error names a package that is right: "does not declare capability `.Ffi`".
 - In a test of `app`, send messages with `play_all`. It answers from a store after each, as the daemon does.
+- In a row, `ui` narrows and divides every `.Hug` text when the `.Fixed` ones take the room. A time or a number at the end is drawn with `last_for`, and
+  what is before it keeps to what is left, as in `cells` in `app/view.blood`.
 - `v.on_click` belongs to what was declared last. Write it first inside the row, never after it: then only the last
   word of the row can be clicked. `v.on_input` is the other way round: it belongs to what was closed last. Test both
   with `click` and `hand`, which press at a place in the window.
