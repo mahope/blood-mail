@@ -142,7 +142,8 @@ log are those of reading, nothing is marked as read, and nothing is kept in the 
 is too much of it to clean.
 
 **What comes with it.** The links with the address of each, at most 1,000, how many more there are, and how many of them all are misleading. An
-address that one link misleads about is marked in every link that goes there, and is in the list also when that link comes after the first 1,000. How many pictures are on other computers, but not
+address that one link misleads about is marked in every link that goes there, and is in the list also when that link comes after the first 1,000. There is room
+for 10,000 such addresses after them. When there are more, the rest are counted with the other links, and `cut` is set. How many pictures are on other computers, but not
 their addresses. How many trackers were taken out. Whether something was cut, and whether it must be shown on white. What the sender wrote is inside
 `from_message`, as everywhere else. `safe` calls a link misleading, and that word is beside the link it is about.
 
@@ -157,7 +158,8 @@ bytes are only for a program that shows them, and come only when it asks with `p
 **What an agent must know.** The HTML can hold words that a person does not see. So `read` gives the text, and HTML only when it is asked for. The message is cleaned again for each
 part, since nothing of it is remembered: an agent can lose its access between two parts. So an agent gets at most the first 400,000 bytes, and `cut` says when there was
 more. Each part has the addresses that the links beginning in it go to, each once, with the text of a link in the message that goes there. That link can be in another
-part. All that mislead are there, then others until there are 50, and how many more addresses the part has.
+part. All in the list that mislead are there, then others until there are 50, and how many more addresses the part has. Nothing is said of those, so they are not to be
+taken for honest.
 
 An older daemon answers that it does not know the action, in words that a newer program recognises. So the number of the protocol is the same.
 
@@ -165,7 +167,8 @@ An older daemon answers that it does not know the action, in words that a newer 
 
 16 MiB in and out, 100 open elements, 100,000 elements, 100 attributes on one, 100 declarations in a rule,
 5,000 selectors, 8,192 bytes in an address. Smaller ones are 20 classes on an element, 12 parts in a selector, 60 in a value,
-3 `@media` inside each other, and 16 elements that are opened again. A message that is too large is refused, and the text version is still there. Beyond
+3 `@media` inside each other, and 16 elements that are opened again. One that waits between the parts of a table to be opened counts as an element, and nothing is kept of a link that
+is never opened. A message that is too large is refused, and the text version is still there. Beyond
 the other limits the rest is left out, and what is there stays whole. `cut` tells the app when elements or images
 were left out, but not when CSS or attributes were.
 
