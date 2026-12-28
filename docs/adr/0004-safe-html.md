@@ -141,7 +141,8 @@ The action `get-html` gives the HTML of one message, cleaned each time. Reading 
 log are those of reading, nothing is marked as read, and nothing is kept in the store. The answer says when the message has no HTML, and when there
 is too much of it to clean.
 
-**What comes with it.** The links with the address of each, at most 1,000, how many more there are, and how many of them all are misleading. How many pictures are on other computers, but not
+**What comes with it.** The links with the address of each, at most 1,000, how many more there are, and how many of them all are misleading. An
+address that one link misleads about is marked in every link that goes there, and is in the list also when that link comes after the first 1,000. How many pictures are on other computers, but not
 their addresses. How many trackers were taken out. Whether something was cut, and whether it must be shown on white. What the sender wrote is inside
 `from_message`, as everywhere else. `safe` calls a link misleading, and that word is beside the link it is about.
 
@@ -155,7 +156,8 @@ bytes are only for a program that shows them, and come only when it asks with `p
 
 **What an agent must know.** The HTML can hold words that a person does not see. So `read` gives the text, and HTML only when it is asked for. The message is cleaned again for each
 part, since nothing of it is remembered: an agent can lose its access between two parts. So an agent gets at most the first 400,000 bytes, and `cut` says when there was
-more. Each part has the links that begin in it, at most 50 with the misleading ones first, and how many more it has.
+more. Each part has the addresses that the links beginning in it go to, each once, with the text of a link in the message that goes there. That link can be in another
+part. All that mislead are there, then others until there are 50, and how many more addresses the part has.
 
 An older daemon answers that it does not know the action, in words that a newer program recognises. So the number of the protocol is the same.
 
@@ -190,6 +192,6 @@ Every step reads forward only, and looking back goes no further than the 100 ope
 - Hosts are not normalised as fully as in a browser (no NFKC). The address is written in ASCII, so a link still goes
   where we say, but a rare one can lead nowhere. An address of a computer that is written in another way than `192.0.2.1`, for
   example as one number, is no link.
-- A picture behind something that a rule hides at first and shows later can be fetched when it is shown. So the app should fetch all the images it was asked for at
-  once, and not each when the view wants it.
+- A picture behind something that a rule hides at first and shows later can be fetched when it is shown. So the app must fetch all the images it was asked for at
+  once, and not each when the view wants it. The step that shows HTML in the app must have a test of that.
 - Hidden text is not removed. It is in the text version too, and is a question for what an agent is shown.
