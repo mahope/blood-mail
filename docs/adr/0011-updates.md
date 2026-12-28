@@ -249,6 +249,7 @@ was not its own, and could not be opened. We cannot change those programs, so th
 3. `mail.db.next` is changed. Its log is emptied and removed, its format is looked at, and it is written to the disk.
 4. The store gets one more name, `mail.db.before`. That is a hard link, so it takes no room. A disk that cannot do that gets one more copy, and the room for it is asked for before anything is made. The name is noted.
 5. `mail.db.next` gets the name `mail.db`. That is one step of the system: the name is never without a store. What was the store has the name `mail.db.before` left.
+6. The changed store gets an empty log that is closed to others. The database would make one by itself at the first change, with the rights of the folder. An empty log is no part of any store, so it does no harm beside a copy that is put back.
 
 Wherever this stops, `mail.db` is the whole store from before or the whole changed one, and there is nothing of the new version in a log. When the program is ended, a store that is changed always has a noted copy too. A test stops it at every step, by ending
 the program and by a loss of power, and then does what the old programs do.
@@ -261,7 +262,7 @@ used, or the second copy by hand. The test has one disk, which does what it is t
 What is left of `mail.db.next` goes at the next start of a trial, before it is seen how much room there is, when a version is chosen, and when the program is used and no version is on trial. The
 versions until 0.1.3 do not know that name, so with those it can stay until the next update.
 
-**From then until the trial has ended nothing is written in the store**, so there is no log beside it that the copy could get. The store itself refuses to write,
+**From then until the trial has ended nothing is written in the store**, so there is nothing in the log beside it that the copy could get. The store itself refuses to write,
 whatever asks for it:
 
 - The access check and the lines in the audit log come before the action as always, but the lines are kept in memory. Right after the trial has ended, and before anything else is written, they are written in their order and with
@@ -317,6 +318,9 @@ the store has a newer format than it: a version that changed the store itself wa
 
 SQLite locks 512 bytes at 1 GiB in the file, and never has anything in the page where they are. On Windows nobody can read bytes that are locked, so the
 copy leaves them out. Without that no store of more than 1 GiB could be copied there.
+
+The database has a second file beside a store, `-shm`, on Linux and macOS and never on Windows. An empty one that is there on Windows stops the first
+change of the store, as if another program were using it. So none is made there for the copy that is changed, and one that is left and cannot be removed is said.
 
 ## What this does not stop
 
