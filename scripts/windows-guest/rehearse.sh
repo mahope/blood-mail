@@ -129,6 +129,9 @@ lacks='BEGINS' rehearse left B '^letters$' 20 'BROKEN everything data is left on
 lacks='BEGINS path' rehearse unsurestops B '^(link|path)$' 40 'UNSURE link file-refused' GUEST_LINK=other $strict
 lacks='BEGINS week|turn 2' rehearse stillstops B '^(letters|week)$' 30 'STOOD STILL' FAKE_FAULT=standstill $strict
 lacks='BEGINS week' rehearse latestops B '^(letters|week)$' 30 'LATE letters it was not done after 3 s' GUEST_CASE=3 FAKE_PAUSE=2 $strict
+# The large store is looked at after a fault too, and the next case begins when it is as it was.
+has='files are as they were before the fault|BEGINS large-40' rehearse nextlarge C '^large-(100|40)$' 10 'FAIL large-100 counted' FAKE_FAULT=quiet $strict
+stops=yes has='big.db is not what it was before the fault' lacks='BEGINS large-40' rehearse spoiledbig C '^large-(100|40)$' 10 'BROKEN everything big.db is not' FAKE_FAULT=quiet HOST_FAULT=spoiledbig $strict
 stops=yes has='v010.db is not what it was before the fault' lacks='BEGINS path' rehearse spoiled B '^(link|path)$' 10 'BROKEN everything v010.db is not' FAKE_FAULT=link HOST_FAULT=spoiled $strict
 lacks='BEGINS' rehearse network B '^letters$' 20 'BROKEN everything QEMU says that the guest has a network' HOST_FAULT=network $strict
 lacks='BEGINS' rehearse netguest B '^letters$' 20 'BROKEN everything (the guest has found|there is) a network' GUEST_NET=yes $strict

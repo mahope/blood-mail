@@ -7,7 +7,7 @@ ask() { echo "(qemu) info network"; echo "(qemu) "; [ "${HOST_FAULT:-}" != netwo
 stick() { mkdir -p home disks; }
 from_stick() { :; }
 room() { :; }
-put_on_stick() { cp "$1" files/; if [ "${HOST_FAULT:-}" = spoiled ]; then echo x >> files/v010.db; fi; }
+put_on_stick() { cp "$1" files/; if [ "${HOST_FAULT:-}" = spoiled ]; then echo x >> files/v010.db; fi; if [ "${HOST_FAULT:-}" = spoiledbig ]; then echo x >> disks/BIG/big.db; fi; }
 # To see all that is said about one fault, and not only the first of it.
 if [ -n "${HOST_GOES_ON:-}" ]; then watch() { :; }; fi
 install_windows() { tell "SEEN this is a rehearsal, with programs that only look like ours"; }
