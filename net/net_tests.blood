@@ -281,11 +281,98 @@ test "a change is not sent twice when the answer is lost, but a question may be"
     }
 }
 
+/// Who asks: the client of an account, the one that says nothing about who asks, and one that asks and then listens to events.
+priv enum Asker { Account, Visitor, Listener }
+
+/// Asks twice. The bell rings before the second question when `early`, and otherwise when the server has got it. All of that answer never
+/// comes. Gives what came of it, and how many questions the server got.
+priv fn rung(who: Asker, early: bool) -> (Result<(), Error>, u64) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    let s: fake.Server = fake.Server.open()?
+    let url: str = s.url()
+    let (bell, far): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move bell)
+    defer std.sys.Net.close_quiet(move far)
+    let hears: i32 = bell.borrow().raw_fd()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let limits: Limits = Limits { connect_ms: 20_000, total_ms: 60_000 }
+    let got: u64 = 0
+    let out: Result<(), Error> = .Ok(())
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork {
+            s.run(stop, { q =>
+                if q.target == "/last" { return fake.answer(200, "", "") }
+                if count.fetch_add(1, .AcqRel) == 0 { return fake.answer(206, "Content-Range: bytes 0-3/9\r\n", "a re") }
+                let _ = std.sys.Net.send_vectored2(far, b"!", b"") ?? 0
+                [fake.send("HTTP/1.1 2"), .Wait { ms: 200_000 }]
+            })
+        }
+        out = try {
+            if who is .Visitor {
+                let v: Visitor = Visitor.new(at(url)?, limits, .Some(hears))?
+                defer v.close()
+                let _ = v.slice(0, 4)?
+                if early { let _ = std.sys.Net.send_vectored2(far, b"!", b"") ?? 0 }
+                let _ = v.slice(4, 4)?
+            } else {
+                let c: Client = Client.trusting(at(url)?, "alice@example.test", SECRET, .Full, limits, .Some(hears), Terms { roots: tls.TrustStore.new() })
+                defer c.close()
+                let _ = c.get(at(url)?, 100)?
+                if early { let _ = std.sys.Net.send_vectored2(far, b"!", b"") ?? 0 }
+                if who is .Account { let _ = c.get(at(url)?, 100)? } else {
+                    let e: Events = c.listen(at(url)?, .None)?
+                    e.close()
+                }
+            }
+        }
+        // The server takes its connections in turn, so when it has answered this it has seen all that was asked before.
+        let last: Result<(), Error> = try {
+            let c: Client = client(url, .ReadOnly, 20_000)?
+            defer c.close()
+            let _ = c.get(at("$url/last")?, 100)?
+        }
+        stop.store(true, .Release)
+        got = std.tasks.Task.join_ok(move t).len()
+        got = if last is .Ok(_) { got - 1 } else { 99 }
+    }
+    (out, got)
+}
+
+test "after the bell nothing is asked, also not again what it ended" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for who in [Asker.Account, .Visitor, .Listener] {
+            for (early, asked) in [(false, 2u64), (true, 1)] {
+                let (r, n): (Result<(), Error>, u64) = rung(who, early)?
+                // It says that it was stopped, and not that the connection was lost.
+                assert r is .Err(.Stopped)
+                assert n == asked
+            }
+        }
+    }
+}
+
 test "a connection that the server closed meanwhile is noticed before a change is sent on it" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let (r, n): (Result<Answer, Error>, u64) = second(true, true)
         assert why(r) == "200 1"
         assert n == 2
+    }
+}
+
+test "what was sent before a wait went wrong can have come to the server" {
+    provide { std.sys.Host } {
+        let (near, far): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move far)
+        // The poller does not know the connection, so every wait fails. Nobody reads at the other end, so there is one before it is all sent.
+        let c: Conn = Conn { wire: .Plain { fd: move near }, poll: std.sys.Poll.open()?, events: [], watched: .None }
+        defer c.close()
+        let much: str = "x".repeat(8_000_000)
+        let soon: u64 = std.sys.Clock.now() + 2_000_000_000
+        let first: Result<(), Error> = try c.write(std.bytes.of_str(much), soon)
+        assert first is .Err(.Broken { reached: true })
+        // Now there is no room for a single byte.
+        let second: Result<(), Error> = try c.write(std.bytes.of_str(much), soon)
+        assert second is .Err(.Broken { reached: false })
     }
 }
 

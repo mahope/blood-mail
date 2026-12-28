@@ -69,6 +69,9 @@ changes, as the window is, because that would say when mail comes to the other a
 counted for the whole store, so holes between them say that there is more. And how long an answer takes can depend on how much there is.
 Nothing is told about them: an agent's `sync` does not wait for an answer either.
 
+**A draft that can have been sent already is refused** until the agent says in the call that it sends it again ([ADR 5](0005-sending.md)). That is asked
+last, so it opens no account and lifts no limit.
+
 **A private account is open to no agent.** The mark takes away all access that was given, the permission to send and the
 requests that wait. Taking the mark off gives nothing back. While it is there, nothing can be given.
 
