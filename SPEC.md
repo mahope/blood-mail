@@ -342,7 +342,7 @@ Three things come before them, because they are used every day:
 | Cards | 14. Invitations: what, when and where, and an answer with one key. |
 | | 15. A sign-in code copied from the list. Agents do not get codes. |
 | | 16. Everything about a person on one page. |
-| Setup | 17. Add an account in the window with an address and a password (built), with the servers found from the domain (built), and settings on one page. |
+| Setup | 17. Add an account in the window with an address and a password (built), with the servers found from the domain (built), and settings on one page (built). |
 | | 18. Notifications for each account, with quiet hours. |
 | Text | 19. A folder of Markdown files that keeps itself up to date, and a backup of the mail itself. |
 | | 20. Snippets with fields. A field without a value stops the sending. |
