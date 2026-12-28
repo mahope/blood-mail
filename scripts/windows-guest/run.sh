@@ -1,178 +1,179 @@
 #!/usr/bin/env bash
-# Installs a clean Windows in a virtual machine without a network, and tries there how an installed program becomes a new version and
-# goes back. The machine is turned off between the parts. Only for a disposable computer with KVM, such as a runner of GitHub.
-#   scripts/windows-guest/run.sh WORK [chain|parts|large|lost] [MINUTES]
-# After MINUTES the machine is turned off, and what was reached is told.
-# `chain` is only the way from 0.1.3 to 0.1.4, back and forward again.
-# `large` takes a store of 7.5 GB on a disk that gives 100 MB a second, and then 40 MB, as old hard disks do. It needs WORK/big.img.
-# `lost` is only the trials that fail while the store is held or cannot be read. A machine that stands still in them is looked at, and started again.
-# WORK/files has v010 to v014, vc and v013.update.txt. WORK/win.iso is the evaluation of Windows 11. The results come in WORK/out.
+# Installs a clean Windows in a virtual machine without a network, and tries there how an installed program becomes 0.1.5 and goes back.
+# Only for a disposable computer with KVM, such as a runner of GitHub. rehearse.sh runs the same without Windows.
+#   scripts/windows-guest/run.sh WORK A|B|C [MINUTES]
+# cases.txt says what each machine tries. After MINUTES the machine is turned off, and what was not reached is told.
+# WORK/files has v010 to v013, v015, vc, v013.update.txt and what stores.sh has made, and WORK/known what is in the stores.
+# WORK/win.iso is the evaluation of Windows 11. C needs WORK/big.img too. The results come in WORK/out.
 #
-# Each script in the guest has a time of its own, and says what it did not reach. Here it gets 12 minutes more, for Windows to start and end.
-# In minutes, `chain` can take 40 + 42 = 82, `parts` 40 + 42 + 3 * 32 + 57 + 37 = 272, `large` 40 + 52 + 72 + 102 = 266, and `lost` 40 + 75 = 115. It is far less when all goes well, so the workflow gives less, as MINUTES.
+# How it ends: 0 all was tried and held. 10 the program did something wrong. 20 this trial went wrong itself. 30 the machine stood still, or
+# the time was over. 40 something was not decided or not tried. Only 0 is green. verdict.py says all of them, and the first that is there counts.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-what="${2:-parts}"; end=$((SECONDS + ${3:-600} * 60))
-cd "$1"
-mkdir -p out usb
-cp "$here"/*.ps1 "$here/go.cmd" "$here/Autounattend.xml" files/
-case "$what" in chain|parts) ;; large|lost) echo "$what" > "files/$what.txt" ;; *) echo "run.sh: chain, parts, large or lost" >&2; exit 2 ;; esac
-truncate -s 900M fire.img; mkfs.fat -F 32 -n FIRE fire.img >/dev/null
-sudo mount -o loop,uid="$(id -u)" fire.img usb; cp -r files/* usb/; sudo umount usb
-# It takes no room before it is used. Windows 11 asks for a disk of 64 GB.
-qemu-img create -q -f qcow2 hd.qcow2 80G
-cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
-mon() { printf "%s\n" "$1" | nc -U -N -w 2 mon.sock >/dev/null 2>&1 || true; }
+what="${2:-}"; end=$((SECONDS + ${3:-340} * 60)); still="${STILL:-240}"; slow_start="${SLOW_START:-900}"
+case "$what" in A|B|C) ;; *) echo "run.sh: A, B or C" >&2; exit 2 ;; esac
+cd "$1"; mkdir -p out usb mount slow; : > out/lines.txt; : > out/host.txt
+tell() { echo "$(date +%T) $*" | tee -a out/host.txt; }
 # Only text. The firmware writes to the first serial port too, with signs that move a cursor.
 plain() { tr -cd '\11\12\40-\176'; }
+
+# ---- the machine. rehearse/host.sh has another one with the same names
+
+mon() { printf "%s\n" "$1" | nc -U -N -w 2 mon.sock >/dev/null 2>&1 || true; }
 # What QEMU answers to $1. It answers also when the guest stands still.
 ask() { printf '%s\n' "$1" | timeout 10 nc -U -N -w 3 mon.sock 2>/dev/null | tr -d '\r' || true; }
+picture() { mon "screendump $PWD/s.ppm"; sleep 1; [ -s s.ppm ] && convert s.ppm "out/$1.png" || true; }
 # What can be seen from the outside of a guest that says nothing any more: twice, so that it shows whether its processors still move.
 look_at() {
     picture "$1"
     {
         for n in 1 2; do
-            echo "=== $n, $(date +%T)"; ask "info status"; ask "info cpus"; ask "info registers -a" | grep -E "^CPU#|RIP=|HLT="; ask "info blockstats"; ask "info pic" | head -40
-            echo "--- the threads of QEMU"; top -b -H -n 1 -p "$2" | head -30
-            sleep 20
+            echo "=== $n, $(date +%T)"; ask "info status"; ask "info cpus"; ask "info registers -a" | grep -E "^CPU#|RIP=|HLT="; ask "info blockstats"
+            echo "--- the threads of QEMU"; top -b -H -n 1 -p "$pid" | head -30; sleep 20
         done
-        echo "--- the host"; uptime; free -m; df -h / /mnt; sudo dmesg -T | tail -40 || true
-        grep -s . /proc/pressure/* || true
-        for f in exits halt_exits irq_injections nmi_injections hypercalls; do echo "$f $(sudo cat "/sys/kernel/debug/kvm/$f" 2>/dev/null || echo unknown)"; done
+        echo "--- the host"; uptime; free -m; df -h / /mnt; sudo dmesg -T | tail -20 || true; grep -s . /proc/pressure/* || true
     } > "out/$1.txt" 2>&1 || true
 }
 # How much was read from the disc, in MB. Nothing when QEMU does not say.
-read_from_disc() { printf 'info blockstats\n' | nc -U -N -w 2 mon.sock 2>/dev/null | tr -d '\r' | sed -n 's/^cd[ :].*rd_bytes=\([0-9]*\)[0-9]\{6\} .*/\1/p' | head -1 || true; }
-picture() { mon "screendump $PWD/s.ppm"; sleep 1; [ -s s.ppm ] && convert s.ppm "out/$1.png" || true; }
-
-# The last that is said, also when it ends early. What could not be tried is not hidden, and does not hide what went wrong.
-summary() {
-    # Before the end the lines are not in one file yet.
-    if [ -s out/serial.txt ] && [ ! -e out/result-both.txt ]; then cp out/serial.txt out/result-serial.txt; fi
-    if [ -s out/stood-still.txt ]; then echo "--- The machine did not go on by itself"; cat out/stood-still.txt; fi
-    echo "--- What went wrong, or was not decided"
-    grep -hE -A1 "RESULT (FAILED|UNDECIDED)" out/result-*.txt 2>/dev/null || echo "Nothing that was written down"
-    echo "--- What was NOT TRIED, and is not known"
-    grep -hE "RESULT NOT TRIED|NOT COVERED|RISK SEEN" out/result-*.txt 2>/dev/null || echo "Nothing that was written down"
-}
-trap summary EXIT
-
-# Starts the machine, and waits until it turns itself off. $1 is a name, $2 for how many minutes at most, and what is left is for QEMU.
-# The disks for the stores are not here: Autounattend.xml installs on disk 0, and that has to be the one of Windows.
-turn() {
-    local name=$1 most=$2 why=; shift 2
-    rm -f mon.sock
-    qemu-system-x86_64 -name guest -M q35 -accel kvm -cpu host -smp 4 -m 8192 -nic none \
+read_from_disc() { ask "info blockstats" | sed -n 's/^cd[ :].*rd_bytes=\([0-9]*\)[0-9]\{6\} .*/\1/p' | head -1 || true; }
+# Starts it in a session of its own, so that all of it can be cut off at once. $1 is the name of this start, and the rest is for QEMU.
+# When it is cut off, what Windows had not written is lost, and what QEMU had not been told to flush in the disk of Windows.
+boot() {
+    local name=$1; shift; rm -f mon.sock
+    setsid qemu-system-x86_64 -name guest -M q35 -accel kvm -cpu host -smp 4 -m 8192 -nic none \
         -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,file=vars.fd \
         -device qemu-xhci -device usb-kbd -device usb-tablet -rtc base=localtime \
         -drive if=none,id=hd,file=hd.qcow2,format=qcow2 -device nvme,serial=guest,drive=hd,bootindex=1 \
         -drive if=none,id=t,file=fire.img,format=raw -device usb-storage,drive=t,removable=on \
         -display none -monitor unix:mon.sock,server,nowait "$@" > "out/qemu-$name.log" 2>&1 &
-    local pid=$! start=$SECONDS beat=0 now=0 shown=0 since=$SECONDS again=0
+    pid=$!
+}
+start_again() { mon system_reset; }
+# Windows gets a minute to end by itself, so that what it has written is on the disks.
+turn_off() {
+    mon system_powerdown; for _ in $(seq 12); do kill -0 "$pid" 2>/dev/null || return 0; sleep 5; done
+    mon quit; sleep 5; kill -9 -- "-$pid" 2>/dev/null || true
+}
+stick() {
+    truncate -s 2000M fire.img; mkfs.fat -F 32 -n FIRE fire.img >/dev/null
+    sudo mount -o "loop,uid=$(id -u)" fire.img usb; cp -r files/* usb/; sudo umount usb
+}
+# What setup.ps1 and disks.ps1 have written on the stick.
+from_stick() {
+    local f
+    sudo mount -o loop,ro fire.img usb || { sudo fsck.fat -a fire.img || true; sudo mount -o loop,ro fire.img usb || return 0; }
+    for f in setup.txt disks-late.txt; do if [ -e usb/$f ]; then plain < usb/$f > out/$f; fi; done; sudo umount usb
+}
+install_windows() {
+    # It takes no room before it is used. Windows 11 asks for a disk of 64 GB.
+    qemu-img create -q -f qcow2 hd.qcow2 80G; cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
+    local start=$SECONDS got why=
+    # The disks for the stores are not here: Autounattend.xml installs on disk 0, and that has to be the one of Windows.
+    boot install -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -device ide-cd,drive=cd,bus=ide.0,bootindex=2
     # The disk is empty the first time, and then the disc asks for a key. How soon differs, so it gets one for 30 seconds. It is enough when
     # much is read from the disc, because that is Windows being loaded. Later keys would be for the installation itself.
-    if [ "$name" = install ]; then
-        local got
-        while [ $((SECONDS - start)) -lt 30 ]; do
-            sleep 0.5; mon "sendkey ret"; got=$(read_from_disc)
-            if [ "${got:-0}" -gt 100 ]; then break; fi
-        done
-        echo "install: the last key after $((SECONDS - start)) s, with ${got:-an unknown number of} MB read"
+    while [ $((SECONDS - start)) -lt 30 ]; do
+        sleep 0.5; mon "sendkey ret"; got=$(read_from_disc); if [ "${got:-0}" -gt 100 ]; then break; fi
+    done
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ $((SECONDS - start)) -gt 2400 ]; then why="it was not done in 40 minutes"; fi
+        if [ $((SECONDS - start)) -gt 600 ] && [ "$(du -m hd.qcow2 | cut -f1)" -lt 200 ]; then why="nothing was installed in 10 minutes"; fi
+        if [ -n "$why" ]; then picture install-stuck; turn_off; tell "LATE install Windows was not installed: $why. See install-stuck.png"; exit 1; fi
+        sleep 10; picture install
+    done
+    from_stick; rm win.iso; tell "SEEN Windows was installed in $((SECONDS - start)) s, and its disk takes $(du -m hd.qcow2 | cut -f1) MB"
+    grep -q "^setup: done" out/setup.txt || { tell "BROKEN install setup.ps1 was not done, see setup.txt"; exit 1; }
+}
+make_disks() {
+    "$here/disk.sh" make out.img 60G OUT
+    if [ "$what" = B ]; then "$here/disk.sh" make small.img 512M SMALL; "$here/disk.sh" make exfat.img 512M EXFAT exfat; fi
+    if [ "$what" = C ]; then "$here/disk.sh" make slow.img 27G SLOW; fi
+}
+# The disks for this start, in $extra. $1 is how many MB a second the one with the large store gives, and 0 for as many as it can.
+choose_disks() {
+    extra=(-drive if=none,id=o,file=out.img,format=raw -device nvme,serial=out,drive=o)
+    if [ "$what" = B ]; then extra+=(-drive if=none,id=s,file=small.img,format=raw -device ide-hd,drive=s,bus=ide.1 -drive if=none,id=e,file=exfat.img,format=raw -device ide-hd,drive=e,bus=ide.2); fi
+    if [ "$what" = C ]; then
+        local limit=; [ "$1" = 0 ] || limit=",throttling.bps-total=$(($1 * 1000000))"
+        extra+=(-drive if=none,id=b,file=big.img,format=raw -device nvme,serial=big,drive=b -drive "if=none,id=l,file=slow.img,format=raw,cache=none$limit" -device nvme,serial=slow,drive=l)
     fi
-    while kill -0 $pid 2>/dev/null; do
-        if [ $((SECONDS - start)) -gt $((most * 60)) ]; then why="still on after $most minutes"; fi
+}
+open_disk() { "$here/disk.sh" open "$1.img" "$2"; }
+close_disk() { "$here/disk.sh" close "$1.img" "$2"; }
+# How much room is left here, and how much of it Windows and the disks have taken.
+room() { tell "SEEN room on the host: $(df -h --output=avail / /mnt 2>/dev/null | tr -s ' \n' ' '), $(du -m ./*.img ./*.qcow2 2>/dev/null | tr -s '\t\n' ' ')"; }
+if [ -n "${REHEARSAL:-}" ]; then . "$REHEARSAL"; fi
+
+# ---- the way through the cases
+
+cutter=; cutter_off() { if [ -n "$cutter" ]; then kill "$cutter" 2>/dev/null || true; wait "$cutter" 2>/dev/null || true; cutter=; fi; }
+# Always at the end, also after a fault. What could not be tried is not hidden, and does not hide what went wrong.
+finish() {
+    local code=$?; trap - EXIT; set +e; cutter_off
+    python3 "$here/verdict.py" files/cases.txt "$what" out "$code" | tee out/verdict.txt; exit "${PIPESTATUS[0]}"
+}
+trap finish EXIT
+
+# Lets count.py read what the guest has given. The machine is off, and ended by itself.
+count() {
+    if ! open_disk out mount; then tell "BROKEN the disk with the stores cannot be opened"; return; fi
+    if [ "$what" = C ] && ! open_disk slow slow; then tell "BROKEN the disk with the large store cannot be opened"; fi
+    python3 "$here/count.py" look mount known slow > count.tmp || tell "BROKEN count.py ended in the middle"
+    tee -a out/count.txt < count.tmp
+    if [ "$what" = C ]; then close_disk slow slow || true; fi
+    close_disk out mount
+}
+# The lines that the guest has written since the last time.
+shown=0
+show() {
+    local size; size=$(stat -c %s "$1" 2>/dev/null || echo 0)
+    if [ "$size" -gt "$shown" ]; then tail -c "+$((shown + 1))" "$1" | head -c $((size - shown)) | plain | tee -a out/lines.txt; shown=$size; fi
+}
+# Starts the machine once, and waits until it is off. What it says is shown at once, so it is there also when all of this is cut off.
+turn() {
+    local n=$1 start=$SECONDS beat=0 now=0 since=$SECONDS why="" stood=0 raw="serial-$1.raw"
+    : > "$raw"; : > "beat-$n.raw"; shown=0; choose_disks "$speed"; boot "turn-$n" "${extra[@]}" -serial "file:$raw" -serial "file:beat-$n.raw"
+    # This cuts the machine off a moment after the guest has asked for it. The loop below would be too slow.
+    python3 "$here/cutter.py" "$raw" "$pid" out/host.txt & cutter=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        show "$raw"
+        # The firmware can write to this port too, and that is no sign of Windows.
+        now=$(grep -ac ' alive, ' "beat-$n.raw" 2>/dev/null || true); now=${now:-0}
+        if [ "$now" != "$beat" ]; then beat=$now; since=$SECONDS; fi
         if [ $SECONDS -gt $end ]; then why="the time for all of it is over"; fi
-        if [ "$name" = install ] && [ $((SECONDS - start)) -gt 600 ] && [ "$(du -m hd.qcow2 | cut -f1)" -lt 200 ]; then why="nothing was installed in 10 minutes"; fi
-        # Only once it has said something, and longer than Windows needs to turn itself off. It is started again two times at most.
-        if [ "$name" = lost ]; then
-            now=$(stat -c %s serial.raw 2>/dev/null || echo 0)
-            # What it says is shown here at once, so it is there also when all of this is cut off.
-            if [ "$now" -gt "$shown" ]; then tail -c "+$((shown + 1))" serial.raw | head -c $((now - shown)) | plain; shown=$now; fi
-            # The firmware can write to this port too, and that is no sign of Windows.
-            now=$(grep -ac ' alive, ' beat.raw 2>/dev/null || true); now=${now:-0}
-            if [ "$now" != "$beat" ]; then beat=$now; since=$SECONDS; fi
-            if [ "$beat" -gt 0 ] && [ $((SECONDS - since)) -ge 240 ]; then
-                again=$((again + 1)); echo "STOOD STILL $again: nothing from Windows for $((SECONDS - since)) s, after $((SECONDS - start)) s. See still-$again.txt and .png" | tee -a out/stood-still.txt
-                tail -n 3 beat.raw | plain; look_at "still-$again" $pid
-                if [ $again -gt 2 ]; then why="it stood still three times"; else mon system_reset; since=$((SECONDS + 420)); fi
-            fi
+        if [ "$beat" = 0 ] && [ $((SECONDS - since)) -ge "$slow_start" ]; then why="nothing came from Windows in $slow_start s"; fi
+        if [ "$beat" != 0 ] && [ $((SECONDS - since)) -ge "$still" ]; then
+            stood=$((stood + 1)); tell "STOOD STILL in the start $n: nothing for $((SECONDS - since)) s. See still-$n-$stood.txt and .png"; look_at "still-$n-$stood"
+            # It gets longer now, because it has to start first.
+            if [ $stood -gt 1 ]; then why="it stood still two times in one start"; else start_again; since=$((SECONDS + still)); fi
         fi
-        if [ -n "$why" ]; then
-            picture "$name-stuck"; echo "$name: $why. See $name-stuck.png" >&2
-            # Windows gets a minute to end by itself, so that what it has written is on the disks.
-            if [ "$name" != install ]; then
-                mon system_powerdown
-                for _ in $(seq 12); do kill -0 $pid 2>/dev/null || break; sleep 5; done
-            fi
-            mon quit; sleep 5; kill $pid 2>/dev/null || true; wait $pid || true; results; return 1
-        fi
-        sleep 10; picture "$name"
+        if [ -n "$why" ]; then picture "stuck-$n"; tell "LATE the start $n: $why. See stuck-$n.png"; turn_off; break; fi
+        sleep "${PAUSE:-5}"; if [ $(((SECONDS - start) / 5 % 12)) = 0 ]; then picture "turn-$n"; fi
     done
-    wait $pid || { cat "out/qemu-$name.log"; results; return 1; }
-    echo "$name: off after $((SECONDS - start)) s"
-    results
+    wait "$pid" 2>/dev/null || true; show "$raw"
+    # The last thing that it was asked for can still be on its way into the log.
+    sleep 0.2; cutter_off; [ -z "$why" ]
 }
-# Also after a machine that was cut off. What is missing then is found by `reached`, so nothing here ends the script.
-results() {
-    local f; for f in serial beat; do if [ -e $f.raw ]; then plain < $f.raw > out/$f.txt; fi; done
-    if ! sudo mount -o loop,ro fire.img usb; then
-        sudo fsck.fat -a fire.img || true
-        sudo mount -o loop,ro fire.img usb || { echo "the results cannot be read from fire.img" >&2; return 0; }
-    fi
-    cp usb/*.txt out/ 2>/dev/null || true
-    # A file that was being written when the machine was cut off can have zeros in it, and then it is not text to anybody who looks.
-    for f in out/*.txt; do if plain < "$f" > plain.tmp; then cat plain.tmp > "$f"; fi; done
-    sudo umount usb || sudo umount -l usb || true
-}
-# Goes on only when this was reached, because the next part would begin where this one was.
-reached() { grep -q "$1" "$2" || { echo "$2 does not say: $1" >&2; cat "$2" out/result-disks.txt 2>/dev/null || true; return 1; }; }
-# Whether nothing in this file is wrong or undecided. Only the window and the runtime may be left out, and update.ps1 says when.
-is_clean() { [ -s "$1" ] && ! grep -qE "RESULT (FAILED|UNDECIDED)" "$1" && ! grep -qP "RESULT NOT TRIED (?!the window: |without the runtime: )" "$1"; }
 
-# A part that did not end does not stop the next one, unless there is no time left. It is still wrong.
-stuck=""
-late() { stuck="$stuck $1"; echo "$1 did not end by itself" >&2; [ $SECONDS -lt $end ] || { echo "the time is over at $1" >&2; exit 1; }; }
-
-turn install 40 -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -device ide-cd,drive=cd,bus=ide.0,bootindex=2
-cat out/setup.txt; reached "^setup: done" out/setup.txt; rm win.iso
-if [ "$what" = lost ]; then
-    # Its lines come by a serial port while it runs, and also on the stick. A line that is only in one of them counts too.
-    turn lost 75 -serial file:serial.raw -serial file:beat.raw || late lost
-    touch out/result-lost.txt; cat out/serial.txt out/result-lost.txt | tr -d '\r' | sort -u > out/result-both.txt; rm out/result-lost.txt
-    cat out/result-both.txt; [ -z "$stuck" ]; reached "ALL CASES DONE" out/result-both.txt
-    for n in $(seq 12); do reached " CASE $n v01[0-3] [a-z]* ENDED, 0 failed$" out/result-both.txt; done
-    is_clean out/result-both.txt
-elif [ "$what" != large ]; then
-    # A small disk, for the store that has no room for a copy of itself.
-    "$here/disk.sh" make small.img 256M SMALL
-    turn update 42 -drive if=none,id=s,file=small.img,format=raw -device ide-hd,drive=s,bus=ide.1
-    reached "=== Conditions" out/result-update.txt; cat out/result-update.txt
-    # What went wrong here is told at the end, so that the parts are tried too.
-    exact() { [ "$(grep -c 'RESULT PASSED EXACT' out/result-update.txt)" = 10 ] || { echo "not every step was counted" >&2; return 1; }; }
-    if [ "$what" = chain ]; then
-        exact
-        reached "^[0-9:]* DONE, 0 failed" out/result-update.txt
-        is_clean out/result-update.txt; exit
+cp "$here"/{guest,common,update,kill,odd,large,beat,disks,setup}.ps1 "$here/go.cmd" "$here/Autounattend.xml" files/
+[ -e files/cases.txt ] || cp "$here/cases.txt" files/
+echo "$what" > files/what.txt
+stick; install_windows; make_disks; room
+# Each start goes on where the one before ended. There are more of them than cases only when something is wrong.
+speed=0; most=$(($(grep -c "^$what " files/cases.txt) + 6)); idle=0
+for n in $(seq "$most"); do
+    began=$(grep -c " BEGINS " out/lines.txt || true); over=$(grep -cE " NEXT | ALL CASES DONE" out/lines.txt || true)
+    if ! turn "$n"; then count; break; fi
+    # A disk that was in use when the machine was cut off is not read before Windows has seen to it.
+    if [ -e "cut-$pid" ]; then tell "SEEN the start $n was cut off"; rm "cut-$pid"; else
+        count; room
+        if [ "$(grep -cE " NEXT | ALL CASES DONE" out/lines.txt || true)" = "$over" ]; then tell "LATE the start $n ended in the middle, and nobody asked for it"; fi
     fi
-    part=0
-    for most in 32 32 32 57 37; do
-        part=$((part + 1))
-        turn "old-$part" "$most" || late "old-$part"; reached "=== PART $part," out/result-old.txt
-    done
-    cat out/result-old.txt; [ -z "$stuck" ]; exact
-    for part in 1 2 3 4 5; do reached "DONE PART $part, 0 failed" out/result-old.txt; done
-    reached "ALL PARTS DONE" out/result-old.txt; reached "^[0-9:]* DONE, 0 failed" out/result-update.txt
-    is_clean out/result-update.txt && is_clean out/result-old.txt
-else
-    "$here/disk.sh" make slow.img 27G SLOW
-    part=0
-    for speed in 200 100 40; do
-        part=$((part + 1)); most=52; [ $part != 2 ] || most=72; [ $part != 3 ] || most=102
-        turn "large-$part" "$most" -drive if=none,id=b,file=big.img,format=raw -device nvme,serial=big,drive=b \
-            -drive "if=none,id=l,file=slow.img,format=raw,cache=none,throttling.bps-total=$((speed * 1000000))" -device nvme,serial=slow,drive=l || late "large-$part"
-        reached "=== PART $part," out/result-large.txt
-    done
-    cat out/result-large.txt; [ -z "$stuck" ]
-    for part in 1 2 3; do reached "DONE PART $part, 0 failed" out/result-large.txt; done
-    reached "ALL PARTS DONE" out/result-large.txt; is_clean out/result-large.txt
-fi
+    if grep -q " ALL CASES DONE" out/lines.txt; then break; fi
+    if [ "$(grep -c " BEGINS " out/lines.txt || true)" = "$began" ]; then
+        idle=$((idle + 1)); from_stick; tell "LATE the start $n ended, and no case was begun in it"; if [ $idle -gt 1 ]; then break; fi
+    fi
+    if [ $SECONDS -gt $end ]; then tell "LATE the time was over after the start $n"; break; fi
+    next=$(sed -n 's/^[0-9:]* NEXT \([a-z0-9-]*\).*/\1/p' out/lines.txt | tail -1)
+    case "$next" in large-kill|"") speed=0 ;; large-*) speed=${next#large-} ;; esac
+done

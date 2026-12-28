@@ -45,7 +45,7 @@ try {
     # One that is cut off on purpose begins two times, and once more when the machine stood still besides.
     if ($t -ge $(if ($cut) { 3 } else { 2 })) { Log "LATE $name the machine stood still or was cut off in it $t times, so it is not tried again" }
     else {
-      if ($t -gt 0 -and -not $cut) { Log "SEEN the machine was cut off in $name. It is tried once more" }
+      if ($t -gt 0 -and -not $cut) { Log "LATE $name the machine started again in the middle of it, and it is tried once more" }
       Mark $mark ($t + 1); Log "BEGINS $name turn $($t + 1)"
       $x = Script 'guest.ps1' "-Case $name"; [void]$x.Handle
       $most = $c.minutes * 60; if ($env:GUEST_CASE) { $most = [int]$env:GUEST_CASE }

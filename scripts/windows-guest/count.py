@@ -1,0 +1,157 @@
+"""Counts what is in a store with SQLite, without the program that is on trial.
+
+count.py know STORE FILE         writes down what is in a store of stores.sh, before anything is tried with it
+count.py look OUT KNOWN [SLOW]   compares each store that the guest gave in OUT/list.txt with what it came from, and says it in the lines of
+                                 the guest. KNOWN has the files of `know`. A store with the name @SLOW:x is at x in the folder SLOW.
+                                 What was counted before is not counted again.
+
+Each message, draft and message that waits has to be there exactly one time. A message is known by the sum of all of its bytes.
+"""
+import collections
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+
+
+def read(path):
+    """What is in the store. Changes nothing but its log, so a store of the guest is given as a copy."""
+    db = sqlite3.connect(path)
+    try:
+        (kind,) = db.execute("PRAGMA user_version").fetchone()
+        sums = {n: hashlib.sha256(data).hexdigest() for n, data in db.execute("SELECT id, data FROM raw")}
+        places = collections.Counter(n for (n,) in db.execute("SELECT message FROM placed"))
+        mail = [[f"{subject} {sums.get(n, 'has no text')}", places[n]] for n, subject in db.execute("SELECT id, subject FROM messages")]
+        spare = len(sums) - len(mail)
+        drafts = [f"{s}={b.strip()} to {r.strip()}" for s, b, r in db.execute("SELECT subject, body, recipients FROM drafts WHERE gone = 0")]
+        posts = [f"{s}={b.strip()} to {r.strip()}" for s, b, r in db.execute("SELECT d.subject, d.body, p.recipients FROM posts p LEFT JOIN drafts d ON d.id = p.draft WHERE p.draft <> 0")]
+        try:
+            sound = db.execute("PRAGMA quick_check(3)").fetchall() == [("ok",)]
+        except sqlite3.Error:
+            sound = False
+        return {"format": kind, "mail": sorted(mail), "spare": spare, "drafts": sorted(drafts), "posts": sorted(posts), "sound": sound}
+    finally:
+        db.close()
+
+
+def short(name):
+    return " ".join(part[:16] for part in name.split(" "))[:80]
+
+
+def differ(was, now, rule):
+    """All that is wrong, as text."""
+    more = [r for r in rule.split(" ") if r.startswith("+")] if " +" in rule else []
+    news = [r.removeprefix("+message:") for r in more if r.startswith("+message:")]
+    drafts = was["drafts"] + [f"{r.removeprefix('+draft:')} to bo@example.test" for r in more if r.startswith("+draft:")]
+    posts = was["posts"]
+    if rule.split(" ")[0] == "back":
+        drafts, posts = drafts + posts, []
+    wrong = []
+    have, had = collections.Counter(m for m, _ in now["mail"]), collections.Counter(m for m, _ in was["mail"])
+    for m in had:
+        if have[m] < had[m]:
+            wrong.append(f"LOST the message {short(m)}")
+        elif have[m] > had[m]:
+            wrong.append(f"TWICE the message {short(m)}")
+    extra = collections.Counter(m.rsplit(" ", 1)[0] for m in have.elements() if m not in had)
+    for m in (extra - collections.Counter(news)):
+        wrong.append(f"NOT KNOWN the message {short(m)}, or its text was changed")
+    for m in (collections.Counter(news) - extra):
+        wrong.append(f"LOST the message {short(m)}")
+    places = dict(map(tuple, was["mail"]))
+    for m, n in now["mail"]:
+        if m in places and places[m] != n:
+            wrong.append(f"MOVED the message {short(m)}: in {n} folders, and it was in {places[m]}")
+    if now["spare"] != was["spare"]:
+        wrong.append(f"HALF {now['spare']} texts without a message, and there were {was['spare']}")
+    for kind, right, there in ("draft", drafts, now["drafts"]), ("waiting message", posts, now["posts"]):
+        a, b = collections.Counter(right), collections.Counter(there)
+        for x in a | b:
+            if b[x] < a[x]:
+                wrong.append(f"LOST the {kind} {x[:80]}")
+            elif b[x] > a[x]:
+                wrong.append(f"{'TWICE' if a[x] else 'NOT KNOWN'} the {kind} {x[:80]}")
+    if was["sound"] and not now["sound"]:
+        wrong.append("DAMAGED: SQLite finds a fault in the store")
+    return wrong
+
+
+def say(line):
+    print(f"{time.strftime('%H:%M:%S')} {line}", flush=True)
+
+
+def sum_of(path):
+    s = hashlib.sha256()
+    with open(path, "rb") as f:
+        while part := f.read(1 << 22):
+            s.update(part)
+    return s.hexdigest()
+
+
+def fetch(out, name, log, slow, folder):
+    """The path of a store that can be read. The name of a copy is its sum, so one that is not whole is a fault of the trial."""
+    if name.startswith("@SLOW:"):
+        return os.path.join(slow, name.removeprefix("@SLOW:"))
+    path = os.path.join(folder, "mail.db")
+    for want, to in (name, path), (log, path + "-wal"):
+        if want == "-":
+            continue
+        shutil.copyfile(os.path.join(out, want), to)
+        if sum_of(to) != want:
+            raise ValueError(f"the copy {want[:16]} is not whole")
+    return path
+
+
+def look(out, known, slow):
+    seen = os.path.join(known, "counted")
+    done = int(open(seen).read()) if os.path.exists(seen) else 0
+    try:
+        lines = open(os.path.join(out, "list.txt"), encoding="utf-8").read().splitlines()
+    except FileNotFoundError:
+        lines = []
+    good, bad, before = collections.Counter(), set(), {}
+    for line in lines[done:]:
+        done += 1
+        # A machine that was cut off while it wrote can leave zeros.
+        line = line.strip("\0")
+        if not line:
+            continue
+        case, label, name, log, base, rule = line.split("\t")
+        try:
+            key = (name, log, base, rule)
+            if key not in before or name.startswith("@"):
+                was = json.load(open(os.path.join(known, base + ".json"), encoding="utf-8"))
+                with tempfile.TemporaryDirectory(dir=known) as folder:
+                    path = fetch(out, name, log, slow, folder)
+                    try:
+                        before[key] = differ(was, read(path), rule)
+                    except sqlite3.Error as e:
+                        before[key] = [f"DAMAGED: SQLite cannot read it: {e}"]
+            wrong = before[key]
+        except (OSError, ValueError) as e:
+            say(f"BROKEN {case} counted {label}: {e}")
+            bad.add(case)
+            continue
+        if rule == "look":
+            say(f"SEEN {case} {label}: {'; '.join(wrong[:3]) or 'all of the mail is there'}")
+        elif wrong:
+            say(f"FAIL {case} counted {label}: {len(wrong)} wrong. {'; '.join(wrong[:5])}")
+            bad.add(case)
+        else:
+            good[case] += 1
+    for case, n in good.items():
+        if case not in bad:
+            say(f"PASS {case} counted, {n} times")
+    with open(seen, "w") as f:
+        f.write(str(done))
+
+
+if sys.argv[1] == "know":
+    with open(sys.argv[3], "w", encoding="utf-8") as f:
+        json.dump(read(sys.argv[2]), f)
+else:
+    look(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")

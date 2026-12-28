@@ -1,0 +1,99 @@
+"""Says at the end how a machine went, and never takes silence for a pass: verdict.py CASES A|B|C OUT CODE
+
+It reads what the guest said (OUT/lines.txt), what the host saw (host.txt) and what count.py found (count.txt), and sees for each case of
+cases.txt that every point was shown. CODE is how run.sh itself ended. The number it ends with is the first of these that is there:
+"""
+import collections
+import os
+import re
+import sys
+
+KINDS = [
+    (10, "The PROGRAM did something wrong", ("FAIL",)),
+    (20, "This TRIAL went wrong itself. It says nothing about the program", ("BROKEN",)),
+    (30, "The MACHINE stood still, or the time was over. It says nothing about the program", ("LATE", "STOOD STILL")),
+    (40, "NOT DECIDED or NOT TRIED. That is no pass", ("UNSURE", "MISSING")),
+]
+# What the notes and the documents promise about Windows, and no machine tries here.
+NOT_HERE = [
+    "that the program says it when the processor is too old for it (no AVX2)",
+    "what is new in the window itself: the settings, adding an account, what is said when it is not known whether a message was sent, and the choice of who it is from",
+    "a backup and putting it back",
+    "that an update is found and fetched over the network, and its signature read from there. Here the files are put in place without a network",
+    "that 0.1.5, once it is installed, takes the version after it. That needs a later version",
+    "a store that cannot be read already before the swap",
+    "files of the new version that are damaged while it is on trial, with 0.1.0 to 0.1.2 installed",
+    "a virus scanner, the room and the speed of a real computer, and a disk that loses what it said was written",
+    "Linux and Android",
+]
+
+cases, machine, out, code = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+
+
+def lines(name):
+    try:
+        with open(os.path.join(out, name), encoding="utf-8", errors="replace") as f:
+            return [x.rstrip() for x in f]
+    except FileNotFoundError:
+        return []
+
+
+said = lines("lines.txt") + lines("host.txt") + lines("count.txt")
+found, passed, open_points = collections.defaultdict(list), collections.Counter(), set()
+for line in said:
+    m = re.match(r"\d\d:\d\d:\d\d (.*)", line)
+    if not m:
+        continue
+    text = m[1]
+    for _, _, words in KINDS:
+        for word in words:
+            if text.startswith(word + " "):
+                found[word].append(text)
+    if m := re.match(r"PASS (\S+) ([a-z0-9-]+)", text):
+        passed[m[1], m[2]] += 1
+    if m := re.match(r"NOT COVERED (\S+) ([a-z0-9-]+)", text):
+        open_points.add((m[1], m[2]))
+
+ended = {m[1] for x in said if (m := re.match(r"[\d:]+ ENDED (\S+)$", x))}
+tried = 0
+with open(cases, encoding="utf-8") as f:
+    for line in f:
+        part = line.split()
+        if not part or part[0] != machine:
+            continue
+        name, flags, points = part[1], part[3].split(","), part[4:]
+        tried += 1
+        missing = [p for p in points if not passed[name, p] and not ("maybe" in flags and (name, p) in open_points)]
+        if name not in ended:
+            found["MISSING"].append(f"{name} did not come to its end. Not shown: {' '.join(missing) or 'nothing'}")
+        elif missing:
+            found["MISSING"].append(f"{name} did not show: {' '.join(missing)}")
+if not tried:
+    found["BROKEN"].append(f"there are no cases for the machine {machine}")
+if not any(" ALL CASES DONE" in x for x in said):
+    found["MISSING"].append("the guest did not say that all cases are done")
+if code and not any(found[w] for _, _, words in KINDS[:3] for w in words):
+    found["BROKEN"].append(f"run.sh ended with {code}, and nothing says why")
+
+print(f"\n=== Machine {machine}: {tried} cases, {len(passed)} points were shown")
+answer = 0
+for number, title, words in KINDS:
+    all_of = [x for w in words for x in found[w]]
+    print(f"--- {title}: {len(all_of) or 'nothing'}")
+    for x in all_of[:60]:
+        print(f"    {x[:600]}")
+    if len(all_of) > 60:
+        print(f"    and {len(all_of) - 60} more, see lines.txt and count.txt")
+    if all_of and not answer:
+        answer = number
+print("--- NOT COVERED by this")
+for x in sorted({x for x in said if " NOT COVERED " in x}):
+    print(f"    {x[9:]}")
+for x in NOT_HERE:
+    print(f"    {x}")
+print("--- Seen")
+for x in said:
+    if re.match(r"[\d:]+ SEEN ", x):
+        print(f"    {x[:400]}")
+print({0: "GREEN: all of it was tried, and held", 10: "RED, 10: a fault of the program", 20: "RED, 20: a fault of the trial", 30: "RED, 30: the machine stood still or was too slow", 40: "RED, 40: something is not decided"}[answer])
+sys.exit(answer)
