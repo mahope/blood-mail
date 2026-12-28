@@ -215,6 +215,137 @@ test "when the file cannot be written anew the mail is whole, something is still
     }
 }
 
+/// A store where all but the last part of the new index is made, all of it in the file. With it the number of the account that stays, and what it has.
+priv fn nearly_indexed() -> (Vec<u8>, i64, Kept) fails { Error, core.BadQuery, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, b): (i64, i64) = (moved_in(mut s, ALICE)?, moved_in(mut s, CAROL)?)
+        let was: Kept = kept_of(mut s, b, CAROL)?
+        s.remove_account(a)?
+        s.index_again()?
+        assert s.left_over() is .Index && s.rest.below != NOTHING_DONE
+        s.empty_log("/mail.db")?
+        assert length_of("/mail.db-wal") == 0 && on_disk("/mail.db", ALICE.body)?
+        (std.sys.Fs.read("/mail.db")?, b, was)
+    }
+}
+
+/// How many parts the clearing has after the store is open: the end of the index, the log before the file is written anew, writing it anew, the log
+/// after that, and the note that nothing is left.
+priv const PARTS: u64 = 5
+
+/// Does so many of them. All of them is what the program does. Fewer are the same steps one by one, only to know where each of them ends.
+priv fn clear_to(mut s: Store, parts: u64) needs { std.sys.Fs } fails { Error } {
+    if parts == PARTS {
+        clear_all(mut s)?
+        return
+    }
+    if parts >= 1 { while s.left_over() is .Index { s.index_again()? } }
+    if parts >= 2 { empty_log(mut s)? }
+    if parts >= 3 { script(mut s, "VACUUM")? }
+    if parts >= 4 { empty_log(mut s)? }
+}
+
+/// Whether a program that does so many parts gets as far as this step on the disk.
+priv fn gets_to(file: Vec<u8>, parts: u64, at: u64) -> bool fails { std.sys.IoError } {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        let _ = a_folder(file)?
+        let _ = std.sim.Disk.run(.Cut { at, before: true })?
+        let r: Result<Store, Error> = try Store.open("/r/mail.db")
+        let seen: Result<std.sim.SimOut, std.sys.IoError> = .Ok(.Done)
+        match move r {
+            .Ok(s) => {
+                let _ = try clear_to(mut s, parts)
+                // Closing the store is not a part of it.
+                seen = try std.sim.Disk.run(.CutState)
+                s.close()
+            }
+            .Err(_) => { seen = try std.sim.Disk.run(.CutState) }
+        }
+        seen is .Ok(.Cut { hit: true, .. })
+    } }
+}
+
+/// The last step on the disk of a program that does so many parts.
+priv fn last_step(file: Vec<u8>, parts: u64) -> u64 fails { std.sys.IoError } {
+    let (low, high): (u64, u64) = (0, 8192)
+    assert !gets_to(file, parts, high)?
+    while high - low > 1 {
+        let mid: u64 = (low + high) / 2
+        if gets_to(file, parts, mid)? { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// Whether anything of the account that was removed is in one of the files.
+priv fn is_any_left(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for end in FILES {
+        if !std.sys.Fs.exists("$path$end")? { continue }
+        let all: Vec<u8> = std.sys.Fs.read("$path$end")?
+        for word in all_of(ALICE) { if has(all, std.bytes.of_str(word)) { return true } }
+    }
+    false
+}
+
+/// Ends the program before each step on the disk, from the last part of the index until nothing is left. With `power` the power is lost, and then
+/// some of what was not yet kept is lost too. The number is for which part of it.
+priv fn cleared_from_everywhere(power: Option<u64>) fails { Error, core.BadQuery, std.sys.IoError } {
+    let (file, b, was): (Vec<u8>, i64, Kept) = nearly_indexed()?
+    let ends: Vec<u64> = [last_step(file, n)? for n in 0..PARTS + 1]
+    // It is ended at least once in each part, or this would say nothing about it.
+    for n in 1..PARTS + 1 { if n != 2 { assert ends[n] > ends[n - 1] } }
+    assert ends[2] >= ends[1] && ends[PARTS] - ends[0] >= 10
+    let (waits, over): (u64, u64) = (0, 0)
+    // The last time it is not ended.
+    for at in ends[0] + 1..ends[PARTS] + 2 {
+        provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+            let _ = a_folder(file)?
+            let _ = std.sim.Disk.run(.Cut { at, before: true })?
+            let r: Result<Store, Error> = try Store.open("/r/mail.db")
+            let (done, early): (bool, bool) = (false, false)
+            let seen: Result<std.sim.SimOut, std.sys.IoError> = .Ok(.Done)
+            match move r {
+                .Ok(s) => {
+                    let all: Result<(), Error> = try clear_to(mut s, PARTS)
+                    done = all is .Ok(_)
+                    early = !done && s.left_over() is .Nothing
+                    seen = try std.sim.Disk.run(.CutState)
+                    s.close()
+                }
+                .Err(_) => {}
+            }
+            let hit: bool = seen is .Ok(.Cut { hit: true, .. })
+            assert !early && hit == (at <= ends[PARTS]) && (hit || done)
+            let _ = std.sim.Disk.run(if power is .Some(n) { .CutCrash { seed: (at * 2 + n) % 16 } } else { .Cut { at: 0, before: false } })?
+            {
+                let s: Store = Store.open("/r/mail.db")?
+                defer s.close()
+                // It never says that nothing is left before that is so.
+                if s.left_over() is .Nothing {
+                    over += 1
+                    assert s.says_left() == "" && !is_any_left("/r/mail.db")?
+                } else {
+                    waits += 1
+                    assert hit && s.says_left().len() > 0
+                }
+                assert kept_of(mut s, b, CAROL)? == was && s.check()? == []
+                clear_all(mut s)?
+                assert s.left_over() is .Nothing && s.says_left() == "" && !is_any_left("/r/mail.db")?
+                assert kept_of(mut s, b, CAROL)? == was && s.check()? == []
+            }
+            assert !is_any_left("/r/mail.db")?
+        } }
+    }
+    assert waits >= 8 && over >= 1
+}
+
+test "clearing away that is ended before any step on the disk goes on at the next start, and never says too early that nothing is left" { cleared_from_everywhere(.None)? }
+
+test "clearing away that loses the power at any step on the disk does so too" { cleared_from_everywhere(.Some(0))? }
+
+test "clearing away that loses the power at any step on the disk, and other parts of what was written, does so too" { cleared_from_everywhere(.Some(1))? }
+
 test "a full disk while the file is written anew loses no mail, and it is done when there is room" {
     provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
         let (b, was): (i64, Option<Kept>) = (0, .None)
