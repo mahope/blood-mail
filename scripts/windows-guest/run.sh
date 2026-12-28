@@ -12,7 +12,7 @@
 # The time, at the worst. Each start of a case ends at its limit in cases.txt, Windows is installed in at most 25 minutes, and a start of the
 # machine takes 1.5. A: 216 + 25 + 18 x 1.5 = 268. B: 186 + 25 + 2 x 1.5 + 7 for what is only looked at = 221. C: 203 + 25 + 3 x 1.5 + 15 for the count
 # = 248. The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the
-# disks are closed at 13. The steps together may take 338 minutes, and the job 358, so there are 20 left. A limit that is reached is red.
+# disks are closed at 13. The steps together may take 339 minutes, and the job 350, so there are 11 left. A limit that is reached is red.
 #
 # Who says so when the time is over:
 #   a case           guest.ps1 ends it and says LATE. That is 30
