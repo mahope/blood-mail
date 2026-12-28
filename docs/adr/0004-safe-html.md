@@ -1,6 +1,6 @@
 # 4. HTML mail is written again from a list of what is allowed
 
-Date: 2026-12-23. Status: accepted.
+Date: 2026-12-23. Status: accepted. Changed 2026-12-28: pictures behind something, `calc()`, `flex` and gradients are kept in a message.
 
 ## Context
 
@@ -13,7 +13,7 @@ way past a sanitiser is a mutation: HTML that it reads in one way and a browser 
 
 **A list of what is kept, never of what is removed.** It covers elements, attributes for each element, CSS
 properties, and the form of each value. What nobody thought of is not on it. The lists are `shape_of`
-(`safe/tree.blood`), `attrs_of` and `attr_value` (`safe/clean.blood`) and `value_of` (`safe/values.blood`).
+(`safe/tree.blood`), `attrs_of` and `attr_value` (`safe/clean.blood`), `value_of` (`safe/values.blood`) and `values_of` (`safe/backdrop.blood`).
 
 **Nothing is copied from the input.** The message is read into tokens as the HTML standard says, and a tree is built
 that a browser has no reason to change: nothing that ends a `p` is inside one, no link is inside a link, and a table
@@ -37,21 +37,26 @@ nothing is drawn outside it.
 | Structure | Paragraphs, headings, lists, tables with all their parts, `div`, `center`, `blockquote`, `pre`, `hr`, `br`, and `article`, `section` and the like |
 | Text | `a`, `b`, `i`, `u`, `font`, `span`, `code`, `sub`, `sup` and the like |
 | Attributes | Sizes, alignment, colours, borders, `colspan`, `rowspan`, `class`, `id`, `style`, `title`, `alt`, `lang`, `dir`, and `role` when it says that a table is only layout |
-| CSS | Colours, background colour, fonts by name, text, borders, sizes, margins and padding, lists, tables, `float`, `display` without flex and grid, `overflow`, `opacity` |
+| CSS | Colours, background colour, fonts by name, text, borders, sizes, margins and padding, lists, tables, `float`, `display` without grid, `overflow`, `opacity` |
+| Layout, only in a message that is shown | `flex` in a row or a column with its sizes, distances and alignment, but never turned around. `calc()` with at most 4 numbers in a width, a height, a padding, a `gap`, a `flex-basis`, and the place and size of a picture behind something |
+| Behind something, only in a message that is shown | `background`, `background-image`, and the attribute `background` of a table and its parts, with at most 4 layers: a picture under the same rules as any other, or a `linear-gradient()` of at most 16 colours. Where it is, how large, and whether it repeats |
 | Selectors | Elements, classes, ids, `*`, the four combinators, `:hover`, `:link`, `:visited`, `:active`, `:first-child`, `:last-child` |
 | `@media` | `screen` and `all`, with a smallest or largest width |
 | Links | `https`, `http`, `mailto` and `tel`, with `rel="noreferrer noopener"` |
-| Images | From the message itself (`cid:`), and PNG, JPEG, GIF and WebP inside the HTML, up to 2 million characters each and 8 million together |
+| Images | From the message itself (`cid:`), and PNG, JPEG, GIF and WebP inside the HTML, up to 2 million characters each and 8 million together. At most 500 behind something |
 
 ## What is not kept, and why
 
 - **Everything that runs or asks:** scripts, `on…` attributes, frames, objects, forms and their fields, templates,
   `meta`, `base`, `link`, SVG and MathML. The words in a button or a form are kept, since they can matter.
-- **Everything that loads by itself:** `url()` anywhere, `@import`, `@font-face`, `srcset`, `background`, `poster`,
-  `ping`. Of a `background`, the colour is kept. Background images are lost, also when the reader asks for images.
-- **What moves things out of their place:** `position` and all that belongs to it, `transform`, margins below zero.
+- **Everything that loads by itself:** `url()` anywhere but behind something, `@import`, `@font-face`, `srcset`, `poster`,
+  `ping`. A `background` with something in it that we do not know keeps only its colour. `image-set()`, `cross-fade()` and other
+  gradients are not known.
+- **What moves things out of their place:** `position` and all that belongs to it, `transform`, margins below zero, and what
+  turns the boxes of `flex` around or gives them another order.
 - **What changes over time or adds text:** animations, transitions, `content`, `::before`.
-- **What hides a value:** `var()`, `calc()`, `env()`, `attr()`. A size with `calc()` is lost.
+- **What hides a value:** `var()`, `env()`, `attr()`, and `calc()` with anything but numbers. In a margin `calc()` is lost, since it can come to
+  less than zero, and in the size of text too, since it could hide a word from the reader and not from us.
 - **Selectors that read attributes** and functions such as `:has()` and `:not()`. They are how text is stolen with CSS.
 - **Rules for dark mode.** The app decides, see below. `@media print` is left out as well.
 - **Comments**, also those with content for one mail program only.
@@ -108,12 +113,20 @@ A message can write such a number itself. It can then only point to its own imag
 We measured that a browser makes such a box only as large as its `alt` in a page with a doctype, so one rule of our own
 comes first in the `style` element. It is limited to the message with `:where`, so every rule of the message still wins.
 
+**Pictures behind something.** One on another computer has a number in the same list. In the HTML there is `none` in its place, so other layers
+keep theirs, and `url('remote:N')` when the reader asks for images. An attribute with one is left out until then. One behind something that
+is hidden in its own or an outer `style` is a tracker. One behind a very small box is not taken for one, because the box can grow with what is
+in it. A rule that is left out has no pictures.
+
+**Boxes beside each other.** The space between two elements directly in one with `flex` is not shown, so in a link their words touch, as those of
+two cells do. With `flex-direction:column` they are on lines of their own. As with the rest, a rule in a `style` element is not seen here.
+
 **Trackers.** Images of two pixels or less, in any unit that the CSS reader keeps, with a width or height below one pixel, or hidden in their own or an outer `style`
-are left out and counted. One hidden by a rule in a `style` element is not noticed, nor one with a size that is left out, such as `calc(1px)`, `1q` or
-`inherit`. It is then only a box that
+are left out and counted. One hidden by a rule in a `style` element is not noticed, nor one with a size that is left out, such as `1q` or
+`inherit`, or a `calc()` with a share in it. It is then only a box that
 nobody sees, but it is fetched if the reader asks for images.
 
-**Colours.** `has_own_colours` is true when the message sets any colour for text or background. Such a message must be
+**Colours.** `has_own_colours` is true when the message sets any colour for text or background, or has a picture or a gradient behind something. Such a message must be
 shown on white. Any other can follow the theme. It errs towards white: a reply where a program has written
 `color:black` everywhere counts.
 
