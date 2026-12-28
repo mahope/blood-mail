@@ -4,6 +4,7 @@
 #   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|NAME]
 # It needs pwsh 7 or newer, Python 3.9 and about 5 GB in WORK. It ends every program that is called mail.exe, so one at a time on a computer.
 # In a container it needs something that takes in processes whose parent has ended, as `docker run --init` does.
+# Whether stores.sh, queued.py, count.py and disk.sh understand real stores is for rehearse-real.sh, which needs the real programs for Linux.
 # What this cannot show is what only Windows does: rights, files that are held, the runtime of Visual C++, windows, and real disks.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; work="${1:-$(mktemp -d)}"; only="${2:-all}"
