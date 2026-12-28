@@ -66,11 +66,15 @@ function Case-kill($v) {
 function Case-twice($v) {
   $f = Place "twice-$v" $v; Install $f; Put $f; $known = Undisturbed $f $v; if (-not $known) { return }
   foreach ($how in 'fails', 'killed') {
-    Fill $f $v; Choose $f; Block $f
-    if ($how -eq 'killed') {
-      $one = KillAt $f (Sign 'swapped') 120; $s = State $f
-      $two = KillAt $f { (Peek $f.state) -match '(?m)^trial 2 ' -and (Inner $p.x) } 120
-      if (-not $one -or -not $two) { Unsure "$how-given-up" "it was not ended in both starts: $one $two $s $(Tale $f)" }
+    if ($how -eq 'fails') { Fill $f $v; Choose $f; Block $f }
+    else {
+      # The first start can be over before it is ended, and then the second is not ended either. So it is tried again from the beginning.
+      $met = $false
+      for ($n = 0; $n -lt 10 -and -not $met; $n++) {
+        Fill $f $v; Choose $f; Block $f
+        if ((KillAt $f (Sign 'swapped') 120) -and (State $f) -match ' trial 1 ') { $met = KillAt $f { (Peek $f.state) -match '(?m)^trial 2 ' -and (Inner $p.x) } 120 }
+      }
+      if (-not $met) { Unsure "$how-given-up" "it was not ended in both starts in $n tries. $(Tale $f)" }
     }
     [void](UntilOver $f); $s = State $f
     # Nothing has asked the old version for mail yet, so the bytes are those of the copy.

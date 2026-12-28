@@ -13,7 +13,7 @@ pwsh -NoProfile -NonInteractive -File "$here/rehearse/read.ps1" "$here"
 
 base="$work/base"; rm -rf "$base"; mkdir -p "$base/files" "$base/known"
 for v in 0 1 2 3 5; do
-    d="$base/files/v01$v"; mkdir "$d"; cp "$here/rehearse/mail.exe" "$d/"; chmod 700 "$d/mail.exe"; echo "0.1.$v" > "$d/version"
+    d="$base/files/v01$v"; mkdir "$d"; cp "$here/rehearse/fake.py" "$d/mail.exe"; chmod 700 "$d/mail.exe"; echo "0.1.$v" > "$d/version"
 done
 # The text of a release: here it is only the sum of the program.
 sha256sum "$base/files/v015/mail.exe" | cut -d' ' -f1 > "$base/files/v015/update.txt"

@@ -18,7 +18,7 @@ function Case-chain($part) {
     Install $f; Fill $f 'v013'; Must 'begins' ((Version $f) -eq '0.1.3') (Version $f); Has $f (Expected 'v013') 'begins'
     # To ask an old version writes in its audit log, so the store is put there again.
     Fill $f 'v013'; $sum = Hash $db; Put $f; Choose $f; Becomes $f; Must 'no-trial' ((State $f) -notmatch 'trial|bad') (State $f)
-    Must 'kept-bytes' ((Hash "$db.kept") -eq $sum -and @(Originals $f).Count -eq 1 -and (Hash @(Originals $f)[0]) -eq $sum) (Files $f)
+    Must 'kept-bytes' ((Hash "$db.kept") -eq $sum -and @(Originals $f).Count -eq 1 -and (Hash (@(Originals $f)[0])) -eq $sum) (Files $f)
     Must 'kept-rights' ((Rights $db) -eq (Rights "$db.kept")) "store $(Rights $db), copy $(Rights "$db.kept")"
     Has $f (Expected 'v013'); Keep $f 'kept' 'v013' 'same' "$db.kept"
     $r = Say $f @('write', '--account', '1', '--to', 'bo@example.test', '--subject', 'newdraft', '--body', 'After')
