@@ -8,9 +8,10 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault update place keep daemon mcp terminal bench live program release look editor app phone
+blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
+scripts/mutants.sh --check                        # only whether the broken code builds; much faster, do it first with new lines
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
 blood build cli --dev -o build/mail
 scripts/build-android.sh --try                    # the app for Android; needs an SDK with an NDK, and a JDK
@@ -27,6 +28,7 @@ scripts/server-test.sh                            # against a real server; needs
                                                   # changing sync/, jmap/ or store/
                                                   # Run `bin` after changing how mail is deleted or moved
 OVER=imap scripts/server-test.sh                  # the same with IMAP, and SMTP for sending. Set LONGEST=1500 on a slow machine
+BIN=DIR scripts/closed.sh SERVER send later       # the same without Docker and without root, in a room with no network (bubblewrap)
 scripts/imap-test.sh                              # imap, smtp and compose against the same server; under a minute
 ```
 
@@ -52,12 +54,14 @@ tests both in a few seconds, without building anything.
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
 | `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
-| `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock | the network |
+| `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock. `door.blood` is where others connect to `hub` | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
 | `oauth` | Signing in at a provider with a browser: the port, the state, the tokens and the one keeper of them for each account. What is known about each provider is in `provider.blood` | `net`, randomness |
 | `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP, `labels` for a server whose folders are labels, `token` for signing in without a password, and `post` for SMTP | the store, `net`, `jmap`, `imap`, `smtp`, `oauth` |
 | `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, asks what a connection costs, and lets the key store of the system close and open a few bytes. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own. `key.blood` is the key for them, and moves it so that a good copy is always left: see ADR 23 | `own`, files, randomness |
+| `share` | What makes the devices of one owner alike, encrypted so that a server between them cannot read it: the account code, the keys to sign in with, pieces, devices, and a new key when one is taken out. See [ADR 20](docs/adr/0020-devices.md) | `core`, randomness |
+| `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. Not to be used yet. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
 | `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
 | `keep` | The owner's files, for the command line and the window: saves without writing over anything, marks what came from the internet on Windows, opens only what may be opened, and reads what goes in a draft | `core`, files, other programs |
@@ -99,7 +103,8 @@ tests both in a few seconds, without building anything.
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
 - No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
 - The audit log never holds addresses, subjects or text.
-- A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken
+- A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken.
+  That a server does not know of it is only believed when the server still knows of something older
   ([ADR 5](docs/adr/0005-sending.md), and [ADR 9](docs/adr/0009-smtp-sending.md) for SMTP). Do not trust a search on
   the server for something that was just put there.
 - What looks like a mistake before sending is found in `compose/check.blood` and `actions/findings.blood`, never in the window or the command line. It
@@ -112,6 +117,8 @@ tests both in a few seconds, without building anything.
 - With SMTP the dot that ends a message is a step of its own. `sending` is in the store before it is said, and nothing that has
   been `sending` is said again.
 - `core`, `compose`, `imap` and `smtp` stay pure: no files, no network, no clock. The time, ids and names are passed in.
+- `hub` says and logs nothing about anybody: no name, address, token, key or content, also not in an error. Whoever runs it is told that the database
+  failed or that `X-Real-IP` is missing, and no more. Everything that comes in has a size, a number of values and a time before it is read, and a change of several rows is one transaction.
 - No network code outside `net`, apart from the daemon's own socket and the test programs in `live`. No setting turns off a check of TLS.
 - We have reviewed Blood's TLS client and cryptography ourselves, and nobody independent has. Say it like that. `vault` takes a
   password for a server on another computer only on Linux and Windows, and only over TLS. Do not lift that for a system where the check
@@ -126,6 +133,8 @@ tests both in a few seconds, without building anything.
   announced from there too. `app/voice_tests.blood` listens. No text is smaller than `SMALLEST`, and no button lower than `LEAST_HIGH`.
 - Nothing in a line of the list moves when the pointer comes. What shows then has a place of its own before.
 - Only one process opens the store. Everything else asks the daemon, also the window.
+- While a version is on trial the store refuses to write (`store/trial.blood`). An action that only reads but still writes something has to end the trial
+  first, in `Hall.act`, or leave that for later.
 - The window never waits for the store or the network, and an answer never replaces what the owner did after the question.
 - Both ways to the daemon, the socket and the port, go through the same tests. Nothing is said on the port before both ends
   have proved that they know the key, and the key is never sent. The store is never held while the network works.
@@ -140,6 +149,9 @@ tests both in a few seconds, without building anything.
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
 - A version is put in place only by `daemon.renew`, and only when nobody has the store open. The copy of a store is never put back without looking at the
   store first ([ADR 11](docs/adr/0011-updates.md)).
+- Never start a build of your own on the mail that somebody really uses. It can bring the store to a newer format, and then the released version cannot open it.
+  Give `mail` a store for tests with `--store`, and give the window its path as the first word. The key for the passwords is outside the store and is still the real one,
+  unless `XDG_CONFIG_HOME` says another folder on Linux. `scripts/agent-test.py` keeps both apart.
 - What cannot be read now is not damaged. Only what is not what was signed is, and only a version that failed is bad.
 - The keys in `update/keys.blood` are for tests. Those of our releases are in `update/release.keys` and are put in a copy when a release is built. No secret key is ever in the repository or on GitHub.
 - The program's name is in `program/program.blood` and nowhere else in the code.

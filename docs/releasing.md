@@ -3,7 +3,7 @@
 A release is a file for each system and `update.txt`, which describes them and is signed. Programs that are installed take a new
 version only when that signature is right. [ADR 11](adr/0011-updates.md) says why it is like this.
 
-You need `gh`, signed in as somebody who can write to the repository, and what is needed to build this project.
+You need `gh`, signed in as somebody who can write to the repository, OpenSSL 3 with its latest fixes, and what is needed to build this project.
 
 ## Once: the keys
 
@@ -19,7 +19,7 @@ build/release new-key main.key       # prints the public key
 build/release new-key spare.key
 ```
 
-Put the two public keys in `update/release.keys`, a line for each and the main one first, and commit that. Since 0.1.4 the spare signs, and never the main key alone: see below. Move the secret ones out of
+Put the two public keys in `update/release.keys`, a line for each and the main one first, and commit that. Since 0.1.5 the spare signs, and never the main key alone: see below. Move the secret ones out of
 this folder: the first to a password manager, and the spare to another place, such as paper or a USB stick in a drawer. Never put
 them on GitHub, also not as a secret of a workflow. Then who gets into the repository still cannot make an update.
 
@@ -30,11 +30,33 @@ The first release with your keys has to be installed by hand, by everybody. Afte
 1. **Choose the version.** It is in `program/program.blood` and nowhere else. The last number goes up by one: 0.1.0, 0.1.1, 0.1.2. It never goes
    down, and a number that has been published is never used again.
 2. **Look at what changed** since the last release. The signature says that you stand behind it. Run `scripts/test.sh`, and commit.
-3. **Build** on GitHub's machines. This makes a draft that nobody else sees:
+3. **Build** on GitHub's machines. This waits for the build, and then makes a draft that nobody else sees:
 
    ```sh
    scripts/release.sh build
    ```
+
+   Everybody who is signed in to GitHub can get what a build there keeps, so the programs are locked with a key that is made for this one build. The key is only on
+   your computer, and is removed when the command ends or is stopped. If it is stopped, or the build fails, start again: nobody can open those files any more.
+   Only when the computer stops in the middle, or the command is killed with `kill -9`, the key stays in its folder for temporary files, where only you can read it.
+
+   A key that stayed is in a folder with `key` and `certificate` in it. Look for it before you start again:
+
+   ```sh
+   ls -d "${TMPDIR:-/tmp}"/tmp.*/key
+   ```
+
+   See that no build is running, because it needs its key: `pgrep -af release.sh` finds nothing. Then:
+
+   - Do not use the key again, do not copy it, and do not open the files of that build with it. They are not tried, and a new build makes its own.
+   - Stop the build on GitHub if it still runs: `gh run list -R OWNER/REPOSITORY --workflow release.yml`, and
+     `gh run cancel -R OWNER/REPOSITORY NUMBER`. What it keeps is removed after a day.
+   - Look at the certificate beside it, `openssl x509 -in certificate -noout -subject`. It says `release build`. Then remove that one folder.
+   - Look whether there is a draft of this version. If the build was stopped while it made the draft, a file can be missing. Remove it on the page
+     of releases before the next build, which stops when it finds one. See that it says Draft there: what is published is never removed.
+
+   The key opens only the files of that one build. If somebody else may have read it, only what is in those files is known before it is published:
+   it signs nothing, and nothing that is installed trusts it.
 
 4. **Write what is new**, in at most six short lines, in a file. The first one is what people see.
 5. **Sign, with the spare.** The tool refuses the main key, because programs that were installed as 0.1.3 or older start nothing that only that one signed.

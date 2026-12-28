@@ -15,8 +15,19 @@ pub enum Handover {
     Finish { key: str }
     /// Looks for the copy in sent mail.
     Look { key: str, folder: str }
-    /// Puts the copy there, unless it is there.
-    File { key: str, folder: str, raw: Vec<u8> }
+    /// Puts the copy there, unless it is there. With `deep`, the server is asked to look for it too.
+    File { key: str, folder: str, raw: Vec<u8>, deep: bool }
+}
+
+/// Why a message was not found where it was looked for.
+@derive(Copy, Eq, Show)
+pub enum Unseen {
+    /// The folder was looked through, and it is not there.
+    Absent
+    /// The server did not look for it.
+    Shut
+    /// The server does not have the folder.
+    NoFolder
 }
 
 pub enum Posted {
@@ -35,7 +46,7 @@ pub enum Posted {
     /// The dot was said, and the answer was lost.
     Unknown
     Found
-    NotFound
+    NotFound { how: Unseen }
     /// Sent mail could not be read.
     CannotLook
     Filed
@@ -58,6 +69,8 @@ priv const PATIENT: u64 = 10
 priv const GLANCE: u64 = 1_000_000
 /// So many of the newest messages in sent mail are looked through.
 priv const NEWEST: u64 = 200
+/// The most that a search for one Message-ID can find and still be about that.
+priv const MOST_ALIKE: u64 = 10
 
 /// A connection to the server that takes mail to send.
 linear struct Postman { talk: net.Talk, s: smtp.Session, key: str }
@@ -292,7 +305,7 @@ fn Link.deliver(mut l: Link, e: Handover) -> Posted needs { std.sys.Net, std.sys
     }
     if e is .Ask {
         let .Some(o) = l.outlet else { return .Away { why: "this account has no address for sending", wrong: false } }
-        let r: Result<Postman, Block> = try open_post(o, "", l.book.read_only, l.limits, l.bell)
+        let r: Result<Postman, Block> = try l.open_outlet(o, "")
         return match move r {
             .Err(b) => {
                 if b.stopped { fail .Net { e: .Stopped } }
@@ -359,27 +372,41 @@ priv fn say_the_dot(move h: Postman) -> Posted needs { std.sys.Net, std.sys.Poll
 
 // ---- the copy in sent mail
 
-/// Whether the message is among the newest in the folder.
-priv fn is_there(mut w: Wire, mut b: Book, folder: str, key: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
-    let .Some(f) = b.folder(folder) else { return false }
+/// Looks for the message in the folder, and gives nothing when it is there. When it is not among the newest, the server is asked to look for
+/// it, if `deep` says so.
+priv fn look_for(mut w: Wire, mut b: Book, folder: str, key: str, deep: bool = true) -> Option<Unseen> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let .Some(f) = b.folder(folder) else { return .Some(.NoFolder) }
     // It is opened again each time, so that what came since is seen.
     match w.enter(f, .None, false)? {
-        .Away => false,
+        .Away => .Some(.NoFolder),
         .Closed => fail .Method { kind: .Unavailable },
         .Open { o, .. } => {
-            if o.messages == 0 { return false }
+            if o.messages == 0 { return .Some(.Absent) }
             // They are asked for by number. A server can say that a search found nothing when it is there.
             let next: u64 = o.uid_next ?? {
                 let all: Vec<u64> = numbers(w.there()?)
-                if all.len() == 0 { return false }
+                if all.len() == 0 { return .Some(.Absent) }
                 all[all.len() - 1] + 1
             }
             let from: u64 = if next > NEWEST { next - NEWEST } else { 1 }
-            let there: Map<u64, imap.Mail> = gather(w.about([imap.Range { from, to: imap.MAX_UID }], [.Envelope], .None)?)
-            for u in there.keys() { if there.get_cloned(u) is .Some(m) && m.envelope is .Some(e) && e.message_id == key { return true } }
-            false
+            if has_one(mut w, [imap.Range { from, to: imap.MAX_UID }], key)? { return .None }
+            if !deep { return .Some(.Absent) }
+            if from == 1 { return .Some(.Absent) }
+            let r: Reply = w.ask(try w.s.search(.MessageId { id: key.clone() }))?
+            let .Yes { got, events } = move r else { return .Some(.Shut) }
+            w.same_folder(events)?
+            // What is found is read too. A server that finds everything has not looked.
+            if imap.count(got.found) > MOST_ALIKE { return .Some(.Shut) }
+            if has_one(mut w, got.found, key)? { .None } else { .Some(.Absent) }
         }
     }
+}
+
+/// Whether one of these has this Message-ID.
+priv fn has_one(mut w: Wire, uids: Vec<imap.Range>, key: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let there: Map<u64, imap.Mail> = gather(w.about(uids, [.Envelope], .None)?)
+    for u in there.keys() { if there.get_cloned(u) is .Some(m) && m.envelope is .Some(e) && e.message_id == key { return true } }
+    false
 }
 
 /// The same on a server with labels. It makes the copy itself, so there is never one from us, and it has a folder with everything.
@@ -387,8 +414,8 @@ fn look_among_all(mut w: Wire, mut b: Book, e: Handover) -> Posted needs { std.s
     b.must_show()?
     let all: str = b.racks[ALL].key.clone()
     match e {
-        .Look { key, .. } => if is_there(mut w, mut b, all, key)? { .Found } else { .NotFound },
-        .File { key, .. } => if is_there(mut w, mut b, all, key)? { .Filed } else { .NoCopy { why: "the server has not put a copy in sent mail", later: true } },
+        .Look { key, .. } => if look_for(mut w, mut b, all, key)? is .Some(how) { .NotFound { how } } else { .Found },
+        .File { key, .. } => if look_for(mut w, mut b, all, key)? is .None { .Filed } else { .NoCopy { why: "the server has not put a copy in sent mail", later: true } },
         _ => fail .Missing,
     }
 }
@@ -397,12 +424,12 @@ fn look_among_all(mut w: Wire, mut b: Book, e: Handover) -> Posted needs { std.s
 priv fn look_or_file(mut w: Wire, mut b: Book, e: Handover) -> Posted needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
     match e {
         .Look { key, folder } => {
-            let there: bool = is_there(mut w, mut b, folder, key)?
-            if there { b.read_soon(folder) }
-            if there { .Found } else { .NotFound }
+            if look_for(mut w, mut b, folder, key)? is .Some(how) { return .NotFound { how } }
+            b.read_soon(folder)
+            .Found
         }
-        .File { key, folder, raw } => {
-            if is_there(mut w, mut b, folder, key)? {
+        .File { key, folder, raw, deep } => {
+            if look_for(mut w, mut b, folder, key, deep)? is .None {
                 b.read_soon(folder)
                 return .Filed
             }
@@ -427,6 +454,11 @@ priv fn failed_to(e: Handover, why: jmap.Error) -> Posted {
 // ---- what is next
 
 priv const NO_SENT: str = "the server has no folder for sent mail"
+// What the owner hears when nobody knows whether it was sent, see also outward.blood. Many servers never put a copy in sent mail, and we
+// only do that after a yes. So that it is not there proves nothing, also when the owner is the one who looks.
+priv const NOT_THERE: str = "the connection was lost while it was being sent. It was looked for in your sent mail, and is not there, but it can have arrived all the same. The safest is to ask somebody it is for before you send it again"
+priv const NOT_LOOKED: str = "the connection was lost while it was being sent, and your sent mail could not be looked through. Look there yourself. If it is not there, it can have arrived all the same, so ask somebody it is for before you send it again"
+priv const NO_PLACE: str = "the connection was lost while it was being sent, and the server has no folder for sent mail where it could be looked for. It can have arrived, so ask somebody it is for before you send it again"
 
 /// The next step with a message that goes out over SMTP. The store has it before it is taken.
 fn Progress.next_parcel(mut p: Progress, mut s: store.Store, read_only: bool, wall: i64) -> Option<Job> needs { std.sys.Fs } fails { store.Error } {
@@ -448,7 +480,7 @@ fn Progress.next_parcel(mut p: Progress, mut s: store.Store, read_only: bool, wa
         }
         .Sending | .Taken => {
             let .Some(folder) = sent else {
-                s.post_unknown(x.id, UNKNOWN, wall)?
+                s.post_unknown(x.id, NO_PLACE, wall)?
                 return .None
             }
             p.has(x, .Sending)
@@ -460,7 +492,7 @@ fn Progress.next_parcel(mut p: Progress, mut s: store.Store, read_only: bool, wa
                 return .None
             }
             p.has(x, .Filing)
-            .Some(.Post { e: .File { key: x.key, folder: folder.clone(), raw: s.post_raw(x.id)? } })
+            .Some(.Post { e: .File { key: x.key, folder: folder.clone(), raw: s.post_raw(x.id)?, deep: x.tries < LOOKED_ENOUGH } })
         }
         // A copy on the server is only made after it was sent, so there is nothing to tidy.
         .Pulling | .Moving | .Dropping => {
@@ -546,12 +578,14 @@ fn Progress.posted(mut p: Progress, mut s: store.Store, r: Posted, wall: i64) ->
             s.post_sent(id, .InSent, partly, wall)?
             true
         }
-        .NotFound => {
+        .NotFound { how } => {
             if p.post_asks < MOST_ASKS {
                 s.post_later(id, wall + p.pace.grace, true)?
                 return false
             }
-            s.post_unknown(id, UNKNOWN, wall)?
+            // How often it is looked for is the same for all of them. Only what the owner reads is not, and that is about the last time.
+            let why: str = match how { .Absent => NOT_THERE, .Shut => NOT_LOOKED, .NoFolder => NO_PLACE }
+            s.post_unknown(id, why, wall)?
             true
         }
         .CannotLook => {
@@ -559,7 +593,7 @@ fn Progress.posted(mut p: Progress, mut s: store.Store, r: Posted, wall: i64) ->
                 p.post_later(mut s, id, wall)?
                 return false
             }
-            s.post_unknown(id, UNKNOWN, wall)?
+            s.post_unknown(id, NOT_LOOKED, wall)?
             true
         }
         .Filed => {

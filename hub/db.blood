@@ -1,0 +1,165 @@
+namespace hub
+
+// One file, as the store of the mail is: see docs/adr/0001-storage.md. What was answered is on the disk, and what was cut short is not there at all.
+
+/// Every change to the format is a new step at the end. One that has been released is never edited.
+///
+/// `seq` in an account counts every change of a piece, so a device asks for what came after the last that it has. `held` is the bytes in the
+/// pieces, and `listed` the number of the list. `day` is the day a device was last here. `tries` has who tried to get in, as a sum that only this
+/// server can make, and `account` when it is about one. In the settings `made` is how many accounts were made on that `day`.
+priv const STEP_1: str = """
+    CREATE TABLE settings(id INTEGER PRIMARY KEY, secret BLOB NOT NULL, day INTEGER NOT NULL, made INTEGER NOT NULL);
+    CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, account TEXT NOT NULL, salt BLOB NOT NULL, memory INTEGER NOT NULL, rounds INTEGER NOT NULL, lanes INTEGER NOT NULL, proof BLOB NOT NULL, locked BLOB NOT NULL, key INTEGER NOT NULL, listed INTEGER NOT NULL, list BLOB NOT NULL, seq INTEGER NOT NULL, pieces INTEGER NOT NULL, held INTEGER NOT NULL);
+    CREATE UNIQUE INDEX accounts_name ON accounts(name);
+    CREATE INDEX accounts_work ON accounts(memory, rounds, lanes);
+    CREATE TABLE devices(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, mark TEXT NOT NULL, token TEXT NOT NULL, day INTEGER NOT NULL);
+    CREATE UNIQUE INDEX devices_token ON devices(token);
+    CREATE UNIQUE INDEX devices_mark ON devices(account, mark);
+    CREATE TABLE pieces(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, name TEXT NOT NULL, number INTEGER NOT NULL, seq INTEGER NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL);
+    CREATE UNIQUE INDEX pieces_name ON pieces(account, name);
+    CREATE INDEX pieces_seq ON pieces(account, seq);
+    CREATE TABLE changes(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, number INTEGER NOT NULL, data BLOB NOT NULL);
+    CREATE UNIQUE INDEX changes_number ON changes(account, number);
+    CREATE TABLE tries(id INTEGER PRIMARY KEY, who TEXT NOT NULL, account INTEGER NOT NULL, fails INTEGER NOT NULL, at INTEGER NOT NULL, until INTEGER NOT NULL);
+    CREATE UNIQUE INDEX tries_who ON tries(who);
+    CREATE INDEX tries_at ON tries(at);
+    CREATE INDEX tries_account ON tries(account);
+    """
+
+priv fn steps() -> Vec<str> { [STEP_1.clone()] }
+
+/// The file never has more in it than this, for all accounts together. Then nobody can add anything, and a device can still be taken out.
+priv const MOST_BYTES: i64 = 8_589_934_592
+
+/// The server without a network. Only one program can have its file open. `counts` is who asked how often in this `minute`.
+pub linear struct Hub { priv db: bsqlite.Database, priv lock: std.os.Fd, priv secret: Vec<u8>, priv folder: str, priv counts: Map<str, u64>, priv minute: i64 = 0, priv most: i64 = MOST_BYTES }
+
+/// Opens the database in this folder, and makes it when it is not there. The invitation to make an account is in the same folder.
+pub fn Hub.open(folder: str) -> Hub needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
+    let path: str = "$folder/hub.db"
+    let lock: std.os.Fd = take_lock("$path.lock")?
+    let made: Option<bsqlite.Database> = try bsqlite.Database.open_rw_trusted(path)
+    let .Some(db) = move made else {
+        std.sys.Fs.close(move lock) ?? ()
+        fail .Failed
+    }
+    let h: Hub = Hub { db: move db, lock: move lock, secret: [], folder: folder.clone(), counts: Map.new() }
+    let r: Result<(), Refusal> = try {
+        set_up(mut h)?
+        keep_names(folder)?
+    }
+    if r is .Err(e) {
+        h.close()
+        fail e.clone()
+    }
+    h
+}
+
+pub fn Hub.close(move h: Hub) needs { std.sys.Fs } {
+    let Hub { db, lock, .. } = move h
+    bsqlite.Database.close(move db)
+    std.sys.Fs.close(move lock) ?? ()
+}
+
+/// Has the names of the files on the disk, so a loss of power does not take a file that was just made. The engine does the same when it makes the one
+/// with `-wal`, also later, but that is not something that it promises.
+priv fn keep_names(folder: str) needs { std.sys.Fs } fails { Refusal } {
+    let r: Option<()> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if folder == "" { "/" } else { folder }))
+    if r is .None && !(std.os.target() is .Windows) { fail .Failed }
+}
+
+/// The engine does not notice a second program with the same file, so it must never get that far. See `take_lock` in store/schema.blood.
+priv fn take_lock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Refusal } {
+    let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)
+    let .Some(fd) = move made else { fail .Failed }
+    let r: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    if r is .Some(_) { return move fd }
+    std.sys.Fs.close(move fd) ?? ()
+    fail .Busy
+}
+
+priv fn set_up(mut h: Hub) needs { std.sys.Fs, std.sys.Random } fails { Refusal } {
+    script(mut h, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-16384;")?
+    let r: Option<bsqlite.RowSet> = try h.db.returning("PRAGMA user_version")
+    let v: bsqlite.RowSet = r ?? fail .Failed
+    let have: i64 = int(v, 0, 0)
+    let list: Vec<str> = steps()
+    if have < 0 || have > list.len().to_i64() { fail .Failed }
+    for i in have.to_u64()..list.len() {
+        begin(mut h)?
+        let done: Result<(), Refusal> = try script(mut h, "${list[i]}\nPRAGMA user_version = ${i + 1};")
+        finish(mut h, done)?
+    }
+    if rows(mut h, "SELECT id FROM settings", [])?.len() == 0 {
+        let fresh: Vec<u8> = random(32)?
+        let _ = run(mut h, "INSERT INTO settings(id, secret, day, made) VALUES(1, ?, 0, 0)", [blob(fresh)])?
+    }
+    h.secret = data(rows(mut h, "SELECT secret FROM settings WHERE id = 1", [])?, 0, 0)
+    if h.secret.len() != 32 { fail .Failed }
+}
+
+/// What is between two requests is never half done. If it is, going back failed, and what comes next could be lost with it.
+fn Hub.is_stuck(h: Hub) -> bool { h.db.is_in_transaction() || h.db.is_poisoned() }
+
+/// Whether anything more can be put in the file. What was deleted leaves room that is used again.
+fn Hub.has_room(mut h: Hub) -> bool needs { std.sys.Fs } fails { Refusal } {
+    let of: Vec<i64> = []
+    for what in ["page_count", "freelist_count", "page_size"] {
+        let r: Option<bsqlite.RowSet> = try h.db.returning("PRAGMA $what")
+        of.push(int(r ?? fail .Failed, 0, 0))
+    }
+    (of[0] - of[1]) * of[2] < h.most
+}
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Refusal } {
+    let b: Vec<u8> = std.sys.Random.bytes(n) ?? fail .Failed
+    if b.len() != n { fail .Failed }
+    b
+}
+
+/// A sum that only this server can make, of who tries too often and for what an unknown name is told.
+fn Hub.own_sum(h: Hub, what: str) -> [u8; 32] { std.crypto.hmac_sha256(h.secret, what) }
+
+fn script(mut h: Hub, sql: str) needs { std.sys.Fs } fails { Refusal } {
+    let r: Option<bsqlite.Outcome> = try h.db.exec(sql)
+    if r is .None { fail .Failed }
+}
+
+/// Runs one statement and says how many rows it changed. This engine reads the whole table for `UPDATE` and `DELETE` with two conditions, so
+/// rows are looked up first and written by id.
+fn run(mut h: Hub, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Refusal } { h.db.exec_params(sql, params) ?? fail .Failed }
+
+fn rows(mut h: Hub, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Refusal } { h.db.query_params(sql, params) ?? fail .Failed }
+
+fn int(r: bsqlite.RowSet, row: u64, column: u64) -> i64 { if r.cell(row, column) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+fn word(r: bsqlite.RowSet, row: u64, column: u64) -> str { if r.cell(row, column) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+fn data(r: bsqlite.RowSet, row: u64, column: u64) -> Vec<u8> {
+    if r.cell(row, column) is .Some(v) { if v.as_blob() is .Some(b) { return b.to_vec() } }
+    []
+}
+
+fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+fn num(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+fn blob(b: [u8]) -> bsqlite.OwnedVal { bsqlite.OwnedVal.blob(b) }
+
+fn begin(mut h: Hub) needs { std.sys.Fs } fails { Refusal } { script(mut h, "BEGIN IMMEDIATE")? }
+
+/// Keeps all of it when it went well, and nothing when it did not.
+fn finish<T>(mut h: Hub, move r: Result<T, Refusal>) -> T needs { std.sys.Fs } fails { Refusal } {
+    match move r {
+        .Ok(v) => {
+            let done: Option<()> = try script(mut h, "COMMIT")
+            if done is .None {
+                script(mut h, "ROLLBACK") ?? ()
+                fail .Failed
+            }
+            v
+        }
+        .Err(e) => {
+            let gone: Option<()> = try script(mut h, "ROLLBACK")
+            if gone is .None { fail .Failed }
+            fail e
+        }
+    }
+}

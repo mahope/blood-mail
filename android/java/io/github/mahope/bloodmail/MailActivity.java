@@ -26,7 +26,7 @@ import org.bloodlang.ui.BloodView;
 /** The one window. The library draws all of it. This only carries news in, and does what only Android can do. */
 public final class MailActivity extends Activity {
     private static final int PICKED = 1, PLACED = 2;
-    private static final String SAVES = "saves";
+    private static final String SAVES = "saves", REFUSED = "refused";
     private static final ExecutorService files = Executors.newSingleThreadExecutor();
 
     private final Handler clock = new Handler(Looper.getMainLooper());
@@ -34,10 +34,17 @@ public final class MailActivity extends Activity {
     private boolean attached, shown, told;
     /** Files that wait for the owner to say where they are to be saved. */
     private String saves;
+    /** Others came while that was asked. They are not saved, and the owner has not heard it yet. The next window can be the one that says it. */
+    private static boolean refused;
+    /** Says that something had stopped while nobody saw it. */
+    private AlertDialog past;
 
     @Override protected void onCreate(Bundle kept) {
         super.onCreate(kept);
-        if (kept != null) saves = kept.getString(SAVES);
+        if (kept != null) {
+            saves = kept.getString(SAVES);
+            refused |= kept.getBoolean(REFUSED);
+        }
         // The view calls the library from its own thread as soon as it is attached.
         Bridge.start(getApplicationContext());
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
@@ -59,6 +66,7 @@ public final class MailActivity extends Activity {
         super.onResume();
         shown = true;
         begin();
+        refuse();
         News.opened(this);
     }
 
@@ -82,6 +90,7 @@ public final class MailActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         if (saves != null) out.putString(SAVES, saves);
+        out.putBoolean(REFUSED, refused);
     }
 
     @Override public void onConfigurationChanged(Configuration now) {
@@ -98,6 +107,7 @@ public final class MailActivity extends Activity {
         Bridge.hand();
         if (!shown) return;
         if (Bridge.stopped) stopped();
+        else if (past == null && News.hasStopped(this)) past();
         clock.removeCallbacksAndMessages(null);
         clock.post(new Runnable() {
             @Override public void run() {
@@ -106,6 +116,8 @@ public final class MailActivity extends Activity {
             }
         });
     }
+
+    boolean isShown() { return shown; }
 
     void say(int what, String data) { view.postEvent(what, data.getBytes(java.nio.charset.StandardCharsets.UTF_8)); }
 
@@ -183,8 +195,12 @@ public final class MailActivity extends Activity {
 
     /** The owner chooses a place for one file, or a folder for several. The app sees nothing else there. */
     private void save(String paths) {
-        // It was pressed twice.
-        if (saves != null) return;
+        // Android asks one question at a time, and the answer to it is about the files that were first.
+        if (saves != null) {
+            refused = true;
+            refuse();
+            return;
+        }
         String[] all = paths.split("\n");
         String name = new File(all[0]).getName();
         Intent i = all.length > 1 ? new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
@@ -195,6 +211,13 @@ public final class MailActivity extends Activity {
         } catch (ActivityNotFoundException e) {
             Toast.makeText(this, R.string.no_app, Toast.LENGTH_LONG).show();
         }
+    }
+
+    /** Told when this window is in front, because Android can leave out what an app says from behind another one. */
+    private void refuse() {
+        if (!shown || !refused) return;
+        refused = false;
+        Toast.makeText(this, R.string.not_asked, Toast.LENGTH_LONG).show();
     }
 
     private void placed(int result, Intent i) {
@@ -213,11 +236,22 @@ public final class MailActivity extends Activity {
         say(Bridge.SAYS_STOPPED, "");
         if (!shown || told) return;
         told = true;
+        // Now the owner hears it, so it is not told once more after the next start.
+        News.stopIsTold(this);
         new AlertDialog.Builder(this).setTitle(R.string.stopped).setMessage(R.string.stopped_why).setCancelable(false)
             .setPositiveButton(R.string.again, (d, n) -> {
                 startActivity(new Intent(this, MailActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
                 Runtime.getRuntime().exit(0);
             }).setNegativeButton(R.string.not_now, null).show();
+    }
+
+    /** Something stopped while there was no window. In a new program it has begun again, in the same one maybe not. It is told until the owner has pressed. */
+    private void past() {
+        past = new AlertDialog.Builder(this).setTitle(R.string.had_stopped).setMessage(R.string.had_stopped_why).setCancelable(false)
+            .setPositiveButton(android.R.string.ok, (d, n) -> {
+                News.stopIsTold(this);
+                past = null;
+            }).show();
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] what, int[] answers) {

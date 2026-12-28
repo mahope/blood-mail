@@ -26,6 +26,33 @@ also when the draft is closed and opened again. What the owner has done somethin
 **The command line and agents are told, and not stopped.** A program that calls `send-draft` has decided. The message waits ten
 seconds, and can be taken back.
 
+**One thing does stop.** A draft that can have been sent before is no mistake in the message, but it is found in the same place, as `maybe-sent`, and is
+said first. Without `again` in the call it is not sent, by anybody ([ADR 5](0005-sending.md)). In the window that choice
+is a button of its own, "Send again", and a key of its own, `Ctrl+Shift+Y`. Both are there only after "Send" has said why it did not send. The line is not
+taken away by writing.
+
+- **"Send" and `Ctrl+Enter` are never that choice, however often they come.** At first the second press was. But the sheet is there again after a few hundredths of
+  a second, with the button in the same place, so a double click sent the message a second time before anybody could have read why not. A key that is held
+  down did the same. A waiting time would not have been enough for somebody who
+  clicks slowly, and `ui` does not say whether a key is held down, so the key is another one. To send an ordinary message is as quick as before.
+- **The button is right under the bar, on the left.** At first it was under the text with the other findings, and there it fell out of a low window when
+  Cc, Bcc and a file were there too. Now it is always in the window. "Send" is higher and on the right, and the times to choose between in "Send this message later"
+  are lower, so a double click on one of those does not press it. While it is there, that line does not say who wrote the draft.
+- **On a phone it is under the row at the top, on the left**, and does not scroll away. The first of the times and actions to choose between would be there, so
+  while a draft or a request is open those begin a row lower. The page says that nobody knows before anything is pressed, as the window does.
+  With the keyboard up on a low screen only the button is there, in the same place, so that the field that is written in can be seen.
+- **What lies over the draft or the request takes the choice away.** The palette and the lists are closed by a click beside them, and the second click of two would
+  land on the button. So "Send" has to be pressed once more after they have been open.
+- **It is about one time.** The mark in the draft has a number, and the choice names the one that the owner has read about. If the draft was sent from somewhere else
+  meanwhile, and nobody knows what came of that either, the choice does not count, and it has to be made again.
+- **When the choice did not send it**, because of that or because something new was found, there is no button in the line until "Send" has been pressed once
+  more. So two clicks on "Send again" are not two choices either.
+- **When the window is closing** it is not sent unless that was chosen before, and the owner is told the next time.
+- What an agent asks to send works in the same way. The yes is about one version of the draft, and a draft that has been sent and is back is another version.
+
+The other findings are still sent by the second `Ctrl+Enter`. They are about a slip that can be put right in a new message, the message can be taken back
+for ten seconds, and it is sent once.
+
 **Words about a file are a list**, one line for each language, now English and Danish. Only the owner's own words count: not what is quoted, code,
 the signature or the address of a page.
 
@@ -39,8 +66,9 @@ did other work too.
 ## What is left out
 
 - Two mistakes in one address, and an address that is right but belongs to somebody else.
-- When the window is closing, nobody can answer, so what waits is sent without this check.
+- When the window is closing, nobody can answer, so what waits is sent without this check, except a draft that can have been sent before.
 - What was said is forgotten when the window closes, so it can be said once more after that.
 - For a message to more than 50 people, addresses are not compared.
 - The sheet closes and opens again when something is found, because the check is a part of sending. That takes a few hundredths of a second.
-- The window does not show the findings when an agent asks the owner to send something. They are in the answer to `read-request`.
+  The list is there meanwhile. A press that is meant for the list in the moment when the sheet comes back lands on the sheet, and can be on "Send again".
+- The window does not show the other findings when an agent asks the owner to send something. They are in the answer to `read-request`.

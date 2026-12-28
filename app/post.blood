@@ -40,6 +40,11 @@ struct Post {
     unwanted: bool = false
     /// The owner does not want the errand that waits. It can be long until there is a connection.
     dropped: bool = false
+    /// The daemon's side has begun with the errand, so it cannot be taken back.
+    begun: bool = false
+    /// Whether the owner wants it dark or light, on its way to a file, and what was in that file. Nothing inside is what the system has.
+    look: Option<Option<bool>> = .None
+    kept: Option<Option<bool>> = .None
     /// Nobody is to be asked any more.
     closing: bool = false
 }
@@ -92,6 +97,8 @@ fn exchange(mut s: State, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: d
         })
     }
     if news { s.look() }
+    if post.with_mutex({ mut p => s.trade_looks(mut p) }) { any = true }
+    if s.join.stopping && s.stops_early(post) { any = true }
     if s.join.stopping {
         // Once, also when this comes again before there is an answer.
         post.with_mutex({ mut p =>
@@ -110,12 +117,45 @@ fn exchange(mut s: State, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: d
         post.with_mutex({ mut p =>
             if e.what is .Join { p.unwanted = s.join.stopping }
             p.errand = .Some(e.clone())
+            p.begun = false
             p.dropped = false
             if secrets.len() > 0 { p.secrets = std.mem.replace(mut secrets, []) }
         })
         inward.ring()
     }
     any
+}
+
+/// Takes back an account that nobody has begun with, and answers for it. That needs no daemon, and without one it would wait for a
+/// connection, with its password. False when it was handed over: then the task that asks servers answers.
+priv fn State.stops_early(mut s: State, post: std.sync.Shared<std.sync.Mutex<Post>>) -> bool {
+    let mine: Option<Do> = .None
+    for d in s.todo { if d is .Join { mine = .Some(d.clone()) } }
+    if mine is .Some(_) { s.todo = [d.clone() for d in s.todo if !(d is .Join)] } else {
+        let e: Option<Errand> = post.with_mutex({ mut p => p.gives_back() })
+        if e is .Some(x) {
+            mine = .Some(x.what.clone())
+            s.doing = .None
+        }
+    }
+    let .Some(what) = mine else { return false }
+    wipe_all(mut s.join.leaving)
+    s.not_joined("", join_kind(what))
+    true
+}
+
+/// The account that waits to be handed over, when that has not begun. What goes with it is wiped.
+priv fn Post.gives_back(mut p: Post) -> Option<Errand> {
+    if p.begun || !(p.errand is .Some(e) && e.what is .Join) { return .None }
+    wipe_all(mut p.secrets)
+    std.mem.replace(mut p.errand, .None)
+}
+
+/// The account that waits, for whoever hands it over now. From here on it is not given back. Nothing when it was taken back meanwhile.
+fn Post.begins(mut p: Post) -> Option<Errand> {
+    if !(p.errand is .Some(e) && e.what is .Join) { return .None }
+    p.begun = true
+    p.errand.clone()
 }
 
 /// The other side: connects to the daemon, or runs it, and does the errands until it is time to leave.
@@ -134,6 +174,7 @@ fn clerk(config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: 
         if stop is .Some(x) { x.ring() }
         std.tasks.Task.join_ok(move t)
     }
+    settle_look(post, config.store)
     post.with_mutex({ mut p =>
         p.stop = .None
         p.go = .None
@@ -146,10 +187,13 @@ fn clerk(config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: 
     })
 }
 
-/// Asks servers about new accounts, one at a time, until the program closes. `stop` ends the question about one of them.
-priv fn trier(config: daemon.Config, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell, go: daemon.Bell, stop: daemon.Bell) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+/// Asks servers about new accounts, one at a time, until the program closes. `stop` ends the question about one of them. It also writes
+/// down whether the owner wants it dark or light, because it is there without a daemon too. While a server
+/// is asked, that waits.
+priv fn trier(config: daemon.Config, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell, go: daemon.Bell, stop: daemon.Bell) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     while true {
         go.hush()
+        settle_look(post, config.store)
         let waits: Option<Tryout> = post.with_mutex({ mut p => if p.tryout is .Some(t) && (!t.done || p.unwanted) { std.mem.replace(mut p.tryout, .None) } else { .None } })
         if move waits is .Some(t) {
             // It can have been given up before this task had it, and then no server hears of it. Or its server has said yes, and there is
@@ -214,7 +258,7 @@ fn Answer.when_lost(a: Answer) -> Option<Answer> {
     }
     if !a.errand.what.changes() { return .None }
     let out: Answer = a.clone()
-    out.unsure = !a.got.view_of().any({ g => g is .Changed | .Undone | .Sending | .Halted | .Saved { .. } | .Joined | .NotJoined | .Parted { .. } | .Turned { .. } })
+    out.unsure = !a.got.view_of().any({ g => g is .Changed | .Undone | .Sending | .Halted | .Saved { .. } | .Joined | .NotJoined | .Parted { .. } | .Turned { .. } | .IsSet })
     if !out.unsure { out.failed = .None }
     .Some(out)
 }
@@ -280,6 +324,11 @@ priv fn attend_to(mut c: daemon.Client, config: daemon.Config, here: Here, leave
             }
             // When it is gone already, the errand waits for the next one.
             if !c.is_there() { return }
+            if e.what is .Join {
+                // It can have been taken back since, and another one can wait by now.
+                let .Some(now) = post.with_mutex({ mut p => p.begins() }) else { continue }
+                e = now
+            }
             let ready: Result<Errand, keep.Trouble> = try before(e, here.home)
             let a: Answer = match ready {
                 .Ok(x) => if x.what is .Join { what, account, sends } { hand_over(x, what, account, sends, post, go, { call => try c.run(call) }) } else { fetch(x, today(), { call => try c.run(call) }) },

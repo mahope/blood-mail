@@ -17,7 +17,10 @@ final class Bridge {
     static final int NONE_STANDS = 0, STANDS = 1, SEEN = 2;
 
     static final Handler main = new Handler(Looper.getMainLooper());
+    /** After so many times in a row it is more than a hiccup. */
+    private static final int DEAF = 5;
     private static boolean started;
+    private static Context app;
     /** The window on the screen, if there is one. Only the main thread uses it. */
     static MailActivity window;
     /** Files the owner picked, while no window can take them. Only the main thread uses it. */
@@ -38,16 +41,21 @@ final class Bridge {
         System.loadLibrary("bloodmail");
         if (!begin()) throw new IllegalStateException("the library did not begin");
         started = true;
+        app = c.getApplicationContext();
         Picked.forget(new File(c.getFilesDir(), "files"));
         byte[] folder = folder(c);
         thread("mail", () -> {
             try { work(folder); } finally { main.post(Bridge::stop); }
         });
         thread("news", () -> {
+            int failed = 0;
             while (true) {
-                if (waitForNews()) main.post(Bridge::news);
+                failed = waitForNews() ? 0 : failed + 1;
+                // Also when it could not wait, because something can have come all the same.
+                main.post(Bridge::news);
                 // It waits an hour for nothing. When it cannot wait at all, this keeps it from running in circles.
-                else pause();
+                if (failed > 0) pause();
+                if (failed == DEAF) main.post(Bridge::deaf);
             }
         });
     }
@@ -78,10 +86,18 @@ final class Bridge {
         else if (!stopped) carry();
     }
 
+    /** It cannot wait for news any more, and goes on trying. A window on the screen asks every second by itself, so then nothing is late. */
+    private static void deaf() {
+        Log.w("mail", "cannot wait for news");
+        if (window == null || !window.isShown()) News.stopped(app);
+    }
+
     /** There is no way back but to begin again, and the owner decides when. The next window says it when there is none now. */
     private static void stop() {
         if (stopped) return;
         stopped = true;
+        // Android can end this program before a window has said it.
+        News.stopped(app);
         if (window != null) window.stopped();
     }
 

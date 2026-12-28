@@ -1,0 +1,699 @@
+namespace jmap
+
+// Servers that leave something out, say it twice, say it in the wrong order, or say no in the middle of an answer.
+
+/// JSON with ' for ", so that it can be read here.
+priv fn j(text: str) -> str { text.replace("'", "\"") }
+priv fn value(text: str) -> std.json.Value fails { Error } { decode(std.bytes.of_str(j(text)))? }
+
+priv fn is_bad<T>(r: Result<T, Error>) -> bool { r is .Err(.Bad { .. }) }
+priv fn is_kind<T>(r: Result<T, Error>, kind: Kind) -> bool { r is .Err(.Method { kind: k }) && k == kind }
+
+/// What `work` gives when the server answers `args` to the method `name`, and the last request that it got.
+priv fn told<T>(name: str, args: str, work: (Session, mut net.Client) -> Result<T, Error>) -> (Result<T, Error>, str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let (r, seen): (Result<T, Error>, Vec<fake.Request>) = with_server({ _ => one(name, j(args)) }, work)
+    (r, if seen.len() > 0 { seen[seen.len() - 1].body.clone() } else { "" })
+}
+
+/// A server that sends mail for the account.
+priv fn that_sends(about: str) -> str {
+    about.replace("\"$MAIL\":{}}", "\"$MAIL\":{},\"$SUBMISSION\":{}}").replace("{\"$MAIL\":\"acc\"}", "{\"$MAIL\":\"acc\",\"$SUBMISSION\":\"acc\"}")
+}
+
+priv fn read_about(about: str) -> Session fails { Error } {
+    let home: Result<net.Address, net.Error> = try net.Address.parse("http://127.0.0.1:5/")
+    let .Ok(at) = home else { fail .Missing }
+    read_session(decode(std.bytes.of_str(about))?, at)?
+}
+
+test "a number is used only when it is a whole number that there is room for" {
+    let v: std.json.Value = value("{'a':7,'most':18446744073709551615,'over':18446744073709551616,'far':1e400,'less':-1,'half':1.5,'text':'7','none':null,'list':[7]}")?
+    assert number_or(v, "a", 3) == 7 && number_or(v, "most", 3) == 18_446_744_073_709_551_615
+    for name in ["over", "far", "less", "half", "text", "none", "list", "missing"] { assert number_or(v, name, 3) == 3 }
+    assert number_or(value("[7]")?, "a", 3) == 3
+}
+
+test "what is missing or of another kind is a failure, or as if it was not there" {
+    let v: std.json.Value = value("{'t':'x','n':7,'yes':true,'no':false,'word':'true','null':null,'ids':['a','b'],'odd':['a',7],'path':['a','../b'],'set':{'a':true,'b':false,'c':null,'d':'true','e':true},'empty':''}")?
+    assert text_of(v, "t")? == "x" && text_or(v, "t") == "x" && text_or(v, "n") == "" && text_or(v, "missing") == ""
+    assert yes(v, "yes") && !yes(v, "no") && !yes(v, "word") && !yes(v, "null") && !yes(v, "missing")
+    for name in ["n", "null", "missing", "ids"] {
+        let t: Result<str, Error> = try text_of(v, name)
+        assert is_bad(t)
+    }
+    assert ids_of(v, "ids")? == ["a", "b"] && set_of(v, "set")? == ["a", "e"]
+    for name in ["odd", "path", "set", "null", "missing"] {
+        let l: Result<Vec<str>, Error> = try ids_of(v, name)
+        assert is_bad(l)
+    }
+    for name in ["ids", "null", "missing", "t"] {
+        let l: Result<Vec<str>, Error> = try set_of(v, name)
+        assert is_bad(l)
+    }
+    let empty: Result<str, Error> = try state_of(v, "empty")
+    assert is_bad(empty)
+}
+
+test "an id has 1 to 255 letters that are safe in an address, and a state has a limit too" {
+    for good in ["a", "Z", "0", "9", "-", "_", "azAZ09-_", "x".repeat(255)] { assert is_id(good) }
+    for odd in ["", "x".repeat(256), "a/b", "..", "a b", "a?b", "a%2f", "æ", "a\n", "a:b", "@", "[", "`", "{", "'", "a#"] { assert !is_id(odd) }
+    let most: str = "s".repeat(4096)
+    assert state_of(value("{'state':'$most'}")?, "state")? == most
+    let long: Result<str, Error> = try state_of(value("{'state':'${most}s'}")?, "state")
+    assert is_bad(long)
+    // It is not an id: it can have anything in it.
+    assert state_of(value("{'state':'a/b c'}")?, "state")? == "a/b c"
+}
+
+priv fn answers_to(names: Vec<str>, text: str) -> Result<Vec<std.json.Value>, Error> { try { answers(value("{'methodResponses':[$text]}")?, [Method { name: n.clone(), args: "{}" } for n in names])? } }
+
+test "answers are taken only in the order that we asked in, and each of them once" {
+    let two: Vec<str> = ["Email/changes", "Email/get"]
+    let a: str = "['Email/changes',{'x':1},'0']"
+    let b: str = "['Email/get',{'x':2},'1']"
+    assert answers_to(two, "$a,$b") is .Ok(l) && l.len() == 2 && number_or(l[0], "x", 0) == 1 && number_or(l[1], "x", 0) == 2
+    for odd in [
+        "$b,$a", a, b, "$a,$a", "$b,$b", "$a,$a,$b", "$a,$b,$b", "$a,$b,['Email/get',{},'2']", "$a,['Email/get',{},'0']", "['Email/get',{},'0'],['Email/changes',{},'1']",
+        "$a,['Email/get',{'x':2}]", "$a,['Email/get',{'x':2},'1',7]", "$a,['Email/get',{'x':2},1]", "$a,[7,{'x':2},'1']", "$a,7", "$a,{}", "$a,null", "$a,[]", "$a,['error',{'type':'serverFail'},'0']",
+    ] { assert is_bad(answers_to(two, odd)) }
+}
+
+test "one method that fails in the middle ends it, whatever came before and after" {
+    let three: Vec<str> = ["A/get", "B/get", "C/get"]
+    let no: str = "['error',{'type':'stateMismatch'},'1']"
+    assert is_kind(answers_to(three, "['A/get',{},'0'],$no,['C/get',{},'2']"), .StateMismatch)
+    assert is_kind(answers_to(three, "['A/get',{},'0'],$no"), .StateMismatch)
+    assert is_kind(answers_to(three, "['A/get',{},'0'],['B/get',{},'1'],['error',{'type':'serverPartialFail'},'2']"), .Partial)
+    // One without a reason, or with a reason that is no text.
+    for args in ["{}", "null", "{'type':7}", "[]"] { assert is_kind(answers_to(["A/get"], "['error',$args,'0']"), .Other) }
+}
+
+test "what the server says about a message that it moved after sending is no answer of ours" {
+    let sent: str = "['EmailSubmission/set',{'x':1},'0']"
+    let moved: str = "['Email/set',{'x':2},'0']"
+    for more in ["", ",$moved", ",$moved,$moved", ",['error',{'type':'serverFail'},'0']"] {
+        assert answers_to([SUBMIT], "$sent$more") is .Ok(l) && l.len() == 1 && number_or(l[0], "x", 0) == 1
+    }
+    assert answers_to([SUBMIT, "Email/get"], "$sent,$moved,['Email/get',{'x':3},'1']") is .Ok(l) && l.len() == 2 && number_or(l[1], "x", 0) == 3
+    assert is_bad(answers_to([SUBMIT], moved)) && is_bad(answers_to([SUBMIT], "$moved,$sent")) && is_bad(answers_to([SUBMIT], "$sent,['Email/set',{},'1']"))
+    // Only after sending.
+    assert is_bad(answers_to(["Email/set"], "$moved,$moved"))
+}
+
+test "each reason that a server can give is told apart" {
+    for (name, kind) in [
+        ("cannotCalculateChanges", Kind.CannotCalculate), ("stateMismatch", .StateMismatch), ("anchorNotFound", .AnchorNotFound), ("requestTooLarge", .TooMuch), ("tooManyChanges", .TooMuch),
+        ("accountReadOnly", .ReadOnly), ("serverUnavailable", .Unavailable), ("serverFail", .Unavailable), ("serverPartialFail", .Partial), ("unknownMethod", .Other), ("", .Other), ("StateMismatch", .Other),
+    ] { assert kind_of(name) == kind }
+    for again in ["rateLimit", "serverUnavailable", "serverFail"] { assert refusal(again) is .None }
+    let all: Set<str> = Set.new()
+    for no in ["notFound", "forbidden", "overQuota", "tooLarge", "tooManyKeywords", "tooManyMailboxes", "\u{1b}[31m"] {
+        let .Some(why) = refusal(no) else { fail Error.Missing }
+        assert all.insert(why.clone()) && !why.contains("\u{1b}")
+    }
+    let words: Set<str> = Set.new()
+    for k in [Kind.CannotCalculate, .StateMismatch, .AnchorNotFound, .TooMuch, .Busy, .ReadOnly, .Unavailable, .Partial, .Other] { assert words.insert(Error.Method { kind: k }.text()) }
+}
+
+test "a request can have been done when the answer is not one that says no" {
+    // A success that we do not know is one too: something was done, and it was not what we expected to hear.
+    for code in [201u64, 202, 204, 299, 500, 502, 504] { assert Error.Status { code }.maybe_done() }
+    for code in [300u64, 307, 400, 405, 499] { assert !Error.Status { code }.maybe_done() }
+    assert Error.Bad { why: "x" }.maybe_done() && Error.Method { kind: .Partial }.maybe_done()
+    for k in [Kind.CannotCalculate, .StateMismatch, .AnchorNotFound, .TooMuch, .Busy, .ReadOnly, .Unavailable, .Other] { assert !Error.Method { kind: k }.maybe_done() }
+    for e in [Error.SignIn, .OnlyAscii, .NoToken, .SignedOut { why: "x" }, .Wait { seconds: 1 }, .Missing, .NoJmap, .NotShown { why: "x" }] { assert !e.maybe_done() }
+    for e in [Error.SignIn, .OnlyAscii, .NoToken, .SignedOut { why: "x" }] { assert e.is_sign_in() }
+    for e in [Error.Missing, .NoJmap, .Wait { seconds: 1 }, .Status { code: 401 }, .Bad { why: "x" }] { assert !e.is_sign_in() }
+    assert Error.Net { e: .TimedOut { reached: true } }.maybe_done() && !Error.Net { e: .TimedOut { reached: false } }.maybe_done()
+    assert Error.Wait { seconds: 61, why: "It is full" }.text() == "It is full. We try again in 2 minutes" && Error.Wait { seconds: 61 }.text().contains("61 seconds")
+}
+
+test "a page of changes that leads nowhere is refused, and the last one may stay where it is" {
+    let page: str = "{'newState':'s1','hasMoreChanges':false,'created':[],'updated':[],'destroyed':[]}"
+    assert read_changes(value(page)?, "s1")?.state == "s1" && !read_changes(value(page)?, "s0")?.more
+    let more: str = page.replace("false", "true")
+    let stuck: Result<Changes, Error> = try read_changes(value(more)?, "s1")
+    assert is_bad(stuck) && read_changes(value(more)?, "s0")?.more
+    for (from, to) in [("'newState':'s1',", ""), ("'s1'", "''"), ("'s1'", "7"), ("'created':[],", ""), ("'updated':[],", ""), (",'destroyed':[]", ""), ("'created':[]", "'created':null"), ("'updated':[]", "'updated':['a',null]"), ("'destroyed':[]", "'destroyed':['../a']")] {
+        assert page.contains(from)
+        let odd: Result<Changes, Error> = try read_changes(value(page.replace(from, to))?, "s0")
+        assert is_bad(odd)
+    }
+}
+
+test "limits that are nothing, enormous or no numbers still leave limits that we can count with" {
+    let good: str = session_json("http://127.0.0.1:5", "")
+    let old: str = "\"maxObjectsInGet\":3,\"maxObjectsInSet\":2,\"maxCallsInRequest\":4,\"maxSizeRequest\":100000"
+    assert good.contains(old)
+    for (text, wanted) in [
+        ("'maxObjectsInGet':0,'maxObjectsInSet':0,'maxCallsInRequest':0,'maxSizeRequest':0", Limits { get: 1, set: 1, calls: 1, request: 0, at_once: 0 }),
+        ("'maxObjectsInGet':501,'maxObjectsInSet':18446744073709551615,'maxCallsInRequest':17,'maxSizeRequest':18446744073709551615,'maxConcurrentRequests':8", Limits { get: 500, set: 500, calls: 16, request: 18_446_744_073_709_551_615, at_once: 8 }),
+        ("'maxObjectsInGet':99999999999999999999,'maxObjectsInSet':-1,'maxCallsInRequest':'9','maxSizeRequest':null", Limits { get: 500, set: 500, calls: 4, request: 1_000_000, at_once: 0 }),
+        ("'x':1", Limits { get: 500, set: 500, calls: 4, request: 1_000_000, at_once: 0 }),
+    ] { assert read_about(good.replace(old, j(text)))?.limits == wanted }
+    let s: Session = read_about(good)?
+    assert s.most() == 2 && read_about(good.replace("\"maxObjectsInGet\":3", "\"maxObjectsInGet\":1"))?.most() == 1
+    assert read_about(good.replace("\"maxSizeRequest\"", "\"maxSizeUpload\":0,\"maxSizeRequest\""))?.largest is .None
+}
+
+test "a session without something that we need is refused, and what we can do without is not" {
+    let good: str = session_json("http://127.0.0.1:5", "")
+    let s: Session = read_about(good)?
+    assert !s.read_only && s.has_events() && !s.sends() && s.at_once() == 0 && s.account == "acc"
+    assert read_about(good.replace("\"isReadOnly\":false", "\"isReadOnly\":true"))?.read_only
+    for name in ["capabilities", "primaryAccounts", "accounts", "apiUrl", "downloadUrl", CORE] {
+        assert good.contains("\"$name\"")
+        let r: Result<Session, Error> = try read_about(good.replace("\"$name\"", "\"x\""))
+        assert is_bad(r)
+    }
+    let whose: Result<Session, Error> = try read_about(good.replace("get/{accountId}", "get"))
+    assert is_bad(whose)
+    let quiet: Session = read_about(good.replace("\"eventSourceUrl\"", "\"x\""))?
+    assert !quiet.has_events()
+    for odd in ["null", "[]", "7", "{}", "{\"capabilities\":7}"] {
+        let r: Result<Session, Error> = try read_about(odd)
+        assert is_bad(r)
+    }
+}
+
+test "a stream of events is asked for as the server wants it, and not where there is none" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (r, seen): (Result<(), Error>, Vec<fake.Request>) = with_server({ _ => fake.answer(200, "Content-Type: text/event-stream\r\n", "") }, { s, mut c => try { s.listen(mut c, .None)?.close() } })
+        assert r is .Ok(_) && seen[2].target == "/events?types=Email,Mailbox&closeafter=no&ping=30"
+        let (none, two): (Result<(), Error>, Vec<fake.Request>) = with_session({ a => a.replace("\"eventSourceUrl\"", "\"x\"") }, { _ => [] }, { s, mut c => try { s.listen(mut c, .None)?.close() } })
+        assert is_bad(none) && two.len() == 2
+    }
+}
+
+test "a server sends mail only when it says so everywhere, and only through itself" {
+    let good: str = that_sends(session_json("http://127.0.0.1:5", ""))
+    assert read_about(good)?.sends() && read_about(good)?.upload is .Some(at) && at.text() == "http://127.0.0.1:5/put/acc"
+    for (from, to) in [("\"$SUBMISSION\":{}", "\"x\":{}"), ("\"$SUBMISSION\":\"acc\"", "\"$SUBMISSION\":\"other\""), ("\"$SUBMISSION\":\"acc\"", "\"x\":\"acc\""), ("\"uploadUrl\"", "\"x\""), ("/put/{accountId}", "/put")] {
+        assert good.contains(from) && !read_about(good.replace(from, to))?.sends()
+    }
+    let away: Result<Session, Error> = try read_about(good.replace("5/put", "6/put"))
+    assert away is .Err(.Net { e: .Elsewhere { .. } })
+}
+
+test "a request that is too long is not sent, and only a server that sends hears about sending" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ids: str = j("{'state':'s1','list':[]}")
+        for (most, asked) in [(10u64, false), (100_000, true)] {
+            let (r, seen): (Result<str, Error>, Vec<fake.Request>) = with_session({ a => a.replace("\"maxSizeRequest\":100000", "\"maxSizeRequest\":$most") }, { _ => one("Email/get", ids) }, { s, mut c => try s.email_state(mut c) })
+            assert if asked { r is .Ok(state) && state == "s1" && seen.len() == 3 } else { is_kind(r, .TooMuch) && seen.len() == 2 }
+        }
+        let (_, plain): (Result<str, Error>, Vec<fake.Request>) = with_server({ _ => one("Email/get", ids) }, { s, mut c => try s.email_state(mut c) })
+        let (_, sends): (Result<str, Error>, Vec<fake.Request>) = with_session({ a => that_sends(a) }, { _ => one("Email/get", ids) }, { s, mut c => try s.email_state(mut c) })
+        assert !plain[2].body.contains(SUBMISSION) && sends[2].body.starts_with("{\"using\":[\"$CORE\",\"$MAIL\",\"$SUBMISSION\"],")
+        assert plain[2].body.contains("\"ids\":[],\"properties\":[\"id\",\"blobId\",\"size\",\"mailboxIds\",\"keywords\"]")
+    }
+}
+
+test "folders that are too many, the same twice or without a name are not taken" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let folder: str = "{'id':'a','name':'A','parentId':'b','role':'Inbox','totalEmails':99999999999999999999,'unreadEmails':-4}"
+        let good: str = "{'state':'s1','list':[$folder,{'id':'b','name':'B'},{'id':'a','name':'Other'}]}"
+        let (r, asked): (Result<(str, Vec<Mailbox>), Error>, str) = told("Mailbox/get", good, { s, mut c => try s.mailboxes(mut c) })
+        let .Ok((state, got)) = r else { fail Error.Missing }
+        assert asked.contains("\"ids\":null") && state == "s1"
+        // The same folder twice would be two folders here.
+        assert got.len() == 2 && got[0].name == "A" && got[0].role == "inbox" && got[0].total == 0 && got[0].unread == 0 && got[1].id == "b"
+        for (from, to) in [("'id':'b',", ""), ("'name':'B'", "'name':7"), ("'parentId':'b'", "'parentId':'../b'"), ("'state':'s1',", ""), ("'list'", "'x'"), ("{'id':'b','name':'B'}", "null")] {
+            assert good.contains(from)
+            let (odd, _): (Result<(str, Vec<Mailbox>), Error>, str) = told("Mailbox/get", good.replace(from, to), { s, mut c => try s.mailboxes(mut c) })
+            assert is_bad(odd)
+        }
+        for (count, fine) in [(10_000u64, true), (10_001, false)] {
+            let many: str = std.text.join(["{'id':'f$n','name':'x'}" for n in 0..count], ",")
+            let (all, _): (Result<(str, Vec<Mailbox>), Error>, str) = told("Mailbox/get", "{'state':'s','list':[$many]}", { s, mut c => try s.mailboxes(mut c) })
+            assert if fine { all is .Ok((_, l)) && l.len() == 10_000 } else { is_bad(all) }
+        }
+    }
+}
+
+test "a folder is made when the server gives its id, and not when it says no or nothing" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (r, asked): (Result<Option<str>, Error>, str) = told("Mailbox/set", "{'created':{'new':{'id':'f9'}}}", { s, mut c => try s.make_mailbox(mut c, "A \"b\"", "archive") })
+        assert r is .Ok(.Some(id)) && id == "f9" && asked.contains("\"create\":{\"new\":{\"name\":\"A \\\"b\\\"\",\"role\":\"archive\"}}")
+        for no in ["{'created':null,'notCreated':{'new':{'type':'forbidden'}}}", "{'created':{'other':{'id':'f9'}}}", "{}"] {
+            let (none, plain): (Result<Option<str>, Error>, str) = told("Mailbox/set", no, { s, mut c => try s.make_mailbox(mut c, "A", "") })
+            assert none is .Ok(.None) && !plain.contains("role")
+        }
+        for odd in ["{'created':{'new':{}}}", "{'created':{'new':{'id':'a/b'}}}", "{'created':{'new':null}}"] {
+            let (bad, _): (Result<Option<str>, Error>, str) = told("Mailbox/set", odd, { s, mut c => try s.make_mailbox(mut c, "A", "") })
+            assert is_bad(bad)
+        }
+    }
+}
+
+test "a message without its folders, its bytes or its labels is not a message" {
+    let good: str = "{'id':'a','blobId':'ba','size':5,'mailboxIds':{'I':true,'J':false},'keywords':{'Work':true}}"
+    let e: Email = read_email(value(good)?)?
+    assert e.id == "a" && e.blob == "ba" && e.size == 5 && e.mailboxes == ["I"] && e.keywords == ["work"]
+    assert read_email(value(good.replace("'size':5", "'size':-5"))?)?.size == 0
+    for (from, to) in [("'id':'a',", ""), ("'blobId':'ba',", ""), ("'ba'", "'../ba'"), ("'mailboxIds'", "'x'"), ("'I'", "'../I'"), ("{'I':true,'J':false}", "['I']"), ("'keywords'", "'x'"), ("{'Work':true}", "null")] {
+        assert good.contains(from)
+        let odd: Result<Email, Error> = try read_email(value(good.replace(from, to))?)
+        assert is_bad(odd)
+    }
+    for (count, fine) in [(1000u64, true), (1001, false)] {
+        let many: str = std.text.join(["'k$n':true" for n in 0..count], ",")
+        let r: Result<Email, Error> = try read_email(value(good.replace("'Work':true", many))?)
+        assert if fine { r is .Ok(m) && m.keywords.len() == 1000 } else { is_bad(r) }
+    }
+    for (count, fine) in [(10_000u64, true), (10_001, false)] {
+        let many: str = std.text.join(["'m$n':true" for n in 0..count], ",")
+        let r: Result<Email, Error> = try read_email(value(good.replace("'I':true", many))?)
+        assert if fine { r is .Ok(m) && m.mailboxes.len() == 10_000 } else { is_bad(r) }
+    }
+}
+
+test "the list is asked for from the newest, or from after the last one we have" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (top, first): (Result<Vec<str>, Error>, str) = told("Email/query", "{'ids':[]}", { s, mut c => try s.list(mut c, "", 7) })
+        assert top is .Ok(l) && l.len() == 0 && first.contains("\"sort\":[{\"property\":\"receivedAt\",\"isAscending\":false}],\"limit\":7}") && !first.contains("anchor")
+        let (_, next): (Result<Vec<str>, Error>, str) = told("Email/query", "{'ids':[]}", { s, mut c => try s.list(mut c, "m4", 7) })
+        assert next.contains("\"anchor\":\"m4\",\"anchorOffset\":1,\"limit\":7}")
+    }
+}
+
+/// A server that takes one method in each request.
+priv fn that_takes_one(about: str) -> str { about.replace("\"maxCallsInRequest\":4", "\"maxCallsInRequest\":1") }
+
+test "a server that takes one method at a time is asked for changes and then for messages" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let changes: str = "{'newState':'s2','hasMoreChanges':false,'created':[],'updated':['a','b'],'destroyed':[]}"
+        let mail: str = "{\"state\":\"s3\",\"list\":[${email("a", "I", "")}],\"notFound\":[\"b\"]}"
+        let (r, seen): (Result<(Changes, Vec<Email>), Error>, Vec<fake.Request>) = with_session({ a => that_takes_one(a) }, { r => if r.body.contains("Email/get") { one("Email/get", mail) } else { one("Email/changes", j(changes)) } }, { s, mut c => try s.email_changes(mut c, "s1", 2) })
+        assert r is .Ok((ch, list)) && ch.state == "s2" && ch.updated == ["a", "b"] && list.len() == 1 && list[0].id == "a"
+        assert seen.len() == 4 && !seen[2].body.contains("Email/get") && seen[2].body.contains("\"maxChanges\":2}") && seen[3].body.contains("\"ids\":[\"a\",\"b\"]")
+        // Nothing is asked about nothing.
+        let (none, few): (Result<(Changes, Vec<Email>), Error>, Vec<fake.Request>) = with_session({ a => that_takes_one(a) }, { _ => one("Email/changes", j(changes.replace("'a','b'", ""))) }, { s, mut c => try s.email_changes(mut c, "s1", 2) })
+        assert none is .Ok((_, l)) && l.len() == 0 && few.len() == 3
+        let (stuck, _): (Result<(Changes, Vec<Email>), Error>, Vec<fake.Request>) = with_session({ a => that_takes_one(a) }, { _ => one("Email/changes", j(changes.replace("false", "true"))) }, { s, mut c => try s.email_changes(mut c, "s2", 2) })
+        assert is_bad(stuck)
+    }
+}
+
+test "of the messages that come with changes, those that cannot be used are left out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let first: str = j("['Email/changes',{'newState':'s2','hasMoreChanges':false,'created':[],'updated':['a','b','c'],'destroyed':[]},'0']")
+        let list: str = std.text.join([email("a", "I", ""), email("a", "X", ""), email("z", "I", ""), email("b", "../I", ""), "7", email("c", "J", "")], ",")
+        let both: str = "{\"methodResponses\":[$first,[\"Email/get\",{\"list\":[$list]},\"1\"]]}"
+        let (r, seen): (Result<(Changes, Vec<Email>), Error>, Vec<fake.Request>) = with_server({ _ => fake.json(both) }, { s, mut c => try s.email_changes(mut c, "s1", 50) })
+        let .Ok((_, got)) = r else { fail Error.Missing }
+        assert got.len() == 2 && got[0].id == "a" && got[0].mailboxes == ["I"] && got[1].id == "c"
+        assert seen.len() == 3 && seen[2].body.contains("\"maxChanges\":3},\"0\"],[\"Email/get\",{\"accountId\":\"acc\",\"#ids\":{\"resultOf\":\"0\",\"name\":\"Email/changes\",\"path\":\"/updated\"},\"properties\":")
+        // Changes whose messages could not be given are not taken in, because nobody would tell about them again.
+        let no: str = "{\"methodResponses\":[$first,[\"error\",{\"type\":\"serverFail\"},\"1\"]]}"
+        let (half, _): (Result<(Changes, Vec<Email>), Error>, Vec<fake.Request>) = with_server({ _ => fake.json(no) }, { s, mut c => try s.email_changes(mut c, "s1", 50) })
+        assert is_kind(half, .Unavailable)
+        let (old, _): (Result<(Changes, Vec<Email>), Error>, Vec<fake.Request>) = with_server({ _ => fake.json(j("{'methodResponses':[['error',{'type':'cannotCalculateChanges'},'0'],['error',{'type':'invalidResultReference'},'1']]}")) }, { s, mut c => try s.email_changes(mut c, "s1", 50) })
+        assert is_kind(old, .CannotCalculate)
+    }
+}
+
+test "a message that we may not read says nothing about the password" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (status, wanted) in [(401u64, Error.Status { code: 401 }), (403, Error.Status { code: 403 }), (404, Error.Missing), (202, Error.Status { code: 202 })] {
+            let (r, _): (Result<Vec<u8>, Error>, Vec<fake.Request>) = with_server({ _ => fake.answer(status, "", "") }, { s, mut c => try s.raw(mut c, "b", 100) })
+            assert r is .Err(e) && e == wanted
+        }
+        let (r, _): (Result<str, Error>, Vec<fake.Request>) = with_server({ _ => fake.answer(403, "", "") }, { s, mut c => try s.email_state(mut c) })
+        assert r is .Err(.SignIn)
+        // Only a problem that is about a limit is one.
+        for body in ["", "7", "{'type':'about:blank','limit':'maxSizeRequest'}", "{'limit':'maxConcurrentRequests'}"] {
+            let (odd, _): (Result<str, Error>, Vec<fake.Request>) = with_server({ _ => fake.answer(400, "", j(body)) }, { s, mut c => try s.email_state(mut c) })
+            assert odd is .Err(.Status { code: 400 })
+        }
+    }
+}
+
+test "a change that is both done and refused is refused, and one that is forbidden may be tried again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let list: Vec<Patch> = [Patch { id: i.clone(), mailboxes: .None, on: ["a~b/c"], off: [] } for i in ["a", "b", "c", "d"]]
+        let some: str = "{'updated':{'a':null,'d':{'x':1}},'notUpdated':{'a':{'type':'overQuota'},'b':{'type':'forbidden'},'c':{}}}"
+        let (r, asked): (Result<Changed, Error>, str) = told("Email/set", some, { s, mut c => try s.change(mut c, "", list) })
+        let .Ok(got) = r else { fail Error.Missing }
+        assert got.done == ["d"] && got.denied == ["b"] && got.later.len() == 0 && got.refused.len() == 3
+        assert got.refused[0].0 == "a" && got.refused[0].1.contains("full") && got.refused[2].0 == "c"
+        assert !asked.contains("ifInState") && asked.contains("\"keywords/a~0b~1c\":true")
+        for no in ["{'updated':null,'notUpdated':null}", "{}", "{'updated':['a','b','c','d']}"] {
+            let (none, _): (Result<Changed, Error>, str) = told("Email/set", no, { s, mut c => try s.change(mut c, "", list) })
+            assert is_bad(none)
+        }
+    }
+}
+
+test "addresses to send from have a limit, and one without an address is refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let many: str = std.text.join(["{'id':'i$n','email':'a$n@example.test'}" for n in 0..1001], ",")
+        let (r, asked): (Result<Vec<Identity>, Error>, str) = told("Identity/get", "{'list':[$many]}", { s, mut c => try s.identities(mut c) })
+        assert r is .Ok(l) && l.len() == 1000 && l[999].email == "a999@example.test" && asked.contains("\"ids\":null")
+        for odd in ["{'id':'i'}", "{'email':'a@example.test'}", "{'id':'../i','email':'a@example.test'}", "7"] {
+            let (bad, _): (Result<Vec<Identity>, Error>, str) = told("Identity/get", "{'list':[$odd]}", { s, mut c => try s.identities(mut c) })
+            assert is_bad(bad)
+        }
+        let dirty: str = "{'list':[{'id':'i','name':'A\\u001b[31m\\nB','email':'a@example.test\\n'}]}"
+        let (clean, _): (Result<Vec<Identity>, Error>, str) = told("Identity/get", dirty, { s, mut c => try s.identities(mut c) })
+        assert clean is .Ok(l) && !l[0].name.contains("\u{1b}") && !l[0].name.contains("\n") && !l[0].email.contains("\n")
+    }
+}
+
+/// Puts a message on a server that answers `upload` to the bytes, and `made` to the rest.
+priv fn put(upload: Vec<fake.Act>, made: str, draft: bool) -> (Result<Said, Error>, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    with_session({ a => that_sends(a) }, { r => if r.target == "/put/acc" { upload.clone() } else { one("Email/import", j(made)) } }, { s, mut c => try s.put_email(mut c, std.bytes.of_str("Subject: x\r\n\r\nhi"), "D", draft) })
+}
+
+test "a message is put on the server in two steps, and each of them can go wrong" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let made: str = "{'created':{'new':{'id':'m1'}}}"
+        for status in [200u64, 201] {
+            let (r, seen): (Result<Said, Error>, Vec<fake.Request>) = put(fake.answer(status, "", j("{'blobId':'b7'}")), made, status == 200)
+            assert r is .Ok(.Yes { id }) && id == "m1" && seen.len() == 4 && seen[2].body == "Subject: x\r\n\r\nhi" && seen[2].header("Content-Type") == "message/rfc822"
+            assert seen[3].body.contains("\"emails\":{\"new\":{\"blobId\":\"b7\",\"mailboxIds\":{\"D\":true},\"keywords\":{\"$$seen\":true${if status == 200 { ",\"$$draft\":true" } else { "" }}}}}")
+        }
+        let (large, few): (Result<Said, Error>, Vec<fake.Request>) = put(fake.answer(413, "", ""), made, true)
+        assert large is .Ok(.No { why }) && why.contains("too large") && few.len() == 3
+        let (who, _): (Result<Said, Error>, Vec<fake.Request>) = put(fake.answer(401, "", ""), made, true)
+        assert who is .Err(.SignIn)
+        for odd in ["", "{}", "{'blobId':7}", "{'blobId':'../b'}"] {
+            let (bad, short): (Result<Said, Error>, Vec<fake.Request>) = put(fake.answer(201, "", j(odd)), made, true)
+            assert is_bad(bad) && short.len() == 3
+        }
+        // One that does not send mail for us is not asked to.
+        let (none, two): (Result<Said, Error>, Vec<fake.Request>) = with_server({ _ => [] }, { s, mut c => try s.put_email(mut c, [], "D", true) })
+        assert is_kind(none, .Other) && two.len() == 2
+    }
+}
+
+test "what came of a message is said by the server, or it is not known" {
+    assert said(value("{'created':{'new':{'id':'m1'}},'notCreated':{'new':{'type':'forbidden'}}}")?)? is .Yes { id } && id == "m1"
+    for again in ["rateLimit", "serverUnavailable", "serverFail"] { assert said(value("{'created':null,'notCreated':{'new':{'type':'$again'}}}")?)? is .Later }
+    let all: Set<str> = Set.new()
+    for no in ["invalidRecipients", "noRecipients", "tooManyRecipients", "forbiddenFrom", "forbiddenToSend", "invalidEmail", "overQuota", "tooLarge", "x"] {
+        let r: Said = said(value("{'notCreated':{'new':{'type':'$no','description':'haha'}}}")?)?
+        assert r is .No { why } && !why.contains("haha") && all.insert(why.clone())
+    }
+    assert said(value("{'notCreated':{'new':{'type':'forbiddenMailFrom'}}}")?)? is .No { why } && why.contains("send from its address")
+    // Then it can have been sent, and that is asked about before it is tried again.
+    for odd in ["{}", "null", "{'created':null}", "{'created':{},'notCreated':{}}", "{'created':{'other':{'id':'m1'}}}", "{'created':{'new':{}}}", "{'created':{'new':null}}", "{'notCreated':{'other':{'type':'forbidden'}}}"] {
+        let r: Result<Said, Error> = try said(value(odd)?)
+        assert r is .Err(e) && e.maybe_done()
+    }
+}
+
+test "sending names everybody in the envelope, and files the draft" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (from, sent, filed) in [("D", "S", ",\"mailboxIds/D\":null,\"mailboxIds/S\":true"), ("D", "D", "")] {
+            let (r, asked): (Result<Said, Error>, str) = told("EmailSubmission/set", "{'created':{'new':{'id':'s1'}}}", { s, mut c => try s.submit(mut c, "m1", "i1", "a@example.test", ["b@example.test", "c@example.test"], from, sent) })
+            assert r is .Ok(.Yes { id }) && id == "s1"
+            assert asked.contains("\"create\":{\"new\":{\"emailId\":\"m1\",\"identityId\":\"i1\",\"envelope\":{\"mailFrom\":{\"email\":\"a@example.test\"},\"rcptTo\":[{\"email\":\"b@example.test\"},{\"email\":\"c@example.test\"}]}}},\"onSuccessUpdateEmail\":{\"#new\":{\"keywords/$$draft\":null$filed}}")
+        }
+        // An answer that says that something was done, without what, is not a no.
+        for status in [202u64, 502] {
+            let (r, _): (Result<Said, Error>, Vec<fake.Request>) = with_server({ _ => fake.answer(status, "", "") }, { s, mut c => try s.submit(mut c, "m1", "i1", "a@example.test", ["b@example.test"], "D", "S") })
+            assert r is .Err(e) && e.maybe_done()
+        }
+    }
+}
+
+test "a message that was sent is moved, unless it is gone" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for fine in ["{'updated':{'m1':null}}", "{'notUpdated':{'m1':{'type':'notFound'}}}", "{'notUpdated':{'other':{'type':'forbidden'}}}", "{'notUpdated':null}"] {
+            let (r, asked): (Result<(), Error>, str) = told("Email/set", fine, { s, mut c => try s.file_sent(mut c, "m1", "D", "S") })
+            assert r is .Ok(_) && asked.contains("\"update\":{\"m1\":{\"keywords/$$draft\":null,\"mailboxIds/D\":null,\"mailboxIds/S\":true}}")
+        }
+        for no in ["{'notUpdated':{'m1':{'type':'forbidden'}}}", "{'notUpdated':{'m1':null}}"] {
+            let (r, _): (Result<(), Error>, str) = told("Email/set", no, { s, mut c => try s.file_sent(mut c, "m1", "D", "S") })
+            assert is_kind(r, .Unavailable)
+        }
+    }
+}
+
+/// What became of the message "m1", when the server has `ids` for it and says `list` about them.
+priv fn fate_of(ids: str, list: str, to: Vec<str>) -> (Result<Fate, Error>, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    with_server({ r => if r.body.contains("EmailSubmission/query") { one("EmailSubmission/query", j("{'ids':[$ids]}")) } else { fake.json(j("{'methodResponses':[$list]}")) } }, { s, mut c => try s.fate(mut c, "m1", to) })
+}
+priv fn about(list: str) -> str { "['EmailSubmission/get',{'list':[$list]},'0']" }
+/// A submission of "m1" that says this about each address.
+priv fn sent_to(id: str, who: str) -> str { "{'id':'$id','emailId':'m1','undoStatus':'final','deliveryStatus':$who}" }
+
+test "when the server took it for nobody, each of them is named with the reason" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let to: Vec<str> = ["a@example.test", "B@example.test"]
+        let none: str = "{'A@EXAMPLE.TEST':{'delivered':'no','smtpReply':'550 5.1.1 No\\u001b[31m such\\nuser'},'b@example.test':{'delivered':'no','smtpReply':'451 Later'}}"
+        let (r, seen): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1'", about(sent_to("s1", none)), to)
+        let .Ok(f) = r else { fail Error.Missing }
+        assert f.asked && f.missed.len() == 2 && f.missed[0].who == "a@example.test" && f.missed[0].why.starts_with("550 5.1.1") && !f.missed[0].later
+        assert !f.missed[0].why.contains("\u{1b}") && !f.missed[0].why.contains("\n") && f.missed[1] == Missed { who: "B@example.test", why: "451 Later", later: true }
+        assert seen[2].body.contains("\"filter\":{\"emailIds\":[\"m1\"]},\"limit\":11}") && seen[3].body.contains("\"ids\":[\"s1\"],\"properties\":[\"id\",\"emailId\",\"undoStatus\",\"deliveryStatus\"]")
+        // Somebody that it says nothing about, or something else about, was not refused.
+        for (odd, missed) in [
+            ("{'a@example.test':{'delivered':'no'}}", 1u64), ("{'a@example.test':{'delivered':'unknown'},'b@example.test':{'delivered':'queued'}}", 0), ("{'a@example.test':{'delivered':false},'b@example.test':7}", 0),
+            ("null", 0), ("{}", 0), ("['no','no']", 0),
+        ] {
+            let (some, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1'", about(sent_to("s1", odd)), to)
+            let .Ok(g) = some else { fail Error.Missing }
+            assert g.asked && g.missed.len() == missed
+            if missed == 1 { assert g.missed[0] == Missed { who: "a@example.test", why: "", later: false } }
+        }
+        // A long reason is cut between two letters.
+        let long: str = "4${"æ".repeat(300)}"
+        let (cut, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1'", about(sent_to("s1", "{'a@example.test':{'delivered':'no','smtpReply':'$long'}}")), ["a@example.test"])
+        assert cut is .Ok(g) && g.missed[0].why == "4${"æ".repeat(99)}" && g.missed[0].later
+    }
+}
+
+test "somebody that the server took it for once has not missed it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let no: str = "{'a@example.test':{'delivered':'no','smtpReply':'451 Later'}}"
+        let yes: str = no.replace("'no'", "'yes'")
+        let both: str = "{'a@example.test':{'delivered':'yes'},'A@example.test':{'delivered':'no','smtpReply':'451 Later'}}"
+        let turned: str = "{'A@example.test':{'delivered':'no','smtpReply':'451 Later'},'a@example.test':{'delivered':'yes'}}"
+        for (ids, list) in [
+            ("'s1','s2'", "${sent_to("s1", no)},${sent_to("s2", yes)}"), ("'s1','s2'", "${sent_to("s1", yes)},${sent_to("s2", no)}"), ("'s1','s2'", "${sent_to("s1", no)},${sent_to("s2", "{}")}"), ("'s1'", sent_to("s1", both)), ("'s1'", sent_to("s1", turned)),
+        ] {
+            let (r, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of(ids, about(list), ["a@example.test"])
+            assert r is .Ok(f) && f.asked && f.sure && f.missed.len() == 0
+        }
+        // It was asked twice, and says nothing about the second time. That one can have come, but the no is told.
+        for list in [sent_to("s1", no), "${sent_to("s1", no)},${sent_to("s1", no)}", sent_to("s1", no).replace("final", "canceled")] {
+            let (r, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1','s2'", about(list), ["a@example.test"])
+            assert r is .Ok(f) && f.asked && !f.sure && f.missed.len() == 1
+        }
+        let (all, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1','s2'", about("${sent_to("s1", no)},${sent_to("s2", no)}"), ["a@example.test"])
+        assert all is .Ok(f) && f.sure && f.missed.len() == 1 && f.missed[0].later
+    }
+}
+
+/// The ids of this many submissions, as a server lists them.
+priv fn numbered(count: u64) -> str { std.text.join(["'s${n + 1}'" for n in 0..count], ",") }
+
+test "when there are more than can be looked at, it is not sure that somebody missed it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let no: str = "{'a@example.test':{'delivered':'no','smtpReply':'451 Later'}}"
+        // The one that is not looked at can have come, and it would be sent again if we said that it had not.
+        for (room, count, looked, sure) in [(3u64, 3u64, 3u64, true), (3, 4, 3, false), (1, 2, 1, false), (500, 10, 10, true), (500, 11, 10, false)] {
+            let list: str = std.text.join([sent_to("s${n + 1}", no) for n in 0..looked], ",")
+            let (r, seen): (Result<Fate, Error>, Vec<fake.Request>) = with_session(
+                { about => about.replace("\"maxObjectsInGet\":3", "\"maxObjectsInGet\":$room") },
+                { r => if r.body.contains("EmailSubmission/query") { one("EmailSubmission/query", j("{'ids':[${numbered(count)}]}")) } else { fake.json(j("{'methodResponses':[${about(list)}]}")) } },
+                { s, mut c => try s.fate(mut c, "m1", ["a@example.test"]) },
+            )
+            assert r is .Ok(f) && f.asked && f.sure == sure && f.missed.len() == 1
+            assert seen[3].body.contains("\"ids\":[${j(numbered(looked))}],")
+        }
+    }
+}
+
+test "a message that was never sent, that was canceled, and one that is not ours" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let to: Vec<str> = ["a@example.test", "b@example.test"]
+        let (never, seen): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("", "", to)
+        assert never is .Ok(f) && !f.asked && f.missed.len() == 0 && seen.len() == 3
+        let once: str = sent_to("s1", "{}")
+        let canceled: str = once.replace("final", "canceled")
+        let (back, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1'", about(canceled), to)
+        assert back is .Ok(f) && f.asked && f.missed.len() == 2 && f.missed[1].who == "b@example.test" && f.missed[1].why.contains("canceled") && !f.missed[1].later
+        // Another one went out.
+        let (second, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1','s2'", about("$canceled,${sent_to("s2", "{}")}"), to)
+        assert second is .Ok(f) && f.asked && f.missed.len() == 0
+        let other: str = once.replace("m1", "m2").replace("s1", "s2")
+        let (theirs, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1'", about(other), to)
+        assert is_kind(theirs, .Other)
+        let (mixed, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1','s2'", about("$other,$canceled"), to)
+        assert mixed is .Ok(f) && f.missed.len() == 2
+        // It was asked for, and the server cannot say more.
+        for (list, unsure) in [(about(""), true), ("['error',{'type':'unknownMethod'},'0']", true), ("['error',{'type':'serverFail'},'0']", false), (about("").replace("list", "x"), false)] {
+            let (r, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s1'", list, to)
+            assert if unsure { r is .Ok(f) && f.asked && !f.sure && f.missed.len() == 0 } else { r is .Err(_) }
+        }
+        // A server that lists more than it was asked for, and one that lists those of others.
+        let (many, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of(numbered(12), about(once), to)
+        assert is_kind(many, .Other)
+        let (foreign, _): (Result<Fate, Error>, Vec<fake.Request>) = fate_of("'s2','s3','s4','s5'", about(other), to)
+        assert is_kind(foreign, .Other)
+    }
+}
+
+/// The copies of "k@x" in the folder "D", when it has `ids` and the server says `args` about them.
+priv fn copies(ids: str, args: str) -> (Result<Vec<str>, Error>, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    with_server({ r => if r.body.contains("Email/query") { one("Email/query", j("{'ids':[$ids]}")) } else { one("Email/get", j(args)) } }, { s, mut c => try s.own_copies(mut c, "k@x", "D") })
+}
+
+test "a copy is ours when the server says so about something that it has in the folder" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ours: str = "{'id':'a','messageId':['k@x']}"
+        let (r, seen): (Result<Vec<str>, Error>, Vec<fake.Request>) = copies("'a','b','c'", "{'list':[$ours,{'id':'b','messageId':['other@x']},{'id':'c','messageId':null}],'notFound':[]}")
+        assert r is .Ok(l) && l == ["a"] && seen.len() == 4
+        assert seen[2].body.contains("\"filter\":{\"inMailbox\":\"D\"},\"sort\":[{\"property\":\"receivedAt\",\"isAscending\":false}],\"limit\":3}") && seen[3].body.contains("\"ids\":[\"a\",\"b\",\"c\"],\"properties\":[\"id\",\"messageId\"]")
+        let (empty, few): (Result<Vec<str>, Error>, Vec<fake.Request>) = copies("", "{}")
+        assert empty is .Ok(l) && l.len() == 0 && few.len() == 3
+        // What is found here can be deleted for good, so each is there once, and only when it was in the folder.
+        for (ids, args, wanted) in [
+            ("'a'", "{'list':[{'id':'a','messageId':['k@x','k@x']}],'notFound':[]}", "a"), ("'a'", "{'list':[$ours,$ours],'notFound':[]}", "a"), ("'a'", "{'list':[{'id':'z','messageId':['k@x']},$ours],'notFound':[]}", "a"),
+            ("'a','b'", "{'list':[$ours],'notFound':['b']}", "a"), ("'a','b'", "{'list':[$ours,{'id':'b','messageId':[7,'x','k@x']}],'notFound':[]}", "a b"),
+        ] {
+            let (some, _): (Result<Vec<str>, Error>, Vec<fake.Request>) = copies(ids, args)
+            assert some is .Ok(l) && std.text.join(l, " ") == wanted
+        }
+        // One message that it says nothing about does not stop the others. If it was ours, there can be one more copy, or one that is left.
+        let (short, _): (Result<Vec<str>, Error>, Vec<fake.Request>) = copies("'b','a'", "{'list':[7,$ours]}")
+        assert short is .Ok(l) && l == ["a"]
+        // No more are asked about than it takes, also when it gives more.
+        let (_, many): (Result<Vec<str>, Error>, Vec<fake.Request>) = copies("'a','b','c','d'", "{'list':[$ours]}")
+        assert many[3].body.contains("\"ids\":[\"a\",\"b\",\"c\"],")
+        let (odd, _): (Result<Vec<str>, Error>, Vec<fake.Request>) = copies("'a'", "{'notFound':[]}")
+        assert is_bad(odd)
+    }
+}
+
+/// What is found when it is not among the newest, and the server answers `search` when it is asked to look for it.
+priv fn deeper(search: str, deep: bool = true) -> (Result<Vec<str>, Error>, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    with_server({ r =>
+        if r.body.contains("\"header\"") { fake.json(j("{'methodResponses':[$search]}")) } else if r.body.contains("Email/query") { one("Email/query", j("{'ids':['b','c']}")) } else if r.body.contains("\"ids\":[\"b\"") { one("Email/get", j("{'list':[{'id':'b','messageId':['x@x']},{'id':'c','messageId':['y@x']}]}")) } else { one("Email/get", j("{'list':[{'id':'e','messageId':['kk@x']},{'id':'a','messageId':['k@x']},{'id':'z','messageId':['k@x']}]}")) }
+    }, { s, mut c => try s.own_copies(mut c, "k@x", "D", deep) })
+}
+
+test "a copy that is not among the newest is looked for, and is ours only when its Message-ID says so" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (r, seen): (Result<Vec<str>, Error>, Vec<fake.Request>) = deeper("['Email/query',{'ids':['e','a','f','z']},'0']")
+        assert r is .Ok(l) && l == ["a"]
+        assert seen.len() == 6 && seen[4].body.contains("\"filter\":{\"inMailbox\":\"D\",\"header\":[\"Message-ID\",\"k@x\"]},\"limit\":3}") && seen[5].body.contains("\"ids\":[\"e\",\"a\",\"f\"],\"properties\":[\"id\",\"messageId\"]")
+        for (nothing, asked) in [("['Email/query',{'ids':[]},'0']", 5u64), ("['error',{'type':'unsupportedFilter'},'0']", 5), ("['error',{'type':'serverFail'},'0']", 5), ("['Email/query',{'ids':['e']},'0']", 6)] {
+            let (none, times): (Result<Vec<str>, Error>, Vec<fake.Request>) = deeper(nothing)
+            assert none is .Ok(l) && l.len() == 0 && times.len() == asked
+        }
+        let (cut, _): (Result<Vec<str>, Error>, Vec<fake.Request>) = deeper("")
+        assert is_bad(cut)
+        // Then it is not asked any more, and the newest are all there is to go by.
+        let (left, times): (Result<Vec<str>, Error>, Vec<fake.Request>) = deeper("", false)
+        assert left is .Ok(l) && l.len() == 0 && times.len() == 4
+    }
+}
+
+/// What a server knows of that it sent before [[SINCE]], when it answers with these ids and this about them. `plain` is what it answers
+/// when it is asked for the oldest of all, if that is something else.
+priv fn kept_of(ids: str, list: str, plain: str = "") -> (Result<bool, Error>, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    with_server({ r => fake.json(j("{'methodResponses':[${if !r.body.contains("EmailSubmission/query") { list } else if plain.len() > 0 && !r.body.contains("filter") { plain } else { ids }}]}")) }, { s, mut c => try s.keeps_sent(mut c, SINCE) })
+}
+/// 2027-01-15T08:00:00Z.
+priv const SINCE: i64 = 1_800_000_000
+priv fn asked_for(ids: str) -> str { "['EmailSubmission/query',{'ids':[$ids]},'0']" }
+/// One person has got it, and the server cannot know that about the other.
+priv const DONE: str = "'deliveryStatus':{'a@x':{'delivered':'yes'},'b@x':{'delivered':'unknown'}}"
+priv fn known(id: str, status: str, at: str, last: str = DONE) -> str { "{'id':'$id','undoStatus':'$status','sendAt':'$at',$last}" }
+
+test "a server keeps what it has sent when it still knows of something older that is sent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let old: str = known("s2", "final", "2027-01-15T07:59:59.999Z")
+        let (yes, seen): (Result<bool, Error>, Vec<fake.Request>) = kept_of(asked_for("'s1','s2','s3','s4'"), about("${known("s1", "pending", "2026-01-01T00:00:00Z")},$old"))
+        assert yes == .Ok(true)
+        // The oldest that can be a proof are asked for, about all messages, and never more than the server gives at a time.
+        let order: str = "\"sort\":[{\"property\":\"sentAt\",\"isAscending\":true}],\"limit\":3}"
+        assert seen.len() == 4 && seen[2].body.contains("{\"accountId\":\"acc\",\"filter\":{\"undoStatus\":\"final\",\"before\":\"2027-01-15T08:00:00Z\"},$order")
+        assert seen[3].body.contains("\"ids\":[\"s1\",\"s2\",\"s3\"],\"properties\":[\"id\",\"undoStatus\",\"sendAt\",\"deliveryStatus\"]")
+        // Without anything it is asked for the oldest of all, once.
+        let (none, few): (Result<bool, Error>, Vec<fake.Request>) = kept_of(asked_for(""), about(old))
+        assert none == .Ok(false) && few.len() == 4
+        for cannot in ["['error',{'type':'unsupportedFilter'},'0']", asked_for("")] {
+            let (all, more): (Result<bool, Error>, Vec<fake.Request>) = kept_of(cannot, about(old), asked_for("'s2'"))
+            assert all == .Ok(true) && more.len() == 5 && more[3].body.contains("{\"accountId\":\"acc\",$order")
+        }
+        let ids: str = asked_for("'s1'")
+        for list in [
+            about(known("s1", "final", "2027-01-15T08:00:00Z")), about(known("s1", "canceled", "2026-01-01T00:00:00Z")), about(known("s1", "final", "2026-01-01")), about("{'id':'s1','undoStatus':'final',$DONE}"), about("{'id':'s1','sendAt':'2026-01-01T00:00:00Z',$DONE}"),
+            about("{'id':'s1','undoStatus':'final','sendAt':1700000000,$DONE}"), about("7"), about(""), "['EmailSubmission/get',{'list':null},'0']", "['error',{'type':'unknownMethod'},'0']", "['error',{'type':'requestTooLarge'},'0']",
+        ] {
+            let (r, _): (Result<bool, Error>, Vec<fake.Request>) = kept_of(ids, list)
+            assert r == .Ok(false)
+        }
+        // It is final when somebody has got it, and can be kept only because somebody else has not.
+        for last in ["'deliveryStatus':{'a@x':{'delivered':'yes'},'b@x':{'delivered':'queued'}}", "'deliveryStatus':{'a@x':{'delivered':'yes'},'b@x':{}}", "'deliveryStatus':{'a@x':7}", "'deliveryStatus':{}", "'deliveryStatus':null", "'x':0"] {
+            let (r, _): (Result<bool, Error>, Vec<fake.Request>) = kept_of(ids, about(known("s1", "final", "2026-01-01T00:00:00Z", last)))
+            assert r == .Ok(false)
+        }
+        let (refused, _): (Result<bool, Error>, Vec<fake.Request>) = kept_of(ids, about(known("s1", "final", "2026-01-01T00:00:00Z", "'deliveryStatus':{'a@x':{'delivered':'no'}}")))
+        assert refused == .Ok(true)
+        // A server that cannot list them by time, or answers something else, keeps nothing that we can see.
+        for odd in ["['error',{'type':'unsupportedSort'},'0']", "['error',{'type':'unknownMethod'},'0']", "['EmailSubmission/query',{'ids':null},'0']", "['EmailSubmission/query',{'ids':[7]},'0']"] {
+            let (r, _): (Result<bool, Error>, Vec<fake.Request>) = kept_of(odd, about(old))
+            assert r == .Ok(false)
+        }
+    }
+}
+
+test "a server that has no time to say what it keeps is asked again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let old: str = about(known("s1", "final", "2026-01-01T00:00:00Z"))
+        for busy in ["['error',{'type':'serverUnavailable'},'0']", "['error',{'type':'serverFail'},'0']"] {
+            let (first, _): (Result<bool, Error>, Vec<fake.Request>) = kept_of(busy, old)
+            let (second, _): (Result<bool, Error>, Vec<fake.Request>) = kept_of(asked_for("'s1'"), busy)
+            assert is_kind(first, .Unavailable) && is_kind(second, .Unavailable)
+        }
+        // An answer that was cut off says nothing.
+        let (cut, _): (Result<bool, Error>, Vec<fake.Request>) = kept_of(asked_for("'s1'"), "")
+        assert is_bad(cut)
+    }
+}
+
+/// Deletes the copies "a" and "b" on a server that answers this.
+priv fn destroy(args: str) -> (Result<(), Error>, str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    told("Email/set", args, { s, mut c => try s.destroy_own(mut c, ["a", "b"]) })
+}
+
+test "a copy counts as deleted only when the server says so, or that it is not there" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for fine in ["{'destroyed':['a','b']}", "{'destroyed':['a'],'notDestroyed':{'b':{'type':'notFound'}}}", "{'destroyed':null,'notDestroyed':{'a':{'type':'notFound'},'b':{'type':'notFound'}}}"] {
+            let (r, asked): (Result<(), Error>, str) = destroy(fine)
+            assert r is .Ok(_) && asked.contains("\"destroy\":[\"a\",\"b\"]")
+        }
+        for no in ["{'destroyed':['a'],'notDestroyed':{'b':{'type':'forbidden'}}}", "{'destroyed':['a'],'notDestroyed':{'b':{}}}"] {
+            let (r, _): (Result<(), Error>, str) = destroy(no)
+            assert is_kind(r, .Unavailable)
+        }
+        for odd in ["{'destroyed':['a']}", "{}", "{'destroyed':null,'notDestroyed':null}", "{'destroyed':['a',7]}"] {
+            let (r, _): (Result<(), Error>, str) = destroy(odd)
+            assert is_bad(r)
+        }
+    }
+}
+
+test "a label is shown only when it can be written the same way again" {
+    assert label("a=20b") == .Some("a b") && keyword("a$$b") == "a$$b" && keyword("$$b") == "=24b" && keyword("a/b~") == "a/b~"
+    for (text, wanted) in [("(", "=28"), (")", "=29"), ("{", "=7b"), ("]", "=5d"), ("%", "=25"), ("*", "=2a"), ("\"", "=22"), ("\\", "=5c"), ("=", "=3d"), ("A", "=41"), ("Z", "=5a"), ("\u{7f}", "=7f")] {
+        assert keyword(text) == wanted
+        if text != "\u{7f}" { assert label(wanted) == .Some(text.clone()) }
+    }
+    // Cut, with other letters than hex, with large letters, and one that would drive a terminal.
+    for odd in ["a=4", "a=", "=zz", "=2F", "=1b=5b", "x".repeat(256)] { assert label(odd) is .None }
+    assert label("x".repeat(255)) is .Some(_)
+}
+
+test "events that are not as they should be are about nothing" {
+    let s: Session = read_about(session_json("http://127.0.0.1:5", ""))?
+    for odd in ["", "null", "{}", "{'changed':null}", "{'changed':{}}", "{'changed':{'acc':null}}", "{'changed':['acc']}", "{'acc':{'Email':'x','Mailbox':'x'}}"] { assert !s.about_mail("state", j(odd)) && !s.about_folders("state", j(odd)) }
+    let good: str = j("{'changed':{'acc':{'Email':'x','Mailbox':'y'}}}")
+    assert s.about_mail("state", good) && s.about_folders("state", good) && !s.about_mail("ping", good) && !s.about_folders("ping", good)
+}

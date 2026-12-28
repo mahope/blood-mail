@@ -1,0 +1,246 @@
+namespace share
+
+// Each device has two pairs of keys: one to be sent a new account key, and one to sign with. The secret halves never leave it. The
+// public halves are in the list of devices.
+//
+// Whoever has the account key can write that list, also a thief with one of the devices. So each device keeps the list that it has accepted, and looks
+// at what a new one changes with [[compare]]. Who a device is, is its keys and never its name.
+
+/// The keys of this device for one account. Another account gets others.
+pub linear struct DeviceKeys { priv open: std.crypto.Secret<Vec<u8>>, priv sign: std.crypto.Secret<Vec<u8>> }
+
+/// A device as the others know it.
+@derive(Eq, Show)
+pub struct Device {
+    /// What the owner calls it.
+    pub name: str
+    /// X25519.
+    pub open: [u8; 32]
+    /// Ed25519.
+    pub sign: [u8; 32]
+}
+
+pub const MAX_DEVICES: u64 = 64
+priv const MAX_NAME: u64 = 64
+
+pub fn DeviceKeys.fresh() -> DeviceKeys needs { std.sys.Random } fails { Error } {
+    let open: std.crypto.Secret<Vec<u8>> = random_secret(KEY)?
+    errdefer open.wipe()
+    let sign: std.crypto.Secret<Vec<u8>> = random_secret(KEY)?
+    DeviceKeys { open: move open, sign: move sign }
+}
+
+/// The keys again, from where this device keeps them.
+pub fn DeviceKeys.known(open: [u8], sign: [u8]) -> DeviceKeys fails { Error } {
+    let first: std.crypto.Secret<Vec<u8>> = kept_secret(open, KEY)?
+    errdefer first.wipe()
+    let second: std.crypto.Secret<Vec<u8>> = kept_secret(sign, KEY)?
+    DeviceKeys { open: move first, sign: move second }
+}
+
+/// The secret halves, for the place where this device keeps them and nowhere else: the one that opens, and the one that signs.
+pub fn DeviceKeys.expose_open(k: DeviceKeys) -> [u8] { k.open.expose_bytes() }
+pub fn DeviceKeys.expose_sign(k: DeviceKeys) -> [u8] { k.sign.expose_bytes() }
+
+pub fn DeviceKeys.wipe(move k: DeviceKeys) {
+    let DeviceKeys { open, sign } = move k
+    open.wipe()
+    sign.wipe()
+}
+
+/// What the others get to know about this device.
+pub fn DeviceKeys.device(k: DeviceKeys, name: str) -> Device {
+    Device { name: name.clone(), open: public_of(k.open.expose_bytes()), sign: std.crypto.ed25519_public_slice(k.sign.expose_bytes()) }
+}
+
+priv fn public_of(secret: [u8]) -> [u8; 32] {
+    let own: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut own)
+    let _ = std.slice.copy_bytes(mut own, secret)
+    std.crypto.x25519_public(own)
+}
+
+/// What both ends of an X25519 pair have together. A point that gives the same for every secret is refused.
+fn met(secret: [u8], other: [u8; 32]) -> std.crypto.Secret<Vec<u8>> fails { Error } {
+    let own: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut own)
+    let _ = std.slice.copy_bytes(mut own, secret)
+    let both: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut both)
+    let done: Option<()> = try std.crypto.x25519_shared_into(own, other, mut both)
+    if done is .None { fail .Damaged }
+    kept_secret(both, KEY)?
+}
+
+/// A list that can be used has no device twice, names that are safe to show, and only keys that something can be sent to.
+/// One that was fetched and cannot be used is refused, and that never stops anybody from taking a device out: [[write_change]] starts from the
+/// list that this device keeps.
+priv fn check_devices(list: [Device]) fails { Error } {
+    if list.len == 0 || list.len > MAX_DEVICES { fail .Devices }
+    for i in 0..list.len {
+        let d: view Device = list[i]
+        if d.name.len() == 0 || d.name.len() > MAX_NAME || core.clean_line(d.name) != d.name || core.without_hidden(d.name) != d.name { fail .Devices }
+        for j in 0..i { if list[j].open == d.open || list[j].sign == d.sign { fail .Devices } }
+        let any: Result<std.crypto.Secret<Vec<u8>>, Error> = try met([1u8; 32], d.open)
+        match move any {
+            .Ok(s) => s.wipe(),
+            .Err(_) => fail .Devices,
+        }
+    }
+}
+
+/// The devices, one after the other.
+fn write_devices(list: [Device]) -> Vec<u8> fails { Error } {
+    check_devices(list)?
+    let out: Vec<u8> = [VERSION, list.len.to_u8()]
+    for d in list {
+        out.push_bytes(d.open)
+        out.push_bytes(d.sign)
+        out.push(d.name.len().to_u8())
+        out.push_bytes(d.name)
+    }
+    out
+}
+
+/// Reads what [[write_devices]] made, and nothing else.
+fn read_devices(content: [u8]) -> Vec<Device> fails { Error } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(content)
+    let list: Vec<Device> = next_devices(mut r)?
+    if !r.is_empty() { fail .Devices }
+    list
+}
+
+/// The same, when something else comes after them.
+fn next_devices(mut r: std.bytes.Reader) -> Vec<Device> fails { Error } {
+    let version: u8 = r.u8() ?? fail .Damaged
+    if version != VERSION { fail .Version }
+    let list: Vec<Device> = []
+    let count: u8 = r.u8() ?? fail .Devices
+    for _ in 0..count.to_u64() { list.push(read_device(mut r) ?? fail .Devices) }
+    check_devices(list)?
+    list
+}
+
+priv fn read_device(mut r: std.bytes.Reader) -> Option<Device> {
+    let d: Device = Device { name: "", open: [0; 32], sign: [0; 32] }
+    let _ = std.slice.copy_bytes(mut d.open, r.take(KEY)?)
+    let _ = std.slice.copy_bytes(mut d.sign, r.take(KEY)?)
+    let n: u8 = r.u8()?
+    let name: Option<str> = try std.text.from_utf8_slice(r.take(n.to_u64())?)
+    d.name = name?
+    .Some(move d)
+}
+
+/// Whether these are the same device. Its name can have been changed.
+priv fn is_same(a: Device, b: Device) -> bool { a.open == b.open && a.sign == b.sign }
+
+fn has(list: [Device], d: Device) -> bool { list.any({ x => is_same(x, d) }) }
+
+/// What another list has that is not as this device knew it. The owner sees all of it, and says yes or no to it as a whole.
+@derive(Eq, Show)
+pub struct Difference {
+    /// Keys that were not known, under a name that was not either.
+    pub added: Vec<Device>
+    pub gone: Vec<Device>
+    /// A name that belonged to other keys, whether the keys that have it now were known or not. Either the owner set that device up again, or
+    /// somebody wants to be taken for it, or wants the owner to take out the wrong one.
+    pub swapped: Vec<Device>
+    /// Known keys under a name that nobody had, as they are called now.
+    pub renamed: Vec<Device>
+}
+
+pub fn Difference.none() -> Difference { Difference { added: [], gone: [], swapped: [], renamed: [] } }
+
+pub fn Difference.is_empty(d: Difference) -> bool { d.added.len() + d.gone.len() + d.swapped.len() + d.renamed.len() == 0 }
+
+/// The one way past a difference. `seen` is what the owner was shown and said yes to, and `d` is what there is.
+fn Difference.check(d: Difference, seen: Difference) fails { Error } { if d != seen { fail .AskOwner } }
+
+/// Compares the list that this device keeps with another one, by their keys. Large and small letters do not make another name.
+pub fn compare(known: [Device], now: [Device]) -> Difference {
+    let d: Difference = Difference { gone: without(known, now), ..Difference.none() }
+    for x in now {
+        if known.any({ k => k == x }) { continue }
+        if known.any({ k => std.text.eq_fold(k.name, x.name) && !is_same(k, x) }) {
+            d.swapped.push(x.clone())
+        } else if has(known, x) {
+            d.renamed.push(x.clone())
+        } else {
+            d.added.push(x.clone())
+        }
+    }
+    d
+}
+
+/// Those in the list that are not in `out`, by their keys.
+pub fn without(list: [Device], out: [Device]) -> Vec<Device> { [x.clone() for x in list if !has(out, x)] }
+
+/// The list of devices as it is kept on the server.
+@derive(Eq, Show)
+pub struct DeviceList {
+    pub devices: Vec<Device>
+    /// The sum of the change that made the account key, or zeros for the first key. It is only compared, and never taken from here.
+    pub last: [u8; 32]
+}
+
+/// It has no random name, so everybody knows which one it is, and nothing else can be given for it.
+priv fn devices_place(account: [u8; 16], number: u64, key: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = bound("blood-mail/1/devices", account)
+    b.push_u64_be(number)
+    b.push_u64_be(key)
+    b
+}
+
+pub fn AccountKey.seal_devices(k: AccountKey, account: [u8; 16], number: u64, list: DeviceList) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let content: Vec<u8> = []
+    content.push_bytes(list.last)
+    content.push_bytes(write_devices(list.devices)?)
+    seal_content(k, devices_place(account, number, k.number()), content)?
+}
+
+/// What this device has at the moment when it takes something, and not when it asked the owner. An answer can come much later.
+pub struct Here {
+    /// The devices that it knows, and nobody on a new one.
+    pub known: Vec<Device>
+    /// The number of its account key.
+    pub key: u64
+    /// The highest number of a list of devices that [[AccountKey.open_devices]] has opened here, or 0. What the server only says that there is does not
+    /// count: it could name a number so high that no list is ever new enough.
+    pub list: u64
+}
+
+/// A list from the server that is in order, and that the owner may still have to say yes to.
+pub struct FetchedList {
+    priv list: DeviceList
+    priv number: u64
+    priv key: u64
+    /// What it changes in the list that this device keeps. On a new device that is all of it.
+    pub difference: Difference
+}
+
+/// The list, to keep in place of the one that this device had. `seen` is the difference that the owner was shown and said yes to, or
+/// `Difference.none()` when nobody was asked. Whoever has the account key can write a list, so nothing in it counts before this. What the yes was
+/// for is looked at again: an old one could otherwise put a device back that was taken out in between. Read `here` and keep the list in one step.
+pub fn FetchedList.take(move f: FetchedList, seen: Difference, here: Here) -> DeviceList fails { Error } {
+    if here.key != f.key || f.number < here.list { fail .Overtaken }
+    compare(here.known, f.list.devices).check(seen)?
+    let FetchedList { list, .. } = move f
+    list
+}
+
+/// `least` is as `list` in [[Here]], and `number` counts there when this gives a list, before the owner has said anything. `known` are the devices that it knew, also when it has signed in
+/// again, and nobody on a new one. `last` is the sum of the change that it read or made itself. One that just signed in has none, and uses [[sum_of]]
+/// the change that the server keeps for this key, or zeros when the key has number 1. So neither a list nor a server is believed alone.
+/// When they differ, a device that is signed in writes the list again. If there is none left, the new device makes a new key with
+/// [[write_change]] for itself alone, after the newest change that the server keeps. No list is needed for that.
+pub fn AccountKey.open_devices(k: AccountKey, account: [u8; 16], number: u64, least: u64, known: [Device], last: [u8; 32], sealed: [u8]) -> FetchedList fails { Error } {
+    if number < least { fail .Old }
+    let content: std.crypto.Secret<Vec<u8>> = open_content(k, devices_place(account, number, k.number()), sealed)?
+    defer content.wipe()
+    let b: [u8] = content.expose_bytes()
+    if b.len < KEY { fail .Devices }
+    let list: DeviceList = DeviceList { devices: read_devices(b[KEY..])?, last: [0; 32] }
+    let _ = std.slice.copy_bytes(mut list.last, b[0..KEY])
+    if last != list.last { fail .FalseList }
+    FetchedList { number, key: k.number(), difference: compare(known, list.devices), list: move list }
+}
