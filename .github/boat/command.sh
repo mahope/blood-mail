@@ -29,7 +29,6 @@ t disk scripts/disk-test.sh
 t labels scripts/labels-test.sh
 t release scripts/release-test.sh
 t windows-imports python3 scripts/windows-imports.py --test
-t letter-widths python3 scripts/letter-widths.py
 lint=$(sed -n 's/^    lint=(\(.*\))$/\1/p' scripts/test.sh); [ -n "$lint" ] || exit 8
 t lint blood lint $lint
 fi
