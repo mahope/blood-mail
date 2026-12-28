@@ -72,8 +72,10 @@ without `SMTPUTF8` or `8BITMIME`. `compose` writes only ASCII, so the last two a
 ### The copy in sent mail
 
 After yes, the message is put in the folder for sent mail with `APPEND`, marked as read. Before every try the newest 200
-messages there are looked through for the `Message-ID`: a program that died in between has put it there, or the server did. No
-search is used, because a server can say that nothing was found when it is there (ADR 6). The first look is five seconds
+messages there are looked through for the `Message-ID`: a program that died in between has put it there, or the server did. Only
+when it is not among them does the server search for it, because a server can say that nothing was found when it is there (ADR 6). What it
+finds is read before it counts. After four tries that failed it is not asked to search, and the copy is put there if it is not among
+the newest. The first look is five seconds
 after yes, because a server that makes its own copy can be a little behind, and then there would be two.
 
 `Bcc` is not in the copy, as it is not in what is sent. The store forgets it when the message is sent.
