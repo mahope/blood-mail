@@ -30,7 +30,7 @@ wrong=0
 # many seconds, with the signal `with`.
 rehearse() {
     local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0 limit="${limit:-120}" stop="${stop:-}" with="${with:-TERM}" never="${never:-}" end_it=(); shift 5
-    local has="${has:-}" lacks="${lacks:-}" stops="${stops:-}" on= x said=
+    local none="${none:-}" has="${has:-}" lacks="${lacks:-}" stops="${stops:-}" on= x said=
     # One fault at a time is to be told in full here, so both sides go on after it. What has to stop is tried by itself, further down.
     if [ "$want" != 0 ]; then on=yes; fi
     [ -z "$stop" ] || end_it=(timeout --preserve-status -s "$with" "$stop")
@@ -48,8 +48,11 @@ rehearse() {
     if [ "$want" != 0 ] && [ "$want" != 10 ] && [ "$want" != 137 ]; then stops=yes; fi
     if [ -n "$stops" ] && [ ! -e "$at/out/stopped.txt" ]; then said="there is no stopped.txt"; fi
     if [ -z "$stops" ] && [ -e "$at/out/stopped.txt" ]; then said="there is a stopped.txt: $(cat "$at/out/stopped.txt")"; fi
+    # What may not wait for a picture has a file of its own, and nothing else has it.
+    if [[ -z "$on" || " $* " == *" HOST_GOES_ON= "* ]] && [ "$(grep -qE '^[0-9:]+ BROKEN everything ' "$at/out/lines.txt" "$at/out/host.txt" 2>/dev/null && echo yes)" != "$([ -e "$at/out/breach.txt" ] && echo yes)" ]; then said="breach.txt is not there only when it has to be"; fi
     if [ -n "$has" ]; then while read -r -d '|' x; do grep -qF "$x" "$at/out/lines.txt" || said="nothing says: $x"; done <<< "$has|"; fi
     if [ -n "$lacks" ] && grep -qE "$lacks" "$at/out/lines.txt"; then said="it says $(grep -m1 -oE "$lacks" "$at/out/lines.txt")"; fi
+    if [ -n "$none" ] && grep -qhE "$none" "$at"/out/still-*.txt; then said="the host went on looking"; fi
     if [ -n "$said" ]; then wrong=$((wrong + 1)); echo "WRONG $name: $said. See $at.txt"
     elif [ -n "$stray" ]; then wrong=$((wrong + 1)); echo "WRONG $name: lines were written in $stray"
     elif [ -n "$never" ] && grep -qE "$never" "$at/out/verdict.txt"; then wrong=$((wrong + 1)); echo "WRONG $name: it says $(grep -m1 -oE "$never" "$at/out/verdict.txt"). See $at.txt"
@@ -135,6 +138,8 @@ stops=yes has='big.db is not what it was before the fault' lacks='BEGINS large-4
 stops=yes has='v010.db is not what it was before the fault' lacks='BEGINS path' rehearse spoiled B '^(link|path)$' 10 'BROKEN everything v010.db is not' FAKE_FAULT=link HOST_FAULT=spoiled $strict
 lacks='BEGINS' rehearse network B '^letters$' 20 'BROKEN everything QEMU says that the guest has a network' HOST_FAULT=network $strict
 lacks='BEGINS' rehearse netguest B '^letters$' 20 'BROKEN everything (the guest has found|there is) a network' GUEST_NET=yes $strict
+# It looks for 2 x 30 s at a guest that stands still, but not when there is a suspicion. Then there is nothing of the second look.
+none='=== [12],' lacks='BEGINS week' rehearse suspicion B '^(letters|week)$' 20 'BROKEN everything this was said while the host looked' FAKE_FAULT=standstill HOST_FAULT=suspicion LOOK=30 $strict
 rehearse trial B '^letters$' 20 'BROKEN letters' HOST_FAULT=nostore
 
 # The word for all three machines, with results that are written by hand. whole CODE REASON ENDED A B C: `none` is a machine that gave nothing.
@@ -145,7 +150,7 @@ whole() {
     for m in A B C; do
         if [ "$1" != none ]; then mkdir "$work/whole/results-$m"; printf 'something before\n%s\n' "$1" > "$work/whole/results-$m/verdict.txt"; fi; shift
     done
-    python3 -I "$here/result.py" "$work/whole" "$ended" > "$work/whole.txt" || code=$?
+    python3 -I "$here/result.py" "$work/whole" "$ended" ${took-200} > "$work/whole.txt" || code=$?
     if [ $code != "$want" ] || ! tail -n 1 "$work/whole.txt" | grep -qE "$reason" || { [ "$want" != 0 ] && grep -q '^GREEN' "$work/whole.txt"; }; then
         wrong=$((wrong + 1)); echo "WRONG whole: it ended with $code and not $want, or did not say: $reason"; cat "$work/whole.txt"
     else echo "right whole: $code, $(tail -n 1 "$work/whole.txt")"; fi
@@ -158,5 +163,18 @@ whole 1 '^RED: 2 of 3 ' success "$a" "$a" "$c"
 # All of them held, but a job did not end well, as when something was published meanwhile.
 whole 1 '^RED: 3 of 3 .*failure' failure "$a" "$b" "$c"
 whole 1 '^RED: 3 of 3 .*cancelled' cancelled "$a" "$b" "$c"
+# Longer than 6 hours is red too, and so is it when nobody knows.
+took=360 whole 0 '^GREEN: ' success "$a" "$b" "$c"
+took=361 whole 1 '^RED: .* took 361' success "$a" "$b" "$c"
+took= whole 1 '^RED: .* nobody knows' success "$a" "$b" "$c"
+# How long a machine gets: clock WANT BEGAN NOW. `no` is that it may not begin.
+clock() {
+    case "$only" in all|faults|clock) ;; *) return 0 ;; esac
+    local got; got=$("$here/clock.sh" "$2" "$3" 2>/dev/null) || got=no
+    if [ "$got" = "$1" ]; then echo "right clock: $got"; else wrong=$((wrong + 1)); echo "WRONG clock: $got and not $1, for $2 and $3"; fi
+}
+t=1800000000
+clock 272 $t $t; clock 272 $t $((t + 58 * 60)); clock 271 $t $((t + 58 * 60 + 1)); clock 60 $t $((t + 270 * 60)); clock no $t $((t + 270 * 60 + 1))
+clock no $t $((t - 1)); clock no "" $t; clock no 0 $t; clock no "$t;ls" $t
 if [ $wrong -gt 0 ]; then echo "The rehearsal is RED: $wrong went another way than they had to"; exit 1; fi
 echo "The rehearsal is GREEN"

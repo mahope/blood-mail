@@ -1,6 +1,7 @@
-"""Says how the whole trial went, when all three machines are over: result.py FOLDER ENDED
+"""Says how the whole trial went, when all three machines are over: result.py FOLDER ENDED MINUTES
 
 FOLDER has results-A, results-B and results-C, each with the verdict.txt of that machine. ENDED is how GitHub says that the three jobs ended.
+MINUTES is how long all of it took, from the first job. It may not be more than 360.
 This is the only one that says GREEN. A machine that is missing, was ended in the middle or is red makes all of it red. It ends with 0 or 1.
 """
 import os
@@ -23,6 +24,12 @@ for machine in "ABC":
     for x in lines:
         if re.match(r"    NOT TRIED ", x):
             print(x)
+took = sys.argv[3] if len(sys.argv) > 3 else ""
+in_time = re.fullmatch(r"[0-9]{1,4}", took) is not None and int(took) <= 360
+if not in_time:
+    print(f"RED: {held} of 3 machines held, but all of it may take 360 minutes, and it took {took or 'nobody knows how many'}")
+    sys.exit(1)
+print(f"--- All of it took {took} minutes, and may take 360")
 if held == 3 and ended == "success":
     print("GREEN: all three machines came to their end, and all that they have to show was shown and held, apart from what stands as NOT TRIED")
     sys.exit(0)

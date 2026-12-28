@@ -18,7 +18,11 @@
 # machine takes 1.5. A: 216 + 25 + 18 x 1.5 = 268. B: 186 + 25 + 2 x 1.5 + 7 for what is only looked at = 221. C: 203 + 25 + 3 x 1.5 + 15 for the count
 # = 248. To ask QEMU about a network takes 3 seconds for each start, and that is a minute in A. To read the large store after a fault takes 4 in
 # C. The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the disks
-# are closed at 13. The steps together may take 339 minutes, and the job 350, so there are 11 left. A limit that is reached is red.
+# are closed at 13. The steps together may take 340 minutes, and the job 350, so there are 10 left. A limit that is reached is red.
+# All of the trial, from the first job to the last, is over in 6 hours. A machine that had to wait gets less than 272. See clock.sh.
+#
+# Whatever may mean that the guest is not closed off, or that its files are not the right ones, ends this machine without a picture and without
+# waiting for Windows to end. Then there is out/breach.txt too, and the workflow keeps no results first, so that the others end at once.
 #
 # Who says so when the time is over:
 #   a case           guest.ps1 ends it and says LATE. That is 30
@@ -47,11 +51,13 @@ picture() { mon "screendump $PWD/s.ppm"; sleep 1; [ -s s.ppm ] && convert s.ppm 
 # What can be seen from the outside of a guest that says nothing any more: twice, so that it shows whether its processors still move.
 # The names here are its own: `turn` calls it, and goes on with what it had.
 look_at() {
-    local k; picture "$1"
+    local k i; if suspects; then return 0; fi; picture "$1"
     {
         for k in 1 2; do
+            if suspects; then break; fi
             echo "=== $k, $(date +%T)"; ask "info status"; ask "info cpus"; ask "info registers -a" | grep -E "^CPU#|RIP=|HLT="; ask "info blockstats"
-            echo "--- the threads of QEMU"; top -b -H -n 1 -p "$pid" | head -30; sleep "${LOOK:-20}"
+            echo "--- the threads of QEMU"; top -b -H -n 1 -p "$pid" | head -30
+            for i in $(seq "${LOOK:-20}"); do if suspects; then break; fi; sleep 1; done
         done
         echo "--- the host"; uptime; free -m; df -h / /mnt; sudo -n dmesg -T | tail -20 || true; grep -s . /proc/pressure/* || true
     } > "out/$1.txt" 2>&1 || true
@@ -76,14 +82,21 @@ boot() {
 }
 start_again() { mon system_reset; }
 # Ends all of it now, and says why where the workflow looks for it.
+# With no picture first. What `watch` finds under the name `everything` is one too: it is said before anything is tried, or between two cases.
+breach() { echo "$1" > out/breach.txt; stop_all "$1"; }
 stop_all() { tell "STOPPED all of it: $1"; [ -e out/stopped.txt ] || echo "$1" > out/stopped.txt; [ -z "${pid:-}" ] || kill -9 -- "-$pid" 2>/dev/null || true; exit 1; }
 # Whether something was said that is no fault of the program and no pass either. A fault of the program does not stop the other cases.
 watch() {
-    local bad; bad=$(grep -hE '^[0-9:]+ (BROKEN|LATE|UNSURE|STOOD STILL) ' out/lines.txt out/host.txt out/count.txt 2>/dev/null | head -n 1 || true)
+    local bad; bad=$(grep -hE "^[0-9:]+ BROKEN everything " out/lines.txt out/host.txt 2>/dev/null | head -n 1 || true)
+    if [ -n "$bad" ]; then breach "${bad:0:300}"; fi
+    bad=$(grep -hE '^[0-9:]+ (BROKEN|LATE|UNSURE|STOOD STILL) ' out/lines.txt out/host.txt out/count.txt 2>/dev/null | head -n 1 || true)
     if [ -n "$bad" ]; then stop_all "${bad:0:300}"; fi
 }
 # The guest has no way out of this machine: QEMU is started without a network. This asks QEMU itself, after it has been started.
-escaped() { tell "BROKEN everything $1"; stop_all "$1"; }
+escaped() { tell "BROKEN everything $1"; breach "$1"; }
+# Whether there is a reason not to wait any longer, not even for a picture. It is asked wherever this script waits.
+suspects() { show "${raw:-/dev/null}"; grep -qE "^[0-9:]+ BROKEN everything | there is a network in this machine" out/lines.txt out/host.txt; }
+
 closed_off() {
     local k said=
     # It says its prompt, then the command, and when it has answered the prompt again.
@@ -92,10 +105,10 @@ closed_off() {
     if ls -l "/proc/$pid/fd" 2>/dev/null | grep -q "/dev/net/tun"; then escaped "QEMU has a network of this computer open"; fi
     if [[ "$said" != *"(qemu)"*"(qemu)"* ]]; then tell "SEEN QEMU did not say whether there is a network. It was started without one, and the guest looks too"; fi
 }
-# Windows gets a minute to end by itself, so that what it has written is on the disks.
+# Windows gets a minute to end by itself, so that what it has written is on the disks. With a suspicion it gets nothing.
 turn_off() {
-    mon system_powerdown; for _ in $(seq 12); do kill -0 "$pid" 2>/dev/null || return 0; sleep 5; done
-    mon quit; sleep 5; kill -9 -- "-$pid" 2>/dev/null || true
+    mon system_powerdown; for _ in $(seq 60); do if suspects; then break; fi; kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
+    if ! suspects; then mon quit; sleep 5; fi; kill -9 -- "-$pid" 2>/dev/null || true
 }
 stick() {
     truncate -s 2000M fire.img; mkfs.fat -F 32 -n FIRE fire.img >/dev/null
@@ -224,7 +237,7 @@ turn() {
             # Only the rehearsal comes here. It gets longer now, because it has to start first.
             if [ $stood -gt 1 ]; then why="it stood still two times in one start"; else start_again; since=$((SECONDS + still)); fi
         fi
-        if [ -n "$why" ]; then picture "stuck-$n"; tell "LATE the start $n: $why. See stuck-$n.png"; turn_off; break; fi
+        if [ -n "$why" ]; then picture "stuck-$n"; if suspects; then watch; fi; tell "LATE the start $n: $why. See stuck-$n.png"; turn_off; break; fi
         sleep "${PAUSE:-5}"; if [ $(((SECONDS - start) / 5 % 12)) = 0 ]; then picture "turn-$n"; fi
     done
     wait "$pid" 2>/dev/null || true; show "$raw"

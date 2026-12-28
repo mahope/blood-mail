@@ -25,6 +25,10 @@ if [ "${HOST_FAULT:-}" = dead ]; then
     # It is turned on, and nothing ever comes from it.
     boot() { setsid sleep 3600 > /dev/null 2>&1 & pid=$!; echo "$pid" > machine.pid; }
 fi
+if [ "${HOST_FAULT:-}" = suspicion ]; then
+    # While the host looks at a guest that stands still, something is said that nobody may wait with. The real picture takes a moment too.
+    picture() { case "$1" in still-*) echo "$(date +%T) BROKEN everything this was said while the host looked" >> "$raw" ;; esac; }
+fi
 # All of the machine but the script that leads it, which begins it once more.
 start_again() { touch again; for p in $(pgrep -g "$pid"); do if [ "$p" != "$pid" ]; then kill -9 "$p" 2>/dev/null || true; fi; done; }
 turn_off() { kill -9 -- "-$pid" 2>/dev/null || true; }
