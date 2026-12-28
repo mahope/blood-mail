@@ -7,7 +7,7 @@ store back, as they do. Its stores are those of rehearse/stores.py.
 
 A disk with a file `.speed` is as slow as that says, if it is not 0. FAKE_PROVING is how many seconds a version on trial gets, instead of 900.
 
-FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, standstill. With noempty it is right, but
+FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, hangday, standstill. With noempty it is right, but
 the moment when its log is emptied cannot be seen from outside.
 """
 import datetime
@@ -585,6 +585,9 @@ def work(store, args, trial_code=None):
 
 def main():
     args = sys.argv[1:]
+    # It does not end when it is asked which day the copy is from, and answers everything else.
+    if FAULT == "hangday" and "--json" in args and "back" in args:
+        time.sleep(3600)
     if args[:1] != ["--store"]:
         return work("", args)
     store, args = args[1], args[2:]

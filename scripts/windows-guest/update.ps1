@@ -1,7 +1,7 @@
 # The cases about updates that nothing disturbs, and about going back. Read by guest.ps1 after common.ps1.
 
 # What `mail update back copy` calls the day of the copy.
-function CopyDay($f) { try { ((Say $f @('--json', 'update', 'back', 'copy')).out | ConvertFrom-Json).copy } catch { '' } }
+function CopyDay($f) { $r = Say $f @('--json', 'update', 'back', 'copy'); try { ($r.out | ConvertFrom-Json).copy } catch { '' } }
 # To an account of its own: that of the stores of 0.1.3 has a server, and then no version adds mail to it.
 function Bring($f, $name) { $r = Say $f @('import', '--account', 'later', '--address', 'later@example.test', (Letter $name)); return $r.code -eq 0 }
 function Becomes($f, $point = 'becomes') { $r = Say $f @('list') 300; Must $point ((Version $f) -eq $NEW -and (IsNew $f) -and (FormatOf $f.db) -eq $FORMAT) "$($r.said) $(Tale $f)" }

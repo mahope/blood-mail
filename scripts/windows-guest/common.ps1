@@ -81,7 +81,7 @@ function LeaveRoom($top, $bytes) {
   $s = [IO.File]::Create((J $top 'fill')); try { $s.SetLength($fill) } finally { $s.Close() }
   $is = Room $top; if ([Math]::Abs($is - $bytes) -gt 4MB) { throw "$is bytes are free on $top, and not $bytes" }
 }
-function FreeRoom($top) { foreach ($n in 'fill', '.free') { $f = J $top $n; if (Test-Path $f) { Remove-Item $f -Force } } }
+function FreeRoom($top) { foreach ($n in 'fill', '.free') { $f = J $top $n; Gone $f } }
 # Has a file open as a virus scanner or a backup does that lets others read and write, and not remove or rename. There is no such thing on
 # Linux, so there a file beside it tells the program of the rehearsal.
 function Hold($file) {
@@ -122,6 +122,8 @@ function Fresh($machine, $faults) {
   EndAll; $left = @(Ours); if ($left.Count) { throw "$($left.Count) programs of ours still run between two cases" }
   if ($machine -eq 'B') { $top = Drive 'SMALL'; foreach ($n in 'data', 'fill', '.free') { if (Test-Path (J $top $n)) { throw "$n is left on the small disk between two cases" } } }
   if (-not $faults) { return }
+  # The large store is on a disk of its own. To read it takes a minute or two, and only after a fault.
+  if ($machine -eq 'C' -and (Hash (J (Drive 'BIG') 'big.db')) -ne (Text (J $src 'big.sum')).Trim()) { throw 'big.db is not what it was before the fault' }
   $n = 0
   foreach ($line in (Text (J $src 'sums.txt')) -split "`r?`n") {
     if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { continue }

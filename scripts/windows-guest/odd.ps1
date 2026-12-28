@@ -102,7 +102,7 @@ function Case-room($v) {
     $is = "$(Subjects $g 'list' 'threads') | $(Subjects $g 'drafts' 'drafts')"; Must 'hand-works' ($all.StartsWith("$is | ")) "it has: $is, and not: $all"; Keep $f 'hand' $store
     FreeRoom $top; Fill $f $store; LeaveRoom $top ($needs + 24MB); Put $f; Choose $f; $r = Say $f @('update', 'try') 300
     Must 'enough' ((IsNew $f) -and (FormatOf $f.db) -eq $FORMAT) "$($r.said) $(Tale $f)"; Has $f $all 'enough'; Keep $f 'enough' $store
-  } finally { EndAll; FreeRoom $top; Remove-Item $f.data -Recurse -Force }
+  } finally { EndAll; FreeRoom $top; Gone $f.data }
 }
 
 # Ended after the second copy was made, then the version before writes a draft, and then the update goes on. The second copy is old now, so there
@@ -135,7 +135,7 @@ function Case-again {
     # With room it works, and then there are two second copies: the old one, and one with the draft.
     FreeRoom $top; Choose $f; [void](Say $f @('list') 300); Must 'forward' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT -and @(Originals $f).Count -eq 2) (Tale $f)
     Has $f $all 'forward'; Keep $f 'forward' $store $rule
-  } finally { EndAll; FreeRoom $top; Remove-Item $f.data -Recurse -Force }
+  } finally { EndAll; FreeRoom $top; Gone $f.data }
 }
 
 # Only looked at: what 0.1.3 and the new version say about a store on exFAT. Windows says there that everybody owns each file, and own/own_win.c
@@ -164,5 +164,5 @@ function Case-exfat($part) {
       Fill $f $store; $sum = Hash $db; Choose $f; Block $f; [void](UntilOver $f)
       Must 'back-bytes' ((Hash $db) -eq $sum -and (State $f) -match "bad ${NEWR}") (Tale $f); Has $f (Expected $store); Keep $f 'back' $store
     }
-  } finally { EndAll; FreeRoom $top; Remove-Item $f.data -Recurse -Force }
+  } finally { EndAll; FreeRoom $top; Gone $f.data }
 }

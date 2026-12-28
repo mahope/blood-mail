@@ -16,8 +16,9 @@
 #
 # The time, at the worst. Each start of a case ends at its limit in cases.txt, Windows is installed in at most 25 minutes, and a start of the
 # machine takes 1.5. A: 216 + 25 + 18 x 1.5 = 268. B: 186 + 25 + 2 x 1.5 + 7 for what is only looked at = 221. C: 203 + 25 + 3 x 1.5 + 15 for the count
-# = 248. The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the
-# disks are closed at 13. The steps together may take 339 minutes, and the job 350, so there are 11 left. A limit that is reached is red.
+# = 248. To ask QEMU about a network takes 3 seconds for each start, and that is a minute in A. The workflow gives 272, and its step 286. At
+# the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the disks are closed at 13. The steps
+# together may take 339 minutes, and the job 350, so there are 11 left. A limit that is reached is red.
 #
 # Who says so when the time is over:
 #   a case           guest.ps1 ends it and says LATE. That is 30
@@ -85,10 +86,11 @@ watch() {
 escaped() { tell "BROKEN everything $1"; stop_all "$1"; }
 closed_off() {
     local k said=
-    for k in 1 2 3 4 5; do said=$(ask "info network"); [[ "$said" != *"(qemu)"* ]] || break; kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
+    # It says its prompt, then the command, and when it has answered the prompt again.
+    for k in 1 2 3; do said=$(ask "info network"); [[ "$said" != *"(qemu)"*"(qemu)"* ]] || break; kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
     if grep -q "index=" <<< "$said"; then escaped "QEMU says that the guest has a network"; fi
     if ls -l "/proc/$pid/fd" 2>/dev/null | grep -q "/dev/net/tun"; then escaped "QEMU has a network of this computer open"; fi
-    if [[ "$said" != *"(qemu)"* ]]; then tell "SEEN QEMU did not say whether there is a network. It was started without one, and the guest looks too"; fi
+    if [[ "$said" != *"(qemu)"*"(qemu)"* ]]; then tell "SEEN QEMU did not say whether there is a network. It was started without one, and the guest looks too"; fi
 }
 # Windows gets a minute to end by itself, so that what it has written is on the disks.
 turn_off() {
@@ -111,20 +113,19 @@ install_windows() {
     local start=$SECONDS got why=
     # The disks for the stores are not here: Autounattend.xml installs on disk 0, and that has to be the one of Windows.
     boot install -drive if=none,id=cd,file=win.iso,media=cdrom,readonly=on -device ide-cd,drive=cd,bus=ide.0,bootindex=2
-    closed_off &
-    local seen=$!
     # The disk is empty the first time, and then the disc asks for a key. How soon differs, so it gets one for 30 seconds. It is enough when
     # much is read from the disc, because that is Windows being loaded. Later keys would be for the installation itself.
     while [ $((SECONDS - start)) -lt 30 ]; do
         sleep 0.5; mon "sendkey ret"; got=$(read_from_disc); if [ "${got:-0}" -gt 100 ]; then break; fi
     done
+    # Not before that, because the monitor hears one at a time.
+    closed_off
     while kill -0 "$pid" 2>/dev/null; do
         if [ $((SECONDS - start)) -gt 1500 ]; then why="it was not done in 25 minutes"; fi
         if [ $((SECONDS - start)) -gt 600 ] && [ "$(du -m hd.qcow2 | cut -f1)" -lt 200 ]; then why="nothing was installed in 10 minutes"; fi
         if [ -n "$why" ]; then picture install-stuck; turn_off; tell "LATE install Windows was not installed: $why. See install-stuck.png"; exit 1; fi
         sleep 10; picture install
     done
-    wait "$seen" || true; [ ! -e out/stopped.txt ] || exit 1
     from_stick; rm win.iso; tell "SEEN Windows was installed in $((SECONDS - start)) s, and its disk takes $(du -m hd.qcow2 | cut -f1) MB"
     grep -q "^setup: done" out/setup.txt || { tell "BROKEN install setup.ps1 was not done, see setup.txt"; exit 1; }
 }
@@ -133,8 +134,12 @@ make_disks() {
     if [ "$what" = B ]; then "$here/disk.sh" make small.img 512M SMALL; fi
     if [ "$what" = C ]; then "$here/disk.sh" make slow.img 27G SLOW; fi
 }
-# Puts a file on the stick while the machine is off.
-put_on_stick() { sudo mount -o "loop,uid=$(id -u)" fire.img usb && cp "$1" usb/ && sudo umount usb; }
+# Puts a file on the stick while the machine is off. After a machine that was cut off the stick may have to be seen to first.
+put_on_stick() {
+    local as; as="loop,uid=$(id -u)"
+    sudo mount -o "$as" fire.img usb || { sudo fsck.fat -a fire.img || true; sudo mount -o "$as" fire.img usb || return 1; }
+    cp "$1" usb/ && cmp -s "$1" "usb/$1" && sudo umount usb
+}
 # The disks for this start, in $extra. $1 is how many MB a second the one with the large store gives, and 0 for as many as it can.
 choose_disks() {
     extra=(-drive if=none,id=o,file=out.img,format=raw -device nvme,serial=out,drive=o)

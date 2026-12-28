@@ -122,6 +122,9 @@ has='SKIPPED chain-2,|SKIPPED chain-3,|SKIPPED chain-4,|BEGINS cut-01-v013' lack
     FAKE_FAULT=lost $strict
 # Only the host finds this fault, when the machine is off.
 has='ENDED chain-1|SKIPPED chain-2,|SKIPPED chain-4,' lacks='BEGINS chain-[234]' rehearse countskips A '^chain-.$' 10 'FAIL chain-1 counted' FAKE_FAULT=quiet $strict
+# A program that hangs is a fault, also where the script wanted only one word of what it says.
+has='STOPPED chain-2 at its first fault|SKIPPED chain-3,|SKIPPED chain-4,' lacks='2000-01-01' rehearse hangday A '^chain-.$' 10 'FAIL chain-2 answers' FAKE_FAULT=hangday $strict
+lacks='BEGINS' rehearse left B '^letters$' 20 'BROKEN everything data is left on the small disk' HOST_FAULT=left $strict
 # What is no fault of the program ends all of it, and the case after it is never begun.
 lacks='BEGINS path' rehearse unsurestops B '^(link|path)$' 40 'UNSURE link file-refused' GUEST_LINK=other $strict
 lacks='BEGINS week|turn 2' rehearse stillstops B '^(letters|week)$' 30 'STOOD STILL' FAKE_FAULT=standstill $strict
