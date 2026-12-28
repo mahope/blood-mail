@@ -344,7 +344,11 @@ Everything that can be chosen is on one page. The wheel at the bottom of the lef
 phone it is the last line under the places. `Esc` closes it. What you type at the top leaves the rows that match: "dark", "password", or the name of an
 account. The arrows go from row to row, `Tab` from choice to choice, and `Enter` does it.
 
-- **Appearance:** light, dark, or what the system has. `T` changes the same.
+- **Appearance:** light, dark, or what the system has. `T` changes the same. The text can be small, usual, large or larger (90, 100, 115 and 130 %),
+  and buttons and lines grow with it. The lines of the list can be close, usual or roomy. Two lines show how it looks, and the rest follows when
+  you leave the page. "Reset both" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
+  one: on Windows and Android, from 90 to 130 %. macOS and Linux do not. A phone has no small text and no close lines, because a finger needs the
+  room. Nothing that you send changes.
 - **Accounts:** what each may do, and the forms to add one, give a new password, or remove it. An account that only reads is opened in its form, which
   asks first. Letting agents send from an account takes one more yes.
 - **Signatures and names:** the name, the signature, and what answers get, for each address you send from. "Change the text" opens a new message
