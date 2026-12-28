@@ -6,7 +6,7 @@
 # WORK/files has v010 to v013, v015, vc, v013.update.txt and what stores.sh has made, and WORK/known what is in the stores.
 # WORK/win.iso is the evaluation of Windows 11. C needs WORK/big.img too. The results come in WORK/out.
 #
-# How it ends: 0 all was tried and held. 10 the program did something wrong. 20 this trial went wrong itself. 30 the machine stood still, or
+# How it ends: 0 all that had to be shown was shown, and held. 10 the program did something wrong. 20 this trial went wrong itself. 30 the machine stood still, or
 # the time was over. 40 something was not decided or not tried. Only 0 is green. verdict.py says all of them, and the first that is there counts.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

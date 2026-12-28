@@ -21,11 +21,26 @@ $tally = @{}; $wrong = @{}
 function J { [IO.Path]::Combine([string[]]$args) }
 # How long something may take. The rehearsal does not wait as long for a program that hangs.
 function Cap($seconds) { if ($env:GUEST_MOST) { [Math]::Min([int]$env:GUEST_MOST, $seconds) } else { $seconds } }
-# Each line goes out of the machine at once, by the first serial port. What is on the disks can be gone when the machine is cut off.
+# Writes this to the first serial port, or fails. In the rehearsal GUEST_DEAF says how many times in a row the port does not work.
+function Send($t, $try) {
+  if (-not $win) { if ($try -le [int]$env:GUEST_DEAF) { throw 'the port is not there' }; [IO.File]::AppendAllText($env:GUEST_SERIAL, $t, $utf); return }
+  $p = New-Object IO.Ports.SerialPort 'COM1', 115200
+  try {
+    $p.WriteTimeout = 3000; $p.Encoding = $utf; $p.Open(); $p.Write($t)
+    for ($i = 0; $i -lt 300 -and $p.BytesToWrite -gt 0; $i++) { Start-Sleep -Milliseconds 10 }
+    if ($p.BytesToWrite -gt 0) { throw 'the port did not take all of it' }
+  } finally { try { $p.Dispose() } catch { } }
+}
+# Each line goes out of the machine at once, and is tried three times. What is on the disks can be gone when the machine is cut off. A line that
+# could not be said waits in a file, and goes before the next one.
 function Tell($t) {
-  if (-not $win) { [IO.File]::AppendAllText($env:GUEST_SERIAL, "$t`n", $utf); return }
-  $p = $null
-  try { $p = New-Object IO.Ports.SerialPort 'COM1', 115200; $p.WriteTimeout = 3000; $p.Encoding = $utf; $p.Open(); $p.Write("$t`n"); for ($i = 0; $i -lt 300 -and $p.BytesToWrite -gt 0; $i++) { Start-Sleep -Milliseconds 10 } } catch { } finally { if ($p) { $p.Dispose() } }
+  $late = J $w 'unsaid.txt'; $is = There $late; $say = "$t`n"; if ($is) { $say = "$(Peek $late)$say" }
+  for ($try = 1; $try -le 3; $try++) {
+    try { Send $say $try; if ($is) { Remove-Item $late -Force }; return } catch { Start-Sleep -Milliseconds 200 }
+    # A line that was broken off ends first, so that it is not a part of the next one.
+    if ($try -eq 1) { $say = "`n$say" }
+  }
+  try { [IO.File]::AppendAllText($late, "$t`n", $utf) } catch { }
 }
 # All programs of ours that run now.
 function Ours { foreach ($n in $(if ($win) { 'mail', 'mail-app' } else { 'mail.exe', 'mail-app.exe' })) { [Diagnostics.Process]::GetProcessesByName($n) } }
@@ -189,7 +204,7 @@ function Put($f, $from = 'v015', $version = $NEW) {
   Copy-Item (J $src $from) $to -Recurse; Shut $to
 }
 # What the version in use writes itself when it has fetched and approved another. There is no network here, so this script does it.
-function Choose($f, $now = $NEW, $format = 0, $before = '', $lead = 'mail') { if (-not $format) { $format = $f.old.f }; Write-Text $f.state "mail versions 1`nnow $now`nbefore $format $before`ntrial 0 $lead`nend`n" }
+function Choose($f, $now = $NEW, $was = 0, $before = '', $lead = 'mail') { if (-not $was) { $was = $f.old.f }; Write-Text $f.state "mail versions 1`nnow $now`nbefore $was $before`ntrial 0 $lead`nend`n" }
 function State($f) {
   if (-not (Test-Path $f.state)) { return 'no state' }
   for ($i = 0; $i -lt 20; $i++) { $t = Peek $f.state; if ($t) { return ($t.Trim() -replace "`n", ' / ') }; Start-Sleep -Milliseconds 50 }
@@ -271,7 +286,10 @@ $steps = 'emptied', 'second', 'copying', 'changing', 'changed', 'named', 'noted'
 function Step($f) {
   $db = $f.db; $s = State $f; $before = There "$db.before"; $next = Size "$db.next"
   if ($s -notmatch ' trial ') { return 'over' }
-  if ($before) { if ((FormatOf $db) -eq $FORMAT) { return 'swapped' }; if ($s -match ' copy ') { return 'noted' }; return 'named' }
+  # After the swap .before becomes .kept, and that is noted a moment later. So it is the store itself that says it.
+  if ((FormatOf $db) -eq $FORMAT) { return 'swapped' }
+  if ($before) { if ($s -match ' copy ') { return 'noted' }; return 'named' }
+  # Its log is made empty before the change. And the change comes in .next itself before the log is emptied, so it is only done after that.
   if ($next -ge 0) { if ((Size "$db.next-wal") -gt 0) { return 'changing' }; if ((FormatOf "$db.next") -eq $FORMAT) { return 'changed' }; return 'copying' }
   if ((There "$db.original.new") -or @(Originals $f).Count -gt 0) { return 'second' }
   # A store that had no log from the start says nothing about this step.
@@ -285,11 +303,11 @@ function Sign($step) {
     'emptied' { return { (Size "$($f.db)-wal") -le 0 -and -not (There "$($f.db).original.new") } }
     'second' { return { (Size "$($f.db).original.new") -gt 0 } }
     'copying' { return { (Size "$($f.db).next") -gt 0 } }
-    'changing' { return { (Size "$($f.db).next-wal") -ge 0 } }
-    'changed' { return { (FormatOf "$($f.db).next") -eq $FORMAT } }
+    'changing' { return { (Size "$($f.db).next-wal") -gt 0 } }
+    'changed' { return { (FormatOf "$($f.db).next") -eq $FORMAT -and (Size "$($f.db).next-wal") -le 0 } }
     'named' { return { There "$($f.db).before" } }
     'noted' { return { (There "$($f.db).before") -and (Peek $f.state) -match '(?m)^copy ' } }
-    'swapped' { return { (There "$($f.db).before") -and -not (There "$($f.db).next") } }
+    'swapped' { return { -not (There "$($f.db).next") -and ((There "$($f.db).before") -or (There "$($f.db).kept")) -and (FormatOf $f.db) -eq $FORMAT -and (Peek $f.state) -match '(?m)^trial ' } }
   }
   throw "no such step: $step"
 }
@@ -299,11 +317,14 @@ function Holder($f, $step) {
     'changed' { return @{ when = (Sign 'copying'); file = $f.db } }
     'named' { return @{ when = (Sign 'changed'); file = $f.state } }
     'noted' { return @{ when = (Sign 'named'); file = $f.db } }
+    # Nothing is written there between the note and the end of the trial, so the swap itself is not stopped.
+    'swapped' { return @{ when = (Sign 'noted'); file = $f.state } }
   }
 }
 # Starts the installed program, waits until $sign says that the new version is at the right place, and ends both there after $late ms, or does
-# $then instead. With $holder another program holds a file meanwhile. Says whether the sign was seen.
-function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null) {
+# $then instead. With $holder another program holds a file meanwhile. Says whether the sign was seen. An update that takes longer is a fault of
+# the program, but not with $slow: the large store can take all of the time on a slow disk.
+function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null, $slow = $false) {
   $p = Launch $f.exe @('--store', $f.db, 'update', 'try'); [void]$p.x.Handle; $inner = $null; $seen = $false; $held = $null
   $clock = [Diagnostics.Stopwatch]::StartNew(); $most = (Cap $seconds) * 1000
   try {
@@ -316,15 +337,21 @@ function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null) 
     if ($seen -and $late -gt 0) { [Threading.Thread]::Sleep($late) }
     if ($seen -and $then) { & $then }
     $ended = $p.x.HasExited; Strike $p.x $inner
-    if (-not $seen -and -not $ended) { Must 'answers' $false "the update did not end or get to the step in $($most / 1000) s: $(Tale $f)" }
+    if (-not $seen -and -not $ended) {
+      $why = "the update did not end or get to the step in $($most / 1000) s: $(Tale $f)"
+      if ($slow) { Log "   $why" } else { Must 'answers' $false $why }
+    }
   } finally { LetGo $held }
   return $seen
 }
-# Starts the installed program and ends both after so many ms.
+# Starts the installed program and ends both after so many ms. Says whether there still was an update to end: the program ran, and its trial was
+# not over. GUEST_LATE is for the rehearsal, and makes every one of them too late.
 function KillAfter($f, $ms) {
   $p = Launch $f.exe @('--store', $f.db, 'update', 'try'); [void]$p.x.Handle; $inner = $null; $clock = [Diagnostics.Stopwatch]::StartNew()
+  $ms += [int]$env:GUEST_LATE
   while ($clock.ElapsedMilliseconds -lt $ms -and -not $p.x.HasExited) { if (-not $inner) { $inner = Inner $p.x }; [Threading.Thread]::Sleep(1) }
-  Strike $p.x $inner
+  $ran = -not $p.x.HasExited; Strike $p.x $inner
+  return $ran -and (Step $f) -ne 'over'
 }
 # An update that nothing disturbs, to learn how long it takes and what the store is when its log has been emptied.
 function Undisturbed($f, $store) {

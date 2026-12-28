@@ -27,6 +27,9 @@ NOT_HERE = [
     "Linux and Android",
 ]
 
+# So many times a case has to be ended by chance before a point with a ? may be missing.
+LEAST = 20
+
 cases, machine, out, code = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 
 
@@ -40,6 +43,7 @@ def lines(name):
 
 said = lines("lines.txt") + lines("host.txt") + lines("count.txt")
 found, passed, open_points = collections.defaultdict(list), collections.Counter(), set()
+times, not_hit = {}, []
 for line in said:
     m = re.match(r"\d\d:\d\d:\d\d (.*)", line)
     if not m:
@@ -49,8 +53,9 @@ for line in said:
         for word in words:
             if text.startswith(word + " "):
                 found[word].append(text)
-    if m := re.match(r"PASS (\S+) ([a-z0-9-]+)", text):
+    if m := re.match(r"PASS (\S+) ([a-z0-9-]+)(?:, (\d+) times)?", text):
         passed[m[1], m[2]] += 1
+        times[m[1], m[2]] = int(m[3] or 1)
     if m := re.match(r"NOT COVERED (\S+) ([a-z0-9-]+)", text):
         open_points.add((m[1], m[2]))
 
@@ -63,7 +68,15 @@ with open(cases, encoding="utf-8") as f:
             continue
         name, flags, points = part[1], part[3].split(","), part[4:]
         tried += 1
-        missing = [p for p in points if not passed[name, p] and not ("maybe" in flags and (name, p) in open_points)]
+        missing = [p for p in points if not p.endswith("?") and not passed[name, p] and not ("maybe" in flags and (name, p) in open_points)]
+        # See cases.txt about the ?. All of the others have to be there, and with them those that count the mail.
+        for p in (p.rstrip("?") for p in points if p.endswith("?")):
+            if passed[name, p]:
+                continue
+            if missing or (name, p) not in open_points or times.get((name, "kills"), 0) < LEAST or not {"counted", "step-second", "step-copying"} <= set(points):
+                missing.append(p)
+            else:
+                not_hit.append(f"{name} {p}: not hit in Windows; every file operation was cut off one by one on Linux")
         if name not in ended:
             found["MISSING"].append(f"{name} did not come to its end. Not shown: {' '.join(missing) or 'nothing'}")
         elif missing:
@@ -89,11 +102,11 @@ for number, title, words in KINDS:
 print("--- NOT COVERED by this")
 for x in sorted({x for x in said if " NOT COVERED " in x}):
     print(f"    {x[9:]}")
-for x in NOT_HERE:
+for x in not_hit + NOT_HERE:
     print(f"    {x}")
 print("--- Seen")
 for x in said:
     if re.match(r"[\d:]+ SEEN ", x):
         print(f"    {x[:400]}")
-print({0: "GREEN: all of it was tried, and held", 10: "RED, 10: a fault of the program", 20: "RED, 20: a fault of the trial", 30: "RED, 30: the machine stood still or was too slow", 40: "RED, 40: something is not decided"}[answer])
+print({0: f"GREEN: every point that machine {machine} has to show was shown and held{', but for ' + str(len(not_hit)) + ' that may be missing' if not_hit else ''}. What is under NOT COVERED was not tried", 10: "RED, 10: a fault of the program", 20: "RED, 20: a fault of the trial", 30: "RED, 30: the machine stood still or was too slow", 40: "RED, 40: something is not decided"}[answer])
 sys.exit(answer)
