@@ -7,10 +7,10 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 off() {
     local p k
-    # First the script, so that it does not start the machine again.
+    # First the script and all that it has started, so that nothing of it starts the machine again. Each of the two leads a group of its own.
     for k in run machine; do
         p=$(cat "$1/$k.pid" 2>/dev/null || true); [[ "$p" =~ ^[0-9]+$ ]] || continue
-        if [ $k = run ]; then kill -9 "$p" 2>/dev/null || true; else kill -9 -- "-$p" 2>/dev/null || true; fi
+        kill -9 -- "-$p" 2>/dev/null || true
     done
     # The rehearsal has none, and leaves those of others alone.
     [ -z "${REHEARSAL:-}" ] || return 0
@@ -21,7 +21,7 @@ off() {
 }
 if [ "${1:-}" = off ]; then off "$2"; exit; fi
 work=$1; rm -f "$work/run.pid" "$work/machine.pid"
-"$here/run.sh" "$@" & run=$!; echo "$run" > "$work/run.pid"
+setsid "$here/run.sh" "$@" & run=$!; echo "$run" > "$work/run.pid"
 ended() { trap '' INT TERM HUP; echo "this step was ended from outside, so the machine is turned off"; off "$work"; exit 1; }
 trap ended INT TERM HUP
 code=0; wait "$run" || code=$?

@@ -193,7 +193,7 @@ outside() {
     sleep 0.5
     if [ $k = 0 ]; then said="${said:-it ended with 0}"; fi
     if pgrep -g "${pid:-1}" > /dev/null; then said="${said:-the machine still runs}"; kill -9 -- "-$pid" 2>/dev/null || true; fi
-    if kill -0 "${run:-1}" 2>/dev/null; then said="${said:-run.sh still runs}"; kill -9 "$run" 2>/dev/null || true; fi
+    if pgrep -g "${run:-1}" > /dev/null; then said="${said:-something of run.sh still runs}"; kill -9 -- "-$run" 2>/dev/null || true; fi
     if grep -qE '^(HELD|GREEN)' "$at/out/verdict.txt"; then said="${said:-it says that it held}"; fi
     if [ -n "$said" ]; then wrong=$((wrong + 1)); echo "WRONG outside $1: $said. See $at.txt"; else echo "right outside $1: $k, and nothing runs any more"; rm -rf "$at"; fi
 }
