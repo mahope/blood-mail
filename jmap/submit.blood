@@ -222,6 +222,77 @@ priv fn is_about_another(x: std.json.Value, email: str) -> bool { field(x, "emai
 /// How many times one message can have been sent, among those that are looked at.
 priv const MOST_TRIES: u64 = 10
 
+/// Whether the server still knows of something that it sent before `since`, in seconds on the calendar. Only then does it mean
+/// anything that it does not know of a message from `since`. A server is allowed to forget what it has sent, all of it or what is
+/// some days old, so something newer is no proof, and neither is something that has not been sent yet.
+///
+/// RFC 8621, section 7, counts from when the server was done with a message, and not from when it was sent. `final` only says that
+/// somebody has got it, and one that still waits for somebody else is kept because of that. So nobody may be waiting for the proof.
+pub fn Session.keeps_sent(s: Session, mut c: net.Client, since: i64) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let limit: u64 = std.num.min(s.limits.get, MOST_TRIES)
+    // Those that can be a proof are asked for. Not every server can choose, and then it is the oldest of all.
+    for before in [Option.Some(since), .None] {
+        let all: Vec<str> = s.oldest_sent(mut c, limit, before)?
+        if all.len() == 0 { continue }
+        let some: Vec<str> = [all[i].clone() for i in 0..std.num.min(all.len(), limit)]
+        let g: std.json.Writer = arguments(s)
+        g.field("ids", some)
+        let wanted: Vec<str> = ["id", "undoStatus", "sendAt", "deliveryStatus"]
+        g.field("properties", wanted)
+        let .Some(told) = s.ask_if_known(mut c, Method { name: "EmailSubmission/get", args: done(move g) })? else { return false }
+        let list: Option<Vec<std.json.Value>> = try list_of(told, "list")
+        return (list ?? []).view_of().any({ x => text_or(x, "undoStatus") == "final" && is_before(text_or(x, "sendAt"), since) && is_done(x) })
+    }
+    false
+}
+
+/// The oldest that the server knows of having been asked to send, or those that were sent before a time. Nothing when it cannot say.
+priv fn Session.oldest_sent(s: Session, mut c: net.Client, limit: u64, before: Option<i64>) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let w: std.json.Writer = arguments(s)
+    if before is .Some(t) {
+        // Without parts of a second, as RFC 8620 wants it.
+        let day: str = std.time.format_rfc3339(std.time.Timestamp { ns: t * 1_000_000_000 })
+        w.key("filter")
+        w.begin_object()
+        w.field_str("undoStatus", "final")
+        w.field_str("before", "${day[0..19]}Z")
+        w.end_object()
+    }
+    w.key("sort")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("property", "sentAt")
+    w.field_bool("isAscending", true)
+    w.end_object()
+    w.end_array()
+    w.field_u64("limit", limit)
+    let .Some(r) = s.ask_if_known(mut c, Method { name: "EmailSubmission/query", args: done(move w) })? else { return [] }
+    let ids: Option<Vec<str>> = try ids_of(r, "ids")
+    ids ?? []
+}
+
+/// Whether the server says about everybody it was for that it does no more for them. One that does not say so can still be busy.
+priv fn is_done(x: std.json.Value) -> bool {
+    let .Some(.Object { values, .. }) = field(x, "deliveryStatus") else { return false }
+    values.len() > 0 && values.view_of().all({ d => match text_or(d, "delivered") { "yes" | "no" | "unknown" => true, _ => false } })
+}
+
+/// Calls one method, and gives nothing when the server does not do that and never will.
+priv fn Session.ask_if_known(s: Session, mut c: net.Client, move m: Method) -> Option<std.json.Value> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r: Result<Vec<std.json.Value>, Error> = try s.ask(mut c, [m])
+    match r {
+        .Ok(all) => .Some(all[0].clone()),
+        .Err(.Method { kind }) if !(kind is .Unavailable | .Busy) => .None,
+        .Err(e) => fail e,
+    }
+}
+
+/// A time that cannot be read is before nothing.
+priv fn is_before(time: str, since: i64) -> bool {
+    let t: Option<std.time.Timestamp> = try std.time.parse_rfc3339(time)
+    t is .Some(x) && x.ns / 1_000_000_000 < since
+}
+
 /// Those that no submission was taken for. A server that says nothing about somebody has not said no.
 priv fn missed_in(list: Vec<std.json.Value>, to: Vec<str>) -> Vec<Missed> {
     let out: Vec<Missed> = []
@@ -247,9 +318,10 @@ priv fn missed_in(list: Vec<std.json.Value>, to: Vec<str>) -> Vec<Missed> {
 /// The most of what a server says that is shown.
 priv const MAX_REPLY: u64 = 200
 
-/// The copies of one of our own messages in a folder, among the newest there. The folder is read, because a server can
-/// be far behind with what it can search for, and then the message would be put there once more.
-pub fn Session.own_copies(s: Session, mut c: net.Client, key: str, folder: str) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+/// The copies of one of our own messages in a folder. The newest there are read first, because a server can
+/// be far behind with what it can search for, and then the message would be put there once more. When it is not among them, the
+/// server is asked to look for it, and what it finds is read too. Without `deep` it is not asked, because it has failed at that too often.
+pub fn Session.own_copies(s: Session, mut c: net.Client, key: str, folder: str, deep: bool = true) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let limit: u64 = std.num.min(NEWEST, s.limits.get)
     let w: std.json.Writer = arguments(s)
     w.key("filter")
@@ -262,6 +334,27 @@ pub fn Session.own_copies(s: Session, mut c: net.Client, key: str, folder: str) 
     let all_ids: Vec<str> = ids_of(r[0], "ids")?
     let ids: Vec<str> = [all_ids[i].clone() for i in 0..std.num.min(all_ids.len(), limit)]
     if ids.len() == 0 { return [] }
+    let there: Vec<str> = s.ours_among(mut c, ids, key)?
+    if there.len() > 0 { return there }
+    if !deep { return [] }
+    let f: std.json.Writer = arguments(s)
+    f.key("filter")
+    f.begin_object()
+    f.field_str("inMailbox", folder)
+    let named: Vec<str> = ["Message-ID", key.clone()]
+    f.field("header", named)
+    f.end_object()
+    f.field_u64("limit", limit)
+    let looked: Result<Vec<std.json.Value>, Error> = try s.ask(mut c, [Method { name: "Email/query", args: done(move f) }])
+    // Not every server can look for that, and then the newest are all there is to go by.
+    if looked is .Err(.Method) { return [] }
+    let more: Vec<str> = ids_of(looked?[0], "ids")?
+    if more.len() == 0 { return [] }
+    s.ours_among(mut c, [more[i].clone() for i in 0..std.num.min(limit, more.len())], key)?
+}
+
+/// Those of `ids` that the server has with this Message-ID.
+priv fn Session.ours_among(s: Session, mut c: net.Client, ids: Vec<str>, key: str) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let g: std.json.Writer = arguments(s)
     g.field("ids", ids)
     let wanted: Vec<str> = ["id", "messageId"]

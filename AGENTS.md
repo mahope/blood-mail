@@ -102,7 +102,8 @@ tests both in a few seconds, without building anything.
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
 - No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
 - The audit log never holds addresses, subjects or text.
-- A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken
+- A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken.
+  That a server does not know of it is only believed when the server still knows of something older
   ([ADR 5](docs/adr/0005-sending.md), and [ADR 9](docs/adr/0009-smtp-sending.md) for SMTP). Do not trust a search on
   the server for something that was just put there.
 - What looks like a mistake before sending is found in `compose/check.blood` and `actions/findings.blood`, never in the window or the command line. It
@@ -131,6 +132,8 @@ tests both in a few seconds, without building anything.
   announced from there too. `app/voice_tests.blood` listens. No text is smaller than `SMALLEST`, and no button lower than `LEAST_HIGH`.
 - Nothing in a line of the list moves when the pointer comes. What shows then has a place of its own before.
 - Only one process opens the store. Everything else asks the daemon, also the window.
+- While a version is on trial the store refuses to write (`store/trial.blood`). An action that only reads but still writes something has to end the trial
+  first, in `Hall.act`, or leave that for later.
 - The window never waits for the store or the network, and an answer never replaces what the owner did after the question.
 - Both ways to the daemon, the socket and the port, go through the same tests. Nothing is said on the port before both ends
   have proved that they know the key, and the key is never sent. The store is never held while the network works.
@@ -145,6 +148,9 @@ tests both in a few seconds, without building anything.
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
 - A version is put in place only by `daemon.renew`, and only when nobody has the store open. The copy of a store is never put back without looking at the
   store first ([ADR 11](docs/adr/0011-updates.md)).
+- Never start a build of your own on the mail that somebody really uses. It can bring the store to a newer format, and then the released version cannot open it.
+  Give `mail` a store for tests with `--store`, and give the window its path as the first word. The key for the passwords is outside the store and is still the real one,
+  unless `XDG_CONFIG_HOME` says another folder on Linux. `scripts/agent-test.py` keeps both apart.
 - What cannot be read now is not damaged. Only what is not what was signed is, and only a version that failed is bad.
 - The keys in `update/keys.blood` are for tests. Those of our releases are in `update/release.keys` and are put in a copy when a release is built. No secret key is ever in the repository or on GitHub.
 - The program's name is in `program/program.blood` and nowhere else in the code.
