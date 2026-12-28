@@ -41,7 +41,7 @@ function Case-held($what, $v) {
 function Case-unreadable($when, $v) {
   $f = Place "unreadable-$when-$v" $v; $db = $f.db; Install $f; Put $f; $all = Expected $v; $known = Undisturbed $f $v; if (-not $known) { return }
   $met = $false
-  for ($n = 0; $n -lt 20 -and -not $met; $n++) { Fill $f $v; Choose $f; Block $f; [void](KillAt $f (Sign 'swapped') 120 0 $(if ($n -ge 4) { @{ when = (Sign 'changed'); file = $db } })); $met = (State $f) -match ' trial 1 ' -and (Step $f) -eq 'swapped' }
+  for ($n = 0; $n -lt 20 -and -not $met; $n++) { Fill $f $v; Choose $f; Block $f; [void](KillAt $f (Sign 'swapped') 120 0 $(if ($n -ge 4) { Holder $f 'swapped' })); $met = (State $f) -match ' trial 1 ' -and (Step $f) -eq 'swapped' }
   if (-not $met) { Unsure 'by-hand' "it was never ended after the swap in the first start: $(Tale $f)"; return }
   # Not earlier: until the swap .before is another name of the same file, and would be spoiled too.
   $junk = New-Object byte[] 16384; for ($i = 0; $i -lt $junk.Length; $i++) { $junk[$i] = 90 }

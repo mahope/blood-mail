@@ -107,8 +107,8 @@ function Case-cut($number, $v) {
     Remove-Item $mark; Unsure 'landed' "the step $step was not seen, or the host did not cut the machine off"; return
   }
   $at = Step $f; $form = FormatOf $f.db; Log "SEEN after the cut at ${step}: it is at $at, $(Tale $f)"
-  # One that was given up, or went on for too long, is neither.
-  $side = if ($form -eq $FORMAT) { 'after' } elseif ($form -eq $f.old.f -and $at -ne 'over') { 'before' } else { 'neither' }; Mark (J $w "side-$number") $side
+  # One that was given up is neither, and nor is one that was meant for after the swap and is before it now.
+  $side = if ($form -eq $FORMAT) { 'after' } elseif ($form -eq $f.old.f -and $at -ne 'over' -and $step -ne 'swapped') { 'before' } else { 'neither' }; Mark (J $w "side-$number") $side
   Must 'store-there' (There $f.db) (Tale $f); $all = Expected $v; $known = @(Originals $f)
   if (There $f.db) { Keep $f 'found' $v 'look' }
   $r = Say $f @('list') 300; $is = Names $f

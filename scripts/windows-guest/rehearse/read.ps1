@@ -22,14 +22,34 @@ foreach ($a in $all) {
     if (-not (Get-Command $name -ErrorAction SilentlyContinue)) { "$($a.name):$($x.Extent.StartLineNumber) nobody has made $name"; $bad++ }
   }
 }
+# A function shows its names to those that it calls, and a name is the same with large and small letters. So one that hides a name of common.ps1
+# changes what the others do: a `$log` of its own sends all lines to another file. Names that PowerShell has itself are not for us either.
+$inside = { param($y) $z = $y.Parent; while ($z) { if ($z -is [Management.Automation.Language.FunctionDefinitionAst]) { return $true }; $z = $z.Parent }; $false }
+$ours = @{}; foreach ($n in 'src', 'w', 'args', 'error', 'event', 'home', 'host', 'input', 'matches', 'pid', 'profile', 'pwd', 'sender', 'this') { $ours[$n] = $true }
+foreach ($a in $all | Where-Object { $_.name -in 'common.ps1', 'odd.ps1' }) {
+  foreach ($x in $a.tree.FindAll({ param($y) $y -is [Management.Automation.Language.AssignmentStatementAst] -and $y.Left -is [Management.Automation.Language.VariableExpressionAst] }, $true)) {
+    if (-not (& $inside $x)) { $ours[$x.Left.VariablePath.UserPath] = $true }
+  }
+}
+foreach ($n in 'log', 'old', 'steps', 'asks', 'FORMAT') { if (-not $ours[$n]) { "$n was not found among the names that all of them use"; $bad++ } }
+foreach ($a in $all) {
+  foreach ($x in $a.tree.FindAll({ param($y) $y -is [Management.Automation.Language.AssignmentStatementAst] -or $y -is [Management.Automation.Language.ForEachStatementAst] -or $y -is [Management.Automation.Language.ParameterAst] }, $true)) {
+    $v = if ($x -is [Management.Automation.Language.AssignmentStatementAst]) { $x.Left } elseif ($x -is [Management.Automation.Language.ForEachStatementAst]) { $x.Variable } else { $x.Name }
+    if ($v -isnot [Management.Automation.Language.VariableExpressionAst] -or -not (& $inside $x)) { continue }
+    if ($ours[$v.VariablePath.UserPath]) { "$($a.name):$($x.Extent.StartLineNumber) hides the name $($v.VariablePath.UserPath)"; $bad++ }
+  }
+}
 # Every case has a function, and each of its points is looked at somewhere.
 $text = ($all | ForEach-Object { $_.tree.Extent.Text }) -join "`n"
 foreach ($line in Get-Content (Join-Path $folder 'cases.txt') | Where-Object { $_ -match '^[ABC]\s' }) {
   $p = $line.Trim() -split '\s+'; $case = ($p[1] -split '-')[0]; if (-not $made["Case-$case"]) { "nobody has made Case-$case"; $bad++ }
   foreach ($point in $p[4..($p.Count - 1)]) {
+    # Only this one may be missing. See cases.txt.
+    if ($point.EndsWith('?')) { $point = $point.TrimEnd('?'); if ($point -ne 'step-emptied') { "$($p[1]) lets $point be missing"; $bad++ } }
     # Some are put together, as step-X and fails-X, and two come from the host.
     if ($point -in 'counted', 'landed' -or $text.Contains("'$point'")) { continue }
     if ($point -match '^step-(\w+)$' -and $text.Contains("'$($Matches[1])'")) { continue }
+    if ($point -match '^enough-(\w+)$' -and $text.Contains("side = '$($Matches[1])'")) { continue }
     if ($point -match '^(fails|killed)-(.+)$' -and $text.Contains("`"`$how-$($Matches[2])`"")) { continue }
     "$($p[1]) wants $point, and no script says it"; $bad++
   }

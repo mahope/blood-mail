@@ -24,5 +24,9 @@ if [ "${HOST_FAULT:-}" = nocut ]; then
     cp -r "$here" nocut
     printf 'import time\ntime.sleep(3600)\n' > nocut/cutter.py; here="$PWD/nocut"
 fi
+if [ "${HOST_FAULT:-}" = latecut ]; then
+    # Each machine is cut off, but long after it was at the step.
+    cp -r "$here" late; sed -i 's/^            os\.killpg/            time.sleep(5); os.killpg/' late/cutter.py; grep -q 'sleep(5); os' late/cutter.py; here="$PWD/late"
+fi
 # A file of the trial itself is not there.
 if [ "${HOST_FAULT:-}" = nostore ]; then rm files/v013.db; fi

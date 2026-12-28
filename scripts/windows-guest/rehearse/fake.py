@@ -5,7 +5,8 @@ It reads which version it is from the file `version` beside it. The steps of an 
 order and with the same names of files, with a short pause at each. The older versions start the newer one, count its starts, and put the
 store back, as they do. Its stores are those of rehearse/stores.py.
 
-FAKE_FAULT makes the new version wrong in one way: lost, twice, missing, half, nocopy, never, hang, standstill.
+FAKE_FAULT makes the new version wrong in one way: lost, twice, missing, half, nocopy, never, hang, standstill. With noempty it is right, but
+the moment when its log is emptied cannot be seen from outside.
 """
 import datetime
 import email
@@ -47,7 +48,14 @@ def bad(text, code=1):
 # ---- files, with somebody else who holds one of them
 
 def held(*paths):
-    return any(os.path.exists(p + ".held") for p in paths)
+    """Whether another program has one of them open, also by another name of the same file."""
+    for path in paths:
+        folder = os.path.dirname(path)
+        for name in os.listdir(folder):
+            other = os.path.join(folder, name.removesuffix(".held"))
+            if name.endswith(".held") and (other == path or os.path.exists(other) and os.path.exists(path) and os.path.samefile(other, path)):
+                return True
+    return False
 
 
 def rename(a, b):
@@ -238,6 +246,9 @@ def migrate(path):
     db.execute(f"PRAGMA user_version = {FORMAT[ME]}")
     db.execute("COMMIT")
     rest()
+    # The store itself has the new format now, and its log is still there. It is emptied after that.
+    db.execute("PRAGMA wal_checkpoint(FULL)")
+    rest()
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     db.close()
 
@@ -267,6 +278,10 @@ def second(store):
 def change(store, trial, state):
     """Changes a copy, and puts it in the place of the store in one step."""
     _, two_names = disk(store)
+    before = store + ".before"
+    if trial and two_names:
+        # Another name of the store, from the beginning. It takes no room.
+        os.link(store, before + ".new")
     if FAULT != "nocopy":
         second(store)
     following = store + ".next"
@@ -277,16 +292,17 @@ def change(store, trial, state):
         migrate(store + ".elsewhere")
         os.rename(store + ".elsewhere", following)
     else:
-        for end in "-wal", "-shm":
+        for end in "-wal", "-shm", ".lock":
             open(following + end, "wb").close()
+        # For a moment there is a log with nothing in it, and nothing is changed yet.
+        for _ in range(3):
+            rest()
         migrate(following)
+        os.remove(following + ".lock")
     rest()
     if trial:
-        before = store + ".before"
         remove(before)
-        if two_names:
-            os.link(store, before + ".new")
-        else:
+        if not two_names:
             copy_file(store, before + ".new")
         if not rename(before + ".new", before):
             return False
@@ -324,6 +340,8 @@ def prove(store, state):
             f.write(f"mail copy 1\nnow {state.now}\nbefore {state.before or VERSION_BEFORE.get(state.format, '')}\nmade {int(time.time())}\nend\n")
         if not rename(store + ".before", kept):
             return False
+        # The copy has its last name, and the trial is not over yet.
+        rest()
     state.trial = None
     state.drop("copy")
     if not state.save():
@@ -356,7 +374,7 @@ def on_trial(store):
         return bad(f"{ME} cannot read your mail, and has put nothing in its place. An older copy ends in .before, beside mail.db", 77)
     if 0 < have < FORMAT[ME]:
         length = size(store) + size(store + "-wal")
-        for end in ".original.new", ".before.new", ".next", ".next-wal", ".next-shm":
+        for end in ".original.new", ".before.new", ".next", ".next-wal", ".next-shm", ".next.lock":
             remove(store + end)
         if not noted:
             remove(store + ".before")
@@ -367,6 +385,8 @@ def on_trial(store):
             s.save()
             return bad(f"{ME} needs {most / 1e9:.1f} GB of free room to copy your mail first, and {(most - free) / 1e9:.1f} GB of it is missing. Make room, and then install it by hand", 77)
         rest()
+        if FAULT == "noempty":
+            open(store + ".original.new", "wb").close()
         empty_log(store)
         rest()
         if size(store + "-wal") or not change(store, True, s):

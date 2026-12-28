@@ -10,6 +10,7 @@ here="$(cd "$(dirname "$0")" && pwd)"; work="${1:-$(mktemp -d)}"; only="${2:-all
 for x in pwsh python3 setsid pgrep; do command -v $x > /dev/null || { echo "rehearse.sh: $x is not here" >&2; exit 2; }; done
 umask 077; mkdir -p "$work"; work="$(cd "$work" && pwd)"
 pwsh -NoProfile -NonInteractive -File "$here/rehearse/read.ps1" "$here"
+rm -rf "$work/places"; mkdir "$work/places"; pwsh -NoProfile -NonInteractive -File "$here/rehearse/places.ps1" "$here" "$work/places"; rm -r "$work/places"
 
 base="$work/base"; rm -rf "$base"; mkdir -p "$base/files" "$base/known"
 for v in 0 1 2 3 5; do
@@ -23,14 +24,17 @@ python3 -I "$here/rehearse/stores.py" "$base/files" "$base/known" "$base/big.db"
 wrong=0
 # rehearse NAME MACHINE CASES CODE REASON [NAME=VALUE...]: CASES are words of grep, or - for all. The end has to be CODE, and REASON in what is said.
 rehearse() {
-    local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at code=0; shift 5
+    local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0; shift 5
     case "$only" in all|"$name") ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
     at="$work/$name"; rm -rf "$at"; cp -r "$base" "$at"
     # What only Windows can do is left out.
     awk -v m="$machine" -v c="$cases" '$1 == m && $4 !~ /windows/ && (c == "-" || $2 ~ c)' "$here/cases.txt" > "$at/files/cases.txt"
     echo "=== $name: $(wc -l < "$at/files/cases.txt") cases, from $(date +%T)"
     env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 STILL=20 SLOW_START=60 GUEST_MOST=20 "$@" "$here/run.sh" "$at" "$machine" 120 > "$at.txt" 2>&1 || code=$?
-    if [ "$code" != "$want" ] || ! grep -qE "$reason" "$at/out/verdict.txt"; then
+    # A line that went to a file with another name than the right one, as when a function hides the name of the log.
+    stray=$(find "$at" -maxdepth 1 -type f -size +0 | grep -E '/([0-9a-f]{64}|none)$' || true)
+    if [ -n "$stray" ]; then wrong=$((wrong + 1)); echo "WRONG $name: lines were written in $stray"
+    elif [ "$code" != "$want" ] || ! grep -qE "$reason" "$at/out/verdict.txt"; then
         wrong=$((wrong + 1)); echo "WRONG $name: it ended with $code and not $want, or did not say: $reason. See $at.txt"; tail -n 60 "$at/out/verdict.txt" 2>/dev/null || tail -n 30 "$at.txt"
     else echo "right $name: $code, $(grep -m1 -oE "$reason" "$at/out/verdict.txt")"; rm -rf "$at"; fi
 }
@@ -46,6 +50,18 @@ rehearse never A '^kill-v013$' 40 'UNSURE kill-v013 step-changing' FAKE_FAULT=ne
 rehearse hang B '^letters$' 10 'FAIL letters answers .*did not end' FAKE_FAULT=hang
 rehearse standstill B '^letters$' 30 'STOOD STILL' FAKE_FAULT=standstill
 rehearse slow B '^letters$' 30 'LATE letters it was not done after 3 s' GUEST_CASE=3 FAKE_PAUSE=2
+# Every random kill comes when the update is over, so none of them says anything.
+rehearse late A '^kill-v013$' 40 'UNSURE kill-v013 kills only 0 of 60' GUEST_LATE=9000
+# The log is emptied where nobody can see it. That alone is not red, and it is said. Without 20 kills it is red too.
+rehearse emptied A '^kill-v013$' 0 'kill-v013 step-emptied: not hit in Windows; every file operation was cut off one by one on Linux' FAKE_FAULT=noempty
+rehearse emptied-late A '^kill-v013$' 40 'kill-v013 did not show: kills step-emptied' FAKE_FAULT=noempty GUEST_LATE=9000
+# Every power cut comes too late.
+rehearse latecut A '^cut' 40 'UNSURE cuts enough-before' HOST_FAULT=latecut
+# The first two times that a line is said, the port does not work. And then all three times.
+rehearse deaf A '^cut-01-v013$' 0 '^GREEN' GUEST_DEAF=2
+rehearse deafer B '^letters$' 30 'LATE the start 1 ended, and no case was begun in it' GUEST_DEAF=3
+# A disk that is too slow for the large store is no fault of the program.
+rehearse slowdisk C '^large-kill$' 40 'UNSURE large-kill becomes it was not done in its time' GUEST_MOST=1 FAKE_PAUSE=1
 rehearse nocut A '^cut-01-v013$' 40 'UNSURE cut-01-v013 landed' HOST_FAULT=nocut
 rehearse trial B '^letters$' 20 'BROKEN letters' HOST_FAULT=nostore
 if [ $wrong -gt 0 ]; then echo "The rehearsal is RED: $wrong went another way than they had to"; exit 1; fi
