@@ -14,7 +14,8 @@ left out on purpose. Pull requests are read by a person before anything in them 
 - `scripts/test.sh` must pass. CI runs it too, and tries the program and our changes to the packages.
 - Write a test that fails without your change. When you add a rule, add a line to `scripts/mutants.txt` that breaks it.
   `scripts/mutants.sh` then shows that a test notices.
-- After a change in `sync` or `store`, run `scripts/server-test.sh` and `scripts/kill-test.sh`.
+- After a change in `sync` or `store`, run `scripts/server-test.sh` and `scripts/kill-test.sh`. The first needs Docker, or
+  bubblewrap when it is run with `scripts/closed.sh`.
 - Only invented mail, names and addresses in tests.
 - No code from GPL or AGPL projects, and nothing modelled on it. Everything here is under the MIT license, and so is
   what you contribute.
