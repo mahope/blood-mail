@@ -14,6 +14,8 @@ $ErrorActionPreference = 'Continue'
 $win = $env:OS -eq 'Windows_NT'
 $utf = New-Object Text.UTF8Encoding $false
 $NEW = '0.1.6'; $FORMAT = 18; $SPARE = 67108864
+# The same as a pattern, so that the number stands in one place only.
+$NEWR = [regex]::Escape($NEW)
 $old = @{ v010 = @{ v = 'v010'; n = '0.1.0'; f = 14 }; v011 = @{ v = 'v011'; n = '0.1.1'; f = 15 }; v012 = @{ v = 'v012'; n = '0.1.2'; f = 15 }; v013 = @{ v = 'v013'; n = '0.1.3'; f = 17 } }
 $tally = @{}; $wrong = @{}
 
@@ -184,7 +186,7 @@ function EndAll($x) {
   }
 }
 # The new version that the installed program $x has started, or nothing yet.
-function Inner($x) { foreach ($c in Ours) { if ($c.Id -ne $x.Id -and (PathOf $c) -match 'versions[\\/]0\.1\.5[\\/]') { [void]$c.Handle; return $c } } }
+function Inner($x) { foreach ($c in Ours) { if ($c.Id -ne $x.Id -and (PathOf $c) -match "versions[\\/]${NEWR}[\\/]") { [void]$c.Handle; return $c } } }
 # Ends the installed version, and at once the new one, as when a computer is turned off. Not the other way round: the installed one sees that the
 # new one has ended, and can note its second start before it is ended itself. Then it was ended in both starts, and is given up by right.
 function Strike($x, $inner) { try { $x.Kill() } catch { }; if ($inner) { try { $inner.Kill() } catch { } }; EndAll $x }
@@ -240,7 +242,7 @@ function State($f) {
 }
 function Files($f) { (Get-ChildItem $f.data -Force -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "$($_.Name)=$(if ($_.PSIsContainer) { 'folder' } else { $_.Length })" }) -join ' ' }
 function Tale($f) { "$(State $f) | $(Files $f)" }
-function IsNew($f) { $s = State $f; $s -match "now 0\.1\.5 " -and $s -notmatch 'trial' }
+function IsNew($f) { $s = State $f; $s -match "now ${NEWR} " -and $s -notmatch 'trial' }
 # While there is a folder with this name, the new version can change the store and cannot end its trial. So both of its starts fail then.
 function Block($f) { $b = "$($f.db).kept.from"; if (-not (Test-Path $b)) { [void](New-Item -ItemType Directory $b); Write-Text (J $b 'x') 'x' } }
 function Unblock($f) { $b = "$($f.db).kept.from"; if (Test-Path $b -PathType Container) { Remove-Item $b -Recurse -Force } }

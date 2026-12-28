@@ -66,7 +66,7 @@ function Case-kill($v) {
       Fill $f $store; Choose $f; $hit = KillAt $f (Sign $step) 120 0 $holder
       # What we hold ourselves can make a whole start fail, and then one more start is not enough, as it has to be after an end. The mail has to be
       # there all the same, and it is tried again. It does not count as a step, so a step that is only reached in this way is not decided.
-      if ($holder -and (State $f) -match ' trial 2 |bad 0\.1\.5') {
+      if ($holder -and (State $f) -match " trial 2 |bad ${NEWR}") {
         Log "   a start failed while $($holder.file) was held, wanted $step, so this does not count"; [void](AtOnce $f $store $known[$store] "wanted $step, held"); continue
       }
       Ended $store "wanted $step, try $($n + 1)" $hit
@@ -118,7 +118,7 @@ function Case-twice($v) {
     [void](UntilOver $f); $s = State $f
     # Nothing has asked the old version for mail yet, so the bytes are those of the copy.
     Must "$how-back-bytes" ((Hash $f.db) -eq $known.sum -and (Size "$($f.db)-wal") -le 0) (Tale $f)
-    Must "$how-given-up" ($s -match 'bad 0\.1\.5' -and (Version $f) -eq $f.old.n) $s
+    Must "$how-given-up" ($s -match "bad ${NEWR}" -and (Version $f) -eq $f.old.n) $s
     Must "$how-extra-copy" ([bool](@(Originals $f) | Where-Object { (Hash $_) -eq $known.sum })) (Files $f)
     Has $f (Expected $v) "$how-names"; Keep $f "$how-back" $v
     Unblock $f; Choose $f; [void](Say $f @('list') 300); Must 'forward' (IsNew $f) (Tale $f); Has $f (Expected $v) 'forward'; Keep $f "$how-forward" $v

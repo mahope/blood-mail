@@ -75,7 +75,7 @@ function Case-rights {
   Has $f (Expected 'v013') 'names-after'; Forward $f 'v013'
 }
 
-$asks = '0\.1\.5 needs [\d.]+ GB of free room to copy your mail first, and [\d.]+ GB of it is missing'
+$asks = "${NEWR} needs [\d.]+ GB of free room to copy your mail first, and [\d.]+ GB of it is missing"
 # What it needs besides the store: so many copies, a fifth of one, and 67 MB.
 function Needs($f, $copies) { $s = Size $f.db; return [int64]($copies * $s + $s / 5 + $SPARE) }
 # What has to hold when there was too little room, and it was refused before anything was done.
@@ -91,7 +91,7 @@ function Case-room($v) {
   try {
     $sum = Hash $f.db; $needs = Needs $f 2; LeaveRoom $top ($needs - 16MB); Choose $f
     $r = Say $f @('update', 'try'); Refused $f $r $sum $store
-    $r = Say $f @('list'); Must 'not-tried-again' ((State $f) -match 'bad 0\.1\.5' -and $r.said -notmatch $asks -and -not (There "$($f.db).next")) "$($r.said) $(Tale $f)"
+    $r = Say $f @('list'); Must 'not-tried-again' ((State $f) -match "bad ${NEWR}" -and $r.said -notmatch $asks -and -not (There "$($f.db).next")) "$($r.said) $(Tale $f)"
     # The new version from a folder of its own, as somebody has unpacked it.
     $g = @{ name = 'by hand'; exe = (J $w "hand-$v" 'mail.exe'); db = $f.db; data = $f.data; state = $f.state; old = $f.old; v = $f.v }
     if (-not (Test-Path (J $w "hand-$v"))) { Copy-Item (J $src 'v016') (J $w "hand-$v") -Recurse }
@@ -129,7 +129,7 @@ function Case-again {
     LeaveRoom $top ([int64]((Needs $f 1) + (Size $db) / 2)); $r = Say $f @('update', 'try') 300
     Must 'asks-again' ($r.said -match 'there is no room to copy the mail first.* It needs \d+ MB\. Nothing was changed' -and $r.said -notmatch $asks) "$($r.said) $(Tale $f)"
     # The one that was ended and this one are the two starts that it gets, so it is given up at once, and not only refused.
-    Must 'given-up' ((State $f) -match 'bad 0\.1\.5') (Tale $f); Must 'unchanged' ((Hash $db) -eq $sum -and (FormatOf $db) -eq $f.old.f) (Tale $f)
+    Must 'given-up' ((State $f) -match "bad ${NEWR}") (Tale $f); Must 'unchanged' ((Hash $db) -eq $sum -and (FormatOf $db) -eq $f.old.f) (Tale $f)
     $left = @('.next', '.next-wal', '.before', '.before.new', '.original.new', '.kept') | Where-Object { There "$db$_" }; Must 'nothing-left' (-not $left) (Tale $f)
     Must 'extra-copy' (@(Originals $f).Count -eq 1 -and (Hash $o[0]) -eq $first) (Files $f); Must 'goes-on' ((Version $f) -eq $f.old.n) (Tale $f); Has $f $all 'goes-on'; Keep $f 'refused' $store $rule
     # With room it works, and then there are two second copies: the old one, and one with the draft.
@@ -162,7 +162,7 @@ function Case-exfat($part) {
     }
     if ($part -eq 'back') {
       Fill $f $store; $sum = Hash $db; Choose $f; Block $f; [void](UntilOver $f)
-      Must 'back-bytes' ((Hash $db) -eq $sum -and (State $f) -match 'bad 0\.1\.5') (Tale $f); Has $f (Expected $store); Keep $f 'back' $store
+      Must 'back-bytes' ((Hash $db) -eq $sum -and (State $f) -match "bad ${NEWR}") (Tale $f); Has $f (Expected $store); Keep $f 'back' $store
     }
   } finally { EndAll; FreeRoom $top; Remove-Item $f.data -Recurse -Force }
 }

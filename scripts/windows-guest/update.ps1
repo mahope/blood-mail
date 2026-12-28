@@ -92,7 +92,7 @@ function Case-runtime {
   $has = @(Runtimes $env:PATH @("$env:windir\System32", "$env:windir\SysWOW64", $env:windir, $at, (J $src 'v013')))
   if ($has.Count) { foreach ($p in 'no-runtime', 'mail-starts', 'app-starts', 'old-does-not') { Unsure $p "the runtime is here: $($has -join ' ')" }; return }
   Must 'no-runtime' $true
-  $r = Finish (Launch (J $at 'mail.exe') @('version')) 60 'mail.exe version'; Must 'mail-starts' ($r.code -eq 0 -and $r.said -match '0\.1\.5') "$($r.code) $($r.said)"
+  $r = Finish (Launch (J $at 'mail.exe') @('version')) 60 'mail.exe version'; Must 'mail-starts' ($r.code -eq 0 -and $r.said -match "${NEWR}") "$($r.code) $($r.said)"
   # So this can see that something is missing.
   $r = Finish (Launch (J $src 'v013' 'mail.exe') @('version')) 60 '0.1.3 version'; Must 'old-does-not' ($r.code -eq -1073741515) "$($r.code) $($r.said)"
   $env:LOCALAPPDATA = J $w 'nothing'; [void](New-Item -ItemType Directory $env:LOCALAPPDATA -Force)
@@ -156,7 +156,7 @@ function Case-window {
     if ($has) { Start-Sleep 10 }; $keeps = $has -and -not $y.x.HasExited; $code = if ($y.x.HasExited) { $y.x.ExitCode } else { 'none' }; EndAll $y.x
     Log "   $v by itself had a window: $has, and kept it: $keeps, after $n s, exit $code"; return @{ window = $keeps; began = $code -ne -1073741515 }
   }
-  if ($s -match 'now 0\.1\.5 ' -and $s -notmatch 'trial') { Must 'becomes' $true } elseif ($s -match 'trial') { Must 'becomes' $false "it was still on trial after $i s. $s" } else {
+  if ($s -match "now ${NEWR} " -and $s -notmatch 'trial') { Must 'becomes' $true } elseif ($s -match 'trial') { Must 'becomes' $false "it was still on trial after $i s. $s" } else {
     # It was given up. That is only the fault of this machine when 0.1.3, which is known to work, cannot open a window here either.
     $was = Opens 'v013'; $is = Opens 'v016'
     if (-not $was.window -and -not $is.window -and $was.began -and $is.began) { Unsure 'becomes' 'no version can open a window in this machine' } else { Must 'becomes' $false $s }
