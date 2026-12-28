@@ -39,23 +39,28 @@ mon() { printf "%s\n" "$1" | nc -U -N -w 2 mon.sock >/dev/null 2>&1 || true; }
 ask() { printf '%s\n' "$1" | timeout 10 nc -U -N -w 3 mon.sock 2>/dev/null | tr -d '\r' || true; }
 picture() { mon "screendump $PWD/s.ppm"; sleep 1; [ -s s.ppm ] && convert s.ppm "out/$1.png" || true; }
 # What can be seen from the outside of a guest that says nothing any more: twice, so that it shows whether its processors still move.
+# The names here are its own: `turn` calls it, and goes on with what it had.
 look_at() {
-    picture "$1"
+    local k; picture "$1"
     {
-        for n in 1 2; do
-            echo "=== $n, $(date +%T)"; ask "info status"; ask "info cpus"; ask "info registers -a" | grep -E "^CPU#|RIP=|HLT="; ask "info blockstats"
-            echo "--- the threads of QEMU"; top -b -H -n 1 -p "$pid" | head -30; sleep 20
+        for k in 1 2; do
+            echo "=== $k, $(date +%T)"; ask "info status"; ask "info cpus"; ask "info registers -a" | grep -E "^CPU#|RIP=|HLT="; ask "info blockstats"
+            echo "--- the threads of QEMU"; top -b -H -n 1 -p "$pid" | head -30; sleep "${LOOK:-20}"
         done
-        echo "--- the host"; uptime; free -m; df -h / /mnt; sudo dmesg -T | tail -20 || true; grep -s . /proc/pressure/* || true
+        echo "--- the host"; uptime; free -m; df -h / /mnt; sudo -n dmesg -T | tail -20 || true; grep -s . /proc/pressure/* || true
     } > "out/$1.txt" 2>&1 || true
 }
 # How much was read from the disc, in MB. Nothing when QEMU does not say.
 read_from_disc() { ask "info blockstats" | sed -n 's/^cd[ :].*rd_bytes=\([0-9]*\)[0-9]\{6\} .*/\1/p' | head -1 || true; }
 # Starts it in a session of its own, so that all of it can be cut off at once. $1 is the name of this start, and the rest is for QEMU.
 # When it is cut off, what Windows had not written is lost, and what QEMU had not been told to flush in the disk of Windows.
+# Windows stood still once in its own kernel, with all four processors waiting for each other. The host is a virtual machine itself and has four.
+# So one is left for the host, and Windows is told that it is in a virtual machine. It is not proven that this was why, and one that stands still
+# is as red as before.
 boot() {
     local name=$1; shift; rm -f mon.sock
-    setsid qemu-system-x86_64 -name guest -M q35 -accel kvm -cpu host -smp 4 -m 8192 -nic none \
+    setsid qemu-system-x86_64 -name guest -M q35 -accel kvm -m 8192 -smp 3 \
+        -cpu host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_vpindex,hv_runtime,hv_time,hv_synic,hv_stimer -nic none \
         -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -drive if=pflash,format=raw,file=vars.fd \
         -device qemu-xhci -device usb-kbd -device usb-tablet -rtc base=localtime \
         -drive if=none,id=hd,file=hd.qcow2,format=qcow2 -device nvme,serial=guest,drive=hd,bootindex=1 \
@@ -151,6 +156,8 @@ count() {
     timeout "$left" python3 "$here/count.py" look mount known slow > count.tmp || code=$?
     if [ $code = 124 ]; then tell "LATE the count was not done after $left s, and was ended"; elif [ $code != 0 ]; then tell "BROKEN count.py ended in the middle"; fi
     tee -a out/count.txt < count.tmp
+    # Which stores the guest gave, with the sum of each. The disk itself is not kept.
+    if [ -e mount/list.txt ]; then plain < mount/list.txt > out/sums.txt; fi
     if [ "$what" = C ]; then close_disk slow slow || true; fi
     close_disk out mount
 }

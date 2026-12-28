@@ -82,24 +82,33 @@ function Case-direct($part) {
 # A computer that has nothing of ours: no Visual C++ runtime, and the files as somebody unpacks them.
 function Case-runtime {
   $env:PATH = $script:plain
-  $vc = @('System32', 'SysWOW64') | Where-Object { Test-Path "$env:windir\$_\vcruntime140.dll" }
   # Without this, Windows shows a box about a file that is missing, and the program does not end before somebody answers.
   Add-Type -Namespace Own -Name Errors -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint mode);'; [void][Own.Errors]::SetErrorMode(0x8003)
   $d = J $w 'unpacked'; Gone $d; [void](New-Item -ItemType Directory $d); $t = & "$env:windir\System32\tar.exe" -xf (J $src 'new.tar.gz') -C $d 2>&1
   $exe = @(Get-ChildItem $d -Recurse -Filter 'mail.exe' -File); $same = $exe.Count -eq 1
   if ($same) { $at = $exe[0].DirectoryName; foreach ($x in Get-ChildItem $at -Recurse -File) { if ((Hash $x.FullName) -ne (Hash (J $src 'v015' $x.FullName.Substring($at.Length + 1)))) { $same = $false } } }
   Must 'unpacks' $same "$t $($exe.Count)"; if (-not $same) { return }
-  if ($vc) { foreach ($p in 'mail-starts', 'app-starts', 'old-does-not') { Unsure $p 'this Windows has the runtime itself' }; return }
+  # Everywhere that Windows looks for it. Where it is there, nothing here would say anything.
+  $has = @(Runtimes $env:PATH @("$env:windir\System32", "$env:windir\SysWOW64", $env:windir, $at, (J $src 'v013')))
+  if ($has.Count) { foreach ($p in 'no-runtime', 'mail-starts', 'app-starts', 'old-does-not') { Unsure $p "the runtime is here: $($has -join ' ')" }; return }
+  Must 'no-runtime' $true
   $r = Finish (Launch (J $at 'mail.exe') @('version')) 60 'mail.exe version'; Must 'mail-starts' ($r.code -eq 0 -and $r.said -match '0\.1\.5') "$($r.code) $($r.said)"
   # So this can see that something is missing.
   $r = Finish (Launch (J $src 'v013' 'mail.exe') @('version')) 60 '0.1.3 version'; Must 'old-does-not' ($r.code -eq -1073741515) "$($r.code) $($r.said)"
   $env:LOCALAPPDATA = J $w 'nothing'; [void](New-Item -ItemType Directory $env:LOCALAPPDATA -Force)
+  $r = Finish (Launch (J $src 'v013' 'mail-app.exe') @()) 60 'the app of 0.1.3'; Must 'old-does-not' ($r.code -eq -1073741515) "the app: $($r.code) $($r.said)"
   $p = Launch (J $at 'mail-app.exe') @(); $has = $false
   for ($n = 0; $n -lt 60 -and -not $has -and -not $p.x.HasExited; $n++) { Start-Sleep 1; try { $p.x.Refresh(); $has = $p.x.MainWindowHandle -ne [IntPtr]::Zero } catch { } }
   # Here only a file that is missing is a fault. Whether it can open a window in this machine is for the case `window`.
   if ($p.x.HasExited -and $p.x.ExitCode -eq -1073741515) { Must 'app-starts' $false 'a file is missing' }
   elseif ($p.x.HasExited -and $p.x.ExitCode -lt 0) { Unsure 'app-starts' "it ended with $($p.x.ExitCode)" } else { Must 'app-starts' $true; Log "   it runs: $(-not $p.x.HasExited), a window: $has, after $n s" }
   EndAll $p.x
+}
+
+# Only in the rehearsal: what `runtime` relies on. It was wrong once, and then the old programs started where they must not.
+function Case-path {
+  $has = @(Runtimes $script:plain @()); Must 'without' ($has.Count -eq 0) ($has -join ' ')
+  $has = @(Runtimes $env:PATH @()); Must 'with' ($has.Count -eq 1) "$($has.Count) $($has -join ' ')"
 }
 
 # A folder with a space and Danish letters in its name.

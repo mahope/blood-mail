@@ -43,6 +43,12 @@ function Tell($t) {
   }
   try { [IO.File]::AppendAllText($late, "$t`n", $utf) } catch { }
 }
+# The files of the runtime of Visual C++ in the folders of this path, and in these. Those of .NET have nearly the same names, are a part of
+# Windows, and no program of ours asks for them.
+function Runtimes($path, $more) {
+  $where = @($path -split "$([IO.Path]::PathSeparator)") + @($more) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -Unique
+  foreach ($d in $where) { foreach ($x in @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue)) { if ($x.Name -match '^(vcruntime|msvcp)140.*\.dll$' -and $x.Name -notmatch '_clr0400\.dll$') { $x.FullName } } }
+}
 # All programs of ours that run now.
 function Ours { foreach ($n in $(if ($win) { 'mail', 'mail-app' } else { 'mail.exe', 'mail-app.exe' })) { [Diagnostics.Process]::GetProcessesByName($n) } }
 function PathOf($p) { try { if ($win) { $p.MainModule.FileName } else { [IO.File]::ReadAllText("/proc/$($p.Id)/cmdline").Replace([char]0, ' ') } } catch { '' } }
@@ -305,6 +311,8 @@ function OldNames($f, $db) {
 # what waited is to be drafts, and then what is to be there besides: +message:SUBJECT and +draft:SUBJECT=TEXT.
 function Keep($f, $label, $base, $rule = 'same', $db = '') {
   if (-not $db) { $db = $f.db }; $out = Drive 'OUT'; $sums = @()
+  # SQLite would make an empty one, and say that the store is damaged.
+  if (-not (There $db)) { Must "there-$label" $false "$db is not there, so nothing in it can be counted"; return }
   foreach ($file in $db, "$db-wal") {
     if ((Size $file) -le 0) { $sums += '-'; continue }
     $sum = Hash $file; $to = J $out $sum; if ((Size $to) -ne (Size $file)) { CopyFirm $file $to }; $sums += $sum

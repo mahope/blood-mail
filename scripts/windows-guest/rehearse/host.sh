@@ -2,7 +2,8 @@
 # Read by run.sh, which goes the same way through the cases with this as with the real one.
 export GUEST_REHEARSAL=yes GUEST_HOME="$PWD/home" GUEST_DISKS="$PWD/disks"
 picture() { :; }
-look_at() { ps -o pid,stat,args -g "$pid" > "out/$1.txt" 2>&1 || true; }
+# look_at is the real one, so that what it does to run.sh is tried too. There is only nobody here who answers as QEMU does.
+ask() { :; }
 stick() { mkdir -p home disks; }
 from_stick() { :; }
 room() { :; }

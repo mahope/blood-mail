@@ -12,8 +12,11 @@ $script:case = $Case; $script:only = $Case -eq 'owners'
 foreach ($x in 'common', 'update', 'kill', 'odd', 'large') { . ([IO.Path]::Combine($src, "$x.ps1")) }
 
 # The old programs need the runtime of Visual C++, which this Windows does not have. It is found by the path, so no folder of a program gets
-# a file more. The case `runtime` is without it.
-$script:plain = $env:PATH; if ($win) { $env:PATH = "$src\vc;$env:PATH" }
+# a file more. The case `runtime` is without it. A case is a process of its own that gets the path of this one, with the folder already in it. So it
+# is taken out here, and not only left out.
+$sep = "$([IO.Path]::PathSeparator)"; $folder = J $src 'vc'
+$script:plain = @($env:PATH -split $sep | Where-Object { $_ -and $_.TrimEnd('\', '/') -ne $folder }) -join $sep
+$env:PATH = "$folder$sep$script:plain"
 
 if ($Case) {
   $part = $Case -split '-'; $name = $part[0]; $rest = @($part | Select-Object -Skip 1)

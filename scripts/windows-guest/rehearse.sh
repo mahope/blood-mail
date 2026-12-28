@@ -17,6 +17,8 @@ base="$work/base"; rm -rf "$base"; mkdir -p "$base/files" "$base/known"
 for v in 0 1 2 3 5; do
     d="$base/files/v01$v"; mkdir "$d"; cp "$here/rehearse/fake.py" "$d/mail.exe"; chmod 700 "$d/mail.exe"; echo "0.1.$v" > "$d/version"
 done
+# Only the name of this one counts.
+mkdir "$base/files/vc"; echo x > "$base/files/vc/vcruntime140.dll"
 # The text of a release: here it is only the sum of the program.
 sha256sum "$base/files/v015/mail.exe" | cut -d' ' -f1 > "$base/files/v015/update.txt"
 sha256sum "$base/files/v013/mail.exe" | cut -d' ' -f1 > "$base/files/v013.update.txt"
@@ -24,21 +26,23 @@ python3 -I "$here/rehearse/stores.py" "$base/files" "$base/known" "$base/big.db"
 
 wrong=0
 # rehearse NAME MACHINE CASES CODE REASON [NAME=VALUE...]: CASES are words of grep, or - for all. The end has to be CODE, and REASON in what is said.
-# With `limit` before it, all of it has so many minutes. With `stop`, run.sh is ended from outside after so many seconds, with the signal `with`.
+# With `never` before it, that may not be said. With `limit`, all of it has so many minutes. With `stop`, run.sh is ended from outside after so
+# many seconds, with the signal `with`.
 rehearse() {
-    local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0 limit="${limit:-120}" stop="${stop:-}" with="${with:-TERM}" end_it=(); shift 5
+    local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0 limit="${limit:-120}" stop="${stop:-}" with="${with:-TERM}" never="${never:-}" end_it=(); shift 5
     [ -z "$stop" ] || end_it=(timeout --preserve-status -s "$with" "$stop")
     case "$only" in all|"$name") ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
     at="$work/$name"; rm -rf "$at"; cp -r "$base" "$at"
     # What only Windows can do is left out.
     awk -v m="$machine" -v c="$cases" '$1 == m && $4 !~ /windows/ && (c == "-" || $2 ~ c)' "$here/cases.txt" "$here/rehearse/three.txt" > "$at/files/cases.txt"
     echo "=== $name: $(wc -l < "$at/files/cases.txt") cases, from $(date +%T)"
-    env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 STILL=20 SLOW_START=60 GUEST_MOST=20 "$@" ${end_it[@]+"${end_it[@]}"} "$here/run.sh" "$at" "$machine" "$limit" > "$at.txt" 2>&1 || code=$?
+    env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 LOOK=1 STILL=20 SLOW_START=60 GUEST_MOST=20 "$@" ${end_it[@]+"${end_it[@]}"} "$here/run.sh" "$at" "$machine" "$limit" > "$at.txt" 2>&1 || code=$?
     # What run.sh could not turn off itself.
     if [ -n "$stop" ] && [ -e "$at/machine.pid" ]; then kill -9 -- "-$(cat "$at/machine.pid")" 2>/dev/null || true; sleep 1; fi
     # A line that went to a file with another name than the right one, as when a function hides the name of the log.
     stray=$(find "$at" -maxdepth 1 -type f -size +0 | grep -E '/([0-9a-f]{64}|none)$' || true)
     if [ -n "$stray" ]; then wrong=$((wrong + 1)); echo "WRONG $name: lines were written in $stray"
+    elif [ -n "$never" ] && grep -qE "$never" "$at/out/verdict.txt"; then wrong=$((wrong + 1)); echo "WRONG $name: it says $(grep -m1 -oE "$never" "$at/out/verdict.txt"). See $at.txt"
     elif [ "$want" != 0 ] && grep -qE '^(HELD|GREEN)' "$at/out/verdict.txt"; then wrong=$((wrong + 1)); echo "WRONG $name: it says that it held. See $at.txt"
     elif [ "$code" != "$want" ] || ! grep -qE "$reason" "$at/out/verdict.txt"; then
         wrong=$((wrong + 1)); echo "WRONG $name: it ended with $code and not $want, or did not say: $reason. See $at.txt"; tail -n 60 "$at/out/verdict.txt" 2>/dev/null || tail -n 30 "$at.txt"
@@ -46,6 +50,8 @@ rehearse() {
 }
 rehearse green-A A - 0 '^HELD, machine A: '
 rehearse green-B B - 0 '^HELD, machine B: .* was shown and held\. '
+# The folder with the file that the old programs need is not in the path of a case that has to be without it, and is in that of the others.
+rehearse path B '^path$' 0 '^HELD, machine B: '
 # A start on trial gets 5 seconds here, so that the slower disk needs two, as it does with 900 seconds and the real store.
 rehearse green-C C - 0 '^HELD, machine C: ' FAKE_PROVING=5
 rehearse lost B '^letters$' 10 'FAIL letters counted .*LOST the message second' FAKE_FAULT=lost
@@ -58,6 +64,9 @@ rehearse noask B '^again$' 10 'FAIL again asks-again' FAKE_FAULT=noask
 rehearse never A '^kill-v013$' 40 'UNSURE kill-v013 step-changing' FAKE_FAULT=never
 rehearse hang B '^letters$' 10 'FAIL letters answers .*did not end' FAKE_FAULT=hang
 rehearse standstill B '^letters$' 30 'STOOD STILL' FAKE_FAULT=standstill
+# It is started again then, and everything else is tried. It once was turned off while it worked, because the host listened to the wrong file.
+never='nothing came from Windows|the guest did not say that all cases are done|stood still two times' rehearse goeson B '^(letters|room-v013|room-v010|damaged|week|link)$' 30 'STOOD STILL' \
+    FAKE_FAULT=standstill FAKE_PAUSE=0.5 SLOW_START=12
 rehearse slow B '^letters$' 30 'LATE letters it was not done after 3 s' GUEST_CASE=3 FAKE_PAUSE=2
 # Windows refuses to make the link itself. That is not red, and its words are in the result. But any other way to be without a link is, and so is a
 # link that was made and not refused by the program.
