@@ -37,7 +37,8 @@ The two pairs are `words` and `marks`, and `words_b` and `marks_b`, because such
 pair is used.
 
 **This is format 19 of the store.** The table alone would not need a new number. But a version that knows only `words` would write new mail in an index that is not used, or find none
-at all. With the number it says that the store is too new, a copy is made before the change, and the way back is that copy ([ADR 11](0011-updates.md)).
+at all. With the number it says that the store is too new, the table is made in a copy that then takes the place of the store, and the way back is the store as it was ([ADR 11](0011-updates.md)).
+How far the clearing has come is in the store itself. So when a version is given up and the old store comes back, what it says is about itself.
 
 ## When it does not work
 
@@ -53,7 +54,8 @@ The account is removed in any case. The window, the phone and `mail status` say 
 | A backup is being made, or something else reads the file | The same, or as soon as the backup has ended |
 | More than about 1 GB is in use. The engine takes at most 262,144 pages in one piece | The words are out of the index, but the text can be in pages that are not used. It is tried again, and works when there is less mail |
 | A message is damaged in the file. Step 2 goes on without its text, but step 3 reads the same pages | The engine refuses a message that is cut short, as the tests show. The reason is said, and it is tried again after an hour. Other damage may go unnoticed, and then we do not know whether the rest of that message is still there. The rest of the mail can be read and searched, and the words of the account are out of the index. But its text can be in pages that nothing uses for as long as the message is damaged. We do not take the damaged message away to get done: it is the owner's, and can be the only copy |
-| A new version is on trial | Nothing is done before it has worked |
+| A new version is on trial | Nothing is done before it has worked, and the store itself refuses it too. When the trial cannot be ended, it is still said that something is left |
+| A store waits for its copy from before an update | It is not opened before that has come, so nothing is done in it |
 
 ## What still has the account
 
@@ -63,11 +65,14 @@ The account is removed in any case. The window, the phone and `mail status` say 
   | File | From | Goes |
   |---|---|---|
   | `mail.db.before` | A new version that is on trial | It is `mail.db.kept` when the version has worked. It is put back, or removed, when the version has not. One that was never noted goes after seven days, and one beside a store that nothing can read stays until the owner has done something |
-  | `mail.db.kept` | The same, after the trial | Seven days after it was made |
+  | `mail.db.kept` | The same, after the trial | Seven days after the new version had worked |
+  | `mail.db.next`, and the same with `-wal` or `-shm` | The copy that a new version changes, when that was cut off. Otherwise it is the store itself afterwards | When a new version is chosen or tried, or when the program is used and no version is on trial. The versions until 0.1.3 do not know it, so with those it can stay until the next update |
   | `mail.db.original-` and 16 numbers and letters | The second copy of a trial, and the only one when a version was installed by hand | Seven days after a version that works has first seen it. That is counted again when another new version has changed the store and worked |
   | `mail.db.replaced-1`, or a higher number, and the same with `-wal` | A store that a version had changed, when its copy was put back | The same |
   | `mail.db.original.new`, `mail.db.before.new` | A copy that was cut off | The first as the other second copies. **The other not after a while:** when a new version is chosen or is tried and copies the store, or when there is no room for its copies |
   | `mail.db.damaged`, and the same with `-wal` | A program that was installed as 0.1.3 or older, which put a copy in the place of a store that it could not read | **Never by itself.** The owner has to remove it |
+
+  A change that is cut off right before its last step leaves a store that has the name `mail.db.before` or `mail.db.before.new` too. That is one file with two names, and not a copy. When the version before clears away then, both names show the cleared store. The second copy is always a file of its own, and is not touched.
 
   Seven days means the first start after that, or the first day while the program runs. It is only done by a program that knows where its versions are: a daemon or an app from our releases, or a command that opens the
   store itself. **Two never do it:**

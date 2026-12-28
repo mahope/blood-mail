@@ -273,7 +273,7 @@ whatever asks for it:
 - There is room for 1,000 lines. After that the owner cannot look at more until the trial has ended. It does not end by itself then, because a window that works
   has ended it long before.
 - "Sync now" and the start of a backup write in the store too, so they end the trial first, as a change does.
-- A thread that was put away comes back when the trial has ended. A request from an agent that is out of date is marked as that the next time it is opened.
+- A thread that was put away comes back when the trial has ended. What a removed account left is cleared away from then on ([ADR 25](0025-what-a-removed-account-leaves.md)). A request from an agent that is out of date is marked as that the next time it is opened.
 
 **A store that is a link to a file in another place is not used.** The changed file would take the place of the link, and the mail would move to another disk without a word. The engine does not open such a file either, but only says that
 it could not. So a version on trial says why and is not tried again, and one that is installed by hand says the same. A link to the whole folder works.
