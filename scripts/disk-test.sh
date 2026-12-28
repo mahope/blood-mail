@@ -146,10 +146,10 @@ for bad in crash silent; do
     grep -q "^UNTRIED code: good -> $bad " "$dir/out" && ! grep -qE '^(BROKEN|MISSED|caught)' "$dir/out" || { cat "$dir/out"; fail "nobody can say what $bad means"; }
 done
 # --check finds it without running a test, goes on after it, and leaves nothing behind.
-printf 'small\tcode\tgood\tunbuilt\nsmall\tcode\tgood\tother\nsmall\tcode\tgood\tslow\nsmall\tcode\tnowhere\tx\nsmall\tgone\tgood\tx\nlarge\tcode\tgood\tbroken' > scripts/mutants.txt
+printf 'small\tcode\tgood\tunbuilt\nsmall\tcode\tgood\tother\nsmall\tcode\tgood\tslow\nsmall\tcode\tnowhere\tx\nsmall\tgone\tgood\tx\nsmall\nlarge\tcode\tgood\tbroken' > scripts/mutants.txt
 rm -f "$SEEN"/*
 if scripts/mutants.sh --check > "$dir/out"; then fail "--check did not report code that does not build"; fi
-for want in '^BROKEN  code: good -> unbuilt ' '^UNTRIED code: good -> slow ' '^STALE   code: ' '^STALE   gone is not there$' '^2 of 6 can be built$'; do
+for want in '^BROKEN  code: good -> unbuilt ' '^UNTRIED code: good -> slow ' '^STALE   code: ' '^STALE   gone is not there$' '^STALE    is not there$' '^2 of 7 can be built$'; do
     [ "$(grep -c "$want" "$dir/out")" = 1 ] || { cat "$dir/out"; fail "expected once: $want"; }
 done
 [ -z "$(ls "$SEEN")" ] || fail "--check ran a test"

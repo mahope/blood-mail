@@ -116,13 +116,13 @@ if [ -n "$only_check" ]; then
     copy_to "$work/all"; copy_to "$work/whole"
     good=0
     # When the code that is not broken does not build, every line would get the blame.
-    builds "$work/all" "the code as it is" "" "" || { echo "Nothing was broken yet. Make the code build first"; exit 1; }
+    builds "$work/all" "the code as it is" "" "" || { echo "Nothing was broken yet. The code has to build as it is before that"; exit 1; }
     while IFS=$'\t' read -r package file old new || [ -n "$package" ]; do
         case $package in ''|'#'*) continue ;; esac
         if [ $# -gt 0 ] && [[ " $* " != *" $package "* ]]; then continue; fi
         n=$((n + 1))
         if break_in "$work/all" "$file" "$old" "$new" && builds "$work/all" "$file" "$old" "$new"; then good=$((good + 1)); fi
-        if [ -e "$work/whole/$file" ]; then cp "$work/whole/$file" "$work/all/$file"; fi
+        if [ -f "$work/whole/$file" ]; then cp "$work/whole/$file" "$work/all/$file"; fi
     done < "${MUTANTS:-scripts/mutants.txt}"
     echo "$good of $n can be built"
     [ "$n" -gt 0 ] && [ "$good" = "$n" ]
