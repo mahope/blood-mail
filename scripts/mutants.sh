@@ -6,8 +6,8 @@
 # Broken code that does not build says nothing about the tests. It is called BROKEN, and not MISSED, and the run fails. --check looks for
 # only that, one after the other in one copy, and runs no tests. That is much faster, so do it first when lines are new.
 # ONLY=TEXT runs only the tests with that text, which is faster: what they catch, all of them catch.
-# BLOOD_JOBS sets how many run at once (default 4), and MUTANT_SECONDS how long each may take (default
-# 900). That includes building it, so it is longer than one test may take.
+# BLOOD_JOBS sets how many run at once (default 4), and MUTANT_SECONDS how long the look at the code may take, and then the tests
+# (default 900 for each). That includes building them, so it is longer than one test may take.
 # Each works on a copy of the cache of its package, which can be gigabytes. Fewer run at once when the copies would together
 # be larger than BLOOD_COPIES_MB (default 6000). One always runs.
 # The working copy is not changed.
@@ -16,6 +16,7 @@ cd "$(dirname "$0")/.."
 root=$PWD
 only_check=
 if [ "${1:-}" = --check ]; then only_check=1; shift; fi
+for word in "$@"; do case $word in -*) echo "$word is not known here. --check comes first, and then the packages" >&2; exit 2 ;; esac; done
 # As in scripts/test.sh. A test that only ran out of time has not noticed anything.
 export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-300000}
 mkdir -p "$root/build"
@@ -54,6 +55,7 @@ copy_to() { mkdir -p "$1"; tar -C "$root" --exclude=./build --exclude=./.blood -
 # Breaks the code in a copy. Says why, and answers no, when the text is not in exactly one place.
 break_in() {
     local copy=$1 file=$2 old=${3//⏎/$'\n'} new=${4//⏎/$'\n'} places
+    if [ ! -f "$copy/$file" ]; then echo "STALE   $file is not there"; return 1; fi
     places=$(OLD=$old perl -0777 -ne '$n = () = /(?=\Q$ENV{OLD}\E)/g; END { print $n + 0 }' "$copy/$file")
     if [ "$places" = 0 ]; then echo "STALE   $file: '$3' is not there"; return 1; fi
     if [ "$places" != 1 ]; then echo "UNCLEAR $file: '$3' is in $places places. Write more of what is around the one that is meant"; return 1; fi
@@ -65,9 +67,12 @@ builds() {
     local copy=$1 code=0
     (cd "$copy" && timeout "${MUTANT_SECONDS:-900}" blood --db "$copy/db" check) > "$copy.check" 2>&1 < /dev/null || code=$?
     if [ "$code" = 0 ]; then return 0; fi
-    if [ "$code" = 137 ] || [ "$code" = 124 ]; then echo "UNTRIED $2: $3 -> $4 (exit $code)"
-    else printf '%s\n' "BROKEN  $2: $3 -> $4 (it does not build)
-$(grep -E 'rejected|error' "$copy.check" | head -n 3 | cut -c1-240)"; fi
+    # Only code that was turned down is broken. When it was stopped, or could not be looked at, nobody knows.
+    if grep -q rejected "$copy.check" && [ "$code" != 137 ] && [ "$code" != 124 ]; then
+        printf '%s\n' "BROKEN  $2: $3 -> $4 (it does not build)
+$(grep rejected "$copy.check" | head -n 3 | cut -c1-240)"
+    else printf '%s\n' "UNTRIED $2: $3 -> $4 (exit $code)
+$(tail -n 3 "$copy.check" | cut -c1-240)"; fi
     return 1
 }
 
@@ -89,10 +94,15 @@ $(grep -E '^ *fail cases=' "$work/$n.log" | cut -c1-240)"
         # Killed, mostly because the memory was full, or stopped for the time it took. That says nothing about the tests.
         echo "UNTRIED $file: $4 -> $5 (exit $code)"
         echo bad > "$work/$n.result"
-    elif [ "$code" != 0 ] && { grep -qE ' refused=[1-9]' "$work/$n.log" || ! grep -qE '(^| )passed=[0-9]' "$work/$n.log"; }; then
+    elif [ "$code" != 0 ] && grep -qE 'refused request|rejected| refused=[1-9]' "$work/$n.log"; then
         # What `check` accepts can still be turned down when the tests are built, all of them or some.
         printf '%s\n' "BROKEN  $file: $4 -> $5 (exit $code, the tests do not build)
 $(grep -E 'rejected|error' "$work/$n.log" | head -n 3 | cut -c1-240)"
+        echo bad > "$work/$n.result"
+    elif [ "$code" != 0 ] && ! grep -qE '(^| )passed=[0-9]' "$work/$n.log"; then
+        # It ended without a word about the tests, as when it crashed, or when ONLY fits none of them.
+        printf '%s\n' "UNTRIED $file: $4 -> $5 (exit $code)
+$(tail -n 3 "$work/$n.log" | cut -c1-240)"
         echo bad > "$work/$n.result"
     else
         echo "MISSED  $file: $4 -> $5 (exit $code)"; grep -E 'rejected|error' "$work/$n.log" | head -n 3 || true
@@ -103,20 +113,22 @@ $(grep -E 'rejected|error' "$work/$n.log" | head -n 3 | cut -c1-240)"
 
 n=0
 if [ -n "$only_check" ]; then
-    copy_to "$work/all"
+    copy_to "$work/all"; copy_to "$work/whole"
     good=0
-    while IFS=$'\t' read -r package file old new; do
+    # When the code that is not broken does not build, every line would get the blame.
+    builds "$work/all" "the code as it is" "" "" || { echo "Nothing was broken yet. Make the code build first"; exit 1; }
+    while IFS=$'\t' read -r package file old new || [ -n "$package" ]; do
         case $package in ''|'#'*) continue ;; esac
         if [ $# -gt 0 ] && [[ " $* " != *" $package "* ]]; then continue; fi
         n=$((n + 1))
         if break_in "$work/all" "$file" "$old" "$new" && builds "$work/all" "$file" "$old" "$new"; then good=$((good + 1)); fi
-        cp "$root/$file" "$work/all/$file"
+        if [ -e "$work/whole/$file" ]; then cp "$work/whole/$file" "$work/all/$file"; fi
     done < "${MUTANTS:-scripts/mutants.txt}"
     echo "$good of $n can be built"
     [ "$n" -gt 0 ] && [ "$good" = "$n" ]
     exit
 fi
-while IFS=$'\t' read -r package file old new; do
+while IFS=$'\t' read -r package file old new || [ -n "$package" ]; do
     case $package in ''|'#'*) continue ;; esac
     if [ $# -gt 0 ] && [[ " $* " != *" $package "* ]]; then continue; fi
     room=$(need "$package")

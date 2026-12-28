@@ -15,10 +15,12 @@ shift; db=$1; name=${3:-$2}
 # The code is looked at before the tests run. What is `odd` or `partly` so is accepted then, and turned down when the tests are built.
 if [ "$2" = check ]; then
     if grep -qs slow code; then exit 124; fi
+    if grep -qs crash code; then echo "the disk is full"; exit 139; fi
     if grep -qs unbuilt code; then echo "[load] rejected syntax_error: expected a brace"; exit 1; fi
     exit 0
 fi
 if grep -qs odd code; then echo "refused request: [load] rejected unbound_name: f"; exit 2; fi
+if grep -qs silent code; then echo "no test has that text"; exit 2; fi
 if grep -qs partly code; then echo "rejected unbound_name: f"; echo "ok listed=0 passed=1 failed=0 skipped=0 refused=1"; exit 1; fi
 mkdir -p "$db"
 mb=8; [ "$name" != large ] || mb=30
@@ -137,11 +139,17 @@ for bad in unbuilt odd partly; do
     done
     if grep -q '^MISSED' "$dir/out"; then cat "$dir/out"; fail "code that does not build was called missed"; fi
 done
+# When nobody can say, it is neither of them.
+for bad in crash silent; do
+    printf 'small\tcode\tgood\t%s\n' "$bad" > scripts/mutants.txt
+    if BLOOD_JOBS=1 scripts/mutants.sh > "$dir/out"; then fail "a run that ended without an answer was not reported: $bad"; fi
+    grep -q "^UNTRIED code: good -> $bad " "$dir/out" && ! grep -qE '^(BROKEN|MISSED|caught)' "$dir/out" || { cat "$dir/out"; fail "nobody can say what $bad means"; }
+done
 # --check finds it without running a test, goes on after it, and leaves nothing behind.
-printf 'small\tcode\tgood\tunbuilt\nsmall\tcode\tgood\tother\nsmall\tcode\tgood\tslow\nsmall\tcode\tnowhere\tx\nlarge\tcode\tgood\tbroken\n' > scripts/mutants.txt
+printf 'small\tcode\tgood\tunbuilt\nsmall\tcode\tgood\tother\nsmall\tcode\tgood\tslow\nsmall\tcode\tnowhere\tx\nsmall\tgone\tgood\tx\nlarge\tcode\tgood\tbroken' > scripts/mutants.txt
 rm -f "$SEEN"/*
 if scripts/mutants.sh --check > "$dir/out"; then fail "--check did not report code that does not build"; fi
-for want in '^BROKEN  code: good -> unbuilt ' '^UNTRIED code: good -> slow ' '^STALE   code: ' '^2 of 5 can be built$'; do
+for want in '^BROKEN  code: good -> unbuilt ' '^UNTRIED code: good -> slow ' '^STALE   code: ' '^STALE   gone is not there$' '^2 of 6 can be built$'; do
     [ "$(grep -c "$want" "$dir/out")" = 1 ] || { cat "$dir/out"; fail "expected once: $want"; }
 done
 [ -z "$(ls "$SEEN")" ] || fail "--check ran a test"
@@ -149,4 +157,15 @@ if ls build | grep -q mutants; then fail "--check left its copy behind"; fi
 [ "$(cat code)" = good ] || fail "--check changed the working copy"
 scripts/mutants.sh --check large > "$dir/out" || { cat "$dir/out"; fail "--check of one package"; }
 grep -q '^1 of 1 can be built$' "$dir/out" || { cat "$dir/out"; fail "--check looked at another package"; }
+# A last line without an end counts here too, and a line break in a text is one.
+printf 'one\ntwo\n' > code
+printf 'small\tcode\tone⏎two\tbroken⏎two\nsmall\tcode\ttwo\tother' > scripts/mutants.txt
+if BLOOD_JOBS=1 scripts/mutants.sh > "$dir/out"; then fail "the last line was passed over"; fi
+grep -q '^caught  code: one⏎two' "$dir/out" && grep -q '^1 of 2 caught$' "$dir/out" || { cat "$dir/out"; fail "the last line, or a line break"; }
+if scripts/mutants.sh small --check > "$dir/out" 2>&1; then fail "a word that is not known was taken for a package"; fi
+grep -q '^--check is not known here' "$dir/out" || { cat "$dir/out"; fail "nobody is told that --check comes first"; }
+# Code that did not build before it was broken is not the fault of the list.
+echo unbuilt > code
+if scripts/mutants.sh --check > "$dir/out"; then fail "--check passed code that does not build"; fi
+grep -q '^Nothing was broken yet' "$dir/out" && ! grep -q 'can be built$' "$dir/out" || { cat "$dir/out"; fail "the list gets the blame for the code"; }
 echo "ok: the caches stay within their limits, and what failed is kept"
