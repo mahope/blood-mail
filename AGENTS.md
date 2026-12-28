@@ -28,6 +28,7 @@ scripts/server-test.sh                            # against a real server; needs
                                                   # changing sync/, jmap/ or store/
                                                   # Run `bin` after changing how mail is deleted or moved
 OVER=imap scripts/server-test.sh                  # the same with IMAP, and SMTP for sending. Set LONGEST=1500 on a slow machine
+BIN=DIR scripts/closed.sh SERVER send later       # the same without Docker and without root, in a room with no network (bubblewrap)
 scripts/imap-test.sh                              # imap, smtp and compose against the same server; under a minute
 ```
 

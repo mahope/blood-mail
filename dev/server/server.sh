@@ -13,6 +13,9 @@
 # With BLOOD_MAIL_PORTS=1 it also listens for IMAP and SMTP on 127.0.0.1, and `env` prints those ports, the name of
 # the file with its certificate, and as MAIL_TEST_IMAP and MAIL_TEST_SEND addresses for reading and for sending without
 # encryption, which are only for this computer.
+# BLOOD_MAIL_PROGRAM=FILE runs that file, which is the server too, and no container. scripts/closed.sh does it, with a version of its
+# own, and says with BLOOD_MAIL_FOLDER where everything is made then. There `env` prints only the ports without encryption. The program is refused where
+# there is any network but this computer's own, because the server then listens on every address.
 # BLOOD_MAIL_LIMITS=1 keeps its limit for how much mail one person can get, to see what happens then.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -20,7 +23,12 @@ cd "$(dirname "$0")/../.."
 IMAGE=stalwartlabs/stalwart:v1.3.1@sha256:da0483a0799aee8ceba5233e85c89ca7aff26ad07c4b14aeab4c56a2e37d402a
 label=${BLOOD_MAIL_SERVER:-default}
 name="blood-mail-test-$(printf '%s' "$PWD/$label" | sha256sum | cut -c1-10)"
+program=${BLOOD_MAIL_PROGRAM:-}
+# Ports under 1024 are not for an ordinary program, so 143 is 1143 there.
+up=0; [ -z "$program" ] || up=1000
+# The other place only counts where the program runs, because this folder is removed.
 dir=$PWD/build/server/$label
+[ -z "$program" ] || dir=${BLOOD_MAIL_FOLDER:-$PWD/build/server}/$label
 
 # How the server is set up. Count it up when `make` does something else, so that nobody goes on with an older one.
 SETUP=2
@@ -28,7 +36,24 @@ SETUP=2
 fail() { echo "server: $*" >&2; exit 1; }
 # It is part of the name of a folder that is removed.
 case $label in "" | -* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-]*) fail "BLOOD_MAIL_SERVER can only have letters, digits and hyphens" ;; esac
-port_now() { docker port "$name" 8080/tcp 2>/dev/null | sed -n 's/^127\.0\.0\.1://p'; }
+# The process that this script started, and no other with the same number.
+alive() { [ -s "$dir/process" ] && [ "$(readlink "/proc/$(cat "$dir/process")/exe" 2> /dev/null)" = "$(readlink -f "$program")" ]; }
+port_of() {
+    if [ -n "$program" ]; then if alive; then echo "$(($1 + up))"; fi; return; fi
+    docker port "$name" "$1/tcp" 2> /dev/null | sed -n 's/^127\.0\.0\.1://p'
+}
+port_now() { if [ -n "$program" ]; then if alive; then echo 8080; fi; else port_of 8080; fi; }
+# Ends it, and keeps its data.
+end() {
+    if [ -z "$program" ]; then docker rm -f "$name" > /dev/null 2>&1 || true; return; fi
+    alive || return 0
+    # It can end by itself meanwhile.
+    kill "$(cat "$dir/process")" 2> /dev/null || true
+    for _ in $(seq 100); do alive || return 0; sleep 0.1; done
+    kill -KILL "$(cat "$dir/process")" 2> /dev/null || true
+    for _ in $(seq 50); do alive || return 0; sleep 0.1; done
+    fail "it does not end"
+}
 secret() { sed -n "s/^$1=//p" "$dir/passwords"; }
 
 wait_ready() {
@@ -39,7 +64,7 @@ wait_ready() {
         if [ -n "$p" ] && curl -fs -m 2 -o /dev/null "http://127.0.0.1:$p/healthz/live"; then return 0; fi
         sleep 0.1
     done
-    docker logs --tail 20 "$name" >&2 || true
+    if [ -n "$program" ]; then tail -n 20 "$dir/log" >&2 || true; else docker logs --tail 20 "$name" >&2 || true; fi
     fail "it did not answer within a minute"
 }
 
@@ -55,6 +80,14 @@ free_port() {
 
 run() {
     local port more=() volume
+    if [ -n "$program" ]; then
+        # What is after --env-file, as for a container.
+        [ -z "${2:-}" ] || mapfile -t more < "$2"
+        env "STALWART_PUBLIC_URL=http://127.0.0.1:8080" "${more[@]}" "$program" --config "$dir/config/config.json" >> "$dir/log" 2>&1 < /dev/null &
+        echo $! > "$dir/process"
+        wait_ready
+        return
+    fi
     port=$(free_port)
     if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then more=(-p 127.0.0.1::993 -p 127.0.0.1::143 -p 127.0.0.1::465 -p 127.0.0.1::25 -p 127.0.0.1::587); fi
     # The labels say that this is a test that can be made again, and which job of the queue it belongs to, so what is left
@@ -103,8 +136,10 @@ no_limits() {
 }
 
 make() {
+    local data=/var/lib/stalwart/
     mkdir -p "$dir/config"; chmod 700 "$dir"; chmod 755 "$dir/config"
-    echo '{"@type":"RocksDb","path":"/var/lib/stalwart/"}' > "$dir/config/config.json"
+    if [ -n "$program" ]; then data=$dir/data/; mkdir "$data"; fi
+    printf '{"@type":"RocksDb","path":"%s"}\n' "$data" > "$dir/config/config.json"
     (umask 077; for who in admin alice bob carol dave erin frank; do echo "$who=$(head -c 18 /dev/urandom | base64 | tr '+/' 'xy')"; done > "$dir/passwords")
     (umask 077; printf 'STALWART_RECOVERY_MODE=1\nSTALWART_RECOVERY_ADMIN=admin:%s\n' "$(secret admin)" > "$dir/setup.env")
     # In this mode only the management part runs.
@@ -116,7 +151,7 @@ make() {
         [\"x:Application/set\",{\"update\":{\"$(web_interface)\":{\"enable\":false}}},\"2\"],
         [\"x:Http/set\",{\"update\":{\"singleton\":{\"rateLimitAuthenticated\":null,\"rateLimitAnonymous\":null}}},\"3\"],
         [\"x:Jmap/set\",{\"update\":{\"singleton\":{\"uploadQuota\":1000000000,\"maxUploadCount\":100000}}},\"4\"]" | manage > /dev/null
-    docker rm -f "$name" > /dev/null
+    end
     # It makes its limits for mail, and the ports it listens on, when it starts the usual way.
     sed -i "/MODE/d" "$dir/setup.env"
     run --env-file "$dir/setup.env"
@@ -124,18 +159,16 @@ make() {
     [ -n "${BLOOD_MAIL_LIMITS:-}" ] || no_limits
     # IMAP and SMTP without encryption, which the program takes only from this computer.
     if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
-        calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:143":true},"protocol":"imap","useTls":false,"implicitTls":false},
-                "s":{"name":"smtp-here","bind":{"[::]:587":true},"protocol":"smtp","useTls":false,"implicitTls":false}}},"0"],
+        calls '["x:NetworkListener/set",{"create":{"i":{"name":"imap-here","bind":{"[::]:'$((143 + up))'":true},"protocol":"imap","useTls":false,"implicitTls":false},
+                "s":{"name":"smtp-here","bind":{"[::]:'$((587 + up))'":true},"protocol":"smtp","useTls":false,"implicitTls":false}}},"0"],
             ["x:MtaStageAuth/set",{"update":{"singleton":{"saslMechanisms":{"match":{"0":{"if":"local_port != 25","then":"[plain, login]"}},"else":"false"}}}},"2"],
             ["x:Imap/set",{"update":{"singleton":{"allowPlainTextAuth":true,"rateLimit":null,"maxConcurrentConnections":64}}},"1"]' | manage > /dev/null
     fi
-    docker rm -f "$name" > /dev/null
+    end
     rm "$dir/setup.env"
     run
     echo "$SETUP" > "$dir/ready"
 }
-
-port_of() { docker port "$name" "$1/tcp" | sed -n 's/^127\.0\.0\.1://p'; }
 
 # The certificate is read inside the container, so nobody else can have answered.
 certificate() {
@@ -144,17 +177,26 @@ certificate() {
 }
 
 stop() {
-    docker rm -f "$name" > /dev/null 2>&1 || true
-    docker volume rm "$name" > /dev/null 2>&1 || true
+    end
+    [ -n "$program" ] || docker volume rm "$name" > /dev/null 2>&1 || true
     rm -rf "$dir"
 }
 
+# Whether what `make` made is still there.
+made() { [ -e "$dir/ready" ] && if [ -n "$program" ]; then [ -d "$dir/data" ]; else docker volume inspect "$name" > /dev/null 2>&1; fi; }
+
+if [ -n "$program" ]; then
+    [ -x "$program" ] || fail "$program is not a program"
+    # Two lines of names, and then one for each network there is.
+    [ "$(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ')" = lo ] || fail "there is a network here. Use scripts/closed.sh"
+fi
+
 case "${1:-}" in
     start)
-        docker info > /dev/null 2>&1 || fail "Docker does not run here"
-        if [ -e "$dir/ready" ] && docker volume inspect "$name" > /dev/null 2>&1; then
+        [ -n "$program" ] || docker info > /dev/null 2>&1 || fail "Docker does not run here"
+        if made; then
             [ "$(cat "$dir/ready")" = "$SETUP" ] || fail "this server was set up by another version of this script. \`$0 reset\` throws it and its mail away and makes a new one"
-            if [ -z "$(port_now || true)" ]; then docker rm -f "$name" > /dev/null 2>&1 || true; run; fi
+            if [ -z "$(port_now || true)" ]; then end; run; fi
             wait_ready
         else stop; make; fi
         "$0" env ;;
@@ -165,13 +207,16 @@ case "${1:-}" in
         echo "MAIL_TEST_URL=http://127.0.0.1:$(port_now)"
         echo "MAIL_TEST_PASSWORDS=$dir/passwords"
         if [ -n "${BLOOD_MAIL_PORTS:-}" ]; then
-            certificate
-            echo "MAIL_TEST_CERTIFICATE=$dir/certificate.der"
-            echo "MAIL_TEST_IMAPS=$(port_of 993)"
+            # Those with encryption are ports under 1024, and only scripts/imap-test.sh needs them.
+            if [ -z "$program" ]; then
+                certificate
+                echo "MAIL_TEST_CERTIFICATE=$dir/certificate.der"
+                echo "MAIL_TEST_IMAPS=$(port_of 993)"
+                echo "MAIL_TEST_SMTPS=$(port_of 465)"
+                echo "MAIL_TEST_SMTP=$(port_of 25)"
+            fi
             echo "MAIL_TEST_IMAP=imap://127.0.0.1:$(port_of 143)"
             echo "MAIL_TEST_SEND=smtp://127.0.0.1:$(port_of 587)"
-            echo "MAIL_TEST_SMTPS=$(port_of 465)"
-            echo "MAIL_TEST_SMTP=$(port_of 25)"
         fi ;;
     *) sed -n '2,/^set /p' "$0" | sed '/^set /d; s/^# \{0,1\}//' >&2; exit 2 ;;
 esac
