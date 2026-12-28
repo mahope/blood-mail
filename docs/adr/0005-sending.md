@@ -159,8 +159,9 @@ again and again, and counts what each of two people got, one of them hidden, and
 
 ## What is left out
 
-- A draft that came back before drafts were marked has no mark, and neither has one that comes back because the owner goes to an older version. Only the
-  notice says it.
+- A draft that came back before drafts were marked has no mark, and neither has one that comes back because the owner goes to an older version. What
+  waited to be sent in the copy has only a notice. What was still a draft in it, and was sent since, has nothing: `mail update back copy` says so before
+  anything is changed.
 - A server that keeps no list of what it was asked to send cannot say what became of a lost answer. Then the owner has to look.
 - One hole cannot be closed from here: a server that remembers older messages and has lost just this one, after a crash or when it was set
   back to a copy from before. If it had sent the message, and the answer was lost too, everybody gets it twice. The same goes for a server
