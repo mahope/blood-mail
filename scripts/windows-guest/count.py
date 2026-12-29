@@ -176,10 +176,14 @@ def look(out, known, slow):
         lines = []
     # As many as can be read in one line. How many there are is said first.
     most = 40
-    good, bad, before = collections.Counter(), set(), {}
+    good, bad, before, lost = collections.Counter(), set(), {}, False
     for line in lines[done:]:
         done += 1
-        # A machine that was cut off while it wrote can leave zeros.
+        # A machine that was cut off while it wrote can leave zeros in the place of a store. Nobody knows which one that was, so no case counts here then. What
+        # stands beside them is looked at all the same.
+        if "\0" in line:
+            say("BROKEN there are zeros in the list of the stores, so one of them can be missing")
+            lost = True
         line = line.strip("\0")
         if not line:
             continue
@@ -225,7 +229,7 @@ def look(out, known, slow):
         else:
             good[case] += 1
     for case, n in good.items():
-        if case not in bad:
+        if case not in bad and not lost:
             say(f"PASS {case} counted, {n} times")
     with open(seen, "w") as f:
         f.write(str(done))

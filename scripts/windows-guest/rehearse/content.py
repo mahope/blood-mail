@@ -320,10 +320,16 @@ with tempfile.TemporaryDirectory(dir=base) as top:
         ("its line has no end", "week\tweek\n", r"BROKEN a line in the list of the stores is not whole"),
         ("nobody knows what it was", beside.format(whole).replace("v013", "v019"), r"BROKEN week counted week: // .* // it is a FileNotFoundError"),
         ("its disk is not there", beside.format("@SLOW:data/mail.db"), r"BROKEN week counted week: // the store is not there // it is a FileNotFoundError"),
-        ("its line is of nothing", "x\0y\n", r"BROKEN a line in the list of the stores is not whole"),
     ):
         said = ask(top, s.db if line else no_raw, "v013", "same", *([line, beside.format(whole).replace("week", "damaged")] if line else ["", beside.format("-")]), whole="v019" not in (line or ""))
         check(re.search(right, said) and (not line or " PASS letters counted" in said and " PASS damaged counted" in said), f"one store that cannot be read, and two that can: {what}", said)
+    # Zeros are what is left of a line that was lost. Then nothing in the list counts, and what is wrong in the others is said all the same.
+    whole_line = beside.format(whole)
+    for what, line, after in ("a line of zeros", "\0" * 90 + "\n", ""), ("zeros before a whole line", "\0" * 90 + whole_line, ""), ("zeros at the end", "", "\0" * 90), ("zeros in a line", "x\0y\n", ""):
+        said = ask(top, s.db, "v013", "same", line, after)
+        check("BROKEN there are zeros in the list of the stores" in said and " PASS " not in said, f"the list has zeros: {what}", said)
+        said = ask(top, no_raw, "v013", "same", line.replace(whole, "-"), after)
+        check("BROKEN there are zeros in the list of the stores" in said and "FAIL letters counted" in said and " PASS " not in said, f"the list has zeros, and a store is spoiled: {what}", said)
     # What is wrong with the store itself is a fault of the program, also when SQLite can read it and nobody can count with it. What is wrong with this computer is not.
     for what, sql, rule, right in (
         ("a time is a word", "UPDATE audit SET at = 'soon' WHERE id = 3", good, r"DAMAGED: something in the store is of another kind than it has to be // it is a ValueError"),
