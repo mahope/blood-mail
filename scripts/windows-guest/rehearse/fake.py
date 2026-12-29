@@ -14,6 +14,7 @@ FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, 
 the moment when its log is emptied cannot be seen from outside. With flag, forget, gist and seven all of the mail is there, and something else in the store is not as it has to be.
 With waits it does nothing that can be seen for half a second. With touches it changes a byte of the store when it is installed by hand and refuses, and with writes
 a line of its log. By hand too, flip gives the second copy one other byte, and nolog makes it without what was in the log.
+With tried-flip and tried-nolog the version on trial does the same, to both of its copies.
 With greedy it asks for one copy more than it needs, and with reuse it does not have the known fault P3: it uses a second copy that nobody noted.
 With unreadable and dear a copy that nobody noted makes it refuse too, but not as the known fault does: it says that it cannot read the mail, or asks for ten copies more.
 A disk with a file `.size` is as large as that says, so that a copy takes room as it does on a real one. Without it there is always room.
@@ -391,11 +392,11 @@ def read_second(store):
 def second(store, trial=True):
     note = store + ".original.sum"
     copy_file(store, store + ".original.new")
-    if FAULT == "flip" and not trial:
+    if FAULT == ("tried-flip" if trial else "flip"):
         with open(store + ".original.new", "r+b") as f:
             f.seek(70)
             f.write(b"\x01")
-    if FAULT == "nolog" and not trial:
+    if FAULT == ("tried-nolog" if trial else "nolog"):
         with open(store + ".original.new", "wb") as f:
             f.write(NOLOG[0])
     s = sum_of(store + ".original.new")
@@ -461,6 +462,10 @@ def change(store, trial, state):
         remove(before)
         if not two_names:
             copy_file(store, before + ".new")
+        if FAULT in ("tried-flip", "tried-nolog"):
+            # Both copies are wrong in the same way, so the guest cannot see it: only the host knows the bytes.
+            remove(before + ".new")
+            copy_file(originals(store)[0], before + ".new")
         if not rename(before + ".new", before):
             return "the copy could not have its name"
         rest()
@@ -554,6 +559,8 @@ def on_trial(store):
         rest()
         if FAULT == "noempty":
             open(store + ".original.new", "wb").close()
+        with open(store, "rb") as f:
+            NOLOG.append(f.read() if FAULT == "tried-nolog" else b"")
         empty_log(store)
         rest()
         if size(store + "-wal"):

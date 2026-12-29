@@ -287,6 +287,43 @@ def one(v, number, form, store):
             count.give(f"{store}-goes-on", p.db, store, p.rule("back +message:fourth"))
 
 
+def both(p):
+    return [sum_of(p.db), sum_of(p.db + "-wal") if size(p.db + "-wal") else "-"]
+
+
+def refuses(v, number):
+    # A version without its signature, and one with another. As in the case `direct-1`, after the version before was asked, so that it can have a log.
+    p = Place("refuses", v)
+    p.fill(v)
+    text = os.path.join(p.root, "versions", NEW, "update.txt")
+    for how in "without its signature", "with another signature":
+        said = p.names(v == "v013")
+        was = both(p)
+        if v == "v010":
+            check(was[1] != "-", f"{number} leaves a log", p.tale())
+        shutil.rmtree(os.path.dirname(text), ignore_errors=True)
+        p.choose()
+        t = open(text).read()
+        os.remove(text)
+        if how != "without its signature":
+            with open(text, "w") as f:
+                f.write(("b" if t[0] == "a" else "a") + t[1:])
+        answer = p.run("version")
+        check(number in answer[1] and not p.is_new() and both(p) == was, f"{number} does not use {NEW} {how}, and its store and log have the same bytes", f"{answer} {was} {both(p)} {p.tale()}")
+        now = p.names(v == "v013")
+        check(said == now == expected(v), f"and {number} has the same as before", now)
+    count.give(f"{v}-refuses", p.db, v, p.rule())
+    # Then the real one. Its copy has to be the store with the log in it, byte for byte.
+    was, rule = both(p), p.rule()
+    count.give(f"{v}-ready", p.db, v, rule)
+    shutil.rmtree(os.path.dirname(text), ignore_errors=True)
+    p.choose()
+    said = p.run("list")
+    made = p.originals()
+    if check(p.is_new() and len(made) == 1 and sum_of(p.db + ".kept") == sum_of(made[0]) and sum_of(made[0]).startswith(made[0][-16:]), f"{number} becomes {NEW}, with two copies that are the same", f"{said} {p.tale()}"):
+        count.give(f"{v}-copy", made[0], v, rule.replace("same", f"same emptied:{was[0]}:{was[1]}", 1))
+
+
 def gives_up(v, number, form):
     # Both starts of the new version fail after the swap, because it cannot write what the copy is from.
     p = Place("twice", v)
@@ -310,6 +347,7 @@ for v, (number, form) in OLD.items():
         part(f"the update of {store}", one, v, number, form, store)
     if signed:
         part(f"the update of {v} that fails two times", gives_up, v, number, form)
+        part(f"{v} and a version that is not signed", refuses, v, number)
 
 
 def again():

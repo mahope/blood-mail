@@ -36,6 +36,7 @@ of the version before in the store first, and 0.1.0 and 0.1.1 leave one. Who see
   and compares each byte with the store after the refusal. So a fault there is found when the machine is off, as `FAIL CASE counted hand-refused: BYTES`, with the pages.
 - With room it works, and then the second copy has to be exactly that too: the store with the log in it. The guest sees that there is one, that its name is that of its sum,
   and, without a log, that it is the store. The host compares each byte, as `hand-copy`.
+- After an update by the installed version the second copy is looked at in the same way, in `direct-1`, for the versions that leave a log.
 - The host does the same without a log, and compares all that is in the store in both cases. The refused command may not have left a line.
 
 ## One machine ends, and the other two go on

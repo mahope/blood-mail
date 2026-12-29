@@ -57,7 +57,13 @@ function Case-direct($part) {
       # The text of the release with another signature.
       Put $f; $t = [IO.File]::ReadAllText($text); $c = if ($t[0] -eq 'a') { 'b' } else { 'a' }; Write-Text $text ($c + $t.Substring(1))
       $sum = Both $f; Choose $f; Must 'refuses-forged' ((Version $f) -eq $n -and (Both $f) -eq $sum) (Tale $f); Has $f $all 'refuses-forged'
-      Put $f; Choose $f; Called $f.db '='; Becomes $f; Must 'installed-untouched' ((Hash $f.exe) -eq $own); Has $f $all; Keep $f "$v" $v
+      # The version before was asked, so its copy has those lines, and may have them from the log. Then only the host can say which bytes it has to have: see Case-room.
+      $was = Hash $f.db; $had = LogOf $f; if ($had -ne '-') { Keep $f "$v-ready" $v }; $gave = Calls $f.db
+      Put $f; Choose $f; Called $f.db '='; Becomes $f; Must 'installed-untouched' ((Hash $f.exe) -eq $own)
+      $o = @(Originals $f); $copy = if ($o.Count -eq 1) { Hash $o[0] } else { 'none' }
+      Must 'becomes' ($o.Count -eq 1 -and $o[0].EndsWith("-$($copy.Substring(0, [Math]::Min(16, $copy.Length)))") -and (Hash "$($f.db).kept") -eq $copy -and ($had -ne '-' -or $copy -eq $was)) "the copies are not what the store was:`n$(Files $f)"
+      if ($had -ne '-' -and $o.Count -eq 1) { Keep $f "$v-copy" $v "same emptied:${was}:$had$gave" $o[0] }
+      Has $f $all; Keep $f "$v" $v
     }
     Install $later; Fill $later 'v012'; Put $later 'v013' '0.1.3'; Copy-Item (J $src 'v013.update.txt') (J $later.versions '0.1.3' 'update.txt') -Force
     Choose $later '0.1.3' 15; [void](Say $later @('list')); Must 'begins' ((Version $later) -eq '0.1.3' -and (State $later) -notmatch 'trial') (Tale $later)
