@@ -1,6 +1,6 @@
 # Tries swap.py in Windows, with the released 0.1.3, a new version that was built for this and invented mail. For a machine that is thrown away: it
 # adds rules to the firewall. Every line that begins with RED is a mistake, and then it ends with 1.
-#     python -X utf8 try-swap.py FOLDER ARCHIVE steps|waiting|large GIGABYTES
+#     python -I -X utf8 try-swap.py FOLDER ARCHIVE steps|waiting|large GIGABYTES
 import base64, contextlib, hashlib, http.server, json, os, pathlib, re, shutil, sqlite3, struct, subprocess, sys, tarfile, threading, time, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent

@@ -322,7 +322,7 @@ def links():
     user = pathlib.Path(os.environ["USERPROFILE"])
     seen = []
     for top in (roam / "Microsoft/Windows/Start Menu", roam / "Microsoft/Internet Explorer/Quick Launch", user / "Desktop", *user.glob("OneDrive*/Desktop"), *user.glob("OneDrive*/Skrivebord")):
-        for f in top.rglob("*.lnk") if top.is_dir() else []:
+        for f in (top.glob("*.lnk") if top.name in ("Desktop", "Skrivebord") else top.rglob("*.lnk")) if top.is_dir() else []:
             try: raw = f.read_bytes()
             except OSError: continue
             # The path stands in it as text, in one of the two ways or both.
