@@ -92,18 +92,23 @@ rehearse path B '^path$' 0 '^HELD, machine B: '
 # A start on trial gets 5 seconds here, so that the slower disk needs two, as it does with 900 seconds and the real store.
 rehearse green-C C - 0 '^HELD, machine C: ' FAKE_PROVING=5
 # All of the mail is there, and something else in the store is another: a mark on a message, or a line of the log.
-rehearse flag B '^letters$' 10 'FAIL letters counted .*OTHER messages: 1 rows have another flagged' FAKE_FAULT=flag
-rehearse gist B '^letters$' 10 'FAIL letters counted .*OTHER messages: ' FAKE_FAULT=gist
-rehearse seven B '^letters$' 10 'FAIL letters counted .*SCHEMA' FAKE_FAULT=seven
+rehearse flag B '^letters$' 10 'FAIL letters counted letters: 1 wrong // OTHER messages: 1 rows have another flagged$' FAKE_FAULT=flag
+rehearse gist B '^letters$' 10 'FAIL letters counted letters: 1 wrong // OTHER messages: 1 rows have another preview$' FAKE_FAULT=gist
+rehearse seven B '^letters$' 10 'FAIL letters counted letters: 1 wrong // SCHEMA table drafts is another$' FAKE_FAULT=seven
 # It refuses, and has changed a byte.
 rehearse touches B '^room-v013$' 10 'FAIL room-v013 hand-refused' FAKE_FAULT=touches
 # 0.1.0 leaves a log, and then the host says which bytes are right.
 rehearse handlog B '^room-v010$' 0 '^HELD, machine B: '
-rehearse flip B '^room-v010$' 10 'FAIL room-v010 counted hand-copy: [0-9]+ wrong // BYTES: 1 pages' FAKE_FAULT=flip
-rehearse nolog B '^room-v010$' 10 'FAIL room-v010 counted hand-copy: [0-9]+ wrong // BYTES: ' FAKE_FAULT=nolog
-lacks="FAIL direct-1 becomes" rehearse tried-flip A '^direct-1$' 10 'FAIL direct-1 counted v010-copy: [0-9]+ wrong // BYTES: 1 pages' FAKE_FAULT=tried-flip
-lacks="FAIL direct-1 becomes" rehearse tried-nolog A '^direct-1$' 10 'FAIL direct-1 counted v010-copy: [0-9]+ wrong // BYTES: ' FAKE_FAULT=tried-nolog
-rehearse writes B '^room-v010$' 10 'FAIL room-v010 counted hand-refused: [0-9]+ wrong // BYTES: ' FAKE_FAULT=writes
+rehearse flip B '^room-v010$' 10 'FAIL room-v010 counted hand-copy: 2 wrong // BYTES: 1 pages are another than when SQLite writes the log in the store: 1 // HEADER application is another$' FAKE_FAULT=flip
+rehearse nolog B '^room-v010$' 10 'FAIL room-v010 counted hand-copy: 3 wrong // BYTES: 1 pages are another than when SQLite writes the log in the store: [0-9]+ // OTHER audit: 1 rows are new for drafts, and 2 have to be there // OTHER audit: 2 rows are new for list, and 3 have to be there$' FAKE_FAULT=nolog
+# Both copies are wrong in the same way. The versions that leave no log are the ones where the guest knows the bytes itself, and it has to say so. For the other two it
+# cannot know, and may not say it: there the host does. Without a log there is nothing to forget, so then the guest says nothing.
+flips='2 wrong // BYTES: 1 pages are another than when SQLite writes the log in the store: 1 // HEADER application is another$'
+nologs='3 wrong // BYTES: 1 pages are another than when SQLite writes the log in the store: [0-9]+ // OTHER audit: 0 rows are new for drafts, and 3 have to be there // OTHER audit: 0 rows are new for list, and 3 have to be there$'
+has='FAIL direct-1 becomes v012: the copies are not what the store was|FAIL direct-1 becomes v013: the copies are not what the store was' lacks='FAIL direct-1 becomes v01[01]' counts="FAIL direct-1 counted v011-copy: $flips" \
+    rehearse tried-flip A '^direct-1$' 10 "FAIL direct-1 counted v010-copy: $flips" FAKE_FAULT=tried-flip
+lacks='FAIL direct-1 becomes' counts="FAIL direct-1 counted v011-copy: $nologs" rehearse tried-nolog A '^direct-1$' 10 "FAIL direct-1 counted v010-copy: $nologs" FAKE_FAULT=tried-nolog
+rehearse writes B '^room-v010$' 10 'FAIL room-v010 counted hand-refused: 2 wrong // BYTES: 1 pages are another than when SQLite writes the log in the store: [0-9]+ // OTHER audit: 3 rows are new for list, and the trial gave 2$' FAKE_FAULT=writes
 rehearse forget B '^letters$' 10 'FAIL letters counted .*OTHER audit: 1 rows are gone' FAKE_FAULT=forget
 rehearse lost B '^letters$' 10 'FAIL letters counted .*LOST the message second' FAKE_FAULT=lost
 rehearse twice B '^letters$' 10 'FAIL letters counted .*TWICE the message first' FAKE_FAULT=twice

@@ -61,7 +61,7 @@ function Case-direct($part) {
       $was = Hash $f.db; $had = LogOf $f; if ($had -ne '-') { Keep $f "$v-ready" $v }; $gave = Calls $f.db
       Put $f; Choose $f; Called $f.db '='; Becomes $f; Must 'installed-untouched' ((Hash $f.exe) -eq $own)
       $o = @(Originals $f); $copy = if ($o.Count -eq 1) { Hash $o[0] } else { 'none' }
-      Must 'becomes' ($o.Count -eq 1 -and $o[0].EndsWith("-$($copy.Substring(0, [Math]::Min(16, $copy.Length)))") -and (Hash "$($f.db).kept") -eq $copy -and ($had -ne '-' -or $copy -eq $was)) "the copies are not what the store was:`n$(Files $f)"
+      Must 'becomes' ($o.Count -eq 1 -and $o[0].EndsWith("-$($copy.Substring(0, [Math]::Min(16, $copy.Length)))") -and (Hash "$($f.db).kept") -eq $copy -and ($had -ne '-' -or $copy -eq $was)) "${v}: the copies are not what the store was:`n$(Files $f)"
       if ($had -ne '-' -and $o.Count -eq 1) { Keep $f "$v-copy" $v "same emptied:${was}:$had$gave" $o[0] }
       Has $f $all; Keep $f "$v" $v
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """NOT the program. It behaves as mail does from the outside, for the rehearsal on Linux, so that the scripts of the trial can be tried.
 
-It reads which version it is from the file `version` beside it. The steps of an update are the ones of docs/adr/0011-updates.md, in the same
+It reads which version it is from the file `version` beside it. The steps of an update are the ones of docs/adr/0011-updates.md, as it is in 0.1.6, in the same
 order and with the same names of files, with a short pause at each. The older versions start the newer one, count its starts, and put the
 store back, as they do. Its stores are those of rehearse/stores.py.
 

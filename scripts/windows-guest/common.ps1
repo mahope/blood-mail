@@ -503,7 +503,7 @@ function Proof($name) {
 # ---- where the new version is in its work, seen from the files
 
 # In this order: the log is emptied, the second copy is made, .next is copied, changed, and done, the store gets the name .before too, that is
-# noted, and .next takes the name of the store. See docs/adr/0011-updates.md.
+# noted, and .next takes the name of the store. See docs/adr/0011-updates.md, as it is in 0.1.6.
 $steps = 'emptied', 'second', 'copying', 'changing', 'changed', 'named', 'noted', 'swapped'
 function Step($f) {
   $db = $f.db; $s = State $f; $before = There "$db.before"; $next = Size "$db.next"
