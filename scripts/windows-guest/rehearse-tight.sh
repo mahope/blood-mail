@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Tries what a disk with too little room does: the same guest.ps1, cases, run.sh, count.py and verdict.py as in Windows, with the real programs for Linux.
-#   scripts/windows-guest/rehearse-tight.sh WORK MAIL-0.1.3 MAIL-0.1.6 UPDATE.TXT
+#   scripts/windows-guest/rehearse-tight.sh WORK MAIL-0.1.0 MAIL-0.1.3 MAIL-0.1.6 UPDATE.TXT
 # WORK is a new or empty folder. Each MAIL is the program itself, and UPDATE.TXT is the signed text of exactly that 0.1.6.
 #   machine C   large-100 and large-kill. The store has 545 MB, and its disk has as much room for each byte of it as that of C has: 28216664 for 7186612
-#   machine B   leftover, room-v013 and again, on a disk of 512 MB
+#   machine B   leftover, room-v013, room-v010 and again, on a disk of 512 MB. 0.1.0 leaves a log, so only this shows which bytes the real 0.1.6 makes of it
 #   sending     what cannot be tried in Windows, because there is no network: rehearse/send.py
 # The disks are in memory and have an end, so nothing here needs root. What a program cannot write there, it really cannot write. It needs bwrap that
 # knows --size, pwsh 7, Python 3.9, jq, 5 GB of free memory and 12 GB in WORK. There is no network but the one inside of this computer.
@@ -18,7 +18,7 @@ LOOSE='changing|changed|named|noted|swapped'
 if [ "${1:-}" = inside ]; then
     part=$2; work=$3; cd "$work"
     case "$part" in
-        stores) "$here/stores.sh" "$work" v013; "$here/stores.sh" "$work" big ;;
+        stores) "$here/stores.sh" "$work" v010; "$here/stores.sh" "$work" v013; "$here/stores.sh" "$work" big ;;
         send) python3 -I "$here/rehearse/send.py" "$work" "$here/count.py" "$work/disk-send" ;;
         B|C)
             code=0; REHEARSAL="$here/rehearse/tight-host.sh" PAUSE=0.5 LOOK=1 STILL=120 SLOW_START=60 "$here/run.sh" "$work/$part" "$part" 90 || code=$?
@@ -29,7 +29,7 @@ if [ "${1:-}" = inside ]; then
     exit
 fi
 
-[ $# = 4 ] || { sed -n '3,4s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# = 5 ] || { sed -n '3,4s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 for x in bwrap pwsh python3 jq setsid pgrep fallocate; do command -v $x > /dev/null || { echo "rehearse-tight.sh: $x is not here" >&2; exit 2; }; done
 bwrap --help 2>&1 | grep -q -- --size || { echo "rehearse-tight.sh: this bwrap does not know --size" >&2; exit 2; }
 umask 077; mkdir -p "$1"; work="$(cd "$1" && pwd)"
@@ -37,9 +37,9 @@ umask 077; mkdir -p "$1"; work="$(cd "$1" && pwd)"
 [ "$(awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo)" -gt 5000 ] || { echo "rehearse-tight.sh: there is less than 5 GB of free memory" >&2; exit 2; }
 [ "$(df -Pm "$work" | awk 'NR == 2 { print $4 }')" -gt 12000 ] || { echo "rehearse-tight.sh: there is less than 12 GB in $work" >&2; exit 2; }
 shell="$(dirname "$(readlink -f "$(command -v pwsh)")")"
-mkdir -p "$work/run/v013" "$work/run/v016" "$work/home"
-cp "$2" "$work/run/v013/mail"; cp "$3" "$work/run/v016/mail"; cp "$4" "$work/run/v016/update.txt"; chmod 700 "$work"/run/*/mail
-for v in 3 6; do n=$((v == 3 ? 2 : 3)); for x in mail-app LICENSE.txt fonts; do if [ -e "$(dirname "${!n}")/$x" ]; then cp -r "$(dirname "${!n}")/$x" "$work/run/v01$v/"; fi; done; done
+mkdir -p "$work"/run/{v010,v013,v016} "$work/home"
+cp "$2" "$work/run/v010/mail"; cp "$3" "$work/run/v013/mail"; cp "$4" "$work/run/v016/mail"; cp "$5" "$work/run/v016/update.txt"; chmod 700 "$work"/run/*/mail
+for v in 0 3 6; do n=$((v / 3 + 2)); for x in mail-app LICENSE.txt fonts; do if [ -e "$(dirname "${!n}")/$x" ]; then cp -r "$(dirname "${!n}")/$x" "$work/run/v01$v/"; fi; done; done
 
 # box PART [MORE...]: a part with nothing of this computer but its programs, and WORK. MORE are the disks.
 box() {
@@ -71,7 +71,7 @@ judge() {
 }
 # give MACHINE CASES: a folder for it, as the workflow makes one.
 give() {
-    mkdir -p "$work/$1"/{files,known,disks/SLOW,disks/SMALL}; cp -r "$work"/run/v013 "$work"/run/v016 "$work"/files/. "$work/$1/files/"; cp "$work"/known/* "$work/$1/known/"
+    mkdir -p "$work/$1"/{files,known,disks/SLOW,disks/SMALL}; cp -r "$work"/run/{v010,v013,v016} "$work"/files/. "$work/$1/files/"; cp "$work"/known/* "$work/$1/known/"
     awk -v m="$1" -v c="$2" '$1 == m && $2 ~ c' "$here/cases.txt" > "$work/$1/files/cases.txt"
 }
 
@@ -91,9 +91,12 @@ tries=$(grep -c ' wanted [a-z]*, ended at ' "$work/C/out/lines.txt" || true); me
 if [ "$tries" -gt 0 ] && [ "$measured" = $((tries + 2)) ]; then echo "ok    the room was measured before each of $tries tries and both whole updates"; else bad "the room was measured $measured times for $tries tries and two updates"; fi
 
 echo "=== Machine B on a disk of 512 MB, from $(date +%T)"
-give B '^(leftover|room-v013|again)$'
+give B '^(leftover|room-v013|room-v010|again)$'
 code=0; box B --size 536870912 --tmpfs "$work/B/disks/SMALL" > "$work/B.txt" 2>&1 || code=$?; judge B $code
 if grep -hE ' KNOWN P3 leftover ' "$work/B/out/lines.txt" | cut -c1-330; then echo "ok    the known fault P3 was seen, and has its name. It is no pass"; else bad "the known fault P3 was not seen"; fi
+
+if ! grep -qE '^room-v010.hand-refused.* emptied:[0-9a-f]{64}:[0-9a-f]{64} ' "$work/B/out/sums.txt"; then bad "0.1.0 left no log, or was not refused, so nobody has seen which bytes come of it"
+elif grep -qE ' PASS room-v010 counted, ' "$work/B/out/count.txt"; then echo "ok    0.1.6 writes the log of 0.1.0 in the store as SQLite does, byte for byte, before it refuses"; else bad "the bytes after a refusal, with the log of 0.1.0: $(grep -hoE 'BYTES: .*' "$work/B/out/count.txt" | head -n 3 | cut -c1-300)"; fi
 
 echo "=== Sending by 0.1.3 after a refusal, from $(date +%T)"
 mkdir "$work/disk-send"

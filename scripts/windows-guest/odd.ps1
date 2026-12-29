@@ -136,12 +136,13 @@ function Case-room($v) {
     # The new version from a folder of its own, as somebody has unpacked it.
     $g = @{ name = 'by hand'; exe = (J $w "hand-$v" 'mail.exe'); db = $f.db; data = $f.data; state = $f.state; old = $f.old; v = $f.v }
     if (-not (Test-Path (J $w "hand-$v"))) { Copy-Item (J $src 'v016') (J $w "hand-$v") -Recurse }
-    # The version before has been asked for mail since, so it is not the sum from the beginning. 0.1.0 and 0.1.1 leave what they wrote in the log, and the new version
-    # writes that in the store before it looks for room. Then the bytes are others by right. So the log has to be empty after it, and nothing else is let through: the host
-    # compares all that is in the store, for each version, and the command that was refused may not have left a line. Without a log it has to be the same bytes too.
-    $was = Hash $f.db; $had = (Size "$($f.db)-wal") -gt 0; $r = Say $g @('list'); if ($r.code -ne 0) { Called $f.db '~list' }
-    Must 'hand-refused' ($r.code -ne 0 -and (FormatOf $f.db) -eq $f.old.f -and (Size "$($f.db)-wal") -le 0 -and ($had -or (Hash $f.db) -eq $was)) "it ended with $($r.code)`n$(Tale $f)"
-    Keep $f 'hand-refused' $store; Has $f $all 'hand-refused'
+    # The version before has been asked for mail since, so it is not the sum from the beginning. It has to be the same bytes right after it. But 0.1.0 and 0.1.1 leave what
+    # they wrote in the log, and the new version writes the log in the store before it looks for room. There is no SQLite here to say which bytes that gives. So the
+    # host gets both files as they are now, empties the log itself, and compares each byte: see `emptied` in count.py. The command that was refused may not leave a line.
+    Keep $f 'hand-before' $store; $was = Hash $f.db; $had = '-'; if ((Size "$($f.db)-wal") -gt 0) { $had = Hash "$($f.db)-wal" }
+    $r = Say $g @('list'); if ($r.code -ne 0) { Called $f.db '~list' }
+    Must 'hand-refused' ($r.code -ne 0 -and (FormatOf $f.db) -eq $f.old.f -and (Size "$($f.db)-wal") -le 0 -and ($had -ne '-' -or (Hash $f.db) -eq $was)) "it ended with $($r.code)`n$(Tale $f)"
+    Keep $f 'hand-refused' $store "same emptied:${was}:$had"; Has $f $all 'hand-refused'
     Must 'hand-says' ($r.said -match 'It needs \d+ MB\. Nothing was changed') $r.said
     # The version before has been asked since, and that is a line in its audit log.
     FreeRoom $top; LeaveRoom $top ($needs + 24MB); $sum = Hash $f.db

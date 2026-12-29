@@ -28,9 +28,13 @@ In `large-kill` the program can be ended between its second copy and the note of
 with the known fault P3 as the reason. That needs proof: before the start, the store from before and one whole copy of it with their right sums, and no note of the copy;
 after it, a refusal that names the room, and as much of it as two copies need. If it does not go on for any other reason, the case is FAIL.
 
-When 0.1.6 is installed by hand and refuses because of too little room, the host compares all that is in the store, for each old version, and the refused command may not
-have left a line. When the version before left no log, the store has to have the same bytes too. 0.1.0 and 0.1.1 leave one, and 0.1.6 writes it in the store before it
-looks for room, so there the bytes are others and the log has to be empty.
+When 0.1.6 refuses because of too little room, no byte of the store may be another than it has to be, for each old version. When it is installed by hand, it writes the log
+of the version before in the store first, and 0.1.0 and 0.1.1 leave one. Who sees what then:
+
+- The guest sees that it was refused, that the format is the old one and that the log is empty. Without a log before, it also sees that the bytes are the same.
+- With a log before, only the host can say which bytes are right. The guest gives it the store and the log from right before. The host lets SQLite write that log in that store,
+  and compares each byte with the store after the refusal. So a fault there is found when the machine is off, as `FAIL CASE counted hand-refused: BYTES`, with the pages.
+- The host does the same without a log, and compares all that is in the store in both cases. The refused command may not have left a line.
 
 ## One machine ends, and the other two go on
 

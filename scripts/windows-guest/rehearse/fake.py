@@ -662,7 +662,7 @@ def work(store, args, trial_code=None):
                     f.write(b"\x7f")
             if FAULT == "writes":
                 db = sqlite3.connect(store)
-                log(db, "owner", "list")
+                log(db, "owner", ACTIONS.get("list", "list"), one_of(db))
                 db.commit()
                 db.close()
             return bad(why)

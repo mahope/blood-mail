@@ -74,7 +74,7 @@ class Store:
         return " ".join([first, *more, *([f"calls:{calls}"] if calls else []), *([f"since:{self.since}-{int(time.time())}"] if calls or first == "back" else [])])
 
 
-def ask(top, path, name, rule, before="", after="", whole=True):
+def ask(top, path, name, rule, before="", after="", whole=True, gives=(), log=b""):
     """What count.py says about it, as run.sh asks it, and as public.py lets it through. The lines `before` and `after` stand beside it in the list."""
     out, there = os.path.join(top, "out"), os.path.join(top, "known")
     for d in out, there:
@@ -82,6 +82,8 @@ def ask(top, path, name, rule, before="", after="", whole=True):
     os.mkdir(out)
     shutil.copytree(known, there)
     sums = []
+    for x in gives:
+        shutil.copyfile(x, os.path.join(out, os.path.basename(x)))
     for x in path, path + "-wal":
         if not os.path.exists(x) or not os.path.getsize(x):
             sums.append("-")
@@ -89,6 +91,10 @@ def ask(top, path, name, rule, before="", after="", whole=True):
         with open(x, "rb") as f:
             sums.append(hashlib.sha256(f.read()).hexdigest())
         shutil.copyfile(x, os.path.join(out, sums[-1]))
+    if log:
+        sums[1] = hashlib.sha256(log).hexdigest()
+        with open(os.path.join(out, sums[1]), "wb") as f:
+            f.write(log)
     line = "\t".join(["letters", "letters", *sums, name, rule])
     with open(os.path.join(out, "list.txt"), "w") as f:
         f.write(before + line + "\n" + after)
@@ -333,6 +339,46 @@ with tempfile.TemporaryDirectory(dir=base) as top:
     said = ask(top, bad, "v013", "same")
     many = re.search(r"FAIL letters counted letters: ([0-9]+) wrong // (.*)", said)
     check(many and int(many[1]) > 9 and len(many[2].split(" // ")) == int(many[1]), "all that is wrong is said", said)
+# The bytes after a refusal by hand. 0.1.0 and 0.1.1 leave a log, and the others do not.
+with tempfile.TemporaryDirectory() as top:
+    def sum_of(path):
+        if not os.path.exists(path) or not os.path.getsize(path):
+            return "-"
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+    for v in "v010", "v011", "v012", "v013":
+        for how in "as it is", "writes", "touches", "a byte", "longer", "the log stays":
+            at = os.path.join(top, v + how.replace(" ", ""))
+            s = Store(at, v + "-kill", v)
+            s.run("list")
+            was = [sum_of(s.db), sum_of(s.db + "-wal")]
+            check((was[1] != "-") == (v in ("v010", "v011")), f"{v} leaves a log only when it is an old one", was)
+            for x, name in (s.db, was[0]), (s.db + "-wal", was[1]):
+                if name != "-":
+                    shutil.copyfile(x, os.path.join(top, name))
+            with open(os.path.join(at, ".free"), "w") as f:
+                f.write("1000")
+            env = dict(os.environ, GUEST_HOME=at, FAKE_PAUSE="0", FAKE_FAULT=how if how in ("writes", "touches") else "")
+            r = subprocess.run([sys.executable, "-I", os.path.join(files, "v016", "mail.exe"), "--store", s.db, "list"], capture_output=True, text=True, env=env)
+            check(r.returncode != 0 and "Nothing was changed" in r.stderr, f"{v} is refused, {how}", r.stderr)
+            if how == "a byte":
+                with open(s.db, "r+b") as f:
+                    f.seek(70)
+                    f.write(b"\x01")
+            if how == "longer":
+                with open(s.db, "ab") as f:
+                    f.write(bytes(4096))
+            # One line more is let through on purpose, so that only the bytes can say it.
+            rule = f"same emptied:{was[0]}:{was[1]} calls:list=1-2 since:{s.since}-{int(time.time())}"
+            log = b"x" * 40 if how == "the log stays" else b""
+            said = ask(top, s.db, s.name, rule, gives=[os.path.join(top, x) for x in was if x != "-"], log=log)
+            if how == "as it is":
+                check(re.search(r"^[\d:]+ PASS letters counted, 1 times$", said, re.M), f"{v}: the bytes are what SQLite makes", said)
+            else:
+                right = {"writes": r"1 wrong // BYTES: \d+ pages are another than", "touches": r"BYTES: 1 pages are another than when SQLite writes the log in the store: 1\b", "a byte": r"BYTES: 1 pages .*: 1\b",
+                         "longer": r"BYTES: the store has \d+ bytes, and it has to have \d+", "the log stays": "BYTES: the log is not empty"}[how]
+                check(re.search("FAIL letters counted letters: .*" + right, said), f"{v}: other bytes are found, {how}", said)
 # What is known of a store is what is in the files that the guest gets. When a program was asked first, or the log was forgotten, that is seen.
 with tempfile.TemporaryDirectory() as top:
     def same(store):

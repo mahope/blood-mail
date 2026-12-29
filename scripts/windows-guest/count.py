@@ -6,6 +6,9 @@ count.py look OUT KNOWN [SLOW]   compares each store that the guest gave in OUT/
                                  the guest. KNOWN has the files of `know`. A store with the name @SLOW:x is at x in the folder SLOW.
                                  What was counted before is not counted again.
 
+With emptied:STORE:LOG in its rule a store may not be another in any byte than what SQLite makes of these two when it writes the log in the store. Both are in OUT, by
+their sums, and LOG is - when there was none.
+
 Each message, draft and message that waits has to be there exactly one time. A message is known by the sum of all of its bytes. And then all that is in
 the store is compared, field by field, with what it came from: see content.py, which has what may be another. SQLite looks at all of the file too, with
 each index and the table that it is of. Whatever goes wrong with one store is only about the case that gave it.
@@ -125,6 +128,31 @@ def fetch(out, name, log, slow, folder):
     return path
 
 
+def emptied(out, name, log, rule, folder):
+    """What is wrong with the bytes of a store after a program was refused that writes the log in the store first, and nothing else. SQLite does the same here, with
+    what the guest gave just before."""
+    _, store, was_log = next(x for x in rule.split(" ") if x.startswith("emptied:")).split(":")
+    os.mkdir(folder)
+    path = fetch(out, store, was_log, "", folder)
+    if was_log != "-":
+        db = sqlite3.connect(path)
+        busy, pages, moved = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        db.close()
+        if busy or os.path.exists(path + "-wal") and os.path.getsize(path + "-wal"):
+            raise ValueError("SQLite did not write the log in the store")
+    with open(path, "rb") as f, open(os.path.join(out, name), "rb") as g:
+        want, have = f.read(), g.read()
+    wrong = ["BYTES: the log is not empty"] if log != "-" else []
+    if len(have) != len(want):
+        wrong.append(f"BYTES: the store has {len(have)} bytes, and it has to have {len(want)}")
+    page = int.from_bytes(want[16:18], "big")
+    page = 65536 if page == 1 else page
+    other = [i // page + 1 for i in range(0, min(len(want), len(have)), page) if want[i:i + page] != have[i:i + page]]
+    if other:
+        wrong.append(f"BYTES: {len(other)} pages are another than when SQLite writes the log in the store: {', '.join(map(str, other[:20]))}")
+    return wrong
+
+
 def known_of(known, base):
     with open(os.path.join(known, base + ".json"), encoding="utf-8") as f:
         return json.load(f)
@@ -160,13 +188,15 @@ def look(out, known, slow):
                 if re.match(r"v01[0-2]", base):
                     like = known_of(known, "v013" + base[4:])["content"]
                 with tempfile.TemporaryDirectory(dir=known) as folder:
+                    # Before anything opens the store.
+                    odd = emptied(out, name, log, rule, os.path.join(folder, "before")) if " emptied:" in rule else []
                     path = fetch(out, name, log, slow, folder)
                     try:
                         now = read(path)
                     except sqlite3.Error as e:
-                        now, before[key] = None, [f"DAMAGED: SQLite cannot read it: {e}"]
+                        now, before[key] = None, odd + [f"DAMAGED: SQLite cannot read it: {e}"]
                     if now:
-                        before[key] = differ(was, now, rule, like)
+                        before[key] = odd + differ(was, now, rule, like)
             wrong = before[key]
         except Exception as e:
             # Whatever it is, the stores after this one are looked at, and this case is red.
