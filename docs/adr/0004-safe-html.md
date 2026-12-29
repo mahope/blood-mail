@@ -1,6 +1,6 @@
 # 4. HTML mail is written again from a list of what is allowed
 
-Date: 2026-12-23. Status: accepted.
+Date: 2026-12-23. Status: accepted. Changed 2026-12-28: pictures behind something, `calc()`, `flex` and gradients are kept in a message.
 
 ## Context
 
@@ -13,7 +13,7 @@ way past a sanitiser is a mutation: HTML that it reads in one way and a browser 
 
 **A list of what is kept, never of what is removed.** It covers elements, attributes for each element, CSS
 properties, and the form of each value. What nobody thought of is not on it. The lists are `shape_of`
-(`safe/tree.blood`), `attrs_of` and `attr_value` (`safe/clean.blood`) and `value_of` (`safe/values.blood`).
+(`safe/tree.blood`), `attrs_of` and `attr_value` (`safe/clean.blood`), `value_of` (`safe/values.blood`) and `values_of` (`safe/backdrop.blood`).
 
 **Nothing is copied from the input.** The message is read into tokens as the HTML standard says, and a tree is built
 that a browser has no reason to change: nothing that ends a `p` is inside one, no link is inside a link, and a table
@@ -37,21 +37,27 @@ nothing is drawn outside it.
 | Structure | Paragraphs, headings, lists, tables with all their parts, `div`, `center`, `blockquote`, `pre`, `hr`, `br`, and `article`, `section` and the like |
 | Text | `a`, `b`, `i`, `u`, `font`, `span`, `code`, `sub`, `sup` and the like |
 | Attributes | Sizes, alignment, colours, borders, `colspan`, `rowspan`, `class`, `id`, `style`, `title`, `alt`, `lang`, `dir`, and `role` when it says that a table is only layout |
-| CSS | Colours, background colour, fonts by name, text, borders, sizes, margins and padding, lists, tables, `float`, `display` without flex and grid, `overflow`, `opacity` |
+| CSS | Colours, background colour, fonts by name, text, borders, sizes, margins and padding, lists, tables, `float`, `display` without grid, `overflow`, `opacity` |
+| Layout, only in a message that is shown | `flex` in a row or a column with its sizes, distances and alignment, but never turned around. `calc()` with at most 4 numbers in a width, a height, a padding, a `gap`, a `flex-basis`, and the place and size of a picture behind something |
+| Behind something, only in a message that is shown | `background`, `background-image`, and the attribute `background` of a table and its parts, with at most 4 layers: a picture under the same rules as any other, or a `linear-gradient()` of at most 16 colours. Where it is, how large, and whether it repeats |
 | Selectors | Elements, classes, ids, `*`, the four combinators, `:hover`, `:link`, `:visited`, `:active`, `:first-child`, `:last-child` |
 | `@media` | `screen` and `all`, with a smallest or largest width |
 | Links | `https`, `http`, `mailto` and `tel`, with `rel="noreferrer noopener"` |
-| Images | From the message itself (`cid:`), and PNG, JPEG, GIF and WebP inside the HTML, up to 2 million characters each and 8 million together |
+| Images | From the message itself (`cid:`), and PNG, JPEG, GIF and WebP inside the HTML, up to 2 million characters each and 8 million together. At most 500 behind something |
 
 ## What is not kept, and why
 
 - **Everything that runs or asks:** scripts, `on…` attributes, frames, objects, forms and their fields, templates,
   `meta`, `base`, `link`, SVG and MathML. The words in a button or a form are kept, since they can matter.
-- **Everything that loads by itself:** `url()` anywhere, `@import`, `@font-face`, `srcset`, `background`, `poster`,
-  `ping`. Of a `background`, the colour is kept. Background images are lost, also when the reader asks for images.
-- **What moves things out of their place:** `position` and all that belongs to it, `transform`, margins below zero.
+- **Everything that loads by itself:** `url()` anywhere but behind something, `@import`, `@font-face`, `srcset`, `poster`,
+  `ping`. A `background` with something in it that we do not know keeps only its colour. `image-set()`, `cross-fade()` and other
+  gradients are not known.
+- **What moves things out of their place:** `position` and all that belongs to it, `transform`, margins below zero, and what
+  turns the boxes of `flex` around or gives them another order.
 - **What changes over time or adds text:** animations, transitions, `content`, `::before`.
-- **What hides a value:** `var()`, `calc()`, `env()`, `attr()`. A size with `calc()` is lost.
+- **What hides a value:** `var()`, `env()`, `attr()`, and `calc()` with anything but numbers. Each product in it has exactly one
+  length, as a browser wants it: what a browser throws away must not hide the size of a tracker. In a margin `calc()` is lost, since it can come to
+  less than zero, and in the size of text too, since it could hide a word from the reader and not from us.
 - **Selectors that read attributes** and functions such as `:has()` and `:not()`. They are how text is stolen with CSS.
 - **Rules for dark mode.** The app decides, see below. `@media print` is left out as well.
 - **Comments**, also those with content for one mail program only.
@@ -87,7 +93,7 @@ rare, and we would rather mark it than miss a real one. The mark is a reason to 
 
 The mark can still be avoided, since we do not lay out the page. We do not see:
 
-- what a rule in a `style` element hides or puts on one line,
+- what a rule in a `style` element hides, or puts on one line without `flex`,
 - text that is transparent or in the colour of what is behind it, or a box with no size that cuts off what is in it,
 - letters and spaces drawn on top of each other with `letter-spacing` or `word-spacing`, or lines with `line-height` or `height`,
 - words that are seen apart in one that is written together, with a large `letter-spacing`, or on two lines with `wbr` in a narrow box,
@@ -108,20 +114,61 @@ A message can write such a number itself. It can then only point to its own imag
 We measured that a browser makes such a box only as large as its `alt` in a page with a doctype, so one rule of our own
 comes first in the `style` element. It is limited to the message with `:where`, so every rule of the message still wins.
 
+**Pictures behind something.** One on another computer has a number in the same list. In the HTML there is `none` in its place, so other layers
+keep theirs, and `url('remote:N')` when the reader asks for images. An attribute with one is left out until then. One behind something that
+is hidden in its own or an outer `style` is a tracker. In a rule with `:hover`, `:active` or `:visited`, or in an `@media` that asks for a width, one on another
+computer is `none` also when the reader asks for images, and still has its number in the list. It would be fetched later, and tell the sender what the reader does. One behind a very small box is not taken for one, because the box can grow with what is
+in it. A rule that is left out has no pictures.
+
+**Boxes beside each other.** The space between two elements directly in one with `flex` is not shown, so in a link their words touch, as those of
+two cells do. With `flex-direction:column` they are on lines of their own, but only when the column cannot wrap: with little height, one that can goes on
+in a new column beside the first. A `flex-flow` with two directions is left out, as a browser does. We do not work out which elements a rule in a `style`
+element is about. So when any rule in the message has `flex` in it, or says how such boxes stand, every link is also read as if each element in it was a box beside
+the next. In such a message an honest link with `Shipped.` and `Track` in two elements is marked too.
+
 **Trackers.** Images of two pixels or less, in any unit that the CSS reader keeps, with a width or height below one pixel, or hidden in their own or an outer `style`
-are left out and counted. One hidden by a rule in a `style` element is not noticed, nor one with a size that is left out, such as `calc(1px)`, `1q` or
-`inherit`. It is then only a box that
+are left out and counted. One hidden by a rule in a `style` element is not noticed, nor one with a size that is left out, such as `1q` or
+`inherit`, or a `calc()` with a share in it. It is then only a box that
 nobody sees, but it is fetched if the reader asks for images.
 
-**Colours.** `has_own_colours` is true when the message sets any colour for text or background. Such a message must be
+**Colours.** `has_own_colours` is true when the message sets any colour for text or background, or has a picture or a gradient behind something. Such a message must be
 shown on white. Any other can follow the theme. It errs towards white: a reply where a program has written
 `color:black` everywhere counts.
+
+## How it is asked for
+
+The action `get-html` gives the HTML of one message, cleaned each time. Reading a message still gives its text and nothing else. The access and the
+log are those of reading, nothing is marked as read, and nothing is kept in the store. The answer says when the message has no HTML, and when there
+is too much of it to clean.
+
+**What comes with it.** The links with the address of each, at most 1,000, how many more there are, and how many of them all are misleading. An
+address that one link misleads about is marked in every link that goes there, and is in the list also when that link comes after the first 1,000. There is room
+for 10,000 such addresses after them. When there are more, the rest are counted with the other links, and `cut` is set. How many pictures are on other computers, but not
+their addresses. How many trackers were taken out. Whether something was cut, and whether it must be shown on white. What the sender wrote is inside
+`from_message`, as everywhere else. `safe` calls a link misleading, and that word is beside the link it is about.
+
+**Pictures in the message.** `cid:NAME` is the part of the same message with that Content-ID, when the sender calls it PNG, JPEG, GIF or WebP and its
+first bytes say that it is one of them. Which one is said by the bytes. A message inside the message is not looked in. When several parts have the name, it
+is the one in the closest `multipart/related` around the HTML. When there are two there as well, or the HTML is in several parts, none is given and it is
+counted as missing: a guess could show another picture than the sender's own program does. At most 100 pictures and 16 MiB of them are given. The
+bytes are only for a program that shows them, and come only when it asks with `pictures`. Others get the name, kind and size, and the number that `get-attachment` takes.
+
+**HTML in several parts**, with text between them, is one page in their order. The text is escaped before it is cleaned with the rest.
+
+**What an agent must know.** The HTML can hold words that a person does not see. So `read` gives the text, and HTML only when it is asked for. The message is cleaned again for each
+part, since nothing of it is remembered: an agent can lose its access between two parts. So an agent gets at most the first 400,000 bytes, and `cut` says when there was
+more. Each part has the addresses that the links beginning in it go to, each once, with the text of a link in the message that goes there. That link can be in another
+part. All in the list that mislead are there, then others until there are 50, and how many more addresses the part has. Nothing is said of those, so they are not to be
+taken for honest.
+
+An older daemon answers that it does not know the action, in words that a newer program recognises. So the number of the protocol is the same.
 
 ## Limits
 
 16 MiB in and out, 100 open elements, 100,000 elements, 100 attributes on one, 100 declarations in a rule,
 5,000 selectors, 8,192 bytes in an address. Smaller ones are 20 classes on an element, 12 parts in a selector, 60 in a value,
-3 `@media` inside each other, and 16 elements that are opened again. A message that is too large is refused, and the text version is still there. Beyond
+3 `@media` inside each other, and 16 elements that are opened again. One that waits between the parts of a table to be opened counts as an element, and nothing is kept of a link that
+is never opened. A message that is too large is refused, and the text version is still there. Beyond
 the other limits the rest is left out, and what is there stays whole. `cut` tells the app when elements or images
 were left out, but not when CSS or attributes were.
 
@@ -148,4 +195,6 @@ Every step reads forward only, and looking back goes no further than the 100 ope
 - Hosts are not normalised as fully as in a browser (no NFKC). The address is written in ASCII, so a link still goes
   where we say, but a rare one can lead nowhere. An address of a computer that is written in another way than `192.0.2.1`, for
   example as one number, is no link.
+- A picture behind something that a rule hides at first and shows later can be fetched when it is shown. So the app must fetch all the images it was asked for at
+  once, and not each when the view wants it. The step that shows HTML in the app must have a test of that.
 - Hidden text is not removed. It is in the text version too, and is a question for what an agent is shown.

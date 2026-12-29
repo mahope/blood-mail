@@ -118,7 +118,7 @@ another user, files that are damaged or cannot be read, the way back, and a [cop
 The same has been tried with real programs and real files on Linux, on 2026-12-26, with a small program that is not kept here: nine at a time closed, opened, removed, wrote and read one key for 25
 seconds, and 507 of them were killed in the middle. All 27,671 readings gave the password.
 
-A made up key store shows nothing about the real ones. These have to be tried by hand, and the result is written here. 0.1.6 is released without what is planned or
+A made up key store shows nothing about the real ones. These have to be tried by hand, and the result is written here. 0.1.4 is released without what is planned or
 not known below: an update never closes a key, and in a new installation the worst is that the passwords have to be written again.
 
 | What | Android emulator, 2026-12-26 | Windows 11, 2026-12-26 |

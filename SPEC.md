@@ -310,8 +310,8 @@ Each phase ends with something the owner can use.
 6. **Work for agents.** Summaries, search by meaning, translation and drafts in your style. The program has no language model of its
    own: an agent that the owner has let in does it, with the access it has.
 7. **macOS**.
-8. **Android** ([decision](docs/adr/0022-android.md)). The app runs in an emulator. It fetches in the background and tells of new mail. Left: a real
-   phone, and the text size of the system.
+8. **Android** ([decision](docs/adr/0022-android.md)). The app runs in an emulator. It fetches in the background and tells of new mail. It
+   follows the text size of the system ([decision](docs/adr/0025-size.md)). Left: a real phone.
 9. **A server that keeps the accounts the same on all devices** ([proposal](docs/adr/0020-devices.md)). It has accounts, signatures and settings, encrypted, and never
    mail. You can run it yourself, and nothing needs it.
 

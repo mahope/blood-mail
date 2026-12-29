@@ -1,0 +1,97 @@
+namespace daemon
+
+// The pictures on other computers that messages point to, for as long as this program runs. Some tasks fetch them all at once, and never see the
+// store. Nothing is fetched before the owner has asked, and nothing of it is written down. See docs/adr/0004-safe-html.md.
+
+/// The pictures of one message. Those that did not come are empty.
+struct Album { message: i64, addresses: Vec<str>, got: Vec<Vec<u8>>, left: u64, bytes: u64 = 0, handed: bool = false }
+
+/// What the tasks are to fetch, and what they have.
+struct Easel { wanted: Vec<Order> = [], got: Vec<Painted> = [] }
+struct Order { message: i64, number: u64, address: str, until: u64 }
+struct Painted { message: i64, number: u64, picture: Option<Vec<u8>> }
+
+/// So many messages have theirs in memory.
+priv const MOST_ALBUMS: u64 = 6
+/// So many pictures are fetched at a time, and all of a message have so long.
+const FETCHERS: u64 = 6
+priv const ALBUM_NS: u64 = 45_000_000_000
+
+/// Fetches pictures until the bell rings. `far` is the other end of `stir`: there can be more than one task has time for.
+fn fetch_album(easel: std.sync.Mutex<Easel>, stir: i32, far: i32, bell: i32, tell: i32, limits: net.Limits, instead: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    while true {
+        let (next, more): (Option<Order>, bool) = easel.with({ mut e =>
+            let r: Option<Order> = if e.wanted.len() > 0 { try e.wanted.remove(0) } else { .None }
+            (r, e.wanted.len() > 0)
+        })
+        if more { poke(far) }
+        let .Some(o) = next else {
+            let r: Option<net.Heard> = try net.pause(.Some(bell), .Some(stir), std.sys.Clock.now() + 3600 * 1_000_000_000)
+            drain(stir)
+            if r is .None || r is .Some(.Stopped) { return }
+            continue
+        }
+        let picture: Option<Vec<u8>> = .None
+        if std.sys.Clock.now() < o.until {
+            let got: Result<Vec<u8>, net.Error> = try net.picture(o.address, limits, .Some(bell), instead, actions.MOST_FARAWAY_ONE)
+            if got is .Err(.Stopped) { return }
+            picture = got.ok()
+        }
+        easel.with({ mut e => e.got.push(Painted { message: o.message, number: o.number, picture: picture.clone() }) })
+        poke(tell)
+    }
+}
+
+/// The owner has asked for the pictures of a message. What is on its way already is not asked for again.
+fn Hall.begin_album(mut h: Hall, message: i64) needs { std.sys.Fs } {
+    if h.albums.view_of().any({ a => a.message == message && a.left > 0 }) { return }
+    let r: Option<Vec<str>> = try actions.faraway_pictures(mut h.store, message)
+    let addresses: Vec<str> = r ?? []
+    let kept: Vec<Album> = [a.clone() for a in h.albums if a.message != message]
+    while kept.len() >= MOST_ALBUMS { let _ = try kept.remove(0) }
+    let left: u64 = 0
+    for a in addresses { if a.len() > 0 { left += 1 } }
+    kept.push(Album { message, got: [[] for _ in 0..addresses.len()], left, addresses })
+    h.albums = kept
+}
+
+/// Hands out what is to be fetched, and takes in what came.
+fn Hall.hang_albums(mut h: Hall, easel: std.sync.Mutex<Easel>, wires: Wires) needs { std.sys.Net, std.sys.Clock } {
+    if h.albums.len() == 0 { return }
+    let got: Vec<Painted> = easel.with({ mut e => std.mem.replace(mut e.got, []) })
+    for f in got {
+        for i in 0..h.albums.len() {
+            if h.albums[i].message != f.message || h.albums[i].left == 0 { continue }
+            h.albums[i].left -= 1
+            if f.picture is .Some(b) && actions.is_picture(b) && h.albums[i].bytes + b.len() <= actions.MOST_FARAWAY_BYTES {
+                h.albums[i].bytes += b.len()
+                h.albums[i].got[f.number] = b.clone()
+            }
+            // Who asked is told when all of them are here, or have failed.
+            if h.albums[i].left == 0 { h.changed() }
+        }
+    }
+    let some: bool = false
+    for i in 0..h.albums.len() {
+        if h.albums[i].handed { continue }
+        h.albums[i].handed = true
+        let a: Album = h.albums[i].clone()
+        let until: u64 = std.sys.Clock.now() + ALBUM_NS
+        easel.with({ mut e => for n in 0..a.addresses.len() { if a.addresses[n].len() > 0 { e.wanted.push(Order { message: a.message, number: n, address: a.addresses[n].clone(), until }) } } })
+        some = true
+    }
+    if some { poke(wires.stir_far) }
+}
+
+/// The page with what has come. When nothing was asked for, as after this program has started again, there is nothing to wait for either.
+fn Hall.with_album(h: Hall, p: actions.Page) -> actions.Page {
+    let out: actions.Page = p.clone()
+    out.waiting = 0
+    for a in h.albums {
+        if a.message != p.message { continue }
+        out.waiting = a.left
+        // They are given once, together.
+        if a.left == 0 { for n in 0..a.got.len() { if a.got[n].len() > 0 { out.pictures.push(actions.faraway_picture(n, a.got[n])) } } }
+    }
+    out
+}

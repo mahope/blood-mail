@@ -112,9 +112,9 @@ The version of the protocol between the daemon and its clients went up to 6: an 
 - A computer on the same network can have an address that is given out on the internet, as is usual with IPv6. That cannot be known from the address, so it would be
   asked, and so would this one at such an address of its own, with `https` and a certificate that has to be right for its name.
 - A picture that failed because the computer was not on the internet is not tried again by itself.
-- A signature is written at an address, so there is none that belongs to no address. When it is removed there, it is gone for all that have it.
-- An address has at most one long signature of its own and one short one. Whoever wants a third writes it at another address.
-- The list does not show the signatures drawn, only their words.
+- An address has at most one long signature of its own and one short one. All others belong to no address: they are written on the page "Signatures" in the settings, or with
+  `write-signature`, and any address can use them, also for answers. They are in the same table with account 0. One that is deleted is gone for all that have it.
+- The list under a draft does not show the signatures drawn, only their words. The page in the settings draws them.
 - A message that came through a list, or as a hidden copy, names none of our addresses. Its answer goes from the account's own, or from its first when the server does not take that. The
   headers that some servers add about the delivery are not read.
 - The drawing was compared with that of one browser, by eye and with a few signatures that were made for it. Letters are a little wider or narrower than there.

@@ -47,9 +47,9 @@ same key, and the other way round. Nothing in the JSON is read before the signat
 can be replaced: the spare signs a release that has a new key beside it. If a key is stolen, the thief can sign until every program has a
 version without it. No list of withdrawn keys is fetched, because whoever can hold back a release can hold that back too.
 
-**0.1.6 has a new key, and the spare signs it.** (0.1.4 and 0.1.5 were built with it and never published.) The tool that signed 0.1.0 to 0.1.3 was built on a computer that more people could reach, and it
+**0.1.4 has a new key, and the spare signed it.** The tool that signed 0.1.0 to 0.1.3 was built on a computer that more people could reach, and it
 read the key where it could also reach the network. Nothing says that the key was taken, and nothing can show that it was not. So the key was
-replaced. Those versions take 0.1.6 because they know the spare. Two things follow from how versions stand beside each other:
+replaced. Those versions take 0.1.4 because they know the spare. Two things follow from how versions stand beside each other:
 
 - *Going back.* When the version before came as an update, its description is signed with the old key, and it is looked at again before the owner goes back
   to it. The program does not know the old key any more. It knows the SHA-256 of the four descriptions that were published with it, and goes back to

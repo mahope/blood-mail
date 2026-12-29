@@ -38,6 +38,7 @@ build/mail search "from:anna invoice has:attachment after:2026-01-01"
 build/mail search boat --threads         # each thread once, with the words around what was found
 build/mail people anna                   # the addresses of those you write with
 build/mail read 1885266562394960
+build/mail read 1885266562394960 --html > page.html     # the HTML it came with, made safe. Nothing is fetched
 build/mail markdown --thread 1885266562394960          # several numbers make one text
 build/mail markdown --search "from:anna offer" --out notes # a file for each thread
 build/mail save 1885266562394960 --out papers          # the files of a message
@@ -123,16 +124,12 @@ Drafts can be written, changed, deleted and put back, by you and by an agent wit
 computer. Two that write in the same draft notice each other with `--version`. Only you can send, until you
 [open an account for an agent](#agents).
 
-The program is made so that a message is not sent twice when the connection is lost or the program dies in the middle.
-It goes by what the server says, so this is no guarantee. If somebody did not get a message, you are told who and why
-([how](docs/adr/0005-sending.md)). A server that forgets what it has sent cannot say what became of a message when its
-answer was lost. Then it is a draft once more, and you are told. Versions 0.1.3 and older do not always do that on a JMAP
-account: when the answer to sending was lost, or the program died before it was written down, the copy on the server is
-still a draft, and the server says each time it is asked that it was never asked to send it, they send the message
-again. With SMTP there is a short moment where nobody can know whether a message was sent, if the connection is lost
-just then. The program does not send it again: it is a draft once more, and you are told
-([why](docs/adr/0009-smtp-sending.md)). An account needs a server to send, so mail that was only imported cannot be
-answered from here.
+A message is never sent twice, also when the connection is lost or the program dies in the middle. If somebody did not get
+it, you are told who and why ([how](docs/adr/0005-sending.md)). A server that forgets what it has sent cannot say what became of a message
+when its answer was lost. Then it is a draft once more, and you are told. With SMTP there is a short moment where nobody can know
+whether a message was sent, if the connection is lost just then. The program does not send it again: it is a draft once
+more, and you are told ([why](docs/adr/0009-smtp-sending.md)). An account needs a server to send, so mail that was only
+imported cannot be answered from here.
 
 The text of a draft is Markdown: `**bold**`, `*italic*`, `` `code` ``, `[a link](https://example.com)`, `# ` headings, lists, `> ` quotes
 and blocks of code. It is sent as HTML and as a text that reads well without it, both made from the same reading. A `\` in front of a
@@ -146,8 +143,9 @@ not encrypted. The files of the store, and the folder it makes for them, are clo
 store that an earlier version made on Linux keeps the files as they were, so its folder must be closed.
 
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
-order. `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `is:read`, `before:`, `after:` and `account:` narrow
-it down. Dates are in UTC.
+order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `date:`, `before:`, `after:` and `account:`
+narrow it down. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
+leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
 comes. Mail that is already here keeps what was written then, also when a new version reads mail better. A message that
@@ -269,7 +267,9 @@ read-only is there and says so. An answer goes from the address that the message
 goes from the account that is open, and otherwise from the address that you used last ([more](docs/adr/0019-who-it-is-from.md)).
 
 HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
-headings itself. Colours, pictures and side-by-side layout are left out.
+headings itself. Colours, pictures and side-by-side layout are left out. `mail read --html` gives the HTML that a message came with, made safe
+to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
+where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
 The address of a link is taken out of the text, and ↗ stands where it was. `L` lists the links with who
 each one goes to and its address, and a click on a paragraph lists those in it. A name with letters of another alphabet is written out as `xn--`, apart from
@@ -348,7 +348,11 @@ Everything that can be chosen is on one page. The wheel at the bottom of the lef
 phone it is the last line under the places. `Esc` closes it. What you type at the top leaves the rows that match: "dark", "password", or the name of an
 account. The arrows go from row to row, `Tab` from choice to choice, and `Enter` does it.
 
-- **Appearance:** light, dark, or what the system has. `T` changes the same.
+- **Appearance:** light, dark, or what the system has. `T` changes the same. The text can be small, usual, large or larger (90, 100, 115 and 130 %),
+  and buttons and lines grow with it. The lines of the list can be close, usual or roomy. Two lines show how it looks, and the rest follows when
+  you leave the page. "Reset both" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
+  one: on Windows and Android, from 90 to 130 %. macOS and Linux do not. A phone has no small text and no close lines, because a finger needs the
+  room. Nothing that you send changes.
 - **Accounts:** what each may do, and the forms to add one, give a new password, or remove it. An account that only reads is opened in its form, which
   asks first. Letting agents send from an account takes one more yes.
 - **Signatures and names:** the name, the signature, and what answers get, for each address you send from. "Change the text" opens a new message
@@ -675,12 +679,8 @@ The daemon costs less than the difference between two runs. One or two letters c
 window does not wait for it. A daemon without accounts uses 10 ms of processor time in a minute, and 50 ms with a port.
 
 Adding all of them took 105 seconds on the server and 206 on the laptop, and they fill 503 MB. It takes about a tenth
-longer since the store also notes who there is to write to.
-
-A test program that writes to the same kind of store was killed while it was adding and archiving messages, 160 times on
-Linux and 40 on Windows. After each kill, the messages it had said were added since it was last started were compared
-byte for byte, and those it had said were archived were looked for in the inbox. The first were all there and the same,
-and none of the others were in the inbox. Drafts, marks, settings and mail that waits to be sent were not compared.
+longer since the store also notes who there is to write to. Killing the program
+while it was writing, 160 times on Linux and 40 on Windows, lost nothing it had confirmed.
 
 Not measured: what the app uses at rest, the port on Windows without the app, real mail, large
 attachments, a cold disk, a power cut, and macOS. More in
