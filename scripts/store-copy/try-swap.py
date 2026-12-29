@@ -169,7 +169,7 @@ class Home:
             eml.mkdir()
             for n in range(part, min(part + 5000, letters)):
                 at, text = n * 7919 % 3_000_000 // 77 * 77, " ".join(words[(n * 31 + i * i) % 20_000] for i in range(300))
-                day = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(1_600_000_000 + n * 6000))
+                day = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(1_600_000_000 + n * 4000))
                 (eml / f"{n}.eml").write_bytes(f"From: P{n % 997} <p{n % 997}@example.test>\r\nTo: Me <me@example.test>\r\nSubject: Secretbulk {n}\r\nDate: {day}\r\nMessage-ID: <b{n}@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>{text}</p>\r\n--x\r\nContent-Type: application/pdf; name=a{n}.pdf\r\nContent-Disposition: attachment; filename=a{n}.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n".encode() + noise[at:at + 77 * 1300] + b"\r\n--x--\r\n")
             self.mail("import", "--account", "Secretname", "--address", "me@example.test", str(eml))
             shutil.rmtree(eml)
@@ -424,6 +424,9 @@ def large():
             ok("it goes back by itself", code == 2 and "nothing was changed" in out, out)
         h.as_before(who)
     title("to the end")
+    # The tries before have left the program's own copy. Without it the most that the disk has to have is seen, as it is the first time.
+    for p in h.store.parent.iterdir():
+        if p.name.startswith("mail.db.original"): p.unlink()
     began = time.monotonic()
     code, out = h.put()
     ok("all is there", code == 0 and "it is whole: yes" in out, out)
