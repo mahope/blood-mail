@@ -193,11 +193,6 @@ class Home:
         code, out = self.end(self.start("copy.py", "40"), False)
         ok("copy.py makes a copy", code == 0 and "all of it: GREEN" in out, out)
         if code:
-            at = self.top / "look"
-            at.mkdir()
-            for words in (["whoami", "/user", "/fo", "csv", "/nh"], ["icacls", str(at)], ["icacls", str(at), "/inheritance:r", "/grant:r", "*" + who() + ":(OI)(CI)F"], ["icacls", str(at)], ["icacls", str(self.copies)]):
-                r = subprocess.run(words, capture_output=True, env=self.env)
-                print(words[0], r.returncode, r.stdout, r.stderr, flush=True)
             sys.exit("RED   without a copy there is nothing more to try")
         self.name = next(self.copies.iterdir()).name
         self.sum = sum_of(self.copies / self.name / "mail.db")
@@ -429,6 +424,8 @@ def large():
 
 
 TOP.mkdir(parents=True)
+# As in the folder where Windows keeps what belongs to one user. That of the disk itself gives more to whoever makes something.
+subprocess.run(["icacls", str(TOP), "/inheritance:r", "/grant:r", *(x for w in ("S-1-5-18", "S-1-5-32-544", who()) for x in (f"*{w}:(OI)(CI)F",))], check=True, capture_output=True)
 urllib.request.urlretrieve(URL, TOP / "old.tar.gz")
 if sum_of(TOP / "old.tar.gz") != SUM: sys.exit("RED   that is not the released 0.1.3")
 with tarfile.open(TOP / "old.tar.gz") as t: OLD_SUM = hashlib.sha256(t.extractfile("mail.exe").read()).hexdigest()
