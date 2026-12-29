@@ -242,9 +242,31 @@ show() {
     local size; size=$(stat -c %s "$1" 2>/dev/null || echo 0)
     if [ "$size" -gt "$shown" ] && [ ! -e filter.died ] && clean guest "$1" "$shown" next.tmp ${2:+"$2"}; then tee -a out/lines.txt < clean.tmp; shown=$(cat next.tmp); fi
 }
+# Where the guest is, so that somebody who reads the log sees where it came to a stand: pulse START FILE [SECONDS]. FILE has the signs of beat.ps1, and SECONDS
+# is how long ago the last one was. Of the sign only the time and two numbers are taken, and the case has to be one of cases.txt. It begins with three
+# spaces, so it counts as nothing, and it is not a sign of Windows either. It runs beside the rest, and a fault in it stops nothing.
+pulse() {
+    (
+        set +eE; trap - EXIT ERR; at=; sign=; got=$(tail -c 4000 "$2" | tr -d '\r')
+        # A line that has no end yet is not looked at.
+        if [ -n "$(tail -c 1 "$2")" ]; then got=$(sed '$d' <<< "$got"); fi
+        got=$(grep -a ' alive, ' <<< "$got" | tail -n 1)
+        name=$(sed -nE 's/^[0-9:]+ BEGINS ([a-z0-9-]+) turn [0-9]$/\1/p' out/lines.txt | tail -n 1)
+        if [ -n "$name" ] && awk -v n="$name" '$2 == n { f = 1 } END { exit !f }' files/cases.txt; then
+            at=", in the case $name"
+            step=$(awk '/ BEGINS / { t = "" } { t = t $0 "\n" } END { printf "%s", t }' out/lines.txt | grep -oE '(at the step|wanted|ended at|cut off at|cut at) (emptied|second|copying|changing|changed|named|noted|swapped)' | tail -n 1)
+            if [ -n "$step" ]; then at="$at, last at the step ${step##* }"; fi
+        fi
+        if [[ "$got" =~ ^([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\ alive,\ ([0-9]{1,7})\ MB\ free,\ mail:\ ([0-9]{1,4})$ ]]; then
+            sign="the last sign of Windows was at ${BASH_REMATCH[1]}${3:+, $3 s ago}, with ${BASH_REMATCH[2]} MB free and ${BASH_REMATCH[3]} mail programs"
+        elif [ -n "$got" ]; then sign="the last sign of Windows is not as it has to be"; else sign="there was no sign of Windows yet"; fi
+        free=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo)
+        said=$(echo "$(date +%T)    the start $1$at: $sign. The host has $free MB free" | timeout 10 python3 -I "$here/public.py" lines) && [ -n "$said" ] && echo "$said" | tee -a out/host.txt
+    ) || true
+}
 # Starts the machine once, and waits until it is off. What it says is shown at once, so it is there also when all of this is cut off.
 turn() {
-    local n=$1 start=$SECONDS beat=0 now=0 since=$SECONDS why="" stood=0 raw="serial-$1.raw"
+    local n=$1 start=$SECONDS beat=0 now=0 since=$SECONDS why="" stood=0 raw="serial-$1.raw" told=$SECONDS
     : > "$raw"; : > "beat-$n.raw"; shown=0; choose_disks "$speed"; boot "turn-$n" "${extra[@]}" -serial "file:$raw" -serial "file:beat-$n.raw"
     # This cuts the machine off a moment after the guest has asked for it. The loop below would be too slow.
     python3 "$here/cutter.py" "$raw" "$pid" out/host.txt & cutter=$!
@@ -256,10 +278,11 @@ turn() {
         # The firmware can write to this port too, and that is no sign of Windows.
         now=$(grep -ac ' alive, ' "beat-$n.raw" 2>/dev/null || true); now=${now:-0}
         if [ "$now" != "$beat" ]; then beat=$now; since=$SECONDS; fi
+        if [ $((SECONDS - told)) -ge "${PULSE:-300}" ]; then told=$SECONDS; pulse "$n" "beat-$n.raw"; fi
         if [ $SECONDS -gt $end ]; then why="the time for all of it is over"; fi
         if [ "$beat" = 0 ] && [ $((SECONDS - since)) -ge "$slow_start" ]; then why="nothing came from Windows in $slow_start s"; fi
         if [ "$beat" != 0 ] && [ $((SECONDS - since)) -ge "$still" ]; then
-            stood=$((stood + 1)); tell "STOOD STILL in the start $n: nothing for $((SECONDS - since)) s. See still-$n-$stood.txt and .png"; look_at "still-$n-$stood"; watch
+            stood=$((stood + 1)); tell "STOOD STILL in the start $n: nothing for $((SECONDS - since)) s. See still-$n-$stood.txt and .png"; pulse "$n" "beat-$n.raw" $((SECONDS - since)); look_at "still-$n-$stood"; watch
             # Only the rehearsal comes here. It gets longer now, because it has to start first.
             if [ $stood -gt 1 ]; then why="it stood still two times in one start"; else start_again; since=$((SECONDS + still)); fi
         fi

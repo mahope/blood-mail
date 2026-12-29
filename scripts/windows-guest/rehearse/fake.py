@@ -8,7 +8,7 @@ store back, as they do. Its stores are those of rehearse/stores.py.
 A disk with a file `.speed` is as slow as that says, if it is not 0. FAKE_PROVING is how many seconds a version on trial gets, instead of 900.
 
 FAKE_SAYS puts a marked link and a marked secret in what every version says: `answer`, `stderr` or `json`. With `fault` and `notjson` they are in what
-the two faults with these names say.
+the two faults with these names say. FAKE_WHERE is a word that the path of the store has to have for standstill.
 
 FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, hangday, standstill, fault, notjson. With noempty it is right, but
 the moment when its log is emptied cannot be seen from outside.
@@ -435,7 +435,7 @@ def on_trial(store):
     s = State(root)
     if FAULT == "hang":
         time.sleep(3600)
-    if FAULT == "standstill":
+    if FAULT == "standstill" and os.environ.get("FAKE_WHERE", "") in store:
         stand_still()
     if FAULT == "fault":
         return bad("it does not work " + mark("fault"))

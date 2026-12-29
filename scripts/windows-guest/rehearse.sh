@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tries the trial itself, on Linux and without Windows: the same guest.ps1, cases, run.sh, count.py and verdict.py, with programs that only look
 # like ours. First all of it without a fault, which has to be green. Then one fault at a time, and each has to be red for the right reason.
-#   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|words|secret|clock|whole|outside|step|NAME]
-# `words` is only what public.txt lets through, and takes seconds. `secret` is all that has a marked link and a marked secret in it.
+#   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|words|secret|pulse|clock|whole|outside|step|NAME]
+# `words` is only what public.txt lets through, and takes seconds. `secret` is all that has a marked link and a marked secret in it, and `pulse` is
+# the line that says where the guest is.
 # It needs pwsh 7 or newer, Python 3.9 and about 5 GB in WORK. It ends every program that is called mail.exe, so one at a time on a computer.
 # In a container it needs something that takes in processes whose parent has ended, as `docker run --init` does.
 # Whether stores.sh, queued.py, count.py and disk.sh understand real stores is for rehearse-real.sh, which needs the real programs for Linux.
@@ -41,14 +42,14 @@ hidden() {
 }
 # rehearse NAME MACHINE CASES CODE REASON [NAME=VALUE...]: CASES are words of grep, or - for all. The end has to be CODE, and REASON in what is said.
 # With `never` before it, that may not be said. With `limit`, all of it has so many minutes. With `stop`, run.sh is ended from outside after so
-# many seconds, with the signal `with`. With `hides` nothing that is marked may be seen: see `hidden`.
+# many seconds, with the signal `with`. With `hides` nothing that is marked may be seen: see `hidden`. `tells` is what host.txt has to have.
 rehearse() {
     local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0 limit="${limit:-120}" stop="${stop:-}" with="${with:-TERM}" never="${never:-}" end_it=(); shift 5
-    local hides="${hides:-}" none="${none:-}" has="${has:-}" lacks="${lacks:-}" stops="${stops:-}" on= x said=
+    local tells="${tells:-}" hides="${hides:-}" none="${none:-}" has="${has:-}" lacks="${lacks:-}" stops="${stops:-}" on= x said=
     # One fault at a time is to be told in full here, so both sides go on after it. What has to stop is tried by itself, further down.
     if [ "$want" != 0 ]; then on=yes; fi
     [ -z "$stop" ] || end_it=(timeout --preserve-status -s "$with" "$stop")
-    case "$only" in all|"$name") ;; secret) [ -n "$hides" ] || return 0 ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
+    case "$only" in all|"$name") ;; secret) [ -n "$hides" ] || return 0 ;; pulse) [ -n "$tells" ] || return 0 ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
     at="$work/$name"; rm -rf "$at"; cp -r "$base" "$at"
     # What only Windows can do is left out.
     awk -v m="$machine" -v c="$cases" '$1 == m && $4 !~ /windows/ && (c == "-" || $2 ~ c)' "$here/cases.txt" "$here/rehearse/three.txt" > "$at/files/cases.txt"
@@ -67,6 +68,7 @@ rehearse() {
     if [ -n "$has" ]; then while read -r -d '|' x; do grep -qF "$x" "$at/out/lines.txt" || said="nothing says: $x"; done <<< "$has|"; fi
     if [ -n "$lacks" ] && grep -qE "$lacks" "$at/out/lines.txt"; then said="it says $(grep -m1 -oE "$lacks" "$at/out/lines.txt")"; fi
     if [ -n "$none" ] && grep -qhE "$none" "$at"/out/still-*.txt; then said="the host went on looking"; fi
+    if [ -n "$tells" ] && ! grep -qE "$tells" "$at/out/host.txt"; then said="the host does not say: $tells"; fi
     if [ -n "$hides" ]; then hidden "$at" "$hides"; fi
     if [ -n "$said" ]; then wrong=$((wrong + 1)); echo "WRONG $name: $said. See $at.txt"
     elif [ -n "$stray" ]; then wrong=$((wrong + 1)); echo "WRONG $name: lines were written in $stray"
@@ -170,6 +172,12 @@ hides=guest rehearse secret-notjson B '^letters$' 20 'BROKEN letters an answer t
 hides=host rehearse secret-serial B '^letters$' 0 '^HELD, machine B: ' HOST_FAULT=serial
 # When public.py itself does not work, nothing at all is shown, and all of it stops.
 hides=host lacks='.' rehearse secret-blind B '^letters$' 20 'BROKEN everything what the guest says could not be looked at' HOST_FAULT=blind $strict
+
+# Where the guest is, when its signs end in the middle of the second case. The line has that case, and changes nothing. And when there is more in a sign
+# than there has to be, nothing of it is shown.
+tells='^[0-9:]{8}    the start 1, in the case week: the last sign of Windows was at [0-9:]{8}, [0-9]+ s ago, with 5012 MB free and 2 mail programs\. The host has [0-9]+ MB free$' \
+    rehearse pulse-still B '^(letters|week|path)$' 30 'STOOD STILL in the start 1' FAKE_FAULT=standstill FAKE_WHERE=/week/ HOST_FAULT=pulse PULSE=2 $strict
+tells='the last sign of Windows is not as it has to be' hides=host rehearse pulse-secret B '^letters$' 0 '^HELD, machine B: ' HOST_FAULT=pulsesecret PULSE=1
 
 # The word for all three machines, with results that are written by hand. whole CODE REASON ENDED A B C: `none` is a machine that gave nothing.
 whole() {

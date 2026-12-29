@@ -7,10 +7,16 @@ if [ "${HOST_FAULT:-}" = serial ]; then
 fi
 while :; do
     rm -f again
+    # Signs of life as Windows gives them, with the memory and the programs, which beat.ps1 does not say here. With `pulsesecret` more stands behind them.
+    if [[ "${HOST_FAULT:-}" == pulse* ]]; then
+        beat="${signs:=$GUEST_BEAT}"; export GUEST_BEAT="$PWD/beat-other.txt"; more=; if [ "$HOST_FAULT" = pulsesecret ]; then more=" https://files.example.test/draft?sig=MARKED-LINK&token=MARKED-SECRET"; touch home/marked; fi
+        ( while :; do echo "$(date +%T) alive, 5012 MB free, mail: 2$more" >> "$beat"; sleep 1; done ) > /dev/null 2>&1 & sign=$!
+    fi
     # What another program held is not held any more when the machine was off.
     find home disks -name '*.held' -delete
     # What it writes here is the screen. go.cmd keeps the errors away from that too.
     pwsh -NoProfile -NonInteractive -File files/guest.ps1
+    if [ -n "${sign:-}" ]; then kill "$sign" 2>/dev/null; fi
     [ -e again ] || break
 done
 if [ "${HOST_FAULT:-}" = serial ]; then wait; printf '%s' "$mark" >> "$GUEST_SERIAL"; fi
