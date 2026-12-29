@@ -11,12 +11,14 @@ be read in `mail.db`, for two reasons:
 - The search index has no copy of the text (`content=''`, `contentless_delete=1`). Deleting a message only marks its number as deleted there. The words and
   their places stay in the index until the engine happens to merge that part of it. Writing the file anew does not help, because the engine sees the index as in use.
 
-## Removing an account is not deleting mail
+## Removing an account is not deleting mail, unless it has no server
 
 - **Deleting a message** moves it to the trash, here and on the server, and can be undone.
 - **Removing an account** takes the copy on this device away. Nothing goes to the trash, nothing is sent or put in the queue, and nothing is changed on the server.
-  Changes that still waited for the server are dropped with it. The mail comes back when the account is added again, but drafts, signatures and
-  what was snoozed do not: they were only here.
+  The mail comes back when the account is added again. What was only here does not: sent mail that the server has no copy of yet, changes that it has not got yet, drafts,
+  signatures that no other account uses, what is snoozed, reminders and the settings of the account.
+- **Mail that still waits to be sent** stops the removal, unless the account is read-only: then it is a draft again, and goes with the drafts. Sent mail whose copy has not reached the server does not: that server can be gone for good, and then the account could
+  never be removed. So it is said instead, near the button.
 - **An account without a server**, such as one with imported mail, has its mail only here. Removing it deletes that mail, and it can be the only copy. When it is not known
   whether there is a server, the same is said.
 
