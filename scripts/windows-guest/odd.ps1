@@ -105,7 +105,7 @@ function Case-leftover {
     Unblock $f; $one = Needs $f 1; $two = Needs $f 2; LeaveRoom $top ([int64]($one + (Size $db) / 2)); $free = Room $top
     Log "SEEN before the update by hand: $free bytes are free. With the copy that is there the new version needs $one, and without it $two"
     if ($free -lt $one -or $free -ge $two) { throw 'the room on the small disk is not what this case needs' }
-    $r = Say $g @('list'); $mb = if ($r.said -match 'It needs (\d+) MB\. Nothing was changed') { [int64]$Matches[1] } else { 0 }
+    $r = Say $g @('list'); if ($r.code -ne 0) { Called $db '~list' }; $mb = if ($r.said -match 'It needs (\d+) MB\. Nothing was changed') { [int64]$Matches[1] } else { 0 }
     if ($r.code -eq 0) { Unsure 'hand-refused' "it was not refused, so the known fault P3 is not there`n$(Tale $f)"; return }
     Must 'hand-refused' ((FormatOf $db) -eq $f.old.f) (Tale $f); Must 'hand-says' ($mb -gt 0) $r.said; Same 'unchanged'
     if ($mb -eq [Math]::Floor($two / 1000000) + 1) { Log "KNOWN P3 $script:case $free bytes were free, and $one are enough with the copy of $(Size $own) bytes that is there. 0.1.6 asked for $mb MB, as if it was not there" }
@@ -136,9 +136,12 @@ function Case-room($v) {
     # The new version from a folder of its own, as somebody has unpacked it.
     $g = @{ name = 'by hand'; exe = (J $w "hand-$v" 'mail.exe'); db = $f.db; data = $f.data; state = $f.state; old = $f.old; v = $f.v }
     if (-not (Test-Path (J $w "hand-$v"))) { Copy-Item (J $src 'v016') (J $w "hand-$v") -Recurse }
-    # The version before has been asked for mail since, so it is not the sum from the beginning.
-    function Bytes { "$(Hash $f.db) $(if ((Size "$($f.db)-wal") -gt 0) { Hash "$($f.db)-wal" })" }
-    $was = Bytes; $r = Say $g @('list'); Must 'hand-refused' ($r.code -ne 0 -and (FormatOf $f.db) -eq $f.old.f -and (Bytes) -eq $was) "it ended with $($r.code)`n$(Tale $f)"; Has $f $all 'hand-refused'
+    # The version before has been asked for mail since, so it is not the sum from the beginning. 0.1.0 and 0.1.1 leave what they wrote in the log, and the new version
+    # writes that in the store before it looks for room. Then the bytes are others by right. So the log has to be empty after it, and nothing else is let through: the host
+    # compares all that is in the store, for each version, and the command that was refused may not have left a line. Without a log it has to be the same bytes too.
+    $was = Hash $f.db; $had = (Size "$($f.db)-wal") -gt 0; $r = Say $g @('list'); if ($r.code -ne 0) { Called $f.db '~list' }
+    Must 'hand-refused' ($r.code -ne 0 -and (FormatOf $f.db) -eq $f.old.f -and (Size "$($f.db)-wal") -le 0 -and ($had -or (Hash $f.db) -eq $was)) "it ended with $($r.code)`n$(Tale $f)"
+    Keep $f 'hand-refused' $store; Has $f $all 'hand-refused'
     Must 'hand-says' ($r.said -match 'It needs \d+ MB\. Nothing was changed') $r.said
     # The version before has been asked since, and that is a line in its audit log.
     FreeRoom $top; LeaveRoom $top ($needs + 24MB); $sum = Hash $f.db

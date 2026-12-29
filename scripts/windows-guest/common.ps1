@@ -259,6 +259,8 @@ function Mark($f, $t) { Write-Text $f "$t"; Firm $f }
 # How often each command was given to a store since it was put there, and when. Each of them writes one line in the log of the store, and count.py lets no
 # others be there: see content.py. It is on the disk before the command is given, because a case can go on in another start of the machine. `-` is for a
 # store that was put there again, and + is before a command that ended well. Its line has to be there. One that was ended can have it or not.
+# `=` is where the update makes its copy, and `<` where that copy is the store again, with the lines that it had then and no others. ~ is before a command that
+# was refused before the store could be used, so that it has no line.
 function Seconds { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 function Called($db, $what) {
   $s = New-Object IO.FileStream (J $w 'calls.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes("$db`t$what`t$(Seconds)`n"); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
@@ -266,12 +268,18 @@ function Called($db, $what) {
 function Anew($db) { Called $db '-' }
 # As the end of a rule: ` calls:list=1-2,write=1 since:1800000000-1800000060`, or nothing. With $always the time is there also when no command was given.
 function Calls($db, $always = $false) {
-  $n = [ordered]@{}; $well = @{}; $from = 0; if (-not (There (J $w 'calls.txt'))) { return '' }
+  $n = [ordered]@{}; $well = @{}; $from = 0; $mine = @(); $copy = @(); if (-not (There (J $w 'calls.txt'))) { return '' }
   foreach ($l in [IO.File]::ReadAllLines((J $w 'calls.txt'), $utf)) {
     $at, $what, $time = $l -split "`t"; if ($at -cne $db) { continue }
-    if ($what -eq '-') { $n.Clear(); $well.Clear(); $from = $time; continue }
-    if (-not $from) { $from = $time }
-    if ($what.StartsWith('+')) { $what = $what.Substring(1); $well[$what] = 1 + [int]$well[$what] } else { $n[$what] = 1 + [int]$n[$what] }
+    if ($what -eq '=') { $copy = @($mine); continue }
+    if ($what -eq '<' -and $copy.Count) { $mine = @($copy); continue }
+    if ($what -eq '-' -or $what -eq '<') { $mine = @("-`t$time") } else { $mine += "$what`t$time" }
+  }
+  foreach ($l in $mine) {
+    $what, $time = $l -split "`t"; if (-not $from) { $from = $time }
+    if ($what -eq '-') { continue }
+    if ($what.StartsWith('~')) { $what = $what.Substring(1); $n[$what] = [int]$n[$what] - 1; if ($n[$what] -le 0) { $n.Remove($what) } }
+    elseif ($what.StartsWith('+')) { $what = $what.Substring(1); $well[$what] = 1 + [int]$well[$what] } else { $n[$what] = 1 + [int]$n[$what] }
   }
   if (-not $n.Count -and -not $always) { return '' }
   $times = @($n.Keys | ForEach-Object { $least = [int]$well[$_]; if ($least -eq $n[$_]) { "$_=$least" } else { "$_=$least-$($n[$_])" } }) -join ','

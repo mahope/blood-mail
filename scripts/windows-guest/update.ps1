@@ -57,7 +57,7 @@ function Case-direct($part) {
       # The text of the release with another signature.
       Put $f; $t = [IO.File]::ReadAllText($text); $c = if ($t[0] -eq 'a') { 'b' } else { 'a' }; Write-Text $text ($c + $t.Substring(1))
       $sum = Hash $f.db; Choose $f; Must 'refuses-forged' ((Version $f) -eq $n -and (Hash $f.db) -eq $sum) (Tale $f); Has $f $all 'refuses-forged'
-      Put $f; Choose $f; Becomes $f; Must 'installed-untouched' ((Hash $f.exe) -eq $own); Has $f $all; Keep $f "$v" $v
+      Put $f; Choose $f; Called $f.db '='; Becomes $f; Must 'installed-untouched' ((Hash $f.exe) -eq $own); Has $f $all; Keep $f "$v" $v
     }
     Install $later; Fill $later 'v012'; Put $later 'v013' '0.1.3'; Copy-Item (J $src 'v013.update.txt') (J $later.versions '0.1.3' 'update.txt') -Force
     Choose $later '0.1.3' 15; [void](Say $later @('list')); Must 'begins' ((Version $later) -eq '0.1.3' -and (State $later) -notmatch 'trial') (Tale $later)
@@ -68,7 +68,8 @@ function Case-direct($part) {
       if ($f.old.f -lt 17) {
         $r = Say $f @('update', 'back', 'copy'); Must 'back-refused' ($r.code -ne 0 -and $r.said -match 'before 0\.1\.3' -and (Version $f) -eq $NEW) $r.said; Has $f $all 'back-refused'
       } else {
-        $day = CopyDay $f; Anew $f.db; $r = Say $f @('update', 'back', 'copy', $day); Must 'back-allowed' ($r.code -eq 0 -and (Version $f) -eq $f.old.n) "$($r.said)`n$(Tale $f)"
+        # The copy is from after the version before was asked in the first part, and has those lines too.
+        $day = CopyDay $f; Called $f.db '<'; $r = Say $f @('update', 'back', 'copy', $day); Must 'back-allowed' ($r.code -eq 0 -and (Version $f) -eq $f.old.n) "$($r.said)`n$(Tale $f)"
         Has $f (Expected $v @() @() $true) 'back-allowed'; Keep $f "back-$v" $v 'back'
       }
     }

@@ -48,5 +48,19 @@ function Heard($deaf, $right) {
   $is = ((Peek $env:GUEST_SERIAL) -split "`n" | Where-Object { $_ }) -join ' '; if ($is -ne $right) { "with $deaf faults the host hears '$is', and not '$right'"; $script:bad++ }
 }
 foreach ($n in 0, 1, 2, 3) { Heard $n 'one two' }
+
+# Which lines the log of a store has to have, after what was done with it.
+function Lines($what, $marks, $right) {
+  $at = "store $what"; foreach ($m in $marks -split ' ') { Called $at $m }
+  $is = (Calls $at $true) -replace ' since:\d+-\d+$', ''; if ($is -ne $right) { "$what has the lines '$is', and not '$right'"; $script:bad++ }
+}
+Lines 'one that nobody asked' '-' ''
+Lines 'one that was asked' '- list +list drafts +drafts list' ' calls:list=1-2,drafts=1'
+Lines 'one that was put there again' '- list +list - drafts +drafts' ' calls:drafts=1'
+Lines 'a copy with lines of its own' '- list +list = list +list drafts +drafts < drafts +drafts' ' calls:list=1,drafts=1'
+Lines 'a copy with nothing in it' '- = list +list < drafts +drafts' ' calls:drafts=1'
+Lines 'a copy of which nobody said when' '- list +list < drafts +drafts' ' calls:drafts=1'
+Lines 'a command that was refused' '- list +list list ~list' ' calls:list=1'
+Lines 'only one that was refused' '- list ~list' ''
 if ($bad) { "$bad things are wrong"; exit 1 }
-'each step is told from the others, and no line is lost'
+'each step is told from the others, no line is lost, and each store has its own'

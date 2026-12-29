@@ -97,6 +97,9 @@ rehearse gist B '^letters$' 10 'FAIL letters counted .*OTHER messages: ' FAKE_FA
 rehearse seven B '^letters$' 10 'FAIL letters counted .*SCHEMA' FAKE_FAULT=seven
 # It refuses, and has changed a byte.
 rehearse touches B '^room-v013$' 10 'FAIL room-v013 hand-refused' FAKE_FAULT=touches
+# 0.1.0 leaves a log, and then other bytes are right and another content is not.
+rehearse handlog B '^room-v010$' 0 '^HELD, machine B: '
+rehearse writes B '^room-v010$' 10 'FAIL room-v010 counted hand-refused: ' FAKE_FAULT=writes
 rehearse forget B '^letters$' 10 'FAIL letters counted .*OTHER audit: 1 rows are gone' FAKE_FAULT=forget
 rehearse lost B '^letters$' 10 'FAIL letters counted .*LOST the message second' FAKE_FAULT=lost
 rehearse twice B '^letters$' 10 'FAIL letters counted .*TWICE the message first' FAKE_FAULT=twice

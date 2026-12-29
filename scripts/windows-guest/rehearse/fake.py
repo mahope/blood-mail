@@ -12,7 +12,8 @@ the two faults with these names say. FAKE_WHERE is a word that the path of the s
 
 FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, hangday, standstill, fault, notjson. With noempty it is right, but
 the moment when its log is emptied cannot be seen from outside. With flag, forget, gist and seven all of the mail is there, and something else in the store is not as it has to be.
-With waits it does nothing that can be seen for half a second, and with touches it changes a byte of the store when it is installed by hand and refuses.
+With waits it does nothing that can be seen for half a second. With touches it changes a byte of the store when it is installed by hand and refuses, and with writes
+a line of its log.
 With greedy it asks for one copy more than it needs, and with reuse it does not have the known fault P3: it uses a second copy that nobody noted.
 With unreadable and dear a copy that nobody noted makes it refuse too, but not as the known fault does: it says that it cannot read the mail, or asks for ten copies more.
 A disk with a file `.size` is as large as that says, so that a copy takes room as it does on a real one. Without it there is always room.
@@ -659,6 +660,11 @@ def work(store, args, trial_code=None):
                 with open(store, "r+b") as f:
                     f.seek(95)
                     f.write(b"\x7f")
+            if FAULT == "writes":
+                db = sqlite3.connect(store)
+                log(db, "owner", "list")
+                db.commit()
+                db.close()
             return bad(why)
     if ME == NEW:
         tend(store, root)

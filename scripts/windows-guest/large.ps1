@@ -112,6 +112,8 @@ function LargeKills($f, $sum, $top) {
       # In the middle of a copy, and not at its beginning. The change itself is over in less than a second, also in a large store.
       $late = if ($step -eq 'second' -or $step -eq 'copying') { $part * ($n + 1) } else { 0 }
       if (There "$db.original.new") { Drop "$db.original.new" }
+      # For the rehearsal: a copy that nobody notes is there, and RemoveCopy leaves it.
+      if ($env:GUEST_KEEPS -and -not $win -and $step -eq 'changing' -and (There "$db.original.sum")) { Remove-Item "$db.original.sum" -Force }
       if ($step -eq 'second' -or -not (InUse $f $sum)) { RemoveCopy $f $sum $from }
       $try++; [void](Enough $f $top $sum $try)
       $holder = if ($n -ge 1) { Holder $f $step } else { $null }; Choose $f; $hit = KillAt $f (Sign $step) 600 $late $holder $null $true; $at = Step $f; $form = FormatOf $db
