@@ -138,8 +138,9 @@ function Case-room($v) {
     if (-not (Test-Path (J $w "hand-$v"))) { Copy-Item (J $src 'v016') (J $w "hand-$v") -Recurse }
     $r = Say $g @('list'); Must 'hand-refused' ($r.code -ne 0 -and (FormatOf $f.db) -eq $f.old.f) "it ended with $($r.code)`n$(Tale $f)"; Has $f $all 'hand-refused'
     Must 'hand-says' ($r.said -match 'It needs \d+ MB\. Nothing was changed') $r.said
-    FreeRoom $top; LeaveRoom $top ($needs + 24MB)
-    $r = Say $g @('list') 300; Must 'hand-works' ($r.code -eq 0 -and (FormatOf $f.db) -eq $FORMAT -and @(Originals $f).Count -eq 1) "$($r.said)`n$(Files $f)"
+    # The version before has been asked since, and that is a line in its audit log.
+    FreeRoom $top; LeaveRoom $top ($needs + 24MB); $sum = Hash $f.db
+    $r = Say $g @('list') 300; Must 'hand-works' ($r.code -eq 0 -and (FormatOf $f.db) -eq $FORMAT -and (@(Originals $f | ForEach-Object { Hash $_ }) -join ' ') -eq $sum) "$($r.said)`n$(Files $f)"
     $is = "$(Subjects $g 'list' 'threads') | $(Subjects $g 'drafts' 'drafts')"; Must 'hand-works' ($all.StartsWith("$is | ")) "it has:`n$is`nand not:`n$all"; Keep $f 'hand' $store
     FreeRoom $top; Fill $f $store; LeaveRoom $top ($needs + 24MB); Put $f; Choose $f; $r = Say $f @('update', 'try') 300
     Must 'enough' ((IsNew $f) -and (FormatOf $f.db) -eq $FORMAT) "$($r.said)`n$(Tale $f)"; Has $f $all 'enough'; Keep $f 'enough' $store; Over $f
@@ -174,7 +175,8 @@ function Case-again {
     $left = @('.next', '.next-wal', '.before', '.before.new', '.original.new', '.kept') | Where-Object { There "$db$_" }; Must 'nothing-left' (-not $left) (Tale $f)
     Must 'extra-copy' (@(Originals $f).Count -eq 1 -and (Hash $o[0]) -eq $first) (Files $f); Must 'goes-on' ((Version $f) -eq $f.old.n) (Tale $f); Has $f $all 'goes-on'; Keep $f 'refused' $store $rule
     # With room it works, and then there are two second copies: the old one, and one with the draft.
-    FreeRoom $top; Choose $f; [void](Say $f @('list') 300); Must 'forward' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT -and @(Originals $f).Count -eq 2) (Tale $f)
+    FreeRoom $top; $sum = Hash $db; Choose $f; [void](Say $f @('list') 300); $sums = @(Originals $f | ForEach-Object { Hash $_ })
+    Must 'forward' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT -and $sums.Count -eq 2 -and $sums -contains $first -and $sums -contains $sum) (Tale $f)
     Has $f $all 'forward'; Keep $f 'forward' $store $rule; Over $f
   } catch { Log "SEEN what ended it:`n$(Fault $_)"; throw } finally { EndAll; FreeRoom $top }
 }

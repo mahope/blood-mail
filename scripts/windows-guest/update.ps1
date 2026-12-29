@@ -53,10 +53,10 @@ function Case-direct($part) {
     foreach ($v in 'v010', 'v011', 'v012', 'v013') {
       $f = Place "direct-$v" $v; Install $f; Fill $f $v; $own = Hash $f.exe; $n = $f.old.n; $text = J $f.versions $NEW 'update.txt'; $all = Expected $v
       Must 'begins' ((Version $f) -eq $n) (Version $f); Has $f $all 'begins'
-      Put $f; Remove-Item $text; Choose $f; Must 'refuses-unsigned' ((Version $f) -eq $n) (Tale $f); Has $f $all 'refuses-unsigned'
+      $sum = Hash $f.db; Put $f; Remove-Item $text; Choose $f; Must 'refuses-unsigned' ((Version $f) -eq $n -and (Hash $f.db) -eq $sum) (Tale $f); Has $f $all 'refuses-unsigned'
       # The text of the release with another signature.
       Put $f; $t = [IO.File]::ReadAllText($text); $c = if ($t[0] -eq 'a') { 'b' } else { 'a' }; Write-Text $text ($c + $t.Substring(1))
-      Choose $f; Must 'refuses-forged' ((Version $f) -eq $n) (Tale $f); Has $f $all 'refuses-forged'
+      $sum = Hash $f.db; Choose $f; Must 'refuses-forged' ((Version $f) -eq $n -and (Hash $f.db) -eq $sum) (Tale $f); Has $f $all 'refuses-forged'
       Put $f; Choose $f; Becomes $f; Must 'installed-untouched' ((Hash $f.exe) -eq $own); Has $f $all; Keep $f "$v" $v
     }
     Install $later; Fill $later 'v012'; Put $later 'v013' '0.1.3'; Copy-Item (J $src 'v013.update.txt') (J $later.versions '0.1.3' 'update.txt') -Force
@@ -124,8 +124,8 @@ function Case-damaged {
 
 # The copies go seven days after the new version has worked. The times are written back, and not the clock.
 function Case-week {
-  $f = Place 'week' 'v013'; $db = $f.db; Install $f; Fill $f 'v013'; Put $f; Choose $f; [void](Say $f @('list') 300); [void](Say $f @('list'))
-  $o = @(Originals $f); Must 'stays' ((There "$db.kept") -and $o.Count -eq 1 -and (There "$($o[0]).seen")) (Files $f); if ($o.Count -ne 1) { return }
+  $f = Place 'week' 'v013'; $db = $f.db; Install $f; Fill $f 'v013'; $sum = Hash $db; Put $f; Choose $f; [void](Say $f @('list') 300); [void](Say $f @('list'))
+  $o = @(Originals $f); Must 'stays' ((There "$db.kept") -and (Hash "$db.kept") -eq $sum -and $o.Count -eq 1 -and (Hash $o[0]) -eq $sum -and (There "$($o[0]).seen")) (Files $f); if ($o.Count -ne 1) { return }
   $from = "$db.kept.from"; $made = [int64][regex]::Match((Text $from), '(?m)^made (\d+)').Groups[1].Value
   Write-Text $from ((Text $from) -replace '(?m)^made \d+', "made $($made - 8 * 86400)"); [IO.File]::SetLastWriteTimeUtc("$($o[0]).seen", [DateTime]::UtcNow.AddDays(-8))
   [void](Say $f @('list')); Must 'goes' (-not (There "$db.kept") -and -not (There $from) -and @(Originals $f).Count -eq 0) (Files $f); Has $f (Expected 'v013'); Keep $f 'week' 'v013'
