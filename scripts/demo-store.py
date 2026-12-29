@@ -49,7 +49,13 @@ MAIL = [
     (146, HOME, "Nora Friis <nora@example.org>", "New notes for the choir", "The notes for the three new songs are here. We start with the slow one.\n\nNora", dict(file=("songs.txt", "text"))),
     (170, HOME, "Bo Lindahl <bo@example.org>", "Tools", "I still have your long ladder and the small saw. I bring them on Saturday.\n\nBo", {}),
     (200, SHOP, "Harbour Office <office@harbour.example.com>", "The crane is closed on the 3rd", "The crane is closed all day on the 3rd because it is tested. Boats can be lifted again from the 4th at 7.", {}),
+    (0.4, SHOP, "Ropes and Sails <news@ropes.example.com>", "Ready for the first trip?", "Three things for the boat", dict(letter="shop", new=True)),
+    (0.6, HOME, "Harbour Shop <orders@shop.example.com>", "Your receipt", "Thank you for your order", dict(letter="receipt")),
+    (0.8, HOME, "The Weekly Rope <weekly@example.com>", "The weekly rope, number 48", "What happened this week", dict(letter="weekly")),
+    (1.0, SHOP, "Clara Holm <clara@example.org>", "The numbers for November", "The numbers", dict(letter="office")),
+    (1.2, HOME, "Bo Lindahl <bo@example.org>", "Saturday", "See you on Saturday", dict(letter="plain")),
 ]
+LETTERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "safe", "fixtures", "letters")
 
 
 def png(w=640, h=400):
@@ -80,6 +86,13 @@ def made(n, one, now, thread):
     if what.get("html"):
         lines = "".join(f"<h2 style=\"color:#1d4e6b;font-size:20px\">{x}</h2><p>More about this in the harbour office, every day from 9 to 15.</p>" for x in text.split("\n"))
         m.add_alternative(f"<div style=\"font-family:Georgia,serif;max-width:560px\"><h1 style=\"background:#1d4e6b;color:#ffffff;padding:18px\">Harbour News</h1>{lines}</div>", subtype="html")
+    if "letter" in what:
+        with open(os.path.join(LETTERS, what["letter"] + ".html"), encoding="utf-8") as f:
+            html = f.read()
+        m.add_alternative(html, subtype="html")
+        for name, size in (("logo", (88, 88)), ("hull", (1200, 500))):
+            if f"cid:{name}@example.com" in html:
+                m.get_payload()[1].add_related(png(*size), "image", "png", cid=f"<{name}@example.com>")
     if "file" in what:
         name, kind = what["file"]
         if kind == "png":
