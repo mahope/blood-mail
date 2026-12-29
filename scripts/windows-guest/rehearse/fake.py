@@ -14,6 +14,7 @@ FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, 
 the moment when its log is emptied cannot be seen from outside. With flag, forget, gist and seven all of the mail is there, and something else in the store is not as it has to be.
 With waits it does nothing that can be seen for half a second, and with touches it changes a byte of the store when it is installed by hand and refuses.
 With greedy it asks for one copy more than it needs, and with reuse it does not have the known fault P3: it uses a second copy that nobody noted.
+With unreadable and dear a copy that nobody noted makes it refuse too, but not as the known fault does: it says that it cannot read the mail, or asks for ten copies more.
 A disk with a file `.size` is as large as that says, so that a copy takes room as it does on a real one. Without it there is always room.
 """
 import datetime
@@ -211,6 +212,14 @@ class State:
         self.drop("copy")
         self.lines.append("bad " + version)
 
+    def refuse(self, why):
+        """The version on trial gives itself up and writes down why. Only the window clears that, so it is still there after a command."""
+        self.give_up(ME)
+        self.drop("note")
+        self.lines.append(f"note back {ME} {why}. {ME}")
+        self.save()
+        return bad(f"{ME} {why}", 77)
+
 
 def is_approved(folder, version):
     """The text has the sum of the program in it, and stands for the signature too."""
@@ -297,6 +306,12 @@ def launch(store):
 def needs(length, copies):
     copies += FAULT == "greedy"
     return length * copies + length // 5 + SPARE
+
+
+def gigabytes(n):
+    """Rounded up, as the program does."""
+    tenths = (n + 99_999_999) // 100_000_000
+    return f"{tenths // 10}.{tenths % 10}"
 
 
 def copy_file(a, b):
@@ -510,9 +525,7 @@ def on_trial(store):
         return bad(why)
     have, noted = look(store), bool(s.has("copy"))
     if noted and have <= 0:
-        s.give_up(ME)
-        s.save()
-        return bad(f"{ME} cannot read your mail, and has put nothing in its place. An older copy ends in .before, beside mail.db", 77)
+        return s.refuse("cannot read your mail, and has put nothing in its place. An older copy ends in .before, beside mail.db")
     if 0 < have < FORMAT[ME]:
         length = size(store) + size(store + "-wal")
         for end in ".original.new", ".before.new", ".next", ".next-wal", ".next-shm", ".next.lock":
@@ -520,12 +533,13 @@ def on_trial(store):
         if not noted:
             remove(store + ".before")
         free, two_names = disk(store)
-        most = needs(length, (1 if read_second(store) else 2) + (0 if two_names else 1))
+        bare = [os.path.basename(x) for x in originals(store)] if not os.path.exists(store + ".original.sum") else []
+        if FAULT == "unreadable" and bare:
+            return s.refuse(f"cannot read your mail, and has put nothing in its place. An older copy ends in {bare[0][7:]}, beside mail.db")
+        most = needs(length, (1 if read_second(store) else 2) + (0 if two_names else 1) + (10 if FAULT == "dear" and bare else 0))
         if ME == NEW and free < most:
             remove(store + ".original.sum")
-            s.give_up(ME)
-            s.save()
-            return bad(f"{ME} needs {most / 1e9:.1f} GB of free room to copy your mail first, and {(most - free) / 1e9:.1f} GB of it is missing. Make room, and then install it by hand", 77)
+            return s.refuse(f"needs {gigabytes(most)} GB of free room to copy your mail first, and {gigabytes(most - free)} GB of it is missing. Make room, and then install it by hand")
         rest()
         if FAULT == "noempty":
             open(store + ".original.new", "wb").close()

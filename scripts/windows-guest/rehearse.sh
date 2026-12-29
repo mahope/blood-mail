@@ -165,6 +165,9 @@ has='a file stays where it is, because nobody knows it' lacks='is removed before
 has='s for room on the disk, and then' rehearse slowroom C '^large-(100|kill)$' 0 '^HELD, machine C: ' GUEST_SLOWROOM=3
 # The program was ended between its copy and the note of it. That state stays as it is, and what the program says to it is not hidden.
 has='The copy stays, and the program goes on from there' lacks='BROKEN|FAIL' rehearse orphan C '^large-kill$' 40 'UNSURE large-kill becomes it was refused, because a copy that it did not note is there: the known fault P3' GUEST_ORPHAN=yes
+# But a copy like that is no excuse. When the program says something else then, or asks for more than the known fault does, it is the program.
+has='The copy stays, and the program goes on from there' lacks='UNSURE large-kill becomes|BROKEN' rehearse unreadable C '^large-kill$' 10 'FAIL large-kill becomes it did not go on, and nothing shows that this is the known fault P3' GUEST_ORPHAN=yes FAKE_FAULT=unreadable
+has='The copy stays, and the program goes on from there' lacks='UNSURE large-kill becomes|BROKEN' rehearse dear C '^large-kill$' 10 'FAIL large-kill becomes it did not go on, and nothing shows that this is the known fault P3' GUEST_ORPHAN=yes FAKE_FAULT=dear
 rehearse greedy C '^large-100$' 10 'FAIL large-100 room there was room, and it was refused' FAKE_FAULT=greedy
 # The known fault has to be seen. And when it is, it is named.
 rehearse known B '^leftover$' 0 '^    KNOWN P3 leftover '

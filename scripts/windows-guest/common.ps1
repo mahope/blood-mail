@@ -292,6 +292,7 @@ function Launch($exe, $list) {
 }
 # The answer of a program is read here and nowhere else, all of it at once, and it goes no further than $r.said and $r.out. `Log` is what shows it.
 # Waits for it. One that does not end is a fault of the program: the machine is alive, or this would not be said.
+# KillAt has the other place: what an update said that ended by itself before it could be killed.
 function Finish($p, $seconds, $what) {
   if (-not $p.x.WaitForExit((Cap $seconds) * 1000)) {
     EndAll $p.x; Must 'answers' $false "$what did not end in $(Cap $seconds) s"; return @{ code = 'HUNG'; said = '' }
@@ -532,8 +533,9 @@ function Holder($f, $step) {
 # $then instead. With $holder another program holds a file meanwhile. Says whether the update was ended there: the sign was seen, and the
 # installed program still ran. An update that takes longer is a fault of the program, but not with $slow: the large store can take all of the
 # time on a slow disk. GUEST_MISS is for the rehearsal, and makes every one of them come when the update has ended by itself.
+# What an update said that ended by itself is in $script:heard after it, because it can be the only place where the reason is.
 function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null, $slow = $false) {
-  $p = Launch $f.exe @('--store', $f.db, 'update', 'try'); [void]$p.x.Handle; $inner = $null; $seen = $false; $held = $null
+  $p = Launch $f.exe @('--store', $f.db, 'update', 'try'); [void]$p.x.Handle; $inner = $null; $seen = $false; $held = $null; $script:heard = $null
   $clock = [Diagnostics.Stopwatch]::StartNew(); $most = (Cap $seconds) * 1000
   try {
     while (-not $seen -and $clock.ElapsedMilliseconds -lt $most -and -not $p.x.HasExited) {
@@ -546,6 +548,7 @@ function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null, 
     if ($seen -and $then) { & $then }
     if ($seen -and $env:GUEST_MISS) { [void]$p.x.WaitForExit(20000) }
     $ended = $p.x.HasExited; Strike $p.x $inner
+    if ($ended -and $p.o.Wait(20000) -and $p.e.Wait(20000)) { $script:heard = @{ code = $p.x.ExitCode; said = ($p.o.Result + $p.e.Result).Trim() } }
     if (-not $seen -and -not $ended) {
       $why = "the update did not end or get to the step in $($most / 1000) s:`n$(Tale $f)"
       if ($slow) { Log "   $why" } else { Must 'answers' $false $why }

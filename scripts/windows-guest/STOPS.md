@@ -25,7 +25,8 @@ disk is touched, and `large-40` and `large-kill` are UNSURE and not begun. Cases
 have fixed names in `large.ps1` and go by these.
 
 In `large-kill` the program can be ended between its second copy and the note of it. That state stays as it is. When the program refuses to go on in it, the case is UNSURE,
-with the known fault P3 as the reason.
+with the known fault P3 as the reason. That needs proof: before the start, the store from before and one whole copy of it with their right sums, and no note of the copy;
+after it, a refusal that names the room, and as much of it as two copies need. If it does not go on for any other reason, the case is FAIL.
 
 When 0.1.6 is installed by hand and refuses because of too little room, the store has to have the same bytes right after it as right before it, for each old version.
 

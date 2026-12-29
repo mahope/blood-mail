@@ -35,7 +35,23 @@ function Enough($f, $top, $sum, $n, $goes = $false) {
   if ($goes -and @(Originals $f).Count -and -not (InUse $f $sum)) { Log 'SEEN the program was ended before it noted the copy that it made. The copy stays, and the program goes on from there'; return $false }
   throw "this trial left $free bytes free before try $n, and the new version asks for $most`n$(Files $f)"
 }
-function Granted($f) { Must 'room' ((State $f) -notmatch $asks) "there was room, and it was refused`n$(Tale $f)" }
+# There was room. So whatever says that there was not is a fault of the program. The new version writes its reason in the state and says it too, and one of
+# them can be missing. So both are looked at.
+function Granted($f, $said = '') { Must 'room' ("$said`n$(State $f)" -notmatch "$asks|there is no room to copy the mail first") "there was room, and it was refused`n$(Tale $f)" }
+# Whether everything is there that makes the known fault P3, before the program is started: the store from before, with all of its bytes and nothing in a log, beside it
+# one whole copy of it with its right name, and nothing that notes that copy. Both are read, which takes less time than the update that is refused then.
+function Unnoted($f, $sum) {
+  $own = OwnCopy $f $sum; $o = @(Originals $f)
+  return $o.Count -eq 1 -and $o[0] -eq $own -and -not (There "$($f.db).original.sum") -and (FormatOf $f.db) -eq $f.old.f -and (Size "$($f.db)-wal") -le 0 -and (Hash $own) -eq $sum -and (Hash $f.db) -eq $sum
+}
+# Whether the program refused for that reason and no other: it is given up, it says that there is too little room, and it asks for as much as two copies need,
+# rounded up to a tenth of a GB as it does. The store is still the one from before, and the copy is where it was.
+function IsP3($f, $sum, $said, $two) {
+  $s = State $f; if ($s -notmatch " bad ${NEWR} " -or "$said`n$s" -notmatch $asks) { return $false }
+  if (-not ("$said`n$s" -match "${NEWR} needs (\d+)\.(\d) GB of free room")) { return $false }
+  $tenths = [int64]"$($Matches[1])$($Matches[2])"
+  return $tenths -eq [Math]::Ceiling([double]$two / 100000000) -and (FormatOf $f.db) -eq $f.old.f -and (Size (OwnCopy $f $sum)) -eq (Size $f.db)
+}
 
 # The files that this trial and the program make beside the large store, by their whole names.
 $beside = '', '-wal', '-shm', '-journal', '.lock', '.before', '.before.new', '.before.lock', '.kept', '.kept.from', '.next', '.next-wal', '.next-shm', '.next-journal', '.next.lock', '.original.new', '.original.sum' | ForEach-Object { "mail.db$_" }
@@ -99,7 +115,8 @@ function LargeKills($f, $sum, $top) {
       if ($step -eq 'second' -or -not (InUse $f $sum)) { RemoveCopy $f $sum $from }
       $try++; [void](Enough $f $top $sum $try)
       $holder = if ($n -ge 1) { Holder $f $step } else { $null }; Choose $f; $hit = KillAt $f (Sign $step) 600 $late $holder $null $true; $at = Step $f; $form = FormatOf $db
-      Log "   wanted $step, ended at ${at}:`n$(Tale $f)"; $from = "${NEW} made it in try $try or before, and that was ended at $at"; Granted $f
+      Log "   wanted $step, ended at ${at}:`n$(Tale $f)"; $from = "${NEW} made it in try $try or before, and that was ended at $at"
+      $said = ''; if ($heard) { $said = $heard.said; if (-not $hit) { Log "   $($f.name): mail update try -> $($heard.code):`n$said" } }; Granted $f $said
       Must 'store-there' (There $db) (Tale $f); if (-not (There $db)) { throw 'the store is gone, so nothing more can be tried with it' }
       if (-not $reached[$at] -and $steps -contains $at) {
         $whole = if ($form -eq $f.old.f) { (Hash $db) -eq $sum -and (Size "$db-wal") -le 0 } else { [bool](WholeCopy $f $sum) }
@@ -121,11 +138,13 @@ function LargeKills($f, $sum, $top) {
     Write-Text $f.state ((Text $f.state) -replace '(?m)^trial 2 ', 'trial 1 ')
   }
   if ($anew -and (FormatOf $db) -ne $FORMAT -and -not (InUse $f $sum)) { RemoveCopy $f $sum $from }
-  $room = Enough $f $top $sum ($try + 1) (-not $anew)
+  $room = Enough $f $top $sum ($try + 1) (-not $anew); $two = Needs $f 2; $bare = -not $room -and (Unnoted $f $sum); $said = ''
   $p = Launch $f.exe @('--store', $db, 'list'); [void]$p.x.Handle; $done = $p.x.WaitForExit((Cap 900) * 1000)
-  if ($done) { [void](Finish $p 5 'the last update of the large store') } else { EndAll $p.x }
-  if (-not $room -and (State $f) -match $asks) { Unsure 'becomes' "it was refused, because a copy that it did not note is there: the known fault P3`n$(Tale $f)"; return $false }
-  Granted $f
+  if ($done) { $r = Finish $p 5 'the last update of the large store'; $said = $r.said; if (-not (IsNew $f)) { Log "   $($f.name): mail list -> $($r.code):`n$said" } } else { EndAll $p.x }
+  # Without room it may be refused, but only for the known fault, and that has to be shown. Whatever else it says or does is a fault of the program.
+  if ($room) { Granted $f $said }
+  elseif ($bare -and (IsP3 $f $sum $said $two)) { Unsure 'becomes' "it was refused, because a copy that it did not note is there: the known fault P3`n$(Tale $f)"; return $false }
+  elseif ($done -and -not (IsNew $f)) { Must 'becomes' $false "it did not go on, and nothing shows that this is the known fault P3`n$(Tale $f)"; return $false }
   Log "SEEN the kills in the large store took $([int]$clock.Elapsed.TotalMinutes) minutes: $(($steps + 'before', 'over' | ForEach-Object { "$_ $([int]$reached[$_])" }) -join ', ')"
   return $done
 }
@@ -142,8 +161,8 @@ function LargeUpdate($f, $sum, $size, $top, $speed) {
     if ((State $f) -match ' trial (\d+)' -and [int]$Matches[1] -gt $trials) { $trials = [int]$Matches[1]; $began[$trials] = $s; Log "   start $trials on trial after $s s" }
     Start-Sleep -Milliseconds $wait
   }
-  $s = [int]$clock.Elapsed.TotalSeconds; $done = $p.x.HasExited; if ($done) { [void](Finish $p 5 'the update of the large store') } else { EndAll $p.x }
-  Granted $f
+  $s = [int]$clock.Elapsed.TotalSeconds; $done = $p.x.HasExited; $said = ''; if ($done) { $r = Finish $p 5 'the update of the large store'; $said = $r.said; if (-not (IsNew $f)) { Log "   $($f.name): mail list -> $($r.code):`n$said" } } else { EndAll $p.x }
+  Granted $f $said
   if ($env:GUEST_FAILS -eq $script:case -and -not $win) { Must 'copies' $false 'this is only for the rehearsal' }
   $one = if ($trials -ge 2) { $began[2] - $began[1] } elseif ($trials -eq 1) { $s - $began[1] } else { 0 }
   $used = $first - $least; $may = [int64](2 * $size + $size / 5 + $SPARE)
