@@ -272,7 +272,7 @@ def steps():
     code, out = h.put()
     ok("all is there", code == 0 and "in place: " + VERSION in out and "it is whole: yes" in out, out)
     ok("the store has the new format", h.number("PRAGMA user_version") == FORMAT)
-    ok("the program made its own copy too, and it is the same", [sum_of(p) for p in h.store.parent.glob("mail.db.original-*") if not p.name.endswith(".sum")] == [h.sum])
+    ok("the program made its own copy too, and it is the same", [sum_of(p) for p in h.store.parent.iterdir() if re.fullmatch(r"mail\.db\.original-[0-9a-f]{16}", p.name)] == [h.sum], sorted(p.name for p in h.store.parent.iterdir()))
     ok("the passwords and their key are as they were", h.secrets() == secrets)
     code, out = h.put(show=False)
     ok("it is not done twice", code == 2 and "already" in out, out)
