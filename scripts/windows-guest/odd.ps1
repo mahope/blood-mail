@@ -17,7 +17,7 @@ function Case-held($what, $v) {
       # It can be there for a very short time only, or the update is over before it is ended. Then it is tried again.
       for ($n = 1; $n -le 6 -and -not $hit; $n++) {
         LetGo $h; $h = $null; EndAll; Fill $f $store; Choose $f; if ($what -eq 'log' -or $what -eq 'before') { Block $f }
-        if ($what -eq 'log' -or $what -eq 'store') { $h = Hold $file; $hit = if ($how -eq 'killed') { KillAt $f (Sign $(if ($what -eq 'log') { 'swapped' } else { 'changed' })) 120 5 } else { $true }; continue }
+        if ($what -eq 'log' -or $what -eq 'store') { $full = (Size $file) -gt 0; $h = Hold $file; $hit = if ($how -eq 'killed') { KillAt $f (Sign $(if ($what -eq 'log') { 'swapped' } else { 'changed' })) 120 5 } else { $true }; continue }
         $most = Cap 300; $p = Launch $f.exe @('--store', $db, 'update', 'try'); [void]$p.x.Handle; $clock = [Diagnostics.Stopwatch]::StartNew()
         while (-not $p.x.HasExited -and $clock.Elapsed.TotalSeconds -lt $most) {
           if (-not $h -and (There $file)) { try { $h = Hold $file } catch { } }
@@ -28,9 +28,10 @@ function Case-held($what, $v) {
       }
       if (-not $hit) { Unsure 'held' "$how, in $($n - 1) tries: $file was never held while the update ran, or that was not ended then`n$(Tale $f)"; EndAll; continue }
       [void](UntilOver $f); Log "   while $what is held:`n$(Tale $f)"
-      # The other two were taken while the program worked with them. These were held from the start, so there has to be something that it could not do: the version before
-      # could not remove the log, or the new one could not take the place of the store and was given up.
-      $sign = switch ($what) { 'log' { There "$db-wal" } 'store' { -not (IsNew $f) -and (State $f) -match " bad ${NEWR} " } default { $true } }
+      # The other two were taken while the program worked with them. These were held from the start, so there has to be something that it could not do: the log
+      # could not be removed, or the new one could not take the place of the store and was given up. That the log is there says nothing alone, because this script has it open. But it had
+      # something in it, and only the program can have emptied it. In Windows an update that was given up has left no log at all when nobody had it open.
+      $sign = switch ($what) { 'log' { $full -and (Size "$db-wal") -eq 0 -and ((IsNew $f) -or (State $f) -match " bad ${NEWR} ") } 'store' { -not (IsNew $f) -and (State $f) -match " bad ${NEWR} " } default { $true } }
       if (-not $sign) { Unsure 'held' "${how}: the $what was held, and nothing shows that it was in the way`n$(Tale $f)"; continue }
       Must 'held' $true
       Must 'store-there' (There $db) (Tale $f); Must 'same-or-copied' (Safe $f $store $known) (Tale $f)

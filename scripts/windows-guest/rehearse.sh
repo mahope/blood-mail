@@ -155,6 +155,8 @@ rehearse miss A '^kill-v013$' 40 'UNSURE kill-v013 step-copying' GUEST_MISS=yes 
 rehearse missheld B '^held-(log|store)-v013$' 40 'UNSURE held-store-v013 held' GUEST_MISS=yes
 # It is held, and that is in the way of nothing.
 for x in log store; do lacks="PASS held-$x-v013 held" rehearse loose-$x B "^held-$x-v013\$" 40 "UNSURE held-$x-v013 held fails: the $x was held, and nothing shows" GUEST_LOOSE=yes; done
+# The log is held, and the program gives up before it does anything with it. So the log is there only because this trial holds it, and that is no sign.
+lacks='PASS held-log-v013 held' rehearse held-early B '^held-log-v013$' 40 'UNSURE held-log-v013 held fails: the log was held, and nothing shows' FAKE_FAULT=early
 # One start is enough for the large store, so nobody sees the second.
 rehearse onestart C '^large-40$' 40 'UNSURE large-40 second-start'
 # The log is emptied where nobody can see it. That alone is not red, and it is said. Without 20 kills it is red too.

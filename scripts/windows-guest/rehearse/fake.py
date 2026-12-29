@@ -15,6 +15,7 @@ the moment when its log is emptied cannot be seen from outside. With flag, forge
 With waits it does nothing that can be seen for half a second. With touches it changes a byte of the store when it is installed by hand and refuses, and with writes
 a line of its log. By hand too, flip gives the second copy one other byte, and nolog makes it without what was in the log.
 With tried-flip and tried-nolog the version on trial does the same, to both of its copies.
+With early it gives up at once when somebody has the log open, and has not touched anything.
 With greedy it asks for one copy more than it needs, and with reuse it does not have the known fault P3: it uses a second copy that nobody noted.
 With scratch it changes one byte of such a copy when it refuses, and with taken something else fills the disk before it asks for room.
 With unreadable and dear a copy that nobody noted makes it refuse too, but not as the known fault does: it says that it cannot read the mail, or asks for ten copies more.
@@ -541,6 +542,8 @@ def on_trial(store):
         return bad("it does not work " + mark("fault"))
     if FAULT == "waits":
         time.sleep(0.5)
+    if FAULT == "early" and held(store + "-wal"):
+        return bad("the log could not be emptied")
     if why := linked(store):
         return bad(why)
     have, noted = look(store), bool(s.has("copy"))
