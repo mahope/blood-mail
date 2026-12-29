@@ -25,9 +25,10 @@ is there with its format 18, no copy is noted, and the version before refuses it
 FAIL there as well. Whatever else is not as it has to be after a cut is FAIL, also when there is a whole second copy.
 
 The cases with the large store share one disk. A second copy that a red case has left there is removed before the next one only when a case of this run has noted it as its
-own, and its name, its size and its sum are still those. Nothing is ever removed by a pattern. When there is any other copy, or a file that nobody knows, nothing on that
+own, and its name, its size and its sum are still those. An empty file with the whole name of that copy and `.lock` goes with it. Nothing is ever removed by a pattern. When there is any other copy, or a file that nobody knows, nothing on that
 disk is touched, and `large-40` and `large-kill` are UNSURE and not begun. Cases that do not use the disk go on. The other files of the store, such as `mail.db.kept`,
-have fixed names in `large.ps1` and go by these.
+have fixed names in `large.ps1` and go by these. A program that is ended while it writes a small file can leave one such as `.mail.db.kept.from.blood-tmp-` with two numbers.
+Nothing says which copy that belongs to, so it is a file that nobody knows, and the same goes for `mail.db.before.sum`, which no version in this trial writes.
 
 `large-40` has to show that a second start goes on from the copy of the first, so the first may not be enough. At 40 MB/s that takes a store of 7.36 GB, unless the
 memory of Windows saves more than about 29 % of all that is read and written, counted from a run of 0.1.4. That is not likely in a machine with 8 GB of memory, but it can be. Then

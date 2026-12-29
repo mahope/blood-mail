@@ -33,6 +33,9 @@ choose_disks() {
         case "${HOST_FAULT:-}" in
             leftcopy) echo x > disks/SLOW/data/mail.db.original-0000000000000000 ;;
             leftfile) echo x > disks/SLOW/data/other.db ;;
+            leftlock) : > disks/SLOW/data/mail.db.original-0000000000000000.lock ;;
+            ownlock) : > "$(ls disks/SLOW/data/mail.db.original-????????????????).lock" ;;
+            fulllock) echo x > "$(ls disks/SLOW/data/mail.db.original-????????????????).lock" ;;
             copysum) printf x | dd of="$(ls disks/SLOW/data/mail.db.original-????????????????)" bs=1 seek=5000 conv=notrunc 2>/dev/null ;;
         esac
     fi

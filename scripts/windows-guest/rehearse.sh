@@ -183,6 +183,10 @@ has='large-100 has made a second copy, with|it was left by the case large-100|EN
 has='large-100 has made a second copy, with|a second copy stays where it is' lacks='is removed before a case begins' stays='mail.db.original-????????????????' rehearse copysum C '^large-' 10 "$not_begun" GUEST_FAILS=large-100 HOST_FAULT=copysum $strict
 has='a second copy stays where it is' lacks='is removed before a case begins' stays=mail.db.original-0000000000000000 rehearse leftcopy C '^large-' 40 "$not_begun" HOST_FAULT=leftcopy $strict
 has='a file stays where it is, because nobody knows it' lacks='is removed before a case begins' stays=other.db rehearse leftfile C '^large-' 40 "$not_begun" HOST_FAULT=leftfile $strict
+# The program can leave an empty lock beside a copy. It goes with a copy that a case has noted. One that is not empty, or that belongs to no such copy, stays.
+has='it was left by the case large-100|the empty lock of that copy is removed with it|ENDED large-40' lacks='stays where it is' rehearse ownlock C '^large-(100|40)$' 10 'FAIL large-100 copies' GUEST_FAILS=large-100 HOST_FAULT=ownlock FAKE_PROVING=5 $strict
+has='large-100 has made a second copy, with|a file stays where it is, because nobody knows it' lacks='is removed before a case begins' stays='mail.db.original-????????????????.lock' rehearse fulllock C '^large-' 10 "$not_begun" GUEST_FAILS=large-100 HOST_FAULT=fulllock $strict
+has='a file stays where it is, because nobody knows it' lacks='is removed before a case begins' stays=mail.db.original-0000000000000000.lock rehearse leftlock C '^large-' 40 "$not_begun" HOST_FAULT=leftlock $strict
 # The room of what was removed is free only some seconds later.
 has='s for room on the disk, and then' rehearse slowroom C '^large-(100|kill)$' 0 '^HELD, machine C: ' GUEST_SLOWROOM=3
 # The program was ended between its copy and the note of it. That state stays as it is, and what the program says to it is not hidden.

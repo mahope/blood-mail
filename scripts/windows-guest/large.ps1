@@ -19,7 +19,7 @@ function RemoveCopy($f, $sum, $from, $known = $false) {
   $is = if ($known) { $sum } else { Hash $own }; if ($is -ne $sum) { throw "the second copy is not what its name says:`n$(Files $f)" }
   Log "SEEN a second copy is removed between two tries, with $(Size $own) bytes and the sum ${is}`n$from`n$([IO.Path]::GetFileName($own))"
   if ($env:GUEST_KEEPS -and -not $win) { return }
-  Drop $own; foreach ($e in "$own.seen", "$($f.db).original.sum") { if (There $e) { Remove-Item $e -Force } }
+  Drop $own; foreach ($e in "$own.seen", "$own.lock", "$($f.db).original.sum") { if (There $e) { Remove-Item $e -Force } }
 }
 # What the new version will ask for in the store as it is now, and how much it will find, both said before each try. It uses a second copy only when it has
 # noted it itself, and what a start before left half done goes first. .before is another name of the store, and takes no room. When there is too
@@ -69,6 +69,7 @@ function IsP3($f, $sum, $said, $two) {
 $beside = '', '-wal', '-shm', '-journal', '.lock', '.before', '.before.new', '.before.lock', '.kept', '.kept.from', '.next', '.next-wal', '.next-shm', '.next-journal', '.next.lock', '.original.new', '.original.sum' | ForEach-Object { "mail.db$_" }
 # Before a case begins: removes the second copies that a case before it has noted as its own, by their name, size and sum. Says false when there is anything else:
 # then nothing at all is touched. Nobody knows where that came from, so it is no known state to begin in, and the case is not begun.
+# The program leaves an empty file with the name of the copy and .lock when it is ended while it has that open. It goes with a copy that was noted, and only by that name.
 function Cleared($f) {
   $notes = @((Peek (J $w 'copies.txt')) -split "`n"); $ours = @(); $strange = 0
   foreach ($o in Originals $f) {
@@ -76,17 +77,19 @@ function Cleared($f) {
     if ($by.Count) { $ours += @{ file = $o; name = $name; size = $n; sum = $is; by = $by[0] } }
     else { $strange++; Log "SEEN a second copy stays where it is, because no case has noted it as its own, with $n bytes and the sum ${is}`n$name" }
   }
-  $known = $beside + @($ours | ForEach-Object { "$($_.name).seen" }) + @(Originals $f | ForEach-Object { [IO.Path]::GetFileName($_) })
+  $locks = @($ours | Where-Object { (Size "$($_.file).lock") -eq 0 } | ForEach-Object { "$($_.name).lock" })
+  $known = $beside + $locks + @($ours | ForEach-Object { "$($_.name).seen" }) + @(Originals $f | ForEach-Object { [IO.Path]::GetFileName($_) })
   foreach ($x in @(Get-ChildItem $f.data -Force | Where-Object { $known -cnotcontains $_.Name })) { $strange++; Log "SEEN a file stays where it is, because nobody knows it, with $(Size $x.FullName) bytes:`n$($x.Name)" }
   if ($strange) { return $false }
   foreach ($c in $ours) { Log "SEEN a second copy is removed before a case begins, with $($c.size) bytes and the sum $($c.sum)`nit was left by the case $($c.by)`n$($c.name)"; Drop $c.file }
+  foreach ($l in $locks) { Log "SEEN the empty lock of that copy is removed with it:`n$l"; Remove-Item (J $f.data $l) -Force }
   # What is there from now on was made in this case.
   [IO.File]::AppendAllText((J $w 'copies.txt'), "$script:case`tnothing`n", $utf); return $true
 }
 # Puts the large store there. In the middle of a case only the second copy of that case can be there, and RemoveCopy sees to its name and its sum.
 function Load($f, $sum) {
   Install $f; Put $f; if (@(Originals $f).Count) { RemoveCopy $f $sum 'it was left by the tries before this one' }
-  foreach ($x in $beside + "$([IO.Path]::GetFileName((OwnCopy $f $sum))).seen") { $x = J $f.data $x; if (Test-Path $x) { Drop $x } }
+  foreach ($x in $beside + @('.seen', '.lock' | ForEach-Object { "$([IO.Path]::GetFileName((OwnCopy $f $sum)))$_" })) { $x = J $f.data $x; if (Test-Path $x) { Drop $x } }
   $big = Size (J (Drive 'BIG') 'big.db'); $free = RoomFor (Drive 'SLOW') $big 120; if ($free -lt $big) { throw "this trial left $free bytes free before the store is put there, and it has $big`n$(Files $f)" }
   $clock = [Diagnostics.Stopwatch]::StartNew(); Noted $f.data 'big'; CopyFirm (J (Drive 'BIG') 'big.db') $f.db; Anew $f.db; Log "   $(Size $f.db) bytes were written in $([int]$clock.Elapsed.TotalSeconds) s"
 }
