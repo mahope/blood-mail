@@ -96,10 +96,12 @@ ok("the seal is that of RFC 8439", seal(bytes(range(0x80, 0xA0)), bytes.fromhex(
    b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")[-16:].hex() == "1ae10b594f09e26a7e902ecbd0600691")
 
 
+def who(): return re.search(r"S-1-[0-9-]+", subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True).stdout).group()
+
+
 def for_me(folder):
     folder.mkdir(parents=True, exist_ok=True)
-    who = re.search(r"S-1-[0-9-]+", subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True).stdout).group()
-    subprocess.run(["icacls", str(folder), "/inheritance:r", "/grant:r", f"*{who}:(OI)(CI)F"], check=True, capture_output=True)
+    subprocess.run(["icacls", str(folder), "/inheritance:r", "/grant:r", f"*{who()}:(OI)(CI)F"], check=True, capture_output=True)
 
 
 def row(db, table, **values):
@@ -190,6 +192,13 @@ class Home:
         for old in self.copies.iterdir() if self.copies.exists() else []: shutil.rmtree(old)
         code, out = self.end(self.start("copy.py", "40"), False)
         ok("copy.py makes a copy", code == 0 and "all of it: GREEN" in out, out)
+        if code:
+            at = self.top / "look"
+            at.mkdir()
+            for words in (["whoami", "/user", "/fo", "csv", "/nh"], ["icacls", str(at)], ["icacls", str(at), "/inheritance:r", "/grant:r", "*" + who() + ":(OI)(CI)F"], ["icacls", str(at)], ["icacls", str(self.copies)]):
+                r = subprocess.run(words, capture_output=True, env=self.env)
+                print(words[0], r.returncode, r.stdout, r.stderr, flush=True)
+            sys.exit("RED   without a copy there is nothing more to try")
         self.name = next(self.copies.iterdir()).name
         self.sum = sum_of(self.copies / self.name / "mail.db")
         return self.name
