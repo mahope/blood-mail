@@ -15,7 +15,7 @@ while :; do
     # What another program held is not held any more when the machine was off.
     find home disks -name '*.held' -delete
     # What it writes here is the screen. go.cmd keeps the errors away from that too.
-    pwsh -NoProfile -NonInteractive -File files/guest.ps1
+    if [ -n "${GUEST_BASH:-}" ]; then bash "$GUEST_BASH"; else pwsh -NoProfile -NonInteractive -File files/guest.ps1; fi
     if [ -n "${sign:-}" ]; then kill "$sign" 2>/dev/null; fi
     [ -e again ] || break
 done

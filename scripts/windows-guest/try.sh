@@ -33,6 +33,6 @@ last=$(tail -n 1 "$work/out/verdict.txt" 2>/dev/null || true)
 case "$code" in
     0) [[ "$last" == "HELD, machine $2: "* ]] || all_stop "it ended with 0, and does not say that it held" "$2" ;;
     # This one is red, and so is all of the trial, because result.py wants three that held. The others are independent, and go on.
-    10|20|30|40) [[ "$last" == "RED, $code: "* ]] || all_stop "it ended with $code, and says something else" "$2"; echo "::error::machine $2 is $last" ;;
+    10|20|30|40) [[ "$last" == "RED, $code: "* && "$last" != *"was not finished"* ]] || all_stop "it ended with $code, and says something else" "$2"; echo "::error::machine $2 is $last" ;;
     *) all_stop "it ended with $code, and nobody knows what that means" "$2" ;;
 esac

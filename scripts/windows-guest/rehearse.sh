@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tries the trial itself, on Linux and without Windows: the same guest.ps1, cases, run.sh, count.py and verdict.py, with programs that only look
 # like ours. First all of it without a fault, which has to be green. Then one fault at a time, and each has to be red for the right reason.
-#   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|words|kept|secret|pulse|clock|whole|outside|step|NAME]
+#   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|words|kept|content|secret|pulse|clock|whole|outside|step|NAME]
 # `words` is only what public.txt lets through, and `kept` what may be kept. They take seconds. `secret` is all that has a marked link and a marked secret in it, and `pulse` is
 # the line that says where the guest is.
 # It needs pwsh 7 or newer, Python 3.9 and about 5 GB in WORK. It ends every program that is called mail.exe, so one at a time on a computer.
@@ -21,6 +21,8 @@ tail -n 1 "$work/words.txt"; rm -r "$work/words" "$work/words.txt"
 if [ "$only" = words ]; then exit 0; fi
 # What is said of the screen, and what may be kept.
 bash "$here/rehearse/kept.sh" "$here" "$work"
+# What stops a case, a machine and all three.
+bash "$here/rehearse/stops.sh" "$here" "$work"
 if [ "$only" = kept ]; then exit 0; fi
 
 base="$work/base"; rm -rf "$base"; mkdir -p "$base/files" "$base/known"
@@ -33,6 +35,8 @@ mkdir "$base/files/vc"; echo x > "$base/files/vc/vcruntime140.dll"
 sha256sum "$base/files/v016/mail.exe" | cut -d' ' -f1 > "$base/files/v016/update.txt"
 sha256sum "$base/files/v013/mail.exe" | cut -d' ' -f1 > "$base/files/v013.update.txt"
 python3 -I "$here/rehearse/stores.py" "$base/files" "$base/known" "$base/big.db"
+# Whether the comparison of two stores finds what it has to find.
+if [ "$only" = all ] || [ "$only" = content ]; then python3 -I "$here/rehearse/content.py" "$base" "$here"; fi
 
 wrong=0
 # Whether something that is marked came where somebody can see it. With `host` it was on the port itself, and with `guest` it may not even have come
@@ -48,7 +52,7 @@ hidden() {
 # many seconds, with the signal `with`. With `hides` nothing that is marked may be seen: see `hidden`. `tells` is what host.txt has to have.
 rehearse() {
     local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0 limit="${limit:-120}" stop="${stop:-}" with="${with:-TERM}" never="${never:-}" end_it=(); shift 5
-    local tells="${tells:-}" hides="${hides:-}" none="${none:-}" has="${has:-}" lacks="${lacks:-}" stops="${stops:-}" on= x said=
+    local tells="${tells:-}" hides="${hides:-}" none="${none:-}" has="${has:-}" lacks="${lacks:-}" on= x said=
     # One fault at a time is to be told in full here, so both sides go on after it. What has to stop is tried by itself, further down.
     if [ "$want" != 0 ]; then on=yes; fi
     [ -z "$stop" ] || end_it=(timeout --preserve-status -s "$with" "$stop")
@@ -62,11 +66,7 @@ rehearse() {
     if [ -n "$stop" ] && [ -e "$at/machine.pid" ]; then kill -9 -- "-$(cat "$at/machine.pid")" 2>/dev/null || true; sleep 1; fi
     # A line that went to a file with another name than the right one, as when a function hides the name of the log.
     stray=$(find "$at" -maxdepth 1 -type f -size +0 | grep -E '/([0-9a-f]{64}|none)$' || true)
-    # The workflow ends the other machines when there is this file. A fault of the program alone does not make it.
-    if [ "$want" != 0 ] && [ "$want" != 10 ] && [ "$want" != 137 ]; then stops=yes; fi
-    if [ -n "$stops" ] && [ ! -e "$at/out/stopped.txt" ]; then said="there is no stopped.txt"; fi
-    if [ -z "$stops" ] && [ -e "$at/out/stopped.txt" ]; then said="there is a stopped.txt: $(cat "$at/out/stopped.txt")"; fi
-    # What may not wait for a look at the screen has a file of its own, and nothing else has it.
+    # The workflow ends the other machines when there is this file. Only what can be wrong for all of them makes it.
     if [[ -z "$on" || " $* " == *" HOST_GOES_ON= "* ]] && [ "$(grep -qE '^[0-9:]+ BROKEN everything ' "$at/out/lines.txt" "$at/out/host.txt" 2>/dev/null && echo yes)" != "$([ -e "$at/out/breach.txt" ] && echo yes)" ]; then said="breach.txt is not there only when it has to be"; fi
     if [ -n "$has" ]; then while read -r -d '|' x; do grep -qF "$x" "$at/out/lines.txt" || said="nothing says: $x"; done <<< "$has|"; fi
     if [ -n "$lacks" ] && grep -qE "$lacks" "$at/out/lines.txt"; then said="it says $(grep -m1 -oE "$lacks" "$at/out/lines.txt")"; fi
@@ -87,6 +87,9 @@ rehearse green-B B - 0 '^HELD, machine B: .* was shown and held\. '
 rehearse path B '^path$' 0 '^HELD, machine B: '
 # A start on trial gets 5 seconds here, so that the slower disk needs two, as it does with 900 seconds and the real store.
 rehearse green-C C - 0 '^HELD, machine C: ' FAKE_PROVING=5
+# All of the mail is there, and something else in the store is another: a mark on a message, or a line of the log.
+rehearse flag B '^letters$' 10 'FAIL letters counted .*OTHER messages: 1 rows have another flagged' FAKE_FAULT=flag
+rehearse forget B '^letters$' 10 'FAIL letters counted .*OTHER audit: 1 rows are gone' FAKE_FAULT=forget
 rehearse lost B '^letters$' 10 'FAIL letters counted .*LOST the message second' FAKE_FAULT=lost
 rehearse twice B '^letters$' 10 'FAIL letters counted .*TWICE the message first' FAKE_FAULT=twice
 rehearse missing A '^kill-v013$' 10 'FAIL kill-v013 store-there' FAKE_FAULT=missing
@@ -138,6 +141,13 @@ rehearse deafer B '^letters$' 30 'LATE the start 1 ended, and no case was begun 
 # A disk that is too slow for the large store is no fault of the program.
 rehearse slowdisk C '^large-kill$' 40 'UNSURE large-kill becomes it was not done in its time' GUEST_MOST=1 FAKE_PAUSE=1
 rehearse nocut A '^cut-01-v013$' 40 'UNSURE cut-01-v013 landed' HOST_FAULT=nocut
+# The disk of the large store is too small for a copy that nobody uses. This trial once left one there itself, and said nine times that the program was wrong. Now it
+# says once that it is wrong itself. And when there is room and the program says that there is not, it is the program.
+lacks='FAIL|UNSURE' rehearse roomleft C '^large-kill$' 20 'BROKEN large-kill this trial left [0-9]+ bytes free before try [0-9]+' GUEST_KEEPS=yes
+rehearse greedy C '^large-100$' 10 'FAIL large-100 room there was room, and it was refused' FAKE_FAULT=greedy
+# The known fault has to be seen. And when it is, it is named.
+rehearse known B '^leftover$' 0 '^    KNOWN P3 leftover '
+rehearse unknown B '^leftover$' 40 'UNSURE leftover hand-refused it was not refused, so the known fault P3 is not there' FAKE_FAULT=reuse
 # What a fault stops, and what goes on. Here nothing goes on that would not in Windows. The case after it is independent, and is tried.
 strict="HOST_GOES_ON= GUEST_GOES_ON="
 has='STOPPED link at its first fault|ENDED path' lacks='(PASS|FAIL) link folder-works' rehearse nextgoes B '^(link|path)$' 10 'FAIL link file-refused' FAKE_FAULT=link $strict
@@ -145,17 +155,19 @@ has='SKIPPED chain-2,|SKIPPED chain-3,|SKIPPED chain-4,|BEGINS cut-01-v013' lack
     FAKE_FAULT=lost $strict
 # Only the host finds this fault, when the machine is off.
 has='ENDED chain-1|SKIPPED chain-2,|SKIPPED chain-4,' lacks='BEGINS chain-[234]' rehearse countskips A '^chain-.$' 10 'FAIL chain-1 counted' FAKE_FAULT=quiet $strict
+# What a case with a fault has left on the small disk is kept, and the next one begins with an empty disk.
+has='files that again left on the small disk are moved to the disk OUT|ENDED room-v013|ENDED damaged' rehearse leaves B '^(again|room-v013|damaged)$' 10 'FAIL again asks-again' FAKE_FAULT=noask $strict
 # A program that hangs is a fault, also where the script wanted only one word of what it says.
 has='STOPPED chain-2 at its first fault|SKIPPED chain-3,|SKIPPED chain-4,' lacks='2000-01-01' rehearse hangday A '^chain-.$' 10 'FAIL chain-2 answers' FAKE_FAULT=hangday $strict
 lacks='BEGINS' rehearse left B '^letters$' 20 'BROKEN everything data is left on the small disk' HOST_FAULT=left $strict
-# What is no fault of the program ends all of it, and the case after it is never begun.
-lacks='BEGINS path' rehearse unsurestops B '^(link|path)$' 40 'UNSURE link file-refused' GUEST_LINK=other $strict
-lacks='BEGINS week|turn 2' rehearse stillstops B '^(letters|week)$' 30 'STOOD STILL' FAKE_FAULT=standstill $strict
-lacks='BEGINS week' rehearse latestops B '^(letters|week)$' 30 'LATE letters it was not done after 3 s' GUEST_CASE=3 FAKE_PAUSE=2 $strict
+# What is no fault of the program is red too, and ends only its own case. One in which the machine stood still is not tried again. See STOPS.md.
+has='BEGINS path|ENDED path' rehearse unsuregoes B '^(link|path)$' 40 'UNSURE link file-refused' GUEST_LINK=other $strict
+has='LATE letters the machine stood still|BEGINS week|ENDED week' lacks='BEGINS letters turn 2' rehearse stillgoes B '^(letters|week)$' 30 'STOOD STILL' FAKE_FAULT=standstill $strict
+has='BEGINS week' rehearse lategoes B '^(letters|week)$' 30 'LATE letters it was not done after 3 s' GUEST_CASE=3 FAKE_PAUSE=2 $strict
 # The large store is looked at after a fault too, and the next case begins when it is as it was.
 has='files are as they were before the fault|BEGINS large-40' rehearse nextlarge C '^large-(100|40)$' 10 'FAIL large-100 counted' FAKE_FAULT=quiet FAKE_PROVING=5 $strict
-stops=yes has='big.db is not what it was before the fault' lacks='BEGINS large-40' rehearse spoiledbig C '^large-(100|40)$' 10 'BROKEN everything big.db is not' FAKE_FAULT=quiet HOST_FAULT=spoiledbig $strict
-stops=yes has='v010.db is not what it was before the fault' lacks='BEGINS path' rehearse spoiled B '^(link|path)$' 10 'BROKEN everything v010.db is not' FAKE_FAULT=link HOST_FAULT=spoiled $strict
+has='big.db is not what it was before the fault' lacks='BEGINS large-40' rehearse spoiledbig C '^large-(100|40)$' 10 'BROKEN everything big.db is not' FAKE_FAULT=quiet HOST_FAULT=spoiledbig $strict
+has='v010.db is not what it was before the fault' lacks='BEGINS path' rehearse spoiled B '^(link|path)$' 10 'BROKEN everything v010.db is not' FAKE_FAULT=link HOST_FAULT=spoiled $strict
 lacks='BEGINS' rehearse network B '^letters$' 20 'BROKEN everything QEMU says that the guest has a network' HOST_FAULT=network $strict
 lacks='BEGINS' rehearse netguest B '^letters$' 20 'BROKEN everything (the guest has found|there is) a network' GUEST_NET=yes $strict
 # It looks for 2 x 30 s at a guest that stands still, but not when there is a suspicion. Then there is nothing of the second look.
@@ -248,6 +260,6 @@ step() {
     if [ $code = "$want" ] && [ "$got" = "$breach" ]; then echo "right step $name: $code ${got:-and nothing more}"; rm -rf "$at"
     else wrong=$((wrong + 1)); echo "WRONG step $name: $code and not $want, with '$got' and not '$breach'. See $at.txt"; fi
 }
-step 0 "" letters; step 0 "" link FAKE_FAULT=link; step 1 breach=yes letters HOST_FAULT=network; step 30 "" letters GUEST_CASE=3 FAKE_PAUSE=2
+step 0 "" letters; step 0 "" link FAKE_FAULT=link; step 1 breach=yes letters HOST_FAULT=network; step 0 "" letters GUEST_CASE=3 FAKE_PAUSE=2; step 1 breach=yes damaged HOST_FAULT=gone
 if [ $wrong -gt 0 ]; then echo "The rehearsal is RED: $wrong went another way than they had to"; exit 1; fi
 echo "The rehearsal is GREEN"

@@ -10,8 +10,10 @@ room() { :; }
 put_on_stick() { cp "$1" files/; if [ "${HOST_FAULT:-}" = spoiled ]; then echo x >> files/v010.db; fi; if [ "${HOST_FAULT:-}" = spoiledbig ]; then echo x >> disks/BIG/big.db; fi; }
 # To see all that is said about one fault, and not only the first of it.
 if [ -n "${HOST_GOES_ON:-}" ]; then watch() { :; }; fi
+# The disk of the large store has as much room for each byte of it as that of C has: 28216664 KB for a store of 7186612. The 67 MB that the new version wants
+# besides are nothing there, and more than all of it here, so they are added.
 install_windows() { tell "SEEN this is a rehearsal, with programs that only look like ours"; }
-make_disks() { mkdir -p disks/OUT disks/SMALL disks/EXFAT disks/SLOW disks/BIG; if [ "$what" = C ]; then cp big.db disks/BIG/; fi; if [ "${HOST_FAULT:-}" = left ]; then mkdir disks/SMALL/data; fi; }
+make_disks() { mkdir -p disks/OUT disks/SMALL disks/EXFAT disks/SLOW disks/BIG; if [ "$what" = C ]; then cp big.db disks/BIG/; echo $(($(stat -c %s big.db) * 28216664 / 7186612 + 67108864)) > disks/SLOW/.size; fi; if [ "${HOST_FAULT:-}" = left ]; then mkdir disks/SMALL/data; fi; }
 choose_disks() { extra=(); echo "$1" > disks/SLOW/.speed; }
 make_look() { :; }
 open_disk() { rmdir "$2" && ln -s "disks/${1^^}" "$2"; }
@@ -21,6 +23,8 @@ boot() {
     GUEST_SERIAL="$PWD/${3#file:}" GUEST_BEAT="$PWD/${5#file:}" setsid "$here/rehearse/machine.sh" > "screen-$1.log" 2>> guest-errors.txt &
     pid=$!; echo "$pid" > machine.pid
 }
+# This script is ended without a word, so nobody knows what it means.
+if [ "${HOST_FAULT:-}" = gone ]; then make_disks() { kill -9 $$; }; fi
 if [ "${HOST_FAULT:-}" = dead ]; then
     # It is turned on, and nothing ever comes from it.
     boot() { setsid sleep 3600 > /dev/null 2>&1 & pid=$!; echo "$pid" > machine.pid; }
@@ -32,6 +36,11 @@ fi
 # All of the machine but the script that leads it, which begins it once more.
 start_again() { touch again; for p in $(pgrep -g "$pid"); do if [ "$p" != "$pid" ]; then kill -9 "$p" 2>/dev/null || true; fi; done; }
 turn_off() { kill -9 -- "-$pid" 2>/dev/null || true; }
+# It cannot be started again, so nothing comes from it a second time.
+if [ "${HOST_FAULT:-}" = stuck ]; then start_again() { :; }; fi
+# What says how it went says nothing, or something else than the number that it ends with.
+if [ "${HOST_FAULT:-}" = silent ]; then cp -r "$here" silent; echo 'raise SystemExit(40)' > silent/verdict.py; here="$PWD/silent"; fi
+if [ "${HOST_FAULT:-}" = lies ]; then cp -r "$here" lies; printf 'import sys\nprint("HELD, machine B: x")\nsys.exit(30)\n' > lies/verdict.py; here="$PWD/lies"; fi
 if [ "${HOST_FAULT:-}" = nocut ]; then
     # As if the host never saw what the guest asks for.
     cp -r "$here" nocut

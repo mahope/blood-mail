@@ -12,7 +12,8 @@ the two faults with these names say. FAKE_WHERE is a word that the path of the s
 
 FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, hangday, standstill, fault, notjson. With noempty it is right, but
 the moment when its log is emptied cannot be seen from outside. With flag and forget all of the mail is there, and something else in the store is not as it was.
-FAKE_ROOM makes the disks as large as rehearse.sh says in a file `.size`, so that a copy takes room as it does on a real one.
+With greedy it asks for one copy more than it needs, and with reuse it does not have the known fault P3: it uses a second copy that nobody noted.
+A disk with a file `.size` is as large as that says, so that a copy takes room as it does on a real one. Without it there is always room.
 """
 import datetime
 import email
@@ -289,6 +290,7 @@ def launch(store):
 # ---- an update, step by step
 
 def needs(length, copies):
+    copies += FAULT == "greedy"
     return length * copies + length // 5 + SPARE
 
 
@@ -347,6 +349,9 @@ def read_second(store):
     """The sum of the second copy that a start before this one has made, or nothing. The store can have changed since, and that is seen later."""
     note = store + ".original.sum"
     if not os.path.exists(note):
+        if FAULT == "reuse" and os.path.exists(store):
+            s = sum_of(store)
+            return s if os.path.exists(f"{store}.original-{s[:16]}") else ""
         return ""
     s, _, length = open(note).read().partition(" ")
     path = f"{store}.original-{s[:16]}"

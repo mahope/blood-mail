@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Tries both ways to stop that STOPS.md has: rehearse/stops.sh FOLDER WORK [NAME]. FOLDER is scripts/windows-guest. It takes about four minutes, and needs neither
+# PowerShell nor QEMU. try.sh, run.sh, public.py, count.py, verdict.py and result.py are the real ones. The guest is rehearse/guest.sh, which only says what a
+# guest says, and what GitHub does with the three jobs is done here: with `fail-fast` a job that fails ends the other two.
+#   local   something is wrong with one machine. It is red, what needs that case is skipped, its other cases and the other two machines come to their end
+#   all     something can be wrong for all of them. All three are ended at once, and nothing of that machine is kept
+set -uo pipefail
+here="$(cd "$1" && pwd)"; mkdir -p "$2"; top="$(cd "$2" && pwd)/stops"; only="${3:-}"; rm -rf "$top"; mkdir "$top"; umask 077; wrong=0; begun=0; seen=0
+grep -q '^      fail-fast: true$' "$here/../../.github/workflows/windows-guest.yml" || { echo "WRONG stops: the workflow does not end the others when a job fails"; exit 1; }
+
+# Three machines with four cases each. `week` needs `letters`, and the others need nothing.
+base="$top/base"; mkdir -p "$base/files" "$base/known"; echo x > "$base/files/v013.db"; echo x > "$base/big.db"
+for m in A B C; do printf "$m  %-8s 4  %-14s %s\n" letters - "names becomes" week off,needs:letters names damaged - names link - folder-works; done > "$top/cases.txt"
+# Something that can be pushed to.
+git init -q --bare "$top/source.git"; git init -q "$top/tree"
+push() { git -C "$top/tree" -c user.name=Nobody -c user.email=nobody@example.test commit -q --allow-empty -m "$1" && git -C "$top/tree" push -q "$top/source.git" HEAD:refs/heads/try/windows-guest; }
+push first; first=$(git -C "$top/tree" rev-parse HEAD)
+
+# trial NAME KIND CODE [NAME=VALUE...]: KIND is held, local or all. What goes wrong is only for machine B, and CODE is what verdict.py says of it, or - when
+# nobody can know it.
+trial() {
+    local name=$1 kind=$2 want=$3 m k said= began=$SECONDS failed= ended=success got over=0; shift 3
+    [ -z "$only" ] || [ "$only" = "$name" ] || return 0
+    begun=$((begun + 1))
+    local at="$top/$name"; declare -A job code; mkdir -p "$at/results"
+    for m in A B C; do
+        cp -r "$base" "$at/$m"; grep "^$m " "$top/cases.txt" > "$at/$m/files/cases.txt"
+        local more=(STOPS=); if [ $m = B ]; then more+=("$@"); fi
+        env REHEARSAL="$here/rehearse/host.sh" GUEST_BASH="$here/rehearse/guest.sh" PAUSE=0.1 LOOK=1 STILL=4 SLOW_START=8 GITHUB_OUTPUT="$at/$m.output" "${more[@]}" "$here/try.sh" "$at/$m" $m 5 > "$at/$m.txt" 2>&1 & job[$m]=$!
+    done
+    if [ -n "${meanwhile:-}" ]; then sleep 1.5; eval "$meanwhile"; fi
+    # GitHub, with `fail-fast`.
+    while [ $over -lt 3 ]; do
+        for m in A B C; do
+            if [ -n "${code[$m]:-}" ] || kill -0 "${job[$m]}" 2>/dev/null; then continue; fi
+            k=0; wait "${job[$m]}" || k=$?; code[$m]=$k; over=$((over + 1))
+            if [ $k != 0 ] && [ -z "$failed" ]; then failed=$m; for k in A B C; do if [ -z "${code[$k]:-}" ]; then kill -TERM "${job[$k]}" 2>/dev/null; fi; done; fi
+        done
+        sleep 0.1
+    done
+    [ -z "$failed" ] || ended=failure
+    for m in A B C; do
+        REHEARSAL=yes "$here/try.sh" off "$at/$m" || said="$said a machine still runs;"
+        for k in run machine; do if [ -s "$at/$m/$k.pid" ] && pgrep -g "$(cat "$at/$m/$k.pid")" > /dev/null; then said="$said something of $m still runs;"; fi; done
+        if ! grep -qs breach=yes "$at/$m.output"; then mkdir "$at/results/results-$m"; cp "$at/$m/out/verdict.txt" "$at/results/results-$m/" 2>/dev/null || true; fi
+    done
+    k=0; python3 -I "$here/result.py" "$at/results" $ended 200 > "$at/result.txt" || k=$?
+    has() { grep -qE "$2" "$at/$1/out/lines.txt" || said="$said $1 does not say $2;"; }
+    lacks() { if grep -qE "$2" "$at/$1/out/lines.txt"; then said="$said $1 says $2;"; fi; }
+    got=$(tail -n 1 "$at/B/out/verdict.txt")
+    case $kind in
+        held) [ $k = 0 ] && grep -q '^GREEN' "$at/result.txt" || said="$said all of it is not green;" ;;
+        *) [ $k = 1 ] && ! grep -q '^GREEN' "$at/result.txt" || said="$said all of it is not red;" ;;
+    esac
+    if [ $kind = local ]; then
+        [ "${code[*]}" = "0 0 0" ] || said="$said a job failed: ${code[*]};"
+        for m in A C; do [[ "$(tail -n 1 "$at/$m/out/verdict.txt")" == "HELD, machine $m: "* ]] || said="$said $m did not come to its end;"; done
+        [[ "$got" == "RED, $want: "* ]] || said="$said B says: $got;"
+        # Unless the machine itself is gone, all that does not need the case is tried, and nothing begins twice.
+        if [ "${gone:-}" != yes ]; then lacks B 'BEGINS week'; has B 'SKIPPED week,'; has B 'ENDED damaged'; [[ "$*" == *link:* ]] || has B 'ENDED link'; has B 'ALL CASES DONE'; lacks B ' turn 2'; fi
+    fi
+    if [ $kind = all ]; then
+        [ "$failed" = B ] && grep -qs breach=yes "$at/B.output" || said="$said B did not end the others;"
+        for m in A C; do lacks $m 'ALL CASES DONE'; [[ "$(tail -n 1 "$at/$m/out/verdict.txt")" == RED* ]] || said="$said $m is not red;"; done
+        [ $want = - ] || [[ "$got" == "RED, $want: "* ]] || said="$said B says: $got;"
+        [ $((SECONDS - began)) -lt 25 ] || said="$said it took $((SECONDS - began)) s;"
+    fi
+    seen=$((seen + 1))
+    if [ -n "$said" ]; then wrong=$((wrong + 1)); echo "WRONG stops $name:$said See $at"; else echo "right stops $name: $kind, ${code[A]} ${code[B]} ${code[C]}, $((SECONDS - began)) s, $(tail -n 1 "$at/result.txt")"; rm -rf "$at"; fi
+}
+
+trial held held 0
+# ---- one machine is red, and the others go on
+trial fail local 10 STOPS=letters:FAIL
+trial unsure local 40 STOPS=letters:UNSURE
+trial broken local 20 STOPS=letters:BROKEN
+trial late local 30 STOPS=letters:LATE
+trial stands local 30 STOPS=letters:stands
+trial cutoff local 30 STOPS=letters:cutoff
+trial two local 10 "STOPS=letters:UNSURE link:FAIL"
+gone=yes trial dead local 30 HOST_FAULT=dead
+gone=yes trial twice local 30 "STOPS=letters:stands" HOST_FAULT=stuck
+# ---- all three are ended at once. EACH makes the other two take longer than it takes to end them.
+export EACH=6
+trial network all 20 HOST_FAULT=network
+trial netguest all 20 STOPS=letters:network
+trial everything all 20 STOPS=letters:everything
+trial sums all 20 STOPS=letters:sums
+trial blind all 20 HOST_FAULT=blind
+trial gone all - HOST_FAULT=gone
+trial silent all - HOST_FAULT=silent EACH=0.5
+trial lies all - HOST_FAULT=lies EACH=0.5
+export EACH=3
+trial same held 0 REMOTE="$top/source.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
+# Nobody answers. That is no other answer, so it goes on, and the job `nothing was published` has to know it.
+trial noanswer held 0 REMOTE="$top/none.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
+meanwhile='git -C "$top/tree" push -q "$top/source.git" HEAD:refs/tags/v0.1.6' trial tag all 20 REMOTE="$top/source.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
+git -C "$top/tree" push -q "$top/source.git" :refs/tags/v0.1.6 2>/dev/null
+meanwhile='push second' trial pushed all 20 REMOTE="$top/source.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
+if [ $begun = 0 ] || [ $begun != $seen ]; then wrong=$((wrong + 1)); echo "WRONG stops: only $seen of $begun came to their end"; fi
+if [ $wrong -gt 0 ]; then echo "$wrong things are wrong with how it stops, see $top"; exit 1; fi
+rm -rf "$top"; echo "one machine that is red lets the others go on, and what can be wrong for all of them ends all three"
