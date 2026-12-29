@@ -15,7 +15,10 @@ be read in `mail.db`, for two reasons:
 
 - **Deleting a message** moves it to the trash, here and on the server, and can be undone.
 - **Removing an account** takes the copy on this device away. Nothing goes to the trash, nothing is sent or put in the queue, and nothing is changed on the server.
-  Changes that still waited for the server are dropped with it. The mail comes back when the account is added again, but drafts that were only here do not.
+  Changes that still waited for the server are dropped with it. The mail comes back when the account is added again, but drafts, signatures and
+  what was snoozed do not: they were only here.
+- **An account without a server**, such as one with imported mail, has its mail only here. Removing it deletes that mail, and it can be the only copy. When it is not known
+  whether there is a server, the same is said.
 
 Every place where an account can be removed says so.
 

@@ -478,8 +478,8 @@ When the domain does not say where its mail is, the usual names are given as **a
 names are in `guess` and not in `servers`. When only the server for reading is known, the one for sending is the guess, and the only one in `guess`. When there is no answer, or it is not a domain on the internet, it says why, and the exit code is not 0.
 
 **Removing an account** (`mail account remove ACCOUNT`, or "Remove an account" in the app) is not the same as deleting mail. Deleting moves a message to the trash, also on the server.
-Removing an account takes only the copy on this computer away, with its drafts and passwords. Nothing goes to the trash, and nothing is changed on the server.
-The account is gone at once. What is left of its text in the file is cleared away a little later, when nobody uses the program. It needs free room on the disk, and cannot be done with more than about 1 GB of mail. The app and `build/mail status` say so until it is
+Removing an account takes only the copy on this computer away, with its drafts and passwords. Nothing goes to the trash, and nothing is changed on the server. Drafts, signatures, what is snoozed and changes that the server has not got are only here, and are lost.
+**The mail of an account without a server, such as mail that you imported, is deleted, and that can be the only copy.** The account is gone at once. What is left of its text in the file is cleared away a little later, when nobody uses the program. It needs free room on the disk, and cannot be done with more than about 1 GB of mail. The app and `build/mail status` say so until it is
 done ([how, and what can stand in the way](docs/adr/0026-what-a-removed-account-leaves.md)). Copies made with `build/mail backup` still have it. So have the copies that an update made
 beside the store: most go after about seven days, but not on Android, in a program that you built yourself only with a command while no daemon runs, and never one named `mail.db.damaged` ([which, and for how long](docs/adr/0026-what-a-removed-account-leaves.md#what-still-has-the-account)).
 
