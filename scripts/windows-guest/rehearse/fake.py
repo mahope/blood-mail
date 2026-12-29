@@ -737,7 +737,8 @@ def work(store, args, trial_code=None):
     elif words[0] == "search":
         text = json.dumps({"messages": [{"message": n, "from_message": {"subject": s}} for n, s in db.execute("SELECT id, subject FROM messages WHERE subject = ?", (words[1],))]})
     elif words[0] == "import":
-        name = dict(zip(words[1::2], words[2::2])).get("--account", "local")
+        given = dict(zip(words[1::2], words[2::2]))
+        name = given.get("--account", "local")
         have = db.execute("SELECT id FROM accounts WHERE name = ?", (name,)).fetchall()
         if have and db.execute("SELECT account FROM servers WHERE account = ?", have[0]).fetchall():
             log(db, "owner", "import", have[0][0], "failed")
@@ -745,11 +746,11 @@ def work(store, args, trial_code=None):
             return bad("this account belongs to a server, so mail cannot be added to it here")
         log(db, "owner", "import", have[0][0] if have else 0)
         if not have:
-            have = [(db.execute("INSERT INTO accounts(name) VALUES (?)", (name,)).lastrowid,)]
+            have = [(db.execute("INSERT INTO accounts(name, address) VALUES (?, ?)", (name, given.get("--address", ""))).lastrowid,)]
         text = "imported"
         for path in [w for w in words if w.endswith(".eml")]:
             data = open(path, "rb").read()
-            n = db.execute("INSERT INTO messages(subject, preview) VALUES (?, ?)", (email.message_from_bytes(data)["Subject"], "Hello from " + email.message_from_bytes(data)["Subject"])).lastrowid
+            n = db.execute("INSERT INTO messages(subject, preview, account, size) VALUES (?, ?, ?, ?)", (email.message_from_bytes(data)["Subject"], "Hello from " + email.message_from_bytes(data)["Subject"], have[0][0], len(data))).lastrowid
             if FORMAT[ME] > 15:
                 db.execute("INSERT INTO letters(id, account, turn, done, whom, told) VALUES (?, ?, 'others', 0, '', 0)", (n, have[0][0]))
             db.execute("INSERT INTO words_docsize VALUES (?, x'01')", (n,))
@@ -760,8 +761,8 @@ def work(store, args, trial_code=None):
         given = dict(zip(words[1::2], words[2::2]))
         n = db.execute("SELECT last FROM draft_count").fetchone()[0] + 1
         db.execute("UPDATE draft_count SET last = ?", (n,))
-        db.execute("INSERT INTO drafts(id, subject, body, recipients, gone, version) VALUES (?, ?, ?, ?, 0, 2)", (n, given["--subject"], given["--body"], given["--to"]))
-        db.execute("INSERT INTO undos(done) VALUES (0)")
+        db.execute("INSERT INTO drafts(id, subject, body, recipients, gone, version, changed) VALUES (?, ?, ?, ?, 0, 1, ?)", (n, given["--subject"], given["--body"], given["--to"], int(time.time())))
+        db.execute("INSERT INTO undos(done, at) VALUES (0, ?)", (int(time.time()),))
         db.execute("INSERT INTO draft_undos(undo, draft) SELECT max(id), ? FROM undos", (n,))
         text = "saved"
     else:

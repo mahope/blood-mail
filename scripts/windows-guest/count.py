@@ -71,7 +71,8 @@ def short(name):
 def differ(was, now, rule, like=None):
     """All that is wrong, as text."""
     more = [r for r in rule.split(" ") if r.startswith("+")]
-    news = [r.removeprefix("+message:") for r in more if r.startswith("+message:")]
+    # All of a new message, and not only its name: the sum is made here from what the trial gave the program.
+    news = [f"{n} {hashlib.sha256(content.letter(n)).hexdigest()}" for n in (r.removeprefix("+message:") for r in more if r.startswith("+message:"))]
     drafts = was["drafts"] + [f"{r.removeprefix('+draft:')} to bo@example.test" for r in more if r.startswith("+draft:")]
     posts = was["posts"]
     if rule.split(" ")[0] == "back":
@@ -83,9 +84,9 @@ def differ(was, now, rule, like=None):
             wrong.append(f"LOST the message {short(m)}")
         elif have[m] > had[m]:
             wrong.append(f"TWICE the message {short(m)}")
-    extra = collections.Counter(m.rsplit(" ", 1)[0] for m in have.elements() if m not in had)
+    extra = collections.Counter(m for m in have.elements() if m not in had)
     for m in (extra - collections.Counter(news)):
-        wrong.append(f"NOT KNOWN the message {short(m)}, or its text was changed")
+        wrong.append(f"NOT KNOWN the message {short(m.rsplit(' ', 1)[0])}, or its text was changed")
     for m in (collections.Counter(news) - extra):
         wrong.append(f"LOST the message {short(m)}")
     places = dict(map(tuple, was["mail"]))

@@ -209,8 +209,8 @@ with tempfile.TemporaryDirectory(dir=base) as top:
     s.run("list")
     s.run(*[{"between": "newdraft", "Text": "After"}.get(x, x) for x in write])
     letter = os.path.join(top, "third.eml")
-    with open(letter, "w") as f:
-        f.write("Subject: third\r\n\r\nHello\r\n")
+    with open(letter, "w", newline="\r\n") as f:
+        f.write("From: Bo <bo@example.test>\nTo: me@example.test\nSubject: third\nDate: Tue, 1 Dec 2026 10:00:00 +0100\nMessage-ID: <third@example.test>\n\nHello from third.\n")
     r = s.run("import", "--account", "later", "--address", "later@example.test", letter)
     came = "same", "+message:third", "+draft:newdraft=After"
     held(top, s, "a draft and a message after the change", *came)
@@ -219,8 +219,25 @@ with tempfile.TemporaryDirectory(dir=base) as top:
         ("a message that was there has another length for the search", "UPDATE words_docsize SET sz = x'09' WHERE id = 1", "OTHER words_docsize: 1 rows have another sz"),
         ("the new message cannot be found", "DELETE FROM words_docsize WHERE id = 3", "OTHER words_docsize: 0 rows are new, and it has to be 1"),
         ("the search has other settings", "UPDATE words_config SET v = 5", "OTHER words_config: 1 rows have another v"),
-        ("there is one account more", "INSERT INTO accounts(name) VALUES ('more')", "OTHER accounts: 2 rows are new, and it has to be 1"),
+        ("there is one account more", "INSERT INTO accounts(name, address) VALUES ('more', '')", "OTHER accounts: 2 rows are new, and it has to be 1"),
         ("there is one more that waits", "INSERT INTO letters(account, turn, done, whom, told) VALUES (1, 'own', 0, '', 0)", "OTHER letters: 2 rows are new, and it has to be 1"),
+        ("the new message has one other letter in its text", "UPDATE raw SET data = CAST(replace(CAST(data AS TEXT), 'Hello from third.', 'Hallo from third.') AS BLOB) WHERE id = 3", "NOT KNOWN the message third"),
+        ("the new message has its name and no text", "UPDATE raw SET data = CAST(replace(CAST(data AS TEXT), 'Hello from third.' || x'0d0a', '') AS BLOB) WHERE id = 3", "NOT KNOWN the message third"),
+        ("the new message has other ends of lines", "UPDATE raw SET data = CAST(replace(CAST(data AS TEXT), x'0d0a', x'0a') AS BLOB) WHERE id = 3", "NOT KNOWN the message third"),
+        ("the new message has nothing in it", "UPDATE raw SET data = x'' WHERE id = 3", "LOST the message third"),
+        *((f"the new message has another {c}", f"UPDATE messages SET {c} = {c} {to} WHERE id = 3", f"NEW messages: 1 rows have another {c} than the command gives") for c, to in (
+            ("date", "+ 1"), ("zone", "+ 1"), ("files", "+ 1"), ("size", "+ 1"), ("sender", "|| 'x'"), ("address", "|| 'x'"), ("account", "- 1"))),
+        *((f"the new draft has another {c}", f"UPDATE drafts SET {c} = {to} WHERE subject = 'newdraft'", f"NEW drafts: 1 rows have another {c} than the command gives") for c, to in (
+            ("account", "2"), ("kind", "'reply'"), ("about", "5"), ("copies", "'x'"), ("hidden", "'x'"), ("quote", "1"), ("changed", "9"), ("actor", "'agent'"), ("sender", "'x'"), ("unsigned", "1"), ("remind", "3"))),
+        ("the new message is read", "UPDATE messages SET seen = 1 WHERE id = 3", "NEW messages: 1 rows have another seen than the command gives"),
+        ("the new account has another name", "UPDATE accounts SET name = 'work2' WHERE id = 2", "NEW accounts: 1 rows have another name than the command gives"),
+        ("the new account has another address", "UPDATE accounts SET address = '' WHERE id = 2", "NEW accounts: 1 rows have another address than the command gives"),
+        ("the new draft has a signature that nobody chose", "UPDATE drafts SET sign = 5 WHERE subject = 'newdraft'", "NEW drafts: 1 rows have another sign than the command gives"),
+        ("the new draft has a file", "UPDATE drafts SET files = '1' WHERE subject = 'newdraft'", "NEW drafts: 1 rows have another files than the command gives"),
+        ("the new draft was changed", "UPDATE drafts SET version = 2 WHERE subject = 'newdraft'", "NEW drafts: 1 rows have another version than the command gives"),
+        ("the new draft is for somebody else", "UPDATE drafts SET recipients = 'eve@example.test' WHERE subject = 'newdraft'", "LOST the draft newdraft"),
+        ("the new draft cannot be undone", "UPDATE undos SET done = 1 WHERE id = 4", "NEW undos: 1 rows have another done than the command gives"),
+        ("what is undone is another draft", "UPDATE draft_undos SET draft = 1 WHERE undo = 4", "NEW draft_undos: 1 rows have another draft than the command gives"),
         ("there is an attachment that nobody sent", "INSERT INTO files VALUES (99, 1, 1, 1, 0, 0, 'x', 'y')", "OTHER files: 1 rows are new, and it has to be 0"),
     ):
         bad, changed = spoil(top, s.db, sql)

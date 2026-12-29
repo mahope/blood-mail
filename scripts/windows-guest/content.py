@@ -5,9 +5,10 @@ what was done. count.py asks it. The file as a whole cannot be compared where a 
 What may be another than before is written down here, and nothing else may:
   a command of the trial       a new line at the end of `audit` for each, of the kind that it writes, with its account, and from the time of the trial.
                                calls:list=3 is exactly three, and list=2-3 is that one of them was ended, or did not end well. since:A-B is that time
-  +draft:SUBJECT=TEXT          one new draft with its two lines for undoing, and the number of the last draft
-  +message:SUBJECT             one new message in an account of its own. Then the lists of the search words are not compared, but how long each message is there
-                               is, and all other tables are
+  +draft:SUBJECT=TEXT          one new draft with its two lines for undoing, and the number of the last draft. Each field has the value that the command gives it
+  +message:SUBJECT             one new message in an account of its own. It has the bytes of `letter`, which count.py compares, and what is noted about it is as for
+                               the message `first`. Then the lists of the search words are not compared, but how long each message is there is, and all other
+                               tables are
   back                         what store/kept.blood does to a copy before it is used again
   calls:update-back=1          the trial said `update back` as the last thing, and it was refused. Then daemon/renew.blood leaves two lines, one after the other and
                                last of all, and one row in `updates` with why it was refused and when to ask again. Nothing else, and nothing of it without this
@@ -81,6 +82,27 @@ HEAD = [("name", 0, 16), ("page-size", 16, 2), ("write-format", 18, 1), ("read-f
         ("first-free", 32, 4), ("free", 36, 4), ("schema-changes", 40, 4), ("schema-format", 44, 4), ("cache", 48, 4), ("vacuum", 52, 4), ("letters", 56, 4), ("format", 60, 4),
         ("vacuum-steps", 64, 4), ("application", 68, 4), ("rest", 72, 20), ("changes-of-pages", 92, 4), ("engine", 96, 4)]
 WITH_PAGES = {"changes", "pages", "first-free", "free", "changes-of-pages", "engine"}
+
+
+# A draft that `write --account 1` has made, and its lines for undoing, as store/drafts.blood writes them. The rest of the draft is compared by count.py.
+NEW = {
+    "drafts": {"account": 1, "kind": "new", "about": 0, "copies": "", "hidden": "", "quote": 0, "gone": 0, "version": 1, "actor": "owner", "sender": "", "unsigned": 0, "files": "", "remind": 0, "sign": 0},
+    "undos": {"actor": "owner", "action": "write-draft", "done": 0},
+    "draft_undos": {"was": 0, "version": 1, "account": 1, "kind": "new", "about": 0, "recipients": "", "copies": "", "hidden": "", "subject": "", "body": "", "quote": 0, "gone": 1, "actor": "owner", "sender": "",
+                    "unsigned": 0, "files": "", "remind": 0, "sign": 0},
+    "accounts": {"name": "later", "address": "later@example.test", "private": 0, "agents_send": 0},
+}
+# When each of them was made, which is in the time of the trial.
+MADE = {"drafts": "changed", "undos": "at"}
+# What a new message has for itself. All else that is noted about it is the same as for `first`, which was made with the same words. Its beginning, its hash and the
+# words for the search are not looked at here.
+ITS_OWN = {"id", "thread", "subject", "preview", "hash", "account", "size"}
+
+
+def letter(name):
+    """The message that the trial gives to the program, byte for byte: `Letter` of common.ps1. It is made here and not taken from the guest or from the store."""
+    return (f"From: Bo <bo@example.test>\r\nTo: me@example.test\r\nSubject: {name}\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <{name}@example.test>\r\n\r\n"
+            f"Hello from {name}.\r\n").encode()
 
 
 class Mistake(Exception):
@@ -274,6 +296,8 @@ def compare(was, now, rule, like=None):
             wrong.append(f"OTHER {table}: {len(gone)} rows are gone")
         for c in sorted(other):
             wrong.append(f"OTHER {table}: {len(other[c])} rows have another {c}")
+        if len(more) == may and (drafts and table in ("drafts", "undos", "draft_undos") or messages and table in ("accounts", "messages", "placed")):
+            wrong += new_rows(table, {k: b[k] for k in more}, was, now, rule, since)
     for table in sorted(tables & set(now["rows"])):
         rows = named_rows(now, table)
         if table == "sign_count":
@@ -322,6 +346,30 @@ def unlike(rows, base, right):
             if r.get(c) != want.get(c):
                 out.setdefault(c, []).append(k)
     return out
+
+
+def new_rows(table, rows, was, now, rule, since):
+    """What is another in the rows that a draft or a message has brought than the command gives them."""
+    def fresh(name):
+        return set(now["rows"].get(name, {})) - set(was["rows"].get(name, {}))
+
+    other = {}
+    for k, r in rows.items():
+        want = {c: said(v) if isinstance(v, str) else field(v) for c, v in NEW.get(table, {}).items()}
+        if table == "messages":
+            want = next(({c: v for c, v in x.items() if c not in ITS_OWN} for x in named_rows(was, table).values() if x["subject"] == said("first")), {})
+            size = {said(n): str(len(letter(n))) for n in (x.removeprefix("+message:") for x in rule.split(" ") if x.startswith("+message:"))}
+            want["size"] = size.get(r["subject"], "none")
+        bad = {c for c, v in want.items() if c in r and r[c] != v}
+        # These have a number that is only known from the other rows that came.
+        for (where, c), name in {("draft_undos", "draft"): "drafts", ("draft_undos", "undo"): "undos", ("messages", "account"): "accounts", ("placed", "message"): "messages"}.items():
+            if where == table and c in r and r[c] not in fresh(name):
+                bad.add(c)
+        if since and MADE.get(table) in r and not since[0] - 2 <= int(r[MADE[table]]) <= since[1] + 2:
+            bad.add(MADE[table])
+        for c in bad:
+            other[c] = other.get(c, 0) + 1
+    return [f"NEW {table}: {n} rows have another {c} than the command gives" for c, n in sorted(other.items())]
 
 
 def accounts_of(was, now, drafts, messages):

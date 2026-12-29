@@ -198,11 +198,21 @@ for v in list(OLD):
 is_large = check(os.path.exists(os.path.join(work, "big.db")) and os.path.exists(os.path.join(known, "big.json")), "there is a large store", "nothing is tried with it")
 
 
+def letter(name):
+    """As `Letter` of common.ps1."""
+    os.makedirs(os.path.join(work, "try"), exist_ok=True)
+    path = os.path.join(work, "try", name + ".eml")
+    with open(path, "w", newline="") as f:
+        f.write(f"From: Bo <bo@example.test>\r\nTo: me@example.test\r\nSubject: {name}\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <{name}@example.test>\r\n\r\nHello from {name}.\r\n")
+    return path
+
+
 def numbers(v):
     for store in v, v + "-kill", v + "-kill-log":
         k = json.load(open(os.path.join(known, store + ".json")))
         mail, drafts, _ = expected(store)
         have = collections.Counter(m.rsplit(" ", 1)[0] for m, _ in k["mail"])
+        check(all(f"{n} {hashlib.sha256(open(letter(n), 'rb').read()).hexdigest()}" in [m for m, _ in k["mail"]] for n in ("first", "second")), f"{store} has the mail that it was given, byte for byte", k["mail"])
         check(k["format"] == OLD[v][1] and have == collections.Counter(mail) and all(n >= 1 for _, n in k["mail"]) and k["drafts"] == [d + " to bo@example.test" for d in drafts]
               and k["posts"] == ["queued=Waits to bo@example.test"] and k["spare"] == 0 and k["sound"], f"{store} has {len(mail)} messages, one draft and one that waits, each one time", k)
 
@@ -221,14 +231,6 @@ if is_large:
 # ---- a real update, by hand and by the installed version
 
 count = Count("out")
-
-
-def letter(name):
-    """As `Letter` of common.ps1."""
-    path = os.path.join(work, "try", name + ".eml")
-    with open(path, "w", newline="") as f:
-        f.write(f"From: Bo <bo@example.test>\r\nTo: me@example.test\r\nSubject: {name}\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <{name}@example.test>\r\n\r\nHello from {name}.\r\n")
-    return path
 
 
 def one(v, number, form, store):
@@ -554,6 +556,7 @@ FILES = {
     "what is attached has another name": ("UPDATE files SET name = 'other.bin' WHERE id = (SELECT min(id) FROM files)", "OTHER files: 1 rows have another name"),
 }
 # Only in the store that made way in `chain`, after `update back` was refused: what that leaves, and one thing of it at a time that is another.
+THIRD = "WHERE id = (SELECT id FROM messages WHERE subject = 'third')"
 OWN, ITS = "(SELECT max(id) - 1 FROM audit)", "(SELECT max(id) FROM audit)"
 REFUSED = {
     "there is a line of the program more": ("INSERT INTO audit(at, actor, action, account, outcome) SELECT at, actor, action, account, outcome FROM audit WHERE id = " + ITS, "OTHER audit: 2 rows are new for update-back-failed, and the trial gave 1"),
@@ -574,6 +577,18 @@ REFUSED = {
     "it asks again too soon": ("UPDATE updates SET next = (SELECT max(at) FROM audit) + 3599", "OTHER updates: 1 rows have another next"),
     "it asks again too late": ("UPDATE updates SET next = (SELECT max(at) FROM audit) + 4050", "OTHER updates: 1 rows have another next"),
     "the new draft has another text": ("UPDATE drafts SET body = 'Other' WHERE subject = 'newdraft'", "LOST the draft newdraft"),
+    "the new message has one other letter in its text": (f"UPDATE raw SET data = CAST(replace(CAST(data AS TEXT), 'Hello from', 'Hallo from') AS BLOB) {THIRD}", "NOT KNOWN the message third"),
+    "the new message has its name and no text": (f"UPDATE raw SET data = CAST(replace(CAST(data AS TEXT), 'Hello from third.' || x'0d0a', '') AS BLOB) {THIRD}", "NOT KNOWN the message third"),
+    "the new message has nothing in it": (f"UPDATE raw SET data = x'' {THIRD}", "LOST the message third"),
+    **{f"the new message has another {c}": (f"UPDATE messages SET {c} = {c} {to} WHERE subject = 'third'", f"NEW messages: 1 rows have another {c} than the command gives") for c, to in (
+        ("date", "+ 1"), ("zone", "+ 1"), ("seen", "+ 1"), ("files", "+ 1"), ("size", "+ 1"), ("sender", "|| 'x'"), ("address", "|| 'x'"), ("account", "- 1"))},
+    **{f"the new draft has another {c}": (f"UPDATE drafts SET {c} = {to} WHERE subject = 'newdraft'", f"NEW drafts: 1 rows have another {c} than the command gives") for c, to in (
+        ("account", "2"), ("kind", "'reply'"), ("about", "5"), ("copies", "'cy@example.test'"), ("hidden", "'cy@example.test'"), ("quote", "1"), ("version", "2"), ("changed", "9"), ("actor", "'agent'"), ("sender", "'x'"),
+        ("unsigned", "1"), ("files", "'1'"), ("remind", "3"), ("sign", "5"))},
+    "the new draft is for somebody else": ("UPDATE drafts SET recipients = 'eve@example.test' WHERE subject = 'newdraft'", "LOST the draft newdraft"),
+    "the new draft cannot be undone": ("UPDATE undos SET done = 1 WHERE id = (SELECT max(id) FROM undos)", "NEW undos: 1 rows have another done than the command gives"),
+    "what is undone is another draft": ("UPDATE draft_undos SET draft = 1 WHERE undo = (SELECT max(undo) FROM draft_undos)", "NEW draft_undos: 1 rows have another draft than the command gives"),
+    "the new account has another address": ("UPDATE accounts SET address = 'x' WHERE name = 'later'", "NEW accounts: 1 rows have another address than the command gives"),
     "the new message is gone": ("DELETE FROM messages WHERE subject = 'third'", "LOST the message third"),
     "the name of an account is another": ("UPDATE accounts SET name = 'other' WHERE id = 1", "OTHER accounts: 1 rows have another name"),
     **{f"another {c} is noted": (f"UPDATE updates SET {c} = {to}", f"OTHER updates: 1 rows have another {c}") for c, to in (
