@@ -14,12 +14,20 @@ for m in A B C; do printf "$m  %-8s 4  %-14s %s\n" letters - "names becomes" wee
 # Something that can be pushed to.
 git init -q --bare "$top/source.git"; git init -q "$top/tree"
 push() { git -C "$top/tree" -c user.name=Nobody -c user.email=nobody@example.test commit -q --allow-empty -m "$1" && git -C "$top/tree" push -q "$top/source.git" HEAD:refs/heads/try/windows-guest; }
+# A server that answers by the number of the question and not by the clock: ANSWERS has a y for each that it answers and an n for each that it does not, over and over.
+# So a slow computer asks later, and never gets another answer. The numbers stand in the folder of the machine.
+mkdir "$top/shy"; cat > "$top/shy/git" <<'END'
+#!/usr/bin/env bash
+echo x >> questions.txt; n=$(wc -l < questions.txt); [ "${ANSWERS:$(((n - 1) % ${#ANSWERS})):1}" = y ] || exit 128
+printf '%s\trefs/heads/%s\n' "$PUSHED" "$BRANCH"
+END
+chmod 700 "$top/shy/git"
 push first; first=$(git -C "$top/tree" rev-parse HEAD)
 
 # trial NAME KIND CODE [NAME=VALUE...]: KIND is held, local or all. What goes wrong is only for machine B, or the one in `who`, and CODE is what verdict.py says of
 # it, or - when nobody can know it. With `looks` there is a case that is only looked at, and that needs more minutes than the others: `mins`.
 trial() {
-    local name=$1 kind=$2 want=$3 m k said= began=$SECONDS failed= ended=success got over=0 bad=${who:-B}; shift 3
+    local name=$1 kind=$2 want=$3 m k times said= began=$SECONDS failed= ended=success got over=0 bad=${who:-B}; shift 3
     [ -z "$only" ] || [ "$only" = "$name" ] || return 0
     begun=$((begun + 1))
     local at="$top/$name"; declare -A job code; mkdir -p "$at/results"
@@ -49,6 +57,11 @@ trial() {
     has() { grep -qE "$2" "$at/$1/out/lines.txt" || said="$said $1 does not say $2;"; }
     lacks() { if grep -qE "$2" "$at/$1/out/lines.txt"; then said="$said $1 says $2;"; fi; }
     got=$(tail -n 1 "$at/$bad/out/verdict.txt")
+    # How often nobody answered one time, and two times in a row. Without this a trial in which nothing was asked would look right too.
+    if [ -n "${mutes:-}" ]; then
+        times="$(grep -c "SEEN nobody said .* 1 times in a row$" "$at/$bad/out/host.txt") $(grep -c "SEEN nobody said .* [2-9] times in a row$" "$at/$bad/out/host.txt")"
+        case "$mutes:$times" in alone:[01]" "*|alone:*" "[1-9]*|two:*" "0) said="$said nobody answered another number of times than it has to be: $times;" ;; esac
+    fi
     case $kind in
         held) [ $k = 0 ] && grep -q '^GREEN' "$at/result.txt" || said="$said all of it is not green;" ;;
         *) [ $k = 1 ] && ! grep -q '^GREEN' "$at/result.txt" || said="$said all of it is not red;" ;;
@@ -107,11 +120,13 @@ looks=yes mins=15 who=B trial looksums all 20 EACH=0.5 LOOKS=sums
 trial noanswer held 0 REMOTE="$top/none.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
 meanwhile='git -C "$top/tree" push -q "$top/source.git" HEAD:refs/tags/v0.1.6' trial tag all 20 REMOTE="$top/source.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
 git -C "$top/tree" push -q "$top/source.git" :refs/tags/v0.1.6 2>/dev/null
-# But not when nobody answers for longer. Two times alone, with an answer between them, is nothing.
+# But not when nobody answers for longer.
 trial silence all 20 REMOTE="$top/none.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6 ASK=1 QUIET_FOR=4
-cp -r "$top/source.git" "$top/away.git"
-meanwhile='mv "$top/away.git" "$top/there.git"; sleep 4; mv "$top/there.git" "$top/away.git"; sleep 2.5; mv "$top/away.git" "$top/there.git"' \
-    trial hiccup held 0 REMOTE="$top/there.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6 ASK=3 QUIET=2 QUIET_FOR=5
+# Every other question has no answer. However often that is, it is never two times in a row, so it is nothing. Two in a row are all that it takes here, and no time.
+# When time has to pass too, nobody answering at all is nothing before it has: ten minutes, which none of this takes.
+mutes=alone trial hiccup held 0 PATH="$top/shy:$PATH" ANSWERS=ny REMOTE=nowhere PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6 ASK=1 QUIET=2 QUIET_FOR=0
+mutes=two trial hiccuptwo all 20 PATH="$top/shy:$PATH" ANSWERS=ynn REMOTE=nowhere PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6 ASK=1 QUIET=2 QUIET_FOR=0
+mutes=two trial hiccuplong held 0 PATH="$top/shy:$PATH" ANSWERS=n REMOTE=nowhere PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6 ASK=1 QUIET=2
 meanwhile='push second' trial pushed all 20 REMOTE="$top/source.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
 # In the middle of a start, and no other start comes after it.
 second=$(git -C "$top/tree" rev-parse HEAD); export EACH=4
