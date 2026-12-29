@@ -123,12 +123,16 @@ Drafts can be written, changed, deleted and put back, by you and by an agent wit
 computer. Two that write in the same draft notice each other with `--version`. Only you can send, until you
 [open an account for an agent](#agents).
 
-A message is never sent twice, also when the connection is lost or the program dies in the middle. If somebody did not get
-it, you are told who and why ([how](docs/adr/0005-sending.md)). A server that forgets what it has sent cannot say what became of a message
-when its answer was lost. Then it is a draft once more, and you are told. With SMTP there is a short moment where nobody can know
-whether a message was sent, if the connection is lost just then. The program does not send it again: it is a draft once
-more, and you are told ([why](docs/adr/0009-smtp-sending.md)). An account needs a server to send, so mail that was only
-imported cannot be answered from here.
+The program is made so that a message is not sent twice when the connection is lost or the program dies in the middle.
+It goes by what the server says, so this is no guarantee. If somebody did not get a message, you are told who and why
+([how](docs/adr/0005-sending.md)). A server that forgets what it has sent cannot say what became of a message when its
+answer was lost. Then it is a draft once more, and you are told. Versions 0.1.3 and older do not always do that on a JMAP
+account: when the answer to sending was lost, or the program died before it was written down, the copy on the server is
+still a draft, and the server says each time it is asked that it was never asked to send it, they send the message
+again. With SMTP there is a short moment where nobody can know whether a message was sent, if the connection is lost
+just then. The program does not send it again: it is a draft once more, and you are told
+([why](docs/adr/0009-smtp-sending.md)). An account needs a server to send, so mail that was only imported cannot be
+answered from here.
 
 The text of a draft is Markdown: `**bold**`, `*italic*`, `` `code` ``, `[a link](https://example.com)`, `# ` headings, lists, `> ` quotes
 and blocks of code. It is sent as HTML and as a text that reads well without it, both made from the same reading. A `\` in front of a
@@ -671,8 +675,12 @@ The daemon costs less than the difference between two runs. One or two letters c
 window does not wait for it. A daemon without accounts uses 10 ms of processor time in a minute, and 50 ms with a port.
 
 Adding all of them took 105 seconds on the server and 206 on the laptop, and they fill 503 MB. It takes about a tenth
-longer since the store also notes who there is to write to. Killing the program
-while it was writing, 160 times on Linux and 40 on Windows, lost nothing it had confirmed.
+longer since the store also notes who there is to write to.
+
+A test program that writes to the same kind of store was killed while it was adding and archiving messages, 160 times on
+Linux and 40 on Windows. After each kill, the messages it had said were added since it was last started were compared
+byte for byte, and those it had said were archived were looked for in the inbox. The first were all there and the same,
+and none of the others were in the inbox. Drafts, marks, settings and mail that waits to be sent were not compared.
 
 Not measured: what the app uses at rest, the port on Windows without the app, real mail, large
 attachments, a cold disk, a power cut, and macOS. More in
