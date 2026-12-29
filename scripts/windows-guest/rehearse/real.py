@@ -352,6 +352,9 @@ for v, (number, form) in OLD.items():
         part(f"{v} and a version that is not signed", refuses, v, number)
 
 
+made_way = []
+
+
 def chain(n, p):
     """One part of the case `chain` of update.ps1: the same commands in the same order, and each store is given with the same rule. A part goes on also when
     something in it was not right, and so does the part after it. What each command is said to have done is what the program itself says."""
@@ -399,7 +402,7 @@ def chain(n, p):
         check(said[0] == 0 and "This is lost" in said[1], "chain-2: `update back copy` says what is lost", said)
         code, out, error = p.run("--json", "update", "back", "copy")
         day = json.loads(out).get("copy", "") if code == 0 else ""
-        gave = p.rule(more)
+        gave, p.asked = p.rule(more), p.calls["list"]
         said = p.run("update", "back", "copy", "2000-01-01")
         check(said[0] != 0, "chain-2: another day than that of the copy is refused", said)
         version(NEW)
@@ -411,6 +414,9 @@ def chain(n, p):
         way = p.db + ".replaced-1"
         if check(os.path.exists(way), "chain-2: the store that made way is kept", p.tale()):
             count.give("chain-2-way", way, store, gave)
+            made_way.append((os.path.join(work, "try", "way.db"), gave, p.asked))
+            shutil.copyfile(way, made_way[0][0])
+            check(size(way + "-wal") == 0, "chain-2: all of it is in one file", p.tale())
             g = Place("chain-way", "v016")
             shutil.copyfile(way, g.db)
             if size(way + "-wal"):
@@ -547,6 +553,32 @@ FILES = {
     "what is attached is not in the list": ("DELETE FROM files WHERE id = (SELECT min(id) FROM files)", "OTHER files: 1 rows are gone"),
     "what is attached has another name": ("UPDATE files SET name = 'other.bin' WHERE id = (SELECT min(id) FROM files)", "OTHER files: 1 rows have another name"),
 }
+# Only in the store that made way in `chain`, after `update back` was refused: what that leaves, and one thing of it at a time that is another.
+OWN, ITS = "(SELECT max(id) - 1 FROM audit)", "(SELECT max(id) FROM audit)"
+REFUSED = {
+    "there is a line of the program more": ("INSERT INTO audit(at, actor, action, account, outcome) SELECT at, actor, action, account, outcome FROM audit WHERE id = " + ITS, "OTHER audit: 2 rows are new for update-back-failed, and the trial gave 1"),
+    "there is a line of the owner more": ("INSERT INTO audit(at, actor, action, account, outcome) SELECT at, actor, action, account, outcome FROM audit WHERE id = " + OWN, "OTHER audit: 2 rows are new for update-back, and the trial gave 1"),
+    "there is a line of something else more": ("INSERT INTO audit(at, actor, action, account, outcome) SELECT at, actor, 'check-update', account, outcome FROM audit WHERE id = " + ITS, "OTHER audit: 1 rows are new, and are from no command of this trial"),
+    "the line of the program is missing": ("DELETE FROM audit WHERE id = " + ITS, "OTHER audit: 0 rows are new for update-back-failed, and 1 have to be there"),
+    "the line of the owner is missing": ("DELETE FROM audit WHERE id = " + OWN, "OTHER audit: 0 rows are new for update-back, and 1 have to be there"),
+    "the program says that it went well": ("UPDATE audit SET outcome = 'ok' WHERE id = " + ITS, "OTHER audit: 1 rows are new for undo-update, and the trial gave 0"),
+    "what the owner asked for is not done": ("UPDATE audit SET outcome = 'started' WHERE id = " + OWN, "OTHER audit: 0 rows are new for update-back, and 1 have to be there"),
+    "somebody else asked for it": ("UPDATE audit SET actor = 'agent' WHERE id = " + OWN, "OTHER audit: 0 rows are new for update-back, and 1 have to be there"),
+    "the owner refused it": ("UPDATE audit SET actor = 'owner' WHERE id = " + ITS, "OTHER audit: 0 rows are new for update-back-failed, and 1 have to be there"),
+    "it has an account": ("UPDATE audit SET account = 1 WHERE id = " + ITS, "OTHER audit: 1 new rows have another account than that of the command"),
+    "it is from another time": ("UPDATE audit SET at = at - 86400 WHERE id = " + OWN, "OTHER audit: 1 new rows are from another time than the trial"),
+    "something was done after it": ("UPDATE audit SET id = id + 999 WHERE id = {last} + 1", "OTHER audit: the two lines of `update back` do not stand last"),
+    "there is one more row about new versions": ("INSERT INTO updates SELECT 2, mode, dice, next, failures, asked, answered, problem, seen, found, stuck, ready, since, wish FROM updates", "OTHER updates: 2 rows are new, and it has to be 1"),
+    "there is no row about new versions": ("DELETE FROM updates", "OTHER updates: 0 rows are new, and it has to be 1"),
+    "the row about new versions has another number": ("UPDATE updates SET id = 2", "OTHER updates: 1 rows have another id"),
+    "it asks again too soon": ("UPDATE updates SET next = (SELECT max(at) FROM audit) + 3599", "OTHER updates: 1 rows have another next"),
+    "it asks again too late": ("UPDATE updates SET next = (SELECT max(at) FROM audit) + 4050", "OTHER updates: 1 rows have another next"),
+    "the new draft has another text": ("UPDATE drafts SET body = 'Other' WHERE subject = 'newdraft'", "LOST the draft newdraft"),
+    "the new message is gone": ("DELETE FROM messages WHERE subject = 'third'", "LOST the message third"),
+    "the name of an account is another": ("UPDATE accounts SET name = 'other' WHERE id = 1", "OTHER accounts: 1 rows have another name"),
+    **{f"another {c} is noted": (f"UPDATE updates SET {c} = {to}", f"OTHER updates: 1 rows have another {c}") for c, to in (
+        ("mode", "'tell'"), ("dice", "5"), ("failures", "2"), ("asked", "1"), ("answered", "5"), ("problem", "problem || '.'"), ("seen", "'0.1.6'"), ("found", "'x'"), ("stuck", "'x'"), ("ready", "'0.1.6'"), ("since", "5"), ("wish", "'back'"))},
+}
 spoiled_ones = []
 
 
@@ -585,6 +617,7 @@ def spoil(name, path, store, rule, last, asked, faults):
             db.commit()
         except sqlite3.Error as e:
             changed = e
+            db.rollback()
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         db.close()
         check(isinstance(changed, int) and changed >= 1 and sum_of(bad) != sum_of(path), f"{name} is spoiled: {what}", changed)
@@ -616,6 +649,23 @@ for v in "v010", "v013":
     if v in OLD:
         part(f"the stores of {v} that are spoiled", spoil_both, v, faults, CHANGED)
         part(f"the stores of {v} with something attached that are spoiled", spoil_both, v + "-kill", FILES, {})
+def spoil_way():
+    """The store that made way in `chain`, after a refused `update back`: everything that is looked for in the others, and all that this has left."""
+    path, rule, asked = made_way[0]
+    last = last_line(os.path.join(files, "v013.db"))
+    spoil("way", path, "v013", rule, last, asked, {**faults, **CHANGED, **REFUSED})
+    # The same store is wrong when nobody has said that the command was given, and one that has nothing of it is wrong when somebody has.
+    spoiled.give("way:nobody-said-it", path, "v013", rule.replace(",update-back=1", ""))
+    spoiled_ones.append(("way:nobody-said-it", "`update back` that nobody gave", "OTHER updates: 1 rows are new, and it has to be 0"))
+    p = Place("quiet", "v016")
+    p.fill("v013")
+    p.run("list")
+    spoiled.give("way:nothing-is-left", p.db, "v013", p.rule().replace("list=1", "list=1,update-back=1"))
+    spoiled_ones.append(("way:nothing-is-left", "`update back` that left nothing", "OTHER updates: 0 rows are new, and it has to be 1"))
+
+
+if signed and "v013" in OLD:
+    part("the store that made way, spoiled", spoil_way)
 said = spoiled.look()
 for case, what, right in spoiled_ones:
     if right is None:
@@ -623,7 +673,7 @@ for case, what, right in spoiled_ones:
         continue
     found = [x for x in said.splitlines() if f" FAIL {case} counted" in x]
     check(len(found) == 1 and right in found[0], f"count.py finds it in {case.split(':')[0]}: {what}", found or said[-600:])
-check(len(spoiled_ones) > 100 or len(OLD) < 4, "stores of both kinds were spoiled", len(spoiled_ones))
+check(len(spoiled_ones) > (150 if signed else 100) or len(OLD) < 4, "stores of both kinds were spoiled", len(spoiled_ones))
 
 print(f"{wrong} things were wrong" if wrong else "every number was right")
 sys.exit(1 if wrong else 0)

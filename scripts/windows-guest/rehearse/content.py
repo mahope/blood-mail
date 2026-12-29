@@ -62,7 +62,8 @@ class Store:
         env = dict(os.environ, GUEST_HOME=self.root, FAKE_PAUSE="0")
         program = os.path.join(files, by, "mail.exe") if by else os.path.join(self.root, "mail.exe")
         r = subprocess.run([sys.executable, "-I", program, "--store", self.db, *args], capture_output=True, text=True, env=env)
-        self.calls[args[0]] = self.calls.get(args[0], 0) + 1
+        what = "update-back" if args == ("update", "back") else args[0]
+        self.calls[what] = self.calls.get(what, 0) + 1
         return r
 
     def choose(self, before):
@@ -225,13 +226,67 @@ with tempfile.TemporaryDirectory(dir=base) as top:
         bad, changed = spoil(top, s.db, sql)
         said = ask(top, bad, s.name, s.rule(*came))
         check(changed == 1 and right in said, f"it is not found beside a new message: {what}", said)
+    # `update back` without `copy` is refused, and leaves two lines and a row. The store that makes way after that has them.
+    quiet = os.path.join(top, "quiet.db")
+    shutil.copyfile(s.db, quiet)
+    before = s.rule(*came)
+    r = s.run("update", "back")
+    check(r.returncode == 1 and "update back copy" in r.stderr, "`update back` is refused", r.stderr)
     day = json.loads(s.run("update", "back", "copy", "--json").stdout)["copy"]
+    gave = s.rule(*came)
+    s.run("update", "back", "copy", "2000-01-01")
     s.since = int(time.time())
     r = s.run("update", "back", "copy", day)
     s.calls = {}
+    way = s.db + ".replaced-1"
+    check(" PASS letters counted" in ask(top, way, "v013", gave) and "update-back=1" in gave, "the store that made way after `update back`", (gave, ask(top, way, "v013", gave)))
+    own, its = "(SELECT max(id) - 1 FROM audit)", "(SELECT max(id) FROM audit)"
+    for what, sql, right in (
+        ("one line of the program more", f"INSERT INTO audit(at, actor, action, account, outcome) SELECT at, actor, action, account, outcome FROM audit WHERE id = {its}", "OTHER audit: 2 rows are new for update-back-failed, and the trial gave 1"),
+        ("one line of the owner more", f"INSERT INTO audit(at, actor, action, account, outcome) SELECT at, actor, action, account, outcome FROM audit WHERE id = {own}", "OTHER audit: 2 rows are new for update-back, and the trial gave 1"),
+        ("no line of the program", f"DELETE FROM audit WHERE id = {its}", "OTHER audit: 0 rows are new for update-back-failed, and 1 have to be there"),
+        ("no line of the owner", f"DELETE FROM audit WHERE id = {own}", "OTHER audit: 0 rows are new for update-back, and 1 have to be there"),
+        ("it went well", f"UPDATE audit SET outcome = 'ok' WHERE id = {its}", "OTHER audit: 1 rows are new for undo-update, and the trial gave 0"),
+        ("the owner did not end it", f"UPDATE audit SET outcome = 'started' WHERE id = {own}", "OTHER audit: 1 rows are new, and are from no command of this trial"),
+        ("somebody else wanted it", f"UPDATE audit SET actor = 'agent' WHERE id = {own}", "OTHER audit: 1 rows are new, and are from no command of this trial"),
+        ("it has an account", f"UPDATE audit SET account = 1 WHERE id = {own}", "OTHER audit: 1 new rows have another account than that of the command"),
+        ("it is from another time", f"UPDATE audit SET at = at - 86400 WHERE id = {own}", "OTHER audit: 1 new rows are from another time than the trial"),
+        ("the two stand the other way round", f"UPDATE audit SET id = id + 9 WHERE id = {own}", "OTHER audit: the two lines of `update back` do not stand last"),
+        ("something was done after it", "UPDATE audit SET id = id + 9 WHERE id = 3", "OTHER audit: the two lines of `update back` do not stand last"),
+        ("the owner wanted it after it was refused", f"UPDATE audit SET at = at - 1 WHERE id = {its}", "OTHER audit: the two lines of `update back` do not stand last"),
+        ("a row more", "INSERT INTO updates SELECT 2, mode, dice, next, failures, asked, answered, problem, seen, found, stuck, ready, since, wish FROM updates", "OTHER updates: 2 rows are new, and it has to be 1"),
+        ("no row", "DELETE FROM updates", "OTHER updates: 0 rows are new, and it has to be 1"),
+        ("it asks again a second too soon", f"UPDATE updates SET next = 3599 + (SELECT at FROM audit WHERE id = {its})", "OTHER updates: 1 rows have another next"),
+        ("it asks again a second too late", f"UPDATE updates SET next = 4050 + (SELECT at FROM audit WHERE id = {its})", "OTHER updates: 1 rows have another next"),
+        ("it asks again as soon as it can", f"UPDATE updates SET next = 3600 + (SELECT at FROM audit WHERE id = {its})", " PASS letters counted"),
+        ("it asks again as late as it can", f"UPDATE updates SET next = 4049 + (SELECT at FROM audit WHERE id = {its})", " PASS letters counted"),
+        ("a message", "UPDATE messages SET flagged = 1 WHERE id = 2", "OTHER messages: 1 rows have another flagged"),
+        ("the text of a message", "UPDATE raw SET data = CAST(data || x'0a' AS BLOB) WHERE id = 2", "NOT KNOWN the message second"),
+        ("a draft", "UPDATE drafts SET body = 'Text' WHERE subject = 'newdraft'", "LOST the draft newdraft"),
+        ("a setting", "UPDATE signs SET text = 'Other'", "OTHER signs: 1 rows have another text"),
+        *((f"another {c}", f"UPDATE updates SET {c} = {to}", f"OTHER updates: 1 rows have another {c}") for c, to in (
+            ("id", "2"), ("mode", "'tell'"), ("dice", "5"), ("failures", "2"), ("asked", "1"), ("answered", "5"), ("problem", "problem || '.'"), ("seen", "'0.1.6'"), ("found", "'x'"), ("stuck", "'x'"), ("ready", "'0.1.6'"), ("since", "5"), ("wish", "'back'"))),
+    ):
+        bad, changed = spoil(top, way, sql)
+        said = ask(top, bad, "v013", gave)
+        # A time that is a second before can also be before the trial, and then that is said too.
+        check(changed == 1 and right in said and (" PASS " in right or " FAIL letters counted" in said), f"it is not found after `update back`: {what}", (changed, said))
+    for what, path, rule, right in (
+        ("nobody gave it", way, gave.replace(",update-back=1", ""), "OTHER updates: 1 rows are new, and it has to be 0"),
+        ("nobody gave it, and it is in the log", way, gave.replace(",update-back=1", ""), "OTHER audit: 1 rows are new for update-back, and the trial gave 0"),
+        ("it left nothing", quiet, gave, "OTHER updates: 0 rows are new, and it has to be 1"),
+        ("it left nothing in the log", quiet, gave, "OTHER audit: 0 rows are new for update-back, and 1 have to be there"),
+        ("it was not given, and left nothing", quiet, before, " PASS letters counted"),
+        ("it may have been given", way, gave.replace("update-back=1", "update-back=0-1"), "BROKEN letters counted letters: // this trial does not know"),
+        ("it was given two times", way, gave.replace("update-back=1", "update-back=2"), "BROKEN letters counted letters: // this trial does not know"),
+        ("it was given to a copy that is used again", way, gave.replace("same", "back", 1), "BROKEN letters counted letters: // this trial does not know"),
+    ):
+        said = ask(top, path, "v013", rule)
+        check(right in said, f"`update back`: {what}", said)
     held(top, s, "a store that has gone back", "back")
     check("FAIL" in ask(top, s.db, "v013", "same"), "a store that has gone back is not the same", r.stderr)
     for sql, right in ("UPDATE drafts SET gone = 1 WHERE id = 2", "LOST the draft queued"), ("UPDATE accounts SET name = 'x'", "OTHER accounts: 1 rows have another name"), ("DELETE FROM notices", "OTHER notices: 0 rows are new, and it has to be 1"), \
+            ("UPDATE updates SET mode = ''", "OTHER updates: 1 rows have another mode"), ("UPDATE updates SET wish = 'back'", "OTHER updates: 1 rows have another wish"), ("UPDATE updates SET next = 5", "OTHER updates: 1 rows have another next"), \
             ("DELETE FROM audit WHERE action = 'undo-update'", "OTHER audit: 0 rows are new for undo-update, and 1 have to be there"), ("UPDATE audit SET at = 9 WHERE action = 'undo-update'", "OTHER audit: 1 new rows are from another time than the trial"):
         bad = os.path.join(top, "bad.db")
         shutil.copyfile(s.db, bad)
