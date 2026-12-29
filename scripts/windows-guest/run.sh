@@ -16,8 +16,8 @@
 #
 # The time, at the worst. Each start of a case ends at its limit in cases.txt, Windows is installed in at most 25 minutes, and a start of the
 # machine takes 1.5. Before each start it takes 3 seconds to ask QEMU about a network, and at most 5 to ask whether something was pushed: 8 together.
-#   A: 216 + 25 + 18 x 1.5 + 18 x 8 s + 1 for its count = 271.4
-#   B: 192 + 25 + 2 x 1.5 + 2 x 8 s + 1 for its count + 7 for what is only looked at = 228.3
+#   A: 196 + 25 + 18 x 1.5 + 18 x 8 s + 1 for its count = 251.4
+#   B: 212 + 25 + 2 x 1.5 + 2 x 8 s + 1 for its count + 7 for what is only looked at = 248.3
 #   C: 203 + 25 + 3 x 1.5 + 3 x 8 s + 15 for its count = 247.9
 # The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the disks
 # are closed at 13. The steps together may take 341 minutes, and the job 345, so there are 4 left. A limit that is reached is red.

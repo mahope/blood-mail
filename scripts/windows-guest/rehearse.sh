@@ -102,7 +102,7 @@ rehearse lost B '^letters$' 10 'FAIL letters counted .*LOST the message second' 
 rehearse twice B '^letters$' 10 'FAIL letters counted .*TWICE the message first' FAKE_FAULT=twice
 rehearse missing A '^kill-v013$' 10 'FAIL kill-v013 store-there' FAKE_FAULT=missing
 rehearse half A '^kill-v013$' 10 'FAIL kill-v013 undisturbed the two copies are not the same' FAKE_FAULT=half
-rehearse nocopy A '^twice-v013$' 10 'FAIL twice-v013 undisturbed' FAKE_FAULT=nocopy
+rehearse nocopy B '^twice-v013$' 10 'FAIL twice-v013 undisturbed' FAKE_FAULT=nocopy
 # The new version does not ask for room again when the version before was used in between.
 rehearse noask B '^again$' 10 'FAIL again asks-again' FAKE_FAULT=noask
 rehearse never A '^kill-v013$' 40 'UNSURE kill-v013 step-changing' FAKE_FAULT=never
