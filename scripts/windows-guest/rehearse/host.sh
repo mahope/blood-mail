@@ -26,7 +26,7 @@ if [ "${HOST_FAULT:-}" = dead ]; then
     boot() { setsid sleep 3600 > /dev/null 2>&1 & pid=$!; echo "$pid" > machine.pid; }
 fi
 if [ "${HOST_FAULT:-}" = suspicion ]; then
-    # While the host looks at a guest that stands still, something is said that nobody may wait with. The real picture takes a moment too.
+    # While the host looks at a guest that stands still, something is said that nobody may wait with. To look at the screen takes a moment too.
     picture() { case "$1" in still-*) echo "$(date +%T) BROKEN everything 7 programs of ours still run between two cases" >> "$raw" ;; esac; }
 fi
 # All of the machine but the script that leads it, which begins it once more.

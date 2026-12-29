@@ -3,7 +3,7 @@
 # for its turn: clock.sh BEGAN [NOW], both in seconds since 1970. It fails when too little is left for a start of Windows to mean something.
 #
 # The machines have to be done 350 minutes after the trial began. Then 10 are left for the two jobs that look at what came of it. After the limit
-# of run.sh come at most 14 minutes until its step is over, with the pictures and with turning the machine off, and 7 to see that it is off and to keep the results.
+# of run.sh come at most 14 minutes until its step is over, with a look at the screen and with turning the machine off, and 7 to see that it is off and to keep the results.
 # So 350 - 14 - 7 = 329. What is done before this takes at most 48, so a machine that began at once has all of its 272.
 set -euo pipefail
 began="${1:-}"; now="${2:-$(date +%s)}"

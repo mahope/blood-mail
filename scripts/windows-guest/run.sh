@@ -21,7 +21,7 @@
 # are closed at 13. The steps together may take 341 minutes, and the job 345, so there are 4 left. A limit that is reached is red.
 # All of the trial, from the first job to the last, is over in 6 hours. A machine that had to wait gets less than 272. See clock.sh.
 #
-# Whatever may mean that the guest is not closed off, or that its files are not the right ones, ends this machine without a picture and without
+# Whatever may mean that the guest is not closed off, or that its files are not the right ones, ends this machine without a look at the screen and without
 # waiting for Windows to end. Then there is out/breach.txt too, and the workflow keeps no results first, so that the others end at once.
 #
 # Who says so when the time is over:
@@ -35,32 +35,37 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 what="${2:-}"; end=$((SECONDS + ${3:-340} * 60)); still="${STILL:-240}"; slow_start="${SLOW_START:-900}"
 case "$what" in A|B|C) ;; *) echo "run.sh: A, B or C" >&2; exit 2 ;; esac
-cd "$1"; mkdir -p out usb mount slow; : > out/lines.txt; : > out/host.txt; rm -f filter.died
-# Everybody can read the log and all that is in out/. So what the guest, a program or a tool has said comes there only through public.py, and the
-# raw text stays beside out/, where nobody keeps it. The errors of the tools of this computer do too, and only how much they said is told.
+cd "$1"; mkdir -p out usb mount slow; : > out/lines.txt; : > out/host.txt; rm -f filter.died screen.last; died=
+# Everybody can read the log and all that is in out/. So what the guest and the programs in it have said comes there only through public.py, and the raw
+# text stays beside out/, where nobody keeps it. The errors of the tools of this computer go to errors.txt, and only how much they said is told. What
+# comes from this computer itself does not go through public.py: the sentences of this script, and numbers of df, du, /proc and QEMU. `fields` and grep take
+# those out one by one. disk.sh says nothing but whether it worked. What the workflow does before this has its own way to say little.
 exec 2> errors.txt; at=; set -E; trap 'at=$LINENO' ERR
 # What is known until the end, also when this is ended without a warning.
 echo "RED, 40: machine $what was not finished, so nothing is known" > out/verdict.txt
 tell() { echo "$(date +%T) $*" | tee -a out/host.txt; }
 # Looks at what somebody else has said, and puts what may be seen of it in clean.tmp: see public.py. When that does not work, nothing is written, and it
-# is said once as a fault for which all of it is stopped. `suspects` finds it, so nobody waits for a picture either.
+# is said once as a fault for which all of it is stopped. `suspects` finds it, so nobody waits for a look at the screen either. That also has to hold
+# when the disk is full and no file can say it, so `died` says it too.
 clean() { if python3 -I "$here/public.py" "$@" > clean.tmp; then return 0; fi; : > clean.tmp; filter_died; return 1; }
 FILTER="what the guest says could not be looked at, so nothing more is shown"
-filter_died() { if [ ! -e filter.died ]; then : > filter.died; tell "BROKEN everything $FILTER"; fi; }
+filter_died() { if [ -z "$died" ]; then died=yes; if [ ! -e filter.died ]; then : > filter.died || true; tell "BROKEN everything $FILTER" || true; fi; fi; }
+blind() { [ -n "$died" ] || [ -e filter.died ]; }
 
 # ---- the machine. rehearse/host.sh has another one with the same names
 
 mon() { printf "%s\n" "$1" | nc -U -N -w 2 mon.sock >/dev/null 2>&1 || true; }
 # What QEMU answers to $1. It answers also when the guest stands still.
 ask() { printf '%s\n' "$1" | timeout 10 nc -U -N -w 3 mon.sock 2>/dev/null | tr -d '\r' || true; }
-# The screen has only lines that common.ps1 has looked at, and Windows itself. But in the cases `runtime` and `window` the window of the program is there too,
-# and nobody has looked at what that says. So no picture is kept that was taken in one of them.
+# No picture of the screen is kept, because what Windows and the programs say there is not looked at by anybody. Only numbers are: how large it is, its average
+# colour, and how much of it has changed. A blue screen, and one that stands still, can be seen from that. picture NAME: a fault in it stops nothing.
 picture() {
-    local before=; if own_window; then before=yes; fi
-    rm -f s.ppm; mon "screendump $PWD/s.ppm"; sleep 1; show "${raw:-/dev/null}"
-    if [ -z "$before" ] && ! own_window && [ -s s.ppm ]; then convert s.ppm "out/$1.png" || true; fi
+    local said=
+    rm -f screen.ppm; mon "screendump $PWD/screen.ppm"; sleep 1; show "${raw:-/dev/null}"
+    if [ -s screen.ppm ]; then said=$(timeout 20 python3 -I "$here/screen.py" screen.ppm screen.last) || said=; fi; rm -f screen.ppm
+    if [ -n "$said" ]; then said=$(echo "$(date +%T)    the screen $1: $said" | timeout 10 python3 -I "$here/public.py" lines) || said=; fi
+    if [ -n "$said" ]; then echo "$said" >> out/screen.txt || true; case "$1" in *stuck*|still-*) echo "$said" ;; esac; fi
 }
-own_window() { grep -oE ' (BEGINS|ENDED|STOPPED|BROKEN|LATE) [a-z0-9-]+' out/lines.txt | tail -n 1 | grep -qE ' BEGINS (runtime|window)$'; }
 # What can be seen from the outside of a guest that says nothing any more: twice, so that it shows whether its processors still move.
 # The names here are its own: `turn` calls it, and goes on with what it had.
 look_at() {
@@ -104,20 +109,21 @@ boot() {
 }
 start_again() { mon system_reset; }
 # Ends all of it now, and says why where the workflow looks for it.
-# With no picture first. What `watch` finds under the name `everything` is one too: it is said before anything is tried, or between two cases.
-breach() { echo "$1" > out/breach.txt; stop_all "$1"; }
-stop_all() { tell "STOPPED all of it: $1"; [ -e out/stopped.txt ] || echo "$1" > out/stopped.txt; [ -z "${pid:-}" ] || kill -9 -- "-$pid" 2>/dev/null || true; exit 1; }
+# With no look at the screen first. What `watch` finds under the name `everything` is one too: it is said before anything is tried, or between two cases.
+breach() { echo "$1" > out/breach.txt || true; stop_all "$1"; }
+stop_all() { tell "STOPPED all of it: $1" || true; [ -e out/stopped.txt ] || echo "$1" > out/stopped.txt || true; [ -z "${pid:-}" ] || kill -9 -- "-$pid" 2>/dev/null || true; exit 1; }
 # Whether something was said that is no fault of the program and no pass either. A fault of the program does not stop the other cases.
 watch() {
     local bad; bad=$(grep -hE "^[0-9:]+ BROKEN everything " out/lines.txt out/host.txt 2>/dev/null | head -n 1 || true)
     if [ -n "$bad" ]; then breach "${bad:0:300}"; fi
+    if blind; then breach "BROKEN everything $FILTER"; fi
     bad=$(grep -hE '^[0-9:]+ (BROKEN|LATE|UNSURE|STOOD STILL) ' out/lines.txt out/host.txt out/count.txt 2>/dev/null | head -n 1 || true)
     if [ -n "$bad" ]; then stop_all "${bad:0:300}"; fi
 }
 # The guest has no way out of this machine: QEMU is started without a network. This asks QEMU itself, after it has been started.
 escaped() { tell "BROKEN everything $1"; breach "$1"; }
-# Whether there is a reason not to wait any longer, not even for a picture. It is asked wherever this script waits.
-suspects() { show "${raw:-/dev/null}"; grep -qE "^[0-9:]+ BROKEN everything | there is a network in this machine" out/lines.txt out/host.txt; }
+# Whether there is a reason not to wait any longer, not even for a look at the screen. It is asked wherever this script waits.
+suspects() { show "${raw:-/dev/null}"; blind || grep -qE "^[0-9:]+ BROKEN everything | there is a network in this machine" out/lines.txt out/host.txt; }
 
 closed_off() {
     local k said=
@@ -160,7 +166,7 @@ install_windows() {
     while kill -0 "$pid" 2>/dev/null; do
         if [ $((SECONDS - start)) -gt 1500 ]; then why="it was not done in 25 minutes"; fi
         if [ $((SECONDS - start)) -gt 600 ] && [ "$(du -m hd.qcow2 | cut -f1)" -lt 200 ]; then why="nothing was installed in 10 minutes"; fi
-        if [ -n "$why" ]; then picture install-stuck; turn_off; tell "LATE install Windows was not installed: $why. See install-stuck.png"; exit 1; fi
+        if [ -n "$why" ]; then picture install-stuck; turn_off; tell "LATE install Windows was not installed: $why. See screen.txt"; exit 1; fi
         sleep 10; picture install
     done
     qemu_said install; from_stick; rm win.iso; tell "SEEN Windows was installed in $((SECONDS - start)) s, and its disk takes $(du -m hd.qcow2 | cut -f1) MB"
@@ -208,7 +214,8 @@ finish() {
     if [ -z "$all_done" ] && [ ! -e out/stopped.txt ]; then echo "it ended before all of it was done" > out/stopped.txt; fi
     python3 "$here/verdict.py" files/cases.txt "$what" out "$code" | tee verdict.tmp; code=${PIPESTATUS[0]}
     if [ "$code" != 0 ] && [ "$code" != 10 ] && [ ! -e out/stopped.txt ]; then echo "it ended with $code" > out/stopped.txt; fi
-    mv verdict.tmp out/verdict.txt; exit "$code"
+    # On a full disk there is nothing in it, and what is there already says RED.
+    if [ -s verdict.tmp ]; then mv verdict.tmp out/verdict.txt; fi; exit "$code"
 }
 # Ended from outside, as by GitHub at the limit of the step. Nothing that comes after this is a result.
 stopped() {
@@ -240,7 +247,10 @@ count() {
 shown=0
 show() {
     local size; size=$(stat -c %s "$1" 2>/dev/null || echo 0)
-    if [ "$size" -gt "$shown" ] && [ ! -e filter.died ] && clean guest "$1" "$shown" next.tmp ${2:+"$2"}; then tee -a out/lines.txt < clean.tmp; shown=$(cat next.tmp); fi
+    if [ "$size" -gt "$shown" ] && ! blind && clean guest "$1" "$shown" next.tmp ${2:+"$2"}; then
+        # A line that is not in this file is one that nobody acts on.
+        if tee -a out/lines.txt < clean.tmp; then shown=$(cat next.tmp); else filter_died; fi
+    fi
 }
 # Where the guest is, so that somebody who reads the log sees where it came to a stand: pulse START FILE [SECONDS]. FILE has the signs of beat.ps1, and SECONDS
 # is how long ago the last one was. Of the sign only the time and two numbers are taken, and the case has to be one of cases.txt. It begins with three
@@ -254,7 +264,8 @@ pulse() {
         name=$(sed -nE 's/^[0-9:]+ BEGINS ([a-z0-9-]+) turn [0-9]$/\1/p' out/lines.txt | tail -n 1)
         if [ -n "$name" ] && awk -v n="$name" '$2 == n { f = 1 } END { exit !f }' files/cases.txt; then
             at=", in the case $name"
-            step=$(awk '/ BEGINS / { t = "" } { t = t $0 "\n" } END { printf "%s", t }' out/lines.txt | grep -oE '(at the step|wanted|ended at|cut off at|cut at) (emptied|second|copying|changing|changed|named|noted|swapped)' | tail -n 1)
+            # Only where it was seen to be, and not where it was wanted.
+            step=$(awk '/ BEGINS / { t = "" } { t = t $0 "\n" } END { printf "%s", t }' out/lines.txt | grep -v ' never ' | grep -oE '(at the step|ended at|it is at) (before|emptied|second|copying|changing|changed|named|noted|swapped|over)' | tail -n 1)
             if [ -n "$step" ]; then at="$at, last at the step ${step##* }"; fi
         fi
         if [[ "$got" =~ ^([0-2][0-9]:[0-5][0-9]:[0-5][0-9])\ alive,\ ([0-9]{1,7})\ MB\ free,\ mail:\ ([0-9]{1,4})$ ]]; then
@@ -282,11 +293,11 @@ turn() {
         if [ $SECONDS -gt $end ]; then why="the time for all of it is over"; fi
         if [ "$beat" = 0 ] && [ $((SECONDS - since)) -ge "$slow_start" ]; then why="nothing came from Windows in $slow_start s"; fi
         if [ "$beat" != 0 ] && [ $((SECONDS - since)) -ge "$still" ]; then
-            stood=$((stood + 1)); tell "STOOD STILL in the start $n: nothing for $((SECONDS - since)) s. See still-$n-$stood.txt and .png"; pulse "$n" "beat-$n.raw" $((SECONDS - since)); look_at "still-$n-$stood"; watch
+            stood=$((stood + 1)); tell "STOOD STILL in the start $n: nothing for $((SECONDS - since)) s. See still-$n-$stood.txt and screen.txt"; pulse "$n" "beat-$n.raw" $((SECONDS - since)); look_at "still-$n-$stood"; watch
             # Only the rehearsal comes here. It gets longer now, because it has to start first.
             if [ $stood -gt 1 ]; then why="it stood still two times in one start"; else start_again; since=$((SECONDS + still)); fi
         fi
-        if [ -n "$why" ]; then picture "stuck-$n"; if suspects; then watch; fi; tell "LATE the start $n: $why. See stuck-$n.png"; turn_off; break; fi
+        if [ -n "$why" ]; then picture "stuck-$n"; if suspects; then watch; fi; tell "LATE the start $n: $why. See screen.txt"; turn_off; break; fi
         sleep "${PAUSE:-5}"; if [ $(((SECONDS - start) / 5 % 12)) = 0 ]; then picture "turn-$n"; fi
     done
     wait "$pid" 2>/dev/null || true; show "$raw" last; qemu_said "turn-$n"
@@ -298,11 +309,11 @@ turn() {
 # look.txt, and only the lines that say so themselves are added to the others. So it can neither make this red nor hide something.
 look() {
     grep -qE "^$what .* look$" files/cases.txt && grep -q " ALL CASES DONE" out/lines.txt && [ $((end - SECONDS)) -gt 600 ] || return 0
-    cp out/lines.txt lines.keep; cp out/host.txt host.keep
-    ( set +e; trap - EXIT ERR; watch() { :; }; end=$((SECONDS + 300)); still=9999; make_look > /dev/null && turn look; [ -z "${pid:-}" ] || ! kill -0 "$pid" 2>/dev/null || turn_off ) > out/look.txt || true
+    local code=0; cp out/lines.txt lines.keep; cp out/host.txt host.keep
+    ( set +e; trap - EXIT ERR; watch() { :; }; end=$((SECONDS + 300)); still=9999; make_look > /dev/null && turn look; [ -z "${pid:-}" ] || ! kill -0 "$pid" 2>/dev/null || turn_off; [ -z "$died" ] || exit 77 ) > out/look.txt || code=$?
     tail -n "+$(($(wc -l < lines.keep) + 1))" out/lines.txt | grep -E '^[0-9:]+ SEEN only looked at: ' > look.keep || echo "$(date +%T) SEEN only looked at: nothing came of it, see look.txt" > look.keep
     cat lines.keep look.keep > out/lines.txt; mv host.keep out/host.txt; cat look.keep
-    if [ -e filter.died ]; then escaped "$FILTER"; fi
+    if [ $code = 77 ] || blind; then escaped "$FILTER"; fi
     # Nothing of this counts, but a guest that has a network is another thing.
     [ ! -e out/stopped.txt ] || stop_all "$(cat out/stopped.txt)"
 }

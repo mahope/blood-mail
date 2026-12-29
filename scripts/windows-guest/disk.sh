@@ -7,6 +7,12 @@
 #   scripts/windows-guest/disk.sh layout FILE SIZE               only the partition, with nothing in it
 #   scripts/windows-guest/disk.sh plain FILE SIZE LABEL [exfat]  the same NTFS or exFAT, in a file without partitions
 set -euo pipefail
+# Everybody can read the log, so what the tools write is shown to nobody.
+if [ -z "${DISK_QUIET:-}" ]; then
+    code=0; DISK_QUIET=yes "$BASH" "$0" "$@" > /dev/null 2>&1 || code=$?
+    [ $code = 0 ] || echo "disk: this did not work, and ended with $code" >&2
+    exit $code
+fi
 file="$(readlink -f "$2")"
 
 layout() {

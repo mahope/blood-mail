@@ -78,7 +78,7 @@ for x in ${untried[@]+"${untried[@]}"} \
     "too little room, also when it is asked for again after the version before was used in between: a disk that is that small needs root. The case \`again\` of machine B tries it" \
     "disk.sh make, open and close: losetup, a partition as a device, mkfs on it, and mount with ntfs-3g and allow_other. They need root" \
     "the loop mount of the stick, and fsck.fat on it. They need root" \
-    "run.sh with QEMU: KVM, the firmware, qemu-img, the installation, the serial ports, the pictures, the limit of the disk, and being cut off" \
+    "run.sh with QEMU: KVM, the firmware, qemu-img, the installation, the serial ports, what is said of the screen, the limit of the disk, and being cut off" \
     "everything in Windows: setup.ps1, disks.ps1, Autounattend.xml, icacls, files that are held, mail.exe and mail-app.exe" \
     "whether Windows and Linux agree about a NTFS that the other has written" \
     "the workflow: what it fetches, the draft and its sums, and what it keeps"; do echo "      $x"; done

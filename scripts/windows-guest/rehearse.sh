@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tries the trial itself, on Linux and without Windows: the same guest.ps1, cases, run.sh, count.py and verdict.py, with programs that only look
 # like ours. First all of it without a fault, which has to be green. Then one fault at a time, and each has to be red for the right reason.
-#   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|words|secret|pulse|clock|whole|outside|step|NAME]
-# `words` is only what public.txt lets through, and takes seconds. `secret` is all that has a marked link and a marked secret in it, and `pulse` is
+#   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|words|kept|secret|pulse|clock|whole|outside|step|NAME]
+# `words` is only what public.txt lets through, and `kept` what may be kept. They take seconds. `secret` is all that has a marked link and a marked secret in it, and `pulse` is
 # the line that says where the guest is.
 # It needs pwsh 7 or newer, Python 3.9 and about 5 GB in WORK. It ends every program that is called mail.exe, so one at a time on a computer.
 # In a container it needs something that takes in processes whose parent has ended, as `docker run --init` does.
@@ -19,6 +19,9 @@ python3 -I "$here/rehearse/words.py" "$here"
 rm -rf "$work/words"; mkdir "$work/words"; pwsh -NoProfile -NonInteractive -File "$here/rehearse/words.ps1" "$here" "$work/words" > "$work/words.txt" || { grep -vE '^[0-9:]{8} ' "$work/words.txt"; exit 1; }
 tail -n 1 "$work/words.txt"; rm -r "$work/words" "$work/words.txt"
 if [ "$only" = words ]; then exit 0; fi
+# What is said of the screen, and what may be kept.
+bash "$here/rehearse/kept.sh" "$here" "$work"
+if [ "$only" = kept ]; then exit 0; fi
 
 base="$work/base"; rm -rf "$base"; mkdir -p "$base/files" "$base/known"
 for v in 0 1 2 3 6; do
@@ -63,7 +66,7 @@ rehearse() {
     if [ "$want" != 0 ] && [ "$want" != 10 ] && [ "$want" != 137 ]; then stops=yes; fi
     if [ -n "$stops" ] && [ ! -e "$at/out/stopped.txt" ]; then said="there is no stopped.txt"; fi
     if [ -z "$stops" ] && [ -e "$at/out/stopped.txt" ]; then said="there is a stopped.txt: $(cat "$at/out/stopped.txt")"; fi
-    # What may not wait for a picture has a file of its own, and nothing else has it.
+    # What may not wait for a look at the screen has a file of its own, and nothing else has it.
     if [[ -z "$on" || " $* " == *" HOST_GOES_ON= "* ]] && [ "$(grep -qE '^[0-9:]+ BROKEN everything ' "$at/out/lines.txt" "$at/out/host.txt" 2>/dev/null && echo yes)" != "$([ -e "$at/out/breach.txt" ] && echo yes)" ]; then said="breach.txt is not there only when it has to be"; fi
     if [ -n "$has" ]; then while read -r -d '|' x; do grep -qF "$x" "$at/out/lines.txt" || said="nothing says: $x"; done <<< "$has|"; fi
     if [ -n "$lacks" ] && grep -qE "$lacks" "$at/out/lines.txt"; then said="it says $(grep -m1 -oE "$lacks" "$at/out/lines.txt")"; fi
