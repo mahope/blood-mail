@@ -1,14 +1,14 @@
 namespace core
 
 @derive(Copy, Eq, Show)
-pub enum Field { Any, From, To, Subject }
+pub enum Field { Any, From, To, Subject, File }
 
 /// One thing to look for. `words` must follow each other; the last one may be the start of a word
-/// when `prefix` is set.
+/// when `prefix` is set. With `out`, what has it is left out. With `joins`, it or the one before it is enough.
 @derive(Eq)
-pub struct Term { pub field: Field, pub words: Vec<str>, pub prefix: bool }
+pub struct Term { pub field: Field, pub words: Vec<str>, pub prefix: bool, pub out: bool = false, pub joins: bool = false }
 
-/// A search. Every part must match.
+/// A search. Every part must match, apart from terms with `or` between them.
 pub struct Query {
     pub terms: Vec<Term>
     pub attachment: bool
@@ -22,6 +22,8 @@ pub struct Query {
     pub kind: Option<FileKind> = .None
     pub larger: Option<i64> = .None
     pub smaller: Option<i64> = .None
+    /// Only messages without files.
+    pub without: bool = false
 }
 
 /// A search that cannot be understood, and which part of it.
@@ -30,26 +32,33 @@ pub struct BadQuery { pub part: str }
 
 priv const MAX_TERMS: u64 = 20
 
-/// Reads a search: words, "exact words", `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`,
-/// `is:read`, `before:` and `after:` with YYYY-MM-DD in UTC, `account:`, and for files `kind:` with picture, document,
-/// sheet, archive or other, `larger:` and `smaller:` with a size such as 500kb or 2.5mb. A word also finds words
-/// that start with it. Quote it to find only the word itself.
-pub fn parse_query(text: str) -> Query fails { BadQuery } {
+/// Reads a search: words, "exact words", `from:`, `to:` (which is also `cc:`), `subject:`, `file:` for the name of a file, `has:attachment`,
+/// `is:unread`, `is:read`, `before:`, `after:` and `date:` with what [[parse_span]] reads, `account:`, and for files `kind:` with picture,
+/// document, sheet, archive or other, `larger:` and `smaller:` with a size such as 500kb or 2.5mb. A word also finds words that start with it.
+/// Quote it to find only the word itself. A "-" before a part leaves out what has it, and with `or` between two of them, one is enough.
+/// `zone` is minutes ahead of UTC. Without `now`, words such as today are not understood.
+pub fn parse_query(text: str, now: i64 = 0, zone: i64 = 0) -> Query fails { BadQuery } {
     let q: Query = Query { terms: [], attachment: false, unread: .None, after: .None, before: .None, account: "" }
     let b: [u8] = text
     let at: u64 = 0
+    // Whether the part before this one can have "or" after it, and whether it had.
+    let can_join: bool = false
+    let joined: bool = false
     while at < b.len() {
         while at < b.len() && is_space(b[at]) { at += 1 }
         if at >= b.len() { break }
         let from: u64 = at
+        let out: bool = b[at] == '-' && at + 1 < b.len() && !is_space(b[at + 1]) && (at == 0 || is_space(b[at - 1]))
+        if out { at += 1 }
+        let start: u64 = at
         // The operator, if there is one, ends at the first colon before a quote or a space.
         while at < b.len() && !is_space(b[at]) && b[at] != ':' && b[at] != '"' { at += 1 }
         let name: str = ""
-        if at < b.len() && b[at] == ':' && is_operator(text[from..at].lower()) {
-            name = text[from..at].lower()
+        if at < b.len() && b[at] == ':' && is_search_word(text[start..at].lower()) {
+            name = text[start..at].lower()
             at += 1
         } else {
-            at = from
+            at = start
         }
         let quoted: bool = at < b.len() && b[at] == '"'
         let value: str = ""
@@ -58,18 +67,82 @@ pub fn parse_query(text: str) -> Query fails { BadQuery } {
             value = text[at + 1..end].clone()
             at = std.num.min(end + 1, b.len())
         } else {
-            let start: u64 = at
+            let first: u64 = at
             while at < b.len() && !is_space(b[at]) && b[at] != '"' { at += 1 }
-            value = text[start..at].clone()
+            value = text[first..at].clone()
         }
-        apply(mut q, name, value, quoted, text[from..at].clone())?
-        if q.terms.len() > MAX_TERMS { fail BadQuery { part: text[from..at].clone() } }
+        let part: str = text[from..at].clone()
+        // It is a word like others where nothing is before it. At the end, the rest is not written yet.
+        if part.lower() == "or" && text[0..from].trim().len() > 0 {
+            if text[at..].trim().len() == 0 { break }
+            if !can_join { fail BadQuery { part } }
+            can_join = false
+            joined = true
+            continue
+        }
+        let had: u64 = q.terms.len()
+        apply(mut q, name, value, quoted, part, out, now, zone)?
+        let is_term: bool = q.terms.len() > had
+        if joined {
+            if !is_term || out { fail BadQuery { part: "or" } }
+            q.terms[had].joins = true
+        }
+        can_join = is_term && !out
+        joined = false
+        if q.terms.len() > MAX_TERMS { fail BadQuery { part } }
     }
     q
 }
 
-priv fn is_operator(name: str) -> bool {
-    name == "from" || name == "to" || name == "subject" || name == "has" || name == "is" || name == "before" || name == "after" || name == "account" || name == "kind" || name == "larger" || name == "smaller"
+/// The words with a colon after them that a search knows.
+priv const SEARCH_NAMES: [str; 15] = ["from", "to", "cc", "subject", "file", "has", "is", "date", "before", "after", "account", "kind", "larger", "smaller", "type"]
+
+pub fn is_search_word(name: str) -> bool {
+    for n in SEARCH_NAMES { if n == name { return true } }
+    false
+}
+
+priv fn is_nothing(s: str) -> bool {
+    let bare: str = s.replace("\"", "")
+    bare.trim().len() == 0
+}
+
+/// Why it was not understood, and what can be written instead.
+pub fn BadQuery.why(e: BadQuery) -> str {
+    let part: str = if e.part.starts_with("-") { e.part[1..].clone() } else { e.part.clone() }
+    if part.lower() == "or" { return "\"or\" can only stand between words, from:, to:, subject: and file:" }
+    let colon: u64 = part.find(":") ?? part.len()
+    let name: str = part[0..colon].lower()
+    if colon == part.len() || !is_search_word(name) { return "there are more than $MAX_TERMS words in this search" }
+    let shown: str = "\"${e.part[0..e.part.floor_char_boundary(60)]}\""
+    let nothing: bool = is_nothing(part[colon + 1..].clone())
+    let turned: bool = e.part.starts_with("-")
+    match name {
+        "from" | "to" | "cc" => "$shown needs a name or an address after it",
+        "subject" => "$shown needs a word after it",
+        "file" => "$shown needs a part of the name of a file, such as file:pdf",
+        "is" => "$shown is not known. Write is:unread or is:read",
+        "has" if !turned => "$shown is not known. Write has:attachment, or has: with picture, document, sheet or archive",
+        "account" if !turned => "$shown needs the name of an account",
+        "date" | "before" | "after" if !turned => if nothing { "$shown needs a day, such as today, last-week, 2026-11 or 2026-11-03" } else { "$shown is not a day. Write today, last-week, 2026-11 or 2026-11-03" },
+        "kind" | "type" if !turned => "$shown is not known. Write kind: with picture, document, sheet, archive or other",
+        "larger" | "smaller" if !turned => "$shown needs a size, such as 500kb or 2mb",
+        _ => "\"$name:\" cannot have a \"-\" before it here",
+    }
+}
+
+/// What to say when a search that was understood found nothing.
+pub fn search_tip(text: str) -> str {
+    for w in text.split(" ") {
+        let bare: str = if w.starts_with("-") { w[1..].clone() } else { w.clone() }
+        let colon: u64 = bare.find(":") ?? 0
+        if colon == 0 || bare.contains("\"") || bare[colon..].starts_with("://") { continue }
+        let name: str = bare[0..bare.floor_char_boundary(std.num.min(colon, 30))].lower()
+        if !is_search_word(name) { return "\"$name:\" is no search word. Try from:, to:, subject:, file: or date:" }
+    }
+    if text.contains("\"") { return "Words in quotes are only found whole, and in that order" }
+    if text.trim().contains(" ") { return "Every part has to fit. Take one away, or write \"or\" between two words" }
+    "Words are found by how they begin, so try the first letters"
 }
 
 /// "500", "500kb", "2.5 MB" without the space: how many bytes that is.
@@ -90,37 +163,49 @@ priv fn parse_size(s: str) -> Option<i64> {
     .Some(n * unit + tenth * (unit / 10))
 }
 
-priv fn apply(mut q: Query, name: str, value: str, quoted: bool, part: str) fails { BadQuery } {
+/// The latest beginning, and the earliest end: every part must match.
+priv fn from_then(mut q: Query, at: i64) { q.after = .Some(std.num.max(q.after ?? at, at)) }
+priv fn until_then(mut q: Query, at: i64) { q.before = .Some(std.num.min(q.before ?? at, at)) }
+
+priv fn apply(mut q: Query, name: str, value: str, quoted: bool, part: str, out: bool, now: i64, zone: i64) fails { BadQuery } {
     if name == "has" {
-        if value.lower() != "attachment" { fail BadQuery { part: part.clone() } }
-        q.attachment = true
+        let v: str = value.lower()
+        if v == "attachment" || v == "file" {
+            if out { q.without = true } else { q.attachment = true }
+            return
+        }
+        let kind: Option<FileKind> = FileKind.from_name(value)
+        if out || kind is .None { fail BadQuery { part: part.clone() } }
+        q.kind = kind
     } else if name == "is" {
         let v: str = value.lower()
         if v != "unread" && v != "read" { fail BadQuery { part: part.clone() } }
-        q.unread = .Some(v == "unread")
-    } else if name == "before" || name == "after" {
-        let day: Option<i64> = parse_day(value)
-        if day is .None { fail BadQuery { part: part.clone() } }
-        if name == "before" { q.before = day } else { q.after = day }
-    } else if name == "kind" {
+        q.unread = .Some((v == "unread") != out)
+    } else if name == "before" || name == "after" || name == "date" {
+        let span: Option<(i64, i64)> = parse_span(value, now, zone)
+        let .Some((first, end)) = span else { fail BadQuery { part: part.clone() } }
+        if out { fail BadQuery { part: part.clone() } }
+        if name == "before" { until_then(mut q, first) } else { from_then(mut q, first) }
+        if name == "date" { until_then(mut q, end) }
+    } else if name == "kind" || name == "type" {
         q.kind = FileKind.from_name(value)
-        if q.kind is .None { fail BadQuery { part: part.clone() } }
+        if out || q.kind is .None { fail BadQuery { part: part.clone() } }
     } else if name == "larger" || name == "smaller" {
         let size: Option<i64> = parse_size(value)
-        if size is .None { fail BadQuery { part: part.clone() } }
+        if out || size is .None { fail BadQuery { part: part.clone() } }
         if name == "larger" { q.larger = size } else { q.smaller = size }
     } else if name == "account" {
-        if value.len() == 0 { fail BadQuery { part: part.clone() } }
+        if out || value.len() == 0 { fail BadQuery { part: part.clone() } }
         q.account = value.clone()
     } else {
-        let field: Field = if name == "from" { .From } else if name == "to" { .To } else if name == "subject" { .Subject } else { .Any }
+        let field: Field = if name == "from" { .From } else if name == "to" || name == "cc" { .To } else if name == "subject" { .Subject } else if name == "file" { .File } else { .Any }
         let words: Vec<str> = words_of(value)
         if words.len() == 0 {
             // Punctuation alone finds nothing by itself, but "from:" without a value is a mistake.
             if name.len() > 0 { fail BadQuery { part: part.clone() } }
             return
         }
-        q.terms.push(Term { field, words, prefix: !quoted })
+        q.terms.push(Term { field, words, prefix: !quoted, out })
     }
 }
 

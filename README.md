@@ -143,8 +143,9 @@ not encrypted. The files of the store, and the folder it makes for them, are clo
 store that an earlier version made on Linux keeps the files as they were, so its folder must be closed.
 
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
-order. `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `is:read`, `before:`, `after:` and `account:` narrow
-it down. Dates are in UTC.
+order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `date:`, `before:`, `after:` and `account:`
+narrow it down. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
+leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
 comes. Mail that is already here keeps what was written then, also when a new version reads mail better. A message that
