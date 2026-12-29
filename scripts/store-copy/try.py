@@ -169,7 +169,7 @@ def main():
     code = r.wait(timeout=600)
     print("\n".join("    " + l for l in out.splitlines()), flush=True)
     said.append(out)
-    ok("it stops, and nothing is left", code == 2 and "STOP:" in out and copies() == [], (code, copies()))
+    ok("it stops, and nothing is left", code == 2 and re.search("STOP: (the store is in use|the program runs|the store has changed)", out) and copies() == [], (code, copies()))
     ok("the daemon goes on", p.poll() is None)
     end(p)
     settle()
