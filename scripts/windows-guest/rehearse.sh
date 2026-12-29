@@ -87,7 +87,8 @@ rehearse() {
     else echo "right $name: $code, $(grep -m1 -oE "$reason" "$at/out/verdict.txt")"; rm -rf "$at"; fi
 }
 rehearse green-A A - 0 '^HELD, machine A: '
-rehearse green-B B - 0 '^HELD, machine B: .* was shown and held\. '
+# The one known fault of the program is seen in leftover, and has to be named: that one, and no other.
+rehearse green-B B - 0 '^HELD, machine B: every point that it has to show was shown and held, and with a known fault of the program: P3 in leftover\. '
 # The folder with the file that the old programs need is not in the path of a case that has to be without it, and is in that of the others.
 rehearse path B '^path$' 0 '^HELD, machine B: '
 # A start on trial gets 5 seconds here, so that the slower disk needs two, as it does with 900 seconds and the real store.
