@@ -71,6 +71,8 @@ mkdir fakes; cat > fakes/any <<'SH'
 #!/usr/bin/env bash
 me=$(basename "$0"); case " ${NOT:-} " in *" $me "*) exit 1 ;; esac
 case "$me $*" in
+    "date +%s") if [ -n "${DAY:-}" ]; then echo "$DAY"; else /usr/bin/date +%s; fi ;;
+    "date "*|date) /usr/bin/date "$@" ;;
     "git fetch "*) case " ${NOT:-} " in *" fetch "*) exit 1 ;; esac ;;
     "git rev-parse HEAD") echo "${HEAD:-$GITHUB_SHA}" ;;
     "git ls-remote "*) printf '%s\trefs/heads/try/windows-guest\n' "$GITHUB_SHA" ;;
@@ -87,7 +89,7 @@ case "$me $*" in
     "curl "*) for ((i = 1; i < $#; i++)); do case "${!i}" in -sfo) i=$((i + 1)); echo x > "${!i}" ;; esac; done ;;
 esac
 SH
-chmod 700 fakes/any; for x in git gh jq sha256sum tar curl unzip sudo ls sleep; do ln -s any fakes/$x; done
+chmod 700 fakes/any; for x in date git gh jq sha256sum tar curl unzip sudo ls sleep; do ln -s any fakes/$x; done
 before() {
     local name=$1 want=$2 step=$3 at="$work/step" code=0 got; shift 3
     rm -rf "$at"; mkdir -p "$at/tree" "$at/temp/w"; : > "$at/env"; : > "$at/output"; script "$step" > "$at/step.sh"
@@ -101,6 +103,9 @@ before() {
     if [ "$got" = "$want" ]; then right "before the trial, $name: $got"; else bad "before the trial, $name: $got and not $want, with $code: $(tail -n 2 "$at/said.txt")"; fi
 }
 may="See that this may be tried"; get="Fetch the releases, and the draft of 0.1.6"
+before "the mail is young enough" GOES "Say when this began" DAY=1801245599
+before "the mail is too old" ALL "Say when this began" DAY=1801245600
+if [ "$(sed -n 's/^LAST=//p' "$here/clock.sh")" = 1801245600 ] && "$here/clock.sh" day 1801245599 2>/dev/null && ! "$here/clock.sh" day 1801245600 2>/dev/null && [ "$(date -u -d @1801245600 "+%F %H")" = "2027-01-29 18" ]; then right "clock.sh has the same day"; else bad "clock.sh has another day than the workflow"; fi
 before "all is well" GOES "$may"
 before "it came too late" LOCAL "$may" BEGAN=$(($(date +%s) - 241 * 60))
 before "something was published" ALL "$may" NOW=v0.1.6

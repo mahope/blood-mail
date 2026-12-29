@@ -63,6 +63,12 @@ workflow ends the other two. A doubt counts as much as the thing itself. Nothing
 The draft can only be read with a key, and each machine gives its key back before anything is installed. So a draft that was changed is seen when a machine
 fetches it, and by the job `nothing was published` at the end. In between only a published version is seen, by its tag.
 
+## It runs out on 30 January 2027
+
+The invented mail is from 1 December 2026, and the program looks for who waits for an answer only in mail of the last 60 days. After 30 January 2027 that would look like a
+fault of the program. So the trial does not begin at 18:00 UTC on 29 January or later, and says why: the clock of the guest can be 8 hours ahead, and the trial takes 6 hours.
+The mail in `stores.sh` needs another day then, and `clock.sh` and the workflow another limit.
+
 ## What is left of a case that was red
 
 Everybody can read what is kept, so no store, no program and no disk is. What there is later is text:

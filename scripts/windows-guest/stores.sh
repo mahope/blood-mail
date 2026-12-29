@@ -15,6 +15,7 @@ set -euo pipefail
 umask 077
 here="$(cd "$(dirname "$0")" && pwd)"; part="${2:-}"
 case "$part" in ""|large|v010|v011|v012|v013|big) ;; *) echo "stores.sh: there is no part $part" >&2; exit 2 ;; esac
+"$here/clock.sh" day
 cd "$1"; rm -rf lin; mkdir -p files known lin
 # A day and not `in 30 days`, so that it is the same moment in each store, also when midnight is between them. Without an hour it is at 8.
 day="$(date -d '+30 days' +%F)"
@@ -69,9 +70,9 @@ version() {
     for f in $v $v-kill $v-kill-log $more; do python3 "$here/count.py" same "files/$f" "known/$f.json"; done
     echo "the stores of $v are made"
 }
-# The mail comes to accounts of its own, because that of v013.db has a server.
 # The size and the sum of each, so that whoever reads the log can see which file a case has left.
 told() { local f; for f in "$@"; do echo "$f has $(stat -c %s "$f") bytes and the sum $(sha256sum "$f" | cut -d' ' -f1)"; done; }
+# The mail comes to accounts of its own, because that of v013.db has a server.
 big() {
     local s=lin/big/mail.db; mail="$PWD/run/v013/mail"; mkdir lin/big; cp files/v013.db "$s"; letter large
     m import --account large --address large@example.test lin/large.eml
