@@ -76,7 +76,7 @@ if [ "${HOST_FAULT:-}" = slowcount ]; then
 fi
 if [ "${HOST_FAULT:-}" = latecut ]; then
     # Each machine is cut off, but long after it was at the step.
-    cp -r "$here" late; sed -i 's/^            os\.killpg/            time.sleep(5); os.killpg/' late/cutter.py; grep -q 'sleep(5); os' late/cutter.py; here="$PWD/late"
+    cp -r "$here" late; sed -i 's/^            cut()/            time.sleep(5); cut()/' late/cutter.py; grep -q 'sleep(5); cut' late/cutter.py; here="$PWD/late"
 fi
 if [ "${HOST_FAULT:-}" = blind ]; then
     # public.py ends in the middle, when it has written what nobody may see.

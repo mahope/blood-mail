@@ -300,10 +300,10 @@ pulse() {
 }
 # Starts the machine once, and waits until it is off. What it says is shown at once, so it is there also when all of this is cut off.
 turn() {
-    local n=$1 start=$SECONDS beat=0 now=0 since=$SECONDS why="" stood=0 raw="serial-$1.raw" told=$SECONDS
+    local n=$1 ended start=$SECONDS beat=0 now=0 since=$SECONDS why="" stood=0 raw="serial-$1.raw" told=$SECONDS
     : > "$raw"; : > "beat-$n.raw"; shown=0; choose_disks "$speed"; boot "turn-$n" "${extra[@]}" -serial "file:$raw" -serial "file:beat-$n.raw"
     # This cuts the machine off a moment after the guest has asked for it. The loop below would be too slow.
-    python3 "$here/cutter.py" "$raw" "$pid" out/host.txt & cutter=$!
+    python3 "$here/cutter.py" "$raw" "$pid" & cutter=$!
     closed_off
     while kill -0 "$pid" 2>/dev/null; do
         show "$raw"
@@ -323,9 +323,18 @@ turn() {
         if [ -n "$why" ]; then picture "stuck-$n"; if suspects; then watch; fi; tell "LATE the start $n: $why. See screen.txt"; turn_off; break; fi
         sleep "${PAUSE:-5}"; if [ $(((SECONDS - start) / 5 % 12)) = 0 ]; then picture "turn-$n"; fi
     done
-    wait "$pid" 2>/dev/null || true; show "$raw" last; qemu_said "turn-$n"
-    # The last thing that it was asked for can still be on its way into the log.
-    sleep 0.2; cutter_off; watch; [ -z "$why" ]
+    ended=0; wait "$pid" 2>/dev/null || ended=$?
+    show "$raw" last; qemu_said "turn-$n"; was_cut "$n" $ended "$why"; cutter_off; watch; [ -z "$why" ]
+}
+# Whether the machine was cut off because the guest has asked for that. The mark of cutter.py is there before the machine is ended, so there is no moment in which a cut can be
+# missed. But the mark alone is no cut: cutter.py has to say that it has ended it, the machine has to have ended by that signal (137), and nothing else may have turned it off.
+# Only `landed` says that it was one. A mark that comes later than this looks for it was made when there was no machine any more.
+was_cut() {
+    local case step; landed=
+    [ -e "cut-$pid" ] || return 0
+    if wait "$cutter" && [ "$2" = 137 ] && [ -z "$3" ]; then read -r case step < "cut-$pid"; landed=yes; tell "PASS $case landed, the machine was cut off when it was at the step $step"
+    else tell "SEEN the start $1 was to be cut off, and it ended in another way"; fi
+    cutter=
 }
 
 # What is only looked at gets a start of its own, when all cases are over and counted. What the machine and this script say in it goes to
@@ -357,7 +366,8 @@ for n in $(seq "$most"); do
     began=$(grep -c " BEGINS " out/lines.txt || true); over=$(grep -cE " NEXT | ALL CASES DONE" out/lines.txt || true)
     if ! turn "$n"; then count; break; fi
     # A disk that was in use when the machine was cut off is not read before Windows has seen to it.
-    if [ -e "cut-$pid" ]; then tell "SEEN the start $n was cut off"; rm "cut-$pid"; else
+    rm -f "cut-$pid"
+    if [ -n "$landed" ]; then tell "SEEN the start $n was cut off"; else
         count; room
         if [ "$(grep -cE " NEXT | ALL CASES DONE" out/lines.txt || true)" = "$over" ]; then tell "LATE the start $n ended in the middle, and nobody asked for it"; fi
     fi

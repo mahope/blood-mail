@@ -39,6 +39,25 @@ done
 at_all 'rm out/lines.txt; mkdir out/lines.txt; echo "12:00:00 BEGINS letters turn 1" > quiet.raw; if suspects; then echo found; fi; watch; echo on'; code=$?
 if [ $code = 1 ] && grep -qx found said.txt && ! grep -qx on said.txt; then right "a line that cannot be written down stops all of it"; else bad "a line that cannot be written down: $code, $(cat said.txt)"; fi
 
+# The machine is cut off when the guest asks for it, by the real cutter.py. A cut counts when it was done, however long the script needs afterwards, and never because it
+# was about to be done. cuts NAME SECONDS-BEFORE SECONDS-AFTER HOW WHY: the two are how long cutter.py waits before and after it ends the machine, and HOW is what the machine does.
+sed -n '/^cutter=; cutter_off() /p;/^was_cut() {/,/^}/p' "$here/run.sh" >> parts.sh; grep -q '^was_cut() {' parts.sh || bad "was_cut was not found"
+cuts() {
+    mkdir slow; sed "s/^            cut()/            time.sleep($2); cut()/; s/^    sys.exit(0)/    time.sleep($3); sys.exit(0)/" "$here/cutter.py" > slow/cutter.py
+    rm -f cut-* port; : > port
+    at_all "unset -f sleep; setsid bash -c '$4' & pid=\$!; python3 slow/cutter.py port \$pid & cutter=\$!; echo '12:00:00 CUT cut-01-v013 changed' > port
+        ended=0; wait \$pid 2>/dev/null || ended=\$?; was_cut 1 \$ended '$5'; cutter_off; [ -z \"\$landed\" ] || echo a cut"; code=$?
+    rm -r slow; [ $code = 0 ] || bad "$1: it ended with $code, $(cat errors.txt)"
+}
+lands() { cuts "$@"; if grep -q ' PASS cut-01-v013 landed, .* at the step changed$' out/host.txt && grep -qx "a cut" said.txt; then right "$1"; else bad "$1: $(cat said.txt)"; fi; }
+misses() { cuts "$@"; if ! grep -q landed out/host.txt said.txt && ! grep -qx "a cut" said.txt && grep -q ' was to be cut off, and it ended in another way' out/host.txt; then right "$1"; else bad "$1: $(cat said.txt)"; fi; }
+lands "a cut counts" 0 0 'sleep 20' ''
+lands "a cut counts, also when the script needs a second more" 0 1 'sleep 20' ''
+misses "a mark is no cut when the machine has ended by itself" 1 0 'sleep 0.5' ''
+misses "a mark is no cut when the machine has ended with a fault" 1 0 'sleep 0.5; exit 3' ''
+misses "a mark is no cut when something else has ended the machine" 1 0 'sleep 0.5; kill -9 $$' ''
+misses "a mark is no cut when the machine was turned off because the time was over" 0 0 'sleep 20' 'the time for all of it is over'
+
 # The step of the workflow that looks at what will be kept, as it stands there.
 script() { awk -v n="      - name: $1" '$0 == n { f = 1; next } f && /^      - / { exit } f && /^        run: \|/ { r = 1; next } r && /^          / { print substr($0, 11); next } r && NF { exit }' "$flow"; }
 script "Look at what will be kept" > keep.sh
