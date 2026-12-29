@@ -74,8 +74,14 @@ class Place:
         os.makedirs(self.data)
         shutil.copytree(os.path.join(work, "run", version), self.root)
         self.version, self.db, self.state = version, os.path.join(self.data, "mail.db"), os.path.join(self.root, "versions", "state")
+        # How often each command was given to the store since it was put there, as `Calls` of common.ps1.
+        self.calls = collections.Counter()
+
+    def rule(self, first="same"):
+        return first + (" calls:" + ",".join(f"{k}={n}" for k, n in self.calls.items()) if self.calls else "")
 
     def fill(self, store):
+        self.calls.clear()
         shutil.copyfile(os.path.join(files, store + ".db"), self.db)
         if os.path.exists(os.path.join(files, store + ".wal")):
             shutil.copyfile(os.path.join(files, store + ".wal"), self.db + "-wal")
@@ -91,6 +97,8 @@ class Place:
             f.write(f"mail versions 1\nnow {NEW}\nbefore {OLD[self.version][1]} \ntrial 0 mail\nend\n")
 
     def run(self, *args, limit=1800):
+        if args[0] in ("list", "drafts", "scheduled", "search", "write", "import"):
+            self.calls[args[0]] += 1
         r = subprocess.run([os.path.join(self.root, "mail"), "--store", self.db, *args], capture_output=True, text=True, errors="replace", timeout=limit)
         return r.returncode, r.stdout, r.stderr
 
@@ -208,14 +216,14 @@ def one(v, number, form, store):
     count.give(f"{store}-before", p.db, store)
     said = p.names(v == "v013")
     check(said == expected(store), f"{number} sees in {store} what is counted there", said)
-    count.give(f"{store}-asked", p.db, store)
+    count.give(f"{store}-asked", p.db, store, p.rule())
 
     # Installed by hand: the new program itself, over the mail of the old one.
     p = Place("hand", "v016")
     p.fill(store)
     said = p.names(True)
     check(said == expected(store) and format_of(p.db) == FORMAT, f"{NEW} by hand has the same in {store}", f"{said} {p.tale()}")
-    count.give(f"{store}-by-hand", p.db, store)
+    count.give(f"{store}-by-hand", p.db, store, p.rule())
     both = p.originals()
     if check(len(both) == 1 and format_of(both[0]) == form and sum_of(both[0]).startswith(both[0][-16:]), f"{store} has one second copy, in the format of {number}", p.tale()):
         count.give(f"{store}-second-copy", both[0], store)
@@ -230,7 +238,7 @@ def one(v, number, form, store):
         return
     said = p.names(True)
     check(said == expected(store), f"and has the same in {store}", said)
-    count.give(f"{store}-updated", p.db, store)
+    count.give(f"{store}-updated", p.db, store, p.rule())
     both = p.originals()
     if check(os.path.exists(p.db + ".kept") and len(both) == 1 and sum_of(p.db + ".kept") == sum_of(both[0]), "and its two copies are the same", p.tale()):
         count.give(f"{store}-kept", p.db + ".kept", store)
@@ -240,9 +248,10 @@ def one(v, number, form, store):
         code, out, error = p.run("--json", "update", "back", "copy")
         day = json.loads(out).get("copy", "") if code == 0 else ""
         code, out, error = p.run("update", "back", "copy", day)
+        p.calls.clear()
         said = p.names(True)
         check(code == 0 and said == expected(store, True), f"going back gives {number} its copy, and what waited is a draft", f"{code} {out} {error} {said}")
-        count.give(f"{store}-went-back", p.db, store, "back")
+        count.give(f"{store}-went-back", p.db, store, p.rule("back"))
 
 
 def gives_up(v, number, form):
@@ -256,10 +265,11 @@ def gives_up(v, number, form):
         told.append(p.run("update", "try"))
         if not re.search(r"(?m)^(trial|restore) ", open(p.state).read()):
             break
-    check(f"bad {NEW}" in open(p.state).read() and format_of(p.db) == form, f"{number} puts its store back when {NEW} fails two times", f"{told} {p.tale()}")
+    # Only the update has had it open until now, so it has to be the same file.
+    check(f"bad {NEW}" in open(p.state).read() and sum_of(p.db) == sum_of(os.path.join(files, v + ".db")) and size(p.db + "-wal") == 0, f"{number} puts its store back byte for byte when {NEW} fails two times", f"{told} {p.tale()}")
     said = p.names(v == "v013")
     check(said == expected(v), f"and {number} has the same as before", said)
-    count.give(f"{v}-given-up", p.db, v)
+    count.give(f"{v}-given-up", p.db, v, p.rule())
 
 
 for v, (number, form) in OLD.items():
@@ -292,6 +302,8 @@ def again():
         return
     # Not the installed one, because that would go on with the update before it writes.
     r = subprocess.run([os.path.join(work, "run", "v013", "mail"), "--store", p.db, "write", "--account", "1", "--to", "bo@example.test", "--subject", "between", "--body", "Text"], capture_output=True, text=True, timeout=600)
+    p.calls["write"] += 1
+    more = "same +draft:between=Text"
     was = sum_of(first[0])
     check(r.returncode == 0, "0.1.3 writes a draft after 0.1.6 was ended in the middle", r.stderr)
     # Machine B needs this: only then is room asked for again after .next was made.
@@ -302,13 +314,14 @@ def again():
           "the update goes on, and makes one more second copy", f"{said} {p.tale()}")
     right = expected("v013-kill-again")
     right[1] = sorted(right[1] + ["between=Text"])
+    copied = p.rule(more)
     said = p.names(True)
     check(said == right, "and has all of the mail, and the draft", said)
-    count.give("v013-kill-again", p.db, "v013-kill-again", "same +draft:between=Text")
+    count.give("v013-kill-again", p.db, "v013-kill-again", p.rule(more))
     count.give("v013-kill-again-first-copy", first[0], "v013-kill-again")
     for path in both:
         if path != first[0]:
-            count.give("v013-kill-again-new-copy", path, "v013-kill-again", "same +draft:between=Text")
+            count.give("v013-kill-again-new-copy", path, "v013-kill-again", copied)
 
 
 if signed and "v013" in OLD:
@@ -328,7 +341,7 @@ def large_store():
         p.choose()
     code, out, error = p.run("list", limit=3600)
     check(code == 0 and format_of(p.db) == FORMAT and (not signed or p.is_new()), "the large store is changed", f"{code} {error} {p.tale()}")
-    count.line("large-updated", "@SLOW:data/mail.db", "-", "big", "same")
+    count.line("large-updated", "@SLOW:data/mail.db", "-", "big", p.rule())
 
 
 if is_large:
@@ -347,8 +360,20 @@ faults = {
     "a draft lost its text": ("UPDATE drafts SET body = '' WHERE subject = 'olddraft'", "LOST the draft olddraft"),
     "what waits is gone": ("DELETE FROM posts", "LOST the waiting message queued"),
     "what waits is there twice": ("twice posts", "TWICE the waiting message queued"),
+    # The words for these are those of content.py, which looks at each field.
+    "a draft has another text": ("UPDATE drafts SET body = 'After' WHERE subject = 'olddraft'", "LOST the draft olddraft"),
+    "a draft has another receiver of a copy": ("UPDATE drafts SET copies = 'cy@example.test' WHERE subject = 'olddraft'", "OTHER drafts: 1 rows have another copies"),
+    "what waits leaves at another time": ("UPDATE posts SET due = due + 60 WHERE draft <> 0", "OTHER posts: 1 rows have another due"),
+    "what waits has other bytes": ("UPDATE posts SET raw = CAST(raw || x'0a' AS BLOB) WHERE draft <> 0", "OTHER posts: 1 rows have another raw"),
+    "something is attached to a draft": ("attached", "OTHER draft_files: 1 rows are new, and it has to be 0"),
+    "a mark is another": ("UPDATE messages SET flagged = 1 - flagged WHERE subject = 'first'", "OTHER messages: 1 rows have another flagged"),
+    "a setting is another": ("UPDATE accounts SET address = 'you@example.test' WHERE id = 1", "OTHER accounts: 1 rows have another address"),
+    "a line of the log is gone": ("DELETE FROM audit WHERE id = (SELECT min(id) FROM audit)", "OTHER audit: 1 rows are gone"),
+    "a line of the log is another": ("UPDATE audit SET at = at + 1 WHERE id = (SELECT max(id) FROM audit)", "OTHER audit: 1 rows have another at"),
+    "somebody else has asked for the list": ("INSERT INTO audit(at, actor, action, account, outcome) VALUES (9, 'owner', 'list-threads', 0, 'done')", "OTHER audit: 1 rows are new for list, and the trial gave 0"),
+    "the beginning of the file is another": ("PRAGMA application_id = 7", "HEADER application is another"),
 }
-spoil = [v for v in ("v010", "v013") if v in OLD]
+spoil, skipped = [v for v in ("v010", "v013") if v in OLD], set()
 for v in spoil:
     for what, (sql, _) in faults.items():
         path = os.path.join(work, "try", "spoiled.db")
@@ -358,8 +383,15 @@ for v in spoil:
             table = sql.split(" ")[1]
             names = ", ".join(r[1] for r in db.execute(f"PRAGMA table_info({table})") if r[1] != "id")
             sql = f"INSERT INTO {table}({names}) SELECT {names} FROM {table}" + (" WHERE subject = 'olddraft'" if table == "drafts" else "")
+        if sql == "attached":
+            # The version before 0.1.1 had nothing of the kind, so there it is a table that nobody made.
+            if not db.execute("SELECT count(*) FROM sqlite_master WHERE name = 'draft_files'").fetchone()[0]:
+                skipped.add((v, what))
+                db.close()
+                continue
+            sql = "INSERT INTO draft_files VALUES (99, 1, 'x', 'y', 1, x'00')"
         try:
-            changed = db.execute(sql).rowcount
+            changed = 1 if sql.startswith("PRAGMA") and db.execute(sql) else db.execute(sql).rowcount
             db.commit()
         except sqlite3.Error as e:
             changed = e
@@ -370,6 +402,8 @@ for v in spoil:
 said = spoiled.look()
 for v in spoil:
     for what, (_, right) in faults.items():
+        if (v, what) in skipped:
+            continue
         name = f"{v}:{what.replace(' ', '-')}"
         found = [x for x in said.splitlines() if f" FAIL {name} counted" in x]
         check(len(found) == 1 and right in found[0], f"count.py finds it in {v}: {what}", found or said[-600:])
