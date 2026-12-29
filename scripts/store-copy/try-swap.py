@@ -113,7 +113,7 @@ def row(db, table, **values):
 # ---- one computer, with everything where the owner has it
 
 class Home:
-    def __init__(self, name, size=0, waits=False, letters=0):
+    def __init__(self, name, size=0, waits=False, bulk=0):
         self.top = TOP / name
         self.program = self.top / "Programs" / "Blood Mail"
         self.store = self.top / "mail" / "mail.db"
@@ -140,7 +140,7 @@ class Home:
         self.mail("write", "--account", "1", "--to", "bo@example.test", "--subject", "Secretdraft", "--body", "Secretbody")
         if waits: self.mail("write", "--account", "1", "--to", "bo@example.test", "--subject", "Secretplan", "--body", "Secretbody")
         shutil.rmtree(eml)
-        if letters: self.many(letters)
+        if bulk: self.many(bulk)
         with contextlib.closing(sqlite3.connect(self.store)) as db:
             row(db, "servers", account=1, url=PLACE, user="me@example.test", state="ready", sends=1)
             row(db, "identities", account=1, remote="i", name="Me", address="me@example.test")
@@ -394,7 +394,7 @@ def waiting():
 
 
 def large():
-    h = Home("large", SIZE, letters=40_000)
+    h = Home("large", SIZE, bulk=40_000)
     title("a window opens on it")
     h.window()
     code, out = h.swap("close", change=[ALONE])
