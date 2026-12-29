@@ -17,7 +17,10 @@ stores that were compared with their sums. The job of the machine does not fail,
 | Something was not decided, a step was not hit, or a point is missing | UNSURE | 40 |
 | The known fault P3 was not seen where it has to be | missing | 40 |
 
-A power cut that is asked for (`cut`) is no fault. Such a case has two starts.
+A power cut that is asked for (`cut`) is no fault. Such a case has two starts. In the second one the host counts the store as the cut left it, and the installed program goes on by
+itself. Nothing is put back for it. One state is UNSURE and not FAIL, because the notes of 0.1.6 have it (`docs/adr/0011-updates.md` as it is in 0.1.6, under "After a loss of power"): the changed store
+is there with its format 18, no copy is noted, and the version before refuses it with those words. The mail has to be whole then too, and only the host can see that, so a store that is not whole is
+FAIL there as well. Whatever else is not as it has to be after a cut is FAIL, also when there is a whole second copy.
 
 The cases with the large store share one disk. A second copy that a red case has left there is removed before the next one only when a case of this run has noted it as its
 own, and its name, its size and its sum are still those. Nothing is ever removed by a pattern. When there is any other copy, or a file that nobody knows, nothing on that

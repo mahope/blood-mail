@@ -152,6 +152,11 @@ rehearse emptied A '^kill-v013$' 0 'kill-v013 step-emptied: not hit in Windows; 
 rehearse emptied-late A '^kill-v013$' 40 'kill-v013 did not show: kills step-emptied' FAKE_FAULT=noempty GUEST_LATE=9000
 # Every power cut comes too late.
 rehearse latecut A '^cut' 40 'UNSURE cuts enough-before' HOST_FAULT=latecut
+# What the cut has left is wrong. There is a whole second copy each time, and that is no excuse. Only one state is not decided, and it has its name.
+for x in "cuttorn DAMAGED: SQLite cannot read it" "cutlost LOST the message second" "cutformat FORMAT 19, and it was 17"; do
+    lacks='(PASS|UNSURE) cut-02-v013 mail-whole' has='FAIL cut-02-v013 mail-whole' rehearse "${x%% *}" A '^cut-02-v013$' 10 "FAIL cut-02-v013 counted found: .*${x#* }" "HOST_FAULT=${x%% *}"
+done
+lacks='(PASS|FAIL) cut-02-v013 mail-whole' counts='PASS cut-02-v013 counted, 2 times' rehearse cutbare A '^cut-02-v013$' 40 'UNSURE cut-02-v013 mail-whole the changed store is there after the cut at swapped without a noted copy' HOST_FAULT=cutbare
 # The first two times that a line is said, the port does not work. And then all three times.
 rehearse deaf A '^cut-01-v013$' 0 '^HELD, machine A: ' GUEST_DEAF=2
 rehearse deafer B '^letters$' 30 'LATE the start 1 ended, and no case was begun in it' GUEST_DEAF=3

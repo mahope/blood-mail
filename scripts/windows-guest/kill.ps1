@@ -150,16 +150,18 @@ function Case-cut($number, $v) {
   $at = Step $f; $form = FormatOf $f.db; Log "SEEN after the cut at ${step}: it is at $at`n$(Tale $f)"
   # One that was given up is neither, and nor is one that was meant for after the swap and is before it now.
   $side = if ($form -eq $FORMAT) { 'after' } elseif ($form -eq $f.old.f -and $at -ne 'over' -and $step -ne 'swapped') { 'before' } else { 'neither' }; Mark (J $w "side-$number") $side
-  Must 'store-there' (There $f.db) (Tale $f); $all = Expected $v; $known = @(Originals $f)
-  if (There $f.db) { Keep $f 'found' $v 'look' }
-  $r = Say $f @('list') 300; $is = Names $f
-  if ($is -cne $all) {
-    # After a power cut the second copy may have to be put back by hand. See docs/adr/0011-updates.md. The mail has to be whole then.
-    Log "SEEN the second copy is needed after the cut at ${step}. It has:`n$is`n$($r.said)"; EndAll; $away = J $f.dir 'away'; [void](New-Item -ItemType Directory $away -Force)
-    foreach ($e in '', '-wal', '-shm') { if (There "$($f.db)$e") { Move-Item "$($f.db)$e" $away } }
-    if ($known.Count -gt 0) { [IO.File]::Copy($known[0], $f.db); Anew $f.db; if (Test-Path $f.state) { Remove-Item $f.state }; $is = Names $f }
+  Must 'store-there' (There $f.db) (Tale $f); $all = Expected $v; if (-not (There $f.db)) { return }
+  # The host counts it as the cut left it. It has to be the whole store from before or the whole changed one, whatever the program makes of it afterwards.
+  $noted = (State $f) -match ' copy '; Keep $f 'found' $v
+  # Then the installed program goes on as it does for its owner, and nothing is put right for it: no copy is put back here, and no file is moved.
+  $r = Say $f @('list') 300; $is = Names $f; Keep $f 'after' $v
+  # There is one state that the program does not get out of by itself, and says so: docs/adr/0011-updates.md, as it is in 0.1.6, under `After a loss of power`. The changed
+  # store is there without a noted copy, and the version before refuses it. The mail is whole then, which the host has to see. That is not decided, and never a pass.
+  if ($is -cne $all -and $form -eq $FORMAT -and (FormatOf $f.db) -eq $FORMAT -and -not $noted -and (State $f) -notmatch ' copy ' -and $r.code -ne 0 -and
+      $r.said -match "was made by a newer version of this program \(format $FORMAT\)") {
+    Unsure 'mail-whole' "the changed store is there after the cut at ${step} without a noted copy, and the version before refuses it`n$(Tale $f)"; return
   }
-  Must 'mail-whole' ($is -ceq $all) "after the cut at $step it has:`n$is`nand not:`n$all`n$(Tale $f)"; Keep $f 'after' $v
+  Must 'mail-whole' ($is -ceq $all) "after the cut at $step it has:`n$is`nand not:`n$all`n$(Tale $f)"
 }
 
 # Where the ten cuts were, seen in the start after each. How many there have to be was written down before any was tried: a cut that is late is

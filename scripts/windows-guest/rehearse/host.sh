@@ -16,6 +16,18 @@ install_windows() { tell "SEEN this is a rehearsal, with programs that only look
 make_disks() { mkdir -p disks/OUT disks/SMALL disks/EXFAT disks/SLOW disks/BIG; if [ "$what" = C ]; then cp big.db disks/BIG/; echo $(($(stat -c %s big.db) * 28216664 / 7186612 + 67108864)) > disks/SLOW/.size; fi; if [ "${HOST_FAULT:-}" = left ]; then mkdir disks/SMALL/data; fi; }
 choose_disks() {
     extra=(); echo "$1" > disks/SLOW/.speed
+    # What the power cut has left in the store of cut-02 is not as the program left it: its first pages are gone, a message is, or it has another format. Or it is whole, and
+    # only the note of the copy and its name are gone.
+    if [ "$n" = 2 ] && [[ "${HOST_FAULT:-}" == cut* ]]; then
+        local store=home/cut-02/data/mail.db more=
+        case "$HOST_FAULT" in
+            cuttorn) dd if=/dev/zero of="$store" bs=4096 count=4 conv=notrunc 2>/dev/null ;;
+            cutlost) more="DELETE FROM messages WHERE subject = 'second'" ;;
+            cutformat) more="PRAGMA user_version = 19" ;;
+            cutbare) sed -i '/^copy /d; s/^trial [0-9]* /trial 2 /' home/cut-02/versions/state; rm "$store.before" ;;
+        esac
+        [ -z "$more" ] || python3 -I -c 'import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); db.execute(sys.argv[2]); db.commit(); db.close()' "$store" "$more"
+    fi
     # Before the second case: a second copy that no case has made, a file that nobody knows, or the copy of the first case with one byte another.
     if [ "$n" = 2 ]; then
         case "${HOST_FAULT:-}" in

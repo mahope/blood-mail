@@ -665,7 +665,7 @@ def work(store, args, trial_code=None):
         return out("there is nothing to try")
     have = look(store)
     if have > FORMAT[ME]:
-        return bad("the store was made by a newer version of this program")
+        return bad(f"the mail store was made by a newer version of this program (format {have})")
     if have == 0:
         return bad("the store cannot be read")
     if 0 < have < FORMAT[ME]:
