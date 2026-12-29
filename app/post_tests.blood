@@ -389,3 +389,72 @@ test "removing an account: an answer that comes late is not taken for that of th
         }
     }
 }
+
+/// Lets the window do both, the second one as soon as it hears of the first, and then all that follows. Gives each thing that it says, or
+/// nothing when that takes more than ten seconds.
+priv fn does_both(mut s: State, begins: Do, then: Do, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell) -> Option<Vec<str>> needs { std.sys.Clock, std.sys.Net } {
+    let said: Vec<str> = []
+    s.todo = [begins.clone(), then.clone()]
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let before: str = s.note.clone()
+        let _ = exchange(mut s, post, inward, outward)
+        if s.note != before { said.push(s.note.clone()) }
+        if s.doing is .None && s.todo.len() == 0 { return .Some(said) }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    .None
+}
+
+test "removing an account: right after a change that got no answer it is done over another connection, once, and that is said" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Reading in between would bring another connection by itself, so nothing is read between the two.
+        for slow in ["remove-account", "dismiss-notice"] {
+            let dir: str = new_place()?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            let (.Some(inward), .Some(outward), .Some(ready)) = (daemon.Bell.new(), daemon.Bell.new(), daemon.Bell.new()) else { assert false }
+            let config: daemon.Config = daemon.Config { store: "$dir/mail.db", vault: vault.Vault.at("$dir/mail.db.passwords", "$dir/config/key"), pace: PACE, limits: net.Limits {}, transport: .Socket }
+            let (one, two): (i64, i64) = (0, 0)
+            {
+                let db: store.Store = store.Store.open(config.store)?
+                defer db.close()
+                one = db.add_server("one", "one@example.com", store.Login { url: "https://mail.example.test", user: "one" }, false)?
+                two = db.add_server("two", "two@example.com", store.Login { url: "https://mail.example.test", user: "two" }, false)?
+            }
+            vault.private_folder(daemon.socket_folder(config.store))?
+            let listener: i32 = std.os.into_raw(std.sys.Unix.listen_with_mode("${daemon.socket_folder(config.store)}/socket", 4, 0o600)?)
+            let post: std.sync.Shared<std.sync.Mutex<Post>> = Post.new()
+            let (leave, ended): (std.sync.Atomic<bool>, std.sync.Atomic<bool>) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false))
+            let flag: str = "$dir/later"
+            let s: State = State.new()
+            let told: Option<Vec<str>> = .None
+            let asked: Vec<str> = []
+            scope {
+                let d: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork { answers_late(slow, config.store, listener, ready, ended, flag) }
+                // The window begins with a daemon of its own, and it must not get the store.
+                let _ = try net.pause(.Some(ready.fd()), .None, std.sys.Clock.now() + 10_000_000_000)
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { attends_ahead(config, dir, leave, post, inward, outward, flag) }
+                told = does_both(mut s, if slow == "remove-account" { .Part { account: one, name: "one" } } else { .Dismiss { notice: 1 } }, .Part { account: two, name: "two" }, post, inward, outward)
+                leave.store(true, .Release)
+                inward.ring()
+                std.tasks.Task.join_ok(move t)
+                ended.store(true, .Release)
+                asked = std.tasks.Task.join_ok(move d)
+            }
+            for b in [inward, outward, ready] { b.close() }
+            std.sync.Shared.release_mutex(move post)
+            let .Some(said) = told else { assert false }
+            // Nobody knows what became of the first one. Dismissing a notice is not worth a word.
+            assert said.contains("The connection was lost, so it is not known whether one was removed. Look at your accounts") == (slow == "remove-account")
+            // The second one was asked for, so what became of it is known.
+            assert s.note == "two is removed"
+            assert !said.contains("The connection was lost, so it is not known whether two was removed. Look at your accounts")
+            // It was the next thing that was asked for, over another connection, and never again.
+            assert asked.len() > 1 && asked[0] == slow && asked[1] == "remove-account" && !asked.contains("late")
+            assert [x.clone() for x in asked if x == "remove-account"].len() == if slow == "remove-account" { 2 } else { 1 }
+            let db: store.Store = store.Store.open(config.store)?
+            defer db.close()
+            assert [x.name.clone() for x in db.accounts()?] == if slow == "remove-account" { [] } else { ["one"] }
+        }
+    }
+}
