@@ -297,7 +297,7 @@ import content  # noqa: E402
 
 root, data, hand = os.path.join(work, "sends", "program"), os.path.join(disk, "data"), os.path.join(work, "sends", "hand")
 db, state, fill = os.path.join(data, "mail.db"), os.path.join(root, "versions", "state"), os.path.join(disk, "fill")
-# How often each command was given to the store that is compared. No more lines than these may be new in its log.
+# How often each command was given to the store that is compared. Each of them ends well, and these lines are new in its log and no others.
 calls = {}
 
 
@@ -400,6 +400,7 @@ print(f"      {free()} bytes are free. With the copy that is there the new versi
 need(one <= free() < two, "the room is what this trial needs", free())
 code, out, error = mail("list", by=hand)
 calls.clear()
+since = int(time.time())
 mb = re.search(r"It needs (\d+) MB\. Nothing was changed", out + error)
 need(code != 0 and mb and sum_of(db) == was and size(db + "-wal") == 0, "by hand it is refused with an answer that says so, and the store is what it was, byte for byte", f"{code} {out} {error} {tale()}")
 check(int(mb[1]) == two // 1000000 + 1, f"KNOWN P3 it asked for {mb[1]} MB, and {one // 1000000 + 1} MB are enough with the copy that is there")
@@ -411,7 +412,7 @@ found = subjects_of("messages", "search", "killed4")
 check(found == ["killed4"], "and finds one by its words", found)
 draft = str(answer("write", "--account", "2", "--to", "bo@example.test", "--subject", "afterwards", "--body", "Sent when the disk was full")["draft"])
 wrote = snapshot("wrote")
-faults = content.compare(before["content"], wrote["content"], f"same +draft:afterwards calls:{','.join(f'{k}={n}' for k, n in calls.items())}")
+faults = content.compare(before["content"], wrote["content"], f"same +draft:afterwards calls:{','.join(f'{k}={n}' for k, n in calls.items())} since:{since}-{int(time.time())}")
 check(not faults, "nothing else in the store is another, field by field", faults)
 code, out, error = mail("send", draft)
 need(code == 0, "0.1.3 takes the draft for sending", f"{out} {error}")

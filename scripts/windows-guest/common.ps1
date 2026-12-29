@@ -235,31 +235,39 @@ function Mark($f, $t) { Write-Text $f "$t"; Firm $f }
 
 # ---- the programs
 
-# How often each command was given to a store since it was put there. Each of them writes one line in the log of the store, and count.py lets no others
-# be there: see content.py. It is on the disk before the command is given, because a case can go on in another start of the machine. `-` is for a store
-# that was put there again.
+# How often each command was given to a store since it was put there, and when. Each of them writes one line in the log of the store, and count.py lets no
+# others be there: see content.py. It is on the disk before the command is given, because a case can go on in another start of the machine. `-` is for a
+# store that was put there again, and + is before a command that ended well. Its line has to be there. One that was ended can have it or not.
+function Seconds { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 function Called($db, $what) {
-  $s = New-Object IO.FileStream (J $w 'calls.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes("$db`t$what`n"); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
+  $s = New-Object IO.FileStream (J $w 'calls.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes("$db`t$what`t$(Seconds)`n"); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
 }
 function Anew($db) { Called $db '-' }
-# As the end of a rule: ` calls:list=2,write=1`, or nothing.
-function Calls($db) {
-  $n = [ordered]@{}; if (-not (There (J $w 'calls.txt'))) { return '' }
-  foreach ($l in [IO.File]::ReadAllLines((J $w 'calls.txt'), $utf)) { $at, $what = $l -split "`t"; if ($at -cne $db) { continue }; if ($what -eq '-') { $n.Clear() } else { $n[$what] = 1 + [int]$n[$what] } }
-  if ($n.Count) { return " calls:$(@($n.Keys | ForEach-Object { "$_=$($n[$_])" }) -join ',')" }
-  return ''
+# As the end of a rule: ` calls:list=1-2,write=1 since:1800000000-1800000060`, or nothing. With $always the time is there also when no command was given.
+function Calls($db, $always = $false) {
+  $n = [ordered]@{}; $well = @{}; $from = 0; if (-not (There (J $w 'calls.txt'))) { return '' }
+  foreach ($l in [IO.File]::ReadAllLines((J $w 'calls.txt'), $utf)) {
+    $at, $what, $time = $l -split "`t"; if ($at -cne $db) { continue }
+    if ($what -eq '-') { $n.Clear(); $well.Clear(); $from = $time; continue }
+    if (-not $from) { $from = $time }
+    if ($what.StartsWith('+')) { $what = $what.Substring(1); $well[$what] = 1 + [int]$well[$what] } else { $n[$what] = 1 + [int]$n[$what] }
+  }
+  if (-not $n.Count -and -not $always) { return '' }
+  $times = @($n.Keys | ForEach-Object { $least = [int]$well[$_]; if ($least -eq $n[$_]) { "$_=$least" } else { "$_=$least-$($n[$_])" } }) -join ','
+  return "$(if ($times) { " calls:$times" }) since:$from-$(Seconds)"
 }
 # Starts a program. What it says is read all the time, because one that nobody reads stands still.
 function Launch($exe, $list) {
+  $what = ''; $db = ''
   if ($list.Count -gt 2 -and $list[0] -eq '--store') {
-    $what = @($list | Select-Object -Skip 2 | Where-Object { $_ -ne '--json' })[0]; if ('list', 'drafts', 'scheduled', 'search', 'write', 'import' -contains $what) { Called $list[1] $what }
+    $what = @($list | Select-Object -Skip 2 | Where-Object { $_ -ne '--json' })[0]; if ('list', 'drafts', 'scheduled', 'search', 'write', 'import' -contains $what) { $db = $list[1]; Called $db $what }
   }
   $i = New-Object Diagnostics.ProcessStartInfo $exe
   $i.Arguments = ($list | ForEach-Object { '"' + $_ + '"' }) -join ' '
   $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true; $i.CreateNoWindow = $true
   $i.StandardOutputEncoding = $utf; $i.StandardErrorEncoding = $utf
   $x = [Diagnostics.Process]::Start($i)
-  return @{ x = $x; o = $x.StandardOutput.ReadToEndAsync(); e = $x.StandardError.ReadToEndAsync() }
+  return @{ x = $x; o = $x.StandardOutput.ReadToEndAsync(); e = $x.StandardError.ReadToEndAsync(); db = $db; what = $what }
 }
 # The answer of a program is read here and nowhere else, all of it at once, and it goes no further than $r.said and $r.out. `Log` is what shows it.
 # Waits for it. One that does not end is a fault of the program: the machine is alive, or this would not be said.
@@ -269,6 +277,7 @@ function Finish($p, $seconds, $what) {
   }
   # A program that it started can still have the other end, and then there would be no end to this.
   if (-not ($p.o.Wait(20000) -and $p.e.Wait(20000))) { Unsure 'answers' "$what ended, and something that it started did not, so what it said is not known"; return @{ code = 'HUNG'; said = '' } }
+  if ($p.db -and $p.x.ExitCode -eq 0) { Called $p.db "+$($p.what)" }
   return @{ code = $p.x.ExitCode; said = ($p.o.Result + $p.e.Result).Trim(); out = $p.o.Result }
 }
 function Say($f, $list, $seconds = 120) {
@@ -421,7 +430,7 @@ function Keep($f, $label, $base, $rule = 'same', $db = '') {
     if ((Size $file) -le 0) { $sums += '-'; continue }
     $sum = Hash $file; $to = J $out $sum; if ((Size $to) -ne (Size $file)) { CopyFirm $file $to }; $sums += $sum
   }
-  $line = "$script:case`t$label`t$($sums -join "`t")`t$base`t$rule$(Calls $db)`n"
+  $line = "$script:case`t$label`t$($sums -join "`t")`t$base`t$rule$(Calls $db ($rule -match '^back'))`n"
   $s = New-Object IO.FileStream (J $out 'list.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes($line); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
 }
 

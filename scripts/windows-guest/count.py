@@ -7,12 +7,14 @@ count.py look OUT KNOWN [SLOW]   compares each store that the guest gave in OUT/
                                  What was counted before is not counted again.
 
 Each message, draft and message that waits has to be there exactly one time. A message is known by the sum of all of its bytes. And then all that is in
-the store is compared, field by field, with what it came from: see content.py, which has what may be another.
+the store is compared, field by field, with what it came from: see content.py, which has what may be another. SQLite looks at all of the file too, with
+each index and the table that it is of. Whatever goes wrong with one store is only about the case that gave it.
 """
 import collections
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -31,6 +33,9 @@ def read(path):
         (kind,) = db.execute("PRAGMA user_version").fetchone()
         all_of = content.take(db, path)
         db.text_factory = str
+        for table in "raw", "messages", "placed", "drafts", "posts":
+            if table not in all_of["columns"]:
+                raise sqlite3.OperationalError(f"no such table: {table}")
         at = [c[0] for c in all_of["columns"]["raw"]].index("data")
         sums = {int(n): fields[at][1:] for n, fields in all_of["rows"]["raw"].items()}
         places = collections.Counter(n for (n,) in db.execute("SELECT message FROM placed"))
@@ -39,7 +44,7 @@ def read(path):
         drafts = [f"{s}={b.strip()} to {r.strip()}" for s, b, r in db.execute("SELECT subject, body, recipients FROM drafts WHERE gone = 0")]
         posts = [f"{s}={b.strip()} to {r.strip()}" for s, b, r in db.execute("SELECT d.subject, d.body, p.recipients FROM posts p LEFT JOIN drafts d ON d.id = p.draft WHERE p.draft <> 0")]
         try:
-            sound = db.execute("PRAGMA quick_check(3)").fetchall() == [("ok",)]
+            sound = db.execute("PRAGMA integrity_check(3)").fetchall() == [("ok",)]
         except sqlite3.Error:
             sound = False
         return {"format": kind, "mail": sorted(mail), "spare": spare, "drafts": sorted(drafts), "posts": sorted(posts), "sound": sound, "content": all_of}
@@ -51,7 +56,7 @@ def short(name):
     return " ".join(part[:16] for part in name.split(" "))[:80]
 
 
-def differ(was, now, rule):
+def differ(was, now, rule, like=None):
     """All that is wrong, as text."""
     more = [r for r in rule.split(" ") if r.startswith("+")]
     news = [r.removeprefix("+message:") for r in more if r.startswith("+message:")]
@@ -86,7 +91,7 @@ def differ(was, now, rule):
                 wrong.append(f"{'TWICE' if a[x] else 'NOT KNOWN'} the {kind} {x[:80]}")
     if was["sound"] and not now["sound"]:
         wrong.append("DAMAGED: SQLite finds a fault in the store")
-    return wrong + content.compare(was["content"], now["content"], rule)
+    return wrong + content.compare(was["content"], now["content"], rule, like)
 
 
 # Each part stands between two //, because public.py looks at them one by one before anybody sees them.
@@ -116,6 +121,11 @@ def fetch(out, name, log, slow, folder):
     return path
 
 
+def known_of(known, base):
+    with open(os.path.join(known, base + ".json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
 def look(out, known, slow):
     seen = os.path.join(known, "counted")
     done = int(open(seen).read()) if os.path.exists(seen) else 0
@@ -123,6 +133,8 @@ def look(out, known, slow):
         lines = open(os.path.join(out, "list.txt"), encoding="utf-8").read().splitlines()
     except FileNotFoundError:
         lines = []
+    # As many as can be read in one line. How many there are is said first.
+    most = 40
     good, bad, before = collections.Counter(), set(), {}
     for line in lines[done:]:
         done += 1
@@ -130,26 +142,38 @@ def look(out, known, slow):
         line = line.strip("\0")
         if not line:
             continue
+        if line.count("\t") != 5:
+            say("BROKEN a line in the list of the stores is not whole, so one of them was not counted")
+            continue
         case, label, name, log, base, rule = line.split("\t")
         try:
             key = (name, log, base, rule)
-            if key not in before or name.startswith("@"):
-                was = json.load(open(os.path.join(known, base + ".json"), encoding="utf-8"))
+            if name == "-":
+                # No program leaves one that is empty, and the guest gives none that is not there.
+                before[key] = ["LOST all of it: the store is empty"]
+            elif key not in before or name.startswith("@"):
+                was, like = known_of(known, base), None
+                if re.match(r"v01[0-2]", base):
+                    like = known_of(known, "v013" + base[4:])["content"]
                 with tempfile.TemporaryDirectory(dir=known) as folder:
                     path = fetch(out, name, log, slow, folder)
                     try:
-                        before[key] = differ(was, read(path), rule)
+                        now = read(path)
                     except sqlite3.Error as e:
-                        before[key] = [f"DAMAGED: SQLite cannot read it: {e}"]
+                        now, before[key] = None, [f"DAMAGED: SQLite cannot read it: {e}"]
+                    if now:
+                        before[key] = differ(was, now, rule, like)
             wrong = before[key]
-        except (OSError, ValueError) as e:
+        except Exception as e:
+            # Whatever it is, the stores after this one are looked at, and this case is red.
             say(f"BROKEN {case} counted {label}: // {e} // it is a {type(e).__name__}")
             bad.add(case)
             continue
+        more = f" // and {len(wrong) - most} more" if len(wrong) > most else ""
         if rule.split(" ")[0] == "look":
-            say(f"SEEN {case} {label}: // {' // '.join(wrong[:3]) or 'all of the mail is there'}")
+            say(f"SEEN {case} {label}: // {f'{len(wrong)} things are another // ' if wrong else ''}{' // '.join(wrong[:most]) or 'all of the mail is there'}{more}")
         elif wrong:
-            say(f"FAIL {case} counted {label}: {len(wrong)} wrong // {' // '.join(wrong[:5])}")
+            say(f"FAIL {case} counted {label}: {len(wrong)} wrong // {' // '.join(wrong[:most])}{more}")
             bad.add(case)
         else:
             good[case] += 1

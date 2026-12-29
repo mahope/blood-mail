@@ -15,7 +15,8 @@ with open(f"{files}/leaves.txt", "w") as f:
 
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake.py"), encoding="utf-8") as f:
-    STEPS = next(ast.literal_eval(x.value) for x in ast.parse(f.read()).body if isinstance(x, ast.Assign) and x.targets[0].id == "STEPS")
+    made = {x.targets[0].id: x.value for x in ast.parse(f.read()).body if isinstance(x, ast.Assign) and isinstance(x.targets[0], ast.Name)}
+    STEPS, FILL = (ast.literal_eval(made[x]) for x in ("STEPS", "FILL"))
 
 
 def tool(name, *args):
@@ -50,19 +51,25 @@ def make(path, version, more, megabytes):
         CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
         CREATE TABLE servers(account INTEGER PRIMARY KEY);
         INSERT INTO accounts VALUES (1, 'work');
+        CREATE TABLE words_docsize(id INTEGER PRIMARY KEY, sz BLOB);
+        CREATE TABLE words_config(k PRIMARY KEY, v) WITHOUT ROWID;
+        INSERT INTO words_config VALUES ('version', 4);
+        CREATE TABLE words_data(id INTEGER PRIMARY KEY, block BLOB);
         CREATE TABLE audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, account INTEGER NOT NULL, outcome TEXT NOT NULL);
         INSERT INTO audit VALUES (1, 5, 'owner', 'import', 1, 'done'), (2, 6, 'owner', 'write-draft', 1, 'done');
     """)
     for subject in ["first", "second", *more]:
         text = f"Subject: {subject}\r\n\r\nHello from {subject}.\r\n".encode() + (os.urandom(megabytes << 20) if subject in more else b"")
         n = db.execute("INSERT INTO messages(subject, preview) VALUES (?, 'Hell')", (subject,)).lastrowid
+        db.execute("INSERT INTO words_docsize VALUES (?, x'01')", (n,))
+        db.execute("INSERT INTO words_data(block) VALUES (x'02')")
         db.execute("INSERT INTO raw(id, data) VALUES (?, ?)", (n, text))
         db.execute("INSERT INTO placed(message) VALUES (?)", (n,))
     db.execute("INSERT INTO drafts VALUES (1, 'olddraft', 'Before', 'bo@example.test', 0, 2), (2, 'queued', 'Waits', 'bo@example.test', 1, 3)")
     db.execute("INSERT INTO posts(draft, undo, recipients) VALUES (2, 3, 'bo@example.test')")
     db.commit()
     for step in range(15, version + 1):
-        db.executescript(STEPS[step])
+        db.executescript(STEPS[step] + FILL.get(step, ""))
     db.execute(f"PRAGMA user_version = {version}")
     if version > 15:
         # As in stores.sh: only an account with a server can let a message wait for its time.

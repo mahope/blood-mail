@@ -64,7 +64,7 @@ version() {
         cp "$f" "files/$more.db"; known "files/$more.db" "$more"
     fi
     # One post each, and nothing has been sent.
-    for f in $v $v-kill $v-kill-log $more; do jq -e '.posts == ["queued=Waits to bo@example.test"] and (.drafts | length) == 1 and .spare == 0' "known/$f.json" > /dev/null || { echo "$f is not as it has to be" >&2; return 1; }; done
+    for f in $v $v-kill $v-kill-log $more; do jq -e '.posts == ["queued=Waits to bo@example.test"] and (.drafts | length) == 1 and .spare == 0 and .sound == true' "known/$f.json" > /dev/null || { echo "$f is not as it has to be" >&2; return 1; }; done
     # And what is known of each is exactly what is in the files that the guest gets.
     for f in $v $v-kill $v-kill-log $more; do python3 "$here/count.py" same "files/$f" "known/$f.json"; done
     echo "the stores of $v are made"

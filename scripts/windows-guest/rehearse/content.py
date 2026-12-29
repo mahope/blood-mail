@@ -4,6 +4,7 @@ known/, and FOLDER is scripts/windows-guest. It needs only Python. rehearse/real
 First what is right has to pass: a store that nobody touched, one that the version before has used, one that was changed by the new version, and one that has
 gone back. Then one thing at a time is spoiled, before and after the change to the new format, and each has to be found and called by its name.
 """
+import ast
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 base, folder = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 files, known = os.path.join(base, "files"), os.path.join(base, "known")
@@ -27,11 +29,25 @@ def check(good, what, more=""):
         print(f"WRONG content: {what}\n      {str(more)[:900]}")
 
 
+# The steps in content.py and in the programs that only look like ours have to be those of the program itself.
+def steps_of(path):
+    with open(path, encoding="utf-8") as f:
+        return next(ast.literal_eval(x.value) for x in ast.parse(f.read()).body if isinstance(x, ast.Assign) and isinstance(x.targets[0], ast.Name) and x.targets[0].id == "STEPS")
+
+
+with open(os.path.join(folder, "..", "..", "store", "schema.blood"), encoding="utf-8") as f:
+    schema = f.read()
+for step, name in {15: "STEP_FILES", 16: "STEP_LATER", 18: "STEP_FROM"}.items():
+    own = re.search(rf'priv const {name}: str = """(.*?)"""', schema, re.S)[1].split()
+    for path in "content.py", "rehearse/fake.py":
+        check(steps_of(os.path.join(folder, path))[step].split() == own, f"the step to the format {step} in {path} is not that of store/schema.blood")
+
+
 class Store:
     """A store in a folder of its own, with the program that is installed beside it."""
 
     def __init__(self, top, name, version):
-        self.root, self.db, self.calls = os.path.join(top, "program"), os.path.join(top, "mail.db"), {}
+        self.root, self.db, self.calls, self.since = os.path.join(top, "program"), os.path.join(top, "mail.db"), {}, int(time.time())
         shutil.rmtree(top, ignore_errors=True)
         shutil.copytree(os.path.join(files, version), self.root)
         shutil.copyfile(os.path.join(files, name + ".db"), self.db)
@@ -55,11 +71,11 @@ class Store:
 
     def rule(self, first="same", *more):
         calls = ",".join(f"{k}={n}" for k, n in sorted(self.calls.items()) if k != "update")
-        return " ".join([first, *more, *([f"calls:{calls}"] if calls else [])])
+        return " ".join([first, *more, *([f"calls:{calls}"] if calls else []), *([f"since:{self.since}-{int(time.time())}"] if calls or first == "back" else [])])
 
 
-def ask(top, path, name, rule):
-    """What count.py says about it, as run.sh asks it, and as public.py lets it through."""
+def ask(top, path, name, rule, before="", after="", whole=True):
+    """What count.py says about it, as run.sh asks it, and as public.py lets it through. The lines `before` and `after` stand beside it in the list."""
     out, there = os.path.join(top, "out"), os.path.join(top, "known")
     for d in out, there:
         shutil.rmtree(d, ignore_errors=True)
@@ -75,12 +91,12 @@ def ask(top, path, name, rule):
         shutil.copyfile(x, os.path.join(out, sums[-1]))
     line = "\t".join(["letters", "letters", *sums, name, rule])
     with open(os.path.join(out, "list.txt"), "w") as f:
-        f.write(line + "\n")
+        f.write(before + line + "\n" + after)
     r = subprocess.run([sys.executable, "-I", os.path.join(folder, "count.py"), "look", out, there], capture_output=True)
     seen = subprocess.run([sys.executable, "-I", os.path.join(folder, "public.py"), "lines"], input=r.stdout, capture_output=True, text=False).stdout.decode()
     given = subprocess.run([sys.executable, "-I", os.path.join(folder, "public.py"), "sums"], input=line.encode(), capture_output=True).stdout.decode().strip()
     check(given == line, "the list of the stores does not come through public.py", (rule, given))
-    check(r.stdout.decode() == seen, "what the count says does not come through public.py as it is", (r.stdout.decode(), seen, r.stderr.decode()[-300:]))
+    check(not whole or r.stdout.decode() == seen, "what the count says does not come through public.py as it is", (r.stdout.decode(), seen, r.stderr.decode()[-300:]))
     return seen
 
 
@@ -115,6 +131,39 @@ SPOILED = {
     "an index is gone": ("DROP INDEX messages_seen", "SCHEMA index messages_seen is gone"),
     "a column is new": ("ALTER TABLE accounts ADD COLUMN sign INTEGER NOT NULL DEFAULT 0", "SCHEMA table accounts is another"),
     "the beginning of the file": ("PRAGMA application_id = 7", "HEADER application is another"),
+}
+
+def spoil(top, path, sql):
+    """A copy of a store in which one thing is another. Gives its path, and how many rows were changed."""
+    bad = os.path.join(top, "bad.db")
+    shutil.copyfile(path, bad)
+    db = sqlite3.connect(bad)
+    changed = 0
+    for x in sql.split(";;"):
+        changed = db.execute(x).rowcount
+    db.commit()
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    db.close()
+    return bad, changed
+
+
+# What is spoiled when the store was changed from the format of an older version than 0.1.3, and what the steps to 0.1.3 have made has to be right too.
+FILLED = {
+    "the beginning of a message": ("UPDATE messages SET preview = 'Hell' WHERE id = 2", "OTHER messages: 1 rows have another preview"),
+    "an attachment has another size": ("UPDATE files SET size = 6", "OTHER files: 1 rows were made, and they are not those that 0.1.3 made of the same mail"),
+    "an attachment is not in the list": ("DELETE FROM files", "OTHER files: 0 rows were made, and they are not"),
+    "whose turn it is": ("UPDATE letters SET turn = 'own' WHERE id = 1", "OTHER letters: 2 rows were made, and they are not"),
+    "one is not among those that wait": ("DELETE FROM letters WHERE id = 1", "OTHER letters: 1 rows were made, and they are not"),
+}
+# The schema of 0.1.6, with one thing that is not as store/schema.blood has it.
+MASTER = "PRAGMA writable_schema = ON;;UPDATE sqlite_master SET sql = replace(sql, '{}', '{}') WHERE name = '{}'"
+SCHEMA = {
+    "a new column begins with 7": (MASTER.format("sign INTEGER NOT NULL DEFAULT 0", "sign INTEGER NOT NULL DEFAULT 7", "drafts"), "SCHEMA table drafts is another"),
+    "a new column has another type": (MASTER.format("sign INTEGER NOT NULL DEFAULT 0", "sign TEXT NOT NULL DEFAULT 0", "sign_uses"), "SCHEMA table sign_uses is another"),
+    "a new column may be empty": (MASTER.format("name TEXT NOT NULL DEFAULT ", "name TEXT DEFAULT ", "signs"), "SCHEMA table signs is another"),
+    "a new table has two columns": ("DROP TABLE sign_pictures;;CREATE TABLE sign_pictures(id INTEGER PRIMARY KEY, data BLOB NOT NULL)", "SCHEMA table sign_pictures is another"),
+    "a new table has another type": (MASTER.format("begun INTEGER", "begun TEXT", "sign_pictures"), "SCHEMA table sign_pictures is another"),
+    "an index is of another column": ("DROP INDEX files_size;;CREATE INDEX files_size ON files(sort)", "SCHEMA index files_size is another"),
 }
 
 with tempfile.TemporaryDirectory(dir=base) as top:
@@ -152,13 +201,28 @@ with tempfile.TemporaryDirectory(dir=base) as top:
     with open(letter, "w") as f:
         f.write("Subject: third\r\n\r\nHello\r\n")
     r = s.run("import", "--account", "later", "--address", "later@example.test", letter)
-    held(top, s, "a draft and a message after the change", "same", "+message:third", "+draft:newdraft=After")
+    came = "same", "+message:third", "+draft:newdraft=After"
+    held(top, s, "a draft and a message after the change", *came)
+    for what, sql, right in (
+        ("a message that was there has another beginning", "UPDATE messages SET preview = 'x' WHERE id = 1", "OTHER messages: 1 rows have another preview"),
+        ("a message that was there has another length for the search", "UPDATE words_docsize SET sz = x'09' WHERE id = 1", "OTHER words_docsize: 1 rows have another sz"),
+        ("the new message cannot be found", "DELETE FROM words_docsize WHERE id = 3", "OTHER words_docsize: 0 rows are new, and it has to be 1"),
+        ("the search has other settings", "UPDATE words_config SET v = 5", "OTHER words_config: 1 rows have another v"),
+        ("there is one account more", "INSERT INTO accounts(name) VALUES ('more')", "OTHER accounts: 2 rows are new, and it has to be 1"),
+        ("there is one more that waits", "INSERT INTO letters(account, turn, done, whom, told) VALUES (1, 'own', 0, '', 0)", "OTHER letters: 2 rows are new, and it has to be 1"),
+        ("there is an attachment that nobody sent", "INSERT INTO files VALUES (99, 1, 1, 1, 0, 0, 'x', 'y')", "OTHER files: 1 rows are new, and it has to be 0"),
+    ):
+        bad, changed = spoil(top, s.db, sql)
+        said = ask(top, bad, s.name, s.rule(*came))
+        check(changed == 1 and right in said, f"it is not found beside a new message: {what}", said)
     day = json.loads(s.run("update", "back", "copy", "--json").stdout)["copy"]
+    s.since = int(time.time())
     r = s.run("update", "back", "copy", day)
     s.calls = {}
     held(top, s, "a store that has gone back", "back")
     check("FAIL" in ask(top, s.db, "v013", "same"), "a store that has gone back is not the same", r.stderr)
-    for sql, right in ("UPDATE drafts SET gone = 1 WHERE id = 2", "LOST the draft queued"), ("UPDATE accounts SET name = 'x'", "OTHER accounts: 1 rows have another name"), ("DELETE FROM notices", "OTHER notices: 0 rows are new, and it has to be 1"):
+    for sql, right in ("UPDATE drafts SET gone = 1 WHERE id = 2", "LOST the draft queued"), ("UPDATE accounts SET name = 'x'", "OTHER accounts: 1 rows have another name"), ("DELETE FROM notices", "OTHER notices: 0 rows are new, and it has to be 1"), \
+            ("DELETE FROM audit WHERE action = 'undo-update'", "OTHER audit: 0 rows are new for undo-update, and 1 have to be there"), ("UPDATE audit SET at = 9 WHERE action = 'undo-update'", "OTHER audit: 1 new rows are from another time than the trial"):
         bad = os.path.join(top, "bad.db")
         shutil.copyfile(s.db, bad)
         db = sqlite3.connect(bad)
@@ -166,7 +230,7 @@ with tempfile.TemporaryDirectory(dir=base) as top:
         db.commit()
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         db.close()
-        said = ask(top, bad, "v013", "back")
+        said = ask(top, bad, "v013", s.rule("back"))
         check(right in said, f"it is not found after going back: {sql}", said)
 
     # One thing at a time, in the format of 0.1.3 and in that of 0.1.6.
@@ -185,7 +249,7 @@ with tempfile.TemporaryDirectory(dir=base) as top:
             said = ask(top, bad, "v013", s.rule())
             check(changed and " FAIL letters counted" in said and right in said, f"it is not found in the format {form}: {what}", said)
         if form == 18:
-            for sql, right in ("UPDATE signs SET name = 'x'", "OTHER signs: 1 rows have another name"), ("UPDATE sign_count SET last = 5", "OTHER sign_count: it is not the number of the last signature"), ("INSERT INTO sign_pictures VALUES (1, x'00')", "OTHER sign_pictures: 1 rows are new"), \
+            for sql, right in ("UPDATE signs SET name = 'x'", "OTHER signs: 1 rows have another name"), ("UPDATE sign_count SET last = 5", "OTHER sign_count: it is not the number of the last signature"), ("INSERT INTO sign_pictures VALUES (1, 'x', 'there', 1, 1, x'00')", "OTHER sign_pictures: 1 rows are new"), \
                     ("DROP TABLE sign_pictures", "SCHEMA table sign_pictures was not made"), ("PRAGMA user_version = 19", "FORMAT 19, and it was 17"):
                 bad = os.path.join(top, "bad.db")
                 shutil.copyfile(s.db, bad)
@@ -196,6 +260,78 @@ with tempfile.TemporaryDirectory(dir=base) as top:
                 db.close()
                 said = ask(top, bad, "v013", s.rule())
                 check(right in said, f"it is not found in what the new format adds: {sql}", said)
+            for what, (sql, right) in SCHEMA.items():
+                bad, _ = spoil(top, s.db, sql)
+                said = ask(top, bad, "v013", s.rule())
+                check(right in said, f"it is not found in the schema of 0.1.6: {what}", said)
+    for v in "v010", "v011", "v012":
+        s = Store(at, v, "v016")
+        s.run("list")
+        held(top, s, f"{v} that is spoiled, before it is")
+        for what, (sql, right) in FILLED.items():
+            if v != "v010" and " files" in sql:
+                continue
+            bad, changed = spoil(top, s.db, sql)
+            said = ask(top, bad, v, s.rule())
+            check(changed and right in said, f"it is not found in what the steps make of {v}: {what}", said)
+
+    # The log: each command that ended well has its line, with its time and its account. One that was ended can have it or not.
+    s = Store(at, "v013", "v013")
+    for words in ["list"], ["list"], ["drafts"]:
+        s.run(*words)
+    good, now = s.rule(), int(time.time())
+    held(top, s, "three commands")
+    for what, sql, rule, right in (
+        ("a line is missing", "DELETE FROM audit WHERE id = 3", good, "OTHER audit: 1 rows are new for list, and 2 have to be there"),
+        ("a line is from long ago", "UPDATE audit SET at = -99 WHERE id = 4", good, "OTHER audit: 1 new rows are from another time than the trial"),
+        ("a line is from a minute before", f"UPDATE audit SET at = {s.since - 60} WHERE id = 4", good, "OTHER audit: 1 new rows are from another time than the trial"),
+        ("a line is from a minute after", f"UPDATE audit SET at = {now + 60} WHERE id = 4", good, "OTHER audit: 1 new rows are from another time than the trial"),
+        ("a line has another account", "UPDATE audit SET account = 77 WHERE id = 5", good, "OTHER audit: 1 new rows have another account than that of the command"),
+        ("a line has no account", "UPDATE audit SET account = 0 WHERE id = 5", good, "OTHER audit: 1 new rows have another account than that of the command"),
+        ("one that was ended has its line", "UPDATE audit SET at = at", good.replace("list=2", "list=1-2"), " PASS letters counted"),
+        ("one that was ended has no line", "DELETE FROM audit WHERE id = 3", good.replace("list=2", "list=1-2"), " PASS letters counted"),
+        ("one that was ended has no line, and nor has one that was not", "DELETE FROM audit WHERE id < 5 AND id > 2", good.replace("list=2", "list=1-2"), "OTHER audit: 0 rows are new for list, and 1 have to be there"),
+        ("nobody says when it was", "UPDATE audit SET at = at", good.split(" since:")[0], "BROKEN letters counted letters: // nobody says when the commands were given"),
+    ):
+        bad, changed = spoil(top, s.db, sql)
+        said = ask(top, bad, "v013", rule)
+        check(changed > 0 and right in said, f"the log: {what}", said)
+
+    # A store that cannot be read is the fault of its own case, and what stands beside it in the list is looked at all the same.
+    s = Store(at, "v013", "v013")
+    beside = "\t".join(["week", "week", "{}", "-", "v013", "same"]) + "\n"
+    with open(s.db, "rb") as f:
+        whole = hashlib.sha256(f.read()).hexdigest()
+    bad, _ = spoil(top, s.db, "DROP TABLE raw")
+    no_raw = bad
+    for what, line, right in (
+        ("it is empty", beside.format("-"), r"FAIL week counted week: 1 wrong // LOST all of it: the store is empty"),
+        ("it has no mail", None, r"FAIL letters counted letters: 1 wrong // DAMAGED: SQLite cannot read it: no such table: raw"),
+        ("its line has no end", "week\tweek\n", r"BROKEN a line in the list of the stores is not whole"),
+        ("nobody knows what it was", beside.format(whole).replace("v013", "v019"), r"BROKEN week counted week: // .* // it is a FileNotFoundError"),
+        ("its line is of nothing", "x\0y\n", r"BROKEN a line in the list of the stores is not whole"),
+    ):
+        said = ask(top, s.db if line else no_raw, "v013", "same", *([line, beside.format(whole).replace("week", "damaged")] if line else ["", beside.format("-")]), whole="v019" not in (line or ""))
+        check(re.search(right, said) and (not line or " PASS letters counted" in said and " PASS damaged counted" in said), f"one store that cannot be read, and two that can: {what}", said)
+    # An index that is not what the table says. SQLite looks for that only with integrity_check.
+    with open(s.db, "rb") as f:
+        data = bytearray(f.read())
+    db = sqlite3.connect(s.db)
+    (page,), (size,) = db.execute("SELECT rootpage FROM sqlite_master WHERE name = 'files_size'").fetchone(), db.execute("PRAGMA page_size").fetchone()
+    db.close()
+    # The only entry: three bytes of header, for a number of one byte and the row 1, and then the size, which is 5.
+    end = (page - 1) * size + data[(page - 1) * size:page * size].rindex(b"\x03\x01\x09\x05")
+    data[end + 3] = 6
+    bad = os.path.join(top, "index.db")
+    with open(bad, "wb") as f:
+        f.write(data)
+    said = ask(top, bad, "v013", "same")
+    check("FAIL letters counted" in said and "DAMAGED: SQLite finds a fault in the store" in said, "an index that lacks a row", said)
+    # When much is wrong, it is said how much.
+    bad, _ = spoil(top, s.db, ";;".join(["DELETE FROM messages", "DELETE FROM drafts", "DELETE FROM posts", "DELETE FROM signs", "DELETE FROM undos", "DELETE FROM draft_undos"]))
+    said = ask(top, bad, "v013", "same")
+    many = re.search(r"FAIL letters counted letters: ([0-9]+) wrong // (.*)", said)
+    check(many and int(many[1]) > 9 and len(many[2].split(" // ")) == int(many[1]), "all that is wrong is said", said)
 # What is known of a store is what is in the files that the guest gets. When a program was asked first, or the log was forgotten, that is seen.
 with tempfile.TemporaryDirectory() as top:
     def same(store):

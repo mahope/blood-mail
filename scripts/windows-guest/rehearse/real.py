@@ -74,14 +74,20 @@ class Place:
         os.makedirs(self.data)
         shutil.copytree(os.path.join(work, "run", version), self.root)
         self.version, self.db, self.state = version, os.path.join(self.data, "mail.db"), os.path.join(self.root, "versions", "state")
-        # How often each command was given to the store since it was put there, as `Calls` of common.ps1.
-        self.calls = collections.Counter()
+        self.anew()
+
+    def anew(self):
+        """How often each command was given to the store since it was put there, how often it ended well, and when, as `Calls` of common.ps1."""
+        self.calls, self.well, self.since = collections.Counter(), collections.Counter(), int(time.time())
 
     def rule(self, first="same"):
-        return first + (" calls:" + ",".join(f"{k}={n}" for k, n in self.calls.items()) if self.calls else "")
+        if not self.calls and not first.startswith("back"):
+            return first
+        calls = ",".join(f"{k}={n}" if self.well[k] == n else f"{k}={self.well[k]}-{n}" for k, n in self.calls.items())
+        return f"{first}{f' calls:{calls}' if calls else ''} since:{self.since}-{int(time.time())}"
 
     def fill(self, store):
-        self.calls.clear()
+        self.anew()
         shutil.copyfile(os.path.join(files, store + ".db"), self.db)
         if os.path.exists(os.path.join(files, store + ".wal")):
             shutil.copyfile(os.path.join(files, store + ".wal"), self.db + "-wal")
@@ -97,9 +103,12 @@ class Place:
             f.write(f"mail versions 1\nnow {NEW}\nbefore {OLD[self.version][1]} \ntrial 0 mail\nend\n")
 
     def run(self, *args, limit=1800):
-        if args[0] in ("list", "drafts", "scheduled", "search", "write", "import"):
+        counts = args[0] in ("list", "drafts", "scheduled", "search", "write", "import")
+        if counts:
             self.calls[args[0]] += 1
         r = subprocess.run([os.path.join(self.root, "mail"), "--store", self.db, *args], capture_output=True, text=True, errors="replace", timeout=limit)
+        if counts and r.returncode == 0:
+            self.well[args[0]] += 1
         return r.returncode, r.stdout, r.stderr
 
     def is_new(self):
@@ -210,6 +219,16 @@ if is_large:
 # ---- a real update, by hand and by the installed version
 
 count = Count("out")
+
+
+def letter(name):
+    """As `Letter` of common.ps1."""
+    path = os.path.join(work, "try", name + ".eml")
+    with open(path, "w", newline="") as f:
+        f.write(f"From: Bo <bo@example.test>\r\nTo: me@example.test\r\nSubject: {name}\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <{name}@example.test>\r\n\r\nHello from {name}.\r\n")
+    return path
+
+
 def one(v, number, form, store):
     p = Place("before", v)
     p.fill(store)
@@ -245,17 +264,27 @@ def one(v, number, form, store):
     left = [n for n in os.listdir(p.data) if re.search(r"\.(next|before|original\.new|original\.sum)", n)]
     check(not left, "and nothing half is left", left)
     if store == "v013":
+        # A message and a draft that come later, as in the case `chain`.
+        code, out, error = p.run("write", "--account", "1", "--to", "bo@example.test", "--subject", "newdraft", "--body", "After")
+        came = p.run("import", "--account", "later", "--address", "later@example.test", letter("third"))
+        later = "same +message:third +draft:newdraft=After"
+        if check(code == 0 and came[0] == 0, "a draft and a message come after the update", f"{error} {came}"):
+            count.give(f"{store}-used", p.db, store, p.rule(later))
         code, out, error = p.run("--json", "update", "back", "copy")
         day = json.loads(out).get("copy", "") if code == 0 else ""
+        gave = p.rule(later)
+        p.anew()
         code, out, error = p.run("update", "back", "copy", day)
         # The store that made way, before anything has it open.
         way = p.db + ".replaced-1"
         if check(os.path.exists(way), "the store that made way is kept", p.tale()):
-            count.give(f"{store}-way", way, store, p.rule())
-        p.calls.clear()
+            count.give(f"{store}-way", way, store, gave)
         said = p.names(True)
         check(code == 0 and said == expected(store, True), f"going back gives {number} its copy, and what waited is a draft", f"{code} {out} {error} {said}")
         count.give(f"{store}-went-back", p.db, store, p.rule("back"))
+        came = p.run("import", "--account", "later", "--address", "later@example.test", letter("fourth"))
+        if check(came[0] == 0, f"{number} takes in a message after going back", came):
+            count.give(f"{store}-goes-on", p.db, store, p.rule("back +message:fourth"))
 
 
 def gives_up(v, number, form):
@@ -307,6 +336,7 @@ def again():
     # Not the installed one, because that would go on with the update before it writes.
     r = subprocess.run([os.path.join(work, "run", "v013", "mail"), "--store", p.db, "write", "--account", "1", "--to", "bo@example.test", "--subject", "between", "--body", "Text"], capture_output=True, text=True, timeout=600)
     p.calls["write"] += 1
+    p.well["write"] += r.returncode == 0
     more = "same +draft:between=Text"
     was = sum_of(first[0])
     check(r.returncode == 0, "0.1.3 writes a draft after 0.1.6 was ended in the middle", r.stderr)
