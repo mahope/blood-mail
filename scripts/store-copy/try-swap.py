@@ -113,7 +113,7 @@ def row(db, table, **values):
 # ---- one computer, with everything where the owner has it
 
 class Home:
-    def __init__(self, name, size=0, waits=False):
+    def __init__(self, name, size=0, waits=False, letters=0):
         self.top = TOP / name
         self.program = self.top / "Programs" / "Blood Mail"
         self.store = self.top / "mail" / "mail.db"
@@ -140,11 +140,12 @@ class Home:
         self.mail("write", "--account", "1", "--to", "bo@example.test", "--subject", "Secretdraft", "--body", "Secretbody")
         if waits: self.mail("write", "--account", "1", "--to", "bo@example.test", "--subject", "Secretplan", "--body", "Secretbody")
         shutil.rmtree(eml)
+        if letters: self.many(letters)
         with contextlib.closing(sqlite3.connect(self.store)) as db:
             row(db, "servers", account=1, url=PLACE, user="me@example.test", state="ready", sends=1)
             row(db, "identities", account=1, remote="i", name="Me", address="me@example.test")
             top = db.execute("SELECT max(id) FROM raw").fetchone()[0]
-            for n in range(size >> 25):
+            for n in range(max(0, size - self.store.stat().st_size) >> 25):
                 db.execute("INSERT INTO raw(id, data) VALUES(?, ?)", (top + 1000 + n, os.urandom(1 << 25)))
                 if n % 8 == 7: db.commit()
             db.commit()
@@ -158,6 +159,21 @@ class Home:
         if waits: self.mail("send", "2", "--at", time.strftime("%Y-%m-%d", time.localtime(time.time() + 30 * 86400)))
         self.mail("status")
         ok(f"{name}: an installed 0.1.3 with an invented store of {self.store.stat().st_size / 1e9:.2f} GB, and nothing beside it", not self.wal())
+
+    def many(self, letters):
+        """Real messages with words and a file each, brought in by the program itself, because a change of format can have to go through all of them."""
+        began, noise = time.monotonic(), base64.encodebytes(os.urandom(4_000_000))
+        words = [base64.b32encode(os.urandom(4)).decode().lower().rstrip("=") for _ in range(20_000)]
+        for part in range(0, letters, 5000):
+            eml = self.top / "eml"
+            eml.mkdir()
+            for n in range(part, min(part + 5000, letters)):
+                at, text = n * 7919 % 3_000_000 // 77 * 77, " ".join(words[(n * 31 + i * i) % 20_000] for i in range(300))
+                day = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(1_600_000_000 + n * 6000))
+                (eml / f"{n}.eml").write_bytes(f"From: P{n % 997} <p{n % 997}@example.test>\r\nTo: Me <me@example.test>\r\nSubject: Secretbulk {n}\r\nDate: {day}\r\nMessage-ID: <b{n}@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>{text}</p>\r\n--x\r\nContent-Type: application/pdf; name=a{n}.pdf\r\nContent-Disposition: attachment; filename=a{n}.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n".encode() + noise[at:at + 77 * 1300] + b"\r\n--x--\r\n")
+            self.mail("import", "--account", "Secretname", "--address", "me@example.test", str(eml))
+            shutil.rmtree(eml)
+        print(f"      {letters} more messages were brought in, in {time.monotonic() - began:.0f} s", flush=True)
 
     @property
     def vault(self): return self.store.with_name("mail.db.passwords")
@@ -378,11 +394,12 @@ def waiting():
 
 
 def large():
-    h = Home("large", SIZE)
+    h = Home("large", SIZE, letters=40_000)
     title("a window opens on it")
     h.window()
     code, out = h.swap("close", change=[ALONE])
     ok("it was open and closes", code == 0 and ours() == 0, out)
+    ok("all messages are in it", h.number("SELECT count(*) FROM messages") == 40_003)
     h.copy()
     free = shutil.disk_usage(TOP).free
     for who in "the command that changes the store", "all of it":
