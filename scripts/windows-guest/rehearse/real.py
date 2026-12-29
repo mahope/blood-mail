@@ -350,6 +350,84 @@ for v, (number, form) in OLD.items():
         part(f"{v} and a version that is not signed", refuses, v, number)
 
 
+def chain(n, p):
+    """One part of the case `chain` of update.ps1: the same commands in the same order, and each store is given with the same rule. A part goes on also when
+    something in it was not right, and so does the part after it. What each command is said to have done is what the program itself says."""
+    number, more, store = OLD["v013"][0], "same +message:third +draft:newdraft=After", "v013"
+    later = [sorted(["first", "second", "third"]), sorted(["olddraft=Before", "newdraft=After"]), [f"queued={leaves}"]]
+    back = expected(store, True)
+
+    def version(right):
+        said = p.run("version")
+        check(right in said[1], f"chain-{n}: {right} is used", f"{said} {p.tale()}")
+
+    def has(right, where=p):
+        said = where.names(True)
+        check(said == right, f"chain-{n}: it has what it has to have", said)
+
+    def bring(name):
+        came = p.run("import", "--account", "later", "--address", "later@example.test", letter(name))
+        check(came[0] == 0, f"chain-{n}: it takes in {name}", came)
+
+    def becomes():
+        shutil.rmtree(os.path.join(p.root, "versions", NEW), ignore_errors=True)
+        p.choose()
+        said = p.run("list")
+        check(p.is_new() and format_of(p.db) == FORMAT, f"chain-{n}: {number} becomes {NEW}", f"{said} {p.tale()}")
+
+    if n == 1:
+        p.fill(store)
+        version(number)
+        has(expected(store))
+        p.fill(store)
+        becomes()
+        has(expected(store))
+        count.give("chain-1-kept", p.db + ".kept", store)
+        code, out, error = p.run("write", "--account", "1", "--to", "bo@example.test", "--subject", "newdraft", "--body", "After")
+        check(code == 0, "chain-1: it writes a draft", error)
+        bring("third")
+        has(later)
+        count.give("chain-1-used", p.db, store, p.rule(more))
+    if n == 2:
+        version(NEW)
+        has(later)
+        said = p.run("update", "back")
+        check(said[0] != 0 and "update back copy" in said[2], "chain-2: `update back` is refused, and says what can be done", said)
+        said = p.run("update", "back", "copy")
+        check(said[0] == 0 and "This is lost" in said[1], "chain-2: `update back copy` says what is lost", said)
+        code, out, error = p.run("--json", "update", "back", "copy")
+        day = json.loads(out).get("copy", "") if code == 0 else ""
+        gave = p.rule(more)
+        said = p.run("update", "back", "copy", "2000-01-01")
+        check(said[0] != 0, "chain-2: another day than that of the copy is refused", said)
+        version(NEW)
+        p.anew()
+        said = p.run("update", "back", "copy", day)
+        check(said[0] == 0 and not os.path.exists(p.db + ".kept") and not os.path.exists(p.db + ".before"), "chain-2: it goes back to the copy", f"{said} {p.tale()}")
+        version(number)
+        # The store that made way, before anything has it open.
+        way = p.db + ".replaced-1"
+        if check(os.path.exists(way), "chain-2: the store that made way is kept", p.tale()):
+            count.give("chain-2-way", way, store, gave)
+            g = Place("chain-way", "v016")
+            shutil.copyfile(way, g.db)
+            if size(way + "-wal"):
+                shutil.copyfile(way + "-wal", g.db + "-wal")
+            has(later, g)
+        has(back)
+        count.give("chain-2-back", p.db, store, p.rule("back"))
+    if n == 3:
+        version(number)
+        bring("fourth")
+        becomes()
+        has([sorted(back[0] + ["fourth"]), *back[1:]])
+        count.give("chain-3-again", p.db, store, p.rule("back +message:fourth"))
+    if n == 4:
+        version(NEW)
+        has([sorted(back[0] + ["fourth"]), *back[1:]])
+        count.give("chain-4-last", p.db, store, p.rule("back +message:fourth"))
+
+
 def again():
     """Ended after the second copy was made, then 0.1.3 writes a draft, and then the update goes on. As the case `again`, but with enough room."""
     for _ in range(40):
@@ -397,6 +475,9 @@ def again():
 
 
 if signed and "v013" in OLD:
+    chained = Place("chain", "v013")
+    for n in 1, 2, 3, 4:
+        part(f"chain-{n}", chain, n, chained)
     part("the update that 0.1.3 comes between", again)
 
 # The large store is counted where it is, as in machine C.
