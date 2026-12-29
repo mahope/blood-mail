@@ -16,16 +16,16 @@ git init -q --bare "$top/source.git"; git init -q "$top/tree"
 push() { git -C "$top/tree" -c user.name=Nobody -c user.email=nobody@example.test commit -q --allow-empty -m "$1" && git -C "$top/tree" push -q "$top/source.git" HEAD:refs/heads/try/windows-guest; }
 push first; first=$(git -C "$top/tree" rev-parse HEAD)
 
-# trial NAME KIND CODE [NAME=VALUE...]: KIND is held, local or all. What goes wrong is only for machine B, and CODE is what verdict.py says of it, or - when
-# nobody can know it.
+# trial NAME KIND CODE [NAME=VALUE...]: KIND is held, local or all. What goes wrong is only for machine B, or the one in `who`, and CODE is what verdict.py says of
+# it, or - when nobody can know it.
 trial() {
-    local name=$1 kind=$2 want=$3 m k said= began=$SECONDS failed= ended=success got over=0; shift 3
+    local name=$1 kind=$2 want=$3 m k said= began=$SECONDS failed= ended=success got over=0 bad=${who:-B}; shift 3
     [ -z "$only" ] || [ "$only" = "$name" ] || return 0
     begun=$((begun + 1))
     local at="$top/$name"; declare -A job code; mkdir -p "$at/results"
     for m in A B C; do
         cp -r "$base" "$at/$m"; grep "^$m " "$top/cases.txt" > "$at/$m/files/cases.txt"
-        local more=(STOPS=); if [ $m = B ]; then more+=("$@"); fi
+        local more=(STOPS=); if [ $m = "$bad" ]; then more+=("$@"); fi
         env REHEARSAL="$here/rehearse/host.sh" GUEST_BASH="$here/rehearse/guest.sh" PAUSE=0.1 LOOK=1 STILL=4 SLOW_START=8 GITHUB_OUTPUT="$at/$m.output" "${more[@]}" "$here/try.sh" "$at/$m" $m 5 > "$at/$m.txt" 2>&1 & job[$m]=$!
     done
     if [ -n "${meanwhile:-}" ]; then sleep 1.5; eval "$meanwhile"; fi
@@ -47,15 +47,16 @@ trial() {
     k=0; python3 -I "$here/result.py" "$at/results" $ended 200 > "$at/result.txt" || k=$?
     has() { grep -qE "$2" "$at/$1/out/lines.txt" || said="$said $1 does not say $2;"; }
     lacks() { if grep -qE "$2" "$at/$1/out/lines.txt"; then said="$said $1 says $2;"; fi; }
-    got=$(tail -n 1 "$at/B/out/verdict.txt")
+    got=$(tail -n 1 "$at/$bad/out/verdict.txt")
     case $kind in
         held) [ $k = 0 ] && grep -q '^GREEN' "$at/result.txt" || said="$said all of it is not green;" ;;
         *) [ $k = 1 ] && ! grep -q '^GREEN' "$at/result.txt" || said="$said all of it is not red;" ;;
     esac
     if [ $kind = local ]; then
         [ "${code[*]}" = "0 0 0" ] || said="$said a job failed: ${code[*]};"
-        for m in A C; do [[ "$(tail -n 1 "$at/$m/out/verdict.txt")" == "HELD, machine $m: "* ]] || said="$said $m did not come to its end;"; done
-        [[ "$got" == "RED, $want: "* ]] || said="$said B says: $got;"
+        for m in A B C; do [ $m = "$bad" ] || [[ "$(tail -n 1 "$at/$m/out/verdict.txt")" == "HELD, machine $m: "* ]] || said="$said $m did not come to its end;"; done
+        [[ "$got" == "RED, $want: "* ]] || said="$said $bad says: $got;"
+        [ -z "${stopped:-}" ] || grep -qE "$stopped" "$at/$bad/out/stopped.txt" 2>/dev/null || said="$said $bad was not stopped by itself;"
         # Unless the machine itself is gone, all that does not need the case is tried, and nothing begins twice.
         if [ "${gone:-}" != yes ]; then lacks B 'BEGINS week'; has B 'SKIPPED week,'; has B 'ENDED damaged'; [[ "$*" == *link:* ]] || has B 'ENDED link'; has B 'ALL CASES DONE'; lacks B ' turn 2'; fi
     fi
@@ -78,13 +79,19 @@ trial late local 30 STOPS=letters:LATE
 trial stands local 30 STOPS=letters:stands
 trial cutoff local 30 STOPS=letters:cutoff
 trial two local 10 "STOPS=letters:UNSURE link:FAIL"
+# Windows was there two times and nothing was begun, but not in a row. And then in a row.
+trial idle local 10 STOPS=letters:FAIL "SILENT=1 3"
+gone=yes trial idletwo local 30 "SILENT=1 2"
+gone=yes stopped='no clean state' trial programs local 20 STOPS=letters:programs
+gone=yes stopped='no clean state' trial stores local 20 STOPS=letters:stores
+who=C gone=yes stopped='the large store cannot be opened or closed' trial slowopen local 20 HOST_FAULT=slowopen STOPS=letters:BROKEN
+who=C gone=yes stopped='the large store cannot be opened or closed' trial slowclose local 20 HOST_FAULT=slowclose STOPS=letters:BROKEN
 gone=yes trial dead local 30 HOST_FAULT=dead
 gone=yes trial twice local 30 "STOPS=letters:stands" HOST_FAULT=stuck
 # ---- all three are ended at once. EACH makes the other two take longer than it takes to end them.
 export EACH=6
 trial network all 20 HOST_FAULT=network
 trial netguest all 20 STOPS=letters:network
-trial everything all 20 STOPS=letters:everything
 trial sums all 20 STOPS=letters:sums
 trial blind all 20 HOST_FAULT=blind
 trial gone all - HOST_FAULT=gone

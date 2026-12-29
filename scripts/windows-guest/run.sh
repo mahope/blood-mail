@@ -7,18 +7,23 @@
 # WORK/win.iso is the evaluation of Windows 11. C needs WORK/big.img too. The results come in WORK/out.
 #
 # What stops a case, a machine or all three is written in STOPS.md. In short: whatever is wrong with one case makes that one red, those that need it are
-# skipped, and the others go on after a cold start with files that were compared. This machine ends by itself when no clean state of it is known any more. And
-# all of it is red. Only what can be wrong for all three machines, or is a doubt about that, makes out/breach.txt, and the workflow ends the other two then.
+# skipped, and the others go on after a cold start with files that were compared. This machine ends by itself when no clean state of it is known any more: the
+# guest says `BROKEN machine` then, or it is seen here. And all of it is red. Only what can be wrong for all three machines, or is a doubt about that, is
+# `BROKEN everything` and makes out/breach.txt, and the workflow ends the other two then.
 #
 # How it ends: 0 all that had to be shown was shown, and held. 10 the program did something wrong. 20 this trial went wrong itself. 30 the machine stood still, or
 # the time was over. 40 something was not decided or not tried. Only 0 is good. verdict.py says all of them, and the first that is there counts.
 #
 # The time, at the worst. Each start of a case ends at its limit in cases.txt, Windows is installed in at most 25 minutes, and a start of the
-# machine takes 1.5. A: 216 + 25 + 18 x 1.5 = 268. B: 192 + 25 + 2 x 1.5 + 7 for what is only looked at = 227. C: 203 + 25 + 3 x 1.5 + 15 for the count
-# = 248. To ask QEMU about a network takes 3 seconds for each start, and that is a minute in A. To read the large store after a fault takes 4 in
-# C. The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the disks
+# machine takes 1.5. Before each start it takes 3 seconds to ask QEMU about a network, and at most 5 to ask whether something was pushed: 8 together.
+#   A: 216 + 25 + 18 x 1.5 + 18 x 8 s + 1 for its count = 271.4
+#   B: 192 + 25 + 2 x 1.5 + 2 x 8 s + 1 for its count + 7 for what is only looked at = 228.3
+#   C: 203 + 25 + 3 x 1.5 + 3 x 8 s + 15 for its count = 247.9
+# The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the disks
 # are closed at 13. The steps together may take 341 minutes, and the job 345, so there are 4 left. A limit that is reached is red.
-# After a fault there are more cold starts, and what does not fit any more is not tried and red. Then what was tried still counts as seen.
+# All of this is without a fault. After one there is a cold start more, and `Proof` tells what was left: that is a minute in A and B, and at most 8 in C, where
+# reading the large store again takes 4 more. So one fault in C ends at 261.4, and with a second one at the worst the time can be over before all cases are. What
+# does not fit any more is not tried and red. Then what was tried still counts as seen.
 # All of the trial, from the first job to the last, is over in 6 hours. A machine that had to wait gets less than 272. See clock.sh.
 #
 # Whatever may mean that the guest is not closed off, or that its files are not the right ones, ends this machine without a look at the screen and without
@@ -125,7 +130,7 @@ watch() {
 unchanged() {
     [ -n "${REMOTE:-}" ] || return 0
     local said
-    if ! said=$(timeout 40 git ls-remote "$REMOTE" "refs/heads/${BRANCH:?}" "refs/tags/${TAG:?}" 2>/dev/null); then tell "SEEN nobody said whether something else was pushed"; return 0; fi
+    if ! said=$(timeout 5 git ls-remote "$REMOTE" "refs/heads/${BRANCH:?}" "refs/tags/${TAG:?}" 2>/dev/null); then tell "SEEN nobody said whether something else was pushed"; return 0; fi
     if [ "$said" != "$(printf '%s\trefs/heads/%s' "${PUSHED:?}" "$BRANCH")" ]; then escaped "something else was pushed or published after this was started"; fi
 }
 # The guest has no way out of this machine: QEMU is started without a network. This asks QEMU itself, after it has been started.
@@ -235,17 +240,19 @@ all_done=; trap finish EXIT; trap stopped INT TERM HUP
 # Lets count.py read what the guest has given. The machine is off. It has to be over ${GRACE:-400} s after the time for all of it, so that it cannot use
 # up the limit of the step, and then nobody would say how it went.
 count() {
-    local left code=0
+    local left code=0 slow_bad=
     if ! open_disk out mount; then tell "BROKEN the disk with the stores cannot be opened"; stop_all "nothing can be counted any more"; fi
-    if [ "$what" = C ] && ! open_disk slow slow; then tell "BROKEN the disk with the large store cannot be opened"; fi
+    if [ "$what" = C ] && ! open_disk slow slow; then tell "BROKEN the disk with the large store cannot be opened"; slow_bad=yes; fi
     left=$((end + ${GRACE:-400} - SECONDS)); if [ $left -lt 60 ]; then left=60; fi
     timeout "$left" python3 "$here/count.py" look mount known slow > count.raw || code=$?
     if [ $code = 124 ]; then tell "LATE the count was not done after $left s, and was ended"; elif [ $code != 0 ]; then tell "BROKEN count.py ended in the middle"; fi
     if clean lines < count.raw; then tee -a out/count.txt < clean.tmp; fi
     # Which stores the guest gave, with the sum of each. The disk itself is not kept.
     if [ -e mount/list.txt ] && clean sums < mount/list.txt; then cp clean.tmp out/sums.txt; fi
-    if [ "$what" = C ]; then close_disk slow slow || true; fi
+    if [ "$what" = C ] && [ -z "$slow_bad" ] && ! close_disk slow slow; then tell "BROKEN the disk with the large store cannot be closed"; slow_bad=yes; fi
     close_disk out mount || stop_all "the disk with the stores cannot be closed"; watch
+    # What was counted from the other disk is said. But the state of this one is not known any more, and the next case needs it.
+    if [ -n "$slow_bad" ]; then stop_all "the disk with the large store cannot be opened or closed"; fi
     # The guest skips what needs a case that has a fault, also one that only the count has found.
     sed -nE 's/^[0-9:]+ (FAIL|BROKEN|UNSURE|LATE) ([a-z0-9-]+) .*/\2/p' out/lines.txt out/count.txt | sort -u | grep -xFf <(awk '{ print $2 }' files/cases.txt) > failed.txt || true
     if [ -s failed.txt ] && ! put_on_stick failed.txt; then stop_all "the guest could not be told which cases have a fault"; fi
@@ -342,10 +349,11 @@ for n in $(seq "$most"); do
         count; room
         if [ "$(grep -cE " NEXT | ALL CASES DONE" out/lines.txt || true)" = "$over" ]; then tell "LATE the start $n ended in the middle, and nobody asked for it"; fi
     fi
+    if grep -qE "^[0-9:]+ BROKEN machine " out/lines.txt; then stop_all "no clean state of this machine is known any more"; fi
     if grep -q " ALL CASES DONE" out/lines.txt; then break; fi
     if [ "$(grep -c " BEGINS " out/lines.txt || true)" = "$began" ]; then
         idle=$((idle + 1)); from_stick; tell "LATE the start $n ended, and no case was begun in it"; if [ $idle -gt 1 ]; then break; fi
-    fi
+    else idle=0; fi
     if [ $SECONDS -gt $end ]; then tell "LATE the time was over after the start $n"; break; fi
     next=$(sed -n 's/^[0-9:]* NEXT \([a-z0-9-]*\).*/\1/p' out/lines.txt | tail -1)
     case "$next" in large-[0-9]*) speed=${next#large-} ;; *) speed=0 ;; esac

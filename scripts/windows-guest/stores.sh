@@ -70,6 +70,8 @@ version() {
     echo "the stores of $v are made"
 }
 # The mail comes to accounts of its own, because that of v013.db has a server.
+# The size and the sum of each, so that whoever reads the log can see which file a case has left.
+told() { local f; for f in "$@"; do echo "$f has $(stat -c %s "$f") bytes and the sum $(sha256sum "$f" | cut -d' ' -f1)"; done; }
 big() {
     local s=lin/big/mail.db; mail="$PWD/run/v013/mail"; mkdir lin/big; cp files/v013.db "$s"; letter large
     m import --account large --address large@example.test lin/large.eml
@@ -77,11 +79,11 @@ big() {
     m import --account bulk --address bulk@example.test lin/many
     rm -r lin/many
     m list | grep large > /dev/null; closed "$s"; mv "$s" big.db; known big.db big
-    sha256sum big.db | cut -d' ' -f1 > files/big.sum; stat -c '%n has %s bytes' big.db; echo "the large store is made"
+    sha256sum big.db | cut -d' ' -f1 > files/big.sum; echo "big.db has $(stat -c %s big.db) bytes and the sum $(cat files/big.sum)"; echo "the large store is made"
 }
 
 case "$part" in
-    ""|large) for x in v010 v011 v012 v013; do version $x; done; stat -c '%n has %s bytes' files/*.db files/*.wal; if [ "$part" = large ]; then big; fi ;;
+    ""|large) for x in v010 v011 v012 v013; do version $x; done; told files/*.db files/*.wal; if [ "$part" = large ]; then big; fi ;;
     big) big ;;
     *) version "$part" ;;
 esac

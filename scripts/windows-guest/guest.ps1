@@ -8,7 +8,7 @@ if ($env:COMPUTERNAME -ne 'DISPOSABLE' -and -not ($env:OS -ne 'Windows_NT' -and 
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
 $w = if ($env:OS -eq 'Windows_NT') { "$env:USERPROFILE\bm15" } else { $env:GUEST_HOME }
 if (-not (Test-Path $w)) { [void](New-Item -ItemType Directory $w) }
-$script:case = $Case; $script:only = $Case -eq 'owners'; $script:stopped = $false
+$script:case = $Case; $script:only = $Case -eq 'owners'; $script:stopped = $false; $script:shared = $false
 foreach ($x in 'common', 'update', 'kill', 'odd', 'large') { . ([IO.Path]::Combine($src, "$x.ps1")) }
 
 # The old programs need the runtime of Visual C++, which this Windows does not have. It is found by the path, so no folder of a program gets
@@ -51,9 +51,9 @@ $again = $all.Count -gt 0 -and @($all | Where-Object { (Peek (J $w "turn-$($_.na
 try {
   if ($win) {
     $net = @(Get-NetAdapter -ErrorAction SilentlyContinue).Count; Log "SEEN machine $machine, network adapters: $net, $env:PROCESSOR_ARCHITECTURE, started $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('HH:mm:ss'))`n$((Get-CimInstance Win32_OperatingSystem).Caption)"
-    if ($net -ne 0) { throw 'there is a network in this machine, so nothing is tried' }
+    if ($net -ne 0) { Shared 'there is a network in this machine, so nothing is tried' }
   }
-  if ($env:GUEST_NET -and -not $win) { throw 'there is a network in this machine, so nothing is tried' }
+  if ($env:GUEST_NET -and -not $win) { Shared 'there is a network in this machine, so nothing is tried' }
   if ($all.Count -eq 0) { throw "there are no cases for machine $machine" }
   for ($i = 0; $i -lt $all.Count; $i++) {
     $c = $all[$i]; $name = $c.name; $mark = J $w "turn-$name"; $cut = $c.flags -contains 'cut'
@@ -78,12 +78,12 @@ try {
     }
     # The host reads which one is next, because that can need another speed of the disk.
     $fault = (Peek $log) -match "(?m)^[\d:]+ (FAIL|UNSURE|BROKEN|LATE) $name\b"; Mark (J $w "$(if ($fault) { 'fault' } else { 'good' })-$name") 1
-    if ($fault -and $machine -eq 'B') { Rescue $name }
+    if ($fault) { Proof $name; if ($machine -eq 'B') { Rescue $name } }
     Mark $mark 9; $next = if ($i + 1 -lt $all.Count) { $all[$i + 1].name } else { 'nothing' }
     # After a fault the next one gets a cold start too, so that nothing in the memory of Windows is left of it.
     if (($c.flags -contains 'off' -or $fault) -and $next -ne 'nothing') { Log "NEXT $next"; Off }
   }
   Log 'ALL CASES DONE'
   if ($again) { foreach ($c in $looks) { $x = Script 'guest.ps1' "-Case $($c.name)"; [void]$x.Handle; if (-not $x.WaitForExit($c.minutes * 60000)) { EndAll $x; Log "SEEN only looked at: $($c.name) was not done after $($c.minutes) minutes" } } }
-} catch { Log "BROKEN everything $(Fault $_)" }
+} catch { Log "BROKEN $(if ($script:shared) { 'everything' } else { 'machine' }) $(Fault $_)" }
 Off

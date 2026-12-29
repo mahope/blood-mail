@@ -26,24 +26,44 @@ No clean state of this machine is known any more. What it has not tried counts a
 - Windows could not be installed.
 - Nothing comes from Windows for 15 minutes after a start.
 - It stood still two times in one start.
-- Two starts ended, and no case was begun in them.
-- The disk with the stores cannot be opened or closed, or the guest cannot be told which cases have a fault.
-- Its time is over: 272 minutes, or what is left of the 6 hours.
+- Two starts in a row ended, and no case was begun in them.
+- Something of this machine is wrong between two cases (`BROKEN machine`): a program of ours still runs, the small disk is not empty, a disk is not there, a store that
+  was made here is not what its sum says, or a file cannot be read or removed.
+- What a case left behind could not be moved away whole.
+- The disk with the stores or the one with the large store cannot be opened or closed, or the guest cannot be told which cases have a fault.
+- It could not be prepared: the source, a public release, Python, Windows or a package could not be fetched, a release could not be unpacked, or a disk or a store
+  could not be made. Then it gives no results, and that is red too.
+- Its time is over: 272 minutes, or what is left of the 6 hours. Or it began so late that too little is left.
 
 ## All three end at once
 
-The job of the machine fails, and `fail-fast` in the workflow ends the other two. A doubt counts as much as the thing itself. Nothing of that machine is kept,
-because that would take time first; it is in its log.
+Only what can be wrong for all of them, because they have it in common, or a breach of what this trial may do. The job of the machine fails, and `fail-fast` in the
+workflow ends the other two. A doubt counts as much as the thing itself. Nothing of that machine is kept, because that would take time first; it is in its log.
 
 - The guest has a network: QEMU says so, has a network of the computer open, or the guest finds one.
-- Something is wrong between two cases: a program of ours still runs, the small disk is not empty, or a file is not what its sum says.
-- What a case left behind could not be moved away whole.
+- A file that all three were given is not what its sum says: a program of ours, a script, the runtime, a release, the draft, Python or Windows. In the guest that is
+  `BROKEN everything`.
 - What the guest says could not be looked at, so that something could be shown that may not be.
 - Something else was pushed to the branch, or a tag of the version on trial was made. It is asked before each start, without a key.
-- `run.sh` ended in a way that nobody knows, or its number and its last line do not say the same.
-- A step before or after the trial fails: a sum of a file, the release, the draft, the key that GitHub has to take back, the disks, the stores, a guest that still
-  runs, or something in what is to be kept that may not be there.
-- It is a second attempt of the same run, or the machine began too late.
+- `run.sh` ended in a way that nobody knows, or its number and its last line do not say the same. It can have been one of the things above, and nobody would know.
+- Another step before or after the trial fails: the latest release or the draft is another or cannot be read, GitHub does not take the key back, a script for Windows
+  cannot be read, a guest still runs, or there is something in what is to be kept that may not be there.
+- It is a second attempt of the same run.
 
 The draft can only be read with a key, and each machine gives its key back before anything is installed. So a draft that was changed is seen when a machine
 fetches it, and by the job `nothing was published` at the end. In between only a published version is seen, by its tag.
+
+## What is left of a case that was red
+
+Everybody can read what is kept, so no store, no program and no disk is. What there is later is text:
+
+- In the log, before anything else is stopped: each file that the case has left in its folders with mail, with its size and its sum. The sums of the stores that it began
+  with are in the log too, where they are made.
+- After the machine was turned off: for each of its stores, also the copies, each field that is another than it was, with the table and how many rows. That is a line
+  `SEEN CASE left`. A list of all stores that were given to the host, with their sums, is in `sums.txt`.
+
+This is lost: the files themselves; what is in a field that is another, because only the name of the field and the number of rows are said; which bytes are another in a
+file that SQLite cannot read; what programs said that is not in `public.txt`; and what was not read when the five minutes for this were over. When the machine stood
+still, its case is told after the next start, and when there is none, not at all. When all three are ended at once, the machine that did it is turned off at that moment. Its
+log has the files and the sums of cases that were over, but the stores of the last start are not compared any more, and nothing is kept of it. The other two machines
+have no time to say more than what is in their logs either.

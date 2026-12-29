@@ -7,7 +7,7 @@ ask() { echo "(qemu) info network"; echo "(qemu) "; [ "${HOST_FAULT:-}" != netwo
 stick() { mkdir -p home disks; }
 from_stick() { :; }
 room() { :; }
-put_on_stick() { cp "$1" files/; if [ "${HOST_FAULT:-}" = spoiled ]; then echo x >> files/v010.db; fi; if [ "${HOST_FAULT:-}" = spoiledbig ]; then echo x >> disks/BIG/big.db; fi; }
+put_on_stick() { cp "$1" files/; case "${HOST_FAULT:-}" in spoiled) echo x >> files/v010.db ;; spoiledfile) echo x >> files/v013.update.txt ;; esac; if [ "${HOST_FAULT:-}" = spoiledbig ]; then echo x >> disks/BIG/big.db; fi; }
 # To see all that is said about one fault, and not only the first of it.
 if [ -n "${HOST_GOES_ON:-}" ]; then watch() { :; }; fi
 # The disk of the large store has as much room for each byte of it as that of C has: 28216664 KB for a store of 7186612. The 67 MB that the new version wants
@@ -16,8 +16,8 @@ install_windows() { tell "SEEN this is a rehearsal, with programs that only look
 make_disks() { mkdir -p disks/OUT disks/SMALL disks/EXFAT disks/SLOW disks/BIG; if [ "$what" = C ]; then cp big.db disks/BIG/; echo $(($(stat -c %s big.db) * 28216664 / 7186612 + 67108864)) > disks/SLOW/.size; fi; if [ "${HOST_FAULT:-}" = left ]; then mkdir disks/SMALL/data; fi; }
 choose_disks() { extra=(); echo "$1" > disks/SLOW/.speed; }
 make_look() { :; }
-open_disk() { rmdir "$2" && ln -s "disks/${1^^}" "$2"; }
-close_disk() { rm "$2" && mkdir "$2"; }
+open_disk() { [ "${HOST_FAULT:-}:$1" != slowopen:slow ] && rmdir "$2" && ln -s "disks/${1^^}" "$2"; }
+close_disk() { rm "$2" && mkdir "$2" && [ "${HOST_FAULT:-}:$1" != slowclose:slow ]; }
 # What it is given are the two serial ports: -serial file:X -serial file:Y.
 boot() {
     GUEST_SERIAL="$PWD/${3#file:}" GUEST_BEAT="$PWD/${5#file:}" setsid "$here/rehearse/machine.sh" > "screen-$1.log" 2>> guest-errors.txt &
@@ -31,7 +31,7 @@ if [ "${HOST_FAULT:-}" = dead ]; then
 fi
 if [ "${HOST_FAULT:-}" = suspicion ]; then
     # While the host looks at a guest that stands still, something is said that nobody may wait with. To look at the screen takes a moment too.
-    picture() { case "$1" in still-*) echo "$(date +%T) BROKEN everything 7 programs of ours still run between two cases" >> "$raw" ;; esac; }
+    picture() { case "$1" in still-*) echo "$(date +%T) BROKEN everything there is a network in this machine, so nothing is tried" >> "$raw" ;; esac; }
 fi
 # All of the machine but the script that leads it, which begins it once more.
 start_again() { touch again; for p in $(pgrep -g "$pid"); do if [ "$p" != "$pid" ]; then kill -9 "$p" 2>/dev/null || true; fi; done; }

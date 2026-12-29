@@ -110,7 +110,11 @@ def sum_of(path):
 def fetch(out, name, log, slow, folder):
     """The path of a store that can be read. The name of a copy is its sum, so one that is not whole is a fault of the trial."""
     if name.startswith("@SLOW:"):
-        return os.path.join(slow, name.removeprefix("@SLOW:"))
+        path = os.path.join(slow, name.removeprefix("@SLOW:"))
+        # Its disk could not be opened. SQLite would say that of the store, and then it would look like a fault of the program.
+        if not os.path.exists(path):
+            raise FileNotFoundError("the store is not there")
+        return path
     path = os.path.join(folder, "mail.db")
     for want, to in (name, path), (log, path + "-wal"):
         if want == "-":

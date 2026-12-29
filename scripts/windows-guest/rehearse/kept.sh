@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tries what is said of the screen, what happens when nothing can be written, and what may be kept: rehearse/kept.sh FOLDER WORK. FOLDER is
-# scripts/windows-guest. It takes a few seconds, and needs neither PowerShell nor QEMU. The functions are those of run.sh, and the step is that of the workflow.
+# Tries what is said of the screen, what happens when nothing can be written, what may be kept, and what of the steps before the trial ends one machine or all three:
+# rehearse/kept.sh FOLDER WORK. FOLDER is scripts/windows-guest. It takes a few seconds, and needs neither PowerShell nor QEMU. The functions are those of run.sh, and the
+# steps are those of the workflow, with programs in the place of git, gh, curl and sudo that only look like them.
 set -uo pipefail
 here="$(cd "$1" && pwd)"; mkdir -p "$2"; work="$(cd "$2" && pwd)/kept"; rm -rf "$work"; mkdir "$work"; cd "$work" || exit 1; umask 077
 flow="$here/../../.github/workflows/windows-guest.yml"; wrong=0
@@ -39,7 +40,8 @@ at_all 'rm out/lines.txt; mkdir out/lines.txt; echo "12:00:00 BEGINS letters tur
 if [ $code = 1 ] && grep -qx found said.txt && ! grep -qx on said.txt; then right "a line that cannot be written down stops all of it"; else bad "a line that cannot be written down: $code, $(cat said.txt)"; fi
 
 # The step of the workflow that looks at what will be kept, as it stands there.
-awk -v n="      - name: Look at what will be kept" '$0 == n { f = 1; next } f && /^      - / { exit } f && /^        run: \|/ { r = 1; next } r && /^          / { print substr($0, 11); next } r && NF { exit }' "$flow" > keep.sh
+script() { awk -v n="      - name: $1" '$0 == n { f = 1; next } f && /^      - / { exit } f && /^        run: \|/ { r = 1; next } r && /^          / { print substr($0, 11); next } r && NF { exit }' "$flow"; }
+script "Look at what will be kept" > keep.sh
 grep -q 'ok=yes' keep.sh || bad "the step of the workflow was not found"
 # A computer without `file` gets something that is enough for this.
 if ! command -v file > /dev/null; then
@@ -63,5 +65,64 @@ ln -s "$work/disk.img" $o/out.img; refuse "a link to a disk"
 ln -s "$work/said.txt" $o/more.txt; refuse "a link with the name of a text"
 mkdir $o/more; refuse "a folder"
 if [ "$(grep -cE '^          path: \$\{\{ runner\.temp \}\}/w/out$' "$flow")" = 1 ] && [ "$(grep -c 'uses: actions/upload-artifact@' "$flow")" = 1 ] && ! grep -qiE 'actions/cache|cache:' "$flow"; then right "only out is kept"; else bad "the workflow keeps something else"; fi
+
+# The steps before the trial. before NAME LOCAL|ALL|GOES STEP [NAME=VALUE...]: LOCAL sets ENDED or fails without `doubt` in a step that may, and ALL fails.
+mkdir fakes; cat > fakes/any <<'SH'
+#!/usr/bin/env bash
+me=$(basename "$0"); case " ${NOT:-} " in *" $me "*) exit 1 ;; esac
+case "$me $*" in
+    "git fetch "*) case " ${NOT:-} " in *" fetch "*) exit 1 ;; esac ;;
+    "git rev-parse HEAD") echo "${HEAD:-$GITHUB_SHA}" ;;
+    "git ls-remote "*) printf '%s\trefs/heads/try/windows-guest\n' "$GITHUB_SHA" ;;
+    "gh api "*/releases/latest*) echo "${NOW:-$LATEST}" ;;
+    "gh api "*/git/ref/*) echo "$GITHUB_SHA" ;;
+    "gh api -H "*) echo x ;;
+    "gh api "*/releases/*) printf '{"draft":%s,"tag_name":"v0.1.6","published_at":null,"assets":[{"name":"mail-0.1.6-windows-x64.tar.gz","id":1},{"name":"mail-0.1.6-linux-x64.tar.gz","id":2},{"name":"update.txt","id":3}]}' "${HIDDEN:-true}" ;;
+    "gh release download "*) case " ${NOT:-} " in *" public "*) exit 1 ;; esac; mkdir -p "${@: -1}"; for k in windows linux; do echo x > "${@: -1}/mail-${3#v}-$k-x64.tar.gz"; done; echo x > "${@: -1}/update.txt" ;;
+    "sha256sum -c"*) cat > /dev/null; [ "${SUMS:-good}" = good ] ;;
+    "sha256sum "*) for f in "${@:-}"; do echo "$(printf '%064d' 0)  $f"; done ;;
+    "tar "*) d="${*: -1}"; mkdir -p "$d"; case "$d" in ../*) echo x > "$d/mail.exe" ;; *) mkdir "$d/m"; echo x > "$d/m/mail"; chmod 700 "$d/m/mail" ;; esac ;;
+    "curl "*) for ((i = 1; i < $#; i++)); do case "${!i}" in -sfo) i=$((i + 1)); echo x > "${!i}" ;; esac; done ;;
+esac
+SH
+chmod 700 fakes/any; for x in git gh sha256sum tar curl unzip sudo ls sleep; do ln -s any fakes/$x; done
+before() {
+    local name=$1 want=$2 step=$3 at="$work/step" code=0 got; shift 3
+    rm -rf "$at"; mkdir -p "$at/tree" "$at/temp/w"; : > "$at/env"; : > "$at/output"; script "$step" > "$at/step.sh"
+    [ -s "$at/step.sh" ] || { bad "the step was not found: $step"; return; }
+    (cd "$at/tree" && env PATH="$work/fakes:$PATH" GITHUB_ENV="$at/env" GITHUB_OUTPUT="$at/output" RUNNER_TEMP="$at/temp" GITHUB_SHA=$(printf '%040d' 1) GITHUB_RUN_ATTEMPT=1 GITHUB_WORKSPACE="$here/../.." GH_REPO=a/b MACHINE=B \
+        BEGAN="$(date +%s)" DRAFT=1 LATEST=v0.1.3 SUM_WINDOWS="$(printf '%064d' 0)" SUM_LINUX="$(printf '%064d' 0)" SUM_UPDATE="$(printf '%064d' 0)" "$@" bash -e "$at/step.sh") > "$at/said.txt" 2>&1 || code=$?
+    got=GOES; if grep -qx ENDED=yes "$at/env"; then got=LOCAL; fi
+    if [ $code != 0 ]; then
+        got=ALL; if awk -v n="      - name: $step" '$0 == n { f = 1; next } f && /^      - / { exit } f' "$flow" | grep -q 'continue-on-error: true' && ! grep -qx doubt=yes "$at/output"; then got=LOCAL; fi
+    fi
+    if [ "$got" = "$want" ]; then right "before the trial, $name: $got"; else bad "before the trial, $name: $got and not $want, with $code: $(tail -n 2 "$at/said.txt")"; fi
+}
+may="See that this may be tried"; get="Fetch the releases, and the draft of 0.1.6"
+before "all is well" GOES "$may"
+before "it came too late" LOCAL "$may" BEGAN=$(($(date +%s) - 241 * 60))
+before "something was published" ALL "$may" NOW=v0.1.6
+before "a second attempt" ALL "$may" GITHUB_RUN_ATTEMPT=2
+before "the source is there" GOES "Fetch the source"
+before "the source could not be fetched" LOCAL "Fetch the source" NOT=fetch
+before "the source is another" ALL "Fetch the source" HEAD=another
+before "all files are there" GOES "$get"
+before "a public release could not be fetched" LOCAL "$get" NOT=public
+before "Python could not be fetched" LOCAL "$get" NOT=curl
+before "a release could not be unpacked" LOCAL "$get" NOT=tar
+before "a sum is another" ALL "$get" SUMS=bad
+before "the draft is no draft" ALL "$get" HIDDEN=false
+before "the draft could not be read" ALL "$get" NOT=gh
+before "the machine is ready" GOES "Prepare the machine"
+before "a package could not be installed" LOCAL "Prepare the machine" NOT=sudo
+before "Windows could not be fetched" LOCAL "Prepare the machine" NOT=curl
+before "Windows is another file" ALL "Prepare the machine" SUMS=bad
+before "the stores could not be made" LOCAL "Make the stores with invented mail"
+before "only this machine could not be prepared" LOCAL "See whether only this machine ends" DOUBT=
+before "it can be wrong for all of them" ALL "See whether only this machine ends" DOUBT=yes
+before "GitHub does not take the key back" ALL "Give the key back" NOT=sleep
+# What comes after a machine that has ended is skipped, but for the key, which is given back always, and what looks for a guest.
+left=$(awk '/^  guest:/ { g = 1; next } g && /^  [a-z]/ { exit } g && /^      - name: / { if (n != "" && !ok) print n; n = substr($0, 15); ok = 0 } g && /^        if: .*env\.ENDED != .yes./ { ok = 1 } END { if (!ok) print n }' "$flow")
+if [ "$left" = "$(printf '%s\n' "$may" "Give the key back" "See that no guest runs any more")" ]; then right "what comes after a machine that has ended is skipped"; else bad "these steps go on after a machine has ended: $left"; fi
 if [ $wrong -gt 0 ]; then echo "$wrong things are wrong with what is kept, see $work"; exit 1; fi
 cd /; rm -rf "$work"; echo "nothing but text is kept, and no picture is"

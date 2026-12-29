@@ -2,8 +2,8 @@
 # To read all of it takes minutes on a slow disk, so its sum comes from the host, and nothing is read more often than it has to be.
 
 # The host looks at this store where it is, in the next pause. Nothing here may change it before that.
-function KeepThere($f, $label) {
-  $line = "$script:case`t$label`t@SLOW:data/mail.db`t-`tbig`tsame$(Calls $f.db)`n"
+function KeepThere($f, $label, $rule = 'same') {
+  $line = "$script:case`t$label`t@SLOW:data/mail.db`t-`tbig`t$rule$(Calls $f.db)`n"
   $s = New-Object IO.FileStream (J (Drive 'OUT') 'list.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes($line); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
 }
 
@@ -36,7 +36,7 @@ function Granted($f) { Must 'room' ((State $f) -notmatch $asks) "there was room,
 function Load($f, $sum) {
   Install $f; Put $f; if (@(Originals $f).Count) { RemoveCopy $f $sum 'it was left by the case before this one' }
   Get-ChildItem $f.data -Force | Remove-Item -Recurse -Force -ErrorAction Stop
-  $clock = [Diagnostics.Stopwatch]::StartNew(); CopyFirm (J (Drive 'BIG') 'big.db') $f.db; Anew $f.db; Log "   $(Size $f.db) bytes were written in $([int]$clock.Elapsed.TotalSeconds) s"
+  $clock = [Diagnostics.Stopwatch]::StartNew(); Noted $f.data 'big'; CopyFirm (J (Drive 'BIG') 'big.db') $f.db; Anew $f.db; Log "   $(Size $f.db) bytes were written in $([int]$clock.Elapsed.TotalSeconds) s"
 }
 # The drafts and what waits, exactly. The list shows only the latest of the messages, and count.py counts all of them.
 function Few($f) { "$(Subjects $f 'drafts' 'drafts') | $(Subjects $f 'scheduled' 'scheduled')" }

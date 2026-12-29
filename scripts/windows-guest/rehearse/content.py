@@ -309,6 +309,7 @@ with tempfile.TemporaryDirectory(dir=base) as top:
         ("it has no mail", None, r"FAIL letters counted letters: 1 wrong // DAMAGED: SQLite cannot read it: no such table: raw"),
         ("its line has no end", "week\tweek\n", r"BROKEN a line in the list of the stores is not whole"),
         ("nobody knows what it was", beside.format(whole).replace("v013", "v019"), r"BROKEN week counted week: // .* // it is a FileNotFoundError"),
+        ("its disk is not there", beside.format("@SLOW:data/mail.db"), r"BROKEN week counted week: // the store is not there // it is a FileNotFoundError"),
         ("its line is of nothing", "x\0y\n", r"BROKEN a line in the list of the stores is not whole"),
     ):
         said = ask(top, s.db if line else no_raw, "v013", "same", *([line, beside.format(whole).replace("week", "damaged")] if line else ["", beside.format("-")]), whole="v019" not in (line or ""))

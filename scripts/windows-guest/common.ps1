@@ -175,8 +175,12 @@ function Points { foreach ($p in ($tally.Keys | Sort-Object)) { if ($wrong[$p] -
 
 # ---- from one case to the next
 
+# For what can be wrong for all three machines: it ends all of them. Whatever else goes wrong between two cases ends only this one. See STOPS.md.
+function Shared($why) { $script:shared = $true; throw $why }
+# The files on the stick that were made on this computer alone. All others are what the three machines have in common: the programs, the scripts and the runtime.
+$ofHere = '^(v01[0-3](-kill|-kill-log|-kill-again)?\.(db|wal)|leaves\.txt|big\.sum|what\.txt)$'
 # Sees that a case begins with nothing left of another: no program of ours, and nothing on the small disk. After a fault the files on the stick,
-# which all cases take their programs and stores from, have to be the ones that the host gave too. If not, nothing more is tried.
+# which all cases take their programs and stores from, have to be the ones that the host gave too. If not, nothing more is tried here.
 function Fresh($machine, $faults) {
   EndAll; $left = @(Ours); if ($left.Count) { throw "$($left.Count) programs of ours still run between two cases" }
   if ($machine -eq 'B') { $top = Drive 'SMALL'; foreach ($n in 'data', 'fill', '.free') { if (Test-Path (J $top $n)) { throw "$n is left on the small disk between two cases" } } }
@@ -186,7 +190,9 @@ function Fresh($machine, $faults) {
   $n = 0
   foreach ($line in (Text (J $src 'sums.txt')) -split "`r?`n") {
     if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { continue }
-    $sum = $Matches[1]; $file = $Matches[2]; $n++; if ((Hash (J $src $file)) -ne $sum) { throw "$file is not what it was before the fault" }
+    $sum = $Matches[1]; $file = $Matches[2]; $n++; if ((Hash (J $src $file)) -eq $sum) { continue }
+    # One that cannot be read says nothing about the others. One that is another than all three were given does.
+    $why = "$file is not what it was before the fault"; if ($file -match $ofHere) { throw $why } else { Shared $why }
   }
   if ($n -lt 10) { throw "only $n files could be compared after the fault" }
   Log "SEEN $n files are as they were before the fault"
@@ -303,8 +309,10 @@ function Strike($x, $inner) { try { $x.Kill() } catch { }; if ($inner) { try { $
 
 # ---- a folder with an installed program, and its mail
 
+# Which folders with mail a case has, and which store of stores.sh was put there. `Proof` reads it when the case is over.
+function Noted($data, $store = '') { [IO.File]::AppendAllText((J $w 'places.txt'), "$script:case`t$data`t$store`n", $utf) }
 function Place($name, $v, $data = '') {
-  $dir = J $w $name; if (-not $data) { $data = J $dir 'data' }
+  $dir = J $w $name; if (-not $data) { $data = J $dir 'data' }; Noted $data
   return @{ name = $name; dir = $dir; data = $data; db = (J $data 'mail.db'); exe = (J $dir 'mail.exe'); versions = (J $dir 'versions'); state = (J $dir 'versions' 'state'); log = $false; old = $old[$v]; v = $v }
 }
 # Removes a folder. Windows can hold a program for a moment after it has ended. A link to another folder goes first, and not what is in that.
@@ -327,7 +335,7 @@ function Install($f, $v = '') {
 }
 # The mail that a case begins with. The files are from stores.sh, and .wal is a log that is not in the store yet.
 function Fill($f, $store) {
-  $f.log = There (J $src "$store.wal"); $why = ''
+  $f.log = There (J $src "$store.wal"); $why = ''; Noted $f.data $store
   for ($i = 0; $i -lt 10; $i++) {
     try {
       Get-ChildItem $f.data -Force | Remove-Item -Recurse -Force -ErrorAction Stop
@@ -432,6 +440,30 @@ function Keep($f, $label, $base, $rule = 'same', $db = '') {
   }
   $line = "$script:case`t$label`t$($sums -join "`t")`t$base`t$rule$(Calls $db ($rule -match '^back'))`n"
   $s = New-Object IO.FileStream (J $out 'list.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes($line); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
+}
+# After a fault: what the case has left, as text. The disks are not kept, because everybody can read what is, so this is all that there is later. First each file
+# with its size and its sum, which come out of the machine at once. Then the host gets each store, and says of each field that is another where it is: see
+# `look` in count.py. A store of 7 GB is looked at where it is. Nothing that goes wrong here is a fault, and it has five minutes, because a slow disk takes three
+# for each large file.
+function Proof($name) {
+  $script:case = $name
+  try {
+    EndAll; $clock = [Diagnostics.Stopwatch]::StartNew(); $from = [ordered]@{}
+    foreach ($l in (Peek (J $w 'places.txt')) -split "`n") { $one, $data, $store = $l -split "`t"; if ($one -cne $name -or [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($data)) -eq 'look') { continue }; if ($store -or -not $from[$data]) { $from[$data] = $store } }
+    foreach ($data in @($from.Keys)) {
+      $files = @(Get-ChildItem $data -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object FullName); $told = @()
+      foreach ($x in $files) {
+        $sum = 'was not read, because there was no time'; if ($clock.Elapsed.TotalSeconds -lt (Cap 300)) { $sum = try { Hash $x.FullName } catch { 'cannot be read' } }
+        $told += "$($x.Name) has $($x.Length) bytes: $sum"
+      }
+      Log "SEEN $name has left $($files.Count) files in`n$data`n$($told -join "`n")"
+      if (-not $from[$data]) { continue }
+      foreach ($x in $files | Where-Object { $_.Name -match '^mail\.db(\.(before|kept|damaged|next|original-[0-9a-f]{16}|replaced-[0-9]+))?$' }) {
+        if ($x.Length -lt 1GB -and $from[$data] -ne 'big') { Keep $null 'left' $from[$data] 'look' $x.FullName }
+        elseif ($x.Name -eq 'mail.db' -and (Peek (J (Drive 'OUT') 'list.txt')) -notmatch "(?m)^$name`t[^`t]+`t@SLOW:") { KeepThere @{ db = $x.FullName } 'left' 'look' }
+      }
+    }
+  } catch { Log "SEEN what $name has left could not be told:`n$(Fault $_)" } finally { $script:case = '' }
 }
 
 # ---- where the new version is in its work, seen from the files

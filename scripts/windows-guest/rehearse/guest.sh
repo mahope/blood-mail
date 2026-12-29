@@ -4,12 +4,15 @@
 #   FAIL UNSURE BROKEN LATE   the case says this, as when something was wrong in it
 #   stands                    nothing comes any more in the middle of the case, also no sign of life. The host starts the machine again
 #   cutoff                    the machine is off in the middle of the case, and nobody asked for it
-#   network everything sums   said in place of the case, as when the guest has a network, when two cases are not apart, or a file is another than before
+#   network sums              said in place of the case, and wrong for all machines: the guest has a network, or a file that all of them have is another than before
+#   programs stores           the same, and wrong for this machine alone: two cases are not apart, or a store that was made here is another than before
 #   unknown                   a line that has none of the words that the host knows
+# SILENT has the numbers of the starts in which Windows is there, and no case is begun.
 set -uo pipefail
 say() { echo "$(date +%T) $*" >> "$GUEST_SERIAL"; }
 ( while :; do echo "$(date +%T) alive, 5000 MB free, mail: 0" >> "$GUEST_BEAT"; sleep 0.5; done ) & beat=$!
 off() { kill "$beat" 2>/dev/null; exit; }
+echo x >> home/starts; if [[ " ${SILENT:-} " == *" $(wc -l < home/starts) "* ]]; then sleep 1; off; fi
 mapfile -t cases < <(grep -E '^[ABC] ' files/cases.txt)
 for i in "${!cases[@]}"; do
     read -r _ name _ flags points <<< "${cases[$i]}"; mark="home/turn-$name"; next=nothing
@@ -22,8 +25,9 @@ for i in "${!cases[@]}"; do
     what=$(tr ' ' '\n' <<< "${STOPS:-}" | sed -n "s/^$name://p")
     case "$what" in
         network) say "BROKEN everything there is a network in this machine, so nothing is tried"; off ;;
-        everything) say "BROKEN everything 2 programs of ours still run between two cases"; off ;;
-        sums) say "BROKEN everything v013.db is not what it was before the fault"; off ;;
+        sums) say "BROKEN everything v013.update.txt is not what it was before the fault"; off ;;
+        programs) say "BROKEN machine 2 programs of ours still run between two cases"; off ;;
+        stores) say "BROKEN machine v013.db is not what it was before the fault"; off ;;
     esac
     echo 1 > "$mark"; say "BEGINS $name turn 1"; sleep "${EACH:-1}"
     case "$what" in
