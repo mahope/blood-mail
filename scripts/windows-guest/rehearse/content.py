@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import resource
 import shutil
 import sqlite3
 import subprocess
@@ -75,8 +76,9 @@ class Store:
         return " ".join([first, *more, *([f"calls:{calls}"] if calls else []), *([f"since:{self.since}-{int(time.time())}"] if calls or first == "back" else [])])
 
 
-def ask(top, path, name, rule, before="", after="", whole=True, gives=(), log=b""):
-    """What count.py says about it, as run.sh asks it, and as public.py lets it through. The lines `before` and `after` stand beside it in the list."""
+def ask(top, path, name, rule, before="", after="", whole=True, gives=(), log=b"", slow="", small=False):
+    """What count.py says about it, as run.sh asks it, and as public.py lets it through. The lines `before` and `after` stand beside it in the list.
+    `slow` is the disk of the large store, and with `small` no file may grow, as on a disk that is full."""
     out, there = os.path.join(top, "out"), os.path.join(top, "known")
     for d in out, there:
         shutil.rmtree(d, ignore_errors=True)
@@ -99,7 +101,8 @@ def ask(top, path, name, rule, before="", after="", whole=True, gives=(), log=b"
     line = "\t".join(["letters", "letters", *sums, name, rule])
     with open(os.path.join(out, "list.txt"), "w") as f:
         f.write(before + line + "\n" + after)
-    r = subprocess.run([sys.executable, "-I", os.path.join(folder, "count.py"), "look", out, there], capture_output=True)
+    r = subprocess.run([sys.executable, "-I", os.path.join(folder, "count.py"), "look", out, there, *([slow] if slow else [])], capture_output=True,
+                       preexec_fn=(lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (2000, 2000))) if small else None)
     seen = subprocess.run([sys.executable, "-I", os.path.join(folder, "public.py"), "lines"], input=r.stdout, capture_output=True, text=False).stdout.decode()
     given = subprocess.run([sys.executable, "-I", os.path.join(folder, "public.py"), "sums"], input=line.encode(), capture_output=True).stdout.decode().strip()
     check(given == line, "the list of the stores does not come through public.py", (rule, given))
@@ -321,6 +324,32 @@ with tempfile.TemporaryDirectory(dir=base) as top:
     ):
         said = ask(top, s.db if line else no_raw, "v013", "same", *([line, beside.format(whole).replace("week", "damaged")] if line else ["", beside.format("-")]), whole="v019" not in (line or ""))
         check(re.search(right, said) and (not line or " PASS letters counted" in said and " PASS damaged counted" in said), f"one store that cannot be read, and two that can: {what}", said)
+    # What is wrong with the store itself is a fault of the program, also when SQLite can read it and nobody can count with it. What is wrong with this computer is not.
+    for what, sql, rule, right in (
+        ("a time is a word", "UPDATE audit SET at = 'soon' WHERE id = 3", good, r"DAMAGED: something in the store is of another kind than it has to be // it is a ValueError"),
+        ("a column has another name", "ALTER TABLE raw RENAME COLUMN data TO other", good, r"DAMAGED: something in the store is of another kind than it has to be // it is a ValueError"),
+        ("a column that is read is gone", "ALTER TABLE drafts RENAME COLUMN recipients TO other", good, r"DAMAGED: SQLite cannot read it"),
+    ):
+        s = Store(at, "v013", "v013")
+        for words in ["list"], ["list"], ["drafts"]:
+            s.run(*words)
+        bad, _ = spoil(top, s.db, sql)
+        said = ask(top, bad, "v013", s.rule())
+        check(re.search("FAIL letters counted letters: .*" + right, said) and "BROKEN" not in said, f"it is the store: {what}", said)
+    slow = os.path.join(top, "slow", "data")
+    s = Store(at, "v010-kill-log", "v010")
+    for what, right in ("a folder", "unable to open database file"), ("full", "(?:disk I/O error|database or disk is full|unable to open database file)"):
+        shutil.rmtree(slow, ignore_errors=True)
+        os.makedirs(os.path.join(slow, "mail.db") if what == "a folder" else slow)
+        if what == "full":
+            shutil.copyfile(s.db, os.path.join(slow, "mail.db"))
+            shutil.copyfile(s.db + "-wal", os.path.join(slow, "mail.db-wal"))
+        line = "\t".join(["week", "week", "@SLOW:data/mail.db", "-", "v010-kill-log", "same"]) + "\n"
+        with open(os.path.join(top, "empty.db"), "wb"):
+            pass
+        said = ask(top, os.path.join(top, "empty.db"), "v013", "same", line, slow=os.path.dirname(slow), small=what == "full")
+        check(re.search(r"BROKEN week counted week: // SQLite could not read it here: " + right + " // it is a OperationalError", said) and "FAIL week" not in said, f"it is this computer: {what}", said)
+    s = Store(at, "v013", "v013")
     # An index that is not what the table says. SQLite looks for that only with integrity_check.
     with open(s.db, "rb") as f:
         data = bytearray(f.read())

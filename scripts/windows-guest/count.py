@@ -29,6 +29,13 @@ sys.dont_write_bytecode = True
 import content
 
 
+# What SQLite says when it is the content of the store that is wrong. Whatever else it says, as that the disk is full, cannot be read or cannot be opened, is
+# about this computer or this trial, and no fault of the program.
+SPOILED = re.compile("database disk image is malformed|malformed database schema|file is not a database|unsupported file format|no such table|no such column|Could not decode to UTF-8")
+# What Python says when something in the store is not of the kind that every version writes: no number, no such column, no text.
+ODD = ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError
+
+
 def read(path):
     """What is in the store. Changes nothing but its log, so a store of the guest is given as a copy."""
     db = sqlite3.connect(path)
@@ -48,7 +55,9 @@ def read(path):
         posts = [f"{s}={b.strip()} to {r.strip()}" for s, b, r in db.execute("SELECT d.subject, d.body, p.recipients FROM posts p LEFT JOIN drafts d ON d.id = p.draft WHERE p.draft <> 0")]
         try:
             sound = db.execute("PRAGMA integrity_check(3)").fetchall() == [("ok",)]
-        except sqlite3.Error:
+        except sqlite3.Error as e:
+            if not SPOILED.search(str(e)):
+                raise
             sound = False
         return {"format": kind, "mail": sorted(mail), "spare": spare, "drafts": sorted(drafts), "posts": sorted(posts), "sound": sound, "content": all_of}
     finally:
@@ -191,16 +200,20 @@ def look(out, known, slow):
                     # Before anything opens the store.
                     odd = emptied(out, name, log, rule, os.path.join(folder, "before")) if " emptied:" in rule else []
                     path = fetch(out, name, log, slow, folder)
+                    # The rule comes from this trial, so it is looked at before anything of the store is.
+                    content.words(rule)
                     try:
-                        now = read(path)
+                        before[key] = odd + differ(was, read(path), rule, like)
                     except sqlite3.Error as e:
-                        now, before[key] = None, odd + [f"DAMAGED: SQLite cannot read it: {e}"]
-                    if now:
-                        before[key] = odd + differ(was, now, rule, like)
+                        if not SPOILED.search(str(e)):
+                            raise
+                        before[key] = odd + [f"DAMAGED: SQLite cannot read it: {str(e)[:200]}"]
+                    except ODD as e:
+                        before[key] = odd + [f"DAMAGED: something in the store is of another kind than it has to be // it is a {type(e).__name__}"]
             wrong = before[key]
         except Exception as e:
             # Whatever it is, the stores after this one are looked at, and this case is red.
-            say(f"BROKEN {case} counted {label}: // {e} // it is a {type(e).__name__}")
+            say(f"BROKEN {case} counted {label}: // {'SQLite could not read it here: ' if isinstance(e, sqlite3.Error) else ''}{e} // it is a {type(e).__name__}")
             bad.add(case)
             continue
         more = f" // and {len(wrong) - most} more" if len(wrong) > most else ""

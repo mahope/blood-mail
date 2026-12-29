@@ -73,6 +73,10 @@ HEAD = [("name", 0, 16), ("page-size", 16, 2), ("write-format", 18, 1), ("read-f
 WITH_PAGES = {"changes", "pages", "first-free", "free", "changes-of-pages", "engine"}
 
 
+class Mistake(Exception):
+    """Something that this trial has to give and did not. It says nothing about the store."""
+
+
 class Text(bytes):
     """Text as it is in the file, so that it is not taken for bytes."""
 
@@ -138,7 +142,7 @@ def words(rule):
         if x.startswith("since:"):
             since = tuple(int(n) for n in x.removeprefix("since:").split("-"))
     if (calls or first == "back") and since is None:
-        raise ValueError("nobody says when the commands were given")
+        raise Mistake("nobody says when the commands were given")
     return first, drafts, messages, calls, since
 
 
@@ -174,7 +178,7 @@ def compare(was, now, rule, like=None):
         return [f"FORMAT {new}, and it was {old}"]
     schema, tables, columns = after(was["schema"], old, new)
     if old < 17 <= new and like is None:
-        raise ValueError("there is nothing to compare what the steps made with")
+        raise Mistake("there is nothing to compare what the steps made with")
 
     # ---- the schema
     for thing in sorted(set(schema) | set(now["schema"])):

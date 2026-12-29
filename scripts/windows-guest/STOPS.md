@@ -11,7 +11,7 @@ stores that were compared with their sums. The job of the machine does not fail,
 | What | Word | Number |
 |---|---|---|
 | The program did something wrong, or the count on the host finds another content | FAIL | 10 |
-| The case went wrong itself, also when it has used up its own room | BROKEN | 20 |
+| The case went wrong itself, also when it has used up its own room, or the host could not read a store because of its own disk | BROKEN | 20 |
 | It was not done in its minutes | LATE | 30 |
 | The machine stood still, or was off in the middle of it. It is not tried again | STOOD STILL, LATE | 30 |
 | Something was not decided, a step was not hit, or a point is missing | UNSURE | 40 |
