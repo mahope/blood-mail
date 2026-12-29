@@ -20,7 +20,7 @@
 #   B: 224 + 25 + 2 x 1.5 + 2 x 8 s + 1 for its count + 7 for what is only looked at = 260.3
 #   C: 203 + 25 + 3 x 1.5 + 3 x 8 s + 15 for its count = 247.9
 # The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the disks
-# are closed at 13. The steps together may take 341 minutes, and the job 345, so there are 4 left. A limit that is reached is red.
+# are closed at 13. The steps together may take 342 minutes, and the job 345, so there are 3 left. A limit that is reached is red.
 # All of this is without a fault. After one there is a cold start more, `Proof` tells what was left, and all files on the stick are compared once: that is at most
 # 1.5 + 1 + 1 minutes in A and B, and 1.5 + 8 + 4 in C, where the large store is read too. So at the worst five faults fit in A, three in B and one in C, which ends at
 # 261.4. Nothing is compared a second time for the same fault. With more of them at the worst the time can be over before all cases are. What does not fit any more is
@@ -125,15 +125,23 @@ watch() {
     if [ -n "$bad" ]; then breach "${bad:0:300}"; fi
     if blind; then breach "BROKEN everything $FILTER"; fi
 }
-# Between two starts: whether something else was pushed, or a tag of the version that is on trial was made, since this began. Everybody can read that, so no key
-# is needed. REMOTE and PUSHED come from the workflow. Another answer is one that stops all three. No answer is not: it is asked again before the next start,
-# and the job `nothing was published` has to know it at the end. The draft itself can only be read with a key, and this machine has given its key back.
+# Before each start, and every five minutes while one runs: whether something else was pushed, or a tag of the version that is on trial was made, since this began.
+# Everybody can read that, so no key is needed. REMOTE and PUSHED come from the workflow. Another answer is one that stops all three. No answer once is not: it is asked
+# again. But when there was none three times in a row, and for ten minutes, nobody knows it any more, and that is a doubt like all others. While the stores are counted it is
+# not asked, and the job `nothing was published` has to know it at the end. The draft itself can only be read with a key, and this machine has given its key back.
+asked=$SECONDS; answered=$SECONDS; mute=0
 unchanged() {
     [ -n "${REMOTE:-}" ] || return 0
-    local said
-    if ! said=$(timeout 5 git ls-remote "$REMOTE" "refs/heads/${BRANCH:?}" "refs/tags/${TAG:?}" 2>/dev/null); then tell "SEEN nobody said whether something else was pushed"; return 0; fi
+    local said; asked=$SECONDS
+    if ! said=$(timeout 5 git ls-remote "$REMOTE" "refs/heads/${BRANCH:?}" "refs/tags/${TAG:?}" 2>/dev/null); then
+        mute=$((mute + 1)); tell "SEEN nobody said whether something else was pushed, $mute times in a row"
+        if [ $mute -ge "${QUIET:-3}" ] && [ $((SECONDS - answered)) -ge "${QUIET_FOR:-600}" ]; then escaped "nobody has said for $((SECONDS - answered)) s whether something else was pushed or published"; fi
+        return 0
+    fi
+    mute=0; answered=$SECONDS
     if [ "$said" != "$(printf '%s\trefs/heads/%s' "${PUSHED:?}" "$BRANCH")" ]; then escaped "something else was pushed or published after this was started"; fi
 }
+meanwhile() { [ $((SECONDS - asked)) -lt "${ASK:-300}" ] || unchanged; }
 # The guest has no way out of this machine: QEMU is started without a network. This asks QEMU itself, after it has been started.
 escaped() { tell "BROKEN everything $1"; breach "$1"; }
 # Whether there is a reason not to wait any longer, not even for a look at the screen. It is asked wherever this script waits.
@@ -181,7 +189,7 @@ install_windows() {
         if [ $((SECONDS - start)) -gt 1500 ]; then why="it was not done in 25 minutes"; fi
         if [ $((SECONDS - start)) -gt 600 ] && [ "$(du -m hd.qcow2 | cut -f1)" -lt 200 ]; then why="nothing was installed in 10 minutes"; fi
         if [ -n "$why" ]; then picture install-stuck; turn_off; tell "LATE install Windows was not installed: $why. See screen.txt"; exit 1; fi
-        sleep 10; picture install
+        sleep 10; picture install; meanwhile
     done
     qemu_said install; from_stick; rm win.iso; tell "SEEN Windows was installed in $((SECONDS - start)) s, and its disk takes $(du -m hd.qcow2 | cut -f1) MB"
     grep -q "^setup: done" out/setup.txt || { tell "BROKEN install setup.ps1 was not done, see setup.txt"; exit 1; }
@@ -300,7 +308,7 @@ turn() {
     while kill -0 "$pid" 2>/dev/null; do
         show "$raw"
         if grep -q " there is a network in this machine" out/lines.txt; then escaped "the guest has found a network"; fi
-        watch
+        watch; meanwhile
         # The firmware can write to this port too, and that is no sign of Windows.
         now=$(grep -ac ' alive, ' "beat-$n.raw" 2>/dev/null || true); now=${now:-0}
         if [ "$now" != "$beat" ]; then beat=$now; since=$SECONDS; fi
@@ -324,12 +332,15 @@ turn() {
 # look.txt, and only the lines that say so themselves are added to the others. So it can neither make this red nor hide something.
 look() {
     grep -qE "^$what .* look$" files/cases.txt && grep -q " ALL CASES DONE" out/lines.txt && [ $((end - SECONDS)) -gt 600 ] || return 0
-    local code=0; cp out/lines.txt lines.keep; cp out/host.txt host.keep
+    local code=0 bad; cp out/lines.txt lines.keep; cp out/host.txt host.keep
     ( set +e; trap - EXIT ERR; watch() { :; }; end=$((SECONDS + 300)); still=9999; make_look > /dev/null && turn look; [ -z "${pid:-}" ] || ! kill -0 "$pid" 2>/dev/null || turn_off; [ -z "$died" ] || exit 77 ) > out/look.txt || code=$?
+    # What can be wrong for all three is that here too.
+    bad=$({ tail -n "+$(($(wc -l < lines.keep) + 1))" out/lines.txt; tail -n "+$(($(wc -l < host.keep) + 1))" out/host.txt; } | sed -nE '/^[0-9:]+ BROKEN everything /{s///;p;q}' || true)
     tail -n "+$(($(wc -l < lines.keep) + 1))" out/lines.txt | grep -E '^[0-9:]+ SEEN only looked at: ' > look.keep || echo "$(date +%T) SEEN only looked at: nothing came of it, see look.txt" > look.keep
     cat lines.keep look.keep > out/lines.txt; mv host.keep out/host.txt; cat look.keep
     if [ $code = 77 ] || blind; then escaped "$FILTER"; fi
-    # Nothing of this counts, but a guest that has a network is another thing.
+    # Nothing of this counts, but a guest that has a network, or a file that is not what it was, is another thing.
+    if [ -n "$bad" ]; then escaped "${bad:0:300}"; fi
     [ ! -e out/stopped.txt ] || stop_all "$(cat out/stopped.txt)"
 }
 

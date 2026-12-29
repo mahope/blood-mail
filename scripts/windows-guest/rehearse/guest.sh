@@ -7,13 +7,17 @@
 #   network sums              said in place of the case, and wrong for all machines: the guest has a network, or a file that all of them have is another than before
 #   programs stores           the same, and wrong for this machine alone: two cases are not apart, or a store that was made here is another than before
 #   unknown                   a line that has none of the words that the host knows
+# LOOKS is the same for the start after all cases, for what is only looked at: `sums`, or nothing for one in which all is well.
 # SILENT has the numbers of the starts in which Windows is there, and no case is begun.
 set -uo pipefail
 say() { echo "$(date +%T) $*" >> "$GUEST_SERIAL"; }
 ( while :; do echo "$(date +%T) alive, 5000 MB free, mail: 0" >> "$GUEST_BEAT"; sleep 0.5; done ) & beat=$!
 off() { kill "$beat" 2>/dev/null; exit; }
 echo x >> home/starts; if [[ " ${SILENT:-} " == *" $(wc -l < home/starts) "* ]]; then sleep 1; off; fi
-mapfile -t cases < <(grep -E '^[ABC] ' files/cases.txt)
+mapfile -t cases < <(grep -E '^[ABC] ' files/cases.txt | grep -v ' look$')
+if grep -q ' look$' files/cases.txt && [ "$(cat home/turn-* 2>/dev/null | grep -c '^9$')" = ${#cases[@]} ]; then
+    say "ALL CASES DONE"; sleep 1; if [ "${LOOKS:-}" = sums ]; then say "BROKEN everything v013.update.txt is not what it was before the fault"; else say "SEEN only looked at: ENDED owners"; fi; off
+fi
 for i in "${!cases[@]}"; do
     read -r _ name _ flags points <<< "${cases[$i]}"; mark="home/turn-$name"; next=nothing
     [ -e "$mark" ] && [ "$(cat "$mark")" = 9 ] && continue

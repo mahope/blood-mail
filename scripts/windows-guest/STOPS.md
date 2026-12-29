@@ -67,9 +67,11 @@ workflow ends the other two. A doubt counts as much as the thing itself. Nothing
 
 - The guest has a network: QEMU says so, has a network of the computer open, or the guest finds one.
 - A file that all three were given is not what its sum says: a program of ours, a script, the runtime, a release, the draft, Python or Windows. In the guest that is
-  `BROKEN everything`.
+  `BROKEN everything`, also in the start after all cases, which counts for nothing else.
 - What the guest says could not be looked at, so that something could be shown that may not be.
-- Something else was pushed to the branch, or a tag of the version on trial was made. It is asked before each start, without a key.
+- Something else was pushed to the branch, or a tag of the version on trial was made. It is asked without a key, before each start and every five minutes while one runs.
+  No answer once stops nothing. No answer three times in a row and for ten minutes does, because nobody knows it any more then. It is not asked while the stores are counted,
+  which takes at most 15 minutes, and then the next start or the job `nothing was published` sees it.
 - `run.sh` ended in a way that nobody knows, or its number and its last line do not say the same. It can have been one of the things above, and nobody would know.
 - Another step before or after the trial fails: the latest release or the draft is another or cannot be read, GitHub does not take the key back, a script for Windows
   cannot be read, a guest still runs, or there is something in what is to be kept that may not be there.

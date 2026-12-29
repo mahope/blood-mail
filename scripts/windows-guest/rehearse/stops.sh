@@ -17,7 +17,7 @@ push() { git -C "$top/tree" -c user.name=Nobody -c user.email=nobody@example.tes
 push first; first=$(git -C "$top/tree" rev-parse HEAD)
 
 # trial NAME KIND CODE [NAME=VALUE...]: KIND is held, local or all. What goes wrong is only for machine B, or the one in `who`, and CODE is what verdict.py says of
-# it, or - when nobody can know it.
+# it, or - when nobody can know it. With `looks` there is a case that is only looked at, and that needs more minutes than the others: `mins`.
 trial() {
     local name=$1 kind=$2 want=$3 m k said= began=$SECONDS failed= ended=success got over=0 bad=${who:-B}; shift 3
     [ -z "$only" ] || [ "$only" = "$name" ] || return 0
@@ -25,8 +25,9 @@ trial() {
     local at="$top/$name"; declare -A job code; mkdir -p "$at/results"
     for m in A B C; do
         cp -r "$base" "$at/$m"; grep "^$m " "$top/cases.txt" > "$at/$m/files/cases.txt"
+        if [ -n "${looks:-}" ] && [ $m = B ]; then echo "B  owners  3  look" >> "$at/$m/files/cases.txt"; fi
         local more=(STOPS=); if [ $m = "$bad" ]; then more+=("$@"); fi
-        env REHEARSAL="$here/rehearse/host.sh" GUEST_BASH="$here/rehearse/guest.sh" PAUSE=0.1 LOOK=1 STILL=4 SLOW_START=8 GITHUB_OUTPUT="$at/$m.output" "${more[@]}" "$here/try.sh" "$at/$m" $m 5 > "$at/$m.txt" 2>&1 & job[$m]=$!
+        env REHEARSAL="$here/rehearse/host.sh" GUEST_BASH="$here/rehearse/guest.sh" PAUSE=0.1 LOOK=1 STILL=4 SLOW_START=8 GITHUB_OUTPUT="$at/$m.output" "${more[@]}" "$here/try.sh" "$at/$m" $m "${mins:-5}" > "$at/$m.txt" 2>&1 & job[$m]=$!
     done
     if [ -n "${meanwhile:-}" ]; then sleep 1.5; eval "$meanwhile"; fi
     # GitHub, with `fail-fast`.
@@ -99,11 +100,22 @@ trial silent all - HOST_FAULT=silent EACH=0.5
 trial lies all - HOST_FAULT=lies EACH=0.5
 export EACH=3
 trial same held 0 REMOTE="$top/source.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
+looks=yes mins=15 trial looked held 0
+# After all cases of B, and while the others still work.
+looks=yes mins=15 who=B trial looksums all 20 EACH=0.5 LOOKS=sums
 # Nobody answers. That is no other answer, so it goes on, and the job `nothing was published` has to know it.
 trial noanswer held 0 REMOTE="$top/none.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
 meanwhile='git -C "$top/tree" push -q "$top/source.git" HEAD:refs/tags/v0.1.6' trial tag all 20 REMOTE="$top/source.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
 git -C "$top/tree" push -q "$top/source.git" :refs/tags/v0.1.6 2>/dev/null
+# But not when nobody answers for longer. Two times alone, with an answer between them, is nothing.
+trial silence all 20 REMOTE="$top/none.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6 ASK=1 QUIET_FOR=4
+cp -r "$top/source.git" "$top/away.git"
+meanwhile='mv "$top/away.git" "$top/there.git"; sleep 4; mv "$top/there.git" "$top/away.git"; sleep 2.5; mv "$top/away.git" "$top/there.git"' \
+    trial hiccup held 0 REMOTE="$top/there.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6 ASK=3 QUIET=2 QUIET_FOR=5
 meanwhile='push second' trial pushed all 20 REMOTE="$top/source.git" PUSHED="$first" BRANCH=try/windows-guest TAG=v0.1.6
+# In the middle of a start, and no other start comes after it.
+second=$(git -C "$top/tree" rev-parse HEAD); export EACH=4
+meanwhile='sleep 9; push third' trial midway all 20 REMOTE="$top/source.git" PUSHED="$second" BRANCH=try/windows-guest TAG=v0.1.6 ASK=1
 if [ $begun = 0 ] || [ $begun != $seen ]; then wrong=$((wrong + 1)); echo "WRONG stops: only $seen of $begun came to their end"; fi
 if [ $wrong -gt 0 ]; then echo "$wrong things are wrong with how it stops, see $top"; exit 1; fi
 rm -rf "$top"; echo "one machine that is red lets the others go on, and what can be wrong for all of them ends all three"
