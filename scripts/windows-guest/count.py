@@ -5,7 +5,8 @@ count.py look OUT KNOWN [SLOW]   compares each store that the guest gave in OUT/
                                  the guest. KNOWN has the files of `know`. A store with the name @SLOW:x is at x in the folder SLOW.
                                  What was counted before is not counted again.
 
-Each message, draft and message that waits has to be there exactly one time. A message is known by the sum of all of its bytes.
+Each message, draft and message that waits has to be there exactly one time. A message is known by the sum of all of its bytes. And then all that is in
+the store is compared, field by field, with what it came from: see content.py, which has what may be another.
 """
 import collections
 import hashlib
@@ -17,13 +18,20 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True
+import content
+
 
 def read(path):
     """What is in the store. Changes nothing but its log, so a store of the guest is given as a copy."""
     db = sqlite3.connect(path)
     try:
         (kind,) = db.execute("PRAGMA user_version").fetchone()
-        sums = {n: hashlib.sha256(data).hexdigest() for n, data in db.execute("SELECT id, data FROM raw")}
+        all_of = content.take(db, path)
+        db.text_factory = str
+        at = [c[0] for c in all_of["columns"]["raw"]].index("data")
+        sums = {int(n): fields[at][1:] for n, fields in all_of["rows"]["raw"].items()}
         places = collections.Counter(n for (n,) in db.execute("SELECT message FROM placed"))
         mail = [[f"{subject} {sums.get(n, 'has no text')}", places[n]] for n, subject in db.execute("SELECT id, subject FROM messages")]
         spare = len(sums) - len(mail)
@@ -33,7 +41,7 @@ def read(path):
             sound = db.execute("PRAGMA quick_check(3)").fetchall() == [("ok",)]
         except sqlite3.Error:
             sound = False
-        return {"format": kind, "mail": sorted(mail), "spare": spare, "drafts": sorted(drafts), "posts": sorted(posts), "sound": sound}
+        return {"format": kind, "mail": sorted(mail), "spare": spare, "drafts": sorted(drafts), "posts": sorted(posts), "sound": sound, "content": all_of}
     finally:
         db.close()
 
@@ -44,7 +52,7 @@ def short(name):
 
 def differ(was, now, rule):
     """All that is wrong, as text."""
-    more = [r for r in rule.split(" ") if r.startswith("+")] if " +" in rule else []
+    more = [r for r in rule.split(" ") if r.startswith("+")]
     news = [r.removeprefix("+message:") for r in more if r.startswith("+message:")]
     drafts = was["drafts"] + [f"{r.removeprefix('+draft:')} to bo@example.test" for r in more if r.startswith("+draft:")]
     posts = was["posts"]
@@ -77,7 +85,7 @@ def differ(was, now, rule):
                 wrong.append(f"{'TWICE' if a[x] else 'NOT KNOWN'} the {kind} {x[:80]}")
     if was["sound"] and not now["sound"]:
         wrong.append("DAMAGED: SQLite finds a fault in the store")
-    return wrong
+    return wrong + content.compare(was["content"], now["content"], rule)
 
 
 # Each part stands between two //, because public.py looks at them one by one before anybody sees them.
@@ -137,7 +145,7 @@ def look(out, known, slow):
             say(f"BROKEN {case} counted {label}: // {e} // it is a {type(e).__name__}")
             bad.add(case)
             continue
-        if rule == "look":
+        if rule.split(" ")[0] == "look":
             say(f"SEEN {case} {label}: // {' // '.join(wrong[:3]) or 'all of the mail is there'}")
         elif wrong:
             say(f"FAIL {case} counted {label}: {len(wrong)} wrong // {' // '.join(wrong[:5])}")

@@ -11,7 +11,8 @@ FAKE_SAYS puts a marked link and a marked secret in what every version says: `an
 the two faults with these names say. FAKE_WHERE is a word that the path of the store has to have for standstill.
 
 FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, hangday, standstill, fault, notjson. With noempty it is right, but
-the moment when its log is emptied cannot be seen from outside.
+the moment when its log is emptied cannot be seen from outside. With flag and forget all of the mail is there, and something else in the store is not as it was.
+FAKE_ROOM makes the disks as large as rehearse.sh says in a file `.size`, so that a copy takes room as it does on a real one.
 """
 import datetime
 import email
@@ -35,6 +36,46 @@ STARTED = os.environ.get("FAKE_STARTED", "")
 SAYS = os.environ.get("FAKE_SAYS", "")
 MARK = "https://files.example.test/draft?sig=MARKED-LINK&token=MARKED-SECRET"
 SPARE = 67108864
+# As the steps of store/schema.blood, for the tables that these stores have. rehearse/stores.py takes them from here too.
+STEPS = {
+    15: """
+        CREATE TABLE draft_files(id INTEGER PRIMARY KEY, draft INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL);
+        CREATE INDEX draft_files_draft ON draft_files(draft);
+        ALTER TABLE drafts ADD COLUMN files TEXT NOT NULL DEFAULT '';
+        ALTER TABLE draft_undos ADD COLUMN files TEXT NOT NULL DEFAULT '';
+        ALTER TABLE servers ADD COLUMN largest INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE outlets ADD COLUMN largest INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE files(id INTEGER PRIMARY KEY, sort INTEGER NOT NULL, size INTEGER NOT NULL, layout INTEGER NOT NULL, hash INTEGER NOT NULL, name TEXT NOT NULL);
+        CREATE INDEX files_hash ON files(hash);
+        CREATE INDEX files_sort ON files(sort, layout);
+        CREATE INDEX files_size ON files(size);
+        INSERT INTO files(sort, size, layout, hash, name) SELECT 1, 5, 0, id, 'file.bin' FROM messages WHERE subject = 'second';
+    """,
+    16: """
+        CREATE TABLE snoozes(thread INTEGER PRIMARY KEY, until INTEGER NOT NULL);
+        CREATE TABLE snooze_undos(id INTEGER PRIMARY KEY, undo INTEGER NOT NULL, thread INTEGER NOT NULL);
+        CREATE INDEX snooze_undos_undo ON snooze_undos(undo);
+        CREATE INDEX snooze_undos_thread ON snooze_undos(thread);
+        ALTER TABLE posts ADD COLUMN at INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE letters(id INTEGER PRIMARY KEY, turn TEXT NOT NULL);
+        CREATE TABLE letter_undos(id INTEGER PRIMARY KEY, undo INTEGER NOT NULL);
+        CREATE INDEX letter_undos_undo ON letter_undos(undo);
+        CREATE TABLE watches(id INTEGER PRIMARY KEY, due INTEGER NOT NULL);
+        ALTER TABLE drafts ADD COLUMN remind INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE draft_undos ADD COLUMN remind INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE posts ADD COLUMN remind INTEGER NOT NULL DEFAULT 0;
+    """,
+    17: "UPDATE messages SET preview = 'Hello';",
+    18: """
+        CREATE TABLE sign_pictures(id INTEGER PRIMARY KEY, data BLOB NOT NULL);
+        CREATE TABLE sign_count(id INTEGER PRIMARY KEY, last INTEGER NOT NULL);
+        INSERT INTO sign_count(id, last) SELECT 1, coalesce(max(id), 0) FROM signs;
+        ALTER TABLE signs ADD COLUMN name TEXT NOT NULL DEFAULT '';
+        ALTER TABLE sign_uses ADD COLUMN sign INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE drafts ADD COLUMN sign INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE draft_undos ADD COLUMN sign INTEGER NOT NULL DEFAULT 0;
+    """,
+}
 WEEK = 7 * 86400
 
 
@@ -112,6 +153,10 @@ def disk(path):
     """What the rehearsal says about the disk: how much is free, and whether a file can have two names."""
     free, names, at = 10**12, True, os.path.dirname(path)
     while at != "/":
+        if os.path.exists(os.path.join(at, ".size")):
+            # A file with two names takes its room once.
+            files = {x.st_ino: x.st_size for d, _, ff in os.walk(at) for f in ff if not f.startswith(".") for x in [os.stat(os.path.join(d, f))]}
+            free = int(open(os.path.join(at, ".size")).read()) - sum(files.values())
         if os.path.exists(os.path.join(at, ".free")):
             free = int(open(os.path.join(at, ".free")).read())
         if os.path.basename(at) == "EXFAT":
@@ -266,9 +311,13 @@ def migrate(path):
     have = db.execute("PRAGMA user_version").fetchone()[0]
     db.execute("PRAGMA wal_autocheckpoint = 0")
     db.execute("BEGIN")
-    if have < 16 <= FORMAT[ME]:
-        db.execute("ALTER TABLE posts ADD COLUMN at INTEGER NOT NULL DEFAULT 0")
-    db.execute(f"CREATE TABLE IF NOT EXISTS step_{FORMAT[ME]}(id INTEGER PRIMARY KEY)")
+    for step in range(have + 1, FORMAT[ME] + 1):
+        for line in STEPS[step].split(";\n"):
+            db.execute(line)
+    if FAULT == "flag":
+        db.execute("UPDATE messages SET flagged = 1 WHERE subject = 'second'")
+    if FAULT == "forget":
+        db.execute("DELETE FROM audit WHERE id = 1")
     if FAULT == "lost":
         db.execute("DELETE FROM messages WHERE subject = 'second'")
     # Only the count can see this one.
@@ -276,7 +325,7 @@ def migrate(path):
         db.execute("UPDATE raw SET data = CAST(data || x'0a' AS BLOB) WHERE id = (SELECT min(id) FROM raw)")
     if FAULT == "twice":
         db.execute("INSERT INTO raw(id, data) SELECT 900, data FROM raw WHERE id = 1")
-        db.execute("INSERT INTO messages(id, subject) SELECT 900, subject FROM messages WHERE id = 1")
+        db.execute("INSERT INTO messages(id, subject, preview) SELECT 900, subject, preview FROM messages WHERE id = 1")
         db.execute("INSERT INTO placed(message) VALUES (900)")
     db.execute(f"PRAGMA user_version = {FORMAT[ME]}")
     db.execute("COMMIT")
@@ -509,6 +558,13 @@ def tend(store, root):
 
 # ---- what a command does
 
+def log(db, actor, action, outcome="done"):
+    db.execute("INSERT INTO audit(at, actor, action, account, outcome) VALUES (?, ?, ?, 0, ?)", (int(time.time()), actor, action, outcome))
+
+
+ACTIONS = {"list": "list-threads", "drafts": "list-drafts", "scheduled": "list-scheduled", "write": "write-draft"}
+
+
 def go_back(store, root, words, as_json):
     s, note = State(root), store + ".kept.from"
     if words[2:3] != ["copy"]:
@@ -528,8 +584,12 @@ def go_back(store, root, words, as_json):
     os.rename(store + ".kept", store)
     remove(note)
     db = sqlite3.connect(store)
-    db.execute("UPDATE drafts SET gone = 0 WHERE id IN (SELECT draft FROM posts)")
+    db.execute("UPDATE drafts SET gone = 0, version = version + 1 WHERE id IN (SELECT draft FROM posts)")
+    db.execute("UPDATE undos SET done = 1 WHERE id IN (SELECT undo FROM posts)")
+    db.execute("INSERT INTO notices(why) SELECT 'this waited' FROM posts")
     db.execute("DELETE FROM posts")
+    db.execute("INSERT OR REPLACE INTO updates(id, mode) VALUES (1, 'tell')")
+    log(db, "program", "undo-update", "ok")
     db.commit()
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     db.close()
@@ -562,7 +622,7 @@ def work(store, args, trial_code=None):
         if STARTED and words[0] == "update":
             return go_back(store, root, words, as_json)
     db = sqlite3.connect(store)
-    db.execute("INSERT INTO audit(what) VALUES (?)", (words[0],))
+    log(db, "owner", ACTIONS.get(words[0], words[0]))
     if words[0] == "list":
         found = [s for (s,) in db.execute("SELECT subject FROM messages ORDER BY id DESC LIMIT 30")]
         text = json.dumps({"threads": [{"count": 1, "from_message": {"subject": s}} for s in found], "more": mark("json")}) if as_json else "\n".join(found + [mark("answer")])
@@ -573,6 +633,8 @@ def work(store, args, trial_code=None):
         text = json.dumps({"drafts": [{"draft": n, "from_message": {"to": t, "subject": s, "body": b + "\n"}} for n, t, s, b in db.execute("SELECT id, recipients, subject, body FROM drafts WHERE gone = 0")]})
     elif words[0] == "scheduled":
         text = json.dumps({"scheduled": [{"leaves": a, "to": t, "subject": s} for a, t, s in db.execute("SELECT p.at, p.recipients, d.subject FROM posts p JOIN drafts d ON d.id = p.draft WHERE p.at <> 0")]})
+    elif words[0] == "search":
+        text = json.dumps({"messages": [{"message": n, "from_message": {"subject": s}} for n, s in db.execute("SELECT id, subject FROM messages WHERE subject = ?", (words[1],))]})
     elif words[0] == "import":
         name = dict(zip(words[1::2], words[2::2])).get("--account", "local")
         have = db.execute("SELECT id FROM accounts WHERE name = ?", (name,)).fetchall()
@@ -583,12 +645,16 @@ def work(store, args, trial_code=None):
         text = "imported"
         for path in [w for w in words if w.endswith(".eml")]:
             data = open(path, "rb").read()
-            n = db.execute("INSERT INTO messages(subject) VALUES (?)", (email.message_from_bytes(data)["Subject"],)).lastrowid
+            n = db.execute("INSERT INTO messages(subject, preview) VALUES (?, 'Hello')", (email.message_from_bytes(data)["Subject"],)).lastrowid
             db.execute("INSERT INTO raw(id, data) VALUES (?, ?)", (n, data))
             db.execute("INSERT INTO placed(message) VALUES (?)", (n,))
     elif words[0] == "write":
         given = dict(zip(words[1::2], words[2::2]))
-        db.execute("INSERT INTO drafts(subject, body, recipients, gone) VALUES (?, ?, ?, 0)", (given["--subject"], given["--body"], given["--to"]))
+        n = db.execute("SELECT last FROM draft_count").fetchone()[0] + 1
+        db.execute("UPDATE draft_count SET last = ?", (n,))
+        db.execute("INSERT INTO drafts(id, subject, body, recipients, gone, version) VALUES (?, ?, ?, ?, 0, 2)", (n, given["--subject"], given["--body"], given["--to"]))
+        db.execute("INSERT INTO undos(done) VALUES (0)")
+        db.execute("INSERT INTO draft_undos(undo, draft) SELECT max(id), ? FROM undos", (n,))
         text = "saved"
     else:
         return bad(f"there is no command {words[0]}", 2)

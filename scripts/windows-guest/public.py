@@ -93,7 +93,7 @@ def sums_of(text):
     draft = r"\+draft:(?:newdraft=After|between=Text)"
     good = re.compile(
         r"[a-z]+(?:-[a-z0-9]+){0,2}\t[a-z0-9-]{1,24}\t(?:[0-9a-f]{64}|-|@SLOW:data/mail\.db)\t(?:[0-9a-f]{64}|-)\t(?:v01[0-3](?:-kill|-kill-log|-kill-again)?|big)"
-        rf"\t(?:same|back|look)(?: \+message:(?:third|fourth)| {draft}){{0,2}}")
+        rf"\t(?:same|back|look)(?: \+message:(?:third|fourth)| {draft}){{0,2}}(?: calls:(?:[a-z]{{1,9}}=[0-9]{{1,4}},?){{1,6}})?")
     case, label = (text.split("\t") + ["", ""])[:2]
     known = PART.fullmatch(f"{case} {label}:")
     return text if good.fullmatch(text) and known else f"a line that is not on the list, {len(text)} characters"

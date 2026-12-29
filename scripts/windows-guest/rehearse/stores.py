@@ -1,4 +1,5 @@
 """Makes what stores.sh makes, for the programs of the rehearsal: stores.py FILES KNOWN BIG. The tables have the names that count.py reads."""
+import ast
 import hashlib
 import os
 import sqlite3
@@ -13,6 +14,10 @@ with open(f"{files}/leaves.txt", "w") as f:
     f.write(str(leaves))
 
 
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake.py"), encoding="utf-8") as f:
+    STEPS = next(ast.literal_eval(x.value) for x in ast.parse(f.read()).body if isinstance(x, ast.Assign) and x.targets[0].id == "STEPS")
+
+
 def tool(name, *args):
     subprocess.run([sys.executable, "-I", os.path.join(above, name), *args], check=True)
 
@@ -21,28 +26,48 @@ def make(path, version, more, megabytes):
     db = sqlite3.connect(path)
     db.execute("PRAGMA journal_mode = WAL")
     db.executescript(f"""
-        CREATE TABLE messages(id INTEGER PRIMARY KEY, subject TEXT NOT NULL);
+        CREATE TABLE messages(id INTEGER PRIMARY KEY, subject TEXT NOT NULL, preview TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, flagged INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX messages_seen ON messages(seen);
         CREATE TABLE raw(id INTEGER PRIMARY KEY, data BLOB NOT NULL);
         CREATE TABLE placed(id INTEGER PRIMARY KEY, folder INTEGER NOT NULL DEFAULT 1, message INTEGER NOT NULL);
-        CREATE TABLE drafts(id INTEGER PRIMARY KEY, subject TEXT NOT NULL, body TEXT NOT NULL, recipients TEXT NOT NULL, gone INTEGER NOT NULL);
-        CREATE TABLE posts(id INTEGER PRIMARY KEY, draft INTEGER NOT NULL, recipients TEXT NOT NULL{', at INTEGER NOT NULL DEFAULT 0' if version > 15 else ''});
+        CREATE TABLE drafts(id INTEGER PRIMARY KEY, subject TEXT NOT NULL, body TEXT NOT NULL, recipients TEXT NOT NULL, gone INTEGER NOT NULL, version INTEGER NOT NULL);
+        CREATE TABLE draft_undos(undo INTEGER PRIMARY KEY, draft INTEGER NOT NULL);
+        CREATE TABLE draft_count(id INTEGER PRIMARY KEY, last INTEGER NOT NULL);
+        INSERT INTO draft_count VALUES (1, 2);
+        CREATE TABLE undos(id INTEGER PRIMARY KEY, done INTEGER NOT NULL);
+        INSERT INTO undos VALUES (1, 0), (2, 0), (3, 0);
+        INSERT INTO draft_undos VALUES (1, 1), (2, 2);
+        CREATE TABLE posts(id INTEGER PRIMARY KEY, draft INTEGER NOT NULL, undo INTEGER NOT NULL, recipients TEXT NOT NULL);
+        CREATE TABLE notices(id INTEGER PRIMARY KEY, why TEXT NOT NULL);
+        CREATE TABLE updates(id INTEGER PRIMARY KEY, mode TEXT NOT NULL);
+        CREATE TABLE outlets(account INTEGER PRIMARY KEY);
+        CREATE TABLE signs(id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+        INSERT INTO signs VALUES (1, 'Best, me');
+        CREATE TABLE sign_uses(id INTEGER PRIMARY KEY, used TEXT NOT NULL);
+        INSERT INTO sign_uses VALUES (1, 'all');
+        CREATE TABLE thread_links(account INTEGER NOT NULL, message_id TEXT NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY(account, message_id)) WITHOUT ROWID;
+        INSERT INTO thread_links VALUES (1, 'a', 1), (1, 'b', 2);
         CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
         CREATE TABLE servers(account INTEGER PRIMARY KEY);
         INSERT INTO accounts VALUES (1, 'work');
-        CREATE TABLE audit(id INTEGER PRIMARY KEY, what TEXT NOT NULL);
-        PRAGMA user_version = {version};
+        CREATE TABLE audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, account INTEGER NOT NULL, outcome TEXT NOT NULL);
+        INSERT INTO audit VALUES (1, 5, 'owner', 'import', 1, 'done'), (2, 6, 'owner', 'write-draft', 1, 'done');
     """)
     for subject in ["first", "second", *more]:
         text = f"Subject: {subject}\r\n\r\nHello from {subject}.\r\n".encode() + (os.urandom(megabytes << 20) if subject in more else b"")
-        n = db.execute("INSERT INTO messages(subject) VALUES (?)", (subject,)).lastrowid
+        n = db.execute("INSERT INTO messages(subject, preview) VALUES (?, 'Hell')", (subject,)).lastrowid
         db.execute("INSERT INTO raw(id, data) VALUES (?, ?)", (n, text))
         db.execute("INSERT INTO placed(message) VALUES (?)", (n,))
-    db.execute("INSERT INTO drafts VALUES (1, 'olddraft', 'Before', 'bo@example.test', 0), (2, 'queued', 'Waits', 'bo@example.test', 1)")
-    db.execute("INSERT INTO posts(draft, recipients) VALUES (2, 'bo@example.test')")
+    db.execute("INSERT INTO drafts VALUES (1, 'olddraft', 'Before', 'bo@example.test', 0, 2), (2, 'queued', 'Waits', 'bo@example.test', 1, 3)")
+    db.execute("INSERT INTO posts(draft, undo, recipients) VALUES (2, 3, 'bo@example.test')")
+    db.commit()
+    for step in range(15, version + 1):
+        db.executescript(STEPS[step])
+    db.execute(f"PRAGMA user_version = {version}")
     if version > 15:
         # As in stores.sh: only an account with a server can let a message wait for its time.
         db.execute("UPDATE posts SET at = ?", (leaves,))
-        db.execute("INSERT INTO servers VALUES (1)")
+        db.execute("INSERT INTO servers(account) VALUES (1)")
     db.commit()
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     db.close()
