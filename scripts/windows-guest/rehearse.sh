@@ -2,7 +2,7 @@
 # Tries the trial itself, on Linux and without Windows: the same guest.ps1, cases, run.sh, count.py and verdict.py, with programs that only look
 # like ours. First all of it without a fault, which has to be green. Then one fault at a time, and each has to be red for the right reason.
 #   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|words|kept|content|secret|pulse|clock|whole|outside|step|NAME]
-# `words` is only what public.txt lets through, and `kept` what may be kept. They take seconds. `secret` is all that has a marked link and a marked secret in it, and `pulse` is
+# `words` is only what public.txt lets through, which takes seconds, and `kept` what may be kept and what stops, which takes five minutes. `secret` is all that has a marked link and a marked secret in it, and `pulse` is
 # the line that says where the guest is.
 # It needs pwsh 7 or newer, Python 3.9 and about 5 GB in WORK. It ends every program that is called mail.exe, so one at a time on a computer.
 # In a container it needs something that takes in processes whose parent has ended, as `docker run --init` does.
@@ -19,10 +19,11 @@ python3 -I "$here/rehearse/words.py" "$here"
 rm -rf "$work/words"; mkdir "$work/words"; pwsh -NoProfile -NonInteractive -File "$here/rehearse/words.ps1" "$here" "$work/words" > "$work/words.txt" || { grep -vE '^[0-9:]{8} ' "$work/words.txt"; exit 1; }
 tail -n 1 "$work/words.txt"; rm -r "$work/words" "$work/words.txt"
 if [ "$only" = words ]; then exit 0; fi
-# What is said of the screen, and what may be kept.
-bash "$here/rehearse/kept.sh" "$here" "$work"
-# What stops a case, a machine and all three.
-bash "$here/rehearse/stops.sh" "$here" "$work"
+# What is said of the screen, and what may be kept. And what stops a case, a machine and all three. One fault by its name does without these five minutes.
+if [ "$only" = all ] || [ "$only" = kept ]; then
+    bash "$here/rehearse/kept.sh" "$here" "$work"
+    bash "$here/rehearse/stops.sh" "$here" "$work"
+fi
 if [ "$only" = kept ]; then exit 0; fi
 
 base="$work/base"; rm -rf "$base"; mkdir -p "$base/files" "$base/known"
@@ -90,6 +91,10 @@ rehearse path B '^path$' 0 '^HELD, machine B: '
 rehearse green-C C - 0 '^HELD, machine C: ' FAKE_PROVING=5
 # All of the mail is there, and something else in the store is another: a mark on a message, or a line of the log.
 rehearse flag B '^letters$' 10 'FAIL letters counted .*OTHER messages: 1 rows have another flagged' FAKE_FAULT=flag
+rehearse gist B '^letters$' 10 'FAIL letters counted .*OTHER messages: ' FAKE_FAULT=gist
+rehearse seven B '^letters$' 10 'FAIL letters counted .*SCHEMA' FAKE_FAULT=seven
+# It refuses, and has changed a byte.
+rehearse touches B '^room-v013$' 10 'FAIL room-v013 hand-refused' FAKE_FAULT=touches
 rehearse forget B '^letters$' 10 'FAIL letters counted .*OTHER audit: 1 rows are gone' FAKE_FAULT=forget
 rehearse lost B '^letters$' 10 'FAIL letters counted .*LOST the message second' FAKE_FAULT=lost
 rehearse twice B '^letters$' 10 'FAIL letters counted .*TWICE the message first' FAKE_FAULT=twice
@@ -126,6 +131,8 @@ stop=40 with=KILL rehearse killed A - 137 '^RED, 40: machine A was not finished'
 rehearse late A '^kill-v013$' 40 'UNSURE kill-v013 kills only 0 of 60' GUEST_LATE=9000
 # And here every one comes before the new version is started.
 rehearse early A '^kill-v013$' 40 'UNSURE kill-v013 kills only 0 of' GUEST_LATE=-9000
+# Every one comes when the new version runs, and before anything of the update can be seen.
+rehearse atstart A '^kill-v013$' 40 'UNSURE kill-v013 kills only 0 of [0-9]+ ended an update at a step' FAKE_FAULT=waits GUEST_SOON=yes
 # Everything that was to be ended had ended by itself.
 rehearse miss A '^kill-v013$' 40 'UNSURE kill-v013 step-copying' GUEST_MISS=yes GUEST_LATE=9000
 rehearse missheld B '^held-(log|store)-v013$' 40 'UNSURE held-store-v013 held' GUEST_MISS=yes
@@ -145,6 +152,12 @@ rehearse nocut A '^cut-01-v013$' 40 'UNSURE cut-01-v013 landed' HOST_FAULT=nocut
 # The disk of the large store is too small for a copy that nobody uses. This trial once left one there itself, and said nine times that the program was wrong. Now it
 # says once that it is wrong itself. And when there is room and the program says that there is not, it is the program.
 lacks='FAIL|UNSURE' rehearse roomleft C '^large-kill$' 20 'BROKEN large-kill this trial left [0-9]+ bytes free before try [0-9]+' GUEST_KEEPS=yes
+# A copy that this trial did not make, before a case that has nothing to do with the one before. It is told and removed, and the case is tried.
+has='it is not the copy that its name says, or not one of this store|BEGINS large-40' rehearse leftcopy C '^large-(100|40)$' 0 '^HELD, machine C: ' HOST_FAULT=leftcopy FAKE_PROVING=5
+# The room of what was removed is free only some seconds later.
+has='s for room on the disk, and then' rehearse slowroom C '^large-(100|kill)$' 0 '^HELD, machine C: ' GUEST_SLOWROOM=3
+# The program was ended between its copy and the note of it. That state stays as it is, and what the program says to it is not hidden.
+has='The copy stays, and the program goes on from there' lacks='BROKEN|FAIL' rehearse orphan C '^large-kill$' 40 'UNSURE large-kill becomes it was refused, because a copy that it did not note is there: the known fault P3' GUEST_ORPHAN=yes
 rehearse greedy C '^large-100$' 10 'FAIL large-100 room there was room, and it was refused' FAKE_FAULT=greedy
 # The known fault has to be seen. And when it is, it is named.
 rehearse known B '^leftover$' 0 '^    KNOWN P3 leftover '

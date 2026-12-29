@@ -79,13 +79,15 @@ case "$me $*" in
     "gh api -H "*) echo x ;;
     "gh api "*/releases/*) printf '{"draft":%s,"tag_name":"v0.1.6","published_at":null,"assets":[{"name":"mail-0.1.6-windows-x64.tar.gz","id":1},{"name":"mail-0.1.6-linux-x64.tar.gz","id":2},{"name":"update.txt","id":3}]}' "${HIDDEN:-true}" ;;
     "gh release download "*) case " ${NOT:-} " in *" public "*) exit 1 ;; esac; mkdir -p "${@: -1}"; for k in windows linux; do echo x > "${@: -1}/mail-${3#v}-$k-x64.tar.gz"; done; echo x > "${@: -1}/update.txt" ;;
+    "jq -e "*) grep -q "\"draft\":true" "${@: -1}" ;;
+    "jq -r "*) echo 1 ;;
     "sha256sum -c"*) cat > /dev/null; [ "${SUMS:-good}" = good ] ;;
     "sha256sum "*) for f in "${@:-}"; do echo "$(printf '%064d' 0)  $f"; done ;;
     "tar "*) d="${*: -1}"; mkdir -p "$d"; case "$d" in ../*) echo x > "$d/mail.exe" ;; *) mkdir "$d/m"; echo x > "$d/m/mail"; chmod 700 "$d/m/mail" ;; esac ;;
     "curl "*) for ((i = 1; i < $#; i++)); do case "${!i}" in -sfo) i=$((i + 1)); echo x > "${!i}" ;; esac; done ;;
 esac
 SH
-chmod 700 fakes/any; for x in git gh sha256sum tar curl unzip sudo ls sleep; do ln -s any fakes/$x; done
+chmod 700 fakes/any; for x in git gh jq sha256sum tar curl unzip sudo ls sleep; do ln -s any fakes/$x; done
 before() {
     local name=$1 want=$2 step=$3 at="$work/step" code=0 got; shift 3
     rm -rf "$at"; mkdir -p "$at/tree" "$at/temp/w"; : > "$at/env"; : > "$at/output"; script "$step" > "$at/step.sh"

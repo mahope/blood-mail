@@ -25,6 +25,7 @@ NOT_HERE = [
     "files of the new version that are damaged while it is on trial, with 0.1.0 to 0.1.2 installed",
     "a virus scanner, the room and the speed of a real computer, and a disk that loses what it said was written",
     "Linux and Android",
+    "in a store that a new message came into: how many people, folders, tallies and threads there are after it, and what the search words are. In a store from before 0.1.3: that the marks and the sums of files that the new version makes are the right ones. They are compared with those that 0.1.3 made of the same mail, where it made any",
     "a disk where a file cannot have two names, such as exFAT, so that there have to be three copies. According to the code, 0.1.3 and 0.1.6 use no store there at all, because Windows says that everybody owns each file on it. That was only read, and not tried. Three copies were only tried with programs that look like ours. What the two say on such a disk is under Seen, when it could be looked at",
     "that 0.1.3 still sends a message after an update that did not work. It sends only from an account whose server it has talked to, and there is none in this machine. It is tried on Linux with the same versions and a server that does not exist outside of that computer: rehearse/send.py",
     "that the installed version begins the new one again by itself when only that one ends after the swap. It is tried while the copies are made",

@@ -74,7 +74,22 @@ function Room($top) {
   if ($win) { return (New-Object IO.DriveInfo $top).AvailableFreeSpace }
   $f = J $top '.free'; if (Test-Path $f) { return [int64](Text $f) }
   $f = J $top '.size'; $all = if (Test-Path $f) { [int64](Text $f) } else { 1000000000000 }
+  # What `Drop` has removed can still take its room for a moment there.
+  $n, $until = (Peek (J $top '.late')) -split ' '; if ($until -and (Seconds) -lt [int64]$until) { $all -= [int64]$n }
   return $all - [int64]((& du -sb $top) -split '\s')[0]
+}
+# Waits until a disk has so much room, but not for longer than $most s, and says how long it took. Windows gives the room of a file that was removed back only
+# when nobody has it open any more, as a virus scanner can. Gives how much is free then, and whoever asks sees whether that is enough.
+function RoomFor($top, $bytes, $most) {
+  $clock = [Diagnostics.Stopwatch]::StartNew(); $free = Room $top; if ($free -ge $bytes) { return $free }
+  while ($free -lt $bytes -and $clock.Elapsed.TotalSeconds -lt (Cap $most)) { Start-Sleep -Milliseconds 500; $free = Room $top }
+  Log "SEEN it waited $([int]$clock.Elapsed.TotalSeconds) s for room on the disk, and then $free bytes were free"; return $free
+}
+# Removes a large file. GUEST_SLOWROOM is for the rehearsal: so many seconds pass until its room is free.
+function Drop($file) {
+  $n = [Math]::Max([int64]0, [int64](Size $file)); Gone $file; if ($win -or -not $env:GUEST_SLOWROOM) { return }
+  $f = J ([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($file))) '.late'; $was, $until = (Peek $f) -split ' '; if ($until -and (Seconds) -lt [int64]$until) { $n += [int64]$was }
+  Write-Text $f "$n $((Seconds) + [int]$env:GUEST_SLOWROOM)"
 }
 # Leaves this much room on a disk, with a file that takes the rest.
 function LeaveRoom($top, $bytes) {
@@ -451,14 +466,14 @@ function Proof($name) {
     EndAll; $clock = [Diagnostics.Stopwatch]::StartNew(); $from = [ordered]@{}
     foreach ($l in (Peek (J $w 'places.txt')) -split "`n") { $one, $data, $store = $l -split "`t"; if ($one -cne $name -or [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($data)) -eq 'look') { continue }; if ($store -or -not $from[$data]) { $from[$data] = $store } }
     foreach ($data in @($from.Keys)) {
-      $files = @(Get-ChildItem $data -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object FullName); $told = @()
+      $files = @(Get-ChildItem $data -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object FullName); $told = @(); $read = @{}
       foreach ($x in $files) {
         $sum = 'was not read, because there was no time'; if ($clock.Elapsed.TotalSeconds -lt (Cap 300)) { $sum = try { Hash $x.FullName } catch { 'cannot be read' } }
-        $told += "$($x.Name) has $($x.Length) bytes: $sum"
+        $read[$x.FullName] = $sum -match '^[0-9a-f]{64}$'; $told += "$($x.Name) has $($x.Length) bytes: $sum"
       }
       Log "SEEN $name has left $($files.Count) files in`n$data`n$($told -join "`n")"
       if (-not $from[$data]) { continue }
-      foreach ($x in $files | Where-Object { $_.Name -match '^mail\.db(\.(before|kept|damaged|next|original-[0-9a-f]{16}|replaced-[0-9]+))?$' }) {
+      foreach ($x in $files | Where-Object { $read[$_.FullName] -and $_.Name -match '^mail\.db(\.(before|kept|damaged|next|original-[0-9a-f]{16}|replaced-[0-9]+))?$' }) {
         if ($x.Length -lt 1GB -and $from[$data] -ne 'big') { Keep $null 'left' $from[$data] 'look' $x.FullName }
         elseif ($x.Name -eq 'mail.db' -and (Peek (J (Drive 'OUT') 'list.txt')) -notmatch "(?m)^$name`t[^`t]+`t@SLOW:") { KeepThere @{ db = $x.FullName } 'left' 'look' }
       }
@@ -536,11 +551,14 @@ function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null, 
 }
 # Starts the installed program and ends both after so many ms. Says whether there was an update to end: the program ran, it had written down that
 # the new version is started, and the trial was not over. Before that nothing of the update has been done, so to end it there shows nothing.
-# GUEST_LATE is for the rehearsal, and makes every one of them too late, or too early when it is less than 0.
+# GUEST_LATE is for the rehearsal, and makes every one of them too late, or too early when it is less than 0. With GUEST_SOON each comes when the new version has
+# just been started.
 function KillAfter($f, $ms) {
   $p = Launch $f.exe @('--store', $f.db, 'update', 'try'); [void]$p.x.Handle; $inner = $null; $clock = [Diagnostics.Stopwatch]::StartNew()
   $ms += [int]$env:GUEST_LATE
+  if ($env:GUEST_SOON) { $ms = 0 }
   while ($clock.ElapsedMilliseconds -lt $ms -and -not $p.x.HasExited) { if (-not $inner) { $inner = Inner $p.x }; [Threading.Thread]::Sleep(1) }
+  if ($env:GUEST_SOON) { while (-not $p.x.HasExited -and (State $f) -notmatch ' trial 1 ') { [Threading.Thread]::Sleep(1) } }
   $ran = -not $p.x.HasExited; Strike $p.x $inner
   return $ran -and (State $f) -match ' trial 1 '
 }

@@ -48,15 +48,17 @@ function Case-kill($v) {
   # Only an update that was ended has reached a step. One that ended by itself is looked at too.
   function Ended($store, $label, $hit) {
     $at = AfterEnd $f $store $known[$store] $label; if ($hit -or $at -eq 'over') { $reached[$at] = 1 + [int]$reached[$at] } else { Log "   it was not ended in the update, so $at does not count" }
+    return $at
   }
-  # Only one that ended an update counts. When it was over already, what is left is looked at too, and another is tried.
+  # Only one that ended an update at one of its steps counts. When it was over already, or nothing of it could be seen yet, what is left is looked at too, and
+  # another is tried.
   for ($n = 1; $n -le 60 -and $count -lt 20 -and $all.Elapsed.TotalMinutes -lt 9; $n++) {
     $store = if ($n % 2) { "$v-kill" } else { "$v-kill-log" }; $ms = [int]($random.NextDouble() * 1.1 * $known[$store].ms)
-    Fill $f $store; Choose $f; $hit = KillAfter $f $ms; if ($hit) { $count++; Must 'kills' $true }; Ended $store "number $n, after $ms ms" $hit
+    Fill $f $store; Choose $f; $hit = KillAfter $f $ms; $at = Ended $store "number $n, after $ms ms" $hit
+    if ($hit -and $at -ne 'before') { $count++; Must 'kills' $true }
   }
-  if ($count -lt 20) { Unsure 'kills' "only $count of $($n - 1) ended an update, and it has to be 20" }
-  # Ended before anything of the update could be seen from outside. They count, and whoever reads the result can see how many they are.
-  Log "SEEN ended by chance with ${v}: $count, and $([int]$reached['before']) of these before the first step"
+  if ($count -lt 20) { Unsure 'kills' "only $count of $($n - 1) ended an update at a step, and it has to be 20" }
+  Log "SEEN ended by chance with ${v}: $count at a step, and $([int]$reached['before']) more before the first step, which do not count"
   # Then each step that chance did not reach. First only by being quick, and later with another program that holds a file for a moment there.
   foreach ($step in $steps) {
     $clock = [Diagnostics.Stopwatch]::StartNew(); $most = (Cap 180)
@@ -69,7 +71,7 @@ function Case-kill($v) {
       if ($holder -and (State $f) -match " trial 2 |bad ${NEWR}") {
         Log "   a start failed while $($holder.file) was held, wanted $step, so this does not count"; [void](AtOnce $f $store $known[$store] "wanted $step, held"); continue
       }
-      Ended $store "wanted $step, try $($n + 1)" $hit
+      [void](Ended $store "wanted $step, try $($n + 1)" $hit)
     }
     # The log can be emptied too fast to be hit. Only for that step this is no fault by itself: verdict.py says what else has to be shown then.
     if ($reached[$step]) { Must "step-$step" $true } elseif ($step -eq 'emptied') { NotCovered "step-$step" "it was never ended there in $n tries" }

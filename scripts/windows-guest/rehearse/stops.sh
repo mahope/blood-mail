@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tries both ways to stop that STOPS.md has: rehearse/stops.sh FOLDER WORK [NAME]. FOLDER is scripts/windows-guest. It takes about four minutes, and needs neither
+# Tries both ways to stop that STOPS.md has: rehearse/stops.sh FOLDER WORK [NAME]. FOLDER is scripts/windows-guest. It takes about five minutes, and needs neither
 # PowerShell nor QEMU. try.sh, run.sh, public.py, count.py, verdict.py and result.py are the real ones. The guest is rehearse/guest.sh, which only says what a
 # guest says, and what GitHub does with the three jobs is done here: with `fail-fast` a job that fails ends the other two.
 #   local   something is wrong with one machine. It is red, what needs that case is skipped, its other cases and the other two machines come to their end

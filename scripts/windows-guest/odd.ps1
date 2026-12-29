@@ -136,7 +136,9 @@ function Case-room($v) {
     # The new version from a folder of its own, as somebody has unpacked it.
     $g = @{ name = 'by hand'; exe = (J $w "hand-$v" 'mail.exe'); db = $f.db; data = $f.data; state = $f.state; old = $f.old; v = $f.v }
     if (-not (Test-Path (J $w "hand-$v"))) { Copy-Item (J $src 'v016') (J $w "hand-$v") -Recurse }
-    $r = Say $g @('list'); Must 'hand-refused' ($r.code -ne 0 -and (FormatOf $f.db) -eq $f.old.f) "it ended with $($r.code)`n$(Tale $f)"; Has $f $all 'hand-refused'
+    # The version before has been asked for mail since, so it is not the sum from the beginning.
+    function Bytes { "$(Hash $f.db) $(if ((Size "$($f.db)-wal") -gt 0) { Hash "$($f.db)-wal" })" }
+    $was = Bytes; $r = Say $g @('list'); Must 'hand-refused' ($r.code -ne 0 -and (FormatOf $f.db) -eq $f.old.f -and (Bytes) -eq $was) "it ended with $($r.code)`n$(Tale $f)"; Has $f $all 'hand-refused'
     Must 'hand-says' ($r.said -match 'It needs \d+ MB\. Nothing was changed') $r.said
     # The version before has been asked since, and that is a line in its audit log.
     FreeRoom $top; LeaveRoom $top ($needs + 24MB); $sum = Hash $f.db

@@ -14,7 +14,11 @@ if [ -n "${HOST_GOES_ON:-}" ]; then watch() { :; }; fi
 # besides are nothing there, and more than all of it here, so they are added.
 install_windows() { tell "SEEN this is a rehearsal, with programs that only look like ours"; }
 make_disks() { mkdir -p disks/OUT disks/SMALL disks/EXFAT disks/SLOW disks/BIG; if [ "$what" = C ]; then cp big.db disks/BIG/; echo $(($(stat -c %s big.db) * 28216664 / 7186612 + 67108864)) > disks/SLOW/.size; fi; if [ "${HOST_FAULT:-}" = left ]; then mkdir disks/SMALL/data; fi; }
-choose_disks() { extra=(); echo "$1" > disks/SLOW/.speed; }
+choose_disks() {
+    extra=(); echo "$1" > disks/SLOW/.speed
+    # What nobody has put there, before the second case.
+    if [ "${HOST_FAULT:-}" = leftcopy ] && [ "$n" = 2 ]; then mkdir -p disks/SLOW/data; echo x > disks/SLOW/data/mail.db.original-0000000000000000; fi
+}
 make_look() { :; }
 open_disk() { [ "${HOST_FAULT:-}:$1" != slowopen:slow ] && rmdir "$2" && ln -s "disks/${1^^}" "$2"; }
 close_disk() { rm "$2" && mkdir "$2" && [ "${HOST_FAULT:-}:$1" != slowclose:slow ]; }
