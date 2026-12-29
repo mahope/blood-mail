@@ -40,7 +40,8 @@ def make(path, version, more, megabytes):
         INSERT INTO draft_undos VALUES (1, 1), (2, 2);
         CREATE TABLE posts(id INTEGER PRIMARY KEY, draft INTEGER NOT NULL, undo INTEGER NOT NULL, recipients TEXT NOT NULL);
         CREATE TABLE notices(id INTEGER PRIMARY KEY, why TEXT NOT NULL);
-        CREATE TABLE updates(id INTEGER PRIMARY KEY, mode TEXT NOT NULL);
+        CREATE TABLE updates(id INTEGER PRIMARY KEY, mode TEXT NOT NULL, dice INTEGER NOT NULL, next INTEGER NOT NULL, failures INTEGER NOT NULL, asked INTEGER NOT NULL, answered INTEGER NOT NULL,
+            problem TEXT NOT NULL, seen TEXT NOT NULL, found TEXT NOT NULL, stuck TEXT NOT NULL, ready TEXT NOT NULL, since INTEGER NOT NULL, wish TEXT NOT NULL);
         CREATE TABLE outlets(account INTEGER PRIMARY KEY);
         CREATE TABLE signs(id INTEGER PRIMARY KEY, text TEXT NOT NULL);
         INSERT INTO signs VALUES (1, 'Best, me');

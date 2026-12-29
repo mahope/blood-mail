@@ -26,6 +26,7 @@ import email
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -636,10 +637,26 @@ def one_of(db):
 ACTIONS = {"list": "list-threads", "drafts": "list-drafts", "scheduled": "list-scheduled", "write": "write-draft"}
 
 
+def set_updates(db, **what):
+    """The one row about new versions, as store/updates.blood writes it when nothing was known before."""
+    row = dict({"id": 1, "mode": "", "dice": 0, "next": 0, "failures": 0, "asked": 0, "answered": 0, "problem": "", "seen": "", "found": "", "stuck": "", "ready": "", "since": 0, "wish": ""}, **what)
+    db.execute(f"INSERT OR REPLACE INTO updates({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+
+
 def go_back(store, root, words, as_json):
     s, note = State(root), store + ".kept.from"
     if words[2:3] != ["copy"]:
-        return bad("the store is too new for the version before. Say `mail update back copy` to use the copy")
+        # actions/perform.blood notes what the owner wants, and then daemon/renew.blood why it cannot be. Both are in the log.
+        why = "the version before cannot use the store any more, because it was changed. Mail would be lost"
+        if os.path.exists(store + ".kept"):
+            why += ". There is a copy from before that. What going back to it means is said by: update back copy"
+        db = sqlite3.connect(store)
+        log(db, "owner", "undo-update")
+        set_updates(db, failures=1, next=int(time.time()) + 3600 + random.randrange(450), problem=why)
+        log(db, "program", "undo-update", outcome="failed")
+        db.commit()
+        db.close()
+        return bad("mail: " + why)
     if not os.path.isfile(note) or not os.path.exists(store + ".kept"):
         return bad("there is no copy")
     text = open(note).read()
@@ -659,7 +676,7 @@ def go_back(store, root, words, as_json):
     db.execute("UPDATE undos SET done = 1 WHERE id IN (SELECT undo FROM posts)")
     db.execute("INSERT INTO notices(why) SELECT 'this waited' FROM posts")
     db.execute("DELETE FROM posts")
-    db.execute("INSERT OR REPLACE INTO updates(id, mode) VALUES (1, 'tell')")
+    set_updates(db, mode="tell")
     log(db, "program", "undo-update", outcome="ok")
     db.commit()
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -723,6 +740,8 @@ def work(store, args, trial_code=None):
         name = dict(zip(words[1::2], words[2::2])).get("--account", "local")
         have = db.execute("SELECT id FROM accounts WHERE name = ?", (name,)).fetchall()
         if have and db.execute("SELECT account FROM servers WHERE account = ?", have[0]).fetchall():
+            log(db, "owner", "import", have[0][0], "failed")
+            db.commit()
             return bad("this account belongs to a server, so mail cannot be added to it here")
         log(db, "owner", "import", have[0][0] if have else 0)
         if not have:
