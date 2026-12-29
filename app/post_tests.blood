@@ -246,3 +246,146 @@ test "size and look: the window hears how it went with each choice, when nothing
         assert heard == [true, true, true, true]
     }
 }
+
+/// The time, which is 200 seconds later from when there is a file at `flag`.
+priv layer Ahead(flag: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn now() -> u64 { std.sys.Clock.now() + if std.sys.Fs.exists(flag) ?? false { 200_000_000_000 } else { 0 } }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn attends_ahead(config: daemon.Config, dir: str, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell, flag: str) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
+    provide { std.sys.Clock = Ahead(flag) } { only_attends(config, dir, leave, post, inward, outward) }
+}
+
+/// What a line has with this name.
+priv fn of_line(line: [u8], name: str) -> Option<std.json.Value> {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes(line, 32)
+    if v is .Some(.Object { keys, values }) { for i in 0..keys.len() { if keys[i] == name { return .Some(values[i].clone()) } } }
+    .None
+}
+
+/// Answers as a daemon does, one connection after the other, until `leave` is set. The answer to the first `slow` comes when the time is up and
+/// something else is asked over the same connection. Gives what was asked for, with "late" where that happened.
+priv fn answers_late(slow: str, path: str, listener: i32, ready: daemon.Bell, leave: std.sync.Atomic<bool>, flag: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let l: std.os.Fd = std.os.from_raw(listener)
+    std.sys.Net.set_nonblocking(l, true) ?? ()
+    let asked: Vec<str> = []
+    let opened: Option<store.Store> = try store.Store.open(path)
+    ready.ring()
+    if move opened is .Some(s) {
+        while !leave.load(.Acquire) {
+            let came: Option<std.os.Fd> = try std.sys.Net.accept(l)
+            let .Some(fd) = move came else {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            std.sys.Net.set_nonblocking(fd, false) ?? ()
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            let held: str = ""
+            while true {
+                let end: u64 = rx.view_of().find_byte(0, rx.len(), '\n')
+                if end == rx.len() {
+                    let n: Option<u64> = try std.sys.Net.recv_upto(fd, mut rx, 65_536)
+                    if (n ?? 0) == 0 { break }
+                    continue
+                }
+                let line: Vec<u8> = rx.view_of()[0..end].to_vec()
+                rx.consume(end + 1)
+                let id: str = if of_line(line, "id") is .Some(.Number { value }) { value.text.clone() } else { "" }
+                let (.Some(.Str { value: name }), .Some(with)) = (of_line(line, "do"), of_line(line, "with")) else {
+                    // The greeting is the same both ways, and the other one asks to be told about changes.
+                    std.sys.Net.send(fd, if id.len() == 0 { "${std.text.from_utf8_lossy(line)}\n" } else { "{\"id\":$id,\"ok\":{\"version\":1}}\n" }) ?? ()
+                    continue
+                }
+                let r: Result<actions.Output, actions.Refusal> = try {
+                    let call: actions.Call = actions.Call.from_json(name, with)?
+                    actions.run(mut s, actions.Caller.owner(), call, 1_800_000_000)?
+                }
+                let answer: str = match r {
+                    .Ok(out) => "{\"id\":$id,\"ok\":${out.whole_json()}}\n",
+                    .Err(e) => "{\"id\":$id,\"error\":${e.json()}}\n",
+                }
+                if name == slow && !asked.contains(slow) {
+                    // Some news wakes the one who waits, and by then the time is up.
+                    held = answer.clone()
+                    std.sys.Fs.write(flag, std.bytes.of_str("later")) ?? ()
+                    answer = "{\"version\":2}\n"
+                } else if held.len() > 0 {
+                    asked.push("late")
+                    answer = "$held$answer"
+                    held = ""
+                }
+                asked.push(name.clone())
+                std.sys.Net.send(fd, answer) ?? ()
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
+        s.close()
+    }
+    std.sys.Net.close_quiet(move l)
+    asked
+}
+
+/// Lets the window do one thing, and all that follows from it. False when that takes more than ten seconds.
+priv fn does_with(mut s: State, what: Do, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell) -> bool needs { std.sys.Clock, std.sys.Net } {
+    s.todo = [what.clone()]
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        let _ = exchange(mut s, post, inward, outward)
+        if s.doing is .None && s.todo.len() == 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "removing an account: an answer that comes late is not taken for that of the next question, in the window and on a phone" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The late one is about another account that was removed, or about something else.
+        for slow in ["remove-account", "dismiss-notice"] {
+            let dir: str = new_place()?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            let (.Some(inward), .Some(outward), .Some(ready)) = (daemon.Bell.new(), daemon.Bell.new(), daemon.Bell.new()) else { assert false }
+            let config: daemon.Config = daemon.Config { store: "$dir/mail.db", vault: vault.Vault.at("$dir/mail.db.passwords", "$dir/config/key"), pace: PACE, limits: net.Limits {}, transport: .Socket }
+            let (one, two): (i64, i64) = (0, 0)
+            {
+                let db: store.Store = store.Store.open(config.store)?
+                defer db.close()
+                one = db.add_server("one", "one@example.com", store.Login { url: "https://mail.example.test", user: "one" }, false)?
+                two = db.add_server("two", "two@example.com", store.Login { url: "https://mail.example.test", user: "two" }, false)?
+            }
+            vault.private_folder(daemon.socket_folder(config.store))?
+            let listener: i32 = std.os.into_raw(std.sys.Unix.listen_with_mode("${daemon.socket_folder(config.store)}/socket", 4, 0o600)?)
+            let post: std.sync.Shared<std.sync.Mutex<Post>> = Post.new()
+            let (leave, ended): (std.sync.Atomic<bool>, std.sync.Atomic<bool>) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false))
+            let flag: str = "$dir/later"
+            let s: State = State.new()
+            let (first, second, note): (bool, bool, str) = (false, false, "")
+            let asked: Vec<str> = []
+            scope {
+                let d: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork { answers_late(slow, config.store, listener, ready, ended, flag) }
+                // The window begins with a daemon of its own, and it must not get the store.
+                let _ = try net.pause(.Some(ready.fd()), .None, std.sys.Clock.now() + 10_000_000_000)
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { attends_ahead(config, dir, leave, post, inward, outward, flag) }
+                first = does_with(mut s, if slow == "remove-account" { .Part { account: one, name: "one" } } else { .Dismiss { notice: 1 } }, post, inward, outward)
+                note = s.note.clone()
+                second = does_with(mut s, .Part { account: two, name: "two" }, post, inward, outward)
+                leave.store(true, .Release)
+                inward.ring()
+                std.tasks.Task.join_ok(move t)
+                ended.store(true, .Release)
+                asked = std.tasks.Task.join_ok(move d)
+            }
+            for b in [inward, outward, ready] { b.close() }
+            std.sync.Shared.release_mutex(move post)
+            assert first && second && asked.contains(slow) && !asked.contains("late")
+            // It is never said that the first one was not done, because nobody knows.
+            assert slow != "remove-account" || note == "The connection was lost, so it is not known whether one was removed. Look at your accounts"
+            assert s.note == "two is removed"
+            let db: store.Store = store.Store.open(config.store)?
+            defer db.close()
+            assert [x.name.clone() for x in db.accounts()?] == if slow == "remove-account" { [] } else { ["one"] }
+        }
+    }
+}
