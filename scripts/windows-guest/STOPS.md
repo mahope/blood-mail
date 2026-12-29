@@ -29,6 +29,10 @@ own, and its name, its size and its sum are still those. Nothing is ever removed
 disk is touched, and `large-40` and `large-kill` are UNSURE and not begun. Cases that do not use the disk go on. The other files of the store, such as `mail.db.kept`,
 have fixed names in `large.ps1` and go by these.
 
+`large-40` has to show that a second start goes on from the copy of the first, so the first may not be enough. At 40 MB/s that takes a store of 7.36 GB, unless the
+memory of Windows saves more than about 29 % of all that is read and written, counted from a run of 0.1.4. That is not likely in a machine with 8 GB of memory, but it can be. Then
+nobody has seen a second start, `second-start` is UNSURE, and all of the trial is red. It says nothing about the program.
+
 In `large-kill` the program can be ended between its second copy and the note of it. That state stays as it is. When the program refuses to go on in it, the case is UNSURE,
 with the known fault P3 as the reason. That needs proof: before the start, the store from before and one whole copy of it with their right sums, and no note of the copy;
 after it, a refusal that names the room, and as much of it as two copies need, and the copy with the same sum as before. If it does not go on for any other reason, the case is FAIL.

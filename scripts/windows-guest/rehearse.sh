@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Tries the trial itself, on Linux and without Windows: the same guest.ps1, cases, run.sh, count.py and verdict.py, with programs that only look
 # like ours. First all of it without a fault, which has to be green. Then one fault at a time, and each has to be red for the right reason.
-#   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|words|kept|content|secret|pulse|clock|whole|outside|step|NAME]
+#   scripts/windows-guest/rehearse.sh [WORK] [all|half1|half2|green|faults|words|kept|content|secret|pulse|clock|whole|outside|step|NAME]
 # `words` is only what public.txt lets through, which takes seconds, and `kept` what may be kept and what stops, which takes five minutes. `secret` is all that has a marked link and a marked secret in it, and `pulse` is
-# the line that says where the guest is.
+# the line that says where the guest is. `half1` and `half2` are all of it in two parts, which can run at the same time when each has a WORK and its processes for itself.
 # It needs pwsh 7 or newer, Python 3.9 and about 5 GB in WORK. It ends every program that is called mail.exe, so one at a time on a computer.
 # In a container it needs something that takes in processes whose parent has ended, as `docker run --init` does.
 # Whether stores.sh, queued.py, count.py and disk.sh understand real stores is for rehearse-real.sh, which needs the real programs for Linux.
@@ -20,7 +20,7 @@ rm -rf "$work/words"; mkdir "$work/words"; pwsh -NoProfile -NonInteractive -File
 tail -n 1 "$work/words.txt"; rm -r "$work/words" "$work/words.txt"
 if [ "$only" = words ]; then exit 0; fi
 # What is said of the screen, and what may be kept. And what stops a case, a machine and all three. One fault by its name does without these five minutes.
-if [ "$only" = all ] || [ "$only" = kept ]; then
+if [ "$only" = all ] || [ "$only" = half1 ] || [ "$only" = kept ]; then
     bash "$here/rehearse/kept.sh" "$here" "$work"
     bash "$here/rehearse/stops.sh" "$here" "$work"
 fi
@@ -37,9 +37,9 @@ sha256sum "$base/files/v016/mail.exe" | cut -d' ' -f1 > "$base/files/v016/update
 sha256sum "$base/files/v013/mail.exe" | cut -d' ' -f1 > "$base/files/v013.update.txt"
 python3 -I "$here/rehearse/stores.py" "$base/files" "$base/known" "$base/big.db"
 # Whether the comparison of two stores finds what it has to find.
-if [ "$only" = all ] || [ "$only" = content ]; then python3 -I "$here/rehearse/content.py" "$base" "$here"; fi
+if [ "$only" = all ] || [ "$only" = half1 ] || [ "$only" = content ]; then python3 -I "$here/rehearse/content.py" "$base" "$here"; fi
 
-wrong=0
+wrong=0; nth=0
 # Whether something that is marked came where somebody can see it. With `host` it was on the port itself, and with `guest` it may not even have come
 # out of the guest: neither to the port, nor to its own file or the screen. It has to have been said at all, or this would show nothing.
 hidden() {
@@ -58,7 +58,8 @@ rehearse() {
     # One fault at a time is to be told in full here, so both sides go on after it. What has to stop is tried by itself, further down.
     if [ "$want" != 0 ]; then on=yes; fi
     [ -z "$stop" ] || end_it=(timeout --preserve-status -s "$with" "$stop")
-    case "$only" in all|"$name") ;; secret) [ -n "$hides" ] || return 0 ;; pulse) [ -n "$tells" ] || return 0 ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
+    nth=$((nth + 1))
+    case "$only" in all|"$name") ;; half1) [ $((nth % 2)) = 1 ] || return 0 ;; half2) [ $((nth % 2)) = 0 ] || return 0 ;; secret) [ -n "$hides" ] || return 0 ;; pulse) [ -n "$tells" ] || return 0 ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
     at="$work/$name"; rm -rf "$at"; cp -r "$base" "$at"
     # What only Windows can do is left out.
     awk -v m="$machine" -v c="$cases" '$1 == m && $4 !~ /windows/ && (c == "-" || $2 ~ c)' "$here/cases.txt" "$here/rehearse/three.txt" > "$at/files/cases.txt"
@@ -247,7 +248,7 @@ tells='the last sign of Windows is not as it has to be' hides=host rehearse puls
 # The word for all three machines, with results that are written by hand. whole CODE REASON ENDED A B C: `none` is a machine that gave nothing.
 whole() {
     local want=$1 reason=$2 ended=$3 m code=0; shift 3
-    case "$only" in all|faults|whole) ;; *) return 0 ;; esac
+    case "$only" in all|half2|faults|whole) ;; *) return 0 ;; esac
     rm -rf "$work/whole"; mkdir "$work/whole"
     for m in A B C; do
         if [ "$1" != none ]; then mkdir "$work/whole/results-$m"; printf 'something before\n%s\n' "$1" > "$work/whole/results-$m/verdict.txt"; fi; shift
@@ -271,7 +272,7 @@ took=361 whole 1 '^RED: .* took 361' success "$a" "$b" "$c"
 took= whole 1 '^RED: .* nobody knows' success "$a" "$b" "$c"
 # How long a machine gets: clock WANT BEGAN NOW. `no` is that it may not begin.
 clock() {
-    case "$only" in all|faults|clock) ;; *) return 0 ;; esac
+    case "$only" in all|half2|faults|clock) ;; *) return 0 ;; esac
     local got; got=$("$here/clock.sh" "$2" "$3" 2>/dev/null) || got=no
     if [ "$got" = "$1" ]; then echo "right clock: $got"; else wrong=$((wrong + 1)); echo "WRONG clock: $got and not $1, for $2 and $3"; fi
 }
@@ -281,7 +282,7 @@ clock no $t $((t - 1)); clock no "" $t; clock no 0 $t; clock no "$t;ls" $t
 # What the workflow does when a machine is ended because of another one: it tells only the first process. SIGNAL is what comes to that one. With
 # KILL it can pass nothing on, and then the step after it has to find the machine.
 outside() {
-    case "$only" in all|faults|outside) ;; *) return 0 ;; esac
+    case "$only" in all|half2|faults|outside) ;; *) return 0 ;; esac
     local at="$work/outside" first pid run k said=; rm -rf "$at"; cp -r "$base" "$at"; grep -E '^B +letters ' "$here/cases.txt" > "$at/files/cases.txt"
     env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 HOST_FAULT=endless "$here/try.sh" "$at" B 5 > "$at.txt" 2>&1 & first=$!
     for k in $(seq 300); do [ ! -s "$at/machine.pid" ] || ! grep -q ' BEGINS ' "$at/out/lines.txt" || break; sleep 0.2; done
@@ -303,7 +304,7 @@ outside TERM; outside HUP; outside KILL
 # What the end of run.sh means for the step: step CODE BREACH CASE [NAME=VALUE...].
 step() {
     local want=$1 breach=$2 name=$3 at code=0 got; shift 3
-    case "$only" in all|faults|step) ;; *) return 0 ;; esac
+    case "$only" in all|half2|faults|step) ;; *) return 0 ;; esac
     at="$work/step-$name"; rm -rf "$at"; cp -r "$base" "$at"; grep -E "^B +$name " "$here/cases.txt" > "$at/files/cases.txt"
     env REHEARSAL="$here/rehearse/host.sh" PAUSE=0.2 LOOK=1 STILL=20 GITHUB_OUTPUT="$at/output" "$@" "$here/try.sh" "$at" B 20 > "$at.txt" 2>&1 || code=$?
     got=$(cat "$at/output" 2>/dev/null || true)
