@@ -30,9 +30,15 @@ disk is touched, and `large-40` and `large-kill` are UNSURE and not begun. Cases
 have fixed names in `large.ps1` and go by these. A program that is ended while it writes a small file can leave one such as `.mail.db.kept.from.blood-tmp-` with two numbers.
 Nothing says which copy that belongs to, so it is a file that nobody knows, and the same goes for `mail.db.before.sum`, which no version in this trial writes.
 
-`large-40` has to show that a second start goes on from the copy of the first, so the first may not be enough. At 40 MB/s that takes a store of 7.36 GB, unless the
-memory of Windows saves more than about 29 % of all that is read and written, counted from a run of 0.1.4. That is not likely in a machine with 8 GB of memory, but it can be. Then
-nobody has seen a second start, `second-start` is UNSURE, and all of the trial is red. It says nothing about the program.
+`large-40` has to show that a second start goes on from the copy of the first, so the first may not be enough. It is enough only when the memory of Windows saves more than about
+18 % of all that is read and written:
+
+- A start gets 900 s. At 40 MB/s that is 900 x 0.04 = 36.0 GB.
+- 0.1.6 makes two whole copies of a store of 7.36 GB. For each it reads the store, writes the copy, and reads the copy again. That is 2 x 3 x 7.36 = 44.2 GB, without the change itself.
+- 1 - 36.0 / 44.2 = 0.18.
+
+Nobody has measured this with 0.1.6 in Windows. 0.1.4 made its first copy at 40 MB/s in 578 s, which is 23.1 GB, and three times 7.36 GB are 22.1 GB. So the memory saved nothing there, and that
+is what is expected here too. But it can be another way. Then nobody has seen a second start, `second-start` is UNSURE, and all of the trial is red. It says nothing about the program.
 
 In `large-kill` the program can be ended between its second copy and the note of it. That state stays as it is. When the program refuses to go on in it, the case is UNSURE,
 with the known fault P3 as the reason. That needs proof: before the start, the store from before and one whole copy of it with their right sums, and no note of the copy;
