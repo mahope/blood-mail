@@ -18,7 +18,7 @@ open_disk() { rmdir "$2" && ln -s "disks/${1^^}" "$2"; }
 close_disk() { rm "$2" && mkdir "$2"; }
 # What it is given are the two serial ports: -serial file:X -serial file:Y.
 boot() {
-    GUEST_SERIAL="$PWD/${3#file:}" GUEST_BEAT="$PWD/${5#file:}" setsid "$here/rehearse/machine.sh" > "out/$1.log" 2>&1 &
+    GUEST_SERIAL="$PWD/${3#file:}" GUEST_BEAT="$PWD/${5#file:}" setsid "$here/rehearse/machine.sh" > "screen-$1.log" 2>> guest-errors.txt &
     pid=$!; echo "$pid" > machine.pid
 }
 if [ "${HOST_FAULT:-}" = dead ]; then
@@ -27,7 +27,7 @@ if [ "${HOST_FAULT:-}" = dead ]; then
 fi
 if [ "${HOST_FAULT:-}" = suspicion ]; then
     # While the host looks at a guest that stands still, something is said that nobody may wait with. The real picture takes a moment too.
-    picture() { case "$1" in still-*) echo "$(date +%T) BROKEN everything this was said while the host looked" >> "$raw" ;; esac; }
+    picture() { case "$1" in still-*) echo "$(date +%T) BROKEN everything 7 programs of ours still run between two cases" >> "$raw" ;; esac; }
 fi
 # All of the machine but the script that leads it, which begins it once more.
 start_again() { touch again; for p in $(pgrep -g "$pid"); do if [ "$p" != "$pid" ]; then kill -9 "$p" 2>/dev/null || true; fi; done; }
@@ -43,6 +43,11 @@ fi
 if [ "${HOST_FAULT:-}" = latecut ]; then
     # Each machine is cut off, but long after it was at the step.
     cp -r "$here" late; sed -i 's/^            os\.killpg/            time.sleep(5); os.killpg/' late/cutter.py; grep -q 'sleep(5); os' late/cutter.py; here="$PWD/late"
+fi
+if [ "${HOST_FAULT:-}" = blind ]; then
+    # public.py ends in the middle, when it has written what nobody may see.
+    cp -r "$here" blind; here="$PWD/blind"; touch home/marked 2>/dev/null || { mkdir -p home; touch home/marked; }
+    printf 'print("12:00:00 SEEN MARKED-SECRET", flush=True)\nraise SystemExit(1)\n' > blind/public.py
 fi
 # A file of the trial itself is not there.
 if [ "${HOST_FAULT:-}" = nostore ]; then rm files/v013.db; fi

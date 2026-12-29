@@ -3,7 +3,7 @@
 # Goes through the cases of cases.txt for this machine. Each runs in a process of its own with a time of its own, and what is reached is on
 # the disk before it begins. So a machine that stood still can be started again, and goes on. The same case is then tried once more, and never again.
 param([string]$Case = '')
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
 if ($env:COMPUTERNAME -ne 'DISPOSABLE' -and -not ($env:OS -ne 'Windows_NT' -and $env:GUEST_REHEARSAL -eq 'yes')) { Write-Host 'Wrong machine, stopping.'; exit 1 }
 $src = Split-Path -Parent $MyInvocation.MyCommand.Path
 $w = if ($env:OS -eq 'Windows_NT') { "$env:USERPROFILE\bm15" } else { $env:GUEST_HOME }
@@ -21,15 +21,17 @@ $env:PATH = "$folder$sep$script:plain"
 if ($Case) {
   $part = $Case -split '-'; $name = $part[0]; $rest = @($part | Select-Object -Skip 1)
   try { & "Case-$name" @rest; Points; EndAll; Log "ENDED $Case" }
-  catch { Points; EndAll; if ($script:stopped) { Log "STOPPED $Case at its first fault" } else { Log "BROKEN $Case $(Short $_ 600) $(Short $_.ScriptStackTrace 300)" } }
+  catch { Points; EndAll; if ($script:stopped) { Log "STOPPED $Case at its first fault" } else { Log "BROKEN $Case $(Fault $_)" } }
   exit
 }
 
-# Another PowerShell with a script of this folder.
+# Another PowerShell with a script of this folder. What it writes besides its lines, as a fault that nobody caught, is read here and shown to nobody.
+$drains = New-Object Collections.ArrayList
 function Script($file, $list) {
   $i = New-Object Diagnostics.ProcessStartInfo $(if ($win) { "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" } else { (Get-Process -Id $PID).Path })
   $i.Arguments = "-NoProfile $(if ($win) { '-ExecutionPolicy Bypass ' })-File `"$(J $src $file)`" $list"; $i.UseShellExecute = $false; $i.CreateNoWindow = $true
-  return [Diagnostics.Process]::Start($i)
+  $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true
+  $x = [Diagnostics.Process]::Start($i); foreach ($y in $x.StandardOutput, $x.StandardError) { [void]$drains.Add($y.ReadToEndAsync()) }; return $x
 }
 [void](Script 'beat.ps1' $PID)
 $machine = (Text (J $src 'what.txt')).Trim()
@@ -39,7 +41,7 @@ $looks = @($all | Where-Object { $_.flags -contains 'look' }); $all = @($all | W
 $again = $all.Count -gt 0 -and @($all | Where-Object { (Peek (J $w "turn-$($_.name)")).Trim() -ne '9' }).Count -eq 0
 try {
   if ($win) {
-    $net = @(Get-NetAdapter -ErrorAction SilentlyContinue).Count; Log "SEEN machine $machine, network adapters: $net, $((Get-CimInstance Win32_OperatingSystem).Caption), $env:PROCESSOR_ARCHITECTURE, started $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('HH:mm:ss'))"
+    $net = @(Get-NetAdapter -ErrorAction SilentlyContinue).Count; Log "SEEN machine $machine, network adapters: $net, $env:PROCESSOR_ARCHITECTURE, started $((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('HH:mm:ss'))`n$((Get-CimInstance Win32_OperatingSystem).Caption)"
     if ($net -ne 0) { throw 'there is a network in this machine, so nothing is tried' }
   }
   if ($env:GUEST_NET -and -not $win) { throw 'there is a network in this machine, so nothing is tried' }
@@ -74,5 +76,5 @@ try {
   }
   Log 'ALL CASES DONE'
   if ($again) { foreach ($c in $looks) { $x = Script 'guest.ps1' "-Case $($c.name)"; [void]$x.Handle; if (-not $x.WaitForExit($c.minutes * 60000)) { EndAll $x; Log "SEEN only looked at: $($c.name) was not done after $($c.minutes) minutes" } } }
-} catch { Log "BROKEN everything $(Short $_ 600) $(Short $_.ScriptStackTrace 300)" }
+} catch { Log "BROKEN everything $(Fault $_)" }
 Off

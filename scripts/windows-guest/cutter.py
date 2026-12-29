@@ -13,7 +13,7 @@ seen = b""
 with open(serial, "rb") as f:
     while True:
         seen = seen[-4096:] + f.read()
-        found = re.search(rb"\d\d:\d\d:\d\d CUT (\S+) (\S+)\r?\n", seen)
+        found = re.search(rb"\d\d:\d\d:\d\d CUT (cut-[01][0-9]-v01[0-3]) (changed|swapped|named|noted)\r?\n", seen)
         if found:
             os.killpg(pid, signal.SIGKILL)
             case, step = found[1].decode("ascii", "replace"), found[2].decode("ascii", "replace")

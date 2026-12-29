@@ -80,6 +80,7 @@ def differ(was, now, rule):
     return wrong
 
 
+# Each part stands between two //, because public.py looks at them one by one before anybody sees them.
 def say(line):
     print(f"{time.strftime('%H:%M:%S')} {line}", flush=True)
 
@@ -133,13 +134,13 @@ def look(out, known, slow):
                         before[key] = [f"DAMAGED: SQLite cannot read it: {e}"]
             wrong = before[key]
         except (OSError, ValueError) as e:
-            say(f"BROKEN {case} counted {label}: {e}")
+            say(f"BROKEN {case} counted {label}: // {e} // it is a {type(e).__name__}")
             bad.add(case)
             continue
         if rule == "look":
-            say(f"SEEN {case} {label}: {'; '.join(wrong[:3]) or 'all of the mail is there'}")
+            say(f"SEEN {case} {label}: // {' // '.join(wrong[:3]) or 'all of the mail is there'}")
         elif wrong:
-            say(f"FAIL {case} counted {label}: {len(wrong)} wrong. {'; '.join(wrong[:5])}")
+            say(f"FAIL {case} counted {label}: {len(wrong)} wrong // {' // '.join(wrong[:5])}")
             bad.add(case)
         else:
             good[case] += 1

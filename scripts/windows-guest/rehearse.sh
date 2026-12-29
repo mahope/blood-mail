@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tries the trial itself, on Linux and without Windows: the same guest.ps1, cases, run.sh, count.py and verdict.py, with programs that only look
 # like ours. First all of it without a fault, which has to be green. Then one fault at a time, and each has to be red for the right reason.
-#   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|NAME]
+#   scripts/windows-guest/rehearse.sh [WORK] [all|green|faults|words|secret|clock|whole|outside|step|NAME]
+# `words` is only what public.txt lets through, and takes seconds. `secret` is all that has a marked link and a marked secret in it.
 # It needs pwsh 7 or newer, Python 3.9 and about 5 GB in WORK. It ends every program that is called mail.exe, so one at a time on a computer.
 # In a container it needs something that takes in processes whose parent has ended, as `docker run --init` does.
 # Whether stores.sh, queued.py, count.py and disk.sh understand real stores is for rehearse-real.sh, which needs the real programs for Linux.
@@ -12,6 +13,11 @@ for x in pwsh python3 setsid pgrep; do command -v $x > /dev/null || { echo "rehe
 umask 077; mkdir -p "$work"; work="$(cd "$work" && pwd)"
 pwsh -NoProfile -NonInteractive -File "$here/rehearse/read.ps1" "$here"
 rm -rf "$work/places"; mkdir "$work/places"; pwsh -NoProfile -NonInteractive -File "$here/rehearse/places.ps1" "$here" "$work/places"; rm -r "$work/places"
+# What may be said, in the guest and on the host. It comes first, because nothing else is worth its time when this does not hold.
+python3 -I "$here/rehearse/words.py" "$here"
+rm -rf "$work/words"; mkdir "$work/words"; pwsh -NoProfile -NonInteractive -File "$here/rehearse/words.ps1" "$here" "$work/words" > "$work/words.txt" || { grep -vE '^[0-9:]{8} ' "$work/words.txt"; exit 1; }
+tail -n 1 "$work/words.txt"; rm -r "$work/words" "$work/words.txt"
+if [ "$only" = words ]; then exit 0; fi
 
 base="$work/base"; rm -rf "$base"; mkdir -p "$base/files" "$base/known"
 for v in 0 1 2 3 6; do
@@ -25,16 +31,24 @@ sha256sum "$base/files/v013/mail.exe" | cut -d' ' -f1 > "$base/files/v013.update
 python3 -I "$here/rehearse/stores.py" "$base/files" "$base/known" "$base/big.db"
 
 wrong=0
+# Whether something that is marked came where somebody can see it. With `host` it was on the port itself, and with `guest` it may not even have come
+# out of the guest: neither to the port, nor to its own file or the screen. It has to have been said at all, or this would show nothing.
+hidden() {
+    local places=("$1.txt" "$1/out") x
+    [ -e "$1/home/marked" ] || said="nothing that is marked was ever said"
+    if [ "$2" = guest ]; then places+=("$1/home/result.txt" "$1"/serial-*.raw "$1"/screen-*.log); fi
+    for x in "${places[@]}"; do if [ ! -e "$x" ]; then said="$x is not there"; elif grep -raqE 'MARKED|files\.example' "$x"; then said="something that is marked can be seen in ${x#"$work/"}"; fi; done
+}
 # rehearse NAME MACHINE CASES CODE REASON [NAME=VALUE...]: CASES are words of grep, or - for all. The end has to be CODE, and REASON in what is said.
 # With `never` before it, that may not be said. With `limit`, all of it has so many minutes. With `stop`, run.sh is ended from outside after so
-# many seconds, with the signal `with`.
+# many seconds, with the signal `with`. With `hides` nothing that is marked may be seen: see `hidden`.
 rehearse() {
     local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0 limit="${limit:-120}" stop="${stop:-}" with="${with:-TERM}" never="${never:-}" end_it=(); shift 5
-    local none="${none:-}" has="${has:-}" lacks="${lacks:-}" stops="${stops:-}" on= x said=
+    local hides="${hides:-}" none="${none:-}" has="${has:-}" lacks="${lacks:-}" stops="${stops:-}" on= x said=
     # One fault at a time is to be told in full here, so both sides go on after it. What has to stop is tried by itself, further down.
     if [ "$want" != 0 ]; then on=yes; fi
     [ -z "$stop" ] || end_it=(timeout --preserve-status -s "$with" "$stop")
-    case "$only" in all|"$name") ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
+    case "$only" in all|"$name") ;; secret) [ -n "$hides" ] || return 0 ;; green) [ "$want" = 0 ] || return 0 ;; faults) [ "$want" != 0 ] || return 0 ;; *) return 0 ;; esac
     at="$work/$name"; rm -rf "$at"; cp -r "$base" "$at"
     # What only Windows can do is left out.
     awk -v m="$machine" -v c="$cases" '$1 == m && $4 !~ /windows/ && (c == "-" || $2 ~ c)' "$here/cases.txt" "$here/rehearse/three.txt" > "$at/files/cases.txt"
@@ -53,6 +67,7 @@ rehearse() {
     if [ -n "$has" ]; then while read -r -d '|' x; do grep -qF "$x" "$at/out/lines.txt" || said="nothing says: $x"; done <<< "$has|"; fi
     if [ -n "$lacks" ] && grep -qE "$lacks" "$at/out/lines.txt"; then said="it says $(grep -m1 -oE "$lacks" "$at/out/lines.txt")"; fi
     if [ -n "$none" ] && grep -qhE "$none" "$at"/out/still-*.txt; then said="the host went on looking"; fi
+    if [ -n "$hides" ]; then hidden "$at" "$hides"; fi
     if [ -n "$said" ]; then wrong=$((wrong + 1)); echo "WRONG $name: $said. See $at.txt"
     elif [ -n "$stray" ]; then wrong=$((wrong + 1)); echo "WRONG $name: lines were written in $stray"
     elif [ -n "$never" ] && grep -qE "$never" "$at/out/verdict.txt"; then wrong=$((wrong + 1)); echo "WRONG $name: it says $(grep -m1 -oE "$never" "$at/out/verdict.txt"). See $at.txt"
@@ -83,7 +98,7 @@ never='nothing came from Windows|the guest did not say that all cases are done|s
 rehearse slow B '^letters$' 30 'LATE letters it was not done after 3 s' GUEST_CASE=3 FAKE_PAUSE=2
 # Windows refuses to make the link itself. That is not red, and its words are in the result. But any other way to be without a link is, and so is a
 # link that was made and not refused by the program.
-rehearse linkrefused B '^link$' 0 'NOT TRIED link file-refused Windows itself refused to make the link, with 1: You do not have sufficient privilege' GUEST_LINK=refused
+rehearse linkrefused B '^link$' 0 'NOT TRIED link file-refused Windows itself refused to make the link, with 1: // You do not have sufficient privilege' GUEST_LINK=refused
 rehearse linkother B '^link$' 40 'UNSURE link file-refused .*The system cannot find the path' GUEST_LINK=other
 rehearse linklost B '^link$' 40 'UNSURE link unchanged there is no link' GUEST_LINK=lost
 rehearse linkwrong B '^link$' 10 'FAIL link file-refused' FAKE_FAULT=link
@@ -139,8 +154,22 @@ stops=yes has='v010.db is not what it was before the fault' lacks='BEGINS path' 
 lacks='BEGINS' rehearse network B '^letters$' 20 'BROKEN everything QEMU says that the guest has a network' HOST_FAULT=network $strict
 lacks='BEGINS' rehearse netguest B '^letters$' 20 'BROKEN everything (the guest has found|there is) a network' GUEST_NET=yes $strict
 # It looks for 2 x 30 s at a guest that stands still, but not when there is a suspicion. Then there is nothing of the second look.
-none='=== [12],' lacks='BEGINS week' rehearse suspicion B '^(letters|week)$' 20 'BROKEN everything this was said while the host looked' FAKE_FAULT=standstill HOST_FAULT=suspicion LOOK=30 $strict
+none='=== [12],' lacks='BEGINS week' rehearse suspicion B '^(letters|week)$' 20 'BROKEN everything 7 programs of ours still run between two cases' FAKE_FAULT=standstill HOST_FAULT=suspicion LOOK=30 $strict
 rehearse trial B '^letters$' 20 'BROKEN letters' HOST_FAULT=nostore
+
+# A marked link and a marked secret in what is said, and how it ends has to be the same as without them: first the two faults without, and then all.
+rehearse fault B '^letters$' 10 'FAIL letters becomes ' FAKE_FAULT=fault
+rehearse notjson B '^letters$' 20 'BROKEN letters ' FAKE_FAULT=notjson
+hides=guest rehearse secret-answer B '^letters$' 0 '^HELD, machine B: ' FAKE_SAYS=answer
+hides=guest rehearse secret-stderr B '^letters$' 0 '^HELD, machine B: ' FAKE_SAYS=stderr
+hides=guest rehearse secret-json B '^letters$' 0 '^HELD, machine B: ' FAKE_SAYS=json
+hides=guest rehearse secret-fault B '^letters$' 10 'FAIL letters becomes .*an answer that is not on the list' FAKE_FAULT=fault FAKE_SAYS=fault
+# A fault in the script of the guest itself, with some of the answer in the words of PowerShell.
+hides=guest rehearse secret-notjson B '^letters$' 20 'BROKEN letters an answer that is not on the list.* // it is a ' FAKE_FAULT=notjson FAKE_SAYS=notjson
+# On the port, but not through `Log`. The host does not show it, and goes on.
+hides=host rehearse secret-serial B '^letters$' 0 '^HELD, machine B: ' HOST_FAULT=serial
+# When public.py itself does not work, nothing at all is shown, and all of it stops.
+hides=host lacks='.' rehearse secret-blind B '^letters$' 20 'BROKEN everything what the guest says could not be looked at' HOST_FAULT=blind $strict
 
 # The word for all three machines, with results that are written by hand. whole CODE REASON ENDED A B C: `none` is a machine that gave nothing.
 whole() {

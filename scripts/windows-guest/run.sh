@@ -35,19 +35,32 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 what="${2:-}"; end=$((SECONDS + ${3:-340} * 60)); still="${STILL:-240}"; slow_start="${SLOW_START:-900}"
 case "$what" in A|B|C) ;; *) echo "run.sh: A, B or C" >&2; exit 2 ;; esac
-cd "$1"; mkdir -p out usb mount slow; : > out/lines.txt; : > out/host.txt
+cd "$1"; mkdir -p out usb mount slow; : > out/lines.txt; : > out/host.txt; rm -f filter.died
+# Everybody can read the log and all that is in out/. So what the guest, a program or a tool has said comes there only through public.py, and the
+# raw text stays beside out/, where nobody keeps it. The errors of the tools of this computer do too, and only how much they said is told.
+exec 2> errors.txt; at=; set -E; trap 'at=$LINENO' ERR
 # What is known until the end, also when this is ended without a warning.
 echo "RED, 40: machine $what was not finished, so nothing is known" > out/verdict.txt
 tell() { echo "$(date +%T) $*" | tee -a out/host.txt; }
-# Only text. The firmware writes to the first serial port too, with signs that move a cursor.
-plain() { tr -cd '\11\12\40-\176'; }
+# Looks at what somebody else has said, and puts what may be seen of it in clean.tmp: see public.py. When that does not work, nothing is written, and it
+# is said once as a fault for which all of it is stopped. `suspects` finds it, so nobody waits for a picture either.
+clean() { if python3 -I "$here/public.py" "$@" > clean.tmp; then return 0; fi; : > clean.tmp; filter_died; return 1; }
+FILTER="what the guest says could not be looked at, so nothing more is shown"
+filter_died() { if [ ! -e filter.died ]; then : > filter.died; tell "BROKEN everything $FILTER"; fi; }
 
 # ---- the machine. rehearse/host.sh has another one with the same names
 
 mon() { printf "%s\n" "$1" | nc -U -N -w 2 mon.sock >/dev/null 2>&1 || true; }
 # What QEMU answers to $1. It answers also when the guest stands still.
 ask() { printf '%s\n' "$1" | timeout 10 nc -U -N -w 3 mon.sock 2>/dev/null | tr -d '\r' || true; }
-picture() { mon "screendump $PWD/s.ppm"; sleep 1; [ -s s.ppm ] && convert s.ppm "out/$1.png" || true; }
+# The screen has only lines that common.ps1 has looked at, and Windows itself. But in the cases `runtime` and `window` the window of the program is there too,
+# and nobody has looked at what that says. So no picture is kept that was taken in one of them.
+picture() {
+    local before=; if own_window; then before=yes; fi
+    rm -f s.ppm; mon "screendump $PWD/s.ppm"; sleep 1; show "${raw:-/dev/null}"
+    if [ -z "$before" ] && ! own_window && [ -s s.ppm ]; then convert s.ppm "out/$1.png" || true; fi
+}
+own_window() { grep -oE ' (BEGINS|ENDED|STOPPED|BROKEN|LATE) [a-z0-9-]+' out/lines.txt | tail -n 1 | grep -qE ' BEGINS (runtime|window)$'; }
 # What can be seen from the outside of a guest that says nothing any more: twice, so that it shows whether its processors still move.
 # The names here are its own: `turn` calls it, and goes on with what it had.
 look_at() {
@@ -58,15 +71,19 @@ look_at() {
             echo "=== $k, $(date +%T)"
             for i in "info status" "info cpus" "info registers -a" "info blockstats"; do
                 if suspects; then break; fi
-                ask "$i" | if [ "$i" = "info registers -a" ]; then grep -E "^CPU#|RIP=|HLT="; else cat; fi
+                ask "$i" | fields
             done
             if suspects; then break; fi
-            echo "--- the threads of QEMU"; top -b -H -n 1 -p "$pid" | head -30
+            echo "--- the threads of QEMU: the state, and the seconds of work"; ps -L -o stat=,cputimes= -p "$pid" | grep -xE ' *[A-Za-z<+]{1,6} +[0-9]+' || true
             for i in $(seq "${LOOK:-20}"); do if suspects; then break; fi; sleep 1; done
         done
-        echo "--- the host"; uptime; free -m; df -h / /mnt; sudo -n dmesg -T | tail -20 || true; grep -s . /proc/pressure/* || true
-    } > "out/$1.txt" 2>&1 || true
+        echo "--- the host: load, memory, room and pressure"; grep -oE '^[0-9. ]+' /proc/loadavg; grep -E '^(MemTotal|MemAvailable|SwapFree): +[0-9]+ kB$' /proc/meminfo; df --output=avail -m / /mnt | grep -E '^ *[0-9]+$' || true
+        for i in cpu memory io; do sed -nE "s/^((some|full) avg10=[0-9.]+ avg60=[0-9.]+ avg300=[0-9.]+ total=[0-9]+)$/$i \\1/p" "/proc/pressure/$i" || true; done
+        echo "messages of the kernel about a lockup, a hung task, memory or a disk: $(sudo -n dmesg | grep -ciE 'lockup|hung task|out of memory|i/o error' || true)"
+    } > "out/$1.txt" || true
 }
+# Of what QEMU answers only these fields, which are numbers and names of its own.
+fields() { grep -aoE '^VM status: (running|paused)|CPU ?#[0-9]+|^(RIP|EIP)=[0-9a-f]+ [A-Z]FL=[0-9a-f]+|HLT=[01]|^[a-z0-9-]+: (rd|wr)_bytes=[0-9]+ (rd|wr)_bytes=[0-9]+ rd_operations=[0-9]+ wr_operations=[0-9]+' || true; }
 # How much was read from the disc, in MB. Nothing when QEMU does not say.
 read_from_disc() { ask "info blockstats" | sed -n 's/^cd[ :].*rd_bytes=\([0-9]*\)[0-9]\{6\} .*/\1/p' | head -1 || true; }
 # Starts it in a session of its own, so that all of it can be cut off at once. $1 is the name of this start, and the rest is for QEMU.
@@ -82,7 +99,7 @@ boot() {
         -device qemu-xhci -device usb-kbd -device usb-tablet -rtc base=localtime \
         -drive if=none,id=hd,file=hd.qcow2,format=qcow2 -device nvme,serial=guest,drive=hd,bootindex=1 \
         -drive if=none,id=t,file=fire.img,format=raw -device usb-storage,drive=t,removable=on \
-        -display none -monitor unix:mon.sock,server,nowait "$@" > "out/qemu-$name.log" 2>&1 &
+        -display none -monitor unix:mon.sock,server,nowait "$@" > "qemu-$name.log" 2>&1 &
     pid=$!; echo "$pid" > machine.pid
 }
 start_again() { mon system_reset; }
@@ -115,6 +132,8 @@ turn_off() {
     mon system_powerdown; for _ in $(seq 60); do if suspects; then break; fi; kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
     if ! suspects; then mon quit; sleep 5; fi; kill -9 -- "-$pid" 2>/dev/null || true
 }
+# QEMU says nothing when all is well. What it says is not kept.
+qemu_said() { [ ! -s "qemu-$1.log" ] || tell "SEEN QEMU wrote $(stat -c %s "qemu-$1.log") characters in the start $1, which are not kept"; }
 stick() {
     truncate -s 2000M fire.img; mkfs.fat -F 32 -n FIRE fire.img >/dev/null
     sudo mount -o "loop,uid=$(id -u)" fire.img usb; cp -r files/* usb/; sudo umount usb
@@ -122,8 +141,8 @@ stick() {
 # What setup.ps1 and disks.ps1 have written on the stick.
 from_stick() {
     local f
-    sudo mount -o loop,ro fire.img usb || { sudo fsck.fat -a fire.img || true; sudo mount -o loop,ro fire.img usb || return 0; }
-    for f in setup.txt disks-late.txt; do if [ -e usb/$f ]; then plain < usb/$f > out/$f; fi; done; sudo umount usb
+    sudo mount -o loop,ro fire.img usb || { sudo fsck.fat -a fire.img > /dev/null || true; sudo mount -o loop,ro fire.img usb || return 0; }
+    for f in setup.txt disks-late.txt; do if [ -e usb/$f ] && clean parts < usb/$f; then cp clean.tmp out/$f; fi; done; sudo umount usb
 }
 install_windows() {
     # It takes no room before it is used. Windows 11 asks for a disk of 64 GB.
@@ -144,7 +163,7 @@ install_windows() {
         if [ -n "$why" ]; then picture install-stuck; turn_off; tell "LATE install Windows was not installed: $why. See install-stuck.png"; exit 1; fi
         sleep 10; picture install
     done
-    from_stick; rm win.iso; tell "SEEN Windows was installed in $((SECONDS - start)) s, and its disk takes $(du -m hd.qcow2 | cut -f1) MB"
+    qemu_said install; from_stick; rm win.iso; tell "SEEN Windows was installed in $((SECONDS - start)) s, and its disk takes $(du -m hd.qcow2 | cut -f1) MB"
     grep -q "^setup: done" out/setup.txt || { tell "BROKEN install setup.ps1 was not done, see setup.txt"; exit 1; }
 }
 make_disks() {
@@ -155,7 +174,7 @@ make_disks() {
 # Puts a file on the stick while the machine is off. After a machine that was cut off the stick may have to be seen to first.
 put_on_stick() {
     local as; as="loop,uid=$(id -u)"
-    sudo mount -o "$as" fire.img usb || { sudo fsck.fat -a fire.img || true; sudo mount -o "$as" fire.img usb || return 1; }
+    sudo mount -o "$as" fire.img usb || { sudo fsck.fat -a fire.img > /dev/null || true; sudo mount -o "$as" fire.img usb || return 1; }
     cp "$1" usb/ && cmp -s "$1" "usb/$1" && sudo umount usb
 }
 # The disks for this start, in $extra. $1 is how many MB a second the one with the large store gives, and 0 for as many as it can.
@@ -182,6 +201,8 @@ cutter=; cutter_off() { if [ -n "$cutter" ]; then kill "$cutter" 2>/dev/null || 
 # Always at the end, also after a fault. What could not be tried is not hidden, and does not hide what went wrong.
 finish() {
     local code=$?; trap - EXIT; trap '' INT TERM HUP; set +e; cutter_off
+    trap - ERR; if [ -s errors.txt ]; then tell "SEEN the tools of this computer wrote $(stat -c %s errors.txt) characters of errors, which are not kept"; fi
+    if [ -z "$all_done" ] && [ -n "$at" ]; then tell "SEEN the last command that went wrong was in line $at of run.sh"; fi
     # Only the last line of this script says that all of it was done.
     if [ -z "$all_done" ] && [ "$code" = 0 ]; then code=1; fi
     if [ -z "$all_done" ] && [ ! -e out/stopped.txt ]; then echo "it ended before all of it was done" > out/stopped.txt; fi
@@ -204,22 +225,22 @@ count() {
     if ! open_disk out mount; then tell "BROKEN the disk with the stores cannot be opened"; watch; return; fi
     if [ "$what" = C ] && ! open_disk slow slow; then tell "BROKEN the disk with the large store cannot be opened"; fi
     left=$((end + ${GRACE:-400} - SECONDS)); if [ $left -lt 60 ]; then left=60; fi
-    timeout "$left" python3 "$here/count.py" look mount known slow > count.tmp || code=$?
+    timeout "$left" python3 "$here/count.py" look mount known slow > count.raw || code=$?
     if [ $code = 124 ]; then tell "LATE the count was not done after $left s, and was ended"; elif [ $code != 0 ]; then tell "BROKEN count.py ended in the middle"; fi
-    tee -a out/count.txt < count.tmp
+    if clean lines < count.raw; then tee -a out/count.txt < clean.tmp; fi
     # Which stores the guest gave, with the sum of each. The disk itself is not kept.
-    if [ -e mount/list.txt ]; then plain < mount/list.txt > out/sums.txt; fi
+    if [ -e mount/list.txt ] && clean sums < mount/list.txt; then cp clean.tmp out/sums.txt; fi
     if [ "$what" = C ]; then close_disk slow slow || true; fi
     close_disk out mount; watch
     # The guest skips what needs a case that has a fault, also one that only the count has found.
     sed -n 's/^[0-9:]* FAIL \([a-z0-9-]*\) .*/\1/p' out/lines.txt out/count.txt | sort -u > failed.txt
     if [ -s failed.txt ] && ! put_on_stick failed.txt; then stop_all "the guest could not be told which cases have a fault"; fi
 }
-# The lines that the guest has written since the last time.
+# The lines that the guest has written since the last time. With `last` also one that has no end, because nothing more comes.
 shown=0
 show() {
     local size; size=$(stat -c %s "$1" 2>/dev/null || echo 0)
-    if [ "$size" -gt "$shown" ]; then tail -c "+$((shown + 1))" "$1" | head -c $((size - shown)) | plain | tee -a out/lines.txt; shown=$size; fi
+    if [ "$size" -gt "$shown" ] && [ ! -e filter.died ] && clean guest "$1" "$shown" next.tmp ${2:+"$2"}; then tee -a out/lines.txt < clean.tmp; shown=$(cat next.tmp); fi
 }
 # Starts the machine once, and waits until it is off. What it says is shown at once, so it is there also when all of this is cut off.
 turn() {
@@ -245,7 +266,7 @@ turn() {
         if [ -n "$why" ]; then picture "stuck-$n"; if suspects; then watch; fi; tell "LATE the start $n: $why. See stuck-$n.png"; turn_off; break; fi
         sleep "${PAUSE:-5}"; if [ $(((SECONDS - start) / 5 % 12)) = 0 ]; then picture "turn-$n"; fi
     done
-    wait "$pid" 2>/dev/null || true; show "$raw"
+    wait "$pid" 2>/dev/null || true; show "$raw" last; qemu_said "turn-$n"
     # The last thing that it was asked for can still be on its way into the log.
     sleep 0.2; cutter_off; watch; [ -z "$why" ]
 }
@@ -255,14 +276,15 @@ turn() {
 look() {
     grep -qE "^$what .* look$" files/cases.txt && grep -q " ALL CASES DONE" out/lines.txt && [ $((end - SECONDS)) -gt 600 ] || return 0
     cp out/lines.txt lines.keep; cp out/host.txt host.keep
-    ( set +e; trap - EXIT; watch() { :; }; end=$((SECONDS + 300)); still=9999; make_look && turn look; [ -z "${pid:-}" ] || ! kill -0 "$pid" 2>/dev/null || turn_off ) > out/look.txt 2>&1 || true
+    ( set +e; trap - EXIT ERR; watch() { :; }; end=$((SECONDS + 300)); still=9999; make_look > /dev/null && turn look; [ -z "${pid:-}" ] || ! kill -0 "$pid" 2>/dev/null || turn_off ) > out/look.txt || true
     tail -n "+$(($(wc -l < lines.keep) + 1))" out/lines.txt | grep -E '^[0-9:]+ SEEN only looked at: ' > look.keep || echo "$(date +%T) SEEN only looked at: nothing came of it, see look.txt" > look.keep
     cat lines.keep look.keep > out/lines.txt; mv host.keep out/host.txt; cat look.keep
+    if [ -e filter.died ]; then escaped "$FILTER"; fi
     # Nothing of this counts, but a guest that has a network is another thing.
     [ ! -e out/stopped.txt ] || stop_all "$(cat out/stopped.txt)"
 }
 
-cp "$here"/{guest,common,update,kill,odd,large,beat,disks,setup}.ps1 "$here/go.cmd" "$here/Autounattend.xml" files/
+cp "$here"/{guest,common,update,kill,odd,large,beat,disks,setup}.ps1 "$here/public.txt" "$here/go.cmd" "$here/Autounattend.xml" files/
 [ -e files/cases.txt ] || cp "$here/cases.txt" files/
 echo "$what" > files/what.txt
 (cd files && find . -type f ! -name sums.txt ! -name failed.txt -printf '%P\n' | sort | xargs -d '\n' sha256sum) > sums.txt; cp sums.txt files/

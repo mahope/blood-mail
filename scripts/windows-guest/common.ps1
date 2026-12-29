@@ -65,7 +65,7 @@ function Shut($folder) {
 function Drive($label) {
   if (-not $win) { return (J $env:GUEST_DISKS $label) }
   $found = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -eq $label })
-  if ($found.Count -ne 1) { throw "there are $($found.Count) disks with the name $label, and there has to be one. $((Peek "$env:ProgramData\guest\disks.txt") -replace '\s+', ' ')" }
+  if ($found.Count -ne 1) { throw "there are $($found.Count) disks with the name $label, and there has to be one`n$(Peek "$env:ProgramData\guest\disks.txt")" }
   return $found[0].Name
 }
 # How many bytes are free. In the rehearsal a file says it, or else it is a large number without what is in the folder.
@@ -77,9 +77,9 @@ function Room($top) {
 # Leaves this much room on a disk, with a file that takes the rest.
 function LeaveRoom($top, $bytes) {
   if (-not $win) { [IO.File]::WriteAllText((J $top '.free'), "$bytes"); return }
-  FreeRoom $top; $fill = (Room $top) - $bytes; if ($fill -le 0) { throw "$top has only $(Room $top) bytes free, and $bytes are asked for" }
+  FreeRoom $top; $fill = (Room $top) - $bytes; if ($fill -le 0) { throw "there are only $(Room $top) bytes free on the disk, and $bytes are asked for" }
   $s = [IO.File]::Create((J $top 'fill')); try { $s.SetLength($fill) } finally { $s.Close() }
-  $is = Room $top; if ([Math]::Abs($is - $bytes) -gt 4MB) { throw "$is bytes are free on $top, and not $bytes" }
+  $is = Room $top; if ([Math]::Abs($is - $bytes) -gt 4MB) { throw "$is bytes are free on the disk, and not $bytes" }
 }
 function FreeRoom($top) { foreach ($n in 'fill', '.free') { $f = J $top $n; Gone $f } }
 # Has a file open as a virus scanner or a backup does that lets others read and write, and not remove or rename. There is no such thing on
@@ -95,23 +95,80 @@ function Off { EndAll; Start-Sleep 3; if ($win) { Stop-Computer -Force; Start-Sl
 
 # ---- what is said
 
+# Everybody can read the log and what is kept, so nothing of what a program or Windows says is shown as it is. Only what is on public.txt is, and
+# this is the one place where that is seen to: `Log` is the only way to the screen, the file and the port. The whole answer stays in the memory of
+# this script, and all decisions are made from it before. public.py looks at each line once more on the host.
+# Whoever has something to say gives each part on a line of its own: first the words of the trial, and then the answers. A part is shown when all of
+# it is on the list, and otherwise only how long it was.
+function Allowed {
+  $names = [ordered]@{}; $kinds = @{ lead = @(); part = @() }
+  foreach ($l in [IO.File]::ReadAllLines([IO.Path]::Combine($PSScriptRoot, 'public.txt'))) {
+    if (-not $l.Trim() -or $l.StartsWith('#')) { continue }
+    $kind, $rest = $l -split ' ', 2; $called = ''; if ($kind -eq 'name') { $called, $rest = $rest -split ' ', 2 }
+    foreach ($x in $names.Keys) { $rest = $rest.Replace("{$x}", "(?:$($names[$x]))") }
+    if ($rest -cmatch '\{[A-Z]') { throw 'a name on the list is not known' }
+    if ($called) { $names[$called] = $rest } else { $kinds[$kind] += $rest }
+  }
+  $most = [TimeSpan]::FromSeconds(5); $how = [Text.RegularExpressions.RegexOptions]::CultureInvariant
+  New-Object Text.RegularExpressions.Regex "\A(?:$($kinds['lead'] -join '|'))", $how, $most
+  New-Object Text.RegularExpressions.Regex "\A(?:$($kinds['part'] -join '|'))\z", $how, $most
+}
+$allowedLead, $allowedPart = Allowed
+# Without the folders in front that are different on each computer, and without letters that are not ASCII in the name of the one that has them.
+function Near($t) {
+  $t = $t.Replace("Min post $([char]0xE6)$([char]0xF8)$([char]0xE5)", 'letters')
+  foreach ($top in $w, $src, $env:GUEST_DISKS) { if ($top) { $top = $top.TrimEnd('\', '/'); $t = $t.Replace("$top\", '').Replace("$top/", '') } }
+  if ($win) { $t = $t -creplace '(?<![A-Za-z])[D-Z]:[\\/]', '' }
+  return $t
+}
+# One part of an answer: as it is when all of it is on the list, and otherwise what kind of thing it was and how long.
+function Piece($l) {
+  $l = ($l -replace '\s+', ' ').Trim(); if (-not $l) { return }
+  if ($allowedPart.IsMatch($l)) { return $l }
+  # A line of `mail list`: a number, a day, somebody, and the subject.
+  if ($l -cmatch '^(?:[*!] ?){0,2}[0-9]{1,19} 20[0-9]{2}-[0-9]{2}-[0-9]{2} (?:Bo|Person [0-9]{1,3}) ([a-z0-9]{1,10})(?: \+[0-9]{1,3})?$' -and $allowedPart.IsMatch("listed $($Matches[1])")) { return "listed $($Matches[1])" }
+  if ($l.StartsWith('{')) {
+    if ($l -cmatch '^\{"error":"([^"\\]{1,900})"\}$' -and $allowedPart.IsMatch("JSON error: $($Matches[1])")) { return "JSON error: $($Matches[1])" }
+    return "JSON, $($l.Length) characters"
+  }
+  # What `Names` puts beside each other.
+  $two = @($l -split '(?:^| )\|(?: |$)'); if ($two.Count -gt 1) { foreach ($x in $two) { Piece $x }; return }
+  return "an answer that is not on the list, $($l.Length) characters"
+}
+function Public($t) {
+  $t = Near "$t"; $m = $allowedLead.Match($t); $first = $m.Value; $all = @()
+  foreach ($l in $t.Substring($m.Length) -split '[\r\n]+') { $all += @(Piece $l) }
+  if ($all.Count -gt 60) { $all = $all[0..59] + "and $($all.Count - 60) more" }
+  # A line without a beginning that the host knows is one that is only for whoever reads it.
+  if (-not $first) { $first = '   ' }
+  return ("$first$(if ($all.Count -and -not $first.EndsWith(' ')) { ' ' })$($all -join ' // ')")
+}
 $log = J $w 'result.txt'
 # With $only it is the one that is only looked at, and nothing that it says may count. See cases.txt.
-function Log($t) { if ($script:only) { $t = "SEEN only looked at: $t" }; $l = "$(Get-Date -Format HH:mm:ss) $("$t" -replace '\s*[\r\n]+\s*', ' ')"; Write-Host $l; [IO.File]::AppendAllText($log, "$l`n", $utf); Tell $l }
-function Short($t, $most = 400) { $t = "$t" -replace '\s+', ' '; $t.Substring(0, [Math]::Min($most, $t.Length)) }
+function Log($t) {
+  if ($script:only) { $t = "SEEN only looked at: $t" }
+  try { $l = Public $t } catch { $l = 'BROKEN everything a line of the trial could not be looked at' }
+  $l = "$(Get-Date -Format HH:mm:ss) $l"; Write-Host $l; [IO.File]::AppendAllText($log, "$l`n", $utf); Tell $l
+}
+# A fault that nobody expected, or one of these scripts: its words, what kind it is, and where it was. `Log` shows the words only when they are ours.
+function Fault($e) {
+  $x = $e.Exception; if ($x) { $x = $x.GetBaseException() }
+  $at = @([regex]::Matches("$($e.ScriptStackTrace)", '([a-z]+\.ps1): line ([0-9]+)') | ForEach-Object { "$($_.Groups[1].Value) $($_.Groups[2].Value)" })
+  return "$e`n$(if ($x) { "it is a $($x.GetType().Name) with the number 0x$($x.HResult.ToString('X8'))" })`n$(if ($at.Count) { "at $(($at | Select-Object -First 20) -join ', ')" })"
+}
 # Looks at one point. It can be looked at many times, and `Points` says at the end that it held.
 function Must($point, $ok, $why = '') {
   if ($null -eq $tally[$point]) { $tally[$point] = 0; $wrong[$point] = 0 }
   $tally[$point]++
   if (-not $ok) {
-    $wrong[$point]++; Log "FAIL $script:case $point $(Short $why 900)"
+    $wrong[$point]++; Log "FAIL $script:case $point $why"
     # What comes after a fault has another store before it than it thinks. The rehearsal can go on, to see more than one of them.
     if (-not $script:only -and ($win -or -not $env:GUEST_GOES_ON)) { $script:stopped = $true; throw 'the case ends at its first fault' }
   }
 }
-function Unsure($point, $why) { $wrong[$point] = 1; if ($null -eq $tally[$point]) { $tally[$point] = 0 }; Log "UNSURE $script:case $point $(Short $why 900)" }
-function NotCovered($point, $why) { Log "NOT COVERED $script:case $point $(Short $why)" }
-function NotTried($point, $why) { Log "NOT TRIED $script:case $point $(Short $why)" }
+function Unsure($point, $why) { $wrong[$point] = 1; if ($null -eq $tally[$point]) { $tally[$point] = 0 }; Log "UNSURE $script:case $point $why" }
+function NotCovered($point, $why) { Log "NOT COVERED $script:case $point $why" }
+function NotTried($point, $why) { Log "NOT TRIED $script:case $point $why" }
 function Points { foreach ($p in ($tally.Keys | Sort-Object)) { if ($wrong[$p] -eq 0 -and $tally[$p] -gt 0) { Log "PASS $script:case $p, $($tally[$p]) times" } } }
 
 # ---- from one case to the next
@@ -185,6 +242,7 @@ function Launch($exe, $list) {
   $x = [Diagnostics.Process]::Start($i)
   return @{ x = $x; o = $x.StandardOutput.ReadToEndAsync(); e = $x.StandardError.ReadToEndAsync() }
 }
+# The answer of a program is read here and nowhere else, all of it at once, and it goes no further than $r.said and $r.out. `Log` is what shows it.
 # Waits for it. One that does not end is a fault of the program: the machine is alive, or this would not be said.
 function Finish($p, $seconds, $what) {
   if (-not $p.x.WaitForExit((Cap $seconds) * 1000)) {
@@ -196,7 +254,7 @@ function Finish($p, $seconds, $what) {
 }
 function Say($f, $list, $seconds = 120) {
   $r = Finish (Launch $f.exe (@('--store', $f.db) + $list)) $seconds "mail $($list -join ' ')"
-  Log "   $($f.name): mail $($list -join ' ') -> $($r.code): $(Short $r.said 260)"; return $r
+  Log "   $($f.name): mail $($list -join ' ') -> $($r.code):`n$($r.said)"; return $r
 }
 # Ends the program that was started, and then all others, so that the first does not see another end and begin once more.
 function EndAll($x) {
@@ -231,7 +289,7 @@ function Gone($folder) {
       Remove-Item $folder -Recurse -Force -ErrorAction Stop; return
     } catch { $why = $_; Start-Sleep -Milliseconds 300 }
   }
-  throw "$folder could not be removed: $why"
+  throw "$folder could not be removed`n$why"
 }
 function Install($f, $v = '') {
   if (-not $v) { $v = $f.v }
@@ -249,7 +307,7 @@ function Fill($f, $store) {
       return
     } catch { $why = $_; Start-Sleep -Milliseconds 300 }
   }
-  throw "$($f.data) could not be put back as it was: $why"
+  throw "$($f.data) could not be put back as it was`n$why"
 }
 # The files of a version, where the program puts what it has fetched.
 function Put($f, $from = 'v016', $version = $NEW) {
@@ -264,8 +322,8 @@ function State($f) {
   for ($i = 0; $i -lt 20; $i++) { $t = Peek $f.state; if ($t) { return ($t.Trim() -replace "`n", ' / ') }; Start-Sleep -Milliseconds 50 }
   return 'the state cannot be read'
 }
-function Files($f) { (Get-ChildItem $f.data -Force -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "$($_.Name)=$(if ($_.PSIsContainer) { 'folder' } else { $_.Length })" }) -join ' ' }
-function Tale($f) { "$(State $f) | $(Files $f)" }
+function Files($f) { (Get-ChildItem $f.data -Force -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { "$($_.Name)=$(if ($_.PSIsContainer) { 'folder' } else { $_.Length })" }) -join "`n" }
+function Tale($f) { "$(State $f)`n$(Files $f)" }
 function IsNew($f) { $s = State $f; $s -match "now ${NEWR} " -and $s -notmatch 'trial' }
 # While there is a folder with this name, the new version can change the store and cannot end its trial. So both of its starts fail then.
 function Block($f) { $b = "$($f.db).kept.from"; if (-not (Test-Path $b)) { [void](New-Item -ItemType Directory $b); Write-Text (J $b 'x') 'x' } }
@@ -278,7 +336,7 @@ function WholeCopy($f, $sum) { foreach ($c in @(Originals $f) + @("$($f.db).befo
 # Makes $link a link to a file, and gives how that ended and what was said about it. In the rehearsal GUEST_LINK can be `refused`, as Windows says to
 # a user without the right to do it, `other` for another fault, or `lost` when nothing is said and nothing is made.
 function LinkFile($link, $target) {
-  if ($win) { $t = & cmd.exe /c mklink $link $target 2>&1; return @{ code = $LASTEXITCODE; said = (Short "$t") } }
+  if ($win) { $t = & cmd.exe /c mklink $link $target 2>&1; return @{ code = $LASTEXITCODE; said = "$t" } }
   switch ($env:GUEST_LINK) {
     'refused' { return @{ code = 1; said = 'You do not have sufficient privilege to perform this operation.' } }
     'other' { return @{ code = 1; said = 'The system cannot find the path specified.' } }
@@ -299,7 +357,7 @@ function Sorted($list) { $a = [string[]]@($list | Where-Object { $_ }); [Array]:
 # than one message says how many, and another receiver than the right one is said.
 function Subjects($f, $command, $field) {
   $r = Say $f @($command, '--json'); $line = @($r.said -split "`r?`n" | Where-Object { $_.StartsWith('{') })
-  if ($r.code -ne 0 -or $line.Count -ne 1) { return "$command did not answer: $($r.code) $($r.said)" }
+  if ($r.code -ne 0 -or $line.Count -ne 1) { return "$command did not answer: $($r.code)`n$($r.said)`n" }
   $names = foreach ($row in @(($line[0] | ConvertFrom-Json).$field | Where-Object { $_ })) {
     if ($field -eq 'threads') { $n = $row.from_message.subject; if ($row.count -ne 1) { $n += "*$($row.count)" }; $n; continue }
     if ($field -eq 'drafts') { $n = "$($row.from_message.subject)=$($row.from_message.body.Trim())"; $to = $row.from_message.to } else { $n = "$($row.subject)=$($row.leaves)"; $to = $row.to }
@@ -319,7 +377,7 @@ function Names($f) {
   if ($f.old.f -ge 17 -or (Version $f) -eq $NEW) { $s = Subjects $f 'scheduled' 'scheduled' }
   return "$t | $d | $s"
 }
-function Version($f) { $r = Say $f @('version'); if ($r.said -match '\b(\d+\.\d+\.\d+)\b') { $Matches[1] } else { "nothing: $($r.said)" } }
+function Version($f) { $r = Say $f @('version'); if ($r.said -match '\b(\d+\.\d+\.\d+)\b') { $Matches[1] } else { "nothing:`n$($r.said)" } }
 # The names in a copy, opened with the program that was installed, in a folder of its own. The same bytes are asked about once.
 $asked = @{}
 function OldNames($f, $db) {
@@ -409,7 +467,7 @@ function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null, 
     if ($seen -and $env:GUEST_MISS) { [void]$p.x.WaitForExit(20000) }
     $ended = $p.x.HasExited; Strike $p.x $inner
     if (-not $seen -and -not $ended) {
-      $why = "the update did not end or get to the step in $($most / 1000) s: $(Tale $f)"
+      $why = "the update did not end or get to the step in $($most / 1000) s:`n$(Tale $f)"
       if ($slow) { Log "   $why" } else { Must 'answers' $false $why }
     }
   } finally { LetGo $held }
@@ -429,8 +487,8 @@ function KillAfter($f, $ms) {
 function Undisturbed($f, $store) {
   Fill $f $store; Choose $f; $clock = [Diagnostics.Stopwatch]::StartNew(); $r = Say $f @('update', 'try') 300; $ms = $clock.ElapsedMilliseconds
   $o = @(Originals $f); $good = (IsNew $f) -and $o.Count -eq 1 -and (FormatOf $f.db) -eq $FORMAT
-  Must 'undisturbed' $good "$($r.said) $(Tale $f)"; if (-not $good) { return $null }
-  $sum = Hash $o[0]; Must 'undisturbed' ($sum -eq (Hash "$($f.db).kept") -and $o[0].EndsWith($sum.Substring(0, 16))) "the two copies are not the same: $(Tale $f)"
-  Must 'undisturbed' ((OldNames $f $o[0]) -ceq (Expected $store)) "the copy has other mail than the store had: $(OldNames $f $o[0])"
+  Must 'undisturbed' $good "$($r.said)`n$(Tale $f)"; if (-not $good) { return $null }
+  $sum = Hash $o[0]; Must 'undisturbed' ($sum -eq (Hash "$($f.db).kept") -and $o[0].EndsWith($sum.Substring(0, 16))) "the two copies are not the same:`n$(Tale $f)"
+  Must 'undisturbed' ((OldNames $f $o[0]) -ceq (Expected $store)) "the copy has other mail than the store had:`n$(OldNames $f $o[0])"
   return @{ sum = $sum; ms = $ms }
 }

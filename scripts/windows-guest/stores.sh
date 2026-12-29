@@ -24,8 +24,8 @@ known() { python3 "$here/count.py" know "$1" "known/$2.json"; }
 m() { "$mail" --store "$PWD/$s" "$@"; }
 # What the program itself says is in a store: messages, and drafts with their text.
 has() {
-    "$mail" --store "$PWD/$1" list --json | jq -e --arg w "$2" '[.threads[].from_message.subject] | sort | join(",") == $w' > /dev/null || { echo "$1 has other messages than $2" >&2; return 1; }
-    "$mail" --store "$PWD/$1" drafts --json | jq -e --arg w "$3" '[.drafts[].from_message | "\(.subject)=\(.body | rtrimstr("\n"))"] | sort | join(",") == $w' > /dev/null || { echo "$1 has other drafts than $3" >&2; return 1; }
+    "$mail" --store "$PWD/$1" list --json | jq -e --arg w "$2" '[.threads[].from_message.subject] | sort | join(",") == $w' > /dev/null || { echo "${1#lin/} has other messages than it has to have" >&2; return 1; }
+    "$mail" --store "$PWD/$1" drafts --json | jq -e --arg w "$3" '[.drafts[].from_message | "\(.subject)=\(.body | rtrimstr("\n"))"] | sort | join(",") == $w' > /dev/null || { echo "${1#lin/} has other drafts than it has to have" >&2; return 1; }
 }
 # The store with the name $1 from the version $v, with the letters $2, and with $3 as what `has` says of them. All mail comes before the server
 # does: no version adds mail to an account that has one (store/add.blood).
@@ -63,6 +63,7 @@ version() {
     fi
     # One post each, and nothing has been sent.
     for f in $v $v-kill $v-kill-log $more; do jq -e '.posts == ["queued=Waits to bo@example.test"] and (.drafts | length) == 1 and .spare == 0' "known/$f.json" > /dev/null || { echo "$f is not as it has to be" >&2; return 1; }; done
+    echo "the stores of $v are made"
 }
 # The mail comes to accounts of its own, because that of v013.db has a server.
 big() {
@@ -71,12 +72,12 @@ big() {
     python3 "$here/letters.py" many lin/many "${ORDINARY:-20000}" "${LARGE:-815}" 6
     m import --account bulk --address bulk@example.test lin/many
     rm -r lin/many
-    m list | grep large; closed "$s"; mv "$s" big.db; known big.db big
-    sha256sum big.db | cut -d' ' -f1 > files/big.sum; ls -l big.db
+    m list | grep large > /dev/null; closed "$s"; mv "$s" big.db; known big.db big
+    sha256sum big.db | cut -d' ' -f1 > files/big.sum; stat -c '%n has %s bytes' big.db; echo "the large store is made"
 }
 
 case "$part" in
-    ""|large) for x in v010 v011 v012 v013; do version $x; done; ls -l files/*.db files/*.wal; if [ "$part" = large ]; then big; fi ;;
+    ""|large) for x in v010 v011 v012 v013; do version $x; done; stat -c '%n has %s bytes' files/*.db files/*.wal; if [ "$part" = large ]; then big; fi ;;
     big) big ;;
     *) version "$part" ;;
 esac

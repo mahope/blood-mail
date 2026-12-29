@@ -18,8 +18,8 @@ function Case-large($part) {
   Load $f; $size = Size $db; Log "=== a store of $size bytes, with $(Room $top) bytes free beside it"
   $over = @(if ($part -eq 'kill') { LargeKills $f $sum } else { LargeUpdate $f $sum $size $top ([int]$part) })[-1]
   # A disk that was too slow says nothing about the program. What is there is still counted.
-  if (-not $over) { Unsure 'becomes' "it was not done in its time. $(Tale $f)"; EndAll; KeepThere $f 'unfinished'; return }
-  Must 'becomes' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT) (Tale $f); $is = Few $f; Must 'becomes' ($is -ceq $few) "it has: $is, and not: $few"
+  if (-not $over) { Unsure 'becomes' "it was not done in its time`n$(Tale $f)"; EndAll; KeepThere $f 'unfinished'; return }
+  Must 'becomes' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT) (Tale $f); $is = Few $f; Must 'becomes' ($is -ceq $few) "it has:`n$is`nand not:`n$few"
   # Nothing uses it any more, and its log is a part of it.
   EndAll; KeepThere $f 'after'
 }
@@ -43,12 +43,12 @@ function LargeKills($f, $sum) {
       $late = if ($step -eq 'second' -or $step -eq 'copying') { $part * ($n + 1) } else { 0 }
       if ($step -eq 'second') { foreach ($o in @(Originals $f) + "$db.original.sum" + "$db.original.new") { if (There $o) { Remove-Item $o -Force } } }
       $holder = if ($n -ge 1) { Holder $f $step } else { $null }; Choose $f; $hit = KillAt $f (Sign $step) 600 $late $holder $null $true; $at = Step $f; $form = FormatOf $db
-      Log "   wanted $step, ended at ${at}: $(Tale $f)"
+      Log "   wanted $step, ended at ${at}:`n$(Tale $f)"
       Must 'store-there' (There $db) (Tale $f); if (-not (There $db)) { throw 'the store is gone, so nothing more can be tried with it' }
       if (-not $reached[$at] -and $steps -contains $at) {
         $whole = if ($form -eq $f.old.f) { (Hash $db) -eq $sum -and (Size "$db-wal") -le 0 } else { [bool](WholeCopy $f $sum) }
-        Must 'same-or-copied' $whole "$at $(Tale $f)"
-      } elseif ($form -eq $f.old.f) { Must 'same-or-copied' ((Size $db) -eq $size -and (Size "$db-wal") -le 0) "$at $(Tale $f)" }
+        Must 'same-or-copied' $whole "$at`n$(Tale $f)"
+      } elseif ($form -eq $f.old.f) { Must 'same-or-copied' ((Size $db) -eq $size -and (Size "$db-wal") -le 0) "$at`n$(Tale $f)" }
       # Only an update that was ended has reached a step.
       if ($hit) { $reached[$at] = 1 + [int]$reached[$at] }
     }
@@ -58,7 +58,7 @@ function LargeKills($f, $sum) {
   # Two starts are all that it gets, and what we held can have used one of them. The last update has to have one left. When nothing was held, it
   # is the program that has used both, and nothing is done about it.
   if ($holder -and (State $f) -match ' trial 2 ') {
-    Log "   $($holder.file) was held, and that made a start fail. It is given back. $(Tale $f)"
+    Log "   $($holder.file) was held, and that made a start fail. It is given back`n$(Tale $f)"
     Write-Text $f.state ((Text $f.state) -replace '(?m)^trial 2 ', 'trial 1 ')
   }
   $p = Launch $f.exe @('--store', $db, 'list'); [void]$p.x.Handle; $done = $p.x.WaitForExit((Cap 900) * 1000)
@@ -82,11 +82,11 @@ function LargeUpdate($f, $sum, $size, $top, $speed) {
   $s = [int]$clock.Elapsed.TotalSeconds; $done = $p.x.HasExited; if ($done) { [void](Finish $p 5 'the update of the large store') } else { EndAll $p.x }
   $one = if ($trials -ge 2) { $began[2] - $began[1] } elseif ($trials -eq 1) { $s - $began[1] } else { 0 }
   $used = $first - $least; $may = [int64](2 * $size + $size / 5 + $SPARE)
-  Log "SEEN $speed MB/s: $s s and $trials starts on trial until the mail was listed. The first start took $one s, and each may take $each s. The most room in use besides the store was $used bytes, and it asks for $may. $(Files $f)"
+  Log "SEEN $speed MB/s: $s s and $trials starts on trial until the mail was listed. The first start took $one s, and each may take $each s. The most room in use besides the store was $used bytes, and it asks for $may`n$(Files $f)"
   Must 'room' ($used -le $may) "$used bytes were used, and it asked for $may"
   if (-not $done) { Unsure 'time' "it was not done after $s s"; return $false }
   # How much is done in 15 minutes is up to the machine, so what is right is told from what was seen.
-  if (-not (IsNew $f) -and $trials -ge 2 -and $one -ge $near -and $s - $began[2] -ge $near) { Unsure 'time' "both starts used all of their time, so 15 minutes are too little on this disk. $(Tale $f)"; return $false }
+  if (-not (IsNew $f) -and $trials -ge 2 -and $one -ge $near -and $s - $began[2] -ge $near) { Unsure 'time' "both starts used all of their time, so 15 minutes are too little on this disk`n$(Tale $f)"; return $false }
   elseif ($trials -eq 1) { Must 'time' ($one -le $each + 30) "$one s"; if ($speed -lt 100) { Unsure 'second-start' 'one start was enough here, also on the slower disk, so nobody has seen that a second one goes on from the first' } }
   elseif ($trials -eq 2 -and $one -ge $near) {
     $kept = $null -ne $marks['.original.sum'] -and $marks['.original.sum'] -lt $began[2]

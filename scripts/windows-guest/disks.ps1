@@ -36,7 +36,8 @@ foreach ($label in $known) {
   $v = $found | Where-Object { $_.FileSystemLabel -eq $label } | Select-Object -First 1
   if (-not $v) { $out += "$label is not in the machine now"; continue }
   if ("$($v.DriveLetter)" -notmatch '^[A-Z]$') {
-    $out += $v | Get-Partition | Add-PartitionAccessPath -AssignDriveLetter 2>&1 | Out-String
+    # Not what Windows says about it, but only that it did not go.
+    try { $v | Get-Partition | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction Stop | Out-Null } catch { $out += "$label could not get a letter" }
     $v = Get-Volume | Where-Object { $_.FileSystemLabel -eq $label } | Select-Object -First 1
   }
   if ("$($v.DriveLetter)" -notmatch '^[A-Z]$') { $out += "$label has no letter"; continue }
@@ -45,7 +46,7 @@ foreach ($label in $known) {
   if ("$($v.FileSystem)" -ne 'NTFS') { $out += "$label is $root $($v.FileSystem) $($v.Size)"; continue }
   $acl = Get-Acl $root
   $right = $acl.AreAccessRulesProtected -and @($acl.Access | Where-Object { "$($_.IdentityReference)" -like '*\test' -and "$($_.FileSystemRights)" -eq 'FullControl' }).Count -gt 0
-  if (-not $right) { $out += & icacls $root /inheritance:r /grant "test:(OI)(CI)F" /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>&1 | Out-String }
+  if (-not $right) { [void](& icacls $root /inheritance:r /grant "test:(OI)(CI)F" /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" 2>&1) }
   $out += "$label is $root $($v.FileSystem) $($v.Size), its rights were there already: $right"
 }
 # It gets its name when all of it has been written.

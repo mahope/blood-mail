@@ -7,7 +7,10 @@ store back, as they do. Its stores are those of rehearse/stores.py.
 
 A disk with a file `.speed` is as slow as that says, if it is not 0. FAKE_PROVING is how many seconds a version on trial gets, instead of 900.
 
-FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, hangday, standstill. With noempty it is right, but
+FAKE_SAYS puts a marked link and a marked secret in what every version says: `answer`, `stderr` or `json`. With `fault` and `notjson` they are in what
+the two faults with these names say.
+
+FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, hangday, standstill, fault, notjson. With noempty it is right, but
 the moment when its log is emptied cannot be seen from outside.
 """
 import datetime
@@ -29,6 +32,8 @@ FORMAT = {"0.1.0": 14, "0.1.1": 15, "0.1.2": 15, "0.1.3": 17, "0.1.6": 18}
 NEW = "0.1.6"
 FAULT = os.environ.get("FAKE_FAULT", "") if ME == NEW else ""
 STARTED = os.environ.get("FAKE_STARTED", "")
+SAYS = os.environ.get("FAKE_SAYS", "")
+MARK = "https://files.example.test/draft?sig=MARKED-LINK&token=MARKED-SECRET"
 SPARE = 67108864
 WEEK = 7 * 86400
 
@@ -45,6 +50,14 @@ def out(text, code=0):
 def bad(text, code=1):
     print(text, file=sys.stderr, flush=True)
     return code
+
+
+def mark(where, other=""):
+    """The marked text when it is asked for here. The file shows that it was said, or the trial of it would show nothing."""
+    if SAYS != where:
+        return other
+    open(os.path.join(os.environ["GUEST_HOME"], "marked"), "w").close()
+    return MARK
 
 
 # ---- files, with somebody else who holds one of them
@@ -424,6 +437,8 @@ def on_trial(store):
         time.sleep(3600)
     if FAULT == "standstill":
         stand_still()
+    if FAULT == "fault":
+        return bad("it does not work " + mark("fault"))
     if why := linked(store):
         return bad(why)
     have, noted = look(store), bool(s.has("copy"))
@@ -550,7 +565,10 @@ def work(store, args, trial_code=None):
     db.execute("INSERT INTO audit(what) VALUES (?)", (words[0],))
     if words[0] == "list":
         found = [s for (s,) in db.execute("SELECT subject FROM messages ORDER BY id DESC LIMIT 30")]
-        text = json.dumps({"threads": [{"count": 1, "from_message": {"subject": s}} for s in found]}) if as_json else "\n".join(found)
+        text = json.dumps({"threads": [{"count": 1, "from_message": {"subject": s}} for s in found], "more": mark("json")}) if as_json else "\n".join(found + [mark("answer")])
+        # No answer at all, and what Windows says of it has some of it in its own words.
+        if as_json and FAULT == "notjson":
+            text = '{"' + mark("notjson", "threads") + '": x'
     elif words[0] == "drafts":
         text = json.dumps({"drafts": [{"draft": n, "from_message": {"to": t, "subject": s, "body": b + "\n"}} for n, t, s, b in db.execute("SELECT id, recipients, subject, body FROM drafts WHERE gone = 0")]})
     elif words[0] == "scheduled":
@@ -576,6 +594,8 @@ def work(store, args, trial_code=None):
         return bad(f"there is no command {words[0]}", 2)
     db.commit()
     out(text)
+    if SAYS == "stderr":
+        bad(mark("stderr"))
     if ME in ("0.1.0", "0.1.1"):
         # They leave what they wrote in the log.
         os._exit(0)

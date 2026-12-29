@@ -20,23 +20,23 @@ function UntilOver($f) {
 }
 # What must hold at once after each end. Gives the step.
 function AtOnce($f, $store, $known, $label) {
-  $db = $f.db; $at = Step $f; $form = FormatOf $db; Log "   ended ($label) at the step ${at}: $(Tale $f)"
-  Must 'store-there' (There $db) "$at $(Tale $f)"; if (-not (There $db)) { return $at }
-  Must 'never-half' ($form -eq $f.old.f -or $form -eq $FORMAT) "$at, the format is $form. $(Tale $f)"
-  Must 'same-or-copied' (Safe $f $store $known) "$at $(Tale $f)"
+  $db = $f.db; $at = Step $f; $form = FormatOf $db; Log "   ended ($label) at the step ${at}:`n$(Tale $f)"
+  Must 'store-there' (There $db) "$at`n$(Tale $f)"; if (-not (There $db)) { return $at }
+  Must 'never-half' ($form -eq $f.old.f -or $form -eq $FORMAT) "$at, the format is $form`n$(Tale $f)"
+  Must 'same-or-copied' (Safe $f $store $known) "$at`n$(Tale $f)"
   if ($form -eq $FORMAT) {
-    $copy = WholeCopy $f $known.sum; Must 'changed-is-noted' ($at -eq 'over' -or (State $f) -match ' copy ') "$at $(Tale $f)"
-    if ($copy) { Must 'old-names' ((OldNames $f $copy) -ceq (Expected $store)) "$at, the copy has: $(OldNames $f $copy)" }
-  } else { $is = OldNames $f $db; Must 'old-names' ($is -ceq (Expected $store)) "$at, the store has: $is" }
+    $copy = WholeCopy $f $known.sum; Must 'changed-is-noted' ($at -eq 'over' -or (State $f) -match ' copy ') "$at`n$(Tale $f)"
+    if ($copy) { Must 'old-names' ((OldNames $f $copy) -ceq (Expected $store)) "$at, the copy has:`n$(OldNames $f $copy)" }
+  } else { $is = OldNames $f $db; Must 'old-names' ($is -ceq (Expected $store)) "$at, the store has:`n$is" }
   Keep $f "ended-$at" $store; return $at
 }
 # The same, and that one more start is enough.
 function AfterEnd($f, $store, $known, $label) {
   $at = AtOnce $f $store $known $label; $db = $f.db; if (-not (There $db)) { return $at }
-  $r = Say $f @('list') 300; $is = Names $f; Must 'goes-on' ($r.code -eq 0 -and $is -ceq (Expected $store)) "after $at it has: $is, and not: $(Expected $store). $($r.said)"
+  $r = Say $f @('list') 300; $is = Names $f; Must 'goes-on' ($r.code -eq 0 -and $is -ceq (Expected $store)) "after $at it has:`n$is`nand not:`n$(Expected $store)`n$($r.said)"
   $left = @('.next', '.next-wal', '.before', '.before.new', '.original.new', '.original.sum') | Where-Object { There "$db$_" }
-  Must 'settled' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT -and -not $left) "after ${at}: $(Tale $f)"
-  Must 'kept-is-store' ((Hash "$db.kept") -eq $known.sum -and [bool](@(Originals $f) | Where-Object { (Hash $_) -eq $known.sum })) "after ${at}: $(Files $f)"
+  Must 'settled' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT -and -not $left) "after ${at}:`n$(Tale $f)"
+  Must 'kept-is-store' ((Hash "$db.kept") -eq $known.sum -and [bool](@(Originals $f) | Where-Object { (Hash $_) -eq $known.sum })) "after ${at}:`n$(Files $f)"
   Keep $f "after-$at" $store
   return $at
 }
@@ -95,8 +95,8 @@ function Case-alone($v) {
       $r = Finish $p 120 'mail list'
     }
     if (-not $hit) { Unsure 'ended-alone' "the new version was never ended by itself at the step $step, in $n tries"; continue }
-    Must 'ended-alone' $true; Log "   the new version was ended at ${step}, and mail list -> $($r.code): $(Short $r.said) $(Tale $f)"
-    Must 'starts-again' ($r.code -eq 0 -and $r.said -match 'killed4' -and (IsNew $f) -and (FormatOf $f.db) -eq $FORMAT -and (Hash "$($f.db).kept") -eq $known.sum) "$($r.code) $($r.said) $(Tale $f)"
+    Must 'ended-alone' $true; Log "   the new version was ended at ${step}, and mail list -> $($r.code):`n$($r.said)`n$(Tale $f)"
+    Must 'starts-again' ($r.code -eq 0 -and $r.said -match 'killed4' -and (IsNew $f) -and (FormatOf $f.db) -eq $FORMAT -and (Hash "$($f.db).kept") -eq $known.sum) "it ended with $($r.code)`n$($r.said)`n$(Tale $f)"
     Has $f (Expected $store); Keep $f "alone-$step" $store
   }
 }
@@ -113,7 +113,7 @@ function Case-twice($v) {
         Fill $f $v; Choose $f; Block $f
         if ((KillAt $f (Sign 'swapped') 120) -and (State $f) -match ' trial 1 ') { $met = KillAt $f { (Peek $f.state) -match '(?m)^trial 2 ' -and (Inner $p.x) } 120 }
       }
-      if (-not $met) { Unsure "$how-given-up" "it was not ended in both starts in $n tries. $(Tale $f)" }
+      if (-not $met) { Unsure "$how-given-up" "it was not ended in both starts in $n tries`n$(Tale $f)" }
     }
     [void](UntilOver $f); $s = State $f
     # Nothing has asked the old version for mail yet, so the bytes are those of the copy.
@@ -141,11 +141,11 @@ function Case-cut($number, $v) {
       # files a moment after they are changed, so the swap gets that moment.
       [void](KillAt $f (Sign $step) 120 $(if ($step -eq 'swapped') { 300 } else { 0 }) (Holder $f $step) { Tell "$(Get-Date -Format HH:mm:ss) CUT $script:case $step"; Start-Sleep (Cap 30) })
       # Only a machine that was not cut off comes here.
-      Log "   not cut off at $step, try ${n}: $(Tale $f)"
+      Log "   not cut off at $step, try ${n}:`n$(Tale $f)"
     }
     Remove-Item $mark; Unsure 'landed' "the step $step was not seen, or the host did not cut the machine off"; return
   }
-  $at = Step $f; $form = FormatOf $f.db; Log "SEEN after the cut at ${step}: it is at $at, $(Tale $f)"
+  $at = Step $f; $form = FormatOf $f.db; Log "SEEN after the cut at ${step}: it is at $at`n$(Tale $f)"
   # One that was given up is neither, and nor is one that was meant for after the swap and is before it now.
   $side = if ($form -eq $FORMAT) { 'after' } elseif ($form -eq $f.old.f -and $at -ne 'over' -and $step -ne 'swapped') { 'before' } else { 'neither' }; Mark (J $w "side-$number") $side
   Must 'store-there' (There $f.db) (Tale $f); $all = Expected $v; $known = @(Originals $f)
@@ -153,11 +153,11 @@ function Case-cut($number, $v) {
   $r = Say $f @('list') 300; $is = Names $f
   if ($is -cne $all) {
     # After a power cut the second copy may have to be put back by hand. See docs/adr/0011-updates.md. The mail has to be whole then.
-    Log "SEEN the second copy is needed after the cut at ${step}. It has: $is. $($r.said)"; EndAll; $away = J $f.dir 'away'; [void](New-Item -ItemType Directory $away -Force)
+    Log "SEEN the second copy is needed after the cut at ${step}. It has:`n$is`n$($r.said)"; EndAll; $away = J $f.dir 'away'; [void](New-Item -ItemType Directory $away -Force)
     foreach ($e in '', '-wal', '-shm') { if (There "$($f.db)$e") { Move-Item "$($f.db)$e" $away } }
     if ($known.Count -gt 0) { [IO.File]::Copy($known[0], $f.db); if (Test-Path $f.state) { Remove-Item $f.state }; $is = Names $f }
   }
-  Must 'mail-whole' ($is -ceq $all) "after the cut at $step it has: $is, and not: $all. $(Tale $f)"; Keep $f 'after' $v
+  Must 'mail-whole' ($is -ceq $all) "after the cut at $step it has:`n$is`nand not:`n$all`n$(Tale $f)"; Keep $f 'after' $v
 }
 
 # Where the ten cuts were, seen in the start after each. How many there have to be was written down before any was tried: a cut that is late is
