@@ -99,6 +99,8 @@ rehearse seven B '^letters$' 10 'FAIL letters counted .*SCHEMA' FAKE_FAULT=seven
 rehearse touches B '^room-v013$' 10 'FAIL room-v013 hand-refused' FAKE_FAULT=touches
 # 0.1.0 leaves a log, and then the host says which bytes are right.
 rehearse handlog B '^room-v010$' 0 '^HELD, machine B: '
+rehearse flip B '^room-v010$' 10 'FAIL room-v010 counted hand-copy: [0-9]+ wrong // BYTES: 1 pages' FAKE_FAULT=flip
+rehearse nolog B '^room-v010$' 10 'FAIL room-v010 counted hand-copy: [0-9]+ wrong // BYTES: ' FAKE_FAULT=nolog
 rehearse writes B '^room-v010$' 10 'FAIL room-v010 counted hand-refused: [0-9]+ wrong // BYTES: ' FAKE_FAULT=writes
 rehearse forget B '^letters$' 10 'FAIL letters counted .*OTHER audit: 1 rows are gone' FAKE_FAULT=forget
 rehearse lost B '^letters$' 10 'FAIL letters counted .*LOST the message second' FAKE_FAULT=lost

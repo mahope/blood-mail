@@ -53,10 +53,10 @@ function Case-direct($part) {
     foreach ($v in 'v010', 'v011', 'v012', 'v013') {
       $f = Place "direct-$v" $v; Install $f; Fill $f $v; $own = Hash $f.exe; $n = $f.old.n; $text = J $f.versions $NEW 'update.txt'; $all = Expected $v
       Must 'begins' ((Version $f) -eq $n) (Version $f); Has $f $all 'begins'
-      $sum = Hash $f.db; Put $f; Remove-Item $text; Choose $f; Must 'refuses-unsigned' ((Version $f) -eq $n -and (Hash $f.db) -eq $sum) (Tale $f); Has $f $all 'refuses-unsigned'
+      $sum = Both $f; Put $f; Remove-Item $text; Choose $f; Must 'refuses-unsigned' ((Version $f) -eq $n -and (Both $f) -eq $sum) (Tale $f); Has $f $all 'refuses-unsigned'
       # The text of the release with another signature.
       Put $f; $t = [IO.File]::ReadAllText($text); $c = if ($t[0] -eq 'a') { 'b' } else { 'a' }; Write-Text $text ($c + $t.Substring(1))
-      $sum = Hash $f.db; Choose $f; Must 'refuses-forged' ((Version $f) -eq $n -and (Hash $f.db) -eq $sum) (Tale $f); Has $f $all 'refuses-forged'
+      $sum = Both $f; Choose $f; Must 'refuses-forged' ((Version $f) -eq $n -and (Both $f) -eq $sum) (Tale $f); Has $f $all 'refuses-forged'
       Put $f; Choose $f; Called $f.db '='; Becomes $f; Must 'installed-untouched' ((Hash $f.exe) -eq $own); Has $f $all; Keep $f "$v" $v
     }
     Install $later; Fill $later 'v012'; Put $later 'v013' '0.1.3'; Copy-Item (J $src 'v013.update.txt') (J $later.versions '0.1.3' 'update.txt') -Force

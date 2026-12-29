@@ -13,7 +13,7 @@ the two faults with these names say. FAKE_WHERE is a word that the path of the s
 FAKE_FAULT makes the new version wrong in one way: lost, quiet, twice, missing, half, nocopy, noask, never, hang, hangday, standstill, fault, notjson. With noempty it is right, but
 the moment when its log is emptied cannot be seen from outside. With flag, forget, gist and seven all of the mail is there, and something else in the store is not as it has to be.
 With waits it does nothing that can be seen for half a second. With touches it changes a byte of the store when it is installed by hand and refuses, and with writes
-a line of its log.
+a line of its log. By hand too, flip gives the second copy one other byte, and nolog makes it without what was in the log.
 With greedy it asks for one copy more than it needs, and with reuse it does not have the known fault P3: it uses a second copy that nobody noted.
 With unreadable and dear a copy that nobody noted makes it refuse too, but not as the known fault does: it says that it cannot read the mail, or asks for ten copies more.
 A disk with a file `.size` is as large as that says, so that a copy takes room as it does on a real one. Without it there is always room.
@@ -372,6 +372,9 @@ def empty_log(store):
     db.close()
 
 
+NOLOG = []
+
+
 def read_second(store):
     """The sum of the second copy that a start before this one has made, or nothing. The store can have changed since, and that is seen later."""
     note = store + ".original.sum"
@@ -385,9 +388,16 @@ def read_second(store):
     return s if os.path.exists(path) and f"{size(path)}" == length == f"{size(store)}" else ""
 
 
-def second(store):
+def second(store, trial=True):
     note = store + ".original.sum"
     copy_file(store, store + ".original.new")
+    if FAULT == "flip" and not trial:
+        with open(store + ".original.new", "r+b") as f:
+            f.seek(70)
+            f.write(b"\x01")
+    if FAULT == "nolog" and not trial:
+        with open(store + ".original.new", "wb") as f:
+            f.write(NOLOG[0])
     s = sum_of(store + ".original.new")
     os.rename(store + ".original.new", f"{store}.original-{s[:16]}")
     with open(note, "w") as f:
@@ -422,7 +432,7 @@ def change(store, trial, state):
         # Another name of the store, from the beginning. It takes no room.
         os.link(store, before + ".new")
     if FAULT != "nocopy" and not used:
-        second(store)
+        second(store, trial)
     # With noempty this file hides that the log is empty, so it stays until there is a second copy.
     remove(store + ".original.new")
     following = store + ".next"
@@ -653,6 +663,8 @@ def work(store, args, trial_code=None):
         return bad("the store cannot be read")
     if 0 < have < FORMAT[ME]:
         # Installed by hand, over the mail of an older version.
+        with open(store, "rb") as f:
+            NOLOG.append(f.read() if FAULT == "nolog" else b"")
         empty_log(store)
         if why := change(store, False, None):
             if FAULT == "touches":

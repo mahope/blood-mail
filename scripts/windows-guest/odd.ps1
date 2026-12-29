@@ -139,14 +139,17 @@ function Case-room($v) {
     # The version before has been asked for mail since, so it is not the sum from the beginning. It has to be the same bytes right after it. But 0.1.0 and 0.1.1 leave what
     # they wrote in the log, and the new version writes the log in the store before it looks for room. There is no SQLite here to say which bytes that gives. So the
     # host gets both files as they are now, empties the log itself, and compares each byte: see `emptied` in count.py. The command that was refused may not leave a line.
-    Keep $f 'hand-before' $store; $was = Hash $f.db; $had = '-'; if ((Size "$($f.db)-wal") -gt 0) { $had = Hash "$($f.db)-wal" }
+    Keep $f 'hand-before' $store; $was = Hash $f.db; $had = LogOf $f
     $r = Say $g @('list'); if ($r.code -ne 0) { Called $f.db '~list' }
     Must 'hand-refused' ($r.code -ne 0 -and (FormatOf $f.db) -eq $f.old.f -and (Size "$($f.db)-wal") -le 0 -and ($had -ne '-' -or (Hash $f.db) -eq $was)) "it ended with $($r.code)`n$(Tale $f)"
     Keep $f 'hand-refused' $store "same emptied:${was}:$had"; Has $f $all 'hand-refused'
     Must 'hand-says' ($r.said -match 'It needs \d+ MB\. Nothing was changed') $r.said
-    # The version before has been asked since, and that is a line in its audit log.
-    FreeRoom $top; LeaveRoom $top ($needs + 24MB); $sum = Hash $f.db
-    $r = Say $g @('list') 300; Must 'hand-works' ($r.code -eq 0 -and (FormatOf $f.db) -eq $FORMAT -and (@(Originals $f | ForEach-Object { Hash $_ }) -join ' ') -eq $sum) "$($r.said)`n$(Files $f)"
+    # The version before has been asked since, and that is a line in its audit log. So it is as before: with a log only the host can say which bytes the second copy has to
+    # have. Here there has to be one, with the name of its own sum, and without a log it has to be the store.
+    FreeRoom $top; LeaveRoom $top ($needs + 24MB); Keep $f 'hand-ready' $store; $was = Hash $f.db; $had = LogOf $f; $gave = Calls $f.db
+    $r = Say $g @('list') 300; $o = @(Originals $f); $sum = if ($o.Count -eq 1) { Hash $o[0] } else { 'none' }
+    Must 'hand-works' ($r.code -eq 0 -and (FormatOf $f.db) -eq $FORMAT -and $o.Count -eq 1 -and $o[0].EndsWith("-$($sum.Substring(0, [Math]::Min(16, $sum.Length)))") -and ($had -ne '-' -or $sum -eq $was)) "$($r.said)`n$(Files $f)"
+    if ($o.Count -eq 1) { Keep $f 'hand-copy' $store "same emptied:${was}:$had$gave" $o[0] }
     $is = "$(Subjects $g 'list' 'threads') | $(Subjects $g 'drafts' 'drafts')"; Must 'hand-works' ($all.StartsWith("$is | ")) "it has:`n$is`nand not:`n$all"; Keep $f 'hand' $store
     FreeRoom $top; Fill $f $store; LeaveRoom $top ($needs + 24MB); Put $f; Choose $f; $r = Say $f @('update', 'try') 300
     Must 'enough' ((IsNew $f) -and (FormatOf $f.db) -eq $FORMAT) "$($r.said)`n$(Tale $f)"; Has $f $all 'enough'; Keep $f 'enough' $store; Over $f

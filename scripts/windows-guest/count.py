@@ -6,7 +6,7 @@ count.py look OUT KNOWN [SLOW]   compares each store that the guest gave in OUT/
                                  the guest. KNOWN has the files of `know`. A store with the name @SLOW:x is at x in the folder SLOW.
                                  What was counted before is not counted again.
 
-With emptied:STORE:LOG in its rule a store may not be another in any byte than what SQLite makes of these two when it writes the log in the store. Both are in OUT, by
+With emptied:STORE:LOG in its rule a store, or a second copy of it, may not be another in any byte than what SQLite makes of these two when it writes the log in the store. Both are in OUT, by
 their sums, and LOG is - when there was none.
 
 Each message, draft and message that waits has to be there exactly one time. A message is known by the sum of all of its bytes. And then all that is in

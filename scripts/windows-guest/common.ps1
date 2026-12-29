@@ -369,6 +369,9 @@ function Fill($f, $store) {
   }
   throw "$($f.data) could not be put back as it was`n$why"
 }
+# Both files of a store, by their sums. A version before 0.1.2 leaves what it wrote in the log, so the sum of the store alone does not say all.
+function LogOf($f) { $l = "$($f.db)-wal"; if ((Size $l) -gt 0) { Hash $l } else { '-' } }
+function Both($f) { "$(Hash $f.db):$(LogOf $f)" }
 # The files of a version, where the program puts what it has fetched.
 function Put($f, $from = 'v016', $version = $NEW) {
   if (-not (Test-Path $f.versions)) { [void](New-Item -ItemType Directory $f.versions); Shut $f.versions }

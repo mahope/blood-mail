@@ -27,6 +27,7 @@ def check(good, what, more=""):
     if not good:
         wrong += 1
         print(f"WRONG content: {what}\n      {str(more)[:900]}")
+    return good
 
 
 # The steps in content.py and in the programs that only look like ours have to be those of the program itself.
@@ -379,6 +380,27 @@ with tempfile.TemporaryDirectory() as top:
                 right = {"writes": r"1 wrong // BYTES: \d+ pages are another than", "touches": r"BYTES: 1 pages are another than when SQLite writes the log in the store: 1\b", "a byte": r"BYTES: 1 pages .*: 1\b",
                          "longer": r"BYTES: the store has \d+ bytes, and it has to have \d+", "the log stays": "BYTES: the log is not empty"}[how]
                 check(re.search("FAIL letters counted letters: .*" + right, said), f"{v}: other bytes are found, {how}", said)
+    # With room, the second copy is the store with its log in it.
+    for v in "v010", "v011", "v012", "v013":
+        for how in "", "flip", "nolog":
+            at = os.path.join(top, v + "copy" + how)
+            s = Store(at, v + "-kill", v)
+            s.run("list")
+            was, rule = [sum_of(s.db), sum_of(s.db + "-wal")], s.rule()
+            for x, name in (s.db, was[0]), (s.db + "-wal", was[1]):
+                if name != "-":
+                    shutil.copyfile(x, os.path.join(top, name))
+            env = dict(os.environ, GUEST_HOME=at, FAKE_PAUSE="0", FAKE_FAULT=how)
+            r = subprocess.run([sys.executable, "-I", os.path.join(files, "v016", "mail.exe"), "--store", s.db, "list"], capture_output=True, text=True, env=env)
+            made = [os.path.join(at, x) for x in os.listdir(at) if re.fullmatch(r"mail\.db\.original-[0-9a-f]{16}", x)]
+            if not check(r.returncode == 0 and len(made) == 1 and made[0].endswith(sum_of(made[0])[:16]), f"{v}: there is one second copy with its right name, {how}", (r.stderr, made)):
+                continue
+            said = ask(top, made[0], s.name, rule.replace("same", f"same emptied:{was[0]}:{was[1]}", 1), gives=[os.path.join(top, x) for x in was if x != "-"])
+            # Without a log there is nothing to forget.
+            if how == "flip" or how == "nolog" and was[1] != "-":
+                check(re.search(r"FAIL letters counted letters: \d+ wrong // BYTES: \d+ pages are another", said), f"{v}: a second copy that is wrong is found, {how}", said)
+            else:
+                check(re.search(r"^[\d:]+ PASS letters counted, 1 times$", said, re.M), f"{v}: the second copy is the store with its log, {how}", said)
 # What is known of a store is what is in the files that the guest gets. When a program was asked first, or the log was forgotten, that is seen.
 with tempfile.TemporaryDirectory() as top:
     def same(store):
