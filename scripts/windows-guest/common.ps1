@@ -459,16 +459,20 @@ function Keep($f, $label, $base, $rule = 'same', $db = '') {
 # After a fault: what the case has left, as text. The disks are not kept, because everybody can read what is, so this is all that there is later. First each file
 # with its size and its sum, which come out of the machine at once. Then the host gets each store, and says of each field that is another where it is: see
 # `look` in count.py. A store of 7 GB is looked at where it is. Nothing that goes wrong here is a fault, and it has five minutes, because a slow disk takes three
-# for each large file.
+# for each large file. A second copy of the large store that this case has made is read first, and noted in copies.txt with its name, size and sum: only one that is
+# there is removed before the next case. See `Load`.
 function Proof($name) {
   $script:case = $name
   try {
     EndAll; $clock = [Diagnostics.Stopwatch]::StartNew(); $from = [ordered]@{}
     foreach ($l in (Peek (J $w 'places.txt')) -split "`n") { $one, $data, $store = $l -split "`t"; if ($one -cne $name -or [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($data)) -eq 'look') { continue }; if ($store -or -not $from[$data]) { $from[$data] = $store } }
     foreach ($data in @($from.Keys)) {
-      $files = @(Get-ChildItem $data -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object FullName); $told = @(); $read = @{}
+      $files = @(Get-ChildItem $data -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object @{ Expression = { $_.Name -notmatch '\.original-[0-9a-f]{16}$' } }, FullName); $told = @(); $read = @{}
       foreach ($x in $files) {
         $sum = 'was not read, because there was no time'; if ($clock.Elapsed.TotalSeconds -lt (Cap 300)) { $sum = try { Hash $x.FullName } catch { 'cannot be read' } }
+        if ($from[$data] -eq 'big' -and $x.Name -match '\.original-([0-9a-f]{16})$' -and $sum -eq (Text (J $src 'big.sum')).Trim() -and $sum.StartsWith($Matches[1]) -and (Peek (J $w 'copies.txt')) -match "(?m)^$name`tnothing`$") {
+          [IO.File]::AppendAllText((J $w 'copies.txt'), "$name`t$($x.Name)`t$($x.Length)`t$sum`n", $utf); Log "SEEN $name has made a second copy, with $($x.Length) bytes and the sum ${sum}`n$($x.Name)"
+        }
         $read[$x.FullName] = $sum -match '^[0-9a-f]{64}$'; $told += "$($x.Name) has $($x.Length) bytes: $sum"
       }
       Log "SEEN $name has left $($files.Count) files in`n$data`n$($told -join "`n")"

@@ -51,9 +51,10 @@ hidden() {
 # rehearse NAME MACHINE CASES CODE REASON [NAME=VALUE...]: CASES are words of grep, or - for all. The end has to be CODE, and REASON in what is said.
 # With `never` before it, that may not be said. With `limit`, all of it has so many minutes. With `stop`, run.sh is ended from outside after so
 # many seconds, with the signal `with`. With `hides` nothing that is marked may be seen: see `hidden`. `tells` is what host.txt has to have, and `counts` count.txt.
+# `stays` is a file that has to be left on the disk of the large store.
 rehearse() {
     local name=$1 machine=$2 cases=$3 want=$4 reason=$5 at stray code=0 limit="${limit:-120}" stop="${stop:-}" with="${with:-TERM}" never="${never:-}" end_it=(); shift 5
-    local tells="${tells:-}" hides="${hides:-}" none="${none:-}" has="${has:-}" lacks="${lacks:-}" counts="${counts:-}" on= x said=
+    local tells="${tells:-}" hides="${hides:-}" none="${none:-}" has="${has:-}" lacks="${lacks:-}" counts="${counts:-}" stays="${stays:-}" on= x said=
     # One fault at a time is to be told in full here, so both sides go on after it. What has to stop is tried by itself, further down.
     if [ "$want" != 0 ]; then on=yes; fi
     [ -z "$stop" ] || end_it=(timeout --preserve-status -s "$with" "$stop")
@@ -74,6 +75,7 @@ rehearse() {
     if [ -n "$none" ] && grep -qhE "$none" "$at"/out/still-*.txt; then said="the host went on looking"; fi
     if [ -n "$tells" ] && ! grep -qE "$tells" "$at/out/host.txt"; then said="the host does not say: $tells"; fi
     if [ -n "$counts" ] && ! grep -qE "$counts" "$at/out/count.txt"; then said="the count does not say: $counts"; fi
+    if [ -n "$stays" ] && ! compgen -G "$at/disks/SLOW/data/$stays" > /dev/null; then said="$stays did not stay where it was"; fi
     if [ -n "$hides" ]; then hidden "$at" "$hides"; fi
     if [ -n "$said" ]; then wrong=$((wrong + 1)); echo "WRONG $name: $said. See $at.txt"
     elif [ -n "$stray" ]; then wrong=$((wrong + 1)); echo "WRONG $name: lines were written in $stray"
@@ -152,8 +154,13 @@ rehearse nocut A '^cut-01-v013$' 40 'UNSURE cut-01-v013 landed' HOST_FAULT=nocut
 # The disk of the large store is too small for a copy that nobody uses. This trial once left one there itself, and said nine times that the program was wrong. Now it
 # says once that it is wrong itself. And when there is room and the program says that there is not, it is the program.
 lacks='FAIL|UNSURE' rehearse roomleft C '^large-kill$' 20 'BROKEN large-kill this trial left [0-9]+ bytes free before try [0-9]+' GUEST_KEEPS=yes
-# A copy that this trial did not make, before a case that has nothing to do with the one before. It is told and removed, and the case is tried.
-has='it is not the copy that its name says, or not one of this store|BEGINS large-40' rehearse leftcopy C '^large-(100|40)$' 0 '^HELD, machine C: ' HOST_FAULT=leftcopy FAKE_PROVING=5
+# A second copy that a red case has left. Only one that this case has noted as its own goes before the next case, by its name, size and sum. Any other stays where it is,
+# the cases that need the disk are not decided, and nothing of the large store is touched.
+strict="HOST_GOES_ON= GUEST_GOES_ON="; not_begun='UNSURE large-(40|kill) becomes it was not begun, because there is something beside the store that no case has noted as its own'
+has='large-100 has made a second copy, with|it was left by the case large-100|ENDED large-40' lacks='stays where it is' rehearse owncopy C '^large-(100|40)$' 10 'FAIL large-100 copies' GUEST_FAILS=large-100 FAKE_PROVING=5 $strict
+has='large-100 has made a second copy, with|a second copy stays where it is' lacks='is removed before a case begins' stays='mail.db.original-????????????????' rehearse copysum C '^large-' 10 "$not_begun" GUEST_FAILS=large-100 HOST_FAULT=copysum $strict
+has='a second copy stays where it is' lacks='is removed before a case begins' stays=mail.db.original-0000000000000000 rehearse leftcopy C '^large-' 40 "$not_begun" HOST_FAULT=leftcopy $strict
+has='a file stays where it is, because nobody knows it' lacks='is removed before a case begins' stays=other.db rehearse leftfile C '^large-' 40 "$not_begun" HOST_FAULT=leftfile $strict
 # The room of what was removed is free only some seconds later.
 has='s for room on the disk, and then' rehearse slowroom C '^large-(100|kill)$' 0 '^HELD, machine C: ' GUEST_SLOWROOM=3
 # The program was ended between its copy and the note of it. That state stays as it is, and what the program says to it is not hidden.
@@ -163,7 +170,6 @@ rehearse greedy C '^large-100$' 10 'FAIL large-100 room there was room, and it w
 rehearse known B '^leftover$' 0 '^    KNOWN P3 leftover '
 rehearse unknown B '^leftover$' 40 'UNSURE leftover hand-refused it was not refused, so the known fault P3 is not there' FAKE_FAULT=reuse
 # What a fault stops, and what goes on. Here nothing goes on that would not in Windows. The case after it is independent, and is tried.
-strict="HOST_GOES_ON= GUEST_GOES_ON="
 has='STOPPED link at its first fault|ENDED path' lacks='(PASS|FAIL) link folder-works' rehearse nextgoes B '^(link|path)$' 10 'FAIL link file-refused' FAKE_FAULT=link $strict
 has='SKIPPED chain-2,|SKIPPED chain-3,|SKIPPED chain-4,|BEGINS cut-01-v013' lacks='BEGINS chain-[234]' rehearse skips A '^(chain-.|cut-01-v013)$' 10 'chain-4 does not count, because it needs chain-3' \
     FAKE_FAULT=lost $strict

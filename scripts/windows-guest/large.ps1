@@ -37,17 +37,28 @@ function Enough($f, $top, $sum, $n, $goes = $false) {
 }
 function Granted($f) { Must 'room' ((State $f) -notmatch $asks) "there was room, and it was refused`n$(Tale $f)" }
 
-# With $first it is the beginning of a case. The cases have nothing to do with each other, so whatever the one before has left goes, and a copy that is not
-# what it has to be is told and not a reason to stop. In the middle of a case it is: there nothing but this trial and the program can have made it.
-function Load($f, $sum, $first = $false) {
-  Install $f; Put $f
-  if ($first) {
-    foreach ($o in Originals $f) {
-      $is = Hash $o; $from = if ($is -eq $sum -and $o -eq (OwnCopy $f $sum)) { 'it was left by the case before this one' } else { 'it is not the copy that its name says, or not one of this store' }
-      Log "SEEN a second copy is removed before a case begins, with $(Size $o) bytes and the sum ${is}`n$from`n$([IO.Path]::GetFileName($o))"
-    }
-  } elseif (@(Originals $f).Count) { RemoveCopy $f $sum 'it was left by the tries before this one' }
-  foreach ($x in @(Get-ChildItem $f.data -Force)) { Drop $x.FullName }
+# The files that this trial and the program make beside the large store, by their whole names.
+$beside = '', '-wal', '-shm', '-journal', '.lock', '.before', '.before.new', '.before.lock', '.kept', '.kept.from', '.next', '.next-wal', '.next-shm', '.next-journal', '.next.lock', '.original.new', '.original.sum' | ForEach-Object { "mail.db$_" }
+# Before a case begins: removes the second copies that a case before it has noted as its own, by their name, size and sum. Says false when there is anything else:
+# then nothing at all is touched. Nobody knows where that came from, so it is no known state to begin in, and the case is not begun.
+function Cleared($f) {
+  $notes = @((Peek (J $w 'copies.txt')) -split "`n"); $ours = @(); $strange = 0
+  foreach ($o in Originals $f) {
+    $name = [IO.Path]::GetFileName($o); $n = Size $o; $is = Hash $o; $by = @($notes | Where-Object { $_ -and $_ -ceq "$(($_ -split "`t")[0])`t$name`t$n`t$is" } | ForEach-Object { ($_ -split "`t")[0] })
+    if ($by.Count) { $ours += @{ file = $o; name = $name; size = $n; sum = $is; by = $by[0] } }
+    else { $strange++; Log "SEEN a second copy stays where it is, because no case has noted it as its own, with $n bytes and the sum ${is}`n$name" }
+  }
+  $known = $beside + @($ours | ForEach-Object { "$($_.name).seen" }) + @(Originals $f | ForEach-Object { [IO.Path]::GetFileName($_) })
+  foreach ($x in @(Get-ChildItem $f.data -Force | Where-Object { $known -cnotcontains $_.Name })) { $strange++; Log "SEEN a file stays where it is, because nobody knows it, with $(Size $x.FullName) bytes:`n$($x.Name)" }
+  if ($strange) { return $false }
+  foreach ($c in $ours) { Log "SEEN a second copy is removed before a case begins, with $($c.size) bytes and the sum $($c.sum)`nit was left by the case $($c.by)`n$($c.name)"; Drop $c.file }
+  # What is there from now on was made in this case.
+  [IO.File]::AppendAllText((J $w 'copies.txt'), "$script:case`tnothing`n", $utf); return $true
+}
+# Puts the large store there. In the middle of a case only the second copy of that case can be there, and RemoveCopy sees to its name and its sum.
+function Load($f, $sum) {
+  Install $f; Put $f; if (@(Originals $f).Count) { RemoveCopy $f $sum 'it was left by the tries before this one' }
+  foreach ($x in $beside + "$([IO.Path]::GetFileName((OwnCopy $f $sum))).seen") { $x = J $f.data $x; if (Test-Path $x) { Drop $x } }
   $big = Size (J (Drive 'BIG') 'big.db'); $free = RoomFor (Drive 'SLOW') $big 120; if ($free -lt $big) { throw "this trial left $free bytes free before the store is put there, and it has $big`n$(Files $f)" }
   $clock = [Diagnostics.Stopwatch]::StartNew(); Noted $f.data 'big'; CopyFirm (J (Drive 'BIG') 'big.db') $f.db; Anew $f.db; Log "   $(Size $f.db) bytes were written in $([int]$clock.Elapsed.TotalSeconds) s"
 }
@@ -56,7 +67,9 @@ function Few($f) { "$(Subjects $f 'drafts' 'drafts') | $(Subjects $f 'scheduled'
 
 function Case-large($part) {
   $top = Drive 'SLOW'; $f = Place 'large' 'v013' (J $top 'data'); $db = $f.db; $sum = (Text (J $src 'big.sum')).Trim(); $few = "olddraft=Before | queued=$((Text (J $src 'leaves.txt')).Trim())"
-  Load $f $sum $true; $size = Size $db; Log "=== a store of $size bytes, with $(Room $top) bytes free beside it"
+  if ((Test-Path $f.data) -and -not (Cleared $f)) { Unsure 'becomes' 'it was not begun, because there is something beside the store that no case has noted as its own'; return }
+  if (-not (Test-Path $f.data)) { [IO.File]::AppendAllText((J $w 'copies.txt'), "$script:case`tnothing`n", $utf) }
+  Load $f $sum; $size = Size $db; Log "=== a store of $size bytes, with $(Room $top) bytes free beside it"
   $over = @(if ($part -eq 'kill') { LargeKills $f $sum $top } else { LargeUpdate $f $sum $size $top ([int]$part) })[-1]
   # A disk that was too slow says nothing about the program. What is there is still counted.
   if (-not $over) { if (-not $wrong['becomes']) { Unsure 'becomes' "it was not done in its time`n$(Tale $f)" }; EndAll; KeepThere $f 'unfinished'; return }
@@ -131,6 +144,7 @@ function LargeUpdate($f, $sum, $size, $top, $speed) {
   }
   $s = [int]$clock.Elapsed.TotalSeconds; $done = $p.x.HasExited; if ($done) { [void](Finish $p 5 'the update of the large store') } else { EndAll $p.x }
   Granted $f
+  if ($env:GUEST_FAILS -eq $script:case -and -not $win) { Must 'copies' $false 'this is only for the rehearsal' }
   $one = if ($trials -ge 2) { $began[2] - $began[1] } elseif ($trials -eq 1) { $s - $began[1] } else { 0 }
   $used = $first - $least; $may = [int64](2 * $size + $size / 5 + $SPARE)
   Log "SEEN $speed MB/s: $s s and $trials starts on trial until the mail was listed. The first start took $one s, and each may take $each s. The most room in use besides the store was $used bytes, and it asks for $may`n$(Files $f)"

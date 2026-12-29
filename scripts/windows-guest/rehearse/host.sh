@@ -16,8 +16,14 @@ install_windows() { tell "SEEN this is a rehearsal, with programs that only look
 make_disks() { mkdir -p disks/OUT disks/SMALL disks/EXFAT disks/SLOW disks/BIG; if [ "$what" = C ]; then cp big.db disks/BIG/; echo $(($(stat -c %s big.db) * 28216664 / 7186612 + 67108864)) > disks/SLOW/.size; fi; if [ "${HOST_FAULT:-}" = left ]; then mkdir disks/SMALL/data; fi; }
 choose_disks() {
     extra=(); echo "$1" > disks/SLOW/.speed
-    # What nobody has put there, before the second case.
-    if [ "${HOST_FAULT:-}" = leftcopy ] && [ "$n" = 2 ]; then mkdir -p disks/SLOW/data; echo x > disks/SLOW/data/mail.db.original-0000000000000000; fi
+    # Before the second case: a second copy that no case has made, a file that nobody knows, or the copy of the first case with one byte another.
+    if [ "$n" = 2 ]; then
+        case "${HOST_FAULT:-}" in
+            leftcopy) echo x > disks/SLOW/data/mail.db.original-0000000000000000 ;;
+            leftfile) echo x > disks/SLOW/data/other.db ;;
+            copysum) printf x | dd of="$(ls disks/SLOW/data/mail.db.original-????????????????)" bs=1 seek=5000 conv=notrunc 2>/dev/null ;;
+        esac
+    fi
 }
 make_look() { :; }
 open_disk() { [ "${HOST_FAULT:-}:$1" != slowopen:slow ] && rmdir "$2" && ln -s "disks/${1^^}" "$2"; }

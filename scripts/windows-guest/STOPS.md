@@ -19,6 +19,16 @@ stores that were compared with their sums. The job of the machine does not fail,
 
 A power cut that is asked for (`cut`) is no fault. Such a case has two starts.
 
+The cases with the large store share one disk. A second copy that a red case has left there is removed before the next one only when a case of this run has noted it as its
+own, and its name, its size and its sum are still those. Nothing is ever removed by a pattern. When there is any other copy, or a file that nobody knows, nothing on that
+disk is touched, and `large-40` and `large-kill` are UNSURE and not begun. Cases that do not use the disk go on. The other files of the store, such as `mail.db.kept`,
+have fixed names in `large.ps1` and go by these.
+
+In `large-kill` the program can be ended between its second copy and the note of it. That state stays as it is. When the program refuses to go on in it, the case is UNSURE,
+with the known fault P3 as the reason.
+
+When 0.1.6 is installed by hand and refuses because of too little room, the store has to have the same bytes right after it as right before it, for each old version.
+
 ## One machine ends, and the other two go on
 
 No clean state of this machine is known any more. What it has not tried counts as not shown.
