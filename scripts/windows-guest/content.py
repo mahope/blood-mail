@@ -9,6 +9,8 @@ What may be another than before is written down here, and nothing else may:
   +message:SUBJECT             one new message in an account of its own. Then the lists of the search words are not compared, but how long each message is there
                                is, and all other tables are
   back                         what store/kept.blood does to a copy before it is used again
+  calls:update-back=1          the trial said `update back` as the last thing, and it was refused. Then daemon/renew.blood leaves two lines, one after the other and
+                               last of all, and one row in `updates` with why it was refused and when to ask again. Nothing else, and nothing of it without this
   a newer format               exactly what STEPS says, word for word. A new column has its first value in each old row
 
 In the first 100 bytes of the file nothing may be another, but for the numbers that go with a page that was added for what is above.
@@ -63,6 +65,14 @@ FILLED = {"files": ("id", "hash"), "letters": ("id",)}
 AGAIN = {("messages", "preview"): 17}
 
 COMMANDS = {"list": "list-threads", "drafts": "list-drafts", "scheduled": "list-scheduled", "search": "search", "write": "write-draft", "import": "import"}
+# What `update back` without `copy` leaves when it is refused, line by line: what the owner asked for, and what came of it.
+REFUSED = [("update-back", ("owner", "undo-update", "done")), ("update-back-failed", ("program", "undo-update", "failed"))]
+# `no_updates` of store/updates.blood, and the reason that place/place.blood gives while there is a copy.
+NO_UPDATES = {"id": 1, "mode": "", "dice": 0, "next": 0, "failures": 0, "asked": 0, "answered": 0, "problem": "", "seen": "", "found": "", "stuck": "", "ready": "", "since": 0, "wish": ""}
+WHY_NOT = ("the version before cannot use the store any more, because it was changed. Mail would be lost. There is a copy from before that. "
+           "What going back to it means is said by: update back copy")
+# `next_time` of update/plan.blood after the first time that it went wrong: an hour, and less than an eighth of one more.
+AGAIN_AFTER = range(3600, 3600 + 450)
 SEARCH = re.compile(r"(?:words|marks)_(?:data|idx|docsize|config|content)")
 # How many rows come with a message in these is not known here, only that nothing that was there is another. verdict.py says so.
 WITH_MESSAGE = {"folders", "tallies", "thread_links", "people"}
@@ -143,6 +153,8 @@ def words(rule):
             since = tuple(int(n) for n in x.removeprefix("since:").split("-"))
     if (calls or first == "back") and since is None:
         raise Mistake("nobody says when the commands were given")
+    if "update-back" in calls and (calls["update-back"] != (1, 1) or first == "back"):
+        raise Mistake("this trial does not know what the store has to have after this `update back`")
     return first, drafts, messages, calls, since
 
 
@@ -244,8 +256,18 @@ def compare(was, now, rule, like=None):
             if table == "notices":
                 may = len(waited)
             if table == "updates":
-                may, other = (0 if a else 1), {}
+                # What the owner chose stays, but no new version comes by itself.
+                mode = next((r["mode"] for r in a.values()), "")
+                right = {"mode": mode if mode == said("off") else said("tell"), "wish": said(""), "ready": said("")}
+                may, other = (0 if a else 1), unlike(b, a or {"1": first_row()}, right)
             other = {c: k for c, k in other.items() if k}
+        if table == "updates" and "update-back" in calls:
+            failed = [r["at"] for k, r in named_rows(now, "audit").items() if k not in was["rows"]["audit"] and (r["actor"], r["action"], r["outcome"]) == tuple(map(said, REFUSED[1][1]))]
+            may, right = 1, {"failures": "1", "problem": said(WHY_NOT)}
+            other = unlike(b, {"1": first_row()}, right)
+            # The time is in the line of the log. Without that line it is wrong already.
+            late = [k for k in other.get("next", []) if len(failed) == 1 and int(b[k]["next"]) - int(failed[0]) not in AGAIN_AFTER]
+            other = {c: k for c, k in {**other, "next": late}.items() if k}
         if len(more) != may:
             wrong.append(f"OTHER {table}: {len(more)} rows are new, and it has to be {may}")
         if gone:
@@ -281,12 +303,33 @@ def named_rows(store, table):
     return {k: dict(zip(names, r)) for k, r in store["rows"].get(table, {}).items()}
 
 
+def said(text):
+    """Text as `field` says it."""
+    return field(Text(text.encode()))
+
+
+def first_row():
+    """The row of `updates` before anything is known, as `field` says it."""
+    return {c: said(v) if isinstance(v, str) else field(v) for c, v in NO_UPDATES.items()}
+
+
+def unlike(rows, base, right):
+    """In which rows each column is another than in `base` with what is `right` in it. Each row that is there has to have its own in `base`, with all of its columns."""
+    out = {}
+    for k, r in rows.items():
+        want = {**base[k], **right} if k in base else {}
+        for c in {**r, **want}:
+            if r.get(c) != want.get(c):
+                out.setdefault(c, []).append(k)
+    return out
+
+
 def accounts_of(was, now, drafts, messages):
     """The account that each kind of command has in the log. 0 is for one that is about more than one, and for an account that was not there yet."""
     a, b = named_rows(was, "accounts"), named_rows(now, "accounts")
     reads = {next(iter(a))} | ({"0"} if messages else set()) if len(a) == 1 else {"0"}
     wrote = {r.get("account", "1") for k, r in named_rows(now, "drafts").items() if k not in named_rows(was, "drafts")} if drafts else {"1"}
-    return {"write": wrote, "import": {"0"} | (set(b) - set(a)), "undo-update": {"0"}} | {x: reads for x in ("list", "drafts", "scheduled", "search")}
+    return {"write": wrote, "import": {"0"} | (set(b) - set(a)), "undo-update": {"0"}, "update-back": {"0"}, "update-back-failed": {"0"}} | {x: reads for x in ("list", "drafts", "scheduled", "search")}
 
 
 def log_of(a, b, gone, more, other, calls, back, since, accounts):
@@ -301,6 +344,7 @@ def log_of(a, b, gone, more, other, calls, back, since, accounts):
         wrong.append("OTHER audit: a new row does not stand last")
     kinds = {tuple(field(Text(x.encode())) for x in ("owner", action, "done")): name for name, action in COMMANDS.items()}
     kinds[tuple(field(Text(x.encode())) for x in ("program", "undo-update", "ok"))] = "undo-update"
+    kinds.update({tuple(map(said, line)): name for name, line in REFUSED})
     early, elsewhere = 0, 0
     for k in more:
         name = kinds.get((b[k]["actor"], b[k]["action"], b[k]["outcome"]), "")
@@ -311,6 +355,11 @@ def log_of(a, b, gone, more, other, calls, back, since, accounts):
         if name and b[k]["account"] not in accounts[name]:
             elsewhere += 1
     may = dict(calls, **({"undo-update": (1, 1)} if back else {}))
+    if "update-back" in calls:
+        may["update-back-failed"] = calls["update-back"]
+        ends = [b[str(k)] for k in sorted(int(k) for k in more)[-2:]]
+        if [(r["actor"], r["action"], r["outcome"]) for r in ends] != [tuple(map(said, line)) for _, line in REFUSED] or int(ends[0]["at"]) > int(ends[1]["at"]):
+            wrong.append("OTHER audit: the two lines of `update back` do not stand last")
     if seen.get("", 0):
         wrong.append(f"OTHER audit: {seen.pop('')} rows are new, and are from no command of this trial")
     for name in sorted(set(seen) | set(may)):

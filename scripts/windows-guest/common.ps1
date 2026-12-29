@@ -263,7 +263,8 @@ function Mark($f, $t) { Write-Text $f "$t"; Firm $f }
 # others be there: see content.py. It is on the disk before the command is given, because a case can go on in another start of the machine. `-` is for a
 # store that was put there again, and + is before a command that ended well. Its line has to be there. One that was ended can have it or not.
 # `=` is where the update makes its copy, and `<` where that copy is the store again, with the lines that it had then and no others. ~ is before a command that
-# was refused before the store could be used, so that it has no line.
+# was refused before the store could be used, so that it has no line. `update back` without `copy` is refused after the store was used, and that it was refused
+# is how it ends well: it leaves two lines and what went wrong, and content.py wants exactly those.
 function Seconds { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 function Called($db, $what) {
   $s = New-Object IO.FileStream (J $w 'calls.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes("$db`t$what`t$(Seconds)`n"); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
@@ -292,7 +293,8 @@ function Calls($db, $always = $false) {
 function Launch($exe, $list) {
   $what = ''; $db = ''
   if ($list.Count -gt 2 -and $list[0] -eq '--store') {
-    $what = @($list | Select-Object -Skip 2 | Where-Object { $_ -ne '--json' })[0]; if ('list', 'drafts', 'scheduled', 'search', 'write', 'import' -contains $what) { $db = $list[1]; Called $db $what }
+    $say = @($list | Select-Object -Skip 2 | Where-Object { $_ -ne '--json' }); $what = $say[0]; if (($say -join ' ') -ceq 'update back') { $what = 'update-back' }
+    if ('list', 'drafts', 'scheduled', 'search', 'write', 'import', 'update-back' -contains $what) { $db = $list[1]; Called $db $what }
   }
   $i = New-Object Diagnostics.ProcessStartInfo $exe
   $i.Arguments = ($list | ForEach-Object { '"' + $_ + '"' }) -join ' '
@@ -310,7 +312,7 @@ function Finish($p, $seconds, $what) {
   }
   # A program that it started can still have the other end, and then there would be no end to this.
   if (-not ($p.o.Wait(20000) -and $p.e.Wait(20000))) { Undecided 'answers' "$what ended, and something that it started did not, so what it said is not known"; return @{ code = 'HUNG'; said = '' } }
-  if ($p.db -and $p.x.ExitCode -eq 0) { Called $p.db "+$($p.what)" }
+  if ($p.db -and $p.x.ExitCode -eq [int]($p.what -eq 'update-back')) { Called $p.db "+$($p.what)" }
   return @{ code = $p.x.ExitCode; said = ($p.o.Result + $p.e.Result).Trim(); out = $p.o.Result }
 }
 function Say($f, $list, $seconds = 120) {

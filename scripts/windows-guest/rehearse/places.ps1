@@ -57,6 +57,8 @@ function Lines($what, $marks, $right) {
 Lines 'one that nobody asked' '-' ''
 Lines 'one that was asked' '- list +list drafts +drafts list' ' calls:list=1-2,drafts=1'
 Lines 'one that was put there again' '- list +list - drafts +drafts' ' calls:drafts=1'
+Lines 'one that was told to go back' '- list +list update-back +update-back' ' calls:list=1,update-back=1'
+Lines 'one that went back without a copy' '- update-back' ' calls:update-back=0-1'
 Lines 'a copy with lines of its own' '- list +list = list +list drafts +drafts < drafts +drafts' ' calls:list=1,drafts=1'
 Lines 'a copy with nothing in it' '- = list +list < drafts +drafts' ' calls:drafts=1'
 Lines 'a copy of which nobody said when' '- list +list < drafts +drafts' ' calls:drafts=1'

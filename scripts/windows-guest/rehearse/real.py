@@ -103,12 +103,14 @@ class Place:
             f.write(f"mail versions 1\nnow {NEW}\nbefore {OLD[self.version][1]} \ntrial 0 mail\nend\n")
 
     def run(self, *args, limit=1800):
-        counts = args[0] in ("list", "drafts", "scheduled", "search", "write", "import")
+        # `update back` without `copy` leaves lines too, and it ends well when it is refused. As `Launch` and `Finish` of common.ps1.
+        what = "update-back" if [x for x in args if x != "--json"] == ["update", "back"] else args[0]
+        counts = what in ("list", "drafts", "scheduled", "search", "write", "import", "update-back")
         if counts:
-            self.calls[args[0]] += 1
+            self.calls[what] += 1
         r = subprocess.run([os.path.join(self.root, "mail"), "--store", self.db, *args], capture_output=True, text=True, errors="replace", timeout=limit)
-        if counts and r.returncode == 0:
-            self.well[args[0]] += 1
+        if counts and r.returncode == (what == "update-back"):
+            self.well[what] += 1
         return r.returncode, r.stdout, r.stderr
 
     def is_new(self):
