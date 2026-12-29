@@ -16,6 +16,7 @@ With waits it does nothing that can be seen for half a second. With touches it c
 a line of its log. By hand too, flip gives the second copy one other byte, and nolog makes it without what was in the log.
 With tried-flip and tried-nolog the version on trial does the same, to both of its copies.
 With greedy it asks for one copy more than it needs, and with reuse it does not have the known fault P3: it uses a second copy that nobody noted.
+With scratch it changes one byte of such a copy when it refuses, and with taken something else fills the disk before it asks for room.
 With unreadable and dear a copy that nobody noted makes it refuse too, but not as the known fault does: it says that it cannot read the mail, or asks for ten copies more.
 A disk with a file `.size` is as large as that says, so that a copy takes room as it does on a real one. Without it there is always room.
 """
@@ -371,6 +372,9 @@ def empty_log(store):
     db = sqlite3.connect(store)
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     db.close()
+    # SQLite removes it when it is done, and cannot on Windows when somebody has it open. Then it stays, with nothing in it.
+    if held(store + "-wal"):
+        open(store + "-wal", "ab").close()
 
 
 NOLOG = []
@@ -549,12 +553,20 @@ def on_trial(store):
         if not noted:
             remove(store + ".before")
         free, two_names = disk(store)
+        if FAULT == "taken" and free > 0:
+            with open(os.path.join(os.path.dirname(os.path.dirname(store)), "other"), "wb") as f:
+                f.truncate(free)
+            free = 0
         bare = [os.path.basename(x) for x in originals(store)] if not os.path.exists(store + ".original.sum") else []
         if FAULT == "unreadable" and bare:
             return s.refuse(f"cannot read your mail, and has put nothing in its place. An older copy ends in {bare[0][7:]}, beside mail.db")
         most = needs(length, (1 if read_second(store) else 2) + (0 if two_names else 1) + (10 if FAULT == "dear" and bare else 0))
         if ME == NEW and free < most:
             remove(store + ".original.sum")
+            if FAULT == "scratch" and bare:
+                with open(originals(store)[0], "r+b") as f:
+                    f.seek(70)
+                    f.write(b"\x01")
             return s.refuse(f"needs {gigabytes(most)} GB of free room to copy your mail first, and {gigabytes(most - free)} GB of it is missing. Make room, and then install it by hand")
         rest()
         if FAULT == "noempty":

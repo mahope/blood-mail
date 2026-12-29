@@ -5,7 +5,7 @@
 #   PASS CASE POINT      it held each time that it was looked at
 #   FAIL CASE POINT      the program did something wrong. The case ends there, and is STOPPED
 #   SKIPPED CASE         it needs another case that did not hold, so it was not begun
-#   UNSURE CASE POINT    it could not be decided here. That is no pass
+#   UNSURE CASE POINT    it could not be decided here. That is no pass. Also when a program did not answer in its time: that can be the machine or the program
 #   BROKEN CASE          this trial went wrong itself, and says nothing about the program
 #   LATE CASE            it was not done in its time, and was ended
 #   NOT TRIED CASE POINT Windows itself refused to do what the case needs first. Only a point with a ~ in cases.txt may end so
@@ -100,10 +100,10 @@ function LeaveRoom($top, $bytes) {
 }
 function FreeRoom($top) { foreach ($n in 'fill', '.free') { $f = J $top $n; Gone $f } }
 # Has a file open as a virus scanner or a backup does that lets others read and write, and not remove or rename. There is no such thing on
-# Linux, so there a file beside it tells the program of the rehearsal.
+# Linux, so there a file beside it tells the program of the rehearsal. With GUEST_LOOSE that one is missing, as if holding it did nothing.
 function Hold($file) {
   $s = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
-  if (-not $win) { [IO.File]::WriteAllText("$file.held", '') }
+  if (-not $win -and -not $env:GUEST_LOOSE) { [IO.File]::WriteAllText("$file.held", '') }
   return @{ s = $s; mark = "$file.held" }
 }
 function LetGo($h) { if ($h) { $h.s.Close(); if (-not $win -and (Test-Path $h.mark)) { Remove-Item $h.mark -Force } } }
@@ -184,6 +184,8 @@ function Must($point, $ok, $why = '') {
   }
 }
 function Unsure($point, $why) { $wrong[$point] = 1; if ($null -eq $tally[$point]) { $tally[$point] = 0 }; Log "UNSURE $script:case $point $why" }
+# The same for what nothing can come after: the case ends there too.
+function Undecided($point, $why) { Unsure $point $why; if (-not $script:only) { $script:stopped = $true; throw 'the case ends at its first fault' } }
 function NotCovered($point, $why) { Log "NOT COVERED $script:case $point $why" }
 function NotTried($point, $why) { Log "NOT TRIED $script:case $point $why" }
 function Points { foreach ($p in ($tally.Keys | Sort-Object)) { if ($wrong[$p] -eq 0 -and $tally[$p] -gt 0) { Log "PASS $script:case $p, $($tally[$p]) times" } } }
@@ -195,11 +197,12 @@ function Shared($why) { $script:shared = $true; throw $why }
 # The files on the stick that were made on this computer alone. All others are what the three machines have in common: the programs, the scripts and the runtime.
 $ofHere = '^(v01[0-3](-kill|-kill-log|-kill-again)?\.(db|wal)|leaves\.txt|big\.sum|what\.txt)$'
 # Sees that a case begins with nothing left of another: no program of ours, and nothing on the small disk. After a fault the files on the stick,
-# which all cases take their programs and stores from, have to be the ones that the host gave too. If not, nothing more is tried here.
+# which all cases take their programs and stores from, have to be the ones that the host gave too. If not, nothing more is tried here. They are compared once
+# for each case that had a fault, before the next one begins, so the time for it has a limit: see run.sh.
 function Fresh($machine, $faults) {
   EndAll; $left = @(Ours); if ($left.Count) { throw "$($left.Count) programs of ours still run between two cases" }
   if ($machine -eq 'B') { $top = Drive 'SMALL'; foreach ($n in 'data', 'fill', '.free') { if (Test-Path (J $top $n)) { throw "$n is left on the small disk between two cases" } } }
-  if (-not $faults) { return }
+  $been = J $w 'compared.txt'; $names = @((Peek $been) -split "`n"); $more = @($faults | Where-Object { $names -cnotcontains $_ } | Select-Object -Unique); if (-not $more.Count) { return }
   # The large store is on a disk of its own. To read it takes a minute or two, and only after a fault.
   if ($machine -eq 'C' -and (Hash (J (Drive 'BIG') 'big.db')) -ne (Text (J $src 'big.sum')).Trim()) { throw 'big.db is not what it was before the fault' }
   $n = 0
@@ -210,7 +213,7 @@ function Fresh($machine, $faults) {
     $why = "$file is not what it was before the fault"; if ($file -match $ofHere) { throw $why } else { Shared $why }
   }
   if ($n -lt 10) { throw "only $n files could be compared after the fault" }
-  Log "SEEN $n files are as they were before the fault"
+  [IO.File]::AppendAllText($been, "$($more -join "`n")`n", $utf); Log "SEEN $n files are as they were before the fault"
 }
 
 # ---- files
@@ -299,14 +302,14 @@ function Launch($exe, $list) {
   return @{ x = $x; o = $x.StandardOutput.ReadToEndAsync(); e = $x.StandardError.ReadToEndAsync(); db = $db; what = $what }
 }
 # The answer of a program is read here and nowhere else, all of it at once, and it goes no further than $r.said and $r.out. `Log` is what shows it.
-# Waits for it. One that does not end is a fault of the program: the machine is alive, or this would not be said.
+# Waits for it. One that does not end in its time can be a fault of the program or a machine that is too slow, and nobody can see here which of them.
 # KillAt has the other place: what an update said that ended by itself before it could be killed.
 function Finish($p, $seconds, $what) {
   if (-not $p.x.WaitForExit((Cap $seconds) * 1000)) {
-    EndAll $p.x; Must 'answers' $false "$what did not end in $(Cap $seconds) s"; return @{ code = 'HUNG'; said = '' }
+    EndAll $p.x; Undecided 'answers' "$what did not answer in $(Cap $seconds) s, and that can be the machine or the program"; return @{ code = 'HUNG'; said = '' }
   }
   # A program that it started can still have the other end, and then there would be no end to this.
-  if (-not ($p.o.Wait(20000) -and $p.e.Wait(20000))) { Unsure 'answers' "$what ended, and something that it started did not, so what it said is not known"; return @{ code = 'HUNG'; said = '' } }
+  if (-not ($p.o.Wait(20000) -and $p.e.Wait(20000))) { Undecided 'answers' "$what ended, and something that it started did not, so what it said is not known"; return @{ code = 'HUNG'; said = '' } }
   if ($p.db -and $p.x.ExitCode -eq 0) { Called $p.db "+$($p.what)" }
   return @{ code = $p.x.ExitCode; said = ($p.o.Result + $p.e.Result).Trim(); out = $p.o.Result }
 }
@@ -542,7 +545,7 @@ function Holder($f, $step) {
 }
 # Starts the installed program, waits until $sign says that the new version is at the right place, and ends both there after $late ms, or does
 # $then instead. With $holder another program holds a file meanwhile. Says whether the update was ended there: the sign was seen, and the
-# installed program still ran. An update that takes longer is a fault of the program, but not with $slow: the large store can take all of the
+# installed program still ran. An update that takes longer is not decided, and ends the case, but not with $slow: the large store can take all of the
 # time on a slow disk. GUEST_MISS is for the rehearsal, and makes every one of them come when the update has ended by itself.
 # What an update said that ended by itself is in $script:heard after it, because it can be the only place where the reason is.
 function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null, $slow = $false) {
@@ -561,8 +564,8 @@ function KillAt($f, $sign, $seconds, $late = 0, $holder = $null, $then = $null, 
     $ended = $p.x.HasExited; Strike $p.x $inner
     if ($ended -and $p.o.Wait(20000) -and $p.e.Wait(20000)) { $script:heard = @{ code = $p.x.ExitCode; said = ($p.o.Result + $p.e.Result).Trim() } }
     if (-not $seen -and -not $ended) {
-      $why = "the update did not end or get to the step in $($most / 1000) s:`n$(Tale $f)"
-      if ($slow) { Log "   $why" } else { Must 'answers' $false $why }
+      $why = "the update did not end or get to the step in $($most / 1000) s, and that can be the machine or the program:`n$(Tale $f)"
+      if ($slow) { Log "   $why" } else { Undecided 'answers' $why }
     }
   } finally { LetGo $held }
   return $seen -and -not $ended

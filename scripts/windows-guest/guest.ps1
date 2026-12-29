@@ -69,7 +69,7 @@ try {
     # One that is cut off on purpose begins two times. All others begin once: one that the machine did not get through is red, and says nothing more.
     if ($t -ge $(if ($cut) { 2 } else { 1 })) { Log "LATE $name the machine stood still or was cut off in it $t times, so it is not tried again" }
     else {
-      Fresh $machine $faults.Count
+      Fresh $machine $faults
       Mark $mark ($t + 1); Log "BEGINS $name turn $($t + 1)"
       $x = Script 'guest.ps1' "-Case $name"; [void]$x.Handle
       $most = $c.minutes * 60; if ($env:GUEST_CASE) { $most = [int]$env:GUEST_CASE }

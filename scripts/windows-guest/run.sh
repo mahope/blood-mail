@@ -17,13 +17,14 @@
 # The time, at the worst. Each start of a case ends at its limit in cases.txt, Windows is installed in at most 25 minutes, and a start of the
 # machine takes 1.5. Before each start it takes 3 seconds to ask QEMU about a network, and at most 5 to ask whether something was pushed: 8 together.
 #   A: 196 + 25 + 18 x 1.5 + 18 x 8 s + 1 for its count = 251.4
-#   B: 212 + 25 + 2 x 1.5 + 2 x 8 s + 1 for its count + 7 for what is only looked at = 248.3
+#   B: 224 + 25 + 2 x 1.5 + 2 x 8 s + 1 for its count + 7 for what is only looked at = 260.3
 #   C: 203 + 25 + 3 x 1.5 + 3 x 8 s + 15 for its count = 247.9
 # The workflow gives 272, and its step 286. At the worst the machine is off 4 minutes after the limit, the last count ends at 9, and the disks
 # are closed at 13. The steps together may take 341 minutes, and the job 345, so there are 4 left. A limit that is reached is red.
-# All of this is without a fault. After one there is a cold start more, and `Proof` tells what was left: that is a minute in A and B, and at most 8 in C, where
-# reading the large store again takes 4 more. So one fault in C ends at 261.4, and with a second one at the worst the time can be over before all cases are. What
-# does not fit any more is not tried and red. Then what was tried still counts as seen.
+# All of this is without a fault. After one there is a cold start more, `Proof` tells what was left, and all files on the stick are compared once: that is at most
+# 1.5 + 1 + 1 minutes in A and B, and 1.5 + 8 + 4 in C, where the large store is read too. So at the worst five faults fit in A, three in B and one in C, which ends at
+# 261.4. Nothing is compared a second time for the same fault. With more of them at the worst the time can be over before all cases are. What does not fit any more is
+# not tried and red. Then what was tried still counts as seen.
 # All of the trial, from the first job to the last, is over in 6 hours. A machine that had to wait gets less than 272. See clock.sh.
 #
 # Whatever may mean that the guest is not closed off, or that its files are not the right ones, ends this machine without a look at the screen and without

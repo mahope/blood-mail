@@ -27,8 +27,12 @@ function Case-held($what, $v) {
         if ($how -eq 'fails') { [void](Finish $p 5 'update try'); $hit = [bool]$h }
       }
       if (-not $hit) { Unsure 'held' "$how, in $($n - 1) tries: $file was never held while the update ran, or that was not ended then`n$(Tale $f)"; EndAll; continue }
-      Must 'held' $true
       [void](UntilOver $f); Log "   while $what is held:`n$(Tale $f)"
+      # The other two were taken while the program worked with them. These were held from the start, so there has to be something that it could not do: the version before
+      # could not remove the log, or the new one could not take the place of the store and was given up.
+      $sign = switch ($what) { 'log' { There "$db-wal" } 'store' { -not (IsNew $f) -and (State $f) -match " bad ${NEWR} " } default { $true } }
+      if (-not $sign) { Unsure 'held' "${how}: the $what was held, and nothing shows that it was in the way`n$(Tale $f)"; continue }
+      Must 'held' $true
       Must 'store-there' (There $db) (Tale $f); Must 'same-or-copied' (Safe $f $store $known) (Tale $f)
       # This is what went wrong with the method before: the log of the new store lay beside the old one.
       if ($what -eq 'log') { Must 'old-opens' ((Version $f) -eq $f.old.n) (Tale $f); Has $f $all 'old-opens' }

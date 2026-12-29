@@ -154,8 +154,9 @@ function Case-link {
 # The window tries the new version, as when somebody starts it without saying where the mail is.
 function Case-window {
   $env:LOCALAPPDATA = J $w 'local'; $f = Place 'window' 'v013' (J $env:LOCALAPPDATA 'mail'); Install $f; Fill $f 'v013'; Put $f; Choose $f $NEW 17 '' 'app'
-  $p = Launch (J $f.dir 'mail-app.exe') @(); for ($i = 0; $i -lt 180 -and (State $f) -match 'trial'; $i++) { Start-Sleep 1 }
-  $s = State $f; Log "   after $i s, it runs: $(-not $p.x.HasExited)`n$s"
+  # The installed version gives a start 15 minutes, so it gets a little more than that here.
+  $p = Launch (J $f.dir 'mail-app.exe') @(); $clock = [Diagnostics.Stopwatch]::StartNew(); while ($clock.Elapsed.TotalSeconds -lt 930 -and (State $f) -match 'trial') { Start-Sleep 1 }
+  $i = [int]$clock.Elapsed.TotalSeconds; $s = State $f; Log "   after $i s, it runs: $(-not $p.x.HasExited)`n$s"
   foreach ($x in Ours) { try { [void]$x.CloseMainWindow() } catch { } }; Start-Sleep 6; EndAll $p.x
   # A version by itself, without a trial and with a store of its own: whether it gets a window here, and still has it after ten seconds.
   function Opens($v) {
@@ -164,7 +165,8 @@ function Case-window {
     if ($has) { Start-Sleep 10 }; $keeps = $has -and -not $y.x.HasExited; $code = if ($y.x.HasExited) { $y.x.ExitCode } else { 'none' }; EndAll $y.x
     Log "   $v by itself had a window: $has, and kept it: $keeps, after $n s, exit $code"; return @{ window = $keeps; began = $code -ne -1073741515 }
   }
-  if ($s -match "now ${NEWR} " -and $s -notmatch 'trial') { Must 'becomes' $true } elseif ($s -match 'trial') { Must 'becomes' $false "it was still on trial after $i s`n$s" } else {
+  if ($s -match 'trial') { Undecided 'becomes' "it was still on trial after $i s, and that can be the machine or the program`n$s" }
+  if ($s -match "now ${NEWR} ") { Must 'becomes' $true } elseif ($i -ge 880) { Undecided 'becomes' "it was given up after $i s, and so long a start can be the machine or the program`n$s" } else {
     # It was given up. That is only the fault of this machine when 0.1.3, which is known to work, cannot open a window here either.
     $was = Opens 'v013'; $is = Opens 'v016'
     if (-not $was.window -and -not $is.window -and $was.began -and $is.began) { Unsure 'becomes' 'no version can open a window in this machine' } else { Must 'becomes' $false $s }

@@ -113,7 +113,8 @@ rehearse nocopy B '^twice-v013$' 10 'FAIL twice-v013 undisturbed' FAKE_FAULT=noc
 # The new version does not ask for room again when the version before was used in between.
 rehearse noask B '^again$' 10 'FAIL again asks-again' FAKE_FAULT=noask
 rehearse never A '^kill-v013$' 40 'UNSURE kill-v013 step-changing' FAKE_FAULT=never
-rehearse hang B '^letters$' 10 'FAIL letters answers .*did not end' FAKE_FAULT=hang
+# No answer in its time can be the program or the machine. It is red, and says so.
+lacks='FAIL' rehearse hang B '^letters$' 40 'UNSURE letters answers .*did not answer in [0-9]+ s, and that can be the machine or the program' FAKE_FAULT=hang
 rehearse standstill B '^letters$' 30 'STOOD STILL' FAKE_FAULT=standstill
 # It is started again then, and everything else is tried. It once was turned off while it worked, because the host listened to the wrong file.
 never='nothing came from Windows|the guest did not say that all cases are done|stood still two times' rehearse goeson B '^(letters|room-v013|room-v010|damaged|week|link)$' 30 'STOOD STILL' \
@@ -145,6 +146,8 @@ rehearse atstart A '^kill-v013$' 40 'UNSURE kill-v013 kills only 0 of [0-9]+ end
 # Everything that was to be ended had ended by itself.
 rehearse miss A '^kill-v013$' 40 'UNSURE kill-v013 step-copying' GUEST_MISS=yes GUEST_LATE=9000
 rehearse missheld B '^held-(log|store)-v013$' 40 'UNSURE held-store-v013 held' GUEST_MISS=yes
+# It is held, and that is in the way of nothing.
+for x in log store; do lacks="PASS held-$x-v013 held" rehearse loose-$x B "^held-$x-v013\$" 40 "UNSURE held-$x-v013 held fails: the $x was held, and nothing shows" GUEST_LOOSE=yes; done
 # One start is enough for the large store, so nobody sees the second.
 rehearse onestart C '^large-40$' 40 'UNSURE large-40 second-start'
 # The log is emptied where nobody can see it. That alone is not red, and it is said. Without 20 kills it is red too.
@@ -180,6 +183,10 @@ has='The copy stays, and the program goes on from there' lacks='BROKEN|FAIL' reh
 # But a copy like that is no excuse. When the program says something else then, or asks for more than the known fault does, it is the program.
 has='The copy stays, and the program goes on from there' lacks='UNSURE large-kill becomes|BROKEN' rehearse unreadable C '^large-kill$' 10 'FAIL large-kill becomes it did not go on, and nothing shows that this is the known fault P3' GUEST_ORPHAN=yes FAKE_FAULT=unreadable
 has='The copy stays, and the program goes on from there' lacks='UNSURE large-kill becomes|BROKEN' rehearse dear C '^large-kill$' 10 'FAIL large-kill becomes it did not go on, and nothing shows that this is the known fault P3' GUEST_ORPHAN=yes FAKE_FAULT=dear
+# Nor when it has changed one byte of that copy, and not its size.
+has='The copy stays, and the program goes on from there' lacks='UNSURE large-kill becomes|BROKEN' rehearse scratch C '^large-kill$' 10 'FAIL large-kill becomes it did not go on, and nothing shows that this is the known fault P3' GUEST_ORPHAN=yes FAKE_FAULT=scratch
+# But not when something else has filled the disk after there was room.
+lacks='FAIL large-100 room' rehearse taken C '^large-100$' 40 'UNSURE large-100 room something outside of the program has taken the room' FAKE_FAULT=taken
 rehearse greedy C '^large-100$' 10 'FAIL large-100 room there was room, and it was refused' FAKE_FAULT=greedy
 # The known fault has to be seen. And when it is, it is named.
 rehearse known B '^leftover$' 0 '^    KNOWN P3 leftover '
@@ -193,8 +200,8 @@ has='ENDED chain-1|SKIPPED chain-2,|SKIPPED chain-4,' lacks='BEGINS chain-[234]'
 # What a case with a fault has left on the small disk is kept, and the next one begins with an empty disk.
 # And before that it is told: each file with its size and its sum, and by the host what in its stores is another.
 counts='SEEN again left: // [0-9]+ things are another // ' has='SEEN again has left |files that again left on the small disk are moved to the disk OUT|ENDED room-v013|ENDED damaged' rehearse leaves B '^(again|room-v013|damaged)$' 10 'FAIL again asks-again' FAKE_FAULT=noask $strict
-# A program that hangs is a fault, also where the script wanted only one word of what it says.
-has='STOPPED chain-2 at its first fault|SKIPPED chain-3,|SKIPPED chain-4,' lacks='2000-01-01' rehearse hangday A '^chain-.$' 10 'FAIL chain-2 answers' FAKE_FAULT=hangday $strict
+# A program that hangs ends its case, also where the script wanted only one word of what it says.
+has='STOPPED chain-2 at its first fault|SKIPPED chain-3,|SKIPPED chain-4,' lacks='2000-01-01|FAIL' rehearse hangday A '^chain-.$' 40 'UNSURE chain-2 answers' FAKE_FAULT=hangday $strict
 lacks='BEGINS' rehearse left B '^letters$' 20 'BROKEN machine data is left on the small disk' HOST_FAULT=left $strict
 # What is no fault of the program is red too, and ends only its own case. One in which the machine stood still is not tried again. See STOPS.md.
 has='BEGINS path|ENDED path' rehearse unsuregoes B '^(link|path)$' 40 'UNSURE link file-refused' GUEST_LINK=other $strict

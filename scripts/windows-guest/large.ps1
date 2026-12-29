@@ -31,13 +31,24 @@ function Enough($f, $top, $sum, $n, $goes = $false) {
   $most = if ($copies) { [int64]($copies * $size + $size / 5 + $SPARE) } else { 0 }
   $free = (RoomFor $top ($most - $half) 60) + $half
   Log "SEEN before try ${n}: $free bytes are free, and the new version asks for $most, which is room for $copies copies"
-  if ($free -ge $most) { return $true }
+  if ($free -ge $most) { $script:ground = @{ top = $top; most = $most; beside = (Beside $f) - $half }; return $true }
   if ($goes -and @(Originals $f).Count -and -not (InUse $f $sum)) { Log 'SEEN the program was ended before it noted the copy that it made. The copy stays, and the program goes on from there'; return $false }
   throw "this trial left $free bytes free before try $n, and the new version asks for $most`n$(Files $f)"
 }
+# How many bytes the files beside the store have, with it. Until the store has the new format, .before is only another name of it, and takes no room.
+function Beside($f) {
+  $total = [int64]0; $is = (FormatOf $f.db) -eq $FORMAT
+  foreach ($x in @(Get-ChildItem $f.data -Force -File -ErrorAction SilentlyContinue)) { if ($is -or $x.Name -notmatch '^mail\.db\.before(\.new)?$') { $total += $x.Length } }
+  return $total
+}
 # There was room. So whatever says that there was not is a fault of the program. The new version writes its reason in the state and says it too, and one of
-# them can be missing. So both are looked at.
-function Granted($f, $said = '') { Must 'room' ("$said`n$(State $f)" -notmatch "$asks|there is no room to copy the mail first") "there was room, and it was refused`n$(Tale $f)" }
+# them can be missing. So both are looked at. Only when the disk has less now than what `Enough` has seen, without what the files of the program take, somebody else has taken it.
+function Granted($f, $said = '') {
+  if ("$said`n$(State $f)" -notmatch "$asks|there is no room to copy the mail first") { Must 'room' $true; return }
+  $need = [int64]($ground.most - ((Beside $f) - $ground.beside)); $free = RoomFor $ground.top $need 60
+  if ($free -lt $need) { Undecided 'room' "something outside of the program has taken the room: $([Math]::Max([int64]0, $free)) bytes are free, and $need have to be`n$(Tale $f)" }
+  Must 'room' $false "there was room, and it was refused`n$(Tale $f)"
+}
 # Whether everything is there that makes the known fault P3, before the program is started: the store from before, with all of its bytes and nothing in a log, beside it
 # one whole copy of it with its right name, and nothing that notes that copy. Both are read, which takes less time than the update that is refused then.
 function Unnoted($f, $sum) {
@@ -45,12 +56,13 @@ function Unnoted($f, $sum) {
   return $o.Count -eq 1 -and $o[0] -eq $own -and -not (There "$($f.db).original.sum") -and (FormatOf $f.db) -eq $f.old.f -and (Size "$($f.db)-wal") -le 0 -and (Hash $own) -eq $sum -and (Hash $f.db) -eq $sum
 }
 # Whether the program refused for that reason and no other: it is given up, it says that there is too little room, and it asks for as much as two copies need,
-# rounded up to a tenth of a GB as it does. The store is still the one from before, and the copy is where it was.
+# rounded up to a tenth of a GB as it does. The store is still the one from before, and the copy is where it was, with all of its bytes. The bytes of the store itself are not
+# asked about here, because the version before answers after a refusal, and writes that in its log. The host counts all that is in it.
 function IsP3($f, $sum, $said, $two) {
   $s = State $f; if ($s -notmatch " bad ${NEWR} " -or "$said`n$s" -notmatch $asks) { return $false }
   if (-not ("$said`n$s" -match "${NEWR} needs (\d+)\.(\d) GB of free room")) { return $false }
   $tenths = [int64]"$($Matches[1])$($Matches[2])"
-  return $tenths -eq [Math]::Ceiling([double]$two / 100000000) -and (FormatOf $f.db) -eq $f.old.f -and (Size (OwnCopy $f $sum)) -eq (Size $f.db)
+  return $tenths -eq [Math]::Ceiling([double]$two / 100000000) -and (FormatOf $f.db) -eq $f.old.f -and (Size (OwnCopy $f $sum)) -eq (Size $f.db) -and (Hash (OwnCopy $f $sum)) -eq $sum
 }
 
 # The files that this trial and the program make beside the large store, by their whole names.

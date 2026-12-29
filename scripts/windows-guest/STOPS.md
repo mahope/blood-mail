@@ -15,6 +15,8 @@ stores that were compared with their sums. The job of the machine does not fail,
 | It was not done in its minutes | LATE | 30 |
 | The machine stood still, or was off in the middle of it. It is not tried again | STOOD STILL, LATE | 30 |
 | Something was not decided, a step was not hit, or a point is missing | UNSURE | 40 |
+| A program did not answer in its time. That can be the machine or the program, and nobody can see which, so the case ends there too | UNSURE | 40 |
+| Something outside of the program took room on the disk after it was measured, or nothing shows that a file that was held was in the way | UNSURE | 40 |
 | The known fault P3 was not seen where it has to be | missing | 40 |
 
 A power cut that is asked for (`cut`) is no fault. Such a case has two starts. In the second one the host counts the store as the cut left it, and the installed program goes on by
@@ -29,7 +31,7 @@ have fixed names in `large.ps1` and go by these.
 
 In `large-kill` the program can be ended between its second copy and the note of it. That state stays as it is. When the program refuses to go on in it, the case is UNSURE,
 with the known fault P3 as the reason. That needs proof: before the start, the store from before and one whole copy of it with their right sums, and no note of the copy;
-after it, a refusal that names the room, and as much of it as two copies need. If it does not go on for any other reason, the case is FAIL.
+after it, a refusal that names the room, and as much of it as two copies need, and the copy with the same sum as before. If it does not go on for any other reason, the case is FAIL.
 
 When 0.1.6 refuses because of too little room, no byte of the store may be another than it has to be, for each old version. When it is installed by hand, it writes the log
 of the version before in the store first, and 0.1.0 and 0.1.1 leave one. Who sees what then:
