@@ -248,6 +248,10 @@ def one(v, number, form, store):
         code, out, error = p.run("--json", "update", "back", "copy")
         day = json.loads(out).get("copy", "") if code == 0 else ""
         code, out, error = p.run("update", "back", "copy", day)
+        # The store that made way, before anything has it open.
+        way = p.db + ".replaced-1"
+        if check(os.path.exists(way), "the store that made way is kept", p.tale()):
+            count.give(f"{store}-way", way, store, p.rule())
         p.calls.clear()
         said = p.names(True)
         check(code == 0 and said == expected(store, True), f"going back gives {number} its copy, and what waited is a draft", f"{code} {out} {error} {said}")

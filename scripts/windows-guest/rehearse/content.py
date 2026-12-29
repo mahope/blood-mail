@@ -196,6 +196,26 @@ with tempfile.TemporaryDirectory(dir=base) as top:
                 db.close()
                 said = ask(top, bad, "v013", s.rule())
                 check(right in said, f"it is not found in what the new format adds: {sql}", said)
+# What is known of a store is what is in the files that the guest gets. When a program was asked first, or the log was forgotten, that is seen.
+with tempfile.TemporaryDirectory() as top:
+    def same(store):
+        r = subprocess.run([sys.executable, "-I", os.path.join(folder, "count.py"), "same", os.path.join(files, store), os.path.join(top, "known.json")], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    for v in "v010", "v011", "v012", "v013":
+        for store in v, v + "-kill", v + "-kill-log":
+            for how in "as it is", "asked first", "without its log":
+                s = Store(os.path.join(top, "s"), store, v)
+                if how == "asked first":
+                    check(s.run("list", "--json").returncode == 0, f"{store} answers")
+                if how == "without its log":
+                    if not os.path.exists(s.log):
+                        continue
+                    os.remove(s.db + "-wal")
+                subprocess.run([sys.executable, "-I", os.path.join(folder, "count.py"), "know", s.db, os.path.join(top, "known.json")], check=True)
+                code, said = same(store)
+                right = {"as it is": "", "asked first": "OTHER audit: 1 rows are gone", "without its log": "OTHER drafts: 1 rows have another body"}[how]
+                check(code == (0 if how == "as it is" else 1) and right in said, f"what is known of {store}, {how}", f"{code} {said}")
 if wrong:
     print(f"{wrong} of {tried} things are wrong with the comparison")
     sys.exit(1)

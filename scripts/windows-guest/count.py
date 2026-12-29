@@ -1,6 +1,7 @@
 """Counts what is in a store with SQLite, without the program that is on trial.
 
 count.py know STORE FILE         writes down what is in a store of stores.sh, before anything is tried with it
+count.py same STORE FILE         ends with 1 when FILE is not exactly what is in STORE.db with its log STORE.wal, as they are given to the guest
 count.py look OUT KNOWN [SLOW]   compares each store that the guest gave in OUT/list.txt with what it came from, and says it in the lines of
                                  the guest. KNOWN has the files of `know`. A store with the name @SLOW:x is at x in the folder SLOW.
                                  What was counted before is not counted again.
@@ -159,8 +160,24 @@ def look(out, known, slow):
         f.write(str(done))
 
 
+def same(store, file):
+    """What the stores of the guest are compared with has to be what the guest gets, and not what a program made of it afterwards."""
+    with open(file, encoding="utf-8") as f:
+        was = json.load(f)
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(file))) as folder:
+        path = os.path.join(folder, "mail.db")
+        shutil.copyfile(store + ".db", path)
+        if os.path.exists(store + ".wal"):
+            shutil.copyfile(store + ".wal", path + "-wal")
+        now = json.loads(json.dumps(read(path)))
+    if now != was:
+        sys.exit(f"{os.path.basename(file)} is not what is in the store that the guest gets: {'; '.join(differ(was, now, 'same')[:5]) or 'see its first bytes'}")
+
+
 if sys.argv[1] == "know":
     with open(sys.argv[3], "w", encoding="utf-8") as f:
         json.dump(read(sys.argv[2]), f)
+elif sys.argv[1] == "same":
+    same(sys.argv[2], sys.argv[3])
 else:
     look(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")

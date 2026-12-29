@@ -30,10 +30,10 @@ function Case-chain($part) {
     $was = Expected 'v013' @('third') @('newdraft=After'); Must 'still-new' ((Version $f) -eq $NEW) (State $f); Has $f $was
     $r = Say $f @('update', 'back'); Must 'refuses-back' ($r.code -ne 0 -and $r.said -match 'update back copy') $r.said
     $r = Say $f @('update', 'back', 'copy'); Must 'says-what-is-lost' ($r.said -match 'This is lost') $r.said
-    $day = CopyDay $f; $r = Say $f @('update', 'back', 'copy', '2000-01-01'); Must 'refuses-day' ($r.code -ne 0 -and (Version $f) -eq $NEW) $r.said
+    $day = CopyDay $f; $gave = Calls $db; $r = Say $f @('update', 'back', 'copy', '2000-01-01'); Must 'refuses-day' ($r.code -ne 0 -and (Version $f) -eq $NEW) $r.said
     $r = Say $f @('update', 'back', 'copy', $day); Anew $db; Must 'goes-back' ($r.code -eq 0 -and (Version $f) -eq '0.1.3' -and -not (There "$db.kept") -and -not (There "$db.before")) "$($r.said)`n$(Tale $f)"
-    # The store that made way still has what came later. The new version reads it in a copy.
-    $way = "$db.replaced-1"; Must 'replaced-kept' (There $way) (Files $f)
+    # The store that made way still has all that it had, also what came later. It is counted before the new version reads it in a copy.
+    $way = "$db.replaced-1"; Must 'replaced-kept' (There $way) (Files $f); Keep $f 'way' 'v013' "same +message:third +draft:newdraft=After$gave" $way
     if (There $way) { $g = Place 'way' 'v016'; $g.old = $old.v013; Install $g; [IO.File]::Copy($way, $g.db); if ((Size "$way-wal") -gt 0) { [IO.File]::Copy("$way-wal", "$($g.db)-wal") }; Has $g $was 'replaced-kept' }
     # What waited can have been sent since the copy was made, so it is a draft, and the owner decides.
     Has $f (Expected 'v013' @() @() $true); Keep $f 'back' 'v013' 'back'

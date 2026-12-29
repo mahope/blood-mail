@@ -509,6 +509,9 @@ function Undisturbed($f, $store) {
   $o = @(Originals $f); $good = (IsNew $f) -and $o.Count -eq 1 -and (FormatOf $f.db) -eq $FORMAT
   Must 'undisturbed' $good "$($r.said)`n$(Tale $f)"; if (-not $good) { return $null }
   $sum = Hash $o[0]; Must 'undisturbed' ($sum -eq (Hash "$($f.db).kept") -and $o[0].EndsWith($sum.Substring(0, 16))) "the two copies are not the same:`n$(Tale $f)"
+  # What it was made from is on the stick. With a log beside it that file is not the whole store, so then all that is in the copy is counted.
+  if (There (J $src "$store.wal")) { Keep $f 'undisturbed' $store 'same' $o[0] }
+  else { Must 'undisturbed' ($sum -eq (Hash (J $src "$store.db"))) "the copy is not what the store was:`n$(Tale $f)" }
   Must 'undisturbed' ((OldNames $f $o[0]) -ceq (Expected $store)) "the copy has other mail than the store had:`n$(OldNames $f $o[0])"
   return @{ sum = $sum; ms = $ms }
 }

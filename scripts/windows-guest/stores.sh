@@ -53,9 +53,11 @@ version() {
     fill "$v" "first second" first,second
     fill "$v-kill" "first second killed1 killed2 killed3 killed4" "$kill"
     s="lin/$v-kill/mail.db"; python3 "$here/queued.py" log "$s" "files/$v-kill-log"; test -s "files/$v-kill-log.wal"
+    # What is in it is written down from a copy that no program has had open, because each question to one is a line in `audit`.
+    mkdir "lin/$v-log"; for f in known log; do cp "files/$v-kill-log.db" "lin/$v-log/$f.db"; cp "files/$v-kill-log.wal" "lin/$v-log/$f.db-wal"; done
+    known "lin/$v-log/known.db" "$v-kill-log"
     # The log is a part of the store for this program too, and the store without it is the one from before.
-    mkdir "lin/$v-log"; cp "files/$v-kill-log.db" "lin/$v-log/log.db"; cp "files/$v-kill-log.wal" "lin/$v-log/log.db-wal"
-    has "lin/$v-log/log.db" "$kill" "olddraft=In the log"; closed "lin/$v-log/log.db"; known "lin/$v-log/log.db" "$v-kill-log"
+    has "lin/$v-log/log.db" "$kill" "olddraft=In the log"
     cp "files/$v-kill-log.db" "lin/$v-log/without.db"; has "lin/$v-log/without.db" "$kill" olddraft=Before
     if [ "$v" = v013 ]; then
         more=$v-kill-again; f="lin/$v-log/again.db"; cp "files/$v-kill.db" "$f"; python3 "$here/queued.py" space "$f"; test ! -s "$f-wal"
@@ -63,6 +65,8 @@ version() {
     fi
     # One post each, and nothing has been sent.
     for f in $v $v-kill $v-kill-log $more; do jq -e '.posts == ["queued=Waits to bo@example.test"] and (.drafts | length) == 1 and .spare == 0' "known/$f.json" > /dev/null || { echo "$f is not as it has to be" >&2; return 1; }; done
+    # And what is known of each is exactly what is in the files that the guest gets.
+    for f in $v $v-kill $v-kill-log $more; do python3 "$here/count.py" same "files/$f" "known/$f.json"; done
     echo "the stores of $v are made"
 }
 # The mail comes to accounts of its own, because that of v013.db has a server.

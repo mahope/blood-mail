@@ -364,7 +364,7 @@ with open(paper, "w") as f:
     f.write("attached to a draft\n")
 code, out, error = mail("attach", str(own_drafts["draft"]), paper)
 need(code == 0, "a draft with something attached is there", f"{out} {error}")
-code, out, error = mail("sync", "2")
+code, out, error = mail("sync", "--account", "2")
 need(code == 0, "the mail of the account is fetched", f"{out} {error} {box.odd}")
 subjects = subjects_of("threads", "list")
 need(all(subjects.count(s) == 1 for s in ("first", "second", "killed4", "fromserver", "withfile", "marked")), "the mail of both accounts is there", subjects)
@@ -418,7 +418,7 @@ need(code == 0, "0.1.3 takes the draft for sending", f"{out} {error}")
 check(not box.sent, "and does not send it at once", box.sent)
 for _ in range(6):
     time.sleep(4)
-    code, out, error = mail("sync", "2")
+    code, out, error = mail("sync", "--account", "2")
     if box.sent and box.folders["Sent"]:
         break
 need(len(box.sent) == 1, "0.1.3 sends it, one time", f"{code} {out} {error} {box.sent} {box.odd}")
@@ -427,7 +427,7 @@ m = email.message_from_bytes(raw)
 check(sender == "me@example.test" and receivers == ["bo@example.test"] and m["Subject"] == "afterwards" and "Sent when the disk was full" in raw.decode(), "to the invented receiver, with its subject and its text", box.sent)
 copies = [x["raw"] for x in box.folders["Sent"]]
 check(len(copies) == 1 and copies[0].split(b"\r\n\r\n", 1)[1].strip() == raw.split(b"\r\n\r\n", 1)[1].strip(), "and its copy is in Sent", copies)
-mail("sync", "2")
+mail("sync", "--account", "2")
 check(len(box.sent) == 1, "and it is not sent once more", len(box.sent))
 check(not box.odd, "the servers were asked for nothing that they do not know", box.odd)
 
