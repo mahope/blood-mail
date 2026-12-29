@@ -62,7 +62,7 @@ function Case-unreadable($when, $v) {
   $whole = @(Originals $f | Where-Object { (Hash $_) -eq $known.sum }); Must 'extra-copy' ($whole.Count -eq 1) (Files $f); if ($whole.Count -ne 1) { return }
   # By hand, as the notes say it.
   EndAll; $away = J $f.dir 'away'; [void](New-Item -ItemType Directory $away); foreach ($e in '', '-wal', '-shm') { if (There "$db$e") { Move-Item "$db$e" $away } }
-  [IO.File]::Copy($whole[0], $db); $n = Version $f; Must 'by-hand' ($n -eq $f.old.n) "$n`n$(Tale $f)"; Has $f $all 'by-hand'; Keep $f 'by-hand' $v
+  [IO.File]::Copy($whole[0], $db); Anew $db; $n = Version $f; Must 'by-hand' ($n -eq $f.old.n) "$n`n$(Tale $f)"; Has $f $all 'by-hand'; Keep $f 'by-hand' $v
 }
 
 # No rights to write in the folder of the mail.
@@ -75,6 +75,9 @@ function Case-rights {
   Has $f (Expected 'v013') 'names-after'; Forward $f 'v013'
 }
 
+# The end of a case on the small disk. After a fault or a doubt its files stay, and guest.ps1 moves them away before the next case.
+function Over($f) { if (@($wrong.Values | Where-Object { $_ }).Count -eq 0) { Gone $f.data } }
+
 $asks = "${NEWR} needs [\d.]+ GB of free room to copy your mail first, and [\d.]+ GB of it is missing"
 # What it needs besides the store: so many copies, a fifth of one, and 67 MB.
 function Needs($f, $copies) { $s = Size $f.db; return [int64]($copies * $s + $s / 5 + $SPARE) }
@@ -83,6 +86,44 @@ function Refused($f, $r, $sum, $store) {
   $s = State $f; Must 'says-how-much' ($r.said -match $asks) "$($r.said)`n$s"; Must 'unchanged' ((Hash $f.db) -eq $sum) (Tale $f)
   $left = @(Get-ChildItem $f.data -Force | Where-Object { $_.Name -match '\.(before|next|original|kept)' } | ForEach-Object { $_.Name }); Must 'nothing-left' ($left.Count -eq 0) ($left -join ' ')
   Must 'goes-on' ((Version $f) -eq $f.old.n) $s; Has $f (Expected $store) 'goes-on'; Keep $f 'refused' $store
+}
+
+# Two starts that fail after the swap leave a whole copy behind that the new version has not noted, so that it asks for room for two more. That is the known
+# fault P3 of 0.1.6: it says no more often than it has to. Here nothing of what the program leaves is removed, and what has to hold is that it says so before
+# anything is done, that all of the mail is as it was, and that 0.1.3 goes on. That 0.1.3 sends too in this state is tried by rehearse/send.py on Linux,
+# because it sends only from an account whose server it has talked to, and there is none in this machine.
+function Case-leftover {
+  $top = Drive 'SMALL'; $f = Place 'leftover' 'v013' (J $top 'data'); $db = $f.db; $store = 'v013-kill'; $all = Expected $store; FreeRoom $top; Install $f; Put $f
+  $g = @{ name = 'by hand'; exe = (J $w 'hand-v013' 'mail.exe'); db = $db; data = $f.data; state = $f.state; old = $f.old; v = $f.v }
+  if (-not (Test-Path (J $w 'hand-v013'))) { Copy-Item (J $src 'v016') (J $w 'hand-v013') -Recurse }
+  try {
+    Fill $f $store; $sum = Hash $db; $own = "$db.original-$($sum.Substring(0, 16))"; Choose $f; Block $f; [void](UntilOver $f); $s = State $f
+    # Whether the copy that is left is whole, and the store is what it was. No version has been asked for mail yet, so the sum of the file has to be the same.
+    function Same($point) { Must $point ((Hash $db) -eq $sum -and (Size "$db-wal") -le 0) (Tale $f); $o = @(Originals $f); Must 'leftover-kept' ($o.Count -eq 1 -and $o[0] -eq $own -and (Hash $own) -eq $sum) (Files $f) }
+    Must 'given-up' ($s -match "bad ${NEWR}" -and (FormatOf $db) -eq $f.old.f) $s; Same 'back-bytes'
+    if (There "$db.original.sum") { Unsure 'leftover-kept' "the copy is still noted, so this is another state than the one that is asked about`n$(Tale $f)"; return }
+    Unblock $f; $one = Needs $f 1; $two = Needs $f 2; LeaveRoom $top ([int64]($one + (Size $db) / 2)); $free = Room $top
+    Log "SEEN before the update by hand: $free bytes are free. With the copy that is there the new version needs $one, and without it $two"
+    if ($free -lt $one -or $free -ge $two) { throw 'the room on the small disk is not what this case needs' }
+    $r = Say $g @('list'); $mb = if ($r.said -match 'It needs (\d+) MB\. Nothing was changed') { [int64]$Matches[1] } else { 0 }
+    if ($r.code -eq 0) { Unsure 'hand-refused' "it was not refused, so the known fault P3 is not there`n$(Tale $f)"; return }
+    Must 'hand-refused' ((FormatOf $db) -eq $f.old.f) (Tale $f); Must 'hand-says' ($mb -gt 0) $r.said; Same 'unchanged'
+    if ($mb -eq [Math]::Floor($two / 1000000) + 1) { Log "KNOWN P3 $script:case $free bytes were free, and $one are enough with the copy of $(Size $own) bytes that is there. 0.1.6 asked for $mb MB, as if it was not there" }
+    else { Unsure 'hand-says' "it asked for $mb MB, and that is not what the known fault P3 is" }
+    # The same by the installed version.
+    Put $f; Choose $f; $r = Say $f @('update', 'try'); Must 'says-how-much' ($r.said -match $asks) "$($r.said)`n$(State $f)"; Must 'given-up' ((State $f) -match "bad ${NEWR}") (Tale $f); Same 'unchanged'
+    Keep $f 'refused' $store
+    # 0.1.3 reads, searches and writes in this state.
+    Must 'names' ((Version $f) -eq $f.old.n) (Tale $f); Has $f $all
+    $r = Say $f @('search', 'killed4', '--json'); $found = @(try { ($r.out | ConvertFrom-Json).messages | ForEach-Object { $_.from_message.subject } } catch { })
+    Must 'search' ($r.code -eq 0 -and $found.Count -eq 1 -and $found[0] -ceq 'killed4') "$($r.said)`n$($found -join ',')"
+    $r = Say $f @('write', '--account', '1', '--to', 'bo@example.test', '--subject', 'between', '--body', 'Text'); $all = Expected $store @() @('between=Text'); $rule = 'same +draft:between=Text'
+    Must 'writes' ($r.code -eq 0) $r.said; Has $f $all 'writes'; Keep $f 'used' $store $rule
+    # With room it works by hand, and the copy that was left is still there.
+    FreeRoom $top; $r = Say $g @('list') 300; Must 'hand-works' ($r.code -eq 0 -and (FormatOf $db) -eq $FORMAT) "$($r.said)`n$(Files $f)"
+    $is = "$(Subjects $g 'list' 'threads') | $(Subjects $g 'drafts' 'drafts') | $(Subjects $g 'scheduled' 'scheduled')"; Must 'hand-works' ($is -ceq $all) "it has:`n$is`nand not:`n$all"
+    Must 'leftover-kept' ((Hash $own) -eq $sum) (Files $f); Keep $f 'hand' $store $rule; Over $f
+  } catch { Log "SEEN what ended it:`n$(Fault $_)"; throw } finally { EndAll; FreeRoom $top }
 }
 
 # Too little room, by an update and by hand, and then just enough.
@@ -101,8 +142,8 @@ function Case-room($v) {
     $r = Say $g @('list') 300; Must 'hand-works' ($r.code -eq 0 -and (FormatOf $f.db) -eq $FORMAT -and @(Originals $f).Count -eq 1) "$($r.said)`n$(Files $f)"
     $is = "$(Subjects $g 'list' 'threads') | $(Subjects $g 'drafts' 'drafts')"; Must 'hand-works' ($all.StartsWith("$is | ")) "it has:`n$is`nand not:`n$all"; Keep $f 'hand' $store
     FreeRoom $top; Fill $f $store; LeaveRoom $top ($needs + 24MB); Put $f; Choose $f; $r = Say $f @('update', 'try') 300
-    Must 'enough' ((IsNew $f) -and (FormatOf $f.db) -eq $FORMAT) "$($r.said)`n$(Tale $f)"; Has $f $all 'enough'; Keep $f 'enough' $store
-  } catch { Log "SEEN what ended it:`n$(Fault $_)"; throw } finally { EndAll; FreeRoom $top; Gone $f.data }
+    Must 'enough' ((IsNew $f) -and (FormatOf $f.db) -eq $FORMAT) "$($r.said)`n$(Tale $f)"; Has $f $all 'enough'; Keep $f 'enough' $store; Over $f
+  } catch { Log "SEEN what ended it:`n$(Fault $_)"; throw } finally { EndAll; FreeRoom $top }
 }
 
 # Ended after the second copy was made, then the version before writes a draft, and then the update goes on. The second copy is old now, so there
@@ -134,8 +175,8 @@ function Case-again {
     Must 'extra-copy' (@(Originals $f).Count -eq 1 -and (Hash $o[0]) -eq $first) (Files $f); Must 'goes-on' ((Version $f) -eq $f.old.n) (Tale $f); Has $f $all 'goes-on'; Keep $f 'refused' $store $rule
     # With room it works, and then there are two second copies: the old one, and one with the draft.
     FreeRoom $top; Choose $f; [void](Say $f @('list') 300); Must 'forward' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT -and @(Originals $f).Count -eq 2) (Tale $f)
-    Has $f $all 'forward'; Keep $f 'forward' $store $rule
-  } catch { Log "SEEN what ended it:`n$(Fault $_)"; throw } finally { EndAll; FreeRoom $top; Gone $f.data }
+    Has $f $all 'forward'; Keep $f 'forward' $store $rule; Over $f
+  } catch { Log "SEEN what ended it:`n$(Fault $_)"; throw } finally { EndAll; FreeRoom $top }
 }
 
 # Only looked at: what 0.1.3 and the new version say about a store on exFAT. Windows says there that everybody owns each file, and own/own_win.c
@@ -164,5 +205,6 @@ function Case-exfat($part) {
       Fill $f $store; $sum = Hash $db; Choose $f; Block $f; [void](UntilOver $f)
       Must 'back-bytes' ((Hash $db) -eq $sum -and (State $f) -match "bad ${NEWR}") (Tale $f); Has $f (Expected $store); Keep $f 'back' $store
     }
-  } catch { Log "SEEN what ended it:`n$(Fault $_)"; throw } finally { EndAll; FreeRoom $top; Gone $f.data }
+    Over $f
+  } catch { Log "SEEN what ended it:`n$(Fault $_)"; throw } finally { EndAll; FreeRoom $top }
 }

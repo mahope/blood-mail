@@ -155,7 +155,7 @@ function Case-cut($number, $v) {
     # After a power cut the second copy may have to be put back by hand. See docs/adr/0011-updates.md. The mail has to be whole then.
     Log "SEEN the second copy is needed after the cut at ${step}. It has:`n$is`n$($r.said)"; EndAll; $away = J $f.dir 'away'; [void](New-Item -ItemType Directory $away -Force)
     foreach ($e in '', '-wal', '-shm') { if (There "$($f.db)$e") { Move-Item "$($f.db)$e" $away } }
-    if ($known.Count -gt 0) { [IO.File]::Copy($known[0], $f.db); if (Test-Path $f.state) { Remove-Item $f.state }; $is = Names $f }
+    if ($known.Count -gt 0) { [IO.File]::Copy($known[0], $f.db); Anew $f.db; if (Test-Path $f.state) { Remove-Item $f.state }; $is = Names $f }
   }
   Must 'mail-whole' ($is -ceq $all) "after the cut at $step it has:`n$is`nand not:`n$all`n$(Tale $f)"; Keep $f 'after' $v
 }

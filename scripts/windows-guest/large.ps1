@@ -3,20 +3,48 @@
 
 # The host looks at this store where it is, in the next pause. Nothing here may change it before that.
 function KeepThere($f, $label) {
-  $line = "$script:case`t$label`t@SLOW:data/mail.db`t-`tbig`tsame`n"
+  $line = "$script:case`t$label`t@SLOW:data/mail.db`t-`tbig`tsame$(Calls $f.db)`n"
   $s = New-Object IO.FileStream (J (Drive 'OUT') 'list.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes($line); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
 }
-function Load($f) {
-  Install $f; Put $f; Get-ChildItem $f.data -Force | Remove-Item -Recurse -Force -ErrorAction Stop
-  $clock = [Diagnostics.Stopwatch]::StartNew(); CopyFirm (J (Drive 'BIG') 'big.db') $f.db; Log "   $(Size $f.db) bytes were written in $([int]$clock.Elapsed.TotalSeconds) s"
+
+# The second copy of this store has a name from its sum. The new version leaves one behind when its work was done, and notes which one it goes on
+# with while it is not. When this script puts the store from before back, nothing uses that copy any more, and there is no room for another beside it. So
+# it goes, but only between two tries that have nothing to do with each other, only by its name and its sum, and it is said where it came from. What the
+# program does with a copy that it left behind itself is for the case `leftover`, and nothing is removed there.
+function OwnCopy($f, $sum) { "$($f.db).original-$($sum.Substring(0, 16))" }
+function InUse($f, $sum) { ((Peek "$($f.db).original.sum") -split ' ')[0] -eq $sum }
+function RemoveCopy($f, $sum, $from, $known = $false) {
+  $own = OwnCopy $f $sum; foreach ($o in Originals $f) { if ($o -ne $own) { throw "there is a second copy that this trial did not cause:`n$(Files $f)" } }
+  if (-not (There $own)) { return }
+  $is = if ($known) { $sum } else { Hash $own }; if ($is -ne $sum) { throw "the second copy is not what its name says:`n$(Files $f)" }
+  Log "SEEN a second copy is removed between two tries, with $(Size $own) bytes and the sum ${is}`n$from`n$([IO.Path]::GetFileName($own))"
+  if ($env:GUEST_KEEPS -and -not $win) { return }
+  Remove-Item $own -Force; foreach ($e in "$own.seen", "$($f.db).original.sum") { if (There $e) { Remove-Item $e -Force } }
+}
+# What the new version will ask for in the store as it is now, and how much it will find, both said before each try. It uses a second copy only when it has
+# noted it itself, and what a start before left half done goes first. .before is another name of the store, and takes no room. When there is too
+# little, it was used up by this trial, and nothing that comes then says anything about the program. So all of it ends the first time.
+function Enough($f, $top, $sum, $n) {
+  $db = $f.db; $free = Room $top; foreach ($e in '.original.new', '.next', '.next-wal') { $free += [Math]::Max([int64]0, [int64](Size "$db$e")) }
+  $size = (Size $db) + [Math]::Max([int64]0, [int64](Size "$db-wal")); $copies = if ((FormatOf $db) -eq $FORMAT) { 0 } elseif ((InUse $f $sum) -and (Size (OwnCopy $f $sum)) -eq $size) { 1 } else { 2 }
+  $most = if ($copies) { [int64]($copies * $size + $size / 5 + $SPARE) } else { 0 }
+  Log "SEEN before try ${n}: $free bytes are free, and the new version asks for $most, which is room for $copies copies"
+  if ($free -lt $most) { throw "this trial left $free bytes free before try $n, and the new version asks for $most`n$(Files $f)" }
+}
+function Granted($f) { Must 'room' ((State $f) -notmatch $asks) "there was room, and it was refused`n$(Tale $f)" }
+
+function Load($f, $sum) {
+  Install $f; Put $f; if (@(Originals $f).Count) { RemoveCopy $f $sum 'it was left by the case before this one' }
+  Get-ChildItem $f.data -Force | Remove-Item -Recurse -Force -ErrorAction Stop
+  $clock = [Diagnostics.Stopwatch]::StartNew(); CopyFirm (J (Drive 'BIG') 'big.db') $f.db; Anew $f.db; Log "   $(Size $f.db) bytes were written in $([int]$clock.Elapsed.TotalSeconds) s"
 }
 # The drafts and what waits, exactly. The list shows only the latest of the messages, and count.py counts all of them.
 function Few($f) { "$(Subjects $f 'drafts' 'drafts') | $(Subjects $f 'scheduled' 'scheduled')" }
 
 function Case-large($part) {
   $top = Drive 'SLOW'; $f = Place 'large' 'v013' (J $top 'data'); $db = $f.db; $sum = (Text (J $src 'big.sum')).Trim(); $few = "olddraft=Before | queued=$((Text (J $src 'leaves.txt')).Trim())"
-  Load $f; $size = Size $db; Log "=== a store of $size bytes, with $(Room $top) bytes free beside it"
-  $over = @(if ($part -eq 'kill') { LargeKills $f $sum } else { LargeUpdate $f $sum $size $top ([int]$part) })[-1]
+  Load $f $sum; $size = Size $db; Log "=== a store of $size bytes, with $(Room $top) bytes free beside it"
+  $over = @(if ($part -eq 'kill') { LargeKills $f $sum $top } else { LargeUpdate $f $sum $size $top ([int]$part) })[-1]
   # A disk that was too slow says nothing about the program. What is there is still counted.
   if (-not $over) { Unsure 'becomes' "it was not done in its time`n$(Tale $f)"; EndAll; KeepThere $f 'unfinished'; return }
   Must 'becomes' ((IsNew $f) -and (FormatOf $db) -eq $FORMAT) (Tale $f); $is = Few $f; Must 'becomes' ($is -ceq $few) "it has:`n$is`nand not:`n$few"
@@ -24,31 +52,33 @@ function Case-large($part) {
   EndAll; KeepThere $f 'after'
 }
 
-# Ended at each step. The second copy stays from one time to the next, as it does for somebody whose computer is turned off, so only the
-# first round makes it. All of it has 60 minutes, and after that one try and the last update, so that it ends by itself before the case is over.
-# To read 7 GB takes long too. So all of the store is read once for each step, when it was ended there, and otherwise only its size is seen.
+# Ended at each step. The second copy stays from one time to the next while the new version still means to use it, as it does for somebody whose
+# computer is turned off. Each try begins with room for what the new version asks for. All of it has 60 minutes, and after that one try and the last update, so that it ends by itself before the case is over.
+# As long as the store is the one from before, all of it is read after each try. After the swap the copy is, once for each step.
 # Says whether the last update was done.
-function LargeKills($f, $sum) {
+function LargeKills($f, $sum, $top) {
   # One of 7 GB is ended about a second and a half later for each try, and a small one of the rehearsal at once.
-  $db = $f.db; $reached = @{}; $size = Size $db; $part = [int]($size / 5MB); $clock = [Diagnostics.Stopwatch]::StartNew()
+  $db = $f.db; $reached = @{}; $size = Size $db; $part = [int]($size / 5MB); $clock = [Diagnostics.Stopwatch]::StartNew(); $try = 0; $from = 'nothing was tried before'
   foreach ($step in ($steps | Where-Object { $_ -ne 'emptied' })) {
     for ($n = 0; $n -lt 8 -and -not $reached[$step] -and $clock.Elapsed.TotalMinutes -lt 60; $n++) {
       # The store from before gets its name back, without another copy of 7 GB.
       if ((FormatOf $db) -eq $FORMAT) {
         $was = @("$db.before", "$db.kept") | Where-Object { (Size $_) -eq $size } | Select-Object -First 1
-        if ($was) { Remove-Item $db; [IO.File]::Move($was, $db) } else { Load $f }
+        if ($was) { Remove-Item $db; [IO.File]::Move($was, $db); Anew $db } else { Load $f $sum }
       }
       foreach ($e in '.before', '.before.new', '.kept', '.kept.from', '.next', '.next-wal', '.next-shm', '.next.lock', '-wal', '-shm') { if (There "$db$e") { Remove-Item "$db$e" -Force } }
       # In the middle of a copy, and not at its beginning. The change itself is over in less than a second, also in a large store.
       $late = if ($step -eq 'second' -or $step -eq 'copying') { $part * ($n + 1) } else { 0 }
-      if ($step -eq 'second') { foreach ($o in @(Originals $f) + "$db.original.sum" + "$db.original.new") { if (There $o) { Remove-Item $o -Force } } }
+      if (There "$db.original.new") { Remove-Item "$db.original.new" -Force }
+      if ($step -eq 'second' -or -not (InUse $f $sum)) { RemoveCopy $f $sum $from }
+      $try++; Enough $f $top $sum $try
       $holder = if ($n -ge 1) { Holder $f $step } else { $null }; Choose $f; $hit = KillAt $f (Sign $step) 600 $late $holder $null $true; $at = Step $f; $form = FormatOf $db
-      Log "   wanted $step, ended at ${at}:`n$(Tale $f)"
+      Log "   wanted $step, ended at ${at}:`n$(Tale $f)"; $from = "${NEW} made it in try $try or before, and that was ended at $at"; Granted $f
       Must 'store-there' (There $db) (Tale $f); if (-not (There $db)) { throw 'the store is gone, so nothing more can be tried with it' }
       if (-not $reached[$at] -and $steps -contains $at) {
         $whole = if ($form -eq $f.old.f) { (Hash $db) -eq $sum -and (Size "$db-wal") -le 0 } else { [bool](WholeCopy $f $sum) }
         Must 'same-or-copied' $whole "$at`n$(Tale $f)"
-      } elseif ($form -eq $f.old.f) { Must 'same-or-copied' ((Size $db) -eq $size -and (Size "$db-wal") -le 0) "$at`n$(Tale $f)" }
+      } elseif ($form -eq $f.old.f) { Must 'same-or-copied' ((Hash $db) -eq $sum -and (Size "$db-wal") -le 0) "$at`n$(Tale $f)" }
       # Only an update that was ended has reached a step.
       if ($hit) { $reached[$at] = 1 + [int]$reached[$at] }
     }
@@ -61,8 +91,12 @@ function LargeKills($f, $sum) {
     Log "   $($holder.file) was held, and that made a start fail. It is given back`n$(Tale $f)"
     Write-Text $f.state ((Text $f.state) -replace '(?m)^trial 2 ', 'trial 1 ')
   }
+  # Only when the last try was given up, or was put back.
+  if ((FormatOf $db) -ne $FORMAT -and -not (InUse $f $sum)) { RemoveCopy $f $sum $from }
+  Enough $f $top $sum ($try + 1)
   $p = Launch $f.exe @('--store', $db, 'list'); [void]$p.x.Handle; $done = $p.x.WaitForExit((Cap 900) * 1000)
   if ($done) { [void](Finish $p 5 'the last update of the large store') } else { EndAll $p.x }
+  Granted $f
   Log "SEEN the kills in the large store took $([int]$clock.Elapsed.TotalMinutes) minutes: $(($steps + 'before', 'over' | ForEach-Object { "$_ $([int]$reached[$_])" }) -join ', ')"
   return $done
 }
@@ -70,7 +104,7 @@ function LargeKills($f, $sum) {
 # The update as it is for its owner. Every start on trial is given 15 minutes by the installed version, and the second goes on from the copy.
 # Says whether it was done.
 function LargeUpdate($f, $sum, $size, $top, $speed) {
-  $db = $f.db; $first = Room $top; $least = $first; Choose $f; $marks = @{}; $began = @{}; $trials = 0; $seconds = 0; $on = $false; $most = Cap 2400; $each = 900; if (-not $win -and $env:FAKE_PROVING) { $each = [int]$env:FAKE_PROVING }; $near = [Math]::Floor($each * 0.978); $wait = if ($size -gt 1GB) { 200 } else { 10 }
+  $db = $f.db; Enough $f $top $sum 1; $first = Room $top; $least = $first; Choose $f; $marks = @{}; $began = @{}; $trials = 0; $seconds = 0; $on = $false; $most = Cap 2400; $each = 900; if (-not $win -and $env:FAKE_PROVING) { $each = [int]$env:FAKE_PROVING }; $near = [Math]::Floor($each * 0.978); $wait = if ($size -gt 1GB) { 200 } else { 10 }
   $p = Launch $f.exe @('--store', $db, 'list'); [void]$p.x.Handle; $clock = [Diagnostics.Stopwatch]::StartNew()
   while (-not $p.x.HasExited -and $clock.Elapsed.TotalSeconds -lt $most) {
     $s = [int]$clock.Elapsed.TotalSeconds; $free = Room $top; if ($free -lt $least) { $least = $free }
@@ -80,6 +114,7 @@ function LargeUpdate($f, $sum, $size, $top, $speed) {
     Start-Sleep -Milliseconds $wait
   }
   $s = [int]$clock.Elapsed.TotalSeconds; $done = $p.x.HasExited; if ($done) { [void](Finish $p 5 'the update of the large store') } else { EndAll $p.x }
+  Granted $f
   $one = if ($trials -ge 2) { $began[2] - $began[1] } elseif ($trials -eq 1) { $s - $began[1] } else { 0 }
   $used = $first - $least; $may = [int64](2 * $size + $size / 5 + $SPARE)
   Log "SEEN $speed MB/s: $s s and $trials starts on trial until the mail was listed. The first start took $one s, and each may take $each s. The most room in use besides the store was $used bytes, and it asks for $may`n$(Files $f)"
@@ -92,7 +127,9 @@ function LargeUpdate($f, $sum, $size, $top, $speed) {
     $kept = $null -ne $marks['.original.sum'] -and $marks['.original.sum'] -lt $began[2]
     if ($kept) { Must 'time' ($seconds -eq 1) "the second copy was made $seconds times, and once is enough"; Must 'second-start' ((IsNew $f) -and $seconds -eq 1) (Tale $f) } else { Unsure 'time' 'the second copy was not done when the time was over, so there was nothing to go on from' }
   } else { Must 'time' $false "$trials starts, and the first took only $one s" }
+  # Both copies are read here. What is not used after this goes, so that the next case begins with an empty disk.
   $o = @(Originals $f); $two = $o.Count -eq 1 -and $o[0].EndsWith($sum.Substring(0, 16))
   Must 'copies' ($two -and (Hash "$db.kept") -eq $sum -and (Hash $o[0]) -eq $sum) (Files $f)
+  if ($two) { RemoveCopy $f $sum "${NEW} made it in try 1, and the update was done" $true }
   return $true
 }

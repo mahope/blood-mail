@@ -31,7 +31,7 @@ function Case-chain($part) {
     $r = Say $f @('update', 'back'); Must 'refuses-back' ($r.code -ne 0 -and $r.said -match 'update back copy') $r.said
     $r = Say $f @('update', 'back', 'copy'); Must 'says-what-is-lost' ($r.said -match 'This is lost') $r.said
     $day = CopyDay $f; $r = Say $f @('update', 'back', 'copy', '2000-01-01'); Must 'refuses-day' ($r.code -ne 0 -and (Version $f) -eq $NEW) $r.said
-    $r = Say $f @('update', 'back', 'copy', $day); Must 'goes-back' ($r.code -eq 0 -and (Version $f) -eq '0.1.3' -and -not (There "$db.kept") -and -not (There "$db.before")) "$($r.said)`n$(Tale $f)"
+    $r = Say $f @('update', 'back', 'copy', $day); Anew $db; Must 'goes-back' ($r.code -eq 0 -and (Version $f) -eq '0.1.3' -and -not (There "$db.kept") -and -not (There "$db.before")) "$($r.said)`n$(Tale $f)"
     # The store that made way still has what came later. The new version reads it in a copy.
     $way = "$db.replaced-1"; Must 'replaced-kept' (There $way) (Files $f)
     if (There $way) { $g = Place 'way' 'v016'; $g.old = $old.v013; Install $g; [IO.File]::Copy($way, $g.db); if ((Size "$way-wal") -gt 0) { [IO.File]::Copy("$way-wal", "$($g.db)-wal") }; Has $g $was 'replaced-kept' }
@@ -68,7 +68,7 @@ function Case-direct($part) {
       if ($f.old.f -lt 17) {
         $r = Say $f @('update', 'back', 'copy'); Must 'back-refused' ($r.code -ne 0 -and $r.said -match 'before 0\.1\.3' -and (Version $f) -eq $NEW) $r.said; Has $f $all 'back-refused'
       } else {
-        $r = Say $f @('update', 'back', 'copy', (CopyDay $f)); Must 'back-allowed' ($r.code -eq 0 -and (Version $f) -eq $f.old.n) "$($r.said)`n$(Tale $f)"
+        $r = Say $f @('update', 'back', 'copy', (CopyDay $f)); Anew $f.db; Must 'back-allowed' ($r.code -eq 0 -and (Version $f) -eq $f.old.n) "$($r.said)`n$(Tale $f)"
         Has $f (Expected $v @() @() $true) 'back-allowed'; Keep $f "back-$v" $v 'back'
       }
     }

@@ -9,7 +9,7 @@ import re
 import sys
 
 folder, ended = sys.argv[1], sys.argv[2]
-held = 0
+held, faults = 0, []
 print(f"--- What was tried is {os.environ.get('GITHUB_SHA', 'not said')}")
 for machine in "ABC":
     try:
@@ -22,8 +22,9 @@ for machine in "ABC":
     held += good
     print(f"--- Machine {machine}: {last if good or last.startswith('RED, ') else 'RED, it did not come to its end: ' + last[:300]}")
     for x in lines:
-        if re.match(r"    NOT TRIED ", x):
+        if re.match(r"    (NOT TRIED|KNOWN P[0-9]+) ", x):
             print(x)
+            faults += re.findall(r"^    KNOWN (P[0-9]+) ", x)
 took = sys.argv[3] if len(sys.argv) > 3 else ""
 in_time = re.fullmatch(r"[0-9]{1,4}", took) is not None and int(took) <= 360
 if not in_time:
@@ -31,7 +32,7 @@ if not in_time:
     sys.exit(1)
 print(f"--- All of it took {took} minutes, and may take 360")
 if held == 3 and ended == "success":
-    print("GREEN: all three machines came to their end, and all that they have to show was shown and held, apart from what stands as NOT TRIED")
+    print("GREEN: all three machines came to their end, and all that they have to show was shown and held, apart from what stands as NOT TRIED" + (f", and with a known fault of the program that is no pass: {' '.join(sorted(set(faults)))}" if faults else ""))
     sys.exit(0)
 print(f"RED: {held} of 3 machines held, and GitHub says that their jobs ended with: {ended or 'nothing'}")
 sys.exit(1)

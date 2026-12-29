@@ -9,6 +9,7 @@
 #   BROKEN CASE          this trial went wrong itself, and says nothing about the program
 #   LATE CASE            it was not done in its time, and was ended
 #   NOT TRIED CASE POINT Windows itself refused to do what the case needs first. Only a point with a ~ in cases.txt may end so
+#   KNOWN P3 CASE        a fault of the program that is written down already was seen. That is no pass, and it has to be seen
 #   NOT COVERED CASE POINT, SEEN, and lines that begin with three spaces are for whoever reads it
 
 $ErrorActionPreference = 'Continue'
@@ -68,11 +69,12 @@ function Drive($label) {
   if ($found.Count -ne 1) { throw "there are $($found.Count) disks with the name $label, and there has to be one`n$(Peek "$env:ProgramData\guest\disks.txt")" }
   return $found[0].Name
 }
-# How many bytes are free. In the rehearsal a file says it, or else it is a large number without what is in the folder.
+# How many bytes are free. In the rehearsal a file says it, or how large the disk is, and else it is a large number without what is in the folder.
 function Room($top) {
   if ($win) { return (New-Object IO.DriveInfo $top).AvailableFreeSpace }
   $f = J $top '.free'; if (Test-Path $f) { return [int64](Text $f) }
-  return 1000000000000 - [int64]((& du -sb $top) -split '\s')[0]
+  $f = J $top '.size'; $all = if (Test-Path $f) { [int64](Text $f) } else { 1000000000000 }
+  return $all - [int64]((& du -sb $top) -split '\s')[0]
 }
 # Leaves this much room on a disk, with a file that takes the rest.
 function LeaveRoom($top, $bytes) {
@@ -233,8 +235,25 @@ function Mark($f, $t) { Write-Text $f "$t"; Firm $f }
 
 # ---- the programs
 
+# How often each command was given to a store since it was put there. Each of them writes one line in the log of the store, and count.py lets no others
+# be there: see content.py. It is on the disk before the command is given, because a case can go on in another start of the machine. `-` is for a store
+# that was put there again.
+function Called($db, $what) {
+  $s = New-Object IO.FileStream (J $w 'calls.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes("$db`t$what`n"); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
+}
+function Anew($db) { Called $db '-' }
+# As the end of a rule: ` calls:list=2,write=1`, or nothing.
+function Calls($db) {
+  $n = [ordered]@{}; if (-not (There (J $w 'calls.txt'))) { return '' }
+  foreach ($l in [IO.File]::ReadAllLines((J $w 'calls.txt'), $utf)) { $at, $what = $l -split "`t"; if ($at -cne $db) { continue }; if ($what -eq '-') { $n.Clear() } else { $n[$what] = 1 + [int]$n[$what] } }
+  if ($n.Count) { return " calls:$(@($n.Keys | ForEach-Object { "$_=$($n[$_])" }) -join ',')" }
+  return ''
+}
 # Starts a program. What it says is read all the time, because one that nobody reads stands still.
 function Launch($exe, $list) {
+  if ($list.Count -gt 2 -and $list[0] -eq '--store') {
+    $what = @($list | Select-Object -Skip 2 | Where-Object { $_ -ne '--json' })[0]; if ('list', 'drafts', 'scheduled', 'search', 'write', 'import' -contains $what) { Called $list[1] $what }
+  }
   $i = New-Object Diagnostics.ProcessStartInfo $exe
   $i.Arguments = ($list | ForEach-Object { '"' + $_ + '"' }) -join ' '
   $i.UseShellExecute = $false; $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true; $i.CreateNoWindow = $true
@@ -303,7 +322,7 @@ function Fill($f, $store) {
   for ($i = 0; $i -lt 10; $i++) {
     try {
       Get-ChildItem $f.data -Force | Remove-Item -Recurse -Force -ErrorAction Stop
-      CopyFirm (J $src "$store.db") $f.db; if (There (J $src "$store.wal")) { CopyFirm (J $src "$store.wal") "$($f.db)-wal" }
+      CopyFirm (J $src "$store.db") $f.db; Anew $f.db; if (There (J $src "$store.wal")) { CopyFirm (J $src "$store.wal") "$($f.db)-wal" }
       return
     } catch { $why = $_; Start-Sleep -Milliseconds 300 }
   }
@@ -392,7 +411,8 @@ function OldNames($f, $db) {
 # ---- what the host is to count
 
 # Gives the host a store to look at after the machine is off. $base is the one of stores.sh that it came from. $rule is `same`, or `back` when
-# what waited is to be drafts, and then what is to be there besides: +message:SUBJECT and +draft:SUBJECT=TEXT.
+# what waited is to be drafts, and then what is to be there besides: +message:SUBJECT and +draft:SUBJECT=TEXT. How often each command was given to this
+# store comes last, from here.
 function Keep($f, $label, $base, $rule = 'same', $db = '') {
   if (-not $db) { $db = $f.db }; $out = Drive 'OUT'; $sums = @()
   # SQLite would make an empty one, and say that the store is damaged.
@@ -401,7 +421,7 @@ function Keep($f, $label, $base, $rule = 'same', $db = '') {
     if ((Size $file) -le 0) { $sums += '-'; continue }
     $sum = Hash $file; $to = J $out $sum; if ((Size $to) -ne (Size $file)) { CopyFirm $file $to }; $sums += $sum
   }
-  $line = "$script:case`t$label`t$($sums -join "`t")`t$base`t$rule`n"
+  $line = "$script:case`t$label`t$($sums -join "`t")`t$base`t$rule$(Calls $db)`n"
   $s = New-Object IO.FileStream (J $out 'list.txt'), ([IO.FileMode]::Append); try { $b = $utf.GetBytes($line); $s.Write($b, 0, $b.Length); $s.Flush($true) } finally { $s.Close() }
 }
 
