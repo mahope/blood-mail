@@ -84,7 +84,7 @@ HEAD = [("name", 0, 16), ("page-size", 16, 2), ("write-format", 18, 1), ("read-f
 WITH_PAGES = {"changes", "pages", "first-free", "free", "changes-of-pages", "engine"}
 
 
-# A draft that `write --account 1` has made, and its lines for undoing, as store/drafts.blood writes them. The rest of the draft is compared by count.py.
+# A draft that `write --account 1` has made, or with another account that `compare` is told, and its lines for undoing, as store/drafts.blood writes them. The rest of the draft is compared by count.py.
 NEW = {
     "drafts": {"account": 1, "kind": "new", "about": 0, "copies": "", "hidden": "", "quote": 0, "gone": 0, "version": 1, "actor": "owner", "sender": "", "unsigned": 0, "files": "", "remind": 0, "sign": 0},
     "undos": {"actor": "owner", "action": "write-draft", "done": 0},
@@ -202,9 +202,9 @@ def after(schema, old, new):
     return schema, tables, columns
 
 
-def compare(was, now, rule, like=None):
+def compare(was, now, rule, like=None, account=1):
     """All that is another and may not be, as text. Empty when all of it is as it has to be. `like` is the store of 0.1.3 with the same mail, which a store from
-    before 0.1.3 needs."""
+    before 0.1.3 needs. `account` is the one that a new draft was written in."""
     wrong = []
     first, drafts, messages, calls, since = words(rule)
     old, new = number(was["head"], 60, 4), number(now["head"], 60, 4)
@@ -297,7 +297,7 @@ def compare(was, now, rule, like=None):
         for c in sorted(other):
             wrong.append(f"OTHER {table}: {len(other[c])} rows have another {c}")
         if len(more) == may and (drafts and table in ("drafts", "undos", "draft_undos") or messages and table in ("accounts", "messages", "placed")):
-            wrong += new_rows(table, {k: b[k] for k in more}, was, now, rule, since)
+            wrong += new_rows(table, {k: b[k] for k in more}, was, now, rule, since, account)
     for table in sorted(tables & set(now["rows"])):
         rows = named_rows(now, table)
         if table == "sign_count":
@@ -348,7 +348,7 @@ def unlike(rows, base, right):
     return out
 
 
-def new_rows(table, rows, was, now, rule, since):
+def new_rows(table, rows, was, now, rule, since, account):
     """What is another in the rows that a draft or a message has brought than the command gives them."""
     def fresh(name):
         return set(now["rows"].get(name, {})) - set(was["rows"].get(name, {}))
@@ -356,6 +356,8 @@ def new_rows(table, rows, was, now, rule, since):
     other = {}
     for k, r in rows.items():
         want = {c: said(v) if isinstance(v, str) else field(v) for c, v in NEW.get(table, {}).items()}
+        if "account" in want:
+            want["account"] = str(account)
         if table == "messages":
             want = next(({c: v for c, v in x.items() if c not in ITS_OWN} for x in named_rows(was, table).values() if x["subject"] == said("first")), {})
             size = {said(n): str(len(letter(n))) for n in (x.removeprefix("+message:") for x in rule.split(" ") if x.startswith("+message:"))}
