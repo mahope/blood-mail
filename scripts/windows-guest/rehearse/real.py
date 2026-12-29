@@ -2,7 +2,7 @@
 
 WORK has what stores.sh made, and the programs in run/v010 to v016. COUNT is count.py. LARGE is how many messages the large store has to have.
 What is right is known in two ways that do not depend on each other: the numbers that are written here, and what the programs say.
-At the end stores are spoiled on purpose, because a count that finds nothing wrong in those is worth nothing.
+At the end stores are spoiled on purpose, because a count that finds nothing wrong in those is worth nothing: those of the old versions, and the same after 0.1.6 has changed them.
 Each part is tried also when one before it went wrong.
 """
 import collections
@@ -441,44 +441,106 @@ faults = {
     "a mark is another": ("UPDATE messages SET flagged = 1 - flagged WHERE subject = 'first'", "OTHER messages: 1 rows have another flagged"),
     "a setting is another": ("UPDATE accounts SET address = 'you@example.test' WHERE id = 1", "OTHER accounts: 1 rows have another address"),
     "a line of the log is gone": ("DELETE FROM audit WHERE id = (SELECT min(id) FROM audit)", "OTHER audit: 1 rows are gone"),
-    "a line of the log is another": ("UPDATE audit SET at = at + 1 WHERE id = (SELECT max(id) FROM audit)", "OTHER audit: 1 rows have another at"),
-    "somebody else has asked for the list": ("INSERT INTO audit(at, actor, action, account, outcome) VALUES (9, 'owner', 'list-threads', 0, 'done')", "OTHER audit: 1 rows are new for list, and the trial gave 0"),
+    # {last} is the last line that was there before the trial, and {asked} is how often the trial has asked for the list since.
+    "a line of the log is another": ("UPDATE audit SET at = at + 1 WHERE id = {last}", "OTHER audit: 1 rows have another at"),
+    "somebody else has asked for the list": ("INSERT INTO audit(at, actor, action, account, outcome) VALUES (9, 'owner', 'list-threads', 0, 'done')", "OTHER audit: {asked+1} rows are new for list, and the trial gave {asked}"),
     "the beginning of the file is another": ("PRAGMA application_id = 7", "HEADER application is another"),
+    "a message has another beginning": ("UPDATE messages SET preview = 'Other' WHERE subject = 'first'", "OTHER messages: 1 rows have another preview"),
 }
-spoil, skipped = [v for v in ("v010", "v013") if v in OLD], set()
-for v in spoil:
-    for what, (sql, _) in faults.items():
-        path = os.path.join(work, "try", "spoiled.db")
-        shutil.copyfile(os.path.join(files, v + ".db"), path)
-        db = sqlite3.connect(path)
+# Only in a store that 0.1.6 has changed: what the step to the format 18 has made, and a change that was not a whole one.
+CHANGED = {
+    "a draft has a signature that nobody chose": ("UPDATE drafts SET sign = 5 WHERE subject = 'olddraft'", "OTHER drafts: 1 rows have another sign"),
+    "the number of the last signature is another": ("UPDATE sign_count SET last = last + 5", "OTHER sign_count: it is not the number of the last signature"),
+    "there is a picture for a signature": ("INSERT INTO sign_pictures VALUES (1, 'x', 'there', 1, 1, x'00')", "OTHER sign_pictures: 1 rows are new, and it has to be 0"),
+    "a new table is gone": ("DROP TABLE sign_pictures", "SCHEMA table sign_pictures was not made"),
+    "a new column begins with 7": ("PRAGMA writable_schema = ON;;UPDATE sqlite_master SET sql = replace(sql, 'sign INTEGER NOT NULL DEFAULT 0', 'sign INTEGER NOT NULL DEFAULT 7') WHERE name = 'drafts'", "SCHEMA table drafts is another"),
+    "it has a format that nobody knows": ("PRAGMA user_version = 19", "FORMAT 19, and it was "),
+}
+# Only where a message has something attached, which letters.py has made. The first of these has as many bytes as before. The last two are the list of what is attached, that 0.1.0 has not.
+KILLED1, ATTACHED = "WHERE id = (SELECT id FROM messages WHERE subject = 'killed1')", "CAST('Content-Type: application/octet-stream' AS BLOB)"
+FILES = {
+    "what is attached has other bytes": (f"UPDATE raw SET data = CAST(substr(data, 1, length(data) - 300) || 'AAAA' || substr(data, length(data) - 295) AS BLOB) {KILLED1} AND instr(data, {ATTACHED}) > 0", "LOST the message killed1"),
+    "what is attached is gone": (f"UPDATE raw SET data = CAST(substr(data, 1, instr(data, {ATTACHED}) - 1) AS BLOB) {KILLED1} AND instr(data, {ATTACHED}) > 0", "LOST the message killed1"),
+    "what is attached is not in the list": ("DELETE FROM files WHERE id = (SELECT min(id) FROM files)", "OTHER files: 1 rows are gone"),
+    "what is attached has another name": ("UPDATE files SET name = 'other.bin' WHERE id = (SELECT min(id) FROM files)", "OTHER files: 1 rows have another name"),
+}
+spoiled_ones = []
+
+
+def last_line(path):
+    db = sqlite3.connect(path)
+    n = db.execute("SELECT max(id) FROM audit").fetchone()[0]
+    db.close()
+    return n
+
+
+def spoil(name, path, store, rule, last, asked, faults):
+    """Gives a store as it is, which has to be right, and then with one thing at a time that is not."""
+    spoiled.give(f"{name}:as-it-is", path, store, rule)
+    spoiled_ones.append((f"{name}:as-it-is", "", None))
+    old = name == store
+    for what, (sql, right) in faults.items():
+        # 0.1.0 has no table for what is attached, neither for that of a draft nor for that of mail. In a store that was changed the step has made both.
+        if old and store.startswith("v010") and (sql == "attached" or " files " in sql):
+            continue
+        if not old and store.startswith("v010") and " files " in sql:
+            right = "rows were made, and they are not those that 0.1.3 made of the same mail"
+        bad = os.path.join(work, "try", "spoiled.db")
+        shutil.copyfile(path, bad)
+        db = sqlite3.connect(bad)
         if sql.startswith("twice "):
             table = sql.split(" ")[1]
             names = ", ".join(r[1] for r in db.execute(f"PRAGMA table_info({table})") if r[1] != "id")
             sql = f"INSERT INTO {table}({names}) SELECT {names} FROM {table}" + (" WHERE subject = 'olddraft'" if table == "drafts" else "")
         if sql == "attached":
-            # The version before 0.1.1 had nothing of the kind, so there it is a table that nobody made.
-            if not db.execute("SELECT count(*) FROM sqlite_master WHERE name = 'draft_files'").fetchone()[0]:
-                skipped.add((v, what))
-                db.close()
-                continue
             sql = "INSERT INTO draft_files VALUES (99, 1, 'x', 'y', 1, x'00')"
         try:
-            changed = 1 if sql.startswith("PRAGMA") and db.execute(sql) else db.execute(sql).rowcount
+            for x in sql.replace("{last}", str(last)).split(";;"):
+                changed = db.execute(x).rowcount
+                if x.startswith(("PRAGMA", "DROP")):
+                    changed = 1
             db.commit()
         except sqlite3.Error as e:
             changed = e
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         db.close()
-        check(isinstance(changed, int) and changed >= 1, f"{v} is spoiled: {what}", changed)
-        spoiled.give(f"{v}:{what.replace(' ', '-')}", path, v)
+        check(isinstance(changed, int) and changed >= 1 and sum_of(bad) != sum_of(path), f"{name} is spoiled: {what}", changed)
+        case = f"{name}:{what.replace(' ', '-')}"
+        spoiled.give(case, bad, store, rule)
+        spoiled_ones.append((case, what, right.replace("{asked+1}", str(asked + 1)).replace("{asked}", str(asked))))
+
+
+def spoil_both(store, faults, more):
+    """The real store of an old version, and the same after 0.1.6 itself has changed it."""
+    path = os.path.join(files, store + ".db")
+    last = last_line(path)
+    spoil(store, path, store, "same", last, 0, faults)
+    p = Place("changed", "v016")
+    p.fill(store)
+    code, out, error = p.run("list")
+    rule = p.rule()
+    if not check(code == 0 and format_of(p.db) == FORMAT, f"{store} is changed by {NEW}, to be spoiled then", f"{out} {error} {p.tale()}"):
+        return
+    # What it left in a log is in the store then, so that one file is all of it.
+    db = sqlite3.connect(p.db)
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    db.close()
+    check(size(p.db + "-wal") == 0 and format_of(p.db) == FORMAT, f"and all of {store} is in one file", p.tale())
+    spoil(f"{store}-changed", p.db, store, rule, last, 1, {**faults, **more})
+
+
+for v in "v010", "v013":
+    if v in OLD:
+        part(f"the stores of {v} that are spoiled", spoil_both, v, faults, CHANGED)
+        part(f"the stores of {v} with something attached that are spoiled", spoil_both, v + "-kill", FILES, {})
 said = spoiled.look()
-for v in spoil:
-    for what, (_, right) in faults.items():
-        if (v, what) in skipped:
-            continue
-        name = f"{v}:{what.replace(' ', '-')}"
-        found = [x for x in said.splitlines() if f" FAIL {name} counted" in x]
-        check(len(found) == 1 and right in found[0], f"count.py finds it in {v}: {what}", found or said[-600:])
+for case, what, right in spoiled_ones:
+    if right is None:
+        held(said, [case])
+        continue
+    found = [x for x in said.splitlines() if f" FAIL {case} counted" in x]
+    check(len(found) == 1 and right in found[0], f"count.py finds it in {case.split(':')[0]}: {what}", found or said[-600:])
+check(len(spoiled_ones) > 100 or len(OLD) < 4, "stores of both kinds were spoiled", len(spoiled_ones))
 
 print(f"{wrong} things were wrong" if wrong else "every number was right")
 sys.exit(1 if wrong else 0)
