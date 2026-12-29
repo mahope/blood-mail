@@ -157,6 +157,8 @@ tests both in a few seconds, without building anything.
 - What cannot be read now is not damaged. Only what is not what was signed is, and only a version that failed is bad.
 - The keys in `update/keys.blood` are for tests. Those of our releases are in `update/release.keys` and are put in a copy when a release is built. No secret key is ever in the repository or on GitHub.
 - The program's name is in `program/program.blood` and nowhere else in the code.
+- An address loses its middle, never its start or its end, and `…` stands where something is left out. No domain may look like another whole one.
+  Draw it with `app/address.blood`. After a change of font, run `scripts/letter-widths.py --print`.
 - No code from GPL or AGPL projects, not even as a model.
 
 ## Blood, learned the hard way
@@ -168,6 +170,10 @@ tests both in a few seconds, without building anything.
 - A package that uses `own` through another one also needs `allow_ffi: true` on that one, in every `package.blood` on the way.
   Otherwise the error names a package that is right: "does not declare capability `.Ffi`".
 - In a test of `app`, send messages with `play_all`. It answers from a store after each, as the daemon does.
+- A test that stops with `heap_budget_exceeded` copies too much. Copy no text in a loop inside a loop, and draw one width in each turn of a test with
+  `(seed: u64)`, as `app/measure_tests.blood` does.
+- In a row, `ui` narrows and divides every `.Hug` text when the `.Fixed` ones take the room. A time or a number at the end is drawn with `last_for`, and
+  what is before it keeps to what is left, as in `cells` in `app/view.blood`.
 - `v.on_click` belongs to what was declared last. Write it first inside the row, never after it: then only the last
   word of the row can be clicked. `v.on_input` is the other way round: it belongs to what was closed last. Test both
   with `click` and `hand`, which press at a place in the window.

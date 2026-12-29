@@ -14,6 +14,8 @@ lint=(); checks=()
 if [ ${#packages[@]} = 0 ]; then
     packages=(core safe compose imap smtp store actions net jmap oauth sync own vault share hub update place keep daemon mcp terminal look editor app)
     checks=(check lint)
+    # The app divides addresses by how wide the letters of its fonts are. A second, and it needs nothing but the fonts.
+    if command -v python3 >/dev/null; then python3 scripts/letter-widths.py; else echo "note: without python3 the widths of the letters are not checked"; fi
     lint=(core safe compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look editor app phone)
 fi
 # A test that hangs is stopped after this. It is much longer than any test takes, because the machine can be busy.
