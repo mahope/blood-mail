@@ -143,8 +143,10 @@ not encrypted. The files of the store, and the folder it makes for them, are clo
 store that an earlier version made on Linux keeps the files as they were, so its folder must be closed.
 
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
-order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `date:`, `before:`, `after:` and `account:`
-narrow it down. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
+order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `in:`, `date:`, `before:`, `after:` and `account:`
+narrow it down. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
+searched, also the bin and spam; `-in:bin -in:spam` leaves those out. When some mail is not on the computer yet, or could not be read, the
+search says how much. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
@@ -171,7 +173,8 @@ cp -r app/fonts build/fonts              # it looks for them beside itself
 build/mail-app                           # or build/mail-app STORE
 ```
 
-Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The keys:
+Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The buttons beside an open message do not show
+their keys, but `Ctrl+K` does. The keys:
 
 | Key | Does |
 |---|---|
@@ -181,7 +184,8 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Home`, `End` | The start and the end of the open message |
 | `O` | Unfold or fold the messages of a thread |
 | `→`, `←` | Go to the next message of the thread, or the one before, and unfold it. A click in a message chooses it too |
-| `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
+| `M`, `Shift+M` | Copy the message, or the thread, as Markdown, or in the form chosen in the settings |
+| `Shift+T` | Show the message as HTML, as Markdown or as plain text |
 | `X` | Mark the line, and move on |
 | `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
 | `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
@@ -219,6 +223,11 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 `H` and `Ctrl+Shift+Enter` offer four times that fit the hour, and you can type another one, such as "fri 9". The line under what you type says how it was
 understood. A thread that has come back says why in its row: "Snoozed until now", or "Back with an answer". This is kept [on this computer only](#until-later).
 
+Unread mail from people is bold. What a list or a machine sent has only the mark of its account while it is unread.
+
+A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
+Without that it would be far down in the list, and nobody would see it. When many come at once, somebody has moved old mail to the account, and they stay where their dates put them.
+
 When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
@@ -229,6 +238,9 @@ Several changes right after each other are one line, and `Z` takes them back one
 Delete moves a thread to the bin of its account, here and on the server, and only what is in that account. Nothing is deleted forever by
 the program: the server empties its own bin when it wants to. Bin on the left shows what is there. An account that is read-only says so and changes
 nothing, and so does one whose server has no bin.
+
+Under an account stands how many of its messages could not be fetched and are only on the server. What became of a message that you sent, when it did not go as it should, stays there
+until you click it away, also when the window has been closed for weeks.
 
 A search shows each thread once, with the words around the one that was found, which is bold with a box behind it. The line above the list
 says that it is a search, for what, how many threads there are, and how to leave it.
@@ -267,12 +279,15 @@ take over what the server has, and change your name.
 
 From is the first line of a message. A click on it, or `Enter` when it has the focus, shows your addresses right under it: the five that you used last,
 and then all of them by account, each with its signature. Write a part of an address, a name or an account to find one. An account that is
-read-only is there and says so. An answer goes from the address that the message came to, also when that was a copy. A new message
+read-only is there and says so. When an answer is from one, that stands over the text at once, with a button for the address that you can answer from. The address
+is never changed without that. An answer goes from the address that the message came to, also when that was a copy. A new message
 goes from the account that is open, and otherwise from the address that you used last ([more](docs/adr/0019-who-it-is-from.md)).
 
 HTML mail is shown as it was made, with its colours, pictures and layout. The app draws it itself, without a browser: no script in it is
 ever run, and a picture on another computer is fetched only when you ask, unless you choose otherwise in the settings. A message that is
-too large or too odd to draw is shown as text, and in the settings you can have all mail as text. `mail read --html` gives the HTML that a message came with, made safe
+too large or too odd to draw is shown as text. Each message can be shown as HTML, as Markdown, which is only what it says with headings, lists, tables and
+links, or as plain text. That is remembered for its sender, and the settings say what the rest begin with. Text that its sender wrote as Markdown is shown
+with its formatting ([more](docs/adr/0027-reading-and-copying.md)). `mail read --html` gives the HTML that a message came with, made safe
 to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
 where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
@@ -359,7 +374,7 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   you leave the page. "Reset all" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
   one: on Windows and Android, from 90 to 130 %. macOS and Linux do not. A phone has no small text and no close lines, because a finger needs the
   room. Nothing that you send changes.
-- **Reading:** mail as it was made or as text, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
+- **Reading:** mail as it was made, as Markdown or as text, what is copied, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
   you say so), and whether the next message or the list comes after archiving and deleting.
 - **Writing:** how long a message can be taken back (5, 10, 20 or 30 seconds), whether `R` answers the sender or everybody, which account new mail is
   from, and whether it is sent with formatting.
@@ -463,7 +478,7 @@ at once, are sent when the server can be reached, and are taken back with an exp
 
 The app has a daemon in it. If one runs already for the same store, the app uses that, and if that one ends, the app goes
 on with its own. So `mail` works while the app is open, with the same answers, and there is no need to start a daemon
-for the app. A message that waits to be sent when the app is closed leaves at once, or is a draft again if an agent sent it. Changes that have not reached the
+for the app. If you close the app while a message can still be taken back, it asks whether to send it now, keep it as a draft, or not to close. It asks about messages from other windows and the command line too. If the computer shuts down first, the message is a draft again and you are told the next time. What an agent sent is a draft again. Changes that have not reached the
 server are sent the next time.
 
 Without any daemon the commands use the store themselves, and `mail sync` does one round. It can give up: when the
@@ -770,6 +785,7 @@ Western character sets are decoded, and folders can be made, renamed and removed
 
 [MIT](LICENSE)
 
-It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed. The
+It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed, and some files of
+[libsodium](share/sodium/README.md), under the [ISC license](share/sodium/LICENSE). The
 typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt). The test server, Stalwart, is a
 separate program under the AGPL. It is only downloaded and talked to by the tests: none of its code is here.
