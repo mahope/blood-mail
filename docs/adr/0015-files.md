@@ -68,7 +68,17 @@ A store from before reads its mail with files again, once: 1 to 3 seconds with 1
 
 ## What cannot be done with Blood 0.0.21
 
-- Dropping files on the window: `ui` does not tell the program about it on any system.
+- Dropping files on the window on macOS and Linux: `ui` does not tell the program about it on any system. On Windows we ask the system ourselves.
+
+## A message as a file
+
+A message can be saved as it came, every byte of it, as an `.eml` file, and its source can be read in its place in the thread, as text only. Both
+only read, so they work in an account that is read-only.
+
+An `.eml` file can be opened: from the palette, by dropping it on the window on Windows, after the name of the program, or when it came with
+another message. It is read by the same code as mail in the store (`actions/saved.blood`) and shown with the same safe view. Nothing of it goes in
+the store, nobody hears of it, and no picture is fetched for it. It has one number that no message in the store can have, and the file is read again
+for each thing that is asked, so a file that is changed or gone is seen as that. What needs an account cannot be done with it, and is not offered.
 - The system's dialog and pictures on the clipboard on Linux: `ui.desktop` has them only for Windows and macOS. There, and wherever
   they fail, the window asks for the path instead. That works everywhere, also with a path that was copied with quotes or as `file://`. What is saved goes in
   the folder for downloads there.

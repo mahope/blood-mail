@@ -83,3 +83,12 @@ int64_t mail_desk_downloads(uint8_t *out, size_t room) {
         return (int64_t)path.length;
     }
 }
+
+/* `ui` has the view that a drop would come to, and does not tell about it. */
+int32_t mail_desk_takes(void) { return 0; }
+
+int64_t mail_desk_dropped(uint8_t *out, size_t room) {
+    (void)out;
+    (void)room;
+    return 0;
+}

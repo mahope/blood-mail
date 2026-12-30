@@ -307,7 +307,12 @@ message. Small pictures that belong to signatures and the layout are left out un
 `Ctrl+Shift+F` adds a file to what you write. On Windows and a Mac that is the system's own dialog, and `Ctrl+V` also takes files and
 pictures that were copied in another program. On Linux you write or paste the path, because `ui` has neither there yet, and
 that works everywhere, through `Ctrl+K`. The draft keeps its own copy. When the message gets larger than the server takes, a line says so. Files
-cannot be dropped on the window yet, because `ui` does not tell us.
+can be dropped on the window on Windows. On macOS and Linux they cannot yet, because `ui` does not tell us.
+
+Pictures that came as files are shown right under the text, up to 480 by 320 and at most six for each message. A press opens one.
+
+"Save this message as a file" in `Ctrl+K` or a menu saves a message as it came, as an `.eml` file, and "Show the source" shows all that stands over
+it, as text. "Open a saved message" shows such a file with the same safe view, and puts nothing in an account.
 
 When you send something that looks like a mistake, it stays, and a line for each thing says why: the text speaks of a file and there is none (in English or
 Danish), there is no subject or text, an address is nearly one that you often write to, or an answer goes from another account than the one it

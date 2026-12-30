@@ -20,6 +20,12 @@ int32_t mail_desk_drag(const uint8_t *paths, size_t length);
 /* The folder where the owner of this computer has what is fetched, in UTF-8: how long its path is, or 0 when the system does not say it. */
 int64_t mail_desk_downloads(uint8_t *out, size_t room);
 
+/* From now on files can be dropped on the window of this thread. 0 is that this system cannot, or that there is no window. */
+int32_t mail_desk_takes(void);
+
+/* The files that were dropped since the last time, in UTF-8 with a zero after each: how long all of it is, or 0. No more than there is room for. */
+int64_t mail_desk_dropped(uint8_t *out, size_t room);
+
 /* Where the window of this thread is on the screen. `mail_desk_at` looks, and gives 1 when there is one and the system says it, and 0 otherwise.
    Then `mail_desk_side` gives what was seen: 0 to 3 are left, top, right and bottom, as the system counts them, and 4 is 1 when it is as large as the
    screen now. The sides are those from before that. */

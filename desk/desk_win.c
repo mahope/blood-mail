@@ -219,3 +219,57 @@ int64_t mail_desk_downloads(uint8_t *out, size_t room) {
     CoTaskMemFree(path);
     return n > 0 ? n : 0;
 }
+
+/* What was dropped and has not been asked for yet: UTF-8, with a zero after each. */
+static uint8_t fallen[65536];
+static size_t fallen_length;
+static HHOOK listens;
+
+static void keep_fallen(HDROP drop) {
+    UINT all = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+    for (UINT i = 0; i < all; i += 1) {
+        UINT n = DragQueryFileW(drop, i, NULL, 0);
+        if (n == 0 || n > 32767) continue;
+        wchar_t *path = malloc(((size_t)n + 1) * sizeof(wchar_t));
+        if (!path) return;
+        if (DragQueryFileW(drop, i, path, n + 1) == n) {
+            size_t left = sizeof(fallen) - fallen_length;
+            /* With the zero at its end. One that there is no room for is left out, and none is cut. */
+            int took = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path, (int)n + 1, (char *)fallen + fallen_length, (int)left, NULL, NULL);
+            if (took > 0) fallen_length += (size_t)took;
+        }
+        free(path);
+    }
+}
+
+/* The message is posted, so it is seen here before the window has it, and is taken away from it. */
+static LRESULT CALLBACK on_message(int code, WPARAM gone, LPARAM at) {
+    MSG *m = (MSG *)at;
+    if (code == HC_ACTION && gone == PM_REMOVE && m->message == WM_DROPFILES) {
+        HDROP drop = (HDROP)m->wParam;
+        keep_fallen(drop);
+        DragFinish(drop);
+        m->message = WM_NULL;
+        m->wParam = 0;
+        /* So that the window has a turn now, and looks. */
+        if (m->hwnd) InvalidateRect(m->hwnd, NULL, FALSE);
+    }
+    return CallNextHookEx(listens, code, gone, at);
+}
+
+int32_t mail_desk_takes(void) {
+    HWND h = own_window();
+    if (!h) return 0;
+    if (!listens) listens = SetWindowsHookExW(WH_GETMESSAGE, on_message, NULL, GetCurrentThreadId());
+    if (!listens) return 0;
+    DragAcceptFiles(h, TRUE);
+    return 1;
+}
+
+int64_t mail_desk_dropped(uint8_t *out, size_t room) {
+    if (fallen_length == 0 || fallen_length > room) return 0;
+    size_t length = fallen_length;
+    memcpy(out, fallen, length);
+    fallen_length = 0;
+    return (int64_t)length;
+}
