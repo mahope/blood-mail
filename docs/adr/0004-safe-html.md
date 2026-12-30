@@ -260,5 +260,9 @@ at most, and ends when it asks for more. macOS has no such limit. Where the syst
 so a window that closes waits 5 seconds for it at most, and then the program ends. The mail is saved before that. A program that ends like that does not start again by
 itself, also when it was closed for a new version, which is put in place the next time it closes. See `app/apart.blood` and `drawn/desk.blood`.
 
-A picture with more than 24 million dots is not shown, and the pictures of one message have 200 million together at most. A line over the message says how many were
-left out.
+A message that could not be drawn says so over its text, with `Try again`, and its HTML can still be chosen. Each message has the fonts to itself, and what was made of them:
+a message can give an installed font another name or size, and the next one does not see that.
+
+A picture with more than 24 million dots is not shown, and the pictures of one message have 200 million together at most. They are kept no finer than a message is shown,
+with 50 million dots together. A line over the message says how many were left out. The process keeps three messages at most, and fewer when they have large pictures: one that
+is asked for again is laid out again.
