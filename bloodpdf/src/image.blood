@@ -1,0 +1,289 @@
+/// Image XObjects and inline images: decoding to RGB with transparency.
+namespace bloodpdf
+
+/// An image ready to paint.
+pub struct Picture {
+    pub w: u64
+    pub h: u64
+    /// Three bytes per pixel; empty for a stencil.
+    pub rgb: Vec<u8>
+    /// One byte per pixel, or empty when opaque. For a stencil this is the paint's shape.
+    pub alpha: Vec<u8>
+    /// Painted with the current colour through `alpha`.
+    pub stencil: bool
+    pub smooth: bool
+}
+
+/// Raw samples: `n` components of `bits` bits, rows padded to bytes.
+priv struct Samples { w: u64, h: u64, n: u64, bits: u64, data: Vec<u8>, alpha: Vec<u8>, own_space: bool }
+
+priv fn Doc.samples(d: Doc, s: Stream, bits: u64, n: u64) -> Samples fails { Error } {
+    let m: view Dict = s.dict
+    let w = std.num.max(d.get_int(m, "Width", 0), 0).to_u64()
+    let h = std.num.max(d.get_int(m, "Height", 0), 0).to_u64()
+    let r = d.decode_bytes(s)?
+    match r.image_filter {
+        "DCTDecode" => {
+            let j = decode_jpeg(r.data, d.get_int(r.parms, "ColorTransform", -1))?
+            Samples { w: j.w, h: j.h, n: j.n, bits: 8, data: j.data, alpha: [], own_space: false }
+        }
+        "JPXDecode" => {
+            let j = decode_jpx(r.data)?
+            Samples { w: j.w, h: j.h, n: j.n, bits: 8, data: j.data, alpha: j.alpha, own_space: true }
+        }
+        "JBIG2Decode" => {
+            let b = d.decode_jbig2_stream(r.data, r.parms)?
+            Samples { w: b.w, h: b.h, n: 1, bits: 1, data: b.packed(true), alpha: [], own_space: false }
+        }
+        "CCITTFaxDecode" => {
+            let cols = std.num.clamp(d.get_int(r.parms, "Columns", 1728), 0, 100_000).to_u64()
+            let data = d.decode_ccitt_stream(r.data, r.parms, h.to_i64())?
+            Samples { w: cols, h, n: 1, bits: 1, data, alpha: [], own_space: false }
+        }
+        _ => {
+            check_size(w, h, n)?
+            Samples { w, h, n, bits, data: r.data, alpha: [], own_space: false }
+        }
+    }
+}
+
+/// Short forms used in inline images are already spelled out by the content parser.
+pub fn Doc.load_image(d: Doc, s: Stream, res: Dict) -> Picture fails { Error } { d.load_image_at(s, res, 0)? }
+
+priv fn Doc.load_image_at(d: Doc, s: Stream, res: Dict, depth: u64) -> Picture fails { Error } {
+    let m: view Dict = s.dict
+    let smooth = d.get_bool(m, "Interpolate", false)
+    let decode = d.get_nums(m, "Decode")
+    if d.get_bool(m, "ImageMask", false) {
+        let x = d.samples(s, 1, 1)?
+        check_size(x.w, x.h, 1)?
+        let flip = decode.len() > 0 && decode[0] >= 0.5
+        let a: Vec<u8> = Vec.filled(x.w * x.h, 0)
+        let stride = (x.w * x.bits * x.n + 7) / 8
+        for y in 0..x.h {
+            for c in 0..x.w {
+                let i = if x.bits == 8 { y * stride + c * x.n } else { y * stride + c / 8 }
+                if i >= x.data.len() { break }
+                let v = if x.bits == 8 { x.data[i] >= 128 } else { (x.data[i] >> (7 - (c % 8).to_u8())) & 1 == 1 }
+                if v == flip { a[y * x.w + c] = 255 }
+            }
+        }
+        return Picture { w: x.w, h: x.h, rgb: [], alpha: a, stencil: true, smooth }
+    }
+    let bits = std.num.max(d.get_int(m, "BitsPerComponent", 8), 0).to_u64()
+    if !(bits == 1 || bits == 2 || bits == 4 || bits == 8 || bits == 16) { bits = 8 }
+    let space: Option<ColorSpace> = .None
+    if m.get("ColorSpace") is .Some(o) {
+        let c = try d.color_space(o, res)
+        match move c {
+            .Ok(x) => space = .Some(x)
+            .Err(_) => {}
+        }
+    }
+    let n = match space { .Some(c) => c.components(), .None => 1 }
+    let x = d.samples(s, bits, n)?
+    // The data decides when it disagrees with the dictionary.
+    let cs: ColorSpace = .Gray
+    let fits = false
+    if space is .Some(c) { if c.components() == x.n { fits = true } }
+    if fits { if move space is .Some(c) { cs = move c } } else { cs = if x.n == 1 { .Gray } else if x.n == 4 { .Cmyk } else { .Rgb } }
+    if cs is .Indexed { .. } {
+        // The decoder spreads shallow samples over 0..255; palette indices need the plain ones.
+        let bpc = jpx_bits(s.data)
+        if bpc > 0 && bpc < 8 { for i in 0..x.data.len() { x.data[i] = ((x.data[i].to_u64() * ((1 << bpc) - 1) + 127) / 255).to_u8() } }
+    }
+    let pic = Picture { w: x.w, h: x.h, rgb: convert_samples(x, cs, decode), alpha: [], stencil: false, smooth }
+    if depth > 0 { return pic }
+    if d.get(m, "SMask") is .Stream(k) {
+        let sm = try d.load_image_at(k, res, 1)
+        if sm is .Ok(p) {
+            let a = to_grey(p)
+            fit_alpha(mut pic, a, p.w, p.h)
+            let matte = d.get_nums(k.dict, "Matte")
+            if matte.len() > 0 { unmatte(mut pic, cs.to_rgb(matte)) }
+        }
+    } else if d.get_int(m, "SMaskInData", 0) != 0 && x.alpha.len() == x.w * x.h { pic.alpha = x.alpha.clone() }
+    else {
+        match d.get(m, "Mask") {
+            .Stream(k) => {
+                let sm = try d.load_image_at(k, res, 1)
+                if sm is .Ok(p) {
+                    // A painted stencil sample is one that shows.
+                    let a: Vec<u8> = if p.stencil { p.alpha.clone() } else { to_grey(p) }
+                    fit_alpha(mut pic, a, p.w, p.h)
+                }
+            }
+            .Arr(ks) => {
+                let lim: Vec<i64> = []
+                for k in ks { lim.push(d.resolve(k).as_int() ?? 0) }
+                if lim.len() >= x.n * 2 {
+                    let a: Vec<u8> = Vec.filled(x.w * x.h, 255)
+                    let stride = (x.w * x.n * x.bits + 7) / 8
+                    for y in 0..x.h {
+                        for c in 0..x.w {
+                            let keyed = true
+                            for q in 0..x.n {
+                                let v = bits_at(x.data, y * stride * 8 + (c * x.n + q) * x.bits, x.bits).to_i64()
+                                if v < lim[q * 2] || v > lim[q * 2 + 1] { keyed = false }
+                            }
+                            if keyed { a[y * x.w + c] = 0 }
+                        }
+                    }
+                    pic.alpha = a
+                }
+            }
+            _ => {}
+        }
+    }
+    pic
+}
+
+priv fn to_grey(p: Picture) -> Vec<u8> {
+    if p.stencil { return p.alpha.clone() }
+    let out: Vec<u8> = Vec.filled(p.w * p.h, 0)
+    for i in 0..out.len() { out[i] = p.rgb[i * 3] }
+    out
+}
+
+/// Gives the picture an alpha channel, enlarging whichever of the two is smaller.
+priv fn fit_alpha(mut p: Picture, a: Vec<u8>, w: u64, h: u64) {
+    if w == p.w && h == p.h {
+        p.alpha = a.clone()
+        return
+    }
+    let nw = std.num.max(w, p.w)
+    let nh = std.num.max(h, p.h)
+    if nw * nh > MAX_PIXELS { return }
+    let rgb: Vec<u8> = Vec.filled(nw * nh * 3, 0)
+    let al: Vec<u8> = Vec.filled(nw * nh, 0)
+    for y in 0..nh {
+        let py = y * p.h / nh
+        let ay = y * h / nh
+        for x in 0..nw {
+            let i = (py * p.w + x * p.w / nw) * 3
+            let o = y * nw + x
+            rgb[o * 3] = p.rgb[i]
+            rgb[o * 3 + 1] = p.rgb[i + 1]
+            rgb[o * 3 + 2] = p.rgb[i + 2]
+            al[o] = a[ay * w + x * w / nw]
+        }
+    }
+    p.rgb = rgb
+    p.alpha = al
+    p.w = nw
+    p.h = nh
+}
+
+/// Undoes blending with the matte colour.
+priv fn unmatte(mut p: Picture, m: Rgb) {
+    let k: [f64; 3] = [m.r * 255.0, m.g * 255.0, m.b * 255.0]
+    for i in 0..p.w * p.h {
+        let a = p.alpha[i].to_f64() / 255.0
+        if a <= 0.0 { continue }
+        for c in 0..3 { p.rgb[i * 3 + c] = fclamp(k[c] + (p.rgb[i * 3 + c].to_f64() - k[c]) / a + 0.5, 0.0, 255.0).to_u8() }
+    }
+}
+
+priv fn convert_samples(x: Samples, cs: ColorSpace, decode: [f64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(x.w * x.h * 3, 255)
+    let n = x.n
+    let stride = (x.w * n * x.bits + 7) / 8
+    let dflt = cs.default_decode(x.bits)
+    let dec: Vec<f64> = if decode.len() >= n * 2 { decode.to_vec() } else { dflt.clone() }
+    let plain = true
+    for i in 0..n * 2 { if dec[i] != dflt[i] { plain = false } }
+    if x.bits == 8 && plain && n == 3 && cs is .Rgb {
+        for i in 0..std.num.min(out.len(), x.data.len()) { out[i] = x.data[i] }
+        return out
+    }
+    let top = ((1u64 << x.bits) - 1).to_f64()
+    if n == 1 {
+        // One lookup per possible sample; 16-bit samples use their high byte.
+        let b = std.num.min(x.bits, 8)
+        let count = 1u64 << b
+        let look: Vec<u8> = []
+        for v in 0..count {
+            let c = cs.to_rgb([dec[0] + v.to_f64() * (dec[1] - dec[0]) / (count - 1).to_f64()])
+            look.push(unit8(c.r))
+            look.push(unit8(c.g))
+            look.push(unit8(c.b))
+        }
+        for y in 0..x.h {
+            for c in 0..x.w {
+                let i = y * stride + c * x.bits / 8
+                if i >= x.data.len() { break }
+                let v = if x.bits >= 8 { x.data[i].to_u64() } else { (x.data[i].to_u64() >> (8 - x.bits - (c * x.bits) % 8)) & (count - 1) }
+                let o = (y * x.w + c) * 3
+                out[o] = look[v * 3]
+                out[o + 1] = look[v * 3 + 1]
+                out[o + 2] = look[v * 3 + 2]
+            }
+        }
+        return out
+    }
+    let val: Vec<f64> = Vec.filled(n, 0.0)
+    let last: Vec<u64> = Vec.filled(n, 1 << 40)
+    let (r, g, b): (u8, u8, u8) = (0, 0, 0)
+    for y in 0..x.h {
+        if y * stride >= x.data.len() { break }
+        for c in 0..x.w {
+            let changed = false
+            for q in 0..n {
+                let v: u64 = 0
+                if x.bits == 8 {
+                    let i = y * stride + c * n + q
+                    if i < x.data.len() { v = x.data[i].to_u64() }
+                } else { v = bits_at(x.data, y * stride * 8 + (c * n + q) * x.bits, x.bits) }
+                if v != last[q] {
+                    last[q] = v
+                    changed = true
+                    val[q] = dec[q * 2] + v.to_f64() * (dec[q * 2 + 1] - dec[q * 2]) / top
+                }
+            }
+            if changed {
+                let k = cs.to_rgb(val)
+                r = unit8(k.r)
+                g = unit8(k.g)
+                b = unit8(k.b)
+            }
+            let o = (y * x.w + c) * 3
+            out[o] = r
+            out[o + 1] = g
+            out[o + 2] = b
+        }
+    }
+    out
+}
+
+/// A picture as a raster, for saving.
+pub fn Picture.to_raster(p: Picture) -> Raster {
+    if p.stencil {
+        let r = Raster.new(p.w, p.h, 1)
+        for i in 0..p.alpha.len() { r.data[i] = 255 - p.alpha[i] }
+        return r
+    }
+    Raster { w: p.w, h: p.h, n: 3, data: p.rgb.clone(), alpha: p.alpha.clone() }
+}
+
+/// The image objects a page uses, directly or through its forms.
+pub fn Doc.page_images(d: Doc, page: Id) -> Vec<Id> {
+    let out: Vec<Id> = []
+    let seen: Set<u32> = Set.new()
+    d.images_in(d.page_resources(page), 0, mut seen, mut out)
+    out
+}
+
+priv fn Doc.images_in(d: Doc, res: Dict, depth: u64, mut seen: Set<u32>, mut out: Vec<Id>) {
+    if depth > 12 { return }
+    let .Some(xs) = d.get_dict(res, "XObject") else { return }
+    for v in xs.vals {
+        let .Ref(n, g) = v else { continue }
+        if seen.contains(n) { continue }
+        seen.insert(n)
+        if d.resolve(v) is .Stream(s) {
+            let sub = d.get_name(s.dict, "Subtype")
+            if sub == "Image" { out.push(Id { num: n, gen: g }) }
+            else if sub == "Form" { if d.get_dict(s.dict, "Resources") is .Some(r) { d.images_in(r, depth + 1, mut seen, mut out) } }
+        }
+    }
+}

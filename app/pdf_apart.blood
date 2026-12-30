@@ -1,0 +1,268 @@
+namespace app
+
+// A PDF is opened, drawn and signed by a process of its own, for the same reason as in apart.blood: whoever sent it decides what is in it, and it
+// can make whatever reads it stop, go on for ever or use up the memory. The process is this same program with one word. It has no window, no store,
+// no files and no network, it is given the bytes, and it gives back dots, words and copies. What it says is not believed: see pdf/wire.blood.
+//
+// A task of its own talks to it, so that a slow page keeps neither the window nor the mail waiting. When the process stops or takes too long, it is
+// ended, the page is said to have failed, and the next one gets a new process that is given the same file. See docs/adr/0032-pdf.md.
+
+/// What the program is started with when it is to read a PDF. The version comes after it, because both ends have to be the same one.
+const READS_PDF: str = "--read-pdf"
+
+/// How long one page, one file or one signature can take.
+priv const PDF_NS: u64 = 15_000_000_000
+
+/// A file that is to be opened. An empty one is none: what was open is let go of, and its process ends.
+struct PdfFile { key: u64 = 0, file: Vec<u8> = [], password: str = "" }
+
+fn PdfFile.wipe(mut f: PdfFile) {
+    std.text.zeroize(mut f.password)
+    f.password = ""
+}
+
+/// What is asked once, and is not about what can be seen. The picture of a signature is kept in a file beside the store.
+enum PdfOnce {
+    /// The picture that is kept, if there is one.
+    Kept
+    /// A picture from a file of the owner, which is kept from now on.
+    Bring { path: str }
+    Forget
+    Stamp { ink: Vec<u8>, places: Vec<pdf.Place> }
+}
+
+/// What an answer is about.
+@derive(Copy, Eq, Show)
+enum PdfAbout { File, Page { page: u64 }, Words { page: u64 }, Ink, Copy }
+
+struct PdfTold { key: u64, about: PdfAbout, told: pdf.Told, why: str = "" }
+
+/// What lies between the window and the task, inside [[Post]].
+struct PdfPost {
+    file: Option<PdfFile> = .None
+    once: Vec<PdfOnce> = []
+    /// The pages that can be seen and are not here, the first one first. The window says it again each time, so what was scrolled away is not drawn.
+    wants: Vec<pdf.Ask> = []
+    /// What the task is doing.
+    doing: Option<PdfAbout> = .None
+    told: Vec<PdfTold> = []
+    /// Rings for the task. It is here for as long as it can be rung.
+    bell: Option<daemon.Bell> = .None
+}
+
+fn about_of(a: pdf.Ask) -> PdfAbout {
+    match a {
+        .Open => .File,
+        .Draw { page, .. } => .Page { page },
+        .Words { page } => .Words { page },
+        .Ink => .Ink,
+        .Stamp => .Copy,
+    }
+}
+
+// ---- the process
+
+/// Answers one question after the other, until the program that started this has gone.
+fn read_for_another() -> u8 needs { std.sys.Stdio } {
+    let desk: pdf.Desk = pdf.Desk.new()
+    while true {
+        let .Some(head) = read_from_other(8) else { return 0 }
+        let r: std.bytes.Reader = std.bytes.Reader.new(head)
+        let n: u64 = r.u64_le() ?? 0
+        if n == 0 || n > pdf.MOST_THERE { return 1 }
+        let .Some(b) = read_from_other(n) else { return 1 }
+        let a: Option<pdf.Ask> = try pdf.Ask.read(b)
+        let .Some(ask) = move a else { return 1 }
+        let sent: Option<()> = try std.sys.Stdio.write_out(framed(desk.does(move ask).packed()))
+        if sent is .None { return 1 }
+    }
+    0
+}
+
+// ---- the program that asks it
+
+fn Apart.for_pdf(a: Apart) -> Apart { Apart { program: a.program.clone(), args: [READS_PDF, program.VERSION], patience: PDF_NS, inside: a.inside } }
+
+/// Asks the process, and starts one when there is none. `.Stopped` when nothing that can be used came back, and then the process is gone.
+fn Apart.asks_pdf(a: Apart, mut kid: Option<std.sys.IoChild>, ask: pdf.Ask, gives_up: || -> bool) -> pdf.Told needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let had: Option<std.sys.IoChild> = std.mem.replace(mut kid, .None)
+    let now: Option<std.sys.IoChild> = match move had {
+        .Some(c) => .Some(move c),
+        .None => a.starts(),
+    }
+    if move now is .Some(c) {
+        let there: Vec<u8> = framed(ask.packed())
+        let back: Option<Vec<u8>> = asks_bytes(mut c, a.patience, there, pdf.MOST_BACK, gives_up)
+        // It can have a password in it.
+        there.zeroize()
+        if back is .Some(b) {
+            let t: Option<pdf.Told> = try pdf.Told.read(b, ask)
+            if move t is .Some(told) {
+                let_go(std.mem.replace(mut kid, .Some(move c)))
+                return told
+            }
+        }
+        std.sys.IoChild.abort(move c)
+    }
+    .No { why: .Stopped }
+}
+
+/// The process, what it has open, and what it was given to open.
+struct PdfDesk {
+    apart: Apart
+    kid: Option<std.sys.IoChild> = .None
+    held: PdfFile = PdfFile {}
+    /// The process has it open.
+    there: bool = false
+    /// Instead of the process. Only for tests.
+    inside: pdf.Desk
+}
+
+fn PdfDesk.new(apart: Apart) -> PdfDesk { PdfDesk { apart: apart.for_pdf(), inside: pdf.Desk.new() } }
+
+priv fn PdfDesk.asks(mut d: PdfDesk, ask: pdf.Ask, gives_up: || -> bool) -> pdf.Told needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    if d.apart.inside { return d.inside.does(ask.clone()) }
+    let t: pdf.Told = d.apart.asks_pdf(mut d.kid, ask, gives_up)
+    if d.kid is .None { d.there = false }
+    t
+}
+
+fn PdfDesk.opens(mut d: PdfDesk, gives_up: || -> bool) -> pdf.Told needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let ask: pdf.Ask = .Open { file: d.held.file.clone(), password: d.held.password.clone() }
+    let t: pdf.Told = d.asks(ask, gives_up)
+    if move ask is .Open { password, .. } { std.text.zeroize(mut password) }
+    d.there = t is .Opened
+    t
+}
+
+/// Takes another file. The process of the one before it ends, so nothing of that is left in it.
+fn PdfDesk.takes(mut d: PdfDesk, move f: PdfFile) needs { std.sys.Process } {
+    d.held.wipe()
+    d.held = move f
+    d.there = false
+    let_go(std.mem.replace(mut d.kid, .None))
+}
+
+fn PdfDesk.ends(move d: PdfDesk) needs { std.sys.Process } {
+    d.held.wipe()
+    let_go(move d.kid)
+}
+
+/// Asks about the file that is open, and has it opened again when the process has gone since.
+fn PdfDesk.about(mut d: PdfDesk, ask: pdf.Ask, gives_up: || -> bool) -> pdf.Told needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    if !d.there {
+        let t: pdf.Told = d.opens(gives_up)
+        if !d.there { return if t is .No { t } else { .No { why: .Stopped } } }
+    }
+    d.asks(ask, gives_up)
+}
+
+// ---- the picture of the owner's signature
+
+/// Where it is kept, readable for this user alone.
+fn ink_path(store: str) -> str { "$store.signature" }
+
+priv fn kept_ink(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let kept: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, pdf.MAX_INK)
+    if kept is .Some(b) { b.view_of().to_vec() } else { [] }
+}
+
+/// Does one of the things that are asked once. Nothing comes back when there is nothing to say.
+fn PdfDesk.once(mut d: PdfDesk, move o: PdfOnce, store: str, gives_up: || -> bool) -> Option<PdfTold> needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let key: u64 = d.held.key
+    match move o {
+        .Kept => {
+            let file: Vec<u8> = kept_ink(ink_path(store))
+            if file.len() == 0 { return .Some(PdfTold { key, about: .Ink, told: .No { why: .BadPicture } }) }
+            .Some(PdfTold { key, about: .Ink, told: d.asks(.Ink { file }, gives_up) })
+        }
+        .Bring { path } => {
+            let r: Result<Vec<u8>, keep.Trouble> = if keep.is_whole(path) { try keep.read(path, pdf.MAX_INK) } else { .Err(keep.Trouble { why: "write the whole path of the file, from the first folder on" }) }
+            match r {
+                .Err(t) => .Some(PdfTold { key, about: .Ink, told: .No { why: .BadPicture }, why: "${sentence(t.why)}." })
+                .Ok(file) => {
+                    let told: pdf.Told = d.asks(.Ink { file: file.clone() }, gives_up)
+                    let why: str = ""
+                    if told is .Ink { ink } {
+                        let kept: Option<()> = try vault.write_private(ink_path(store), ink.png)
+                        if kept is .None { why = "It can be used now, but it could not be kept for the next time." }
+                    }
+                    .Some(PdfTold { key, about: .Ink, told, why })
+                }
+            }
+        }
+        .Forget => {
+            let _ = try std.sys.Fs.remove(ink_path(store))
+            .None
+        }
+        .Stamp { ink, places } => {
+            let told: pdf.Told = d.about(.Stamp { ink, places }, gives_up)
+            // The process has read what somebody else made. The copy has to begin with the whole file, or it is no copy of it.
+            if told is .Stamped { file } && (file.len() <= d.held.file.len() || !std.bytes.starts_with(file, d.held.file)) { told = .No { why: .Damaged } }
+            .Some(PdfTold { key, about: .Copy, told })
+        }
+    }
+}
+
+// ---- the task
+
+/// Does what is asked about PDFs, one thing at a time, until the program closes.
+fn pdf_reader(store: str, post: std.sync.Shared<std.sync.Mutex<Post>>, outward: daemon.Bell, bell: daemon.Bell, apart: Apart) needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let d: PdfDesk = PdfDesk.new(apart)
+    while true {
+        // Before looking at what there is, so that a ring that comes now is heard the next time.
+        bell.hush()
+        if pdf_turn(mut d, store, post) {
+            outward.ring()
+            continue
+        }
+        if post.with_mutex({ mut p => p.closing }) { break }
+        let r: Result<net.Heard, net.Error> = try net.pause(.None, .Some(bell.fd()), std.sys.Clock.now() + 3_600_000_000_000)
+        if r is .Err(_) { std.sys.Clock.sleep(std.time.millis(250)) }
+    }
+    PdfDesk.ends(move d)
+}
+
+/// Nobody waits for what is being done, because the window closes or has another file.
+priv fn gives_up_on(post: std.sync.Shared<std.sync.Mutex<Post>>) -> bool { post.with_mutex({ mut p => p.closing || p.pdf.file is .Some(_) }) }
+
+/// One thing. False when there was nothing to do.
+fn pdf_turn(mut d: PdfDesk, store: str, post: std.sync.Shared<std.sync.Mutex<Post>>) -> bool needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    if post.with_mutex({ mut p => p.closing }) { return false }
+    let new: Option<PdfFile> = post.with_mutex({ mut p =>
+        let f: Option<PdfFile> = std.mem.replace(mut p.pdf.file, .None)
+        if f is .Some(_) { p.pdf.doing = .Some(.File) }
+        f
+    })
+    if move new is .Some(f) {
+        let some: bool = f.file.len() > 0
+        d.takes(move f)
+        let t: Option<PdfTold> = if some { .Some(PdfTold { key: d.held.key, about: .File, told: d.opens({ => gives_up_on(post) }) }) } else { .None }
+        post.with_mutex({ mut p => p.pdf.ends(t) })
+        return true
+    }
+    let once: Option<PdfOnce> = post.with_mutex({ mut p =>
+        let o: Option<PdfOnce> = if p.pdf.once.len() > 0 { try p.pdf.once.remove(0) } else { .None }
+        if o is .Some(x) { p.pdf.doing = .Some(if x is .Stamp { .Copy } else { .Ink }) }
+        o
+    })
+    if move once is .Some(o) {
+        let t: Option<PdfTold> = d.once(move o, store, { => gives_up_on(post) })
+        post.with_mutex({ mut p => p.pdf.ends(t) })
+        return true
+    }
+    let next: Option<pdf.Ask> = post.with_mutex({ mut p =>
+        let a: Option<pdf.Ask> = if p.pdf.wants.len() > 0 { try p.pdf.wants.remove(0) } else { .None }
+        if a is .Some(x) { p.pdf.doing = .Some(about_of(x)) }
+        a
+    })
+    let .Some(a) = next else { return false }
+    let t: PdfTold = PdfTold { key: d.held.key, about: about_of(a), told: d.about(a, { => gives_up_on(post) }) }
+    post.with_mutex({ mut p => p.pdf.ends(.Some(t.clone())) })
+    true
+}
+
+priv fn PdfPost.ends(mut p: PdfPost, t: Option<PdfTold>) {
+    p.doing = .None
+    if t is .Some(x) { p.told.push(x.clone()) }
+}
