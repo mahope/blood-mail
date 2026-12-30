@@ -2,6 +2,8 @@
 #define COBJMACROS
 #include <windows.h>
 #include <aclapi.h>
+#include <appmodel.h>
+#include <limits.h>
 #include <dpapi.h>
 #include <objbase.h>
 #include <netlistmgr.h>
@@ -178,6 +180,17 @@ void mail_own_ignore_breaks(void) { SetConsoleCtrlHandler(heard, TRUE); }
 static const GUID LIST_MANAGER = {0xdcb00c01, 0x570f, 0x4a9b, {0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b}};
 static const GUID COST_MANAGER = {0xdcb00008, 0x570f, 0x4a9b, {0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b}};
 
+int64_t mail_own_package(uint8_t *out, size_t room) {
+    WCHAR name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+    UINT32 length = PACKAGE_FAMILY_NAME_MAX_LENGTH + 1;
+    LONG r = GetCurrentPackageFamilyName(&length, name);
+    if (r == APPMODEL_ERROR_NO_PACKAGE) { return 0; }
+    if (r != ERROR_SUCCESS || length < 2 || room > INT_MAX) { return -1; }
+    /* The length has the zero at the end. */
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, (int)length - 1, (char *)out, (int)room, NULL, NULL);
+    return n > 0 ? n : -1;
+}
+
 int32_t mail_own_costs(void) {
     INetworkCostManager *costs = NULL;
     DWORD cost = 0;
@@ -192,6 +205,15 @@ int32_t mail_own_costs(void) {
     }
     if (SUCCEEDED(begun)) { CoUninitialize(); }
     return out;
+}
+
+int64_t mail_own_memory(int32_t whole) {
+    MEMORYSTATUSEX m = {0};
+    m.dwLength = sizeof(m);
+    if (!GlobalMemoryStatusEx(&m)) { return -1; }
+    if (whole) { return (int64_t)m.ullTotalPhys; }
+    /* When the page file is full too, no program gets what is free. */
+    return (int64_t)(m.ullAvailPhys < m.ullAvailPageFile ? m.ullAvailPhys : m.ullAvailPageFile);
 }
 
 void mail_own_use_store(mail_own_store store) { (void)store; }

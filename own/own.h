@@ -38,6 +38,13 @@ void mail_own_let_go(int64_t handle);
 void mail_own_ignore_breaks(void);
 /* Whether the connection is one that Windows calls metered: 1 or 0, and -1 is that the system does not say. */
 int32_t mail_own_costs(void);
+/* How many bytes of memory the computer has when `whole` is 1, and otherwise how many programs can get now without anything
+   else having to give way. -1 is that the system does not say. */
+int64_t mail_own_memory(int32_t whole);
+
+/* The family name of the package that Windows started this program from, as UTF-8 in `out`: how long it is, 0 is that it was not started from a
+   package, and -1 is that the system could not say, or that there is no room. */
+int64_t mail_own_package(uint8_t *out, size_t room);
 
 /* The key store of the system, which can close some bytes so that only this user on this computer, or only this app on this
    phone, opens them again. How long what is in `out` is, 0 is that the system has none, and -1 is that it did not work or
