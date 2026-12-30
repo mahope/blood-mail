@@ -350,14 +350,14 @@ for k in sorted(deep):
     good = [x for x in v if x[1] == "ok"]
     print("%-22s goes to %4d (%.2f s, %3d MB), ends at %s" % (k + " MB", good[-1][0] if good else 0, good[-1][2] if good else 0, good[-1][3] if good else 0, next((x[0] for x in v if x[1] != "ok"), "-")))
 # Where the slowest of them are.
-for r in [r for r in ROWS if r[2] == "hung" and not r[1].startswith("s-") and not r[1].startswith("d-")][:12]:
+for r in [r for r in sorted(ROWS, key=lambda r: r[0] != "ttf") if r[2] == "hung" and r[0] in ("ttf", "page/filter", "much/filter") and not r[1].startswith("s-") and not r[1].startswith("d-")][:12]:
     page = os.path.join(WORK, r[1], "paged.html" if r[1].startswith("f-") else "page.html")
     p = subprocess.Popen(["gdb", "-batch", "-ex", "run", "-ex", "bt 25", "--args", ENGINE, "shot", page, "-o", os.path.join(WORK, "x.png"), "--width", "700", "--height", "900"],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, preexec_fn=lambda: limit(BIG))
-    time.sleep(4)
+    time.sleep(3)
     subprocess.run(["pkill", "-INT", "-x", "shot"], check=False)
     try:
-        said = p.communicate(timeout=20)[0]
+        said = p.communicate(timeout=60)[0]
     except subprocess.TimeoutExpired:
         p.kill()
         said = ""
