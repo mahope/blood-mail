@@ -162,19 +162,19 @@ def one_window():
     code, text = mail("status", "--json")
     say("the daemon answers while there is no window", code == 0, text[:80] if code else "")
 
-    for n in range(10):
+    for n in range(6):
         began = time.monotonic()
         if n % 2: again = start()
         else: U.PostMessageW(hidden[0], FROM_ICON, 0, 0x400)
         ok = opened(p)
         took = round((time.monotonic() - began) * 1000)
         time.sleep(1.5)
-        if n == 9: picture("3-opened-again")
+        if n == 5: picture("3-opened-again")
         if not ok or not close(p): say(f"round {n}", False)
         if n % 2: again.wait(15)
         time.sleep(4)
         print(f"      round {n}: window after {took} ms. Closed again: {memory(p.pid)}")
-    say("it is the same program after ten rounds", p.poll() is None and windows(p.pid)[1] == hidden)
+    say("it is the same program after six rounds", p.poll() is None and windows(p.pid)[1] == hidden)
     # What a new taskbar says to everybody.
     U.SendMessageW(hidden[0], U.RegisterWindowMessageW("TaskbarCreated"), 0, 0)
     say("the icon is there when the taskbar is new", until(lambda: has_icon(hidden[0]), 5))

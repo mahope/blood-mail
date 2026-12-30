@@ -14,8 +14,9 @@ all of it stopped when the window was closed. Whoever closes a mail program in t
 - **The window is really closed, not hidden.** Its pictures, its text and its hold on the graphics card are given back. `ui` can open another window in
   the same program: twelve times in a row left no more memory, handles or objects behind than twice. The next window begins with a new `State`,
   at the same place, message and draft, in the way that a new version already comes back.
-- **The daemon does not notice.** Nothing is hurried when only the window closes: what can still be taken back leaves when its time is over. When the
-  owner quits beside the clock in those seconds, the program waits for them to pass.
+- **The daemon does not notice.** Nothing is hurried when only the window closes: what can still be taken back leaves when its time is over. Quitting
+  beside the clock in those seconds, or from outside, asks the same question as the window does ([ADR 5](0005-sending.md)), in a window that is opened for
+  it. Without an answer the program ends when the message has left at its time.
 - **One program for each store.** A program takes a name made from the path of its store. Whoever starts it again asks the one that has the name to show
   its window, and ends. The one that is started looks for it before anything else, so it does not count as a try of a new version. When the other one is
   ending, the new one waits for that and goes on.

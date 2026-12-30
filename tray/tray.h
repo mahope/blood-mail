@@ -29,6 +29,8 @@ int32_t mail_tray_wait(int32_t most);
 void mail_tray_tell(const uint8_t *title, size_t title_length, const uint8_t *text, size_t length);
 /* A number on the button of the window in the taskbar, or none for 0. */
 void mail_tray_count(int32_t n);
+/* Brings the window of this program to the front, also when it is small. */
+void mail_tray_show(void);
 /* Whether a window of this program is the one that is used now. */
 int32_t mail_tray_front(void);
 /* For how many seconds nobody has used the computer. */
