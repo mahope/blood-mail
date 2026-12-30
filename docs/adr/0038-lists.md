@@ -12,7 +12,6 @@ of ten, a page is either short or takes ten times as long, and nobody can say ho
 
 **The whole list is laid out in memory from a few columns of each message**, and only the lines of the page are read as a whole (`store/arranged.blood`). So a page is short only
 when it is the last one, no thread is on two pages, and the numbers beside the groups are counted in the same list as the lines. It is not measured yet.
-(../measurements.md).
 
 - **Who a person is.** What the owner said about an address comes first. Then it is what [ADR 18](0018-later.md) says for who waits for an answer: a mailing list, an automatic
   answer or an address that nobody reads is a machine. It is noted on the message when it comes, and for older mail a little at a time while nobody waits. **A message
