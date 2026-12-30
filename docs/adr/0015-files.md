@@ -29,7 +29,7 @@ file is written beside the old one first, and takes its place when all of it is 
 there nothing is written over.
 
 **A file that is dragged out is a real file first.** It is put in a folder of this user alone, beside the store, with the mark that it came from the
-internet, and that folder is emptied with the next one and when the program starts. Only Windows can do it for now. A program can be dragged like any
+internet, and what is there is taken away ten minutes later with the next one, and when the program starts. Only Windows can do it for now. A program can be dragged like any
 other file, because it is not opened by that.
 
 **The task that talks to the daemon reads and writes the files, not the window and not the daemon.** The daemon gives and takes bytes through the
