@@ -1,0 +1,384 @@
+"""Tries hold.py on a machine that nobody uses: python hold-test.py NEW_FOLDER OLD_FOLDER measure|stops|locked|task
+
+An installed program with invented mail runs beside it all the time, on the usual desktop and with the usual folders. Nothing of it may change.
+"""
+import ctypes
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import hold
+
+NEW, OLD, PART = *(os.path.abspath(x) for x in sys.argv[1:3]), sys.argv[3]
+U = hold.U
+front = hold.api(U, "GetForegroundWindow", ctypes.c_void_p)
+bad = []
+
+
+def check(what, ok, more=""):
+    print(("ok    " if ok else "FAIL  ") + what + (f" ({more})" if more != "" else ""), flush=True)
+    if not ok: bad.append(what)
+
+
+def files():
+    out = {}
+    for top in (os.path.join(os.environ["LOCALAPPDATA"], "mail"), os.path.join(os.environ["APPDATA"], "mail"), NEW):
+        for d, _, names in os.walk(top):
+            for n in names:
+                p = os.path.join(d, n)
+                try: out[p] = (hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest(), os.stat(p).st_mtime_ns)
+                except OSError: out[p] = "in use"
+    return out
+
+
+KEYS = [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved", r"HKCU\Software\Classes",
+    r"HKCU\Software\RegisteredApplications", r"HKCU\Software\Microsoft\Windows\Shell\Associations", r"HKCU\Control Panel\NotifyIconSettings",
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications"]
+
+
+def registry(): return {k: subprocess.run(["reg", "query", k, "/s"], capture_output=True).stdout for k in KEYS}
+
+
+def links():
+    out = set()
+    for top in (os.path.join(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu"), os.path.join(os.environ["USERPROFILE"], "Desktop"), os.path.join(os.environ["PROGRAMDATA"], "Microsoft", "Windows", "Start Menu")):
+        for d, _, names in os.walk(top): out |= {os.path.join(d, n) for n in names}
+    return out
+
+
+def tops():
+    """Every window that can be seen on the usual desktop, and whose it is."""
+    out = set()
+    def one(h, _):
+        if hold.is_visible(h):
+            o = hold.w.DWORD()
+            hold.owner_of(h, ctypes.byref(o))
+            out.add((h, o.value))
+        return True
+    hold.enum_windows(hold.CALL(one), 0)
+    return out
+
+
+def programs():
+    t = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, errors="replace").stdout
+    return sorted(re.findall(r'^"(mail(?:-app)?\.exe)","(\d+)"', t, re.M))
+
+
+def left(): return [p for p in os.listdir(tempfile.gettempdir()) if p.startswith(hold.PREFIX) and p != hold.PREFIX + "kept"]
+
+
+class Watch:
+    """What comes to the front and which windows are seen while something runs."""
+    def __enter__(self):
+        self.was, self.tops, self.fronts, self.news, self.going = front(), tops(), set(), set(), True
+        def look():
+            while self.going:
+                self.fronts.add(front())
+                self.news |= tops() - self.tops
+                time.sleep(0.02)
+        self.t = threading.Thread(target=look, daemon=True)
+        self.t.start()
+        return self
+
+    def __exit__(self, *_):
+        self.going = False
+        self.t.join()
+
+
+def begin(which, folder, change=""):
+    """hold.py, and with other numbers where the test needs them."""
+    code = f"import sys; sys.path.insert(0, {HERE!r}); import hold; {change}; sys.exit(hold.begin([{which!r}, {folder!r}]))"
+    line = [sys.executable, "-I", "-c", code] if change else [sys.executable, "-I", os.path.join(HERE, "hold.py"), which, folder]
+    return subprocess.Popen(line, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+
+
+def until(p, word):
+    """Reads what it says until this word."""
+    while True:
+        l = p.stdout.readline()
+        if word in l or not l: return
+
+
+def gone(most=10):
+    end = time.monotonic() + most
+    while time.monotonic() < end and (left() or programs() != still): time.sleep(0.1)
+    return not left() and programs() == still
+
+
+def move():
+    class MOUSE(ctypes.Structure): _fields_ = [("type", ctypes.c_uint32), ("p", ctypes.c_uint32), ("x", ctypes.c_int32), ("y", ctypes.c_int32), ("d", ctypes.c_uint32), ("f", ctypes.c_uint32), ("t", ctypes.c_uint32), ("e", ctypes.c_uint64)]
+    m = MOUSE(type=0, x=3, y=3, f=1)
+    return U.SendInput(1, ctypes.byref(m), ctypes.sizeof(m))
+
+
+def quiet(seconds): time.sleep(max(0, seconds + 1 - hold.unused()))
+
+
+mode, mine = ctypes.c_int(), hold.w.DWORD()
+hold.at_ease(ctypes.byref(mode))
+hold.session_of(os.getpid(), ctypes.byref(mine))
+print(f"unused for {hold.unused():.0f} s, locked {hold.is_locked()}, busy {hold.in_use():.0f} %, state {mode.value}, session {mine.value}, console {hold.console()}", flush=True)
+
+# The installed one, with some mail, and with the key and the folders that it always has.
+few = pathlib.Path(tempfile.mkdtemp(prefix="few-"))
+pool = hold.words_pool()
+for n in range(50): (few / f"{n}.eml").write_bytes(hold.letter(n, 1798500000 + n, pool))
+for words in (["import", str(few)], ["update", "auto", "off"]): check("the usual store takes " + words[0], subprocess.run([os.path.join(NEW, "mail.exe"), *words], capture_output=True).returncode == 0)
+check("the usual store is where the test looks", any(p.endswith("mail.db") for p in files()), len(files()))
+installed = subprocess.Popen([os.path.join(NEW, "mail-app.exe")])
+time.sleep(25)
+still = programs()
+check("the installed one runs", installed.poll() is None and len(still) > 0, len(still))
+window = hold.window_of(installed.pid)
+check("and has a window", window is not None)
+# Another program is in front, as when somebody has something open.
+pad = subprocess.Popen(["notepad.exe"])
+time.sleep(5)
+
+
+def answers():
+    got = ctypes.c_size_t()
+    return installed.poll() is None and bool(hold.send(window, 0, 0, 0, 0, 2000, ctypes.byref(got)))
+
+
+def state(): return files(), registry(), links(), programs(), hold.window_of(installed.pid)
+
+
+def same(before, what):
+    for name, a, b in zip(["its files", "the registry", "the shortcuts", "the programs that run", "its window"], before, state()):
+        differ = [os.path.basename(k) for k in set(a) | set(b) if a.get(k) != b.get(k)][:8] if isinstance(a, dict) and a != b else ""
+        check(f"{what}: {name} did not change", a == b, differ)
+    check(f"{what}: the installed one answers", answers())
+
+
+def last(said): return said.strip().splitlines()[-1] if said.strip() else ""
+
+
+def stored(): return {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in hold.kept().iterdir()} if hold.kept().exists() else {}
+
+
+aside = os.path.join(tempfile.gettempdir(), "aside")
+
+
+def put_back():
+    """As it was after the first call."""
+    hold.remove(hold.kept())
+    shutil.copytree(aside, hold.kept())
+
+
+# 1. As it is meant: before and after. It waits until nobody has used the machine for as long as it wants. Then the same on the desktop that people
+# see, with the store that is there, to compare the numbers.
+quiet(hold.QUIET)
+before = state()
+for change in ("", "hold.DESKTOP = None") if PART == "measure" else ():
+    for which, folder in (("foer", OLD), ("efter", NEW)):
+        name = which + (" on the usual desktop" if change else "")
+        with Watch() as seen:
+            p = begin(which, folder, change)
+            said = p.communicate(timeout=1000)[0]
+        print(f"== {name}\n{said}", flush=True)
+        check(f"{name}: it measured", p.returncode == 0 and f"{hold.ROUNDS} rounds" in said and "connections out: 0" in said, p.returncode)
+        check(f"{name}: its own folder is gone", gone())
+        if which == "foer":
+            check(f"{name}: the store and the numbers are kept, and nothing else", sorted(stored()) == ["foer.json", "mail.db", "store.json"], sorted(stored()))
+            if not change: shutil.copytree(hold.kept(), aside)
+        else: check(f"{name}: it says what it means, and nothing is kept", last(said).startswith(("DOM: BLIV (median", "DOM: TILBAGE (median")) and not stored(), last(said))
+        if change: check(f"{name}: the test can see a window that comes, and it does here", len(seen.news) > 0, f"{len(seen.news)} windows, {len(seen.fronts)} in front")
+        else:
+            check(f"{name}: nothing came to the front", seen.fronts == {seen.was}, len(seen.fronts))
+            check(f"{name}: no window was seen", not seen.news, len(seen.news))
+            same(before, name)
+    put_back()
+
+
+def ends():
+    pad.kill()
+    installed.kill()
+    print("all is well" if not bad else f"{len(bad)} went wrong", flush=True)
+    sys.exit(1 if bad else 0)
+
+
+if PART == "measure": ends()
+
+
+def run(which, folder, change="", most=1000):
+    with Watch() as seen:
+        p = begin(which, folder, change)
+        said = p.communicate(timeout=most)[0]
+    print(f"== {which} {change}\n{said}", flush=True)
+    return p.returncode, said, seen
+
+
+# The same numbers with the computer locked and not, one after the other, twice.
+if PART == "locked":
+    for n in (1, 2):
+        for locked in (False, True):
+            if locked:
+                U.LockWorkStation()
+                time.sleep(5)
+                check("the computer is locked", hold.is_locked())
+                if not hold.is_locked(): ends()
+            quiet(hold.QUIET)
+            for which, folder in (("foer", OLD), ("efter", NEW)):
+                code, said, _ = run(which, folder)
+                check(f"{which}, locked {locked}: it measured, and says so", code == 0 and f"l\u00e5st: {'ja' if locked else 'nej'}" in said, code)
+                if which == "foer" and not os.path.exists(aside): shutil.copytree(hold.kept(), aside)
+                check(f"{which}, locked {locked}: nothing is left", gone())
+                if which == "efter": check(f"locked {locked}: it says what it means", last(said).startswith(("DOM: BLIV (median", "DOM: TILBAGE (median")), last(said))
+            put_back()
+        if n == 1:
+            # Nobody types the password here, so it stays locked. The second time only that is measured.
+            break
+    ends()
+
+# Started as from another computer: a hidden task in the session of the owner, that is gone afterwards.
+if PART == "task":
+    import json
+    def tasks(): return sorted(set(re.findall(r"blood-mail-hold-\w+", subprocess.run(["schtasks.exe", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace").stdout)))
+    home = pathlib.Path(tempfile.mkdtemp(prefix="placed-"))
+    def ask(which, folder, change="", most=1000):
+        env = dict(os.environ, HOLD_PROGRAM=folder, HOLD_CHANGE=change)
+        with open(os.path.join(HERE, "pc-start-joined.py"), "rb") as f, Watch() as seen:
+            r = subprocess.run([sys.executable, "-I", "-X", "utf8", "-", which], stdin=f, capture_output=True, text=True, encoding="utf-8", env=env, timeout=most)
+        print(f"== task {which} {change}\n{r.stdout}{r.stderr}", flush=True)
+        check(f"task {which} {change}: no window was seen and nothing came to the front", not seen.news and seen.fronts == {seen.was}, f"{len(seen.news)}, {len(seen.fronts)}")
+        check(f"task {which} {change}: the task and its folders are gone", not tasks() and not left() and not list(pathlib.Path(tempfile.gettempdir()).glob("blood-mail-hold-*")), tasks())
+        return r.returncode, r.stdout
+    less = "hold.QUIET = 5; hold.COUNT = 3000"
+    quiet(5)
+    before = state()
+    code, said = ask("foer", OLD, less)
+    check("the first call measures", code == 0 and "5 rounds" in said, code)
+    code, said = ask("efter", NEW, less)
+    check("the second one says what it means", code == 0 and last(said).startswith(("DOM: BLIV (median", "DOM: TILBAGE (median")), last(said))
+    same(before, "by a task")
+    code, said = ask("efter", NEW, less)
+    check("without the first call it says nothing", code == 3 and last(said).startswith("DOM: UAFGJORT"), last(said))
+    # It is stopped from outside when it takes longer than it may, also when it does not see that itself.
+    code, said = ask("foer", OLD, less + "; START_MOST = 25")
+    check("it is stopped from outside", code != 0 and gone() and "IKKE" in last(said), last(said))
+    code, said = ask("ryd", NEW)
+    check("ryd leaves nothing", code == 0 and not hold.kept().exists())
+    same(before, "by a task, at the end")
+    ends()
+
+# 2. What it says when the numbers are others.
+NONE = "DOM: UAFGJORT"
+one = {"version": "0.1.8", "store": "a", "keys": 36, "median": 150, "medians": [1] * 5, "locked": False}
+for what, other in (("TILBAGE", {"median": 301}), ("BLIV", {"median": 300}), ("BLIV", {"median": 249}), ("UAFGJORT", {"median": 900, "medians": [1] * 4}), ("UAFGJORT", {"median": 900, "store": "b"}), ("UAFGJORT", {"median": 900, "keys": 35})):
+    check(f"{other}: {what}", hold.verdict(one, {**one, "version": "0.1.9", **other})[0] == what)
+check("350 after 250 stays, and 351 does not", [hold.verdict({**one, "median": 250}, {**one, "version": "0.1.9", "median": m})[0] for m in (350, 351)] == ["BLIV", "TILBAGE"])
+check("locked the one time only says nothing", hold.verdict(one, {**one, "version": "0.1.9", "median": 900, "locked": True})[0] == "UAFGJORT")
+check("one that is missing says nothing", hold.verdict(None, {**one, "median": 900})[0] == hold.verdict(one, None)[0] == "UAFGJORT")
+
+# 3. Somebody moves the mouse, early and late.
+FAST = "hold.QUIET = 5; hold.COUNT = 3000"
+quiet(5)
+p = begin("foer", OLD, FAST)
+said = p.communicate(timeout=800)[0]
+print(said, flush=True)
+check("a first call with less mail", last(said) == "0.1.8 er m\u00e5lt" and p.returncode == 0)
+shutil.copytree(hold.kept(), aside)
+was = stored()
+for which, folder, name, word, after in (("efter", NEW, "while it gets ready", "version", 4), ("efter", NEW, "while it measures", "round 1", 12), ("foer", OLD, "while the first is measured", "round 1", 12)):
+    quiet(5)
+    before = state()
+    p = begin(which, folder, FAST)
+    until(p, word)
+    time.sleep(after)
+    check(f"{name}: it still runs", p.poll() is None)
+    t = time.monotonic()
+    check(f"{name}: the mouse moved", move() == 1 and hold.unused() < 1)
+    while programs() != still and time.monotonic() - t < 20: pass
+    check(f"{name}: its programs are gone", programs() == still, f"{time.monotonic() - t:.1f} s")
+    said = p.communicate(timeout=60)[0]
+    check(f"{name}: it stopped because of that", p.returncode == 4 and "the computer is used" in said, f"{time.monotonic() - t:.1f} s, {p.returncode}")
+    if which == "efter": check(f"{name}: it says nothing about the version, and what the first call kept is still there", last(said).startswith(NONE) and stored() == was, last(said))
+    else: check(f"{name}: the numbers are gone, and the store is not", "IKKE" in last(said) and {k: v for k, v in was.items() if k != "foer.json"} == stored(), last(said))
+    check(f"{name}: nothing is left", gone())
+    same(before, name)
+p = begin("efter", NEW, FAST + "; hold.may_begin = lambda: None; hold.Run.check = hold.Run.stop")
+said = p.communicate(timeout=60)[0]
+check("without the numbers of the first, and when it cannot run, it says nothing", last(said).startswith(NONE) and gone(), last(said))
+put_back()
+move()
+p = begin("efter", NEW)
+said = p.communicate(timeout=60)[0]
+check("just after somebody used it, it does not begin", said.startswith("not now: the computer was used") and p.returncode == 3 and last(said).startswith(NONE) and not left())
+
+# 4. It is ended in the hardest way.
+quiet(5)
+p = begin("efter", NEW, FAST)
+until(p, "done with the store")
+time.sleep(15)
+check("it has programs and a folder before it is ended", len(programs()) > len(still) and len(left()) == 1)
+p.kill()
+t = time.monotonic()
+check("ended the hardest way: nothing is left", gone(20), f"{time.monotonic() - t:.1f} s")
+check("ended the hardest way: the installed one answers", answers())
+check("ended the hardest way: what the first call kept is still there", stored() == was)
+
+# 5. It takes too long, a program goes wrong, there is no program, it is the wrong one, and there are too few rounds.
+p = begin("efter", NEW, FAST + "; hold.MOST = 40")
+t = time.monotonic()
+said = p.communicate(timeout=120)[0]
+check("too long: it stops", p.returncode == 4 and "too long" in said and last(said).startswith(NONE), f"{time.monotonic() - t:.0f} s")
+check("too long: nothing is left", gone())
+p = begin("efter", NEW, FAST)
+until(p, "done with the store")
+time.sleep(12)
+for name, pid in programs():
+    if (name, pid) not in still: subprocess.run(["taskkill", "/f", "/pid", pid], capture_output=True)
+said = p.communicate(timeout=300)[0]
+check("its program ends: it says that it failed, and nothing about the version", p.returncode == 1 and last(said).startswith(NONE), last(said))
+check("its program ends: nothing is left", gone())
+p = begin("efter", NEW, FAST + "; hold.ROUNDS = 1; hold.SLOW = 0; hold.SLOWER = -9999")
+said = p.communicate(timeout=600)[0]
+check("one round is too few, however slow", p.returncode == 0 and last(said).startswith(NONE) and gone(), last(said))
+p = begin("foer", NEW, FAST)
+said = p.communicate(timeout=60)[0]
+check("the first call takes only 0.1.8", p.returncode == 3 and "this is not 0.1.8" in said and gone())
+p = begin("efter", tempfile.gettempdir())
+said = p.communicate(timeout=60)[0]
+check("no program there: it does not begin", said.startswith("not now: there is no installed") and p.returncode == 3 and last(said).startswith(NONE) and not left())
+check("ryd removes what was kept, and only that", subprocess.run([sys.executable, "-I", os.path.join(HERE, "hold.py"), "ryd"]).returncode == 0 and not hold.kept().exists() and os.path.exists(aside))
+p = begin("efter", NEW, FAST)
+said = p.communicate(timeout=60)[0]
+check("without the first call it does not begin", p.returncode == 3 and last(said).startswith(NONE) and not left())
+shutil.rmtree(aside)
+
+# 6. The look at the network finds what it is for.
+me = socket.create_connection(("1.1.1.1", 443), 10)
+check("a connection out is found", hold.far({os.getpid()}) == 1)
+me.close()
+own = socket.socket()
+own.bind(("127.0.0.1", 0))
+own.listen()
+check("one that only this computer reaches is not", hold.far({os.getpid()}) == 0)
+wide = socket.socket()
+wide.bind(("0.0.0.0", 0))
+wide.listen()
+check("one that listens to everybody is found", hold.far({os.getpid()}) == 1)
+
+# 7. Traces that Windows itself makes.
+r = subprocess.run(["reg", "query", "HKCU", "/s", "/f", hold.PREFIX], capture_output=True, text=True, errors="replace").stdout
+print("where Windows itself wrote the name of the folder:", re.findall(r"^HKEY\S.*$", r, re.M)[:8], flush=True)
+
+# 8. A locked computer, when it may not. Not every machine can be locked, and then this is not shown.
+U.LockWorkStation()
+time.sleep(5)
+if hold.is_locked():
+    p = begin("foer", OLD, FAST + "; hold.LOCKED = False")
+    check("locked, when it may not: it does not begin", "locked" in p.communicate(timeout=60)[0] and p.returncode == 3)
+else: print("this machine cannot be locked, so that was not tried", flush=True)
+ends()
