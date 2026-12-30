@@ -136,7 +136,10 @@ def compare_newer(j):
 def left_alone(j):
     """The files that were beside the store, such as copies from before, are as they were. The store itself and its lock are not."""
     now = beside()
-    if any(now.get(n) != x for n, x in j["files beside"].items()): raise Stop("a file beside the store is not as it was")
+    # The copy that the new program makes of this same store has a name from its sum. When it was there from an earlier try, it is written once more.
+    own = f"mail.db.original-{j['sum'][:16]}"
+    if any(now.get(n) != x for n, x in j["files beside"].items() if n != own): raise Stop("a file beside the store is not as it was")
+    if own in j["files beside"] and (own not in now or sum_of(STORE.with_name(own)) != j["sum"]): raise Stop("a file beside the store is not as it was")
 
 
 def go_forward(j):
