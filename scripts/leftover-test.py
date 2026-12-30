@@ -42,41 +42,61 @@ def started(store, env):
 
 
 def main():
+    # A folder as people have them, with a space and other letters, and on Windows with backslashes.
     home = os.path.realpath(tempfile.mkdtemp(prefix="left æøå here "))
     try:
-        # A folder as people have them, with a space and other letters, and on Windows with backslashes.
-        store, words = os.path.join(home, "mail.db"), b"words of all mail " * 1000
-        env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=f"{home}/c", XDG_STATE_HOME=f"{home}/t", APPDATA=f"{home}/a", LOCALAPPDATA=f"{home}/l")
-        index, piece, notes = store + ".search", store + ".search" + PIECE, store + ".search-notes"
-        ok("a daemon starts with no index", started(store, env))
-        for name in (index, index + "-wal", piece, notes): write(name, words)
-        ok("a daemon starts beside an index", started(store, env))
-        ok("the index is gone", not any(os.path.exists(x) for x in (index, index + "-wal", piece)))
-        ok("another file is left as it is", read(notes) == words)
-        # Python lets others read and write what it has open on Windows, and not remove it.
-        write(index, words)
-        write(piece, words)
-        with open(index, "rb"):
-            ok("a daemon starts when one of the files is open", started(store, env))
-            ok("a file that is open has no words left", not os.path.exists(index) or os.path.getsize(index) == 0)
-            ok("it is still there on Windows, and only there", os.path.exists(index) == WINDOWS)
-            ok("the others are gone", not os.path.exists(piece))
-        ok("it goes the next time", started(store, env) and not os.path.exists(index))
-        other = os.path.join(home, "other")
-        write(other, words)
-        os.link(other, index)
-        with open(index, "rb"):
-            ok("a daemon starts when it has another name and is open", started(store, env))
-            ok("what has another name is not emptied", read(other) == words)
-        ok("its name goes the next time, and the other stays", started(store, env) and not os.path.exists(index) and read(other) == words)
-        try: os.symlink(other, index)
-        except OSError as e: print("not tried: no link can be made here,", type(e).__name__, flush=True)
-        else:
-            ok("a daemon starts beside a link", started(store, env))
-            ok("the link and what it leads to are left as they are", os.path.islink(index) and read(other) == words)
+        for name, store in ways_to_write(home):
+            print(f"-- {name}", flush=True)
+            beside(home, store)
     finally: shutil.rmtree(home, ignore_errors=True)
     print("all is as it should be" if not bad else f"{bad} wrong", flush=True)
     sys.exit(1 if bad else 0)
+
+
+def ways_to_write(home):
+    """The same store, as it can be written."""
+    ways = [("as the system writes it", os.path.join(home, "mail.db"))]
+    if WINDOWS:
+        ways.append(("with a slash before the name, as the program does by itself", home + "/mail.db"))
+        far = "\\\\localhost\\" + home[0] + "$" + home[2:]
+        if os.path.isdir(far): ways.append(("as a folder on another computer", os.path.join(far, "mail.db")))
+        else: print("not tried: this computer does not share its disk", flush=True)
+    return ways
+
+
+def beside(home, store):
+    # Each way begins with nothing.
+    shutil.rmtree(home)
+    os.mkdir(home, 0o700)
+    words = b"words of all mail " * 1000
+    env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=f"{home}/c", XDG_STATE_HOME=f"{home}/t", APPDATA=f"{home}/a", LOCALAPPDATA=f"{home}/l")
+    index, piece, notes = store + ".search", store + ".search" + PIECE, store + ".search-notes"
+    ok("a daemon starts with no index", started(store, env))
+    for name in (index, index + "-wal", piece, notes): write(name, words)
+    ok("a daemon starts beside an index", started(store, env))
+    ok("the index is gone", not any(os.path.exists(x) for x in (index, index + "-wal", piece)))
+    ok("another file is left as it is", read(notes) == words)
+    # Python lets others read and write what it has open on Windows, and not remove it.
+    write(index, words)
+    write(piece, words)
+    with open(index, "rb"):
+        ok("a daemon starts when one of the files is open", started(store, env))
+        ok("a file that is open has no words left", not os.path.exists(index) or os.path.getsize(index) == 0)
+        ok("it is still there on Windows, and only there", os.path.exists(index) == WINDOWS)
+        ok("the others are gone", not os.path.exists(piece))
+    ok("it goes the next time", started(store, env) and not os.path.exists(index))
+    other = os.path.join(home, "other")
+    write(other, words)
+    os.link(other, index)
+    with open(index, "rb"):
+        ok("a daemon starts when it has another name and is open", started(store, env))
+        ok("what has another name is not emptied", read(other) == words)
+    ok("its name goes the next time, and the other stays", started(store, env) and not os.path.exists(index) and read(other) == words)
+    try: os.symlink(other, index)
+    except OSError as e: print("not tried: no link can be made here,", type(e).__name__, flush=True)
+    else:
+        ok("a daemon starts beside a link", started(store, env))
+        ok("the link and what it leads to are left as they are", os.path.islink(index) and read(other) == words)
 
 
 main()

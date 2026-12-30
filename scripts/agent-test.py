@@ -279,6 +279,8 @@ def main():
                 home.daemon.kill()
                 home.daemon.wait()
             shutil.rmtree(folder)
+    # A daemon with real files beside an index that a later version left.
+    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "leftover-test.py"), sys.argv[1]], check=True)
     print("agent-test: all well")
 
 
