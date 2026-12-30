@@ -180,7 +180,8 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Space`, `Shift+Space` or `Page Down`, `Page Up` | Scroll the open message |
 | `Home`, `End` | The start and the end of the open message |
 | `O` | Unfold or fold the messages of a thread |
-| `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
+| `M`, `Shift+M` | Copy the message, or the thread, as Markdown, or in the form chosen in the settings |
+| `Shift+T` | Show the message as HTML, as Markdown or as plain text |
 | `X` | Mark the line, and move on |
 | `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
 | `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
@@ -268,7 +269,9 @@ goes from the account that is open, and otherwise from the address that you used
 
 HTML mail is shown as it was made, with its colours, pictures and layout. The app draws it itself, without a browser: no script in it is
 ever run, and a picture on another computer is fetched only when you ask, unless you choose otherwise in the settings. A message that is
-too large or too odd to draw is shown as text, and in the settings you can have all mail as text. `mail read --html` gives the HTML that a message came with, made safe
+too large or too odd to draw is shown as text. Each message can be shown as HTML, as Markdown, which is only what it says with headings, lists, tables and
+links, or as plain text. That is remembered for its sender, and the settings say what the rest begin with. Text that its sender wrote as Markdown is shown
+with its formatting ([more](docs/adr/0026-reading-and-copying.md)). `mail read --html` gives the HTML that a message came with, made safe
 to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
 where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
@@ -355,7 +358,7 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   you leave the page. "Reset all" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
   one: on Windows and Android, from 90 to 130 %. macOS and Linux do not. A phone has no small text and no close lines, because a finger needs the
   room. Nothing that you send changes.
-- **Reading:** mail as it was made or as text, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
+- **Reading:** mail as it was made, as Markdown or as text, what is copied, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
   you say so), and whether the next message or the list comes after archiving and deleting.
 - **Writing:** how long a message can be taken back (5, 10, 20 or 30 seconds), whether `R` answers the sender or everybody, which account new mail is
   from, and whether it is sent with formatting.
