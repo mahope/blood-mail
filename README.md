@@ -201,6 +201,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `N` | Copy the name of a file |
 | `Shift+P` | The files in all mail. There, `/` chooses which |
 | `U` | Mark as read or unread |
+| `.` | Open the next unread message. In the folder of one account it goes on to the inbox of the next account that has something |
 | `L` | Open a link in the message, after showing where it goes |
 | `Q` | Show or hide the quoted text at the end |
 | `G` | All inboxes |
