@@ -305,7 +305,7 @@ is open. Such a draft is not sent again by itself, and by nobody who has not cho
 was sent. To press "Send" or `Ctrl+Enter` once more is never that choice.
 
 When a message went to others too, "Reply to all" is there and stands first. If you answer only the one who wrote, a line says who is
-left out, and a click takes them in. A draft that an agent wrote or changed last says so, in the list and over the text, and so does one that waits for
+left out, and a click takes them in. An answer to all does not go to your own other accounts. When the message did, a line says which, and a click takes them in. A draft that an agent wrote or changed last says so, in the list and over the text, and so does one that waits for
 your yes.
 
 A new message or an answer is written where the open thread was. It is saved each time you pause, and `Esc` closes it
