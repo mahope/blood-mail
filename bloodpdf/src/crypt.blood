@@ -1,0 +1,523 @@
+/// The standard security handler (PDF 32000-1, 7.6 and PDF 2.0 revision 6).
+namespace bloodpdf
+
+@derive(Copy, Eq, Show)
+pub enum Cipher { None, Rc4, Aes128, Aes256 }
+
+/// What a user may do, from the `/P` bits.
+@derive(Copy, Eq, Show)
+pub struct Permissions {
+    pub print: bool = true
+    pub modify: bool = true
+    pub copy: bool = true
+    pub annotate: bool = true
+    pub fill_forms: bool = true
+    pub accessibility: bool = true
+    pub assemble: bool = true
+    pub print_high: bool = true
+}
+
+/// Key material and settings of one encrypted document.
+pub struct Crypt {
+    pub v: i64
+    pub r: i64
+    /// The file encryption key.
+    pub key: Vec<u8>
+    pub strings: Cipher
+    pub streams: Cipher
+    /// Embedded file streams, which can have a filter of their own.
+    pub files: Cipher
+    /// Only the embedded files are encrypted, and the password for them wasn't given.
+    pub files_locked: bool
+    /// Every named crypt filter, for streams that ask for one with a `/Crypt` filter.
+    pub named: Vec<(str, Cipher)>
+    pub p: i32
+    pub encrypt_metadata: bool
+    /// The document was opened with the owner password.
+    pub owner: bool
+    /// Entries of the `/Encrypt` dictionary, ready to write back.
+    pub dict: Dict
+}
+
+/// How to encrypt a document on save.
+pub struct EncryptOptions {
+    pub user: str = ""
+    pub owner: str
+    pub cipher: Cipher = .Aes256
+    /// Key length for RC4: 5 to 16 bytes.
+    pub key_len: u64 = 16
+    pub permissions: Permissions = Permissions {}
+    pub encrypt_metadata: bool = true
+    /// Unpredictable bytes from the caller. This library has no access to a random source,
+    /// and the keys, salts and IVs are only as good as what you pass: give 32 random bytes.
+    pub entropy: Vec<u8>
+}
+
+const PAD: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00,
+    0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A
+]
+
+pub fn Permissions.to_bits(p: Permissions) -> i32 {
+    let v: u32 = 0xFFFF_F0C0
+    if p.print { v |= 4 }
+    if p.modify { v |= 8 }
+    if p.copy { v |= 16 }
+    if p.annotate { v |= 32 }
+    if p.fill_forms { v |= 256 }
+    if p.accessibility { v |= 512 }
+    if p.assemble { v |= 1024 }
+    if p.print_high { v |= 2048 }
+    v.to_i32()
+}
+
+pub fn Permissions.from_bits(bits: i32) -> Permissions {
+    let v = bits.to_u32()
+    Permissions {
+        print: (v & 4) != 0, modify: (v & 8) != 0, copy: (v & 16) != 0, annotate: (v & 32) != 0
+        fill_forms: (v & 256) != 0, accessibility: (v & 512) != 0, assemble: (v & 1024) != 0
+        print_high: (v & 2048) != 0
+    }
+}
+
+/// The permissions the current password or key grants; everything when unencrypted or opened as owner.
+pub fn Doc.permissions(d: Doc) -> Permissions {
+    match d.crypt {
+        .Some(c) => if c.owner { Permissions {} } else { Permissions.from_bits(c.p) }
+        .None => Permissions {}
+    }
+}
+
+/// Drops the encryption, so the next `save` writes a plain file.
+pub fn Doc.remove_encryption(mut d: Doc) {
+    d.crypt = .None
+    d.trailer.remove("Encrypt")
+}
+
+/// The password's bytes in PDFDocEncoding for revisions 2 to 4: Latin-1 where it fits, UTF-8 otherwise.
+priv fn legacy_password(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        if c > 255 { return std.bytes.of_str(s) }
+        out.push(c.to_u8())
+    }
+    out
+}
+
+priv fn padded(pw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = pw[0..std.num.min(pw.len(), 32)].to_vec()
+    let i: u64 = 0
+    while out.len() < 32 {
+        out.push(PAD[i])
+        i += 1
+    }
+    out
+}
+
+priv fn md5v(d: [u8]) -> Vec<u8> {
+    let h = std.crypto.md5(d)
+    h.to_vec()
+}
+
+priv fn legacy_key(pw: [u8], o: [u8], p: i32, id0: [u8], r: i64, n: u64, enc_meta: bool) -> Vec<u8> {
+    let b = padded(pw)
+    b.push_bytes(o[0..std.num.min(o.len(), 32)])
+    b.push_u32_le(p.to_u32())
+    b.push_bytes(id0)
+    if r >= 4 && !enc_meta { b.push_u32_le(0xFFFF_FFFF) }
+    let h = md5v(b)
+    if r >= 3 { for _ in 0..50 { h = md5v(h.view_of()[0..n]) } }
+    h.truncate(n)
+    h
+}
+
+priv fn legacy_u(key: [u8], r: i64, id0: [u8]) -> Vec<u8> {
+    if r < 3 { return rc4(key, PAD) }
+    let b: Vec<u8> = PAD.to_vec()
+    b.push_bytes(id0)
+    let x = rc4(key, md5v(b))
+    for i in 1..20u64 { x = rc4(xor_key(key, i.to_u8()), x) }
+    while x.len() < 32 { x.push(0) }
+    x
+}
+
+priv fn xor_key(key: [u8], i: u8) -> Vec<u8> {
+    let k: Vec<u8> = []
+    for b in key { k.push(b ^ i) }
+    k
+}
+
+priv fn owner_key(pw: [u8], r: i64, n: u64) -> Vec<u8> {
+    let h = md5v(padded(pw))
+    if r >= 3 { for _ in 0..50 { h = md5v(h) } }
+    h.truncate(n)
+    h
+}
+
+/// Algorithm 2.B of PDF 2.0; revision 5 is a single SHA-256.
+priv fn hash_v5(pw: [u8], salt: [u8], udata: [u8], r: i64) -> Vec<u8> {
+    let b = pw.to_vec()
+    b.push_bytes(salt)
+    b.push_bytes(udata)
+    let first = std.crypto.sha256(b)
+    let k: Vec<u8> = first.to_vec()
+    if r < 6 { return k }
+    let i: u64 = 0
+    while true {
+        let one = pw.to_vec()
+        one.push_bytes(k)
+        one.push_bytes(udata)
+        let k1: Vec<u8> = []
+        for _ in 0..64 { k1.push_bytes(one) }
+        let e = aes_cbc_encrypt(k.view_of()[0..16], k.view_of()[16..32], k1)
+        let m: u64 = 0
+        for j in 0..16 { m += e[j].to_u64() }
+        if m % 3 == 0 {
+            let h = std.crypto.sha256(e)
+            k = h.to_vec()
+        } else if m % 3 == 1 {
+            let h = std.crypto.sha384(e)
+            k = h.to_vec()
+        } else {
+            let h = std.crypto.sha512(e)
+            k = h.to_vec()
+        }
+        i += 1
+        if i >= 64 && e[e.len() - 1].to_u64() + 32 <= i { break }
+    }
+    k.truncate(32)
+    k
+}
+
+priv fn cf_cipher(d: Doc, enc: Dict, which: str) -> Cipher { cf_named(d, enc, d.get_name(enc, which)) }
+
+priv fn cf_named(d: Doc, enc: Dict, n: str) -> Cipher {
+    if n == "" || n == "Identity" { return .None }
+    if d.get_dict(enc, "CF") is .Some(cf) {
+        if d.get_dict(cf, n) is .Some(f) {
+            return match d.get_name(f, "CFM") {
+                "V2" => .Rc4
+                "AESV2" => .Aes128
+                "AESV3" => .Aes256
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+fn Crypt.read_filters(mut c: Crypt, d: Doc, enc: Dict) {
+    c.strings = cf_cipher(d, enc, "StrF")
+    c.streams = cf_cipher(d, enc, "StmF")
+    if d.get(enc, "CF") is .Dict(m) { for k in m.keys { c.named.push((k.clone(), cf_named(d, enc, k))) } }
+    c.files = if enc.has("EFF") { cf_cipher(d, enc, "EFF") } else { c.streams }
+}
+
+priv fn str_bytes(d: Doc, m: Dict, k: str) -> Vec<u8> {
+    if d.get(m, k) is .Str(s) { s.clone() } else { [] }
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Works out the file key from the `/Encrypt` dictionary and a password.
+pub fn open_crypt(d: Doc, enc: Dict, password: str) -> Crypt fails { Error } {
+    let filter = d.get_name(enc, "Filter")
+    if filter != "Standard" { fail .Unsupported("security handler $filter") }
+    let v = d.get_int(enc, "V", 0)
+    let r = d.get_int(enc, "R", 2)
+    let p = d.get_int(enc, "P", 0).to_i32()
+    let enc_meta = d.get_bool(enc, "EncryptMetadata", true)
+    let o = str_bytes(d, enc, "O")
+    let u = str_bytes(d, enc, "U")
+    let c = Crypt {
+        v, r, key: [], strings: .Rc4, streams: .Rc4, files: .Rc4, files_locked: false, named: [], p, encrypt_metadata: enc_meta, owner: false, dict: resolved_dict(d, enc, 0)
+    }
+    if v >= 4 {
+        c.read_filters(d, enc)
+    }
+    // With the page content in the clear, a missing password only closes the attachments.
+    let only_files = c.strings is .None && c.streams is .None
+    if v == 5 {
+        if o.len() < 48 || u.len() < 48 { fail .Invalid("short /O or /U in the encryption dictionary") }
+        let pw = std.bytes.of_str(password)
+        pw.truncate(127)
+        let oe = str_bytes(d, enc, "OE")
+        let ue = str_bytes(d, enc, "UE")
+        if oe.len() < 32 || ue.len() < 32 { fail .Invalid("short /OE or /UE in the encryption dictionary") }
+        let zero: [u8; 16] = [0; 16]
+        let ub = u.view_of()[0..48]
+        if same(hash_v5(pw, o.view_of()[32..40], ub, r), o.view_of()[0..32]) {
+            let k = hash_v5(pw, o.view_of()[40..48], ub, r)
+            c.key = aes_cbc_decrypt(k, zero, oe.view_of()[0..32])
+            c.owner = true
+        } else if same(hash_v5(pw, u.view_of()[32..40], [], r), u.view_of()[0..32]) {
+            let k = hash_v5(pw, u.view_of()[40..48], [], r)
+            c.key = aes_cbc_decrypt(k, zero, ue.view_of()[0..32])
+        } else {
+            if !only_files { fail .WrongPassword }
+            c.files_locked = true
+        }
+        return c
+    }
+    if v < 1 || v > 5 || v == 3 { fail .Unsupported("encryption version $v") }
+    let bits = d.get_int(enc, "Length", 40)
+    if v == 4 { bits = 128 }
+    if v == 1 { bits = 40 }
+    if bits < 40 { bits *= 8 }
+    let n = std.num.clamp(bits / 8, 5, 16).to_u64()
+    let id0 = first_id(d)
+    let pw = legacy_password(password)
+    // The owner password decrypts /O to the user password.
+    let ok = owner_key(pw, r, n)
+    let user: Vec<u8> = o.view_of()[0..std.num.min(o.len(), 32)].to_vec()
+    if r < 3 { user = rc4(ok, user) } else {
+        let i: u8 = 20
+        while i > 0 {
+            i -= 1
+            user = rc4(xor_key(ok, i), user)
+        }
+    }
+    let key = legacy_key(user, o, p, id0, r, n, enc_meta)
+    if check_user(key, u, r, id0) {
+        c.key = move key
+        c.owner = true
+        return c
+    }
+    let key2 = legacy_key(pw, o, p, id0, r, n, enc_meta)
+    if !check_user(key2, u, r, id0) {
+        if !only_files { fail .WrongPassword }
+        c.files_locked = true
+        return c
+    }
+    c.key = move key2
+    c
+}
+
+priv fn check_user(key: [u8], u: [u8], r: i64, id0: [u8]) -> bool {
+    let n: u64 = if r < 3 { 32 } else { 16 }
+    if u.len() < n { return false }
+    let want = legacy_u(key, r, id0)
+    same(want.view_of()[0..n], u[0..n])
+}
+
+priv fn first_id(d: Doc) -> Vec<u8> {
+    if d.get_arr(d.trailer, "ID") is .Some(xs) {
+        if xs.len() > 0 {
+            if d.resolve(xs[0]) is .Str(s) { return s.clone() }
+        }
+    }
+    []
+}
+
+/// Deterministic byte stream over the caller's entropy.
+pub struct Rng { priv seed: Vec<u8>, priv n: u64 = 0 }
+
+pub fn Rng.new(seed: [u8]) -> Rng { Rng { seed: seed.to_vec() } }
+
+pub fn Rng.take(mut r: Rng, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < n {
+        let b = r.seed.clone()
+        b.push_u64_be(r.n)
+        r.n += 1
+        let h = std.crypto.sha256(b)
+        out.push_bytes(h)
+    }
+    out.truncate(n)
+    out
+}
+
+/// Builds the key and `/Encrypt` dictionary for a new encryption.
+pub fn make_crypt(o: EncryptOptions, id0: [u8], mut rng: Rng) -> Crypt fails { Error } {
+    if o.entropy.len() < 16 { fail .Invalid("encryption needs at least 16 bytes of entropy") }
+    let p = o.permissions.to_bits()
+    let m = Dict.new()
+    m.set("Filter", name("Standard"))
+    m.set("P", .Int(p.to_i64()))
+    if o.cipher is .Aes256 {
+        let key = rng.take(32)
+        let zero: [u8; 16] = [0; 16]
+        let up = std.bytes.of_str(o.user)
+        up.truncate(127)
+        let op = std.bytes.of_str(o.owner)
+        op.truncate(127)
+        let us = rng.take(16)
+        let u = hash_v5(up, us.view_of()[0..8], [], 6)
+        u.push_bytes(us)
+        let ue = aes_cbc_encrypt(hash_v5(up, us.view_of()[8..16], [], 6), zero, key)
+        let os = rng.take(16)
+        let ov = hash_v5(op, os.view_of()[0..8], u, 6)
+        ov.push_bytes(os)
+        let oe = aes_cbc_encrypt(hash_v5(op, os.view_of()[8..16], u, 6), zero, key)
+        let perms: Vec<u8> = []
+        perms.push_u32_le(p.to_u32())
+        perms.push_u32_le(0xFFFF_FFFF)
+        perms.push(if o.encrypt_metadata { 'T' } else { 'F' })
+        perms.push_str("adb")
+        perms.push_bytes(rng.take(4))
+        m.set("V", .Int(5))
+        m.set("R", .Int(6))
+        m.set("Length", .Int(256))
+        m.set("U", .Str(move u))
+        m.set("UE", .Str(move ue))
+        m.set("O", .Str(move ov))
+        m.set("OE", .Str(move oe))
+        m.set("Perms", .Str(aes_cbc_encrypt(key, zero, perms)))
+        set_cf(mut m, "AESV3", 32, o.encrypt_metadata)
+        return Crypt {
+            v: 5, r: 6, key, strings: .Aes256, streams: .Aes256, files: .Aes256, files_locked: false, named: [], p, encrypt_metadata: o.encrypt_metadata, owner: true
+            dict: m
+        }
+    }
+    let aes = o.cipher is .Aes128
+    if o.cipher is .None { fail .Invalid("no cipher chosen") }
+    let n = if aes { 16u64 } else { std.num.clamp(o.key_len, 5, 16) }
+    let r: i64 = if aes { 4 } else if n == 5 { 2 } else { 3 }
+    if r == 2 {
+        p = (p.to_u32() | 0xF00).to_i32()
+        m.set("P", .Int(p.to_i64()))
+    }
+    let up = legacy_password(o.user)
+    let op = legacy_password(if o.owner == "" { o.user } else { o.owner })
+    let ok = owner_key(op, r, n)
+    let ov = rc4(ok, padded(up))
+    if r >= 3 { for i in 1..20u64 { ov = rc4(xor_key(ok, i.to_u8()), ov) } }
+    let key = legacy_key(up, ov, p, id0, r, n, o.encrypt_metadata)
+    m.set("U", .Str(legacy_u(key, r, id0)))
+    m.set("O", .Str(move ov))
+    m.set("R", .Int(r))
+    m.set("V", .Int(if aes { 4 } else if n == 5 { 1 } else { 2 }))
+    m.set("Length", .Int((n * 8).to_i64()))
+    if aes { set_cf(mut m, "AESV2", 16, o.encrypt_metadata) }
+    let c: Cipher = if aes { .Aes128 } else { .Rc4 }
+    let v: i64 = if aes { 4 } else if n == 5 { 1 } else { 2 }
+    Crypt { v, r, key, strings: c, streams: c, files: c, files_locked: false, named: [], p, encrypt_metadata: o.encrypt_metadata || !aes, owner: true, dict: m }
+}
+
+priv fn set_cf(mut m: Dict, cfm: str, len: i64, meta: bool) {
+    let f = Dict.typed("CryptFilter")
+    f.set("CFM", name(cfm))
+    f.set("AuthEvent", name("DocOpen"))
+    f.set("Length", .Int(len))
+    let cf = Dict.new()
+    cf.set("StdCF", .Dict(move f))
+    m.set("CF", .Dict(move cf))
+    m.set("StmF", name("StdCF"))
+    m.set("StrF", name("StdCF"))
+    if !meta { m.set("EncryptMetadata", .Bool(false)) }
+}
+
+priv fn Crypt.object_key(c: Crypt, id: Id, how: Cipher) -> Vec<u8> {
+    if how is .Aes256 { return c.key.clone() }
+    let b = c.key.clone()
+    b.push(id.num.to_u8())
+    b.push((id.num >> 8).to_u8())
+    b.push((id.num >> 16).to_u8())
+    b.push(id.gen.to_u8())
+    b.push((id.gen >> 8).to_u8())
+    if how is .Aes128 { b.push_str("sAlT") }
+    let h = md5v(b)
+    h.truncate(std.num.min(c.key.len() + 5, 16))
+    h
+}
+
+pub fn Crypt.decrypt(c: Crypt, id: Id, how: Cipher, data: [u8]) -> Vec<u8> {
+    match how {
+        .None => data.to_vec()
+        .Rc4 => rc4(c.object_key(id, how), data)
+        _ => aes_pdf_decrypt(c.object_key(id, how), data)
+    }
+}
+
+pub fn Crypt.encrypt(c: Crypt, id: Id, how: Cipher, data: [u8], mut rng: Rng) -> Vec<u8> {
+    match how {
+        .None => data.to_vec()
+        .Rc4 => rc4(c.object_key(id, how), data)
+        _ => aes_pdf_encrypt(c.object_key(id, how), rng.take(16), data)
+    }
+}
+
+/// Encrypts or decrypts every string in `o`, and its stream data.
+pub fn Crypt.apply(c: Crypt, id: Id, move o: Obj, encrypt: bool, mut rng: Rng) -> Obj {
+    match move o {
+        .Str(s) => .Str(if encrypt { c.encrypt(id, c.strings, s, mut rng) } else { c.decrypt(id, c.strings, s) })
+        .Arr(xs) => {
+            let out: Vec<Obj> = []
+            for x in move xs { out.push(c.apply(id, move x, encrypt, mut rng)) }
+            .Arr(out)
+        }
+        .Dict(m) => .Dict(c.apply_dict(id, move m, encrypt, mut rng))
+        .Stream(s) => {
+            let how = c.streams
+            let t: view str = match s.dict.get("Type") { .Some(x) => x.name_str(), .None => "" }
+            if t == "EmbeddedFile" { how = if c.files_locked { .None } else { c.files } }
+            if t == "XRef" || (t == "Metadata" && !c.encrypt_metadata) { how = .None }
+            if t == "XRef" { return .Stream(s) }
+            let dict = s.dict.clone()
+            if c.files_locked {} else if crypt_filter(s.dict) is .Some(n) {
+                // `/Identity` stays in the clear. Other filters belong to the old encryption, and
+                // version 4 introduced the filter, so it goes when it can't be written.
+                if n != "Identity" || (encrypt && c.v < 4) { drop_crypt_filter(mut dict) } else { how = .None }
+                if n != "Identity" && !encrypt { for x in c.named { if x.0 == n { how = x.1.clone() } } }
+            }
+            let data = if encrypt { c.encrypt(id, how, s.data, mut rng) } else { c.decrypt(id, how, s.data) }
+            .Stream(Stream { dict: c.apply_dict(id, move dict, encrypt, mut rng), data })
+        }
+        other => other
+    }
+}
+
+/// The crypt filter that a stream names with a leading `/Crypt` filter.
+priv fn crypt_filter(m: Dict) -> Option<str> {
+    let (first, parms): (Obj, Obj) = (m.take_copy("Filter"), m.take_copy("DecodeParms"))
+    if first is .Arr(xs) { first = if xs.len() > 0 { xs[0].clone() } else { .Null } }
+    if !first.is_name("Crypt") { return .None }
+    if parms is .Arr(xs) { parms = if xs.len() > 0 { xs[0].clone() } else { .Null } }
+    let n: str = if parms is .Dict(p) { p.take_copy("Name").name_str().to_owned() } else { "" }
+    .Some(if n == "" { "Identity" } else { n })
+}
+
+priv fn drop_crypt_filter(mut m: Dict) {
+    for k in ["Filter", "DecodeParms"] {
+        if m.take_copy(k) is .Arr(xs) {
+            let rest = xs.clone()
+            let _ = try rest.remove(0)
+            if rest.len() > 0 { m.set(k, .Arr(rest)) } else { m.remove(k) }
+        } else { m.remove(k) }
+    }
+}
+
+/// A copy without indirect references, since the encryption dictionary is written on its own.
+priv fn resolved_dict(d: Doc, m: Dict, depth: u64) -> Dict {
+    let out = Dict.new()
+    for k in m.keys {
+        let v = d.get(m, k)
+        match v {
+            .Dict(x) => { if depth < 4 { out.set(k, .Dict(resolved_dict(d, x, depth + 1))) } }
+            .Arr(xs) => {
+                let ys: Vec<Obj> = []
+                for x in xs { ys.push(d.resolve(x).to_owned()) }
+                out.set(k, .Arr(ys))
+            }
+            x => out.set(k, x.to_owned())
+        }
+    }
+    out
+}
+
+priv fn Crypt.apply_dict(c: Crypt, id: Id, move m: Dict, encrypt: bool, mut rng: Rng) -> Dict {
+    // The /Contents of a signature is never encrypted.
+    let sig = m.has("ByteRange") && m.has("Contents")
+    let out = Dict.new()
+    let i: u64 = 0
+    for v in move m.vals {
+        let k = m.keys[i].clone()
+        i += 1
+        if sig && k == "Contents" { out.set(k, move v) } else { out.set(k, c.apply(id, move v, encrypt, mut rng)) }
+    }
+    out
+}

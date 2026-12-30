@@ -1,0 +1,93 @@
+namespace actions
+
+// The owner asks an agent to sum up a thread, to translate it, to write a draft of an answer, or something else in words. The agent finds the task,
+// does it with what it may do already, and answers with a text, a draft, or both. A task gives no access to anything, and nothing is sent because of
+// it: a draft from it is sent as any other. See docs/adr/0046-tasks-for-agents.md.
+
+/// What can be asked for, in the order that it is offered.
+pub const CHORES: [str; 4] = ["sum-up", "translate", "draft", "other"]
+/// The most that the owner can write with a task, and an agent with its answer.
+pub const MOST_WORDS: u64 = 2_000
+pub const MOST_ANSWER: u64 = 20_000
+
+/// The same text without what nobody can see, because the owner reads it and may copy it.
+priv fn plain_words(text: str) -> str { core.without_hidden(compose.clean(text)).trim().clone() }
+
+priv fn list_tasks(mut s: store.Store, who: Caller, thread: Option<i64>, accounts: Vec<i64>) -> Output needs { std.sys.Fs } fails { store.Error } {
+    if who.owner { return .Tasks { list: s.tasks(accounts, thread)?, undo: .None } }
+    .Tasks { list: [t.clone() for t in s.tasks_for(who.agent_name(), accounts)? if thread is .None || thread == .Some(t.thread)], undo: .None }
+}
+
+/// One that the caller may know of. One for another agent is not found, in the same words as none at all.
+priv fn need_task(mut s: store.Store, who: Caller, name: str) -> store.Task needs { std.sys.Fs } fails { store.Error } {
+    let t: Option<store.Task> = s.task(name)?
+    if t is .Some(x) && who.sees(x.account) && (who.owner || x.agent == who.agent_name()) { x.clone() } else { fail .NotFound { what: "task $name" } }
+}
+
+priv fn give_task(mut s: store.Store, who: Caller, thread: i64, agent: str, what: str, words: str, accounts: Vec<i64>, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let a: store.Agent = s.agent_called(agent)?
+    // What it is asked to do gives it nothing that it does not have.
+    if !a.grants.view_of().any({ g => g.account == accounts[0] && g.lasts(now) }) { fail .Invalid { why: "${a.name} has no access to the account that this is in" } }
+    if !CHORES.to_vec().contains(what) { fail .Invalid { why: "what is one of ${std.text.join(CHORES.to_vec(), ", ")}" } }
+    let said: str = plain_words(words)
+    if said.len() > MOST_WORDS { fail .Invalid { why: "that is more than $MOST_WORDS bytes" } }
+    if what == "translate" && said.len() == 0 { fail .Invalid { why: "say into which language" } }
+    if what == "other" && said.len() == 0 { fail .Invalid { why: "say what to do" } }
+    if s.tasks_for(a.name, [x.id for x in s.accounts()?])?.len() >= store.MOST_WAITING { fail .Invalid { why: "${store.MOST_WAITING} tasks wait for ${a.name} already" } }
+    let undo: Option<i64> = s.keep_task(store.Task { name: s.new_key()?, thread, agent: a.name.clone(), what: what.clone(), words: said, asked: now }, who.actor(), Action.GiveTask.spec().name, now)?
+    .Tasks { list: s.tasks(accounts, .Some(thread))?, undo }
+}
+
+/// Only the agent that was asked answers, and once. The owner takes a task away instead.
+priv fn answer_task(mut s: store.Store, who: Caller, name: str, text: str, draft: Option<i64>, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    if who.owner { fail .Invalid { why: "only the agent that was asked can answer" } }
+    let t: store.Task = need_task(mut s, who, name)?
+    if !t.waits() { fail .Invalid { why: "it has an answer already" } }
+    let said: str = plain_words(text)
+    if said.len() > MOST_ANSWER { fail .Invalid { why: "an answer is at most $MOST_ANSWER bytes" } }
+    if said.len() == 0 && draft is .None { fail .Invalid { why: "answer with a text, a draft, or both" } }
+    let _ = s.keep_task(store.Task { answered: now, answer: said, draft: draft ?? 0, ..t }, who.actor(), Action.AnswerTask.spec().name, now, who.agent)?
+    .Tasks { list: [], undo: .None }
+}
+
+priv fn drop_task(mut s: store.Store, who: Caller, name: str, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let t: store.Task = need_task(mut s, who, name)?
+    let undo: Option<i64> = s.drop_task(t, who.actor(), Action.DropTask.spec().name, now)?
+    .Tasks { list: s.tasks([t.account], .Some(t.thread))?, undo }
+}
+
+priv fn put_tasks(mut w: std.json.Writer, list: Vec<store.Task>, undo: Option<i64>) {
+    w.key("tasks")
+    w.begin_array()
+    for t in list {
+        w.begin_object()
+        w.field_str("task", t.name)
+        w.field_i64("thread", t.thread)
+        w.field_i64("account", t.account)
+        w.field_str("agent", t.agent)
+        w.field_str("what", t.what)
+        w.field_str("words", t.words)
+        w.field_i64("asked", t.asked)
+        w.field_i64("answered", t.answered)
+        w.field_str("answer", t.answer)
+        w.field_i64("draft", t.draft)
+        w.key(STRANGER)
+        w.begin_object()
+        w.field_str("subject", t.heading)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.field_opt("undo", undo)
+}
+
+priv fn tasks_in(v: std.json.Value) -> Vec<store.Task> fails { Refusal } {
+    let out: Vec<store.Task> = []
+    for x in list_in(v, "tasks")? {
+        out.push(store.Task {
+            name: str_in(x, "task")?, thread: int_in(x, "thread")?, account: int_in(x, "account")?, agent: str_in(x, "agent")?, what: str_in(x, "what")?, words: str_in(x, "words")?,
+            asked: int_in(x, "asked")?, answered: int_in(x, "answered")?, answer: str_in(x, "answer")?, draft: int_in(x, "draft")?, heading: str_in(get(x, STRANGER)?, "subject")?,
+        })
+    }
+    out
+}

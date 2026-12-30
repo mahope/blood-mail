@@ -1,26 +1,52 @@
 namespace own
 
-test "what is made is for this user only, and what is open or belongs to somebody else is seen" {
+/// Where tests make real folders. Windows has no /tmp, and says itself where such things go.
+fn temp_root() -> str needs { std.sys.Env } { if std.os.target() is .Windows { std.sys.Env.var("TEMP") ?? "." } else { "/tmp" } }
+
+/// Lets every user of this computer read a file or a folder on Windows, as somebody else's program can have done. Elsewhere its mode says that.
+priv fn let_others_read(path: str) -> bool needs { std.sys.Process } { lists([path.clone(), "/grant", "*S-1-1-0:(R)"]) }
+
+/// Changes an access list on Windows, with the program that it has for that.
+priv fn lists(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let all: Vec<str> = [args[0].replace("/", "\\")]
+    for i in 1..args.len() { all.push(args[i].clone()) }
+    let r: Option<std.sys.Output> = try std.sys.Process.run_status(std.sys.Command { program: "C:\\Windows\\System32\\icacls.exe", args: all, cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0 })
+    r is .Some(o) && o.status is .Code(0)
+}
+
+test "what is made is for this user only, and what is made by others or is gone is not" {
     provide { std.sys.Host, Real } {
-        let dir: str = "/tmp/own-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        let dir: str = "${temp_root()}/own-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
         assert make_folder(dir) && make_folder(dir)
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert whose_folder(dir) is .Ours
         // Windows answers only for a folder, and we ask with the name of a file.
         assert make_store("$dir/a") && room("$dir/a") is .Some(_) && room(dir) is .Some(_)
         assert make_store("$dir/a") && make_store("$dir/a") && !make_store("$dir/missing/a")
-        // The rest asks for modes, for a file that is not made on Windows and for those of the system, which have other names there.
-        if std.os.target() is .Windows { return }
         std.sys.Fs.create_dir_mode("$dir/shared", 0o755)?
         assert whose_folder("$dir/shared") is .Open && whose_folder("$dir/nothing") is .Unknown
-        for name in ["a", "a.lock", "a-wal", "a-shm"] {
-            let fd: std.os.Fd = std.sys.Fs.open("$dir/$name", .Read)?
-            let ours: Kept = whose(fd)
-            std.sys.Fs.close(move fd)?
-            assert ours is .Ours
-        }
+        let made: Vec<str> = files_of("$dir/a", std.os.target())
+        assert made.len() == if std.os.target() is .Windows { 3 } else { 4 }
+        for path in made { assert whose_file(path)? is .Ours }
         // What the database made by itself is seen. A log that is not there yet would be made for everybody.
         assert beside_is_ours("$dir/a") && !beside_is_ours("$dir/nothing")
+    }
+}
+
+/// Whose a file is, seen from the file that was opened.
+priv fn whose_file(path: str) -> Kept needs { Guard, std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    let out: Kept = whose(fd)
+    std.sys.Fs.close(move fd)?
+    out
+}
+
+test "where a mode says who may read a file, what others can read or somebody else has is seen" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert make_store("$dir/a")
         std.sys.Fs.remove("$dir/a-shm")?
         assert beside_is_ours("$dir/a")
         std.sys.Fs.remove("$dir/a-wal")?
@@ -29,12 +55,46 @@ test "what is made is for this user only, and what is open or belongs to somebod
         assert !beside_is_ours("$dir/a")
         // These belong to the system, unless the system runs the tests.
         let theirs: Kept = if std.os.current_euid() == .Some(0) { .Open } else { .Theirs }
-        assert whose_folder("/etc") == theirs
-        let list: std.os.Fd = std.sys.Fs.open("/etc/passwd", .Read)?
-        let found: Kept = whose(list)
-        std.sys.Fs.close(move list)?
-        assert found == theirs
+        assert whose_folder("/usr") == theirs && whose_file("/etc/passwd")? == theirs
     }
+}
+
+test "on Windows a file or a folder that its access list lets others read is seen, closed again when it is ours, and never when it is not" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.Host, Real } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert make_store("$dir/a") && make_folder("$dir/in")
+        for path in ["$dir/a", "$dir/a-wal"] {
+            assert whose_file(path)? is .Ours && let_others_read(path) && whose_file(path)? is .Open
+        }
+        assert !beside_is_ours("$dir/a") && let_others_read("$dir/in") && whose_folder("$dir/in") is .Open
+        // The next time that the store is opened, its files are closed to others. So is a folder.
+        assert make_store("$dir/a") && beside_is_ours("$dir/a") && whose_file("$dir/a")? is .Ours
+        assert make_folder("$dir/in") && whose_folder("$dir/in") is .Ours
+        // Who is only kept out does no harm. A line for one more group does, also beside that one.
+        assert lists(["$dir/a", "/deny", "*S-1-1-0:(WD)"]) && whose_file("$dir/a")? is .Ours
+        assert lists(["$dir/a", "/grant", "*S-1-5-32-545:(R)"]) && whose_file("$dir/a")? is .Open
+        std.sys.Fs.remove("$dir/a-wal")?
+        assert !beside_is_ours("$dir/a")
+        // What is made in a folder of ours without saying for whom has what the folder hands down, and what is made in one that is open is open.
+        std.sys.Fs.write("$dir/in/plain", [])?
+        assert whose_file("$dir/in/plain")? is .Ours
+        assert lists(["$dir/in", "/grant", "*S-1-1-0:(OI)(R)"])
+        std.sys.Fs.write("$dir/in/later", [])?
+        assert whose_file("$dir/in/later")? is .Open
+        // These belong to the system, and stay as they are.
+        assert whose_folder("C:\\Windows") is .Theirs && whose_file("C:\\Windows\\System32\\cmd.exe")? is .Theirs
+        assert !make_folder("C:\\Windows") && whose_folder("C:\\Windows") is .Theirs
+        // A folder in the place of a file is not one of ours, nor a file in the place of a folder.
+        assert !make_file("$dir/in") && !make_folder("$dir/a")
+    }
+}
+
+priv fn new_folder() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir: str = "${temp_root()}/own-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
 }
 
 test "the file that the database would take for another program is not made on Windows" {
@@ -46,7 +106,7 @@ test "the file that the database would take for another program is not made on W
 test "the memory of this program is not in core dumps after it asked for that" {
     provide { Real } {
         let before: bool = has_no_dumps()
-        assert no_dumps() && !before && has_no_dumps() == (std.os.target() is .Linux)
+        assert no_dumps() && !before && has_no_dumps() == (std.os.target() is .Linux | .MacOs)
     }
 }
 
@@ -54,6 +114,44 @@ test "a limit for memory can be asked for where there is a lower one already" {
     // So much is no limit for the other tests in this process. On Windows it would be one for how many processes they start.
     if !(std.os.target() is .Linux) { return }
     provide { Real } { for bytes in [1u64 << 42, 1u64 << 41, 1u64 << 42] { assert most_memory(bytes) } }
+}
+
+/// Changes the access list of a file, as an owner does it on a Mac.
+priv fn lets(what: str, path: str) -> bool needs { std.sys.Process } { changes(["+a", what.clone(), path.clone()]) }
+priv fn changes(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let r: Option<std.sys.Output> = try std.sys.Process.run_status(std.sys.Command { program: "/bin/chmod", args: args.clone(), cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0 })
+    r is .Some(o) && o.status is .Code(0)
+}
+
+test "on a Mac an access list that lets others in is seen, though the mode says that nobody is" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, Real } {
+        let dir: str = "${temp_root()}/own-test-${std.enc.hex_str(std.sys.Random.bytes(8)?)}"
+        assert make_folder(dir)
+        // One of the lists says that nobody may take the file away.
+        defer {
+            let _ = changes(["-R", "-N", dir.clone()])
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+        for (n, what, want) in [(1u64, "everyone allow read", Kept.Open), (2, "group:staff allow write", .Open), (3, "everyone allow readattr", .Open), (4, "everyone deny delete", .Ours), (5, "everyone deny read,write", .Ours)] {
+            let path: str = "$dir/$n"
+            assert make_file(path)
+            let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+            let (before, did): (Kept, bool) = (whose(fd), lets(what, path))
+            let after: Kept = whose(fd)
+            std.sys.Fs.close(move fd)?
+            assert before is .Ours && did && after == want && std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        }
+        // One that keeps others out does not hide the one that lets them in.
+        assert lets("everyone allow read", "$dir/4")
+        let both: std.os.Fd = std.sys.Fs.open("$dir/4", .Read)?
+        let seen: Kept = whose(both)
+        std.sys.Fs.close(move both)?
+        assert seen is .Open
+        // A folder can hand its list down to what is made in it, whatever mode that is made with.
+        assert make_folder("$dir/in") && whose_folder("$dir/in") is .Ours && lets("everyone allow read,file_inherit", "$dir/in") && whose_folder("$dir/in") is .Open
+        assert make_store("$dir/in/a") && !beside_is_ours("$dir/in/a")
+    }
 }
 
 test "the system says how much memory there is, and how much of it is to spare" {

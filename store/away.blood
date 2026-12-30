@@ -1,0 +1,171 @@
+namespace store
+
+// The answer that the mail server of an account gives by itself while the owner is away. The server writes and sends it, so it works when this
+// device is off, and nothing here ever answers anybody. What the owner wants is a thing of its own, and so is what the server last said. The server
+// is told when the two are different. See docs/adr/0049-rules.md.
+
+const AWAY: str = "vacation"
+const AWAY_THERE: str = "vacation-there"
+
+/// The longest answer and the longest subject, in bytes.
+pub const MOST_AWAY: u64 = 10_000
+pub const MOST_AWAY_SUBJECT: u64 = 250
+/// The latest end, in seconds since 1970. It is in the year 2255, and times much later than that cannot be counted in nanoseconds.
+pub const LATEST_AWAY: i64 = 9_000_000_000
+
+/// What the server is to do. `until` is 0 when it goes on until the owner ends it.
+@derive(Eq, Show)
+pub struct AwayWish { pub on: bool = false, pub until: i64 = 0, pub subject: str = "", pub text: str = "" }
+
+/// How it is with one account.
+@derive(Eq, Show)
+pub struct Away {
+    pub account: i64 = 0
+    /// The server can do it, and the account may send. It was so the last time that the program signed in.
+    pub offered: bool = false
+    /// What the owner wants, or what the server says when it knows that.
+    pub wish: AwayWish = AwayWish {}
+    /// The server has not heard it yet.
+    pub waits: bool = false
+    /// Why the server would not, or nothing.
+    pub problem: str = ""
+}
+
+/// Whether it answers now.
+pub fn Away.answers(a: Away, now: i64) -> bool { a.wish.on && !a.waits && (a.wish.until == 0 || a.wish.until > now) }
+
+/// What the server said, and `sent` is what it was last told by this device.
+priv struct AwayThere { offered: bool = false, there: AwayWish = AwayWish {}, sent: str = "", problem: str = "" }
+
+priv fn away_name(account: i64) -> str { "$AWAY $account" }
+priv fn there_name(account: i64) -> str { "$AWAY_THERE $account" }
+
+priv fn put_wish(mut w: std.json.Writer, a: AwayWish) {
+    w.field_bool("on", a.on)
+    w.field_i64("until", a.until)
+    w.field_str("subject", a.subject)
+    w.field_str("text", a.text)
+}
+
+priv fn wish_value(a: AwayWish) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    put_wish(mut w, a)
+    w.end_object()
+    w.finish()
+}
+
+priv fn wish_in(value: str) -> AwayWish {
+    let v: Vec<(str, std.json.Value)> = in_value(value)
+    AwayWish { on: yes_of(v, "on"), until: number_from(v, "until"), subject: text_of(v, "subject"), text: text_of(v, "text") }
+}
+
+priv fn there_of(mut s: Store, account: i64) -> AwayThere needs { std.sys.Fs } fails { Error } {
+    let .Some(t) = s.thing(there_name(account))? else { return AwayThere {} }
+    let v: Vec<(str, std.json.Value)> = in_value(t.value)
+    AwayThere { offered: yes_of(v, "offered"), there: wish_in(t.value), sent: text_of(v, "sent"), problem: text_of(v, "problem") }
+}
+
+/// What the server says is no change by the owner, so it cannot be undone.
+priv fn put_there(mut s: Store, account: i64, a: AwayThere, now: i64) needs { std.sys.Fs } fails { Error } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    put_wish(mut w, a.there)
+    w.field_bool("offered", a.offered)
+    w.field_str("sent", a.sent)
+    w.field_str("problem", a.problem)
+    w.end_object()
+    put_thing(mut s, Thing { name: there_name(account), kind: AWAY_THERE.clone(), account, value: w.finish(), changed: now })?
+}
+
+/// What the server is still to hear, as it is kept. When the owner has taken back the first answer that was ever asked for, that is to end it.
+priv fn away_wanted(mut s: Store, account: i64, there: AwayThere) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if s.thing(away_name(account))? is .Some(t) { return if t.value == there.sent { .None } else { .Some(t.value.clone()) } }
+    if there.sent.len() == 0 || !wish_in(there.sent).on { return .None }
+    .Some(wish_value(AwayWish { on: false, ..wish_in(there.sent) }))
+}
+
+/// How it is with this account.
+pub fn Store.away(mut s: Store, account: i64) -> Away needs { std.sys.Fs } fails { Error } {
+    if version(mut s)? < MINE_STEP { return Away { account } }
+    let there: AwayThere = there_of(mut s, account)?
+    let wanted: Option<str> = away_wanted(mut s, account, there)?
+    Away { account, offered: there.offered, wish: if wanted is .Some(w) { wish_in(w) } else { there.there.clone() }, waits: wanted is .Some(_), problem: there.problem.clone() }
+}
+
+/// Says what the server is to answer with. It hears it the next time that this account is in touch with it. Gives the number to undo it with.
+pub fn Store.set_away(mut s: Store, account: i64, wish: AwayWish, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let .Some(v) = s.server(account)? else { fail .Invalid { why: "this account has no mail server that could answer" } }
+    if v.read_only { fail .Invalid { why: "this account is read-only, so nothing is changed on its server and nothing is sent from it" } }
+    let there: AwayThere = there_of(mut s, account)?
+    if !there.offered { fail .Invalid { why: "the mail server of this account does not offer to answer while you are away" } }
+    let had: AwayWish = s.away(account)?.wish
+    let w: AwayWish = AwayWish { on: wish.on, until: wish.until, subject: core.clean_line(wish.subject).trim().clone(), text: core.clean_text(wish.text).trim().clone() }
+    if !w.on {
+        // The words stay for the next time.
+        w = AwayWish { on: false, ..had }
+    } else {
+        if w.text.len() == 0 { fail .Invalid { why: "write what the answer says" } }
+        if w.text.len() > MOST_AWAY || w.subject.len() > MOST_AWAY_SUBJECT { fail .Invalid { why: "an answer is at most $MOST_AWAY bytes, and its subject $MOST_AWAY_SUBJECT" } }
+        if w.until != 0 && w.until <= now { fail .Invalid { why: "that time has passed already" } }
+        if w.until > LATEST_AWAY { fail .Invalid { why: "that time is too far off" } }
+    }
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try {
+        // The same once more is a new try when the server would not, and when it was changed in another program since.
+        let same: bool = s.thing(away_name(account))? is .Some(t) && t.value == wish_value(w)
+        if same || there.problem.len() > 0 { put_there(mut s, account, AwayThere { sent: if same && w != there.there { "" } else { there.sent.clone() }, problem: "", ..there }, now)? }
+        keep_in(mut s, Thing { name: away_name(account), kind: AWAY.clone(), account, value: wish_value(w) }, .None, actor, action, now)?
+    }
+    finish(mut s, r)?
+}
+
+/// In a copy that is gone back to, the owner has not asked again. What waited to turn the answer on, or to change what it says, is let go.
+/// That it is to end is still told. Gives whether there was something.
+priv fn drop_waiting_away(mut s: Store, account: i64, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    if version(mut s)? < MINE_STEP { return false }
+    let there: AwayThere = there_of(mut s, account)?
+    let .Some(w) = away_wanted(mut s, account, there)? else { return false }
+    if !wish_in(w).on { return false }
+    if there.sent.len() == 0 { let _ = run(mut s, "DELETE FROM things WHERE name = ?", [txt(away_name(account))])? } else {
+        put_thing(mut s, Thing { name: away_name(account), kind: AWAY.clone(), account, value: there.sent.clone(), changed: now })?
+    }
+    true
+}
+
+/// What the server has to be told now, and how that is kept. Nothing for an account that is read-only.
+pub fn Store.away_to_send(mut s: Store, account: i64) -> Option<(AwayWish, str)> needs { std.sys.Fs } fails { Error } {
+    if version(mut s)? < MINE_STEP { return .None }
+    let .Some(v) = s.server(account)? else { return .None }
+    let there: AwayThere = there_of(mut s, account)?
+    if v.read_only || !there.offered { return .None }
+    if away_wanted(mut s, account, there)? is .Some(w) { .Some((wish_in(w), w.clone())) } else { .None }
+}
+
+/// Notes whether the server can do it, for an account that may send.
+pub fn Store.offer_away(mut s: Store, account: i64, offered: bool, now: i64) needs { std.sys.Fs } fails { Error } {
+    if version(mut s)? < MINE_STEP { return }
+    let there: AwayThere = there_of(mut s, account)?
+    // Most servers cannot, and nothing is written about them.
+    if there.offered != offered { put_there(mut s, account, AwayThere { offered, ..there }, now)? }
+}
+
+/// Notes what the server has. The owner can have changed it in another program.
+pub fn Store.away_is(mut s: Store, account: i64, is_so: AwayWish, now: i64) needs { std.sys.Fs } fails { Error } {
+    let there: AwayThere = there_of(mut s, account)?
+    if there.there != is_so { put_there(mut s, account, AwayThere { there: is_so.clone(), ..there }, now)? }
+}
+
+/// Notes what came of telling it. `kept` is from `away_to_send`: the owner can have wished for something else meanwhile, and then that is told next.
+/// With `problem` the server would not, and is not asked again before the owner says so.
+pub fn Store.away_told(mut s: Store, account: i64, kept: str, problem: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    let there: AwayThere = there_of(mut s, account)?
+    put_there(mut s, account, AwayThere { there: if problem.len() == 0 { wish_in(kept) } else { there.there.clone() }, sent: kept.clone(), problem: problem.clone(), ..there }, now)?
+}
+
+/// How it is with every account that has a server.
+pub fn Store.aways(mut s: Store) -> Vec<Away> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Away> = []
+    for v in s.servers()? { out.push(s.away(v.account)?) }
+    out
+}

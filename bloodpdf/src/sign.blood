@@ -1,0 +1,374 @@
+/// Digital signatures: listing, checking and making them.
+namespace bloodpdf
+
+pub struct Signature {
+    pub field: str
+    pub name: str
+    pub reason: str
+    pub location: str
+    pub contact: str
+    pub date: str
+    pub filter: str
+    pub sub_filter: str
+    pub range: Vec<u64>
+    /// The PKCS#7 or PKCS#1 data.
+    pub contents: Vec<u8>
+    /// 1 to 3 when this certifies the document (`/DocMDP`), otherwise 0.
+    pub certifies: i64
+    priv cert: Vec<u8>
+}
+
+pub struct SignatureCheck {
+    /// The signed bytes are the ones that were signed.
+    pub intact: bool
+    /// The signature fits the signer's certificate.
+    pub genuine: bool
+    /// Nothing was added to the file after this signature.
+    pub covers_file: bool
+    pub digest: str
+    /// Signing time from inside the signature, if it has one.
+    pub time: str
+    pub signer: Option<Certificate>
+    /// The other certificates enclosed, and how many links lead from the signer upwards.
+    pub others: Vec<Certificate>
+    pub chain: u64
+    /// Why a check could not be done.
+    pub problem: str
+}
+
+pub fn Doc.signatures(d: Doc) -> Vec<Signature> {
+    let out: Vec<Signature> = []
+    for f in d.fields() {
+        if !(f.kind is .Signature) { continue }
+        let .Some(m) = d.dict_at(f.id) else { continue }
+        let v = d.field_attr(m, "V")
+        let .Some(s) = v.dict() else { continue }
+        let range: Vec<u64> = []
+        for x in d.get_nums(s, "ByteRange") { range.push(fmax(x, 0.0).to_u64()) }
+        let certifies: i64 = 0
+        if d.get_arr(s, "Reference") is .Some(rs) {
+            for r in rs {
+                let .Some(x) = d.resolve(r).dict() else { continue }
+                if d.get_name(x, "TransformMethod") != "DocMDP" { continue }
+                certifies = 2
+                if d.get_dict(x, "TransformParams") is .Some(p) { certifies = d.get_int(p, "P", 2) }
+            }
+        }
+        let cert: Vec<u8> = []
+        match d.get(s, "Cert") {
+            .Str(b) => cert = b.clone()
+            .Arr(xs) => { if xs.len() > 0 { if d.resolve(xs[0]) is .Str(b) { cert = b.clone() } } }
+            _ => {}
+        }
+        out.push(Signature {
+            field: f.name.clone(), name: d.get_text(s, "Name") ?? "", reason: d.get_text(s, "Reason") ?? ""
+            location: d.get_text(s, "Location") ?? "", contact: d.get_text(s, "ContactInfo") ?? "", date: d.get_text(s, "M") ?? ""
+            filter: d.get_name(s, "Filter"), sub_filter: d.get_name(s, "SubFilter"), range
+            contents: if d.get(s, "Contents") is .Str(b) { b.clone() } else { [] }, certifies, cert
+        })
+    }
+    out
+}
+
+/// The bytes of the file a signature covers; nothing when its ranges don't make sense.
+pub fn Signature.covered(s: Signature, file: [u8]) -> Option<Vec<u8>> {
+    if s.range.len() < 4 || s.range.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let last: u64 = 0
+    for i in 0..s.range.len() / 2 {
+        let (a, n) = (s.range[i * 2], s.range[i * 2 + 1])
+        if a < last || a > file.len() || n > file.len() - a { return .None }
+        out.push_bytes(file[a..a + n])
+        last = a + n
+    }
+    .Some(out)
+}
+
+/// Checks a signature against the file it came from. This says whether the data and the key
+/// fit; whether to trust the certificate is up to the caller.
+pub fn Signature.check(s: Signature, file: [u8]) -> SignatureCheck {
+    let r = SignatureCheck { intact: false, genuine: false, covers_file: false, digest: "", time: "", signer: .None, others: [], chain: 0, problem: "" }
+    let .Some(data) = s.covered(file) else {
+        r.problem = "the byte range does not fit the file"
+        return r
+    }
+    // Only the signature value itself may lie in the gap.
+    let n = s.range.len()
+    let gap = s.range[2] - s.range[1]
+    r.covers_file = n == 4 && s.range[0] == 0 && s.range[2] + s.range[3] == file.len()
+    // It has to be the signature's own hex digits; some signers put the angle brackets
+    // outside the gap.
+    let (from, to) = (s.range[1], s.range[1] + gap)
+    if gap >= 2 && file[from] == '<' && file[to - 1] == '>' {
+        from += 1
+        to -= 1
+    }
+    let clean = to > from
+    for c in file[from..to] { if !is_hex(c) && !is_space(c) { clean = false } }
+    if clean { clean = hex_bytes(std.text.from_utf8_lossy(file[from..to])) == s.contents }
+    if !clean {
+        r.covers_file = false
+        r.problem = "the byte range leaves out more than the signature"
+        return r
+    }
+    let done = try s.check_data(data, mut r)
+    if done is .Err(e) { r.problem = "$e" }
+    r
+}
+
+priv fn Signature.check_data(s: Signature, data: [u8], mut r: SignatureCheck) fails { Error } {
+    let c = s.contents.view_of()
+    if s.sub_filter == "adbe.x509.rsa_sha1" {
+        let cert = Certificate.parse(s.cert)?
+        r.digest = "SHA-1"
+        r.genuine = cert.checks(der_join(0x30, [der_oid("1.2.840.113549.1.1.5"), der(5, [])]), "SHA-1", data, octets(c, der_at(c, 0, c.len())?)?)?
+        r.intact = r.genuine
+        r.signer = .Some(cert)
+        return
+    }
+    let top = der_kids(c, der_at(c, 0, c.len())?)?
+    if top.len() < 2 { fail .Invalid("not a PKCS#7 signature") }
+    if oid(c, top[0]) != OID_SIGNED { fail .Invalid("not a PKCS#7 signature") }
+    let sd = der_kids(c, der_at(c, top[1].body.0, top[1].body.1)?)?
+    if sd.len() < 4 { fail .Invalid("unfinished PKCS#7 signature") }
+    let certs: Vec<Certificate> = []
+    for e in sd {
+        if e.tag == 0xA0 {
+            for x in der_kids(c, e)? {
+                if x.tag != 0x30 { continue }
+                let one = try Certificate.parse(raw_of(c, x))
+                if move one is .Ok(k) { certs.push(k) }
+            }
+        }
+    }
+    let infos = der_kids(c, sd[sd.len() - 1])?
+    if infos.len() == 0 { fail .Invalid("a PKCS#7 signature without a signer") }
+    let si = der_kids(c, infos[0])?
+    if si.len() < 5 { fail .Invalid("unfinished signer information") }
+    let signer: Option<u64> = .None
+    if si[1].tag == 0x30 {
+        let who = der_kids(c, si[1])?
+        for i in 0..certs.len() { if who.len() == 2 { if certs[i].issuer_der.view_of() == raw_of(c, who[0]) && certs[i].serial_der.view_of() == raw_of(c, who[1]) { signer = .Some(i) } } }
+    } else {
+        // By key identifier, which is an extension's value inside the certificate.
+        let key = der(4, body_of(c, si[1]))
+        for i in 0..certs.len() { if signer is .None { if contains_bytes(certs[i].tbs, key) { signer = .Some(i) } } }
+    }
+    let alg = der_kids(c, si[2])?
+    let how = if alg.len() > 0 { hash_named(oid(c, alg[0])) ?? "" } else { "" }
+    if how == "" { fail .Unsupported("digest algorithm") }
+    r.digest = how.clone()
+    // What was signed: the file's bytes, or enclosed content that holds their hash.
+    let encap = der_kids(c, sd[2])?
+    let content: Vec<u8> = data.to_vec()
+    let bound = true
+    if encap.len() > 1 {
+        let inner = octets(c, der_at(c, encap[1].body.0, encap[1].body.1)?)?
+        if oid(c, encap[0]) == OID_TST {
+            let t = der_kids(inner, der_at(inner, 0, inner.len())?)?
+            if t.len() < 5 { fail .Invalid("bad time stamp") }
+            let imprint = der_kids(inner, t[2])?
+            if imprint.len() < 2 { fail .Invalid("bad time stamp") }
+            let ha = der_kids(inner, imprint[0])?
+            let hn = if ha.len() > 0 { hash_named(oid(inner, ha[0])) ?? "" } else { "" }
+            bound = hn != "" && hash_bytes(hn, data).view_of() == body_of(inner, imprint[1])
+            r.time = std.text.from_utf8_lossy(body_of(inner, t[4]))
+        } else { bound = inner == std.crypto.sha1(data).to_vec() || inner.view_of() == data }
+        content = inner
+    }
+    let at: u64 = 3
+    let signed = content.clone()
+    if si[3].tag == 0xA0 {
+        at = 4
+        let found = false
+        for a in der_kids(c, si[3])? {
+            let kv = der_kids(c, a)?
+            if kv.len() < 2 { continue }
+            let vals = der_kids(c, kv[1])?
+            if vals.len() == 0 { continue }
+            let o = oid(c, kv[0])
+            if o == OID_DIGEST {
+                found = true
+                r.intact = bound && hash_bytes(how, content).view_of() == body_of(c, vals[0])
+            }
+            if o == OID_TIME && r.time == "" { r.time = std.text.from_utf8_lossy(body_of(c, vals[0])) }
+        }
+        if !found { fail .Invalid("signed attributes without a digest") }
+        // Signed as a SET, although stored with an implicit tag.
+        signed = der(0x31, body_of(c, si[3]))
+    }
+    if si.len() < at + 2 { fail .Invalid("unfinished signer information") }
+    let .Some(k) = signer else { fail .Invalid("the signer's certificate is missing") }
+    r.genuine = certs[k].checks(raw_of(c, si[at]), how, signed, octets(c, si[at + 1])?)?
+    if at == 3 { r.intact = r.genuine && bound }
+    // Follow issuers among the enclosed certificates.
+    let cur = k
+    for _ in 0..certs.len() {
+        let next: Option<u64> = .None
+        for i in 0..certs.len() { if i != cur && next is .None { if certs[cur].issued_by(certs[i]) { next = .Some(i) } } }
+        let .Some(i) = next else { break }
+        cur = i
+        r.chain += 1
+    }
+    for i in 0..certs.len() { if i == k { r.signer = .Some(certs[i].clone()) } else { r.others.push(certs[i].clone()) } }
+}
+
+priv fn contains_bytes(d: [u8], w: [u8]) -> bool {
+    if w.len() == 0 || w.len() > d.len() { return false }
+    for i in 0..d.len() - w.len() + 1 { if d[i] == w[0] { if d[i..i + w.len()] == w { return true } } }
+    false
+}
+
+// Signing.
+
+pub struct SignInfo {
+    pub name: str = ""
+    pub reason: str = ""
+    pub location: str = ""
+    pub contact: str = ""
+    pub date: Option<Date> = .None
+    /// 1 no changes, 2 filling in forms, 3 also comments; 0 for a plain signature.
+    pub certify: i64 = 0
+    /// Bytes kept free for the signature value.
+    pub reserve: u64 = 12000
+    pub sub_filter: str = "ETSI.CAdES.detached"
+}
+
+/// A file that is complete except for its signature value.
+pub struct Prepared { pub file: Vec<u8>, pub range: Vec<u64> }
+
+/// The bytes that have to be signed.
+pub fn Prepared.data(p: Prepared) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..2u64 { out.push_bytes(p.file.view_of()[p.range[i * 2]..p.range[i * 2] + p.range[i * 2 + 1]]) }
+    out
+}
+
+/// Puts signature data (such as a PKCS#7 file made elsewhere) into its place.
+pub fn Prepared.finish(p: Prepared, value: [u8]) -> Vec<u8> fails { Error } {
+    let at = p.range[1] + 1
+    let room = p.range[2] - p.range[1] - 2
+    if value.len() * 2 > room { fail .Limit("a signature of ${value.len()} bytes; raise reserve") }
+    let out = p.file.clone()
+    for i in 0..room { out[at + i] = '0' }
+    for i in 0..value.len() {
+        out[at + i * 2] = hex_digit(value[i] >> 4)
+        out[at + i * 2 + 1] = hex_digit(value[i] & 15)
+    }
+    out
+}
+
+const RANGE_MARK: str = "[0 1111111111 2222222222 3333333333]"
+
+/// Writes the document with room for a signature in the named field, which is made
+/// (invisible, on the first page) when it's missing. An opened file is only added to, so
+/// earlier signatures stay valid.
+pub fn Doc.prepare_signature(mut d: Doc, field: str, o: SignInfo) -> Prepared fails { Error } {
+    if d.field(field) is .None {
+        let _ = d.add_signature_field(d.page(0)?, Rect.new(0.0, 0.0, 0.0, 0.0), field)?
+    }
+    let .Some(f) = d.field(field) else { fail .Invalid("no field named $field") }
+    if !(f.kind is .Signature) { fail .Invalid("$field is not a signature field") }
+    if f.value.len() > 0 || d.signed(f.id) { fail .Invalid("$field is already signed") }
+    let v = Dict.typed("Sig")
+    v.set("Filter", name("Adobe.PPKLite"))
+    v.set("SubFilter", name(o.sub_filter))
+    v.set("ByteRange", .Arr([.Int(0), .Int(1111111111), .Int(2222222222), .Int(3333333333)]))
+    v.set("Contents", .Str(Vec.filled(std.num.max(o.reserve, 16), 0xEE)))
+    if o.name != "" { v.set("Name", text(o.name)) }
+    if o.reason != "" { v.set("Reason", text(o.reason)) }
+    if o.location != "" { v.set("Location", text(o.location)) }
+    if o.contact != "" { v.set("ContactInfo", text(o.contact)) }
+    if o.date is .Some(t) { v.set("M", text(t.to_pdf())) }
+    if o.certify > 0 {
+        let p = Dict.typed("TransformParams")
+        p.set("P", .Int(o.certify))
+        p.set("V", name("1.2"))
+        let r = Dict.typed("SigRef")
+        r.set("TransformMethod", name("DocMDP"))
+        r.set("TransformParams", .Dict(move p))
+        v.set("Reference", .Arr([.Dict(move r)]))
+    }
+    let id = d.add(.Dict(move v))
+    d.set_at(f.id, "V", id.obj())
+    if o.certify > 0 {
+        if d.root() is .Some(root) {
+            let perms = d.own_dict(root, "Perms", "")
+            d.set_at(perms, "DocMDP", id.obj())
+        }
+    }
+    if d.own_form() is .Some(a) { d.set_at(a, "SigFlags", .Int(3)) }
+    let file = if d.original.len() > 0 && !d.repaired { d.save_incremental()? } else { d.save(SaveOptions {})? }
+    let r = find_bytes(file, 0, RANGE_MARK)
+    let c = find_bytes(file, 0, "<EEEEEEEEEEEEEEEE")
+    if r >= file.len() || c >= file.len() { fail .Invalid("the signature placeholder was lost") }
+    let end = c + std.num.max(o.reserve, 16) * 2 + 2
+    let range: Vec<u64> = [0, c, end, file.len() - end]
+    let s = "[0 $c $end ${file.len() - end}"
+    let b: [u8] = s
+    for i in 0..RANGE_MARK.len() - 1 { file[r + i] = if i < b.len() { b[i] } else { ' ' } }
+    Prepared { file, range }
+}
+
+priv fn Doc.signed(d: Doc, id: Id) -> bool {
+    if d.dict_at(id) is .Some(m) { return !(d.field_attr(m, "V") is .Null) }
+    false
+}
+
+/// A key with its certificate first and any issuers after it.
+pub struct Signer { pub key: PrivateKey, pub certs: Vec<Certificate> }
+
+/// Reads a key and certificates from PEM text, in any order; the signer's certificate has to
+/// come before its issuers.
+pub fn Signer.from_pem(d: [u8]) -> Signer fails { Error } {
+    let key: Option<PrivateKey> = .None
+    let certs: Vec<Certificate> = []
+    for b in pem_blocks(d) {
+        if b.0 == "CERTIFICATE" { certs.push(Certificate.parse(b.1)?) }
+        if b.0 == "ENCRYPTED PRIVATE KEY" { fail .Unsupported("encrypted private keys") }
+        if b.0.ends_with("PRIVATE KEY") { key = .Some(PrivateKey.parse(b.1)?) }
+    }
+    if certs.len() == 0 { fail .Invalid("no certificate in the PEM file") }
+    match move key {
+        .Some(k) => Signer { key: k, certs }
+        .None => fail .Invalid("no private key in the PEM file")
+    }
+}
+
+/// A detached CAdES (PKCS#7) signature with SHA-256.
+pub fn Signer.sign(s: Signer, data: [u8]) -> Vec<u8> fails { Error } {
+    let c = s.certs[0]
+    let sha = der_join(0x30, [der_oid(OID_SHA256), der(5, [])])
+    let attrs: Vec<Vec<u8>> = [
+        der_join(0x30, [der_oid(OID_TYPE), der(0x31, der_oid(OID_DATA))])
+        der_join(0x30, [der_oid(OID_DIGEST), der(0x31, der(4, std.crypto.sha256(data)))])
+        // The signing certificate's hash, so that it can't be swapped.
+        der_join(0x30, [der_oid(OID_CERT_V2), der(0x31, der(0x30, der(0x30, der(0x30, der(4, std.crypto.sha256(c.raw))))))])
+    ]
+    // DER wants a SET's members in order; these start with the same tag, so length decides.
+    let body: Vec<u8> = []
+    for a in attrs { body.push_bytes(a) }
+    let h = std.crypto.sha256(der(0x31, body))
+    let (alg, sig): (Vec<u8>, Vec<u8>) = match s.key {
+        .Rsa(k) => (der_join(0x30, [der_oid(OID_RSA), der(5, [])]), rsa_sign(k, "SHA-256", h)?)
+        .Ec(o, k) => {
+            let .Some(cv) = curve_named(o) else { fail .Unsupported("elliptic curve $o") }
+            (der(0x30, der_oid("1.2.840.10045.4.3.2")), ecdsa_sign(cv, k, h)?)
+        }
+        .X25519(_) => fail .Unsupported("signing with an X25519 key")
+    }
+    if !c.checks(alg, "SHA-256", der(0x31, body), sig)? { fail .Invalid("the private key does not belong to the first certificate") }
+    let si = der_join(0x30, [
+        der(2, [1]), der_join(0x30, [c.issuer_der.clone(), c.serial_der.clone()]), sha.clone(), der(0xA0, body), alg, der(4, sig)
+    ])
+    let all: Vec<u8> = []
+    for x in s.certs { all.push_bytes(x.raw) }
+    let sd = der_join(0x30, [der(2, [1]), der(0x31, sha), der(0x30, der_oid(OID_DATA)), der(0xA0, all), der(0x31, si)])
+    der_join(0x30, [der_oid(OID_SIGNED), der(0xA0, sd)])
+}
+
+/// Signs the document and returns the finished file.
+pub fn Doc.sign(mut d: Doc, field: str, s: Signer, o: SignInfo) -> Vec<u8> fails { Error } {
+    let p = d.prepare_signature(field, o)?
+    p.finish(s.sign(p.data())?)?
+}

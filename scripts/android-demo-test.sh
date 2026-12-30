@@ -15,6 +15,9 @@ look() {
     unzip -l "$1" | awk '{print $4}' > "$work/files"
     unzip -p "$1" "classes*.dex" | strings > "$work/classes"
     grep -q "Bridge;" "$work/classes" || fail "$1: its classes cannot be read, so this would find nothing"
+    # The window, which is started from the home screen. Everything else is closed to other apps, also what the field on the home screen consists of.
+    [ "$(grep -c "exported(.*)=true" "$work/manifest")" = 1 ] || fail "$1: other apps can reach more of it than its window"
+    has manifest "$id.Widget\"" || fail "$1: the inbox cannot be put on the home screen"
 }
 has() { grep -qF -- "$2" "$work/$1"; }
 
