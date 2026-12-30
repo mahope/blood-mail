@@ -148,7 +148,37 @@ def hostile():
         at = b.index(b"trailer")
         return b[:at] + n + b" 0 obj << /Length %d >> stream\n" % len(body) + body + b"\nendstream endobj " + b[at:]
 
+    head = b"%PDF-1.7 1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj "
+    # Each of 60 fields says that it stands in the next object, which has 60 fields.
+    folds = head + b"".join(b"%d 0 obj << /Filter /Standard " % n + b"".join(b"/F%d %d 0 R " % (k, n + 1) for k in range(60)) + b"/CF %d 0 R >> endobj " % (n + 1) for n in range(10, 15)) + b"trailer << /Root 1 0 R /Encrypt 10 0 R >>"
+    lists = b"[" + b"[1]" * 90_000 + b"]"
+
+    def stream(n, more, body):
+        small = zlib.compress(body, 9)
+        return b"%d 0 obj << /Filter /FlateDecode /Length %d %s >> stream\n" % (n, len(small), more) + small + b"\nendstream endobj "
+
+    def letters(table, page):
+        return pdf(page, b"4 0 obj << /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R >> endobj " + stream(6, b"", table))
+
+    names = b"8 0 obj << /Subtype /Form /Resources 9 0 R >> stream\n/X Do\nendstream endobj 9 0 obj << /XObject << /X 8 0 R " + b"".join(b"/N%d 8 0 R" % n for n in range(190_000)) + b">> >> endobj "
+    objects = b"".join(b"%d 0 " % n for n in range(100, 1_000_000))
+    spans = b"".join(b"1 beginbfchar <%04X> <%s> endbfchar " % (n % 65536, b"0061" * 32) for n in range(300_000))
+
+    def long_names():
+        rows = b"".join(struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, 0, 0, 0, 0, 0, 0, 60_000, 0, 0, 0, 0, 0, 0) + b"\xff" * 60_000 for _ in range(1000))
+        return rows + struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1000, 1000, len(rows), 0, 0)
+
     for name, sort, data in [
+        ("a lock whose fields all lead to more fields", "pdf", folds),
+        ("a locked file with a name of 60 MB", "pdf", head + b"9 0 obj << /Filter /Standard /V 2 /R 3 /O 7 0 R /U 7 0 R /P 1 >> endobj 7 0 obj (" + b"x" * 60_000_000 + b") endobj trailer << /Root 1 0 R /Encrypt 9 0 R /ID [7 0 R 7 0 R] >>"),
+        ("large lists before a drawing that draws itself", "pdf", pdf(b"/X Do", stream(8, b"/Subtype /Form", lists * 5 + b" /X Do"))),
+        ("a table of letters with lists and no words", "pdf", letters(lists * 200, b"BT /F1 9 Tf <0041> Tj ET")),
+        ("a table of letters where each is a long text", "pdf", letters(spans, b"BT /F1 9 Tf <0041> Tj ET")),
+        ("190,000 names for a drawing that draws itself", "pdf", pdf(b"/X Do", names)),
+        ("a million objects packed together", "pdf", pdf(b"", stream(9, b"/Type /ObjStm /N 1000000 /First %d" % len(objects), objects))),
+        ("60 MB of numbers that are no letters", "pdf", letters(b"1 beginbfrange <0000> <FFFF> <E000> endbfrange", b"BT /F1 9 Tf (" + b"AB" * 30_000_000 + b") Tj ET")),
+        ("an archive with 1000 names of 60 KB", "word", long_names()),
+        ("60 MB that are no letters in one piece", "word", packed([("word/document.xml", b"<w:t>" + b"\xff" * 60_000_000 + b"</w:t>")])),
         ("a locked page of 50 MB, 1000 times (RC4)", "pdf", locked("rc4-128.pdf", b"x" * 50_000_000, 1000)),
         ("a locked page of 50 MB, 1000 times (AES)", "pdf", locked("aes-128.pdf", b"x" * 50_000_000, 1000)),
         ("an empty locked page, 100,000 times", "pdf", locked("aes-256-r5.pdf", b"x" * 32, 100_000)),
@@ -176,7 +206,8 @@ def hostile():
     ]:
         r = Reader()
         how, text, took, most = r.read(sort, data)
-        check(how not in ("hung",) and took < 30 and most <= MOST_MEMORY + 50_000_000, f"{name}: {how}, {took:.1f} s, {most >> 20} MiB")
+        # Its own limits end it, long before the system does.
+        check(how not in ("hung", "ended") and took < 15 and most <= 300_000_000, f"{name}: {how}, {took:.1f} s, {most >> 20} MiB")
         r.close()
 
 
