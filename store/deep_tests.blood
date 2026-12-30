@@ -1,0 +1,141 @@
+namespace store
+
+priv const INDEX: str = "/mail.db.search"
+
+/// A file in these tests has its words as they are, and one that is called "locked" cannot be read.
+priv fn plain_files(m: core.Message, raw: [u8]) -> (str, i64) {
+    let (out, missed): (str, i64) = ("", 0)
+    for f in m.attachments(raw) { if f.name == "locked" { missed += 1 } else { out.push("${std.text.from_utf8_lossy(m.parts[f.part].bytes(raw))}\n") } }
+    (out, missed)
+}
+
+priv fn with_file(id: str, name: str, words: str, body: str) -> Vec<u8> {
+    mail(id, "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n", "--b\r\n\r\n$body\r\n--b\r\nContent-Type: application/x-words\r\nContent-Disposition: attachment; filename=\"$name\"\r\n\r\n$words\r\n--b--")
+}
+
+priv fn found_by(mut s: Store, text: str) -> Vec<i64> needs { std.sys.Fs } fails { Error, core.BadQuery } {
+    let all: Vec<i64> = [a.id for a in s.accounts()?]
+    s.search_ids(core.parse_query(text)?, all)?
+}
+
+/// Whether the message has the word, in one of the ways to write it.
+priv fn has_like(m: Plain, t: core.Term) -> bool {
+    let within: Vec<Vec<str>> = match t.field { .From => [m.from.clone()], .To => [m.to.clone()], .Subject => [m.subject.clone()], _ => [m.from.clone(), m.to.clone(), m.subject.clone(), m.body.clone()] }
+    within.view_of().any({ list => list.view_of().any({ w => core.is_like(w, t.words[0], t.prefix) }) })
+}
+
+test "the second index: with it a search finds the same and other ways to write a word, whatever part of the mail is in it" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s: Store = filled(seed, 60)?
+        defer s.close()
+        assert s.open_search(INDEX) && s.has_search()
+        let everyone: Vec<i64> = [a.id for a in s.accounts()?]
+        let r: std.rand.Rng = std.rand.seeded(seed)
+        let source: gen.Source = gen.Source.new(seed)
+        let all: Vec<Plain> = plain_of(mut s)?
+        // A part of it is read, and then the rest.
+        for part in [r.below(60), 60] {
+            for id in s.to_read(part, std.i64.MAX) {
+                let raw: Vec<u8> = s.raw(id)?
+                let m: core.Message = core.parse(raw)?
+                s.keep_words([(id, words_of_message(m, raw))])
+            }
+            let whole: bool = s.reach(everyone)?.is_all()
+            assert whole == (part == 60)
+            for _ in 0..30 {
+                let f: gen.Fake = source.at(r.below(60))
+                let (name, from) = match r.below(4) { 0 => ("from:", f.from_name.clone()), 1 => ("subject:", f.subject.clone()), _ => ("", f.text.clone()) }
+                let words: Vec<str> = [w.clone() for w in core.words_of(from) if w.char_count() > 2]
+                if words.len() == 0 { continue }
+                let w: str = words[r.below(words.len())].clone()
+                // Written as it is, or as somebody without those letters writes it.
+                let typed: str = if core.plain_forms(w) is .Some((a, b)) { [w.clone(), a, b][r.below(3)].clone() } else { w }
+                let text: str = if r.below(3) == 0 { "$name\"$typed\"" } else { "$name$typed" }
+                let q: core.Query = core.parse_query(text)?
+                let got: Vec<i64> = s.search_ids(q, everyone)?
+                let exact: Vec<i64> = slowly(all, q, everyone)
+                let like: Vec<i64> = [m.row.id for m in all if has_like(m, q.terms[0])]
+                assert exact.view_of().all({ id => got.contains(id) }) && got.view_of().all({ id => like.contains(id) })
+                if whole { assert "$text $got" == "$text $like" }
+            }
+        }
+    }
+}
+
+test "the second index: the end of a long text and the words in files are found, and what could not be read is counted" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let long: i64 = fresh(s.add(inbox, [mail("a@example.test", "", "${"word ".repeat(70_000)} lighthouse")], false, NOW)?[0])
+        let file: i64 = fresh(s.add(inbox, [with_file("b@example.test", "plan.words", "The keel of R\u{F8}dspætten", "See the plan")], false, NOW)?[0])
+        let _ = s.add(inbox, [with_file("c@example.test", "locked", "secret", "Nobody can open this")], false, NOW)?
+        assert found_by(mut s, "lighthouse")? == [] && found_by(mut s, "keel")? == []
+        assert s.open_search(INDEX)
+        assert s.reach([a])? == Reach { to_read: 3 } && s.reach([a])?.text() == "The files and long texts of 3 messages are not read yet"
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert s.reach([a])? == Reach { closed: 1 } && !s.reach([a])?.is_short() && !s.reach([a])?.is_all()
+        assert found_by(mut s, "lighthouse")? == [long] && found_by(mut s, "keel plan")? == [file] && found_by(mut s, "keel word")? == []
+        // A word in a file is not a word in the subject, or in the name of a file.
+        assert found_by(mut s, "subject:keel")? == [] && found_by(mut s, "file:keel")? == [] && found_by(mut s, "file:plan keel")? == [file]
+        assert [found_by(mut s, x)? for x in ["rødspætten", "roedspaetten", "rodspaetten", "\"rodspaetten\"", "keel or lighthouse", "see -keel"]] == [[file], [file], [file], [file], found_by(mut s, "keel or lighthouse")?, []]
+        assert found_by(mut s, "keel or lighthouse")?.len() == 2
+        assert s.is_in_file(file, core.parse_query("keel")?) && !s.is_in_file(file, core.parse_query("plan")?) && !s.is_in_file(long, core.parse_query("lighthouse")?)
+    }
+}
+
+test "the second index: it follows the mail that comes and goes, also while it is closed" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let first: i64 = fresh(s.add(inbox, [with_file("a@example.test", "one", "anchor", "x")], false, NOW)?[0])
+        assert s.open_search(INDEX)
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        // One comes.
+        let second: i64 = fresh(s.add(inbox, [with_file("b@example.test", "two", "anchor", "x")], false, NOW)?[0])
+        assert s.reach([a])? == Reach { to_read: 1 } && found_by(mut s, "anchor")? == [first]
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert found_by(mut s, "anchor")?.len() == 2
+        // One goes.
+        forget(mut s, first)?
+        assert found_by(mut s, "anchor")? == [second]
+        // One comes and one goes while nobody looks, as when an older version of the program is used for a while.
+        s.close_search()
+        forget(mut s, second)?
+        let third: i64 = fresh(s.add(inbox, [with_file("c@example.test", "three", "anchor", "x")], false, NOW)?[0])
+        assert s.open_search(INDEX)
+        assert found_by(mut s, "anchor")? == [] && s.reach([a])? == Reach { to_read: 1 }
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert found_by(mut s, "anchor")? == [third]
+        // With an account all of its words go, also those in the file.
+        let b: i64 = s.add_account("work", "me@example.org")?
+        let there: i64 = inbox_of(mut s, b)?
+        let kept: i64 = fresh(s.add(there, [with_file("d@example.test", "four", "anchor", "x")], false, NOW)?[0])
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        s.remove_account(a)?
+        assert s.reach([b])? == Reach { to_read: 1 }
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert found_by(mut s, "anchor")? == [kept]
+    }
+}
+
+test "the second index: a file that is something else is made again, and without one the search is as before" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let one: i64 = fresh(s.add(inbox, [with_file("a@example.test", "one", "anchor", "harbour")], false, NOW)?[0])
+        std.sys.Fs.write(INDEX, std.bytes.of_str("this is no index, and it is long enough to be taken for one ".repeat(200)))?
+        assert s.open_search(INDEX)
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert found_by(mut s, "anchor")? == [one]
+        s.close_search()
+        assert found_by(mut s, "anchor")? == [] && found_by(mut s, "harbour")? == [one] && s.reach([a])?.is_all()
+        // What was read stays read.
+        assert s.open_search(INDEX) && s.reach([a])?.is_all() && found_by(mut s, "anchor")? == [one]
+    }
+}
