@@ -8,7 +8,7 @@
 #     python -I -X utf8 - fetching < JOINED                      how many accounts have not fetched all their mail yet
 #     python -I -X utf8 - format < JOINED                        the format of the installed program, when nothing is half done
 #     python -I -X utf8 - back [anyway] < JOINED                 the program and the store from before. `anyway` is only for the owner to say
-#     python -I -X utf8 - undo < JOINED                          the same for a script: it does nothing when the new version has been used
+#     python -I -X utf8 - undo [VERSION] < JOINED                the same for a script: it does nothing when the new version has been used, or is not this one
 #     python -I -X utf8 - open < JOINED                          opens the window again, when `close` closed it
 #     python -I -X utf8 - folder|sum|clear|copies|room < JOINED  what is needed around it
 #
@@ -173,6 +173,13 @@ def stands(j):
     raise Stop("another program is in place than the two. Nothing was moved")
 
 
+def is_joined(path):
+    """Whether this store knows an account for several devices. An older format has no table for it."""
+    c = reading(path)
+    try: return bool(c.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'devices'").fetchone()[0] and c.execute("SELECT count(*) FROM devices").fetchone()[0])
+    finally: c.close()
+
+
 def lost(j):
     """What the owner has done that is only in this store. Empty when the old program can use the store as it is, or nothing is lost."""
     if not STORE.exists() or store_format() == j["before"]["format"]: return {}
@@ -187,6 +194,7 @@ def lost(j):
         if here_only(STORE) != j["here only"]: out["marks that are only here and not as before"] = 1
         # What was planned before the change is in the copy too, and is a draft after the way back.
         out.pop("mail to send", None)
+        if is_joined(STORE): out["accounts for several devices"] = 1
         rest, others = waits_in(STORE)
         if n := others + sum(x not in j.get("planned", []) for x in rest): out["mail that is on its way"] = n
         return out
@@ -206,7 +214,7 @@ def none_used(j):
         try: done = {r[0] for r in c.execute("SELECT DISTINCT action FROM audit WHERE id > ?", (j["before"]["log"],))}
         finally: c.close()
     except sqlite3.DatabaseError: raise Stop("the store cannot be read, so it cannot be seen whether it was used. Nothing was moved") from None
-    if done - QUIET or "after" in j and j["after"] != stamp(): raise Stop(says)
+    if done - QUIET or is_joined(STORE) or "after" in j and j["after"] != stamp(): raise Stop(says)
 
 
 def stamp(): return [(s := STORE.stat()).st_size, s.st_mtime_ns]
@@ -357,7 +365,9 @@ def go_backward(j, anyway=False, by_itself=False):
     version, path = used_program(PROGRAM if here == "old" else old)
     if version != j["old"] or told(path)["store"] != j["before"]["format"]: raise Stop("the old program is another version. Nothing was moved")
     if not keeps:
-        was, there = j["step"], stamp() if STORE.exists() else None
+        # When it was cut off here before, nothing has been moved either, and what counts is the step before that.
+        if j["step"] != "back: the copy is to be made ready": j["step before"] = j["step"]
+        was, there = j["step before"], stamp() if STORE.exists() else None
         mark_newer(j, "back: the copy is to be made ready")
         try:
             make_ready(j, copy, path)
@@ -478,7 +488,9 @@ def go_on_newer():
     return 0
 
 
-def take_back_newer(word="", by_itself=False):
+def take_back_newer(word="", by_itself=False, version=None):
+    # There can be a note of an earlier change that came to its end.
+    if version and (j := read(NEWER)) and j["version"] != version: raise Stop("nothing was put in place by this for that version. Nothing was moved")
     j = begun_newer()
     if j["step"] == "back: done" and stands(j) == "old":
         say_new_drafts_from(j)
@@ -563,9 +575,9 @@ def close_newer():
 def main():
     say("time", datetime.datetime.now().strftime("%d/%m-%Y %H:%M:%S"))
     what, words = (sys.argv[1:] or [""])[0], sys.argv[2:]
-    does = {"see": (0, lambda: see() and 0), "close": (0, close_newer), "count": (0, count), "open": (0, open_newer), "in": (6, install_newer), "go-on": (0, go_on_newer), "lost": (0, say_lost), "format": (0, say_format), "fetching": (0, say_fetching), "back": (len(words) if words in ([], ["anyway"]) else -1, take_back_newer), "undo": (0, lambda: take_back_newer(by_itself=True)),
+    does = {"see": (0, lambda: see() and 0), "close": (0, close_newer), "count": (0, count), "open": (0, open_newer), "in": (6, install_newer), "go-on": (0, go_on_newer), "lost": (0, say_lost), "format": (0, say_format), "fetching": (0, say_fetching), "back": (len(words) if words in ([], ["anyway"]) else -1, take_back_newer), "undo": (min(len(words), 1), lambda version=None: take_back_newer(by_itself=True, version=version)),
             **{x: (0, lambda x=x: handle(x)) for x in ("folder", "sum", "clear", "copies", "room")}}
-    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION FORMAT INSTALLED COPY, go-on, lost, fetching, format, back [anyway], undo, open, folder, sum, clear, copies or room")
+    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION FORMAT INSTALLED COPY, go-on, lost, fetching, format, back [anyway], undo [VERSION], open, folder, sum, clear, copies or room")
     WORK.mkdir(exist_ok=True)
     with open(WORK / "lock", "a+b") as f:
         # The same lock as swap.py has. Windows lets go of it when this ends, however it ends.

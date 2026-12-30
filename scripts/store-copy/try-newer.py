@@ -568,6 +568,8 @@ def sent():
     code, out = h.go()
     ok("in place, and it is still planned", code == 0 and waiting(h) == 1 and line(out, "planned messages that stay planned") == "1", out)
     h.is_well("forward", "new")
+    code, out = h.do("undo", HERE_IS)
+    ok("`undo` of another version does nothing", code == 2 and "nothing was put in place by this" in out and h.stands() == "new", out)
     code, out = h.do("lost")
     ok("it is said that it would be a draft", code == 0 and line(out, "planned messages that would be drafts after it") == "1" and "without losing anything: yes" in out, out)
 
@@ -590,7 +592,7 @@ def sent():
     aside = {q.name: q.read_bytes().decode() for q in h.store.parent.glob("mail.db.search*")}
     ok("the second index was put aside, all of it, and none of it is removed", aside == {x.replace("search", f"search.of-format-{F2}"): x for x in index}, aside)
     is_draft("back", out)
-    code, out = h.do("back")
+    code, out = h.do("undo", ABOUT["new"]["version"])
     ok("once more says the same", code == 0 and line(out, "planned messages that are drafts now") == "1", out)
 
     title("it goes wrong, and goes back by itself")
@@ -612,6 +614,26 @@ def sent():
         code, out = h.do("back")
         ok("`back` ends it", code == 0, out)
         is_draft(where, out)
+
+    title("the devices")
+    plan()
+    code, out = h.go()
+    columns = [r[1] for r in sqlite3.connect(h.store).execute("PRAGMA table_info(devices)")]
+    ok("the store knows no account for several devices from the change itself", code == 0 and columns and h.number("SELECT count(*) FROM devices") == 0, columns)
+    with contextlib.closing(sqlite3.connect(h.store)) as db:
+        row(db, "devices", url="https://devices.example.test/", user="me", device="x")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    # As if nothing else said that it has been used.
+    note = json.loads((h.work / "new-format.json").read_text())
+    note["after"] = [h.store.stat().st_size, h.store.stat().st_mtime_ns]
+    (h.work / "new-format.json").write_text(json.dumps(note))
+    for words in ("undo",), ("back",):
+        code, out = h.do(*words)
+        ok(f"`{words[0]}` does not take away a store that is one of several devices", code == 2 and "Nothing was moved" in out and h.stands() == "new", out)
+    code, out = h.do("back", "anyway")
+    ok("its owner can", code == 0, out)
+    is_draft("devices", out)
 
     title("the program from before cannot make a draft of it")
     plan()
@@ -682,6 +704,17 @@ def planned():
             code, out = h.do("back", change=change, show=True)
             if code == 2 and "that would be lost" in out: code, out = h.do("back", "anyway", change=change, show=True)
             return code, out
+        one = b'''    for x in json.loads(ask("scheduled", "--json"))["scheduled"]: ask("undo", str(x["undo"]))
+'''
+        code, out = back([(one, b"    for x in json.loads(ask('scheduled', '--json'))['scheduled']:\n        ask('undo', str(x['undo']))\n        os._exit(9)\n")])
+        ok("cut off when one of the two is a draft: the new one still stands there, with its own store", code == 9 and h.stands() == "new" and h.number("PRAGMA user_version") == F2, (code, out))
+        code, out = h.do("open")
+        ok("and nothing is opened, neither the old one nor the new one", code == 2 and "begun and not ended" in out and ours() == 0 and box.sent == 1, out)
+        code, out = back([(one, b"    raise Stop('it could not be done')\n")])
+        ok("it cannot be done: nothing is moved, and the old one is not started", code == 2 and "Nothing was moved" in out and h.stands() == "new" and ours() == 0 and box.sent == 1, out)
+        code, out = h.do("open")
+        ok("then the new one can be opened again, and nothing is sent twice", code == 0 and line(out, "version") == ABOUT["new"]["version"] and box.wait(2, 30) == 1, (box.sent, out))
+        h.do("close", change=[ALONE])
         code, out = back()
         ok("the way back: both are drafts, nothing waits, and nothing was sent", code == 0 and waiting(h) == 0 and line(out, "planned messages that are drafts now") == "2" and all(h.number(f"SELECT gone FROM drafts WHERE id = {x}") == 0 for x in numbers) and box.sent == 1, (waiting(h), box.sent, out))
         (h.work / "left.json").write_text('{"window": true, "daemon": false}')
