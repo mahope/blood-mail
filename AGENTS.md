@@ -119,6 +119,9 @@ tests both in a few seconds, without building anything.
   the documents may promise a search in files or in the end of long texts before it is `true`.
 - The second index, `mail.db.search`, is only a help: the store never needs it, and nothing in the store says that it is there. A search says what it
   did not look through, with `Store.reach`. See [ADR 30](docs/adr/0030-search-in-everything.md).
+- Only the process of `daemon/seeker.blood` opens the second index, and only the daemon opens the store. The main loop never waits for that process, and
+  what it finds is never added to a list: the search is done again as a whole. See [ADR 46](docs/adr/0046-search-process.md), and run
+  `scripts/search-process-test.py` with a program that has the index switched on after changing it.
 - An attached file is read by `extract.read` only in the process of `aside`, never in the program itself, also not when no process can be started. Each byte that
   is looked at, unlocked or unpacked there is counted, so a new kind of file needs no clock to end. Run `scripts/files-test.py build/mail` after changing either.
   A PDF that is locked only against changes is opened with the empty password, as every reader does. No other password is ever tried. `extract/cipher.blood` is for
