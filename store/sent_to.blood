@@ -1,0 +1,111 @@
+namespace store
+
+// In a list of what the owner sent, every line is from the owner. So such a line says who it went to instead. That is read from the start of
+// the message itself, because the table has only who it is from.
+
+/// The fields before the text are within this in any mail that a program made for a person. What is after it is not looked at.
+priv const START_OF_MAIL: i64 = 65_536
+/// The engine reads a whole message also when only its start is asked for. So only so many are read at a time. The lines after those are
+/// marked. The window asks for the names of those alone, see [[Store.who_got]], and `actions.asked_whole` asks for the list again until none are.
+pub const NEW_AT_A_TIME: u64 = 20
+/// And no more bytes than this, because nobody else gets an answer meanwhile. One that is larger is never read for a list, only alone, when it is
+/// asked for by itself.
+priv const READ_AT_A_TIME: i64 = 4_000_000
+/// How many are remembered. A message never changes, so one is read once. The size is kept too, because the id of a message that is gone
+/// can be given to another.
+priv const REMEMBERED: u64 = 2000
+/// What a line says when the message names no recipient, as with a hidden list.
+pub const NOBODY_NAMED: str = "Nobody named"
+
+/// The folders that have what the owner wrote.
+priv fn own_folders(mut s: Store) -> Vec<i64> needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT id FROM folders WHERE role IN ('sent', 'drafts')", [])? }
+
+/// Whether all of these folders have what the owner wrote.
+priv fn are_own(mut s: Store, folders: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
+    if folders.len() == 0 { return false }
+    let own: Vec<i64> = own_folders(mut s)?
+    folders.view_of().all({ f => own.contains(f) })
+}
+
+/// Who a message was written to, in a few words, or nothing when it does not say.
+fn Store.written_to(mut s: Store, id: i64) -> str needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT substr(data, 1, $START_OF_MAIL) FROM raw WHERE id = ?", [num(id)])?
+    let .Some(v) = r.cell(0, 0) else { return "" }
+    let .Some(b) = v.as_blob() else { return "" }
+    let parsed: Result<core.Message, core.TooLarge> = try core.parse(b.to_vec())
+    let .Ok(m) = parsed else { return "" }
+    // Somebody can have only a copy, seen or not.
+    let shown: core.Message = m.clone()
+    if shown.to.len() == 0 { shown.to = m.cc.clone() }
+    if shown.to.len() == 0 { shown.to = m.bcc.clone() }
+    let words: str = whom(shown)
+    if words.len() == 0 { NOBODY_NAMED.clone() } else { words }
+}
+
+/// Forgets who messages went to, because the numbers of those that are gone can be given to others.
+fn Store.forget_told(mut s: Store) { s.whom = Map.new() }
+
+/// What is remembered of the lines of this list. The rest goes when there is no more room.
+priv fn kept(mut s: Store, list: Vec<ThreadRow>) -> Map<i64, (i64, str)> {
+    let out: Map<i64, (i64, str)> = Map.new()
+    for row in list { if s.whom.get_cloned(row.newest.id) is .Some(k) { let _ = out.insert(row.newest.id, k) } }
+    out
+}
+
+/// Says in each of these lines who it went to. `own` says which of them are of what the owner wrote. With `alone` the first
+/// one is read however large it is.
+priv fn say_in(mut s: Store, mut list: Vec<ThreadRow>, own: Vec<bool>, alone: bool = false) needs { std.sys.Fs } fails { Error } {
+    let (fresh, bytes): (u64, i64) = (0, 0)
+    for i in 0..list.len() {
+        if !own[i] { continue }
+        let (id, size): (i64, i64) = (list[i].newest.id, list[i].newest.size)
+        if s.whom.get_cloned(id) is .Some(k) && k.0 == size {
+            list[i].to = k.1.clone()
+            continue
+        }
+        if fresh == NEW_AT_A_TIME || bytes + size > READ_AT_A_TIME && !(alone && fresh == 0) {
+            list[i].unsaid = true
+            continue
+        }
+        fresh += 1
+        bytes += size
+        let words: str = s.written_to(id)?
+        if s.whom.len() >= REMEMBERED { s.whom = kept(mut s, list) }
+        let _ = s.whom.insert(id, (size, words.clone()))
+        list[i].to = words
+    }
+}
+
+/// Who these messages were written to, as a line says it. Those that are too many to read at a time are left out, and can be asked about again. One
+/// that is gone went to "".
+pub fn Store.who_got(mut s: Store, messages: Vec<i64>) -> Vec<(i64, str)> needs { std.sys.Fs } fails { Error } {
+    let list: Vec<ThreadRow> = []
+    let out: Vec<(i64, str)> = []
+    for i in 0..std.num.min(messages.len(), NEW_AT_A_TIME) {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT $COLUMNS FROM messages WHERE id = ?", [num(messages[i])])?
+        if r.len() > 0 { list.push(ThreadRow { newest: row_at(r, 0), count: 1, unread: 0, here: [] }) } else { out.push((messages[i], "")) }
+    }
+    let own: Vec<bool> = [true for _ in 0..list.len()]
+    say_in(mut s, mut list, own, true)?
+    for t in list { if !t.unsaid { out.push((t.newest.id, t.to.clone())) } }
+    out
+}
+
+/// Says in each line who it went to, where the list is of what the owner wrote.
+priv fn say_to(mut s: Store, folders: Vec<i64>, mut list: Vec<ThreadRow>) needs { std.sys.Fs } fails { Error } {
+    if list.len() == 0 || !are_own(mut s, folders)? { return }
+    let own: Vec<bool> = [true for _ in 0..list.len()]
+    say_in(mut s, mut list, own)?
+}
+
+/// The same for what was found, where the folders are not the same for all of it.
+priv fn say_to_found(mut s: Store, mut list: Vec<ThreadRow>) needs { std.sys.Fs } fails { Error } {
+    let own: Vec<bool> = []
+    let mine: Vec<i64> = own_folders(mut s)?
+    for i in 0..list.len() {
+        let folders: Vec<i64> = s.folders_of(list[i].newest.id)?
+        // A label of the owner's can be on it too.
+        own.push(folders.view_of().any({ f => mine.contains(f) }))
+    }
+    say_in(mut s, mut list, own)?
+}

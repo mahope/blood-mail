@@ -24,6 +24,14 @@ saved too. That is a nuisance for some, and they can open the file from the fold
 moment is safe too. Half a file is taken away. On Windows it gets the mark `Zone.Identifier`, which says that it came from the internet and makes
 other programs careful.
 
+There is one exception, since 2026-12-30: the owner chose the name in the dialog of the system, which asks before a file is replaced. Then the new
+file is written beside the old one first, and takes its place when all of it is there. All files of a message go in one folder that is chosen once, and
+there nothing is written over.
+
+**A file that is dragged out is a real file first.** It is put in a folder of this user alone, beside the store, with the mark that it came from the
+internet, and what is there is taken away ten minutes later with the next one, and when the program starts. Only Windows can do it for now. A program can be dragged like any
+other file, because it is not opened by that.
+
 **The task that talks to the daemon reads and writes the files, not the window and not the daemon.** The daemon gives and takes bytes through the
 catalog and never a path, so an agent cannot ask it to read a file of the owner's. The window does not wait for a slow disk.
 
@@ -59,7 +67,8 @@ A store from before reads its mail with files again, once: 1 to 3 seconds with 1
 
 - Dropping files on the window: `ui` does not tell the program about it on any system.
 - The system's dialog and pictures on the clipboard on Linux: `ui.desktop` has them only for Windows and macOS. There, and wherever
-  they fail, the window asks for the path instead. That works everywhere, also with a path that was copied with quotes or as `file://`.
+  they fail, the window asks for the path instead. That works everywhere, also with a path that was copied with quotes or as `file://`. What is saved goes in
+  the folder for downloads there.
 
 ## What is left out
 

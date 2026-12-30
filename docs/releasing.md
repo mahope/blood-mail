@@ -19,7 +19,7 @@ build/release new-key main.key       # prints the public key
 build/release new-key spare.key
 ```
 
-Put the two public keys in `update/release.keys`, a line for each and the main one first, and commit that. Since 0.1.5 the spare signs, and never the main key alone: see below. Move the secret ones out of
+Put the two public keys in `update/release.keys`, a line for each and the main one first, and commit that. Since 0.1.4 the spare signs, and never the main key alone: see below. Move the secret ones out of
 this folder: the first to a password manager, and the spare to another place, such as paper or a USB stick in a drawer. Never put
 them on GitHub, also not as a secret of a workflow. Then who gets into the repository still cannot make an update.
 

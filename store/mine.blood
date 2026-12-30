@@ -1,0 +1,402 @@
+namespace store
+
+// What the owner has made or said, and what the program has found out about a message, in tables that do not know what it is about. A new kind of
+// thing needs no new format, and a kind that this version does not know stays as it is. Nothing in these tables is
+// shared with other devices yet. What the owner changes in things and in facts about threads goes through `actions.run` and nothing else, so that a
+// change ends the trial of a new version first, and is in the audit log. See docs/adr/0045-things.md.
+
+/// The step to format 22, in `schema.blood`. `account` of a thing is 0 when it is about no single one. `was` in `thing_undos` is the account that it had
+/// before the change. The last index finds a message in all accounts by its Message-ID.
+const STEP_MINE: str = """
+    CREATE TABLE things(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, account INTEGER NOT NULL, place INTEGER NOT NULL, value TEXT NOT NULL, changed INTEGER NOT NULL);
+    CREATE UNIQUE INDEX things_name ON things(name);
+    CREATE INDEX things_kind ON things(kind, place);
+    CREATE TABLE thing_undos(id INTEGER PRIMARY KEY, undo INTEGER NOT NULL, name TEXT NOT NULL, account INTEGER NOT NULL, was INTEGER NOT NULL, before TEXT NOT NULL, after TEXT NOT NULL);
+    CREATE INDEX thing_undos_undo ON thing_undos(undo);
+    CREATE INDEX thing_undos_name ON thing_undos(name);
+    CREATE TABLE thread_facts(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, thread INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL);
+    CREATE UNIQUE INDEX thread_facts_thread ON thread_facts(thread, kind);
+    CREATE INDEX thread_facts_kind ON thread_facts(kind, thread);
+    CREATE TABLE thread_fact_undos(id INTEGER PRIMARY KEY, undo INTEGER NOT NULL, account INTEGER NOT NULL, thread INTEGER NOT NULL, kind TEXT NOT NULL, before TEXT NOT NULL, after TEXT NOT NULL);
+    CREATE INDEX thread_fact_undos_undo ON thread_fact_undos(undo);
+    CREATE INDEX thread_fact_undos_thread ON thread_fact_undos(thread);
+    CREATE TABLE message_facts(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, message INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL);
+    CREATE UNIQUE INDEX message_facts_message ON message_facts(message, kind);
+    CREATE INDEX message_facts_kind ON message_facts(kind, value, message);
+    CREATE INDEX thread_links_message ON thread_links(message_id);
+    """
+
+/// Something that the owner has made: a template, a rule, a group, a note, a folder at the top.
+@derive(Eq, Show)
+pub struct Thing {
+    /// A random name, which whoever makes it passes in. Everything else refers to it by this and by nothing else, because it is the same on another
+    /// device.
+    pub name: str = ""
+    pub kind: str = ""
+    /// The account that it belongs to, and goes with, or 0.
+    pub account: i64 = 0
+    /// Where it stands among those of its kind.
+    pub place: i64 = 0
+    /// JSON, which only the one who made it understands.
+    pub value: str = ""
+    /// When it was last changed. The store sets it.
+    pub changed: i64 = 0
+}
+
+/// The longest value of a thing, and the longest name and kind.
+pub const MOST_VALUE: u64 = 262_144
+priv const MOST_NAME: u64 = 100
+/// The longest value about a message or a thread. There can be one for each, so it is a word or a number and not a text.
+pub const MOST_KNOWN: u64 = 1_024
+/// How many things of one kind there can be.
+pub const MOST_THINGS: i64 = 5_000
+
+priv const THING: str = "SELECT name, kind, account, place, value, changed FROM things"
+
+priv fn thing_at(r: bsqlite.RowSet, i: u64) -> Thing { Thing { name: text(r, i, 0), kind: text(r, i, 1), account: int(r, i, 2), place: int(r, i, 3), value: text(r, i, 4), changed: int(r, i, 5) } }
+
+/// Those of one kind, in their order. Those with the same place are in the order they were made.
+pub fn Store.things(mut s: Store, kind: str) -> Vec<Thing> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "$THING WHERE kind = ? ORDER BY place, id", [txt(kind)])?
+    [thing_at(r, i) for i in 0..r.len()]
+}
+
+pub fn Store.thing(mut s: Store, name: str) -> Option<Thing> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "$THING WHERE name = ?", [txt(name)])?
+    if r.len() == 0 { .None } else { .Some(thing_at(r, 0)) }
+}
+
+/// A thing on lines of its own, the value last, because that can have several.
+priv fn Thing.line(t: Thing) -> str { "${t.account}\n${t.place}\n${t.changed}\n${t.kind}\n${t.value}" }
+
+priv fn thing_from(name: str, line: str) -> Thing fails { Error } {
+    let p: Vec<str> = [x.clone() for x in line.split("\n")]
+    if p.len() < 5 { fail .Database { why: "a saved change cannot be read" } }
+    Thing { name: name.clone(), account: number_in(p[0]), place: number_in(p[1]), changed: number_in(p[2]), kind: p[3].clone(), value: std.text.join(p[4..].to_vec(), "\n") }
+}
+
+/// Nothing when there is none with this name.
+priv fn thing_line(mut s: Store, name: str) -> str needs { std.sys.Fs } fails { Error } { if s.thing(name)? is .Some(t) { t.line() } else { "" } }
+
+priv fn check_kind(kind: str) fails { Error } {
+    if kind.len() == 0 || kind.len() > MOST_NAME || kind.contains("\n") { fail .Invalid { why: "a kind needs a short name" } }
+}
+
+priv fn check_value(value: str) fails { Error } {
+    if value.len() > MOST_VALUE { fail .Invalid { why: "that is more than ${MOST_VALUE / 1024} KB, and too long to keep" } }
+}
+
+priv fn check_thing(mut s: Store, t: Thing) needs { std.sys.Fs } fails { Error } {
+    check_kind(t.kind)?
+    check_value(t.value)?
+    if t.name.len() == 0 || t.name.len() > MOST_NAME { fail .Invalid { why: "what is kept needs a short name" } }
+    if t.account != 0 && ints(mut s, "SELECT id FROM accounts WHERE id = ?", [num(t.account)])?.len() == 0 { fail .NotFound { what: "account ${t.account}" } }
+}
+
+/// The number of a change. The first that is different makes it.
+priv fn number_of(mut s: Store, undo: Option<i64>, actor: str, action: str, now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    if undo is .Some(n) { return n }
+    let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
+    s.db.last_insert_rowid()
+}
+
+/// Makes things, or changes those that have the same names, all or none of them. Gives the number to undo it with, or `.None` when nothing was
+/// different. With `grows` a text is being written: when the same one goes on, the newest change just grows, as it does for a draft. What an agent
+/// writes does not grow.
+pub fn Store.keep_things(mut s: Store, list: Vec<Thing>, actor: str, action: str, now: i64, agent: Option<i64> = .None, grows: bool = false) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try {
+        drop_old_mine(mut s, now)?
+        let undo: Option<i64> = .None
+        for t in list {
+            check_thing(mut s, t)?
+            let new: Thing = Thing { changed: now, ..t.clone() }
+            let account: i64 = t.account
+            let before: str = ""
+            if s.thing(t.name)? is .Some(old) {
+                if old.kind != t.kind { fail Error.Invalid { why: "there is something of another kind with that name" } }
+                if (Thing { changed: now, ..old.clone() }) == new { continue }
+                account = old.account
+                before = old.line()
+            } else if ints(mut s, "SELECT count(*) FROM things WHERE kind = ?", [txt(t.kind)])?[0] >= MOST_THINGS { fail Error.Invalid { why: "there are $MOST_THINGS of those already" } }
+            if grows && list.len() == 1 && agent is .None && before.len() > 0 && growing(mut s, new, before, actor, action)? is .Some(n) {
+                put_thing(mut s, new)?
+                undo = .Some(n)
+                break
+            }
+            undo = .Some(number_of(mut s, undo, actor, action, now)?)
+            put_thing(mut s, new)?
+            note_thing(mut s, undo ?? 0, t.name, t.account, account, before, new.line())?
+        }
+        if undo is .Some(_) && agent is .Some(a) { count_changes(mut s, a, now)? }
+        undo
+    }
+    finish(mut s, r)?
+}
+
+/// Takes things away. One that is not there is no reason to stop.
+pub fn Store.drop_things(mut s: Store, names: Vec<str>, actor: str, action: str, now: i64, agent: Option<i64> = .None) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try {
+        drop_old_mine(mut s, now)?
+        let undo: Option<i64> = .None
+        for name in names {
+            let had: Option<Thing> = s.thing(name)?
+            let .Some(old) = had else { continue }
+            undo = .Some(number_of(mut s, undo, actor, action, now)?)
+            let _ = run(mut s, "DELETE FROM things WHERE name = ?", [txt(name)])?
+            note_thing(mut s, undo ?? 0, name, old.account, old.account, old.line(), "")?
+        }
+        if undo is .Some(_) && agent is .Some(a) { count_changes(mut s, a, now)? }
+        undo
+    }
+    finish(mut s, r)?
+}
+
+/// One that is there keeps its row, and with that its place among those with the same number.
+priv fn put_thing(mut s: Store, t: Thing) needs { std.sys.Fs } fails { Error } {
+    if run(mut s, "UPDATE things SET kind = ?, account = ?, place = ?, value = ?, changed = ? WHERE name = ?", [txt(t.kind), num(t.account), num(t.place), txt(t.value), num(t.changed), txt(t.name)])? > 0 { return }
+    let _ = run(mut s, "INSERT INTO things(name, kind, account, place, value, changed) VALUES(?, ?, ?, ?, ?, ?)", [txt(t.name), txt(t.kind), num(t.account), num(t.place), txt(t.value), num(t.changed)])?
+}
+
+priv fn note_thing(mut s: Store, undo: i64, name: str, account: i64, was: i64, before: str, after: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "INSERT INTO thing_undos(undo, name, account, was, before, after) VALUES(?, ?, ?, ?, ?, ?)", [num(undo), txt(name), num(account), num(was), txt(before), txt(after)])?
+}
+
+/// The number of the newest change of this thing, when it only went on with the same text a moment ago. What it has become is noted there.
+/// Making the thing is a change of its own, so that undoing what was written does not take all of it away.
+priv fn growing(mut s: Store, new: Thing, is_now: str, actor: str, action: str) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    if actor.starts_with(actor_of("")) { return .None }
+    let r: bsqlite.RowSet = rows(mut s, "SELECT z.id, z.undo, z.before, z.after, z.account FROM thing_undos z JOIN undos u ON u.id = z.undo WHERE z.name = ? AND u.done = 0 AND u.actor = ? AND u.action = ? AND u.at > ? ORDER BY z.id DESC LIMIT 1", [txt(new.name), txt(actor), txt(action), num(new.changed - ONE_CHANGE)])?
+    if r.len() == 0 || text(r, 0, 2).len() == 0 || text(r, 0, 3) != is_now || int(r, 0, 4) != new.account || mine_count(mut s, int(r, 0, 1))? != 1 { return .None }
+    let _ = run(mut s, "UPDATE thing_undos SET after = ? WHERE id = ?", [txt(new.line()), num(int(r, 0, 0))])?
+    .Some(int(r, 0, 1))
+}
+
+/// What could put back texts from a while ago goes, as it does for a draft that was deleted. See [[drop_old_drafts]].
+priv fn drop_old_mine(mut s: Store, now: i64) needs { std.sys.Fs } fails { Error } {
+    let undos: Vec<i64> = []
+    for t in ["thing_undos", "thread_fact_undos"] {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT z.id, z.undo FROM $t z JOIN undos u ON u.id = z.undo WHERE u.at < ?", [num(now - KEPT)])?
+        for i in 0..r.len() {
+            let _ = run(mut s, "DELETE FROM $t WHERE id = ?", [num(int(r, i, 0))])?
+            undos.push(int(r, i, 1))
+        }
+    }
+    close_empty(mut s, undos)?
+}
+
+/// Puts things back as they were before a change, all or none of them. The newest first, because one can be in a change twice.
+priv fn undo_things(mut s: Store, undo: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT name, before, after FROM thing_undos WHERE undo = ? ORDER BY id DESC", [num(undo)])?
+    for i in 0..r.len() {
+        let name: str = text(r, i, 0)
+        if thing_line(mut s, name)? != text(r, i, 2) { fail .Changed }
+        if text(r, i, 1).len() > 0 { put_thing(mut s, thing_from(name, text(r, i, 1))?)? } else { let _ = run(mut s, "DELETE FROM things WHERE name = ?", [txt(name)])? }
+    }
+}
+
+// ---- what is said about a thread
+
+/// What is said about a thread, or nothing.
+pub fn Store.thread_fact(mut s: Store, thread: i64, kind: str) -> str needs { std.sys.Fs } fails { Error } { text(rows(mut s, "SELECT value FROM thread_facts WHERE thread = ? AND kind = ?", [num(thread), txt(kind)])?, 0, 0) }
+
+/// Everything that is said about a thread: the kinds and what each says, in the order of the kinds.
+pub fn Store.thread_facts(mut s: Store, thread: i64) -> Vec<(str, str)> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT kind, value FROM thread_facts WHERE thread = ? ORDER BY kind", [num(thread)])?
+    [(text(r, i, 0), text(r, i, 1)) for i in 0..r.len()]
+}
+
+/// Every thread in these accounts that something of this kind is said about, and what.
+pub fn Store.threads_marked(mut s: Store, kind: str, accounts: Vec<i64>) -> Map<i64, str> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT thread, value FROM thread_facts WHERE kind = ? AND account IN (${listed_ids(accounts)})", [txt(kind)])?
+    let out: Map<i64, str> = Map.new()
+    for i in 0..r.len() { let _ = out.insert(int(r, i, 0), text(r, i, 1)) }
+    out
+}
+
+/// Says something about threads, all or none of them. An empty text takes it away. Gives the number to undo it with, or `.None` when nothing was
+/// different. No server is told, so it works for an account that is read-only too.
+pub fn Store.set_thread_facts(mut s: Store, threads: Vec<i64>, kind: str, value: str, actor: str, action: str, now: i64, agent: Option<i64> = .None) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    check_kind(kind)?
+    if value.len() > MOST_KNOWN { fail .Invalid { why: "that is too long to say about a thread" } }
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try {
+        drop_old_mine(mut s, now)?
+        let undo: Option<i64> = .None
+        for t in each_once(threads) {
+            let account: i64 = account_of_thread(mut s, t)?
+            if s.thread_fact(t, kind)? == value { continue }
+            let before: str = fact_line(mut s, t, kind)?
+            undo = .Some(number_of(mut s, undo, actor, action, now)?)
+            put_fact(mut s, account, t, kind, value, now)?
+            let after: str = fact_line(mut s, t, kind)?
+            let _ = run(mut s, "INSERT INTO thread_fact_undos(undo, account, thread, kind, before, after) VALUES(?, ?, ?, ?, ?, ?)", [num(undo ?? 0), num(account), num(t), txt(kind), txt(before), txt(after)])?
+        }
+        if undo is .Some(_) && agent is .Some(a) { count_changes(mut s, a, now)? }
+        undo
+    }
+    finish(mut s, r)?
+}
+
+priv fn put_fact(mut s: Store, account: i64, thread: i64, kind: str, value: str, at: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = each(mut s, "DELETE FROM thread_facts WHERE id = ?", "SELECT id FROM thread_facts WHERE thread = ? AND kind = ?", [num(thread), txt(kind)])?
+    if value.len() > 0 { let _ = run(mut s, "INSERT INTO thread_facts(account, thread, kind, value, at) VALUES(?, ?, ?, ?, ?)", [num(account), num(thread), txt(kind), txt(value), num(at)])? }
+}
+
+/// When it was said, and what. Nothing when nothing is.
+priv fn fact_line(mut s: Store, thread: i64, kind: str) -> str needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT at, value FROM thread_facts WHERE thread = ? AND kind = ?", [num(thread), txt(kind)])?
+    if r.len() == 0 { "" } else { "${int(r, 0, 0)};${text(r, 0, 1)}" }
+}
+
+/// Puts back what was said about threads before a change, unless something else was said since. The rest is as in [[undo_snooze]].
+priv fn undo_facts(mut s: Store, undo: i64, partly: bool, mut missed: Vec<Missed>) -> Option<Error> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT thread, account, kind, before, after FROM thread_fact_undos WHERE undo = ? ORDER BY id DESC", [num(undo)])?
+    let (back, left): (u64, u64) = (0, 0)
+    for i in 0..r.len() {
+        let (thread, kind): (i64, str) = (int(r, i, 0), text(r, i, 2))
+        if fact_line(mut s, thread, kind)? != text(r, i, 4) {
+            if !partly { fail .Changed }
+            missed.push(Missed { message: ints(mut s, "SELECT id FROM messages WHERE thread = ? ORDER BY id DESC LIMIT 1", [num(thread)])?.get_cloned(0) ?? thread, why: "it was changed again later" })
+            left += 1
+            continue
+        }
+        back += 1
+        let was: str = text(r, i, 3)
+        let p: Vec<str> = [x.clone() for x in was.split(";")]
+        let value: str = if p.len() > 1 { std.text.join(p[1..].to_vec(), ";") } else { "" }
+        put_fact(mut s, int(r, i, 1), thread, kind, value, number_in(p.get_cloned(0) ?? ""))?
+    }
+    if back == 0 && left > 0 { .Some(.Changed) } else { .None }
+}
+
+priv fn listed_ids(ids: Vec<i64>) -> str { std.text.join(["$i" for i in ids], ", ") }
+
+/// Several threads have turned out to be one. What was said about any of them is said about all of it, and where two do not agree, what was said
+/// last. `all` is in order, and the first is the number that the thread has from now on.
+priv fn join_facts(mut s: Store, all: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    let list: str = listed_ids(all)
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, thread, kind FROM thread_facts WHERE thread IN ($list) ORDER BY at DESC, id DESC", [])?
+    let last: Map<str, i64> = Map.new()
+    let stays: Vec<i64> = []
+    for i in 0..r.len() {
+        if last.get_cloned(text(r, i, 2)) is .Some(_) { let _ = run(mut s, "DELETE FROM thread_facts WHERE id = ?", [num(int(r, i, 0))])? } else {
+            let _ = last.insert(text(r, i, 2), int(r, i, 1))
+            stays.push(int(r, i, 0))
+        }
+    }
+    for id in stays { let _ = run(mut s, "UPDATE thread_facts SET thread = ? WHERE id = ?", [num(all[0]), num(id)])? }
+    // One change can have been about several of them. Before it, all of them together had what was said last then.
+    let u: bsqlite.RowSet = rows(mut s, "SELECT id, undo, kind, before FROM thread_fact_undos WHERE thread IN ($list) ORDER BY id", [])?
+    let keeps: Map<str, i64> = Map.new()
+    let since: Map<str, i64> = Map.new()
+    for i in 0..u.len() {
+        let key: str = "${int(u, i, 1)} ${text(u, i, 2)}"
+        let was: str = text(u, i, 3)
+        let at: i64 = if was.len() == 0 { std.i64.MIN } else { number_in(was.split(";")[0]) }
+        if since.get_cloned(key) is .Some(other) && at <= other { continue }
+        let _ = since.insert(key.clone(), at)
+        let _ = keeps.insert(key, int(u, i, 0))
+    }
+    for i in 0..u.len() {
+        let id: i64 = int(u, i, 0)
+        if keeps.get_cloned("${int(u, i, 1)} ${text(u, i, 2)}") == .Some(id) { let _ = run(mut s, "UPDATE thread_fact_undos SET thread = ? WHERE id = ?", [num(all[0]), num(id)])? } else { let _ = run(mut s, "DELETE FROM thread_fact_undos WHERE id = ?", [num(id)])? }
+    }
+}
+
+// ---- what is known about a message
+
+/// What the program has found out about a message, or nothing. It can always be worked out again, so it cannot be undone.
+pub fn Store.message_fact(mut s: Store, message: i64, kind: str) -> str needs { std.sys.Fs } fails { Error } { text(rows(mut s, "SELECT value FROM message_facts WHERE message = ? AND kind = ?", [num(message), txt(kind)])?, 0, 0) }
+
+/// Notes something about a message. An empty text takes it away.
+pub fn Store.note_message(mut s: Store, message: i64, kind: str, value: str) needs { std.sys.Fs } fails { Error } { s.note_messages([(message, value.clone())], kind)? }
+
+/// The same for several messages in one piece, which is much faster. One that is gone meanwhile is left out.
+pub fn Store.note_messages(mut s: Store, list: Vec<(i64, str)>, kind: str) needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<(), Error> = try { for (message, value) in list { note_in(mut s, message, kind, value)? } }
+    finish(mut s, r)?
+}
+
+/// The same, as a part of a change that has begun. The message has to be in the store already.
+priv fn note_in(mut s: Store, message: i64, kind: str, value: str) needs { std.sys.Fs } fails { Error } {
+    check_kind(kind)?
+    if value.len() > MOST_KNOWN { fail .Invalid { why: "that is too long to note about a message" } }
+    if s.message_fact(message, kind)? == value { return }
+    let _ = each(mut s, "DELETE FROM message_facts WHERE id = ?", "SELECT id FROM message_facts WHERE message = ? AND kind = ?", [num(message), txt(kind)])?
+    if value.len() == 0 { return }
+    for a in ints(mut s, "SELECT account FROM messages WHERE id = ?", [num(message)])? { let _ = run(mut s, "INSERT INTO message_facts(account, message, kind, value) VALUES(?, ?, ?, ?)", [num(a), num(message), txt(kind), txt(value)])? }
+}
+
+/// The messages with exactly this value in these accounts, the newest first. `before` is the last one of the page above.
+pub fn Store.messages_with(mut s: Store, kind: str, value: str, accounts: Vec<i64>, before: Option<i64>, most: u64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT message FROM message_facts WHERE kind = ? AND value = ? AND message < ? AND account IN (${listed_ids(accounts)}) ORDER BY message DESC LIMIT ?", [txt(kind), txt(value), num(before ?? std.i64.MAX), num(most.to_i64())])?
+}
+
+/// The threads that a Message-ID is in, or is answered in, in these accounts. Each account has threads of its own. One without a message any more is
+/// not a thread.
+pub fn Store.threads_of_id(mut s: Store, message_id: str, accounts: Vec<i64>) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT account, thread FROM thread_links WHERE message_id = ?", [txt(message_id)])?
+    let out: Vec<i64> = []
+    for i in 0..r.len() { if accounts.contains(int(r, i, 0)) && ints(mut s, "SELECT id FROM messages WHERE thread = ? LIMIT 1", [num(int(r, i, 1))])?.len() > 0 { out.push(int(r, i, 1)) } }
+    out.sort()
+    out
+}
+
+// ---- what goes with something else
+
+/// The accounts that a change to things or to what is said about threads was about.
+priv fn mine_accounts(mut s: Store, undo: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    [a for a in ints(mut s, "SELECT account FROM thing_undos WHERE undo = ? UNION SELECT was FROM thing_undos WHERE undo = ? UNION SELECT account FROM thread_fact_undos WHERE undo = ?", [num(undo), num(undo), num(undo)])? if a != 0]
+}
+
+/// How many things or threads a change was about.
+priv fn mine_count(mut s: Store, undo: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT count(*) FROM thing_undos WHERE undo = ?", [num(undo)])?[0] + ints(mut s, "SELECT count(*) FROM thread_fact_undos WHERE undo = ?", [num(undo)])?[0]
+}
+
+/// A message is gone. What was said about its thread goes with the last one of it.
+priv fn forget_facts(mut s: Store, message: i64, thread: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "DELETE FROM message_facts WHERE message = ?", [num(message)])?
+    if ints(mut s, "SELECT id FROM messages WHERE thread = ? LIMIT 1", [num(thread)])?.len() > 0 { return }
+    let _ = run(mut s, "DELETE FROM thread_facts WHERE thread = ?", [num(thread)])?
+    let undos: Vec<i64> = ints(mut s, "SELECT undo FROM thread_fact_undos WHERE thread = ?", [num(thread)])?
+    let _ = run(mut s, "DELETE FROM thread_fact_undos WHERE thread = ?", [num(thread)])?
+    close_empty(mut s, undos)?
+}
+
+/// An account is removed, and its number can go to another one. What a change did to other accounts can still be undone.
+priv fn forget_mine(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
+    let undos: Vec<i64> = ints(mut s, "SELECT undo FROM thing_undos WHERE account = ? OR was = ? UNION SELECT undo FROM thread_fact_undos WHERE account = ?", [num(account), num(account), num(account)])?
+    let _ = each(mut s, "DELETE FROM thing_undos WHERE id = ?", "SELECT id FROM thing_undos WHERE account = ? OR was = ?", [num(account), num(account)])?
+    for t in ["things", "thread_facts", "thread_fact_undos", "message_facts"] { let _ = run(mut s, "DELETE FROM $t WHERE account = ?", [num(account)])? }
+    close_empty(mut s, undos)?
+}
+
+/// Whether nothing is left of a change, in any of the tables that can have some of it. A copy from before an update can be in an older format,
+/// where the last two are not there.
+priv fn is_used_up(mut s: Store, undo: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    for t in ["undo_items", "draft_undos", "snooze_undos", "letter_undos"] { if ints(mut s, "SELECT undo FROM $t WHERE undo = ? LIMIT 1", [num(undo)])?.len() > 0 { return false } }
+    version(mut s)? < MINE_STEP || mine_count(mut s, undo)? == 0
+}
+
+/// The format that this began with.
+priv const MINE_STEP: i64 = 22
+
+/// What does not belong to anything any more, for [[Store.check]]. A copy from before an update can be in a format without these tables.
+priv fn stray_mine(mut s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    if version(mut s)? < MINE_STEP { return out }
+    for (what, find) in [("things have an account that is not there", "FROM things WHERE account <> 0 AND account NOT IN (SELECT id FROM accounts)"), ("facts about threads have no message", "FROM thread_facts WHERE thread NOT IN (SELECT thread FROM messages)"), ("facts about messages have no message", "FROM message_facts WHERE message NOT IN (SELECT id FROM messages)")] {
+        let n: i64 = ints(mut s, "SELECT count(*) $find", [])?[0]
+        if n > 0 { out.push("$n $what") }
+    }
+    out
+}
+
+/// A change that nothing is left of cannot be undone.
+priv fn close_empty(mut s: Store, undos: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    for u in each_once(undos) { if is_used_up(mut s, u)? { let _ = run(mut s, "UPDATE undos SET done = 1 WHERE id = ?", [num(u)])? } }
+}
