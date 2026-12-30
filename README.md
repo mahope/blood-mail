@@ -145,9 +145,17 @@ store that an earlier version made on Linux keeps the files as they were, so its
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
 order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `in:`, `date:`, `before:`, `after:` and `account:`
 narrow it down. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
-searched, also the bin and spam; `-in:bin -in:spam` leaves those out. When some mail is not on the computer yet, or could not be read, the
-search says how much. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
+searched, also the bin and spam; `-in:bin -in:spam` leaves those out. Where the server does not say which folders those are, they are known by
+their names, and the search says which it left out. When some mail is not on the computer yet or could not be read, or an account has stopped,
+the search says so. In the window the servers are then asked for the same words, and what they find is fetched first. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
+
+Words with letters such as æ, ø and å are found without them too: `soren` and `soeren` find Søren. A word that no mail has is read as the nearest
+one that is there, and the window says so. `--best`, and "Best first" in the window, put what has the words in the subject or in names before
+what has them in the text.
+
+All of the text is searched. The end of long messages is in a second index, in `mail.db.search` beside the store. The daemon makes it in the
+background, and waits while there is little memory or less than 10 GB free on the disk. It can always be deleted: it is made again from the mail.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
 comes. Mail that is already here keeps what was written then, also when a new version reads mail better. A message that
