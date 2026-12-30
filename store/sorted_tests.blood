@@ -1,0 +1,82 @@
+namespace store
+
+/// An account on a server with a folder for spam, and one message in each of the inbox, "Trips" and the spam.
+priv fn with_spam(mut s: Store, name: str, junk: bool = true) -> (i64, i64, i64, i64) needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_server(name, "alice@example.test", Login { url: "http://127.0.0.1/", user: "alice" }, false)?
+    let list: Vec<RemoteFolder> = [remote_folder("I", "Inbox", "inbox"), remote_folder("T", "Trips", ""), remote_folder("H", "Home", "")]
+    if junk { list.push(remote_folder("J", "Spam", "junk")) }
+    let _ = s.set_folders(a, list)?
+    s.start_again(a, "s1")?
+    let places: [str] = ["I", "T", if junk { "J" } else { "H" }]
+    let _ = s.listed(a, ["m$n" for n in 0..3], NOW)?
+    for n in 0..3 { s.receive(a, [.Mail { seen: in_all("m$n", [places[n].clone()]), raw: mail("$name$n", "", "body") }], NOW)? }
+    let _ = s.listed(a, [], NOW)?
+    (a, held_id(mut s, a, "m0")?, held_id(mut s, a, "m1")?, held_id(mut s, a, "m2")?)
+}
+
+test "spam goes to the folder for it, and what is not spam goes back to where it was" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (_, one, two, three): (i64, i64, i64, i64) = with_spam(mut s, "work")?
+        assert s.change([one, two], .Junk { on: true }, "owner", "mark-spam", NOW)? is .Some(_)
+        assert where_is(mut s, one)? == "Spam" && where_is(mut s, two)? == "Spam"
+        // One of them came to the inbox and one to a folder. The server put the third there, so nobody knows where it was.
+        let .Some(back) = s.change([one, two, three], .Junk { on: false }, "owner", "mark-spam", NOW)? else { assert false; return }
+        assert where_is(mut s, one)? == "Inbox" && where_is(mut s, two)? == "Trips" && where_is(mut s, three)? == "Inbox"
+        // What is not among the spam is left alone.
+        assert s.change([one, two], .Junk { on: false }, "owner", "mark-spam", NOW)? is .None
+        let _ = s.undo(back)?
+        assert where_is(mut s, two)? == "Spam" && s.check()? == []
+    }
+}
+
+test "spam in several accounts is one change, and one without a folder for it says so" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (_, one, _, _): (i64, i64, i64, i64) = with_spam(mut s, "work")?
+        let (_, two, _, _): (i64, i64, i64, i64) = with_spam(mut s, "home")?
+        let (_, none, _, _): (i64, i64, i64, i64) = with_spam(mut s, "old", false)?
+        let (undo, missed): (Option<i64>, Vec<Missed>) = s.change_some([one, two, none], .Junk { on: true }, "owner", "mark-spam", NOW)?
+        assert where_is(mut s, one)? == "Spam" && where_is(mut s, two)? == "Spam" && where_is(mut s, none)? == "Inbox"
+        assert missed == [Missed { message: none, why: "this account has no folder for spam" }]
+        let .Some(u) = undo else { assert false; return }
+        let _ = s.undo(u)?
+        assert where_is(mut s, one)? == "Inbox" && where_is(mut s, two)? == "Inbox"
+    }
+}
+
+test "the labels there are, those on a thread, and its star" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, id): (i64, i64) = with_labels(mut s, ["I", "A", "W", "V"])?
+        let (b, one, _, _): (i64, i64, i64, i64) = with_spam(mut s, "home")?
+        let _ = s.change([one], .Label { name: "travel", on: true }, "owner", "label", NOW)?
+        // Where folders are labels, those that the server keeps itself are not among them.
+        assert [t.name.clone() for t in s.tags([a, b])?] == ["Home", "Vigtigt", "Work", "Work/Site", "travel"]
+        assert [t.name.clone() for t in s.tags([b])?] == ["travel"] && s.tags([b])?[0].folder == 0 && s.tags([a])?[0].folder == folder_called(mut s, a, "Home")?
+        let rows: Vec<ThreadRow> = s.threads(.Inboxes { accounts: [a] }, .None, 9)?
+        assert rows.len() == 1 && rows[0].labels == ["Vigtigt", "Work"] && !rows[0].flagged
+        assert s.threads(.Inboxes { accounts: [b] }, .None, 9)?[0].labels == ["travel"]
+        let _ = s.change([id], .Flagged { on: true }, "owner", "mark", NOW)?
+        assert s.threads(.Inboxes { accounts: [a] }, .None, 9)?[0].flagged
+    }
+}
+
+test "the folders that mail was moved to lately: the last first, each once, and not those of others or what was undone" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, one, two, _): (i64, i64, i64, i64) = with_spam(mut s, "work")?
+        let (inbox, trips, home): (i64, i64, i64) = (folder_called(mut s, a, "Inbox")?, folder_called(mut s, a, "Trips")?, folder_called(mut s, a, "Home")?)
+        assert s.moved_to_lately("owner")? == []
+        for (id, to, who) in [(one, trips, "owner"), (one, home, "owner"), (two, home, "owner"), (two, inbox, "agent:helper")] { let _ = s.change([id], .Move { folder: to }, who, "move", NOW)? }
+        assert s.moved_to_lately("owner")? == [home, trips] && s.moved_to_lately("agent:helper")? == [inbox]
+        let .Some(u) = s.change([one], .Move { folder: inbox }, "owner", "move", NOW)? else { assert false; return }
+        assert s.moved_to_lately("owner")? == [inbox, home, trips]
+        let _ = s.undo(u)?
+        assert s.moved_to_lately("owner")? == [home, trips]
+    }
+}
