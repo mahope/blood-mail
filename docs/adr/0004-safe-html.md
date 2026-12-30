@@ -219,4 +219,4 @@ until the owner asks for its HTML. See `app/mark.blood`.
 
 The window does not place messages itself either. A process of the same program does it, without a window, a store or files, and what it says is
 checked before it is used. When it stops, takes more than 8 seconds or says something wrong, the message is shown as text and the next one gets a
-new process. See `app/apart.blood`.
+new process. Where the system starts no process at all, the window places it, and then the small file is what is left. See `app/apart.blood`.
