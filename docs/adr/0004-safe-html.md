@@ -184,6 +184,27 @@ taken for honest.
 
 An older daemon answers that it does not know the action, in words that a newer program recognises. So the number of the protocol is the same.
 
+## A page for an engine
+
+`clean` writes HTML that is safe in any browser, and keeps the CSS that our own drawing knows. An engine that lays out pages by itself knows far more
+CSS, and mail that is written today uses it. So `page` in `safe/page.blood` keeps most of CSS, and makes one promise instead of many: **every address in
+what it writes is a number of ours.** `p/3` is picture 3, `f/0` is font 0 and `l/7` is link 7, and what they stand for is in lists beside the HTML.
+Whoever shows the page gives it what the numbers stand for and nothing else, so nothing in the page can ask for more, whatever the CSS does.
+
+- Nothing is copied. HTML and CSS are read as tokens and written again, and a string is always written as a string. `url()`, and strings in `image-set()`
+  and its like, become numbers. `var()` and `attr()` cannot bring a string to a place where it is an address. `@import` is left out.
+- A font can only be on the net, in the message, or in the HTML. No string that looks like a file or another computer is kept anywhere, and in names `/`,
+  `\` and `:` become `_`: whoever lays out the page may look for a font by any of them, and on Windows that alone would tell another computer who the owner is.
+- Pictures on other computers are fetched only when the reader asks, and then all of them at once. If only those that are shown were fetched, `:hover` and
+  `@media` would tell the sender what the reader does and how wide the window is.
+- Scripts, forms, frames, `svg` and `math` are gone. At most 100 elements are open at one time, because an engine calls itself for each of them. Lengths
+  in filters and shadows are kept to what can be seen.
+- What a link shows and where it leads is still judged by `clean`, which reads only the text. So rules can show signs, numbers and pictures before and after
+  something, and no letters, and nothing turns letters around. A page can still move the words of a link past each other. So the app asks `misleads` about
+  the words as they were drawn, too. A font that came with the message can draw one letter as another, and no text tells that. Only the address of the link itself does.
+- A picture that is hidden has a number, because a rule can show it again on a phone. When there is no such rule, `unseen` has the number, and it is not
+  fetched: then all it can do is tell the sender something.
+
 ## Limits
 
 16 MiB in and out, 100 open elements, 100,000 elements, 100 attributes on one, 100 declarations in a rule,
