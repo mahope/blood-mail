@@ -224,6 +224,9 @@ def cuts():
         h.quit()
         code, out = h.do(how)
         if ends is None:
+            code, out = h.do("undo")
+            ok("`undo` moves nothing", code == 2 and "has been used since the copy. Nothing was moved" in out and h.stands() == "new", out)
+            code, out = h.do(how)
             ok("`back` says what would be lost, and moves nothing", code == 2 and "that would be lost" in out and h.stands() == "new" and h.number("PRAGMA user_version") == F2, out)
             code, out = h.do("go-on")
             ends = "new"
@@ -273,6 +276,13 @@ def used():
     h.is_well("forward", "new")
     code, out = h.go()
     ok("it is not done twice", code == 2 and "in place already" in out, out)
+    code, out = h.do("undo")
+    ok("`undo` takes it back when nobody used it", code == 0 and f"in place: {HERE_IS}" in out, out)
+    h.is_well("undo", "old")
+    for p in h.store.parent.glob("mail.db.of-format-*"): p.unlink()
+    code, out = h.go()
+    ok("it is put in place again", code == 0, out)
+    h.is_well("again", "new")
     code, out = h.do("open", show=True)
     ok("the new window opens and stays, with both drafts", code == 0 and line(out, "version") == ABOUT["new"]["version"] and "20 s: yes" in out and "2 and 2, all are there: yes" in out, out)
     ok("it signs in with the password that is there", signs_in(90))
@@ -282,6 +292,22 @@ def used():
     code, out = h.do("close", change=[ALONE])
     ok("it closes", code == 0 and ours() == 0, out)
     with contextlib.closing(sqlite3.connect(h.store)) as db: print("      what it logged:", sorted(r[0] for r in db.execute("SELECT DISTINCT action FROM audit WHERE id > (SELECT max(id) - 30 FROM audit)")), flush=True)
+    title("the answer of `in` was lost, and the owner has opened the new one, looked at it and closed it")
+    was = sum_of(h.store)
+    def stays(what):
+        code, out = h.do("undo")
+        ok(f"{what}: `undo` moves nothing", code == 2 and "has been used since the copy. Nothing was moved" in out and h.stands() == "new" and sum_of(h.store) == was, out)
+    note = h.work / "new-format.json"
+    whole = note.read_text()
+    j = json.loads(whole)
+    del j["after"]
+    note.write_text(json.dumps(j))
+    stays("only the log of the store says so")
+    j["step"] = FORWARD[4]
+    note.write_text(json.dumps(j))
+    stays("`in` had not come to its end")
+    note.write_text(whole)
+    stays("it came to its end")
     title("back when it was only looked at")
     code, out = h.do("lost")
     ok("nothing is lost", code == 0 and "without losing anything: yes" in out, out)
@@ -453,7 +479,7 @@ def refused():
 
 def chain():
     h = Computer("chain", SIZE)
-    locked = "4d2939d20a5b9c6b6cbccc45e93291f1f2aae32975547774d099a5969e8525f0"
+    locked = "e3f86749d12e8bf05c76b8de74f986d3e9765f2cf270fee0757878524c3effd7"
     ok("the script for the small change is the one that was judged", hashlib.sha256(JOINED["same"]).hexdigest() == locked)
     small = ABOUT["small"]["version"]
     first = h.last
@@ -644,6 +670,10 @@ def breaks():
         if h.stands() == "new": return
         code, out = h.go()
         h.is_well("forward", "new")
+        h.mail("status", exe=h.exe)
+        code, out = h.do("undo")
+        ok("undo after use: it stays", h.stands() == "new", out)
+        if h.stands() != "new": return
         h.draft("Secretlater", "new")
         code, out = h.do("back")
         ok("work that is only there: it stays", h.stands() == "new", out)
@@ -656,6 +686,7 @@ def breaks():
         ("half a program counts as a whole one", "the middle: all of", (b"    try: return bool(files) and all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items())", b"    try: return folder.is_dir() and (folder.name != 'Blood Mail' or all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items()))")),
         ("the tables are not compared", "rows are gone: ", (b"    if differs: raise", b"    j['here only'] = here_only(STORE)\n    if False: raise")),
         ("it is not looked at what would be lost", "work that is only there", (b"        if not anyway: none_lost(j)\n", b"")),
+        ("it goes back by itself after use", "undo after use: it stays", (b"    if by_itself and here not in (", b"    if False and here not in (")),
         ("the store is not put back", "back: the store is byte for byte", (b'        mark_newer(j, "back: the new store is to be put aside")\n', b"        mark_newer(j, 'back: done')\n        return\n")),
         ("a copy from before is cleaned up", "forward: what swap.py left", (b"    mark_newer(j, \"done\")\n", b"    for p in STORE.parent.glob('mail.db.original-*'): p.unlink()\n    mark_newer(j, \"done\")\n")),
         ("the note of swap.py is used", "the middle: what swap.py left", (b'NEWER = WORK / "new-format.json"', b"NEWER = NOTE")),

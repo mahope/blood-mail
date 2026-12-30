@@ -223,6 +223,11 @@ def used():
     code, out = h.go(show=True)
     ok("it is put in place", code == 0 and f"in place: {V2}" in out and "byte for byte as it was: yes" in out, out)
     h.is_well("forward", V2)
+    code, out = h.same("undo")
+    ok("`undo` takes it back when nobody used it", code == 0 and f"in place: {V1}" in out, out)
+    h.is_well("undo", V1)
+    code, out = h.go()
+    ok("it is put in place again", code == 0 and f"in place: {V2}" in out, out)
     ok("the new one has no newer version noted", not (h.program / "versions" / "state").exists())
     code, out = h.same("open", show=True)
     ok(f"the window of {V2} opens and stays, with both drafts", code == 0 and line(out, "version") == V2 and "20 s: yes" in out and "2 and 2, all are there: yes" in out, out)
@@ -235,6 +240,9 @@ def used():
     ok("it closes, with a third draft", code == 0 and "3 and 3" in out, out)
     h.now = sum_of(h.store)
     title("back after the new one has been used")
+    code, out = h.same("undo")
+    ok("`undo` does nothing then", code == 2 and "has been used since the copy. Nothing was moved" in out, out)
+    h.is_well("undo after use", V2)
     h.back("back after use")
     ok("the folder for newer versions is as it was", tree(h.program / "versions") == kept, (kept, tree(h.program / "versions")))
     code, out = h.same("open", show=True)
@@ -465,6 +473,8 @@ def breaks():
         with contextlib.closing(sqlite3.connect(h.store)) as db: db.execute(f"PRAGMA user_version = {FORMAT}")
         h.mail("status", exe=TOP / "ask-new.exe")
         h.now = sum_of(h.store)
+        code, out = h.same("undo")
+        ok("undo after use: it stays", h.stands() == V2, out)
         h.back("back")
     keep = h.top.with_name("as it was")
     shutil.copytree(h.top, keep)
@@ -472,6 +482,7 @@ def breaks():
         ("none", None, None),
         ("half a program counts as a whole one", "the middle: all of", (b"    try: return bool(files) and all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items())", b"    try: return folder.is_dir() and (folder.name != 'Blood Mail' or all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items()))")),
         ("the format is not looked at before going back", "another format: it stays", (b'if told(path)["store"] != store_format(): raise', b"if False: raise")),
+        ("it goes back by itself after use", "undo after use: it stays", (b"    if by_itself and here not in (", b"    if False and here not in (")),
         ("the old program is not put back after a cut between the two", "between the two: all of", (b"        must_be_closed(also_log=False)\n        move(old, PROGRAM)\n", b"        must_be_closed(also_log=False)\n")),
         ("something is written in the store", "forward: the store is byte for byte", (b"    if compares: compare(j)\n", b"    open(STORE, 'ab').write(bytes(4096))\n    if compares: pass\n")),
         ("the program from before that is cleaned up", "forward: what swap.py left", (b"    mark(j, \"done\")\n", b"    shutil.rmtree(next(PROGRAMS.glob('Blood Mail 0.1.3 before*')), ignore_errors=True)\n    mark(j, \"done\")\n")),

@@ -5,6 +5,7 @@
 #     python -I -X utf8 - in FILE SHA256 VERSION INSTALLED COPY < JOINED
 #     python -I -X utf8 - go-on < JOINED                         ends an `in` or a `back` that was cut off, the way it was going
 #     python -I -X utf8 - back < JOINED                          the program from before, also when the new one has been used, or after a cut
+#     python -I -X utf8 - undo < JOINED                          the same for a script: it does nothing when the store was used since the copy
 #     python -I -X utf8 - open < JOINED                          opens the window again, when `close` closed it
 #     python -I -X utf8 - folder|sum|clear|copies|room < JOINED  a folder for FILE, its sum, its end; the names of the copies; how much room there is
 #
@@ -117,11 +118,13 @@ def forward(j, compares=True):
     say("in place", f"{j['version']}, {since()}")
 
 
-def put_back(j):
+def put_back(j, by_itself=False):
     """Only the program. All of it can be done again after any step of itself or of `in`, and it is seen that it can be done before anything is moved."""
     old, new = names(j)
     must_be_closed(also_log=False)
     here = in_place(j)
+    # Its owner may have begun with the new one, and then only somebody who looked at it takes it away.
+    if by_itself and here not in ("old", None) and not is_same(j): raise Stop("the new program has been used since the copy. Nothing was moved")
     if here != "old":
         if not has(old, j["old files"]): raise Stop("the old program is not whole. Nothing was moved")
         version, path = used_program(old)
@@ -180,7 +183,7 @@ def install_same(archive, want, version, installed, copy_name):
         forward(j)
     except BaseException as e:
         say("it went wrong", str(e) if isinstance(e, Stop) else type(e).__name__)
-        try: put_back(j)
+        try: put_back(j, True)
         except Stop as x: raise Stop(f"the old program is not back yet: {x}. Use `back`") from None
         raise Stop("nothing was changed") from None
     return 0
@@ -214,13 +217,13 @@ def go_on():
     return 0
 
 
-def take_back():
+def take_back(by_itself=False):
     j = begun()
     if j["step"] == "back: done" and in_place(j) == "old":
         say("in place", f"{used_program()[0]}, since before")
         return 0
     swap_is_at_rest()
-    put_back(j)
+    put_back(j, by_itself)
     return 0
 
 
@@ -248,8 +251,8 @@ def handle(what):
 def main():
     say("time", datetime.datetime.now().strftime("%d/%m-%Y %H:%M:%S"))
     what, words = (sys.argv[1:] or [""])[0], sys.argv[2:]
-    does = {"see": (0, lambda: see() and 0), "close": (0, close), "count": (0, count), "open": (0, open_same), "in": (5, install_same), "go-on": (0, go_on), "back": (0, take_back), **{x: (0, lambda x=x: handle(x)) for x in ("folder", "sum", "clear", "copies", "room")}}
-    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION INSTALLED COPY, go-on, back, open, folder, sum, clear, copies or room")
+    does = {"see": (0, lambda: see() and 0), "close": (0, close), "count": (0, count), "open": (0, open_same), "in": (5, install_same), "go-on": (0, go_on), "back": (0, take_back), "undo": (0, lambda: take_back(True)), **{x: (0, lambda x=x: handle(x)) for x in ("folder", "sum", "clear", "copies", "room")}}
+    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION INSTALLED COPY, go-on, back, undo, open, folder, sum, clear, copies or room")
     WORK.mkdir(exist_ok=True)
     with open(WORK / "lock", "a+b") as f:
         # The same lock as swap.py has. Windows lets go of it when this ends, however it ends.

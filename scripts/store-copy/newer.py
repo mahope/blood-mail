@@ -7,6 +7,7 @@
 #     python -I -X utf8 - lost < JOINED                          what the owner has done that a `back` would lose. It changes nothing
 #     python -I -X utf8 - format < JOINED                        the format of the installed program, when nothing is half done
 #     python -I -X utf8 - back [anyway] < JOINED                 the program and the store from before. `anyway` is only for the owner to say
+#     python -I -X utf8 - undo < JOINED                          the same for a script: it does nothing when the new version has been used
 #     python -I -X utf8 - open < JOINED                          opens the window again, when `close` closed it
 #     python -I -X utf8 - folder|sum|clear|copies|room < JOINED  what is needed around it
 #
@@ -124,6 +125,25 @@ def lost(j):
     except sqlite3.DatabaseError: raise Stop("the store cannot be read, so it cannot be seen what would be lost. Let the owner say `anyway`. Nothing was moved") from None
 
 
+def none_used(j):
+    """For a way back that nobody asked for. Its owner may have begun with the new version, also only to read in it, and then only somebody who looked
+    at it takes it away. The log of the store says what was done. When `in` came to its end, the file has to be as it was then too."""
+    says = "the new version has been used since the copy. Nothing was moved"
+    if not STORE.exists() or log(): raise Stop(says)
+    if store_format() == j["before"]["format"]:
+        if not is_same(j): raise Stop(says)
+        return
+    try:
+        c = reading(STORE)
+        try: done = {r[0] for r in c.execute("SELECT DISTINCT action FROM audit WHERE id > ?", (j["before"]["log"],))}
+        finally: c.close()
+    except sqlite3.DatabaseError: raise Stop("the store cannot be read, so it cannot be seen whether it was used. Nothing was moved") from None
+    if done - QUIET or "after" in j and j["after"] != stamp(): raise Stop(says)
+
+
+def stamp(): return [(s := STORE.stat()).st_size, s.st_mtime_ns]
+
+
 def none_lost(j):
     done = lost(j)
     if done:
@@ -184,7 +204,10 @@ def go_forward(j):
     c = reading(STORE)
     try: used = {r[0] for r in c.execute("SELECT DISTINCT action FROM audit WHERE id > ?", (j["before"]["log"],))} - QUIET
     finally: c.close()
-    if not used: compare_newer(j)
+    j.pop("after", None)
+    if not used:
+        j["after"] = stamp()
+        compare_newer(j)
     else:
         if store_format() != j["format"] or not whole(STORE): raise Stop("the store is not whole, or does not have the new format")
         say("all that was in the store is there", "not looked at, because the new version has been used since. The store is whole")
@@ -195,12 +218,13 @@ def go_forward(j):
 def room_to_change(size): return size * 2 + size // 5 + 67_108_864 + KEEP_FREE
 
 
-def go_backward(j, anyway=False):
+def go_backward(j, anyway=False, by_itself=False):
     """The program from before, and the store too when it has the new format. All of it can be done again after any step of itself or of `in`, and it is
     seen that it can be done before anything is moved."""
     old, new = names(j)
     must_be_closed(also_log=False)
     here = stands(j)
+    if by_itself and here not in ("old", None): none_used(j)
     copy = copy_of(j["copy"])
     try: keeps = STORE.exists() and store_format() == j["before"]["format"]
     except Stop:
@@ -298,7 +322,7 @@ def install_newer(archive, want, version, number, installed, copy_name):
         go_forward(j)
     except BaseException as e:
         say("it went wrong", str(e) if isinstance(e, Stop) else type(e).__name__)
-        try: go_backward(j)
+        try: go_backward(j, by_itself=True)
         except Stop as x: raise Stop(f"the old program is not back yet: {x}. Use `back`") from None
         raise Stop("nothing was changed") from None
     return 0
@@ -332,13 +356,13 @@ def go_on_newer():
     return 0
 
 
-def take_back_newer(word=""):
+def take_back_newer(word="", by_itself=False):
     j = begun_newer()
     if j["step"] == "back: done" and stands(j) == "old":
         say("in place", f"{used_program()[0]}, since before")
         return 0
     others_are_at_rest()
-    go_backward(j, word == "anyway")
+    go_backward(j, word == "anyway", by_itself)
     return 0
 
 
@@ -377,9 +401,9 @@ def close_newer():
 def main():
     say("time", datetime.datetime.now().strftime("%d/%m-%Y %H:%M:%S"))
     what, words = (sys.argv[1:] or [""])[0], sys.argv[2:]
-    does = {"see": (0, lambda: see() and 0), "close": (0, close_newer), "count": (0, count), "open": (0, open_newer), "in": (6, install_newer), "go-on": (0, go_on_newer), "lost": (0, say_lost), "format": (0, say_format), "back": (len(words) if words in ([], ["anyway"]) else -1, take_back_newer),
+    does = {"see": (0, lambda: see() and 0), "close": (0, close_newer), "count": (0, count), "open": (0, open_newer), "in": (6, install_newer), "go-on": (0, go_on_newer), "lost": (0, say_lost), "format": (0, say_format), "back": (len(words) if words in ([], ["anyway"]) else -1, take_back_newer), "undo": (0, lambda: take_back_newer(by_itself=True)),
             **{x: (0, lambda x=x: handle(x)) for x in ("folder", "sum", "clear", "copies", "room")}}
-    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION FORMAT INSTALLED COPY, go-on, lost, format, back [anyway], open, folder, sum, clear, copies or room")
+    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION FORMAT INSTALLED COPY, go-on, lost, format, back [anyway], undo, open, folder, sum, clear, copies or room")
     WORK.mkdir(exist_ok=True)
     with open(WORK / "lock", "a+b") as f:
         # The same lock as swap.py has. Windows lets go of it when this ends, however it ends.
