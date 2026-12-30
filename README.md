@@ -371,7 +371,8 @@ In a small window, what is beside an open message gives way: first the places, t
 
 Each line, button and field has a name for a screen reader that says what it is, such as "Unread, Ida Vinther, The boat hall
 drawings, 3 messages, 1 file, 08:21, Studio", and what happens is announced. The tests read those names. Nobody has listened to them with a
-screen reader yet. `ui` has no screen reader on Linux, and the text you write is one part to it, so the place of the cursor in it is not told.
+screen reader yet. `.github/workflows/screen-reader.yml` starts the window on Windows, asks for the names as a screen reader does, and keeps what
+NVDA says. It is started by hand, and has not been run yet. `ui` has no screen reader on Linux, and the text you write is one part to it, so the place of the cursor in it is not told.
 
 ### Settings
 
@@ -397,9 +398,13 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
 - **Agents:** what each can reach, and whether it goes on or is paused. What it can reach is changed with `mail agent allow`.
 - **New versions:** by themselves, only told about, or never asked for. Nothing is marked until you have chosen. A program that cannot update
   itself says why.
-- **Keyboard shortcuts:** all of them.
+- **Keyboard shortcuts:** all of them. "Change the key" waits for the next key you press: a letter, a sign or `F1` to `F12`, alone or with `Ctrl` and
+  `Shift`. A command without a key can get one. The buttons, the menus and the palette name the new key at once, and the old one tells you where it
+  went. A key that something else has is refused, with what has it. The arrows, `J`, `K`, `Enter`, `Esc`, `Ctrl+K`, "Stop all agents" and the keys in
+  a draft stay as they are.
 
-What you choose about reading, writing and searching is kept on this device only, beside the store, in a file that ends in `.choices`.
+What you choose about reading, writing and searching is kept on this device only, beside the store, in a file that ends in `.choices`. Your own keys
+are in one that ends in `.keys`.
 
 A choice is kept at once. If it could not be, the page says why and shows how it is. Without a connection its row says that it waits.
 

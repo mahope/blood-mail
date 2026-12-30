@@ -236,7 +236,8 @@ follows direction 5, *Line*, in `spikes/inbox`.
 - **Stopping agents is always at hand**: a key, the palette, and a button where the name of one is seen. A draft that an agent wrote
   or changed last says so, in the list and when it is open.
 - **The agent is one quiet line** under the message until it is needed.
-- **Keyboard for everything**, with a palette (`Ctrl+K`) that takes commands, searches and plain language.
+- **Keyboard for everything**, with a palette (`Ctrl+K`) that takes commands, searches and plain language. A command can have another key, chosen in
+  the settings, and the key it came with then says so.
 - **What is written looks as it will be read.** Bold, lists, links, quotes and code are seen while writing, in the type and the
   distances of a message that is read, and no marks are. A letter that is typed is that letter. Each kind of formatting has a key, and
   buttons show while something is chosen. The signature stands under the text and is changed there
