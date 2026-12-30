@@ -57,9 +57,16 @@ def most_used(p):
         return None
 
 
-def ask(asked):
-    """What one process says to these, one after the other, how it ended, the most memory it was seen with, and how long it took."""
-    p = subprocess.Popen([APP, "--place-messages"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def ask(asked, limit=None):
+    """What one process says to these, one after the other, how it ended, the most memory it was seen with, and how long it took. `limit` is a lower
+    one than its own, that it has from the start."""
+
+    def lower():
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_DATA, (limit, limit))
+
+    p = subprocess.Popen([APP, "--place-messages"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=lower if limit else None)
     said, most, began = [], [0], time.monotonic()
 
     def talk():
@@ -118,6 +125,11 @@ for name, html in ("the longest table", rows), ("the longest text", page):
     said, code, most, took = ask([job(7, html)])
     check(len(said) == 1 and code == 0 and len(said[0]) > 100_000 and most < MOST // 2, f"{name} is placed with room to spare: {len(html)} bytes, {most >> 20} MiB, {took:.1f} s")
 
+if sys.platform == "linux":
+    said, code, most, took = ask([job(11, SMALL)], 200_000_000)
+    check(len(said) == 1 and code == 0, "a message is placed where the system allows less than that")
+    said, code, most, took = ask([job(12, SMALL, *greedy()), job(13, SMALL)], 200_000_000)
+    check(said == [] and code not in (0, None) and most < 264_000_000, f"and one that wants more than the system allows ends: {most >> 20} MiB")
 if MOST > 400_000_000:
     print("note: with this limit nothing can be asked for that is too much, so that was not tried")
     raise SystemExit(0)
