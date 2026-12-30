@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk editor app phone
+blood lint core safe extract aside compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 scripts/mutants.sh --check                        # only whether the broken code builds; much faster, do it first with new lines
@@ -17,6 +17,7 @@ blood build cli --dev -o build/mail
 scripts/build-android.sh --try                    # the app for Android; needs an SDK with an NDK, and a JDK
 MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
 scripts/agent-test.py build/mail                  # an agent, a daemon and MCP over real pipes; a few seconds
+scripts/files-test.py build/mail                  # the process that reads attached files, and files that are made to stop it; some seconds
 scripts/apart-test.py build/mail-app              # the process that places messages, and what happens when it wants too much memory.
                                                   # Build it with `blood build app --dev -o build/mail-app`; some seconds
 scripts/update-test.sh                            # real processes that update a small program, 160 of them killed; under a minute.
@@ -50,6 +51,8 @@ tests both in a few seconds, without building anything.
 |---|---|---|
 | `core` | Reads mail; writes text and Markdown; threads; search words; domains with other letters (`domain.blood`). A time in words (`when.blood`), and whose turn it is after a message (`turn.blood`) | nothing outside itself |
 | `safe` | Makes the HTML of a hostile mail safe to show, and that of a signature safe to send | nothing outside itself |
+| `extract` | The words in an attached file, for the search: PDF, office documents, text, web pages and calendars | `core` |
+| `aside` | Has files read by `extract` in a process of their own, with a limit on time and memory. The process is the program itself with the word `--read-files` | `extract`, other programs |
 | `compose` | Reads what the owner wrote, and makes the HTML, the text version, the Markdown that is stored and the lines on the screen from it. Writes the bytes of a message to send. Answers, forwards, and reads the lists of recipients | `core` |
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
 | `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
@@ -62,7 +65,7 @@ tests both in a few seconds, without building anything.
 | `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP, `labels` for a server whose folders are labels, `token` for signing in without a password, and `post` for SMTP | the store, `net`, `jmap`, `imap`, `smtp`, `oauth` |
 | `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, asks what a connection costs, and lets the key store of the system close and open a few bytes. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own. `key.blood` is the key for them, and moves it so that a good copy is always left: see ADR 23 | `own`, files, randomness |
-| `share` | What makes the devices of one owner alike, encrypted so that a server between them cannot read it: the account code, the keys to sign in with, pieces, devices, and a new key when one is taken out. See [ADR 20](docs/adr/0020-devices.md) | `core`, randomness |
+| `share` | What makes the devices of one owner alike, encrypted so that a server between them cannot read it: the account code, the keys to sign in with, pieces, devices, and a new key when one is taken out. The cryptography is libsodium, in C, in `share/sodium`: those files are never edited, and `scripts/sodium.sh` compares them with the release. See [ADR 20](docs/adr/0020-devices.md) | `core`, randomness |
 | `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. Not to be used yet. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
 | `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
@@ -73,8 +76,7 @@ tests both in a few seconds, without building anything.
 | `program` | The name of the program and where its store is | `own`, the environment, files |
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
 | `desk` | HTML on the clipboard, and files that are dragged out of the window. In C; only Windows does all of it | the system |
-| `editor` | Formatted
- text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
+| `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers. `join.blood` is the form for a new account | actions, the daemon, `ui`, `vault` |
 | `android` | The app for Android: what Java calls in `app`, and the Java. `app/phone.blood` and `app/pages.blood` are what is shown | `app`, Android |
 | `release` | Describes and signs a release, for `scripts/release.sh` | `update`, files |
@@ -107,6 +109,8 @@ tests both in a few seconds, without building anything.
   A picture for `cid:` is always a part of the same message ([ADR 4](docs/adr/0004-safe-html.md)).
 - Which signature a message has is the number in `Draft.sign`, or that of its address. `Store.signature_of` says it, and `actions.place_of` and `signature_place` say the
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
+- An attached file is read by `extract.read` only in the process of `aside`, never in the program itself, also not when no process can be started. Each byte that
+  is looked at or unpacked there is counted, so a new kind of file needs no clock to end. Run `scripts/files-test.py build/mail` after changing either.
 - No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
 - The audit log never holds addresses, subjects or text.
 - A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken.

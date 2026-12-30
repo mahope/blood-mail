@@ -21,7 +21,8 @@ same, and there is only one thing to draw. No picture is in it. A picture that a
 
 **Text is taken for Markdown only when it has something that nobody writes for another reason:** a link with words, words between `**`, code
 between lines of backticks, a table with a line under its headings, or a heading that stands alone. A list, a `*`, a `_` in the name of a file
-or a line of dashes is not enough. When in doubt it is ordinary text. The owner can still choose Markdown for it.
+or a line of dashes is not enough. When in doubt it is ordinary text. That would look
+the same as Markdown, so then there are no buttons to choose with.
 
 **Drawings and columns** in a text keep their spaces, and are shown in letters of one width. That is so when more than half of the lines in a paragraph,
 and at least two, have columns that are far apart or are drawn with signs. What is under the line before a signature never is, and neither are lines such as "From:" and "Sent:" above an earlier message.
@@ -42,7 +43,7 @@ form that is chosen in the settings, which is Markdown at first.
 - One message is copied without what it quotes at the end, unless the quoted text is shown. A message that is passed on keeps it.
 - A thread has all its messages, from every folder, each text once. A message that answers one that is not here says so in the copy.
 - Markdown that a sender wrote is copied as it was written, but for what could do harm where it is put: pictures become links, HTML becomes letters, and
-  code that does not end does not take what is after it. A line of only `-` or `=`, which makes a heading of the line above it, is letters.
+  code that does not end does not take what is after it. What is in code stays as it is, when every reader would take it for code. A line of only `-` or `=`, which makes a heading of the line above it, is letters.
 - **A message cannot look like another one in a copy.** In Markdown nothing in it has a heading as high as the one that begins a message. In plain text
   what is in it stands four spaces further in than what is said about it, when the copy has a thread or more. With formatting, headings below the third
   level are bold words.
