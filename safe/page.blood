@@ -1,0 +1,710 @@
+namespace safe
+
+// The HTML of a message for something that lays out pages itself, and knows newer CSS than `clean` keeps. Here most of
+// CSS is kept, because nothing in it can do harm when it holds no addresses. So this has one promise to keep: every
+// address in what it writes is a number of ours. `p/3` is picture 3, `f/0` font 0 and `l/7` link 7, and what they stand
+// for is only in the lists beside the HTML. Who shows the page gives it what the numbers stand for, and nothing else.
+//
+// Nothing is copied from the message. HTML and CSS are read as tokens, and only tokens we know how to write are written.
+// What is a string or an address is thus always written as one.
+
+/// Where a picture or a font comes from.
+@derive(Eq)
+pub enum Source {
+    /// Another computer. It is asked for only when the reader wants it, and then together with all the others.
+    Far { address: str }
+    /// A part of the message, by its Content-ID.
+    Part { name: str }
+    /// The HTML itself: `data:`, a kind, and base64.
+    Inside { data: str }
+}
+
+pub struct Page {
+    pub html: str
+    pub pictures: Vec<Source>
+    /// The numbers of pictures that nobody can see, whatever the window is like. They are not to be fetched: all they can do is tell the sender something.
+    pub unseen: Vec<u64>
+    pub fonts: Vec<Source>
+    /// Where the links lead, in the plain form that `clean` gives them. The numbers are not those of `Safe.links`: a warning belongs to an address.
+    pub links: Vec<str>
+    /// Something was left out because there was too much of it.
+    pub cut: bool
+}
+
+/// Elements that are open at one time, and brackets in CSS. What is deeper is left out, and the text in it is kept.
+/// What lays out a page calls itself for each of them, so this also says how much room it needs.
+pub const MAX_PAGE_DEPTH: u64 = 100
+priv const MAX_BRACKETS: u64 = 32
+/// Pictures, fonts and links.
+priv const MAX_SOURCES: u64 = 2000
+/// Elements like `b` that were never closed. A browser opens every one of them again in each block that follows.
+priv const MAX_UNCLOSED: u64 = 16
+priv const MAX_ATTR: u64 = 4000
+
+priv struct Level { name: str, sight: Sight }
+
+priv struct Draft {
+    out: std.bytes.Bytes
+    pictures: Vec<Source> = []
+    fonts: Vec<Source> = []
+    links: Vec<str> = []
+    /// The number of a source that was seen before.
+    places: Map<str, u64>
+    data_left: u64 = MAX_DATA_IMAGES
+    cut: bool = false
+    open: Vec<Level> = []
+    /// Elements that were left out and are still to be closed.
+    skipped: Map<str, u64>
+    elements: u64 = 0
+    unclosed: u64 = 0
+    begun: bool = false
+    /// Pictures that are hidden where they stand, and whether there is a rule that can show them again.
+    hidden: Set<u64>
+    shows: bool = false
+    doctype: str = ""
+}
+
+priv const PAGE_KEPT: str = "a abbr acronym address article aside b bdi big blockquote body br button caption center cite code col colgroup dd del details dfn dir div dl dt em figcaption figure font footer h1 h2 h3 h4 h5 h6 head header hgroup hr html i img ins kbd li main mark menu nav nobr ol p picture pre q rp rt ruby s samp search section small source span strike strong sub summary sup table tbody td tfoot th thead time tr tt u ul var wbr"
+priv const PAGE_VOID: str = "br col hr img source wbr"
+priv const PAGE_FORMAT: str = "a b big code em font i nobr s small strike strong tt u"
+/// What ends when another of its kind begins, or when what it is in ends.
+priv const PAGE_LOOSE: str = "li dt dd p td th tr thead tbody tfoot colgroup caption rt rp"
+/// Attributes that hold words and numbers and never an address.
+priv const PAGE_ATTRS: str = "align alt bgcolor border bordercolor cellpadding cellspacing class clear color cols colspan compact dir face frame headers height hspace id lang link noshade nowrap reversed role rows rowspan rules scope size span start summary text title type valign value vspace width"
+
+/// Does a link that shows this text lead somewhere else than it says? For the text as it was drawn: a page can move the words of a link, so that they
+/// are read in another order than `clean` read them in. `address` is one of `Page.links`.
+pub fn misleads(text: str, address: str) -> bool { if link_target(address) is .Some(t) { is_misleading(text, t) } else { false } }
+
+/// Makes a page of the HTML of a message, which is in UTF-8: what the message says about its letters was used before, and is not read here.
+pub fn page(html: [u8]) -> Page fails { TooLarge } {
+    if html.len() > MAX_BYTES { fail TooLarge {} }
+    let src: str = std.text.from_utf8_lossy(html)
+    let d: Draft = Draft { out: std.bytes.Bytes.new(), places: Map.new(), skipped: Map.new(), hidden: Set.new() }
+    read_page(mut d, src)
+    if d.out.len() > MAX_BYTES { fail TooLarge {} }
+    let unseen: Vec<u64> = if d.shows { [] } else { [n for n in 0..d.pictures.len() if d.hidden.contains(n)] }
+    let Draft { out, pictures, fonts, links, cut, doctype, .. } = move d
+    Page { html: "$doctype<meta charset=\"utf-8\">${std.text.from_utf8_lossy(out.view_of())}", pictures, unseen, fonts, links, cut }
+}
+
+priv fn read_page(mut d: Draft, src: str) {
+    let b: [u8] = src
+    let at: u64 = 0
+    let gone: str = ""
+    let depth: u64 = 0
+    loop {
+        if d.out.len() > MAX_BYTES { return }
+        let k: Token = next_token(src, mut at)
+        if k.kind == .End { return }
+        if depth > 0 {
+            let foreign: bool = gone == "svg" || gone == "math"
+            if k.kind == .Close && k.name == gone { depth -= 1 }
+            if k.kind == .Open && k.name == gone && !(foreign && b[k.to - 2] == '/') { depth += 1 }
+            if k.kind == .Open && !foreign && listed(RAW, k.name) { at = raw_end(b, at, k.name) }
+            if !(k.kind == .Open && foreign && listed(ENDS_FOREIGN, k.name)) { continue }
+            depth = 0
+        }
+        match k.kind {
+            .Text => {
+                push_text(mut d.out, decode(src[k.from..k.to], false))
+                if !is_blank(b[k.from..k.to]) { d.begun = true }
+            }
+            .Skip => { if !d.begun && d.doctype.len() == 0 { d.doctype = doctype_of(src[k.from..k.to]) } }
+            .Close => { if k.name == "br" { d.out.push_str("<br>") } else { page_close(mut d, k.name) } }
+            .Open => {
+                d.begun = true
+                if k.name == "plaintext" { return }
+                if listed(RAW, k.name) {
+                    let end: u64 = raw_end(b, at, k.name)
+                    if k.name == "style" { page_sheet(mut d, src[at..end], attr(k.attrs, "media") ?? "") }
+                    at = end
+                } else if listed(GONE, k.name) || k.name == "audio" {
+                    if (k.name == "svg" || k.name == "math") && b[k.to - 2] == '/' { continue }
+                    gone = k.name.clone()
+                    depth = 1
+                } else if k.name == "meta" {
+                    // The page can say that it has a look for dark.
+                    if lower(attr(k.attrs, "name") ?? "") == "color-scheme" && attr(k.attrs, "content") is .Some(v) {
+                        d.out.push_str("<meta name=\"color-scheme\"")
+                        push_page_attr(mut d, "content", limited(v, 100))
+                        d.out.push_str(">")
+                    }
+                } else {
+                    page_open(mut d, k)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a doctype says about how old the page is: new, a little old, or, when nothing is said, very old.
+priv fn doctype_of(s: str) -> str {
+    let t: str = lower(s)
+    if !t.starts_with("<!doctype") || !t.contains("html") { return "" }
+    if !t.contains("public") { return "<!DOCTYPE html>" }
+    let loose: bool = t.contains("transitional") || t.contains("frameset")
+    if t.contains("xhtml 1.") || t.contains("html 4.01") {
+        if !loose { return "<!DOCTYPE html>" }
+        if t.contains("xhtml") || t.contains("http") { return "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"\">" }
+    }
+    ""
+}
+
+priv fn page_sheet(mut d: Draft, css: str, media: str) {
+    let inner: str = page_css(mut d, css, false, true)
+    if inner.len() == 0 { return }
+    d.out.push_str("<style")
+    if media.trim().len() > 0 { push_page_attr(mut d, "media", limited(media, MAX_ATTR)) }
+    d.out.push_str(">")
+    d.out.push_str(inner)
+    d.out.push_str("</style>")
+}
+
+priv fn push_page_attr(mut d: Draft, name: str, value: str) {
+    d.out.push_str(" $name=\"")
+    push_text(mut d.out, value)
+    d.out.push_byte('"')
+}
+
+priv fn page_sight(d: Draft) -> Sight { if d.open.len() == 0 { Sight {} } else { d.open[d.open.len() - 1].sight } }
+
+priv fn page_open(mut d: Draft, k: Token) {
+    let name: str = match k.name { "image" | "video" => "img", "form" | "fieldset" | "legend" => "div", _ => k.name.clone() }
+    if !listed(PAGE_KEPT, name) { return }
+    // A film shows the picture that stands for it.
+    let source: str = if k.name == "video" { attr(k.attrs, "poster") ?? "" } else { attr(k.attrs, "src") ?? "" }
+    if k.name == "video" && source.len() == 0 { return }
+    let empty: bool = listed(PAGE_VOID, name)
+    if !empty { page_ends(mut d, name) }
+    if d.elements >= MAX_ELEMENTS || (!empty && d.open.len() >= MAX_PAGE_DEPTH) {
+        d.cut = true
+        if !empty { let _ = d.skipped.insert(k.name.clone(), (d.skipped.lookup_str(k.name) ?? 0) + 1) }
+        return
+    }
+    d.elements += 1
+    let style: str = attr(k.attrs, "style") ?? ""
+    let decls: Vec<Decl> = if style.len() > 0 { style_decls(style) } else { [] }
+    let own: Sight = own_sight(decls, false)
+    if attr(k.attrs, "hidden") is .Some(_) { own.gone = true }
+    let sight: Sight = within(page_sight(d), own)
+    let unseen: bool = hides_image(sight)
+    d.out.push_str("<$name")
+    if name == "img" || name == "source" {
+        let from: str = source
+        if from.trim().len() == 0 { from = first_in_set(attr(k.attrs, "srcset") ?? "") }
+        // One that is too small to see is there to tell the sender something.
+        if name == "img" && is_tiny(k.attrs, decls) && far_address(squeezed(from)) is .Some(_) { from = "" }
+        if source_number(mut d, from, unseen, false) is .Some(n) { push_page_attr(mut d, if name == "img" { "src" } else { "srcset" }, "p/$n") }
+        if name == "source" { for key in ["media", "type"] { if attr(k.attrs, key) is .Some(v) { push_page_attr(mut d, key, limited(v, MAX_ATTR)) } } }
+    }
+    if name == "a" {
+        let to: str = attr(k.attrs, "href") ?? ""
+        if link_target(to) is .Some(t) {
+            if d.links.len() < MAX_SOURCES {
+                push_page_attr(mut d, "href", "l/${d.links.len()}")
+                d.links.push(t.address.clone())
+            } else { d.cut = true }
+        } else if to.starts_with("#") { push_page_attr(mut d, "href", limited(plain_name(to), MAX_ATTR)) }
+        if attr(k.attrs, "name") is .Some(v) { push_page_attr(mut d, "name", limited(plain_name(v), MAX_ATTR)) }
+    }
+    if name == "details" { d.out.push_str(" open") }
+    if attr(k.attrs, "background") is .Some(raw) && source_number(mut d, raw, unseen, false) is .Some(n) { push_page_attr(mut d, "background", "p/$n") }
+    if attr(k.attrs, "hidden") is .Some(_) { d.out.push_str(" hidden") }
+    if style.len() > 0 {
+        let v: str = page_css(mut d, style, unseen)
+        if v.len() > 0 { push_page_attr(mut d, "style", v) }
+    }
+    for a in k.attrs {
+        if !listed(PAGE_ATTRS, a.name) || (name == "source" && a.name == "type") { continue }
+        if a.name == "face" && is_path(a.value) { continue }
+        if a.value.len() > MAX_ATTR { d.cut = true }
+        push_page_attr(mut d, a.name, limited(if listed("class id headers", a.name) { plain_name(a.value) } else { a.value }, MAX_ATTR))
+    }
+    d.out.push_str(">")
+    if !empty { d.open.push(Level { name: name.clone(), sight }) }
+}
+
+/// Closes what ends because this begins, so that a list or a table without closing tags does not count as deep.
+priv fn page_ends(mut d: Draft, name: str) {
+    let ends: str = match name {
+        "li" => "li",
+        "dt" | "dd" => "dt dd",
+        "td" | "th" => "td th caption colgroup",
+        "tr" => "tr td th caption colgroup",
+        "thead" | "tbody" | "tfoot" => "thead tbody tfoot tr td th caption colgroup",
+        "p" | "div" | "table" | "ul" | "ol" | "dl" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "center" | "pre" | "section" | "article" => "p",
+        _ => return,
+    }
+    let walls: str = match name { "li" => "ul ol menu dir table td th", "dt" | "dd" => "dl table td th", "p" | "div" => "table td th button", _ => if ends == "p" { "table td th button" } else { "table" } }
+    let i: u64 = d.open.len()
+    let to: u64 = i
+    while i > 0 {
+        i -= 1
+        if listed(ends, d.open[i].name) { to = i } else if listed(walls, d.open[i].name) { break }
+    }
+    page_drop(mut d, to)
+}
+
+/// Forgets what is open from there on. Too many like `b` that nobody closed are closed here.
+priv fn page_drop(mut d: Draft, to: u64) {
+    let i: u64 = d.open.len()
+    while i > to {
+        i -= 1
+        if listed(PAGE_FORMAT, d.open[i].name) {
+            if d.unclosed >= MAX_UNCLOSED { d.out.push_str("</${d.open[i].name}>") } else { d.unclosed += 1 }
+        }
+    }
+    d.open.truncate(to)
+}
+
+priv fn page_close(mut d: Draft, tag: str) {
+    if d.skipped.lookup_str(tag) is .Some(n) && n > 0 {
+        let _ = d.skipped.insert(tag.clone(), n - 1)
+        return
+    }
+    let name: str = match tag { "form" | "fieldset" | "legend" => "div", _ => tag.clone() }
+    if !listed(PAGE_KEPT, name) || listed(PAGE_VOID, name) { return }
+    let i: u64 = d.open.len()
+    while i > 0 {
+        i -= 1
+        if d.open[i].name == name {
+            page_drop(mut d, i + 1)
+            d.open.truncate(i)
+            d.out.push_str("</$name>")
+            return
+        }
+        // Nothing in a cell closes what is around its table.
+        if d.open[i].name == "table" && !listed(PAGE_LOOSE, name) && name != "body" && name != "html" { break }
+    }
+    if d.unclosed > 0 && listed(PAGE_FORMAT, name) {
+        d.unclosed -= 1
+        d.out.push_str("</$name>")
+    }
+    // As browsers do: it parts what is before it from what comes after.
+    if name == "p" && d.elements < MAX_ELEMENTS {
+        d.elements += 1
+        d.out.push_str("<p></p>")
+    }
+}
+
+/// The first address in a `srcset`.
+priv fn first_in_set(set: str) -> str {
+    let s: str = set.trim().clone()
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && !is_space(b[i]) { i += 1 }
+    let out: str = s[0..i].clone()
+    if out.ends_with(",") { out[0..out.len() - 1].clone() } else { out }
+}
+
+/// The number of what is at an address, or nothing when it is none that can be shown.
+priv fn source_number(mut d: Draft, raw: str, unseen: bool, font: bool) -> Option<u64> {
+    let s: str = squeezed(raw)
+    let colon: u64 = scheme_end(s)
+    let scheme: str = lower(s[0..colon])
+    let rest: str = if colon > 0 { s[colon + 1..].clone() } else { "" }
+    let (key, from): (str, Source) = if scheme == "cid" {
+        let .Some(name) = part_name(rest) else { return .None }
+        ("cid:$name", .Part { name })
+    } else if scheme == "data" {
+        let .Some(data) = (if font { data_font(rest) } else { data_image(rest) }) else { return .None }
+        (data.clone(), .Inside { data })
+    } else {
+        let .Some(address) = far_address(s) else { return .None }
+        (address.clone(), .Far { address })
+    }
+    let place: str = if font { "f$key" } else { "p$key" }
+    if d.places.lookup_str(place) is .Some(n) {
+        if !unseen && !font { let _ = d.hidden.remove(n) }
+        return .Some(n)
+    }
+    let n: u64 = if font { d.fonts.len() } else { d.pictures.len() }
+    if from is .Inside { data } {
+        if data.len() > d.data_left {
+            d.cut = true
+            return .None
+        }
+        d.data_left -= data.len()
+    }
+    if n >= MAX_SOURCES {
+        d.cut = true
+        return .None
+    }
+    if unseen && !font && from is .Far { .. } { let _ = d.hidden.insert(n) }
+    if font { d.fonts.push(from) } else { d.pictures.push(from) }
+    let _ = d.places.insert(place, n)
+    .Some(n)
+}
+
+/// A font in the HTML itself.
+priv fn data_font(rest: str) -> Option<str> {
+    if rest.len() > MAX_DATA_IMAGE { return .None }
+    let comma: u64 = rest.find(",") ?? return .None
+    if comma > 80 { return .None }
+    let kind: str = lower(rest[0..comma])
+    if !kind.contains("font") || !kind.ends_with(";base64") { return .None }
+    let bytes: str = percent_decoded(rest[comma + 1..].clone()).replace(" ", "")
+    let b: [u8] = bytes
+    let end: u64 = b.len()
+    while end > 0 && end + 2 > b.len() && b[end - 1] == '=' { end -= 1 }
+    if end == 0 { return .None }
+    for i in 0..end { if !std.text.is_ascii_alnum(b[i]) && b[i] != '+' && b[i] != '/' { return .None } }
+    .Some("data:font/any;base64,$bytes")
+}
+
+// CSS -----------------------------------------------------------------------------------------------------------
+
+/// Functions in which a string is an address.
+priv const NAMES_PICTURES: str = "image-set -webkit-image-set -moz-image-set image src cross-fade -webkit-cross-fade"
+/// What may be inside those. Anything else, such as `var()`, could bring a string that is not read here.
+priv const AMONG_PICTURES: str = "url type image-set -webkit-image-set image src linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient calc rgb rgba hsl hsla hwb lab lch oklab oklch color color-mix"
+
+/// CSS with numbers in place of the addresses. Everything that is opened in it is closed too.
+priv fn page_css(mut d: Draft, css: str, unseen: bool = false, sheet: bool = false) -> str {
+    let b: [u8] = css
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    // What closes the brackets that are open.
+    let shut: Vec<u8> = []
+    // How many were open when a list of pictures, or a font, began.
+    let pictures: u64 = 0
+    let font: u64 = 0
+    let face: bool = false
+    let last: u8 = ' '
+    // Where in a declaration this is, as whoever reads what is written sees it. So it changes only with what is written.
+    let now: Place = Place {}
+    let at: u64 = 0
+    loop {
+        if out.len() > MAX_BYTES { break }
+        let spaced: bool = false
+        loop {
+            while at < n && is_space(b[at]) {
+                at += 1
+                spaced = true
+            }
+            if at + 1 < n && b[at] == '/' && b[at + 1] == '*' { at = std.num.min(b.find(at + 2, n, b"*/") + 2, n) } else { break }
+        }
+        if at >= n { break }
+        let piece: std.bytes.Bytes = std.bytes.Bytes.new()
+        let kind: CssKind = .Number
+        let word: str = ""
+        if now.property == "unicode-range" && (b[at] == 'U' || b[at] == 'u') && at + 1 < n && b[at + 1] == '+' {
+            let from: u64 = at
+            at += 2
+            while at < n && at < from + 16 && (std.enc.hex_nibble(b[at]) is .Some(_) || b[at] == '?' || b[at] == '-') { at += 1 }
+            piece.push_bytes(b[from..at])
+        } else if starts_number(b, at) {
+            page_number(b, mut at, mut piece, most_for(now.property))
+        } else {
+            let t: CssToken = css_token(b, mut at)
+            if t.kind == .End { break }
+            if is_comment_mark(b, mut at, t) { continue }
+            kind = t.kind
+            word = lower(t.text)
+            match t.kind {
+                .Ident => {
+                    // It would turn the letters of a link around.
+                    if word == "bidi-override" || word == "isolate-override" { continue }
+                    // Only what is important wins over what an element says about itself.
+                    if (now.property == "display" && word != "none" || now.property == "visibility" && word == "visible") && word != "important" { now.shows = true }
+                    if sheet && now.shows && word == "important" { d.shows = true }
+                    write_name(mut piece, t.text)
+                }
+                .Hash => {
+                    piece.push_byte('#')
+                    write_name(mut piece, t.text, true)
+                }
+                .At => {
+                    if listed("import charset namespace", t.text) {
+                        skip_rule(b, mut at)
+                        continue
+                    }
+                    if t.text == "font-face" { face = true }
+                    piece.push_byte('@')
+                    write_name(mut piece, t.text)
+                }
+                .Text => if pictures > 0 { write_source(mut d, mut piece, t.text, unseen, false) } else { write_string(mut piece, if now.may_say(t.text, shut.len() > 0 && shut[shut.len() - 1] == ']') { t.text } else { "" }) },
+                .Url => write_source(mut d, mut piece, t.text, unseen, font > 0),
+                .Bad => { if t.text == "url" { piece.push_str("url(\"\")") } else { continue } }
+                .Function => {
+                    if t.text == "url" {
+                        let v: CssToken = css_token(b, mut at)
+                        if v.kind == .Text { write_source(mut d, mut piece, v.text, unseen, font > 0) } else { piece.push_str("url(\"\")") }
+                        if !is_sign(v, ')') { skip_round(b, mut at) }
+                    } else if pictures > 0 && t.text == "type" {
+                        let v: CssToken = css_token(b, mut at)
+                        if v.kind == .Text {
+                            piece.push_str("type(")
+                            write_string(mut piece, v.text)
+                            piece.push_byte(')')
+                        }
+                        if !is_sign(v, ')') { skip_round(b, mut at) }
+                    } else if shut.len() >= MAX_BRACKETS || t.text == "expression" || t.text == "attr" || (pictures > 0 && !listed(AMONG_PICTURES, t.text))
+                        || (now.is_shown() && !listed(SHOWN_FUNCTIONS, t.text)) {
+                        // `attr()` gives words of the message, and `var()` and its like bring what was not read as something to be shown.
+                        if shut.len() >= MAX_BRACKETS { d.cut = true }
+                        skip_round(b, mut at)
+                        continue
+                    } else {
+                        write_name(mut piece, t.text)
+                        piece.push_byte('(')
+                        shut.push(')')
+                        if pictures == 0 && listed(NAMES_PICTURES, t.text) { pictures = shut.len() }
+                    }
+                }
+                .Sign => {
+                    let c: u8 = t.sign
+                    if c <= 32 || c >= 127 || c == '\\' { continue }
+                    if c == '(' || c == '[' || c == '{' {
+                        if shut.len() >= MAX_BRACKETS {
+                            d.cut = true
+                            if c == '{' { skip_block(b, mut at) } else { skip_round(b, mut at) }
+                            continue
+                        }
+                        shut.push(if c == '(' { ')' } else if c == '[' { ']' } else { '}' })
+                        if c == '{' && face {
+                            face = false
+                            font = shut.len()
+                        }
+                    } else if c == ')' || c == ']' || c == '}' {
+                        // A closing bracket ends what is open in it, and one that ends nothing is left out.
+                        if c != '}' && (shut.len() == 0 || shut[shut.len() - 1] != c) { continue }
+                        if !shut.view_of().any({ x => x == c }) { continue }
+                        while shut[shut.len() - 1] != c {
+                            piece.push_byte(shut[shut.len() - 1])
+                            shut.truncate(shut.len() - 1)
+                        }
+                        shut.truncate(shut.len() - 1)
+                        if shut.len() < pictures { pictures = 0 }
+                        if shut.len() < font { font = 0 }
+                    } else if c == ';' && shut.len() == 0 { face = false }
+                    piece.push_byte(c)
+                }
+                _ => continue,
+            }
+        }
+        if piece.len() == 0 { continue }
+        let first: u8 = piece.view_of()[0]
+        // Two that stand together are read as two again, and nothing begins a comment or a tag.
+        if spaced || (last == '<' && first != '=') || (last == '/' && first == '*') { if out.len() > 0 { out.push_byte(' ') } }
+            else if joins(last, first) { out.push_str("/**/") }
+        out.push_bytes(piece.view_of())
+        last = piece.view_of()[piece.len() - 1]
+        now.goes_on(kind, last, word, shut)
+    }
+    while shut.len() > 0 {
+        out.push_byte(shut[shut.len() - 1])
+        shut.truncate(shut.len() - 1)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Where in a declaration something stands. `property` is empty until its ":" has come, and "?" when it is not sure whose value this is.
+priv struct Place {
+    property: str = ""
+    word: str = ""
+    begins: bool = true
+    /// How many brackets were open when a block began in a value. In there, nothing is sure.
+    odd: u64 = 0
+    /// It says that something is seen.
+    shows: bool = false
+}
+
+/// What a property of these shows is read as the words of the message, and `clean` does not see it.
+priv const SHOWN: str = "content quotes list-style list-style-type symbols additive-symbols prefix suffix negative pad hyphenate-character text-emphasis text-emphasis-style text-overflow block-ellipsis"
+priv const SHOWN_FUNCTIONS: str = "url counter counters symbols rgb rgba hsl hsla image-set -webkit-image-set linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient"
+
+priv fn unprefixed(property: str) -> str {
+    for p in ["-webkit-", "-moz-", "-ms-"] { if property.starts_with(p) { return property[p.len()..].clone() } }
+    property.clone()
+}
+
+priv fn Place.is_shown(p: Place) -> bool { p.property == "?" || listed(SHOWN, unprefixed(p.property)) }
+
+/// Goes on past what was written: a sign, which `last` is, or something else.
+priv fn Place.goes_on(mut p: Place, kind: CssKind, last: u8, word: str, shut: Vec<u8>) {
+    let open: u64 = shut.len()
+    if kind == .Sign && (last == ';' || last == '{' || last == '}') {
+        if last == ';' && open > 0 && shut[open - 1] != '}' {
+            p.property = "?"
+            return
+        }
+        // A block in the value of a property is a part of that value.
+        if last == '{' && p.odd == 0 && (p.property == "?" || p.property.starts_with("--") || listed("font font-family src", p.property) || p.is_shown()) { p.odd = open }
+        if last == '}' && open < p.odd { p.odd = 0 }
+        p.property = if p.odd > 0 { "?" } else { "" }
+        p.word = ""
+        p.begins = true
+        p.shows = false
+        return
+    }
+    if kind == .Sign && last == ':' && p.word.len() > 0 && p.property.len() == 0 { p.property = p.word.clone() }
+    p.word = if p.begins && kind == .Ident { word.clone() } else { "" }
+    p.begins = false
+}
+
+/// May a string stand here? Nowhere may one look like a file or another computer, because whoever lays out the page can take it for the name of a
+/// font. What is shown may have no letters: with them a link could say that it leads somewhere else, and `clean`, which judges that, has not seen them.
+priv fn Place.may_say(p: Place, s: str, in_selector: bool) -> bool {
+    if in_selector && p.property != "?" && !p.property.starts_with("--") && !p.is_shown() { return true }
+    if is_path(s) { return false }
+    !p.is_shown() || !has_letters(s)
+}
+
+/// Is there something in it that can be a part of an address or a word, or that turns around what is beside it?
+priv fn has_letters(s: str) -> bool {
+    let list: Vec<u64> = code_points(s)
+    for i in 0..list.len() {
+        let v: u64 = list[i]
+        if v < 128 {
+            // A full stop parts the words of an address, unless a space comes after it.
+            if v == 46 && i + 1 < list.len() && list[i + 1] == 32 { continue }
+            if std.text.is_ascii_alnum(v.to_u8()) || v == 46 { return true }
+            continue
+        }
+        // Signs, arrows, dashes, quotes and pictures, without what turns text, without what looks like letters, and without full stops.
+        let sign: bool = (v >= 0xA0 && v < 0xAA) || (v > 0xAA && v < 0xB2) || (v >= 0xB4 && v < 0xB9 && v != 0xB5) || v == 0xBB || v == 0xBF || v == 0xD7 || v == 0xF7
+            || (v >= 0x2000 && v < 0x200C) || (v >= 0x2010 && v < 0x2024) || v == 0x2026 || v == 0x200D || (v >= 0x202F && v < 0x2060) || (v >= 0x20A0 && v < 0x20D0) || (v >= 0x2190 && v < 0x2460)
+            || (v >= 0x2500 && v < 0x2C00) || (v >= 0x3000 && v < 0x3021 && v != 0x3002 && v != 0x3005 && v != 0x3006 && v != 0x3007) || v == 0xFE0F || (v >= 0x1F300 && v < 0x1FB00)
+        if !sign { return true }
+    }
+    false
+}
+
+/// A name without what makes a file or another computer of it. Names of classes and those that a sheet looks for are written the same way.
+priv fn plain_name(s: str) -> str { s.replace("/", "_").replace("\\", "_").replace(":", "_") }
+
+/// No font is called something like this, and a file or another computer can be. Whoever lays out the page may look for a font by its name.
+priv fn is_path(name: str) -> bool {
+    let b: [u8] = name
+    for c in b { if c == '/' || c == '\\' || c == ':' { return true } }
+    false
+}
+
+/// Would the two be read as one, when the first ends with `a` and the next begins with `b`?
+priv fn joins(a: u8, b: u8) -> bool {
+    if !(is_name(a) || a == '#' || a == '@' || a == '%') { return false }
+    is_letter(b) || b == '_' || b >= 128 || b == '\\' || (is_name(a) && (b == '(' || b == '-' || is_digit(b))) || ((a == '#' || a == '@') && is_name(b))
+}
+
+/// Skips to after the ")" that closes what was just opened.
+priv fn skip_round(b: [u8], mut at: u64) {
+    let depth: u64 = 1
+    while depth > 0 {
+        let t: CssToken = css_token(b, mut at)
+        if t.kind == .End { return }
+        if t.kind == .Function || is_sign(t, '(') { depth += 1 }
+        if is_sign(t, ')') { depth -= 1 }
+    }
+}
+
+/// Skips a rule that has no block.
+priv fn skip_rule(b: [u8], mut at: u64) {
+    loop {
+        let before: u64 = at
+        let t: CssToken = css_token(b, mut at)
+        if t.kind == .End || is_sign(t, ';') { return }
+        if t.kind == .Function || is_sign(t, '(') { skip_round(b, mut at) }
+        if is_sign(t, '{') {
+            skip_block(b, mut at)
+            return
+        }
+        if is_sign(t, '}') {
+            at = before
+            return
+        }
+    }
+}
+
+priv fn write_source(mut d: Draft, mut out: std.bytes.Bytes, address: str, unseen: bool, font: bool) {
+    match source_number(mut d, address, unseen, font) {
+        .Some(n) => out.push_str(if font { "url(f/$n)" } else { "url(p/$n)" }),
+        .None => out.push_str("url(\"\")"),
+    }
+}
+
+/// A byte as an escape that ends itself.
+priv fn write_escape(mut out: std.bytes.Bytes, c: u8) {
+    let digits: [u8] = b"0123456789abcdef"
+    out.push_byte('\\')
+    out.push_byte(digits[(c >> 4).to_u64()])
+    out.push_byte(digits[(c & 15).to_u64()])
+    out.push_byte(' ')
+}
+
+priv fn write_name(mut out: std.bytes.Bytes, name: str, hash: bool = false) {
+    let b: [u8] = name
+    for i in 0..b.len() {
+        let c: u8 = if b[i] == '/' || b[i] == '\\' || b[i] == ':' { '_' } else { b[i] }
+        let digit: bool = !hash && is_digit(c) && (i == 0 || (i == 1 && b[0] == '-'))
+        if !is_name(c) || digit || (c == '-' && b.len() == 1) { write_escape(mut out, c) } else { out.push_byte(c) }
+    }
+}
+
+priv fn write_string(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('"')
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 32 || c == 127 || c == '"' || c == '\\' || c == '<' { write_escape(mut out, c) } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+/// The longest length in a property that is painted far outside its box. A blur takes as much room as it is wide.
+priv fn most_for(property: str) -> u64 {
+    if listed("filter backdrop-filter -webkit-filter -webkit-backdrop-filter", property) { 200 } else if listed("box-shadow text-shadow -webkit-box-shadow", property) { 2000 } else { MOST_NUMBER }
+}
+
+priv const MOST_NUMBER: u64 = 1_000_000
+
+/// A number as it is written, with its unit. One that is larger than anything on a page is made smaller, and so is a length above `most`.
+priv fn page_number(b: [u8], mut at: u64, mut out: std.bytes.Bytes, most: u64) {
+    let n: u64 = b.len()
+    if b[at] == '+' || b[at] == '-' {
+        out.push_byte(b[at])
+        at += 1
+    }
+    let from: u64 = at
+    while at < n && is_digit(b[at]) { at += 1 }
+    let whole: [u8] = b[from..at]
+    let point: u64 = at
+    if at + 1 < n && b[at] == '.' && is_digit(b[at + 1]) {
+        at += 1
+        while at < n && is_digit(b[at]) { at += 1 }
+    }
+    let part: [u8] = b[point..at]
+    let power: u64 = 0
+    let below: bool = false
+    if at + 1 < n && (b[at] == 'e' || b[at] == 'E') && (is_digit(b[at + 1]) || (at + 2 < n && (b[at + 1] == '-' || b[at + 1] == '+') && is_digit(b[at + 2]))) {
+        at += 1
+        below = b[at] == '-'
+        if !is_digit(b[at]) { at += 1 }
+        while at < n && is_digit(b[at]) {
+            power = std.num.min(power * 10 + (b[at] - '0').to_u64(), 1000)
+            at += 1
+        }
+    }
+    let unit: str = ""
+    if at < n && b[at] == '%' { at += 1 } else if starts_name(b, at) { unit = css_name(b, mut at) } else { unit = " " }
+    let value: u64 = 0
+    for c in whole { value = std.num.min(value * 10 + (c - '0').to_u64(), MOST_NUMBER) }
+    let top: u64 = if listed("px pt pc em rem ex ch in cm mm q vw vh vmin vmax", lower(unit)) { most } else { MOST_NUMBER }
+    if value >= MOST_NUMBER || (power > 3 && !below) || (value > top) || (power > 0 && !below && top < MOST_NUMBER) { out.push_str("$top") }
+        else if power > 6 { out.push_byte('0') }
+        else {
+            out.push_bytes(whole)
+            out.push_bytes(part[0..std.num.min(part.len(), 8)])
+            if power > 0 { out.push_str(if below { "e-$power" } else { "e$power" }) }
+        }
+    if unit == "" { out.push_byte('%') } else if unit != " " {
+        // "1" and a unit that begins as "e9" would be read as one number.
+        let u: [u8] = unit
+        if (u[0] == 'e' || u[0] == 'E') && u.len() > 1 && (is_digit(u[1]) || u[1] == '-') {
+            write_escape(mut out, u[0])
+            write_name(mut out, unit[1..].clone(), true)
+        } else { write_name(mut out, unit) }
+    }
+}

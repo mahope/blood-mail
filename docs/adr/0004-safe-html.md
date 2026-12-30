@@ -1,6 +1,6 @@
 # 4. HTML mail is written again from a list of what is allowed
 
-Date: 2026-12-23. Status: accepted. Changed 2026-12-28: pictures behind something, `calc()`, `flex` and gradients are kept in a message. Changed 2026-12-30: the app shows a message as HTML, and can fetch its pictures.
+Date: 2026-12-23. Status: accepted. Changed 2026-12-28: pictures behind something, `calc()`, `flex` and gradients are kept in a message. Changed 2026-12-30: the app shows a message as HTML, with an engine of its own, and can fetch its pictures.
 
 ## Context
 
@@ -137,9 +137,16 @@ shown on white. Any other can follow the theme. It errs towards white: a reply w
 
 ## How the app shows it
 
-A message with HTML is shown as HTML in the window, and `Shift T` shows its text. There is no browser in the app: `safe.lay_out_page` works out where each word, line and
-picture stands, with the rules in its `style` element, and gives a list of marks with fixed limits. That is done outside the window, which measures the words and draws what
-can be seen. What cannot be placed is shown as text. A link opens in the browser of the system, and one that misleads is shown first, with where it goes.
+A message with HTML is shown as HTML in the window, and `Shift T` shows its text. There is no browser in the app. `engine` lays out and draws HTML and CSS. It is
+made by others, in Blood, and the copy in this repository is what is built: `engine/OURS.md` says where it is from and what we changed. It can open no file and no
+connection, and runs nothing. It gets only what `safe.page` has written, the pictures that came with the message or that the owner asked for, and the fonts of the
+computer: when a message names another file as a font, nothing is read. A message without a font for its words is shown as text, because it would look empty.
+
+`drawn` asks the engine for a message in the dots of the screen, as a browser does, so that lines and letters stand on whole dots where there are 1.2 dots to a point too.
+It gives where the words, links and pictures stand, for clicks, marking and screen readers, and draws the message in pieces of 512 dots. The window asks for those that can
+be seen and one more on each side, and lets go of those far away when all of them take more than 64 MB. When the room or the screen changes, what was
+drawn stays until all that takes its place is there. A message without colours of its own has those of the window. A link opens in the browser of the system, and one that
+misleads is shown first, with where it goes.
 
 **Pictures on other computers** are fetched only when the owner says so, for one message with `Show pictures`, or for everything from a sender with `Always from`. That list
 is in a file beside the store, on this device only. The sender's address is what the message says, so somebody who writes with that name gets the same. The daemon does it, with
@@ -176,6 +183,27 @@ part. All in the list that mislead are there, then others until there are 50, an
 taken for honest.
 
 An older daemon answers that it does not know the action, in words that a newer program recognises. So the number of the protocol is the same.
+
+## A page for an engine
+
+`clean` writes HTML that is safe in any browser, and keeps the CSS that our own drawing knows. An engine that lays out pages by itself knows far more
+CSS, and mail that is written today uses it. So `page` in `safe/page.blood` keeps most of CSS, and makes one promise instead of many: **every address in
+what it writes is a number of ours.** `p/3` is picture 3, `f/0` is font 0 and `l/7` is link 7, and what they stand for is in lists beside the HTML.
+Whoever shows the page gives it what the numbers stand for and nothing else, so nothing in the page can ask for more, whatever the CSS does.
+
+- Nothing is copied. HTML and CSS are read as tokens and written again, and a string is always written as a string. `url()`, and strings in `image-set()`
+  and its like, become numbers. `var()` and `attr()` cannot bring a string to a place where it is an address. `@import` is left out.
+- A font can only be on the net, in the message, or in the HTML. No string that looks like a file or another computer is kept anywhere, and in names `/`,
+  `\` and `:` become `_`: whoever lays out the page may look for a font by any of them, and on Windows that alone would tell another computer who the owner is.
+- Pictures on other computers are fetched only when the reader asks, and then all of them at once. If only those that are shown were fetched, `:hover` and
+  `@media` would tell the sender what the reader does and how wide the window is.
+- Scripts, forms, frames, `svg` and `math` are gone. At most 100 elements are open at one time, because an engine calls itself for each of them. Lengths
+  in filters and shadows are kept to what can be seen.
+- What a link shows and where it leads is still judged by `clean`, which reads only the text. So rules can show signs, numbers and pictures before and after
+  something, and no letters, and nothing turns letters around. A page can still move the words of a link past each other. So the app asks `misleads` about
+  the words as they were drawn, too. A font that came with the message can draw one letter as another, and no text tells that. Only the address of the link itself does.
+- A picture that is hidden has a number, because a rule can show it again on a phone. When there is no such rule, `unseen` has the number, and it is not
+  fetched: then all it can do is tell the sender something.
 
 ## Limits
 
@@ -219,13 +247,13 @@ with a line that says why, and nobody looks at its pictures until the owner asks
 shows no HTML, and has only small pictures of files. There the number is in the file while such a picture is decoded, and a message that is there at the next start has none.
 See `app/mark.blood`.
 
-The window does not place messages itself either. A process of the same program does it, without a window, a store or files, and what it says is
-checked before it is used. When it stops, takes more than 8 seconds or says something wrong, the message is shown as text and the next one gets a
-new process. That process has 1 GB of memory at most, and ends when it asks for more. macOS has no such limit. Where the system starts no process at all, the
-window places it, and then the small file is what is left. That, and starting a process, cannot be called off. So a window that closes waits 5 seconds for it at most, and then
-the program ends. The mail is saved before that. A program that ends like that does not start again by itself, also when it was closed for a new version, which is put in
-place the next time it closes. See `app/apart.blood`.
+The window does not draw messages itself either. A process of the same program does it, without a window, a store or a connection, and the only files it reads are the
+fonts. What it says is checked before it is used: how long it is, how many dots there are, and that it is about what was asked. The engine calls itself for each
+element inside another, so it runs on a thread with 256 MB of stack, of which only what is used is taken. When it stops, takes more than 3 seconds to lay a message out or 1
+second for a piece, or says something wrong, the message is shown as text, and that process is never asked again: the next message gets a new one. It has 1 GB of memory
+at most, and ends when it asks for more. macOS has no such limit. Where the system starts no process, messages are shown as text. Starting a process cannot be called off,
+so a window that closes waits 5 seconds for it at most, and then the program ends. The mail is saved before that. A program that ends like that does not start again by
+itself, also when it was closed for a new version, which is put in place the next time it closes. See `app/apart.blood` and `drawn/desk.blood`.
 
-The pictures in all the messages that are open have 40 million dots together, which is 160 MB. One that is shown as text takes none of that.
-Those that there is no room for are shown when other messages are folded, and a line over the message says so. Another line says how many cannot be shown even when it is
-open alone. While a message gets more of its pictures, it has those from before too, so there can be up to twice as much for a moment.
+A picture with more than 24 million dots is not shown, and the pictures of one message have 200 million together at most. A line over the message says how many were
+left out.
