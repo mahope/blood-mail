@@ -1,0 +1,401 @@
+namespace store
+
+// A list the way the owner wants it: only some of it, some of it first, or in another order. The whole list is laid out in memory from a few
+// columns of each message, and only the lines of one page are read as a whole. So a page is never short because of what was left out, no thread is
+// on two pages, and the numbers of the groups are those of the same list. See docs/adr/0038-lists.md.
+
+/// From whom.
+@derive(Copy, Eq, Show)
+pub enum Who { All, People, Other }
+
+pub fn Who.name(w: Who) -> str { match w { .All => "all", .People => "people", .Other => "other" } }
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Date, Sender, Subject, Size, Files }
+
+pub fn Sort.name(x: Sort) -> str { match x { .Date => "date", .Sender => "sender", .Subject => "subject", .Size => "size", .Files => "files" } }
+
+pub fn Sort.all() -> Vec<Sort> { [.Date, .Sender, .Subject, .Size, .Files] }
+
+/// How a list is to be. Without anything said it is every thread, by date.
+@derive(Copy, Eq, Show)
+pub struct Wish {
+    pub who: Who = .All
+    /// Only what has not been read, and only what has a star.
+    pub unread: bool = false
+    pub flagged: bool = false
+    /// Each message on a line of its own, and not each thread.
+    pub single: bool = false
+    pub unread_first: bool = false
+    /// What was archived in the last days is there too. See [[ThreadRow.archived]].
+    pub archived: bool = false
+    pub sort: Sort = .Date
+    /// This thread stays where unread ones are, although it has been read, because the owner is still at it. 0 is none.
+    pub hold: i64 = 0
+}
+
+/// The parts of a list by date, the first at the top. `IN_REST` is everything by its date.
+pub const IN_PINNED: i64 = 1
+pub const IN_FIRST: i64 = 2
+pub const IN_UNREAD: i64 = 3
+pub const IN_REST: i64 = 0
+
+/// What can be said about a thread, by the words it is kept under.
+pub const PIN: str = "pinned"
+pub const MUTE: str = "muted"
+pub const FOLLOW: str = "followed"
+/// The same word for a line whose sender always comes first.
+pub const COMES_FIRST: str = "first"
+
+/// Where the next page goes on: after this line. When it is not there any more, after where it was.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub id: i64, pub part: i64 = 0, pub place: i64 = 0, pub rank: i64 = 0 }
+
+/// How many threads there are in the list before anything is left out, and how many messages in it nobody has read.
+@derive(Eq, Show)
+pub struct Counts {
+    pub people: i64 = 0
+    pub people_unread: i64 = 0
+    pub other: i64 = 0
+    pub other_unread: i64 = 0
+    pub flagged: i64 = 0
+    /// How many threads the page is a part of.
+    pub shown: i64 = 0
+    /// For each folder, what is unread from people.
+    pub folders: Vec<(i64, i64)> = []
+}
+
+pub struct Arranged { pub list: Vec<ThreadRow>, pub counts: Counts }
+
+/// For how long something is shown after it was archived, in seconds.
+pub const ARCHIVED_FOR: i64 = 7 * 86_400
+/// The words under which the program keeps that no person wrote a message.
+pub const BY_MACHINE: str = "machine"
+
+/// A line before it is read as a whole.
+priv struct Unit { id: i64, thread: i64, place: i64, part: i64 = 0, unread: i64 = 0, flagged: bool = false, person: bool = false, first: bool = false, name: str = "", word: str = "", amount: i64 = 0, archived: i64 = 0 }
+
+priv fn Unit.fits(u: Unit, w: Wish) -> bool { (!w.unread || u.unread > 0) && (!w.flagged || u.flagged) && !(w.who is .People && !u.person) && !(w.who is .Other && u.person) }
+
+/// What tells a machine from a person, for many messages at a time.
+priv struct Senders {
+    known: Map<str, Standing>
+    /// A person wrote these, and the first of them.
+    letters: Set<i64>
+    since: i64
+    machines: Set<i64>
+    /// Threads that a person has written in, whatever folder that is in.
+    talks: Set<i64>
+    nobody: Map<str, bool>
+}
+
+/// What is said here is only ever looked up for what is in the folders that were asked for, so it can be read for all accounts at once.
+fn every_account(mut s: Store) -> Vec<i64> needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT id FROM accounts", [])? }
+
+priv fn senders_known(mut s: Store) -> Senders needs { std.sys.Fs } fails { Error } {
+    let known: Map<str, Standing> = standings(mut s)?
+    let r: bsqlite.RowSet = rows(mut s, "SELECT l.id, m.thread, m.address, l.turn FROM letters l JOIN messages m ON m.id = l.id", [])?
+    let (letters, talks): (Set<i64>, Set<i64>) = (Set.new(), Set.new())
+    let since: i64 = std.i64.MAX
+    for i in 0..r.len() {
+        since = std.num.min(since, int(r, i, 0))
+        if text(r, i, 3) != "own" && known.get_cloned(text(r, i, 2).lower()) == .Some(Standing.Machine) { continue }
+        let _ = letters.insert(int(r, i, 0))
+        let _ = talks.insert(int(r, i, 1))
+    }
+    let machines: Set<i64> = Set.new()
+    for id in s.messages_with(BY_MACHINE, "yes", every_account(mut s)?, .None, std.i64.MAX.to_u64())? { let _ = machines.insert(id) }
+    Senders { known, letters, since, machines, talks, nobody: Map.new() }
+}
+
+/// Whether a person wrote it. What nobody has looked at yet counts as one, so that nothing from a person is put aside.
+priv fn Senders.is_person(mut a: Senders, id: i64, address: str) -> bool {
+    let who: str = address.lower()
+    if a.known.get_cloned(who) is .Some(is) { return is != .Machine }
+    if a.letters.contains(id) { return true }
+    if a.machines.contains(id) { return false }
+    let nobody: bool = a.nobody.get_cloned(who) ?? core.nobody_reads(who)
+    let _ = a.nobody.insert(who, nobody)
+    !nobody && id < a.since
+}
+
+priv fn Senders.is_first(a: Senders, address: str) -> bool { a.known.len() > 0 && a.known.get_cloned(address.lower()) == .Some(Standing.First) }
+
+/// Lays the list out, and gives the page after `before`.
+pub fn Store.arranged(mut s: Store, scope: Scope, w: Wish, before: Option<Spot>, limit: u64, now: i64) -> Arranged needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<i64> = scope_folders(mut s, scope)?
+    let inbox: bool = scope is .Inboxes || is_inbox(mut s, folders)?
+    let put_away: Map<i64, Snoozed> = if inbox { snoozes(mut s)? } else { Map.new() }
+    let mine: Vec<i64> = every_account(mut s)?
+    let (pins, mutes, follows): (Map<i64, str>, Map<i64, str>, Map<i64, str>) = (s.threads_marked(PIN, mine)?, s.threads_marked(MUTE, mine)?, s.threads_marked(FOLLOW, mine)?)
+    let counts: Counts = Counts {}
+    let all: Vec<Unit> = units_in(mut s, folders, w, put_away, mut counts)?
+    let shown: Vec<Unit> = []
+    let moved: bool = folders.len() > 1 || put_away.len() > 0 || w.archived
+    for u in all {
+        let kept: bool = w.hold != 0 && u.thread == w.hold
+        let new: bool = u.unread > 0 || kept
+        if !(kept || u.fits(w)) { continue }
+        let one: Unit = u.clone()
+        if w.sort is .Date {
+            let muted: bool = mutes.get_cloned(u.thread) is .Some(_)
+            one.part = if pins.get_cloned(u.thread) is .Some(_) { IN_PINNED } else if u.first && new && !muted { IN_FIRST } else if w.unread_first && new && !muted { IN_UNREAD } else { IN_REST }
+            if one.part != IN_REST { moved = true }
+        }
+        shown.push(one)
+    }
+    if w.archived && inbox { add_archived(mut s, folders, w, now, mut shown)? }
+    if w.sort != .Date || moved { sort_units(mut shown, w.sort) }
+    let joined: Map<i64, Vec<i64>> = if scope is .Inboxes && folders.len() > 1 && !w.single { one_line_each(mut s, folders, put_away, mut shown)? } else { Map.new() }
+    counts.shown = shown.len().to_i64()
+    let list: Vec<ThreadRow> = []
+    let from: u64 = after_spot(shown, w.sort, before)
+    let known: Map<str, Standing> = standings(mut s)?
+    for i in from..std.num.min(shown.len(), from + limit) {
+        let u: Unit = shown[i]
+        let r: ThreadRow = if w.single {
+            let row: Row = s.message(u.id)?
+            let by_machine: bool = is_by_machine(mut s, [u.id], row.address)?
+            ThreadRow { newest: row, count: 1, unread: u.unread, here: [u.id], by_machine }
+        } else {
+            let found: Option<ThreadRow> = thread_row(mut s, u.thread, folders, .Some(u.id))?
+            let .Some(row) = found else { continue }
+            let whole: ThreadRow = row.clone()
+            for t in joined.get_cloned(u.thread) ?? [] { if thread_row(mut s, t, folders, .None)? is .Some(more) {
+                whole.here.append_copy(more.here)
+                whole.flagged = whole.flagged || more.flagged
+            } }
+            whole.here.sort_by { a, b => b.cmp(a) }
+            whole
+        }
+        if put_away.get_cloned(u.thread) is .Some(z) && z.place > u.id { r.snoozed = .Some(z) }
+        if known.get_cloned(r.newest.address.lower()) is .Some(is) { 
+            r.by_machine = is is .Machine
+            if is is .First { r.facts.push(COMES_FIRST.clone()) }
+        }
+        r.part = u.part
+        r.rank = i.to_i64() + 1
+        r.heading = u.heading(w.sort)
+        for (kind, there) in [(PIN, pins.get_cloned(u.thread) is .Some(_)), (MUTE, mutes.get_cloned(u.thread) is .Some(_)), (FOLLOW, follows.get_cloned(u.thread) is .Some(_))] { if there { r.facts.push(kind.clone()) } }
+        if u.archived != 0 {
+            r.archived = u.archived
+            r.here = []
+        }
+        list.push(r)
+    }
+    say_to(mut s, folders, mut list)?
+    Arranged { list, counts }
+}
+
+/// One for each thread in these folders, or for each message, the newest first. What is put away is not there.
+priv fn units_in(mut s: Store, folders: Vec<i64>, w: Wish, put_away: Map<i64, Snoozed>, mut counts: Counts) -> Vec<Unit> needs { std.sys.Fs } fails { Error } {
+    let people: Senders = senders_known(mut s)?
+    let unread: Set<i64> = Set.new()
+    if !w.single { for t in ints(mut s, "SELECT thread FROM messages WHERE seen = 0", [])? { let _ = unread.insert(t) } }
+    let more: str = if w.sort is .Date { "" } else { ", m.sender, m.subject, m.size, m.files" }
+    let out: Vec<Unit> = []
+    // Where the line of a thread is in `out`, or of a message.
+    let at: Map<i64, u64> = Map.new()
+    let seen: Set<i64> = Set.new()
+    for f in folders {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT p.message, m.thread, m.seen, m.flagged, m.address$more FROM placed p JOIN messages m ON m.id = p.message WHERE p.folder = ? ORDER BY p.message DESC", [num(f)])?
+        let from_people: i64 = 0
+        for i in 0..r.len() {
+            let (id, thread, new): (i64, i64, bool) = (int(r, i, 0), int(r, i, 1), int(r, i, 2) == 0)
+            let z: Option<Snoozed> = put_away.get_cloned(thread)
+            if z is .Some(x) && x.why is .Asleep { continue }
+            let address: str = text(r, i, 4)
+            let person: bool = people.is_person(id, address) || (!w.single && people.talks.contains(thread))
+            if person && new { from_people += 1 }
+            // A message can have more than one label.
+            if folders.len() > 1 && !seen.insert(id) { continue }
+            let key: i64 = if w.single { id } else { thread }
+            let there: u64 = at.get_cloned(key) ?? out.len()
+            if there == out.len() {
+                let _ = at.insert(key, there)
+                out.push(Unit { id, thread, place: id, unread: if !w.single && unread.contains(thread) { 1 } else { 0 } })
+            }
+            let u: Unit = out[there].clone()
+            u.id = std.num.max(u.id, id)
+            if new { u.unread = 1 }
+            u.flagged = u.flagged || int(r, i, 3) != 0
+            u.person = u.person || person
+            u.first = u.first || people.is_first(address)
+            u.place = if z is .Some(x) { std.num.max(x.place, u.id) } else { u.id }
+            if w.sort != .Date && u.id == id {
+                u.name = if text(r, i, 5).trim().len() > 0 && !core.poses_as_another(text(r, i, 5), address) { text(r, i, 5).trim().clone() } else { address.clone() }
+                u.word = if w.sort is .Subject { plain_subject(text(r, i, 6)) } else { address.lower() }
+                u.amount = if w.sort is .Files { int(r, i, 8) } else { int(r, i, 7) }
+            }
+            out[there] = u
+        }
+        counts.folders.push((f, from_people))
+    }
+    count_units(mut s, folders, out, at, put_away, mut counts, w.single)?
+    out
+}
+
+/// Counts the messages that nobody has read under the thread they are in, so that the groups add up to the number of the folders.
+priv fn count_units(mut s: Store, folders: Vec<i64>, all: Vec<Unit>, at: Map<i64, u64>, put_away: Map<i64, Snoozed>, mut counts: Counts, single: bool) needs { std.sys.Fs } fails { Error } {
+    for u in all {
+        if u.person { counts.people += 1 } else { counts.other += 1 }
+        if u.flagged { counts.flagged += 1 }
+    }
+    for f in folders {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT p.message, m.thread FROM placed p JOIN messages m ON m.id = p.message WHERE p.folder = ? AND m.seen = 0", [num(f)])?
+        for i in 0..r.len() {
+            if put_away.get_cloned(int(r, i, 1)) is .Some(z) && z.why is .Asleep { continue }
+            let .Some(k) = at.get_cloned(int(r, i, if single { 0 } else { 1 })) else { continue }
+            if all[k].person { counts.people_unread += 1 } else { counts.other_unread += 1 }
+        }
+    }
+}
+
+/// The subject without what an answer puts before it, in small letters.
+priv fn plain_subject(subject: str) -> str {
+    let out: str = subject.trim().lower()
+    let more: bool = true
+    while more {
+        more = false
+        for w in ["re:", "sv:", "aw:", "vs:", "fw:", "fwd:"] {
+            if !out.starts_with(w) { continue }
+            out = out[w.len()..out.len()].trim().clone()
+            more = true
+        }
+    }
+    out
+}
+
+/// Leaves out a thread that is the same conversation as one above it in another account, and gives which those are for each line. Two threads are the same
+/// when both name one message. What is put away in one account is a line of its own, so that it can be taken back. See extra.blood.
+priv fn one_line_each(mut s: Store, folders: Vec<i64>, put_away: Map<i64, Snoozed>, mut list: Vec<Unit>) -> Map<i64, Vec<i64>> needs { std.sys.Fs } fails { Error } {
+    let names: Map<i64, Vec<str>> = Map.new()
+    for f in folders {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT DISTINCT l.thread, l.message_id FROM placed p JOIN messages m ON m.id = p.message JOIN thread_links l ON l.thread = m.thread WHERE p.folder = ?", [num(f)])?
+        for i in 0..r.len() {
+            let (thread, key): (i64, str) = (int(r, i, 0), text(r, i, 1))
+            if key.starts_with(THREAD_THERE) || put_away.get_cloned(thread) is .Some(_) { continue }
+            let known: Vec<str> = names.remove(thread) ?? []
+            known.push(if key.starts_with(ONLY_KNOWN) { key[ONLY_KNOWN.len()..].clone() } else { key })
+            let _ = names.insert(thread, known)
+        }
+    }
+    let out: Map<i64, Vec<i64>> = Map.new()
+    // The line that each name is in.
+    let at: Map<str, i64> = Map.new()
+    let left: Vec<Unit> = []
+    for u in list {
+        let mine: Vec<str> = names.get_cloned(u.thread) ?? []
+        let line: i64 = u.thread
+        for n in mine { if at.get_cloned(n) is .Some(t) && line == u.thread { line = t } }
+        for n in mine { if at.get_cloned(n) is .None { let _ = at.insert(n.clone(), line) } }
+        if line == u.thread {
+            left.push(u.clone())
+        } else {
+            let others: Vec<i64> = out.remove(line) ?? []
+            others.push(u.thread)
+            let _ = out.insert(line, others)
+        }
+    }
+    list = left
+    out
+}
+
+/// The parts in the order they stand in. The rest is the last.
+priv fn part_order(part: i64) -> i64 { if part == IN_REST { 9 } else { part } }
+
+priv fn sort_units(mut list: Vec<Unit>, by: Sort) {
+    match by {
+        .Date => list.sort_by { a, b => if a.part != b.part { part_order(a.part).cmp(part_order(b.part)) } else { b.place.cmp(a.place) } },
+        // The name is what is seen, and one address is one group whatever it calls itself, so all of it has the name of the newest.
+        .Sender => {
+            let names: Map<str, str> = Map.new()
+            let newest: Map<str, i64> = Map.new()
+            for u in list { if u.id > (newest.get_cloned(u.word) ?? -1) {
+                let _ = newest.insert(u.word.clone(), u.id)
+                let _ = names.insert(u.word.clone(), u.name.clone())
+            } }
+            for i in 0..list.len() { list[i].name = names.get_cloned(list[i].word) ?? "" }
+            let sorted: Vec<(str, u64)> = [("${list[i].name.lower()}\n${list[i].word}", i) for i in 0..list.len()]
+            sorted.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { list[b.1].id.cmp(list[a.1].id) } }
+            list = [list[x.1].clone() for x in sorted]
+        }
+        .Subject => list.sort_by { a, b => if a.word != b.word { a.word.cmp(b.word) } else { b.id.cmp(a.id) } },
+        .Size => list.sort_by { a, b => if a.amount != b.amount { b.amount.cmp(a.amount) } else { b.id.cmp(a.id) } },
+        .Files => list.sort_by { a, b => if (a.amount > 0) != (b.amount > 0) { (b.amount > 0).cmp(a.amount > 0) } else { b.id.cmp(a.id) } },
+    }
+}
+
+/// What stands over the lines of a group. By date the days are the groups, and whoever shows the list knows what day it is.
+priv fn Unit.heading(u: Unit, by: Sort) -> str {
+    match by {
+        .Date => "",
+        .Sender => if u.name.len() > 0 { u.name.clone() } else { "Unknown sender" },
+        .Subject => {
+            let first: str = ""
+            for c in u.word.chars() { if first.len() == 0 { first.push_char(c) } }
+            if first.len() == 0 { "No subject" } else { first.upper() }
+        }
+        .Size => {
+            for (least, name) in [(20i64, "Over 20 MB"), (5, "5 to 20 MB"), (1, "1 to 5 MB")] { if u.amount >= least * 1_000_000 { return name.clone() } }
+            if u.amount >= 100_000 { "100 KB to 1 MB" } else { "Under 100 KB" }
+        }
+        .Files => if u.amount > 0 { "With files" } else { "Without files" },
+    }
+}
+
+/// Where the page begins that comes after this line.
+priv fn after_spot(list: Vec<Unit>, by: Sort, before: Option<Spot>) -> u64 {
+    let .Some(b) = before else { return 0 }
+    // Mostly it is where it was.
+    let near: u64 = std.num.max(b.rank, 0i64).to_u64()
+    if near > 0 && near <= list.len() && list[near - 1].id == b.id && list[near - 1].part == b.part { return near }
+    for i in 0..list.len() { if list[i].id == b.id && list[i].part == b.part { return i + 1 } }
+    if by != .Date { return std.num.min(near, list.len()) }
+    let place: i64 = if b.place != 0 { b.place } else { b.id }
+    for i in 0..list.len() {
+        let (mine, its): (i64, i64) = (part_order(list[i].part), part_order(b.part))
+        if mine > its || (mine == its && list[i].place < place) { return i }
+    }
+    list.len()
+}
+
+/// Adds the threads that were archived in the last days and are in the archive still, at the date they have.
+priv fn add_archived(mut s: Store, folders: Vec<i64>, w: Wish, now: i64, mut list: Vec<Unit>) needs { std.sys.Fs } fails { Error } {
+    if w.unread || w.flagged { return }
+    let accounts: Vec<i64> = [f.account for f in s.folders(.None)? if folders.contains(f.id)]
+    let people: Senders = senders_known(mut s)?
+    let there: Set<i64> = Set.new()
+    for u in list { let _ = there.insert(if w.single { u.id } else { u.thread }) }
+    let r: bsqlite.RowSet = rows(mut s, "SELECT i.message, u.id FROM undos u JOIN undo_items i ON i.undo = u.id WHERE u.at > ? AND u.action = 'archive' AND u.done = 0 ORDER BY i.message DESC", [num(now - ARCHIVED_FOR)])?
+    for i in 0..r.len() {
+        let id: i64 = int(r, i, 0)
+        let m: Vec<i64> = ints(mut s, "SELECT m.thread FROM messages m JOIN placed p ON p.message = m.id JOIN folders f ON f.id = p.folder WHERE m.id = ? AND f.role = 'archive'", [num(id)])?
+        if m.len() == 0 || listed(mut s, id, folders)? { continue }
+        let row: Row = s.message(id)?
+        if !accounts.contains(row.account) || !there.insert(if w.single { id } else { row.thread }) { continue }
+        let person: bool = people.is_person(id, row.address) || (!w.single && people.talks.contains(row.thread))
+        if (w.who is .People && !person) || (w.who is .Other && person) { continue }
+        let by_name: str = if row.sender.trim().len() > 0 { row.sender.trim().clone() } else { row.address.clone() }
+        list.push(Unit { id, thread: row.thread, place: id, person, name: by_name, word: if w.sort is .Subject { plain_subject(row.subject) } else { row.address.lower() }, amount: if w.sort is .Files { row.files } else { row.size }, archived: int(r, i, 1) })
+    }
+}
+
+/// Every message of the lines that such a list has, for a change to all of them. Not those that are only shown because they were archived.
+pub fn Store.all_arranged(mut s: Store, scope: Scope, w: Wish) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<i64> = scope_folders(mut s, scope)?
+    let list: Vec<i64> = []
+    let threads: Set<i64> = Set.new()
+    let put_away: Map<i64, Snoozed> = if scope is .Inboxes || is_inbox(mut s, folders)? { snoozes(mut s)? } else { Map.new() }
+    let counts: Counts = Counts {}
+    for u in units_in(mut s, folders, w, put_away, mut counts)? {
+        if !u.fits(w) { continue }
+        if w.single { list.push(u.id) } else { let _ = threads.insert(u.thread) }
+    }
+    if w.single { return list }
+    for f in folders {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT p.message, m.thread FROM placed p JOIN messages m ON m.id = p.message WHERE p.folder = ?", [num(f)])?
+        for i in 0..r.len() { if threads.contains(int(r, i, 1)) { list.push(int(r, i, 0)) } }
+    }
+    each_once(list)
+}

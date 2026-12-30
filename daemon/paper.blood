@@ -1,0 +1,87 @@
+namespace daemon
+
+// One task asks for the feeds that the owner follows, one at a time. As with the pictures, it never sees the store: it finds an address in the box,
+// and puts back what came of it. What is hostile is read there too, so that nobody waits for it. See docs/adr/0031-feeds.md.
+
+/// The largest feed that is read.
+priv const MOST_FEED: u64 = 4_194_304
+
+struct Box { wanted: Option<Ordered> = .None, got: Option<Delivery> = .None }
+
+struct Ordered { id: str, address: str }
+
+/// What came. Without a feed, `why` says what went wrong.
+struct Delivery { id: str, there: str, feed: Option<core.Feed>, why: str }
+
+/// What the main loop knows about that task.
+@derive(Copy)
+struct Paper {
+    wires: Wires
+    /// The version of the store that was looked at last, and when to look again, by the clock on the wall.
+    looked: u64 = 0
+    at: Option<i64> = .None
+    busy: bool = false
+}
+
+/// Asks for feeds until the bell rings.
+fn fetch_feeds(box: std.sync.Mutex<Box>, stir: i32, bell: i32, tell: i32, limits: net.Limits, instead: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    while true {
+        let wanted: Option<Ordered> = box.with({ mut b => std.mem.replace(mut b.wanted, .None) })
+        let .Some(a) = wanted else {
+            let r: Option<net.Heard> = try net.pause(.Some(bell), .Some(stir), std.sys.Clock.now() + 3600 * 1_000_000_000)
+            drain(stir)
+            if r is .None || r is .Some(.Stopped) { return }
+            continue
+        }
+        let got: Result<Delivery, net.Error> = try delivery(a, limits, bell, instead)
+        if got is .Err(.Stopped) { return }
+        let d: Delivery = match got { .Ok(x) => x.clone(), .Err(e) => Delivery { id: a.id.clone(), there: a.address.clone(), feed: .None, why: e.text() } }
+        box.with({ mut b => b.got = .Some(d.clone()) })
+        poke(tell)
+    }
+}
+
+/// The feed at an address, or the one that the page there points to.
+priv fn delivery(a: Ordered, limits: net.Limits, bell: i32, instead: str) -> Delivery needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { net.Error } {
+    let raw: Vec<u8> = net.feed_page(a.address, limits, .Some(bell), instead, MOST_FEED)?
+    if core.read_feed(raw) is .Some(f) { return Delivery { id: a.id.clone(), there: a.address.clone(), feed: .Some(f.clone()), why: "" } }
+    let none: Delivery = Delivery { id: a.id.clone(), there: a.address.clone(), feed: .None, why: "there is no feed at that address" }
+    let link: str = core.feed_link(raw) ?? return none
+    let there: str = net.Address.parse(a.address)?.join(link)?.text()
+    let more: Vec<u8> = net.feed_page(there, limits, .Some(bell), instead, MOST_FEED)?
+    let .Some(f) = core.read_feed(more) else { return none }
+    Delivery { id: a.id.clone(), there, feed: .Some(f), why: "" }
+}
+
+/// Keeps what has come, and gives the task the next one that it is time for. Gives when that is, in `at`.
+fn Hall.deliver(mut h: Hall, was: Paper, box: std.sync.Mutex<Box>) -> Paper needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { actions.Refusal } {
+    let p: Paper = was
+    let r: Result<(), store.Error> = try h.delivered(mut p, box)
+    if r is .Err(e) { fail failed(e.text()) }
+    if !p.busy && p.at is .Some(at) {
+        // The clock that waits can stand still while the computer sleeps, so it is asked again now and then.
+        let wait: u64 = std.num.min(std.num.max(at - sync.wall_seconds(), 1), 60).to_u64() * 1_000_000_000
+        h.glance = .Some(std.num.min(wait, h.glance ?? wait))
+    }
+    p
+}
+
+priv fn Hall.delivered(mut h: Hall, mut p: Paper, box: std.sync.Mutex<Box>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { store.Error } {
+    let got: Option<Delivery> = box.with({ mut b => std.mem.replace(mut b.got, .None) })
+    let now: i64 = sync.wall_seconds()
+    let due: bool = p.at is .Some(at) && at <= now
+    if got is .None && p.looked == h.version && !due { return }
+    if got is .Some(d) {
+        p.busy = false
+        if d.feed is .Some(f) { let _ = h.store.feed_came(d.id, d.there, f, now)? } else { h.store.feed_failed(d.id, d.why, now)? }
+        h.changed()
+    }
+    p.looked = h.version
+    if p.busy { return }
+    p.at = h.store.next_feed_at()?
+    let .Some(f) = h.store.next_feed(now)? else { return }
+    p.busy = true
+    let a: Ordered = Ordered { id: f.id.clone(), address: f.at() }
+    box.with({ mut b => b.wanted = .Some(Ordered { id: a.id.clone(), address: a.address.clone() }) })
+    poke(p.wires.stir_far)
+}

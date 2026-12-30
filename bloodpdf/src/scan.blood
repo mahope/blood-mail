@@ -1,0 +1,292 @@
+/// Turns paths into coverage masks: an exact-area scanline filler, a stroker and dashes.
+namespace bloodpdf
+
+/// Whole device pixels, `x1` and `y1` exclusive.
+@derive(Copy, Eq, Show)
+struct Box2 { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+fn Box2.empty(b: Box2) -> bool { b.x1 <= b.x0 || b.y1 <= b.y0 }
+fn Box2.width(b: Box2) -> u64 { std.num.max(b.x1 - b.x0, 0).to_u64() }
+fn Box2.height(b: Box2) -> u64 { std.num.max(b.y1 - b.y0, 0).to_u64() }
+
+fn Box2.meet(a: Box2, b: Box2) -> Box2 {
+    Box2 { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+
+/// The pixels a rectangle touches. A sliver of a pixel, as rounding leaves, doesn't count.
+fn Box2.around(r: Rect) -> Box2 {
+    let lim = 1.0e9
+    Box2 {
+        x0: std.f64.floor(fclamp(r.x0 + 0.001, -lim, lim)).to_i64(), y0: std.f64.floor(fclamp(r.y0 + 0.001, -lim, lim)).to_i64()
+        x1: std.f64.ceil(fclamp(r.x1 - 0.001, -lim, lim)).to_i64(), y1: std.f64.ceil(fclamp(r.y1 - 0.001, -lim, lim)).to_i64()
+    }
+}
+
+/// Coverage of the pixels in `bx`, 0 to 255.
+struct Mask { bx: Box2, a: Vec<u8> }
+
+fn Mask.new(bx: Box2) -> Mask { Mask { bx, a: Vec.filled(bx.width() * bx.height(), 0) } }
+
+fn poly_bounds(ps: [Poly]) -> Option<Rect> {
+    let r = Rect { x0: 1.0e300, y0: 1.0e300, x1: -1.0e300, y1: -1.0e300 }
+    for p in ps {
+        for q in p.pts {
+            if q.0 < r.x0 { r.x0 = q.0 }
+            if q.0 > r.x1 { r.x1 = q.0 }
+            if q.1 < r.y0 { r.y0 = q.1 }
+            if q.1 > r.y1 { r.y1 = q.1 }
+        }
+    }
+    if r.x0 > r.x1 || !r.x0.is_finite() || !r.x1.is_finite() || !r.y0.is_finite() || !r.y1.is_finite() { .None } else { .Some(r) }
+}
+
+/// Fills polygons, each closed implicitly, within `lim`.
+fn fill_polys(ps: [Poly], even_odd: bool, lim: Box2) -> Mask {
+    let .Some(r) = poly_bounds(ps) else { return Mask.new(Box2 { x0: 0, y0: 0, x1: 0, y1: 0 }) }
+    let k = 1.0e9
+    let bx = Box2 {
+        x0: std.f64.floor(fclamp(r.x0, -k, k)).to_i64(), y0: std.f64.floor(fclamp(r.y0, -k, k)).to_i64()
+        x1: std.f64.floor(fclamp(r.x1, -k, k)).to_i64() + 1, y1: std.f64.floor(fclamp(r.y1, -k, k)).to_i64() + 1
+    }.meet(lim)
+    if bx.empty() { return Mask.new(Box2 { x0: 0, y0: 0, x1: 0, y1: 0 }) }
+    let w = bx.width()
+    let h = bx.height()
+    // Signed area that each pixel adds to everything on its right.
+    let acc: Vec<f32> = Vec.filled((w + 2) * h, 0.0)
+    let (ox, oy) = (bx.x0.to_f64(), bx.y0.to_f64())
+    for p in ps {
+        let n = p.pts.len()
+        if n < 2 { continue }
+        let a = p.pts[n - 1]
+        for b in p.pts {
+            add_edge(mut acc, w, h, a.0 - ox, a.1 - oy, b.0 - ox, b.1 - oy)
+            a = b
+        }
+    }
+    let m = Mask.new(bx)
+    for y in 0..h {
+        let s: f32 = 0.0
+        for x in 0..w {
+            s = s + acc[y * (w + 2) + x]
+            let v: f32 = if s < 0.0 { -s } else { s }
+            if even_odd {
+                v = v - 2.0 * std.f32.floor(v * 0.5)
+                if v > 1.0 { v = 2.0 - v }
+            } else if v > 1.0 { v = 1.0 }
+            m.a[y * w + x] = (v * 255.0 + 0.5).to_u8()
+        }
+    }
+    m
+}
+
+priv fn add_edge(mut acc: Vec<f32>, w: u64, h: u64, ax: f64, ay: f64, bx: f64, by: f64) {
+    if ay == by { return }
+    let (dir, x0, y0, x1, y1): (f64, f64, f64, f64, f64) = if ay < by { (1.0, ax, ay, bx, by) } else { (-1.0, bx, by, ax, ay) }
+    if y1 <= 0.0 || y0 >= h.to_f64() { return }
+    let k = (x1 - x0) / (y1 - y0)
+    let x = x0
+    if y0 < 0.0 {
+        x -= y0 * k
+        y0 = 0.0
+    }
+    let end = fmin(y1, h.to_f64())
+    let wide = w.to_f64()
+    let row = y0.to_u64()
+    while row < h && row.to_f64() < end {
+        let top = fmax(row.to_f64(), y0)
+        let dy = fmin((row + 1).to_f64(), end) - top
+        let nx = x + k * dy
+        let d = dy * dir
+        let l = fclamp(fmin(x, nx), 0.0, wide)
+        let r = fclamp(fmax(x, nx), 0.0, wide)
+        x = nx
+        let at = row * (w + 2)
+        row += 1
+        let li = l.to_u64()
+        let lf = li.to_f64()
+        let ri = std.f64.ceil(r).to_u64()
+        if ri <= li + 1 {
+            let mid = 0.5 * (l + r) - lf
+            acc[at + li] = acc[at + li] + (d - d * mid).to_f32()
+            acc[at + li + 1] = acc[at + li + 1] + (d * mid).to_f32()
+        } else {
+            let s = 1.0 / (r - l)
+            let f = l - lf
+            let a0 = 0.5 * s * (1.0 - f) * (1.0 - f)
+            let g = r - ri.to_f64() + 1.0
+            let am = 0.5 * s * g * g
+            acc[at + li] = acc[at + li] + (d * a0).to_f32()
+            if ri == li + 2 { acc[at + li + 1] = acc[at + li + 1] + (d * (1.0 - a0 - am)).to_f32() } else {
+                let a1 = s * (1.5 - f)
+                acc[at + li + 1] = acc[at + li + 1] + (d * (a1 - a0)).to_f32()
+                for i in li + 2..ri - 1 { acc[at + i] = acc[at + i] + (d * s).to_f32() }
+                let a2 = a1 + (ri - li - 3).to_f64() * s
+                acc[at + ri - 1] = acc[at + ri - 1] + (d * (1.0 - a2 - am)).to_f32()
+            }
+            acc[at + ri] = acc[at + ri] + (d * am).to_f32()
+        }
+    }
+}
+
+/// Cuts lines into dashes. Lengths are in user space.
+priv fn dash_polys(ps: [Poly], dash: [f64], phase: f64) -> Vec<Poly> {
+    let total: f64 = 0.0
+    for v in dash { total += fmax(v, 0.0) }
+    if total <= 0.0 { return ps.to_vec() }
+    let out: Vec<Poly> = []
+    for p in ps {
+        let i: u64 = 0
+        let left = phase - std.f64.floor(phase / (total * 2.0)) * total * 2.0
+        while left >= fmax(dash[i % dash.len()], 0.0) {
+            left -= fmax(dash[i % dash.len()], 0.0)
+            i += 1
+            if i > 10_000 { break }
+        }
+        left = fmax(dash[i % dash.len()], 0.0) - left
+        let pts = p.pts.clone()
+        if p.closed && pts.len() > 0 { pts.push(pts[0]) }
+        if pts.len() == 0 { continue }
+        let cur: Vec<(f64, f64)> = []
+        if i % 2 == 0 { cur.push(pts[0]) }
+        for k in 1..pts.len() {
+            let (a, b) = (pts[k - 1], pts[k])
+            let len = std.f64.hypot(b.0 - a.0, b.1 - a.1)
+            if len <= 0.0 { continue }
+            if len / total > 50_000.0 {
+                // Far too fine to see as dashes.
+                cur.push(b)
+                continue
+            }
+            let done: f64 = 0.0
+            while len - done > left {
+                done += left
+                let q: (f64, f64) = (a.0 + (b.0 - a.0) * done / len, a.1 + (b.1 - a.1) * done / len)
+                if i % 2 == 0 {
+                    cur.push(q)
+                    out.push(Poly { pts: std.mem.replace(mut cur, []) })
+                } else { cur = [q] }
+                i += 1
+                left = fmax(dash[i % dash.len()], 0.0)
+                if out.len() > 2_000_000 { return out }
+            }
+            left -= len - done
+            if i % 2 == 0 { cur.push(b) }
+        }
+        if cur.len() > 0 { out.push(Poly { pts: cur }) }
+    }
+    out
+}
+
+/// Pieces of outline, all wound the same way so that overlaps don't cancel.
+priv fn put_piece(mut out: Vec<Poly>, move pts: Vec<(f64, f64)>, m: Matrix) {
+    let area: f64 = 0.0
+    for i in 0..pts.len() { pts[i] = m.apply(pts[i].0, pts[i].1) }
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[(i + 1) % pts.len()]
+        area += a.0 * b.1 - b.0 * a.1
+    }
+    if area < 0.0 { pts.reverse() }
+    out.push(Poly { pts, closed: true })
+}
+
+priv fn put_arc(mut v: Vec<(f64, f64)>, c: (f64, f64), r: f64, from: f64, sweep: f64, step: f64) {
+    let n = std.num.max(std.f64.ceil(fabs(sweep) / step).to_u64(), 1)
+    for i in 0..n + 1 {
+        let (s, k) = std.f64.sin_cos(from + sweep * i.to_f64() / n.to_f64())
+        v.push((c.0 + r * k, c.1 + r * s))
+    }
+}
+
+/// The outline of a stroke in device space, for filling with the nonzero rule.
+fn stroke_polys(p: Path, l: LineStyle, m: Matrix) -> Vec<Poly> {
+    let scale = fmax(m.mean_scale(), 1.0e-9)
+    // Never thinner than a pixel.
+    let r = fmax(l.width, 1.0 / scale) / 2.0
+    let polys = p.flatten(0.1 / scale)
+    if l.dash.len() > 0 { polys = dash_polys(polys, l.dash, l.phase) }
+    let step = 2.0 * std.f64.acos(fclamp(1.0 - 0.1 / fmax(r * scale, 0.2), 0.0, 1.0))
+    if step < 0.05 { step = 0.05 }
+    let out: Vec<Poly> = []
+    for q in polys {
+        // Points that repeat have no direction.
+        let v: Vec<(f64, f64)> = []
+        for t in q.pts {
+            if !t.0.is_finite() || !t.1.is_finite() { continue }
+            if v.len() > 0 { if fabs(v[v.len() - 1].0 - t.0) + fabs(v[v.len() - 1].1 - t.1) < 1.0e-6 / scale { continue } }
+            v.push(t)
+        }
+        if q.closed { while v.len() > 1 && fabs(v[0].0 - v[v.len() - 1].0) + fabs(v[0].1 - v[v.len() - 1].1) < 1.0e-6 / scale { v.truncate(v.len() - 1) } }
+        let n = v.len()
+        if n == 0 { continue }
+        if n == 1 {
+            let c = v[0]
+            if l.cap == 1 {
+                let a: Vec<(f64, f64)> = []
+                put_arc(mut a, c, r, 0.0, 2.0 * std.f64.PI, step)
+                put_piece(mut out, a, m)
+            } else if l.cap == 2 { put_piece(mut out, [(c.0 - r, c.1 - r), (c.0 + r, c.1 - r), (c.0 + r, c.1 + r), (c.0 - r, c.1 + r)], m) }
+            continue
+        }
+        let segs = if q.closed && n > 2 { n } else { n - 1 }
+        let dirs: Vec<(f64, f64)> = []
+        for i in 0..segs {
+            let (a, b) = (v[i], v[(i + 1) % n])
+            let len = std.f64.hypot(b.0 - a.0, b.1 - a.1)
+            let u: (f64, f64) = ((b.0 - a.0) / len, (b.1 - a.1) / len)
+            dirs.push(u)
+            // Square caps lengthen the first and last pieces.
+            let square = l.cap == 2 && segs == n - 1
+            let e0 = if square && i == 0 { r } else { 0.0 }
+            let e1 = if square && i + 1 == segs { r } else { 0.0 }
+            let (px, py): (f64, f64) = (-u.1 * r, u.0 * r)
+            let (ax, ay): (f64, f64) = (a.0 - u.0 * e0, a.1 - u.1 * e0)
+            let (bx, by): (f64, f64) = (b.0 + u.0 * e1, b.1 + u.1 * e1)
+            put_piece(mut out, [(ax + px, ay + py), (bx + px, by + py), (bx - px, by - py), (ax - px, ay - py)], m)
+        }
+        if segs == n - 1 && l.cap == 1 {
+            for e in 0..2 {
+                let c = if e == 0 { v[0] } else { v[n - 1] }
+                let u = if e == 0 { dirs[0] } else { dirs[segs - 1] }
+                let ang = std.f64.atan2(u.1, u.0) + (if e == 0 { 0.5 } else { -0.5 }) * std.f64.PI
+                let a: Vec<(f64, f64)> = []
+                put_arc(mut a, c, r, ang, std.f64.PI, step)
+                put_piece(mut out, a, m)
+            }
+        }
+        for i in 0..segs {
+            if i + 1 >= segs && segs == n - 1 { break }
+            let c = v[(i + 1) % n]
+            let (u, w) = (dirs[i], dirs[(i + 1) % segs])
+            let cross = u.0 * w.1 - u.1 * w.0
+            let dot = u.0 * w.0 + u.1 * w.1
+            if fabs(cross) < 1.0e-9 && dot > 0.0 { continue }
+            // The outer side of the turn.
+            let k = if cross > 0.0 { -r } else { r }
+            let a: (f64, f64) = (c.0 - u.1 * k, c.1 + u.0 * k)
+            let b: (f64, f64) = (c.0 - w.1 * k, c.1 + w.0 * k)
+            if l.join == 1 {
+                let from = std.f64.atan2(a.1 - c.1, a.0 - c.0)
+                let sweep = std.f64.atan2(cross, dot)
+                let f: Vec<(f64, f64)> = [c]
+                put_arc(mut f, c, r, from, sweep, step)
+                put_piece(mut out, f, m)
+                continue
+            }
+            // Miter length over width is 1 / sin(half the angle between the lines).
+            let half = ((1.0 + dot) / 2.0).sqrt()
+            if l.join == 0 && half > 1.0e-6 && 1.0 / half <= l.miter {
+                let mx = u.0 - w.0
+                let my = u.1 - w.1
+                let len = std.f64.hypot(mx, my)
+                if len > 1.0e-9 {
+                    let t = r / half / len
+                    put_piece(mut out, [c, a, (c.0 + mx * t, c.1 + my * t), b], m)
+                    continue
+                }
+            }
+            put_piece(mut out, [c, a, b], m)
+        }
+    }
+    out
+}
