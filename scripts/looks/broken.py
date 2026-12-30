@@ -254,7 +254,13 @@ def one(kind, name, write, stack=None, filtered=False):
                 ROWS.append(("filter alone", name, "exit %d" % f.returncode, 0, 0, took + f.stderr.decode("utf-8", "replace")[:3000]))
             return
         FILTERED.append(int(took))
-        # Nothing that was asked for is here, as before the owner says yes.
+        # Nothing that was asked for is here, as before the owner says yes, or this picture is, as after.
+        if name.startswith("f-here-"):
+            os.makedirs(os.path.join(folder, "p"), exist_ok=True)
+            with open(os.path.join(SEEDS, "whole.png"), "rb") as f:
+                data = f.read()
+            for i in range(9):
+                write_file(os.path.join(folder, "p", str(i)), data)
         page = os.path.join(folder, "paged.html")
     end, seconds, megabytes, words = run(page, name, stack, keep=BEFORE is not None)
     if BEFORE and name.split("-")[0] == "f":
@@ -267,7 +273,7 @@ def one(kind, name, write, stack=None, filtered=False):
             words = "not as before"
             end = "other picture"
     for q in (name + ".png", name + "-was.png"):
-        if end != "other picture" and os.path.exists(os.path.join(WORK, q)):
+        if end != "other picture" and not (kind.startswith("mail/") and "-was" not in q) and os.path.exists(os.path.join(WORK, q)):
             os.unlink(os.path.join(WORK, q))
     with LOCK:
         ROWS.append((kind, name, end, seconds, megabytes, words))
@@ -350,6 +356,7 @@ for name, (tag, css) in KINDS.items():
 
 # Only what is drawn by both.
 jobs = [j for j in jobs if j[1].startswith("f-")]
+jobs += [(j[0] + "/here", "f-here-" + j[1][2:]) + j[2:] for j in jobs if j[0] != "much/filter"]
 began = time.monotonic()
 with ThreadPoolExecutor(os.cpu_count()) as pool:
     for done in [pool.submit(one, *j) for j in jobs]:
