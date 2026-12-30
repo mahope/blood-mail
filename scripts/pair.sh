@@ -27,6 +27,8 @@ case $way in
     names)
         # What a stopped run says, beside what the threads of the tests say themselves.
         cd "$after"
+        printf "namespace look\n\ntest \"which cases there are\" (seed: u64) { let _ = dbg(seed) }\n" > look/zz_tests.blood
+        blood test look -k "which cases" --show-output 2>&1 | grep -vE profile | head -n 30; rm look/zz_tests.blood
         for what in "" "-k server" "-k later"; do
             limit=130; [ -z "$what" ] || limit=95
             for p in sync store; do
