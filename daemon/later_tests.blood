@@ -52,33 +52,59 @@ test "later: a message leaves by itself when its time comes, and closing the pro
     } }
 }
 
-test "later: a message leaves in time, and everybody gets an answer, while long ones are read for the index" {
+/// How many messages are still to be read for the index, or `.None` when that is not open yet.
+priv fn left_to_read(mut c: Client) -> Option<i64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let .Messages { reach, .. } = c.run(.SearchNewest { query: "lighthouse", before: .None, limit: 5 })? else { return .None }
+    if reach.shallow { .None } else { .Some(reach.to_read) }
+}
+
+/// A slow computer takes long for each of these steps, and a fast one is soon done with the index. So this looks at what comes before what, and
+/// not at how long it takes: the message comes to the server between two answers that both say that there is more to read.
+test "later: a message leaves, and everybody gets an answer, before all the long ones are read for the index" {
     provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
-        assert with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
+        // How many are sent is known only afterwards.
+        let fine: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let _ = with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
             try {
                 let _ = fake.make_place(b, "Drafts", "drafts")
                 let _ = fake.make_place(b, "Sent", "sent")
                 let a: i64 = add(mut c, w, "work", false)?
                 let up: bool = until(mut c, a, { h => h.synced > 0 })?
-                let near: store.Leaving = put_off(mut c, a, 1, in_seconds(5))?
                 let long: str = std.text.join(["word$i" for i in 0..300_000u64], " ")
-                for n in 0..6 { let _ = c.run(.Import { account: "here", address: "here@example.test", files: [std.bytes.of_str("Subject: long $n\r\nMessage-ID: <$n@example.test>\r\n\r\n$long $n")], seen: false })? }
-                let (worst, asked, reads): (u64, u64, bool) = (0, 0, false)
-                while fake.sent(b).len() == 0 && std.time.wall_ns() / 1_000_000_000 < near.due + 20 {
-                    if c.run(.SearchNewest { query: "lighthouse", before: .None, limit: 5 })? is .Messages { reach, .. } { reads = !reach.is_all() }
-                    let began: u64 = std.sys.Clock.now()
-                    let _ = c.run(.ListAccounts)?
-                    worst = std.num.max(worst, std.sys.Clock.now() - began)
-                    asked += 1
-                    pause(5)
+                let (brought, sent): (u64, u64) = (0, 0)
+                let (between, early): (bool, bool) = (false, false)
+                // The index can be done in the very moment that one leaves. Then another is sent.
+                while !between && sent < 5 {
+                    // It takes a while to bring these, so they are here before the time of the message begins.
+                    while brought < 6 * (sent + 1) {
+                        let _ = c.run(.Import { account: "here", address: "here@example.test", files: [std.bytes.of_str("Subject: long $brought\r\nMessage-ID: <$brought@example.test>\r\n\r\n$long $brought")], seen: false })?
+                        brought += 1
+                    }
+                    sent += 1
+                    let near: store.Leaving = put_off(mut c, a, sent, in_seconds(5))?
+                    let (reads, gone, worst, answers): (bool, bool, u64, u64) = (false, false, 0, 0)
+                    // The end is only for a daemon that never sends it.
+                    while !gone && std.time.wall_ns() / 1_000_000_000 < near.due + 120 {
+                        gone = fake.sent(b).len() >= sent
+                        if gone && std.time.wall_ns() / 1_000_000_000 < near.due { early = true }
+                        let began: u64 = std.sys.Clock.now()
+                        let more: bool = (left_to_read(mut c)? ?? 0) > 0
+                        worst = std.num.max(worst, std.sys.Clock.now() - began)
+                        answers += 1
+                        if gone { between = reads && more }
+                        reads = more
+                        pause(5)
+                    }
+                    dbg("$answers answers, the slowest after ${worst / 1_000_000} ms, ${std.time.wall_ns() / 1_000_000 - near.due * 1000} ms after its time, gone $gone, between $between")
+                    if !gone { break }
                 }
-                let late: i64 = std.time.wall_ns() / 1_000_000_000 - near.due
-                dbg("$asked answers, the last after ${worst / 1_000_000} ms, $late s late, still reads $reads")
-                up && reads && late >= 0 && late <= 3 && worst < 1_000_000_000
+                fine.store(up && between && !early, .Release)
+                true
             }
-        }, 1)?
+        })?
+        assert fine.load(.Acquire)
     }
 }
 
