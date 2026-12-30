@@ -10,9 +10,11 @@ worse than none.
 
 ## Decisions
 
-**Ordinary code looks, and it says only what it is fairly sure of.** Five things: words about a file when there is none, an empty
-subject, an empty text, an address that is nearly one that the owner often writes to, and an answer that goes from another account
-than the one that the message came to.
+**Ordinary code looks, and it says only what it is fairly sure of.** Eight things: words about a file when there is none, an empty
+subject, an empty text, an address that is nearly one that the owner often writes to, an answer that goes from another account
+than the one that the message came to, an address that says itself that nobody reads it, a new message that shows at least ten people each other's
+addresses when five of them are from other places than the owner, and a new message to somebody that the owner has often written to from another account and
+never from this one.
 
 **The same check for everybody.** It is in the store's process, in `actions/findings.blood`, and the parts that need only the message are in
 `compose/check.blood`. `read-draft`, `send-draft` and `request-send` have `findings` in their answers, so the command line and agents get what the window gets.

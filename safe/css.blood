@@ -4,9 +4,9 @@ namespace safe
 // Escapes and comments are gone before anything is compared with a list, so they cannot hide a word.
 
 @derive(Copy, Eq)
-priv enum CssKind { Ident, Function, At, Hash, Text, Number, Sign, Bad, End }
+priv enum CssKind { Ident, Function, At, Hash, Text, Number, Sign, Url, Bad, End }
 
-/// `text` is the word, or the number in its shortest form. `sign` is the character of a `Sign`.
+/// `text` is the word, the number in its shortest form, or the address in a `url()` without quotes. `sign` is the character of a `Sign`.
 priv struct CssToken { kind: CssKind, text: str, unit: str = "", sign: u8 = 0, spaced: bool = false }
 
 priv fn is_name(b: u8) -> bool { is_letter(b) || is_digit(b) || b == '-' || b == '_' || b >= 128 }
@@ -96,7 +96,9 @@ priv fn css_token(b: [u8], mut at: u64) -> CssToken {
             if i >= n || (b[i] != '"' && b[i] != '\'') {
                 // An address without quotes goes on to the next ")", whatever is in it.
                 while i < n && b[i] != ')' { i += if b[i] == '\\' { 2 } else { 1 } }
+                let from: u64 = at
                 at = std.num.min(i + 1, n)
+                if plain_address(b, from, std.num.min(i, n)) is .Some(a) { return CssToken { kind: .Url, text: a.clone(), spaced } }
                 return CssToken { kind: .Bad, text: "url", spaced }
             }
         }
@@ -104,6 +106,27 @@ priv fn css_token(b: [u8], mut at: u64) -> CssToken {
     }
     at += 1
     CssToken { kind: .Sign, text: "", sign: c, spaced }
+}
+
+/// An address that is written without quotes. Nothing when there is something in it that ends one in a browser.
+priv fn plain_address(b: [u8], from: u64, to: u64) -> Option<str> {
+    let i: u64 = from
+    let end: u64 = to
+    while i < end && is_space(b[i]) { i += 1 }
+    while end > i && is_space(b[end - 1]) { end -= 1 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while i < end {
+        let c: u8 = b[i]
+        if c <= 32 || c == 127 || c == '"' || c == '\'' || c == '(' { return .None }
+        if c == '\\' {
+            if !is_escape(b, i) { return .None }
+            css_escape(b, mut i, mut out)
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
 }
 
 priv fn css_string(b: [u8], mut at: u64, spaced: bool) -> CssToken {
@@ -185,8 +208,8 @@ priv struct Decl { name: str, value: str, important: bool = false }
 
 priv const MAX_VALUE: u64 = 60
 
-/// Reads declarations. In a rule they end at "}", which is read too.
-priv fn read_decls(b: [u8], mut at: u64, in_rule: bool) -> Vec<Decl> {
+/// Reads declarations. In a rule they end at "}", which is read too. The pictures in them are noted in `art`.
+priv fn read_decls(mut art: Art, b: [u8], mut at: u64, in_rule: bool) -> Vec<Decl> {
     let out: Vec<Decl> = []
     loop {
         let t: CssToken = css_token(b, mut at)
@@ -219,11 +242,14 @@ priv fn read_decls(b: [u8], mut at: u64, in_rule: bool) -> Vec<Decl> {
             }
             if value.len() >= MAX_VALUE { good = false } else { value.push(v) }
         }
-        if !good || out.len() >= MAX_DECLARATIONS { continue }
+        if !good { continue }
         let n: u64 = value.len()
         let important: bool = n >= 2 && is_sign(value[n - 2], '!') && value[n - 1].kind == .Ident && lower(value[n - 1].text) == "important"
         if important { value.truncate(n - 2) }
-        if value_of(name, value) is .Some(v) { out.push(Decl { name: v.0.clone(), value: v.1.clone(), important }) }
+        for v in values_of(mut art, name, value) {
+            if out.len() >= MAX_DECLARATIONS { break }
+            out.push(Decl { name: v.0.clone(), value: v.1.clone(), important })
+        }
     }
 }
 
@@ -232,9 +258,16 @@ priv fn css_peek(b: [u8], at: u64) -> CssToken {
     css_token(b, mut i)
 }
 
+/// The declarations of an element in a signature.
 priv fn style_decls(style: str) -> Vec<Decl> {
+    let art: Art = new_art(false, false)
+    style_in(mut art, style)
+}
+
+/// The declarations of an element in a message.
+priv fn style_in(mut art: Art, style: str) -> Vec<Decl> {
     let at: u64 = 0
-    read_decls(style, mut at, false)
+    read_decls(mut art, style, mut at, false)
 }
 
 priv fn write_decls(decls: Vec<Decl>) -> str {
@@ -256,8 +289,8 @@ priv fn sets_colour(decls: Vec<Decl>) -> bool {
 priv const ROOT: str = "safe-mail"
 
 /// A declaration that could let the message out of the element around it. That one has `overflow:auto`, which
-/// works only when it is a block.
-priv fn frees_root(name: str) -> bool { name == "overflow" || name == "display" }
+/// works only when it is a block. What `flex` says about the element itself is about its place among those of the page.
+priv fn frees_root(name: str) -> bool { listed("overflow display flex flex-grow flex-shrink flex-basis align-self", name) }
 
 /// Classes and ids get a name of their own, so that no rule of the page around the message is about them.
 /// Nothing when it is not a plain name.
@@ -273,13 +306,15 @@ priv struct Sheet {
     out: std.text.Builder
     selectors: u64
     coloured: bool
+    /// A rule makes boxes in a row of something, or says how they stand. We do not look for what.
+    boxes: bool = false
 }
 
 /// Blocks of `@media` inside each other.
 priv const MAX_MEDIA: u64 = 3
 
 /// Reads one `style` element. `media` is its attribute.
-priv fn read_sheet(mut s: Sheet, css: str, media: str) {
+priv fn read_sheet(mut s: Sheet, mut art: Art, css: str, media: str) {
     let b: [u8] = css
     let open: Vec<str> = []
     let outer: u64 = 0
@@ -337,13 +372,19 @@ priv fn read_sheet(mut s: Sheet, css: str, media: str) {
             if q is .Some(v) { open.push(if v.len() > 0 { v.clone() } else { "all" }) } else { skip_block(b, mut at) }
             continue
         }
-        let decls: Vec<Decl> = read_decls(b, mut at, true)
-        if long || decls.len() == 0 { continue }
+        let before: ArtMark = mark_art(art)
+        let decls: Vec<Decl> = read_decls(mut art, b, mut at, true)
+        if long || decls.len() == 0 {
+            take_back(mut art, before)
+            continue
+        }
         let inner: str = ""
         let root: str = ""
+        let later: bool = open.view_of().any({ q => q.contains("(") })
         for sel in selectors(words) {
             if s.selectors >= MAX_SELECTORS { break }
             s.selectors += 1
+            if is_for_a_while(sel.text) { later = true }
             if sel.root {
                 if root.len() > 0 { root.push(",") }
                 root.push(sel.text)
@@ -352,15 +393,21 @@ priv fn read_sheet(mut s: Sheet, css: str, media: str) {
                 inner.push(sel.text)
             }
         }
+        // A picture that is fetched only when the pointer is on something, or the window has some width, tells the sender about that.
+        if later { for d in mut decls { d.value = without_remote(d.value) } }
         let kept: Vec<Decl> = []
         for d in decls { if !frees_root(d.name) { kept.push(d.clone()) } }
-        if root.len() == 0 && inner.len() == 0 { continue }
-        if inner.len() == 0 && kept.len() == 0 { continue }
+        if inner.len() == 0 && (root.len() == 0 || kept.len() == 0) {
+            // No picture of a rule about nothing is counted.
+            take_back(mut art, before)
+            continue
+        }
         while written < open.len() {
             s.out.push_str("@media ${open[written]}{\n")
             written += 1
         }
         if sets_colour(decls) { s.coloured = true }
+        if inner.len() > 0 && sets_boxes(decls) { s.boxes = true }
         if inner.len() > 0 { s.out.push_str("$inner{${write_decls(decls)}}\n") }
         if root.len() > 0 && kept.len() > 0 { s.out.push_str("$root{${write_decls(kept)}}\n") }
     }
@@ -369,6 +416,9 @@ priv fn read_sheet(mut s: Sheet, css: str, media: str) {
         written -= 1
     }
 }
+
+/// Does it depend on what the reader does or has done?
+priv fn is_for_a_while(selector: str) -> bool { selector.contains(":hover") || selector.contains(":active") || selector.contains(":visited") }
 
 /// `<!--` and `-->` mean nothing in a style sheet.
 priv fn is_comment_mark(b: [u8], mut at: u64, t: CssToken) -> bool {
