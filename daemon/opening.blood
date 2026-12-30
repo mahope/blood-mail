@@ -1,0 +1,88 @@
+namespace daemon
+
+// The owner's own keys, which open mail that was encrypted. They are in the vault as one secret, and are in memory only while a message is opened.
+// Whoever adds or removes one writes in the vault without the daemon, as with a password. See docs/adr/0033-signed-and-encrypted.md.
+
+/// The most files with keys that are kept.
+pub const MOST_KEYS: u64 = 12
+
+/// The most bytes of a file with a key.
+pub const MOST_KEY_FILE: u64 = 262_144
+
+/// Those that are here. Whoever gets them wipes them.
+pub fn opening_keys(v: vault.Vault) -> Vec<seal.Held> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let r: Result<str, vault.Error> = try v.read(vault.Owner.for_opening())
+    if r is .Err(.Missing(_)) { return [] }
+    if r is .Err(e) { fail failed(e.text()) }
+    let .Ok(t) = move r else { return [] }
+    let text: str = move t
+    defer std.text.zeroize(mut text)
+    seal.keys_from(text) ?? fail failed("your keys for opening mail cannot be read. Remove them and add them again from their files")
+}
+
+pub fn wipe_keys(mut list: Vec<seal.Held>) { for h in mut list { h.wipe() } }
+
+/// Takes the keys out of a file and keeps them. One that is here already is put in its place.
+pub fn keep_opening_key(v: vault.Vault, file: [u8], password: str) -> seal.Held needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let r: Result<seal.Held, seal.NoKeys> = try seal.own_keys(file, password)
+    if r is .Err(e) {
+        fail .Invalid { why: match e {
+            .WrongPassword => if password.len() == 0 { "the file is locked with a password" } else { "that is not the password of the file" },
+            .OtherLock => "the file is locked in an old way that this program does not read. Save it again from the program that made it, with AES",
+            .Nothing => "there is no key in this file that opens mail. It has to be a file with your own secret key: .p12 or .pfx for S/MIME, or one that OpenPGP has exported",
+        } }
+    }
+    let .Ok(h) = move r else { fail failed("the file cannot be read") }
+    let mine: seal.Held = move h
+    errdefer mine.wipe()
+    let list: Vec<seal.Held> = opening_keys(v)?
+    defer wipe_keys(mut list)
+    let all: Vec<seal.Held> = [x.clone() for x in list if x.print != mine.print]
+    defer wipe_keys(mut all)
+    if all.len() >= MOST_KEYS { fail .Invalid { why: "there are $MOST_KEYS keys here already. Remove one that you do not need" } }
+    all.push(mine.clone())
+    write_keys(v, all)?
+    mine
+}
+
+/// Takes one away. `print` is its fingerprint, or the end of it when only one ends so.
+pub fn drop_opening_key(v: vault.Vault, print: str) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let which: str = print.replace(" ", "").lower()
+    let list: Vec<seal.Held> = opening_keys(v)?
+    defer wipe_keys(mut list)
+    let hits: u64 = 0
+    for x in list { if which.len() >= 8 && x.print.ends_with(which) { hits += 1 } }
+    if hits != 1 { fail .NotFound { what: "a key that ends with ${core.clean_line(print)}" } }
+    let left: Vec<seal.Held> = [x.clone() for x in list if !x.print.ends_with(which)]
+    defer wipe_keys(mut left)
+    write_keys(v, left)?
+}
+
+priv fn write_keys(v: vault.Vault, list: Vec<seal.Held>) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let r: Result<(), vault.Error> = if list.len() == 0 { try v.forget_one(vault.Owner.for_opening()) } else {
+        let text: str = seal.keys_text(list)
+        defer std.text.zeroize(mut text)
+        if text.len() > vault.MAX_OPENING { fail .Invalid { why: "there is no room for more keys. Remove one that you do not need" } }
+        try v.save(vault.Owner.for_opening(), text)
+    }
+    if r is .Err(e) { fail failed(e.text()) }
+}
+
+/// Puts what is in an encrypted message in the answer to a question about it, and leaves every other answer as it is. It is asked only after the action has
+/// been allowed, and only for the owner.
+pub fn with_opened(mut s: store.Store, v: vault.Vault, call: actions.Call, out: actions.Output) -> actions.Output needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    if !needs_keys(call) { return out.clone() }
+    let held: Vec<seal.Held> = opening_keys(v)?
+    defer wipe_keys(mut held)
+    let mine: Vec<seal.Mine> = []
+    defer { for i in 0..mine.len() { mine[i].wipe() } }
+    for h in held { mine.append_cloned(h.keys) }
+    match call {
+        .OpenSealed { message } => .Mail { mail: actions.mail_opened(mut s, message, mine, [], sync.wall_seconds())? },
+        .GetAttachment { message, number } => actions.file_opened(mut s, message, number, mine)?,
+        _ => out.clone(),
+    }
+}
+
+/// Whether the answer to this is not complete without the owner's keys.
+pub fn needs_keys(call: actions.Call) -> bool { call is .OpenSealed { .. } || (call is .GetAttachment { number, .. } && number > actions.INSIDE) }

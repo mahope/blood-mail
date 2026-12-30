@@ -1,0 +1,102 @@
+namespace store
+
+priv fn with_server(mut s: Store, read_only: bool) -> i64 needs { std.sys.Fs } fails { Error } { s.add_server("work", "me@example.test", Login { url: "https://mail.example.test", user: "me" }, read_only)? }
+
+priv fn away_says(text: str) -> AwayWish { AwayWish { on: true, text: text.clone() } }
+
+/// Tells the server, which does as it is told.
+priv fn tell(mut s: Store, account: i64) -> Option<AwayWish> needs { std.sys.Fs } fails { Error } {
+    let .Some((w, kept)) = s.away_to_send(account)? else { return .None }
+    s.away_told(account, kept, "", NOW)?
+    .Some(w)
+}
+
+test "vacation: it is off from the start, and only an account that may send at a server that offers it can have it" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_server(mut s, false)?
+        assert s.away(a)? == (Away { account: a }) && s.away_to_send(a)? is .None
+        let r: Result<Option<i64>, Error> = try s.set_away(a, away_says("Away"), "me", "set-vacation", NOW)
+        assert r is .Err(.Invalid { why }) && why.contains("does not offer")
+        s.offer_away(a, true, NOW)?
+        assert s.away(a)?.offered && !s.away(a)?.wish.on && s.away_to_send(a)? is .None
+        assert s.set_away(a, away_says("Away"), "me", "set-vacation", NOW)? is .Some(_) && s.away_to_send(a)? is .Some(_)
+        // From now on nothing may be changed on its server, not even what was wished for before.
+        s.set_read_only(a, true)?
+        assert s.away_to_send(a)? is .None
+        let q: Result<Option<i64>, Error> = try s.set_away(a, AwayWish {}, "me", "set-vacation", NOW)
+        assert q is .Err(.Invalid { why }) && why.contains("read-only")
+        s.set_read_only(a, false)?
+        s.offer_away(a, false, NOW)?
+        assert s.away_to_send(a)? is .None
+        // One without a server.
+        let _ = s.add_account("home", "me@example.com")?
+        for x in s.accounts()? { if x.id != a { assert (try s.set_away(x.id, away_says("Away"), "me", "set-vacation", NOW)) is .Err(.Invalid) } }
+        assert s.aways()?.len() == 1
+    }
+}
+
+test "vacation: the server is told once, again when it is ended, and undoing the first one ends it" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_server(mut s, false)?
+        s.offer_away(a, true, NOW)?
+        let first: Option<i64> = s.set_away(a, AwayWish { on: true, until: NOW + 500, subject: " Away\r\n", text: "Back on Monday\n" }, "me", "set-vacation", NOW)?
+        let wish: AwayWish = AwayWish { on: true, until: NOW + 500, subject: "Away", text: "Back on Monday" }
+        assert s.away(a)?.waits && !s.away(a)?.answers(NOW)
+        assert tell(mut s, a)? == .Some(wish.clone()) && s.away_to_send(a)? is .None
+        assert s.away(a)? == (Away { account: a, offered: true, wish: wish.clone() }) && s.away(a)?.answers(NOW) && !s.away(a)?.answers(NOW + 500)
+        // Ending it keeps the words.
+        let ended: Option<i64> = s.set_away(a, AwayWish {}, "me", "set-vacation", NOW)?
+        assert tell(mut s, a)? == .Some(AwayWish { on: false, ..wish.clone() }) && !s.away(a)?.wish.on
+        let _ = s.undo(ended ?? 0)?
+        assert tell(mut s, a)? == .Some(wish.clone())
+        let _ = s.undo(first ?? 0)?
+        assert s.thing("vacation $a")? is .None && tell(mut s, a)? is .Some(w) && !w.on && s.away_to_send(a)? is .None
+    }
+}
+
+test "vacation: what is wished for meanwhile is told next, a refusal is told once and tried again when the owner asks, and so is what another program has changed" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_server(mut s, false)?
+        s.offer_away(a, true, NOW)?
+        let _ = s.set_away(a, away_says("One"), "me", "set-vacation", NOW)?
+        let (_, kept): (AwayWish, str) = s.away_to_send(a)? ?? (AwayWish {}, "")
+        let _ = s.set_away(a, away_says("Two"), "me", "set-vacation", NOW + 1)?
+        s.away_told(a, kept, "", NOW + 1)?
+        assert s.away(a)?.waits && s.away_to_send(a)? is .Some((w, _)) && w.text == "Two"
+        let (_, next): (AwayWish, str) = s.away_to_send(a)? ?? (AwayWish {}, "")
+        s.away_told(a, next, "the server does not allow it", NOW + 2)?
+        // It still has the one before.
+        assert s.away_to_send(a)? is .None && s.away(a)?.problem == "the server does not allow it" && s.away(a)?.wish.text == "One"
+        let _ = s.set_away(a, away_says("Two"), "me", "set-vacation", NOW + 3)?
+        assert s.away(a)?.problem == "" && tell(mut s, a)? is .Some(w) && w.text == "Two"
+        // Ended in another program, and begun here again with the same words.
+        s.away_is(a, AwayWish { on: false, text: "Two" }, NOW + 4)?
+        assert !s.away(a)?.wish.on && s.away_to_send(a)? is .None
+        let _ = s.set_away(a, away_says("Two"), "me", "set-vacation", NOW + 5)?
+        assert tell(mut s, a)? is .Some(w) && w.on
+    }
+}
+
+test "vacation: an answer needs words, has an end that is not over, and is not longer than a server takes" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = with_server(mut s, false)?
+        s.offer_away(a, true, NOW)?
+        for (w, why) in [(away_says(" \n "), "write what"), (away_says("x".repeat(MOST_AWAY + 1)), "at most"), (AwayWish { subject: "x".repeat(MOST_AWAY_SUBJECT + 1), ..away_says("Away") }, "at most"), (AwayWish { until: NOW, ..away_says("Away") }, "has passed"), (AwayWish { until: LATEST_AWAY + 1, ..away_says("Away") }, "too far off"), (AwayWish { until: std.i64.MAX, ..away_says("Away") }, "too far off")] {
+            let r: Result<Option<i64>, Error> = try s.set_away(a, w, "me", "set-vacation", NOW)
+            assert r is .Err(.Invalid { why: told }) && told.contains(why)
+        }
+        assert s.away_to_send(a)? is .None && s.thing("vacation $a")? is .None
+        // It goes with the account.
+        let _ = s.set_away(a, away_says("x".repeat(MOST_AWAY)), "me", "set-vacation", NOW)?
+        s.remove_account(a)?
+        assert s.things(AWAY)?.len() == 0 && s.things(AWAY_THERE)?.len() == 0
+    }
+}

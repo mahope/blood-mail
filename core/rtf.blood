@@ -1,0 +1,241 @@
+namespace core
+
+// The compressed formatted text of Outlook ([MS-OXRTFCP]), and the words or the HTML that is in it ([MS-OXRTFEX]).
+
+/// The text that the dictionary starts with, as the specification gives it.
+priv const RTF_START: str = "{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx"
+
+/// Groups inside each other that are told apart. Deeper ones are skipped.
+priv const MAX_RTF_DEPTH: u64 = 256
+
+/// The formatted text, at most `limit` bytes of it, or nothing when it is not what it says.
+pub fn unpack_rtf(data: [u8], limit: u64) -> Option<Vec<u8>> {
+    if data.len() < 16 { return .None }
+    let raw: u64 = le32(data, 4)
+    let kind: u64 = le32(data, 8)
+    // "MELA": not compressed.
+    if kind == 0x414C_454D { return .Some(data[16..16 + std.num.min(data.len() - 16, std.num.min(raw, limit))].to_vec()) }
+    // "LZFu".
+    if kind != 0x7546_5A4C { return .None }
+    let most: u64 = std.num.min(raw, limit)
+    let ring: Vec<u8> = std.bytes.of_str(RTF_START).view_of().to_vec()
+    let write: u64 = ring.len()
+    ring.reserve(4096 - ring.len())
+    while ring.len() < 4096 { ring.push(0x20u8) }
+    let out: Vec<u8> = []
+    let at: u64 = 16
+    while at < data.len() && out.len() < most {
+        let control: u64 = data[at].to_u64()
+        at += 1
+        let bit: u64 = 1
+        for _ in 0..8 {
+            if at >= data.len() || out.len() >= most { break }
+            if control / bit % 2 == 0 {
+                out.push(data[at])
+                ring[write] = data[at]
+                write = (write + 1) % 4096
+                at += 1
+            } else {
+                if at + 1 >= data.len() { return .Some(out) }
+                let word: u64 = data[at].to_u64() * 256 + data[at + 1].to_u64()
+                at += 2
+                let from: u64 = word / 16
+                // The place that is written next says that this was the last.
+                if from == write { return .Some(out) }
+                for k in 0..word % 16 + 2 {
+                    if out.len() >= most { break }
+                    let b: u8 = ring[(from + k) % 4096]
+                    out.push(b)
+                    ring[write] = b
+                    write = (write + 1) % 4096
+                }
+            }
+            bit = bit * 2
+        }
+    }
+    .Some(out)
+}
+
+/// What was read: plain words, or the HTML that was put inside.
+pub struct RtfRead {
+    pub text: str
+    pub is_html: bool
+}
+
+/// One level of braces: what is skipped, what belongs to the HTML, and how many letters stand in for one of Unicode.
+@derive(Copy)
+priv struct Group { skip: bool, tag: bool, hidden: bool, uc: u64 }
+
+priv struct Rtf {
+    out: std.text.Builder
+    /// Bytes in the sender's letters that are not yet turned into text.
+    waiting: Vec<u8>
+    codepage: u64
+}
+
+priv fn Rtf.flush(mut r: Rtf) {
+    if r.waiting.len() == 0 { return }
+    r.out.push_str(decode_charset(r.waiting, packed_charset(r.codepage)))
+    r.waiting = []
+}
+
+priv fn Rtf.say(mut r: Rtf, s: str) {
+    r.flush()
+    r.out.push_str(s)
+}
+
+priv fn hex_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+/// Destinations whose text is not the message. A list that stands here, because it is asked for each word of the text.
+priv const ASIDE: [str; 20] = ["fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "listtable", "listoverridetable", "rsidtbl", "generator", "header", "footer", "headerl", "headerr", "footerl", "footerr", "xmlnstbl", "themedata", "datastore", "latentstyles"]
+
+priv fn is_aside(word: str) -> bool { ASIDE.any({ x => x == word }) }
+
+pub fn read_rtf(data: [u8]) -> RtfRead {
+    let r: Rtf = Rtf { out: std.text.Builder.new(), waiting: [], codepage: 1252 }
+    let html: bool = false
+    let stack: Vec<Group> = []
+    let here: Group = Group { skip: false, tag: false, hidden: false, uc: 1 }
+    let deeper: u64 = 0
+    // Letters that stand in for one of Unicode, and are still to be passed over.
+    let over: u64 = 0
+    let star: bool = false
+    let at: u64 = 0
+    while at < data.len() {
+        let c: u8 = data[at]
+        let shown: bool = !here.skip && deeper == 0 && (here.tag || !here.hidden)
+        if c == '{' {
+            if stack.len() < MAX_RTF_DEPTH { stack.push(here) } else { deeper += 1 }
+            over = 0
+            at += 1
+            continue
+        }
+        if c == '}' {
+            r.flush()
+            if deeper > 0 { deeper -= 1 } else if stack.len() > 0 {
+                // Whether what is shown as formatted text is hidden from the HTML goes on after the group.
+                here = stack[stack.len() - 1]
+                stack.truncate(stack.len() - 1)
+            }
+            over = 0
+            star = false
+            at += 1
+            continue
+        }
+        if c == '\r' || c == '\n' {
+            at += 1
+            continue
+        }
+        if c != '\\' {
+            if over > 0 { over -= 1 } else if shown {
+                if html && !here.tag && c == '<' { r.say("&lt;") } else { r.waiting.push(c) }
+            }
+            at += 1
+            continue
+        }
+        if at + 1 >= data.len() { break }
+        let next: u8 = data[at + 1]
+        if !is_letter(next) {
+            at += 2
+            if next == '\'' {
+                if at + 1 < data.len() && hex_value(data[at]) is .Some(a) && hex_value(data[at + 1]) is .Some(b) {
+                    at += 2
+                    if over > 0 { over -= 1 } else if shown { r.waiting.push((a * 16 + b).to_u8()) }
+                }
+                continue
+            }
+            if next == '*' {
+                star = true
+                continue
+            }
+            if !shown { continue }
+            if next == '\\' || next == '{' || next == '}' { r.waiting.push(next) }
+            if next == '~' { r.say("\u{A0}") }
+            if next == '_' { r.say("-") }
+            if next == '\r' || next == '\n' { r.say("\n") }
+            continue
+        }
+        let end: u64 = at + 1
+        while end < data.len() && end - at <= 32 && is_letter(data[end]) { end += 1 }
+        let word: str = std.text.from_utf8_lossy(data[at + 1..end])
+        let minus: bool = end < data.len() && data[end] == '-'
+        if minus { end += 1 }
+        let number: u64 = 0
+        let numbered: bool = false
+        while end < data.len() && data[end] >= '0' && data[end] <= '9' {
+            if number < 1_000_000_000 { number = number * 10 + (data[end] - '0').to_u64() }
+            numbered = true
+            end += 1
+        }
+        if end < data.len() && data[end] == ' ' { end += 1 }
+        at = end
+        let ignorable: bool = star
+        star = false
+        if word == "htmltag" && html {
+            here.tag = true
+            here.skip = false
+            continue
+        }
+        if ignorable || is_aside(word) {
+            here.skip = true
+            continue
+        }
+        if word == "fromhtml" { html = true }
+        if word == "ansicpg" && numbered { r.codepage = number }
+        if word == "uc" && numbered { here.uc = std.num.min(number, 16) }
+        if word == "htmlrtf" { here.hidden = !numbered || number != 0 }
+        // Binary data is in the middle of the text and has its length here.
+        if word == "bin" && numbered { at = std.num.min(at + number, data.len()) }
+        if !(!here.skip && deeper == 0 && (here.tag || !here.hidden)) { continue }
+        if word == "u" && numbered {
+            let n: u64 = if minus { 65_536 - std.num.min(number, 65_535) } else { number }
+            // A pair of halves is put together by the reader of UTF-16.
+            if n >= 0xD800 && n < 0xDC00 {
+                let low: Option<(u64, u64)> = low_half(data, at, here.uc)
+                if low is .Some((half, after)) {
+                    r.say(from_utf16([(n % 256).to_u8(), (n / 256).to_u8(), (half % 256).to_u8(), (half / 256).to_u8()], false))
+                    at = after
+                } else { r.say("\u{FFFD}") }
+            } else { r.say(from_utf16([(n % 256).to_u8(), (n / 256 % 256).to_u8()], false)) }
+            over = here.uc
+            continue
+        }
+        if word == "par" || word == "line" || word == "row" || word == "sect" || word == "page" { r.say("\n") }
+        if word == "tab" || word == "cell" { r.say("\t") }
+        if word == "emdash" { r.say("\u{2014}") }
+        if word == "endash" { r.say("\u{2013}") }
+        if word == "bullet" { r.say("\u{2022}") }
+        if word == "lquote" { r.say("\u{2018}") }
+        if word == "rquote" { r.say("\u{2019}") }
+        if word == "ldblquote" { r.say("\u{201C}") }
+        if word == "rdblquote" { r.say("\u{201D}") }
+    }
+    r.flush()
+    RtfRead { text: r.out.finish(), is_html: html }
+}
+
+/// The second half of a pair: after the letters that stand in for the first one comes `\uN` again.
+priv fn low_half(data: [u8], from: u64, uc: u64) -> Option<(u64, u64)> {
+    let at: u64 = from
+    for _ in 0..uc {
+        if at >= data.len() { return .None }
+        if data[at] == '\\' && at + 3 < data.len() && data[at + 1] == '\'' { at += 4 } else { at += 1 }
+    }
+    if at + 2 >= data.len() || data[at] != '\\' || data[at + 1] != 'u' || data[at + 2] != '-' { return .None }
+    at += 3
+    let n: u64 = 0
+    while at < data.len() && data[at] >= '0' && data[at] <= '9' {
+        if n < 100_000 { n = n * 10 + (data[at] - '0').to_u64() }
+        at += 1
+    }
+    if n > 65_535 { return .None }
+    let low: u64 = 65_536 - n
+    if low < 0xDC00 || low > 0xDFFF { return .None }
+    if at < data.len() && data[at] == ' ' { at += 1 }
+    .Some((low, at))
+}

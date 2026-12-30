@@ -50,8 +50,9 @@ An answer about a name can be false, also when the way to it is encrypted. So:
 
 ## What does not work yet
 
-- **Microsoft** lets programs in only when the owner signs in with a browser. The form says so before a password is written, and
-  has no field for one, so that nobody goes on trying the right password. The same goes for who writes the server of Microsoft by hand.
+- **Microsoft** lets programs in only when the owner signs in with a browser. The form does that ([ADR 36](0036-microsoft-sign-in.md)), and
+  has no field for a password, so that nobody goes on trying the right one. The same goes for who writes the server of Microsoft by hand. On a phone it cannot be
+  done, and the form says so.
 - **Google, Apple, Fastmail, Yahoo and AOL** take only a password that is made for apps. The form says so and has a button to
   the page where one is made.
 - With letters such as "ø" in it, only the domain of the own address works. A recipient, and a server that is written by hand, have to be

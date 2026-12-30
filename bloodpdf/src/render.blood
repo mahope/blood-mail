@@ -1,0 +1,782 @@
+/// Draws pages into pixels: groups, blend modes, soft masks, patterns, images and text.
+namespace bloodpdf
+
+pub struct RenderOptions {
+    pub dpi: f64 = 72.0
+    /// The paper; `None` leaves the page transparent.
+    pub background: Option<Rgb> = .Some(Rgb { r: 1.0, g: 1.0, b: 1.0 })
+    pub annotations: bool = true
+    /// Fonts for text whose own font isn't embedded.
+    pub fallbacks: Vec<Fallback> = []
+}
+
+/// Pixels with straight (not premultiplied) alpha.
+struct Layer {
+    bx: Box2
+    px: Vec<u8>
+    /// Non-isolated and knockout groups: what was below, and the group's own alpha.
+    base: Vec<u8>
+    own: Vec<u8>
+    knockout: bool
+}
+
+fn Layer.new(bx: Box2) -> Layer { Layer { bx, px: Vec.filled(bx.width() * bx.height() * 4, 0), base: [], own: [], knockout: false } }
+
+/// Keeps only what `m` covers.
+fn Layer.cut(mut l: Layer, m: Mask) {
+    let w = l.bx.width()
+    for y in l.bx.y0..l.bx.y1 {
+        for x in l.bx.x0..l.bx.x1 {
+            let i = ((y - l.bx.y0).to_u64() * w + (x - l.bx.x0).to_u64()) * 4 + 3
+            l.px[i] = mul8(l.px[i], m.at(x, y))
+        }
+    }
+}
+
+fn Mask.at(m: Mask, x: i64, y: i64) -> u8 {
+    if x < m.bx.x0 || y < m.bx.y0 || x >= m.bx.x1 || y >= m.bx.y1 { return 0 }
+    m.a[(y - m.bx.y0).to_u64() * m.bx.width() + (x - m.bx.x0).to_u64()]
+}
+
+fn mul8(a: u8, b: u8) -> u8 { ((a.to_u32() * b.to_u32() + 127) / 255).to_u8() }
+
+/// A resolved clip: a box, and a mask unless the box says it all.
+priv struct ClipMask { bx: Box2, m: Option<Mask> }
+
+/// What to paint with.
+priv enum Source { Solid(Rgb), Pixels(Layer) }
+
+struct Renderer {
+    layers: Vec<Layer>
+    looks: Vec<Look>
+    clips: Map<u64, ClipMask>
+    softs: Map<u64, Mask>
+    outlines: Map<u64, Path>
+    page: Box2
+    depth: u64
+}
+
+/// Renders a page. Damaged or unsupported parts are left out; only an impossible page size fails.
+pub fn Doc.render(d: Doc, page: Id, o: RenderOptions) -> Raster fails { Error } {
+    let (pw, ph) = d.page_size(page)
+    let k = o.dpi / 72.0
+    let w = std.f64.ceil(fmax(pw * k - 0.001, 1.0))
+    let h = std.f64.ceil(fmax(ph * k - 0.001, 1.0))
+    if !(w < 60000.0 && h < 60000.0 && w * h < 250.0e6) { fail .Limit("page of $w x $h pixels") }
+    let it = Interp.new(d, o.fallbacks.clone())
+    let ctm = d.page_matrix(page).then(Matrix.new(w / pw, 0.0, 0.0, -h / ph, 0.0, h))
+    it.run_page(d, page, ctm)
+    if o.annotations { it.run_annotations(d, page, ctm) }
+    let items = std.mem.replace(mut it.out.items, [])
+    let bx = Box2 { x0: 0, y0: 0, x1: w.to_i64(), y1: h.to_i64() }
+    let base = Layer.new(bx)
+    if o.background is .Some(c) {
+        let v: [u8; 4] = [unit8(c.r), unit8(c.g), unit8(c.b), 255]
+        for i in 0..base.px.len() { base.px[i] = v[i % 4] }
+    }
+    let r = Renderer { layers: [base], looks: [], clips: Map.new(), softs: Map.new(), outlines: Map.new(), page: bx, depth: 0 }
+    r.draw(d, mut it, items)
+    let n = bx.width() * bx.height()
+    let out = Raster.new(bx.width(), bx.height(), 3)
+    for i in 0..n { for c in 0..3 { out.data[i * 3 + c] = r.layers[0].px[i * 4 + c] } }
+    if o.background is .None {
+        out.alpha = Vec.filled(n, 0)
+        for i in 0..n { out.alpha[i] = r.layers[0].px[i * 4 + 3] }
+    }
+    out
+}
+
+/// Runs a stream on its own and returns what it draws. Its clips, fonts and so on join `it.out`.
+priv fn Interp.capture(mut it: Interp, d: Doc, s: Stream, ctm: Matrix, color: Option<Rgb>, as_form: bool) -> Vec<Item> {
+    let items = std.mem.replace(mut it.out.items, [])
+    it.start(ctm)
+    if color is .Some(c) {
+        it.st.look.fill = Paint { rgb: c }
+        it.st.look.stroke = Paint { rgb: c }
+        it.fixed_color = true
+    }
+    if as_form { it.form(d, s, Dict.new(), 1) } else {
+        if Rect.from_nums(d.get_nums(s.dict, "BBox")) is .Some(b) { it.add_clip(Path.of_rect(b).transform(ctm), false) }
+        let data = d.decode(s) catch { _ => [] }
+        let res: Dict = match d.get_dict(s.dict, "Resources") { .Some(r) => r.to_owned(), .None => Dict.new() }
+        it.run(d, data, res, 1)
+    }
+    std.mem.replace(mut it.out.items, items)
+}
+
+fn Renderer.draw(mut r: Renderer, d: Doc, mut it: Interp, items: Vec<Item>) {
+    let bottom = r.layers.len()
+    for i in items {
+        match i {
+            .Path { path, ctm, fill, even_odd, stroke, line, look } => {
+                if fill {
+                    let ps = path.transform(ctm).flatten(0.1)
+                    let lim = r.clip(it, look.clip).bx
+                    let m = fill_polys(ps, even_odd, lim)
+                    r.paint(d, mut it, m, look, look.fill, look.fill_alpha)
+                    // A shape with no width still shows as a hairline.
+                    if !stroke { for p in ps {
+                        if poly_bounds([p.clone()]) is .Some(b) {
+                            if (b.width() < 0.01) != (b.height() < 0.01) {
+                                let q = Path.new()
+                                q.move_to(b.x0, b.y0)
+                                q.line_to(b.x1, b.y1)
+                                let t = fill_polys(stroke_polys(q, LineStyle { width: 0.0, dash: [] }, Matrix {}), false, lim)
+                                r.paint(d, mut it, t, look, look.fill, look.fill_alpha)
+                            }
+                        }
+                    } }
+                }
+                if stroke {
+                    let m = fill_polys(stroke_polys(path, line, ctm), false, r.clip(it, look.clip).bx)
+                    r.paint(d, mut it, m, look, look.stroke, look.stroke_alpha)
+                }
+            }
+            .Text { run, ctm, line, look } => r.text(d, mut it, run, ctm, line, look)
+            .Image { image, res, ctm, look } => r.image(d, mut it, image, res, ctm, look)
+            .Shading { shading, res, ctm, look } => {
+                let bx = r.clip(it, look.clip).bx
+                if bx.empty() { continue }
+                let l = try d.paint_shading(shading, res, ctm, bx, false)
+                if move l is .Ok(x) { r.paint_layer(d, mut it, x, look, look.fill_alpha) }
+            }
+            .GroupStart { isolated, knockout, look } => r.open_group(it, isolated, knockout, look)
+            .GroupEnd => { if r.layers.len() > bottom { r.close_group(d, mut it) } }
+            _ => {}
+        }
+    }
+    while r.layers.len() > bottom { r.close_group(d, mut it) }
+}
+
+// Clips and masks.
+
+/// The clip numbered `n`, worked out once.
+priv fn Renderer.clip(mut r: Renderer, it: Interp, n: u64) -> ClipMask {
+    if r.clips.get_view(n) is .Some(c) { return c.to_owned() }
+    if n == 0 || n >= it.out.clips.len() { return ClipMask { bx: r.page, m: .None } }
+    let up_ = r.clip(it, it.out.clips[n].parent)
+    let c: view Clip = it.out.clips[n]
+    let out = ClipMask { bx: up_.bx, m: .None }
+    if up_.bx.empty() { }
+    else if device_rect(c.path) is .Some(b) {
+        out.bx = Box2.around(b).meet(up_.bx)
+        if !out.bx.empty() { if up_.m is .Some(m) { out.m = .Some(m.crop(out.bx)) } }
+    } else {
+        let m = fill_polys(c.path.flatten(0.1), c.even_odd, up_.bx)
+        if up_.m is .Some(q) { m.meet(q) }
+        out.bx = m.bx
+        out.m = .Some(m)
+    }
+    r.clips.insert(n, out.clone())
+    out
+}
+
+/// The rectangle a path is, if its sides follow the axes.
+priv fn device_rect(p: Path) -> Option<Rect> {
+    let v: Vec<(f64, f64)> = []
+    for s in p.segs {
+        match s {
+            .Move(x, y) => {
+                if v.len() > 0 { return .None }
+                v.push((x, y))
+            }
+            .Line(x, y) => v.push((x, y))
+            .Cubic(_, _, _, _, _, _) => return .None
+            .Close => {}
+        }
+    }
+    if v.len() == 5 { if fabs(v[4].0 - v[0].0) < 0.001 && fabs(v[4].1 - v[0].1) < 0.001 { v.truncate(4) } }
+    if v.len() != 4 { return .None }
+    let e = 0.005
+    let a = fabs(v[0].0 - v[1].0) < e && fabs(v[1].1 - v[2].1) < e && fabs(v[2].0 - v[3].0) < e && fabs(v[3].1 - v[0].1) < e
+    let b = fabs(v[0].1 - v[1].1) < e && fabs(v[1].0 - v[2].0) < e && fabs(v[2].1 - v[3].1) < e && fabs(v[3].0 - v[0].0) < e
+    if a || b { .Some(Rect.new(v[0].0, v[0].1, v[2].0, v[2].1)) } else { .None }
+}
+
+priv fn Mask.crop(m: Mask, bx: Box2) -> Mask {
+    let o = Mask.new(bx)
+    let i: u64 = 0
+    for y in bx.y0..bx.y1 {
+        for x in bx.x0..bx.x1 {
+            o.a[i] = m.at(x, y)
+            i += 1
+        }
+    }
+    o
+}
+
+priv fn Mask.meet(mut m: Mask, q: Mask) {
+    let i: u64 = 0
+    for y in m.bx.y0..m.bx.y1 {
+        for x in m.bx.x0..m.bx.x1 {
+            if m.a[i] != 0 { m.a[i] = mul8(m.a[i], q.at(x, y)) }
+            i += 1
+        }
+    }
+}
+
+/// A soft mask as coverage over the whole page.
+priv fn Renderer.soft(mut r: Renderer, d: Doc, mut it: Interp, n: u64) -> Mask {
+    if r.softs.get_view(n) is .Some(m) { return m.to_owned() }
+    let out = Mask.new(r.page)
+    if r.depth > 6 || n >= it.out.masks.len() { return out }
+    let form = it.out.masks[n].form.clone()
+    let ctm = it.out.masks[n].ctm
+    let lum = it.out.masks[n].luminosity
+    let tr = it.out.masks[n].transfer.clone()
+    let back = BLACK
+    if d.resolve(form) is .Stream(s) {
+        if lum && it.out.masks[n].backdrop.len() > 0 {
+            let cs: ColorSpace = .Gray
+            if d.get_dict(s.dict, "Group") is .Some(g) {
+                if g.get("CS") is .Some(o) {
+                    let res: Dict = match d.get_dict(s.dict, "Resources") { .Some(x) => x.to_owned(), .None => Dict.new() }
+                    cs = d.color_space(o, res) catch { _ => ColorSpace.Gray }
+                }
+            }
+            if cs.components() == it.out.masks[n].backdrop.len() { back = cs.to_rgb(it.out.masks[n].backdrop) }
+        }
+        // A mask that draws nothing at all is a producer's mistake; viewers ignore it.
+        let drawn = false
+        let body: Vec<u8> = d.decode(s) catch { _ => [] }
+        for op in parse_content(body) { if op.name != "q" && op.name != "Q" { drawn = true } }
+        if !drawn && it.out.masks[n].backdrop.len() == 0 {
+            for i in 0..out.a.len() { out.a[i] = 255 }
+            r.softs.insert(n, out.clone())
+            return out
+        }
+        let l = r.sub_layer(d, mut it, s, ctm, r.page, .None, true)
+        let look: Vec<u8> = []
+        for i in 0..256u64 {
+            let v = i.to_f64() / 255.0
+            if tr is .Some(f) { v = nth(f.eval([v]), 0) }
+            look.push(unit8(v))
+        }
+        for i in 0..out.a.len() {
+            let a = l.px[i * 4 + 3].to_f64() / 255.0
+            let v = a
+            if lum {
+                let y = 0.3 * l.px[i * 4].to_f64() + 0.59 * l.px[i * 4 + 1].to_f64() + 0.11 * l.px[i * 4 + 2].to_f64()
+                v = a * y / 255.0 + (1.0 - a) * (0.3 * back.r + 0.59 * back.g + 0.11 * back.b)
+            }
+            out.a[i] = look[unit8(v).to_u64()]
+        }
+    }
+    r.softs.insert(n, out.clone())
+    out
+}
+
+/// Draws a stream into a fresh, transparent layer.
+priv fn Renderer.sub_layer(mut r: Renderer, d: Doc, mut it: Interp, s: Stream, ctm: Matrix, bx: Box2, color: Option<Rgb>, as_form: bool) -> Layer {
+    let items = it.capture(d, s, ctm, color, as_form)
+    let sub = Renderer { layers: [Layer.new(bx)], looks: [], clips: Map.new(), softs: Map.new(), outlines: Map.new(), page: bx, depth: r.depth + 1 }
+    sub.draw(d, mut it, items)
+    let ls = move sub.layers
+    ls.pop() ?? Layer.new(bx)
+}
+
+// Groups.
+
+priv fn Renderer.open_group(mut r: Renderer, it: Interp, isolated: bool, knockout: bool, look: Look) {
+    let bx = r.clip(it, look.clip).bx
+    if bx.empty() { bx = Box2 { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    let l = Layer.new(bx)
+    if !isolated || knockout {
+        l.own = Vec.filled(bx.width() * bx.height(), 0)
+        l.base = Vec.filled(l.px.len(), 0)
+        if !isolated {
+            let p: view Layer = r.layers[r.layers.len() - 1]
+            for y in bx.y0..bx.y1 {
+                for x in bx.x0..bx.x1 {
+                    if x < p.bx.x0 || y < p.bx.y0 || x >= p.bx.x1 || y >= p.bx.y1 { continue }
+                    let i = ((y - bx.y0).to_u64() * bx.width() + (x - bx.x0).to_u64()) * 4
+                    let j = ((y - p.bx.y0).to_u64() * p.bx.width() + (x - p.bx.x0).to_u64()) * 4
+                    for c in 0..4 { l.base[i + c] = p.px[j + c] }
+                }
+            }
+            l.px = l.base.clone()
+        }
+        l.knockout = knockout
+    }
+    r.layers.push(l)
+    let own = look.clone()
+    // Transfer functions already applied to what is inside.
+    own.transfer = .None
+    r.looks.push(own)
+}
+
+priv fn Renderer.close_group(mut r: Renderer, d: Doc, mut it: Interp) {
+    if r.layers.len() == 0 || r.looks.len() == 0 { return }
+    let l = r.layers.pop() ?? Layer.new(r.page)
+    let look = r.looks[r.looks.len() - 1]
+    r.looks.truncate(r.looks.len() - 1)
+    if l.own.len() > 0 {
+        // Take the backdrop back out of the result (11.4.8).
+        for i in 0..l.own.len() {
+            let g = l.own[i].to_f64() / 255.0
+            let a0 = l.base[i * 4 + 3].to_f64() / 255.0
+            if g > 0.0 && g < 1.0 && a0 > 0.0 {
+                for c in 0..3 {
+                    let v = l.px[i * 4 + c].to_f64()
+                    l.px[i * 4 + c] = fclamp(v + (v - l.base[i * 4 + c].to_f64()) * a0 * (1.0 / g - 1.0) + 0.5, 0.0, 255.0).to_u8()
+                }
+            }
+            l.px[i * 4 + 3] = l.own[i]
+        }
+    }
+    r.paint_layer(d, mut it, l, look, look.fill_alpha)
+}
+
+// Compositing.
+
+/// Paints a layer's pixels, clipped and masked as `look` says.
+priv fn Renderer.paint_layer(mut r: Renderer, d: Doc, mut it: Interp, move l: Layer, look: Look, alpha: f64) {
+    // In a knockout group only what was painted replaces the backdrop.
+    let m = Mask.new(l.bx)
+    for i in 0..m.a.len() { m.a[i] = if l.px[i * 4 + 3] > 0 { 255 } else { 0 } }
+    r.composite(d, mut it, m, look, .Pixels(l), alpha)
+}
+
+/// Paints a shape with a colour or pattern.
+priv fn Renderer.paint(mut r: Renderer, d: Doc, mut it: Interp, m: Mask, look: Look, p: Paint, alpha: f64) {
+    if m.bx.empty() { return }
+    if p.pattern is .Some(n) {
+        let l = r.pattern(d, mut it, n, m.bx)
+        if move l is .Some(x) { r.composite(d, mut it, m, look, .Pixels(x), alpha) }
+        return
+    }
+    r.composite(d, mut it, m, look, .Solid(p.rgb), alpha)
+}
+
+priv fn Renderer.composite(mut r: Renderer, d: Doc, mut it: Interp, m: Mask, look: Look, src: Source, alpha: f64) {
+    let clip = r.clip(it, look.clip)
+    let soft: Option<Mask> = .None
+    if look.mask is .Some(n) { soft = .Some(r.soft(d, mut it, n)) }
+    let top = r.layers.len() - 1
+    let bx = m.bx.meet(clip.bx).meet(r.layers[top].bx)
+    if bx.empty() { return }
+    let op = (fclamp(alpha, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+    let solid: [u8; 3] = [0, 0, 0]
+    if src is .Solid(c) { solid = [unit8(c.r), unit8(c.g), unit8(c.b)] }
+    let tr: Vec<Vec<u8>> = []
+    if look.transfer is .Some(n) { tr = it.out.transfers[n].clone() }
+    if tr.len() == 3 { for k in 0..3 { solid[k] = tr[k][solid[k].to_u64()] } }
+    let lw = r.layers[top].bx.width()
+    let (lx, ly) = (r.layers[top].bx.x0, r.layers[top].bx.y0)
+    let mw = m.bx.width()
+    let plain = look.blend is .Normal && r.layers[top].own.len() == 0
+    let lay = std.mem.replace(mut r.layers[top], Layer.new(Box2 { x0: 0, y0: 0, x1: 0, y1: 0 }))
+    let px: Vec<u8> = if plain { std.mem.replace(mut lay.px, []) } else { [] }
+    for y in bx.y0..bx.y1 {
+        let mi = (y - m.bx.y0).to_u64() * mw + (bx.x0 - m.bx.x0).to_u64()
+        let li = ((y - ly).to_u64() * lw + (bx.x0 - lx).to_u64()) * 4
+        for x in bx.x0..bx.x1 {
+            let shape = m.a[mi]
+            let i = li
+            mi += 1
+            li += 4
+            if shape == 0 { continue }
+            if clip.m is .Some(q) { shape = mul8(shape, q.at(x, y)) }
+            let a = op
+            if soft is .Some(q) { a = mul8(a, q.at(x, y)) }
+            let c = solid
+            if src is .Pixels(p) {
+                if x < p.bx.x0 || y < p.bx.y0 || x >= p.bx.x1 || y >= p.bx.y1 { continue }
+                let j = ((y - p.bx.y0).to_u64() * p.bx.width() + (x - p.bx.x0).to_u64()) * 4
+                c = [p.px[j], p.px[j + 1], p.px[j + 2]]
+                if tr.len() == 3 { c = [tr[0][c[0].to_u64()], tr[1][c[1].to_u64()], tr[2][c[2].to_u64()]] }
+                a = mul8(a, p.px[j + 3])
+            }
+            if plain {
+                let s = mul8(shape, a).to_u32()
+                if s != 0 { over_pixel(mut px, i, c, s) }
+                continue
+            }
+            blend_pixel(mut lay, i, c, shape, a, look.blend)
+        }
+    }
+    if plain { lay.px = px }
+    r.layers[top] = lay
+}
+
+/// Paints one pixel over another in the normal mode. `s` is the source's alpha, not 0.
+priv fn over_pixel(mut l: Vec<u8>, i: u64, c: [u8; 3], s: u32) {
+    let below = l[i + 3].to_u32()
+    if s == 255 {
+        l[i] = c[0]
+        l[i + 1] = c[1]
+        l[i + 2] = c[2]
+        l[i + 3] = 255
+    } else if below == 255 { for k in 0..3 { l[i + k] = ((l[i + k].to_u32() * (255 - s) + c[k].to_u32() * s + 127) / 255).to_u8() } }
+    else {
+        let t = below * 255 + s * 255 - below * s
+        for k in 0..3 { l[i + k] = ((l[i + k].to_u32() * (t - s * 255) + c[k].to_u32() * s * 255 + t / 2) / t).to_u8() }
+        l[i + 3] = ((t + 127) / 255).to_u8()
+    }
+}
+
+/// The general compositing formula (11.3.6), with group bookkeeping.
+priv fn blend_pixel(mut l: Layer, i: u64, c: [u8; 3], shape: u8, opacity: u8, blend: Blend) {
+    let knock = l.knockout
+    let s = if knock { opacity } else { mul8(shape, opacity) }
+    if s == 0 && !knock { return }
+    let from: [u8; 4] = if knock { [l.base[i], l.base[i + 1], l.base[i + 2], l.base[i + 3]] } else { [l.px[i], l.px[i + 1], l.px[i + 2], l.px[i + 3]] }
+    let a = s.to_f64() / 255.0
+    let ab = from[3].to_f64() / 255.0
+    let ar = ab + a - ab * a
+    let cs: [f64; 3] = [c[0].to_f64() / 255.0, c[1].to_f64() / 255.0, c[2].to_f64() / 255.0]
+    let cb: [f64; 3] = [from[0].to_f64() / 255.0, from[1].to_f64() / 255.0, from[2].to_f64() / 255.0]
+    let mix = if blend is .Normal { cs } else { blend_colors(blend, cb, cs) }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    if ar > 0.0 { for k in 0..3 { out[k] = cb[k] + ((1.0 - ab) * cs[k] + ab * mix[k] - cb[k]) * a / ar } }
+    if knock {
+        // The object replaces earlier ones where it has shape.
+        let f = shape.to_f64() / 255.0
+        let was = l.px[i + 3].to_f64() / 255.0
+        let ra = was + (ar - was) * f
+        for k in 0..3 { l.px[i + k] = if ra > 0.0 { unit8((l.px[i + k].to_f64() / 255.0 * was * (1.0 - f) + out[k] * ar * f) / ra) } else { 0 } }
+        l.px[i + 3] = unit8(ra)
+        let g = l.own[i / 4].to_f64() / 255.0
+        l.own[i / 4] = unit8(g + (a - g) * f)
+        return
+    }
+    for k in 0..3 { l.px[i + k] = unit8(out[k]) }
+    l.px[i + 3] = unit8(ar)
+    if l.own.len() > 0 {
+        let g = l.own[i / 4].to_f64() / 255.0
+        l.own[i / 4] = unit8(g + a - g * a)
+    }
+}
+
+priv fn lum(c: [f64; 3]) -> f64 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+
+priv fn sat(c: [f64; 3]) -> f64 { fmax(c[0], fmax(c[1], c[2])) - fmin(c[0], fmin(c[1], c[2])) }
+
+priv fn set_lum(c: [f64; 3], l: f64) -> [f64; 3] {
+    let k = l - lum(c)
+    let o: [f64; 3] = [c[0] + k, c[1] + k, c[2] + k]
+    let n = fmin(o[0], fmin(o[1], o[2]))
+    let x = fmax(o[0], fmax(o[1], o[2]))
+    if n < 0.0 && l - n > 0.0 { for i in 0..3 { o[i] = l + (o[i] - l) * l / (l - n) } }
+    if x > 1.0 && x - l > 0.0 { for i in 0..3 { o[i] = l + (o[i] - l) * (1.0 - l) / (x - l) } }
+    o
+}
+
+priv fn set_sat(c: [f64; 3], s: f64) -> [f64; 3] {
+    let n = fmin(c[0], fmin(c[1], c[2]))
+    let k = sat(c)
+    if k <= 0.0 { return [0.0, 0.0, 0.0] }
+    [(c[0] - n) * s / k, (c[1] - n) * s / k, (c[2] - n) * s / k]
+}
+
+/// The blend functions of 11.3.5. `b` is the backdrop.
+pub fn blend_colors(m: Blend, b: [f64; 3], s: [f64; 3]) -> [f64; 3] {
+    match m {
+        .Hue => return set_lum(set_sat(s, sat(b)), lum(b))
+        .Saturation => return set_lum(set_sat(b, sat(s)), lum(b))
+        .Color => return set_lum(s, lum(b))
+        .Luminosity => return set_lum(b, lum(s))
+        _ => {}
+    }
+    let o: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 { o[i] = blend_one(m, b[i], s[i]) }
+    o
+}
+
+priv fn blend_one(m: Blend, b: f64, s: f64) -> f64 {
+    match m {
+        .Multiply => b * s
+        .Screen => b + s - b * s
+        .Overlay => blend_one(.HardLight, s, b)
+        .Darken => fmin(b, s)
+        .Lighten => fmax(b, s)
+        .ColorDodge => if b <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { fmin(1.0, b / (1.0 - s)) }
+        .ColorBurn => if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - fmin(1.0, (1.0 - b) / s) }
+        .HardLight => if s <= 0.5 { b * 2.0 * s } else { b + 2.0 * s - 1.0 - b * (2.0 * s - 1.0) }
+        .SoftLight => {
+            if s <= 0.5 { b - (1.0 - 2.0 * s) * b * (1.0 - b) } else {
+                let q = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() }
+                b + (2.0 * s - 1.0) * (q - b)
+            }
+        }
+        .Difference => fabs(b - s)
+        .Exclusion => b + s - 2.0 * b * s
+        _ => s
+    }
+}
+
+// Patterns.
+
+priv fn Renderer.pattern(mut r: Renderer, d: Doc, mut it: Interp, n: u64, bx: Box2) -> Option<Layer> {
+    if r.depth > 6 { return .None }
+    let obj = it.out.patterns[n].obj.clone()
+    let base = it.out.patterns[n].base
+    let rgb = it.out.patterns[n].rgb
+    let o = d.resolve(obj)
+    let .Some(m) = o.dict() else { return .None }
+    let pm = Matrix.from_nums(d.get_nums(m, "Matrix")).then(base)
+    if d.get_int(m, "PatternType", 1) == 2 {
+        let l = try d.paint_shading(m.take_copy("Shading"), Dict.new(), pm, bx, true)
+        return match move l { .Ok(x) => .Some(x), .Err(_) => .None }
+    }
+    let .Stream(s) = o else { return .None }
+    let .Some(bb) = Rect.from_nums(d.get_nums(m, "BBox")) else { return .None }
+    let xs = fabs(d.get_f64(m, "XStep", bb.width()))
+    let ys = fabs(d.get_f64(m, "YStep", bb.height()))
+    if xs == 0.0 { xs = bb.width() }
+    if ys == 0.0 { ys = bb.height() }
+    let .Some(inv) = pm.invert() else { return .None }
+    if xs <= 0.0 || ys <= 0.0 { return .None }
+    let color: Option<Rgb> = if d.get_int(m, "PaintType", 1) == 2 { .Some(rgb) } else { .None }
+    // The tiles that reach the region.
+    let q = Rect { x0: bx.x0.to_f64(), y0: bx.y0.to_f64(), x1: bx.x1.to_f64(), y1: bx.y1.to_f64() }.transform(inv)
+    let i0 = std.f64.floor((q.x0 - bb.x1) / xs)
+    let i1 = std.f64.ceil((q.x1 - bb.x0) / xs)
+    let j0 = std.f64.floor((q.y0 - bb.y1) / ys)
+    let j1 = std.f64.ceil((q.y1 - bb.y0) / ys)
+    let count = (i1 - i0 + 1.0) * (j1 - j0 + 1.0)
+    if !(count < 1.0e6) { return .None }
+    let out = Layer.new(bx)
+    if count <= 12.0 {
+        let sub = Renderer { layers: [out], looks: [], clips: Map.new(), softs: Map.new(), outlines: Map.new(), page: bx, depth: r.depth + 1 }
+        for j in j0.to_i64()..j1.to_i64() + 1 {
+            for i in i0.to_i64()..i1.to_i64() + 1 {
+                let items = it.capture(d, s, Matrix.translate(i.to_f64() * xs, j.to_f64() * ys).then(pm), color, false)
+                sub.draw(d, mut it, items)
+            }
+        }
+        let ls = move sub.layers
+        return .Some(ls.pop() ?? Layer.new(bx))
+    }
+    // Many tiles: draw one and copy it to rounded positions.
+    let cell = Box2.around(bb.transform(pm))
+    if cell.empty() { cell.x1 = std.num.max(cell.x1, cell.x0 + 1)
+        cell.y1 = std.num.max(cell.y1, cell.y0 + 1) }
+    // Tiles that should meet must not leave a seam, so round the step when it is on the axes.
+    if cell.width() * cell.height() > 100_000_000 { return .None }
+    let t = r.sub_layer(d, mut it, s, pm, cell, color, false)
+    let (cw, ow) = (cell.width(), bx.width())
+    for j in j0.to_i64()..j1.to_i64() + 1 {
+        for i in i0.to_i64()..i1.to_i64() + 1 {
+            let (px, py) = pm.apply(i.to_f64() * xs, j.to_f64() * ys)
+            let dx = std.f64.floor(px - pm.e + 0.5).to_i64()
+            let dy = std.f64.floor(py - pm.f + 0.5).to_i64()
+            let to = Box2 { x0: cell.x0 + dx, y0: cell.y0 + dy, x1: cell.x1 + dx, y1: cell.y1 + dy }.meet(bx)
+            if to.empty() { continue }
+            for y in to.y0..to.y1 {
+                let a = ((y - dy - cell.y0).to_u64() * cw + (to.x0 - dx - cell.x0).to_u64()) * 4
+                let b = ((y - bx.y0).to_u64() * ow + (to.x0 - bx.x0).to_u64()) * 4
+                for _ in 0..to.width() {
+                    let sa = t.px[a + 3]
+                    if sa == 255 || (sa > 0 && out.px[b + 3] == 0) { for k in 0..4 { out.px[b + k] = t.px[a + k] } }
+                    else if sa > 0 { blend_pixel(mut out, b, [t.px[a], t.px[a + 1], t.px[a + 2]], 255, sa, .Normal) }
+                    a += 4
+                    b += 4
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+// Text.
+
+priv fn Renderer.text(mut r: Renderer, d: Doc, mut it: Interp, run: TextRun, ctm: Matrix, line: LineStyle, look: Look) {
+    if run.type3 || run.mode == 3 || run.mode == 7 { return }
+    let m = run.mode % 4
+    let clip = r.clip(it, look.clip).bx
+    if clip.empty() { return }
+    for g in run.glyphs {
+        let key = (run.font << 40) | (g.char.gid.to_u64() << 16) | (g.char.code.to_u64() & 0xFFFF)
+        if r.outlines.get_view(key) is .None { r.outlines.insert(key, it.out.fonts[run.font].outline(g.char)) }
+        let .Some(p) = r.outlines.lookup(key) else { continue }
+        if p.is_empty() { continue }
+        if m == 0 || m == 2 {
+            let q = fill_polys(p.transform(g.matrix).flatten(0.1), false, clip)
+            r.paint(d, mut it, q, look, look.fill, look.fill_alpha)
+        }
+        if m == 1 || m == 2 {
+            // The pen belongs to user space, the outline to glyph space.
+            let inv = ctm.invert() ?? Matrix {}
+            let q = fill_polys(stroke_polys(p.transform(g.matrix.then(inv)), line, ctm), false, clip)
+            r.paint(d, mut it, q, look, look.stroke, look.stroke_alpha)
+        }
+    }
+}
+
+// Images.
+
+priv fn Renderer.image(mut r: Renderer, d: Doc, mut it: Interp, o: Obj, res: Dict, m: Matrix, given: Look) {
+    let look = given.clone()
+    let .Stream(s) = d.resolve(o) else { return }
+    let clip = r.clip(it, look.clip).bx
+    let whole = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }.transform(m)
+    let bx = Box2.around(whole)
+    // Something thinner than a pixel still shows.
+    if bx.x1 <= bx.x0 { bx.x1 = bx.x0 + 1 }
+    if bx.y1 <= bx.y0 { bx.y1 = bx.y0 + 1 }
+    let vis = bx.meet(clip)
+    if vis.empty() { return }
+    let q = try d.load_image(s, res)
+    let .Ok(p) = move q else { return }
+    if p.w == 0 || p.h == 0 { return }
+    let size = fmax(fabs(m.a) + fabs(m.b), fabs(m.c) + fabs(m.d))
+    let flat = fabs(m.b) + fabs(m.c) < 0.001 * size
+    let turned = fabs(m.a) + fabs(m.d) < 0.001 * size
+    let l = Layer.new(vis)
+    let cover: Option<Mask> = .None
+    if flat || turned {
+        if turned { p = p.transpose() }
+        // Image rows run down from the top of the unit square, which is at y = 1.
+        let (fx, fy) = if turned { (m.c > 0.0, m.b < 0.0) } else { (m.a < 0.0, m.d > 0.0) }
+        let sx = Span { size: bx.width(), from: (vis.x0 - bx.x0).to_u64(), n: vis.width(), flip: fx, smooth: p.smooth }
+        let sy = Span { size: bx.height(), from: (vis.y0 - bx.y0).to_u64(), n: vis.height(), flip: fy, smooth: p.smooth }
+        fill_layer(mut l, p, sx, sy)
+    } else {
+        // Shrink to about the final size first, then look each pixel up.
+        let tw = fclamp(std.f64.ceil(std.f64.hypot(m.a, m.b)), 1.0, p.w.to_f64()).to_u64()
+        let th = fclamp(std.f64.ceil(std.f64.hypot(m.c, m.d)), 1.0, p.h.to_f64()).to_u64()
+        let sharp = !p.smooth && tw == p.w && th == p.h
+        let small = Layer.new(Box2 { x0: 0, y0: 0, x1: tw.to_i64(), y1: th.to_i64() })
+        fill_layer(mut small, p, Span { size: tw, from: 0, n: tw, flip: false, smooth: p.smooth }, Span { size: th, from: 0, n: th, flip: false, smooth: p.smooth })
+        let .Some(inv) = m.invert() else { return }
+        let i: u64 = 0
+        for y in vis.y0..vis.y1 {
+            for x in vis.x0..vis.x1 {
+                let (u, v) = inv.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+                let (a, b) = (u * tw.to_f64(), (1.0 - v) * th.to_f64())
+                if sharp { small.pick(std.f64.floor(a), std.f64.floor(b), mut l.px, i) } else { small.pick(a - 0.5, b - 0.5, mut l.px, i) }
+                i += 4
+            }
+        }
+        cover = .Some(fill_polys(Path.of_rect(Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }).transform(m).flatten(0.1), false, vis))
+    }
+    if p.stencil {
+        let k = Mask.new(vis)
+        for i in 0..k.a.len() { k.a[i] = l.px[i * 4 + 3] }
+        if cover is .Some(c) { k.meet(c) }
+        r.paint(d, mut it, k, look, look.fill, look.fill_alpha)
+        return
+    }
+    // An image's own mask replaces the current soft mask (11.6.5.3).
+    if p.alpha.len() > 0 { look.mask = .None }
+    if cover is .Some(c) { r.composite(d, mut it, c, look, .Pixels(l), look.fill_alpha) } else { r.paint_layer(d, mut it, l, look, look.fill_alpha) }
+}
+
+priv fn Picture.transpose(p: Picture) -> Picture {
+    let o = Picture { w: p.h, h: p.w, rgb: Vec.filled(p.rgb.len(), 0), alpha: Vec.filled(p.alpha.len(), 0), stencil: p.stencil, smooth: p.smooth }
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let a = y * p.w + x
+            let b = x * p.h + y
+            if p.rgb.len() > 0 { for k in 0..3 { o.rgb[b * 3 + k] = p.rgb[a * 3 + k] } }
+            if p.alpha.len() > 0 { o.alpha[b] = p.alpha[a] }
+        }
+    }
+    o
+}
+
+/// Bilinear lookup, clamped at the edges.
+priv fn Layer.pick(l: Layer, x: f64, y: f64, mut out: Vec<u8>, at: u64) {
+    let w = l.bx.x1.to_f64()
+    let h = l.bx.y1.to_f64()
+    let u = fclamp(x, 0.0, w - 1.0)
+    let v = fclamp(y, 0.0, h - 1.0)
+    let (ix, iy) = (u.to_u64(), v.to_u64())
+    let (fx, fy) = (u - ix.to_f64(), v - iy.to_f64())
+    let jx = std.num.min(ix + 1, l.bx.width() - 1)
+    let jy = std.num.min(iy + 1, l.bx.height() - 1)
+    for k in 0..4 {
+        let a = l.px[(iy * l.bx.width() + ix) * 4 + k].to_f64() * (1.0 - fx) + l.px[(iy * l.bx.width() + jx) * 4 + k].to_f64() * fx
+        let b = l.px[(jy * l.bx.width() + ix) * 4 + k].to_f64() * (1.0 - fx) + l.px[(jy * l.bx.width() + jx) * 4 + k].to_f64() * fx
+        out[at + k] = (a * (1.0 - fy) + b * fy + 0.5).to_u8()
+    }
+}
+
+/// `n` pixels starting at `from` of an axis that shows the whole image in `size` pixels.
+priv struct Span { size: u64, from: u64, n: u64, flip: bool, smooth: bool }
+
+/// The source samples and weights of each target pixel: `(first, weights)`.
+priv fn Span.weights(s: Span, src: u64) -> Vec<(u64, Vec<f32>)> {
+    let out: Vec<(u64, Vec<f32>)> = []
+    let k = src.to_f64() / s.size.to_f64()
+    for i in 0..s.n {
+        let t = s.from + i
+        if s.flip { t = s.size - 1 - t }
+        let ws: Vec<f32> = []
+        if k <= 1.0 {
+            // Enlarging: whole samples, or between the two nearest for /Interpolate.
+            if !s.smooth {
+                ws.push(1.0)
+                out.push((std.num.min(((t.to_f64() + 0.5) * k).to_u64(), src - 1), ws))
+                continue
+            }
+            let c = (t.to_f64() + 0.5) * k - 0.5
+            let a = std.f64.floor(c)
+            let f = c - a
+            let lo = std.num.max(a.to_i64(), 0).to_u64()
+            if a < 0.0 || lo + 1 >= src || f < 1.0e-6 { ws.push(1.0) } else {
+                ws.push((1.0 - f).to_f32())
+                ws.push(f.to_f32())
+            }
+            out.push((std.num.min(lo, src - 1), ws))
+            continue
+        }
+        // Shrinking: the average of what the pixel covers.
+        let a = t.to_f64() * k
+        let b = fmin(a + k, src.to_f64())
+        let first = std.num.min(a.to_u64(), src - 1)
+        let j = first
+        while j < src && j.to_f64() < b - 1.0e-9 {
+            let part = fmin((j + 1).to_f64(), b) - fmax(j.to_f64(), a)
+            ws.push((part / (b - a)).to_f32())
+            j += 1
+        }
+        if ws.len() == 0 { ws.push(1.0) }
+        out.push((first, ws))
+    }
+    out
+}
+
+/// Resamples a picture into the whole of `l`, one axis at a time.
+priv fn fill_layer(mut l: Layer, p: Picture, sx: Span, sy: Span) {
+    let wx = sx.weights(p.w)
+    let wy = sy.weights(p.h)
+    let has = p.rgb.len() > 0
+    let al = p.alpha.len() > 0
+    let row: Vec<f32> = Vec.filled(sx.n * 4, 0.0)
+    // Rows already resampled across, kept while the next target row still needs them.
+    let kept: Map<u64, Vec<f32>> = Map.new()
+    for y in 0..sy.n {
+        let (first, ws) = wy[y].clone()
+        for i in 0..row.len() { row[i] = 0.0 }
+        for j in 0..ws.len() {
+            let q = first + j
+            if kept.get_view(q) is .None {
+                let v: Vec<f32> = Vec.filled(sx.n * 4, 255.0)
+                for x in 0..sx.n {
+                    let e: view (u64, Vec<f32>) = wx[x]
+                    let (r0, g0, b0, a0): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+                    let at = q * p.w + e.0
+                    for k in 0..e.1.len() {
+                        let f = e.1[k]
+                        if has {
+                            r0 = r0 + p.rgb[(at + k) * 3].to_f32() * f
+                            g0 = g0 + p.rgb[(at + k) * 3 + 1].to_f32() * f
+                            b0 = b0 + p.rgb[(at + k) * 3 + 2].to_f32() * f
+                        }
+                        if al { a0 = a0 + p.alpha[at + k].to_f32() * f }
+                    }
+                    v[x * 4] = r0
+                    v[x * 4 + 1] = g0
+                    v[x * 4 + 2] = b0
+                    if al { v[x * 4 + 3] = a0 }
+                }
+                if kept.len() > 4 { kept = Map.new() }
+                kept.insert(q, v)
+            }
+            if kept.get_view(q) is .Some(v) { for i in 0..row.len() { row[i] = row[i] + v[i] * ws[j] } }
+        }
+        for i in 0..row.len() { l.px[y * sx.n * 4 + i] = (std.f32.min(row[i], 255.0) + 0.5).to_u8() }
+    }
+}

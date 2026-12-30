@@ -1,0 +1,265 @@
+namespace app
+
+// Locking the window. With a code set, the window shows nothing but a field for the code when it opens, after it has been left for a while, and
+// with Ctrl+L. It is a lock on the window and nothing more: the file with the mail is as it was, and other programs that run as the owner,
+// among them the command line and the agents, ask the store as before. See docs/adr/0047-window-lock.md.
+
+/// What the owner does about the lock.
+enum LockDo {
+    /// Locks at once.
+    Now
+    /// Opens the page where a code is chosen.
+    Choose
+    Typed { second: bool, change: ui.FieldChange }
+    Enter
+    /// Away from the page where a code is chosen.
+    Leave
+    /// Takes the code away.
+    Off
+    After { minutes: u64 }
+    /// Copy and cut in a field for the code do nothing: there is nothing but dots to take.
+    Copied
+    /// A minute has passed. `stirred` is how often the owner had done something when it began.
+    Minute { stirred: u64 }
+}
+
+struct Lock {
+    /// What is kept in the file: the minutes, the salt and the hash of the code, each on a line. Empty when there is no code.
+    kept: str = ""
+    /// Random letters for the next code that is chosen.
+    salt: str = ""
+    locked: bool = false
+    choosing: bool = false
+    first: Secret = Secret {}
+    second: Secret = Secret {}
+    said: str = ""
+    stirred: u64 = 0
+    idle: u64 = 0
+    ticking: bool = false
+}
+
+priv const AFTER: u64 = 15
+const SHORTEST_CODE: u64 = 4
+
+fn Lock.is_set(l: Lock) -> bool { l.kept.len() > 0 }
+
+fn Lock.minutes(l: Lock) -> u64 {
+    let p: Vec<str> = [x.clone() for x in l.kept.split("\n")]
+    if p.len() < 3 { return AFTER }
+    let n: Option<u64> = try std.num.parse_u64(p[0])
+    n ?? AFTER
+}
+
+/// Nothing when the hash cannot be worked out.
+priv fn hash_of(code: str, salt: str) -> str {
+    let r: Result<Vec<u8>, std.crypto.Argon2Error> = try std.crypto.argon2id(std.bytes.of_str(code), std.bytes.of_str(salt), 19_456, 2, 1, 32)
+    if r is .Ok(h) { std.enc.base64_str(h, .Standard) } else { "" }
+}
+
+priv fn Lock.opens(l: Lock, code: str) -> bool {
+    let p: Vec<str> = [x.clone() for x in l.kept.split("\n")]
+    // A file that cannot be read locks, and nothing opens it: see the ADR for how to take it away.
+    p.len() == 3 && hash_of(code, p[1]) == p[2] && p[2].len() > 0
+}
+
+/// Begins locked, when the file has a code.
+fn State.begins_locked(mut s: State, kept: str, salt: str) {
+    s.lock.kept = kept.clone()
+    s.lock.salt = salt.clone()
+    if s.lock.is_set() { s.lock_now() }
+}
+
+priv fn State.lock_now(mut s: State) {
+    if !s.lock.is_set() { return }
+    s.lock.first.wipe()
+    s.lock.second.wipe()
+    s.lock.locked = true
+    s.lock.choosing = false
+    s.lock.said = ""
+    s.palette = false
+    s.menu = .None
+    s.listing = .None
+    s.aim = .Some(lock_field(false))
+}
+
+fn lock_field(second: bool) -> ui.Id { ui.key("lock").child("box").child(if second { "second" } else { "first" }) }
+
+/// The one place that says what may happen while the window is locked: only what the owner does about the lock, and what comes by itself.
+fn State.lock_lets(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) -> bool {
+    let by_itself: bool = msg is .Worked | .Woke | .Size | .Hush | .Slow | .Settle | .NameWaited | .Retry
+    let about_lock: bool = msg is .Lock
+    if !by_itself && !(msg is .Lock { it: .Minute { .. } }) { s.lock.stirred += 1 }
+    if s.lock.is_set() && !s.lock.locked && !s.lock.ticking {
+        s.lock.ticking = true
+        cmds.after(std.time.millis(60_000), .Lock { it: .Minute { stirred: s.lock.stirred } })
+    }
+    !(s.lock.locked || s.lock.choosing) || by_itself || about_lock
+}
+
+fn State.do_lock(mut s: State, move it: LockDo, mut cmds: ui.Cmds<Msg>) {
+    match move it {
+        .Now => s.lock_now()
+        .Copied => {}
+        .Choose => {
+            if s.lock.locked { return }
+            s.lock.choosing = true
+            s.lock.first.wipe()
+            s.lock.second.wipe()
+            s.lock.said = ""
+            s.aim = .Some(lock_field(false))
+        }
+        .Typed { second, change } => {
+            if second { s.lock.second.take(move change) } else { s.lock.first.take(move change) }
+            s.lock.said = ""
+        }
+        .Enter => s.enter_code()
+        .Leave => {
+            // There is no way past a lock but the code.
+            if s.lock.locked { return }
+            s.lock.choosing = false
+            s.lock.first.wipe()
+            s.lock.second.wipe()
+        }
+        .Off => if !s.lock.locked {
+            s.lock.kept = ""
+            s.todo.push(.KeepLock { line: "" })
+            s.say(s.tr("The window is not locked any more"))
+        }
+        .After { minutes } => {
+            let p: Vec<str> = [x.clone() for x in s.lock.kept.split("\n")]
+            if s.lock.locked || p.len() != 3 { return }
+            s.lock.kept = "$minutes\n${p[1]}\n${p[2]}"
+            s.todo.push(.KeepLock { line: s.lock.kept.clone() })
+        }
+        .Minute { stirred } => {
+            s.lock.ticking = false
+            if !s.lock.is_set() || s.lock.locked { return }
+            s.lock.idle = if stirred == s.lock.stirred { s.lock.idle + 1 } else { 0 }
+            if s.lock.minutes() > 0 && s.lock.idle >= s.lock.minutes() {
+                s.lock.idle = 0
+                return s.lock_now()
+            }
+            s.lock.ticking = true
+            cmds.after(std.time.millis(60_000), .Lock { it: .Minute { stirred: s.lock.stirred } })
+        }
+    }
+}
+
+priv fn State.enter_code(mut s: State) {
+    if s.lock.locked {
+        let code: str = s.lock.first.give()
+        defer std.text.zeroize(mut code)
+        if s.lock.opens(code) {
+            s.lock.locked = false
+            s.lock.idle = 0
+            s.lock.said = ""
+        } else {
+            s.lock.said = s.tr("That is not the code")
+            s.aim = .Some(lock_field(false))
+        }
+        return
+    }
+    if !s.lock.choosing { return }
+    if s.lock.second.is_empty() {
+        s.aim = .Some(lock_field(true))
+        return
+    }
+    let code: str = s.lock.first.give()
+    let again: str = s.lock.second.give()
+    defer std.text.zeroize(mut code)
+    defer std.text.zeroize(mut again)
+    if code != again || code.len() < SHORTEST_CODE {
+        s.lock.said = if code != again { s.tr("The two are not the same") } else { s.fill("Use at least {} letters or digits", ["$SHORTEST_CODE"]) }
+        s.aim = .Some(lock_field(false))
+        return
+    }
+    let hash: str = hash_of(code, s.lock.salt)
+    if hash.len() == 0 || s.lock.salt.len() == 0 {
+        s.lock.said = s.tr("The code could not be kept")
+        return
+    }
+    s.lock.kept = "${s.lock.minutes()}\n${s.lock.salt}\n$hash"
+    s.lock.choosing = false
+    s.todo.push(.KeepLock { line: s.lock.kept.clone() })
+    s.say(s.fill("The window locks with Ctrl+L, and after {} minutes without a key or a click", ["${s.lock.minutes()}"]))
+}
+
+/// The whole window while it is locked, or while a code is chosen. Nothing of the mail is drawn, and no key of the window is bound.
+fn lock_page(s: State, mut v: ui.View<Msg>, k: Ink) {
+    let back: ui.StyleId = v.style(ui.Style { bg: .Some(k.bg), pad: ui.Insets.xy(24.0, 24.0) })
+    v.col("lock", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: back }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed(320.0), gap: 12.0 }) { mut v =>
+            word(mut v, "title", if s.lock.locked { s.tr("Locked") } else { s.tr("Choose a code") }, 20.0, STRONG, k.ink)
+            code_field(mut v, false, if s.lock.locked { s.tr("Code") } else { s.tr("New code") }, s.lock.first, k)
+            if !s.lock.locked {
+                code_field(mut v, true, s.tr("The same code once more"), s.lock.second, k)
+                word(mut v, "about", s.tr("It locks the window only, not the file with the mail."), 14.0, REGULAR, k.ink2)
+            }
+            if s.lock.said.len() > 0 { word(mut v, "said", s.lock.said, 14.0, STRONG, k.ink) }
+            button(mut v, "go", if s.lock.locked { s.tr("Unlock") } else { s.tr("Lock with this code") }, true, 36.0, k, .Lock { it: .Enter })
+            if !s.lock.locked { button(mut v, "leave", s.tr("Not now"), false, 36.0, k, .Lock { it: .Leave }) }
+        }
+    }
+}
+
+priv fn code_field(mut v: ui.View<Msg>, second: bool, name: str, x: Secret, k: Ink) {
+    let spec: ui.FieldSpec = field_look(mut v, x.is_empty(), 36.0, k)
+    v.text_field(if second { "second" } else { "first" }, name, x.shown, spec, { move change => .Lock { it: .Typed { second, change } } })
+    v.on_key(.Enter, ui.Mods {}, .Lock { it: .Enter })
+    // Else the dots would take the place of what is on the clipboard.
+    for c in ["c", "x"] { for mods in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] { v.on_key(char(c), mods, .Lock { it: .Copied }) } }
+}
+
+/// The rows on the settings page.
+fn State.lock_rows(s: State, mut out: Vec<SetRow>) {
+    if s.touch { return }
+    s.disk_row(mut out)
+    let set: bool = s.lock.is_set()
+    let words: str = s.tr("lock password code pin privacy idle")
+    let ways: Vec<Pick> = [Pick { key: "set", label: if set { s.tr("Change the code") } else { s.tr("Set a code") }, does: .Lock { it: .Choose }, on: false }]
+    if set {
+        ways.push(Pick { key: "now", label: s.tr("Lock now"), does: .Lock { it: .Now }, on: false })
+        ways.push(Pick { key: "off", label: s.tr("Remove the code"), does: .Lock { it: .Off }, on: false })
+    }
+    out.push(SetRow { part: .Locking, key: "lock", title: s.tr("Lock the window"), words: words.clone(), ways, about: if set { s.tr("Locks with Ctrl+L. The file itself is not encrypted yet.") } else { s.tr("No code: who sits at the computer sees the mail.") } })
+    if !set { return }
+    let after: Vec<Pick> = [Pick { key: "a$minutes", label: label.clone(), does: .Lock { it: .After { minutes } }, on: s.lock.minutes() == minutes } for (minutes, label) in [(1u64, s.tr("1 minute")), (5, s.tr("5 minutes")), (15, s.tr("15 minutes")), (60, s.tr("1 hour")), (0, s.tr("Never"))]]
+    out.push(SetRow { part: .Locking, key: "lock after", title: s.tr("Lock when left"), under: true, words, ways: after, about: s.tr("Counted from the last key or click.") })
+}
+
+/// What the system says about the disk. The program encrypts nothing itself, and says nothing that it was not told.
+fn State.disk_row(s: State, mut out: Vec<SetRow>) {
+    let (title, about): (str, str) = match s.disk {
+        .Some(.Yes) => (s.tr("Disk encryption: on"), s.tr("The system says that the disk with your mail is encrypted. Blood Mail does not encrypt the file itself.")),
+        .Some(.No) => (s.tr("Disk encryption: off"), s.tr("Switch on BitLocker or Device encryption in Windows, or FileVault on a Mac, and keep the recovery key somewhere else.")),
+        _ => (s.tr("Disk encryption: unknown"), s.tr("Blood Mail cannot tell. Look under BitLocker or Device encryption in Windows, or FileVault on a Mac.")),
+    }
+    out.push(SetRow { part: .Locking, key: "disk", title, words: s.tr("disk encryption bitlocker filevault privacy"), about })
+}
+
+// ---- the file, beside the store
+
+fn lock_path(store: str) -> str { "$store.lock" }
+
+/// What the window is locked with, or nothing. A file that is there and cannot be read locks, and does not open.
+fn kept_lock(path: str) -> str needs { std.sys.Fs } {
+    let kept: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 512)
+    if kept is .Some(b) { return std.text.from_utf8_lossy(b) }
+    if std.sys.Fs.exists(path) ?? false { "?" } else { "" }
+}
+
+/// Random letters for the salt of the next code, or nothing when the system gives none.
+fn fresh_salt() -> str needs { std.sys.Random } {
+    let r: Result<Vec<u8>, std.os.Errno> = try std.sys.Random.bytes(16)
+    if r is .Ok(b) { std.enc.base64_str(b, .Standard) } else { "" }
+}
+
+/// Writes it, or takes the file away. It says so when that did not work, because the owner believes the window is locked.
+fn keep_lock(a: Answer, store: str) -> Answer needs { std.sys.Fs } {
+    let .KeepLock { line } = a.errand.what else { return a.clone() }
+    let r: Result<(), keep.Trouble> = try keep.save_over(lock_path(store), std.bytes.of_str(line))
+    match r {
+        .Ok(_) => a.clone(),
+        .Err(t) => Answer { got: [.Said { text: "The code was not kept: ${t.why}" }], ..a.clone() },
+    }
+}
