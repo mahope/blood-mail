@@ -171,7 +171,8 @@ cp -r app/fonts build/fonts              # it looks for them beside itself
 build/mail-app                           # or build/mail-app STORE
 ```
 
-Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The keys:
+Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The buttons beside an open message do not show
+their keys, but `Ctrl+K` does. The keys:
 
 | Key | Does |
 |---|---|
