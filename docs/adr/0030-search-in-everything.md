@@ -34,6 +34,9 @@ find Søren. To read all of that when the mail comes would make fetching slow, a
   message and in 1 MB for all that are on a page. After that a line only says that the message was found.
 - **What is deleted** is not found any more at once, but its words stay in the file for a while: until an eighth of a piece is gone, and then the
   piece is made again. The engine cannot take single words out. Pages that are free now are not wiped, only used again.
+- **With an account that is removed** the whole index goes at once, and a new one is made. When it was closed then, that is done when it is opened the
+  next time, also when another account has the number of the old one by then. What had been deleted from that account before it was removed is as other mail
+  that is deleted when the index was closed: nothing in the index says any more whose it was.
 - **What a search does not see and does not say:** a last word of one or two letters is only looked for in the first 256 KB of a message, and
   "soren moller" in quotes does not find "Søren Møller". Without quotes it does.
 - **Words that are written wrong** are read as the nearest one among the subjects and names. Only words that are in two messages of one piece
