@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Asks the process that places messages for more than it may have, and for the largest message there is room for.
+"""Asks the process that places messages for the largest messages there is room for, and for more than it may have.
 
 Usage: scripts/apart-test.py PATH-TO-MAIL-APP. It takes some seconds, uses invented mail, opens no window and leaves nothing behind.
+The most that can be asked for takes about 700 MB, which is less than the process may have. So the last part is tried only with a program that was built
+with a lower MOST_MEMORY in app/apart.blood, such as 200_000_000.
 """
 import os
 import pathlib
@@ -116,6 +118,9 @@ for name, html in ("the longest table", rows), ("the longest text", page):
     said, code, most, took = ask([job(7, html)])
     check(len(said) == 1 and code == 0 and len(said[0]) > 100_000 and most < MOST // 2, f"{name} is placed with room to spare: {len(html)} bytes, {most >> 20} MiB, {took:.1f} s")
 
+if MOST > 400_000_000:
+    print("note: with this limit nothing can be asked for that is too much, so that was not tried")
+    raise SystemExit(0)
 known, count = greedy()
 said, code, most, took = ask([job(8, SMALL, known, count), job(9, SMALL)])
 print(f"      {count} words, ended with {code}, {most >> 20} MiB, {took:.1f} s", flush=True)
