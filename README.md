@@ -204,6 +204,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `W`, `Shift+W` | Save a file under a name that you choose, or all of them in a folder |
 | `N` | Copy the name of a file |
 | `Shift+P` | The files in all mail. There, `/` chooses which |
+| `Shift+L` | Hide the list beside an open message, or show it again. The line between them can be dragged, and two clicks on it give the usual width |
 | `U` | Mark as read or unread |
 | `.` | Open the next unread message. In the folder of one account it goes on to the inbox of the next account that has something |
 | `L` | Open a link in the message, after showing where it goes |
