@@ -52,6 +52,9 @@ struct Post {
     choices: Option<Choices> = .None
     kept_choices: Option<Choices> = .None
     choices_held: Option<bool> = .None
+    /// The same for the owner's own words. See spelling.blood.
+    words: Option<str> = .None
+    kept_words: Option<str> = .None
     /// Whether they could be written down, the last time that was tried.
     look_held: Option<bool> = .None
     measure_held: Option<bool> = .None
@@ -195,7 +198,7 @@ fn Post.begins(mut p: Post) -> Option<Errand> {
 }
 
 /// The other side: connects to the daemon, or runs it, and does the errands until it is time to leave.
-fn clerk(config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
+fn clerk(config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell) needs { share.Sodium, own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
     let (go, stop): (Option<daemon.Bell>, Option<daemon.Bell>) = (daemon.Bell.new(), daemon.Bell.new())
     post.with_mutex({ mut p =>
         p.stop = stop
@@ -321,7 +324,7 @@ fn Answer.when_lost(a: Answer) -> Option<Answer> {
     }
     if !a.errand.what.changes() { return .None }
     let out: Answer = a.clone()
-    out.unsure = !a.got.view_of().any({ g => g is .Changed | .Undone | .Sending | .Halted | .Saved { .. } | .Joined | .NotJoined | .Parted { .. } | .Turned { .. } | .IsSet })
+    out.unsure = !a.got.view_of().any({ g => g is .Changed | .Undone | .Sending | .Halted | .Saved { .. } | .Joined | .NotJoined | .Parted { .. } | .Turned { .. } | .IsSet | .MadeAgent { .. } })
     if !out.unsure { out.failed = .None }
     .Some(out)
 }
@@ -344,6 +347,12 @@ priv fn hand_over(e: Errand, what: daemon.NewAccount, account: i64, sends: bool,
         .Err(why) => .Some(why.clone()),
     }
     Answer { errand: e.clone(), got: [], failed }
+}
+
+/// Asks for one thing, unless the one before it got no answer. When that comes late, it would be taken for the answer to this one.
+priv fn ask_in_turn(mut c: daemon.Client, call: actions.Call) -> actions.Output needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if c.is_lost() { fail .Failed { why: "the daemon does not answer" } }
+    c.run(call)?
 }
 
 /// Does errands over one connection, until it is lost.
@@ -404,8 +413,18 @@ priv fn attend_to(mut c: daemon.Client, config: daemon.Config, here: Here, leave
                 e = now
             }
             let ready: Result<Errand, keep.Trouble> = try before(e, here.home)
+            if e.what is .MakeAgent {
+                let r: Result<Errand, actions.Refusal> = try {
+                    let known: actions.Output = ask_in_turn(mut c, .ListAgents)?
+                    with_token(e, config.store, if known is .Agents { list, .. } { list.clone() } else { [] })?
+                }
+                ready = match r {
+                    .Ok(x) => .Ok(x.clone()),
+                    .Err(why) => .Err(keep.Trouble { why: why.text() }),
+                }
+            }
             let a: Answer = match ready {
-                .Ok(x) => if x.what is .Join { what, account, sends } { hand_over(x, what, account, sends, post, go, { call => try c.run(call) }) } else { fetch(x, today(), { call => noted(x, marks, move (try c.run(call))) }) },
+                .Ok(x) => if x.what is .Join { what, account, sends } { hand_over(x, what, account, sends, post, go, { call => try ask_in_turn(mut c, call) }) } else { fetch(x, today(), { call => noted(x, marks, move (try ask_in_turn(mut c, call))) }) },
                 .Err(t) => Answer { errand: e.clone(), got: [], failed: .Some(.Invalid { why: t.why.clone() }) },
             }
             // An account that was not tried is not added either, so it is no question what became of it.
@@ -417,15 +436,18 @@ priv fn attend_to(mut c: daemon.Client, config: daemon.Config, here: Here, leave
                 a = after_page(a, config.store)
             } else if e.what is .TakeFiles { to: .Apart, .. } {
                 a = after_lift(a, config.store)
-            } else if e.what is .TakeFiles | .TakePicture | .Glance | .Attach {
+            } else if e.what is .TakeFiles | .TakePicture | .Glance | .Attach | .Appoint {
                 a = if here.phone { after_on_phone(a, "${here.folder ?? ""}/${std.sys.Clock.now()}", { p, opens => post.with_mutex({ mut x => if opens { x.opens.push(p.clone()) } else { x.saves.push(p.clone()) } }) }) } else { after(a, here.folder, { p => try keep.open(p) }) }
             }
+            drop_token(a, config.store)
             if here.phone { marks.with_mutex({ mut m => m.decoded(a.errand) }) }
             post.with_mutex({ mut p =>
                 p.errand = .None
                 p.answer = .Some(a.clone())
             })
             outward.ring()
+            // The next errand goes over another connection, where no old answer can come.
+            if c.is_lost() { return }
         }
     }
     // The next connection begins with news, whatever happened to this one.

@@ -267,7 +267,23 @@ def talk(home):
     check(True, "the token is in no other file")
 
 
+def demo():
+    """The mail of the demo: who waits there is counted, and nothing else is said. Before the rules in core/machine.blood it was 20."""
+    folder = tempfile.mkdtemp(prefix="agent-test-")
+    try:
+        store = f"{folder}/demo.db"
+        here = os.path.dirname(os.path.abspath(__file__))
+        subprocess.run([sys.executable, f"{here}/demo-store.py", MAIL, store], check=True, stdout=subprocess.DEVNULL, timeout=120)
+        home = Home(folder, False)
+        home.store = store
+        got = home.mail("waiting", "--count")
+        check(got == "you owe 17\nthey owe 0\n", f"of 25 messages in the demo, 17 threads wait: {got.split()}")
+    finally:
+        shutil.rmtree(folder)
+
+
 def main():
+    demo()
     for loopback in [False, True]:
         folder = tempfile.mkdtemp(prefix="agent-test-")
         home = Home(folder, loopback)

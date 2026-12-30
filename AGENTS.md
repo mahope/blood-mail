@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk tray editor app phone
+blood lint core spell safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub devices update place keep movein daemon mcp terminal bench live program release look desk tray editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 ENGINE_FULL=1 blood test engine --release          # the engine with its real limits and long pages; do it after changing its rules or its
                                                   # drawing. Without it, that is tried with small limits; about a minute
@@ -26,6 +26,9 @@ scripts/apart-test.py build/mail-app              # the process that draws messa
 scripts/update-test.sh                            # real processes that update a small program, 160 of them killed; under a minute.
                                                   # Run it after changing place/
 scripts/update-try.sh                             # the real program updates itself from a page on this computer; some minutes
+scripts/mac-test.sh                               # on a Mac: who can read a file, the dark theme and the clipboard, against the real system; seconds
+scripts/build-mac-app.sh SOURCE OUT --test        # the app for a Mac, from the patched source; some minutes
+scripts/linux-window.sh DIR                       # what the window for Linux is built with, unpacked in a folder; prints the compiler to use
 scripts/patched-source.sh DIR                     # the source for the app and for Windows, see patches/README.md
 scripts/measure.sh                                # speed, about a minute; not in CI
 scripts/kill-test.sh                              # kills a writing process 160 times; run it after changing store/
@@ -52,7 +55,8 @@ tests both in a few seconds, without building anything.
 
 | Folder | What it does | May use |
 |---|---|---|
-| `core` | Reads mail; writes text and Markdown; threads; search words; domains with other letters (`domain.blood`). A time in words (`when.blood`), and whose turn it is after a message (`turn.blood`) | nothing outside itself |
+| `core` | Reads mail; writes text and Markdown; threads; search words; domains with other letters (`domain.blood`). A time in words (`when.blood`), and whose turn it is after a message (`turn.blood`). What a message says about a delivery, an appointment or a code (`bounce`, `calendar`, `dates`, `code`, `tnef`) | nothing outside itself |
+| `spell` | Whether a word is Danish or English, and what was meant. The words are in it, see [spell/LICENSES.md](spell/LICENSES.md) | nothing outside itself |
 | `safe` | Makes the HTML of a hostile mail safe to show, and that of a signature safe to send | nothing outside itself |
 | `extract` | The words in an attached file, for the search: PDF, office documents, text, web pages and calendars | `core` |
 | `aside` | Has files read by `extract` in a process of their own, with a limit on time and memory. The process is the program itself with the word `--read-files` | `extract`, other programs |
@@ -62,7 +66,7 @@ tests both in a few seconds, without building anything.
 | `engine` | Lays out and draws HTML and CSS. Made by others: `engine/OURS.md` says where it is from and what we changed. Not linted | nothing outside itself |
 | `drawn` | A message drawn by the engine, in pieces, and where its words, links and pictures stand | `engine`, `safe` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
-| `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for | files |
+| `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for. What the owner has made, and what is said about threads and messages (`mine.blood`) | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
 | `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock. `door.blood` is where others connect to `hub` | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
@@ -71,17 +75,19 @@ tests both in a few seconds, without building anything.
 | `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, asks what a connection costs, lets the key store of the system close and open a few bytes, and takes a question to the process without rights that Android keeps for the app. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own. `key.blood` is the key for them, and moves it so that a good copy is always left: see ADR 23 | `own`, files, randomness |
 | `share` | What makes the devices of one owner alike, encrypted so that a server between them cannot read it: the account code, the keys to sign in with, pieces, devices, and a new key when one is taken out. The cryptography is libsodium, in C, in `share/sodium`: those files are never edited, and `scripts/sodium.sh` compares them with the release. See [ADR 20](docs/adr/0020-devices.md) | `core`, randomness |
-| `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. Not to be used yet. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
+| `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
+| `devices` | What a device does to be like the others: it decides from the store what to ask the server (`Desk`), and asks without the store (`Job`). See [ADR 27](docs/adr/0027-devices-client.md) | `share`, the store, `vault`, `net` |
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
 | `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
+| `movein` | Reads the mail of other programs, to move it here: mbox files, Thunderbird folders and Outlook `.pst` files ([ADR 42](docs/adr/0042-moving-in.md)). It only reads | `core`, files |
 | `keep` | The owner's files, for the command line and the window: saves without writing over anything, marks what came from the internet on Windows, opens only what may be opened, and reads what goes in a draft | `core`, files, other programs |
 | `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program. `join.blood` tries and adds an account, for the command line and the window | all of the above |
 | `mcp` | The Model Context Protocol without a connection: lines in, what to ask the daemon, lines out. The tools for the catalog's actions | `core`, `actions` |
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
 | `program` | The name of the program and where its store is | `own`, the environment, files |
-| `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
+| `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; Windows and a Mac answer | the system |
 | `tray` | The icon beside the clock, one program for each store, messages about new mail, and what starts when the owner signs in. In C; only Windows has it. Run `scripts/background-try.py` on Windows after changing it. See [ADR 29](docs/adr/0029-background.md) | the system |
-| `desk` | HTML on the clipboard, and files that are dragged out of the window. In C; only Windows does all of it | the system |
+| `desk` | HTML on the clipboard, and files that are dragged out of the window. In C; Windows and a Mac do all of it | the system |
 | `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers. `join.blood` is the form for a new account | actions, the daemon, `ui`, `vault` |
 | `android` | The app for Android: what Java calls in `app`, and the Java. `app/phone.blood` and `app/pages.blood` are what is shown | `app`, Android |
@@ -108,6 +114,7 @@ tests both in a few seconds, without building anything.
 - Who is asking is decided by the connection, in `Hall.greet`, and nowhere else. No request may say it. An agent is read from the
   store again for each request ([ADR 8](docs/adr/0008-agents.md)).
 - What an agent has no access to is "not found", in the same words as what does not exist. That is also so in lists, counts and errors.
+- A code to sign in with is given to the owner alone. What an agent gets goes through `without_codes` in `actions/extra.blood`, and a new action that gives text of a message has to be there too ([ADR 30](docs/adr/0030-what-a-message-says.md)).
 - A new action is in a tool in `mcp/tools.blood`, or in the list there of those left out.
 - HTML in a signature comes from `safe.clean_signature` and from nowhere else, and is cleaned again before it is shown or sent. Its pictures are fetched
   by the daemon in `net/gather.blood`, once, when the owner keeps it, and by nothing else ([ADR 19](docs/adr/0019-who-it-is-from.md)).
@@ -129,6 +136,8 @@ tests both in a few seconds, without building anything.
   the server for something that was just put there.
 - What looks like a mistake before sending is found in `compose/check.blood` and `actions/findings.blood`, never in the window or the command line. It
   never stops anybody, and says nothing that who asks cannot read ([ADR 16](docs/adr/0016-check-before-sending.md)).
+- A field of a template is `[{name}](fill:)` in a draft, and is made by `compose/template.blood` and nothing else. `no_fields` in `actions/send.blood` refuses to
+  send a message with one, every time and for everybody. Braces that somebody wrote are letters.
 - A message with a chosen time is in the same queue, and nothing may hurry it: `posts.at` is looked at wherever `posts.due` is. 12 hours late is a draft again
   ([ADR 18](docs/adr/0018-later.md)).
 - A time is read from words once, by `core.when`, and is a moment in UTC from then on. The clock and the zone are passed in. Only the daemon looks at the clock for it.
@@ -141,8 +150,8 @@ tests both in a few seconds, without building anything.
   failed or that `X-Real-IP` is missing, and no more. Everything that comes in has a size, a number of values and a time before it is read, and a change of several rows is one transaction.
 - No network code outside `net`, apart from the daemon's own socket and the test programs in `live`. No setting turns off a check of TLS.
 - We have reviewed Blood's TLS client and cryptography ourselves, and nobody independent has. Say it like that. `vault` takes a
-  password for a server on another computer only on Linux and Windows, and only over TLS. Do not lift that for a system where the check
-  of file permissions has not been tried.
+  password for a server on another computer only over TLS, and only on Linux, Windows and a Mac. Do not lift that for a system where the check
+  of file permissions has not been tried: `scripts/mac-test.sh` does it for a Mac.
 - On Android the same rules hold as on Linux, and it was tried there that a key others can read is refused. The program can be ended the moment the owner
   leaves it, so nothing that was written may wait for a timer then ([ADR 22](docs/adr/0022-android.md)).
 - Released builds are never made with `--dev`.
@@ -166,6 +175,8 @@ tests both in a few seconds, without building anything.
   an `Answer` or a call to the daemon, because those are copied. An account is tried with `NewAccount` in `daemon/join.blood` and in no other way.
 - A password is never in an argument, a message, the log or the database. Nor is the token of an agent: the database has its hash.
 - A released step in `store/schema.blood` is never edited. Add a new one.
+- The search index is called `words` and `marks`, or `words_b` and `marks_b` after an account was removed. Ask with `Store.words()` and `Store.marks()`, also in a new step of the schema. What is
+  left of a removed account is never said to be gone before `Store.clear_file` has ended ([ADR 26](docs/adr/0026-what-a-removed-account-leaves.md)).
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
 - A version is put in place only by `daemon.renew`, and only when nobody has the store open. The copy of a store is never put back without looking at the
   store first ([ADR 11](docs/adr/0011-updates.md)).

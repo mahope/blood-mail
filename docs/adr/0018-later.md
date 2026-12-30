@@ -108,11 +108,19 @@ The last column is the short moment in SMTP that [ADR 9](0009-smtp-sending.md) i
 ### Who waits for whom is worked out when a message comes in, from its headers
 
 Each message that a person wrote gets a row when it is stored, in `letters`: it is from the owner, it asks the owner, or it is from somebody else to others. The newest row in a thread
-says who is to write next. No server is told, nothing is fetched for it, and no text is read by it.
+says who is to write next. No server is told and nothing is fetched for it. The text is only read for thanks, and for what goes first.
 
 - **What a machine sent gets no row**, so it changes nothing: a newsletter does not ask, and "I am away until Monday" is not an answer. It is a machine when it says so
   (`List-Id`, `List-Unsubscribe`, `Auto-Submitted`, `Precedence`, an empty `Return-Path`, a report about delivery), when the subject starts as automatic answers do, or when
   nobody reads the address it is from.
+- **Other signs count only in a message that answers nothing**, from somebody the owner has never written to: the address of a desk (`orders@`, `billing@`, `faktura@`, but not
+  `info@` or `support@`), a field that a service for shops writes, and a page of four tables or more with a picture from the net. A person at such a desk who answers is a
+  person. In doubt it is a person: one that is missing is worse than one too many (`core/machine.blood`).
+- **An answer that only says thanks** asks for nothing.
+- **An answer from another account of the owner is an answer.** It names the message that it answers, and that name is looked up in the other accounts. Who sees only some accounts
+  is told only what those say.
+- **What asks for something is first**, by a question mark or words such as "let me know" and "kan du". It is a guess, so nothing is hidden by it.
+- **When these rules change, the mail from the last 60 days is looked at again**, a little at a time. What the owner has said about a thread stays.
 - **It asks the owner** when an address of the account is in `To`, with at most four others. A copy does not ask.
 - **Only what is in the sent mail is from the owner.** Anybody can write the owner's address in `From`.
 - **What the owner has put away is not on the lists**: a snoozed thread, one in the trash, and one with an answer that waits to be sent. Junk was never there. After 60 days nobody
@@ -127,14 +135,11 @@ What this costs: it is wrong when the headers do not say enough. `gen/talks.bloo
 
 | Kind | Of 1000 | Wrong | What it says |
 |---|---|---|---|
-| A person says thanks after the owner has answered | 30 | 30 | You owe an answer |
-| A receipt that looks like a letter | 20 | 20 | You owe an answer |
-| A newsletter that looks like a letter | 10 | 10 | You owe an answer |
 | An automatic answer that does not say it is one | 10 | 10 | You owe an answer, and they do |
 | A person writes to an address of the owner that the program does not know | 10 | 10 | Nothing |
-| The 16 other kinds | 920 | 0 | |
+| The 19 other kinds | 980 | 0 | |
 
-So 300 of the 370 threads under "You owe an answer" belong there, and 10 are missing. All 180 under "They owe you" do, and 10 are missing. We chose the kinds and how many
+So 300 of the 310 threads under "You owe an answer" belong there, and 10 are missing. Before the signs above it was 300 of 370. All 180 under "They owe you" do, and 10 are missing. We chose the kinds and how many
 there are of each, so this says which mistakes are made and not how often they are in a real mailbox.
 
 To work out both lists takes 4.5 ms (half of the runs, 6.3 ms at most in 95 of 100) in a store with 31,000 messages, 1,000 threads of them from the last weeks.
