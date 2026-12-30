@@ -194,6 +194,15 @@ int32_t mail_own_costs(void) {
     return out;
 }
 
+int64_t mail_own_memory(int32_t whole) {
+    MEMORYSTATUSEX m = {0};
+    m.dwLength = sizeof(m);
+    if (!GlobalMemoryStatusEx(&m)) { return -1; }
+    if (whole) { return (int64_t)m.ullTotalPhys; }
+    /* When the page file is full too, no program gets what is free. */
+    return (int64_t)(m.ullAvailPhys < m.ullAvailPageFile ? m.ullAvailPhys : m.ullAvailPageFile);
+}
+
 void mail_own_use_store(mail_own_store store) { (void)store; }
 
 /* For this user, and never for the whole computer: then every user of it could open it. It never asks anyone anything. */

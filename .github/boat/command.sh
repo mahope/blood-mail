@@ -15,9 +15,9 @@ p=$(bash scripts/install-blood.sh) || exit 9; export PATH="$p:$PATH"; blood --ve
 f=0; t() { n=$1; shift; s=$(date +%s); rc=0; "$@" >"$UD/$n.txt" 2>&1 || rc=$?; echo "$n exit $rc ($(( $(date +%s) - s )) s)"; [ $rc = 0 ] || { f=1; tail -40 "$UD/$n.txt" | cut -c1-300; }; }
 echo "install exit 0 ($(( $(date +%s) - T0 )) s)"
 # The split follows measured time. A package that is in no part, or in two, is an error in every part.
-P1="sync place terminal actions hub mcp"
+P1="sync place terminal actions hub mcp aside devices"
 P2="app look store daemon editor"
-P3="core safe compose imap smtp net jmap oauth own vault share update keep"
+P3="core safe extract compose imap smtp net jmap oauth own vault share update keep desk movein spell tray"
 want=$(sed -n 's/^    packages=(\(.*\))$/\1/p' scripts/test.sh | tr ' ' '\n' | sort); have=$(printf '%s\n' $P1 $P2 $P3 | sort)
 [ -n "$want" ] && [ "$want" = "$have" ] || { echo "the parts are not the packages in scripts/test.sh:"; diff <(echo "$want") <(echo "$have"); exit 8; }
 mine=P$PART; mine=${!mine}; [ -n "$mine" ] || exit 8

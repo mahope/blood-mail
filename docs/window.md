@@ -49,6 +49,10 @@ People are in full weight while unread. What machines send is quieter, and never
 - No text is ever lost. A draft that gives way to another is among the drafts, and every line there can be opened.
 - `C` is always a new and empty message. It goes from the account that is open, or else from the address used last.
 - An answer without a word in it is asked about once before it is sent, as other slips are.
+- **A PDF opens where the message was**, with a click on it. Esc goes back to the message. "Open outside" is always there, also when the page cannot be drawn.
+- **Who signed a message stands between its first lines and its text**, in one sentence. A signature is grey only when it fits and somebody vouches for the key.
+  Otherwise it has the colour of the text. There is no lock and no green tick: those say more than is known.
+- An encrypted message has the button "Open with your key" there. What it opens goes away with the thread.
 
 ### From, and the signature
 
@@ -69,6 +73,9 @@ People are in full weight while unread. What machines send is quieter, and never
   and the line says so. If something had just left, the line says that too.
 - Stopping twice does not start them again. Starting is a choice of its own.
 - "No" takes one letter only while the request itself is in use, not after a click somewhere else.
+- A reason is written under the bar, over the message, so that the message can be read meanwhile. `Esc` takes the field away and not the request.
+- To correct a request opens it where drafts are written. It is the owner's from then on, and closing it sends nothing.
+- Making an agent and what it can reach are in the settings. The token is never shown, only what to copy for the program that is the agent.
 
 ## Undo, and what is on its way
 

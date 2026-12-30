@@ -13,13 +13,15 @@ a project of its own, and is not made by those who make Blood.
 The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP or IMAP server, also Gmail with its labels, groups mail
 in threads, searches it, writes it as Markdown, and can archive, delete, move, label, mark and undo. There is a command line, a
 daemon that does the syncing, and an app that reads, searches, archives, copies, writes and sends, and syncs while it is
-open. On Linux and Windows it can use a server on another computer, over TLS. On a Mac it only takes a password for a
-server on the same computer, such as the test server. See [SPEC.md](SPEC.md) for the plan.
+open. On Linux, Windows and a Mac it can use a server on another computer, over TLS. See [SPEC.md](SPEC.md) for the plan.
+
+What old Outlook packs into a `winmail.dat` is shown as the files and the message that it is.
 
 ## Try it
 
 **Download** the newest [release](https://github.com/mahope/blood-mail/releases/latest) and unpack it with `tar -xf`. For Windows it has the app,
-`mail-app.exe`, and the command line, `mail.exe`. Keep the `fonts` folder beside them. For Linux on x64 it has the command line, `mail`.
+`mail-app.exe`, and the command line, `mail.exe`. Keep the `fonts` folder beside them. For Linux on x64 it has the same, `mail-app` and `mail`. There
+`desktop/install.sh` puts the app among your programs, with its icon, and `desktop/install.sh --remove` takes it away again. The app needs a driver for Vulkan.
 Up to 0.1.3, the programs for Windows also need Microsoft's [Visual C++ runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) for
 x64. Many other programs bring it along, but a new Windows does not have it, and without it neither of them starts.
 The app gets later versions by itself. The command line looks when you say `mail update`. See [New versions](#new-versions).
@@ -32,13 +34,14 @@ export PATH="$(scripts/install-blood.sh):$PATH"
 blood pkg fetch                          # the packages in package.lock, once
 blood build cli --release -o build/mail
 
-build/mail import some-folder            # .eml files; the same message is added only once
+build/mail import some-folder            # .eml, mbox, Thunderbird folders and Outlook .pst; added only once, never sent
 build/mail list
 build/mail search "from:anna invoice has:attachment after:2026-01-01"
 build/mail search boat --threads         # each thread once, with the words around what was found
 build/mail people anna                   # the addresses of those you write with
 build/mail read 1885266562394960
 build/mail read 1885266562394960 --html > page.html     # the HTML it came with, made safe. Nothing is fetched
+build/mail read 1885266562394960 --unseal    # opens one that was encrypted to you. See Signed and encrypted below
 build/mail markdown --thread 1885266562394960          # several numbers make one text
 build/mail markdown --search "from:anna offer" --out notes # a file for each thread
 build/mail save 1885266562394960 --out papers          # the files of a message
@@ -48,9 +51,13 @@ build/mail delete 1885266562394960       # to the bin of its account. `list --bi
 build/mail undo
 build/mail snooze 1885266562394960 --until "fri 9"     # away from the inbox until then. See Until later below
 build/mail reply 1885266562394960 --body "Yes, on Friday."
+build/mail forward 1885266562394960 --to bo@example.com --whole # the message as a file, unchanged and with all its headers
+build/mail again 1885266562394960        # a new draft with its text and files, and its recipients when you sent it
+build/mail copy-to 1 books@example.com --hidden # everything from account 1 gets a copy. `none` stops it
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
 build/mail attach 1 plan.pdf boat.jpg    # the draft gets a copy of each; `detach 1 2` takes the second out
+build/mail attach 1 boat.jpg --size small # photos can be made medium or small; where one was taken is always left out
 build/mail account signature 1 "**Ida**, Example Ltd"   # under everything that account sends. See Signatures below
 build/mail send 1                        # leaves after ten seconds; `undo` takes it back
 build/mail send 1 --at "fri 9"           # leaves then, while the program or a daemon runs. See Until later below
@@ -63,6 +70,55 @@ Several threads as Markdown are one text: a list with subject, people and dates,
 heading. Text that was quoted from an earlier message in it is there once. It has room for 4 MB, made from at most 67 MB of mail. When that is
 not enough, whole threads are left out, and the text says how many and which. `--search` takes the newest 50 threads, or as many as `--limit` says, and tells you
 when there are more. `--out` names the files after date and subject, and never replaces one: a name that is taken gets a number.
+
+### Signed and encrypted
+
+A line above a message says whether it is signed, by whose key, whether the signature fits, and who vouches for that key. S/MIME and OpenPGP are both read. A signature
+of an old kind that others can copy is said to prove nothing, and so is a key that nobody vouches for: anybody can make one in your name.
+
+What was encrypted to you opens with your own key. Add it from the file that your other mail program exports, and write the password of that file:
+
+```sh
+build/mail sealed add ann.p12            # .p12 or .pfx for S/MIME, or a secret key that OpenPGP has exported
+build/mail sealed                        # which keys are here. `sealed remove KEY` takes one away
+```
+
+In the window it is "Keys for encrypted mail" in the settings, and "Open with your key" above the message. What is opened is only on the screen: it is not stored, and is not found by
+a search. An answer to it is not encrypted, so it quotes nothing. No agent can open one. The program does not sign or encrypt yet, and nobody independent has
+reviewed this part ([ADR 33](docs/adr/0033-signed-and-encrypted.md)).
+
+### Leaving a list
+
+A newsletter says in its headers how to get off it. `mail unsubscribe 1885266562394960` shows how, and which computer or address would be told. With `--yes` the program sends the one request
+that some lists take. For the others it says where to write, or which page to open. In the app, **Leave this list** is under the message and in the menu of the right button: it asks first, makes the draft
+or opens the page, and then offers to archive the rest from the same sender. `mail newsletters` lists those that sent at least three messages in half a year without one being opened.
+
+**Whoever has the list learns that somebody reads mail at your address.** So nothing is asked before you say yes, there is no button in spam, and no agent can do it. A server that answers has heard you:
+it can take some days before the mail stops ([more](docs/adr/0029-leaving-a-list.md)).
+
+### Marks and folders of your own
+
+`1` to `9` put a coloured mark on a thread, and the same key takes it off. They are called Urgent, Paid, To do, Waiting, Important, Private, Work, Later and Idea until you give them other names. `0`
+lists them, and makes a **folder that is only here** from the name that you write: for a case with mail from several accounts, or in an account that is read-only.
+
+```sh
+build/mail own                                       # the marks, the folders, and how many threads each has
+build/mail own paid --put 1885266562394960           # `--take` takes it off again
+build/mail own "Case 7" --make
+build/mail own "Case 7"                              # the threads in it
+```
+
+**No server is told, and the mail is not moved or copied.** Your phone and other mail programs do not show them, and neither does another computer with Blood Mail yet. A thread is there from whatever folder it is in, but
+not while it is in the bin or in spam. When the server deletes the mail, it is gone from the folder too. Removing the folder leaves the mail where it is
+([more](docs/adr/0028-things.md)).
+
+### New senders
+
+Settings, or `mail new-senders on`, keeps mail from anybody who has never written to you before out of the inbox. It is off until you ask for it. The mail waits under **New senders**: `+` lets the sender in, with all of their mail now
+and later, and `-` keeps it out. Nothing is deleted or moved, no server is told, and both can be undone.
+
+Somebody that you have written to is never new, and neither is anybody whose mail was here when you turned it on, or an answer in a conversation with somebody you know. **A code for signing in, or a receipt from a new shop,
+waits there too**, so look when you expect one. Your phone and other mail programs show all of it in the inbox. An agent sees which mail waits, and cannot let anybody in.
 
 ### Until later
 
@@ -114,6 +170,14 @@ build/mail signature remove 1 --short
 build/mail write 1 --signature "The shop"                  # only this message. Or a number, none, or on for that of the address
 ```
 
+Texts that you use again are templates. What stands in braces is filled in, or has to be before the message can be sent:
+
+```sh
+build/mail template write "Meeting" "Hello {first name}, it is on {date}."   # --quick makes it a short answer
+build/mail template list                                                     # with what has to be filled in
+build/mail template use 12 "Meeting"                                         # in draft 12, over what is written there
+```
+
 A signature from an HTML file is sent as it was, with its tables, styles and pictures by `https` address. Scripts, forms, style sheets, hidden
 text and everything else that is not known to be harmless are left out, and you are told what. Its pictures are fetched
 once when you keep it, to show them in the window, and again only with `mail signature fetch 1`. Whoever has them learns your internet address then. What is sent has only their address.
@@ -145,9 +209,17 @@ store that an earlier version made on Linux keeps the files as they were, so its
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
 order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `in:`, `date:`, `before:`, `after:` and `account:`
 narrow it down. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
-searched, also the bin and spam; `-in:bin -in:spam` leaves those out. When some mail is not on the computer yet, or could not be read, the
-search says how much. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
+searched, also the bin and spam; `-in:bin -in:spam` leaves those out. Where the server does not say which folders those are, they are known by
+their names, and the search says which it left out. When some mail is not on the computer yet or could not be read, or an account has stopped,
+the search says so. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
+
+Words with letters such as æ, ø and å are found without them too: `soren` and `soeren` find Søren. A word that no mail has is read as the nearest
+one that is there, and the window says so. `--best`, and "Best first" in the window, put what has the words in the subject or in names before
+what has them in the text.
+
+All of the text is searched. The end of long messages is in a second index, in `mail.db.search` beside the store. The daemon makes it in the
+background, and waits while there is little memory or less than 10 GB free on the disk. It can always be deleted: it is made again from the mail.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
 comes. Mail that is already here keeps what was written then, also when a new version reads mail better. A message that
@@ -173,7 +245,8 @@ cp -r app/fonts build/fonts              # it looks for them beside itself
 build/mail-app                           # or build/mail-app STORE
 ```
 
-Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The keys:
+Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The buttons beside an open message do not show
+their keys, but `Ctrl+K` does. The keys:
 
 | Key | Does |
 |---|---|
@@ -183,32 +256,45 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Home`, `End` | The start and the end of the open message |
 | `O` | Unfold or fold the messages of a thread |
 | `→`, `←` | Go to the next message of the thread, or the one before, and unfold it. A click in a message chooses it too |
-| `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
+| `M`, `Shift+M` | Copy the message, or the thread, as Markdown, or in the form chosen in the settings |
+| `Shift+T` | Show the message as HTML, as Markdown or as plain text |
 | `X` | Mark the line, and move on |
 | `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
 | `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
+| Drag, two clicks, three clicks | In an open message: mark words, one word, a paragraph. `Shift` with a click or an arrow goes on from there |
+| `Ctrl+C`, `Ctrl+A` | In an open message: copy what is marked with its looks, or mark all of the message |
+| Right button, menu key, `Shift+F10` | What can be done with what is there: a message, words, a link, a picture, a file, a folder |
 | `E`, `Z` | Archive, undo |
 | `Del` or `#` | Delete: move to the bin |
+| `Shift+V` | Move to a folder. Write part of its name. Those used last come first |
+| `B` | Star, or take the star off the thread |
+| `!` | Mark as spam. In the folder for spam: not spam, so back where it was |
 | `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
+| `1` to `9` | Put a coloured mark on the thread, or take it off |
+| `+`, `-` | Under New senders: let this one in, or keep it out |
+| `0` | Choose a mark or a [folder that is only here](#marks-and-folders-of-your-own), or make one |
 | `Y` | See who waits for an answer |
 | `I` | Say that the thread needs no answer. In the bin: put back where it was |
 | `C` | Write a new message |
 | `R`, `A`, `F` | Reply, reply to all, forward. In a thread it is the message that you chose, which has a tone behind its first line. Each message has its own buttons too |
 | `Ctrl+Enter` | Send. `Z` takes it back for ten seconds, or as long as you choose in the settings |
+| `Ctrl+Alt+Enter` | In an answer: send, and archive the thread. `Z` takes both back |
 | `Ctrl+Shift+Enter` | Send later. It is under Drafts until then, where `Enter` opens it and `E` takes it back. Both make it a draft again |
 | `Ctrl+Shift+A` | While you write: tell me if nobody has answered in 3 days. Again for 7, 14 and not at all |
 | `D` | Drafts |
-| `P` | Open a file in the message |
-| `W`, `Shift+W` | Save a file, or all of them |
+| `P` | Open a file in the message. A PDF opens here |
+| In a PDF | `Space`, arrows, `Home` and `End` move, `+` `-` `0` change the size, `M` copies the words of the page, `S` puts a picture of your signature on it, `W` saves it or the signed copy, `R` answers with that copy, and `P` opens the PDF in another program |
+| `W`, `Shift+W` | Save a file under a name that you choose, or all of them in a folder |
 | `N` | Copy the name of a file |
 | `Shift+P` | The files in all mail. There, `/` chooses which |
 | `U` | Mark as read or unread |
 | `L` | Open a link in the message, after showing where it goes |
 | `Q` | Show or hide the quoted text at the end |
+| `Shift+O` | Read the message one word at a time: `Space` waits, the arrows move and change the speed, `Esc` stops |
 | `G` | All inboxes |
-| `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
+| `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, `N` does not, `Shift+N` does not and says why, and `C` lets you correct it first |
 | `Ctrl+Shift+Y` | Send once more what can have arrived already, after the window has said so. Also while you write |
-| `B` | Take back what an agent is sending |
+| `B` | Take back what an agent is sending, as long as it can be |
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
 | `V` | Update now, when there is a new version |
@@ -218,9 +304,18 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 `H` and `Ctrl+Shift+Enter` offer four times that fit the hour, and you can type another one, such as "fri 9". The line under what you type says how it was
 understood. A thread that has come back says why in its row: "Snoozed until now", or "Back with an answer". This is kept [on this computer only](#until-later).
 
-When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
+Unread mail from people is bold. What a list or a machine sent has only the mark of its account while it is unread.
+
+A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
+Without that it would be far down in the list, and nobody would see it. When many come at once, somebody has moved old mail to the account, and they stay where their dates put them.
+
+When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I`, `U`, `B`, `!` and `Shift+V` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
+
+When no folder has the name that you write for `Shift+V`, it makes one. The menu of the right button on a folder makes one in it, gives it another name, or deletes it when it is empty; `Ctrl+K` does the same for the folder that is open.
+Labels are in `Ctrl+K` and in the menu of the right button. One that is on all the lines is taken off, and a new name makes a label. Only what of a
+thread is in the list is moved: your answers stay in sent mail. An account that only reads keeps its mail where it is, and says so.
 
 After a change a line at the bottom says what was done, with a button for `Z`. It stays for ten seconds, and as long as the pointer is on it.
 Several changes right after each other are one line, and `Z` takes them back one by one. Later, "Undo" with what it undoes is near the top of `Ctrl+K`.
@@ -228,6 +323,9 @@ Several changes right after each other are one line, and `Z` takes them back one
 Delete moves a thread to the bin of its account, here and on the server, and only what is in that account. Nothing is deleted forever by
 the program: the server empties its own bin when it wants to. Bin on the left shows what is there. An account that is read-only says so and changes
 nothing, and so does one whose server has no bin.
+
+Under an account stands how many of its messages could not be fetched and are only on the server. What became of a message that you sent, when it did not go as it should, stays there
+until you click it away, also when the window has been closed for weeks.
 
 A search shows each thread once, with the words around the one that was found, which is bold with a box behind it. The line above the list
 says that it is a search, for what, how many threads there are, and how to leave it.
@@ -252,6 +350,29 @@ While you write:
 | `Ctrl+Shift+G` | All your signatures, to choose another one for this message |
 | `Ctrl+Shift+S` | Leaves the signature out of this message, or puts it back |
 | `Ctrl+Shift+F` | Add a file |
+| `Ctrl+Shift+T` | Your templates, to put one where the cursor is |
+| `Tab`, `Shift+Tab` when a template has fields | The next field, or the one before |
+
+A template is a text that you keep, with places to fill in: "Hello {first name}, it is on {date}". `{first name}`, `{name}` and `{subject}` are filled in from the
+message, when the recipient has a name. An address is never used as one. Any other words in braces are a field that you fill in, and a message with a field left is never
+sent: not by pressing Send twice, not at a later time, and not by the command line or an agent. Braces that you write yourself are only braces. Write
+templates under Settings, Signatures, or save what you have written with `Ctrl+K` and "Save this as a template".
+
+`Shift+R` on a message shows short answers, such as "Thank you!", and a digit sends one at once to the one who wrote. It can be taken back for as long as
+other messages. Mark a template as a short answer, and yours are there in the place of ours.
+
+"Edit the quote" under an answer puts the quoted message in your text, so that you can answer it line by line or take out what nobody needs. `Enter` in a quote splits
+it, and `Enter` on two empty lines after each other leaves it. It is text from then on, without its layout and pictures.
+
+**Send and archive** is `Ctrl+Alt+Enter`, or always for answers when you choose that in the settings. It is off until you do. Mail that came
+into the thread after the one you answer, and that you have not read, stays in the inbox. A message that is sent later archives nothing.
+
+`Ctrl+K` also has "Write this again as a new message" and "Forward as a file, just as it is". The first takes the recipients only from a message
+that you sent yourself. The second attaches the message byte for byte, so whoever gets it sees all its headers, also the hidden recipients and
+the servers it passed, when the message has them.
+
+**A copy of what is sent** from an account can go to somebody, such as a bookkeeper: choose who in the settings, as Cc or Bcc. They are put in each
+new draft, where you see them and can take them out. It is never added to a message that is on its way, and only you can change it.
 
 You see the formatting and never the marks, and a `*` that you type is a `*`. What you paste is text, because `ui` does not give the
 formatting of what was copied in another program yet. An address that you paste on chosen words makes them a link.
@@ -266,15 +387,19 @@ take over what the server has, and change your name.
 
 From is the first line of a message. A click on it, or `Enter` when it has the focus, shows your addresses right under it: the five that you used last,
 and then all of them by account, each with its signature. Write a part of an address, a name or an account to find one. An account that is
-read-only is there and says so. An answer goes from the address that the message came to, also when that was a copy. A new message
+read-only is there and says so. When an answer is from one, that stands over the text at once, with a button for the address that you can answer from. The address
+is never changed without that. An answer goes from the address that the message came to, also when that was a copy. A new message
 goes from the account that is open, and otherwise from the address that you used last ([more](docs/adr/0019-who-it-is-from.md)).
 
 HTML mail is shown as it was made, with its colours, pictures and layout. The app draws it itself, without a browser: no script in it is
 ever run, and a picture on another computer is fetched only when you ask, unless you choose otherwise in the settings. A message that is
-too large or too odd to draw is shown as text, and in the settings you can have all mail as text. `mail read --html` gives the HTML that a message came with, made safe
+too large or too odd to draw is shown as text. Each message can be shown as HTML, as Markdown, which is only what it says with headings, lists, tables and
+links, or as plain text. That is remembered for its sender, and the settings say what the rest begin with. Text that its sender wrote as Markdown is shown
+with its formatting ([more](docs/adr/0027-reading-and-copying.md)). `mail read --html` gives the HTML that a message came with, made safe
 to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
 where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
+A link that writes to somebody opens a draft here. All that the link filled in can be seen there, and nobody it asked for a copy to is added.
 The address of a link is taken out of the text, and ↗ stands where it was. `L` lists the links with who
 each one goes to and its address, and a click on a paragraph lists those in it. A name with letters of another alphabet is written out as `xn--`, apart from
 æ, ø, å, ä, ö and ü, and when the words before a link name another place than the address, the real one is shown beside
@@ -284,12 +409,16 @@ beside the time, and nothing in the line moves.
 
 The files of a message are listed under it with name, kind and size, and pictures also show small. A click opens one, and it is
 saved in your folder for downloads first, never over another file. A program, a script, a shortcut, a web page or a document that can have
-macros is only saved, and the window says why. When there are several, the keys ask which. [ADR 15](docs/adr/0015-files.md) says more.
+macros is only saved, and the window says why. When there are several, the keys ask which. On Windows and a Mac a file can also be dragged to a folder or another program, and a click on its name opens it, and files that are dropped on the window go in the draft that is open. [ADR 15](docs/adr/0015-files.md) says more.
 
 `Shift+P`, or Files on the left, lists the files in all mail, newest first, with who sent each and its subject. `/` narrows them by one kind,
 or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` with picture, document, sheet, archive or other, `larger:` and
 `smaller:`. They work in every search. The words are looked for in the whole message, and the names of its files are a part of it. `Enter` goes to the
 message. Small pictures that belong to signatures and the layout are left out until you ask for them.
+
+Words that are spelled wrong in Danish and English get a line under them, without a network. The menu of the word (right click, or `Shift+F10`) offers what was meant and can add it to your own words. Where the words come from is in [spell/LICENSES.md](spell/LICENSES.md).
+
+"Photos: full size" beside "Add a file" says how large the photos are that you add from then on. Where a photo was taken is always left out.
 
 `Ctrl+Shift+F` adds a file to what you write. On Windows and a Mac that is the system's own dialog, and `Ctrl+V` also takes files and
 pictures that were copied in another program. On Linux you write or paste the path, because `ui` has neither there yet, and
@@ -329,11 +458,12 @@ button, over TLS with a full check. When it does not work, the form says why and
 The password is drawn as dots, is not said by a screen reader and cannot be copied. The form works in a window of 360 by 640 points without a
 keyboard. Signing in with a browser is still [on the command line](#accounts-and-the-daemon).
 
-**An account only reads until you say otherwise**: nothing is changed on its server, and nothing is sent. "Let an account send, or only read" opens it,
+**An account only reads until you say otherwise**: nothing is changed on its server, and nothing is sent.
+You can still mark its mail as read, flag it and archive it. That is [kept on this computer only](docs/adr/0028-kept-here.md). "Let an account send, or only read" opens it,
 and closes it again. With IMAP it first needs a server for sending, and signs in there once before anything is changed.
 
-The window has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
-system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
+The window has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. On a Mac its tests have run too, and it has been opened
+with invented mail, but nobody has used it. On Windows and a Mac it follows the system: dark or light, until `T` chooses the other one, and no movement when the system is told to show less of it.
 
 **Android.** `scripts/build-android.sh --try` builds an app for phones with 64-bit ARM and Android 9 or newer. It is the same program with pages of its own, and
 keeps the mail on the phone ([decision](docs/adr/0022-android.md)). It has run in an emulator only, an account that signs in with a browser cannot be added in it, and while it is closed it looks for new mail only about every fifteen minutes.
@@ -358,7 +488,7 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   you leave the page. "Reset all" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
   one: on Windows and Android, from 90 to 130 %. macOS and Linux do not. A phone has no small text and no close lines, because a finger needs the
   room. Nothing that you send changes.
-- **Reading:** mail as it was made or as text, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
+- **Reading:** mail as it was made, as Markdown or as text, what is copied, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
   you say so), and whether the next message or the list comes after archiving and deleting.
 - **Writing:** how long a message can be taken back (5, 10, 20 or 30 seconds), whether `R` answers the sender or everybody, which account new mail is
   from, and whether it is sent with formatting.
@@ -367,12 +497,20 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   asks first. Letting agents send from an account takes one more yes.
 - **Signatures and names:** the name, the signature, and what answers get, for each address you send from. "Change the text" opens a new message
   with the signature open for writing, and the page is there again when you close it. Not on a phone.
-- **Agents:** what each can reach, and whether it goes on or is paused. What it can reach is changed with `mail agent allow`.
+- **Agents:** make one, and say what each can reach and until when, whether it can send and how much, and whether it goes on or is paused. Removing one
+  takes one more yes. Not on a phone, where no agent runs.
 - **New versions:** by themselves, only told about, or never asked for. Nothing is marked until you have chosen. A program that cannot update
   itself says why.
 - **Keyboard shortcuts:** all of them.
 
 What you choose about reading, writing and searching is kept on this device only, beside the store, in a file that ends in `.choices`.
+
+**When the window is closed**, on Windows. Under "In the background" in the settings you choose what closing it means. From the start it ends the
+program. With "Keep it running" there is an icon beside the clock: mail is fetched, and what you have put off comes back and leaves at its time. A click
+on the icon opens the window where you left it, and "Quit" in its menu ends all of it. It can also start when you sign in to Windows, and then without a
+window. Starting it once more shows the window that is there. In the same place you choose whether Windows tells you about new mail: not at all,
+only from people who have written to you, or all of it, with or without the sender and subject, for which accounts, and in which hours not. The number on the
+button in the taskbar is how much is not read.
 
 A choice is kept at once. If it could not be, the page says why and shows how it is. Without a connection its row says that it waits.
 
@@ -388,7 +526,10 @@ An agent that asks sees only the accounts it has access to and itself, and no co
 ## Agents
 
 An agent is a program that acts for you, such as a language model with tools. It gets a name, a token, and access to the
-accounts that you say, and to nothing else. This lets one read an account and write drafts there:
+accounts that you say, and to nothing else.
+
+In the window it is made under Settings, Agents: write a name, choose a level for each account, and copy what the program that is the agent has to be told.
+The token is in a file that only you can read, beside the mail, and is never shown. The same on the command line lets one read an account and write drafts there:
 
 ```sh
 build/mail agent add helper --out ~/.config/mail/helper.token   # only you can read the file
@@ -399,6 +540,9 @@ build/mail agent list
 The levels are `read`, `sort`, `draft`, `organise` and `manage`, and each has what comes before it. An account that the agent has
 no access to does not exist for it. `mail account private 1 on` closes an account to all of them.
 
+Access can end by itself: `mail agent allow helper 1 draft --until "in 3 days"`, or an hour, a day, 7 or 30 days in the window. What the agent has asked for or
+has in line then ends with it. An agent that is done can also give its access back, with `end_access`.
+
 **Connect it with MCP.** `mail mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io), versions 2026-07-28 and 2025-11-25, on
 standard input and output. It needs the daemon or the app to be running. Many programs take this:
 
@@ -407,7 +551,12 @@ standard input and output. It needs the daemon or the app to be running. Many pr
 ```
 
 **Sending is closed.** An agent can ask with `request-send`. You see the message as it will be sent, with `S` in the app or
-`mail agent requests` and `mail agent request 1`, and your yes is for exactly that. To let it send by itself, say yes twice:
+`mail agent requests` and `mail agent request 1`, and your yes is for exactly that. You can say no with a reason (`Shift+N`, or `mail agent answer 1 no --because TEXT`), or
+correct it and send it yourself (`C`, or `mail agent correct 1 --seal SEAL`). The agent gets the reason, or what you changed.
+
+**It hears of new mail** with `wait_for_news`, or `mail news --after MARK --wait 50`: what has come to the accounts it has access to, and your answers. It learns nothing about other accounts.
+
+To let it send by itself, say yes twice:
 
 ```sh
 build/mail account agents-send 1 on
@@ -441,7 +590,7 @@ What this does not do:
   listens. What protects you is what the agent cannot do. Do not open an account for sending to an agent that reads something it must not pass on:
   it can carry text from one account to another.
 
-`mail agent --help` has the rest. The app cannot add agents or change their access yet.
+`mail agent --help` has the rest. On a phone nothing about agents can be changed, because none runs there.
 
 ## Accounts and the daemon
 
@@ -462,7 +611,7 @@ at once, are sent when the server can be reached, and are taken back with an exp
 
 The app has a daemon in it. If one runs already for the same store, the app uses that, and if that one ends, the app goes
 on with its own. So `mail` works while the app is open, with the same answers, and there is no need to start a daemon
-for the app. A message that waits to be sent when the app is closed leaves at once, or is a draft again if an agent sent it. Changes that have not reached the
+for the app. If you close the app while a message can still be taken back, it asks whether to send it now, keep it as a draft, or not to close. It asks about messages from other windows and the command line too. If the computer shuts down first, the message is a draft again and you are told the next time. What an agent sent is a draft again. Changes that have not reached the
 server are sent the next time.
 
 Without any daemon the commands use the store themselves, and `mail sync` does one round. It can give up: when the
@@ -489,6 +638,12 @@ address whose servers the program knows, such as one at gmail.com.
 
 When the domain does not say where its mail is, the usual names are given as **a guess**, and called that. In JSON `found` is `false` then, and the
 names are in `guess` and not in `servers`. When only the server for reading is known, the one for sending is the guess, and the only one in `guess`. When there is no answer, or it is not a domain on the internet, it says why, and the exit code is not 0.
+
+**Removing an account** (`mail account remove ACCOUNT`, or "Remove an account" in the app) is not the same as deleting mail, unless the account has no server. Deleting moves a message to the trash, also on the server.
+Removing an account takes the copy on this computer away, with its passwords. Nothing goes to the trash, and nothing is changed on the server. What is only here is lost: sent mail that the server has no copy of yet, changes that it has not got yet, drafts, signatures that no other account uses, what is snoozed, reminders and the settings of the account.
+**The mail of an account without a server, such as mail that you imported, is deleted, and that can be the only copy.** The account is gone at once. What is left of its text in the file is cleared away a little later, when nobody uses the program. It needs free room on the disk, and cannot be done with more than about 1 GB of mail. The app and `build/mail status` say so until it is
+done ([how, and what can stand in the way](docs/adr/0026-what-a-removed-account-leaves.md)). Copies made with `build/mail backup` still have it. So have the copies that an update made
+beside the store: most go after about seven days, but not on Android, in a program that you built yourself only with a command while no daemon runs, and never one named `mail.db.damaged` ([which, and for how long](docs/adr/0026-what-a-removed-account-leaves.md#what-still-has-the-account)).
 
 **An account on an IMAP server** has one address for reading, and another for sending:
 
@@ -557,6 +712,7 @@ password it is `mail account sending 1 smtps://smtp.gmail.com`. What you signed 
 build/mail archive 1885266562394960                        # takes it out of the inbox, and nothing else
 build/mail label Travel 1885266562394960                   # puts a label on, and makes it if it is not there
 build/mail move 12 1885266562394960 --from 9               # puts on the label of folder 12 and takes off that of 9
+build/mail spam 1885266562394960                           # to the folder for spam. With --off, back where it was
 build/mail folder make 1 Travel/Norway
 build/mail folder rename 12 Trips                          # and those inside it
 build/mail folder remove 12                                # the mail stays. This cannot be undone
@@ -573,7 +729,8 @@ build/mail folder remove 12                                # the mail stays. Thi
 ### All accounts
 
 `mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes
-anything. You can read all of its mail. What nobody has read stays unread, and the window says so over the message. Such an account never connects to a server for sending.
+anything. You can read all of its mail. What you read, flag or archive is marked here, and its server is not told, also not when you let the account change mail later (undo such a mark in this version, and not in one before 0.1.9). Moving, labels and the bin
+need the server, and are refused. Such an account never connects to a server for sending.
 
 **Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
 command line. It is kept in a file only you can read, encrypted with a key in another folder
@@ -589,8 +746,8 @@ When a password has changed, `mail account password 1` takes the new one, or "Wr
 server first. Mail, drafts and what waits to be sent stay. If the account sends through another server or with another name, the second
 line is for that password, and when it is empty that one stays as it is and is not tried.
 
-**A server on another computer.** Only over TLS 1.3, and for now only on Linux and Windows. On a Mac the program refuses to
-save the password, because the check that others cannot read the files has not been tried there. Without encryption it
+**A server on another computer.** Only over TLS 1.3, on Linux, Windows and a Mac. On a Mac the program also refuses to save a password
+in a file that an access list opens for others, or on a disk that ignores who owns the files. Without encryption it
 only talks to `127.0.0.1` and `::1`. No setting changes any of this. A certificate that is not right is always refused, and
 the program says what is wrong with it and what to do. A server with a certificate of its own needs one that is not
 marked as an issuer (CA), signed by an issuer that your computer trusts.
@@ -603,11 +760,36 @@ What you should know before you use it:
 - Certificate Transparency is not checked.
 - That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.
 
-**Core dumps.** On Linux the command line, the daemon and the app keep their memory out of core dumps from the start. On
-Windows and a Mac they do not: a crash report there can have a password in it.
+**Core dumps.** On Linux and a Mac the command line, the daemon and the app keep their memory out of core dumps from the start. On
+Windows they do not: a crash report there can have a password in it.
 
 **Building.** What you use, and what is released, is built with `--release`. A build with `--dev` is only for working on the
 code.
+
+## The same accounts on several devices
+
+This is new, and has only been used in tests. A server that you run yourself (the package `hub`) keeps your accounts, signatures and names the same on
+your devices. All of it is encrypted before it leaves a device, and the server has no key. **No mail and no password for mail travels.** A daemon has to run.
+**Nothing is shared, and no server is asked, before you make an account there and say which mail accounts to share.**
+
+```sh
+build/mail devices create https://sync.example.com me@example.com --device Desk     # asks for a password and the invitation, and shows a code
+build/mail devices sign-in https://sync.example.com me@example.com --device Laptop  # on the next one: the password and the code
+build/mail devices share work home       # on the first one: these mail accounts, and no others. Or: share --all
+build/mail devices                       # how it goes, what is shared, and what it asks you
+build/mail devices answer 1 yes
+build/mail devices new-key --without Laptop
+```
+
+`share` takes the whole choice each time, and `share none` ends all of it. What you leave out stays on every device that has it, and nothing is deleted. An account that you add
+later is not shared before you say so. If a device already has an account that another one shares, the two are joined, unless you have left it out on that device.
+Each of them keeps what it has said about that account, and gets what only the other has said. After that a change is for both. When it takes the place of a signature that only one of them had, that one is kept beside it, as "Kept from this device". The signatures and
+the name of an account go along with it, and so do all signatures that belong to no address, as soon as one account is shared. While a device shares nothing, what you do to those there is not told to the others, and nothing changes
+them there. If you share again, a signature that you deleted in between comes back, and one that was changed is there twice. What you left out on a device is forgotten when you sign out there.
+
+Write the code down. Nobody can give you another one, and it is needed with the password on each new device. A new device shows you which devices are there
+before it takes anything, and the others ask you about the new one. An account that comes from another device is read-only and has no password there, until
+you give it one with `mail account password` and open it with `mail account read-only ACCOUNT off`. An agent sees only how it goes and how many questions wait.
 
 ## New versions
 
@@ -631,7 +813,7 @@ minutes and nothing is being sent. Then one line says it. Only you can do or see
 - **A new version is tried first.** If it fails twice, the one before is used again by itself. Nothing is sent or changed before it has worked. If it is stopped before that, the audit log does not say
   what you looked at meanwhile.
 - **When the store changes, a copy is made first**, and kept beside it for seven days as `mail.db.kept`. You can go back to it, but what you wrote since is
-  lost, and mail that waited to be sent is a draft again. Changes that a server had not got are not done. The copy also has what you have deleted since. When another
+  lost, and mail that waited to be sent is a draft again. Changes that a server had not got are not done. The copy also has what you have deleted since, and accounts that you have removed. When another
   version has come after that, or you came from a version before 0.1.3, the copy cannot be used.
 - **It needs room for two copies of your mail** while the store is changed, and a fifth of one and 67 MB more. On a disk where a file cannot have two names it is three copies, but not for a version that you install by hand. The second one has `original` in its name, and no version puts it back by itself. It goes seven days after a new version has worked. If the new version did not work and you stay with 0.1.3 or older, it stays until you remove it.
 - **Nothing is put in place** where another program or an administrator looks after the files. Then you are only told.
@@ -733,6 +915,8 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [core](core) | Reads mail, writes text and Markdown, finds threads and search words |
 | [compose](compose) | Reads what you write, and makes the message to send from it |
 | [editor](editor) | The text you write in, with its formatting |
+| [pdf](pdf), [bloodpdf](bloodpdf) | Shows a PDF and puts a picture of a signature in a copy, and the library it uses for that |
+| [seal](seal) | Reads mail that is signed or encrypted with S/MIME or OpenPGP |
 | [store](store) | The database, search, undo, the queue of changes for the server, and the audit log |
 | [actions](actions) | The catalog of actions: the one way to do anything, with access checks |
 | [net](net) | The only code that opens connections: HTTPS, limits, and the read-only lock |
@@ -740,6 +924,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [oauth](oauth) | Signs in at a provider with a browser, and keeps the tokens |
 | [sync](sync) | Keeps the store and a server the same |
 | [vault](vault) | The passwords |
+| [tray](tray) | The icon beside the clock on Windows, and messages about new mail |
 | [own](own) | Closes files to other users, and keeps passwords out of core dumps |
 | [keep](keep) | Saves and opens files from messages, and reads those that go in a draft |
 | [update](update), [place](place) | What a signed release is, and the versions that stand beside the program |
@@ -759,8 +944,8 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [spikes/html](spikes/html) | Can Windows' web view show hostile HTML mail without scripts or network traffic? |
 | [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
 
-Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, only the common
-Western character sets are decoded, and folders can be made, renamed and removed only where they are labels, as at Gmail.
+Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, and a folder that is not a label
+can be removed only when it is empty.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
 [PRIVACY.md](PRIVACY.md) says what the program sends and to whom, which is not much.
@@ -771,5 +956,6 @@ Western character sets are decoded, and folders can be made, renamed and removed
 
 It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed, and some files of
 [libsodium](share/sodium/README.md), under the [ISC license](share/sodium/LICENSE). The
-typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt). The test server, Stalwart, is a
+typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt), and the tables for older character sets are
+from the Encoding Standard, under the [BSD 3-Clause License](core/ENCODING-LICENSE.txt). The test server, Stalwart, is a
 separate program under the AGPL. It is only downloaded and talked to by the tests: none of its code is here.
