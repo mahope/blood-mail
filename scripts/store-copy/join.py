@@ -44,11 +44,27 @@ HEARS = '''def hears(pids):
 '''
 
 
+# A message in HTML is drawn in a second process of the same program, without a window. It ends by itself when the first one is gone, but one that is
+# slow must not be taken for the program. So when there is one of ours and no window, it is waited for a little, and then the program is started.
+OPENS = ('''        if not processes(folder)[0]: subprocess.Popen([os.path.join(folder, "mail-app.exe")], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"windows": len(windows(processes(folder)[0])) if wait(lambda: windows(processes(folder)[0]), ask["most"]) else 0}
+''', '''        began, last = time.monotonic(), None
+        while time.monotonic() - began < ask["most"]:
+            apps, now = processes(folder)[0], time.monotonic()
+            if windows(apps): break
+            if last is None and (not apps or hears(apps) or now - began > 15) or last is not None and not apps and now - last > 5:
+                last = now
+                subprocess.Popen([os.path.join(folder, "mail-app.exe")], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.25)
+        return {"windows": len(windows(processes(folder)[0]))}
+''')
+
+
 def newer():
     """While the store is changed the disk is looked at all the time, and the change is ended before it has too little room. And a program beside the
     clock can be closed. That one may first wait for mail that can still be taken back, and for a slow server."""
     line = "            least = min(least, shutil.disk_usage(STORE.parent).free)\n"
-    return same(change(text_of("swap.py"), (line, line + '            if least < KEEP_FREE: raise Stop("there is too little room")\n'), ("CLOSING = 60  #", "CLOSING = 90  #"), ("def idle():\n", HEARS + "def idle():\n"), ("        found = windows(apps)\n        for h in found", "        found = hears(apps) or windows(apps)\n        for h in found")), "same.py", "newer.py", says="Puts a version with a newer format")
+    return same(change(text_of("swap.py"), (line, line + '            if least < KEEP_FREE: raise Stop("there is too little room")\n'), ("CLOSING = 60  #", "CLOSING = 90  #"), OPENS, ("def idle():\n", HEARS + "def idle():\n"), ("        found = windows(apps)\n        for h in found", "        found = hears(apps) or windows(apps)\n        for h in found")), "same.py", "newer.py", says="Puts a version with a newer format")
 
 
 def copy(version):

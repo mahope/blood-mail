@@ -1,8 +1,8 @@
 # Tries newer.py in Windows with four versions and invented mail: one that is installed, a small change with the same format of the store, one that
 # stays beside the clock when its window is closed, and one with a newer format. First the released 0.1.3 is changed to the installed one with swap.py, so everything that lies there is what lies on a real
 # computer after that. All stores are made anew each time. For a machine that is thrown away. Every line that begins with RED is a mistake.
-#     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|sent|large|breaks GIGABYTES
-# With `-small` after cuts, used or large the small change is what is installed: it came by same.py, on top of what came by swap.py.
+#     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|sent|page|large|breaks GIGABYTES
+# With `-small` after cuts, used, page or large the small change is what is installed: it came by same.py, on top of what came by swap.py.
 import pathlib, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -469,10 +469,9 @@ def refused():
     now = json.loads(h.mail("status", "--json", exe=h.exe).stdout)["status"]
     code, out = asks()
     ok("the program that runs says it too", code == 0 and ours() > 0 and line(out, name) == str(sum(a["url"] != "" and (a["synced"] <= 0 or a["wanted"] > 0) for a in now)), out)
-    h.quit()
 
     title("something is on its way out")
-    h.do("open")
+    ok("the window is still open", ours() > 0)
     n = str(json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"][0]["draft"])
     h.mail("send", n, exe=h.exe)
     code, out = h.do("see")
@@ -642,6 +641,91 @@ def tray():
     ok("and closes", code == 0 and ours() == 0, out)
 
 
+def drawers():
+    """The processes of our window: those with no word, and those that draw a message. Each with the number of the one that started it."""
+    ask = "Get-CimInstance Win32_Process -Filter \"Name='mail-app.exe'\" | ForEach-Object { '' + $_.ProcessId + ' ' + $_.ParentProcessId + ' ' + $_.CommandLine }"
+    lines = [l.split(" ", 2) for l in subprocess.run(["powershell", "-NoProfile", "-Command", ask], capture_output=True, text=True).stdout.splitlines() if l.strip()]
+    of = lambda draws: {int(a): int(b) for a, b, c in lines if ("--place-messages" in c) == draws}
+    return of(False), of(True)
+
+
+def still(pid, on):
+    """Stops a process where it is, or lets it go on, so that it is there for as long as the try needs it."""
+    import ctypes
+    from ctypes import wintypes as w
+    K = ctypes.WinDLL("kernel32")
+    K.OpenProcess.restype = w.HANDLE
+    p = w.HANDLE(K.OpenProcess(0x0800, False, pid))
+    done = getattr(ctypes.WinDLL("ntdll"), "NtSuspendProcess" if on else "NtResumeProcess")(p)
+    K.CloseHandle(p)
+    return done == 0
+
+
+def page():
+    """A message in HTML is open, so the program is two processes. Closing waits for both, and one that is left does not keep the program shut."""
+    h = Computer("page", SIZE)
+    eml = h.top / "eml"
+    eml.mkdir()
+    (eml / "1.eml").write_bytes(b"From: Ann <ann@example.test>\r\nTo: Me <me@example.test>\r\nSubject: Secretpage\r\nDate: Tue, 29 Dec 2026 10:00:00 +0000\r\nMessage-ID: <page@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<table><tr><td style='color:red'>Secretred</td><td><b>Secretbold</b></td></tr></table>\r\n")
+    h.mail("import", "--account", "Secretname", "--address", "me@example.test", str(eml), exe=h.exe)
+    shutil.rmtree(eml)
+    message = h.number("SELECT max(id) FROM messages")
+
+    def shown(what):
+        # What a version leaves for the next one, so that the same message is open again.
+        h.store.with_name("mail.db.view").write_text(f"mail view 1\n1280 800\ninboxes 0\n{message} 1\n0\n", encoding="ascii", newline="\n")
+        h.window()
+        first, draw = drawers()
+        ok(f"{what}: the message is open, and is drawn by a process of its own", len(first) == 1 and len(draw) == 1 and set(draw.values()) == set(first), (len(first), len(draw)))
+        return first, draw
+
+    def both(what):
+        shown(what)
+        began = time.monotonic()
+        code, out = h.do("close", change=[ALONE])
+        ok(f"{what}: both end when it is asked to close", code == 0 and ours() == 0 and not h.wal(), out)
+        print(f"      closed in {time.monotonic() - began:.1f} s", flush=True)
+        code, out = h.do("open")
+        ok(f"{what}: it opens again", code == 0 and len(drawers()[0]) == 1, out)
+        code, out = h.do("close", change=[ALONE])
+        ok(f"{what}: and closes", code == 0 and ours() == 0, out)
+
+    def one_left(what, before=False):
+        first, draw = shown(what)
+        if len(draw) != 1: return
+        slow = next(iter(draw))
+        ok(f"{what}: the one that draws hangs", still(slow, True))
+        code, out = h.do("close", change=[ALONE, (b"CLOSING = 90  #", b"CLOSING = 10  #")])
+        ok(f"{what}: it is said that not all has ended, and nothing is forced", code == 2 and "did not close in time. Nothing was forced" in out and drawers() == ({}, draw), out)
+        code, out = h.go()
+        ok(f"{what}: and nothing is changed", code == 2 and "the program runs" in out or h.stands() == "new", out)
+        if before:
+            code, out = h.end(h.start("same", "open"), False)
+            ok(f"{what}: the helper from before opens nothing now", code == 2 and "no window came" in out, out)
+        code, out = h.do("open")
+        now = drawers()
+        ok(f"{what}: the window opens beside the one that is left", code == 0 and len(now[0]) == 1 and slow in now[1], (out, len(now[0]), len(now[1])))
+        ok(f"{what}: the one that is left goes on, and ends by itself", still(slow, False))
+        for _ in range(40):
+            if slow not in drawers()[1]: break
+            time.sleep(0.25)
+        ok(f"{what}: it is gone", slow not in drawers()[1])
+        code, out = h.do("close", change=[ALONE])
+        ok(f"{what}: and the program closes", code == 0 and ours() == 0, out)
+
+    title("what is installed")
+    both("installed")
+    one_left("installed", True)
+    h.fresh()
+    code, out = h.go()
+    ok("the new one is put in place", code == 0, out)
+    h.is_well("forward", "new")
+    title("the new one")
+    both("new")
+    one_left("new")
+    h.back("back", "anyway")
+
+
 def large():
     # As many messages as a real owner has, when a large store is asked for.
     letters = 33_000 if SIZE >= 2_000_000_000 else 3000
@@ -737,7 +821,7 @@ def breaks():
         red += not good
 
 
-try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "large": large, "breaks": breaks}[WHAT]()
+try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "page": page, "large": large, "breaks": breaks}[WHAT]()
 finally:
     if ours(): print(f"      {ours()} of ours still run", flush=True)
 left = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
