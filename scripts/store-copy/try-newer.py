@@ -1,7 +1,7 @@
 # Tries newer.py in Windows with four versions and invented mail: one that is installed, a small change with the same format of the store, one that
 # stays beside the clock when its window is closed, and one with a newer format. First the released 0.1.3 is changed to the installed one with swap.py, so everything that lies there is what lies on a real
 # computer after that. All stores are made anew each time. For a machine that is thrown away. Every line that begins with RED is a mistake.
-#     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|large|breaks GIGABYTES
+#     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|sent|large|breaks GIGABYTES
 # With `-small` after cuts, used or large the small change is what is installed: it came by same.py, on top of what came by swap.py.
 import pathlib, sys
 
@@ -301,7 +301,7 @@ def used():
     h.do("close", change=[ALONE])
     was = sum_of(h.store)
     code, out = h.do("lost")
-    ok("it is said", code == 0 and "without losing anything: NO" in out and "drafts that are not as before" in out, out)
+    ok("it is said", code == 0 and line(out, "drafts that are only in the new version") == "1" and "without losing anything: NO" in out and "drafts that are not as before" in out, out)
     code, out = h.do("back")
     ok("it is not thrown away", code == 2 and "that would be lost" in out and h.stands() == "new" and sum_of(h.store) == was, out)
     code, out = h.do("back", "sure")
@@ -442,13 +442,13 @@ def refused():
     h.quit()
     h.fresh()
     code, out = h.go()
-    ok("and nothing is put in place", code == 2 and "waits to be sent" in out, out)
+    ok("and nothing is put in place", code == 2 and "1 waits to be sent in the copy" in out and h.stands() == "old", out)
     h.write("UPDATE posts SET draft = 0, stage = 'filing'")
     code, out = h.do("close")
     ok("sent mail that the server has no copy of is seen too", code == 2 and "on its way out" in out, out)
     h.fresh()
     code, out = h.go()
-    ok("and stops it", code == 2 and "on its way" in out and h.stands() == "old", out)
+    ok("and stops it", code == 2 and "1 waits to be sent in the copy" in out and h.stands() == "old", out)
 
 
 def chain():
@@ -484,6 +484,40 @@ def chain():
     code, out = h.go()
     ok("and the new format can come without the small change", code == 0, out)
     h.is_well("directly", "new")
+
+
+def sent():
+    """No message may go out twice because the copy comes back."""
+    h = Computer("sent", SIZE)
+    title("a message gets a time right before the program is closed")
+    h.do("open")
+    n = str(json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"][0]["draft"])
+    day = time.strftime("%Y-%m-%d", time.localtime(time.time() + 30 * 86400))
+    asks = b'    r = in_session("close", CLOSING, idle=IDLE)\n'
+    code, out = h.do("close", change=[ALONE, (asks, f"    subprocess.run([str(used_program()[1]), '--store', str(STORE), 'send', {n!r}, '--at', {day!r}], capture_output=True, stdin=subprocess.DEVNULL)\n".encode() + asks)])
+    ok("it was ready, and is stopped when it has been closed", code == 2 and "ready to close: yes" in out and "waits to be sent" in out and ours() == 0, out)
+    h.fresh()
+    code, out = h.go()
+    ok("the copy is counted, and nothing is put in place", code == 2 and "1 waits to be sent in the copy" in out and h.stands() == "old", out)
+    h.is_well("after that", "old")
+    code, out = h.do("open")
+    ok("the window opens again, with the message still planned", code == 0 and "at a chosen time 1" in out, out)
+    h.quit()
+
+    title("a message that waited has been sent since")
+    h.fresh()
+    # As if nobody had counted before the change.
+    blind = [(b"    say(\"the copy is the same as the store\", f\"yes, {since()}\")\n    none_waits_in(copy)\n", b""), (b'    if on_its_way(STORE): raise Stop("something waits to be sent, or is on its way")\n', b"")]
+    code, out = h.go(change=blind)
+    ok("in place, with a message that waits", code == 0 and h.number("SELECT count(*) FROM posts") == 1, out)
+    h.write("DELETE FROM posts")
+    was = sum_of(h.store)
+    for words in (), ("anyway",):
+        code, out = h.do("back", *words)
+        ok(f"`back {' '.join(words)}` says how many, and moves nothing", code == 2 and "1 waits to be sent in the copy" in out and h.stands() == "new" and sum_of(h.store) == was, out)
+    ok("nothing waits, so nothing goes out twice", h.number("SELECT count(*) FROM posts") == 0)
+    code, out = h.do("back", "anyway", change=[(b"        none_waits_in(copy)\n        if not anyway", b"        if not anyway")])
+    ok("without the count it would wait once more, so the count is what stops it", code == 0 and h.number("SELECT count(*) FROM posts") == 1, out)
 
 
 def seen_windows():
@@ -639,7 +673,7 @@ def breaks():
         red += not good
 
 
-try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "large": large, "breaks": breaks}[WHAT]()
+try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "large": large, "breaks": breaks}[WHAT]()
 finally:
     if ours(): print(f"      {ours()} of ours still run", flush=True)
 left = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
