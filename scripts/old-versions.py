@@ -145,7 +145,8 @@ def through(how, old):
         t.end()
 
 
-for how in ["imap", "jmap", "labels"]:
-    for old in OLDS:
-        through(how, old)
-print("all of it went well")
+if __name__ == "__main__":
+    for how in ["imap", "jmap", "labels"]:
+        for old in OLDS:
+            through(how, old)
+    print("all of it went well")
