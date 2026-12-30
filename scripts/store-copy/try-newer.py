@@ -673,7 +673,6 @@ def breaks():
         h.mail("status", exe=h.exe)
         code, out = h.do("undo")
         ok("undo after use: it stays", h.stands() == "new", out)
-        if h.stands() != "new": return
         h.draft("Secretlater", "new")
         code, out = h.do("back")
         ok("work that is only there: it stays", h.stands() == "new", out)
@@ -686,7 +685,7 @@ def breaks():
         ("half a program counts as a whole one", "the middle: all of", (b"    try: return bool(files) and all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items())", b"    try: return folder.is_dir() and (folder.name != 'Blood Mail' or all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items()))")),
         ("the tables are not compared", "rows are gone: ", (b"    if differs: raise", b"    j['here only'] = here_only(STORE)\n    if False: raise")),
         ("it is not looked at what would be lost", "work that is only there", (b"        if not anyway: none_lost(j)\n", b"")),
-        ("it goes back by itself after use", "undo after use: it stays", (b"    if by_itself and here not in (", b"    if False and here not in (")),
+        ("it goes back by itself after use", "undo after use: it stays", (b"    if by_itself and here not in (\"old\", None): none_used(j)\n", b"")),
         ("the store is not put back", "back: the store is byte for byte", (b'        mark_newer(j, "back: the new store is to be put aside")\n', b"        mark_newer(j, 'back: done')\n        return\n")),
         ("a copy from before is cleaned up", "forward: what swap.py left", (b"    mark_newer(j, \"done\")\n", b"    for p in STORE.parent.glob('mail.db.original-*'): p.unlink()\n    mark_newer(j, \"done\")\n")),
         ("the note of swap.py is used", "the middle: what swap.py left", (b'NEWER = WORK / "new-format.json"', b"NEWER = NOTE")),

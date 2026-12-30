@@ -232,9 +232,9 @@ def go_backward(j, anyway=False, by_itself=False):
         keeps = False
     if not keeps:
         say_new_drafts(j)
+        if copy.stat().st_size != j["size"] or sum_of(copy) != j["sum"]: raise Stop("the copy is not what it was. Nothing was moved")
         none_waits_in(copy)
         if not anyway: none_lost(j)
-        if copy.stat().st_size != j["size"] or sum_of(copy) != j["sum"]: raise Stop("the copy is not what it was. Nothing was moved")
         if not BACK.exists() and STORE.exists() and shutil.disk_usage(STORE.parent).free < j["size"] + KEEP_FREE: raise Stop("there is too little room to put the copy back. Nothing was moved")
     if here != "old":
         if not has(old, j["old files"]): raise Stop("the old program is not whole. Nothing was moved")
