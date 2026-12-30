@@ -1,0 +1,156 @@
+namespace extract
+
+// The two ciphers that PDF files are locked with, and only for reading files that open without a password. Nothing here protects anything, and
+// nothing outside this package may use it: it takes no care that how long it works says nothing about the key.
+
+/// Bytes with RC4. The same again gives back what it was.
+priv fn rc4(key: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b.to_vec()
+    if key.len() == 0 { return out }
+    let s: [u8; 256] = [0u8; 256]
+    for i in 0u64..256 { s[i] = i.to_u8() }
+    let j: u64 = 0
+    for i in 0u64..256 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) & 255
+        let x: u8 = s[i]
+        s[i] = s[j]
+        s[j] = x
+    }
+    let i: u64 = 0
+    j = 0
+    for k in 0..out.len() {
+        i = (i + 1) & 255
+        j = (j + s[i].to_u64()) & 255
+        let x: u8 = s[i]
+        s[i] = s[j]
+        s[j] = x
+        out[k] = out[k] ^ s[(s[i].to_u64() + s[j].to_u64()) & 255]
+    }
+    out
+}
+
+/// A key for AES, ready for one of the two ways. `mixed` has what one byte becomes in a round, and `last` in the last one.
+struct Aes { rounds: u64, keys: Vec<u32>, mixed: Vec<u32>, last: Vec<u32> }
+
+priv fn turned(x: u32, bits: u32) -> u32 { x >> bits | x << (32 - bits) }
+priv fn doubled(x: u32) -> u32 { (x << 1 ^ (if x >= 128 { 0x11B } else { 0 })) & 255 }
+priv fn word_at(b: [u8], at: u64) -> u32 { b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32() }
+
+/// What each byte is changed to. It is worked out, as the standard says it, and not written down here.
+priv fn changed_bytes() -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(256, 0x63)
+    let (p, q): (u32, u32) = (1, 1)
+    for _ in 0..255 {
+        // `p` goes through all the numbers but 0, and `q` is what gives 1 together with it.
+        p = p ^ doubled(p)
+        q = q ^ (q << 1 & 255)
+        q = q ^ (q << 2 & 255)
+        q = q ^ (q << 4 & 255)
+        if q >= 128 { q = q ^ 9 }
+        let x: u32 = q << 8 | q
+        out[p.to_u64()] = (q ^ x >> 7 ^ x >> 6 ^ x >> 5 ^ x >> 4) & 255 ^ 0x63
+    }
+    out
+}
+
+/// `key` has 16 or 32 bytes.
+priv fn aes_key(key: [u8], back: bool) -> Option<Aes> {
+    if key.len() != 16 && key.len() != 32 { return .None }
+    let n: u64 = key.len() / 4
+    let rounds: u64 = n + 6
+    let s: Vec<u32> = changed_bytes()
+    let keys: Vec<u32> = []
+    for i in 0..n { keys.push(word_at(key, i * 4)) }
+    let add: u32 = 1
+    for i in n..(rounds + 1) * 4 {
+        let x: u32 = keys[i - 1]
+        if i % n == 0 {
+            x = each_changed(s, turned(x, 24)) ^ add << 24
+            add = doubled(add)
+        } else if n == 8 && i % n == 4 {
+            x = each_changed(s, x)
+        }
+        keys.push(keys[i - n] ^ x)
+    }
+    let mixed: Vec<u32> = Vec.filled<u32>(256, 0)
+    if !back {
+        for i in 0u64..256 {
+            let (one, two): (u32, u32) = (s[i], doubled(s[i]))
+            mixed[i] = two << 24 | one << 16 | one << 8 | (two ^ one)
+        }
+        return .Some(Aes { rounds, keys, mixed, last: s })
+    }
+    let last: Vec<u32> = Vec.filled<u32>(256, 0)
+    for i in 0u64..256 { last[s[i].to_u64()] = i.to_u32() }
+    for i in 0u64..256 {
+        let one: u32 = last[i]
+        let two: u32 = doubled(one)
+        let four: u32 = doubled(two)
+        let eight: u32 = doubled(four)
+        mixed[i] = (eight ^ four ^ two) << 24 | (eight ^ one) << 16 | (eight ^ four ^ one) << 8 | (eight ^ two ^ one)
+    }
+    // The keys the other way round, and those in the middle mixed as the bytes are.
+    let turned_keys: Vec<u32> = []
+    for r in 0..rounds + 1 {
+        for k in 0..4 {
+            let x: u32 = keys[(rounds - r) * 4 + k]
+            if r > 0 && r < rounds {
+                x = mixed[s[(x >> 24).to_u64()].to_u64()] ^ turned(mixed[s[(x >> 16 & 255).to_u64()].to_u64()], 8) ^ turned(mixed[s[(x >> 8 & 255).to_u64()].to_u64()], 16) ^ turned(mixed[s[(x & 255).to_u64()].to_u64()], 24)
+            }
+            turned_keys.push(x)
+        }
+    }
+    .Some(Aes { rounds, keys: turned_keys, mixed, last })
+}
+
+priv fn each_changed(s: Vec<u32>, x: u32) -> u32 { s[(x >> 24).to_u64()] << 24 | s[(x >> 16 & 255).to_u64()] << 16 | s[(x >> 8 & 255).to_u64()] << 8 | s[(x & 255).to_u64()] }
+
+/// One block. `step` is which column the next byte comes from: 1 when it is locked and 3 when it is opened.
+priv fn block(a: Aes, now: (u32, u32, u32, u32), step: u64) -> (u32, u32, u32, u32) {
+    let s: [u32; 4] = [now.0 ^ a.keys[0], now.1 ^ a.keys[1], now.2 ^ a.keys[2], now.3 ^ a.keys[3]]
+    for r in 1..a.rounds {
+        let t: [u32; 4] = s
+        for i in 0u64..4 {
+            s[i] = a.mixed[(t[i] >> 24).to_u64()] ^ turned(a.mixed[(t[(i + step) & 3] >> 16 & 255).to_u64()], 8) ^ turned(a.mixed[(t[(i + 2) & 3] >> 8 & 255).to_u64()], 16) ^ turned(a.mixed[(t[(i + 3 * step) & 3] & 255).to_u64()], 24) ^ a.keys[r * 4 + i]
+        }
+    }
+    let t: [u32; 4] = s
+    for i in 0u64..4 {
+        s[i] = (a.last[(t[i] >> 24).to_u64()] << 24 | a.last[(t[(i + step) & 3] >> 16 & 255).to_u64()] << 16 | a.last[(t[(i + 2) & 3] >> 8 & 255).to_u64()] << 8 | a.last[(t[(i + 3 * step) & 3] & 255).to_u64()]) ^ a.keys[a.rounds * 4 + i]
+    }
+    (s[0], s[1], s[2], s[3])
+}
+
+/// Whole blocks, each joined with the one before it. `start` is what the first is joined with. What is left at the end is no block and is dropped.
+priv fn aes_blocks(key: [u8], start: [u8], b: [u8], back: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    if start.len() < 16 { return out }
+    let .Some(a) = aes_key(key, back) else { return out }
+    let before: (u32, u32, u32, u32) = (word_at(start, 0), word_at(start, 4), word_at(start, 8), word_at(start, 12))
+    for i in 0..b.len() / 16 {
+        let at: u64 = i * 16
+        let own: (u32, u32, u32, u32) = (word_at(b, at), word_at(b, at + 4), word_at(b, at + 8), word_at(b, at + 12))
+        let done: (u32, u32, u32, u32) = own
+        if back {
+            let x: (u32, u32, u32, u32) = block(a, own, 3)
+            done = (x.0 ^ before.0, x.1 ^ before.1, x.2 ^ before.2, x.3 ^ before.3)
+            before = own
+        } else {
+            done = block(a, (own.0 ^ before.0, own.1 ^ before.1, own.2 ^ before.2, own.3 ^ before.3), 1)
+            before = done
+        }
+        for w in [done.0, done.1, done.2, done.3] { out.push_u32_be(w) }
+    }
+    out
+}
+
+/// What was locked with AES in a file: the start, the blocks, and at the end as many bytes as the last one says that do not count.
+priv fn aes_opened(key: [u8], b: [u8]) -> Vec<u8> {
+    if b.len() < 32 { return [] }
+    let out: Vec<u8> = aes_blocks(key, b[0..16], b[16..], true)
+    if out.len() > 0 {
+        let more: u64 = out[out.len() - 1].to_u64()
+        if more >= 1 && more <= 16 { out.truncate(out.len() - more) }
+    }
+    out
+}

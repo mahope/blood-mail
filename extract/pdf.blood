@@ -5,15 +5,15 @@ namespace extract
 
 /// What may be done with one file, in bytes that are looked at. It is a few seconds.
 priv const MOST_WORK: u64 = 268_435_456
-priv const MOST_OBJECTS: u64 = 1_000_000
+priv const MOST_OBJECTS: u64 = 500_000
 priv const MOST_PAGES: u64 = 20_000
 priv const MOST_FONTS: u64 = 1000
 /// Lines in the tables of letters and of widths, in all fonts together.
 priv const MOST_LETTERS: u64 = 600_000
 
-/// Where an object is: at `at` in the file, or in the one of `boxes` before `box`. The bytes that belong to it are from `from` to `end` in the file.
+/// Where an object is: at `at` in the file, or in the one of `boxes` before `box`. `again` is the second number it is written with. The bytes that belong to it are from `from` to `end` in the file.
 @derive(Copy)
-struct Spot { num: u64, order: u64, box: u64 = 0, at: u64, from: u64 = 0, end: u64 = 0 }
+struct Spot { num: u64, order: u64, again: u64 = 0, box: u64 = 0, at: u64, from: u64 = 0, end: u64 = 0 }
 
 struct Pdf {
     spots: Vec<Spot> = []
@@ -26,7 +26,13 @@ struct Pdf {
     made: Vec<u64> = []
     lines: u64 = MOST_LETTERS
     root: u64 = 0
+    /// What the file says about how it is locked, its two names, and whether that could not be opened.
+    said: Thing = .None
+    names: Thing = .None
     locked: bool = false
+    lock: Lock = Lock {}
+    /// While a lock is read: how many things there still may be in all that it says, wherever it stands.
+    few: Option<u64> = .None
     /// Something could not be read.
     gaps: bool = false
     /// There was more than this reads.
@@ -42,10 +48,10 @@ priv fn stands(b: [u8], at: u64, word: str) -> bool {
     at + w.len() <= b.len() && b[at..at + w.len()] == w
 }
 
-/// The number of the object whose "obj" stands here.
-priv fn number_before(b: [u8], from: u64) -> Option<u64> {
+/// The two numbers of the object whose "obj" stands here.
+priv fn number_before(b: [u8], from: u64) -> Option<(u64, u64)> {
     let at: u64 = from
-    let n: u64 = 0
+    let (n, again): (u64, u64) = (0, 0)
     for part in 0..2 {
         let space: u64 = at
         while at > 0 && space - at < 10 && is_space(b[at - 1]) { at -= 1 }
@@ -53,10 +59,11 @@ priv fn number_before(b: [u8], from: u64) -> Option<u64> {
         let end: u64 = at
         while at > 0 && end - at < 10 && is_digit(b[at - 1]) { at -= 1 }
         if at == end { return .None }
+        again = n
         n = 0
         for i in at..end { n = n * 10 + (b[i] - '0').to_u64() }
     }
-    .Some(n)
+    .Some((n, again))
 }
 
 fn Pdf.open(b: [u8]) -> Pdf {
@@ -78,11 +85,11 @@ fn Pdf.open(b: [u8]) -> Pdf {
             at += 1
             continue
         }
-        let .Some(num) = number_before(b, at) else {
+        let .Some((num, again)) = number_before(b, at) else {
             at += 3
             continue
         }
-        let spot: Spot = Spot { num, order: d.spots.len(), at: at + 3 }
+        let spot: Spot = Spot { num, order: d.spots.len(), again, at: at + 3 }
         goes_to(mut d.c, at + 3)
         let t: Thing = thing_in(b, mut d.c, 0)
         at = std.num.max(d.c.at, at + 3)
@@ -112,15 +119,30 @@ fn Pdf.open(b: [u8]) -> Pdf {
             _ => {}
         }
     }
-    if at < b.len() { d.gaps = true }
+    if at < b.len() {
+        d.gaps = true
+        // What says that it is locked can stand in the part that was not read.
+        if d.said is .None && says_locked(b, at) { d.locked = true }
+    }
     d.sorts()
-    if boxed.len() > 0 {
+    d.unlocks(b)
+    if boxed.len() > 0 && !d.locked {
         let more: Vec<Spot> = []
         for spot in boxed { d.unbox(b, spot, mut more) }
         for spot in more { d.spots.push(spot) }
         d.sorts()
     }
     d
+}
+
+priv fn says_locked(b: [u8], from: u64) -> bool {
+    let word: Vec<u8> = std.bytes.of_str("/Encrypt")
+    let at: u64 = from
+    while at < b.len() {
+        at = std.bytes.find(b, at, b.len(), word) + word.len()
+        if at < b.len() && is_edge(b[at]) { return true }
+    }
+    false
 }
 
 fn Pdf.sorts(mut d: Pdf) {
@@ -130,10 +152,47 @@ fn Pdf.sorts(mut d: Pdf) {
 /// What stands at the end of a file, or in its list of objects.
 fn Pdf.starts_at(mut d: Pdf, move t: Thing) {
     if taken(mut t, "Root") is .Ref(n) { d.root = n }
-    match taken(mut t, "Encrypt") {
-        .Ref(_) | .Dict(_) => d.locked = true,
-        _ => {}
+    let names: Thing = taken(mut t, "ID")
+    if !(names is .None) { d.names = move names }
+    let how: Thing = taken(mut t, "Encrypt")
+    if how is .Ref(_) | .Dict(_) { d.said = move how }
+}
+
+/// Opens a file that is locked only against changes, and says so when it needs a password.
+fn Pdf.unlocks(mut d: Pdf, b: [u8]) {
+    let how: Thing = std.mem.replace(mut d.said, .None)
+    if how is .None { return }
+    spend(mut d.c, 1_000_000)
+    d.few = .Some(1000)
+    let what: Thing = d.itself(b, move how)
+    let rows: Vec<(str, Thing)> = []
+    for word in LOCK_WORDS {
+        let one: Thing = taken(mut what, word)
+        rows.push((word.clone(), d.brief(b, move one)))
     }
+    // Of the filters only the one for the bytes of objects.
+    let (named, all): (Thing, Thing) = (taken(mut what, "StmF"), taken(mut what, "CF"))
+    let filter: str = d.itself(b, move named).name()
+    let filters: Thing = d.itself(b, move all)
+    let one: Thing = taken(mut filters, filter)
+    let own: Thing = d.itself(b, move one)
+    let method: Thing = taken(mut own, "CFM")
+    let means: str = d.itself(b, move method).name()
+    let names: Thing = std.mem.replace(mut d.names, .None)
+    let id: Vec<u8> = []
+    if d.itself(b, move names) is .List(both) && both.len() > 0 && both[0] is .Text(first) { id.push_bytes(first[0..std.num.min(first.len(), MOST_SAID)]) }
+    d.few = .None
+    match unlocked(.Dict(rows), filter, means, id) {
+        .Some(l) => d.lock = l,
+        .None => d.locked = true,
+    }
+}
+
+/// The thing itself, and no more of a string than a lock needs.
+fn Pdf.brief(mut d: Pdf, b: [u8], move t: Thing) -> Thing {
+    let now: Thing = d.itself(b, move t)
+    if now is .Text(all) { return .Text(all[0..std.num.min(all.len(), MOST_SAID)].to_vec()) }
+    if now is .List(_) | .Dict(_) { .None } else { now }
 }
 
 /// The objects that are packed together in this one. They are as new as it is.
@@ -146,7 +205,10 @@ fn Pdf.unbox(mut d: Pdf, b: [u8], spot: Spot, mut more: Vec<Spot>) {
     d.boxes.push(inside)
     let box: u64 = d.boxes.len()
     for _ in 0..count {
-        if d.spots.len() + more.len() >= MOST_OBJECTS { return }
+        if d.spots.len() + more.len() >= MOST_OBJECTS {
+            d.cut = true
+            return
+        }
         d.c.things = 10
         let (n, at): (Thing, Thing) = (thing_in(d.boxes[box - 1], mut d.c, 0), thing_in(d.boxes[box - 1], mut d.c, 0))
         if !(n is .Num(_)) || !(at is .Num(_)) { return }
@@ -161,11 +223,18 @@ fn Pdf.unpack(mut d: Pdf, b: [u8], spot: Spot, move t: Thing) -> Option<Vec<u8>>
     let filter: Thing = d.itself(b, move how)
     let parms: Thing = d.itself(b, move more)
     let (cost, broken): (u64, u64) = (0, 0)
-    let out: Option<Vec<u8>> = unfiltered(move filter, move parms, b[spot.from..spot.end], d.room, mut cost, mut broken)
+    let out: Option<Vec<u8>> = if d.lock.how == How.Not {
+        unfiltered(move filter, move parms, b[spot.from..spot.end], d.room, mut cost, mut broken)
+    } else {
+        // Opening it takes longer than looking at it does.
+        spend(mut d.c, (spot.end - spot.from) * 3 + 1000)
+        let plain: Vec<u8> = d.lock.opened(spot.num, spot.again, b[spot.from..spot.end])
+        unfiltered(move filter, move parms, plain, d.room, mut cost, mut broken)
+    }
     // It costs at least a little, also when nothing comes out of it.
     spend(mut d.c, cost + 200)
     let size: u64 = if out is .Some(o) { o.len() } else { 0 }
-    d.room -= std.num.min(d.room, std.num.max(size, cost - (spot.end - spot.from)) + 64)
+    d.room -= std.num.min(d.room, std.num.max(size, cost - std.num.min(cost, spot.end - spot.from)) + 64)
     d.broken -= std.num.min(d.broken, broken)
     if d.broken == 0 { d.room = 0 }
     if out is .None { d.gaps = true }
@@ -187,7 +256,11 @@ fn Pdf.object(mut d: Pdf, b: [u8], num: u64) -> Thing {
     let .Some(s) = d.spot(num) else { return .None }
     spend(mut d.c, 50)
     goes_to(mut d.c, s.at)
-    if s.box == 0 { thing_in(b, mut d.c, 0) } else { thing_in(d.boxes[s.box - 1], mut d.c, 0) }
+    if d.few is .Some(n) { d.c.things = n }
+    let t: Thing = if s.box == 0 { thing_in(b, mut d.c, 0) } else { thing_in(d.boxes[s.box - 1], mut d.c, 0) }
+    if d.few is .Some(_) { d.few = .Some(d.c.things) }
+    if d.c.things == 0 { d.cut = true }
+    t
 }
 
 /// The thing itself, when this only says where it is.
@@ -214,6 +287,7 @@ fn Pdf.pages(mut d: Pdf, b: [u8]) -> Vec<(u64, u64)> {
     let root: Thing = d.object(b, d.root)
     let left: Vec<(u64, u64)> = []
     if taken(mut root, "Pages") is .Ref(n) { left.push((n, 0)) }
+    let full: bool = false
     while left.len() > 0 && out.len() < MOST_PAGES && d.c.work > 0 {
         let (num, above): (u64, u64) = left[left.len() - 1]
         left.truncate(left.len() - 1)
@@ -225,12 +299,16 @@ fn Pdf.pages(mut d: Pdf, b: [u8]) -> Vec<(u64, u64)> {
         let kids: Thing = taken(mut t, "Kids")
         let below: Thing = d.itself(b, move kids)
         if below is .List(all) {
-            for i in 0..all.len() { if all[all.len() - 1 - i] is .Ref(n) && left.len() < MOST_THINGS { left.push((n, owner)) } }
+            if left.len() + all.len() > MOST_THINGS * 2 {
+                full = true
+                continue
+            }
+            for i in 0..all.len() { if all[all.len() - 1 - i] is .Ref(n) { left.push((n, owner)) } }
         } else if !(t is .None) {
             out.push((num, owner))
         }
     }
-    if left.len() > 0 { d.cut = true }
+    if left.len() > 0 || full { d.cut = true }
     if out.len() > 0 { return out }
     // The tree is broken. Then it is all that says that it is a page.
     for i in 0..d.spots.len() {
