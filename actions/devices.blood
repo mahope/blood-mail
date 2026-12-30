@@ -1,0 +1,233 @@
+namespace actions
+
+// The account that makes several devices alike. These actions only write down what the owner wants. The daemon does it, and what is needed for it, such
+// as the password, is in the vault and never here. See docs/adr/0027-devices-client.md.
+
+/// How it goes with the account. An agent is told only the state and how many questions there are, and the rest is empty.
+@derive(Eq, Show)
+pub struct Devices {
+    /// `none`, `making`, `signing-in`, `on`, `asking`, `refused` for the list, `refused-key` or `out`.
+    pub state: str
+    pub questions: u64
+    pub url: str = ""
+    pub user: str = ""
+    /// What this device is called.
+    pub device: str = ""
+    pub list: Vec<Device> = []
+    pub asked: Vec<DeviceAsks> = []
+    /// What was asked for and is not done, the number of the last such thing, and why it did not succeed.
+    pub errand: str = ""
+    pub errands: i64 = 0
+    pub trouble: str = ""
+    /// What does not work now.
+    pub problem: str = ""
+    /// There is a new code that the owner has not looked at.
+    pub new_code: bool = false
+    /// Which file with keys in the vault counts.
+    pub file: i64 = 0
+    /// When this device last was the same as the server, or 0.
+    pub synced: i64 = 0
+    /// What the owner lets the devices share, for each account here that has a server. `chosen`: that was said at least once.
+    pub chosen: bool = false
+    pub accounts: Vec<SharedAccount> = []
+}
+
+/// `may`: its password can be shared. One that signs in at a provider has none, and never shares what it is signed in with.
+@derive(Eq, Show)
+pub struct SharedAccount { pub account: i64, pub shared: bool, pub password: bool = false, pub may: bool = false }
+
+/// `mark` tells it from the others, and is no secret.
+@derive(Eq, Show)
+pub struct Device { pub name: str, pub mark: str, pub here: bool }
+
+/// Something that waits for a yes or a no.
+@derive(Eq, Show)
+pub struct DeviceAsks { pub id: i64, pub kind: str, pub words: str, pub at: i64 }
+
+priv const LONGEST: u64 = 300
+/// The longest name of a device that the list of them has room for.
+pub const LONGEST_DEVICE: u64 = 64
+
+/// What there is to say about the account now.
+fn devices_now(mut s: store.Store, who: Caller) -> Devices needs { std.sys.Fs } fails { store.Error } {
+    let open: Vec<store.DeviceQuestion> = [q.clone() for q in s.device_questions()? if q.reply is .Open]
+    let .Some(d) = s.devices()? else { return Devices { state: "none", questions: 0 } }
+    let state: str = state_of(d, open)
+    if !who.owner { return Devices { state, questions: open.len() } }
+    Devices {
+        state, questions: open.len(), url: d.url.clone(), user: d.user.clone(), device: d.device.clone(), list: devices_in(d), asked: [DeviceAsks { id: q.id, kind: q.kind.clone(), words: q.words.clone(), at: q.at } for q in open],
+        errand: d.errand.clone(), errands: d.errands, trouble: d.trouble.clone(), problem: d.problem.clone(), new_code: d.new_code, synced: d.synced, file: d.file, chosen: d.chosen, accounts: shared_accounts(mut s)?,
+    }
+}
+
+priv fn shared_accounts(mut s: store.Store) -> Vec<SharedAccount> needs { std.sys.Fs } fails { store.Error } {
+    let have: Vec<store.DeviceShare> = s.device_shares()?
+    let out: Vec<SharedAccount> = []
+    for a in s.accounts()? {
+        if s.server(a.id)? is .None { continue }
+        let one: SharedAccount = SharedAccount { account: a.id, shared: false, may: false }
+        for x in have { if x.account == a.id { one.shared = x.shared; one.password = x.password } }
+        out.push(one)
+    }
+    out
+}
+
+/// Numbers with a space between.
+priv fn accounts_in(text: str) -> Vec<i64> fails { store.Error } {
+    let out: Vec<i64> = []
+    for w in text.split(" ") {
+        if w == "" { continue }
+        let n: Option<i64> = try std.num.parse_i64(w)
+        let id: i64 = n ?? fail refuse("this is not a list of accounts")
+        if !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+/// Says all of what the devices share of the accounts here. What is not named is not shared any more. It stays here and on the others, each by itself.
+fn choose_shared(mut s: store.Store, accounts: str, passwords: str) needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Devices = s.devices()? ?? store.Devices {}
+    if d.file == 0 { fail refuse("this device is not signed in to an account for several devices") }
+    let (want, secret): (Vec<i64>, Vec<i64>) = (accounts_in(accounts)?, accounts_in(passwords)?)
+    let there: Vec<SharedAccount> = shared_accounts(mut s)?
+    for n in want { if !there.view_of().any({ x => x.account == n }) { fail .NotFound { what: "an account with a server and the number $n" } } }
+    for n in secret {
+        if !want.contains(n) { fail refuse("the password of an account is only shared together with the account") }
+        if !there.view_of().any({ x => x.account == n && x.may }) { fail refuse("the password of account $n cannot be shared. Write it on the other device") }
+    }
+    // A no is kept too, and holds until it is said otherwise on this device.
+    let list: Vec<store.DeviceShare> = [store.DeviceShare { account: x.account, shared: want.contains(x.account), password: secret.contains(x.account) } for x in there]
+    s.choose_shares(list)?
+    // One that was kept here alone after another device removed it is a new one for the others.
+    for n in want { if there.view_of().any({ x => x.account == n && !x.shared }) { s.end_apart(n)? } }
+}
+
+priv fn state_of(d: store.Devices, open: Vec<store.DeviceQuestion>) -> str {
+    if d.errand == "make" { "making" } else if d.errand == "sign-in" { "signing-in" } else if d.file == 0 { "none" } else if d.out { "out" } else if open.view_of().any({ q => q.kind == "list" || q.kind == "key" }) { "asking" } else if d.refused_key != 0 { "refused-key" } else if d.refused_list != 0 { "refused" } else { "on" }
+}
+
+priv fn devices_in(d: store.Devices) -> Vec<Device> {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes(d.known, 3)
+    let out: Vec<Device> = []
+    if v is .Some(.List { items }) {
+        for i in 0..items.len() {
+            // By its keys and not by its name: a stolen phone can be called what the new one is.
+            let mark: str = word(items[i], "mark") ?? ""
+            out.push(Device { here: mark == d.mark, mark, name: word(items[i], "name") ?? "" })
+        }
+    }
+    out
+}
+
+priv fn refuse(why: str) -> store.Error { .Invalid { why: why.clone() } }
+
+/// The account as it is when something new can be begun.
+priv fn at_rest(mut s: store.Store) -> store.Devices needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Devices = s.devices()? ?? store.Devices {}
+    if d.errand != "" { fail refuse("something else that you asked for is not done yet") }
+    d
+}
+
+/// The same, when this device is signed in.
+priv fn signed_in(mut s: store.Store) -> store.Devices needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Devices = at_rest(mut s)?
+    if d.file == 0 { fail refuse("this device is not signed in to an account for several devices") }
+    if d.out { fail refuse("this device is not signed in any more. Sign in again") }
+    d
+}
+
+priv fn begin(mut s: store.Store, d: store.Devices, errand: str, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    s.set_devices(store.Devices { errand: errand.clone(), errands: d.errands + 1, began: now, trouble: "", shut: false, ..d.clone() })?
+}
+
+/// The server and the name as they are kept. What the owner writes is in the vault under these before anything is asked for.
+pub fn devices_login(url: str, user: str) -> (str, str) fails { Refusal } {
+    let r: Result<(str, str), store.Error> = try { (address_in(url)?, name_in(user, "this name")?) }
+    match r {
+        .Ok(x) => x.clone(),
+        .Err(e) => fail .Invalid { why: e.text() },
+    }
+}
+
+/// The address without the last stroke. Whether it is a good one is decided where the password is kept, and before anything is sent.
+priv fn address_in(url: str) -> str fails { store.Error } {
+    let out: str = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+    if out == "" || out.len() > LONGEST || core.clean_line(out) != out || out.contains(" ") { fail refuse("this is not the address of a server") }
+    out
+}
+
+priv fn name_in(name: str, what: str) -> str fails { store.Error } {
+    let out: str = name.trim().clone()
+    if out == "" || out.len() > LONGEST || core.clean_line(core.without_hidden(out)) != out { fail refuse("$what cannot be used") }
+    out
+}
+
+/// The name of a device goes in a list that is refused as a whole when one of them is too long.
+priv fn device_name(name: str) -> str fails { store.Error } {
+    let out: str = name_in(name, "this name of a device")?
+    if out.len() > LONGEST_DEVICE { fail refuse("the name of a device can have $LONGEST_DEVICE letters, or fewer when they are not a to z") }
+    out
+}
+
+fn make_devices(mut s: store.Store, url: str, user: str, device: str, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Devices = at_rest(mut s)?
+    if d.file > 0 { fail refuse("this device is signed in to an account already. Sign out first") }
+    s.begin_devices(store.Devices { url: address_in(url)?, user: name_in(user, "this name")?, device: device_name(device)?, errand: "make", errands: d.errands + 1, began: now })?
+}
+
+/// Signs in, or signs in again with what this device has.
+fn join_devices(mut s: store.Store, url: str, user: str, device: str, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Devices = at_rest(mut s)?
+    let (at, name): (str, str) = (address_in(url)?, name_in(user, "this name")?)
+    if d.file > 0 {
+        if d.url != at || d.user != name { fail refuse("this device is signed in to another account. Sign out first") }
+        return begin(mut s, d, "sign-in", now)?
+    }
+    s.begin_devices(store.Devices { url: at, user: name, device: device_name(device)?, errand: "sign-in", errands: d.errands + 1, began: now })?
+}
+
+/// `without` has the marks of those that go, with a space between. Taking one out does not wait for an answer about a list: whoever has the device can write
+/// another list before each answer. It counts as a no to the list, and those that go are shut out before anything else is read.
+fn change_devices_key(mut s: store.Store, without: str, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Devices = signed_in(mut s)?
+    let asked: Vec<store.DeviceQuestion> = s.device_questions()?
+    let state: str = state_of(d, asked)
+    if state == "asking" && (without.trim() == "" || asked.view_of().any({ q => q.kind == "key" })) { fail refuse("answer the question about the devices first. Only taking a device out does not have to wait, when the question is about the list") }
+    // The server has the other key, and only that one can be followed by a new one.
+    if state == "refused-key" { fail refuse("another device made a new key, and you said no to it. This device cannot make one after that") }
+    let marks: Vec<str> = [m.clone() for m in without.split(" ") if m != ""]
+    let list: Vec<Device> = devices_in(d)
+    for i in 0..marks.len() {
+        if marks[0..i].any({ m => m == marks[i] }) { fail refuse("say each device once") }
+        let found: Option<Device> = .None
+        for x in list { if x.mark == marks[i] { found = .Some(x.clone()) } }
+        let .Some(x) = found else { fail .NotFound { what: "a device with the mark ${marks[i]}" } }
+        if x.here { fail refuse("this device cannot take itself out. Sign out instead") }
+    }
+    for q in asked {
+        if q.kind != "list" { continue }
+        d.refused_list = q.number
+        s.take_list(d, q.id)?
+    }
+    d.without = std.text.join(marks, " ")
+    begin(mut s, d, "new-key", now)?
+}
+
+/// The owner has kept the code that was shown. `file` is the one that it was read from: when there is a newer key since, that code is worth nothing, and the owner
+/// is still told about the new one.
+fn saw_devices_code(mut s: store.Store, file: i64) needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Devices = s.devices()? ?? store.Devices {}
+    if d.file == 0 { fail refuse("this device is not signed in to an account for several devices") }
+    if d.file == file && d.new_code { s.set_devices(store.Devices { new_code: false, ..d.clone() })? }
+}
+
+fn check_devices_password(mut s: store.Store, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Devices = signed_in(mut s)?
+    begin(mut s, d, "check", now)?
+}
+
+/// Whatever else is not done yet, this goes before it.
+fn leave_devices(mut s: store.Store, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    let d: store.Devices = s.devices()? ?? fail refuse("this device is not signed in to an account for several devices")
+    begin(mut s, d, "leave", now)?
+}
