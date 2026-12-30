@@ -1,0 +1,301 @@
+/// The coefficients of a transform block, and what they add to the picture.
+/// Follows rav1d 1.1.0 (the Rust port of dav1d, BSD-2-Clause, see `LICENSE-DAV1D`).
+namespace avif
+
+const WHOLE: i32 = 16
+const IDENTITY: i32 = 9
+
+fn dim(tx: i32, k: u64) -> i32 { TX_DIMS[tx.to_u64() * 8 + k].to_i32() }
+
+/// Works out the quantizer matrices the frame uses, in the order of the coefficients: 1024 values for each transform size and plane.
+fn Decoder.make_matrices(mut t: Decoder) {
+    t.qm = Vec.filled(19 * 3 * 1024, 32)
+    for tx in 0i32..19 {
+        let sw = std.num.min(dim(tx, 0), 8) * 4
+        let sh = std.num.min(dim(tx, 1), 8) * 4
+        let long = std.num.max(sw, sh)
+        let short = std.num.min(sw, sh)
+        for p in 0u64..3 {
+            let level = t.f.qm[p]
+            if level == 15 { continue }
+            let kind: i32 = if p > 0 { 1 } else { 0 }
+            let at = (tx.to_u64() * 3 + p) * 1024
+            for x in 0..sw {
+                for y in 0..sh {
+                    let l = if sw > sh { x } else { y }
+                    let s = if sw > sh { y } else { x }
+                    let hs: i32 = 32 / long
+                    let v = if sw == sh {
+                        let a = std.num.max(x, y) * hs + (hs - 1) / 2
+                        let b = std.num.min(x, y) * hs + (hs - 1) / 2
+                        QM_32X32[((level * 2 + kind) * 528 + a * (a + 1) / 2 + b).to_u64()]
+                    } else {
+                        let vs: i32 = 16 / short
+                        QM_32X16[((level * 2 + kind) * 512 + (s * vs + (vs - 1) / 2) * 32 + l * hs + (hs - 1) / 2).to_u64()]
+                    }
+                    t.qm[at + (x * sh + y).to_u64()] = v
+                }
+            }
+        }
+    }
+}
+
+priv const UV_TYPES: [u8; 14] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3, 0]
+priv const FILTER_MODES: [u8; 5] = [0, 1, 2, 6, 0]
+
+/// Reads the coefficients of a transform block into `t.cf`, ready to transform. Gives how many were read less one, -1 when the block is empty,
+/// and the transform type. `luma` is the type the luma block there had, for the colours of a copied block.
+@overflow(wrap)
+fn Decoder.coefs(mut t: Decoder, b: Block, p: u64, tx: i32, ax: u64, ly: u64, luma: i32) -> (i32, i32) {
+    let w = dim(tx, 0); let h = dim(tx, 1); let lw = dim(tx, 2); let lh = dim(tx, 3)
+    let small = dim(tx, 4); let big = dim(tx, 5); let ctx = dim(tx, 7).to_u64()
+    let chroma: u64 = if p > 0 { 1 } else { 0 }
+    let lossless = t.f.lossless[b.seg]
+    let wn = w.to_u64(); let hn = h.to_u64()
+
+    let around: u64 = 0
+    if p > 0 {
+        let a = false
+        let l = false
+        for i in 0..wn { if t.side[0].coef[p][ax + i] != 0x40 { a = true } }
+        for i in 0..hn { if t.side[1].coef[p][ly + i] != 0x40 { l = true } }
+        let blw = b.lw - (if b.lw != 0 { t.ssx } else { 0 })
+        let blh = b.lh - (if b.lh != 0 { t.ssy } else { 0 })
+        around = 7 + (if blw > lw || blh > lh { 3u64 } else { 0u64 }) + (if a { 1u64 } else { 0u64 }) + (if l { 1u64 } else { 0u64 })
+    } else if b.lw != lw || b.lh != lh {
+        let a: u8 = 0
+        let l: u8 = 0
+        for i in 0..wn { a = a | t.side[0].coef[0][ax + i] }
+        for i in 0..hn { l = l | t.side[1].coef[0][ly + i] }
+        around = SKIP_CTX[std.num.min(a & 0x3f, 4).to_u64() * 5 + std.num.min(l & 0x3f, 4).to_u64()].to_u64()
+    }
+    if t.yes(K_SKIP + (ctx * 13 + around) * 2) {
+        t.leave(p, ax, ly, w, h, 0x40, b)
+        return (-1, if lossless { WHOLE } else { 0 })
+    }
+
+    let kind = luma
+    if lossless { kind = WHOLE }
+    else if big >= (if b.intra { 3 } else { 4 }) { kind = 0 }
+    else if p > 0 && b.intra { kind = UV_TYPES[b.uv_mode.to_u64()].to_i32() }
+    else if p > 0 {
+        if big == 3 { if luma != IDENTITY { kind = 0 } }
+        else if small == 2 && luma >= 12 { kind = 0 }
+    }
+    else if t.seg_q[b.seg] == 0 { kind = 0 }
+    else if b.intra {
+        let mode = (if b.mode == 13 { FILTER_MODES[b.angle.to_u64()].to_i32() } else { b.mode }).to_u64()
+        let row = (small.to_u64() * 13 + mode) * 8
+        let i = if t.f.few_types || small == 2 { t.symbol(M_TXTP_INTRA2 + row, 4) } else { t.symbol(M_TXTP_INTRA1 + row, 6) + 5 }
+        kind = TX_TYPES[i.to_u64()].to_i32()
+    }
+    else if t.f.few_types || big == 3 { kind = if t.yes(M_TXTP_INTER3 + small.to_u64() * 2) { 0 } else { IDENTITY } }
+    else {
+        let i = if small == 2 { t.symbol(M_TXTP_INTER2, 11) + 12 } else { t.symbol(M_TXTP_INTER1 + small.to_u64() * 16, 15) + 24 }
+        kind = TX_TYPES[i.to_u64()].to_i32()
+    }
+
+    // 0: both ways, 1: along rows, 2: along columns.
+    let class: i32 = if kind < 10 || kind == WHOLE { 0 } else if (kind & 1) == 1 { 1 } else { 2 }
+    let flat: u64 = if class == 0 { 0 } else { 1 }
+    let area = std.num.min(lw, 3) + std.num.min(lh, 3)
+    let bin = match area {
+        0 => t.symbol(K_EOB_BIN_16 + (chroma * 2 + flat) * 8, 4)
+        1 => t.symbol(K_EOB_BIN_32 + (chroma * 2 + flat) * 8, 5)
+        2 => t.symbol(K_EOB_BIN_64 + (chroma * 2 + flat) * 8, 6)
+        3 => t.symbol(K_EOB_BIN_128 + (chroma * 2 + flat) * 8, 7)
+        4 => t.symbol(K_EOB_BIN_256 + (chroma * 2 + flat) * 16, 8)
+        5 => t.symbol(K_EOB_BIN_512 + chroma * 16, 9)
+        _ => t.symbol(K_EOB_BIN_1024 + chroma * 16, 10)
+    }
+    let eob = bin
+    if bin > 1 {
+        let hi: i32 = if t.yes(K_EOB_HI_BIT + ((ctx * 2 + chroma) * 11 + bin.to_u64()) * 2) { 3 } else { 2 }
+        eob = (hi << (bin - 2)) | t.bits(bin - 2)
+    }
+
+    let ends = K_EOB_BASE_TOK + (ctx * 2 + chroma) * 16
+    let highs = K_BR_TOK + (std.num.min(ctx, 3) * 2 + chroma) * 84
+    let lows = K_BASE_TOK + (ctx * 2 + chroma) * 164
+    let next: u64 = 0
+    let dc: i32 = 0
+    if eob == 0 {
+        dc = 1 + t.symbol(ends, 2)
+        if dc == 3 { dc = t.high(highs) }
+    } else {
+        let sw = std.num.min(w, 8); let sh = std.num.min(h, 8)
+        let step: u64 = if class == 0 { (4 * sh).to_u64() } else { 16 }
+        let shift = match class { 0 => std.num.min(lh, 3) + 2, 1 => lh + 2, _ => lw + 2 }
+        let shift2 = lh + 2
+        let mask = (if class == 2 { 4 * sw } else { 4 * sh }) - 1
+        for i in 0..step * (4 * (if class == 1 { sh } else { sw }) + 2).to_u64() { t.lv[i] = 0 }
+        let scan = SCAN_AT[tx.to_u64()].to_u64()
+        let tilt: u64 = if lw == lh { 0 } else if lw > lh { 1 } else { 2 }
+        let i = eob
+        while i > 0 {
+            let x: i32 = 0
+            let y: i32 = 0
+            let rc = i
+            if class == 0 { rc = SCANS[scan + i.to_u64()].to_i32(); x = rc >> shift; y = rc & mask }
+            else { x = i & mask; y = i >> shift; if class == 2 { rc = (x << shift2) | y } }
+            let o = x.to_u64() * step + y.to_u64()
+            let v: i32 = 0
+            if i == eob {
+                let c = 1 + (if eob > sw * sh * 2 { 1u64 } else { 0u64 }) + (if eob > sw * sh * 4 { 1u64 } else { 0u64 })
+                v = 1 + t.symbol(ends + c * 4, 2)
+                if v == 3 {
+                    let far = if class == 0 { (x | y) > 1 } else { y != 0 }
+                    v = t.high(highs + (if far { 14u64 } else { 7u64 }) * 4)
+                    t.lv[o] = (v + 192).to_u8()
+                } else { t.lv[o] = (v * 0x41).to_u8() }
+            } else {
+                let mag = t.lv[o + 1].to_i32() + t.lv[o + step].to_i32()
+                let c: i32 = 0
+                let hi: i32 = 0
+                if class == 0 {
+                    mag += t.lv[o + step + 1].to_i32()
+                    hi = mag
+                    mag += t.lv[o + 2].to_i32() + t.lv[o + 2 * step].to_i32()
+                    c = LO_CTX[tilt * 25 + std.num.min(y, 4).to_u64() * 5 + std.num.min(x, 4).to_u64()].to_i32()
+                } else {
+                    mag += t.lv[o + 2].to_i32()
+                    hi = mag
+                    mag += t.lv[o + 3].to_i32() + t.lv[o + 4].to_i32()
+                    c = 26 + (if y > 1 { 10 } else { y * 5 })
+                }
+                c += if mag > 512 { 4 } else { (mag + 64) >> 7 }
+                v = t.symbol(lows + c.to_u64() * 4, 3)
+                if v == 3 {
+                    hi = hi & 63
+                    let far = if class == 0 { (x | y) > 1 } else { y > 0 }
+                    let k = (if far { 14 } else { 7 }) + (if hi > 12 { 6 } else { (hi + 1) >> 1 })
+                    v = t.high(highs + k.to_u64() * 4)
+                    t.lv[o] = (v + 192).to_u8()
+                } else { t.lv[o] = (v * 0x41).to_u8() }
+            }
+            if v != 0 { t.cf[rc.to_u64()] = (v << 11) | next.to_i32(); next = rc.to_u64() }
+            i -= 1
+        }
+        let c: i32 = 0
+        let hi = t.lv[1].to_i32() + t.lv[step].to_i32()
+        if class == 0 { hi += t.lv[step + 1].to_i32() }
+        else {
+            hi += t.lv[2].to_i32()
+            let mag = hi + t.lv[3].to_i32() + t.lv[4].to_i32()
+            c = 26 + (if mag > 512 { 4 } else { (mag + 64) >> 7 })
+        }
+        dc = t.symbol(lows + c.to_u64() * 4, 3)
+        if dc == 3 {
+            hi = hi & 63
+            dc = t.high(highs + (if hi > 12 { 6 } else { (hi + 1) >> 1 }).to_u64() * 4)
+        }
+    }
+
+    // Signs, large values and the quantizer.
+    let shift = std.num.max(dim(tx, 7) - 2, 0)
+    let most = (128 << t.s.depth) - 1
+    let weighed = kind < IDENTITY && t.f.qm[p] != 15
+    let qm = (tx.to_u64() * 3 + p) * 1024
+    let sum: u32 = 0
+    let sign_ctx: u8 = 0x40
+    if dc != 0 {
+        let s: i32 = 0
+        for i in 0..wn { s += (t.side[0].coef[p][ax + i] >> 6).to_i32() - 1 }
+        for i in 0..hn { s += (t.side[1].coef[p][ly + i] >> 6).to_i32() - 1 }
+        let c = if s == 0 { 0u64 } else if s < 0 { 1u64 } else { 2u64 }
+        let neg = t.yes(K_DC_SIGN + (chroma * 3 + c) * 2)
+        if dc == 15 { dc = (t.golomb() + 15) & 0xfffff }
+        sum = dc.to_u32()
+        sign_ctx = if neg { 0 } else { 0x80 }
+        let q = t.dq[b.seg][p][0]
+        if weighed { q = (q * t.qm[qm].to_i32() + 16) >> 5 }
+        let v = std.num.min(((q * dc) & 0xffffff) >> shift, most + (if neg { 1 } else { 0 }))
+        t.cf[0] = if neg { -v } else { v }
+    }
+    let ac = t.dq[b.seg][p][1]
+    while next != 0 {
+        let rc = next
+        let neg = t.flip()
+        let e = t.cf[rc]
+        let v = e >> 11
+        if v == 15 { v = (t.golomb() + 15) & 0xfffff }
+        sum += v.to_u32()
+        let q = if weighed { (ac * t.qm[qm + rc].to_i32() + 16) >> 5 } else { ac }
+        let r = std.num.min(((q * v) & 0xffffff) >> shift, most + (if neg { 1 } else { 0 }))
+        t.cf[rc] = if neg { -r } else { r }
+        next = (e & 0x3ff).to_u64()
+    }
+    t.leave(p, ax, ly, w, h, std.num.min(sum, 63).to_u8() | sign_ctx, b)
+    (eob, kind)
+}
+
+/// Leaves to the next blocks what they need to know of this one, inside the frame only.
+priv fn Decoder.leave(mut t: Decoder, p: u64, ax: u64, ly: u64, w: i32, h: i32, v: u8, b: Block) {
+    let ssx = if p > 0 { t.ssx } else { 0 }
+    let ssy = if p > 0 { t.ssy } else { 0 }
+    let right = std.num.min(w, ((t.bw + ssx) >> ssx) - ax.to_i32())
+    // `ly` counts from the top of the 128 pixels around the block.
+    let bottom = std.num.min(h, ((t.bh - (b.y & ~31) + ssy) >> ssy) - ly.to_i32())
+    for i in 0..w.to_u64() { t.side[0].coef[p][ax + i] = if i.to_i32() < right { v } else { 0x40 } }
+    for i in 0..h.to_u64() { t.side[1].coef[p][ly + i] = if i.to_i32() < bottom { v } else { 0x40 } }
+}
+
+priv const SHIFTS: [u8; 19] = [0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2]
+
+/// One way of a transform: 0 cosine, 1 sine, 2 sine backwards, 3 none.
+priv fn way(mut c: [i32], o: u64, s: u64, n: u64, kind: i32, lo: i32, hi: i32) {
+    if kind == 0 {
+        if n == 4 { dct4(mut c, o, s, lo, hi, false) } else if n == 8 { dct8(mut c, o, s, lo, hi, false) } else if n == 16 { dct16(mut c, o, s, lo, hi, false) }
+        else if n == 32 { dct32(mut c, o, s, lo, hi, false) } else { dct64(mut c, o, s, lo, hi) }
+    } else if kind == 3 { identity(mut c, o, s, n) }
+    else if n == 4 { adst4(mut c, o, s, kind == 2) } else if n == 8 { adst8(mut c, o, s, lo, hi, kind == 2) } else { adst16(mut c, o, s, lo, hi, kind == 2) }
+}
+
+priv const DOWN: [u8; 16] = [0, 1, 0, 1, 2, 0, 2, 1, 2, 3, 0, 3, 1, 3, 2, 3]
+priv const ACROSS: [u8; 16] = [0, 0, 1, 1, 0, 2, 2, 2, 1, 3, 3, 0, 3, 1, 3, 2]
+
+/// Transforms `t.cf`, adds it to the plane at `at` and clears it.
+@overflow(wrap)
+fn Decoder.add_transform(mut t: Decoder, p: u64, at: u64, tx: i32, kind: i32, eob: i32) {
+    let w = (dim(tx, 0) * 4).to_u64(); let h = (dim(tx, 1) * 4).to_u64()
+    let pw = t.pw[p]
+    let top = t.top
+    if kind == WHOLE {
+        for y in 0u64..4 {
+            for x in 0u64..4 { t.tmp[y * 4 + x] = t.cf[y + x * 4] >> 2; t.cf[y + x * 4] = 0 }
+            wht4(mut t.tmp, y * 4, 1)
+        }
+        for x in 0u64..4 { wht4(mut t.tmp, x, 4) }
+        for y in 0u64..4 { for x in 0u64..4 { let i = at + y * pw + x; t.px[p][i] = clamp(t.px[p][i].to_i32() + t.tmp[y * 4 + x], 0, top).to_u16() } }
+        return
+    }
+    let shift = SHIFTS[tx.to_u64()].to_i32()
+    let half = (1 << shift) >> 1
+    let slim = w * 2 == h || h * 2 == w
+    if eob == 0 && kind == 0 {
+        let dc = t.cf[0]
+        t.cf[0] = 0
+        if slim { dc = (dc * 181 + 128) >> 8 }
+        dc = (dc * 181 + 128) >> 8
+        dc = (dc + half) >> shift
+        dc = (dc * 181 + 128 + 2048) >> 12
+        for y in 0..h { let o = at + y * pw; for x in 0..w { t.px[p][o + x] = clamp(t.px[p][o + x].to_i32() + dc, 0, top).to_u16() } }
+        return
+    }
+    let sh = std.num.min(h, 32); let sw = std.num.min(w, 32)
+    let row_lo: i32 = if t.s.depth == 8 { -32768 } else { (~top) << 7 }
+    let col_lo: i32 = if t.s.depth == 8 { -32768 } else { (~top) << 5 }
+    let down = DOWN[kind.to_u64()].to_i32(); let across = ACROSS[kind.to_u64()].to_i32()
+    for y in 0..sh {
+        let o = y * w
+        let any: i32 = 0
+        for x in 0..sw { let v = t.cf[y + x * sh]; any = any | v; t.tmp[o + x] = if slim { (v * 181 + 128) >> 8 } else { v }; t.cf[y + x * sh] = 0 }
+        for x in sw..w { t.tmp[o + x] = 0 }
+        if any == 0 { continue }
+        way(mut t.tmp, o, 1, w, across, row_lo, ~row_lo)
+        for x in 0..w { t.tmp[o + x] = clamp((t.tmp[o + x] + half) >> shift, col_lo, ~col_lo) }
+    }
+    for i in w * sh..w * h { t.tmp[i] = 0 }
+    for x in 0..w { way(mut t.tmp, x, w, h, down, col_lo, ~col_lo) }
+    for y in 0..h { let o = at + y * pw; for x in 0..w { t.px[p][o + x] = clamp(t.px[p][o + x].to_i32() + ((t.tmp[y * w + x] + 8) >> 4), 0, top).to_u16() } }
+}

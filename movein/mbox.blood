@@ -1,0 +1,183 @@
+namespace movein
+
+// An mbox file is many messages after each other. Each one starts with a line "From ", after an empty line. It is read piece by
+// piece, because such a file can be many times larger than the memory.
+
+/// A line that is longer is read on as it comes.
+priv const LONG_LINE: u64 = 65_536
+
+pub enum Cut {
+    Mail { raw: Vec<u8> }
+    TooLarge
+}
+
+/// Finds the messages in the bytes that are given to it, one piece after another.
+pub struct Split {
+    mail: Vec<u8>
+    over: bool
+    started: bool
+    line: Vec<u8>
+    /// A "From " line that may start the next message. What comes after it says whether it does.
+    held: Vec<u8>
+    /// The line before was empty, or there was none.
+    blank: bool
+    /// The line that is read goes on after what was already taken.
+    inside: bool
+}
+
+pub fn Split.new() -> Split { Split { mail: [], over: false, started: false, line: [], held: [], blank: true, inside: false } }
+
+pub fn Split.feed(mut s: Split, data: [u8], mut out: Vec<Cut>) {
+    for b in data {
+        s.line.push(b)
+        if b == '\n' {
+            s.take(mut out)
+            s.inside = false
+        } else if s.line.len() > LONG_LINE {
+            s.take(mut out)
+            s.inside = true
+        }
+    }
+}
+
+/// The file has ended.
+pub fn Split.finish(mut s: Split, mut out: Vec<Cut>) {
+    if s.line.len() > 0 { s.take(mut out) }
+    if s.held.len() > 0 {
+        let held: Vec<u8> = s.held.clone()
+        s.add(held)
+        s.held = []
+    }
+    s.close(mut out)
+    s.blank = true
+}
+
+priv fn starts(line: [u8], with: [u8]) -> bool { line.len() >= with.len() && line[0..with.len()] == with }
+
+/// "Name: value", which is how a message starts.
+priv fn is_header(line: [u8]) -> bool {
+    for i in 0..line.len() {
+        if line[i] == ':' { return i > 0 }
+        if line[i] <= 32 || line[i] >= 127 { return false }
+    }
+    false
+}
+
+priv fn Split.add(mut s: Split, bytes: Vec<u8>) {
+    if !s.started || s.over { return }
+    if s.mail.len() + bytes.len() > core.MAX_MESSAGE {
+        s.over = true
+        s.mail = []
+        return
+    }
+    s.mail.append_copy(bytes)
+}
+
+priv fn Split.close(mut s: Split, mut out: Vec<Cut>) {
+    if !s.started { return }
+    if s.over { out.push(.TooLarge) } else {
+        // The empty line before the next message belongs to the file and not to this one.
+        let end: u64 = s.mail.len()
+        if end >= 2 && s.mail[end - 1] == '\n' && s.mail[end - 2] == '\n' { end -= 1 } else if end >= 4 && s.mail[end - 1] == '\n' && s.mail[end - 2] == '\r' && s.mail[end - 3] == '\n' { end -= 2 }
+        s.mail.truncate(end)
+        if s.mail.len() > 0 { out.push(.Mail { raw: s.mail.clone() }) }
+    }
+    s.mail = []
+    s.over = false
+    s.started = false
+}
+
+/// One whole line, or a part of a very long one.
+priv fn Split.take(mut s: Split, mut out: Vec<Cut>) {
+    let line: Vec<u8> = std.mem.take(mut s.line)
+    if s.inside {
+        s.add(line)
+        s.blank = false
+        return
+    }
+    if s.held.len() > 0 {
+        let held: Vec<u8> = std.mem.take(mut s.held)
+        if is_header(line) {
+            s.close(mut out)
+            s.started = true
+        } else {
+            s.add(held)
+        }
+    }
+    if s.blank && starts(line, b"From ") {
+        s.held = line
+        s.blank = false
+        return
+    }
+    s.blank = (line.len() == 1 && line[0] == '\n') || (line.len() == 2 && line[0] == '\r' && line[1] == '\n')
+    // A line in a message that would look like the start of one has one ">" more in the file.
+    let at: u64 = 0
+    while at < line.len() && line[at] == '>' { at += 1 }
+    if at > 0 && starts(line[at..line.len()], b"From ") { s.add(line[1..line.len()].to_vec()) } else { s.add(line) }
+}
+
+/// What the file says about one message, from the headers that the programs add.
+@derive(Copy)
+pub struct Marks {
+    pub seen: bool
+    /// Deleted in Thunderbird, and only still there because the folder was not compacted.
+    pub deleted: bool
+}
+
+pub fn marks_of(raw: [u8]) -> Marks {
+    let out: Marks = Marks { seen: true, deleted: false }
+    let at: u64 = 0
+    while at < raw.len() {
+        let end: u64 = raw.find_byte(at, raw.len(), '\n')
+        let line: str = std.text.from_utf8_lossy(raw[at..std.num.min(end, at + 100)]).trim().lower()
+        if line.len() == 0 { break }
+        if line.starts_with("x-mozilla-status:") {
+            let n: u64 = 0
+            for b in std.bytes.of_str(line[17..].trim()) {
+                let digit: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { 16 }
+                if digit == 16 || n > 65_535 { break }
+                n = n * 16 + digit
+            }
+            out.seen = n % 2 == 1
+            out.deleted = n / 8 % 2 == 1
+        }
+        if line.starts_with("status:") { out.seen = line[7..].contains("r") }
+        at = end + 1
+    }
+    out
+}
+
+/// Reads an mbox file and gives its messages one at a time.
+pub struct MboxFile {
+    split: Split
+    ready: Vec<Cut>
+    next: u64
+    at: u64
+    done: bool
+}
+
+pub fn MboxFile.new() -> MboxFile { MboxFile { split: Split.new(), ready: [], next: 0, at: 0, done: false } }
+
+/// The next message of the file that is open as `fd`, or nothing at its end.
+pub fn MboxFile.next(mut f: MboxFile, fd: std.os.Fd) -> Option<Cut> needs { std.sys.Fs } fails { std.sys.IoError } {
+    while f.next >= f.ready.len() {
+        if f.done { return .None }
+        f.ready = []
+        f.next = 0
+        let part: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = std.sys.Fs.read_at(fd, f.at, 262_144, mut part)?
+        if n == 0 {
+            f.done = true
+            f.split.finish(mut f.ready)
+        } else {
+            f.at += n
+            f.split.feed(part.view_of(), mut f.ready)
+        }
+    }
+    let one: Cut = match f.ready[f.next] {
+        .Mail { raw } => .Mail { raw: raw.clone() },
+        .TooLarge => .TooLarge,
+    }
+    f.next += 1
+    .Some(one)
+}

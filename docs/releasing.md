@@ -94,9 +94,11 @@ release, try the way back with the files from the draft: from the last release t
 | System | Files |
 |---|---|
 | Windows | The command line, the app and its fonts |
-| Linux | Only the command line. The machine that builds does not have the libraries that `ui` draws with, so an app from there could not open a window. The build says so and leaves it out |
+| Linux | The command line, the app and its fonts, and a folder `desktop` with the icon, the line for the list of programs, and `install.sh`, which puts both in place for one user |
 
-Somebody who built the app on Linux and put it beside the command line is not updated to a release without it. They are told why.
+For Linux `scripts/linux-window.sh` gets the libraries that `ui` draws with, without installing anything or being root. The app needs those that a Linux with a desktop has:
+Wayland or X11, xkbcommon, Fontconfig, FreeType, HarfBuzz and D-Bus, and a driver for Vulkan. The build stops when it needs any other. `MAIL_WINDOW=no` builds the command line alone.
+Somebody who has the app beside the command line is not updated to a release without it. They are told why.
 
 ## When something is wrong
 
