@@ -67,6 +67,7 @@ static void drain(void) {
 }
 
 typedef long (*Work)(void *);
+static long ui_home(void *x) { (void)x; SetFocus(window); return 0; }
 static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     if (m == ASKED) { long r = ((Work)a)((void *)b); drain(); return r; }
     if (m == WM_KEYDOWN || m == WM_CHAR) InterlockedIncrement(&keys_ui);
@@ -89,7 +90,7 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b) {
                 if (!stays) wv_focus(hit);
             }
             wv_mouse(hit, kind, a, p);
-            if (m == WM_LBUTTONUP) { held = NULL; ReleaseCapture(); }
+            if (m == WM_LBUTTONUP) { held = NULL; ReleaseCapture(); if (stays) PostMessageW(w, ASKED, (WPARAM)ui_home, 0); }
             return 0;
         }
     }
@@ -112,6 +113,8 @@ static int wait_for(volatile long *flag, long least, int ms) {
 /* What the program calls, on its own thread. */
 int32_t try_slots(void) { return count; }
 int32_t try_height(int32_t i) { return i < count ? slots[i].height : 0; }
+/* When a page is given its place: 0 after the whole turn of the runner, 1 right before what `ui` drew is shown, 2 right after. */
+int32_t try_order(void) { const char *o = getenv("TRY_ORDER"); return o ? atoi(o) : 0; }
 int32_t try_cover(void) { return cover_on; }
 void try_place(int32_t i, float x, float y, float w, float h, int32_t seen) {
     if (i == 100) {
@@ -157,7 +160,7 @@ static long ui_show(void *x) {
 }
 static long ui_open(void *x) {
     Asked *q = x;
-    slots[q->i].v = wv_open(window, getenv("TRY_PROFILE"), MV_ALL, "", composed, 1);
+    slots[q->i].v = wv_open(window, getenv("TRY_PROFILE"), MV_ALL, getenv("TRY_MORE"), composed, 1);
     if (!slots[q->i].v) return 1;
     slots[q->i].want = -1;
     count = q->i + 1;
@@ -166,7 +169,7 @@ static long ui_open(void *x) {
 static long ui_eval(void *x) { Asked *q = x; mv_test_eval(slots[q->i].v, q->a); return 0; }
 static long ui_tool(void *x) { Asked *q = x; wv_tool(slots[q->i].v, q->a, q->b); return 0; }
 static long ui_thrift(void *x) { (void)x; for (int i = 0; i < count; i++) wv_thrift(slots[i].v); return 0; }
-static long ui_home(void *x) { (void)x; SetFocus(window); return 0; }
+static long ui_choose(void *x) { Asked *q = x; wv_choose(slots[q->i].v, q->a); return 0; }
 static long ui_close(void *x) { Asked *q = x; mv_close(slots[q->i].v); slots[q->i].v = NULL; return 0; }
 
 static const char *eval(int i, const char *js) {
@@ -190,6 +193,7 @@ static void memory(const char *when) {
             if (p.th32ParentProcessID == tree[i].pid && n < 64) tree[n++].pid = p.th32ProcessID;
     }
     CloseHandle(snap);
+    char rights[600] = "";
     double own_c = 0, own_w = 0, web_c = 0, web_w = 0;
     for (int i = 0; i < n; i++) {
         PROCESS_MEMORY_COUNTERS_EX2 m = {.cb = sizeof m};
@@ -198,8 +202,22 @@ static void memory(const char *when) {
             double c = m.PrivateUsage / 1048576.0, w = m.PrivateWorkingSetSize / 1048576.0;
             if (i) { web_c += c; web_w += w; web++; } else { own_c = c; own_w = w; }
         }
+        HANDLE t = NULL;
+        if (h && OpenProcessToken(h, TOKEN_QUERY, &t)) {
+            BYTE b[200];
+            DWORD n2 = 0, contained = 0;
+            size_t used = strlen(rights);
+            if (GetTokenInformation(t, TokenIntegrityLevel, b, sizeof b, &n2)) {
+                PSID sid = ((TOKEN_MANDATORY_LABEL *)b)->Label.Sid;
+                DWORD level = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
+                GetTokenInformation(t, TokenIsAppContainer, &contained, sizeof contained, &n2);
+                snprintf(rights + used, sizeof rights - used, " %s%s", level < 0x1000 ? "untrusted" : level < 0x2000 ? "low" : level < 0x3000 ? "medium" : "high", contained ? "+container" : "");
+            }
+            CloseHandle(t);
+        }
         if (h) CloseHandle(h);
     }
+    note("rights", "%s:%s", when, rights);
     note("memory", "%s: program %.0f MB (in RAM %.0f), browser %.0f MB (in RAM %.0f) in %d processes", when, own_c, own_w, web_c, web_w, web);
 }
 
@@ -238,6 +256,7 @@ static void follow(int x_pt, int turns) {
     uint32_t *bits;
     HBITMAP b = CreateDIBSection(dc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
     SelectObject(dc, b);
+    int ahead = 0, behind = 0;
     int seen = 0, off = 0, worst = 0, moved = 0, last = -1, blank = 0, band = (int)lround(BAND * scale());
     double begun = now(), next = begun;
     POINT mouse = p;
@@ -260,13 +279,13 @@ static void follow(int x_pt, int turns) {
             if (blue >= 0 && green < 0 && c == 0x00ff00) green = y;
             if (green >= 0 && c != 0x00ff00) { /* the end of the band is what counts: its start can be hidden under the line */
                 int line = (int)lround(4 * scale()), d = y - (blue + line + band);
-                if (blue > 0 && y < r.bottom - 1) { seen++; if (d) off++; if (abs(d) > abs(worst)) worst = d; if (blue != last) moved++; last = blue; }
+                if (blue > 0 && y < r.bottom - 1) { seen++; if (d) off++; if (blue < last ? d > 0 : d < 0) behind++; else if (d) ahead++; if (abs(d) > abs(worst)) worst = d; if (blue != last) moved++; last = blue; }
                 break;
             }
         }
         if (blue >= 0 && green < 0 && blue + 60 < r.bottom) blank++;
     }
-    note("follow", "%d pictures of the screen in %.0f ms, %d places, not together in %d, worst %d dots, page missing in %d", seen, now() - begun, moved, off, worst, blank);
+    note("follow", "%d pictures of the screen in %.0f ms, %d places, not together in %d, worst %d dots, page missing in %d; the page was behind in %d and ahead in %d", seen, now() - begun, moved, off, worst, blank, behind, ahead);
     DeleteObject(b);
     DeleteDC(dc);
     ReleaseDC(NULL, screen);
@@ -371,6 +390,10 @@ static DWORD WINAPI drive(LPVOID x) {
         memory(w);
         if (slots[i].broken) goto end;
     }
+    if (getenv("TRY_SHORT")) {
+        for (int i = 0; i < 3; i++) { follow(600, 60); Sleep(600); }
+        goto end;
+    }
     Sleep(600);
     picture("1-top");
     wheel_msg(-9);
@@ -437,6 +460,44 @@ static DWORD WINAPI drive(LPVOID x) {
         eval(0, "getSelection().removeAllRanges()");
     }
 
+    /* A picture and a link under the right button, and the browser's own way to copy a picture. */
+    {
+        long n = slots[0].loaded;
+        on_ui(ui_show, &(Asked){.i = 0, .a = getenv("TRY_PICTURE")});
+        wait_for(&slots[0].loaded, n + 1, 8000);
+        note("bridge", "scripts in the page have a way to the program: %s", eval(0, "String(!!(window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage))"));
+        for (int way = 0; way < 4; way++) {
+            char w[80];
+            snprintf(w, sizeof w, "%s", eval(0, way == 3 ? "(()=>{const b=document.querySelector('a').getBoundingClientRect();return [b.left+5,b.top+5].map(Math.round).join()})()"
+                                                         : "(()=>{const b=document.querySelector('img').getBoundingClientRect();return [b.left+9,b.top+9].map(Math.round).join()})()"));
+            float x = 0, y = 0;
+            sscanf(w, "\"%f,%f", &x, &y);
+            RECT r = try_where(0);
+            clear_clipboard();
+            if (way == 1) on_ui(ui_choose, &(Asked){.i = 0, .a = "copyImage"});
+            if (way == 2) on_ui(ui_choose, &(Asked){.i = 0, .a = "saveImageAs"});
+            long m = slots[0].menus;
+            mouse(r.left + (int)(x * s), r.top + (int)(y * s), MOUSEEVENTF_RIGHTDOWN);
+            mouse(r.left + (int)(x * s), r.top + (int)(y * s), MOUSEEVENTF_RIGHTUP);
+            wait_for(&slots[0].menus, m + 1, 1500);
+            Sleep(700);
+            on_ui(nothing, NULL);
+            if (way == 1) clipboard("a picture was copied");
+        }
+        /* A link that is pressed must go nowhere by itself. */
+        char w[80];
+        snprintf(w, sizeof w, "%s", eval(0, "(()=>{const b=document.querySelector('a').getBoundingClientRect();return [b.left+5,b.top+5].map(Math.round).join()})()"));
+        float x = 0, y = 0;
+        sscanf(w, "\"%f,%f", &x, &y);
+        RECT r = try_where(0);
+        mouse(r.left + (int)(x * s), r.top + (int)(y * s), MOUSEEVENTF_LEFTDOWN);
+        mouse(r.left + (int)(x * s), r.top + (int)(y * s), MOUSEEVENTF_LEFTUP);
+        Sleep(500);
+        on_ui(nothing, NULL);
+        picture("8-picture-and-link");
+        on_ui(ui_home, NULL);
+    }
+
     /* The same view with another message, as when one goes down the list. */
     for (int i = 0; i < 6; i++) {
         long n = slots[0].loaded;
@@ -485,9 +546,9 @@ RECT try_where(int i) { on_ui(ui_where, NULL); return where_at[i]; }
 void try_begin(void) {
     QueryPerformanceFrequency(&hz);
     QueryPerformanceCounter(&zero);
-    composed = !strcmp(getenv("TRY_WAY"), "composed");
+    composed = strcmp(getenv("TRY_WAY"), "child") != 0;
     char path[512];
-    snprintf(path, sizeof path, "%s\\%s.txt", getenv("TRY_OUT"), composed ? "composed" : "child");
+    snprintf(path, sizeof path, "%s\\%s.txt", getenv("TRY_OUT"), getenv("TRY_NAME"));
     out = fopen(path, "w");
     if (!out) exit(4);
     for (char *p = strtok(_strdup(getenv("TRY_PAGES")), ";"); p && page_count < 16; p = strtok(NULL, ";")) pages[page_count++] = p;

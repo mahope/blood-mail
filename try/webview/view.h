@@ -5,6 +5,7 @@
 #include "../../spikes/html/mailview.h"
 mv_view *wv_open(void *parent, const char *folder, int layers, const char *more, int composed, int menus);
 void wv_place(mv_view *v, int x, int y, int w, int h); /* in dots of the window */
+void wv_choose(mv_view *v, const char *name); /* a line in the browser's own menu, for the next one that is asked for */
 void wv_commit(void);
 void wv_show(mv_view *v, int on);
 void wv_focus(mv_view *v);

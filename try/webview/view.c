@@ -59,6 +59,7 @@ struct mv_view {
     HWND parent;
     int layers;
     BOOL composed, menus, closed, expected, have_html;
+    char choose[40]; /* the line in the browser's own menu that is taken the next time */
     ICoreWebView2Environment *env;
     ICoreWebView2Controller *controller;
     ICoreWebView2CompositionController *composition;
@@ -332,6 +333,12 @@ static HRESULT on_menu(mv_view *v, void *sender, void *args) {
             ICoreWebView2ContextMenuItem_get_Name(it, &name);
             char *s = take(name);
             size_t used = strlen(line);
+            if (*v->choose && !strcmp(s, v->choose)) {
+                INT32 id = 0;
+                ICoreWebView2ContextMenuItem_get_CommandId(it, &id);
+                ICoreWebView2ContextMenuRequestedEventArgs_put_SelectedCommandId(a, id);
+                *v->choose = 0;
+            }
             if (*s && used + strlen(s) + 2 < sizeof line) snprintf(line + used, sizeof line - used, " %s", s);
             free(s);
             DROP(it);
@@ -536,6 +543,7 @@ void wv_place(mv_view *v, int x, int y, int w, int h) {
         v->visual->v->SetOffsetY(v->visual, (float)y);
     }
 }
+void wv_choose(mv_view *v, const char *name) { snprintf(v->choose, sizeof v->choose, "%s", name); }
 void wv_commit(void) { if (device) device->v->Commit(device); }
 void wv_show(mv_view *v, int on) { if (v->controller) ICoreWebView2Controller_put_IsVisible(v->controller, on); }
 void wv_focus(mv_view *v) { if (v->controller) ICoreWebView2Controller_MoveFocus(v->controller, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); }
