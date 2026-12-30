@@ -49,11 +49,21 @@ from the editor keeps its formatting when it is pasted there again. `Ctrl+Shift+
 text makes a link of it. Everything pasted goes through `core.clean_text`, as mail does.
 
 **`Ctrl+K` makes a link when text is chosen in the message**, and opens the palette otherwise. Without a choice there is nothing
-to make a link of, so the two never compete.
+to make a link of, so the two never compete. `Ctrl+Shift+K` and the button always ask, and write the address itself when no words are chosen.
+
+**Colour and underline are written where the address of a link goes**: `[late](look:red)`, `[late](look:red,under)`. Markdown has no mark for them, and
+this is still text that anybody can write. There are six colours with names, and no others. Struck text is `~~late~~`, also in the text version,
+because without the marks it would say the opposite.
 
 **The message that is quoted is never read as Markdown.** It is somebody else's text. Its marks stay as they are in both versions.
 
-**Both versions are always sent.** Many programs show the lines of a text as they were broken on the way, so the HTML version is also
+**The HTML version has the layout of the message that is quoted.** It is what `safe.clean` leaves of it, so nothing in it runs or is fetched. A picture that came
+with the message goes along as a part of the new one. Of a picture on another computer only its words are left, and never the address, so nobody can see that
+the answer was read. When the HTML is over 2 MB or the pictures over 10 MB, the text is quoted in its place.
+
+**One message can go as plain text.** Then there is no HTML version, and the formatting stays in the draft.
+
+**Both versions are sent**, unless the owner chose plain text. Many programs show the lines of a text as they were broken on the way, so the HTML version is also
 for messages without formatting. It says nothing about the size or the colour of ordinary text, so it follows the reader's own, also
 dark. It names only a plain family of letters, because some programs else show a serif one. The greys in it are seen on both. The styles
 are on each tag, because many programs take out everything else.
