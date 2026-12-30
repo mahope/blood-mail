@@ -11,9 +11,9 @@ priv const MOST_FONTS: u64 = 1000
 /// Lines in the tables of letters and of widths, in all fonts together.
 priv const MOST_LETTERS: u64 = 600_000
 
-/// Where an object is: at `at` in the file, or in the one of `boxes` before `box`. The bytes that belong to it are from `from` to `end` in the file.
+/// Where an object is: at `at` in the file, or in the one of `boxes` before `box`. `again` is the second number it is written with. The bytes that belong to it are from `from` to `end` in the file.
 @derive(Copy)
-struct Spot { num: u64, order: u64, box: u64 = 0, at: u64, from: u64 = 0, end: u64 = 0 }
+struct Spot { num: u64, order: u64, again: u64 = 0, box: u64 = 0, at: u64, from: u64 = 0, end: u64 = 0 }
 
 struct Pdf {
     spots: Vec<Spot> = []
@@ -26,7 +26,11 @@ struct Pdf {
     made: Vec<u64> = []
     lines: u64 = MOST_LETTERS
     root: u64 = 0
+    /// What the file says about how it is locked, its first name, and whether that could not be opened.
+    said: Thing = .None
+    id: Vec<u8> = []
     locked: bool = false
+    lock: Lock = Lock {}
     /// Something could not be read.
     gaps: bool = false
     /// There was more than this reads.
@@ -42,10 +46,10 @@ priv fn stands(b: [u8], at: u64, word: str) -> bool {
     at + w.len() <= b.len() && b[at..at + w.len()] == w
 }
 
-/// The number of the object whose "obj" stands here.
-priv fn number_before(b: [u8], from: u64) -> Option<u64> {
+/// The two numbers of the object whose "obj" stands here.
+priv fn number_before(b: [u8], from: u64) -> Option<(u64, u64)> {
     let at: u64 = from
-    let n: u64 = 0
+    let (n, again): (u64, u64) = (0, 0)
     for part in 0..2 {
         let space: u64 = at
         while at > 0 && space - at < 10 && is_space(b[at - 1]) { at -= 1 }
@@ -53,10 +57,11 @@ priv fn number_before(b: [u8], from: u64) -> Option<u64> {
         let end: u64 = at
         while at > 0 && end - at < 10 && is_digit(b[at - 1]) { at -= 1 }
         if at == end { return .None }
+        again = n
         n = 0
         for i in at..end { n = n * 10 + (b[i] - '0').to_u64() }
     }
-    .Some(n)
+    .Some((n, again))
 }
 
 fn Pdf.open(b: [u8]) -> Pdf {
@@ -78,11 +83,11 @@ fn Pdf.open(b: [u8]) -> Pdf {
             at += 1
             continue
         }
-        let .Some(num) = number_before(b, at) else {
+        let .Some((num, again)) = number_before(b, at) else {
             at += 3
             continue
         }
-        let spot: Spot = Spot { num, order: d.spots.len(), at: at + 3 }
+        let spot: Spot = Spot { num, order: d.spots.len(), again, at: at + 3 }
         goes_to(mut d.c, at + 3)
         let t: Thing = thing_in(b, mut d.c, 0)
         at = std.num.max(d.c.at, at + 3)
@@ -114,7 +119,8 @@ fn Pdf.open(b: [u8]) -> Pdf {
     }
     if at < b.len() { d.gaps = true }
     d.sorts()
-    if boxed.len() > 0 {
+    d.unlocks(b)
+    if boxed.len() > 0 && !d.locked {
         let more: Vec<Spot> = []
         for spot in boxed { d.unbox(b, spot, mut more) }
         for spot in more { d.spots.push(spot) }
@@ -130,9 +136,20 @@ fn Pdf.sorts(mut d: Pdf) {
 /// What stands at the end of a file, or in its list of objects.
 fn Pdf.starts_at(mut d: Pdf, move t: Thing) {
     if taken(mut t, "Root") is .Ref(n) { d.root = n }
-    match taken(mut t, "Encrypt") {
-        .Ref(_) | .Dict(_) => d.locked = true,
-        _ => {}
+    if taken(mut t, "ID") is .List(names) && names.len() > 0 && names[0] is .Text(first) { d.id = first.clone() }
+    let how: Thing = taken(mut t, "Encrypt")
+    if how is .Ref(_) | .Dict(_) { d.said = move how }
+}
+
+/// Opens a file that is locked only against changes, and says so when it needs a password.
+fn Pdf.unlocks(mut d: Pdf, b: [u8]) {
+    let how: Thing = std.mem.replace(mut d.said, .None)
+    if how is .None { return }
+    spend(mut d.c, 1_000_000)
+    let what: Thing = d.itself(b, move how)
+    match unlocked(move what, d.id) {
+        .Some(l) => d.lock = l,
+        .None => d.locked = true,
     }
 }
 
@@ -161,11 +178,18 @@ fn Pdf.unpack(mut d: Pdf, b: [u8], spot: Spot, move t: Thing) -> Option<Vec<u8>>
     let filter: Thing = d.itself(b, move how)
     let parms: Thing = d.itself(b, move more)
     let (cost, broken): (u64, u64) = (0, 0)
-    let out: Option<Vec<u8>> = unfiltered(move filter, move parms, b[spot.from..spot.end], d.room, mut cost, mut broken)
+    let out: Option<Vec<u8>> = if d.lock.how == How.Not {
+        unfiltered(move filter, move parms, b[spot.from..spot.end], d.room, mut cost, mut broken)
+    } else {
+        // Opening it takes longer than looking at it does.
+        spend(mut d.c, (spot.end - spot.from) * 3 + 1000)
+        let plain: Vec<u8> = d.lock.opened(spot.num, spot.again, b[spot.from..spot.end])
+        unfiltered(move filter, move parms, plain, d.room, mut cost, mut broken)
+    }
     // It costs at least a little, also when nothing comes out of it.
     spend(mut d.c, cost + 200)
     let size: u64 = if out is .Some(o) { o.len() } else { 0 }
-    d.room -= std.num.min(d.room, std.num.max(size, cost - (spot.end - spot.from)) + 64)
+    d.room -= std.num.min(d.room, std.num.max(size, cost - std.num.min(cost, spot.end - spot.from)) + 64)
     d.broken -= std.num.min(d.broken, broken)
     if d.broken == 0 { d.room = 0 }
     if out is .None { d.gaps = true }

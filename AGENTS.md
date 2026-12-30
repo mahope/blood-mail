@@ -109,7 +109,9 @@ tests both in a few seconds, without building anything.
 - Which signature a message has is the number in `Draft.sign`, or that of its address. `Store.signature_of` says it, and `actions.place_of` and `signature_place` say the
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
 - An attached file is read by `extract.read` only in the process of `aside`, never in the program itself, also not when no process can be started. Each byte that
-  is looked at or unpacked there is counted, so a new kind of file needs no clock to end. Run `scripts/files-test.py build/mail` after changing either.
+  is looked at, unlocked or unpacked there is counted, so a new kind of file needs no clock to end. Run `scripts/files-test.py build/mail` after changing either.
+  A PDF that is locked only against changes is opened with the empty password, as every reader does. No other password is ever tried. `extract/cipher.blood` is for
+  that alone and protects nothing.
 - No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
 - The audit log never holds addresses, subjects or text.
 - A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken.
