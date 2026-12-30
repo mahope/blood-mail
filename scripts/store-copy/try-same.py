@@ -109,6 +109,15 @@ class Computer(Home):
         self.is_well(what, V1, store)
 
 
+reds = []
+plain_ok = ok
+
+
+def ok(what, well, more=""):
+    plain_ok(what, well, more)
+    if not well: reds.append(what)
+
+
 def cut(step, before): return [(BEFORE if before else AFTER, f"    if step == {step!r}: os._exit(9)\n".encode())]
 
 
@@ -159,6 +168,25 @@ def cuts():
                 code, out = h.same(how)
                 ok(f"`{how}` ends it", code == 0 and f"in place: {V1}" in out, out)
                 h.is_well(where, V1)
+    title("the owner opens what stands there after a cut")
+    for step, how, ends, code_is in ((FORWARD[1], "go-on", V1, 2), (FORWARD[1], "back", V1, 0), (FORWARD[3], "go-on", V2, 0), (FORWARD[3], "back", V1, 0)):
+        code, out = h.go(change=cut(step, step == FORWARD[3]))
+        ok("cut off", code == 9, (code, out))
+        there = h.stands()
+        ok("a whole program stands there", there == (V2 if step == FORWARD[3] else V1), there)
+        had = h.number("SELECT count(*) FROM drafts WHERE gone = 0")
+        h.window()
+        h.mail("write", "--account", "1", "--subject", "Secretbetween", "--body", "x", exe=h.exe)
+        code, out = h.same(how)
+        ok(f"`{how}` waits while it runs", code == 2 and "the program runs" in out and h.stands() == there, out)
+        h.quit()
+        h.now = sum_of(h.store)
+        code, out = h.same(how)
+        ok(f"`{how}` ends it", code == code_is and h.stands() == ends, out)
+        h.is_well(f"{there}, used, and `{how}`", ends)
+        ok("the draft is there", h.number("SELECT count(*) FROM drafts WHERE gone = 0") == had + 1)
+        if ends == V2: h.back("back to the start")
+        h.fresh()
     title("ended by force at any time")
     random.seed(7)
     for n in range(12):
@@ -166,6 +194,7 @@ def cuts():
         time.sleep(random.uniform(0.3, 4))
         p.kill()
         h.end(p, False)
+        print(f"      it was at `{json.loads((h.work / 'same-format.json').read_text())['step']}`", flush=True)
         code, out = h.same("go-on" if n % 2 else "back")
         ok("it ends well, or nothing had begun", code == 0 or code == 2 and ("Begin again" in out or "nothing was put in place" in out), out)
         ok("one of the two stands there, whole", h.stands() in (V1, V2), h.stands())
@@ -268,7 +297,7 @@ def refused():
         ("a wrong sum", dict(want="0" * 64), "not the one that was meant"),
         ("the package of another version", dict(archive=TOP / "old.tar.gz", want=SUM), "another version in it"),
         ("a package that cannot say its format", dict(archive=TOP / "old.tar.gz", want=SUM, version="0.1.3"), "nothing was changed"),
-        ("a package with another format", dict(change=[(b'        about = told(new / "mail.exe")\n', b'        about = {**told(new / "mail.exe"), "store": 20}\n')]), "the new version uses another format"),
+        ("a package with another format", dict(change=[(b'if about["store"] != j["before"]["format"]: raise', b'if about["store"] + 1 != j["before"]["format"]: raise')]), "the new version uses another format"),
         ("another version is installed than was meant", dict(installed="0.1.6"), "another version is installed"),
         ("the version that is there", dict(archive=OLD, want=NEW_SUM, version=V1), "in place already"),
         ("no such copy", dict(copy="before-none"), "no such copy"),
@@ -320,6 +349,12 @@ def refused():
     code, out = h.same("back")
     ok("and one that is trying it", code == 2 and "not ended" in out and h.stands() == V2, out)
     shutil.rmtree(kept)
+    title("a file of the one that was put aside is gone")
+    aside = h.program.parent / f"Blood Mail {V1} before {V2}"
+    (aside / "mail-app.exe").rename(h.top / "held")
+    code, out = h.same("back")
+    ok("then nothing is moved", code == 2 and "not whole. Nothing was moved" in out and h.stands() == V2, out)
+    (h.top / "held").rename(aside / "mail-app.exe")
     title("a file of the new one is gone")
     h.exe.unlink()
     code, out = h.same("back")
@@ -411,8 +446,8 @@ def large():
 
 def breaks():
     """Each of these is a mistake in same.py. The tries above have to see it, or they say nothing."""
-    global red
-    h, all = Computer("breaks", SIZE), 0
+    global red, reds
+    h = Computer("breaks", SIZE)
     def once():
         code, out = h.go(change=HALF)
         ok("cut off in the middle", code == 9, out)
@@ -433,26 +468,25 @@ def breaks():
         h.back("back")
     keep = h.top.with_name("as it was")
     shutil.copytree(h.top, keep)
-    for what, change in (
-        ("none", None),
-        ("half a program counts as a whole one", (b"    try: return bool(files) and all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items())", b"    try: return folder.is_dir() and (folder.name != 'Blood Mail' or all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items()))")),
-        ("the format is not looked at before going back", (b'if told(path)["store"] != store_format(): raise', b"if False: raise")),
-        ("the old program is not put back after a cut between the two", (b"        must_be_closed(also_log=False)\n        move(old, PROGRAM)\n", b"        must_be_closed(also_log=False)\n")),
-        ("something is written in the store", (b"    if compares: compare(j)\n", b"    open(STORE, 'ab').write(bytes(4096))\n    if compares: pass\n")),
-        ("the program from before that is cleaned up", (b"    mark(j, \"done\")\n", b"    shutil.rmtree(next(PROGRAMS.glob('Blood Mail 0.1.3 before*')), ignore_errors=True)\n    mark(j, \"done\")\n")),
-        ("the note of swap.py is used", (b'SAME = WORK / "same-format.json"', b"SAME = NOTE")),
+    for what, sees, change in (
+        ("none", None, None),
+        ("half a program counts as a whole one", "the middle: all of", (b"    try: return bool(files) and all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items())", b"    try: return folder.is_dir() and (folder.name != 'Blood Mail' or all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items()))")),
+        ("the format is not looked at before going back", "another format: it stays", (b'if told(path)["store"] != store_format(): raise', b"if False: raise")),
+        ("the old program is not put back after a cut between the two", "between the two: all of", (b"        must_be_closed(also_log=False)\n        move(old, PROGRAM)\n", b"        must_be_closed(also_log=False)\n")),
+        ("something is written in the store", "forward: the store is byte for byte", (b"    if compares: compare(j)\n", b"    open(STORE, 'ab').write(bytes(4096))\n    if compares: pass\n")),
+        ("the program from before that is cleaned up", "forward: what swap.py left", (b"    mark(j, \"done\")\n", b"    shutil.rmtree(next(PROGRAMS.glob('Blood Mail 0.1.3 before*')), ignore_errors=True)\n    mark(j, \"done\")\n")),
+        ("the note of swap.py is used", "the middle: what swap.py left", (b'SAME = WORK / "same-format.json"', b"SAME = NOTE")),
     ):
         title(f"MISTAKE: {what}")
         shutil.rmtree(h.top)
         shutil.copytree(keep, h.top)
-        s = h.store.stat()
-        h.break_it, was, red = change, red, 0
+        h.break_it, was, red, reds, h.now = change, red, 0, [], sum_of(h.store)
         try: once()
         except Exception as e: ok("it went on", False, type(e).__name__)
         found, red = red, was
         # The lines above are of something that was broken on purpose.
-        good = (found > 0) == (change is not None)
-        print(f"{'SEEN ' if good else 'RED  '} {what}: {found} lines were red", flush=True)
+        good = found == 0 if sees is None else any(x.startswith(sees) for x in reds)
+        print(f"{'SEEN ' if good else 'RED  '} {what}: {found} lines were red, the first is `{(reds or ['none'])[0]}`", flush=True)
         red += not good
 
 
