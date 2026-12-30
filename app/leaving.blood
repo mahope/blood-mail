@@ -1,0 +1,163 @@
+namespace app
+
+// Getting off a list, and the lists that are never read. The owner sees who will be told, and says yes, before anything leaves. The daemon sends
+// the one request that some lists take. A list that wants a message gets a draft, which the owner sends. A page is opened in the browser and
+// never here. See docs/adr/0029-leaving-a-list.md.
+
+/// What the owner asks for.
+@derive(Eq)
+enum Leaving {
+    /// Shows how the list is left, for this message, or for the one that is meant when it is 0.
+    Ask { message: i64 }
+    /// The owner has said yes.
+    Yes { message: i64 }
+    /// The lists that are never read.
+    Unread
+    /// Archives what is in the inbox from them.
+    Rest
+}
+
+/// A thread in the inbox from the same sender as the list that was left.
+struct Rest { address: str, parts: Vec<Part> = [] }
+
+fn leave_msg(it: Leaving) -> Msg { .Leave { it: it.clone() } }
+
+/// The message in an open thread that says how to leave its list: the one that is meant, or the newest that does.
+fn State.leaves_from(s: State) -> i64 {
+    if !s.open { return 0 }
+    let about: i64 = s.is_about_message()
+    let last: i64 = 0
+    for m in s.letters { if m.leaves { if m.message == about { return about }; last = m.message } }
+    last
+}
+
+fn State.leave_with(mut s: State, it: Leaving, mut cmds: ui.Cmds<Msg>) {
+    s.palette = false
+    match it {
+        .Ask { message } => {
+            let id: i64 = if message != 0 { message } else { s.leaves_from() }
+            if id == 0 { return s.say_for("This message does not say how to leave a list", 4000) }
+            s.leaving_list = 0
+            if !s.todo.contains(.Unlist { message: id, yes: false }) { s.todo.push(.Unlist { message: id, yes: false }) }
+        }
+        .Yes { message } => {
+            let l: actions.Leave = s.leave.clone()
+            if l.message != message { return }
+            match l.how {
+                "click" => {
+                    // Said twice, it is still one request: the daemon sees to that too.
+                    if l.state == "asking" || l.state == "asked" || s.leaving_list == message { return }
+                    s.leaving_list = message
+                    s.todo.push(.Unlist { message, yes: true })
+                    s.say_for("Asking ${list_place(l)} to take you off the list", 6000)
+                }
+                "mail" => s.write_to_list(l, mut cmds)
+                "page" => if address_in(l.to) is .Some(url) { s.browse = url }
+                _ => {}
+            }
+        }
+        .Unread => if !s.todo.contains(.UnreadLists) { s.todo.push(.UnreadLists) }
+        .Rest => {
+            let r: Rest = std.mem.replace(mut s.rest, Rest { address: "" })
+            if r.parts.len() == 0 { return }
+            s.changes("Archived ${s.called_all(r.parts)}", [], false)
+            s.todo.push(.ArchiveMany { parts: r.parts.clone(), way: .Archive })
+            s.todo.push(.List)
+        }
+    }
+}
+
+/// A draft with what the list wants. Only the owner sends it, and can read it first.
+priv fn State.write_to_list(mut s: State, l: actions.Leave, mut cmds: ui.Cmds<Msg>) {
+    s.new_sheet(l.account, .Text)
+    s.set_field(.To, l.to, mut cmds)
+    s.set_field(.Subject, l.subject, mut cmds)
+    s.sheet.body.set(l.body)
+    s.sheet.bare = true
+    s.wrote(mut cmds)
+    s.say_for("The list wants this message. Send it to leave the list", 6000)
+}
+
+/// Who gets it, as it can be trusted: only the computer that is asked.
+priv fn list_place(l: actions.Leave) -> str { if l.how == "mail" { called(l.to, 80) } else { shown_host(host_of(l.to)) } }
+
+/// What the daemon says about it. A question is asked only when the owner asked for one, and never over something else that is open.
+fn State.has_leave(mut s: State, l: actions.Leave, rest: Vec<Part>) {
+    let waited: bool = s.leaving_list == l.message && l.message != 0
+    s.leave = l.clone()
+    if waited {
+        if l.state == "asking" { return }
+        s.leaving_list = 0
+        if l.state == "asked" {
+            s.rest = Rest { address: l.from.clone(), parts: rest.clone() }
+            s.say_for("Asked ${list_place(l)} to take you off the list. It can take some days", 8000)
+            if rest.len() > 0 && !s.is_covered() && !s.writing { s.lists_at(.Rest) }
+        } else { s.say_for("${list_place(l)} did not take it: ${l.why}", 8000) }
+        return
+    }
+    if s.is_covered() || s.writing { return }
+    if l.how.len() == 0 { return s.say_for("This message does not say how to leave a list, or it is spam", 5000) }
+    s.lists_at(.Leave)
+}
+
+/// Opens one of these lists. The cursor goes to it when it is drawn.
+priv fn State.lists_at(mut s: State, what: ListOf) {
+    let all: Vec<Choice> = s.leave_choices(what)
+    if all.len() == 0 { return }
+    s.lay_list(what, all, 0)
+    s.aim_list = true
+}
+
+fn State.leave_choices(s: State, what: ListOf) -> Vec<Choice> {
+    let l: actions.Leave = s.leave
+    match what {
+        .Leave => {
+            let who: str = "From ${called(l.from, 50)}${if l.signed { "" } else { ", which nobody has checked" }}. They learn that you read this"
+            let keep: Choice = Choice { text: "Stay on the list", find: "stay keep no", group: who.clone(), does: .StayInList }
+            let go: str = match l.how {
+                "click" => "Leave it, and tell",
+                "mail" => "Leave it, and write to",
+                _ => "Leave it in the browser, at",
+            }
+            let shut: str = if l.state == "asked" { "They have been asked already. It can take some days" } else if l.state == "asking" { "They are being asked now" } else if l.how == "mail" && l.read_only { "This list wants an email, and this account only reads" } else { "" }
+            // Who learns what is said before it is done. The end of a name is never left out, because that is who it is.
+            let at: str = shortened(list_place(l), 300.0, 12.5)
+            [keep, Choice { text: go, name: at, find: "leave unsubscribe yes", group: who, closed: shut, does: leave_msg(.Yes { message: l.message }) }]
+        }
+        .Rest => {
+            let n: u64 = s.rest.parts.len()
+            let where_at: str = "In the inbox from ${called(s.rest.address, 60)}"
+            [Choice { text: "Leave it in the inbox", find: "no keep", group: where_at.clone(), does: .StayInList }, Choice { text: "Archive ${if n == 1 { "the thread" } else { "all $n threads" }}", find: "archive yes", group: where_at, does: leave_msg(.Rest) }]
+        }
+        .Unread => [Choice {
+            text: if t.newest.sender.len() > 0 { short(t.newest.sender, 60) } else { called(t.newest.address, 60) }, name: shortened(called(t.newest.address, 100), 240.0, 12.5), more: "${t.count} unread", account: t.newest.account, group: "Never read in half a year",
+            find: "${t.newest.sender} ${t.newest.address}", does: leave_msg(.Ask { message: t.newest.id }),
+        } for t in s.unread_lists],
+        _ => [],
+    }
+}
+
+fn ListOf.leaves(w: ListOf) -> bool { w is .Leave | .Rest | .Unread }
+
+fn State.has_unread_lists(mut s: State, list: Vec<store.ThreadRow>) {
+    s.unread_lists = list.clone()
+    if s.is_covered() || s.writing { return }
+    if list.len() == 0 { return s.say_for("Every newsletter of the last half year was opened at least once", 5000) }
+    s.lists_at(.Unread)
+}
+
+/// Asks what came of it, when something is new.
+fn State.look_for_leaving(mut s: State) {
+    if s.leaving_list != 0 && !s.todo.contains(.Unlist { message: s.leaving_list, yes: false }) { s.todo.push(.Unlist { message: s.leaving_list, yes: false }) }
+}
+
+/// The threads in the inbox of this account that are from this address, among the newest.
+fn rest_of(account: i64, address: str, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Vec<Part> fails { actions.Refusal } {
+    let inbox: i64 = 0
+    if ask(.ListFolders { account: .Some(account) })? is .Folders { list, .. } { for f in list { if f.role == "inbox" { inbox = f.id } } }
+    if inbox == 0 { return [] }
+    let .Threads { list } = ask(.ListThreads { folder: .Some(inbox), before: .None, limit: MOST_REST })? else { return [] }
+    [Part { thread: t.newest.thread, messages: t.here.clone() } for t in list if t.newest.address.lower() == address.lower() && t.here.len() > 0]
+}
+
+priv const MOST_REST: u64 = 500

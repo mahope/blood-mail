@@ -1,0 +1,578 @@
+/// Encryption to certificates: the public-key security handler (PDF 32000-1, 7.6.5).
+///
+/// Every recipient gets an envelope (CMS EnvelopedData) with a seed that is the same for all of
+/// them and permissions of their own. The file key is a hash of the seed and all the envelopes.
+namespace bloodpdf
+
+/// Someone who may open the document.
+pub struct Recipient {
+    pub cert: Certificate
+    /// What this recipient may do. Programs are trusted to respect it: the key opens everything.
+    pub permissions: Permissions = Permissions {}
+    /// May also change the encryption; overrides `permissions`.
+    pub owner: bool = false
+}
+
+/// How to encrypt a document to certificates on save.
+pub struct CertEncryptOptions {
+    pub recipients: Vec<Recipient>
+    pub cipher: Cipher = .Aes256
+    /// Key length for RC4: 5 to 16 bytes.
+    pub key_len: u64 = 16
+    pub encrypt_metadata: bool = true
+    /// Use OAEP padding for RSA recipients. It is the better padding, but few programs read it.
+    pub oaep: bool = false
+    /// Unpredictable bytes from the caller, at least 32; see `EncryptOptions.entropy`.
+    pub entropy: Vec<u8>
+}
+
+const OID_ENVELOPED: str = "1.2.840.113549.1.7.3"
+const OID_OAEP: str = "1.2.840.113549.1.1.7"
+const OID_MGF1: str = "1.2.840.113549.1.1.8"
+const OID_X25519: str = "1.3.101.110"
+const OID_AES256: str = "2.16.840.1.101.3.4.1.42"
+const OID_WRAP256: str = "2.16.840.1.101.3.4.1.45"
+const NO_FIT: str = "the private key does not open the envelope made for its certificate"
+
+/// The certificates in a PEM file, or the one in a DER file.
+pub fn read_certificates(d: [u8]) -> Vec<Certificate> fails { Error } {
+    let out: Vec<Certificate> = []
+    for b in pem_blocks(d) { if b.0 == "CERTIFICATE" { out.push(Certificate.parse(b.1)?) } }
+    if out.len() == 0 { out.push(Certificate.parse(d)?) }
+    out
+}
+
+/// Whether an encryption dictionary belongs to this handler.
+fn is_pubsec(d: Doc, enc: Dict) -> bool { d.get_name(enc, "Filter") == "Adobe.PubSec" || d.get_name(enc, "SubFilter").starts_with("adbe.pkcs7.s") }
+
+// Key wrapping.
+
+/// AES key wrap (RFC 3394).
+fn aes_wrap(kek: [u8], key: [u8]) -> Vec<u8> requires kek.len == 16 || kek.len == 24 || kek.len == 32 {
+    let a = Aes.new(kek)
+    let n = key.len() / 8
+    let r: Vec<u8> = Vec.filled(8, 0xA6)
+    r.push_bytes(key[0..n * 8])
+    for t in 1..n * 6 + 1 {
+        let i = ((t - 1) % n + 1) * 8
+        let s: [u8; 16] = [0; 16]
+        for k in 0..8u64 {
+            s[k] = r[k]
+            s[8 + k] = r[i + k]
+        }
+        a.encrypt_block(mut s)
+        for k in 0..8u64 {
+            r[k] = s[k] ^ (t >> (56 - k * 8)).to_u8()
+            r[i + k] = s[8 + k]
+        }
+    }
+    r
+}
+
+fn aes_unwrap(kek: [u8], data: [u8]) -> Option<Vec<u8>> {
+    if kek.len() != 16 && kek.len() != 24 && kek.len() != 32 { return .None }
+    if data.len() < 24 || data.len() % 8 != 0 || data.len() > 1024 { return .None }
+    let a = Aes.new(kek)
+    let n = data.len() / 8 - 1
+    let r = data.to_vec()
+    let t = n * 6
+    while t > 0 {
+        let i = ((t - 1) % n + 1) * 8
+        let s: [u8; 16] = [0; 16]
+        for k in 0..8u64 {
+            s[k] = r[k] ^ (t >> (56 - k * 8)).to_u8()
+            s[8 + k] = r[i + k]
+        }
+        a.decrypt_block(mut s)
+        for k in 0..8u64 {
+            r[k] = s[k]
+            r[i + k] = s[8 + k]
+        }
+        t -= 1
+    }
+    for k in 0..8u64 { if r[k] != 0xA6 { return .None } }
+    .Some(r.view_of()[8..].to_vec())
+}
+
+/// The X9.63 key derivation with the info CMS prescribes (RFC 5753).
+priv fn agreed_key(how: str, secret: [u8], wrap: [u8], ukm: [u8], n: u64) -> Vec<u8> {
+    let parts: Vec<Vec<u8>> = [wrap.to_vec()]
+    if ukm.len() > 0 { parts.push(der(0xA0, der(4, ukm))) }
+    let size: Vec<u8> = []
+    size.push_u32_be((n * 8).to_u32())
+    parts.push(der(0xA2, der(4, size)))
+    let info = der_join(0x30, parts)
+    let out: Vec<u8> = []
+    let i: u32 = 1
+    while out.len() < n {
+        let b = secret.to_vec()
+        b.push_u32_be(i)
+        b.push_bytes(info)
+        out.push_bytes(hash_bytes(how, b))
+        i += 1
+    }
+    out.truncate(n)
+    out
+}
+
+// RSA encryption.
+
+priv fn xor_with(mut a: Vec<u8>, b: [u8]) { for i in 0..std.num.min(a.len(), b.len()) { a[i] = a[i] ^ b[i] } }
+
+fn rsa_encrypt(k: RsaKey, m: [u8], oaep: bool, mut rng: Rng) -> Vec<u8> fails { Error } {
+    let n = trimmed(k.n)
+    let em: Vec<u8> = [0]
+    if oaep {
+        if n.len() < m.len() + 66 { fail .Invalid("the RSA key is too short") }
+        let db = hash_bytes("SHA-256", [])
+        for _ in 0..n.len() - m.len() - 66 { db.push(0) }
+        db.push(1)
+        db.push_bytes(m)
+        let seed = rng.take(32)
+        xor_with(mut db, mgf1("SHA-256", seed, db.len()))
+        xor_with(mut seed, mgf1("SHA-256", db, 32))
+        em.push_bytes(seed)
+        em.push_bytes(db)
+    } else {
+        if n.len() < m.len() + 11 { fail .Invalid("the RSA key is too short") }
+        em.push(2)
+        while em.len() < n.len() - m.len() - 1 {
+            for b in rng.take(32) { if b != 0 && em.len() < n.len() - m.len() - 1 { em.push(b) } }
+        }
+        em.push(0)
+        em.push_bytes(m)
+    }
+    let out = rsa_open(k, em)
+    if out.len() != n.len() { fail .Unsupported("RSA key of ${n.len() * 8} bits") }
+    out
+}
+
+/// `alg` is the DER algorithm identifier that says how the padding was made.
+priv fn rsa_decrypt(k: RsaKey, alg: [u8], data: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let n = trimmed(k.n)
+    if data.len() > n.len() + 1 || n.len() > 2048 || k.d.len() == 0 { return .None }
+    let em = big_bytes(mod_pow(big(data), k.d, big(n)), n.len())
+    let a = der_kids(alg, der_at(alg, 0, alg.len())?)?
+    let o = if a.len() > 0 { oid(alg, a[0]) } else { "" }
+    if o == OID_RSA {
+        if em.len() < 11 || em[0] != 0 || em[1] != 2 { return .None }
+        let i: u64 = 2
+        while i < em.len() && em[i] != 0 { i += 1 }
+        if i < 10 || i >= em.len() { return .None }
+        return .Some(em.view_of()[i + 1..].to_vec())
+    }
+    if o != OID_OAEP { fail .Unsupported("key encryption algorithm $o") }
+    let (how, mask): (str, str) = ("SHA-1", "SHA-1")
+    let label: Vec<u8> = []
+    if a.len() > 1 {
+        for p in der_kids(alg, a[1])? {
+            let x = der_kids(alg, der_at(alg, p.body.0, p.body.1)?)?
+            if x.len() == 0 { continue }
+            if p.tag == 0xA0 { how = oaep_hash(oid(alg, x[0]))? }
+            if p.tag == 0xA1 {
+                if oid(alg, x[0]) != OID_MGF1 { fail .Unsupported("OAEP mask function") }
+                if x.len() > 1 {
+                    let h = der_kids(alg, x[1])?
+                    if h.len() > 0 { mask = oaep_hash(oid(alg, h[0]))? }
+                }
+            }
+            if p.tag == 0xA2 && x.len() > 1 { label = octets(alg, x[1])? }
+        }
+    }
+    let lh = hash_bytes(how, label)
+    let hl = lh.len()
+    if em.len() < hl * 2 + 2 || em[0] != 0 { return .None }
+    let seed = em.view_of()[1..1 + hl].to_vec()
+    let db = em.view_of()[1 + hl..].to_vec()
+    xor_with(mut seed, mgf1(mask, db, hl))
+    xor_with(mut db, mgf1(mask, seed, db.len()))
+    if db.view_of()[0..hl] != lh.view_of() { return .None }
+    let i = hl
+    while i < db.len() && db[i] == 0 { i += 1 }
+    if i >= db.len() { return .None }
+    if db[i] != 1 { return .None }
+    .Some(db.view_of()[i + 1..].to_vec())
+}
+
+priv fn oaep_hash(o: str) -> str fails { Error } { hash_named(o) ?? fail .Unsupported("OAEP hash $o") }
+
+// Envelopes.
+
+/// Whether a recipient identifier means this certificate.
+priv fn names_cert(d: [u8], rid: Der, c: Certificate) -> bool fails { Error } {
+    if rid.tag == 0x30 {
+        let p = der_kids(d, rid)?
+        if p.len() != 2 { return false }
+        if c.serial_der.view_of() != raw_of(d, p[1]) { return false }
+        // Some programs write the issuer's name again with other string types.
+        return c.issuer_der.view_of() == raw_of(d, p[0]) || name_text(d, p[0])? == c.issuer
+    }
+    // By key identifier, which is an extension's value inside the certificate.
+    if rid.tag == 0x80 { return contains_bytes(c.tbs, der(4, body_of(d, rid))) }
+    if rid.tag == 0xA0 {
+        let p = der_kids(d, rid)?
+        if p.len() > 0 { return contains_bytes(c.tbs, raw_of(d, p[0])) }
+    }
+    false
+}
+
+/// Takes the content key out of a KeyAgreeRecipientInfo that is meant for `k`.
+priv fn agree_open(d: [u8], info: Der, k: Signer) -> Option<Vec<u8>> fails { Error } {
+    let p = der_kids(d, info)?
+    if p.len() < 4 { fail .Invalid("unfinished recipient information") }
+    let ukm: Vec<u8> = []
+    let i: u64 = 2
+    if p[2].tag == 0xA1 {
+        ukm = octets(d, der_at(d, p[2].body.0, p[2].body.1)?)?
+        i = 3
+    }
+    if p.len() < i + 2 { fail .Invalid("unfinished recipient information") }
+    let sealed: Vec<u8> = []
+    for r in der_kids(d, p[i + 1])? {
+        let x = der_kids(d, r)?
+        if x.len() == 2 && sealed.len() == 0 { if names_cert(d, x[0], k.certs[0])? { sealed = octets(d, x[1])? } }
+    }
+    if sealed.len() == 0 { return .None }
+    let from = der_at(d, p[1].body.0, p[1].body.1)?
+    if from.tag != 0xA1 { fail .Unsupported("key agreement with a certificate as its origin") }
+    let o = der_kids(d, from)?
+    if o.len() < 2 { fail .Invalid("bad originator key") }
+    let bits = body_of(d, o[1])
+    if bits.len() < 2 { fail .Invalid("bad originator key") }
+    let secret = shared_secret(k.key, bits[1..])?
+    let a = der_kids(d, p[i])?
+    if a.len() < 2 { fail .Invalid("bad key agreement algorithm") }
+    let how: str = match oid(d, a[0]) {
+        "1.3.133.16.840.63.0.2" | "1.3.133.16.840.63.0.3" => "SHA-1"
+        "1.3.132.1.11.1" | "1.3.132.1.14.1" => "SHA-256"
+        "1.3.132.1.11.2" | "1.3.132.1.14.2" => "SHA-384"
+        "1.3.132.1.11.3" | "1.3.132.1.14.3" => "SHA-512"
+        x => fail .Unsupported("key agreement $x")
+    }
+    let w = der_kids(d, a[1])?
+    let n: u64 = match if w.len() > 0 { oid(d, w[0]) } else { "" } {
+        "2.16.840.1.101.3.4.1.5" => 16
+        "2.16.840.1.101.3.4.1.25" => 24
+        "2.16.840.1.101.3.4.1.45" => 32
+        x => fail .Unsupported("key wrapping $x")
+    }
+    let .Some(key) = aes_unwrap(agreed_key(how, secret, raw_of(d, a[1]), ukm, n), sealed) else { fail .Invalid(NO_FIT) }
+    .Some(key)
+}
+
+/// Diffie-Hellman between our private key and someone's public point.
+priv fn shared_secret(k: PrivateKey, peer: [u8]) -> Vec<u8> fails { Error } {
+    match k {
+        .Ec(o, x) => {
+            let .Some(c) = curve_named(o) else { fail .Unsupported("elliptic curve $o") }
+            let .Some(q) = c.point(peer) else { fail .Invalid("the envelope's key is not on the recipient's curve") }
+            big_bytes(c.x_of(c.times(rem_of(big(x), c.n), q)), c.size)
+        }
+        .X25519(x) => {
+            if peer.len() != 32 || x.len() != 32 { fail .Invalid("bad X25519 key") }
+            let r = std.crypto.x25519_shared(fixed32(x), fixed32(peer)) catch { _ => fail .Invalid("bad X25519 key") }
+            r.to_vec()
+        }
+        .Rsa(_) => fail .Invalid(NO_FIT)
+    }
+}
+
+priv fn fixed32(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(b.len(), 32) { out[i] = b[i] }
+    out
+}
+
+/// The content of an envelope, or nothing when it isn't for this key's certificate.
+fn open_envelope(d: [u8], k: Signer) -> Option<Vec<u8>> fails { Error } {
+    let e = envelope_parts(d)?
+    let key: Option<Vec<u8>> = .None
+    for r in der_kids(d, e.0)? {
+        if key is .Some(_) { break }
+        if r.tag == 0x30 {
+            let p = der_kids(d, r)?
+            if p.len() < 4 { continue }
+            if !names_cert(d, p[1], k.certs[0])? { continue }
+            let .Rsa(x) = k.key else { fail .Invalid(NO_FIT) }
+            key = rsa_decrypt(x, raw_of(d, p[2]), octets(d, p[3])?)?
+            if key is .None { fail .Invalid(NO_FIT) }
+        } else if r.tag == 0xA1 { key = agree_open(d, r, k)? }
+    }
+    let .Some(cek) = key else { return .None }
+    let c = der_kids(d, e.1)?
+    if c.len() < 3 { fail .Invalid("an envelope without content") }
+    let a = der_kids(d, c[1])?
+    if a.len() == 0 { fail .Invalid("an envelope without content") }
+    let parms: Vec<u8> = if a.len() > 1 { raw_of(d, a[1]).to_vec() } else { [] }
+    .Some(open_content(oid(d, a[0]), parms, cek, octets(d, c[2])?)?)
+}
+
+/// The recipients and the encrypted content of an envelope.
+priv fn envelope_parts(d: [u8]) -> (Der, Der) fails { Error } {
+    let top = der_kids(d, der_at(d, 0, d.len())?)?
+    if top.len() < 2 { fail .Invalid("not a PKCS#7 envelope") }
+    if oid(d, top[0]) != OID_ENVELOPED { fail .Invalid("not a PKCS#7 envelope") }
+    let p = der_kids(d, der_at(d, top[1].body.0, top[1].body.1)?)?
+    let i: u64 = if p.len() > 1 && p[1].tag == 0xA0 { 2 } else { 1 }
+    if p.len() < i + 2 { fail .Invalid("unfinished PKCS#7 envelope") }
+    (p[i], p[i + 1])
+}
+
+priv fn open_content(how: str, parms: [u8], key: [u8], data: [u8]) -> Vec<u8> fails { Error } {
+    let iv: Vec<u8> = []
+    let bits: u64 = 0
+    if parms.len() > 0 {
+        let p = der_at(parms, 0, parms.len())?
+        if p.tag == 0x30 {
+            for x in der_kids(parms, p)? { if x.tag == 2 { bits = be_uint(parms, x.body.0, std.num.min(x.body.1 - x.body.0, 4)) } else { iv = octets(parms, x)? } }
+        } else if p.tag == 4 { iv = octets(parms, p)? }
+    }
+    let n = key.len()
+    let block: u64 = 8
+    let out: Vec<u8> = []
+    match how {
+        "1.2.840.113549.3.4" => return rc4(key, data)
+        "1.2.840.113549.3.7" => {
+            if (n != 24 && n != 16) || iv.len() != 8 { fail .Invalid(NO_FIT) }
+            out = des_cbc_decrypt(key, iv, data)
+        }
+        "1.3.14.3.2.7" => {
+            if n != 8 || iv.len() != 8 { fail .Invalid(NO_FIT) }
+            out = des_cbc_decrypt(key, iv, data)
+        }
+        "1.2.840.113549.3.2" => {
+            // The parameter is a code for the common lengths.
+            let eff: u64 = match bits { 0 => 32, 160 => 40, 120 => 64, 58 => 128, x => x }
+            if n == 0 || n > 128 || eff > 1024 || iv.len() != 8 { fail .Invalid(NO_FIT) }
+            out = rc2_cbc_decrypt(key, eff, iv, data)
+        }
+        "2.16.840.1.101.3.4.1.2" | "2.16.840.1.101.3.4.1.22" | "2.16.840.1.101.3.4.1.42" => {
+            if (n != 16 && n != 24 && n != 32) || iv.len() != 16 { fail .Invalid(NO_FIT) }
+            block = 16
+            out = aes_cbc_decrypt(key, iv, data)
+        }
+        x => fail .Unsupported("envelope cipher $x")
+    }
+    if data.len() == 0 || data.len() % block != 0 || out.len() != data.len() { fail .Invalid("damaged envelope") }
+    let pad = out[out.len() - 1].to_u64()
+    if pad == 0 || pad > block { fail .Invalid(NO_FIT) }
+    out.truncate(out.len() - pad)
+    out
+}
+
+priv fn algorithm(o: str, parms: [u8]) -> Vec<u8> {
+    let b = der_oid(o)
+    b.push_bytes(parms)
+    der(0x30, b)
+}
+
+/// An envelope around `content` for one certificate.
+fn make_envelope(content: [u8], c: Certificate, oaep: bool, mut rng: Rng) -> Vec<u8> fails { Error } {
+    let cek = rng.take(32)
+    let who = der_join(0x30, [c.issuer_der.clone(), c.serial_der.clone()])
+    let version: u8 = 0
+    let info: Vec<u8> = []
+    if c.key_kind == OID_RSA {
+        let sha = algorithm(OID_SHA256, der(5, []))
+        let alg = if oaep {
+            algorithm(OID_OAEP, der_join(0x30, [der(0xA0, sha), der(0xA1, algorithm(OID_MGF1, sha))]))
+        } else { algorithm(OID_RSA, der(5, [])) }
+        info = der_join(0x30, [der(2, [0]), who, alg, der(4, rsa_encrypt(rsa_public(c.key)?, cek, oaep, mut rng)?)])
+    } else if c.key_kind == OID_EC || c.key_kind == OID_X25519 {
+        // A key pair for this envelope only.
+        let point: Vec<u8> = [0]
+        let kind: Vec<u8> = []
+        let own: PrivateKey = .X25519([])
+        // Key derivation as strong as the curve: SHA-256, 384 or 512.
+        let (how, scheme): (str, str) = match c.curve {
+            "1.3.132.0.34" => ("SHA-384", "1.3.132.1.11.2")
+            "1.3.132.0.35" => ("SHA-512", "1.3.132.1.11.3")
+            _ => ("SHA-256", "1.3.132.1.11.1")
+        }
+        if c.key_kind == OID_X25519 {
+            let x = rng.take(32)
+            point.push_bytes(std.crypto.x25519_public(fixed32(x)))
+            own = .X25519(x)
+            kind = algorithm(OID_X25519, [])
+        } else {
+            let .Some(v) = curve_named(c.curve) else { fail .Unsupported("elliptic curve ${c.curve}") }
+            let one = std.bigint.BigInt.one()
+            let x = rem_of(big(rng.take(v.size + 16)), v.n.sub(one)).add(one)
+            point.push_bytes(v.point_bytes(v.times(x, v.g)))
+            own = .Ec(c.curve.clone(), big_bytes(x, v.size))
+            kind = algorithm(OID_EC, der_oid(c.curve))
+        }
+        let ukm = rng.take(16)
+        let wrap = algorithm(OID_WRAP256, [])
+        let kek = agreed_key(how, shared_secret(own, c.key)?, wrap, ukm, 32)
+        version = 2
+        info = der_join(0xA1, [
+            der(2, [3]), der(0xA0, der_join(0xA1, [kind, der(3, point)])), der(0xA1, der(4, ukm)), algorithm(scheme, wrap)
+            der(0x30, der_join(0x30, [who, der(4, aes_wrap(kek, cek))]))
+        ])
+    } else { fail .Unsupported("encrypting to a key of type ${c.key_kind}") }
+    let iv = rng.take(16)
+    let sealed = aes_pdf_encrypt(cek, iv, content)
+    let body = der_join(0x30, [der_oid(OID_DATA), algorithm(OID_AES256, der(4, iv)), der(0x80, sealed.view_of()[16..])])
+    der_join(0x30, [der_oid(OID_ENVELOPED), der(0xA0, der_join(0x30, [der(2, [version]), der(0x31, info), body]))])
+}
+
+/// Whom the envelopes are for, for a message.
+priv fn recipient_names(envelopes: [Vec<u8>]) -> str {
+    let out: str = ""
+    for d in envelopes {
+        let one = try recipient_list(d)
+        if one is .Ok(xs) {
+            for x in xs {
+                if out != "" { out.push("; ") }
+                out.push(x)
+            }
+        }
+    }
+    out
+}
+
+priv fn recipient_list(d: [u8]) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for r in der_kids(d, envelope_parts(d)?.0)? {
+        let p = der_kids(d, r)?
+        let ids: Vec<Der> = []
+        if r.tag == 0x30 && p.len() > 1 { ids.push(p[1]) }
+        if r.tag == 0xA1 && p.len() > 0 { for x in der_kids(d, p[p.len() - 1])? { ids.push(der_at(d, x.body.0, x.body.1)?) } }
+        for id in ids {
+            if id.tag == 0x30 {
+                let n = der_kids(d, id)?
+                if n.len() == 2 { out.push("serial ${std.text.to_hex(body_of(d, n[1]).to_vec())} from ${name_text(d, n[0])?}") }
+            } else { out.push("key ${std.text.to_hex(body_of(d, id).to_vec())}") }
+        }
+    }
+    out
+}
+
+// The handler.
+
+priv fn file_key(seed: [u8], envelopes: [Vec<u8>], meta: bool, n: u64) -> Vec<u8> {
+    let b = seed.to_vec()
+    for e in envelopes { b.push_bytes(e) }
+    if !meta { b.push_u32_le(0xFFFF_FFFF) }
+    let k = hash_bytes(if n > 16 { "SHA-256" } else { "SHA-1" }, b)
+    k.truncate(n)
+    k
+}
+
+priv fn envelopes_of(d: Doc, m: Dict) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    match d.get(m, "Recipients") {
+        .Str(s) => out.push(s.clone())
+        .Arr(xs) => { for x in xs { if d.resolve(x) is .Str(s) { out.push(s.clone()) } } }
+        _ => {}
+    }
+    out
+}
+
+/// Works out the file key from the `/Encrypt` dictionary and the recipient's key.
+fn open_pubsec(d: Doc, enc: Dict, key: Option<Signer>) -> Crypt fails { Error } {
+    let v = d.get_int(enc, "V", 0)
+    if v < 1 || v > 5 { fail .Unsupported("encryption version $v") }
+    let c = Crypt {
+        v, r: 0, key: [], strings: .Rc4, streams: .Rc4, files: .Rc4, files_locked: false, named: [], p: -1
+        encrypt_metadata: d.get_bool(enc, "EncryptMetadata", true), owner: false, dict: resolved_dict(d, enc, 0)
+    }
+    let envelopes = envelopes_of(d, enc)
+    let bits = d.get_int(enc, "Length", if v == 1 { 40 } else { 128 })
+    if v == 1 { bits = 40 }
+    let only_files = false
+    if v >= 4 {
+        c.read_filters(d, enc)
+        only_files = c.strings is .None && c.streams is .None
+        // The recipients are in the crypt filter, and there is one key for the whole file.
+        let used: Option<str> = .None
+        for k in ["StmF", "StrF", "EFF"] {
+            let n = d.get_name(enc, k)
+            if n == "" || n == "Identity" { continue }
+            let .Some(cf) = d.get_dict(enc, "CF") else { continue }
+            let .Some(f) = d.get_dict(cf, n) else { continue }
+            let mine = envelopes_of(d, f)
+            if used is .None {
+                if mine.len() > 0 { envelopes = mine }
+                c.encrypt_metadata = d.get_bool(f, "EncryptMetadata", true)
+                bits = d.get_int(f, "Length", bits)
+                used = .Some(n)
+            } else if mine.len() > 0 && mine != envelopes { fail .Unsupported("different recipients for parts of a file") }
+        }
+        if used is .None { return c }
+    }
+    if envelopes.len() == 0 { fail .Invalid("no recipients in the encryption dictionary") }
+    if bits < 40 { bits *= 8 }
+    let n: u64 = std.num.clamp(bits / 8, 5, 16).to_u64()
+    for how in [c.strings, c.streams, c.files] {
+        if how is .Aes128 { n = 16 }
+        if how is .Aes256 { n = 32 }
+    }
+    if key is .Some(k) {
+        if k.certs.len() == 0 { fail .Invalid("a private key without its certificate") }
+        for e in envelopes {
+            let .Some(x) = open_envelope(e, k)? else { continue }
+            if x.len() < 20 { fail .Invalid("the envelope's content is too short") }
+            c.key = file_key(x.view_of()[0..20], envelopes, c.encrypt_metadata, n)
+            c.owner = true
+            if x.len() >= 24 {
+                let p = be_uint(x, 20, 4).to_u32()
+                c.p = p.to_i32()
+                c.owner = (p & 2) != 0
+            }
+            return c
+        }
+    }
+    if !only_files { fail .NotRecipient(recipient_names(envelopes)) }
+    c.files_locked = true
+    c
+}
+
+/// Builds the key and `/Encrypt` dictionary for a new encryption.
+fn make_pubsec(o: CertEncryptOptions, mut rng: Rng) -> Crypt fails { Error } {
+    if o.entropy.len() < 32 { fail .Invalid("encryption needs at least 32 bytes of entropy") }
+    if o.recipients.len() == 0 { fail .Invalid("no recipients to encrypt to") }
+    if o.cipher is .None { fail .Invalid("no cipher chosen") }
+    let old = o.cipher is .Rc4
+    let n: u64 = match o.cipher { .Aes256 => 32, .Aes128 => 16, _ => std.num.clamp(o.key_len, 5, 16) }
+    let v: i64 = match o.cipher { .Aes256 => 5, .Aes128 => 4, _ => if n == 5 { 1 } else { 2 } }
+    // Only crypt filters can leave the metadata in the clear.
+    let meta = o.encrypt_metadata || old
+    let seed = rng.take(20)
+    let envelopes: Vec<Vec<u8>> = []
+    for r in o.recipients {
+        let p = (if r.owner { Permissions {} } else { r.permissions }).to_bits().to_u32() | 1
+        if r.owner { p |= 2 }
+        let content = seed.clone()
+        content.push_u32_be(p)
+        envelopes.push(make_envelope(content, r.cert, o.oaep, mut rng)?)
+    }
+    let key = file_key(seed, envelopes, meta, n)
+    let list: Vec<Obj> = []
+    for e in envelopes { list.push(.Str(e.clone())) }
+    let m = Dict.new()
+    m.set("Filter", name("Adobe.PubSec"))
+    m.set("SubFilter", name(if old { "adbe.pkcs7.s4" } else { "adbe.pkcs7.s5" }))
+    m.set("V", .Int(v))
+    m.set("Length", .Int((n * 8).to_i64()))
+    if old { m.set("Recipients", .Arr(list)) } else {
+        let f = Dict.typed("CryptFilter")
+        f.set("CFM", name(if n == 32 { "AESV3" } else { "AESV2" }))
+        f.set("AuthEvent", name("DocOpen"))
+        f.set("Length", .Int((n * 8).to_i64()))
+        f.set("Recipients", .Arr(list))
+        // This handler looks for it in the filter; others in the dictionary itself.
+        f.set("EncryptMetadata", .Bool(meta))
+        if !meta { m.set("EncryptMetadata", .Bool(false)) }
+        let cf = Dict.new()
+        cf.set("DefaultCryptFilter", .Dict(move f))
+        m.set("CF", .Dict(move cf))
+        m.set("StmF", name("DefaultCryptFilter"))
+        m.set("StrF", name("DefaultCryptFilter"))
+    }
+    Crypt {
+        v, r: 0, key, strings: o.cipher, streams: o.cipher, files: o.cipher, files_locked: false, named: [], p: -1, encrypt_metadata: meta, owner: true
+        dict: m
+    }
+}
