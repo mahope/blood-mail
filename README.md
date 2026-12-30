@@ -13,8 +13,7 @@ a project of its own, and is not made by those who make Blood.
 The first part works. It reads `.eml` files into a local store, or keeps the store the same as a JMAP or IMAP server, also Gmail with its labels, groups mail
 in threads, searches it, writes it as Markdown, and can archive, delete, move, label, mark and undo. There is a command line, a
 daemon that does the syncing, and an app that reads, searches, archives, copies, writes and sends, and syncs while it is
-open. On Linux and Windows it can use a server on another computer, over TLS. On a Mac it only takes a password for a
-server on the same computer, such as the test server. See [SPEC.md](SPEC.md) for the plan.
+open. On Linux, Windows and a Mac it can use a server on another computer, over TLS. See [SPEC.md](SPEC.md) for the plan.
 
 ## Try it
 
@@ -345,7 +344,7 @@ beside the time, and nothing in the line moves.
 
 The files of a message are listed under it with name, kind and size, and pictures also show small. A click opens one, and it is
 saved in your folder for downloads first, never over another file. A program, a script, a shortcut, a web page or a document that can have
-macros is only saved, and the window says why. When there are several, the keys ask which. On Windows a file can also be dragged to a folder or another program. [ADR 15](docs/adr/0015-files.md) says more.
+macros is only saved, and the window says why. When there are several, the keys ask which. On Windows and a Mac a file can also be dragged to a folder or another program, and a click on its name opens it. [ADR 15](docs/adr/0015-files.md) says more.
 
 `Shift+P`, or Files on the left, lists the files in all mail, newest first, with who sent each and its subject. `/` narrows them by one kind,
 or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` with picture, document, sheet, archive or other, `larger:` and
@@ -397,8 +396,8 @@ keyboard. Signing in with a browser is still [on the command line](#accounts-and
 **An account only reads until you say otherwise**: nothing is changed on its server, and nothing is sent. "Let an account send, or only read" opens it,
 and closes it again. With IMAP it first needs a server for sending, and signs in there once before anything is changed.
 
-The window has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
-system: dark or light, until `T` chooses the other one, and no movement when animation effects are turned off.
+The window has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. On a Mac its tests have run too, and it has been opened
+with invented mail, but nobody has used it. On Windows and a Mac it follows the system: dark or light, until `T` chooses the other one, and no movement when the system is told to show less of it.
 
 **Android.** `scripts/build-android.sh --try` builds an app for phones with 64-bit ARM and Android 9 or newer. It is the same program with pages of its own, and
 keeps the mail on the phone ([decision](docs/adr/0022-android.md)). It has run in an emulator only, an account that signs in with a browser cannot be added in it, and while it is closed it looks for new mail only about every fifteen minutes.
@@ -673,8 +672,8 @@ When a password has changed, `mail account password 1` takes the new one, or "Wr
 server first. Mail, drafts and what waits to be sent stay. If the account sends through another server or with another name, the second
 line is for that password, and when it is empty that one stays as it is and is not tried.
 
-**A server on another computer.** Only over TLS 1.3, and for now only on Linux and Windows. On a Mac the program refuses to
-save the password, because the check that others cannot read the files has not been tried there. Without encryption it
+**A server on another computer.** Only over TLS 1.3, on Linux, Windows and a Mac. On a Mac the program also refuses to save a password
+in a file that an access list opens for others, or on a disk that ignores who owns the files. Without encryption it
 only talks to `127.0.0.1` and `::1`. No setting changes any of this. A certificate that is not right is always refused, and
 the program says what is wrong with it and what to do. A server with a certificate of its own needs one that is not
 marked as an issuer (CA), signed by an issuer that your computer trusts.
@@ -687,8 +686,8 @@ What you should know before you use it:
 - Certificate Transparency is not checked.
 - That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.
 
-**Core dumps.** On Linux the command line, the daemon and the app keep their memory out of core dumps from the start. On
-Windows and a Mac they do not: a crash report there can have a password in it.
+**Core dumps.** On Linux and a Mac the command line, the daemon and the app keep their memory out of core dumps from the start. On
+Windows they do not: a crash report there can have a password in it.
 
 **Building.** What you use, and what is released, is built with `--release`. A build with `--dev` is only for working on the
 code.
