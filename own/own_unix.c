@@ -8,6 +8,10 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -76,6 +80,36 @@ void mail_own_ignore_breaks(void) {
 
 /* On Linux only a service on D-Bus knows, and not every computer has it. */
 int32_t mail_own_costs(void) { return -1; }
+
+#ifdef __APPLE__
+int64_t mail_own_memory(int32_t whole) {
+    vm_statistics64_data_t v;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    vm_size_t page = 0;
+    uint64_t all = 0;
+    size_t size = sizeof(all);
+    if (whole) { return sysctlbyname("hw.memsize", &all, &size, NULL, 0) == 0 ? (int64_t)all : -1; }
+    mach_port_t host = mach_host_self();
+    int64_t out = -1;
+    if (host_page_size(host, &page) == KERN_SUCCESS && host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &n) == KERN_SUCCESS) {
+        out = (int64_t)(((uint64_t)v.free_count + v.inactive_count + v.purgeable_count) * page);
+    }
+    mach_port_deallocate(mach_task_self(), host);
+    return out;
+}
+#else
+int64_t mail_own_memory(int32_t whole) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[128];
+    long long kb = -1;
+    if (f == NULL) { return -1; }
+    while (fgets(line, sizeof(line), f) != NULL) {
+        if (sscanf(line, whole ? "MemTotal: %lld kB" : "MemAvailable: %lld kB", &kb) == 1) { break; }
+    }
+    fclose(f);
+    return kb < 0 ? -1 : (int64_t)kb * 1024;
+}
+#endif
 
 static mail_own_store asked;
 void mail_own_use_store(mail_own_store store) { asked = store; }
