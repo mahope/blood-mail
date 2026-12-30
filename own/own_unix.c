@@ -28,7 +28,11 @@ int32_t mail_own_has_no_dumps(void) {
 }
 
 int32_t mail_own_most_memory(uint64_t bytes) {
-    struct rlimit most = {bytes, bytes};
+    struct rlimit most;
+    if (getrlimit(RLIMIT_DATA, &most) != 0) { return -1; }
+    /* What the system allows already can be less, and nobody may ask for more than that. */
+    if (most.rlim_max > bytes) { most.rlim_max = bytes; }
+    if (most.rlim_cur > most.rlim_max) { most.rlim_cur = most.rlim_max; }
     return setrlimit(RLIMIT_DATA, &most) == 0 ? 1 : -1;
 }
 #else
