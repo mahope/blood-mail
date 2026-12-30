@@ -352,6 +352,8 @@ or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` wit
 `smaller:`. They work in every search. The words are looked for in the whole message, and the names of its files are a part of it. `Enter` goes to the
 message. Small pictures that belong to signatures and the layout are left out until you ask for them.
 
+Words that are spelled wrong in Danish and English get a line under them, without a network. The menu of the word (right click, or `Shift+F10`) offers what was meant and can add it to your own words. Where the words come from is in [spell/LICENSES.md](spell/LICENSES.md).
+
 "Photos: full size" beside "Add a file" says how large the photos are that you add from then on. Where a photo was taken is always left out.
 
 `Ctrl+Shift+F` adds a file to what you write. On Windows and a Mac that is the system's own dialog, and `Ctrl+V` also takes files and
