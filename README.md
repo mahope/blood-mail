@@ -145,8 +145,8 @@ store that an earlier version made on Linux keeps the files as they were, so its
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
 order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `label:`, `in:`, `date:`, `before:`, `after:` and `account:`
 narrow it down. `label:` takes the whole name of a label, or its last part, with quotes around a name with spaces. The window shows the labels of a
-thread on its line, two of them and how many more, where there is room beside the sender, the subject and the time, and all of them over the
-open mail, where pressing one searches for it. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
+thread on its line, two of them and how many more, where the whole subject leaves room for them, and over the open mail those of the line, up
+to twenty, where pressing one searches for it. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
 searched, also the bin and spam; `-in:bin -in:spam` leaves those out. Where the server does not say which folders those are, they are known by
 their names, and the search says which it left out. When some mail is not on the computer yet or could not be read, or an account has stopped,
 the search says so. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
@@ -804,7 +804,9 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 
 Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, a folder that is not a label
 can be removed only when it is empty, and mail in other
-character sets that was fetched by an older version keeps the subject, the name and the search words that were noted then.
+character sets that was fetched by an older version keeps the subject, the name and the search words that were noted then. A window that
+talks to a program from version 0.1.9 or older, which still runs in the background, gets no labels from it, and a search with `label:` looks
+for those words in the mail instead. Quit the program and start it again, so that both are the same version.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
 [PRIVACY.md](PRIVACY.md) says what the program sends and to whom, which is not much.
