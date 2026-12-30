@@ -12,6 +12,9 @@ cp scripts/test.sh scripts/mutants.sh "$dir/work/scripts/"
 cat > "$dir/bin/blood" <<'EOF'
 #!/usr/bin/env bash
 shift; db=$1; name=${3:-$2}
+if [ "${*: -1}" = --list ]; then
+    for n in first second third; do echo "${LISTED:-$name}.the $n (or so) (depth 0, Direct) native"; done; echo "ok listed=3 picked=3"; exit 0
+fi
 # The code is looked at before the tests run. What is `odd` or `partly` so is accepted then, and turned down when the tests are built.
 if [ "$2" = check ]; then
     if grep -qs slow code; then exit 124; fi
@@ -28,6 +31,8 @@ mb=8; [ "$name" != large ] || mb=30
 echo "$name" > "$SEEN/$$.runs"
 ls "$SEEN" | grep -c runs >> "$SEEN/at-once"
 sleep 0.3
+if grep -qs hangs code; then cohort.bin 1 6 & cohort.bin 2 & wait; fi
+if grep -qs building code; then sleep 30; fi
 du -sm "$ROOM" 2>/dev/null | cut -f1 >> "$SEEN/most" || true
 rm "$SEEN/$$.runs"
 # In a copy the code is broken, so there the test fails, as it should. It can also be stopped for the time it took, or not notice.
@@ -35,7 +40,8 @@ if grep -qs late code; then echo "timeout cases=1: case timed out after 1 ms"; e
 if [ "$name" = wrong ] || grep -qs broken code; then echo "  fail cases=1: blood failure: assert failed in $name"; echo "passed=0 failed=1"; exit 1; fi
 echo "passed=1 failed=0"
 EOF
-chmod +x "$dir/bin/blood"
+printf '#!/bin/sh\nsleep 30\n' > "$dir/bin/cohort.bin"
+chmod +x "$dir/bin/blood" "$dir/bin/cohort.bin"
 export PATH="$dir/bin:$PATH" SEEN=$dir/seen
 unset ONLY MUTANTS MUTANT_SECONDS
 cd "$dir/work"
@@ -104,6 +110,21 @@ for try in 1 2 3; do
     if grep -q "^note:" "$dir/out"; then fail "what failed gets the blame, and nothing failed"; fi
     rm -rf build/db
 done
+
+# When the time of a job is up, somebody is told which tests ran, also when others run beside it.
+echo hangs > code
+if BLOOD_JOB_SECONDS=4 scripts/test.sh a b > "$dir/out"; then fail "a job that was stopped was not reported"; fi
+for want in '^FAIL  a (exit 124)$' '^It was stopped after 4 s' '^Just before that these tests ran, of 3:$' '^  number 2, for [0-9:]*, case 6: a.the second (or so)$' '^  number 3, for [0-9:]*: a.the third (or so)$' '^  number 3, for [0-9:]*: b.the third (or so)$'; do
+    grep -q "$want" "$dir/out" || { cat "$dir/out"; fail "expected: $want"; }
+done
+[ "$(grep -c '^  number' "$dir/out")" = 4 ] || { cat "$dir/out"; fail "each job has two tests"; }
+# No name is better than a wrong one.
+if LISTED=other BLOOD_JOB_SECONDS=4 scripts/test.sh a > "$dir/out"; then fail "a job that was stopped was not reported"; fi
+grep -q '^  number 3, for [0-9:]*: $' "$dir/out" && ! grep -q 'the third' "$dir/out" || { cat "$dir/out"; fail "a test of another package was named"; }
+echo building > code
+if BLOOD_JOB_SECONDS=4 scripts/test.sh a > "$dir/out"; then fail "a job that was stopped was not reported"; fi
+grep -q '^No test ran just before that' "$dir/out" || { cat "$dir/out"; fail "nobody says that no test ran"; }
+rm -rf code build/db
 
 # Four copies of 8 MB are expected to need 112 each. With room for two, two run at once. With room for none, one does.
 mkdir -p build/db/small; head -c 8M /dev/zero > build/db/small/cache

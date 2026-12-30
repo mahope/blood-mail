@@ -12,7 +12,8 @@ if [ "${1:-}" = -k ]; then filter=(-k "$2"); shift 2; fi
 packages=("$@")
 lint=(); checks=()
 if [ ${#packages[@]} = 0 ]; then
-    packages=(core safe extract aside engine drawn compose imap smtp store actions net jmap oauth sync own vault share hub update place keep daemon mcp terminal look desk tray editor app)
+    # `sync` takes the longest. As one of the last it would be all that is left to wait for.
+    packages=(sync core safe extract aside engine drawn compose imap smtp store actions net jmap oauth own vault share hub update place keep daemon mcp terminal look desk tray editor app)
     checks=(check lint)
     # The app divides addresses by how wide the letters of its fonts are. A second, and it needs nothing but the fonts.
     if command -v python3 >/dev/null; then python3 scripts/letter-widths.py; else echo "note: without python3 the widths of the letters are not checked"; fi
@@ -73,9 +74,47 @@ trim_all() {
     done
 }
 
+# How long one job may take. Only scripts/disk-test.sh asks for another number.
+most=${BLOOD_JOB_SECONDS:-1200}
+
+# The tests that run below a process: the number of each, for how long, and its case. `blood` gives a test its number in the list of all of them.
+running() {
+    ps -eo pid=,ppid=,etime=,args= | awk -v top="$1" '
+        { up[$1] = $2; if (match($0, /cohort\.bin [0-9]+( [0-9]+)?$/)) { n = split(substr($0, RSTART), x, " "); test[$1] = x[2] " " $3 " " (n > 2 ? x[3] : "") } }
+        END { for (p in test) { q = p; while (q in up && q != top) q = up[q]; if (q == top) print test[p] } }' | sort -n
+}
+
+# Writes down what runs when the time of a job is almost up. When it is stopped, nobody can say it any more.
+watch() {
+    local name=$1 pid=$2 start=$SECONDS pause=5
+    if [ "$most" -lt 60 ]; then pause=1; fi
+    while kill -0 "$pid"; do
+        if [ $((SECONDS - start)) -ge $((most - 3 * pause)) ]; then running "$pid" > "build/db/$name.near" && mv "build/db/$name.near" "build/db/$name.now"; fi
+        sleep "$pause"
+    done
+}
+
+# Says which tests ran when a job was stopped.
+stopped() {
+    local name=$1 names count n since part
+    echo "It was stopped after $most s."
+    if [ ! -s "build/db/$name.now" ]; then echo "No test ran just before that. It was being built, or nobody could see it."; return 0; fi
+    names=$(timeout 120 blood --db "build/db/$name" test "$name" "${filter[@]}" --list 2>/dev/null | sed -n 's/ (depth [0-9].*//p') || true
+    count=$(grep -c . <<< "$names" || true)
+    # With tests of other packages in the list the numbers can mean something else.
+    if grep -qv "^$name\." <<< "$names"; then names=; fi
+    echo "Just before that these tests ran, of $count:"
+    while read -r n since part; do
+        echo "  number $((n + 1)), for $since${part:+, case $part}: $(sed -n "$((n + 1))p" <<< "$names")"
+    done < "build/db/$name.now"
+}
+
 job() {
-    local name=$1 start=$SECONDS code=0; shift
-    timeout 1200 blood --db "build/db/$name" "$@" > "build/db/$name.log" 2>&1 || code=$?
+    local name=$1 start=$SECONDS code=0 pid; shift
+    rm -f "build/db/$name.now"
+    timeout "$most" blood --db "build/db/$name" "$@" > "build/db/$name.log" 2>&1 & pid=$!
+    watch "$name" "$pid" > /dev/null 2>&1 &
+    wait "$pid" || code=$?
     # With a filter, a package without a matching test exits with 2, and so does one that was refused.
     if [ "$code" = 2 ] && [ ${#filter[@]} -gt 0 ] && grep -qiE 'no (matching )?tests?|picked=0' "build/db/$name.log" && ! grep -q 'refused=[1-9]' "build/db/$name.log"; then code=0; fi
     echo "$code" > "build/db/$name.code"
@@ -85,6 +124,7 @@ job() {
         # Only a warning stops the linter, and advice can fill the last lines.
         if [ "$name" = lint ]; then grep -v ' advice lint' build/db/lint.log | head -n 60 || true
         else tail -n 60 "build/db/$name.log"; fi
+        if [ "$code" = 124 ] && [ "$1" = test ]; then stopped "$name"; fi
     fi
 }
 
