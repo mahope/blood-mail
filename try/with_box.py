@@ -111,10 +111,46 @@ def stopped():
     time.sleep(13)
     t.say("a program that is stopped sends nothing", sent() == before, sent() - before)
     p = t.start("--tray")
-    t.say("the next start sends it, also without a window", t.until(lambda: sent() == before + 1, 25))
-    time.sleep(6)
-    t.say("once", sent() == before + 1, sent() - before)
-    t.quit(p)
+    t.say("the next start has it as a draft again, also without a window", t.until(lambda: "Stopped" in drafts(), 25))
+    time.sleep(12)
+    t.say("and does not send it", sent() == before, sent() - before)
+    t.U.PostMessageW(t.windows(p.pid)[1][0], t.FROM_ICON, 0, 0x400)
+    t.opened(p)
+    time.sleep(2)
+    t.picture("13-said")
+    began = time.monotonic()
+    t.close(p)
+    time.sleep(0.5)
+    t.say("with nothing on its way, quitting takes no window", t.quit(p) is not None, f"{time.monotonic() - began:.1f} s")
+
+
+def from_the_command_line():
+    """Sent while there is no window: the store knows of it, so quitting asks about that too."""
+    p = t.start("--tray")
+    t.until(lambda: t.mail("status")[0] == 0, 20)
+    code, text = t.mail("write", "--to", "bo@example.test", "--subject", "Typed", "--body", "Hello", "--json")
+    t.say("it is written", code == 0, text[:200] if code else "")
+    draft = next((d["id"] for d in all_of(json.loads(drafts())) if d.get("subject") == "Typed"), None)
+    before = sent()
+    code, text = t.mail("send", str(draft))
+    began = time.monotonic()
+    t.say("it is sent", code == 0, text[:200])
+    t.U.PostMessageW(t.windows(p.pid)[1][0], t.CLOSE, 0, 0)
+    t.say("quitting asks about it in a window", t.opened(p, 5))
+    time.sleep(1)
+    t.picture("14-asks-about-typed")
+    t.say("and nothing has left", sent() == before)
+    t.say("it leaves", t.until(lambda: sent() == before + 1, 20), f"{time.monotonic() - began:.1f} s after it was sent")
+    t.say("and then the program ends", t.until(lambda: p.poll() is not None, 25), p.returncode)
+
+
+def all_of(v):
+    """Every object in it."""
+    if isinstance(v, dict):
+        yield v
+        for x in v.values(): yield from all_of(x)
+    elif isinstance(v, list):
+        for x in v: yield from all_of(x)
 
 
 def let_messages_come():
@@ -179,7 +215,7 @@ def main():
     if not t.HERE.exists(): t.HERE.mkdir(parents=True)
     let_messages_come()
     new_store()
-    for part in (new_mail, takes_its_time, quit_asks, stays_a_draft, stopped):
+    for part in (new_mail, takes_its_time, quit_asks, stays_a_draft, stopped, from_the_command_line):
         print(f"== {part.__name__}", flush=True)
         try: part()
         except Exception as e: t.say(part.__name__, False, f"{type(e).__name__}: {e}")
