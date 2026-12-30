@@ -4,13 +4,14 @@ namespace terminal
 // See docs/adr/0027-devices-client.md.
 
 /// What `devices` was asked to do.
-priv enum DevicesWish { Show, Make { url: str, user: str }, Join { url: str, user: str }, Answer { question: i64, yes: bool }, NewKey, Code, Leave }
+priv enum DevicesWish { Show, Make { url: str, user: str }, Join { url: str, user: str }, Answer { question: i64, yes: bool }, NewKey, Code, Leave, Share { names: Vec<str>, all: bool } }
 
 /// How long a command waits for the server. The daemon goes on after that.
 priv const WAITS: u64 = 90_000_000_000
 
-priv fn devices_wish(words: Vec<str>, device: str, without: Vec<str>) -> DevicesWish fails { actions.Refusal } {
+priv fn devices_wish(words: Vec<str>, device: str, without: Vec<str>, all: bool) -> DevicesWish fails { actions.Refusal } {
     let word: str = if words.len() == 0 { "" } else { words[0].clone() }
+    if all && word != "share" { fail .Invalid { why: "--all goes with: devices share" } }
     if without.len() > 0 && word != "new-key" { fail .Invalid { why: "--without goes with: devices new-key" } }
     if device != "" && word != "create" && word != "sign-in" { fail .Invalid { why: "--device goes with: devices create, and devices sign-in" } }
     match (word, words.len()) {
@@ -30,19 +31,23 @@ priv fn devices_wish(words: Vec<str>, device: str, without: Vec<str>) -> Devices
         ("new-key", 1) => .NewKey,
         ("code", 1) => .Code,
         ("sign-out", 1) => .Leave,
-        _ => fail .Invalid { why: "it is devices, or devices with one of these: create ADDRESS NAME, sign-in ADDRESS NAME, answer NUMBER yes, answer NUMBER no, new-key, code, sign-out" },
+        ("share", n) => {
+            if all == (n > 1) { fail .Invalid { why: "share takes the names of the accounts that your devices are to have, or --all, or none. It is all of it each time" } }
+            .Share { names: if words[1..] == ["none"] { [] } else { words[1..].to_vec() }, all }
+        }
+        _ => fail .Invalid { why: "it is devices, or devices with one of these: create ADDRESS NAME, sign-in ADDRESS NAME, answer NUMBER yes, answer NUMBER no, share ACCOUNT, share none, new-key, code, sign-out" },
     }
 }
 
 priv fn about_in(o: actions.Output) -> actions.Devices fails { actions.Refusal } { if o is .Devices { about } { about.clone() } else { fail .Failed { why: "the daemon gave an answer that cannot be read" } } }
 
 /// Does all that begins with `devices`, for the owner. An agent only gets to the action that shows how it goes.
-fn devices_command(at: Places, words: Vec<str>, device: str, without: Vec<str>, json: bool, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Unix } fails { actions.Refusal } {
-    let wish: DevicesWish = devices_wish(words, device, without)?
+fn devices_command(at: Places, words: Vec<str>, device: str, without: Vec<str>, all: bool, json: bool, now: i64) -> Said needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Tty, std.sys.Unix } fails { actions.Refusal } {
+    let wish: DevicesWish = devices_wish(words, device, without, all)?
     let d: Door = Door.open(at)?
     let first: Result<actions.Devices, actions.Refusal> = try { about_in(d.run(.Devices, now)?)? }
     let runs: bool = d.is_daemon()
-    if wish is .Show | .Answer { .. } | .Leave {
+    if wish is .Show | .Answer { .. } | .Leave | .Share { .. } {
         let r: Result<Said, actions.Refusal> = try told_at_once(mut d, wish, json, now)
         d.close()
         return r?
@@ -123,7 +128,7 @@ priv fn with_code(at: Places, d: actions.Devices, wish: DevicesWish, json: bool)
     }
     if json { return Said { text: "{\"code\":\"$code\",${actions.Output.Devices { about: d.clone() }.json()[1..]}\n", well: true } }
     let first: str = match wish { .Make => "the account is made", .NewKey => "there is a new key and a new code. The old code is worth nothing now", _ => "the password is right" }
-    Said { text: "$first. Write this code down, and keep it away from your computer. With it and the password you sign in on another device. Nobody can give you another one:\n\n$code\n\n", well: true }
+    Said { text: "$first. Write this code down, and keep it away from your computer. With it and the password you sign in on another device. Nobody can give you another one:\n\n$code\n\n${if wish is .Make { "Nothing is shared before you say which accounts. Do that with: ${program.NAME} devices share ACCOUNT, or share --all\n" } else { "" }}", well: true }
 }
 
 /// What needs nothing from the owner but the command.
@@ -131,6 +136,7 @@ priv fn told_at_once(mut d: Door, wish: DevicesWish, json: bool, now: i64) -> Sa
     let call: actions.Call = match wish {
         .Answer { question, yes } => .AnswerDevices { question, yes },
         .Leave => .LeaveDevices,
+        .Share { names, all } => .ChooseShared { accounts: accounts_called(mut d, names, all, now)?, passwords: "" },
         _ => .Devices,
     }
     let about: actions.Devices = about_in(d.run(call, now)?)?
@@ -138,7 +144,34 @@ priv fn told_at_once(mut d: Door, wish: DevicesWish, json: bool, now: i64) -> Sa
     let aside: str = if d.is_daemon() || wish is .Show { "" } else { "no daemon runs, so this is done when one does" }
     if json { return Said { text: "${actions.Output.Devices { about: about.clone() }.json()}\n", well: true, aside } }
     if wish is .Leave && about.state == "none" { return Said { text: "this device is signed out. Its mail and its accounts are still here\n", well: true } }
-    Said { text: "${devices_text(about)}${without_password(mut d, now)?}", well: true, aside }
+    Said { text: "${devices_text(about)}${shared_says(mut d, about, now)?}${without_password(mut d, now)?}", well: true, aside }
+}
+
+/// The numbers of the accounts that are called this, with a space between.
+priv fn accounts_called(mut d: Door, names: Vec<str>, all: bool, now: i64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { actions.Refusal } {
+    let there: Vec<store.Account> = if d.run(.ListAccounts, now)? is .Accounts { list } { list.clone() } else { [] }
+    let can: Vec<i64> = [x.account for x in about_in(d.run(.Devices, now)?)?.accounts]
+    if all { return std.text.join(["$n" for n in can], " ") }
+    let out: Vec<str> = []
+    for name in names {
+        let found: Vec<store.Account> = [a.clone() for a in there if a.name == name || a.address.lower() == name.lower() || "${a.id}" == name]
+        if found.len() == 0 { fail .NotFound { what: "an account called ${core.clean_line(name)}" } }
+        if found.len() > 1 { fail .Invalid { why: "several accounts are called that. Say which by its number: ${std.text.join(["${a.id}" for a in found], ", ")}" } }
+        if !can.contains(found[0].id) { fail .Invalid { why: "${found[0].name} has no server that another device could fetch it from" } }
+        out.push("${found[0].id}")
+    }
+    std.text.join(out, " ")
+}
+
+/// Which accounts here the other devices have too, and which they do not.
+priv fn shared_says(mut d: Door, about: actions.Devices, now: i64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { actions.Refusal } {
+    if about.file == 0 || about.accounts.len() == 0 { return "" }
+    let there: Vec<store.Account> = if d.run(.ListAccounts, now)? is .Accounts { list } { list.clone() } else { [] }
+    let (on, off): (Vec<str>, Vec<str>) = ([], [])
+    for x in about.accounts { for a in there { if a.id == x.account { if x.shared { on.push(a.name.clone()) } else { off.push(a.name.clone()) } } } }
+    let one: str = if on.len() == 0 { "" } else { "shared with your other devices: ${std.text.join(on, ", ")}\n" }
+    let two: str = if off.len() == 0 { "" } else { "only on this device: ${std.text.join(off, ", ")}. Choose all that you want to share with: ${program.NAME} devices share ACCOUNT, or share --all\n" }
+    "$one$two"
 }
 
 /// Waits until the daemon has done it, or the time is over. Without a daemon there is nothing to wait for. Whoever signs in also waits for what the
