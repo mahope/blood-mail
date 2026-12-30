@@ -1,0 +1,487 @@
+/// The filters over a whole decoded frame: block edges, directions, widening, restoration.
+/// Follows rav1d 1.1.0 (the Rust port of dav1d, BSD-2-Clause, see `LICENSE-DAV1D`).
+namespace avif
+
+/// One plane of the frame being finished, in pixels: `w` and `h` are what is decoded, a multiple of 8 lines and columns of the picture.
+struct Plane { row: u64 = 0, w: i32 = 0, h: i32 = 0, ssx: i32 = 0, ssy: i32 = 0, depth: i32 = 8 }
+
+fn finish(move done: Decoder, steps: i32) -> Raw {
+    let t = done
+    let f = t.f.clone()
+    let planes: Vec<Plane> = []
+    for p in 0..t.planes {
+        let ssx = if p > 0 { t.ssx } else { 0 }; let ssy = if p > 0 { t.ssy } else { 0 }
+        planes.push(Plane { row: t.pw[p], w: (t.bw * 4) >> ssx, h: (t.bh * 4) >> ssy, ssx, ssy, depth: t.s.depth })
+    }
+    let px = t.px
+    if (steps & 2) != 0 && (f.lf[0] != 0 || f.lf[1] != 0) {
+        for p in 0..planes.len() {
+            let q = planes[p]
+            // An edge that starts outside the picture stays as it is.
+            let seen = Plane { w: (((f.w + 3) >> 2) + q.ssx) >> q.ssx << 2, h: (((f.h + 3) >> 2) + q.ssy) >> q.ssy << 2, ..q }
+            soften(mut px[p], seen, t.txs[p], t.level, t.stride, p, f.sharp, true)
+            soften(mut px[p], seen, t.txs[p], t.level, t.stride, p, f.sharp, false)
+        }
+    }
+    let restores = (steps & 8) != 0 && (f.lr[0] != 0 || f.lr[1] != 0 || f.lr[2] != 0)
+    let points = false
+    for i in 0u64..8 { if f.cdef_y[i] != 0 || f.cdef_uv[i] != 0 { points = true } }
+    points = points && (steps & 4) != 0 && t.s.cdef
+    // The restoration looks at the lines around each band as they were before the directions.
+    let before: [Vec<u16>; 3] = [[], [], []]
+    if restores || points { before = px.clone() }
+    if points { follow(mut px, before, planes, t.skip, t.stride, t.cdef, t.cdef_w, f) }
+    if f.w != f.full_w {
+        for p in 0..planes.len() {
+            let q = planes[p]
+            let to = Plane { row: (((f.full_w + q.ssx) >> q.ssx) + 16).to_u64(), w: (f.full_w + q.ssx) >> q.ssx, ..q }
+            if restores { before[p] = widen(before[p], q, to, f.w) }
+            px[p] = widen(px[p], q, to, f.w)
+            planes[p] = to
+        }
+    }
+    if restores {
+        for p in 0..planes.len() {
+            if f.lr[p] == 0 { continue }
+            let q = planes[p]
+            let whole = Plane { w: (f.full_w + q.ssx) >> q.ssx, h: (f.h + q.ssy) >> q.ssy, ..q }
+            let from = px[p].clone()
+            restore(mut px[p], from, before[p], whole, t.units[p], t.units_w[p], if p > 0 { f.lr_size[1] } else { f.lr_size[0] })
+        }
+    }
+    let row: [u64; 3] = [0; 3]
+    for p in 0..planes.len() { row[p] = planes[p].row }
+    let raw = Raw { w: f.full_w, h: f.h, px, row, seq: t.s }
+    if (steps & 16) != 0 { if f.grain is .Some(g) { add_grain(mut raw, g) } }
+    raw
+}
+
+// The edges between blocks.
+
+/// Softens the edges of the transform blocks of a plane: the upright ones when `upright`, else the flat ones.
+@overflow(wrap)
+fn soften(mut px: Vec<u16>, q: Plane, txs: [u8], level: [u8], stride: u64, p: u64, sharp: i32, upright: bool) {
+    let limits: [i32; 64] = [0; 64]
+    for l in 0i32..64 {
+        let v = l
+        if sharp > 0 { v = std.num.min(v >> ((sharp + 3) >> 2), 9 - sharp) }
+        limits[l.to_u64()] = std.num.max(v, 1)
+    }
+    let cols = q.w >> 2; let rows = q.h >> 2
+    let shift: i32 = if upright { 0 } else { 4 }
+    let kind: u64 = if p > 0 { p + 1 } else if upright { 0 } else { 1 }
+    let along: u64 = if upright { q.row } else { 1 }
+    let across: u64 = if upright { 1 } else { q.row }
+    let bx: i32 = if upright { 1 } else { 0 }
+    let by = 1 - bx
+    let side: u64 = if upright { 1 } else { stride }
+    for y in by..rows {
+        for x in bx..cols {
+            let at = y.to_u64() * stride + x.to_u64()
+            let log = (txs[at].to_i32() >> shift) & 15
+            let place = if upright { x } else { y }
+            if (place & ((1 << log) - 1)) != 0 { continue }
+            let lx = (x << q.ssx) | q.ssx; let ly = (y << q.ssy) | q.ssy
+            let l = level[(ly.to_u64() * stride + lx.to_u64()) * 4 + kind].to_i32()
+            if l == 0 { l = level[((ly - (by << q.ssy)).to_u64() * stride + (lx - (bx << q.ssx)).to_u64()) * 4 + kind].to_i32() }
+            if l == 0 { continue }
+            let other = (txs[at - side].to_i32() >> shift) & 15
+            let least = std.num.min(log, other)
+            let wide: i32 = if p > 0 { if least > 0 { 6 } else { 4 } } else if least > 1 { 16 } else if least == 1 { 8 } else { 4 }
+            let i = limits[l.to_u64()]
+            soften_edge(mut px, (y * 4).to_u64() * q.row + (x * 4).to_u64(), along, across, wide, 2 * (l + 2) + i, i, l >> 4, q.depth)
+        }
+    }
+}
+
+@overflow(wrap)
+fn gap(a: i32, b: i32) -> i32 { let d = a - b; if d < 0 { -d } else { d } }
+
+/// The four pixels long edge that starts at `at`.
+@overflow(wrap)
+fn soften_edge(mut px: Vec<u16>, at: u64, along: u64, s: u64, wide: i32, outer: i32, inner: i32, high: i32, depth: i32) {
+    let up = depth - 8
+    let f: i32 = 1 << up; let e = outer << up; let i = inner << up; let h = high << up
+    let top = (1 << depth) - 1
+    for k in 0u64..4 {
+        let o = at + k * along
+        let p1 = px[o - 2 * s].to_i32(); let p0 = px[o - s].to_i32(); let q0 = px[o].to_i32(); let q1 = px[o + s].to_i32()
+        if gap(p1, p0) > i || gap(q1, q0) > i || gap(p0, q0) * 2 + (gap(p1, q1) >> 1) > e { continue }
+        let p2: i32 = 0; let q2: i32 = 0; let p3: i32 = 0; let q3: i32 = 0
+        let flat = false
+        if wide > 4 {
+            p2 = px[o - 3 * s].to_i32(); q2 = px[o + 2 * s].to_i32()
+            if gap(p2, p1) > i || gap(q2, q1) > i { continue }
+            flat = gap(p2, p0) <= f && gap(p1, p0) <= f && gap(q1, q0) <= f && gap(q2, q0) <= f
+            if wide > 6 {
+                p3 = px[o - 4 * s].to_i32(); q3 = px[o + 3 * s].to_i32()
+                if gap(p3, p2) > i || gap(q3, q2) > i { continue }
+                flat = flat && gap(p3, p0) <= f && gap(q3, q0) <= f
+            }
+        }
+        if flat && wide >= 16 {
+            let p6 = px[o - 7 * s].to_i32(); let p5 = px[o - 6 * s].to_i32(); let p4 = px[o - 5 * s].to_i32()
+            let q4 = px[o + 4 * s].to_i32(); let q5 = px[o + 5 * s].to_i32(); let q6 = px[o + 6 * s].to_i32()
+            if gap(p6, p0) <= f && gap(p5, p0) <= f && gap(p4, p0) <= f && gap(q4, q0) <= f && gap(q5, q0) <= f && gap(q6, q0) <= f {
+                px[o - 6 * s] = ((p6 * 7 + p5 * 2 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + 8) >> 4).to_u16()
+                px[o - 5 * s] = ((p6 * 5 + p5 * 2 + p4 * 2 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + 8) >> 4).to_u16()
+                px[o - 4 * s] = ((p6 * 4 + p5 + p4 * 2 + p3 * 2 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4).to_u16()
+                px[o - 3 * s] = ((p6 * 3 + p5 + p4 + p3 * 2 + p2 * 2 + p1 * 2 + p0 + q0 + q1 + q2 + q3 + 8) >> 4).to_u16()
+                px[o - 2 * s] = ((p6 * 2 + p5 + p4 + p3 + p2 * 2 + p1 * 2 + p0 * 2 + q0 + q1 + q2 + q3 + q4 + 8) >> 4).to_u16()
+                px[o - s] = ((p6 + p5 + p4 + p3 + p2 + p1 * 2 + p0 * 2 + q0 * 2 + q1 + q2 + q3 + q4 + q5 + 8) >> 4).to_u16()
+                px[o] = ((p5 + p4 + p3 + p2 + p1 + p0 * 2 + q0 * 2 + q1 * 2 + q2 + q3 + q4 + q5 + q6 + 8) >> 4).to_u16()
+                px[o + s] = ((p4 + p3 + p2 + p1 + p0 + q0 * 2 + q1 * 2 + q2 * 2 + q3 + q4 + q5 + q6 * 2 + 8) >> 4).to_u16()
+                px[o + 2 * s] = ((p3 + p2 + p1 + p0 + q0 + q1 * 2 + q2 * 2 + q3 * 2 + q4 + q5 + q6 * 3 + 8) >> 4).to_u16()
+                px[o + 3 * s] = ((p2 + p1 + p0 + q0 + q1 + q2 * 2 + q3 * 2 + q4 * 2 + q5 + q6 * 4 + 8) >> 4).to_u16()
+                px[o + 4 * s] = ((p1 + p0 + q0 + q1 + q2 + q3 * 2 + q4 * 2 + q5 * 2 + q6 * 5 + 8) >> 4).to_u16()
+                px[o + 5 * s] = ((p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 * 2 + q6 * 7 + 8) >> 4).to_u16()
+                continue
+            }
+        }
+        if flat && wide >= 8 {
+            px[o - 3 * s] = ((p3 * 3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3).to_u16()
+            px[o - 2 * s] = ((p3 * 2 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3).to_u16()
+            px[o - s] = ((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3).to_u16()
+            px[o] = ((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3).to_u16()
+            px[o + s] = ((p1 + p0 + q0 + 2 * q1 + q2 + q3 * 2 + 4) >> 3).to_u16()
+            px[o + 2 * s] = ((p0 + q0 + q1 + 2 * q2 + q3 * 3 + 4) >> 3).to_u16()
+            continue
+        }
+        if flat {
+            px[o - 2 * s] = ((p2 * 3 + 2 * p1 + 2 * p0 + q0 + 4) >> 3).to_u16()
+            px[o - s] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).to_u16()
+            px[o] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).to_u16()
+            px[o + s] = ((p0 + 2 * q0 + 2 * q1 + q2 * 3 + 4) >> 3).to_u16()
+            continue
+        }
+        let lo = -(128 << up); let hi = (128 << up) - 1
+        let steep = gap(p1, p0) > h || gap(q1, q0) > h
+        let v = clamp(3 * (q0 - p0) + (if steep { clamp(p1 - q1, lo, hi) } else { 0 }), lo, hi)
+        let f1 = std.num.min(v + 4, hi) >> 3
+        let f2 = std.num.min(v + 3, hi) >> 3
+        px[o - s] = clamp(p0 + f2, 0, top).to_u16()
+        px[o] = clamp(q0 - f1, 0, top).to_u16()
+        if !steep {
+            let half = (f1 + 1) >> 1
+            px[o - 2 * s] = clamp(p1 + half, 0, top).to_u16()
+            px[o + s] = clamp(q1 - half, 0, top).to_u16()
+        }
+    }
+}
+
+// The directions.
+
+/// Smooths along the direction each 8 by 8 square runs in. Reads `from`, writes `px`.
+@overflow(wrap)
+fn follow(mut px: [Vec<u16>; 3], from: [Vec<u16>; 3], planes: [Plane], skip: [u8], stride: u64, picks: [i8], picks_w: u64, f: Frame) {
+    let q = planes[0]
+    let up = q.depth - 8
+    let turned: [i32; 8] = [7, 0, 2, 4, 5, 6, 6, 6]
+    let halved = planes.len() > 1 && planes[1].ssx == 1 && planes[1].ssy == 0
+    for y in 0..q.h >> 3 {
+        for x in 0..q.w >> 3 {
+            let pick = picks[(y >> 3).to_u64() * picks_w + (x >> 3).to_u64()]
+            if pick < 0 { continue }
+            let ly = f.cdef_y[pick.to_u64()]; let lc = f.cdef_uv[pick.to_u64()]
+            if ly == 0 && lc == 0 { continue }
+            let at = (y * 2).to_u64() * stride + (x * 2).to_u64()
+            if skip[at] != 0 && skip[at + 1] != 0 && skip[at + stride] != 0 && skip[at + stride + 1] != 0 { continue }
+            let way: (i32, i32) = if (ly >> 2) != 0 || (lc >> 2) != 0 { find_way(from[0], q.row, x * 8, y * 8, up) } else { (0, 0) }
+            let main = ly >> 2
+            if main != 0 {
+                let v = way.1
+                if v == 0 { main = 0 } else {
+                    let k: i32 = if (v >> 6) != 0 { std.num.min(log2(v >> 6), 12) } else { 0 }
+                    main = ((main << up) * (4 + k) + 8) >> 4
+                }
+            }
+            if main != 0 || (ly & 3) != 0 { follow_block(mut px[0], from[0], q, x * 8, y * 8, 8, 8, main, side_level(ly) << up, if (ly >> 2) != 0 { way.0 } else { 0 }, f.damping + up) }
+            if lc == 0 { continue }
+            let dir: i32 = if (lc >> 2) == 0 { 0 } else if halved { turned[way.0.to_u64()] } else { way.0 }
+            for p in 1..planes.len() {
+                let c = planes[p]
+                follow_block(mut px[p], from[p], c, (x * 8) >> c.ssx, (y * 8) >> c.ssy, 8 >> c.ssx, 8 >> c.ssy, (lc >> 2) << up, side_level(lc) << up, dir, f.damping + up - 1)
+            }
+        }
+    }
+}
+
+fn side_level(v: i32) -> i32 { let s = v & 3; if s == 3 { 4 } else { s } }
+
+/// The direction a square runs in and how much it stands out.
+@overflow(wrap)
+fn find_way(px: [u16], row: u64, x: i32, y: i32, up: i32) -> (i32, i32) {
+    let flat: [i32; 16] = [0; 16]
+    let diag: [i32; 32] = [0; 32]
+    let alt: [i32; 64] = [0; 64]
+    for j in 0u64..8 {
+        let line = px[(y.to_u64() + j) * row + x.to_u64()..]
+        for i in 0u64..8 {
+            let v = (line[i].to_i32() >> up) - 128
+            flat[j] += v
+            flat[8 + i] += v
+            diag[j + i] += v
+            diag[16 + 7 + j - i] += v
+            alt[j + (i >> 1)] += v
+            alt[16 + 3 + j - (i >> 1)] += v
+            alt[32 + 3 + i - (j >> 1)] += v
+            alt[48 + (j >> 1) + i] += v
+        }
+    }
+    let cost: [u32; 8] = [0; 8]
+    for n in 0u64..8 { cost[2] += (flat[n] * flat[n]).to_u32(); cost[6] += (flat[8 + n] * flat[8 + n]).to_u32() }
+    cost[2] = cost[2] * 105; cost[6] = cost[6] * 105
+    let shares: [i32; 7] = [840, 420, 280, 210, 168, 140, 120]
+    for n in 0u64..7 {
+        cost[0] += ((diag[n] * diag[n] + diag[14 - n] * diag[14 - n]) * shares[n]).to_u32()
+        cost[4] += ((diag[16 + n] * diag[16 + n] + diag[30 - n] * diag[30 - n]) * shares[n]).to_u32()
+    }
+    cost[0] += (diag[7] * diag[7] * 105).to_u32()
+    cost[4] += (diag[23] * diag[23] * 105).to_u32()
+    for n in 0u64..4 {
+        let a = n * 16
+        let c: u32 = 0
+        for m in 0u64..5 { c += (alt[a + 3 + m] * alt[a + 3 + m]).to_u32() }
+        c = c * 105
+        for m in 0u64..3 { c += ((alt[a + m] * alt[a + m] + alt[a + 10 - m] * alt[a + 10 - m]) * shares[2 * m + 1]).to_u32() }
+        cost[n * 2 + 1] = c
+    }
+    let best: u64 = 0
+    for n in 1u64..8 { if cost[n] > cost[best] { best = n } }
+    (best.to_i32(), ((cost[best] - cost[best ^ 4]) >> 10).to_i32())
+}
+
+/// How much of the step `d` a filter of this strength takes.
+@overflow(wrap)
+fn held(d: i32, strength: i32, shift: i32) -> i32 {
+    let a = if d < 0 { -d } else { d }
+    let v = std.num.min(a, std.num.max(0, strength - (a >> shift)))
+    if d < 0 { -v } else { v }
+}
+
+@overflow(wrap)
+fn follow_block(mut px: Vec<u16>, from: [u16], q: Plane, x: i32, y: i32, w: i32, h: i32, main: i32, side: i32, dir: i32, damping: i32) {
+    if main == 0 && side == 0 { return }
+    // The twelve pixels looked at: two along the direction, four across it, and their mirrors.
+    let dx: [i32; 12] = [0; 12]; let dy: [i32; 12] = [0; 12]; let tap: [i32; 12] = [0; 12]; let off: [i64; 12] = [0; 12]
+    let odd: i32 = (main >> (q.depth - 8)) & 1
+    for k in 0u64..2 {
+        for g in 0u64..3 {
+            let turn: i32 = if g == 0 { 2 } else if g == 1 { 4 } else { 0 }
+            let d = (((dir + turn) & 7) * 4).to_u64() + k * 2
+            let i = k * 6 + g * 2
+            dy[i] = CDEF_DIR[d].to_i32(); dx[i] = CDEF_DIR[d + 1].to_i32()
+            dy[i + 1] = -dy[i]; dx[i + 1] = -dx[i]
+            let v: i32 = if g > 0 { 2 - k.to_i32() } else if k == 0 { 4 - odd } else if odd == 1 { 3 } else { 2 }
+            tap[i] = v; tap[i + 1] = v
+        }
+    }
+    for i in 0u64..12 { off[i] = dy[i].to_i64() * q.row.to_i64() + dx[i].to_i64() }
+    let main_shift: i32 = if main > 0 { std.num.max(0, damping - log2(main)) } else { 0 }
+    let side_shift: i32 = if side > 0 { std.num.max(0, damping - log2(side)) } else { 0 }
+    let inside = x >= 2 && y >= 2 && x + w + 2 <= q.w && y + h + 2 <= q.h
+    let both = main > 0 && side > 0
+    for j in 0..h {
+        for i in 0..w {
+            let at = (y + j).to_u64() * q.row + (x + i).to_u64()
+            let c = from[at].to_i32()
+            let sum: i32 = 0
+            let lo = c; let hi = c
+            for n in 0u64..12 {
+                let along = n % 6 < 2
+                let strength = if along { main } else { side }
+                if strength == 0 { continue }
+                if !inside {
+                    let ex = x + i + dx[n]; let ey = y + j + dy[n]
+                    if ex < 0 || ey < 0 || ex >= q.w || ey >= q.h { continue }
+                }
+                let v = from[(at.to_i64() + off[n]).to_u64()].to_i32()
+                sum += tap[n] * held(v - c, strength, if along { main_shift } else { side_shift })
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            let v = c + ((sum - (if sum < 0 { 1 } else { 0 }) + 8) >> 4)
+            px[at] = (if both { clamp(v, lo, hi) } else { v }).to_u16()
+        }
+    }
+}
+
+// The widening of a frame coded narrower than it is shown.
+
+@overflow(wrap)
+fn widen(px: [u16], q: Plane, to: Plane, coded_w: i32) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(to.row * to.h.to_u64(), 0)
+    let from_w = (coded_w + q.ssx) >> q.ssx
+    let last = q.w - 1
+    let step = ((from_w << 14) + (to.w >> 1)) / to.w
+    let err = to.w * step - (from_w << 14)
+    let start = ((-((to.w - from_w) << 13) + (to.w >> 1)) / to.w + 128 - err / 2) & 0x3fff
+    let top = (1 << q.depth) - 1
+    for y in 0..q.h {
+        let line = px[y.to_u64() * q.row..]
+        let o = y.to_u64() * to.row
+        let mx = start
+        let sx: i32 = -4
+        for x in 0..to.w {
+            let r = ((mx >> 8) * 8).to_u64()
+            let sum: i32 = 0
+            for i in 0i32..8 { sum += RESIZE[r + i.to_u64()].to_i32() * line[clamp(sx + i, 0, last).to_u64()].to_i32() }
+            out[o + x.to_u64()] = clamp((64 - sum) >> 7, 0, top).to_u16()
+            mx += step
+            sx += mx >> 14
+            mx = mx & 0x3fff
+        }
+    }
+    out
+}
+
+// The restoration.
+
+/// Restores a plane band by band. `from` is the plane, `before` the same before the directions.
+@overflow(wrap)
+fn restore(mut px: Vec<u16>, from: [u16], before: [u16], q: Plane, units: [Unit], across: i32, log: i32) {
+    let size: i32 = 1 << log
+    let down = units.len().to_i32() / across
+    let wide = (q.w + 6).to_u64()
+    let band: Vec<i32> = Vec.filled(wide * 70, 0)
+    let work: Vec<i32> = Vec.filled(wide * 70, 0)
+    let sums: Vec<i32> = Vec.filled(wide * 70, 0)
+    let smooth: [Vec<i32>; 2] = [Vec.filled(wide * 64, 0), Vec.filled(wide * 64, 0)]
+    let y: i32 = 0
+    while y < q.h {
+        let next = std.num.min(q.h, if y == 0 { 56 >> q.ssy } else { y + (64 >> q.ssy) })
+        let h = next - y
+        let v = std.num.min(down - 1, (y + (8 >> q.ssy)) >> log)
+        let any = false
+        for u in 0..across { if units[(v * across + u).to_u64()].kind != 0 { any = true } }
+        if any {
+            for j in 0..h + 6 {
+                let line = y + j - 3
+                let outside = false
+                if line < y { if y == 0 { line = 0 } else { outside = true; line = std.num.max(line, y - 2) } }
+                else if line >= next { if next == q.h { line = q.h - 1 } else { outside = true; line = std.num.min(std.num.min(line, next + 1), q.h - 1) } }
+                let src = if outside { before } else { from }
+                let o = line.to_u64() * q.row
+                let to = j.to_u64() * wide
+                for x in 0u64..q.w.to_u64() { band[to + 3 + x] = src[o + x].to_i32() }
+                for x in 0u64..3 { band[to + x] = band[to + 3]; band[to + wide - 1 - x] = band[to + wide - 4] }
+            }
+            for u in 0..across {
+                let x0 = u * size
+                let x1 = if u == across - 1 { q.w } else { x0 + size }
+                let unit = units[(v * across + u).to_u64()]
+                if unit.kind == 2 { wiener(mut px, band, mut work, wide, q, x0, x1, y, h, unit) }
+                else if unit.kind == 3 {
+                    let w0 = unit.w[0]; let w1 = 128 - unit.w[0] - unit.w[1]
+                    let s0 = SGR_PARAMS[unit.set * 2].to_u32(); let s1 = SGR_PARAMS[unit.set * 2 + 1].to_u32()
+                    if s0 != 0 { guided(mut smooth[0], band, mut work, mut sums, wide, x0, x1, h, 2, s0, q.depth) }
+                    if s1 != 0 { guided(mut smooth[1], band, mut work, mut sums, wide, x0, x1, h, 1, s1, q.depth) }
+                    let top = (1 << q.depth) - 1
+                    for j in 0..h.to_u64() {
+                        let o = (y.to_u64() + j) * q.row
+                        for x in x0.to_u64()..x1.to_u64() {
+                            let sum: i32 = 0
+                            if s0 != 0 { sum += w0 * smooth[0][j * wide + x] }
+                            if s1 != 0 { sum += w1 * smooth[1][j * wide + x] }
+                            px[o + x] = clamp(from[o + x].to_i32() + ((sum + 1024) >> 11), 0, top).to_u16()
+                        }
+                    }
+                }
+            }
+        }
+        y = next
+    }
+}
+
+@overflow(wrap)
+fn wiener(mut px: Vec<u16>, band: [i32], mut work: Vec<i32>, wide: u64, q: Plane, x0: i32, x1: i32, y: i32, h: i32, unit: Unit) {
+    let fh = [unit.h[0], unit.h[1], unit.h[2], 128 - 2 * (unit.h[0] + unit.h[1] + unit.h[2])]
+    let fv = [unit.v[0], unit.v[1], unit.v[2], 128 - 2 * (unit.v[0] + unit.v[1] + unit.v[2])]
+    let deep: i32 = if q.depth == 12 { 2 } else { 0 }
+    let rh = 3 + deep
+    let rv = 11 - deep
+    let most = (1 << (q.depth + 8 - rh)) - 1
+    let base = (1 << (q.depth + 6)) + (1 << (rh - 1))
+    let top = (1 << q.depth) - 1
+    for j in 0..(h + 6).to_u64() {
+        let o = j * wide
+        for x in x0.to_u64()..x1.to_u64() {
+            let a = o + x
+            let sum = base + (band[a] + band[a + 6]) * fh[0] + (band[a + 1] + band[a + 5]) * fh[1] + (band[a + 2] + band[a + 4]) * fh[2] + band[a + 3] * fh[3]
+            work[a] = clamp(sum >> rh, 0, most)
+        }
+    }
+    let back = (1 << (rv - 1)) - (1 << (q.depth + rv - 1))
+    for j in 0..h.to_u64() {
+        let o = (y.to_u64() + j) * q.row
+        for x in x0.to_u64()..x1.to_u64() {
+            let a = j * wide + x
+            let sum = back + (work[a] + work[a + 6 * wide]) * fv[0] + (work[a + wide] + work[a + 5 * wide]) * fv[1] + (work[a + 2 * wide] + work[a + 4 * wide]) * fv[2] + work[a + 3 * wide] * fv[3]
+            px[o + x] = clamp(sum >> rv, 0, top).to_u16()
+        }
+    }
+}
+
+/// The self-guided filter over squares of 2 * `r` + 1 pixels. Writes how far each pixel moves.
+@overflow(wrap)
+fn guided(mut out: Vec<i32>, band: [i32], mut squares: Vec<i32>, mut sums: Vec<i32>, wide: u64, x0: i32, x1: i32, h: i32, r: i32, strength: u32, depth: i32) {
+    let up = depth - 8
+    let n = (2 * r + 1) * (2 * r + 1)
+    let share: u32 = if r == 2 { 164 } else { 455 }
+    let half: i32 = (1 << up) >> 1
+    let half2: i32 = (1 << (2 * up)) >> 1
+    let reach = r.to_u64()
+    let row: i32 = -1
+    while row < h + 1 {
+        // The sums of the columns of this row slide along it.
+        let o = (row + 3).to_u64() * wide
+        let first = (x0 + 2).to_u64()
+        let last = (x1 + 3).to_u64()
+        let a: i32 = 0; let b: i32 = 0
+        for dy in 0..2 * reach + 1 {
+            let l = o + dy * wide - reach * wide
+            for dx in 0..2 * reach { let v = band[l + first + dx - reach]; a += v * v; b += v }
+        }
+        for x in first..last + 1 {
+            for dy in 0..2 * reach + 1 {
+                let l = o + dy * wide - reach * wide + x
+                let v = band[l + reach]
+                a += v * v; b += v
+            }
+            let sa = (a + half2) >> (2 * up)
+            let sb = (b + half) >> up
+            let p = std.num.max(sa * n - sb * sb, 0).to_u32()
+            let z = (p * strength + (1u32 << 19)) >> 20
+            let k = SGR_X[std.num.min(z, 255).to_u64()].to_u32()
+            squares[o + x] = ((k * b.to_u32() * share + 2048) >> 12).to_i32()
+            sums[o + x] = k.to_i32()
+            for dy in 0..2 * reach + 1 {
+                let v = band[o + dy * wide - reach * wide + x - reach]
+                a -= v * v; b -= v
+            }
+        }
+        row += r
+    }
+    for j in 0..h.to_u64() {
+        let o = (j + 3) * wide
+        let to = j * wide
+        for x in x0.to_u64()..x1.to_u64() {
+            let c = o + x + 3
+            let u = c - wide; let d = c + wide
+            let v = band[c]
+            if r == 1 {
+                let a = (sums[c] + sums[c - 1] + sums[c + 1] + sums[u] + sums[d]) * 4 + (sums[u - 1] + sums[u + 1] + sums[d - 1] + sums[d + 1]) * 3
+                let b = (squares[c] + squares[c - 1] + squares[c + 1] + squares[u] + squares[d]) * 4 + (squares[u - 1] + squares[u + 1] + squares[d - 1] + squares[d + 1]) * 3
+                out[to + x] = (b - a * v + 256) >> 9
+            } else if (j & 1) == 0 {
+                let a = (sums[u] + sums[d]) * 6 + (sums[u - 1] + sums[u + 1] + sums[d - 1] + sums[d + 1]) * 5
+                let b = (squares[u] + squares[d]) * 6 + (squares[u - 1] + squares[u + 1] + squares[d - 1] + squares[d + 1]) * 5
+                out[to + x] = (b - a * v + 256) >> 9
+            } else {
+                let a = sums[c] * 6 + (sums[c - 1] + sums[c + 1]) * 5
+                let b = squares[c] * 6 + (squares[c - 1] + squares[c + 1]) * 5
+                out[to + x] = (b - a * v + 128) >> 8
+            }
+        }
+    }
+}

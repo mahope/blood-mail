@@ -1,0 +1,907 @@
+/// Software drawing: coverage from paths, blending, gradients, blur. No system call anywhere.
+namespace engine
+
+/// Pixels in RGBA8, premultiplied, placed at (x, y) on the device.
+pub struct Surf { x: i64 = 0, y: i64 = 0, w: u64 = 0, h: u64 = 0, px: Vec<u8> = [] }
+pub fn Surf.make(x: i64, y: i64, w: u64, h: u64) -> Surf { Surf { x, y, w, h, px: Vec.filled<u8>(w * h * 4, 0) } }
+/// Coverage of a region.
+pub struct Mask { x: i64 = 0, y: i64 = 0, w: u64 = 0, h: u64 = 0, a: Vec<u8> = [] }
+@derive(Copy, Eq) pub struct Ir { x0: i64, y0: i64, x1: i64, y1: i64 }
+pub fn Ir.cut(a: Ir, b: Ir) -> Ir { let r = Ir { x0: imax(a.x0, b.x0), y0: imax(a.y0, b.y0), x1: imin(a.x1, b.x1), y1: imin(a.y1, b.y1) }
+    if r.x1 < r.x0 { r.x1 = r.x0 }
+    if r.y1 < r.y0 { r.y1 = r.y0 }
+    r }
+pub fn Ir.empty(a: Ir) -> bool { a.x1 <= a.x0 || a.y1 <= a.y0 }
+
+/// Affine map: x' = a x + c y + e, y' = b x + d y + f.
+@derive(Copy) pub struct Mat { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+pub fn Mat.mul(m: Mat, n: Mat) -> Mat { Mat { a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b, c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d, e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f } }
+pub fn Mat.at(m: Mat, x: f64, y: f64) -> (f64, f64) { (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f) }
+pub fn Mat.shift(m: Mat, x: f64, y: f64) -> Mat { let r = m
+    r.e = m.a * x + m.c * y + m.e
+    r.f = m.b * x + m.d * y + m.f
+    r }
+pub fn Mat.det(m: Mat) -> f64 { m.a * m.d - m.b * m.c }
+pub fn Mat.inv(m: Mat) -> Mat { let q = m.det()
+    if q == 0.0 { return Mat { a: 0.0, d: 0.0 } }
+    Mat { a: m.d / q, b: -m.b / q, c: -m.c / q, d: m.a / q, e: (m.c * m.f - m.d * m.e) / q, f: (m.b * m.e - m.a * m.f) / q } }
+pub fn Mat.straight(m: Mat) -> bool { m.b == 0.0 && m.c == 0.0 }
+pub fn Mat.plain(m: Mat) -> bool { m.b == 0.0 && m.c == 0.0 && m.a == 1.0 && m.d == 1.0 }
+pub fn Mat.box_(m: Mat, x: f64, y: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    let p = m.at(x, y)
+    let q = m.at(x + w, y)
+    let r = m.at(x, y + h)
+    let s = m.at(x + w, y + h)
+    (fmin(fmin(p.0, q.0), fmin(r.0, s.0)), fmin(fmin(p.1, q.1), fmin(r.1, s.1)), fmax(fmax(p.0, q.0), fmax(r.0, s.0)), fmax(fmax(p.1, q.1), fmax(r.1, s.1)))
+}
+pub fn Mat.scale_of(m: Mat) -> f64 { sqrt(fabs(m.det())) }
+
+pub fn Path.map(p: Path, m: Mat) -> Path {
+    let r = Path { ops: p.ops.clone(), pts: [], pos: p.pos, boxy: p.boxy }
+    let i: u64 = 0
+    while i + 1 < p.pts.len() { let q = m.at(p.pts[i], p.pts[i + 1])
+        r.pts.push(q.0)
+        r.pts.push(q.1)
+        i += 2 }
+    r
+}
+pub fn Path.join(mut p: Path, o: Path) { for x in o.ops { p.ops.push(x) }
+    for x in o.pts { p.pts.push(x) } }
+pub fn Path.bounds(p: Path) -> (f64, f64, f64, f64) {
+    let r: (f64, f64, f64, f64) = (1.0e18, 1.0e18, -1.0e18, -1.0e18)
+    let i: u64 = 0
+    while i + 1 < p.pts.len() { r.0 = fmin(r.0, p.pts[i]); r.1 = fmin(r.1, p.pts[i + 1]); r.2 = fmax(r.2, p.pts[i]); r.3 = fmax(r.3, p.pts[i + 1])
+        i += 2 }
+    r
+}
+pub fn rect_path(x: f64, y: f64, w: f64, h: f64) -> Path { let p = Path { ops: [], pts: [] }
+    p.rect(x, y, w, h)
+    p }
+pub fn Path.rect(mut p: Path, x: f64, y: f64, w: f64, h: f64) { if p.ops.len() == 0 { p.boxy = true }
+    p.move_to(x, y); p.line_to(x + w, y); p.line_to(x + w, y + h); p.line_to(x, y + h); p.close() }
+/// Signed area of the first outline of a path, for which way it turns.
+fn Path.turns(p: Path) -> f64 { let a: f64 = 0.0
+    let n: u64 = 0
+    while n < p.ops.len() && p.ops[n] != 4 { n += 1 }
+    n = umin(n, p.pts.len() / 2)
+    for i in 0..n { let j = (i + 1) % n
+        a += p.pts[i * 2] * p.pts[j * 2 + 1] - p.pts[j * 2] * p.pts[i * 2 + 1] }
+    a }
+const KAPPA: f64 = 0.5522847498307936
+/// Rounded rectangle; radii in the order of `Style.rad`. `ccw` winds the other way, for rings.
+pub fn Path.rrect(mut p: Path, x: f64, y: f64, w: f64, h: f64, r: [f64; 8], ccw: bool) {
+    if !ccw && !round_any(r) { p.rect(x, y, w, h); return }
+    let k = 1.0 - KAPPA
+    let x1 = x + w
+    let y1 = y + h
+    if !ccw {
+        p.move_to(x + r[0], y)
+        p.line_to(x1 - r[2], y)
+        if r[2] > 0.0 && r[3] > 0.0 { p.arc_to(x1 - r[2] * k, y, x1, y + r[3] * k, x1, y + r[3]) } else { p.line_to(x1, y) }
+        p.line_to(x1, y1 - r[5])
+        if r[4] > 0.0 && r[5] > 0.0 { p.arc_to(x1, y1 - r[5] * k, x1 - r[4] * k, y1, x1 - r[4], y1) } else { p.line_to(x1, y1) }
+        p.line_to(x + r[6], y1)
+        if r[6] > 0.0 && r[7] > 0.0 { p.arc_to(x + r[6] * k, y1, x, y1 - r[7] * k, x, y1 - r[7]) } else { p.line_to(x, y1) }
+        p.line_to(x, y + r[1])
+        if r[0] > 0.0 && r[1] > 0.0 { p.arc_to(x, y + r[1] * k, x + r[0] * k, y, x + r[0], y) } else { p.line_to(x, y) }
+    } else {
+        p.move_to(x + r[0], y)
+        if r[0] > 0.0 && r[1] > 0.0 { p.arc_to(x + r[0] * k, y, x, y + r[1] * k, x, y + r[1]) } else { p.line_to(x, y) }
+        p.line_to(x, y1 - r[7])
+        if r[6] > 0.0 && r[7] > 0.0 { p.arc_to(x, y1 - r[7] * k, x + r[6] * k, y1, x + r[6], y1) } else { p.line_to(x, y1) }
+        p.line_to(x1 - r[4], y1)
+        if r[4] > 0.0 && r[5] > 0.0 { p.arc_to(x1 - r[4] * k, y1, x1, y1 - r[5] * k, x1, y1 - r[5]) } else { p.line_to(x1, y1) }
+        p.line_to(x1, y + r[3])
+        if r[2] > 0.0 && r[3] > 0.0 { p.arc_to(x1, y + r[3] * k, x1 - r[2] * k, y, x1 - r[2], y) } else { p.line_to(x1, y) }
+    }
+    p.close()
+}
+pub fn Path.ellipse(mut p: Path, cx: f64, cy: f64, rx: f64, ry: f64) { p.rrect(cx - rx, cy - ry, rx * 2.0, ry * 2.0, [rx, ry, rx, ry, rx, ry, rx, ry], false) }
+/// The same shape as SVG draws it: from its rightmost point, clockwise, where dashes and markers start.
+pub fn Path.oval(mut p: Path, cx: f64, cy: f64, rx: f64, ry: f64) {
+    let a = rx * KAPPA
+    let b = ry * KAPPA
+    p.move_to(cx + rx, cy)
+    p.arc_to(cx + rx, cy + b, cx + a, cy + ry, cx, cy + ry)
+    p.arc_to(cx - a, cy + ry, cx - rx, cy + b, cx - rx, cy)
+    p.arc_to(cx - rx, cy - b, cx - a, cy - ry, cx, cy - ry)
+    p.arc_to(cx + a, cy - ry, cx + rx, cy - b, cx + rx, cy)
+    p.close()
+}
+
+/// Straight pieces of a path: subpaths of points, and whether each is closed.
+pub struct Flat { pts: Vec<f64> = [], starts: Vec<u64> = [], closed: Vec<bool> = [] }
+/// How much a curve turns between two legs, in radians.
+fn leg_turn(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    if ax == 0.0 && ay == 0.0 || bx == 0.0 && by == 0.0 { return 0.0 }
+    fabs(std.f64.atan2(ax * by - ay * bx, ax * bx + ay * by))
+}
+pub fn Path.flat(p: Path, tol: f64) -> Flat { p.flat_by(tol, 100.0) }
+/// `most` is how much a piece may turn from the one before.
+fn Path.flat_by(p: Path, tol: f64, most: f64) -> Flat {
+    let f = Flat {}
+    let k: u64 = 0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let open = false
+    for o in p.ops {
+        if o != 0 && o != 4 && !open { f.starts.push(f.pts.len()); f.closed.push(false); f.pts.push(x); f.pts.push(y); open = true; sx = x; sy = y }
+        match o {
+            0 => { x = p.pts[k]; y = p.pts[k + 1]; k += 2
+                sx = x; sy = y
+                f.starts.push(f.pts.len()); f.closed.push(false)
+                f.pts.push(x); f.pts.push(y)
+                open = true }
+            1 => { x = p.pts[k]; y = p.pts[k + 1]; k += 2
+                f.pts.push(x); f.pts.push(y) }
+            2 => { let a = p.pts[k]
+                let b = p.pts[k + 1]
+                let c = p.pts[k + 2]
+                let d = p.pts[k + 3]
+                k += 4
+                let dd = sqrt((x - 2.0 * a + c) * (x - 2.0 * a + c) + (y - 2.0 * b + d) * (y - 2.0 * b + d))
+                let n = fclamp(ceil(fmax(sqrt(dd / (4.0 * tol)), leg_turn(a - x, b - y, c - a, d - b) / most)), 1.0, 200.0)
+                let nn = n.to_u64()
+                for i in 1..nn + 1 { let t = i.to_f64() / n
+                    let u = 1.0 - t
+                    f.pts.push(u * u * x + 2.0 * u * t * a + t * t * c)
+                    f.pts.push(u * u * y + 2.0 * u * t * b + t * t * d) }
+                x = c
+                y = d }
+            3 | 5 => { let a = p.pts[k]
+                let b = p.pts[k + 1]
+                let c = p.pts[k + 2]
+                let d = p.pts[k + 3]
+                let g = p.pts[k + 4]
+                let h = p.pts[k + 5]
+                k += 6
+                let d1 = sqrt((x - 2.0 * a + c) * (x - 2.0 * a + c) + (y - 2.0 * b + d) * (y - 2.0 * b + d))
+                let d2 = sqrt((a - 2.0 * c + g) * (a - 2.0 * c + g) + (b - 2.0 * d + h) * (b - 2.0 * d + h))
+                let n = fclamp(ceil(fmax(sqrt(0.75 * fmax(d1, d2) / tol), (leg_turn(a - x, b - y, c - a, d - b) + leg_turn(c - a, d - b, g - c, h - d)) / most)), 1.0, 300.0)
+                let nn = n.to_u64()
+                for i in 1..nn + 1 { let t = i.to_f64() / n
+                    let u = 1.0 - t
+                    let q0 = u * u * u
+                    let q1 = 3.0 * u * u * t
+                    let q2 = 3.0 * u * t * t
+                    let q3 = t * t * t
+                    f.pts.push(q0 * x + q1 * a + q2 * c + q3 * g)
+                    f.pts.push(q0 * y + q1 * b + q2 * d + q3 * h) }
+                x = g
+                y = h }
+            _ => { if f.closed.len() > 0 && open { f.closed[f.closed.len() - 1] = true }
+                x = sx
+                y = sy
+                open = false }
+        }
+    }
+    f
+}
+
+/// Where the edges of a shape leave their marks: a whole grid for small shapes, or for each row only
+/// the cells an edge goes through.
+struct Marks { w: u64, a: Vec<f32> = [], thin: bool = false, head: Vec<u32> = [], tail: Vec<u32> = [], next: Vec<u32> = [], at: Vec<u32> = [], v: Vec<f32> = [] }
+const LAST: u32 = 0xffff_ffff
+@inline fn Marks.add(mut m: Marks, row: u64, x: u64, v: f32) {
+    if !m.thin { m.a[row * (m.w + 2) + x] += v
+        return }
+    let n = m.at.len().to_u32()
+    m.at.push(x.to_u32())
+    m.v.push(v)
+    m.next.push(LAST)
+    if m.head[row] == LAST { m.head[row] = n } else { m.next[m.tail[row].to_u64()] = n }
+    m.tail[row] = n
+}
+fn acc_seg(mut a: Marks, w: u64, x0: f64, y0: f64, x1: f64, y1: f64, dir: f64) {
+    // Inside the buffer already, with y0 < y1.
+    let dxdy = (x1 - x0) / (y1 - y0)
+    let x = x0
+    let row = floor(y0).to_u64()
+    let last = ceil(y1).to_u64()
+    let wf = w.to_f64()
+    while row < last {
+        let ry = row.to_f64()
+        let dy = fmin(ry + 1.0, y1) - fmax(ry, y0)
+        let xn = x + dxdy * dy
+        let d = dy * dir
+        let a0 = fclamp(if x < xn { x } else { xn }, 0.0, wf)
+        let a1 = fclamp(if x < xn { xn } else { x }, 0.0, wf)
+        let f0 = floor(a0)
+        let i0 = f0.to_u64()
+        let c1 = ceil(a1)
+        let i1 = c1.to_u64()
+        if i1 <= i0 + 1 {
+            let xm = 0.5 * (a0 + a1) - f0
+            a.add(row, i0, (d - d * xm).to_f32())
+            a.add(row, i0 + 1, (d * xm).to_f32())
+        } else {
+            let s = 1.0 / (a1 - a0)
+            let q0 = a0 - f0
+            let b0 = 0.5 * s * (1.0 - q0) * (1.0 - q0)
+            let q1 = a1 - c1 + 1.0
+            let am = 0.5 * s * q1 * q1
+            a.add(row, i0, (d * b0).to_f32())
+            if i1 == i0 + 2 { a.add(row, i0 + 1, (d * (1.0 - b0 - am)).to_f32()) }
+            else {
+                let b1 = s * (1.5 - q0)
+                a.add(row, i0 + 1, (d * (b1 - b0)).to_f32())
+                let k = i0 + 2
+                while k + 1 < i1 { a.add(row, k, (d * s).to_f32()); k += 1 }
+                let b2 = b1 + (i1 - i0 - 3).to_f64() * s
+                a.add(row, i1 - 1, (d * (1.0 - b2 - am)).to_f32())
+            }
+            a.add(row, i1, (d * am).to_f32())
+        }
+        x = xn
+        row += 1
+    }
+}
+fn acc_line(mut a: Marks, w: u64, h: u64, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if y0 == y1 { return }
+    let dir = if y0 < y1 { 1.0 } else { -1.0 }
+    let ax = if y0 < y1 { x0 } else { x1 }
+    let ay = if y0 < y1 { y0 } else { y1 }
+    let bx = if y0 < y1 { x1 } else { x0 }
+    let by = if y0 < y1 { y1 } else { y0 }
+    let hf = h.to_f64()
+    let wf = w.to_f64()
+    if by <= 0.0 || ay >= hf { return }
+    let s = (bx - ax) / (by - ay)
+    if ay < 0.0 { ax += s * (0.0 - ay); ay = 0.0 }
+    if by > hf { bx += s * (hf - by); by = hf }
+    if ax >= wf && bx >= wf || by <= ay { return }
+    if ax <= 0.0 && bx <= 0.0 { acc_seg(mut a, w, 0.0, ay, 0.0, by, dir); return }
+    // Cut where the line crosses the left or right side.
+    if ax < 0.0 || bx < 0.0 { let yc = fclamp(ay + (0.0 - ax) / s, ay, by)
+        if ax < 0.0 { if yc > ay { acc_seg(mut a, w, 0.0, ay, 0.0, yc, dir) }
+            ax = 0.0; ay = yc } else { if by > yc { acc_seg(mut a, w, 0.0, yc, 0.0, by, dir) }
+            bx = 0.0; by = yc } }
+    if by <= ay { return }
+    if ax > wf || bx > wf { let yc = fclamp(ay + (wf - ax) / s, ay, by)
+        if ax > wf { ax = wf; ay = yc } else { bx = wf; by = yc } }
+    if by <= ay { return }
+    acc_seg(mut a, w, ax, ay, bx, by, dir)
+}
+
+/// Coverage of a device-space path inside `clip`.
+pub fn cover(p: Path, eo_: bool, clip: Ir) -> Mask {
+    // 0 every turn counts, 1 every other one, 2 and 3 only turns one way or the other.
+    let eo: u8 = if p.pos { if p.turns() >= 0.0 { 3 } else { 2 } } else if eo_ { 1 } else { 0 }
+    if p.pts.len() < 4 || clip.empty() { return Mask {} }
+    let b = p.bounds()
+    if !(b.0 < 1.0e9 && b.2 > -1.0e9) { return Mask {} }
+    let r = clip.cut(Ir { x0: floor(fclamp(b.0, -1.0e8, 1.0e8)).to_i64(), y0: floor(fclamp(b.1, -1.0e8, 1.0e8)).to_i64(), x1: ceil(fclamp(b.2, -1.0e8, 1.0e8)).to_i64(), y1: ceil(fclamp(b.3, -1.0e8, 1.0e8)).to_i64() })
+    if r.empty() { return Mask {} }
+    let w = (r.x1 - r.x0).to_u64()
+    let h = (r.y1 - r.y0).to_u64()
+    let thin = w * h > 4096
+    let acc = if thin { Marks { w, thin, head: Vec.filled<u32>(h, LAST), tail: Vec.filled<u32>(h, LAST) } } else { Marks { w, a: Vec.filled<f32>((w + 2) * h, 0.0) } }
+    p.trace(mut acc, w, h, r.x0.to_f64(), r.y0.to_f64(), eo)
+    eo = 0
+    let m = Mask { x: r.x0, y: r.y0, w, h, a: Vec.filled<u8>(w * h, 0) }
+    if thin { fill_rows(acc, eo, mut m)
+        return m }
+    for y in 0..h { let s: f32 = 0.0
+        let o = y * w
+        let q = y * (w + 2)
+        for x in 0..w { s += acc.a[q + x]
+            let v = if s < 0.0 { if eo == 2 { 0.0 } else { -s } } else if eo == 3 { 0.0 } else { s }
+            if eo == 1 { let k = v - 2.0 * std.f32.floor(v / 2.0)
+                v = if k > 1.0 { 2.0 - k } else { k } }
+            if v > 0.001 { m.a[o + x] = (if v >= 1.0 { 255.0f32 } else { v * 255.0 + 0.5 }).to_u8() } } }
+    m
+}
+
+/// Turns the marks of each row into coverage, 64 cells at a time where nothing changes.
+fn fill_rows(acc: Marks, eo: u8, mut m: Mask) {
+    let w = m.w
+    let row: Vec<f32> = Vec.filled<f32>(w + 2, 0.0)
+    let hit: Vec<bool> = Vec.filled<bool>(w / 64 + 2, false)
+    for y in 0..m.h {
+        let k = acc.head[y]
+        if k == LAST { continue }
+        while k != LAST { let i = k.to_u64()
+            let x = acc.at[i].to_u64()
+            row[x] += acc.v[i]
+            hit[x / 64] = true
+            k = acc.next[i] }
+        let s: f32 = 0.0
+        let o = y * w
+        let x: u64 = 0
+        while x < w { let e = umin(x + 64, w)
+            if hit[x / 64] {
+                hit[x / 64] = false
+                for q in x..e { s += row[q]
+                    row[q] = 0.0
+                    m.a[o + q] = cov8(s, eo) }
+            } else { let v = cov8(s, eo)
+                if v > 0 { fill8(mut m.a[o + x..o + e], v) } }
+            x = e }
+        row[w] = 0.0
+        row[w + 1] = 0.0
+        hit[w / 64] = false
+        hit[(w + 1) / 64] = false
+    }
+}
+fn fill8(mut a: [u8], v: u8) { for i in 0..a.len() { a[i] = v } }
+@inline fn cov8(s: f32, eo: u8) -> u8 {
+    let v = if s < 0.0 { if eo == 2 { 0.0 } else { -s } } else if eo == 3 { 0.0 } else { s }
+    if eo == 1 { let k = v - 2.0 * std.f32.floor(v / 2.0)
+        v = if k > 1.0 { 2.0 - k } else { k } }
+    if v > 0.001 { (if v >= 1.0 { 255.0f32 } else { v * 255.0 + 0.5 }).to_u8() } else { 0 } }
+
+@inline fn mul255(a: u32, b: u32) -> u32 { let t = a * b + 128
+    (t + (t >> 8)) >> 8 }
+
+/// What fills a shape. Colours are not premultiplied.
+/// `Hole` takes away what is there.
+pub enum Ink { Solid(Color), Grad(GradInk), Tex(TexInk), Hole }
+pub struct GradInk { kind: u8, m: Mat, repeat: bool, lut: Vec<f32>, t0: f64, t1: f64, r0: f64 = 0.0, r1: f64 = 0.0, fx: f64 = 0.0, fy: f64 = 0.0, focal: bool = false, reflect: bool = false, op: f64 = 1.0, hard: Vec<Stop> = [], at: Vec<f64> = [], sp: u8 = 0, ends: Vec<Blend> = [] }
+/// Texture: `m` goes from the device to texture pixels. `x`/`y` 0 clamp to edge, 1 repeat, 2 transparent outside.
+pub struct TexInk { w: u64, h: u64, px: Vec<u8>, m: Mat, nearest: bool, rx: u8 = 0, ry: u8 = 0, op: f64 = 1.0 }
+
+/// The pieces between the stops of a gradient that mixes in another space than sRGB.
+fn grad_ends(v: [Stop], sp: u8, hue: u8) -> Vec<Blend> { let o: Vec<Blend> = []
+    if sp == 0 || sp == 255 { return o }
+    for i in 1..v.len() { o.push(mix_ends(v[i - 1].c, v[i].c, sp, hue, true)) }
+    o }
+/// Colour of a gradient at `t`, premultiplied, as floats.
+fn grad_at(g: GradInk, t: f64) -> [f64; 4] {
+    let n = g.hard.len()
+    if n == 0 { return [0.0; 4] }
+    let q = t
+    let a = g.at[0]
+    let b = g.at[n - 1]
+    if g.repeat { let w = b - a
+        if w <= 0.0 { q = b } else { q = a + fmax((t - a) - floor((t - a) / w + 1.0e-9) * w, 0.0) } }
+    if g.reflect { let w = b - a
+        if w > 0.0 { let z = (t - a) / w
+            z = z - 2.0 * floor(z / 2.0)
+            q = a + (if z > 1.0 { 2.0 - z } else { z }) * w } }
+    let i: u64 = 0
+    if q <= g.at[0] { let c = g.hard[0].c
+        if q < g.at[0] || n == 1 || g.at[1] > g.at[0] { return [c.r * c.a, c.g * c.a, c.b * c.a, c.a] } }
+    while i + 1 < n && g.at[i + 1] <= q { i += 1 }
+    if i + 1 >= n { let c = g.hard[n - 1].c
+        return [c.r * c.a, c.g * c.a, c.b * c.a, c.a] }
+    let d = g.at[i + 1] - g.at[i]
+    let f = if d > 0.0 { (q - g.at[i]) / d } else { 1.0 }
+    let x = g.hard[i].c
+    let y = g.hard[i + 1].c
+    if g.sp == 0 { // Premultiplied sRGB, like CSS gradients.
+        return [x.r * x.a + (y.r * y.a - x.r * x.a) * f, x.g * x.a + (y.g * y.a - x.g * x.a) * f, x.b * x.a + (y.b * y.a - x.b * x.a) * f, x.a + (y.a - x.a) * f] }
+    if g.sp == 255 { // SVG: straight interpolation, then premultiply.
+        let k = x.a + (y.a - x.a) * f
+        return [(x.r + (y.r - x.r) * f) * k, (x.g + (y.g - x.g) * f) * k, (x.b + (y.b - x.b) * f) * k, k] }
+    let c = g.ends[i].at(f)
+    [fclamp(c.r, 0.0, 1.0) * c.a, fclamp(c.g, 0.0, 1.0) * c.a, fclamp(c.b, 0.0, 1.0) * c.a, c.a]
+}
+fn grad_t(g: GradInk, x: f64, y: f64) -> f64 {
+    let q = g.m.at(x, y)
+    match g.kind {
+        0 => q.0,
+        1 => if g.focal {
+                // Two circles: centre (0,0) radius r1, focus (fx,fy) radius r0.
+                let dx = -g.fx
+                let dy = -g.fy
+                let dr = g.r1 - g.r0
+                let px = q.0 - g.fx
+                let py = q.1 - g.fy
+                let a = dx * dx + dy * dy - dr * dr
+                let b = px * dx + py * dy + g.r0 * dr
+                let c = px * px + py * py - g.r0 * g.r0
+                if fabs(a) < 1.0e-9 { if b == 0.0 { NAN_T } else { c / (2.0 * b) } }
+                else { let d = b * b - a * c
+                    if d < 0.0 { return NAN_T }
+                    let s = sqrt(d)
+                    let t1 = (b + s) / a
+                    let t2 = (b - s) / a
+                    let hi = fmax(t1, t2)
+                    let lo = fmin(t1, t2)
+                    if g.r0 + hi * dr >= 0.0 { hi } else if g.r0 + lo * dr >= 0.0 { lo } else { NAN_T } }
+            } else { sqrt(q.0 * q.0 + q.1 * q.1) },
+        _ => { let a = std.f64.atan2(q.0, -q.1) / 6.283185307179586
+            if a < 0.0 { a + 1.0 } else { a } }
+    }
+}
+const NAN_T: f64 = -1.0e30
+
+fn px8(v: f64) -> u32 { if v <= 0.0 { 0 } else if v >= 1.0 { 255 } else { (v * 255.0 + 0.5).to_u32() } }
+
+/// Colour of a texture at a point given in texture pixels.
+fn tex_at(t: TexInk, x: f64, y: f64) -> [f64; 4] {
+    if t.nearest { return tex_px(t, floor(x).to_i64(), floor(y).to_i64()) }
+    let fx = x - 0.5
+    let fy = y - 0.5
+    let ix = floor(fx)
+    let iy = floor(fy)
+    let ax = fx - ix
+    let ay = fy - iy
+    let i = ix.to_i64()
+    let j = iy.to_i64()
+    if ax == 0.0 && ay == 0.0 { return tex_px(t, i, j) }
+    let p = tex_px(t, i, j)
+    let q = tex_px(t, i + 1, j)
+    let r = tex_px(t, i, j + 1)
+    let s = tex_px(t, i + 1, j + 1)
+    let o: [f64; 4] = [0.0; 4]
+    for k in 0..4 { o[k] = (p[k] * (1.0 - ax) + q[k] * ax) * (1.0 - ay) + (r[k] * (1.0 - ax) + s[k] * ax) * ay }
+    o
+}
+fn tex_px(t: TexInk, x: i64, y: i64) -> [f64; 4] {
+    let w = t.w.to_i64()
+    let h = t.h.to_i64()
+    if w == 0 || h == 0 { return [0.0; 4] }
+    let i = x
+    let j = y
+    if t.rx == 1 { i = (x % w + w) % w } else if x < 0 || x >= w { if t.rx == 2 { return [0.0; 4] }
+        i = imax(0, imin(x, w - 1)) }
+    if t.ry == 1 { j = (y % h + h) % h } else if y < 0 || y >= h { if t.ry == 2 { return [0.0; 4] }
+        j = imax(0, imin(y, h - 1)) }
+    let o = (j * w + i).to_u64() * 4
+    [t.px[o].to_f64(), t.px[o + 1].to_f64(), t.px[o + 2].to_f64(), t.px[o + 3].to_f64()]
+}
+
+/// A copy of a part of it.
+fn Surf.part(s: Surf, r: Ir) -> Surf {
+    let q = r.cut(s.bounds())
+    if q.empty() { return Surf.make(r.x0, r.y0, 0, 0) }
+    let o = Surf.make(q.x0, q.y0, (q.x1 - q.x0).to_u64(), 0)
+    o.h = (q.y1 - q.y0).to_u64()
+    for y in q.y0..q.y1 { let a = ((y - s.y).to_u64() * s.w + (q.x0 - s.x).to_u64()) * 4
+        o.px.push_bytes(s.px[a..a + o.w * 4]) }
+    o }
+pub fn Surf.bounds(s: Surf) -> Ir { Ir { x0: s.x, y0: s.y, x1: s.x + s.w.to_i64(), y1: s.y + s.h.to_i64() } }
+
+@inline fn over(mut px: [u8], o: u64, r: u32, g: u32, b: u32, a: u32) {
+    if a == 255 { px[o] = r.to_u8(); px[o + 1] = g.to_u8(); px[o + 2] = b.to_u8(); px[o + 3] = 255; return }
+    let k = 255 - a
+    px[o] = umin32(r + mul255(px[o].to_u32(), k)).to_u8()
+    px[o + 1] = umin32(g + mul255(px[o + 1].to_u32(), k)).to_u8()
+    px[o + 2] = umin32(b + mul255(px[o + 2].to_u32(), k)).to_u8()
+    px[o + 3] = umin32(a + mul255(px[o + 3].to_u32(), k)).to_u8()
+}
+/// Eight pixels at a time, `s` premultiplied: the same sums as `over`, without a branch.
+@overflow(wrap) fn lay8(mut px: [u8; 32], s: [u16; 32]) {
+    for i in 0..8 { let k = 255u16 - s[i * 4 + 3]
+        for c in 0..4 { let t = px[i * 4 + c].to_u16() * k + 128
+            let r = s[i * 4 + c] + ((t + (t >> 8)) >> 8)
+            px[i * 4 + c] = (if r > 255 { 255u16 } else { r }).to_u8() } }
+}
+@overflow(wrap) fn lay_solid8(mut px: [u8; 32], v: [u8; 8], c: [u16; 4]) {
+    let s: [u16; 32] = [0; 32]
+    for i in 0..8 { let q = v[i].to_u16()
+        for j in 0..4 { let t = c[j] * q + 128
+            s[i * 4 + j] = (t + (t >> 8)) >> 8 } }
+    lay8(mut px, s)
+}
+@overflow(wrap) fn lay_layer8(mut px: [u8; 32], v: [u8; 8], c: [u8; 32]) {
+    let s: [u16; 32] = [0; 32]
+    for i in 0..8 { let q = v[i].to_u16()
+        for j in 0..4 { let t = c[i * 4 + j].to_u16() * q + 128
+            s[i * 4 + j] = (t + (t >> 8)) >> 8 } }
+    lay8(mut px, s)
+}
+fn take8(v: [u8], i: u64) -> [u8; 8] { let o: [u8; 8] = [0; 8]
+    let q = v[i..i + 8]
+    for k in 0..8 { o[k] = q[k] }
+    o }
+fn take32(v: [u8], i: u64) -> [u8; 32] { let o: [u8; 32] = [0; 32]
+    let q = v[i..i + 32]
+    for k in 0..32 { o[k] = q[k] }
+    o }
+fn lay32(mut v: [u8], i: u64, s: [u8; 32]) { for k in 0..32 { v[i + k] = s[k] } }
+/// 0 when the eight are all 0, 255 when they are all 255, else 1.
+fn all8(v: [u8; 8]) -> u8 { let a: u8 = 0
+    let b: u8 = 255
+    for q in v { a |= q
+        b &= q }
+    if a == 0 { 0 } else if b == 255 { 255 } else { 1 } }
+
+@inline fn umin32(a: u32) -> u32 { if a > 255 { 255 } else { a } }
+
+/// Multiplies the coverage of a row by the clip. False when nothing is left.
+fn clip_row(clip: [Mask], x0: i64, y: i64, mut v: [u8]) -> bool {
+    for m in clip {
+        if y < m.y || y >= m.y + m.h.to_i64() { return false }
+        let n = v.len()
+        // The part of the row that the mask covers.
+        let a = fclip(m.x - x0, n)
+        let b = fclip(m.x + m.w.to_i64() - x0, n)
+        if a >= b { return false }
+        if a > 0 { fill8(mut v[0..a], 0) }
+        if b < n { fill8(mut v[b..n], 0) }
+        let o = (y - m.y).to_u64() * m.w + (x0 + a.to_i64() - m.x).to_u64()
+        mul_row(mut v[a..b], m.a[o..o + b - a])
+    }
+    true }
+fn fclip(v: i64, n: u64) -> u64 { if v <= 0 { 0 } else { umin(v.to_u64(), n) } }
+fn mul_row(mut v: [u8], m: [u8]) { for i in 0..v.len() { let q = m[i]
+        if q != 255 { v[i] = mul255(v[i].to_u32(), q.to_u32()).to_u8() } } }
+
+/// Lays one colour, premultiplied, on a row through its coverage.
+fn row_solid(mut px: [u8], v: [u8], r: u32, g: u32, b: u32, a: u32) {
+    let i: u64 = 0
+    let c: [u16; 4] = [r.to_u16(), g.to_u16(), b.to_u16(), a.to_u16()]
+    while i + 8 <= v.len() { let q = take8(v, i)
+        if all8(q) != 0 { let d = take32(px, i * 4)
+            lay_solid8(mut d, q, c)
+            lay32(mut px, i * 4, d) }
+        i += 8 }
+    let o = i * 4
+    for i in i..v.len() { let q = v[i]
+        if q == 255 { over(mut px, o, r, g, b, a) }
+        else if q > 0 { let k = q.to_u32()
+            over(mut px, o, mul255(r, k), mul255(g, k), mul255(b, k), mul255(a, k)) }
+        o += 4 }
+}
+
+/// Paints a whole-pixel rectangle.
+pub fn Surf.fill_rect(mut s: Surf, r: Ir, c: Color, clip: [Mask]) {
+    let q = r.cut(s.bounds())
+    if q.empty() || c.a <= 0.0 { return }
+    let a = px8(c.a)
+    let cr = px8(c.r * c.a)
+    let cg = px8(c.g * c.a)
+    let cb = px8(c.b * c.a)
+    let w = (q.x1 - q.x0).to_u64()
+    let n = w * 4
+    let o0 = ((q.y0 - s.y).to_u64() * s.w + (q.x0 - s.x).to_u64()) * 4
+    if clip.len() == 0 && a == 255 && n > 0 {
+        // One row by hand, the others after it.
+        let o = o0
+        for _ in q.x0..q.x1 { s.px[o] = cr.to_u8(); s.px[o + 1] = cg.to_u8(); s.px[o + 2] = cb.to_u8(); s.px[o + 3] = 255; o += 4 }
+        for y in q.y0 + 1..q.y1 { s.px.copy_within(o0 + (y - q.y0).to_u64() * s.w * 4, o0, n) }
+        return }
+    let v: Vec<u8> = Vec.filled<u8>(w, 255)
+    for y in q.y0..q.y1 { let o = o0 + (y - q.y0).to_u64() * s.w * 4
+        if clip.len() > 0 { fill8(mut v[0..w], 255)
+            if !clip_row(clip, q.x0, y, mut v[0..w]) { continue } }
+        row_solid(mut s.px[o..o + n], v[0..w], cr, cg, cb, a) }
+}
+
+/// Paints ink through a coverage mask and the clip.
+pub fn Surf.blit(mut s: Surf, m: Mask, ink: Ink, clip: [Mask], bounds: Ir) {
+    let q = Ir { x0: m.x, y0: m.y, x1: m.x + m.w.to_i64(), y1: m.y + m.h.to_i64() }.cut(s.bounds()).cut(bounds)
+    if q.empty() { return }
+    let w = (q.x1 - q.x0).to_u64()
+    let v: Vec<u8> = Vec.filled<u8>(w, 0)
+    let sg: Vec<Seg1> = []
+    // The row of a gradient that goes sideways, the same for all.
+    let flat: Vec<u8> = []
+    if ink is .Grad(g) { sg = grad_segs(g)
+        if g.kind == 0 && g.m.c == 0.0 && q.y1 - q.y0 > 2 { flat = Vec.filled<u8>(w * 4, 0)
+            row_grad(mut flat[0..w * 4], Vec.filled<u8>(w, 255), g, sg, q.x0, q.y0) } }
+    for y in q.y0..q.y1 { let o = ((y - s.y).to_u64() * s.w + (q.x0 - s.x).to_u64()) * 4
+        let i = (y - m.y).to_u64() * m.w + (q.x0 - m.x).to_u64()
+        v.copy_from_slice(0, m.a, i, w)
+        if clip.len() > 0 && !clip_row(clip, q.x0, y, mut v[0..w]) { continue }
+        match ink {
+            .Solid(c) => { if c.a <= 0.0 { return }
+                row_solid(mut s.px[o..o + w * 4], v[0..w], px8(c.r * c.a), px8(c.g * c.a), px8(c.b * c.a), px8(c.a)) }
+            .Grad(g) => if flat.len() > 0 { row_same(mut s.px[o..o + w * 4], v[0..w], g, sg, flat, q.x0, y) } else { row_grad(mut s.px[o..o + w * 4], v[0..w], g, sg, q.x0, y) },
+            .Hole => { for x in 0..w { let left = 255 - v[x].to_u32()
+                if left < 255 { for k in 0..4 { s.px[o + x * 4 + k] = mul255(s.px[o + x * 4 + k].to_u32(), left).to_u8() } } } }
+            .Tex(t) => row_tex(mut s.px[o..o + w * 4], v[0..w], t, q.x0, y)
+        }
+    }
+}
+fn row_grad(mut px: [u8], v: [u8], g: GradInk, sg: [Seg1], x0: i64, y: i64) {
+    let k = g.op
+    let n = g.hard.len()
+    if n == 0 { return }
+    let yy = y.to_f64() + 0.5
+    if g.kind == 0 && g.m.b == 0.0 && g.m.a == 0.0 {
+        // The same colour all along the row.
+        let c = grad_at(g, grad_t(g, x0.to_f64() + 0.5, yy))
+        let r = px8(c[0] * k)
+        let gg = px8(c[1] * k)
+        let b = px8(c[2] * k)
+        let a = px8(c[3] * k)
+        let i: u64 = 0
+        let c8: [u16; 4] = [r.to_u16(), gg.to_u16(), b.to_u16(), a.to_u16()]
+        while i + 8 <= v.len() { let q = take8(v, i)
+            if all8(q) != 255 { break }
+            let d = take32(px, i * 4)
+            lay_solid8(mut d, q, c8)
+            lay32(mut px, i * 4, d)
+            i += 8 }
+        let o = i * 4
+        for i in i..v.len() { let q = v[i]
+            if q == 255 { over(mut px, o, r, gg, b, a) }
+            else if q > 0 { let f = q.to_f64() / 255.0 * k
+                over(mut px, o, px8(c[0] * f), px8(c[1] * f), px8(c[2] * f), px8(c[3] * f)) }
+            o += 4 }
+        return }
+    if g.sp == 0 && sg.len() > 0 { row_ramp(mut px, v, g, sg, x0, yy)
+        return }
+    let o: u64 = 0
+    for i in 0..v.len() { let q = v[i]
+        if q > 0 { let t = grad_t(g, (x0 + i.to_i64()).to_f64() + 0.5, yy)
+            if t != NAN_T { let c = grad_at(g, t)
+                let f = q.to_f64() / 255.0 * k
+                over(mut px, o, px8(c[0] * f), px8(c[1] * f), px8(c[2] * f), px8(c[3] * f)) } }
+        o += 4 }
+}
+fn row_same(mut px: [u8], v: [u8], g: GradInk, sg: [Seg1], flat: [u8], x0: i64, y: i64) {
+    let o: u64 = 0
+    for i in 0..v.len() { let q = v[i]
+        if q == 255 { let a = flat[o + 3].to_u32()
+            if a > 0 { over(mut px, o, flat[o].to_u32(), flat[o + 1].to_u32(), flat[o + 2].to_u32(), a) } }
+        else if q > 0 { row_grad(mut px[o..o + 4], v[i..i + 1], g, sg, x0 + i.to_i64(), y) }
+        o += 4 }
+}
+/// A piece of a gradient between two stops, with premultiplied colours.
+@derive(Copy) struct Seg1 { lo: f64, hi: f64, at: f64, len: f64, c: [f64; 4], d: [f64; 4] }
+fn premul(c: Color) -> [f64; 4] { [c.r * c.a, c.g * c.a, c.b * c.a, c.a] }
+fn grad_segs(g: GradInk) -> Vec<Seg1> {
+    let n = g.hard.len()
+    let out: Vec<Seg1> = []
+    if g.sp != 0 || n == 0 { return out }
+    let z: [f64; 4] = [0.0; 4]
+    out.push(Seg1 { lo: -1.0e300, hi: g.at[0], at: 0.0, len: 1.0, c: premul(g.hard[0].c), d: z })
+    for i in 0..n - 1 { if g.at[i + 1] <= g.at[i] { continue }
+        let a = premul(g.hard[i].c)
+        let b = premul(g.hard[i + 1].c)
+        out.push(Seg1 { lo: g.at[i], hi: g.at[i + 1], at: g.at[i], len: g.at[i + 1] - g.at[i], c: a, d: [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]] }) }
+    out.push(Seg1 { lo: g.at[n - 1], hi: 1.0e300, at: 0.0, len: 1.0, c: premul(g.hard[n - 1].c), d: z })
+    out
+}
+/// A row of a gradient in premultiplied sRGB, stop to stop.
+fn row_ramp(mut px: [u8], v: [u8], g: GradInk, sg: [Seg1], x0: i64, y: f64) {
+    let n = g.at.len()
+    let a = g.at[0]
+    let w = g.at[n - 1] - a
+    let k = g.op
+    let j: u64 = 0
+    let e = sg[0]
+    let clear = e.c[3] + e.d[3] <= 0.0 && e.c[3] <= 0.0
+    let i: u64 = 0
+    let fast = !g.reflect && !g.focal && g.kind < 2 && (!g.repeat || w > 0.0)
+    while i < v.len() {
+        if fast && i + 8 <= v.len() { let c = take8(v, i)
+            if all8(c) == 0 { i += 8; continue }
+            let t: [f64; 8] = [0.0; 8]
+            ramp_t8(g, (x0 + i.to_i64()).to_f64(), y, a, w, mut t)
+            let lo = fmin(t[0], t[7])
+            let hi = fmax(t[0], t[7])
+            for z in t { lo = fmin(lo, z)
+                hi = fmax(hi, z) }
+            if lo < e.lo || lo >= e.hi {
+                while j + 1 < sg.len() && lo >= sg[j].hi { j += 1 }
+                while j > 0 && lo < sg[j].lo { j -= 1 }
+                e = sg[j]
+                clear = e.c[3] <= 0.0 && e.c[3] + e.d[3] <= 0.0 }
+            if hi < e.hi { if !clear { let d = take32(px, i * 4)
+                    ramp8(mut d, c, t, e, k)
+                    lay32(mut px, i * 4, d) }
+                i += 8
+                continue } }
+        let stop = if fast { umin(i + 8, v.len()) } else { v.len() }
+        let o = i * 4
+        for i in i..stop { let q = v[i]
+        if q > 0 {
+            let t = grad_t(g, (x0 + i.to_i64()).to_f64() + 0.5, y)
+            if t != NAN_T {
+                if g.repeat { if w <= 0.0 { t = g.at[n - 1] } else { t = a + fmax((t - a) - floor((t - a) / w + 1.0e-9) * w, 0.0) } }
+                if g.reflect && w > 0.0 { let z = (t - a) / w
+                    z = z - 2.0 * floor(z / 2.0)
+                    t = a + (if z > 1.0 { 2.0 - z } else { z }) * w }
+                if t < e.lo || t >= e.hi {
+                    while j + 1 < sg.len() && t >= sg[j].hi { j += 1 }
+                    while j > 0 && t < sg[j].lo { j -= 1 }
+                    e = sg[j]
+                    clear = e.c[3] <= 0.0 && e.c[3] + e.d[3] <= 0.0 }
+                if !clear {
+                    let f = (t - e.at) / e.len
+                    let m = if q == 255 { k } else { q.to_f64() / 255.0 * k }
+                    over(mut px, o, px8((e.c[0] + e.d[0] * f) * m), px8((e.c[1] + e.d[1] * f) * m), px8((e.c[2] + e.d[2] * f) * m), px8((e.c[3] + e.d[3] * f) * m)) } } }
+        o += 4 }
+        i = stop }
+}
+/// Places along the gradient of eight pixels in a row.
+fn ramp_t8(g: GradInk, x0: f64, y: f64, a: f64, w: f64, mut t: [f64; 8]) {
+    let m = g.m
+    if g.kind == 0 { for i in 0..8 { t[i] = m.at(x0 + i.to_f64() + 0.5, y).0 } }
+    else { for i in 0..8 { let q = m.at(x0 + i.to_f64() + 0.5, y)
+            t[i] = sqrt(q.0 * q.0 + q.1 * q.1) } }
+    if g.repeat { for i in 0..8 { t[i] = a + fmax((t[i] - a) - floor((t[i] - a) / w + 1.0e-9) * w, 0.0) } }
+}
+@overflow(wrap) fn ramp8(mut px: [u8; 32], v: [u8; 8], t: [f64; 8], e: Seg1, k: f64) {
+    let f: [f64; 8] = [0.0; 8]
+    let m: [f64; 8] = [0.0; 8]
+    for i in 0..8 { f[i] = (t[i] - e.at) / e.len }
+    for i in 0..8 { m[i] = v[i].to_f64() / 255.0 * k }
+    let s: [[u16; 8]; 4] = [[0; 8]; 4]
+    for c in 0..4 { let a = e.c[c]
+        let d = e.d[c]
+        let z: [f64; 8] = [0.0; 8]
+        for i in 0..8 { z[i] = (a + d * f[i]) * m[i] * 255.0 + 0.5 }
+        // Clamped by picks and cut to whole numbers, whose bits then sit at the bottom.
+        for i in 0..8 { let q = if z[i] > 0.0 { z[i] } else { 0.0 }
+            z[i] = std.f64.floor(if q < 255.0 { q } else { 255.0 }) + 4503599627370496.0 }
+        for i in 0..8 { s[c][i] = (z[i].to_bits() & 255).to_u16() } }
+    let o: [u16; 32] = [0; 32]
+    for i in 0..8 { o[i * 4] = s[0][i]
+        o[i * 4 + 1] = s[1][i]
+        o[i * 4 + 2] = s[2][i]
+        o[i * 4 + 3] = s[3][i] }
+    lay8(mut px, o)
+}
+fn row_tex(mut px: [u8], v: [u8], t: TexInk, x0: i64, y: i64) {
+    let k = t.op
+    let whole = t.m.plain() && t.m.e == floor(t.m.e) && t.m.f == floor(t.m.f)
+    let o: u64 = 0
+    for i in 0..v.len() { let q = v[i]
+        if q > 0 { let u = t.m.at((x0 + i.to_i64()).to_f64() + 0.5, y.to_f64() + 0.5)
+            let c = if whole { tex_px(t, floor(u.0).to_i64(), floor(u.1).to_i64()) } else { tex_at(t, u.0, u.1) }
+            if c[3] > 0.0 { let f = q.to_f64() / 65025.0 * k
+                over(mut px, o, px8(c[0] * f), px8(c[1] * f), px8(c[2] * f), px8(c[3] * f)) } }
+        o += 4 }
+}
+
+// Blend modes and layers -----------------------------------------------------------
+
+fn blend_ch(m: u8, s: f64, d: f64) -> f64 {
+    match m {
+        1 => s * d, 2 => s + d - s * d, 3 => hard(d, s), 4 => fmin(s, d), 5 => fmax(s, d),
+        6 => if d == 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { fmin(1.0, d / (1.0 - s)) }, 7 => if d >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - fmin(1.0, (1.0 - d) / s) },
+        8 => hard(s, d), 9 => if s <= 0.5 { d - (1.0 - 2.0 * s) * d * (1.0 - d) } else { let g = if d <= 0.25 { ((16.0 * d - 12.0) * d + 4.0) * d } else { sqrt(d) }
+            d + (2.0 * s - 1.0) * (g - d) },
+        10 => fabs(s - d), 11 => s + d - 2.0 * s * d, _ => s
+    }
+}
+fn hard(s: f64, d: f64) -> f64 { if s <= 0.5 { d * 2.0 * s } else { let t = 2.0 * s - 1.0; d + t - d * t } }
+fn lum(c: [f64; 3]) -> f64 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+fn set_lum(c: [f64; 3], l: f64) -> [f64; 3] { let d = l - lum(c)
+    let r: [f64; 3] = [c[0] + d, c[1] + d, c[2] + d]
+    let q = lum(r)
+    let n = fmin(r[0], fmin(r[1], r[2]))
+    let x = fmax(r[0], fmax(r[1], r[2]))
+    if n < 0.0 { for i in 0..3 { r[i] = q + (r[i] - q) * q / (q - n) } }
+    if x > 1.0 { for i in 0..3 { r[i] = q + (r[i] - q) * (1.0 - q) / (x - q) } }
+    r }
+fn sat(c: [f64; 3]) -> f64 { fmax(c[0], fmax(c[1], c[2])) - fmin(c[0], fmin(c[1], c[2])) }
+fn set_sat(c: [f64; 3], s: f64) -> [f64; 3] { let n = fmin(c[0], fmin(c[1], c[2]))
+    let w = sat(c)
+    if w <= 0.0 { return [0.0; 3] }
+    [(c[0] - n) * s / w, (c[1] - n) * s / w, (c[2] - n) * s / w] }
+
+/// Lays surface `t` on `s` with an opacity, a blend mode and the clip.
+pub fn Surf.compose(mut s: Surf, t: Surf, op: f64, mode: u8, clip: [Mask], bounds: Ir) {
+    let q = t.bounds().cut(s.bounds()).cut(bounds)
+    if q.empty() { return }
+    let k = px8(op)
+    let w = (q.x1 - q.x0).to_u64()
+    let v: Vec<u8> = Vec.filled<u8>(w, k.to_u8())
+    for y in q.y0..q.y1 { let o = ((y - s.y).to_u64() * s.w + (q.x0 - s.x).to_u64()) * 4
+        let i = ((y - t.y).to_u64() * t.w + (q.x0 - t.x).to_u64()) * 4
+        if clip.len() > 0 { fill8(mut v[0..w], k.to_u8())
+            if !clip_row(clip, q.x0, y, mut v[0..w]) { continue } }
+        row_layer(mut s.px[o..o + w * 4], t.px[i..i + w * 4], v[0..w], mode) }
+}
+fn row_layer(mut px: [u8], t: [u8], v: [u8], mode: u8) {
+    let n: u64 = 0
+    if mode == 0 { while n + 8 <= v.len() { let q = take8(v, n)
+            if all8(q) != 0 { let d = take32(px, n * 4)
+                lay_layer8(mut d, q, take32(t, n * 4))
+                lay32(mut px, n * 4, d) }
+            n += 8 } }
+    let i = n * 4
+    for x in n..v.len() {
+        let a = t[i + 3].to_u32()
+        let q = v[x].to_u32()
+        if a > 0 && q > 0 {
+            if mode == 0 {
+                if q == 255 { over(mut px, i, t[i].to_u32(), t[i + 1].to_u32(), t[i + 2].to_u32(), a) }
+                else { over(mut px, i, mul255(t[i].to_u32(), q), mul255(t[i + 1].to_u32(), q), mul255(t[i + 2].to_u32(), q), mul255(a, q)) }
+            } else { let f = q.to_f64() / 255.0
+                blend_px(mut px, i, [t[i].to_f64() / 255.0 * f, t[i + 1].to_f64() / 255.0 * f, t[i + 2].to_f64() / 255.0 * f, a.to_f64() / 255.0 * f], mode) } }
+        i += 4 }
+}
+fn blend_px(mut px: [u8], o: u64, s: [f64; 4], mode: u8) {
+    let d: [f64; 4] = [px[o].to_f64() / 255.0, px[o + 1].to_f64() / 255.0, px[o + 2].to_f64() / 255.0, px[o + 3].to_f64() / 255.0]
+    if mode == 16 { for i in 0..4 { px[o + i] = px8(fmin(1.0, s[i] + d[i])).to_u8() }
+        return }
+    let sc: [f64; 3] = [0.0; 3]
+    let dc: [f64; 3] = [0.0; 3]
+    for i in 0..3 { if s[3] > 0.0 { sc[i] = s[i] / s[3] }
+        if d[3] > 0.0 { dc[i] = d[i] / d[3] } }
+    let b: [f64; 3] = [0.0; 3]
+    match mode { 12 => b = set_lum(set_sat(sc, sat(dc)), lum(dc)), 13 => b = set_lum(set_sat(dc, sat(sc)), lum(dc)), 14 => b = set_lum(sc, lum(dc)), 15 => b = set_lum(dc, lum(sc)),
+        _ => for i in 0..3 { b[i] = blend_ch(mode, sc[i], dc[i]) } }
+    for i in 0..3 { px[o + i] = px8(s[i] * (1.0 - d[3]) + d[i] * (1.0 - s[3]) + s[3] * d[3] * b[i]).to_u8() }
+    px[o + 3] = px8(s[3] + d[3] - s[3] * d[3]).to_u8()
+}
+
+// Blur -----------------------------------------------------------------------------
+
+/// Gaussian blur of `n` interleaved channels, by three box passes for wide ones as Skia does.
+pub fn blur_bytes(mut px: Vec<u8>, w: u64, h: u64, n: u64, sx: f64, sy: f64) {
+    if w == 0 || h == 0 { return }
+    if sx > 0.0 { blur_pass(mut px, w, h, n, sx, true, false) }
+    if sy > 0.0 { blur_pass(mut px, w, h, n, sy, false, false) }
+}
+/// The same, with the pixels past the edges mirrored back.
+fn blur_mirror(mut px: Vec<u8>, w: u64, h: u64, s: f64) { if w == 0 || h == 0 || s <= 0.0 { return }
+    blur_pass(mut px, w, h, 4, s, true, true)
+    blur_pass(mut px, w, h, 4, s, false, true) }
+/// Skia goes no wider than this.
+const WIDEST: f64 = 532.0
+/// Lines blurred side by side.
+const LANES: u64 = 16
+fn blur_pass(mut px: Vec<u8>, w: u64, h: u64, n: u64, s0: f64, across: bool, mir: bool) {
+    let s = fmin(s0, WIDEST)
+    let len = if across { w } else { h }
+    let rows = if across { h } else { w }
+    let step = if across { n } else { w * n }
+    let lead = if across { w * n } else { n }
+    let all = rows * n
+    let k: Vec<f64> = []
+    let sum: f64 = 0.0
+    let small = s < 2.0
+    let win: u64 = 1
+    let pad: u64 = 0
+    if small { pad = ceil(s * 3.0).to_u64()
+        let r = pad.to_i64()
+        for i in -r..r + 1 { let v = std.f64.exp(-(i * i).to_f64() / (2.0 * s * s))
+            k.push(v)
+            sum += v } }
+    else { win = umax(floor(s * 3.0 * 2.5066282746310002 / 4.0 + 0.5).to_u64(), 1)
+        pad = win * 3 }
+    let m = len + pad * 2
+    let a: Vec<f64> = Vec.filled<f64>(m * LANES, 0.0)
+    let b: Vec<f64> = Vec.filled<f64>(m * LANES, 0.0)
+    let at: [u64; 16] = [0; 16]
+    let one: u64 = 0
+    while one < all {
+        let ln = umin(all - one, LANES)
+        for l in 0..ln { at[l] = (one + l) / n * lead + (one + l) % n }
+        one += ln
+        let any: u8 = 0
+        for i in 0..len { let o = i * step
+            let q = (i + pad) * LANES
+            for l in 0..ln { let v = px[at[l] + o]
+                any |= v
+                a[q + l] = v.to_f64() } }
+        if any == 0 { continue }
+        for l in 0..pad * LANES { a[l] = 0.0 }
+        for l in (pad + len) * LANES..m * LANES { a[l] = 0.0 }
+        if mir { for i in 0..m { if i < pad || i >= pad + len { let z = (mirror_at(i.to_i64() - pad.to_i64(), len.to_i64()) + pad) * LANES
+                    for l in 0..LANES { a[i * LANES + l] = a[z + l] } } } }
+        if small {
+            for i in 0..len { let v: [f64; 16] = [0.0; 16]
+                for j in 0..k.len() { add_mul(mut v, a[(i + j) * LANES..(i + j + 1) * LANES], k[j]) }
+                let o = i * step
+                for l in 0..ln { px[at[l] + o] = fclamp(v[l] / sum + 0.5, 0.0, 255.0).to_u8() } }
+            continue }
+        for q in 0..3 {
+            // Odd windows are centred; even ones lean left, right, then use one more pixel.
+            let ww = if win % 2 == 0 && q == 2 { win + 1 } else { win }
+            let left = if win % 2 == 1 { win / 2 } else if q == 0 { win / 2 } else if q == 1 { win / 2 - 1 } else { win / 2 }
+            box_pass(a, mut b, m, ww, left)
+            std.mem.swap(mut a, mut b)
+        }
+        for i in 0..len { let o = i * step
+            let q = (i + pad) * LANES
+            for l in 0..ln { px[at[l] + o] = fclamp(a[q + l] + 0.5, 0.0, 255.0).to_u8() } } }
+}
+fn add_mul(mut v: [f64; 16], a: [f64], k: f64) { for l in 0..LANES { v[l] += a[l] * k } }
+/// b[i] = mean of a[i - left .. i - left + ww), on every lane.
+fn box_pass(a: [f64], mut b: [f64], m: u64, ww: u64, left: u64) {
+    let f = ww.to_f64()
+    let sum: [f64; 16] = [0.0; 16]
+    for z in 0..umin(ww - left, m) { add_mul(mut sum, a[z * LANES..(z + 1) * LANES], 1.0) }
+    put_mean(mut b[0..LANES], sum, f)
+    for i in 1..m { let add = i + ww - left - 1
+        if add < m { let q = a[add * LANES..(add + 1) * LANES]
+            for l in 0..LANES { sum[l] += q[l] } }
+        if i > left { let q = a[(i - left - 1) * LANES..(i - left) * LANES]
+            for l in 0..LANES { sum[l] -= q[l] } }
+        put_mean(mut b[i * LANES..(i + 1) * LANES], sum, f) }
+}
+fn put_mean(mut b: [f64], sum: [f64; 16], f: f64) { for l in 0..LANES { b[l] = sum[l] / f } }
+
+// Strokes --------------------------------------------------------------------------
