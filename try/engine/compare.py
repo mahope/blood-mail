@@ -17,22 +17,23 @@ import shutil
 import subprocess
 import sys
 
-WIDE, HIGH = 680, 1900
+WIDE, HIGH = int(os.environ.get("WIDE", 680)), 1900
+SCALE, DARK = float(os.environ.get("SCALE", 1)), os.environ.get("DARK") == "1"
 CHROME = os.environ.get("CHROME") or shutil.which("google-chrome") or shutil.which("chromium") or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-ASK = """<script>addEventListener('load',()=>{const a=[...document.querySelectorAll('*')].filter(e=>e.tagName!='SCRIPT').map(e=>{const r=e.getBoundingClientRect();
+ASK = """<script>addEventListener('load',()=>{const a=[...document.querySelectorAll('*')].filter(e=>e.tagName!='SCRIPT'&&e.tagName!='HTML').map(e=>{const r=e.getBoundingClientRect();
 return [e.tagName.toLowerCase(),r.x+scrollX,r.y+scrollY,r.width,r.height,e.getClientRects().length]});const p=document.createElement('pre');p.id='boxes-of-chrome';
 p.textContent=JSON.stringify({high:Math.ceil(document.documentElement.getBoundingClientRect().bottom),wide:document.documentElement.scrollWidth,all:a});document.documentElement.replaceChildren(p)})</script>"""
 
 
 def chrome(*args):
-    return subprocess.run([CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=1",
+    return subprocess.run([CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", f"--force-device-scale-factor={SCALE}", f"--blink-settings=preferredColorScheme={0 if DARK else 1}",
                            "--host-resolver-rules=MAP * ~NOTFOUND", f"--window-size={WIDE},{HIGH}", *args], capture_output=True, timeout=60)
 
 
 def from_chrome(pages, out):
     out.mkdir(parents=True, exist_ok=True)
     for page in sorted(pages.glob("*.html")):
-        chrome(f"--screenshot={out / (page.stem + '.png')}", page.resolve().as_uri())
+        chrome(f"--screenshot={out.resolve() / (page.stem + '.png')}", page.resolve().as_uri())
         asks = out / (page.stem + ".asks.html")
         asks.write_bytes(page.read_bytes() + ASK.encode())
         said = chrome("--dump-dom", asks.resolve().as_uri()).stdout.decode("utf-8", "replace")
@@ -73,10 +74,11 @@ def score(chromes, ours, shown):
         if not (ours / f"{name}.png").exists() or not t:
             rows.append((name, None, 0.0, "nothing was drawn"))
             continue
-        a, b = (np.asarray(Image.open(d / f"{name}.png").convert("RGB")).astype(int)[:HIGH, :WIDE] for d in (chromes, ours))
-        h = min(len(a), len(b))
+        a, b = (np.asarray(Image.open(d / f"{name}.png").convert("RGB")).astype(int)[:int(HIGH * SCALE), :int(WIDE * SCALE)] for d in (chromes, ours))
+        h, w = min(len(a), len(b)), min(a.shape[1], b.shape[1])
+        a, b = a[:, :w], b[:, :w]
         # Only as far down as there is something in either.
-        high = int(min(h, max(t["high"], 1)))
+        high = int(min(h, max(t["high"] * SCALE, 1)))
         off = np.abs(a[:high] - b[:high]).max(axis=2) > 40
         alike, lost, worst = boxes_alike(t["all"], ours / f"{name}.boxes")
         rows.append((name, off.mean(), alike, f"high {t['high']}" + (f", {lost} not found" if lost else "") + (f", worst {worst[0]}" if worst else "")))
