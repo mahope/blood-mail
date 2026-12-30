@@ -61,6 +61,7 @@ mkdir -p "$work/assets/licenses"
 cp LICENSE "$work/assets/licenses/LICENSE.txt"
 cp share/sodium/LICENSE "$work/assets/licenses/LICENSE-libsodium.txt"
 scripts/engine-licenses.sh > "$work/assets/licenses/LICENSE-engine.txt"
+cp core/ENCODING-LICENSE.txt "$work/assets/licenses/LICENSE-encodings.txt"
 more=() java=(android/java)
 if [ -n "$kind" ]; then
     mkdir -p "$work/$kind/values"

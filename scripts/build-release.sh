@@ -41,7 +41,7 @@ if [ -f "$STAGE/$NAME-app$END" ]; then
     cp app/fonts/*.ttf app/fonts/OFL.txt "$STAGE/fonts/"
 fi
 if [ "$SYSTEM" = windows-x64 ]; then python scripts/windows-imports.py "$STAGE/$NAME$END" "$STAGE/$NAME-app$END"; fi
-cp LICENSE "$STAGE/LICENSE.txt"
+{ cat LICENSE; echo; cat core/ENCODING-LICENSE.txt; } > "$STAGE/LICENSE.txt"
 # The one of libsodium asks to be with every copy, also of what it was built into.
 cp share/sodium/LICENSE "$STAGE/LICENSE-libsodium.txt"
 # The same for the engine that draws messages, and what it has from others.
