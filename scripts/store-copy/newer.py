@@ -5,6 +5,7 @@
 #     python -I -X utf8 - in FILE SHA256 VERSION FORMAT INSTALLED COPY < JOINED
 #     python -I -X utf8 - go-on < JOINED                         ends an `in` or a `back` that was cut off, the way it was going
 #     python -I -X utf8 - lost < JOINED                          what the owner has done that a `back` would lose. It changes nothing
+#     python -I -X utf8 - fetching < JOINED                      how many accounts have not fetched all their mail yet
 #     python -I -X utf8 - format < JOINED                        the format of the installed program, when nothing is half done
 #     python -I -X utf8 - back [anyway] < JOINED                 the program and the store from before. `anyway` is only for the owner to say
 #     python -I -X utf8 - undo < JOINED                          the same for a script: it does nothing when the new version has been used
@@ -386,6 +387,21 @@ def say_format():
     return 0
 
 
+def say_fetching():
+    """Accounts that have never been fetched to the end, or have messages that are still to come. A change would stop them in the middle."""
+    if any(processes(PROGRAM)[:2]):
+        r = subprocess.run([str(used_program()[1]), "--store", str(STORE), "status", "--json"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        if r.returncode: raise Stop("the program does not answer")
+        n = sum(a["url"] != "" and (a["synced"] <= 0 or a["wanted"] > 0) for a in json.loads(r.stdout)["status"])
+    else:
+        if log(): raise Stop("the store has a log beside it, so nothing is counted")
+        c = reading(STORE)
+        try: n = c.execute("SELECT count(*) FROM servers WHERE synced <= 0 OR account IN (SELECT account FROM wanted)").fetchone()[0]
+        finally: c.close()
+    say("accounts that have not fetched all", n)
+    return 0
+
+
 def open_newer():
     j = read(NEWER)
     if j is not None and j["step"] not in AT_REST: raise Stop("a change has begun and not ended. Use `go-on` or `back` first")
@@ -401,9 +417,9 @@ def close_newer():
 def main():
     say("time", datetime.datetime.now().strftime("%d/%m-%Y %H:%M:%S"))
     what, words = (sys.argv[1:] or [""])[0], sys.argv[2:]
-    does = {"see": (0, lambda: see() and 0), "close": (0, close_newer), "count": (0, count), "open": (0, open_newer), "in": (6, install_newer), "go-on": (0, go_on_newer), "lost": (0, say_lost), "format": (0, say_format), "back": (len(words) if words in ([], ["anyway"]) else -1, take_back_newer), "undo": (0, lambda: take_back_newer(by_itself=True)),
+    does = {"see": (0, lambda: see() and 0), "close": (0, close_newer), "count": (0, count), "open": (0, open_newer), "in": (6, install_newer), "go-on": (0, go_on_newer), "lost": (0, say_lost), "format": (0, say_format), "fetching": (0, say_fetching), "back": (len(words) if words in ([], ["anyway"]) else -1, take_back_newer), "undo": (0, lambda: take_back_newer(by_itself=True)),
             **{x: (0, lambda x=x: handle(x)) for x in ("folder", "sum", "clear", "copies", "room")}}
-    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION FORMAT INSTALLED COPY, go-on, lost, format, back [anyway], undo, open, folder, sum, clear, copies or room")
+    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION FORMAT INSTALLED COPY, go-on, lost, fetching, format, back [anyway], undo, open, folder, sum, clear, copies or room")
     WORK.mkdir(exist_ok=True)
     with open(WORK / "lock", "a+b") as f:
         # The same lock as swap.py has. Windows lets go of it when this ends, however it ends.

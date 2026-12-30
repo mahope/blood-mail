@@ -453,6 +453,24 @@ def refused():
     h.exe.unlink()
     h.back("a file of the new one is gone, and that is when it is needed")
 
+    title("an account that has not fetched all")
+    asks, name = lambda: h.do("fetching"), "accounts that have not fetched all"
+    n = h.number("SELECT count(*) FROM servers")
+    h.write("DELETE FROM wanted", "UPDATE servers SET synced = 1")
+    code, out = asks()
+    ok("all have", code == 0 and n > 0 and line(out, name) == "0", out)
+    h.write("INSERT INTO wanted(account, remote) SELECT account, 'x' FROM servers LIMIT 1")
+    code, out = asks()
+    ok("a message is still to come", code == 0 and line(out, name) == "1", out)
+    h.write("DELETE FROM wanted", "UPDATE servers SET synced = 0")
+    code, out = asks()
+    ok("none has begun", code == 0 and line(out, name) == str(n), out)
+    h.do("open")
+    now = json.loads(h.mail("status", "--json", exe=h.exe).stdout)["status"]
+    code, out = asks()
+    ok("the program that runs says it too", code == 0 and ours() > 0 and line(out, name) == str(sum(a["url"] != "" and (a["synced"] <= 0 or a["wanted"] > 0) for a in now)), out)
+    h.quit()
+
     title("something is on its way out")
     h.do("open")
     n = str(json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"][0]["draft"])
