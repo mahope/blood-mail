@@ -596,7 +596,8 @@ def asked():
     ok("and it can be made a draft again", r.returncode == 0, r.stderr)
 
     title("back, because he asks for it")
-    drafts, letters, secrets_, chosen = h.drafts(), h.number("SELECT count(*) FROM messages"), h.secrets(), choices.read_bytes()
+    # The program runs, so it is asked. What it has not yet put in the file itself is not seen from outside.
+    drafts, letters, secrets_, chosen = len(json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"]), h.number("SELECT count(*) FROM messages"), h.secrets(), choices.read_bytes()
     began = time.monotonic()
     code, out = h.do("close", change=[ALONE], show=True)
     closed = time.monotonic() - began
@@ -734,6 +735,7 @@ def page():
     # Mail cannot be added to an account that has a server.
     h.mail("import", "--account", "Secretother", "--address", "me@example.test", str(eml), exe=h.exe)
     shutil.rmtree(eml)
+    message = h.number("SELECT max(id) FROM messages")
 
     def shown(what):
         # What a version leaves for the next one, so that the same message is open again.
