@@ -82,8 +82,8 @@ case "${1:-}" in
             sleep "$PAUSE"
         done
         scripts/seal.sh open "$work/key" "$work/certificate" "$work/files" "$work/locked-$n"/*/*.sealed
-        [ "$(cd "$work/files" && echo *)" = "$NAME-$VERSION-linux-x64.tar.gz $NAME-$VERSION-windows-x64.tar.gz" ] ||
-            stop "run $run did not give one file for each system"
+        [ "$(cd "$work/files" && echo *)" = "$NAME-$VERSION-linux-x64.tar.gz $NAME-$VERSION-windows-x64-setup.exe $NAME-$VERSION-windows-x64.tar.gz" ] ||
+            stop "run $run did not give one file for each system, and the installer"
         (cd "$work/files" && sha256sum -- *)
         # The answer can be lost after the draft was made, and then it is not made again.
         for n in 1 2 3 4 5; do

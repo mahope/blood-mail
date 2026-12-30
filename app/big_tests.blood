@@ -1,0 +1,119 @@
+namespace app
+
+// A large file as a link: asked about first, nothing before a yes, and the link ends in the draft.
+
+priv fn set_server(mut db: store.Store) needs { std.sys.Fs } fails { actions.Refusal } {
+    let at: actions.FileServer = actions.FileServer { url: "https://files.example.test/dav", user: "ida", links: "https://files.example.test/s/" }
+    let _ = actions.run(mut db, actions.Caller.owner(), .SetFileServer { at }, NOW)?
+}
+
+priv fn shared(mut db: store.Store) -> u64 needs { std.sys.Fs } fails { store.Error } { [e.at for e in db.audit(100)? if e.action == "share-file"].len() }
+
+test "large files: the owner is asked first, a no sends nothing, and a yes is logged and goes to the server that was named" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = filled()?
+        defer db.close()
+        set_server(mut db)?
+        std.sys.Fs.write_atomic("/film.mp4", std.bytes.of_str("a long film"))?
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New])
+        let _ = with_disk(mut s, mut db, [.Big { it: .Chosen { path: "/film.mp4" } }])
+        assert s.big.ask is .Some(q) && q.name == "film.mp4" && q.size == 11 && q.host == "files.example.test"
+        assert s.big.haul is .None && shared(mut db)? == 0
+        let _ = with_disk(mut s, mut db, [.Big { it: .No }])
+        assert s.big.ask is .None && s.big.haul is .None && shared(mut db)? == 0 && !s.big.busy
+        let _ = with_disk(mut s, mut db, [.Big { it: .Chosen { path: "/film.mp4" } }, .Big { it: .Yes }])
+        assert s.big.haul is .Some(h) && h.path == "/film.mp4" && h.server.url == "https://files.example.test/dav"
+        assert s.big.busy && shared(mut db)? == 1
+        // Another cannot be chosen while one is on its way.
+        send_all(mut s, [.Big { it: .Pick }])
+        assert !s.big.wish
+        s.big.done = .Some(Hauled { key: s.sheet.key, name: "film.mp4", link: "https://files.example.test/s/abc/film.mp4" })
+        play_all(mut s, mut db, [.Big { it: .Done }])
+        assert !s.big.busy && s.sheet.body.value().contains("film.mp4: https://files.example.test/s/abc/film.mp4")
+    }
+}
+
+test "large files: with no server, an empty file or a failed upload, it is said and nothing goes on" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = filled()?
+        defer db.close()
+        std.sys.Fs.write_atomic("/film.mp4", std.bytes.of_str("a long film"))?
+        std.sys.Fs.write_atomic("/empty", [])?
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New])
+        let _ = with_disk(mut s, mut db, [.Big { it: .Chosen { path: "/film.mp4" } }])
+        assert s.big.ask is .None
+        assert s.note.contains("No server is set")
+        set_server(mut db)?
+        let _ = with_disk(mut s, mut db, [.Big { it: .Chosen { path: "/empty" } }])
+        assert s.big.ask is .None && s.note.contains("empty")
+        s.big.busy = true
+        s.big.done = .Some(Hauled { key: s.sheet.key, name: "film.mp4", why: "there is no room for the file on the server" })
+        play_all(mut s, mut db, [.Big { it: .Done }])
+        assert !s.big.busy && s.note.contains("Not uploaded") && !s.sheet.body.value().contains("film.mp4")
+    }
+}
+
+test "large files: a server that is changed between the question and the yes gets nothing" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = filled()?
+        defer db.close()
+        set_server(mut db)?
+        std.sys.Fs.write_atomic("/film.mp4", std.bytes.of_str("a long film"))?
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.New])
+        let _ = with_disk(mut s, mut db, [.Big { it: .Chosen { path: "/film.mp4" } }])
+        assert s.big.ask is .Some(_)
+        let other: actions.FileServer = actions.FileServer { url: "https://elsewhere.example.test/dav", user: "ida", links: "https://elsewhere.example.test/s/" }
+        let _ = actions.run(mut db, actions.Caller.owner(), .SetFileServer { at: other }, NOW)?
+        let _ = with_disk(mut s, mut db, [.Big { it: .Yes }])
+        assert s.big.haul is .None && s.note.contains("changed")
+    }
+}
+
+test "large files: the link goes to the clipboard when its draft is closed" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = filled()?
+        defer db.close()
+        let s: State = started(mut db)
+        s.big.done = .Some(Hauled { key: 99, name: "film.mp4", link: "https://files.example.test/s/abc/film.mp4" })
+        play_all(mut s, mut db, [.Big { it: .Done }])
+        assert s.clip == "https://files.example.test/s/abc/film.mp4"
+        // Nor into another draft that is open by then.
+        play_all(mut s, mut db, [.New])
+        s.clip = ""
+        s.big.done = .Some(Hauled { key: s.sheet.key + 1, name: "film.mp4", link: "https://files.example.test/s/def/film.mp4" })
+        play_all(mut s, mut db, [.Big { it: .Done }])
+        assert s.clip == "https://files.example.test/s/def/film.mp4" && !s.sheet.body.value().contains("film.mp4")
+    }
+}
+
+test "large files: the task that uploads reads the file and the password, and gives the link or why there is none" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_place()?
+        let opened: Option<fake.Server> = try fake.Server.open()
+        let .Some(server) = move opened else { assert false; return }
+        let url: str = server.url()
+        std.sys.Fs.write_atomic("$dir/film.mp4", std.bytes.of_str("a long film"))?
+        let secrets: vault.Vault = vault.Vault.at("$dir/passwords", "$dir/config/key")
+        let kept: Result<(), vault.Error> = try secrets.save(vault.Owner.for_files("$url/dav", "ida"), "a secret")
+        assert kept is .Ok(_)
+        let (.Some(bell), .Some(other)) = (daemon.Bell.new(), daemon.Bell.new()) else { assert false; return }
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let got: str = ""
+        let none: str = ""
+        scope {
+            let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { server.run(stop, { _ => fake.answer(201, "", "") }) }
+            let haul: Haul = Haul { key: 1, path: "$dir/film.mp4", name: "film.mp4", server: actions.FileServer { url: "$url/dav", user: "ida", links: "$url/s" } }
+            got = sent_to_server(secrets.clone(), haul.clone(), bell).link
+            none = sent_to_server(secrets.clone(), Haul { server: actions.FileServer { user: "bo", ..haul.server.clone() }, ..haul }, bell).why
+            stop.store(true, .Release)
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+        bell.close()
+        other.close()
+        assert got.starts_with("$url/s/") && got.ends_with("/film.mp4")
+        assert none.len() > 0
+    }
+}

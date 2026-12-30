@@ -1,0 +1,268 @@
+namespace seal
+
+// Signatures of S/MIME: the Cryptographic Message Syntax, RFC 5652, as RFC 8551 uses it.
+
+/// What came out of looking at a signature.
+@derive(Copy, Eq, Show)
+pub enum Check {
+    /// It fits: whoever has this key signed exactly this.
+    Fits
+    /// It does not fit: the message or the signature was changed.
+    Broken
+    /// It is made in a way that others can copy (MD5, SHA-1, a short key), so it proves nothing.
+    Weak
+    /// The key that it was made with is not here.
+    NoKey
+    /// It is made in a way that is not known here.
+    Unknown
+    /// The key could not be used for it: it had ended, was called back, or is not for signing.
+    WrongKey
+}
+
+/// One who signed.
+pub struct Signer {
+    pub check: Check
+    /// What the key says about whose it is. Nobody has to have looked into it.
+    pub name: str = ""
+    pub addresses: Vec<str> = []
+    /// The fingerprint of the certificate (SHA-256) or of the key, as hexadecimal digits. Of a key that is not here only what the signature says.
+    pub key: str = ""
+    /// When it was signed, as the signer says, in seconds since 1970.
+    pub at: Option<i64> = .None
+    /// The certificate and those that came with it, for whoever knows which to trust. Only for S/MIME.
+    pub chain: Vec<Vec<u8>> = []
+}
+
+/// A signature of S/MIME, and what is inside it when the message is.
+pub struct Signed {
+    pub signers: Vec<Signer>
+    pub content: Vec<u8>
+}
+
+priv const DATA: str = "2a864886f70d010701"
+const SIGNED: str = "2a864886f70d010702"
+priv const MOST_SIGNERS: u64 = 8
+
+/// One of the ways to make a short number from a text, by its name in S/MIME. `.None` is one that is not known, or one that others can copy.
+@derive(Copy, Eq)
+enum Digest { Good { hash: tls.HashAlg }, Weak, Unknown }
+
+fn digest_named(name: str) -> Digest {
+    match name {
+        "608648016503040201" => .Good { hash: .Sha256 },
+        "608648016503040202" => .Good { hash: .Sha384 },
+        "608648016503040203" => .Good { hash: .Sha512 },
+        "2b0e03021a" | "2a864886f70d0205" | "2a864886f70d0204" | "2a864886f70d0202" => .Weak,
+        _ => .Unknown,
+    }
+}
+
+fn digest(h: tls.HashAlg, data: [u8]) -> Vec<u8> {
+    match h {
+        .Sha256 => std.crypto.sha256(data).to_vec(),
+        .Sha384 => std.crypto.sha384(data).to_vec(),
+        .Sha512 => std.crypto.sha512(data).to_vec(),
+    }
+}
+
+/// Whether what is in a file is signed or encrypted, by its name: [[SIGNED]] or one of those in `open.blood`.
+fn kind_of(b: [u8]) -> str fails { Unreadable } {
+    let list: Vec<Item> = inside(b, only(b)?, 0x30)?
+    if list.len() == 0 { fail Unreadable {} }
+    oid(b, list[0])?
+}
+
+/// Reads the signature in `file`. `beside` is what was signed when that is not in the file, and is empty otherwise. With both it is refused.
+pub fn cms_signature(file: [u8], beside: [u8]) -> Signed fails { Unreadable } {
+    let b: Vec<u8> = short_form(file)?
+    let outer: Vec<Item> = inside(b, only(b)?, 0x30)?
+    if outer.len() != 2 || oid(b, outer[0])? != SIGNED { fail Unreadable {} }
+    let wrap: Vec<Item> = inside(b, outer[1], 0xa0)?
+    if wrap.len() != 1 { fail Unreadable {} }
+    let f: Vec<Item> = inside(b, wrap[0], 0x30)?
+    if f.len() < 4 { fail Unreadable {} }
+    let what: Vec<Item> = inside(b, f[2], 0x30)?
+    if what.len() == 0 || what.len() > 2 { fail Unreadable {} }
+    let kind: str = oid(b, what[0])?
+    let within: Option<Vec<u8>> = .None
+    if what.len() == 2 {
+        let one: Vec<Item> = inside(b, what[1], 0xa0)?
+        if one.len() != 1 || one[0].tag != 4 { fail Unreadable {} }
+        within = .Some(b[one[0].from..one[0].to].to_vec())
+    }
+    if (within is .Some(_)) == (beside.len() > 0) { fail Unreadable {} }
+    let content: Vec<u8> = if within is .Some(x) { x.clone() } else { beside.to_vec() }
+    let certs: Vec<Vec<u8>> = []
+    for i in 3..f.len() - 1 {
+        if f[i].tag != 0xa0 { continue }
+        for c in items(b, f[i].from, f[i].to)? { if c.tag == 0x30 && certs.len() < MOST_CERTS { certs.push(b[c.whole..c.to].to_vec()) } }
+    }
+    let signers: Vec<Signer> = []
+    for s in inside(b, f[f.len() - 1], 0x31)? {
+        if signers.len() >= MOST_SIGNERS { break }
+        signers.push(signer(b, s, kind, content, certs)?)
+    }
+    if signers.len() == 0 { fail Unreadable {} }
+    Signed { signers, content }
+}
+
+priv fn signer(b: [u8], s: Item, kind: str, content: [u8], certs: Vec<Vec<u8>>) -> Signer fails { Unreadable } {
+    let f: Vec<Item> = inside(b, s, 0x30)?
+    if f.len() < 5 { fail Unreadable {} }
+    let with: Digest = digest_named(algorithm(b, f[2])?.0)
+    let attributes: Option<Item> = if f[3].tag == 0xa0 { .Some(f[3]) } else { .None }
+    let k: u64 = if attributes is .Some(_) { 4 } else { 3 }
+    if f.len() < k + 2 || f[k + 1].tag != 4 { fail Unreadable {} }
+    let out: Signer = Signer { check: .NoKey }
+    let mine: Option<u64> = .None
+    for i in 0..certs.len() { if mine is .None && is_named(b, f[1], certs[i]) { mine = .Some(i) } }
+    let .Some(m) = mine else { return out }
+    let der: Vec<u8> = certs[m].clone()
+    let who: Owned = owned(der)?
+    out.name = if who.name.len() > 0 { who.name.clone() } else { who.company.clone() }
+    out.addresses = who.addresses.clone()
+    out.key = std.enc.hex_str(std.crypto.sha256(der))
+    out.chain = [der.clone()]
+    for i in 0..certs.len() { if i != m { out.chain.push(certs[i].clone()) } }
+    let .Good { hash } = with else {
+        out.check = if with is .Weak { .Weak } else { .Unknown }
+        return out
+    }
+    // With attributes those are what is signed, and one of them is the digest of the message.
+    let signed: Vec<u8> = content.to_vec()
+    if attributes is .Some(a) {
+        let said: Said = said_in(b, a)?
+        out.at = said.at
+        if said.kind != kind || !std.crypto.ct_eq(said.digest, digest(hash, content)) {
+            out.check = .Broken
+            return out
+        }
+        signed = [0x31u8]
+        signed.push_bytes(b[a.whole + 1..a.to])
+    } else if kind != DATA {
+        out.check = .Broken
+        return out
+    }
+    let (name, settings): (str, Option<Item>) = algorithm(b, f[k])?
+    match way_of(b, name, settings, hash)? {
+        .Weak => out.check = .Weak,
+        .Unknown => out.check = .Unknown,
+        .Good { alg } => {
+            if is_short(der) {
+                out.check = .Weak
+                return out
+            }
+            let read: Option<tls.Cert> = try tls.Cert.parse(der)
+            let .Some(c) = read else {
+                out.check = .Unknown
+                return out
+            }
+            if c.key is .Rsa { n, e, .. } && !tls.rsa_key_ok(span(der, n), span(der, e)) {
+                out.check = .Weak
+                return out
+            }
+            let fits: Option<()> = try tls.verify_signature(alg, c.key, der, signed, b[f[k + 1].from..f[k + 1].to])
+            out.check = if fits is .None { .Broken } else if !is_for_mail(der, true) { .WrongKey } else { .Fits }
+        }
+    }
+    out
+}
+
+/// Whether the key of a certificate is one of RSA with fewer than 2048 bits.
+priv fn is_short(der: [u8]) -> bool {
+    let r: Option<bool> = try {
+        let tbs: Vec<Item> = body_of(der)?
+        let k: u64 = if tbs.len() > 0 && tbs[0].tag == 0xa0 { 6 } else { 5 }
+        if tbs.len() <= k { fail Unreadable {} }
+        let two: Vec<Item> = inside(der, tbs[k], 0x30)?
+        if two.len() != 2 || two[1].tag != 3 || two[1].to <= two[1].from { fail Unreadable {} }
+        if algorithm(der, two[0])?.0 == "2a864886f70d010101" {
+            let bits: [u8] = der[two[1].from + 1..two[1].to]
+            let nums: Vec<Item> = inside(bits, only(bits)?, 0x30)?
+            if nums.len() != 2 { fail Unreadable {} }
+            let n: [u8] = bits[nums[0].from..nums[0].to]
+            let zeros: u64 = if n.len() > 0 && n[0] == 0 { 1 } else { 0 }
+            n.len() - zeros < 256
+        } else { false }
+    }
+    r ?? false
+}
+
+/// Whether `id` in a signature is this certificate: who made it and its number, or the name of its key.
+fn is_named(b: [u8], id: Item, der: [u8]) -> bool {
+    let r: Option<bool> = try {
+        let whole: Vec<Item> = inside(der, only(der)?, 0x30)?
+        // Whoever sent the message chose the certificate, and it can be a list of nothing.
+        if whole.len() == 0 { fail Unreadable {} }
+        let tbs: Vec<Item> = inside(der, whole[0], 0x30)?
+        if tbs.len() == 0 { fail Unreadable {} }
+        if id.tag == 0x30 {
+            let two: Vec<Item> = items(b, id.from, id.to)?
+            let k: u64 = if tbs[0].tag == 0xa0 { 1 } else { 0 }
+            two.len() == 2 && tbs.len() > k + 2 && b[two[0].whole..two[0].to] == der[tbs[k + 2].whole..tbs[k + 2].to] && b[two[1].whole..two[1].to] == der[tbs[k].whole..tbs[k].to]
+        } else if id.tag == 0x80 {
+            extension(der, tbs, "551d0e")? is .Some(x) && x.tag == 4 && der[x.from..x.to] == b[id.from..id.to]
+        } else { false }
+    }
+    r ?? false
+}
+
+/// What the signed attributes say.
+priv struct Said { kind: str, digest: Vec<u8>, at: Option<i64> }
+
+priv fn said_in(b: [u8], a: Item) -> Said fails { Unreadable } {
+    let out: Said = Said { kind: "", digest: [], at: .None }
+    for one in items(b, a.from, a.to)? {
+        let two: Vec<Item> = inside(b, one, 0x30)?
+        if two.len() != 2 { fail Unreadable {} }
+        let values: Vec<Item> = inside(b, two[1], 0x31)?
+        match oid(b, two[0])? {
+            "2a864886f70d010903" => {
+                if values.len() != 1 || out.kind.len() > 0 { fail Unreadable {} }
+                out.kind = oid(b, values[0])?
+            }
+            "2a864886f70d010904" => {
+                if values.len() != 1 || values[0].tag != 4 || out.digest.len() > 0 { fail Unreadable {} }
+                out.digest = b[values[0].from..values[0].to].to_vec()
+            }
+            "2a864886f70d010905" => { if values.len() == 1 { out.at = time(b, values[0]) } }
+            _ => {}
+        }
+    }
+    if out.digest.len() == 0 || out.kind.len() == 0 { fail Unreadable {} }
+    out
+}
+
+priv enum Way { Good { alg: tls.SigAlg }, Weak, Unknown }
+
+/// How a signature is made. `hash` is what the signer said about the digest, for the names that do not say it.
+priv fn way_of(b: [u8], name: str, settings: Option<Item>, hash: tls.HashAlg) -> Way fails { Unreadable } {
+    match name {
+        "2a864886f70d010101" => .Good { alg: .RsaPkcs1 { hash } },
+        "2a864886f70d01010b" => .Good { alg: .RsaPkcs1 { hash: .Sha256 } },
+        "2a864886f70d01010c" => .Good { alg: .RsaPkcs1 { hash: .Sha384 } },
+        "2a864886f70d01010d" => .Good { alg: .RsaPkcs1 { hash: .Sha512 } },
+        "2a8648ce3d0201" => .Good { alg: .Ecdsa { hash } },
+        "2a8648ce3d040302" => .Good { alg: .Ecdsa { hash: .Sha256 } },
+        "2a8648ce3d040303" => .Good { alg: .Ecdsa { hash: .Sha384 } },
+        "2a8648ce3d040304" => .Good { alg: .Ecdsa { hash: .Sha512 } },
+        "2b6570" => .Good { alg: .Ed25519 },
+        "2a864886f70d010105" | "2a864886f70d010104" | "2a8648ce3d0401" => .Weak,
+        "2a864886f70d01010a" => {
+            // Without settings it is SHA-1.
+            let .Some(x) = settings else { return .Weak }
+            for one in inside(b, x, 0x30)? {
+                if one.tag != 0xa0 { continue }
+                let list: Vec<Item> = items(b, one.from, one.to)?
+                if list.len() != 1 { fail Unreadable {} }
+                return match digest_named(algorithm(b, list[0])?.0) {
+                    .Good { hash: h } => .Good { alg: .RsaPss { hash: h } },
+                    .Weak => .Weak,
+                    .Unknown => .Unknown,
+                }
+            }
+            .Weak
+        }
+        _ => .Unknown,
+    }
+}

@@ -18,7 +18,7 @@ tasks, up to 125, and the best parts of all three were put in the third.
 the mail.
 
 **The answer stands beside the message.** Both are seen, from a window of 1000 points. In a smaller one the answer is under it, with the lines that ask
-still in sight.
+still in sight. Since 2026-12-30 the first is so. In a smaller window the answer still takes the place of the message.
 
 **What waits for an answer is first in the list**, with the words that ask. It is a rule in ordinary code that can be read, and not a model. `W` corrects it. It
 is shown only when it is right often enough on real mail, and the measure is in [window.md](../window.md).

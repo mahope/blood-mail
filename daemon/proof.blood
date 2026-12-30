@@ -1,0 +1,125 @@
+namespace daemon
+
+// Signing an account in with a browser, as the command line and the window both do it. What the owner sees of it is theirs: the
+// address for the browser, and the waiting. What comes back goes to the vault, and nowhere else. See docs/adr/0012-provider-sign-in.md.
+
+/// What somebody signed in with, and as what. Whoever has it wipes it.
+pub struct Proof { pub provider: oauth.Provider, pub app: oauth.App, pub grant: oauth.Grant }
+
+/// For an account that has a password.
+pub fn no_proof() -> Proof { Proof { provider: oauth.Provider { name: "", page: "", tokens: "", scope: "", more: [], mail: "", post: "" }, app: oauth.App { id: "", secret: "" }, grant: oauth.Grant { refresh: "", access: "", seconds: 0 } } }
+
+pub fn Proof.is_there(p: Proof) -> bool { p.grant.refresh.len() > 0 }
+
+pub fn Proof.wipe(mut p: Proof) {
+    std.text.zeroize(mut p.app.secret)
+    p.grant.wipe()
+}
+
+/// The client id that the owner has made there, and its secret. Nothing when there is none.
+pub fn app_at(p: oauth.Provider, v: vault.Vault, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Option<oauth.App> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let .Providers { list } = ask(.ListProviders)? else { fail .Failed { why: "the daemon gave an answer that cannot be read" } }
+    for c in list {
+        if c.provider != p.name { continue }
+        // Some give a program on a computer no secret, because it could not keep one.
+        if !p.secret { return .Some(oauth.App { id: c.client.clone(), secret: "" }) }
+        let read: Result<str, vault.Error> = try v.read(vault.Owner.for_client(p.name, p.tokens, c.client))
+        match move read {
+            .Ok(secret) => { return .Some(oauth.App { id: c.client.clone(), secret: move secret }) }
+            .Err(e) => fail .Failed { why: e.text() },
+        }
+    }
+    .None
+}
+
+/// Notes the client id. The secret is bound to it, so it is saved first.
+pub fn keep_client(p: oauth.Provider, client: str, secret: str, v: vault.Vault, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> actions.Output needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let id: [u8] = client
+    if id.len() == 0 || !id.all({ c => c > ' ' && c < 127 }) { fail .Invalid { why: "this is not a client id" } }
+    if p.secret {
+        let saved: Result<(), vault.Error> = try v.save(vault.Owner.for_client(p.name, p.tokens, client), secret)
+        if saved is .Err(e) { fail .Failed { why: e.text() } }
+    }
+    ask(.SetProvider { provider: p.name.clone(), client: client.clone() })?
+}
+
+/// Signs in to the servers for mail with it, so what does not work is found while the owner is there. The one for sending is only
+/// asked when there is an address for it.
+pub fn Proof.try_out(mut p: Proof, url: str, user: str, sends_at: str, limits: net.Limits, bell: Option<i32> = .None) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Failure } {
+    if sends_at.len() > 0 { try_sending(sync.Outlet { url: sends_at.clone(), user: user.clone(), password: p.grant.access.clone(), by_token: true }, limits, bell)? }
+    let made: Result<sync.Link, net.Error> = try sync.Link.new(url, user, "", limits, bell, .None)
+    match move made {
+        .Err(e) => fail Failure { snag: snag_of(e), why: e.text() },
+        .Ok(l) => {
+            l.sign_in_with(oauth.keep_grant(p.provider, p.app, p.grant, limits, bell))
+            let (done, _): (sync.Done, sync.Told) = l.perform(.SignIn { read_only: true })
+            if l.renewed() is .Some(t) {
+                std.text.zeroize(mut p.grant.refresh)
+                p.grant.refresh = t
+            }
+            l.close()
+            signed_in(done, url)?
+        }
+    }
+}
+
+/// Saves what the account signs in with from now on.
+pub fn Proof.keep(p: Proof, name: str, v: vault.Vault) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let saved: Result<(), vault.Error> = try v.save(vault.Owner.for_sign_in(name, p.provider.tokens, p.app.id), p.grant.refresh)
+    if saved is .Err(e) { fail .Failed { why: e.text() } }
+}
+
+/// An account that is here and is signed in again, or for the first time when it had a password. Its mail and what waits to be sent
+/// stay as they are.
+pub struct Rejoin {
+    pub was: actions.Health
+    /// Where it sends, when that is at this provider.
+    priv post: str
+    /// It has no address for sending yet, and gets one.
+    priv new: bool
+    /// It only reads, and is to do more after this.
+    priv opens: bool
+    /// Why the server for sending did not let it in. That is no reason to stop reading.
+    priv shut: Option<Failure> = .None
+}
+
+/// With `opens`, the owner lets the account send and change mail too.
+pub fn Rejoin.of(h: actions.Health, p: oauth.Provider, opens: bool = false) -> Rejoin fails { actions.Refusal } {
+    // One that was read-only when it was added has no address for sending yet.
+    let new: bool = (opens || !h.read_only) && h.sends_at.len() == 0
+    let post: str = if new { sending_url(p.post, h.url)? } else if net.same_place(h.sends_at, p.post) { h.sends_at.clone() } else { "" }
+    Rejoin { was: h.clone(), post, new, opens: opens && h.read_only }
+}
+
+pub fn Rejoin.try_out(mut r: Rejoin, mut p: Proof, limits: net.Limits, bell: Option<i32> = .None) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { Failure } {
+    if r.new {
+        let sends: Result<(), Failure> = try try_sending(sync.Outlet { url: r.post.clone(), user: r.was.user.clone(), password: p.grant.access.clone(), by_token: true }, limits, bell)
+        r.shut = if sends is .Err(f) { .Some(f.clone()) } else { .None }
+    }
+    p.try_out(r.was.url, r.was.user, if r.new { "" } else { r.post }, limits, bell)?
+}
+
+/// Takes it into use, after [[Rejoin.try_out]]. Not when the account is another one by now: a browser can have been open for minutes.
+pub fn Rejoin.keep(r: Rejoin, p: Proof, v: vault.Vault, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Added needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let h: actions.Health = r.was.clone()
+    let .Status { list, .. } = ask(.Status { account: .Some(h.account) })? else { fail .Failed { why: "the daemon gave an answer that cannot be read" } }
+    if list.len() == 0 { fail .NotFound { what: "account ${h.account}" } }
+    if list[0].name != h.name || list[0].url != h.url || list[0].user != h.user { fail .Failed { why: "the account was changed meanwhile, so nothing else was. Try again" } }
+    p.keep(h.name, v)?
+    let out: actions.Output = ask(.SetSignIn { account: h.account, provider: p.provider.name.clone() })?
+    // The passwords that it had there are not used any more.
+    let old: Vec<vault.Owner> = [vault.Owner { name: h.name.clone(), url: h.url.clone(), user: h.user.clone() }]
+    if net.same_place(h.sends_at, p.provider.post) { old.push(vault.Owner.for_sending(h.name, h.sends_at, h.user)) }
+    let but: Option<actions.Refusal> = .None
+    for o in old {
+        let gone: Result<(), vault.Error> = try v.forget_one(o)
+        if gone is .Err(e) && but is .None { but = .Some(.Failed { why: "the account is signed in, but its old password is still here: ${e.text()}" }) }
+    }
+    if r.shut is .Some(f) { but = .Some(.Failed { why: "the account is signed in and reads mail, but it cannot send: ${f.why}. Sign in once more to try again" }) } else {
+        if r.new { let _ = ask(.SetSending { account: h.account, url: r.post.clone(), user: h.user.clone() })? }
+        // Last, so nothing is changed on the server until everything else is in place.
+        if r.opens { let _ = ask(.SetReadOnly { account: h.account, on: false })? }
+    }
+    if ask(.Sync { account: .Some(h.account) }) is .Err(e) && but is .None { but = .Some(e.clone()) }
+    Added { out, but }
+}
