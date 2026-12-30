@@ -179,3 +179,8 @@ again and again, and counts what each of two people got, one of them hidden, and
   one press too many, and not one message too many.
 - A message can be refused later, by the server of the person it is for. That comes back as mail, like everywhere else.
 - Sending at a time that was chosen came afterwards, with the same queue ([ADR 18](0018-later.md)). Files are in [ADR 15](0015-files.md).
+
+## Send and archive
+
+The thread is archived after the message is in the queue, as a change of its own. The window remembers which two numbers go together, so that taking
+the message back also undoes the archiving. That is remembered only while the window is open. From the command line they are two changes.

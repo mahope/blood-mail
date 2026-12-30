@@ -48,6 +48,9 @@ build/mail delete 1885266562394960       # to the bin of its account. `list --bi
 build/mail undo
 build/mail snooze 1885266562394960 --until "fri 9"     # away from the inbox until then. See Until later below
 build/mail reply 1885266562394960 --body "Yes, on Friday."
+build/mail forward 1885266562394960 --to bo@example.com --whole # the message as a file, unchanged and with all its headers
+build/mail again 1885266562394960        # a new draft with its text and files, and its recipients when you sent it
+build/mail copy-to 1 books@example.com --hidden # everything from account 1 gets a copy. `none` stops it
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
 build/mail attach 1 plan.pdf boat.jpg    # the draft gets a copy of each; `detach 1 2` takes the second out
@@ -205,6 +208,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `C` | Write a new message |
 | `R`, `A`, `F` | Reply, reply to all, forward. In a thread it is the message that you chose, which has a tone behind its first line. Each message has its own buttons too |
 | `Ctrl+Enter` | Send. `Z` takes it back for ten seconds, or as long as you choose in the settings |
+| `Ctrl+Alt+Enter` | In an answer: send, and archive the thread. `Z` takes both back |
 | `Ctrl+Shift+Enter` | Send later. It is under Drafts until then, where `Enter` opens it and `E` takes it back. Both make it a draft again |
 | `Ctrl+Shift+A` | While you write: tell me if nobody has answered in 3 days. Again for 7, 14 and not at all |
 | `D` | Drafts |
@@ -283,6 +287,16 @@ other messages. Mark a template as a short answer, and yours are there in the pl
 
 "Edit the quote" under an answer puts the quoted message in your text, so that you can answer it line by line or take out what nobody needs. `Enter` in a quote splits
 it, and `Enter` on two empty lines after each other leaves it. It is text from then on, without its layout and pictures.
+
+**Send and archive** is `Ctrl+Alt+Enter`, or always for answers when you choose that in the settings. It is off until you do. Mail that came
+into the thread after the one you answer, and that you have not read, stays in the inbox. A message that is sent later archives nothing.
+
+`Ctrl+K` also has "Write this again as a new message" and "Forward as a file, just as it is". The first takes the recipients only from a message
+that you sent yourself. The second attaches the message byte for byte, so whoever gets it sees all its headers, also the hidden recipients and
+the servers it passed, when the message has them.
+
+**A copy of what is sent** from an account can go to somebody, such as a bookkeeper: choose who in the settings, as Cc or Bcc. They are put in each
+new draft, where you see them and can take them out. It is never added to a message that is on its way, and only you can change it.
 
 You see the formatting and never the marks, and a `*` that you type is a `*`. What you paste is text, because `ui` does not give the
 formatting of what was copied in another program yet. An address that you paste on chosen words makes them a link.
