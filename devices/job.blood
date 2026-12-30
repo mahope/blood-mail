@@ -1,0 +1,357 @@
+namespace devices
+
+// What the task does that asks the server. It never sees the store: it gets all that it needs, and gives back what came of it. What needs the password
+// is done here from its beginning to its end, because it takes long to work with one.
+
+/// What the server answered. `say` in this file asks it: a word, a token or an empty one, and JSON.
+pub struct Heard { pub status: u64, pub body: Vec<u8> }
+
+/// `keys` is as in the vault. All but the address and what it does are secrets, and these copies are wiped when the job is done. What was made of them on
+/// the way, such as a part of a line that was split, is given back to the system as it is.
+pub struct Job { pub url: str, pub token: str = "", pub keys: str = "", pub password: str = "", pub code: str = "", pub invitation: str = "", pub what: What }
+
+pub enum What {
+    /// Asks one thing. What is in it is encrypted already.
+    Say { word: str, body: Vec<u8> }
+    /// Makes an account. The keys were made before, so that asking again after a lost answer is the same question.
+    Make { user: str, device: str }
+    /// Signs in. With keys, this device was signed in before, and keeps its own. The code is the one that the owner wrote.
+    Join { user: str, account: str, least: u64 }
+    /// Has the server take nothing more from the devices with these marks. It goes before the new key that takes them out.
+    Refuse { user: str, marks: Vec<str> }
+    /// Makes a new account key and a new code, and takes out the devices in `out`.
+    Change { turn: Turn }
+    /// Only looks whether the password is right.
+    Check { user: str }
+}
+
+/// What this device knows when it makes a new key.
+pub struct Turn { user: str, known: Vec<share.Device>, out: Vec<share.Device>, last: [u8; 32], list: i64, seq: i64, pieces: Vec<Put>, held: Vec<share.Held>, gone: Vec<[u8; 16]> }
+
+/// A piece that is encrypted again: its name, the number that it has, and what is in it.
+pub struct Put { name: [u8; 16], number: u64, content: str }
+
+pub enum Got {
+    Answer { status: u64, body: Vec<u8> }
+    /// The account is made, or this device is signed in. `keys` is as in the vault, and `sum` of the change that made the account key.
+    Joined { keys: str, work: str, key: u64, sum: str }
+    /// The server knows them no more. `work` is what the password took, here and below.
+    Refused { work: str }
+    /// The server has the new key.
+    Changed { work: str }
+    /// The password is right.
+    Right { work: str }
+    /// `again`: nobody said no, so it can be tried again.
+    Trouble { why: str, again: bool, wait: i64 }
+}
+
+/// Wipes the keys that came of it.
+pub fn Got.wipe(mut g: Got) {
+    let was: Got = std.mem.replace(mut g, .Changed { work: "" })
+    if move was is .Joined { keys, .. } {
+        let text: str = move keys
+        std.text.zeroize(mut text)
+    }
+}
+
+fn trouble(why: str, again: bool = false, wait: i64 = 0) -> Got { .Trouble { why: why.clone(), again, wait } }
+
+pub fn Job.wipe(mut j: Job) {
+    std.text.zeroize(mut j.token)
+    std.text.zeroize(mut j.keys)
+    std.text.zeroize(mut j.password)
+    std.text.zeroize(mut j.code)
+    std.text.zeroize(mut j.invitation)
+}
+
+/// The name of the server as the proof needs it, without a port.
+fn server_name(url: str) -> str {
+    let r: Option<net.Address> = try net.Address.parse(url)
+    let .Some(a) = r else { return "" }
+    let place: str = a.place()
+    let cut: u64 = place.find(":") ?? place.len()
+    place[0..cut].clone()
+}
+
+/// The most that is read of an answer: a page of pieces, in base64.
+const MOST_ANSWER: u64 = 4_194_304
+
+/// The most work that a server can ask for with a password. It is less than `share` allows: a phone ends an app that takes more memory. Accounts are made with
+/// much less.
+const MOST_HERE: share.Work = share.Work { memory_kib: 262_144, rounds: 10, lanes: 16 }
+
+/// Asks a server over the network.
+pub fn ask_server(url: str, word: str, token: str, body: [u8], limits: net.Limits, bell: Option<i32>) -> Result<Heard, net.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let a: net.Address = net.Address.parse("$url/1/$word")?
+        let r: net.Answer = net.post_json(a, token, body, limits, bell, MOST_ANSWER)?
+        Heard { status: r.status, body: r.body.clone() }
+    }
+}
+
+/// Does the job. `say` asks the server. It gives nothing when it was told to stop.
+pub fn Job.run(j: Job, say: |str, str, [u8]| -> Result<Heard, net.Error>) -> Option<Got> needs { std.sys.Random } {
+    if j.what is .Say { word, body } {
+        return match say(word, j.token, body) {
+            .Ok(h) => .Some(.Answer { status: h.status, body: h.body.clone() }),
+            .Err(.Stopped) => .None,
+            .Err(e) => .Some(trouble(e.text(), true)),
+        }
+    }
+    let r: Result<Got, Snag> = match j.what {
+        .Say { .. } => return .None,
+        .Make { user, device } => try make(j.url, user, device, j.keys, j.password, j.invitation, say),
+        .Join { user, account, least } => try join(j.url, user, j.keys, j.code, j.password, account, least, say),
+        .Refuse { user, marks } => try refuse(j.url, user, marks, j.keys, j.password, say),
+        .Change { turn } => try change(j.url, turn, j.keys, j.password, say),
+        .Check { user } => try check(j.url, user, j.keys, j.password, say),
+    }
+    match move r {
+        .Ok(g) => .Some(move g),
+        .Err(.Stopped) => .None,
+        .Err(.Lost { why }) => .Some(trouble(why, true)),
+        .Err(.Wait { seconds }) => .Some(trouble("the server asks to wait $seconds seconds", true, seconds)),
+        .Err(.No { why }) => .Some(trouble(why)),
+        .Err(.Share { e }) => .Some(trouble(e.text())),
+    }
+}
+
+/// Why an errand went no further.
+enum Snag {
+    /// The program is closing.
+    Stopped
+    /// Nobody knows, or something else came first.
+    Lost { why: str }
+    Wait { seconds: i64 }
+    No { why: str }
+    Share { e: share.Error }
+}
+
+/// What a refusal says, in words for the owner. `word` is what the server called it.
+fn meaning(word: str) -> str {
+    match word {
+        "version" => "the server speaks another version of this. Bring the older one of the two up to date",
+        "sign-in" => "the server did not accept the name, the password and the code",
+        "token" => "this device is not signed in any more. Sign in again",
+        "proof" => "the password is not right",
+        "invitation" => "the server does not know this invitation",
+        "taken" => "there is an account with this name on the server already. If it is yours, sign in to it",
+        "full" => "there is no more room on the server",
+        "changed" | "key" => "another device changed something at the same time",
+        "wait" => "the server asks this device to wait",
+        "busy" | "failed" => "the server cannot do it now",
+        _ => "the server did not understand this device",
+    }
+}
+
+fn json_of(body: [u8]) -> std.json.Value {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes(body, 6)
+    v ?? .Null
+}
+
+/// Asks, and gives the answer when it is a yes. An answer can be lost on the way, and then the same is asked again. The server does it once.
+priv fn yes_to(word: str, token: str, body: [u8], say: |str, str, [u8]| -> Result<Heard, net.Error>) -> std.json.Value fails { Snag } {
+    let why: str = ""
+    for _ in 0..3 {
+        match say(word, token, body) {
+            .Err(.Stopped) => fail .Stopped,
+            .Err(e) => {
+                why = e.text()
+                if !e.maybe_done() { fail .Lost { why } }
+            }
+            .Ok(h) => {
+                let v: std.json.Value = json_of(h.body)
+                if h.status == 200 { return v }
+                match text_in(v, "error") ?? "" {
+                    "wait" => fail .Wait { seconds: std.num.min(number_in(v, "seconds") ?? 60, 86_400).to_i64() },
+                    "busy" | "failed" | "changed" | "key" => fail .Lost { why: meaning(text_in(v, "error") ?? "") },
+                    x => fail .No { why: meaning(x) },
+                }
+            }
+        }
+    }
+    fail .Lost { why }
+}
+
+/// What the server says before one signs in.
+struct Hello { account: str, salt: Vec<u8>, work: share.Work }
+
+priv fn hello(user: str, say: |str, str, [u8]| -> Result<Heard, net.Error>) -> Hello fails { Snag } {
+    let v: std.json.Value = yes_to("hello", "", std.bytes.of_str(form([("name", user.clone())])), say)?
+    let odd: Snag = .No { why: "the server gave an answer that cannot be used" }
+    let most: u64 = std.u32.MAX.to_u64()
+    let (m, r, l): (u64, u64, u64) = (number_in(v, "memory") ?? 0, number_in(v, "rounds") ?? 0, number_in(v, "lanes") ?? 0)
+    let account: str = text_in(v, "account") ?? ""
+    if m > most || r > most || l > most || id_of(account) is .None { fail odd }
+    Hello { account, salt: bytes_in(v, "salt") ?? fail odd, work: share.Work { memory_kib: m.to_u32(), rounds: r.to_u32(), lanes: l.to_u32() } }
+}
+
+/// An object with texts. None of them needs more than JSON does by itself.
+fn form(list: Vec<(str, str)>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    for (k, v) in list { w.field_str(k, v) }
+    w.end_object()
+    w.finish()
+}
+
+priv fn work_text(w: share.Work) -> str { "${w.memory_kib} ${w.rounds} ${w.lanes}" }
+priv fn work_fields(w: share.Work) -> str { "\"memory\":${w.memory_kib},\"rounds\":${w.rounds},\"lanes\":${w.lanes}" }
+
+/// Whether the server asked for less than the last time, which the owner is told.
+fn less_work(now: str, before: str) -> bool {
+    let (a, b): (Vec<str>, Vec<str>) = (now.split(" "), before.split(" "))
+    if a.len() != 3 || b.len() != 3 { return false }
+    for i in 0..3 { if (std.num.parse_u64(a[i]) ?? 0) < (std.num.parse_u64(b[i]) ?? 0) { return true } }
+    false
+}
+
+priv fn shared<T: ?Discard>(move r: Result<T, share.Error>) -> T fails { Snag } { match move r { .Ok(x) => move x, .Err(e) => fail .Share { e } } }
+
+priv fn make(url: str, user: str, device: str, kept: str, password: str, invitation: str, say: |str, str, [u8]| -> Result<Heard, net.Error>) -> Got needs { std.sys.Random } fails { Snag } {
+    let k: Keys = shared(try Keys.read(kept))?
+    defer k.wipe()
+    // If the server has it already, the answer was lost the last time. Then the salt is the one that it was made with.
+    let there: Hello = hello(user, say)?
+    let known: bool = there.account == std.enc.hex_str(k.account)
+    let salt: Vec<u8> = if known { there.salt.clone() } else { shared(try share.new_salt())? }
+    let work: share.Work = if known { there.work } else { share.LEAST_WORK }
+    let me: share.SignIn = shared(try share.SignIn.with_new_password(password, k.code, share.Home { account: k.account, server: server_name(url) }, salt, work, MOST_HERE))?
+    defer me.wipe()
+    let own: share.Device = k.mine.device(device)
+    let list: Vec<u8> = shared(try k.key.seal_devices(k.account, 1, share.DeviceList { devices: [own.clone()], last: [0; 32] }))?
+    let locked: Vec<u8> = shared(try k.key.lock(k.account, me))?
+    let mark: str = std.enc.hex_str(own.mark(k.account))
+    let body: str = "{\"invitation\":${quoted(invitation)},\"name\":${quoted(user)},\"account\":\"${std.enc.hex_str(k.account)}\",\"salt\":\"${coded(salt)}\",${work_fields(work)},\"proof\":\"${coded(me.proof())}\",\"locked\":\"${coded(locked)}\",\"list\":\"${coded(list)}\",\"mark\":\"$mark\"}"
+    defer std.text.zeroize(mut body)
+    let v: std.json.Value = yes_to("create", "", std.bytes.of_str(body), say)?
+    let token: str = text_in(v, "token") ?? fail .No { why: "the server gave an answer that cannot be used" }
+    let all: Keys = shared(try Keys.read(kept))?
+    all.token = token
+    let keys: str = all.text()
+    all.wipe()
+    .Joined { keys, work: work_text(work), key: 1, sum: "" }
+}
+
+/// A text in JSON, with its quotes.
+priv fn quoted(s: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn join(url: str, user: str, kept: str, written: str, password: str, account: str, least: u64, say: |str, str, [u8]| -> Result<Heard, net.Error>) -> Got needs { std.sys.Random } fails { Snag } {
+    let code: share.Code = shared(try share.Code.read(written))?
+    defer code.wipe()
+    let h: Hello = hello(user, say)?
+    if account != "" && h.account != account { fail .No { why: "this is another account than the one that this device was signed in to. Sign out here first" } }
+    let id: [u8; 16] = id_of(h.account) ?? fail .No { why: meaning("") }
+    let home: share.Home = share.Home { account: id, server: server_name(url) }
+    let me: share.SignIn = shared(try share.SignIn.from(password, code, home, h.salt, h.work, MOST_HERE))?
+    defer me.wipe()
+    let mine: share.DeviceKeys = shared(try own_keys(kept))?
+    defer mine.wipe()
+    let mark: str = std.enc.hex_str(mine.device("").mark(id))
+    let proof: str = form([("name", user.clone()), ("proof", coded(me.proof())), ("mark", mark)])
+    defer std.text.zeroize(mut proof)
+    let r: Result<std.json.Value, Snag> = try yes_to("sign-in", "", std.bytes.of_str(proof), say)
+    let v: std.json.Value = match r {
+        .Ok(x) => x.clone(),
+        .Err(.No { why }) if why == meaning("sign-in") => fail .No { why: home.refused() },
+        .Err(e) => fail e.clone(),
+    }
+    let odd: Snag = .No { why: "the server gave an answer that cannot be used" }
+    let token: str = text_in(v, "token") ?? fail odd
+    // The locked key is given here alone, and nothing keeps it.
+    let key: share.AccountKey = shared(try share.AccountKey.unlock(bytes_in(v, "locked") ?? fail odd, id, me, least))?
+    defer key.wipe()
+    let number: u64 = key.number()
+    let sum: str = ""
+    if number > 1 {
+        let c: Vec<u8> = bytes_in(yes_to("change", token, std.bytes.of_str("{\"number\":$number}"), say)?, "change") ?? fail odd
+        if !(share.change_head(c) is .Some(head) && head.0 == number) { fail odd }
+        sum = std.enc.hex_str(share.sum_of(c))
+    }
+    // All of it in one, as it is kept.
+    let all: Keys = Keys {
+        account: id, key: shared(try share.AccountKey.known(number, key.expose()))?, code: shared(try share.Code.known(code.expose()))?,
+        mine: shared(try share.DeviceKeys.known(mine.expose_open(), mine.expose_sign()))?, token,
+    }
+    let keys: str = all.text()
+    all.wipe()
+    .Joined { keys, work: work_text(h.work), key: number, sum }
+}
+
+/// The keys that this device had, or new ones.
+priv fn own_keys(kept: str) -> share.DeviceKeys needs { std.sys.Random } fails { share.Error } {
+    if kept == "" { return share.DeviceKeys.fresh()? }
+    let k: Keys = Keys.read(kept)?
+    defer k.wipe()
+    share.DeviceKeys.known(k.mine.expose_open(), k.mine.expose_sign())?
+}
+
+priv fn check(url: str, user: str, kept: str, password: str, say: |str, str, [u8]| -> Result<Heard, net.Error>) -> Got needs { std.sys.Random } fails { Snag } {
+    let k: Keys = shared(try Keys.read(kept))?
+    defer k.wipe()
+    let (me, work): (share.SignIn, share.Work) = proven(url, user, k, password, say)?
+    me.wipe()
+    .Right { work: work_text(work) }
+}
+
+/// What this device signs in with, when the password is right, and the work that it took. The server is asked about that first and alone, so a slip of the hand is
+/// counted once, and nothing is begun with it.
+priv fn proven(url: str, user: str, k: Keys, password: str, say: |str, str, [u8]| -> Result<Heard, net.Error>) -> (share.SignIn, share.Work) fails { Snag } {
+    let h: Hello = hello(user, say)?
+    if h.account != std.enc.hex_str(k.account) { fail .No { why: "the server has another account under this name now" } }
+    let state: std.json.Value = yes_to("state", k.token, b"{}", say)?
+    if number_in(state, "key") != .Some(k.key.number()) { fail .Lost { why: meaning("key") } }
+    let me: share.SignIn = shared(try share.SignIn.from(password, k.code, share.Home { account: k.account, server: server_name(url) }, h.salt, h.work, MOST_HERE))?
+    errdefer me.wipe()
+    let body: str = form([("proof", coded(me.proof()))])
+    defer std.text.zeroize(mut body)
+    let _ = yes_to("check", k.token, std.bytes.of_str(body), say)?
+    (move me, h.work)
+}
+
+priv fn refuse(url: str, user: str, marks: Vec<str>, kept: str, password: str, say: |str, str, [u8]| -> Result<Heard, net.Error>) -> Got needs { std.sys.Random } fails { Snag } {
+    let k: Keys = shared(try Keys.read(kept))?
+    defer k.wipe()
+    let (me, work): (share.SignIn, share.Work) = proven(url, user, k, password, say)?
+    defer me.wipe()
+    for m in marks {
+        let body: str = form([("mark", m.clone()), ("proof", coded(me.proof()))])
+        defer std.text.zeroize(mut body)
+        let _ = yes_to("refuse", k.token, std.bytes.of_str(body), say)?
+    }
+    .Refused { work: work_text(work) }
+}
+
+priv fn change(url: str, t: Turn, kept: str, password: str, say: |str, str, [u8]| -> Result<Heard, net.Error>) -> Got needs { std.sys.Random } fails { Snag } {
+    let k: Keys = shared(try Keys.read(kept))?
+    defer k.wipe()
+    let (me, work): (share.SignIn, share.Work) = proven(url, t.user, k, password, say)?
+    defer me.wipe()
+    let next: share.AccountKey = shared(try k.key.next())?
+    defer next.wipe()
+    let code: share.Code = shared(try share.Code.fresh())?
+    defer code.wipe()
+    let (change, _): (Vec<u8>, share.Pieces) = shared(try share.write_change(next, code, k.account, t.last, k.mine, t.known, t.out, share.Pieces.known(t.held, []), t.gone))?
+    let stay: Vec<share.Device> = share.without(t.known, t.out)
+    let number: u64 = t.list.to_u64() + 1
+    let list: Vec<u8> = shared(try next.seal_devices(k.account, number, share.DeviceList { devices: stay.clone(), last: share.sum_of(change) }))?
+    let salt: Vec<u8> = shared(try share.new_salt())?
+    let new: share.SignIn = shared(try share.SignIn.from(password, code, share.Home { account: k.account, server: server_name(url) }, salt, work, MOST_HERE))?
+    defer new.wipe()
+    let pieces: Vec<str> = []
+    for p in t.pieces {
+        let sealed: Vec<u8> = shared(try next.seal(share.Place { account: k.account, name: p.name, number: p.number + 1 }, p.content))?
+        pieces.push("{\"name\":\"${std.enc.hex_str(p.name)}\",\"sealed\":\"${coded(sealed)}\"}")
+    }
+    let marks: Vec<str> = ["\"${std.enc.hex_str(d.mark(k.account))}\"" for d in stay]
+    let gone: Vec<str> = ["\"${std.enc.hex_str(g)}\"" for g in t.gone]
+    let locked: Vec<u8> = shared(try next.lock(k.account, new))?
+    let body: str = "{\"key\":${next.number()},\"at\":${t.seq},\"was\":${t.list},\"proof\":\"${coded(me.proof())}\",\"change\":\"${coded(change)}\",\"salt\":\"${coded(salt)}\",${work_fields(work)},\"new\":\"${coded(new.proof())}\",\"locked\":\"${coded(locked)}\",\"list\":\"${coded(list)}\",\"stay\":[${std.text.join(marks, ",")}],\"pieces\":[${std.text.join(pieces, ",")}],\"gone\":[${std.text.join(gone, ",")}]}"
+    defer std.text.zeroize(mut body)
+    let _ = yes_to("change-key", k.token, std.bytes.of_str(body), say)?
+    .Changed { work: work_text(work) }
+}

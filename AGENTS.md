@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look editor app phone
+blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault share hub devices update place keep daemon mcp terminal bench live program release look editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 scripts/mutants.sh --check                        # only whether the broken code builds; much faster, do it first with new lines
@@ -54,7 +54,7 @@ tests both in a few seconds, without building anything.
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
 | `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
-| `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for | files |
+| `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for. What the owner has made, and what is said about threads and messages (`mine.blood`) | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
 | `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock. `door.blood` is where others connect to `hub` | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
@@ -63,7 +63,8 @@ tests both in a few seconds, without building anything.
 | `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, asks what a connection costs, and lets the key store of the system close and open a few bytes. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own. `key.blood` is the key for them, and moves it so that a good copy is always left: see ADR 23 | `own`, files, randomness |
 | `share` | What makes the devices of one owner alike, encrypted so that a server between them cannot read it: the account code, the keys to sign in with, pieces, devices, and a new key when one is taken out. See [ADR 20](docs/adr/0020-devices.md) | `core`, randomness |
-| `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. Not to be used yet. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
+| `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
+| `devices` | What a device does to be like the others: it decides from the store what to ask the server (`Desk`), and asks without the store (`Job`). See [ADR 27](docs/adr/0027-devices-client.md) | `share`, the store, `vault`, `net` |
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
 | `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
 | `keep` | The owner's files, for the command line and the window: saves without writing over anything, marks what came from the internet on Windows, opens only what may be opened, and reads what goes in a draft | `core`, files, other programs |
@@ -150,6 +151,8 @@ tests both in a few seconds, without building anything.
   an `Answer` or a call to the daemon, because those are copied. An account is tried with `NewAccount` in `daemon/join.blood` and in no other way.
 - A password is never in an argument, a message, the log or the database. Nor is the token of an agent: the database has its hash.
 - A released step in `store/schema.blood` is never edited. Add a new one.
+- The search index is called `words` and `marks`, or `words_b` and `marks_b` after an account was removed. Ask with `Store.words()` and `Store.marks()`, also in a new step of the schema. What is
+  left of a removed account is never said to be gone before `Store.clear_file` has ended ([ADR 26](docs/adr/0026-what-a-removed-account-leaves.md)).
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
 - A version is put in place only by `daemon.renew`, and only when nobody has the store open. The copy of a store is never put back without looking at the
   store first ([ADR 11](docs/adr/0011-updates.md)).

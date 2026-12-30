@@ -1,0 +1,638 @@
+namespace devices
+
+// Decides what this device does next, from what is in the store and what the server last said, and takes in the answers. Whoever has the store calls
+// [[Desk.next]], has the job done elsewhere, and gives what came of it to [[Desk.heard]].
+
+/// Between two questions about whether there is something new, in seconds.
+const EVERY: i64 = 300
+/// After something changed here, so that several changes go together.
+const SOON: i64 = 2
+const LONGEST: i64 = 3600
+/// An errand that is not done after this is given up, and the password is thrown away.
+pub const PATIENCE: i64 = 600
+
+/// What the server last said that it has.
+@derive(Copy)
+struct Seen { key: i64, list: i64, seq: i64 }
+
+/// What was asked, and what is to be kept when the answer is a yes.
+enum Doing {
+    Nothing
+    Errand
+    Leave
+    State
+    Change
+    List
+    PutList { known: str }
+    Pieces { after: i64 }
+    Put { piece: store.DevicePiece }
+}
+
+pub struct Desk {
+    priv vault: vault.Vault
+    priv seen: Option<Seen> = .None
+    priv doing: Doing = .Nothing
+    /// Which errand and which keys the question was asked with. An answer to another one is thrown away.
+    priv for_errand: i64 = 0
+    priv for_file: i64 = 0
+    /// The pieces are being read: up to here when it is all of them, and these came, in so many pages.
+    priv after: i64 = 0
+    priv came: Vec<[u8; 16]> = []
+    priv pages: u64 = 0
+    /// What could not be read was asked for once more, since the last time that something was done about it.
+    priv looked: bool = false
+    /// The names that this was about and that did not come yet.
+    priv awaited: Vec<str> = []
+    priv errands: i64 = 0
+    priv failures: u64 = 0
+    /// How often another device came first since the last time that all was well.
+    priv turns: u64 = 0
+    /// Not before this, and then the server is asked.
+    priv due: i64 = 0
+    /// When to look whether something was changed here, or 0.
+    priv look: i64 = 0
+    /// Answers of the owner that could not be acted upon yet.
+    priv late: Vec<Late> = []
+    /// When the errand is given up, or 0.
+    priv until: i64 = 0
+    priv tidied: bool = false
+    /// Something is different that somebody can see.
+    pub moved: bool = false
+    /// Accounts that are gone, or send through another server now. Whoever is signed in to one has to begin again.
+    pub touched: Vec<i64> = []
+    /// The names of accounts that were removed here. Whoever has the tasks takes away what is in the vault for them, when none can save something more.
+    pub removed: Vec<str> = []
+}
+
+pub fn Desk.at(v: vault.Vault) -> Desk { Desk { vault: v.clone() } }
+
+/// Something was changed in the store. It can be something that the devices share.
+pub fn Desk.stir(mut d: Desk, now: i64) { if d.look == 0 { d.look = now + SOON } }
+
+/// The store would not have something. That is said, and it is tried again much later, so that nothing from outside stops the program.
+pub fn Desk.trip(mut d: Desk, mut s: store.Store, why: str, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    d.doing = .Nothing
+    d.problem(mut s, why)?
+    d.later(now, EVERY)
+}
+
+/// How many seconds there are until [[Desk.next]] can have something to do, or nothing while a job is being done.
+pub fn Desk.wait(d: Desk, now: i64) -> Option<i64> {
+    if !(d.doing is .Nothing) { return .None }
+    let at: i64 = if d.look > 0 && d.failures == 0 { std.num.min(d.look, d.due) } else { d.due }
+    if d.until > 0 { at = std.num.min(at, d.until) }
+    for l in d.late { at = std.num.min(at, l.at) }
+    .Some(std.num.min(std.num.max(at - now, 0), EVERY))
+}
+
+/// The next thing to ask, if there is one. The secrets in it are wiped by who does it.
+pub fn Desk.next(mut d: Desk, mut s: store.Store, now: i64) -> Option<Job> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    if !(d.doing is .Nothing) { return .None }
+    d.tidy(mut s)?
+    d.act(mut s, now)?
+    d.until = 0
+    let .Some(first) = s.devices()? else { return .None }
+    // The clock can have been set back. Then the time that the password may be here begins now.
+    if first.errand != "" && first.began > now { s.set_devices(store.Devices { began: now, ..first.clone() })? }
+    if first.errand != "" && now - first.began > PATIENCE {
+        if first.errand == "leave" {
+            // The server did not hear it. The token is thrown away here all the same.
+            d.leave(mut s, first)?
+            return .None
+        }
+        d.end_errand(mut s, first, "it could not be done in time${if first.trouble == "" { "" } else { ": ${first.trouble}" }}")?
+        d.due = now
+    }
+    let w: store.Devices = s.devices()? ?? return .None
+    if w.errand != "" { d.until = w.began + PATIENCE + 1 }
+    if w.errands != d.errands {
+        // The owner waits for this one.
+        d.errands = w.errands
+        d.failures = 0
+        d.looked = false
+        d.awaited = []
+        d.due = 0
+        d.seen = .None
+    }
+    // The clock can have been set back.
+    if d.due > now + LONGEST { d.due = now }
+    if now < d.due {
+        if d.look == 0 || now < d.look || d.failures > 0 || w.file == 0 || w.out || is_asking(mut s)? || d.outgoing(mut s)? is .None {
+            if d.look > 0 && now >= d.look { d.look = 0 }
+            return .None
+        }
+    }
+    d.look = 0
+    // What was changed here is sent now, and that takes more than one question.
+    d.due = std.num.min(d.due, now)
+    d.for_errand = w.errands
+    d.for_file = w.file
+    if w.errand != "" && w.errand != "new-key" { return d.errand(mut s, w, now)? }
+    if w.file == 0 || w.out {
+        d.due = now + EVERY
+        return .None
+    }
+    d.round(mut s, w, now)?
+}
+
+/// Whether the list or the key waits for the owner. Then nothing is exchanged.
+priv fn is_asking(mut s: store.Store) -> bool needs { std.sys.Fs } fails { store.Error } { s.device_questions()?.view_of().any({ q => q.kind == "list" || q.kind == "key" }) }
+
+/// What was left when the program ended in the middle of something.
+pub fn Desk.tidy(mut d: Desk, mut s: store.Store) needs { std.sys.Fs } fails { store.Error } {
+    if d.tidied { return }
+    d.tidied = true
+    let w: store.Devices = s.devices()? ?? store.Devices {}
+    for n in [w.file - 1, w.file + 1] { if n > 0 { d.throw_away("keys $n") } }
+    if w.errand == "" { d.throw_words() }
+}
+
+fn Desk.throw_away(d: Desk, what: str) needs { std.sys.Fs } { let _ = try d.vault.forget_one(owner_of(what, "", "")) }
+fn Desk.throw_words(d: Desk) needs { std.sys.Fs } { for what in [PASSWORD, CODE, INVITATION] { d.throw_away(what) } }
+
+/// The errand is over. Without a reason it was done. A new key can stop half way: then those that go are shut out, and that is said.
+priv fn Desk.end_errand(mut d: Desk, mut s: store.Store, w: store.Devices, why: str) needs { std.sys.Fs } fails { store.Error } {
+    d.throw_words()
+    let said: str = if why != "" && w.shut { "what you took out gets nothing more from the server, but it still has the old key, because there is no new one yet. Ask for that once more, in the same way. $why" } else { why.clone() }
+    s.set_devices(store.Devices { errand: "", without: "", shut: false, trouble: said, ..w.clone() })?
+    d.moved = true
+}
+
+/// Waits longer each time that it goes wrong.
+fn Desk.later(mut d: Desk, now: i64, least: i64) {
+    d.failures += 1
+    d.due = now + std.num.min(LONGEST, std.num.max(least, (5u64 << std.num.min(d.failures, 10)).to_i64()))
+    d.seen = .None
+}
+
+/// Something came in between. It is asked again at once, but not for ever.
+fn Desk.again(mut d: Desk, now: i64) {
+    d.seen = .None
+    d.turns += 1
+    if d.turns > 5 { d.later(now, 0) }
+}
+
+/// All is well for now, or nothing can be done before something else happens.
+priv fn Desk.rest(mut d: Desk, now: i64) -> Option<Job> {
+    d.failures = 0
+    d.turns = 0
+    d.looked = false
+    d.due = now + EVERY
+    d.seen = .None
+    .None
+}
+
+/// Says what does not work, once.
+fn Desk.problem(mut d: Desk, mut s: store.Store, why: str) needs { std.sys.Fs } fails { store.Error } {
+    if s.devices()? is .Some(w) && w.problem != why {
+        s.set_devices(store.Devices { problem: why.clone(), ..w.clone() })?
+        d.moved = true
+    }
+}
+
+/// The token is of no use any more, or the keys are not here. Only signing in again helps.
+fn Desk.shut_out(mut d: Desk, mut s: store.Store, why: str) needs { std.sys.Fs } fails { store.Error } {
+    let .Some(w) = s.devices()? else { return }
+    d.throw_words()
+    s.set_devices(store.Devices { out: true, problem: why.clone(), errand: "", without: "", trouble: if w.errand == "" { w.trouble.clone() } else { why.clone() }, ..w.clone() })?
+    d.moved = true
+}
+
+/// The text of a secret in the vault, or why there is none.
+priv fn Desk.secret(d: Desk, o: vault.Owner) -> Result<str, vault.Error> needs { own.Guard, std.sys.Fs, std.sys.Random } { try d.vault.read(o) }
+
+/// The keys that count now. Without them it says why, and there is nothing to do.
+fn Desk.keys(mut d: Desk, mut s: store.Store, w: store.Devices, now: i64) -> Option<Keys> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let got: Result<str, vault.Error> = d.secret(file_of(w, w.file))
+    match move got {
+        .Ok(t) => {
+            let text: str = move t
+            defer std.text.zeroize(mut text)
+            let made: Option<Keys> = try Keys.read(text)
+            match move made {
+                .Some(k) => .Some(move k),
+                .None => {
+                    d.shut_out(mut s, share.Error.Kept.text())?
+                    .None
+                }
+            }
+        }
+        .Err(.Shut) => {
+            // The key store of the system can be closed for a while.
+            d.problem(mut s, vault.Error.Shut.text())?
+            d.later(now, 60)
+            .None
+        }
+        .Err(e) => {
+            d.shut_out(mut s, e.text())?
+            .None
+        }
+    }
+}
+
+/// Asks one thing with the token.
+priv fn Desk.say(mut d: Desk, w: store.Devices, k: Keys, doing: Doing, word: str, body: str) -> Option<Job> {
+    d.doing = doing.clone()
+    .Some(Job { url: w.url.clone(), token: k.token.clone(), what: .Say { word: word.clone(), body: std.bytes.of_str(body) } })
+}
+
+/// Begins with what the owner asked for with a password.
+priv fn Desk.errand(mut d: Desk, mut s: store.Store, w: store.Devices, now: i64) -> Option<Job> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    if w.errand == "leave" {
+        if w.file == 0 || w.out {
+            d.leave(mut s, w)?
+            return .None
+        }
+        let .Some(k) = d.keys(mut s, w, now)? else {
+            // Without keys there is nothing to say to the server.
+            if s.devices()? is .Some(x) && x.out { d.leave(mut s, x)? }
+            return .None
+        }
+        let j: Option<Job> = d.say(w, k, .Leave, "sign-out", "{}")
+        k.wipe()
+        return j
+    }
+    let r: Result<Job, vault.Error> = d.errand_job(w)
+    match move r {
+        .Ok(j) => {
+            d.doing = .Errand
+            .Some(move j)
+        }
+        .Err(e) => {
+            d.end_errand(mut s, w, e.text())?
+            .None
+        }
+    }
+}
+
+const NEW_KEYS: str = "new keys"
+
+priv fn Desk.errand_job(d: Desk, w: store.Devices) -> Result<Job, vault.Error> needs { own.Guard, std.sys.Fs, std.sys.Random } {
+    try {
+        let (url, user): (str, str) = (w.url.clone(), w.user.clone())
+        let password: str = d.vault.read(owner_of(PASSWORD, url, user))?
+        let kept: Option<str> = if w.file > 0 { try d.vault.read(file_of(w, w.file)) } else { .None }
+        // Signing in again helps also when they cannot be read. Then this device gets new ones.
+        let keys: str = kept ?? ""
+        match w.errand {
+            "make" => Job { url: url.clone(), keys: d.new_keys(w)?, password, invitation: d.vault.read(owner_of(INVITATION, url, user))?, what: .Make { user, device: w.device.clone() } },
+            "sign-in" => Job { url: url.clone(), keys, password, code: d.vault.read(owner_of(CODE, url, user))?, what: .Join { user, account: w.account.clone(), least: std.num.max(w.key, 1).to_u64() } },
+            _ => Job { url, keys, password, what: .Check { user } },
+        }
+    }
+}
+
+/// The keys of an account that is to be made. They are in the vault before the server hears of them, so a lost answer loses nothing.
+priv fn Desk.new_keys(d: Desk, w: store.Devices) -> str needs { own.Guard, std.sys.Fs, std.sys.Random } fails { vault.Error } {
+    let o: vault.Owner = owner_of(NEW_KEYS, w.url, w.user)
+    let old: Option<str> = try d.vault.read(o)
+    if move old is .Some(t) { return move t }
+    let made: Option<Keys> = try fresh_keys()
+    let .Some(k) = move made else { fail .Invalid { why: share.Error.NoRandom.text() } }
+    let text: str = k.text()
+    k.wipe()
+    d.vault.save(o, text)?
+    text
+}
+
+priv fn fresh_keys() -> Keys needs { std.sys.Random } fails { share.Error } {
+    let key: share.AccountKey = share.AccountKey.first()?
+    errdefer key.wipe()
+    let code: share.Code = share.Code.fresh()?
+    errdefer code.wipe()
+    let account: [u8; 16] = share.new_id()?
+    let mine: share.DeviceKeys = share.DeviceKeys.fresh()?
+    Keys { account, key: move key, code: move code, mine: move mine, token: "" }
+}
+
+/// What there is to do when nothing is asked for with a password, or a new key is.
+priv fn Desk.round(mut d: Desk, mut s: store.Store, w: store.Devices, now: i64) -> Option<Job> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let .Some(k) = d.keys(mut s, w, now)? else { return .None }
+    let r: Result<Option<Job>, store.Error> = try d.step(mut s, w, k, now)
+    k.wipe()
+    match move r { .Ok(j) => move j, .Err(e) => fail e.clone() }
+}
+
+priv fn Desk.step(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, now: i64) -> Option<Job> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let .Some(v) = d.seen else { return d.say(w, k, .State, "state", "{}") }
+    if v.key < w.key || v.list < w.list || v.seq < w.seq {
+        d.problem(mut s, "the server has less than this device has seen, so it was set back to an older copy, or somebody else answers in its place. Nothing is exchanged with it, and what is on your devices stays. If whoever runs the server says that it was set back, sign out here and on your other devices, and make a new account there")?
+        return d.rest(now)
+    }
+    let waits: bool = is_asking(mut s)?
+    let turn: bool = w.errand == "new-key"
+    if v.key > w.key {
+        if waits || w.refused_key == w.key + 1 { return d.rest(now) }
+        return d.say(w, k, .Change, "change", "{\"number\":${w.key + 1}}")
+    }
+    // Whoever is to go gets nothing more from now on, and can write nothing. Nothing that it wrote is read before that, so nothing can be in the way.
+    if turn && w.without != "" && !w.shut { return d.with_password(mut s, w, k, .Refuse { user: w.user.clone(), marks: marks_in(w.without) })? }
+    if waits { return d.rest(now) }
+    let refused: bool = w.refused_list != 0 && w.refused_list == v.list
+    if v.list > w.list && !refused { return d.say(w, k, .List, "list", "{}") }
+    let known: Vec<share.Device> = list_of(w.known)
+    let me: share.Device = k.mine.device(w.device)
+    if !known.view_of().any({ x => x.open == me.open && x.sign == me.sign }) {
+        // A new device that got a no has nothing that it could go on with.
+        if refused || known.len() == 0 { return d.rest(now) }
+        known.push(me)
+        return match try k.key.seal_devices(k.account, w.list.to_u64() + 1, share.DeviceList { devices: known.clone(), last: last_of(w) }) {
+            .Ok(sealed) => d.say(w, k, .PutList { known: list_json(known, k.account) }, "put-list", "{\"was\":${w.list},\"key\":${w.key},\"sealed\":\"${coded(sealed)}\"}"),
+            .Err(e) => {
+                d.problem(mut s, e.text())?
+                d.rest(now)
+            }
+        }
+    }
+    // After a no to the list nothing is exchanged. For a new key that shuts out who got the no, all pieces have to be here.
+    if refused && !turn { return d.rest(now) }
+    if v.seq > w.seq {
+        let after: i64 = if w.compare { std.num.max(d.after, w.seq) } else { w.seq }
+        return d.say(w, k, .Pieces { after }, "pieces", "{\"after\":$after}")
+    }
+    if w.compare { d.all_came(mut s, w.seq, now)? }
+    d.forget_unheard(mut s)?
+    if turn {
+        if d.look_again(mut s)? is .Some(after) { return d.say(w, k, .Pieces { after }, "pieces", "{\"after\":$after}") }
+        return d.turn_job(mut s, w, k, v)?
+    }
+    if d.outgoing(mut s)? is .Some(o) {
+        if o.piece.unread > 0 && d.look_again(mut s)? is .Some(after) { return d.say(w, k, .Pieces { after }, "pieces", "{\"after\":$after}") }
+        // What the server has now, as far as is known. If that is not so, it says no, and nothing is lost.
+        let was: i64 = std.num.max(o.piece.number, o.piece.unread)
+        let name: [u8; 16] = id_of(o.piece.name) ?? [0; 16]
+        match try k.key.seal(share.Place { account: k.account, name, number: was.to_u64() + 1 }, o.content) {
+            .Ok(sealed) => {
+                let after: store.DevicePiece = store.DevicePiece { number: was + 1, sum: std.enc.hex_str(share.sum_of(sealed)), base: o.content.clone(), trouble: "", unread: 0, unread_at: 0, ..o.piece.clone() }
+                return d.say(w, k, .Put { piece: after }, "put", "{\"name\":\"${o.piece.name}\",\"was\":$was,\"key\":${w.key},\"sealed\":\"${coded(sealed)}\"}")
+            }
+            .Err(e) => {
+                // It is not tried again before it is changed.
+                s.set_device_piece(o.piece)?
+                d.problem(mut s, "something here is not shared with the other devices: ${e.text()}")?
+                return d.rest(now)
+            }
+        }
+    }
+    let now_so: store.Devices = s.devices()? ?? return .None
+    // What could not be put in place here is still said.
+    let why: str = d.unplaced(mut s, now)?
+    if now_so.problem != why { d.moved = true }
+    s.set_devices(store.Devices { synced: now, problem: why, ..now_so.clone() })?
+    d.rest(now)
+}
+
+/// Before something takes the place of what could not be read, that is asked for once more, with all else that could not be: it can have been spoilt on
+/// the way. Gives where the reading begins, or nothing when it was done already or there is nothing to read.
+priv fn Desk.look_again(mut d: Desk, mut s: store.Store) -> Option<i64> needs { std.sys.Fs } fails { store.Error } {
+    if d.looked { return .None }
+    d.looked = true
+    let rows: Vec<store.DevicePiece> = [p.clone() for p in s.device_pieces()? if p.unread > 0]
+    if rows.len() == 0 { return .None }
+    let first: i64 = rows[0].unread_at
+    for p in rows { first = std.num.min(first, p.unread_at) }
+    d.awaited = [p.name.clone() for p in rows]
+    let w: store.Devices = s.devices()? ?? return .None
+    let after: i64 = std.num.min(w.seq, std.num.max(first - 1, 0))
+    s.set_devices(store.Devices { seq: after, ..w.clone() })?
+    d.from_start()
+    .Some(after)
+}
+
+/// Everything was read once more, and what did not come is not at the server: it made that up. A new key that names it would never be taken.
+priv fn Desk.forget_unheard(mut d: Desk, mut s: store.Store) needs { std.sys.Fs } fails { store.Error } {
+    for name in std.mem.replace(mut d.awaited, []) {
+        let p: store.DevicePiece = s.device_piece(name)? ?? continue
+        if p.number == 0 && p.account == 0 { s.drop_device_piece(name)? } else { s.set_device_piece(store.DevicePiece { unread: 0, unread_at: 0, trouble: "", ..p.clone() })? }
+    }
+}
+
+/// All that a new key needs. The pieces are what all agreed on, and not what was changed here since.
+priv fn Desk.turn_job(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, v: Seen) -> Option<Job> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let known: Vec<share.Device> = list_of(w.known)
+    let marks: Vec<str> = marks_in(w.without)
+    let t: Turn = Turn { user: w.user.clone(), known: known.clone(), out: [x.clone() for x in known if marks.contains(std.enc.hex_str(x.mark(k.account)))], last: last_of(w), list: v.list, seq: v.seq, pieces: [], held: [], gone: [] }
+    if t.out.len() != marks.len() {
+        d.end_errand(mut s, w, "a device that was to be taken out is not in the list any more. Look at the list again")?
+        return .None
+    }
+    for p in s.device_pieces()? {
+        if !p.is_sent() { continue }
+        let name: [u8; 16] = id_of(p.name) ?? continue
+        t.held.push(share.Held { name, removed: p.removed })
+        if p.removed && read(p.base).get("left") == "" && t.gone.len() < share.MOST_GONE {
+            t.gone.push(name)
+            continue
+        }
+        // One that never could be read here, not when it was asked for again either, cannot stay. The mark of something that was removed takes its place, and
+        // the owner is told when the key is there.
+        t.pieces.push(Put { name, number: std.num.max(p.number, p.unread).to_u64(), content: if p.base == "" { removed_mark(if p.kind == "" { SIGNING } else { p.kind }).json() } else { p.base.clone() } })
+    }
+    d.with_password(mut s, w, k, .Change { turn: t })?
+}
+
+fn marks_in(without: str) -> Vec<str> { [m.clone() for m in without.split(" ") if m != ""] }
+
+/// A part of the errand that needs the keys and the password.
+priv fn Desk.with_password(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, what: What) -> Option<Job> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    match move d.secret(owner_of(PASSWORD, w.url, w.user)) {
+        .Ok(password) => {
+            d.doing = .Errand
+            .Some(Job { url: w.url.clone(), keys: k.text(), password: move password, what: what.clone() })
+        }
+        .Err(e) => {
+            d.end_errand(mut s, w, e.text())?
+            .None
+        }
+    }
+}
+
+// ---- what came of it
+
+/// Takes in what came of the job.
+pub fn Desk.heard(mut d: Desk, mut s: store.Store, got: Got, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let doing: Doing = std.mem.replace(mut d.doing, .Nothing)
+    let .Some(w) = s.devices()? else { return }
+    if d.for_errand != w.errands || d.for_file != w.file {
+        d.seen = .None
+        return
+    }
+    if doing is .Leave { return d.leave(mut s, w)? }
+    match got {
+        .Trouble { why, again, wait } if doing is .Errand => {
+            if !again { return d.failed(mut s, w, why)? }
+            s.set_devices(store.Devices { trouble: why.clone(), ..w.clone() })?
+            d.moved = true
+            d.later(now, wait)
+        }
+        .Trouble { why, wait, .. } => {
+            d.problem(mut s, why)?
+            d.later(now, wait)
+        }
+        .Joined { keys, work, key, sum } => d.joined(mut s, w, keys, work, key, sum, now)?,
+        // It is followed like a change by any other device, from what the server keeps.
+        .Changed { work } => {
+            let _ = d.mind_work(mut s, w, work, now)?
+            d.seen = .None
+            d.due = now
+        }
+        // The new key comes next, with all that these have written so far.
+        .Refused { work } => {
+            let now_so: store.Devices = d.mind_work(mut s, w, work, now)?
+            s.set_devices(store.Devices { shut: true, ..now_so.clone() })?
+            d.seen = .None
+            d.due = now
+        }
+        // Whoever asked for this looks at the code now.
+        .Right { work } => {
+            let now_so: store.Devices = d.mind_work(mut s, w, work, now)?
+            d.end_errand(mut s, store.Devices { new_code: false, ..now_so.clone() }, "")?
+        }
+        .Answer { status, body } => d.answer(mut s, w, doing, status, json_of(body), now)?,
+    }
+}
+
+/// Somebody said no to the errand.
+priv fn Desk.failed(mut d: Desk, mut s: store.Store, w: store.Devices, why: str) needs { std.sys.Fs } fails { store.Error } {
+    if w.errand == "make" { d.throw_away(NEW_KEYS) }
+    d.end_errand(mut s, w, why)?
+}
+
+/// This device is out of the account. What is here stays.
+fn Desk.leave(mut d: Desk, mut s: store.Store, w: store.Devices) needs { std.sys.Fs } fails { store.Error } {
+    // The keys go first. If it stops here, the store still says that this device leaves, and it goes on from there.
+    d.throw_words()
+    d.throw_away(NEW_KEYS)
+    if w.file > 0 { d.throw_away("keys ${w.file}") }
+    s.leave_devices()?
+    d.seen = .None
+    d.moved = true
+}
+
+/// Writes another file with keys, which does not count before the store says so. Gives its number.
+fn Desk.write_keys(d: Desk, w: store.Devices, text: str) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Random } fails { vault.Error } {
+    let n: i64 = w.file + 1
+    d.vault.save(file_of(w, n), text)?
+    n
+}
+
+priv fn Desk.joined(mut d: Desk, mut s: store.Store, w: store.Devices, keys: str, work: str, key: u64, sum: str, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let r: Result<i64, vault.Error> = try d.write_keys(w, keys)
+    let file: i64 = match r { .Ok(n) => n, .Err(e) => return d.end_errand(mut s, w, e.text())? }
+    let made: Option<Keys> = try Keys.read(keys)
+    let .Some(k) = move made else { return d.end_errand(mut s, w, share.Error.Kept.text())? }
+    let first: bool = w.errand == "make"
+    let new: store.Devices = store.Devices { file, key: key.to_i64(), sum: sum.clone(), account: std.enc.hex_str(k.account), mark: std.enc.hex_str(k.mine.device("").mark(k.account)), work: work.clone(), out: false, refused_key: 0, refused_list: 0, errand: "", without: "", trouble: "", problem: "", seq: 0, compare: w.file > 0, ..w.clone() }
+    if first {
+        new.known = list_json([k.mine.device(w.device)], k.account)
+        new.list = 1
+        new.new_code = true
+    }
+    k.wipe()
+    // An old question was about what this device had before.
+    s.take_key(new, [], 0)?
+    let _ = d.mind_work(mut s, w, work, now)?
+    d.throw_words()
+    d.throw_away(NEW_KEYS)
+    if w.file > 0 { d.throw_away("keys ${w.file}") }
+    d.from_start()
+    d.seen = .None
+    d.due = now
+    d.moved = true
+    let _ = s.log("program", if first { "make-devices" } else { "join-devices" }, 0, "done", now)?
+}
+
+/// Keeps how much work the server asked for with the password, and tells the owner when it is less than the last time. Gives the account as it is then.
+priv fn Desk.mind_work(mut d: Desk, mut s: store.Store, w: store.Devices, work: str, now: i64) -> store.Devices needs { std.sys.Fs } fails { store.Error } {
+    if less_work(work, w.work) {
+        s.ask_devices(store.DeviceQuestion { kind: "work", words: "The server asks for less work with the password than the last time, which makes guessing easier for whoever has its files. If nobody told you why, do not trust it. The answer only takes this away", at: now })?
+        d.moved = true
+    }
+    let out: store.Devices = s.devices()? ?? w.clone()
+    if out.work != work {
+        out.work = work.clone()
+        s.set_devices(out)?
+    }
+    out
+}
+
+priv fn Desk.answer(mut d: Desk, mut s: store.Store, w: store.Devices, doing: Doing, status: u64, v: std.json.Value, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    if status != 200 { return d.refused(mut s, w, doing, v, now)? }
+    let good: Option<()> = match doing {
+        .State => d.state_came(v),
+        .Change => {
+            let .Some(change) = bytes_in(v, "change") else { return d.odd(mut s, now)? }
+            d.follow(mut s, w, change, .None, now)?
+            .Some(())
+        }
+        .List => {
+            let (.Some(number), .Some(key), .Some(sealed)) = (number_in(v, "number"), number_in(v, "key"), bytes_in(v, "sealed")) else { return d.odd(mut s, now)? }
+            if key.to_i64() == w.key { d.list_came(mut s, w, number.to_i64(), sealed, .None, now)? } else { d.again(now) }
+            .Some(())
+        }
+        .PutList { known } => {
+            if number_in(v, "number") != .Some(w.list.to_u64() + 1) { return d.odd(mut s, now)? }
+            s.set_devices(store.Devices { known: known.clone(), list: w.list + 1, ..w.clone() })?
+            d.seen = .None
+            d.moved = true
+            .Some(())
+        }
+        .Pieces { after } => d.pieces_came(mut s, w, v, after, now)?,
+        .Put { piece } => {
+            let (.Some(number), .Some(seq)) = (number_in(v, "number"), number_in(v, "seq")) else { return d.odd(mut s, now)? }
+            if number.to_i64() != piece.number { return d.odd(mut s, now)? }
+            d.was_put(mut s, piece, now)?
+            // When another device wrote in between, that is read first, and this one comes again and is known.
+            if seq.to_i64() == w.seq + 1 { s.set_devices(store.Devices { seq: w.seq + 1, ..w.clone() })? }
+            if d.seen is .Some(x) { d.seen = .Some(Seen { seq: std.num.max(x.seq, seq.to_i64()), ..x }) }
+            .Some(())
+        }
+        _ => .Some(()),
+    }
+    if good is .None { d.odd(mut s, now)? }
+}
+
+/// The server has it. What was done here in the meantime stays: when the account was removed while the server was asked, the others are told that next.
+priv fn Desk.was_put(mut d: Desk, mut s: store.Store, piece: store.DevicePiece, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    d.looked = false
+    let have: store.DevicePiece = s.device_piece(piece.name)? ?? piece.clone()
+    if !piece.removed && have.account != piece.account { return s.set_device_piece(store.DevicePiece { number: piece.number, sum: piece.sum.clone(), unread: 0, unread_at: 0, trouble: "", ..have.clone() })? }
+    if piece.removed || have.unread == 0 { return s.set_device_piece(piece)? }
+    let words: str = "Another device or the server had something newer about ${label(read(piece.base))} that could not be read here. What this device has took its place. Look at your other devices if something is missing. The answer only takes this away"
+    s.ask_about_piece(piece, store.DeviceQuestion { kind: "lost", piece: piece.name.clone(), number: piece.number, words, at: now })?
+    d.moved = true
+}
+
+const ODD: str = "the server gave an answer that cannot be used"
+
+priv fn Desk.odd(mut d: Desk, mut s: store.Store, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    d.problem(mut s, ODD)?
+    d.later(now, 0)
+}
+
+priv fn Desk.state_came(mut d: Desk, v: std.json.Value) -> Option<()> {
+    d.seen = .Some(Seen { key: number_in(v, "key")?.to_i64(), list: number_in(v, "list")?.to_i64(), seq: number_in(v, "seq")?.to_i64() })
+    .Some(())
+}
+
+/// The server did not do it.
+priv fn Desk.refused(mut d: Desk, mut s: store.Store, w: store.Devices, doing: Doing, v: std.json.Value, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    let word: str = text_in(v, "error") ?? ""
+    match word {
+        "token" => d.shut_out(mut s, meaning(word))?,
+        "changed" | "key" => {
+            // The server does not have the piece at all. It gets another name.
+            let nothing: bool = value_in(v, "now") is .Some(.Null)
+            if doing is .Put { piece } { if nothing { s.drop_device_piece(piece.name)? } }
+            d.again(now)
+        }
+        "missing" if doing is .Change => {
+            d.problem(mut s, share.Error.Missing.text())?
+            d.later(now, EVERY)
+        }
+        _ => {
+            d.problem(mut s, meaning(word))?
+            d.later(now, std.num.min(number_in(v, "seconds") ?? 0, 86_400).to_i64())
+        }
+    }
+}
