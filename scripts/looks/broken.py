@@ -305,12 +305,21 @@ for i in range(COUNT * 5):
     text = broken_text(random.Random(i), PAGE % "")
     jobs.append(("page/stack", "s-page-%d" % i, text_job("", text), BIG))
     jobs.append(("page/filter", "f-page-%d" % i, text_job("", text), BIG, True))
+# Broken fonts, pictures made of lines, and whether whole pages still work.
+for s in ("whole.ttf", "signs.ttf", "whole.svg"):
+    with open(os.path.join(SEEDS, s), "rb") as f:
+        data = f.read()
+    end = s.rsplit(".", 1)[1]
+    for i in range(COUNT * 3):
+        rng = random.Random(s + str(i))
+        jobs.append((end, "%s-%d" % (s.replace(".", "-"), i), file_job("picture" if end == "svg" else "font", broken_text(rng, data.decode()) if end == "svg" else broken_bytes(rng, data), end), BIG))
 # How deep it can go with the room a program has by itself, and with more.
 KINDS = {"div": ("<div>", ""), "span": ("<span>", ""), "table": ("<table><tr><td>", ""), "flex": ("<div class=f>", ".f{display:flex}"), "grid": ("<div class=f>", ".f{display:grid}"),
-         "inline-block": ("<div class=f>", ".f{display:inline-block}"), "float": ("<div class=f>", ".f{float:left}"), "list": ("<ul><li>", "")}
+         "inline-block": ("<div class=f>", ".f{display:inline-block}"), "float": ("<div class=f>", ".f{float:left}"), "list": ("<ul><li>", ""),
+         "column-flex": ("<div class=f>", ".f{display:flex;flex-direction:column}"), "columns": ("<div class=f>", ".f{columns:2}"), "opacity": ("<div class=f>", ".f{opacity:.99}")}
 for name, (tag, css) in KINDS.items():
-    for n in (10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200, 300):
-        for mb in (1, 8, 64, 512):
+    for n in (4, 6, 8, 10, 12, 14, 16, 20, 25, 30, 40, 60, 100):
+        for mb in (64, 256):
             jobs.append(("deep %s %d" % (name, mb), "d-%s-%d-%d" % (name, mb, n), text_job("", "<!DOCTYPE html><style>%s</style>%sx" % (css, tag * n)), mb << 20))
 
 began = time.monotonic()
@@ -326,6 +335,16 @@ for k in sorted(deep):
     v = sorted(deep[k])
     good = [x for x in v if x[1] == "ok"]
     print("%-22s goes to %4d (%.2f s, %3d MB), ends at %s" % (k + " MB", good[-1][0] if good else 0, good[-1][2] if good else 0, good[-1][3] if good else 0, next((x[0] for x in v if x[1] != "ok"), "-")))
+# Where the slowest of them are.
+for r in [r for r in ROWS if r[2] == "hung" and not r[1].startswith("s-") and not r[1].startswith("d-")][:12]:
+    page = os.path.join(WORK, r[1], "paged.html" if r[1].startswith("f-") else "page.html")
+    p = subprocess.Popen([ENGINE, "shot", page, "-o", os.path.join(WORK, "x.png"), "--width", "700", "--height", "900"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=lambda: limit(BIG))
+    for wait in (2, 2):
+        time.sleep(wait)
+        said = subprocess.run(["gdb", "-batch", "-p", str(p.pid), "-ex", "bt 25"], capture_output=True, text=True, check=False).stdout
+        print("hung", r[1], " < ".join(re.findall(r"^#\d+\s+(?:0x[0-9a-f]+ in )?([^\s(]+)", said, re.M))[:900])
+    p.kill()
+    p.wait()
 FILTERED = sorted(FILTERED) or [0]
 print("the filter took %d us in the middle, %d at most, for %d pages" % (FILTERED[len(FILTERED) // 2], FILTERED[-1], len(FILTERED)))
 ROWS = [r for r in ROWS if not r[1].startswith("d-")]
