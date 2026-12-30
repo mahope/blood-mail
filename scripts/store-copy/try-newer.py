@@ -2,6 +2,7 @@
 # stays beside the clock when its window is closed, and one with a newer format. First the released 0.1.3 is changed to the installed one with swap.py, so everything that lies there is what lies on a real
 # computer after that. All stores are made anew each time. For a machine that is thrown away. Every line that begins with RED is a mistake.
 #     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|large|breaks GIGABYTES
+# With `-small` after cuts, used or large the small change is what is installed: it came by same.py, on top of what came by swap.py.
 import pathlib, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -14,6 +15,7 @@ exec(first)
 exec(rest[rest.index("\nTOP.mkdir(parents=True)\n"):rest.index('\ntry: {"steps": steps')])
 
 SUMS, ABOUT, FILES, reds, plain_ok = {}, {}, {}, [], ok
+WHAT, BASE = WHAT.removesuffix("-small"), "small" if WHAT.endswith("-small") else "old"
 
 
 def ok(what, well, more=""):
@@ -28,6 +30,8 @@ for k, a in PACKAGES.items():
     ABOUT[k] = json.loads(subprocess.run([str(TOP / f"ask-{k}.exe"), "version", "--json"], capture_output=True, check=True).stdout)
     print(f"SUM {k} {SUMS[k]} version {ABOUT[k]['version']} format {ABOUT[k]['store']}", flush=True)
 F1, F2 = ABOUT["old"]["store"], ABOUT["new"]["store"]
+HERE_IS = ABOUT[BASE]["version"]  # what is installed when a try begins
+print(f"from {HERE_IS} with format {F1} to {ABOUT['new']['version']} with format {F2}", flush=True)
 ok("the small one has the same format, and the new one a newer", ABOUT["small"]["store"] == F1 < F2)
 join = lambda *w: subprocess.run([sys.executable, "-I", "-X", "utf8", str(HERE / "join.py"), *w], capture_output=True, check=True).stdout
 JOINED = {"newer": join("newer"), "same": join("same"), "copy": join("copy", f"format-{F2}")}
@@ -94,6 +98,14 @@ class Computer(Home):
         self.write("INSERT INTO changes(account, message, undo, wanted, state) SELECT 1, max(id), 900, 'x', 'local' FROM messages", "INSERT INTO changes(account, message, undo, wanted, state) SELECT 1, min(id), 901, 'y', 'local over' FROM messages",
                    "INSERT INTO changes(account, message, undo, wanted, state) SELECT 1, min(id), 902, 'z', 'local under 900' FROM messages")
         self.fresh()
+        if BASE == "small":
+            code, out = self.end(self.start("same", "in", str(PACKAGES["small"]), SUMS["small"], HERE_IS, VERSION, self.last), False)
+            ok("the small change is put in place", code == 0, out)
+            code, out = self.do("open")
+            ok("it has been open", code == 0 and line(out, "version") == HERE_IS, out)
+            code, out = self.do("close", change=[ALONE])
+            ok("and is closed", code == 0, out)
+            self.fresh()
         self.lies = self.what_lies()
         ok("what swap.py left lies there", all(self.lies.values()), {k: bool(v) for k, v in self.lies.items()})
 
@@ -131,13 +143,15 @@ class Computer(Home):
         time.sleep(1)  # the name has only seconds in it
 
     def words(self, package="new", want=None, version=None, number=None, installed=None, copy=None):
-        return "in", str(PACKAGES.get(package, package)), want or SUMS[package], version or ABOUT["new"]["version"], str(number or F2), installed or VERSION, copy or self.last
+        return "in", str(PACKAGES.get(package, package)), want or SUMS[package], version or ABOUT["new"]["version"], str(number or F2), installed or HERE_IS, copy or self.last
 
     def go(self, *, change=None, show=False, **more): return self.do(*self.words(**more), change=change, show=show)
 
     def stands(self):
         now = {n: s for n, s in (tree(self.program) or {}).items() if not n.startswith("versions/")}
-        return next((k for k, f in FILES.items() if f == now), None)
+        k = next((k for k, f in FILES.items() if f == now), None)
+        # `old` is what was installed when the try began.
+        return "old" if k == BASE else k
 
     def is_well(self, what, which, same=True):
         ok(f"{what}: all of the {which} one stands there, and only that", self.stands() == which, self.stands())
@@ -241,7 +255,7 @@ def used():
     h.do("open")
     h.draft("Secretnew", "old")
     code, out = h.do("see", show=True)
-    ok("the window is seen", code == 0 and line(out, "the window runs") == "yes" and line(out, "version") == VERSION and "drafts 2" in out, out)
+    ok("the window is seen", code == 0 and line(out, "the window runs") == "yes" and line(out, "version") == HERE_IS and "drafts 2" in out, out)
     code, out = h.go()
     ok("nothing is put in place while it runs", code == 2 and "the program runs" in out and h.stands() == "old", out)
     code, out = h.do("close", change=[USED])
@@ -272,7 +286,7 @@ def used():
     h.back("back after looking")
     ok("the folder for newer versions is as it was", tree(h.program / "versions") == kept)
     code, out = h.do("open")
-    ok("the window from before opens", code == 0 and line(out, "version") == VERSION and "2 and 2" in out, out)
+    ok("the window from before opens", code == 0 and line(out, "version") == HERE_IS and "2 and 2" in out, out)
     ok("it signs in", signs_in(90))
     h.do("close", change=[ALONE])
 
@@ -387,7 +401,7 @@ def refused():
     title("what the way back needs")
     code, out = h.go()
     ok("in place", code == 0, out)
-    aside, copy = h.program.parent / f"Blood Mail {VERSION} before format {F2}", h.copies / h.last / "mail.db"
+    aside, copy = h.program.parent / f"Blood Mail {HERE_IS} before format {F2}", h.copies / h.last / "mail.db"
     (aside / "mail-app.exe").rename(h.top / "held")
     code, out = h.do("back")
     ok("a file of the old program is gone: nothing is moved", code == 2 and "not whole. Nothing was moved" in out and h.stands() == "new", out)
