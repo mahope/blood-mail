@@ -1,0 +1,128 @@
+namespace app
+
+// What the program does while no window shows it. When the owner has chosen it, closing the window closes only that: the daemon in this program goes
+// on, fetches mail, sends at the time that was chosen, and wakes what was put off. The window is really gone, with its pictures and its hold on the
+// graphics card, and another one is opened when the owner asks for it. See docs/adr/0029-background.md.
+
+/// The last word of the command that Windows starts. It comes after the store, because the versions before 0.1.9 read only the first word, and
+/// one of them can be used again.
+const BESIDE_CLOCK: str = "--tray"
+
+/// How often the icon is looked at while there is no window.
+priv const REST_MS: u64 = 1000
+/// How long after the time to take a message back is over the program waits for it to be on its way.
+priv const LEAVES_NS: u64 = 2_000_000_000
+
+/// What the window knows about the icon beside the clock.
+struct Beside {
+    /// The system has such a thing, and this program has its name there.
+    here: bool = false
+    /// What Windows is told to start, or nothing when that cannot be said.
+    command: str = ""
+    start: tray.AtStart = .Unknown
+    /// The owner has just chosen it, and Windows is not told yet.
+    asks: Option<bool> = .None
+    /// The owner wants the program to end, and not only the window.
+    quits: bool = false
+    /// This window only shows that a new version works, and is gone when it has.
+    hides: bool = false
+}
+
+/// The name that one program has for each store. Two ways to write the same path are one.
+fn tray_name(store: str) -> str { "${program.NAME}.window.${std.hash.xxh64(std.bytes.of_str(store.replace("\\", "/").lower()), 0)}" }
+
+/// What Windows starts: the program that was installed, because that is never changed by a new version. `own` is the path of this one.
+fn start_command(here: Option<place.Place>, own: str, store: str) -> str {
+    if own.len() == 0 || !std.path.is_fully_qualified_win(store) { return "" }
+    let file: str = if here is .Some(at) && at.inside.len() > 0 { "${at.root}/${program.NAME}-app.exe" } else { own.clone() }
+    if !std.path.is_fully_qualified_win(file) { return "" }
+    "\"${file.replace("/", "\\")}\" \"${store.replace("/", "\\")}\" $BESIDE_CLOCK"
+}
+
+/// Whether closing the window leaves the rest of the program where it is.
+fn State.stays(s: State) -> bool { s.beside.here && s.choices.stays && !s.beside.quits }
+
+/// Until when something that was sent can still be taken back, on the clock of this computer. 0 is that nothing can.
+fn State.taken_back_until(s: State, now: u64) -> u64 { if s.past.view_of().any({ p => p.sent && p.brief }) { now + s.choices.undo_seconds.to_u64() * 1_000_000_000 + LEAVES_NS } else { 0 } }
+
+/// A state for the next window takes over what is not done yet. An answer to an errand of the last one is about another visit.
+fn State.follows(mut s: State, last: State) {
+    s.doing = last.doing.clone()
+    s.visit = last.visit + 1
+    s.beside = Beside { quits: false, hides: false, ..last.beside.clone() }
+    s.heard = last.heard.clone()
+    s.broken = last.broken.clone()
+    s.unkept_choices = last.unkept_choices
+}
+
+/// How the time without a window ends.
+enum Rested { Open, Quit, Renew }
+
+/// Waits beside the clock. The state is kept up to date, so that the next window has the list at once and it is known when there is a new version.
+/// `until` is when the last message can no longer be taken back: the program does not end before that by itself, because then it would leave sooner.
+fn wait_beside(mut s: State, until: u64, turn: |mut State| -> bool) -> Rested needs { std.sys.Clock, tray.Sys } {
+    tray.rest()
+    let quits: bool = false
+    let said: str = ""
+    let calm: bool = false
+    while true {
+        let asked: tray.Asked = tray.wait(if quits || !calm { 100 } else { REST_MS })
+        if asked.open { return .Open }
+        if asked.quit { quits = true }
+        let now: u64 = std.sys.Clock.now()
+        if quits && now >= until { return .Quit }
+        let _ = turn(mut s)
+        s.minute = false
+        let was: bool = calm
+        calm = s.is_idle()
+        // What was read to get there is not needed any more.
+        if calm && !was { tray.rest() }
+        let text: str = if quits { "ends when your message has left" } else { s.beside_text() }
+        if text != said {
+            said = text.clone()
+            tray.says(text)
+        }
+        // Nobody is at the computer, so nobody sees the window that the new version has to show.
+        if !quits && now >= until && s.should_leave(daemon.UNUSED) && tray.unused() >= daemon.UNUSED { return .Renew }
+    }
+    .Quit
+}
+
+/// So many messages in the inboxes are not read.
+fn State.unread_in_inboxes(s: State) -> i64 {
+    let n: i64 = 0
+    for f in s.folders { if f.role == "inbox" { n += f.unread } }
+    n
+}
+
+/// What stands under the pointer on the icon.
+fn State.beside_text(s: State) -> str {
+    if s.broken.len() > 0 { return "the mail cannot be reached" }
+    let n: i64 = s.unread_in_inboxes()
+    if n == 0 { "nothing unread" } else { "${grouped(n)} unread" }
+}
+
+// The rows in the settings.
+
+fn State.background_rows(s: State, mut out: Vec<SetRow>) {
+    if !s.beside.here { return }
+    let c: Choices = s.choices
+    let about: str = if c.stays { "It stays beside the clock, fetches mail, and sends at the time that you chose. Quit is in the menu of the icon, and in Ctrl+K." } else { "Mail is only fetched and sent while the window is open." }
+    out.push(SetRow { part: .Background, key: "stays", title: "When I close the window", words: "background tray icon clock quit close minimise", about, ways: [chooses("quit", "Quit ${program.TITLE}", Choices { stays: false, ..c }, !c.stays), chooses("stay", "Keep it running", Choices { stays: true, ..c }, c.stays)] })
+    if s.beside.command.len() == 0 || s.beside.start is .Unknown { return }
+    let on: bool = s.beside.asks ?? (s.beside.start is .Yes)
+    let says: str = if s.beside.start is .TurnedOff { "It is turned off in the settings of Windows, among the apps at startup." } else if s.beside.start is .Another { "Another copy of the program is started now." } else if !on { "" } else if c.stays { "It starts beside the clock, without a window." } else { "It opens its window." }
+    out.push(SetRow { part: .Background, key: "at start", title: "Start when I sign in to Windows", words: "autostart startup boot login", about: says, ways: [does_it("no", "No", .AtStart { on: false }, !on), does_it("yes", "Yes", .AtStart { on: true }, on)] })
+}
+
+/// Tells Windows what the owner has chosen, and looks at how it is. True when it can look different.
+fn State.settle_start(mut s: State) -> bool needs { tray.Sys } {
+    if !s.beside.here || s.beside.command.len() == 0 { return false }
+    let asks: Option<bool> = std.mem.replace(mut s.beside.asks, .None)
+    let was: tray.AtStart = s.beside.start
+    s.beside.start = if asks is .Some(on) { tray.set_at_start(program.TITLE, s.beside.command, on) } else { tray.at_start(program.TITLE, s.beside.command) }
+    if asks is .Some(on) && on != (s.beside.start is .Yes) { s.say_for("Windows did not take that", 6000) }
+    let changed: bool = asks is .Some(_) || was != s.beside.start
+    if changed && s.in_settings() { s.fit_settings() }
+    changed
+}
