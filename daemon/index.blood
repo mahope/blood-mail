@@ -4,8 +4,8 @@ namespace daemon
 // that can wait: one task does it, a little at a time, rests as long as it works, and stops while there is little memory or little room on the
 // disk. The task never sees the store. The main loop hands it some messages, and puts what it read in the index.
 
-/// What the task is to read, and what it has read. `ready` is that it is time to open the index.
-struct Bench { wanted: Vec<(i64, Vec<u8>)> = [], done: Vec<(i64, store.Words)> = [], busy: bool = false, ready: bool = false }
+/// What the task is to read, and what it has read. `ready` is that it is time to open the index, and `over` that the program is closing.
+struct Bench { wanted: Vec<(i64, Vec<u8>)> = [], done: Vec<(i64, store.Words)> = [], busy: bool = false, ready: bool = false, over: bool = false }
 
 /// Where the main loop is with it.
 struct Reading { wires: Wires, opened: bool = false, any: bool = false }
@@ -36,13 +36,21 @@ priv fn is_roomy(path: str) -> bool needs { own.Guard } {
 fn least_memory(whole: u64) -> u64 { std.num.min(LEAST_MEMORY, whole / 10) }
 
 /// Reads what it is given until the bell rings.
-fn read_for_index(bench: std.sync.Mutex<Bench>, stir: i32, bell: i32, tell: i32, path: str) needs { own.Guard, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn read_for_index(bench: std.sync.Mutex<Bench>, stir: i32, bell: i32, tell: i32, path: str, reader: Option<aside.Aside>) needs { own.Guard, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let kid: Option<std.sys.IoChild> = .None
+    read_on(bench, stir, bell, tell, path, reader, mut kid)
+    aside.let_go(move kid)
+}
+
+priv fn read_on(bench: std.sync.Mutex<Bench>, stir: i32, bell: i32, tell: i32, path: str, reader: Option<aside.Aside>, mut kid: Option<std.sys.IoChild>) needs { own.Guard, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     if !rests(bell, FIRST) { return }
     bench.with({ mut b => b.ready = true })
     poke(tell)
     while true {
         let list: Vec<(i64, Vec<u8>)> = bench.with({ mut b => std.mem.replace(mut b.wanted, []) })
         if list.len() == 0 {
+            // It would only hold on to its memory.
+            aside.let_go(std.mem.replace(mut kid, .None))
             let r: Option<net.Heard> = try net.pause(.Some(bell), .Some(stir), std.sys.Clock.now() + HOUR)
             drain(stir)
             if r is .None || r is .Some(.Stopped) { return }
@@ -51,7 +59,9 @@ fn read_for_index(bench: std.sync.Mutex<Bench>, stir: i32, bell: i32, tell: i32,
         while !is_roomy(path) { if !rests(bell, HELD_UP) { return } }
         let began: u64 = std.sys.Clock.now()
         let done: Vec<(i64, store.Words)> = []
-        for (id, raw) in list { done.push((id, words_in(raw))) }
+        for (id, raw) in list { done.push((id, words_in(raw, { data, sort => file_words(reader, mut kid, sort, data, { || bench.with({ mut b => b.over }) }) }))) }
+        // Half of it is worth nothing when the program closes.
+        if bench.with({ mut b => b.over }) { return }
         let took: u64 = std.sys.Clock.now() - began
         bench.with({ mut b => b.done = [d.clone() for d in done] })
         poke(tell)
@@ -65,8 +75,20 @@ priv fn rests(bell: i32, ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std
     !(r is .None || r is .Some(.Stopped))
 }
 
-/// All the words of a message. One that cannot be read has none, and is not tried again.
-fn words_in(raw: Vec<u8>) -> store.Words {
+/// What came of reading a file. `Later` is that no process could be started for it, and that says nothing about the file.
+enum FileWords { All { text: str }, Some { text: str }, None, Later }
+
+priv fn file_words(reader: Option<aside.Aside>, mut kid: Option<std.sys.IoChild>, sort: extract.Sort, data: [u8], gives_up: || -> bool) -> FileWords needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let .Some(a) = reader else { return .None }
+    match a.reads(mut kid, sort, data, gives_up) {
+        .Read(f) => if f.cut || f.gaps { .Some { text: f.text.clone() } } else { .All { text: f.text.clone() } },
+        .Refused(_) | .Failed => .None,
+        .NotStarted => .Later,
+    }
+}
+
+/// All the words of a message. One that cannot be read has none, and is not tried again. `reads` reads one file.
+fn words_in(raw: Vec<u8>, reads: |[u8], extract.Sort| -> FileWords) -> store.Words {
     let r: Result<core.Message, core.TooLarge> = try core.parse(raw)
     let .Ok(m) = move r else { return store.Words { subject: "", sender: "", recipients: "", body: "" } }
     let w: store.Words = store.words_of_message(m, raw)
@@ -74,14 +96,21 @@ fn words_in(raw: Vec<u8>) -> store.Words {
     for f in m.attachments(raw) {
         if !has_words(f.name, f.kind) { continue }
         n += 1
-        w.missed += 1
-        if n > MOST_FILES || w.files.len() >= MOST_FROM_FILES { continue }
+        let sort: Option<extract.Sort> = extract.sort_of(f.name, f.kind)
+        if n > MOST_FILES || w.files.len() >= MOST_FROM_FILES || sort is .None {
+            w.missed += 1
+            continue
+        }
+        let got: FileWords = if sort is .Some(x) { reads(m.parts[f.part].bytes(raw), x) } else { .None }
+        if got is .All { text } | .Some { text } { w.files.push("$text\n") }
+        if !(got is .All { .. }) { w.missed += 1 }
+        if got is .Later { w.again = true }
     }
     w
 }
 
 /// Whether somebody would look for the words in a file like this.
-priv fn has_words(name: str, kind: str) -> bool { inside.sort_of(name, kind) is .Some(_) || core.file_kind(name, kind) is .Document | .Sheet }
+priv fn has_words(name: str, kind: str) -> bool { extract.sort_of(name, kind) is .Some(_) || core.file_kind(name, kind) is .Document | .Sheet }
 
 /// Opens the index when it is time, takes in what was read, and hands out the next.
 fn Hall.mind_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) needs { own.Guard, std.sys.Fs, std.sys.Net } {
