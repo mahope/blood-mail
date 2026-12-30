@@ -5,7 +5,7 @@
 # open, to a hidden task in the session where the owner's windows are, and from there to the standard input of the program. It is never in a
 # file, an argument or a variable of the system. The task is needed because Windows may not open the key for the passwords when somebody has signed
 # in over SSH with a key.
-import ctypes, json, os, pathlib, re, struct, subprocess, sys, threading, time
+import base64, ctypes, datetime, json, os, pathlib, re, shutil, struct, subprocess, sys, threading, time
 from ctypes import wintypes as w
 
 HOME = pathlib.Path(os.environ["LOCALAPPDATA"])
@@ -14,6 +14,8 @@ PROGRAM = HOME / "Programs" / "Blood Mail"
 WORK = HOME / "blood-mail-accounts"
 HIDDEN = 0x08000000
 MOST = 150  # seconds for the program to add one account
+COMES = 30  # seconds for the hidden task to come to the pipe
+LIFE = 360  # seconds until Windows itself removes the task, when nobody else has
 VERSION = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,4}")
 K = ctypes.WinDLL("kernel32", use_last_error=True)
 A = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -57,15 +59,21 @@ def path_of(pid):
 def real(p): return os.path.normcase(os.path.realpath(p))
 
 
-def window():
-    """The number of the window's program, when exactly one runs and it is ours."""
+def running(name):
+    """The numbers of the programs with this name."""
     found, h, e = [], K.CreateToolhelp32Snapshot(2, 0), Entry()
     e.size = ctypes.sizeof(e)
     more = K.Process32FirstW(h, ctypes.byref(e))
     while more:
-        if e.threads and e.name.lower() == "mail-app.exe": found.append(e.pid)
+        if e.threads and e.name.lower() in name: found.append(e.pid)
         more = K.Process32NextW(h, ctypes.byref(e))
     K.CloseHandle(h)
+    return found
+
+
+def window():
+    """The number of the window's program, when exactly one runs and it is ours."""
+    found = running(("mail-app.exe",))
     return found[0] if len(found) == 1 and real(path_of(found[0]) or "").startswith(real(PROGRAM) + os.sep) else 0
 
 
@@ -124,6 +132,11 @@ def part(f): return exactly(f, struct.unpack("<I", exactly(f, 4))[0])
 
 WHY = (("is here already", "there"), ("there is an account called", "there"), ("does not accept the name or the password", "password"), ("without special letters", "password"),
        ("key store", "key"), ("cannot open the key", "key"), ("cannot be reached", "server"), ("did not answer", "server"), ("was lost", "server"), ("cannot connect", "server"), ("certificate", "certificate"), ("encrypted connection", "certificate"))
+# It takes away its own task and files first. What runs goes on, also when the connection from the other computer is cut.
+subprocess.run([os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "schtasks.exe"), "/Delete", "/TN", sys.argv[2], "/F"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000, timeout=20)
+for n in ("task.xml", "helper.py"):
+    try: os.remove(os.path.join(os.path.dirname(os.path.abspath(__file__)), n))
+    except OSError: pass
 with open("\\\\.\\pipe\\" + sys.argv[1], "r+b", buffering=0) as f:
     ask, secret = json.loads(part(f)), part(f)
     p = subprocess.Popen(ask["line"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
@@ -146,8 +159,9 @@ with open("\\\\.\\pipe\\" + sys.argv[1], "r+b", buffering=0) as f:
 TASK = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Principals><Principal id="Author"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-  <Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><Hidden>true</Hidden><ExecutionTimeLimit>PT5M</ExecutionTimeLimit><Priority>5</Priority></Settings>
-  <Actions Context="Author"><Exec><Command>{python}</Command><Arguments>-I -X utf8 "{script}" {pipe}</Arguments></Exec></Actions>
+  <Triggers><TimeTrigger><StartBoundary>2020-01-01T00:00:00</StartBoundary><EndBoundary>{end}</EndBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
+  <Settings><DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><Hidden>true</Hidden><ExecutionTimeLimit>PT5M</ExecutionTimeLimit><Priority>5</Priority></Settings>
+  <Actions Context="Author"><Exec><Command>{python}</Command><Arguments>-I -X utf8 "{script}" {pipe} {name}</Arguments></Exec></Actions>
 </Task>"""
 
 
@@ -173,7 +187,7 @@ def through_pipe(line, secret, whole=False):
     # Both ways, the first and only one of its name, bytes, and nobody from another computer.
     h = K.CreateNamedPipeW("\\\\.\\pipe\\" + pipe, 0x3 | 0x80000, 0x8, 1, 65536, 65536, 0, ctypes.byref(rights))
     if not h or h == w.HANDLE(-1).value: raise Stop("pipe")
-    got, made = {}, False
+    got, made, came = {}, False, threading.Event()
 
     def talk():
         def write(d):
@@ -190,75 +204,76 @@ def through_pipe(line, secret, whole=False):
             if not K.ConnectNamedPipe(h, None) and ctypes.get_last_error() != 535: raise OSError("pipe")
             pid = w.DWORD()
             if not K.GetNamedPipeClientProcessId(h, ctypes.byref(pid)) or real(path_of(pid.value) or "") != real(quiet): raise OSError("somebody else")
+            came.set()
             ask = json.dumps({"line": line, "most": MOST, "whole": whole}).encode()
             write(struct.pack("<I", len(ask)) + ask + struct.pack("<I", len(secret)) + bytes(secret))
             size = struct.unpack("<I", exactly(4))[0]
             if size > 65536: raise OSError("pipe")
             got["answer"] = json.loads(exactly(size))
             write(b".")
-        except (OSError, ValueError): got["failed"] = True
+        except (OSError, ValueError): pass
+        finally: came.set()
 
     try:
         folder.mkdir(parents=True)
         (folder / "helper.py").write_text(HELPER, "utf-8")
         plain = lambda x: str(x).replace("&", "&amp;").replace("<", "&lt;")
-        (folder / "task.xml").write_text(TASK.format(sid=sid, python=plain(quiet), script=plain(folder / "helper.py"), pipe=pipe), "utf-16")
+        (folder / "task.xml").write_text(TASK.format(sid=sid, python=plain(quiet), script=plain(folder / "helper.py"), pipe=pipe, name=name, end=(datetime.datetime.now() + datetime.timedelta(seconds=LIFE)).isoformat(timespec="seconds")), "utf-16")
         t = threading.Thread(target=talk, daemon=True)
         t.start()
         made = tool("schtasks.exe", "/Create", "/TN", name, "/XML", str(folder / "task.xml")) is not None
         if not made or tool("schtasks.exe", "/Run", "/TN", name) is None: raise Stop("nothing can be started in the owner's session")
-        t.join(MOST + 60)
+        # Nobody can come to the pipe later than this: then this program ends, and the pipe with it.
+        if not came.wait(COMES): raise Stop("the owner's session does not answer")
+        t.join(MOST + 30)
         if "answer" not in got: raise Stop("the owner's session does not answer")
         return got["answer"]
     finally:
-        left = made and tool("schtasks.exe", "/Delete", "/TN", name, "/F") is None
+        # The helper has removed it already when it came so far.
+        if made: tool("schtasks.exe", "/Delete", "/TN", name, "/F")
         for n in ("helper.py", "task.xml"): (folder / n).unlink(missing_ok=True)
         for f in (folder, WORK):
             try: f.rmdir()
-            except OSError: left = left or f == folder
-        got["left"] = left
+            except OSError: pass
 
 
-# How large things are on each screen, as Windows says it to a program that asks for each screen by itself. It opens no window and changes nothing.
-SCREENS = r"""
-import ctypes, json
-from ctypes import wintypes as w
-U, S = ctypes.WinDLL("user32"), ctypes.WinDLL("shcore")
-U.SetProcessDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
-aware = bool(U.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)))
-S.GetDpiForMonitor.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(w.UINT), ctypes.POINTER(w.UINT))
-class About(ctypes.Structure): _fields_ = [("size", w.DWORD), ("all", w.RECT), ("work", w.RECT), ("flags", w.DWORD)]
-CALL = ctypes.WINFUNCTYPE(w.BOOL, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, w.LPARAM)
-U.GetMonitorInfoW.argtypes = (ctypes.c_void_p, ctypes.POINTER(About))
-U.EnumDisplayMonitors.argtypes = (ctypes.c_void_p, ctypes.c_void_p, CALL, w.LPARAM)
-out = []
-def one(h, dc, r, x):
-    a, d, e = About(size=ctypes.sizeof(About)), w.UINT(), w.UINT()
-    if U.GetMonitorInfoW(h, ctypes.byref(a)) and S.GetDpiForMonitor(h, 0, ctypes.byref(d), ctypes.byref(e)) == 0:
-        out.append({"wide": a.all.right - a.all.left, "high": a.all.bottom - a.all.top, "percent": round(d.value * 100 / 96), "main": bool(a.flags & 1)})
-    return True
-U.EnumDisplayMonitors(None, None, CALL(one), 0)
-print(json.dumps({"aware": aware, "screens": out}))
+# Whether the names of accounts are in the window, as a screen reader is told them. It gets the names on standard input and answers only yes or no
+# for each. It takes no focus, presses nothing, and what else is in the window is not kept or passed on.
+SHOWN = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$ask = [Console]::In.ReadLine() | ConvertFrom-Json
+$A = [Windows.Automation.AutomationElement]
+$left = @{}; foreach ($n in $ask.names) { $left[$n] = $false }
+foreach ($top in $A::RootElement.FindAll('Children', (New-Object Windows.Automation.PropertyCondition($A::ProcessIdProperty, [int]$ask.window)))) {
+  foreach ($e in $top.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)) {
+    try { $t = $e.Current.Name } catch { continue }
+    foreach ($n in $ask.names) { if (-not $left[$n] -and $t.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $left[$n] = $true } }
+  }
+}
+'[' + (($ask.names | ForEach-Object { if ($left[$_]) { 'true' } else { 'false' } }) -join ',') + ']'
 """
 
 
-def screens():
-    """What Windows says in the owner's session, and beside it what is saved: the size at the last sign-in, and how many screens have one of their own."""
-    import winreg
-    saved, own = None, None
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop\WindowMetrics") as k: saved = round(winreg.QueryValueEx(k, "AppliedDPI")[0] * 100 / 96)
-    except OSError: pass
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop\PerMonitorSettings") as k: own = winreg.QueryInfoKey(k)[0]
-    except OSError: pass
-    r = through_pipe([str(pathlib.Path(getattr(sys, "_base_executable", None) or sys.executable).with_name("python.exe")), "-I", "-X", "utf8", "-c", SCREENS], b"", True)
-    if r["code"] != 0 or not r["whole"]: raise Stop("screens")
-    return {**r["whole"], "saved": saved, "own": own}
+def shown(names):
+    pid = window()
+    if not pid: raise Stop("the window does not run")
+    power = str(pathlib.Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    r = through_pipe([power, "-NoProfile", "-NonInteractive", "-EncodedCommand", base64.b64encode(SHOWN.encode("utf-16-le")).decode()], json.dumps({"window": pid, "names": names}).encode(), True)
+    if r["code"] != 0 or type(r["whole"]) is not list or len(r["whole"]) != len(names): raise Stop("shown")
+    return {"shown": [x is True for x in r["whole"]]}
+
+
+def tidy():
+    """Files of an earlier try that was cut off. They have no password in them."""
+    if not WORK.is_dir(): return
+    for f in WORK.iterdir():
+        if re.fullmatch(r"[0-9a-f]{32}", f.name) and time.time() - f.stat().st_mtime > 2 * LIFE: shutil.rmtree(f, ignore_errors=True)
 
 
 def main(ask, secret):
-    if ask["what"] == "screens": return screens()
+    tidy()
+    if ask["what"] == "shown": return shown(ask["names"])
     version, path = used()
     list = status(path)
     if ask["what"] == "look":
@@ -266,7 +281,7 @@ def main(ask, secret):
         for a in ask["accounts"]:
             same = [h for h in list if is_it(h, a)]
             there.append(how(same[0]) if same else None)
-        return {"version": version, "free": free(), "accounts": len(list), "there": there}
+        return {"version": version, "free": free(), "backup": bool(running(("bztransmit.exe", "bztransmit64.exe"))), "accounts": len(list), "there": there}
     if ask["what"] == "state":
         same = [h for h in list if h["account"] == ask["account"]]
         return {"free": free(), "accounts": len(list), "is": how(same[0]) if same else None}

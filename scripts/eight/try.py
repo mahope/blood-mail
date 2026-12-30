@@ -115,7 +115,7 @@ def names(): return {h["user"] for h in status()}
 
 
 def power(text, most=120):
-    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", text], capture_output=True, stdin=subprocess.DEVNULL, timeout=most)
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", text], capture_output=True, stdin=subprocess.DEVNULL, timeout=most, creationflags=HIDDEN)
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
@@ -206,21 +206,19 @@ items += [dict(items[3]), {"name": f"Mail: {EIGHT[4]} (test) old", "login": {"pa
 (TOP / "items.json").write_text(json.dumps(items), "utf-8")
 (TOP / "bw.py").write_text(f"import json, sys\nopen({str(TOP / 'asked')!r}, 'a').write('x')\ns = sys.argv[sys.argv.index('--search') + 1].lower()\nsys.stdout.write(json.dumps([i for i in json.load(open({str(TOP / 'items.json')!r})) if s in i['name'].lower()]))\nsys.stderr.write('a secret mistake')\n")
 asked = lambda: len((TOP / "asked").read_text()) if (TOP / "asked").exists() else 0
-BASE = {"ssh": SSH, "python": f'"{sys.executable}"', "bw": [sys.executable, str(TOP / "bw.py")], "pause": 2, "wait": 240}
+BASE = {"ssh": SSH, "python": f'"{sys.executable}"', "bw": [sys.executable, str(TOP / "bw.py")], "pause": 2, "wait": 240, "windows": [["2026-01-01T00:00", "2027-12-31T00:00", "2028-01-01T00:00"]]}
 
 
 def run(accounts, *words, **more):
     f = TOP / "list.json"
-    f.write_text(json.dumps({**BASE, **more, "accounts": [{"address": a, "url": URL, "item": f"Mail: {a} (test)"} for a in accounts]}), "utf-8")
-    r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(HERE / "add.py"), str(f), *words], capture_output=True, stdin=subprocess.DEVNULL, timeout=1500)
+    f.write_text(json.dumps({**BASE, **more, "accounts": [{"address": a, "url": URL, "item": f"Mail: {a} (test)", "first": a == accounts[0]} for a in accounts]}), "utf-8")
+    r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(HERE / "add.py"), str(f), *words], capture_output=True, stdin=subprocess.DEVNULL, timeout=1500, creationflags=HIDDEN)
     out = r.stdout.decode("utf-8", "replace")
     print("  | " + out.strip().replace("\n", "\n  | "))
     ok("it writes no address, password or word from another program", not r.stderr and "@" not in out and not any(p in out for p in WORDS) and "secret" not in out, r.stderr[-300:])
     return r.returncode, out
 
 
-code, out = run(EIGHT, "screens")
-ok("it says how large things are on the screen", code == 0 and "skærm 1 (primær)" in out)
 before = len(status())
 code, out = run(EIGHT)
 ok("it only looks, and asks Bitwarden for nothing", code == 0 and asked() == 0 and len(status()) == before)
@@ -228,10 +226,59 @@ ok("it only looks, and asks Bitwarden for nothing", code == 0 and asked() == 0 a
 # Every line that a program is started with, while it goes on.
 lines, stop = set(), threading.Event()
 WATCH = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; while ($true) { Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine } }"
-watcher = subprocess.Popen(["powershell", "-NoProfile", "-Command", WATCH], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+watcher = subprocess.Popen(["powershell", "-NoProfile", "-Command", WATCH], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=HIDDEN)
 threading.Thread(target=lambda: [lines.add(l.decode("utf-8", "replace").strip()) for l in watcher.stdout], daemon=True).start()
+# Which window has the focus, and which can be seen, 50 times a second.
+import ctypes
+from ctypes import wintypes as w
+U = ctypes.WinDLL("user32")
+U.GetForegroundWindow.restype = ctypes.c_void_p
+U.IsWindowVisible.argtypes = U.SetForegroundWindow.argtypes = (ctypes.c_void_p,)
+U.GetWindowThreadProcessId.argtypes = (ctypes.c_void_p, ctypes.POINTER(w.DWORD))
+ONE = ctypes.WINFUNCTYPE(w.BOOL, ctypes.c_void_p, w.LPARAM)
+
+
+def visible():
+    out = []
+    U.EnumWindows(ONE(lambda h, x: out.append(h) or True if U.IsWindowVisible(h) else True), 0)
+    return set(out)
+
+
+def owner(h):
+    pid = w.DWORD()
+    U.GetWindowThreadProcessId(h, ctypes.byref(pid))
+    return pid.value
+
+
+for h in visible():
+    if owner(h) == window.pid: U.SetForegroundWindow(h)
+time.sleep(2)
+focus, new, tests, first_focus, first_seen = set(), {}, 0, U.GetForegroundWindow(), visible()
+
+
+def eyes():
+    global tests
+    while not stop.is_set():
+        focus.add(U.GetForegroundWindow())
+        for h in visible() - first_seen: new.setdefault(h, owner(h))
+        tests += 1
+        time.sleep(0.02)
+
+
+print("  the window in front is that of the program:", owner(first_focus or 0) == window.pid)
+looker = threading.Thread(target=eyes, daemon=True)
+looker.start()
 code, out = run(EIGHT, "add")
+ok("without the first one it does not begin", code == 1 and asked() == 0 and len(status()) == before, out)
+code, out = run(EIGHT, "first")
+ok("only the first one is added, and it stops there", code == 0 and len(status()) == before + 1 and EIGHT[0] in names() and asked() == 1, out)
+code, out = run(EIGHT, "add")
+ok("add.py saw all eight in the window", out.count("uden genstart ja") == 8, out)
+stop.set()
+looker.join()
 watcher.kill()
+ok(f"the same window had the focus all the time ({tests} looks)", focus == {first_focus} and tests > 500, (first_focus, focus, [owner(h or 0) for h in focus]))
+ok("no other window was seen", not new, new)
 now = {h["user"]: h for h in status()}
 ok("eight more accounts", code == 0 and len(now) == before + 8 and set(EIGHT) <= set(now), sorted(now))
 ok("each only reads, has no server for sending, and has its mail", all(h["read_only"] and not h["sends_at"] and not h["problem"] and h["messages"] == len(BOXES[a].mail) for a, h in now.items() if a in EIGHT), now)
@@ -247,6 +294,76 @@ for top in (HOME, pathlib.Path(os.environ["APPDATA"]), pathlib.Path(tempfile.get
         if any(p.encode() in b or p.encode("utf-16-le") in b for p in WORDS[1:]): found.append(f.name)
 ok("no password in a file", not found, found)
 ok("nothing is left of the hidden task", not (HOME / "blood-mail-accounts").exists() and "blood-mail-accounts" not in power("Get-ScheduledTask | ForEach-Object TaskName")[1])
+
+logs = power("Get-WinEvent -ListLog * -ErrorAction SilentlyContinue | Where-Object { $_.RecordCount -gt 0 -and $_.LastWriteTime -gt (Get-Date).AddMinutes(-60) } | ForEach-Object { Get-WinEvent -LogName $_.LogName -MaxEvents 3000 -ErrorAction SilentlyContinue | ForEach-Object { $_.ToXml() } }", 900)[1]
+import html
+logs = html.unescape(logs)
+print(f"  {len(logs)} letters in the logs of Windows, {logs.count('blood-mail-accounts')} times our task")
+ok("no password in the logs of Windows", len(logs) > 100000 and not any(p in logs for p in WORDS))
+
+title("the pipe, and what is left when it is cut off")
+PC = (HERE / "pc.py").read_text("utf-8")
+MARK = '        if not made or tool("schtasks.exe", "/Run", "/TN", name) is None:'
+assert PC.count(MARK) == 1
+
+
+def other(change, ask, secret=b"nobody gets this\n"):
+    """pc.py with one change, in this session."""
+    code = change(PC).encode()
+    p = subprocess.Popen([sys.executable, "-I", "-X", "utf8", "-c", "import sys;f=sys.stdin.buffer;exec(compile(f.read(int(f.readline())),'pc','exec'))"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdin.write(b"%d\n" % len(code) + code + json.dumps(ask).encode() + b"\n" + secret)
+    p.stdin.close()
+    return p
+
+
+def pipes(): return [n for n in os.listdir("\\\\.\\pipe\\") if n.startswith("blood-mail-")]
+def tasks(): return power("Get-ScheduledTask | ForEach-Object TaskName")[1].count("blood-mail-accounts")
+
+
+ASK = {"what": "add", "address": "nobody@example.com", "url": URL, "room": 1}
+had = len(status())
+# The task is not started, so the pipe waits for somebody.
+p = other(lambda t: t.replace(MARK, "        if not made:"), ASK)
+end = time.monotonic() + 30
+while not pipes() and time.monotonic() < end: time.sleep(0.2)
+name = pipes()[0]
+ok("its name is random", re.fullmatch(r"blood-mail-[0-9a-f]{32}", name), name)
+(pathlib.Path(os.environ["PUBLIC"]) / "open.ps1").write_text("try { $p = New-Object IO.Pipes.NamedPipeClientStream('.', $args[0], 'InOut'); $p.Connect(3000); 'opened' } catch { $_.Exception.GetBaseException().GetType().Name }")
+code, out, err = power(f"""$s = ConvertTo-SecureString 'Xy7-invented-Word' -AsPlainText -Force
+New-LocalUser stranger -Password $s | Out-Null
+$c = New-Object Management.Automation.PSCredential("$env:COMPUTERNAME\\stranger", $s)
+$o = "$env:PUBLIC\\said.txt"
+Start-Process powershell -Credential $c -LoadUserProfile -WorkingDirectory $env:PUBLIC -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',"& '$env:PUBLIC\\open.ps1' {name} | Set-Content '$env:PUBLIC\\from-stranger.txt'"
+Get-Content "$env:PUBLIC\\from-stranger.txt" """)
+ok("another user cannot open it", out.strip() == "UnauthorizedAccessException", out + err[-500:])
+# The same user with another program: it is let in by Windows, gets nothing, and the pipe is used up.
+got = None
+try:
+    with open("\\\\.\\pipe\\" + name, "r+b", buffering=0) as f:
+        try: got = f.read(100)
+        except OSError: got = b""
+except OSError as e: got = b""
+ok("a program that is not the helper gets nothing", not got, got)
+out = p.communicate(timeout=120)[0]
+ok("then it stops, and nothing is left", b'"stop"' in out and not pipes() and not tasks() and not (HOME / "blood-mail-accounts").exists() and len(status()) == had, out)
+t0 = time.monotonic()
+p = other(lambda t: t.replace(MARK, "        if not made:"), ASK)
+out = p.communicate(timeout=120)[0]
+ok(f"when nobody comes the pipe closes ({time.monotonic() - t0:.0f} s)", b"does not answer" in out and time.monotonic() - t0 < 50 and not pipes() and not tasks(), out)
+# Ended by force between making the task and starting it: nothing of ours can remove it any more, but Windows does.
+p = other(lambda t: t.replace(MARK, "        os._exit(9)\n" + MARK).replace("LIFE = 360", "LIFE = 40"), ASK)
+p.wait(60)
+ok("after it is ended by force the task is there", tasks() == 1 and not pipes())
+end = time.monotonic() + 400
+while tasks() and time.monotonic() < end: time.sleep(5)
+ok(f"and Windows removes it by itself ({time.monotonic() - end + 400:.0f} s)", not tasks())
+# Ended by force just after it was started: the helper removes the task and its files, and no account comes without a password.
+p = other(lambda t: t.replace("        # Nobody can come to the pipe later", "        os._exit(9)\n        # Nobody can come to the pipe later"), ASK)
+p.wait(60)
+time.sleep(10)
+print("  accounts before and after:", had, len(status()))
+ok("ended by force after the start: no task, no pipe and no half account", not tasks() and not pipes() and len(status()) == had)
+shutil.rmtree(HOME / "blood-mail-accounts", ignore_errors=True)
 
 title("the window shows them without a restart")
 parts = seen(window.pid, "accounts")
@@ -274,14 +391,14 @@ print("  said to the servers since:", sorted(new))
 title("again, with a wrong password, and with a connection that goes")
 n = asked()
 code, out = run(EIGHT, "add")
-ok("those that are there are passed over, and no password is fetched", code == 0 and asked() == n and out.count("springes over") == 8)
+ok("those that are there are passed over, and no password is fetched", code == 0 and asked() == n and out.count("springes over") == 8 and "oprettet nu: 0" in out)
 BOXES["wrong@example.com"], BOXES["next@example.com"], BOXES["gone@example.com"] = Box("right"), Box("right"), Box("right")
 BOXES["gone@example.com"].cut = -1
 (TOP / "items.json").write_text(json.dumps(items + [{"name": f"Mail: {a}@example.com (test)", "login": {"password": p}} for a, p in (("wrong", "not right"), ("next", "right"), ("gone", "right"), ("many", "a"), ("many", "b"))]), "utf-8")
 BOXES["many@example.com"] = Box("a")
 had = len(status())
 for first, why in ("wrong", "tager ikke koden"), ("gone", "svarer ikke"), ("many", "entydigt"):
-    code, out = run([f"{first}@example.com", "next@example.com"], "add")
+    code, out = run([f"{first}@example.com", "next@example.com"], "first")
     ok(f"{first}: it stops, no account is made, and the next one is not tried", code == 1 and why in out and len(status()) == had and BOXES["next@example.com"].logins == 0, out)
 ok("a wrong password is tried once", BOXES["wrong@example.com"].logins == 1, BOXES["wrong@example.com"].logins)
 
@@ -295,7 +412,7 @@ print("  said to its server since:", [w for w, _ in BOXES[EIGHT[7]].said[said:]]
 title("with a key that lies open, as after an old installation")
 code, out, err = mail("key", "open")
 ok("the key is opened", code == 0, err)
-code, out = run([EIGHT[7]], "add")
+code, out = run([EIGHT[7]], "first")
 ok("the same way works with that too", code == 0)
 
 title("everything that was said to any server")
