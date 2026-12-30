@@ -16,3 +16,11 @@ int32_t mail_desk_held(void);
 /* Goes on with the drag that the owner has begun, now with these files. They have a zero between them, and are in the same folder. It comes
    back when the button is let go: 1 is that somebody took copies of them, 0 is that nobody did or that this system cannot, and -1 is failed. */
 int32_t mail_desk_drag(const uint8_t *paths, size_t length);
+
+/* Takes files that are dropped on the window of the thread that asks. 1 is that it does from now on, 0 is that this system cannot, and -1 that
+   there is no window yet. */
+int32_t mail_desk_listen(void);
+
+/* The files that were dropped since it was last asked, with a line break between them, and how many bytes that is. 0 is none. -1 is that they
+   were too many, or their names too long for the room, and then none of them are given. */
+int64_t mail_desk_dropped(uint8_t *out, size_t length);
