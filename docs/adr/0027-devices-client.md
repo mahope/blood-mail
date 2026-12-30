@@ -2,24 +2,37 @@
 
 Date: 2026-12-26. Status: the third step of [ADR 20](0020-devices.md), built for the daemon and the command line. The window and the phone are not in it.
 
-**What travels:** accounts (name, address, servers, sender addresses), and for each address the signatures, the name and what is used where. **No mail and no password.** A device says which
+**Nothing is shared before the owner has chosen it.** A daemon on a device that is not signed in asks nobody. After `create` nothing is sent but the device itself. `choose-shared` (`mail devices share ACCOUNT ...`,
+`share --all`, `share none`) says which mail accounts are shared, all of them each time. It is about the device that it is done on:
+
+- An account that is not in the choice gets a row with a no. That holds until the owner says something else on that device, also when another device shares the account again.
+- An account without a row was never asked about, such as one that is added later. It is not sent. If another device shares the same account, the two are joined, because the owner chose it there.
+- What is left out stays on all devices. Its mark says that it was *left* and not removed, so the others are told (`unshared`) and are not asked whether to remove anything.
+- Signatures that belong to no address are shared only while an account is, in all ways: a new one, a change and a deletion. When nothing is shared, their pieces are let go, and say nothing about a signature here. Shared again, a
+  piece is linked with a signature that says the same, or comes as a new one. So a deletion from that time is never sent, and what was changed is there twice rather than lost.
+
+**What travels:** accounts (name, address, servers, sender addresses), and for each address the signatures, the name and what is used where. A signature that belongs to no address is a piece of its own, and goes along as soon as one account is shared, because any address can use it. An address says which one it uses by the
+name of that piece. When a device does not have it, its own choice stays, and the state says so. **No mail and no password.** A device says which
 accounts wait for a password. Whether an account is read-only is said on each device and does not travel, so ADR 20's table is changed there. What an agent may do does not travel either.
 
 **A received account is read-only and has no password**, until the owner says something else on that device. If the same account is there already (address, server and user), it stays as it is and the two are linked.
 Which server the password goes to is said before it is typed, because another device chose it. An account that signs in at a provider is only taken with that provider's own server.
 
+**A picture in a signature** that came from another device is fetched by each device by itself, once, as when the owner keeps a signature ([ADR 19](0019-who-it-is-from.md)). So a device that was stolen can learn the internet addresses of the
+others, until it is taken out, by writing a signature with a picture on a server of its own.
+
 **Where things are.** The package `devices` has it all, and never waits: it says what to ask the server next, and takes in the answer. The daemon has one task that asks, and that never sees the store.
 
 - **The vault:** the account key, the code, the token and the secret halves of the device's keys, in one file with a number in its name. What is needed once, the password and the invitation, is in files of
   its own until the server has answered or 10 minutes have passed. That time is looked at also when nothing else is due, and begins anew when the clock was set back.
-- **The database, format 21:** `devices` has one row: the server, the name, *which file in the vault counts*, the number and the sum of the last key, the list that was said yes to, how far the pieces are read, the
+- **The database, format 21:** `devices` has one row: the server, the name, the mark of this device, whether the owner has chosen, *which file in the vault counts*, the number and the sum of the last key, the list that was said yes to, how far the pieces are read, the
   errand and how it went. `device_pieces` has for each piece its number, its sum, what all agreed on and how it looked here then, so a change here is what differs from that. `device_gone` has the names that went.
-  `device_questions` has what waits for the owner, with the sealed bytes that it is about.
+  `device_shares` has what the owner said about each account. `device_questions` has what waits for the owner, with the sealed bytes that it is about.
 - **One step:** the new file in the vault is written first. Then one transaction points to it and changes the list, the sum and the names that went. If it stops before that, all is as before. The other file is deleted afterwards, or at the next start.
 
 **States:** `none`, `making`, `signing-in`, `on`, `asking` (a list or a key waits for a yes, and nothing is exchanged), `refused` (the owner said no to a list: nothing new until a new key, or signing in again), `refused-key` (the
 owner said no to a new key: this device cannot make one after that, so only signing in again helps, or a new account), `out` (the token is
-gone: sign in again). An errand with a password is one of `make`, `sign-in`, `new-key` (also takes devices out) and `check` (before the code is shown). `leave` needs none: this device signs out at the server, and
+gone: sign in again). An errand with a password is one of `make`, `sign-in`, `new-key` (also takes devices out) and `check` (before the code is shown). A password is tried with a word of its own at the server, `check`, first and alone, so a wrong one is used once and never together with something that changes anything. `leave` needs none: this device signs out at the server, and
 forgets its keys also when the server does not answer.
 
 **A question** has a number, and is about exact bytes. When the yes comes, it is read again with what the device has then. If the difference is another one, the yes does not count and there is a new question. These are
@@ -54,14 +67,17 @@ an account that is used here: that is a question of its own.
 | `mail devices` | `devices` | An agent too, but it is only told the state and how many questions wait |
 | `mail devices create ADDRESS NAME --device NAME`, `sign-in ADDRESS NAME --device NAME` | `make-devices`, `join-devices` | The owner |
 | `mail devices answer NUMBER yes`, or `no` | `answer-devices` | The owner |
+| `mail devices share ACCOUNT ...`, `share --all`, `share none` | `choose-shared` | The owner |
 | `mail devices new-key [--without DEVICE]` | `change-devices-key` | The owner |
 | `mail devices code` | `check-devices-password` | The owner |
+| When the code is written down, in the window | `saw-devices-code`, with the number of the code that was shown, so a newer one is still said to be new | The owner |
 | `mail devices sign-out` | `leave-devices`. The mail and the accounts stay | The owner |
 
 ADR 20 said that an agent can be given these. It cannot. The command reads the password, the code and the invitation from the terminal or a pipe and puts them in the vault; the action has none of them, and only says that they are there. They need a daemon that runs.
 
 **When two have the same:** the first time that an account or a signature here meets one from another device, what is here stays. After that each field that was changed goes to the others, and if two changed the same
-one, the last to reach the server counts. If two devices shared the same mail account at the same moment, the piece with the smaller name stays, and the other is removed from the server.
+one, the last to reach the server counts. A field that did not change there changes nothing here, also when it is another one than here. Of the addresses to send from, only what was put in or taken out is. A signature written at an address in other
+words than what all agreed on belongs to that device: it is not sent, and nothing from elsewhere writes over it or deletes it. What came and could not be done yet, such as using a signature that has not come, is noted on its row (`waits`) and is done later, and only that. If two devices shared the same mail account at the same moment, the piece with the smaller name stays, and the other is removed from the server.
 
 **What a hostile server can do:** say nothing, or say old things. An answer that does not get any further is not asked for again at once, and one that the store would not have is said as a problem and
 stops nothing else. The same piece twice in one reading, or one that comes in the wrong order, is not taken, and after 100 pages or 5000 pieces it is not listened to until later. When it
