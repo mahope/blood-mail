@@ -8,6 +8,8 @@
 #include "AndroidApp.h"
 
 int32_t blood_android_register_view(uint64_t java_vm);
+uint64_t mail_widget(const uint8_t *folder, size_t folder_len, uint32_t shows, uint8_t *out, size_t room);
+int64_t mail_archive(const uint8_t *folder, size_t folder_len, int64_t message, int64_t seal);
 bool mail_begin(void);
 void mail_work(const uint8_t *folder, size_t len);
 bool mail_wait(void);
@@ -127,13 +129,44 @@ static jbyteArray tidings(JNIEnv *env, jclass cls, jbyteArray folder, jbyteArray
     return said;
 }
 
+enum { MOST_PATH = 1024 };
+
+// How long the path is, or 0.
+static size_t path_in(JNIEnv *env, jbyteArray folder, uint8_t path[MOST_PATH]) {
+    jsize n = (*env)->GetArrayLength(env, folder);
+    if (n <= 0 || n > MOST_PATH) return 0;
+    (*env)->GetByteArrayRegion(env, folder, 0, n, (jbyte *)path);
+    return (size_t)n;
+}
+
+// Nothing when it is not known. Eight lines of what is cut to a line are far smaller than the room for them.
+static jbyteArray widget(JNIEnv *env, jclass cls, jbyteArray folder, jint shows) {
+    (void)cls;
+    uint8_t path[MOST_PATH], out[16 << 10];
+    size_t f = path_in(env, folder, path);
+    if (!f) return NULL;
+    uint64_t n = mail_widget(path, f, (uint32_t)shows, out, sizeof out);
+    jbyteArray said = NULL;
+    if (!stopped("widget") && n > 0 && n <= sizeof out && (said = (*env)->NewByteArray(env, (jsize)n))) (*env)->SetByteArrayRegion(env, said, 0, (jsize)n, (const jbyte *)out);
+    return said;
+}
+
+static jlong archive(JNIEnv *env, jclass cls, jbyteArray folder, jlong message, jlong seal) {
+    (void)cls;
+    uint8_t path[MOST_PATH];
+    size_t f = path_in(env, folder, path);
+    if (!f) return 0;
+    int64_t undo = mail_archive(path, f, message, seal);
+    return stopped("archive") ? 0 : undo;
+}
+
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     JNIEnv *env = NULL;
     if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
     jclass cls = (*env)->FindClass(env, "io/github/mahope/bloodmail/Bridge");
     if (!cls) return JNI_ERR;
-    const JNINativeMethod m[] = {{"begin", "()Z", begin}, {"work", "([B)V", work}, {"waitForNews", "()Z", wait_for_news}, {"carry", "()V", carry}, {"tidings", "([B[BI)[B", tidings}};
+    const JNINativeMethod m[] = {{"begin", "()Z", begin}, {"work", "([B)V", work}, {"waitForNews", "()Z", wait_for_news}, {"carry", "()V", carry}, {"tidings", "([B[BI)[B", tidings}, {"widget", "([BI)[B", widget}, {"archive", "([BJJ)J", archive}};
     if ((*env)->RegisterNatives(env, cls, m, sizeof m / sizeof m[0]) != JNI_OK) return JNI_ERR;
     g_order = (*env)->GetStaticMethodID(env, cls, "order", "(I[B)V");
     g_bridge = (*env)->NewGlobalRef(env, cls);

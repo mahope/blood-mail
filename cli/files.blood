@@ -34,19 +34,53 @@ fn save_all(mut d: Door, message: i64, folder: str, json: bool, now: i64) -> Sai
     Said { text: "${w.finish()}\n", well: true }
 }
 
+/// Saves the large files of each message, and takes them out of the copy here only when all of them were saved.
+fn take_out(mut d: Door, messages: Vec<i64>, folder: str, json: bool, now: i64) -> Said needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if messages.len() == 0 || folder.len() == 0 { fail .Invalid { why: "say which messages, and with --to where their files are saved" } }
+    let done: Vec<str> = []
+    let count: u64 = 0
+    for message in messages {
+        let .Mail { mail } = d.run(.Read { message }, now)? else { fail .Failed { why: "the answer is not a message" } }
+        let numbers: Vec<i64> = []
+        for n in 0..mail.files.len() {
+            if mail.files[n].packed || mail.files[n].size < core.TAKE_OUT_FROM || mail.files[n].name.ends_with(core.TAKEN_ENDING) { continue }
+            let .File { file, bytes } = d.run(.GetAttachment { message, number: n + 1 }, now)? else { fail .Failed { why: "the answer is not a file" } }
+            let r: Result<str, keep.Trouble> = try keep.save(folder, file.name, bytes)
+            match r {
+                .Ok(name) => done.push("saved ${core.with_hidden_shown(keep.joined(folder, name))}\n")
+                .Err(t) => fail .Failed { why: "${t.why}. Nothing was taken out of message $message" }
+            }
+            numbers.push(n.to_i64() + 1)
+        }
+        if numbers.len() == 0 { continue }
+        let _ = d.run(.TakeOutFiles { message, numbers: numbers.clone(), folder: keep.name_of(folder) }, now)?
+        count += numbers.len()
+    }
+    if json { return Said { text: "{\"taken\":$count}\n", well: true } }
+    done.push(if count == 0 { "there was no large file to take out\n" } else { "took ${plural(count, "file", "files")} out of the copy here\n" })
+    Said { text: std.text.join(done, ""), well: true }
+}
+
 /// Reads files and puts them in a draft, all or none.
-fn attach(mut d: Door, draft: i64, paths: Vec<str>, json: bool, now: i64) -> Said needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+fn attach(mut d: Door, draft: i64, paths: Vec<str>, size: str, json: bool, now: i64) -> Said needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let .Some(photos) = keep.photo_size_of(size) else { fail .Invalid { why: "the size is original, medium or small" } }
     let files: Vec<store.NewFile> = []
     let room: u64 = store.MAX_DRAFT_BYTES
     for p in paths {
-        let r: Result<Vec<u8>, keep.Trouble> = try keep.read(p, room)
-        match r {
-            .Ok(data) => {
-                room -= data.len()
-                files.push(store.NewFile { name: keep.name_of(p), data: data.clone() })
-            }
+        let most: u64 = if photos != .Original && keep.can_shrink(p) { keep.MOST_PHOTO_FILE } else { room }
+        let r: Result<Vec<u8>, keep.Trouble> = try keep.read(p, most)
+        let data: Vec<u8> = match r {
+            .Ok(data) => data.clone(),
             .Err(t) => fail .Invalid { why: t.why.clone() },
         }
+        let made: Result<keep.Ready, keep.Trouble> = try keep.ready(keep.name_of(p), move data, photos)
+        let ready: keep.Ready = match made {
+            .Ok(x) => keep.Ready { name: x.name.clone(), data: x.data.clone() },
+            .Err(t) => fail .Invalid { why: t.why.clone() },
+        }
+        if ready.data.len() > room { fail .Invalid { why: "${ready.name} is ${core.size_text(ready.data.len())}, and there is room for ${core.size_text(room)}" } }
+        room -= ready.data.len()
+        files.push(store.NewFile { name: ready.name.clone(), data: ready.data.clone() })
     }
     let out: actions.Output = d.run(.Attach { draft, version: .None, files }, now)?
     // Said now, while something can still be done about it.
@@ -58,4 +92,54 @@ fn attach(mut d: Door, draft: i64, paths: Vec<str>, json: bool, now: i64) -> Sai
 /// What to say about a draft that the server will not take.
 fn too_large(s: actions.Sheet) -> Option<str> {
     if s.largest is .Some(most) && s.size > most { .Some("this message will be about ${core.size_text(s.size)}, and the server takes at most ${core.size_text(most)}, so it cannot be sent") } else { .None }
+}
+
+@derive(cli.Command)
+enum FaceCommand {
+    /// Who has a picture
+    List {}
+    /// Give an address a picture from a file of yours
+    Add {
+        @cli.Command(positional: true, value_name: "ADDRESS")
+        address: str,
+        @cli.Command(positional: true, value_name: "FILE")
+        file: str,
+    }
+    /// Take the pictures that are written into a file of contacts (.vcf). Nothing is fetched from the net
+    Import {
+        @cli.Command(positional: true, value_name: "FILE")
+        file: str,
+    }
+    /// Take away the picture of an address
+    Remove {
+        @cli.Command(positional: true, value_name: "ADDRESS")
+        address: str,
+    }
+}
+
+/// Those in a file of contacts that have a picture in it, or the one picture that was chosen, each cut to a small square.
+fn face_call(c: FaceCommand) -> actions.Call needs { std.sys.Fs } fails { actions.Refusal } {
+    match c {
+        .List {} => .ListFaces,
+        .Remove { address } => .RemoveFace { address: address.clone() },
+        .Add { address, file } => {
+            let small: Option<Vec<u8>> = keep.face_of(read_for_face(file, keep.MOST_PHOTO_FILE)?)
+            let .Some(picture) = small else { fail .Invalid { why: "that file is not a picture that can be read: JPEG, PNG or WebP" } }
+            .SetFaces { faces: [store.NewFile { name: address.clone(), data: picture.clone() }] }
+        }
+        .Import { file } => {
+            let faces: Vec<store.NewFile> = []
+            for x in keep.faces_of_contacts(read_for_face(file, keep.MOST_CONTACTS_FILE)?, actions.MOST_PORTRAITS) { faces.push(store.NewFile { name: x.0.clone(), data: x.1.clone() }) }
+            if faces.len() == 0 { fail .Invalid { why: "nobody in that file has both an address and a picture" } }
+            .SetFaces { faces }
+        }
+    }
+}
+
+priv fn read_for_face(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { actions.Refusal } {
+    let r: Result<Vec<u8>, keep.Trouble> = try keep.read(path, most)
+    match r {
+        .Ok(data) => data.clone(),
+        .Err(t) => fail .Invalid { why: t.why.clone() },
+    }
 }

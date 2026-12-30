@@ -16,6 +16,9 @@ from the name shows them all, with the number of unread for each. Writing part o
 - The names in the line are also the way back. `Esc` goes one step back, to the same line and the same place in the list.
 - **Agents** and **Stop** are at the same place in every state, also in the middle of a draft. Without an agent the window never
   says the word, except in the settings.
+- **The line between the list and the thread can be dragged** within the 7 points around it. The list can also be left out. Both are remembered.
+- **Tabs are a row of 36 under the list and the thread**, and only there when something is kept in one. When they do not all fit, the row follows the open one.
+- **Back and forward** go between what was seen, also in another folder. A tab and a step back both find a message that was moved since.
 
 ## What the list says
 
@@ -24,6 +27,9 @@ from the name shows them all, with the number of unread for each. Writing part o
    goes before the rule.
 2. **Today**, **Yesterday**, **Last 7 days**, and months after that, in order of time.
 
+`Y` is all of a morning on one page: who waits, what comes back or leaves today, and mail with a time in it. In the morning it has a dot and no number, until it was
+looked at. A thread in two accounts is one line in the list of all inboxes.
+
 A question mark is one sign that something is asked for. "I suggest", "let me know", "please send" and the same in Danish, with and without a question
 mark, are others. The words are lists, one for each language, as those about a file are ([ADR 16](adr/0016-check-before-sending.md)). A mailing
 list is known by the head of the message and never by its name. When a message asks for several things, the first that is not a courtesy is shown: not
@@ -31,6 +37,10 @@ list is known by the head of the message and never by its name. When a message a
 
 **When the rule is good enough.** Counted on 200 messages that people really got: at most 1 of 5 that are shown is wrong, and at most 1 of 10 is missing. Until
 then the group is not shown, and the list is in order of time alone.
+
+**Your way.** A line for each message, groups by sender, subject, size or files, what was archived kept faint for a week, and up to three lines of
+each message are choices, not the usual. So are hours for mail: between them the inbox is a page with the next hour and one button, "Show mail now".
+It is not a lock. Search, folders of other kinds and the daemon work as always, and nothing is said of numbers meanwhile.
 
 People are in full weight while unread. What machines send is quieter, and never bold. `P` shows only people, and says how many are hidden.
 
@@ -49,6 +59,10 @@ People are in full weight while unread. What machines send is quieter, and never
 - No text is ever lost. A draft that gives way to another is among the drafts, and every line there can be opened.
 - `C` is always a new and empty message. It goes from the account that is open, or else from the address used last.
 - An answer without a word in it is asked about once before it is sent, as other slips are.
+- **A PDF opens where the message was**, with a click on it. Esc goes back to the message. "Open outside" is always there, also when the page cannot be drawn.
+- **Who signed a message stands between its first lines and its text**, in one sentence. A signature is grey only when it fits and somebody vouches for the key.
+  Otherwise it has the colour of the text. There is no lock and no green tick: those say more than is known.
+- An encrypted message has the button "Open with your key" there. What it opens goes away with the thread.
 
 ### From, and the signature
 
@@ -69,6 +83,16 @@ People are in full weight while unread. What machines send is quieter, and never
   and the line says so. If something had just left, the line says that too.
 - Stopping twice does not start them again. Starting is a choice of its own.
 - "No" takes one letter only while the request itself is in use, not after a click somewhere else.
+- A reason is written under the bar, over the message, so that the message can be read meanwhile. `Esc` takes the field away and not the request.
+- To correct a request opens it where drafts are written. It is the owner's from then on, and closing it sends nothing.
+- Making an agent and what it can reach are in the settings. The token is never shown, only what to copy for the program that is the agent.
+
+## Rules, feeds and the time away
+
+- "Block sender" is in the menu of a message. Rules are made from a search in the settings under **Rules and blocked**, where "On" is there only after "Try".
+- **Set aside** is a place under the others, and only when something is there. A folder of a feed is under it, with its unread articles.
+- "Answer while you are away" is a row under an account whose server offers it. It says that the server has not heard yet, or would not, until it has.
+- The server of an account in the settings says how full the mailbox is, when it tells.
 
 ## Undo, and what is on its way
 
@@ -90,7 +114,7 @@ These words find something in the palette, or an honest sentence: delete, trash,
 
 ## Sizes
 
-All sizes are in points at 100 %. `Ctrl` with `+` scales the whole window, up to 150 %, and widths are counted in scaled points.
+All sizes are in points at 100 %. `Ctrl` with `+` and `-` scales everything in the window, from 90 to 130 %, and `Ctrl+0` goes back to what the system has. Widths are counted in scaled points.
 
 - **Edges**: text 48 from the left edge of its column and 32 from the right. In the margin: the bar of the chosen line at 8 (3 by 24), the box at 13 (14), the
   dot at 34 (6). Names, titles, buttons and text share the edge at 48.
@@ -103,6 +127,8 @@ All sizes are in points at 100 %. `Ctrl` with `+` scales the whole window, up to
 - **Lists under From and Signature**: 584 wide and 12 outside the text on both sides, at most 376 high, edge 1, corner 8. Search field 40, lines 32, names of groups 28. Account 104,
   signature 96.
 - **The text field** is at least 140 high, or 84 in a small window.
+
+The window opens as large as it was when it was closed. On Windows and a Mac it is also where it was, on the same screen, unless that screen is gone.
 
 ### How many columns
 
@@ -145,6 +171,11 @@ Instrument Sans, 400 and 600.
 | 24 / 28 | the line at the top. Letters -0.018 em, words 0.05 em |
 
 Times have figures of one width, and end at the right edge.
+
+## Language
+
+English, and Danish when it is chosen ([ADR 43](adr/0043-languages.md)). Danish is often longer, so nothing gets a width that only its English fits: a row of buttons goes on to another line, and a
+name in a line is cut with `…` after what stands beside it has had its room. The tests draw every page in both.
 
 ## Motion
 

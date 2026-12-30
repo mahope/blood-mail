@@ -1,0 +1,150 @@
+namespace app
+
+// What the phone shows of the inbox on its home screen, and what a press there does. Everybody who sees the phone can read it, so it has no more than the
+// owner chose for it: what is left out here is never given to Java. Only the daemon opens the store, and this asks it, as everything else does. It asks no
+// server for anything. See docs/adr/0053-home-screen.md.
+
+/// What the owner lets it show. The numbers are the same in `Widget.java`.
+@derive(Copy, Eq, Show)
+pub enum Shows { Count, Who, All }
+
+pub fn shows_of(number: u32) -> Shows { match number { 1u32 => .Who, 2u32 => .All, _ => .Count } }
+
+/// The host tells what was pressed, see [[Pocket.pressed]]. The number is the same in `Bridge.java`.
+const TOLD_PRESSED: i32 = 8
+/// So many threads are given at most. Java shows those that there is room for.
+const IN_WIDGET: u64 = 8
+/// From here on it only says that there are more.
+const MOST_COUNTED_HERE: i64 = 100
+/// So many threads with something unread are looked through. Those of a private account are among them, and are not counted.
+priv const MOST_UNREAD: u64 = 500
+/// Android lets what a press began run for ten seconds.
+priv const WIDGET_NS: u64 = 8_000_000_000
+
+/// The threads that it can show: those in the list of all inboxes, so none that is snoozed or in an account that the owner keeps apart, and none of an
+/// account that is private.
+fn for_widget(threads: Vec<store.ThreadRow>, accounts: Vec<store.Account>) -> Vec<store.ThreadRow> {
+    [t.clone() for t in threads if t.archived == 0 && t.here.len() > 0 && accounts.view_of().any({ a => a.id == t.newest.account && !a.private })]
+}
+
+/// What was shown, as a number. A press on a line does nothing when the store has anything else there now, such as one more message in the thread, or a
+/// message of another account that got the numbers of one that was removed.
+fn seal_of(t: store.ThreadRow) -> i64 {
+    let r: store.Row = t.newest
+    std.hash.xxh64(std.bytes.of_str("${r.id}\n${r.account}\n${r.date}\n${numbers(t.here)}\n${r.address}\n${r.subject}"), 0).to_i64()
+}
+
+/// Whether there can be a code to sign in with in what the line would say. One too many does no harm.
+priv fn has_code(t: store.ThreadRow) -> bool { t.code.len() > 0 || core.codes_in(t.newest.subject, t.newest.preview).len() > 0 }
+
+/// How many messages are not read. Then three lines for each thread: its number, its seal, whether it is unread and whether there is a code in it; who it
+/// is from; and what it is about. With `.Count` there is only the first line, and with `.Who` and with a code the last of the three is empty.
+fn widget_text(shows: Shows, list: Vec<store.ThreadRow>, unread: Vec<store.ThreadRow>) -> str {
+    let n: i64 = 0
+    for t in unread { n += t.unread }
+    let out: str = if n >= MOST_COUNTED_HERE { "${MOST_COUNTED_HERE - 1}+" } else { "$n" }
+    if shows is .Count { return out }
+    for i in 0..std.num.min(list.len(), IN_WIDGET) {
+        let t: store.ThreadRow = list[i].clone()
+        let code: bool = has_code(t)
+        let who: str = teller(t.newest)
+        if code { who = core.hide_codes(who, core.codes_in(t.newest.subject, t.newest.preview)) }
+        out.push("\n${t.newest.id} ${seal_of(t)} ${if t.unread > 0 { "1" } else { "0" }} ${if code { "1" } else { "0" }}\n$who\n${if shows is .All && !code { a_line(t.newest.subject).trim().clone() } else { "" }}")
+    }
+    out
+}
+
+/// What it shows now, or nothing when the store does not answer. Then what stands there is left as it is.
+pub fn tell_widget(folder: str, shows: Shows) -> str needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
+    let path: str = store_in(own_folder(folder))
+    let end: u64 = std.sys.Clock.now() + WIDGET_NS
+    let out: str = ""
+    while out.len() == 0 {
+        if dial_store(path, end) is .Some(c) {
+            let r: Result<str, actions.Refusal> = try widget_now(mut c, shows)
+            c.close()
+            if r is .Ok(text) { out = text.clone() } else { std.sys.Clock.sleep(std.time.millis(200)) }
+        } else { return "" }
+    }
+    out
+}
+
+/// Archives the thread that was shown with this number and this seal. Gives the number that undoes it, or 0 when nothing was done.
+pub fn widget_archives(folder: str, message: i64, seal: i64) -> i64 needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
+    // It is asked once: when the answer is lost, nobody knows whether it was done.
+    let .Some(c) = dial_store(store_in(own_folder(folder)), std.sys.Clock.now() + WIDGET_NS) else { return 0 }
+    let r: Result<i64, actions.Refusal> = try archive_shown(mut c, message, seal)
+    c.close()
+    if r is .Ok(undo) { undo } else { 0 }
+}
+
+/// The daemon in this program, which can have been started a moment ago.
+priv fn dial_store(path: str, end: u64) -> Option<daemon.Client> needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } {
+    while std.sys.Clock.now() < end {
+        let found: Result<Option<daemon.Client>, actions.Refusal> = try daemon.Client.connect(path)
+        match move found {
+            .Ok(.Some(c)) => { return .Some(move c) }
+            .Ok(.None) | .Err(_) => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    .None
+}
+
+priv fn widget_now(mut c: daemon.Client, shows: Shows) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } { widget_says(shows, { x => try c.run(x) })? }
+
+priv fn archive_shown(mut c: daemon.Client, message: i64, seal: i64) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } { archives_shown(message, seal, { x => try c.run(x) })? }
+
+priv fn inbox_now(wish: store.Wish, limit: u64, accounts: Vec<store.Account>, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Vec<store.ThreadRow> fails { actions.Refusal } {
+    if ask(.Arrange { folder: .None, wish, before: .None, limit })? is .Arranged { list, .. } { for_widget(list, accounts) } else { [] }
+}
+
+/// With `.Count` nothing about a single message is even asked for but how many are unread.
+fn widget_says(shows: Shows, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> str fails { actions.Refusal } {
+    let accounts: Vec<store.Account> = if ask(.ListAccounts)? is .Accounts { list } { list.clone() } else { [] }
+    let unread: Vec<store.ThreadRow> = inbox_now(store.Wish { unread: true }, MOST_UNREAD, accounts, ask)?
+    widget_text(shows, if shows is .Count { [] } else { inbox_now(store.Wish {}, LOOKED_AT, accounts, ask)? }, unread)
+}
+
+/// It goes the same way as the button in the app: `actions.run` checks it, writes it down, and gives the number that undoes it.
+fn archives_shown(message: i64, seal: i64, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> i64 fails { actions.Refusal } {
+    let accounts: Vec<store.Account> = if ask(.ListAccounts)? is .Accounts { list } { list.clone() } else { [] }
+    for t in inbox_now(store.Wish {}, LOOKED_AT, accounts, ask)? {
+        if t.newest.id != message || seal_of(t) != seal { continue }
+        return if ask(.Archive { messages: t.here.clone(), partly: false })? is .Changed { undo: .Some(n), .. } { n } else { 0 }
+    }
+    0
+}
+
+// ---- in the app
+
+/// What the owner pressed on the home screen: "open" and a message, or "undo" and what was archived there since the app was open. Android gives it to
+/// the app itself, and no other app can. Anything else is nothing.
+fn Pocket.pressed(mut p: Pocket, text: str) {
+    let parts: Vec<str> = text.split(" ")
+    let ids: Vec<i64> = []
+    for i in 1..parts.len() {
+        let n: i64 = std.num.parse_i64(parts[i]) ?? 0
+        if n > 0 && ids.len() < MOST_UNDONE { ids.push(n) }
+    }
+    if ids.len() == 0 { return }
+    if parts[0] == "open" {
+        // A draft that is open is saved and closed, as when a line of the list is pressed.
+        p.places = false
+        p.s.listing = .None
+        p.s.beside.told = ids[0]
+        p.s.go_to_told()
+    } else if parts[0] == "undo" {
+        for id in ids {
+            p.s.past.push(Past { change: id, lines: [], place: p.s.place, what: p.s.tr("Archived on the home screen") })
+            p.s.changed(id, "", "")
+        }
+        p.s.look()
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new<Msg>()
+        cmds.after(std.time.millis(p.s.note_ms), .Hush { note: p.s.notes })
+        p.absorbs(move cmds)
+    }
+}
+
+/// So many of them are offered to be undone.
+priv const MOST_UNDONE: u64 = 20

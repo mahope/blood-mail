@@ -30,6 +30,62 @@ priv fn glued(all: Vec<Vec<u8>>) -> Vec<u8> {
 /// A shell instead of the program.
 priv fn sh(script: str, patience: u64 = 2_000_000_000) -> Apart { Apart { program: "/bin/sh", args: ["-c", script.clone()], patience: .Some(patience) } }
 
+/// How long a process of these tests has where it is not to be too slow. The shell of Windows needs a while to begin.
+fn time_to_begin() -> u64 { if std.os.target() is .Windows { 60_000_000_000 } else { 2_000_000_000 } }
+
+/// What a process in place of the program does, one after the other.
+enum Doing {
+    /// Says what is in this file.
+    Say { path: str }
+    /// Reads so many bytes and does nothing with them.
+    Eat { bytes: u64 }
+    /// Says so many bytes that are 0.
+    Zeros { bytes: u64 }
+    /// Says everything that it hears, until it hears no more.
+    Echo
+    /// Puts one more `x` in this file.
+    Mark { path: str }
+    /// Ends with 101 when this file is not there yet, and makes it.
+    EndsOnce { path: str }
+    End { code: u64 }
+    /// Ends as one that the system stops.
+    Killed
+    /// Goes on for a minute without a word.
+    Sleep
+}
+
+/// A process that does this. It is the same for every system, in the shell that each has.
+fn doing(steps: Vec<Doing>, patience: u64 = time_to_begin()) -> Apart {
+    if !(std.os.target() is .Windows) {
+        let all: Vec<str> = [match x {
+            .Say { path } => "cat '$path'",
+            .Eat { bytes } => "head -c $bytes >/dev/null",
+            .Zeros { bytes } => "head -c $bytes /dev/zero",
+            .Echo => "cat",
+            .Mark { path } => "printf x >> '$path'",
+            .EndsOnce { path } => "if [ ! -e '$path' ]; then : > '$path'; exit 101; fi",
+            .End { code } => "exit $code",
+            .Killed => "kill -9 $$$$",
+            .Sleep => "sleep 60",
+        } for x in steps]
+        return sh(std.text.join(all, "; "), patience)
+    }
+    // Every byte goes through as it is, which `cmd.exe` does not promise.
+    let all: Vec<str> = ["$$i=[Console]::OpenStandardInput()", "$$o=[Console]::OpenStandardOutput()"]
+    for x in steps { all.push(match x {
+        .Say { path } => "$$b=[IO.File]::ReadAllBytes('$path'); $$o.Write($$b,0,$$b.Length); $$o.Flush()",
+        .Eat { bytes } => "$$n=$bytes; $$b=New-Object byte[] 65536; while($$n -gt 0){ $$k=$$i.Read($$b,0,[Math]::Min($$n,65536)); if($$k -le 0){ exit 3 }; $$n-=$$k }",
+        .Zeros { bytes } => "$$b=New-Object byte[] $bytes; $$o.Write($$b,0,$$b.Length); $$o.Flush()",
+        .Echo => "$$b=New-Object byte[] 65536; while(($$k=$$i.Read($$b,0,65536)) -gt 0){ $$o.Write($$b,0,$$k); $$o.Flush() }",
+        .Mark { path } => "[IO.File]::AppendAllText('$path','x')",
+        .EndsOnce { path } => "if(-not [IO.File]::Exists('$path')){ [IO.File]::WriteAllText('$path',''); exit 101 }",
+        .End { code } => "exit $code",
+        .Killed => "[Diagnostics.Process]::GetCurrentProcess().Kill()",
+        .Sleep => "Start-Sleep 60",
+    }) }
+    Apart { program: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", args: ["-NoProfile", "-NonInteractive", "-Command", std.text.join(all, "; ")], patience: .Some(patience) }
+}
+
 test "apart: every letter is laid out, and its first pieces are drawn with it" {
     let letters: Typeface = provide { std.sys.Host } { letters_here() }
     provide { std.sys.Host } {
@@ -87,41 +143,57 @@ test "apart: a piece of a message that the other end has let go of is drawn when
 
 test "apart: a process that ends, hangs or says something wrong means text for that message, and the next one is placed" {
     let letters: Typeface = provide { std.sys.Host } { letters_here() }
-    if std.os.target() is .Windows { return }
     provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_place()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let j: Job = job_of("<p>Hello</p>")?
+        for (name, bytes) in [("wrong", [0xffu8; 8].to_vec()), ("short", std.bytes.of_str("1234")), ("ready", framed(std.bytes.of_str("ready")))] { std.sys.Fs.write("$dir/$name", bytes)? }
+        let (wrong, short, ready): (Doing, Doing, Doing) = (.Say { path: "$dir/wrong" }, .Say { path: "$dir/short" }, .Say { path: "$dir/ready" })
         let kid: Option<std.sys.IoChild> = .None
         defer let_go(move kid)
-        for bad in [Apart {}, sh("exit 101"), sh("head -c 20 >/dev/null; kill -9 $$"), sh("cat"), sh("head -c 9000000 /dev/zero"), sh("printf '\\377\\377\\377\\377\\377\\377\\377\\377'; sleep 60"), sh("sleep 60", 300_000_000), sh("printf 1234; sleep 60", 300_000_000)] {
+        // Those that end or say something wrong are given up before their time is over, and the others when it is.
+        for (bad, most) in [
+            (Apart {}, 5u64), (doing([.End { code: 101 }]), 50), (doing([ready.clone(), .Eat { bytes: 20 }, .Killed]), 50), (doing([.Zeros { bytes: 9_000_000 }]), 50), (doing([wrong.clone(), .Sleep]), 50),
+            (doing([ready.clone(), wrong, .Sleep]), 50), (doing([.Echo], 2_000_000_000), 5), (doing([.Sleep], 300_000_000), 5), (doing([short, .Sleep], 300_000_000), 5),
+        ] {
             let began: u64 = std.sys.Clock.now()
             let l: Laid = placed_by(bad, mut kid, j)
             assert l.page is .None && l.message == 7 && l.stamp == 3 && kid is .None
-            assert std.sys.Clock.now() - began < 5_000_000_000
+            assert std.sys.Clock.now() - began < (if std.os.target() is .Windows { most } else { 5 }) * 1_000_000_000
         }
         assert placed_by(Apart { program: "$dir/nothing" }, mut kid, j).page is .None && kid is .None
+        // One that only repeats the question is heard to the end, and nothing is believed.
+        assert placed_by(doing([ready.clone(), .Echo]), mut kid, j).page is .None
+        let_go(std.mem.replace(mut kid, .None))
         // A window that closes does not wait for it.
         let began: u64 = std.sys.Clock.now()
-        let gone: Laid = placed_by(sh("sleep 60", 60_000_000_000), mut kid, j, 0)
+        let gone: Laid = placed_by(doing([.Sleep], 60_000_000_000), mut kid, j, 0)
         assert gone.page is .None && kid is .None && std.sys.Clock.now() - began < 2_000_000_000
         // The first time it stops, and that process is not used again. The second it answers, twice.
         let (want, asked, said): (Laid, Vec<Vec<u8>>, Vec<Vec<u8>>) = placed_here(j, letters)
-        std.sys.Fs.write("$dir/ready", framed(std.bytes.of_str("ready")))?
         for i in 0..said.len() { std.sys.Fs.write("$dir/answer$i", said[i])? }
-        let once: str = std.text.join(["head -c ${asked[i].len()} >/dev/null; cat '$dir/answer$i'" for i in 0..said.len()], "; ")
-        let moody: Apart = sh("cat '$dir/ready'; if [ ! -e '$dir/mark' ]; then : > '$dir/mark'; head -c 20 >/dev/null; exit 101; fi; for n in 1 2; do $once; done; sleep 60")
+        let once: Vec<Doing> = []
+        for i in 0..said.len() {
+            once.push(.Eat { bytes: asked[i].len() })
+            once.push(.Say { path: "$dir/answer$i" })
+        }
+        let twice: Vec<Doing> = [ready.clone(), .EndsOnce { path: "$dir/mark" }]
+        for _ in 0..2 { for x in once { twice.push(x.clone()) } }
+        twice.push(.Sleep)
+        let moody: Apart = doing(twice)
         assert placed_by(moody, mut kid, j).page is .None && kid is .None
         for _ in 0..2 {
             let l: Laid = placed_by(moody, mut kid, j)
             assert l.page == want.page && l.first.len() == want.first.len() && l.first[0].dots == want.first[0].dots && kid is .Some(_)
         }
         // One that answers well and then takes too long is not used again either.
-        std.sys.Fs.remove("$dir/mark")?
-        let slow: Apart = sh("cat '$dir/ready'; $once; sleep 60", 700_000_000)
+        let slow: Vec<Doing> = [ready]
+        for x in once { slow.push(x.clone()) }
+        slow.push(.Sleep)
         let_go(std.mem.replace(mut kid, .None))
-        assert placed_by(slow, mut kid, j).page is .Some(_) && kid is .Some(_)
-        assert placed_by(slow, mut kid, j).page is .None && kid is .None
+        assert placed_by(doing(slow.clone()), mut kid, j).page is .Some(_) && kid is .Some(_)
+        let began: u64 = std.sys.Clock.now()
+        assert placed_by(doing(slow, 700_000_000), mut kid, j).page is .None && kid is .None && std.sys.Clock.now() - began < 5_000_000_000
     }
 }
 
@@ -165,10 +237,12 @@ test "apart: a process that never reads what it is handed is given up, also when
         std.sys.Fs.write("$dir/ready", framed(std.bytes.of_str("ready")))?
         // More than a pipe holds. On Windows nothing else ends a piece that waits there.
         let j: Job = job_of("<p>${"Hello there. ".repeat(60_000)}</p>")?
-        let deaf: Apart = if std.os.target() is .Windows { Apart { program: "C:\\Windows\\System32\\cmd.exe", args: ["/c", "type ${dir.replace("/", "\\")}\\ready & ping -n 20 127.0.0.1 > nul"] } } else { sh("cat '$dir/ready'; sleep 20") }
+        let deaf: Apart = doing([.Say { path: "$dir/ready" }, .Sleep])
         let kid: Option<std.sys.IoChild> = .None
         defer let_go(move kid)
         for (patience, closes) in [(500_000_000u64, false), (60_000_000_000u64, true)] {
+            // It has begun, so the time is that of the question.
+            assert deaf.begins(mut kid, { => false })
             let began: u64 = std.sys.Clock.now()
             let l: Laid = placed_by(Apart { patience: .Some(patience), ..deaf.clone() }, mut kid, j, if closes { began + 300_000_000 } else { 0xffff_ffff_ffff_ffff })
             assert l.page is .None && l.message == 7 && kid is .None
