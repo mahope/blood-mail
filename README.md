@@ -150,12 +150,9 @@ their names, and the search says which it left out. When some mail is not on the
 the search says so. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
-Words with letters such as æ, ø and å are found without them too: `soren` and `soeren` find Søren. A word that no mail has is read as the nearest
-one that is there, and the window says so. `--best`, and "Best first" in the window, put what has the words in the subject or in names before
-what has them in the text.
-
-All of the text is searched. The end of long messages is in a second index, in `mail.db.search` beside the store. The daemon makes it in the
-background, and waits while there is little memory or less than 10 GB free on the disk. It can always be deleted: it is made again from the mail.
+A search looks through the subject, the names, the first 256 KB of the text, and the names of files. The rest of a longer text and the words in
+files are not searched yet. Words with letters such as æ, ø and å are found as they are written. On the command line, `--best` puts what has the
+words in the subject or in names before what has them in the text.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
 comes. Mail that is already here keeps what was written then, also when a new version reads mail better. A message that
@@ -313,7 +310,7 @@ macros is only saved, and the window says why. When there are several, the keys 
 
 `Shift+P`, or Files on the left, lists the files in all mail, newest first, with who sent each and its subject. `/` narrows them by one kind,
 or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` with picture, document, sheet, archive or other, `larger:` and
-`smaller:`. They work in every search. The words are looked for in the whole message, and the names of its files are a part of it. `Enter` goes to the
+`smaller:`. They work in every search. The words are looked for in the message, and the names of its files are a part of it, but not what is in the files. `Enter` goes to the
 message. Small pictures that belong to signatures and the layout are left out until you ask for them.
 
 `Ctrl+Shift+F` adds a file to what you write. On Windows and a Mac that is the system's own dialog, and `Ctrl+V` also takes files and
