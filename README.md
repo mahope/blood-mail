@@ -617,14 +617,20 @@ code.
 
 This is new, and has only been used in tests. A server that you run yourself (the package `hub`) keeps your accounts, signatures and names the same on
 your devices. All of it is encrypted before it leaves a device, and the server has no key. **No mail and no password for mail travels.** A daemon has to run.
+**Nothing is shared, and no server is asked, before you make an account there and say which mail accounts to share.**
 
 ```sh
 build/mail devices create https://sync.example.com me@example.com --device Desk     # asks for a password and the invitation, and shows a code
 build/mail devices sign-in https://sync.example.com me@example.com --device Laptop  # on the next one: the password and the code
-build/mail devices                       # how it goes, and what it asks you
+build/mail devices share work home       # on the first one: these mail accounts, and no others. Or: share --all
+build/mail devices                       # how it goes, what is shared, and what it asks you
 build/mail devices answer 1 yes
 build/mail devices new-key --without Laptop
 ```
+
+`share` takes the whole choice each time, and `share none` ends all of it. What you leave out stays on every device that has it, and nothing is deleted. An account that you add
+later is not shared before you say so. If a device already has an account that another one shares, the two are joined, unless you have left it out on that device. The signatures and
+the name of an account go along with it, and so do all signatures that belong to no address, as soon as one account is shared.
 
 Write the code down. Nobody can give you another one, and it is needed with the password on each new device. A new device shows you which devices are there
 before it takes anything, and the others ask you about the new one. An account that comes from another device is read-only and has no password there, until
