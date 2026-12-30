@@ -24,6 +24,9 @@ saved too. That is a nuisance for some, and they can open the file from the fold
 moment is safe too. Half a file is taken away. On Windows it gets the mark `Zone.Identifier`, which says that it came from the internet and makes
 other programs careful.
 
+A file that is only opened is saved too, because another program has to find it. When the same file is there from the last time, byte for byte, that one
+is opened. The folder is the one that the system says, also when the owner has moved it to another drive.
+
 There is one exception, since 2026-12-30: the owner chose the name in the dialog of the system, which asks before a file is replaced. Then the new
 file is written beside the old one first, and takes its place when all of it is there. All files of a message go in one folder that is chosen once, and
 there nothing is written over.

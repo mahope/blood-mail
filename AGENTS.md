@@ -78,7 +78,7 @@ tests both in a few seconds, without building anything.
 | `daemon` | Owns the store, runs one task per account, answers clients on a socket, or a port on Windows. `host.blood` runs it inside another program. `join.blood` tries and adds an account, for the command line and the window | all of the above |
 | `mcp` | The Model Context Protocol without a connection: lines in, what to ask the daemon, lines out. The tools for the catalog's actions | `core`, `actions` |
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
-| `program` | The name of the program and where its store is | `own`, the environment, files |
+| `program` | The name of the program and where its store is, also when it came from Microsoft Store | `own`, the environment, files |
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
 | `tray` | The icon beside the clock, one program for each store, messages about new mail, and what starts when the owner signs in. In C; only Windows has it. Run `scripts/background-try.py` on Windows after changing it. See [ADR 29](docs/adr/0029-background.md) | the system |
 | `desk` | HTML on the clipboard, and files that are dragged out of the window. In C; only Windows does all of it | the system |
@@ -154,6 +154,8 @@ tests both in a few seconds, without building anything.
 - Each thing in the window that can be pressed has one name, as a sentence, from `spoken` or `cap` in `app`. What a change says in the line at the bottom is
   announced from there too. `app/voice_tests.blood` listens. No text is smaller than `SMALLEST`, and no button lower than `LEAST_HIGH`.
 - Nothing in a line of the list moves when the pointer comes. What shows then has a place of its own before.
+- A text in the window stands in English in `s.tr("…")` or `s.fill("… {}", […])`, with its Danish in `app/danish.blood`. `python3 scripts/texts.py --sort` puts new lines in their place, and without `--sort` it
+  says what is missing. A name, or anything from a message, is only ever put in where {} stands ([ADR 43](docs/adr/0043-languages.md)).
 - Only one process opens the store. Everything else asks the daemon, also the window.
 - While a version is on trial the store refuses to write (`store/trial.blood`). An action that only reads but still writes something has to end the trial
   first, in `Hall.act`, or leave that for later.
@@ -177,6 +179,10 @@ tests both in a few seconds, without building anything.
 - What cannot be read now is not damaged. Only what is not what was signed is, and only a version that failed is bad.
 - The keys in `update/keys.blood` are for tests. Those of our releases are in `update/release.keys` and are put in a copy when a release is built. No secret key is ever in the repository or on GitHub.
 - The program's name is in `program/program.blood` and nowhere else in the code.
+- From Microsoft Store the program never changes itself, and never opens the store of an ordinary installation. `own.package` says where it came from, and what others write in the registry
+  stands in `packaging/msix/AppxManifest.xml` ([ADR 35](docs/adr/0035-installing.md)). `.github/workflows/try-msix.yml` installs it and uses it.
+- The installer for Windows is `packaging/windows/setup.iss`. It never ends a program that runs, never chooses what opens mail, and leaves the mail when it uninstalls.
+- A button in a message of the system is a word and a number from `app/press.blood`, and does what the same choice in the window does. Nothing from a mail stands in it unescaped.
 - An address loses its middle, never its start or its end, and `…` stands where something is left out. No domain may look like another whole one.
   Draw it with `app/address.blood`. After a change of font, run `scripts/letter-widths.py --print`.
 - No code from GPL or AGPL projects, not even as a model.

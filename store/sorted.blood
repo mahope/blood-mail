@@ -1,0 +1,131 @@
+namespace store
+
+// What somebody who sorts mail has to choose from: the labels there are, and the folders that mail was moved to lately.
+
+/// A label that messages in an account can have. `folder` is the folder that it is, on a server where folders are labels, and otherwise 0.
+@derive(Eq)
+pub struct Tag { pub account: i64, pub name: str, pub folder: i64 = 0 }
+
+/// The labels of these accounts, by account and name.
+pub fn Store.tags(mut s: Store, accounts: Vec<i64>) -> Vec<Tag> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Tag> = []
+    for a in accounts {
+        let of: Vec<Tag> = []
+        if s.has_labels(a)? { for f in s.folders(.Some(a))? { if is_label(f.role) { of.push(Tag { account: a, name: f.name.clone(), folder: f.id }) } } }
+        let r: bsqlite.RowSet = rows(mut s, "SELECT name FROM labels WHERE account = ?", [num(a)])?
+        for i in 0..r.len() {
+            let name: str = text(r, i, 0)
+            if !of.view_of().any({ t => t.name == name }) { of.push(Tag { account: a, name }) }
+        }
+        of.sort_by { x, y => x.name.lower().cmp(y.name.lower()) }
+        for t in of { out.push(t.clone()) }
+    }
+    out
+}
+
+/// A folder that is a label, and not one that the server keeps itself.
+fn is_label(role: str) -> bool { role.len() == 0 || role == "important" }
+
+/// Says which labels each line of a page has, on the messages in its `here`, each once. The names are read once for each account of the page,
+/// and nothing is asked about the messages of an account that has none.
+fn say_labels(mut s: Store, mut list: Vec<ThreadRow>) needs { std.sys.Fs } fails { Error } {
+    let done: Set<i64> = Set.new()
+    let (folders, labels): (Map<i64, str>, Map<i64, str>) = (Map.new(), Map.new())
+    let (foldered, tagged): (Set<i64>, Set<i64>) = (Set.new(), Set.new())
+    let (in_folders, on_messages): (Vec<i64>, Vec<i64>) = ([], [])
+    for t in list {
+        let a: i64 = t.newest.account
+        if done.insert(a) {
+            if s.has_labels(a)? {
+                let r: bsqlite.RowSet = rows(mut s, "SELECT id, name, role FROM folders WHERE account = ?", [num(a)])?
+                for i in 0..r.len() { if is_label(text(r, i, 2)) {
+                    let _ = folders.insert(int(r, i, 0), text(r, i, 1))
+                    let _ = foldered.insert(a)
+                } }
+            }
+            let r: bsqlite.RowSet = rows(mut s, "SELECT id, name FROM labels WHERE account = ?", [num(a)])?
+            for i in 0..r.len() {
+                let _ = labels.insert(int(r, i, 0), text(r, i, 1))
+                let _ = tagged.insert(a)
+            }
+        }
+        if foldered.contains(a) { in_folders.append_copy(t.here.clone()) }
+        if tagged.contains(a) { on_messages.append_copy(t.here.clone()) }
+    }
+    if in_folders.len() == 0 && on_messages.len() == 0 { return }
+    let placed: Vec<Vec<i64>> = of_each(mut s, "SELECT folder FROM placed WHERE message = ? ORDER BY folder", in_folders)?
+    let labelled: Vec<Vec<i64>> = of_each(mut s, "SELECT label FROM labelled WHERE message = ? ORDER BY label", on_messages)?
+    // Both are in the order of the lines, and of the messages of each.
+    let (next_placed, next_labelled): (u64, u64) = (0, 0)
+    for t in mut list {
+        let out: Vec<str> = []
+        let (seen, places): (Set<i64>, Set<i64>) = (Set.new(), Set.new())
+        let (in_one, on_one): (bool, bool) = (foldered.contains(t.newest.account), tagged.contains(t.newest.account))
+        for _ in 0..t.here.len() {
+            if in_one {
+                for f in placed[next_placed] { if places.insert(f) && folders.get_cloned(f) is .Some(name) { out.push(name.clone()) } }
+                next_placed += 1
+            }
+            if on_one {
+                for l in labelled[next_labelled] { if seen.insert(l) && labels.get_cloned(l) is .Some(name) && !out.contains(name) { out.push(name.clone()) } }
+                next_labelled += 1
+            }
+        }
+        t.labels = out
+    }
+}
+
+/// What `sql` finds for each of these messages, in the order they are given. One statement is prepared, and asked once for each with `=`,
+/// which goes by the index. With a list after IN the whole table is read.
+priv fn of_each(mut s: Store, sql: str, ids: Vec<i64>) -> Vec<Vec<i64>> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Vec<i64>> = []
+    if ids.len() == 0 { return out }
+    let made: Result<bsqlite.Statement, bsqlite.Error> = try s.db.prepare(sql)
+    match move made {
+        .Err(e) => fail from_engine(e),
+        .Ok(st) => {
+            let asked: Result<(), bsqlite.Error> = try ask_each(mut st, mut s.db, ids, mut out)
+            close_statement(move st, mut s.db)?
+            if asked is .Err(e) { fail from_engine(e) }
+        }
+    }
+    out
+}
+
+priv fn ask_each(mut st: bsqlite.Statement, mut db: bsqlite.Database, ids: Vec<i64>, mut out: Vec<Vec<i64>>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in ids {
+        st.bind(1, num(id))?
+        let found: Vec<i64> = []
+        while st.step(mut db)? is .Row { if st.column(0)? is .Int(n) { found.push(n) } }
+        st.reset(mut db)?
+        out.push(found)
+    }
+}
+
+priv fn close_statement(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => {}
+        .Failed(e) => fail from_engine(e),
+        // It was made by this database, so this does not happen.
+        .WrongOwner(other) => close_statement(move other, mut db)?,
+    }
+}
+
+/// How far back a folder counts as used lately, in changes, and how many of them there are.
+priv const MOVES_BACK: i64 = 2000
+priv const MOST_MOVES: u64 = 12
+
+/// The folders that `actor` has moved mail to, the last one first. A change that was undone does not count.
+pub fn Store.moved_to_lately(mut s: Store, actor: str) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<i64> = []
+    let last: i64 = ints(mut s, "SELECT id FROM undos ORDER BY id DESC LIMIT 1", [])?.get_cloned(0) ?? 0
+    for u in ints(mut s, "SELECT id FROM undos WHERE id > ? AND action = 'move' AND actor = ? AND done = 0 ORDER BY id DESC", [num(last - MOVES_BACK), txt(actor)])? {
+        // All messages in one change went to the same folder.
+        let r: bsqlite.RowSet = rows(mut s, "SELECT before, after FROM undo_items WHERE undo = ? LIMIT 1", [num(u)])?
+        if r.len() == 0 { continue }
+        let (was, now): (State, State) = (parse_state(text(r, 0, 0))?, parse_state(text(r, 0, 1))?)
+        for f in now.folders { if !was.folders.contains(f) && !out.contains(f) { out.push(f) } }
+        if out.len() >= MOST_MOVES { break }
+    }
+    out
+}

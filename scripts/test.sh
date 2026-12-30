@@ -12,10 +12,12 @@ if [ "${1:-}" = -k ]; then filter=(-k "$2"); shift 2; fi
 packages=("$@")
 lint=(); checks=()
 if [ ${#packages[@]} = 0 ]; then
-    packages=(core safe extract aside engine drawn compose imap smtp store actions net jmap oauth sync own vault share hub update place keep daemon mcp terminal look desk tray editor app)
+    packages=(core safe extract aside engine drawn compose imap smtp store actions net jmap oauth sync own vault share hub update place program keep daemon mcp terminal look desk tray editor app)
     checks=(check lint)
     # The app divides addresses by how wide the letters of its fonts are. A second, and it needs nothing but the fonts.
     if command -v python3 >/dev/null; then python3 scripts/letter-widths.py; else echo "note: without python3 the widths of the letters are not checked"; fi
+    # And every text in the window has its Danish.
+    if command -v python3 >/dev/null; then python3 scripts/texts.py; else echo "note: without python3 it is not checked that every text has its Danish"; fi
     lint=(core safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk tray editor app phone)
 fi
 # A test that hangs is stopped after this. It is much longer than any test takes, because the machine can be busy.

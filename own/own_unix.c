@@ -80,6 +80,7 @@ void mail_own_ignore_breaks(void) {
 
 /* On Linux only a service on D-Bus knows, and not every computer has it. */
 int32_t mail_own_costs(void) { return -1; }
+int64_t mail_own_package(uint8_t *out, size_t room) { (void)out; (void)room; return 0; }
 
 #ifdef __APPLE__
 int64_t mail_own_memory(int32_t whole) {
