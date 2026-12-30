@@ -20,6 +20,8 @@ for arg in sys.argv[1:]:
     for n in sorted({x[2] for x in rows}):
         some = [int(x[0]) for x in rows if x[2] == n]
         print(f"offers, asked {n}", said(some), len(some))
+    one = sorted(((int(x[0]), int(x[1]), n, x[4]) for n, x in enumerate(rows)), key=lambda t: -(t[0] + t[1]))[:14]
+    print("slowest keys of all:", "; ".join(f"#{n} [{k}] {a / 1e6:.1f}+{b / 1e6:.1f}" for a, b, n, k in one))
     for what, i in (("offers", 0), ("search", 1)):
         by = collections.defaultdict(list)
         for x in rows:
