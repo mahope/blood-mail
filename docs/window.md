@@ -104,6 +104,8 @@ All sizes are in points at 100 %. `Ctrl` with `+` scales the whole window, up to
   signature 96.
 - **The text field** is at least 140 high, or 84 in a small window.
 
+The window opens as large as it was when it was closed. On Windows and a Mac it is also where it was, on the same screen, unless that screen is gone.
+
 ### How many columns
 
 | Width | What is seen |

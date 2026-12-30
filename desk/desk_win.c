@@ -156,3 +156,54 @@ int32_t mail_desk_drag(const uint8_t *paths, size_t length) {
     OleUninitialize();
     return out;
 }
+
+static BOOL CALLBACK is_window(HWND h, LPARAM to) {
+    /* One that can be seen, has a title bar and belongs to no other. A dialog of the system has an owner. */
+    if (!IsWindowVisible(h) || GetWindow(h, GW_OWNER) != NULL || (GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) return TRUE;
+    *(HWND *)to = h;
+    return FALSE;
+}
+
+static HWND own_window(void) {
+    HWND h = NULL;
+    EnumThreadWindows(GetCurrentThreadId(), is_window, (LPARAM)&h);
+    return h;
+}
+
+static int32_t seen[5];
+
+int32_t mail_desk_at(void) {
+    HWND h = own_window();
+    WINDOWPLACEMENT p = {0};
+    p.length = sizeof(p);
+    if (!h || !GetWindowPlacement(h, &p)) return 0;
+    seen[0] = p.rcNormalPosition.left;
+    seen[1] = p.rcNormalPosition.top;
+    seen[2] = p.rcNormalPosition.right;
+    seen[3] = p.rcNormalPosition.bottom;
+    /* One that is put away comes back as it was before that. */
+    seen[4] = p.showCmd == SW_SHOWMAXIMIZED || (p.showCmd == SW_SHOWMINIMIZED && (p.flags & WPF_RESTORETOMAXIMIZED)) ? 1 : 0;
+    return 1;
+}
+
+int32_t mail_desk_side(int32_t which) { return which >= 0 && which < 5 ? seen[which] : 0; }
+
+int32_t mail_desk_put(int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t whole) {
+    HWND h = own_window();
+    if (!h || right <= left || bottom <= top) return 0;
+    /* The bar at the top has to be where it can be taken hold of, on a screen that is here now. */
+    RECT bar = {left, top, right, top + 40}, both;
+    HMONITOR screen = MonitorFromRect(&bar, MONITOR_DEFAULTTONULL);
+    MONITORINFO about = {0};
+    about.cbSize = sizeof(about);
+    if (!screen || !GetMonitorInfoW(screen, &about)) return 0;
+    if (!IntersectRect(&both, &bar, &about.rcMonitor) || both.right - both.left < 100 || both.bottom - both.top < 20) return 0;
+    WINDOWPLACEMENT p = {0};
+    p.length = sizeof(p);
+    p.showCmd = SW_SHOWNORMAL;
+    p.rcNormalPosition = (RECT){left, top, right, bottom};
+    /* Twice: on a screen with another scale the system gives it another size on the way there. */
+    if (!SetWindowPlacement(h, &p) || !SetWindowPlacement(h, &p)) return 0;
+    if (whole) ShowWindow(h, SW_SHOWMAXIMIZED);
+    return 1;
+}
