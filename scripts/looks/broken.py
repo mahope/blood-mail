@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 ENGINE, SEEDS, OUT = [os.path.abspath(a) for a in sys.argv[1:4]]
 COUNT = int(sys.argv[4]) if len(sys.argv) > 4 else 1000
+FILTER = os.path.abspath(sys.argv[5])
+BIG = 512 << 20
 SECONDS = 10
 MEMORY = 1 << 30
 os.makedirs(OUT, exist_ok=True)
@@ -14,22 +16,24 @@ WORK = os.path.join(OUT, "work")
 os.makedirs(WORK, exist_ok=True)
 
 
-def limit():
+def limit(stack=None):
+    if stack:
+        resource.setrlimit(resource.RLIMIT_STACK, (stack, stack))
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY, MEMORY))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 28, 1 << 28))
 
 
-def run(page, name):
+def run(page, name, stack=None):
     """How it ended, seconds, megabytes, and what it said."""
     said = os.path.join(WORK, name + ".said")
     png = os.path.join(WORK, name + ".png")
     began = time.monotonic()
     with open(said, "wb") as f:
-        p = subprocess.Popen([ENGINE, "shot", page, "-o", png, "--width", "700", "--height", "900"], stdin=subprocess.DEVNULL,
-                             stdout=f, stderr=f, preexec_fn=limit, cwd=WORK)
+        p = subprocess.Popen(["/usr/bin/time", "-f", "%M", "-o", said + ".kb", ENGINE, "shot", page, "-o", png, "--width", "700", "--height", "900"], stdin=subprocess.DEVNULL,
+                             stdout=f, stderr=f, preexec_fn=lambda: limit(stack), cwd=WORK, start_new_session=True)
         late = []
-        timer = threading.Timer(SECONDS, lambda: (late.append(1), p.kill()))
+        timer = threading.Timer(SECONDS, lambda: (late.append(1), os.killpg(p.pid, 9)))
         timer.start()
         _, status, used = os.wait4(p.pid, 0)
         timer.cancel()
@@ -38,6 +42,12 @@ def run(page, name):
     with open(said, "rb") as f:
         words = f.read(4000).decode("utf-8", "replace")
     os.unlink(said)
+    try:
+        with open(said + ".kb") as f:
+            kb = int(f.read().split()[-1])
+        os.unlink(said + ".kb")
+    except (OSError, ValueError, IndexError):
+        kb = 0
     drawn = os.path.exists(png) and os.path.getsize(png) > 0
     if drawn:
         os.unlink(png)
@@ -45,11 +55,13 @@ def run(page, name):
         end = "hung"
     elif os.WIFSIGNALED(status):
         end = "signal %d" % os.WTERMSIG(status)
+    elif os.WEXITSTATUS(status) > 128:
+        end = "signal %d" % (os.WEXITSTATUS(status) - 128)
     elif os.WEXITSTATUS(status):
         end = "exit %d" % os.WEXITSTATUS(status)
     else:
         end = "ok" if drawn else "no picture"
-    return end, seconds, used.ru_maxrss / 1024, words.strip()
+    return end, seconds, kb / 1024, words.strip()
 
 
 # Whole pages to break -------------------------------------------------------------
@@ -224,14 +236,30 @@ def hard():
 # The work ------------------------------------------------------------------------------
 
 ROWS = []
+FILTERED = []
 LOCK = threading.Lock()
 
 
-def one(kind, name, write):
+def one(kind, name, write, stack=None, filtered=False):
     folder = os.path.join(WORK, name)
     os.makedirs(folder, exist_ok=True)
     page = write(folder)
-    end, seconds, megabytes, words = run(page, name)
+    if filtered:
+        f = subprocess.run([FILTER, folder], capture_output=True, timeout=60, check=False)
+        took = f.stdout.decode().strip()
+        if f.returncode or not took.isdigit():
+            with LOCK:
+                ROWS.append(("filter alone", name, "exit %d" % f.returncode, 0, 0, took + f.stderr.decode("utf-8", "replace")[:3000]))
+            return
+        FILTERED.append(int(took))
+        # Whatever was asked for is this picture.
+        os.makedirs(os.path.join(folder, "p"), exist_ok=True)
+        with open(os.path.join(SEEDS, "whole.png"), "rb") as f:
+            data = f.read()
+        for i in range(9):
+            write_file(os.path.join(folder, "p", str(i)), data)
+        page = os.path.join(folder, "paged.html")
+    end, seconds, megabytes, words = run(page, name, stack)
     with LOCK:
         ROWS.append((kind, name, end, seconds, megabytes, words))
     # What it did not manage is kept, so that it can be tried again.
@@ -269,29 +297,38 @@ def file_job(kind, data, end):
 
 
 jobs = []
-for name, text in hard().items():
-    jobs.append(("too much", name, text_job(name, text)))
-seeds = sorted(os.listdir(SEEDS))
-for i in range(COUNT * 3):
-    rng = random.Random(i)
-    jobs.append(("page", "page-%d" % i, text_job("", broken_text(rng, PAGE % ""))))
-for s in seeds:
-    with open(os.path.join(SEEDS, s), "rb") as f:
-        data = f.read()
-    end = s.rsplit(".", 1)[1]
-    kind = "font" if end in ("ttf", "otf", "woff", "woff2") else "picture"
-    jobs.append(("whole", "whole-" + s, file_job(kind, data, end)))
-    for i in range(COUNT):
-        rng = random.Random(s + str(i))
-        bad = broken_text(rng, data.decode()) if end == "svg" else broken_bytes(rng, data)
-        jobs.append((end, "%s-%d" % (s.replace(".", "-"), i), file_job(kind, bad, end)))
-jobs.append(("whole", "whole-page", text_job("", PAGE % "")))
+texts = hard()
+for name, text in texts.items():
+    jobs.append(("much/stack", "s-" + name, text_job(name, text), BIG))
+    jobs.append(("much/filter", "f-" + name, text_job(name, text), BIG, True))
+for i in range(COUNT * 5):
+    text = broken_text(random.Random(i), PAGE % "")
+    jobs.append(("page/stack", "s-page-%d" % i, text_job("", text), BIG))
+    jobs.append(("page/filter", "f-page-%d" % i, text_job("", text), BIG, True))
+# How deep it can go with the room a program has by itself, and with more.
+KINDS = {"div": ("<div>", ""), "span": ("<span>", ""), "table": ("<table><tr><td>", ""), "flex": ("<div class=f>", ".f{display:flex}"), "grid": ("<div class=f>", ".f{display:grid}"),
+         "inline-block": ("<div class=f>", ".f{display:inline-block}"), "float": ("<div class=f>", ".f{float:left}"), "list": ("<ul><li>", "")}
+for name, (tag, css) in KINDS.items():
+    for n in (10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200, 300):
+        for mb in (1, 8, 64, 512):
+            jobs.append(("deep %s %d" % (name, mb), "d-%s-%d-%d" % (name, mb, n), text_job("", "<!DOCTYPE html><style>%s</style>%sx" % (css, tag * n)), mb << 20))
 
 began = time.monotonic()
 with ThreadPoolExecutor(os.cpu_count()) as pool:
     for done in [pool.submit(one, *j) for j in jobs]:
         done.result()
 
+deep = {}
+for r in ROWS:
+    if r[1].startswith("d-"):
+        deep.setdefault(r[0], []).append((int(r[1].rsplit("-", 1)[1]), r[2], r[3], r[4]))
+for k in sorted(deep):
+    v = sorted(deep[k])
+    good = [x for x in v if x[1] == "ok"]
+    print("%-22s goes to %4d (%.2f s, %3d MB), ends at %s" % (k + " MB", good[-1][0] if good else 0, good[-1][2] if good else 0, good[-1][3] if good else 0, next((x[0] for x in v if x[1] != "ok"), "-")))
+FILTERED = sorted(FILTERED) or [0]
+print("the filter took %d us in the middle, %d at most, for %d pages" % (FILTERED[len(FILTERED) // 2], FILTERED[-1], len(FILTERED)))
+ROWS = [r for r in ROWS if not r[1].startswith("d-")]
 kinds = collections.OrderedDict()
 for r in sorted(ROWS):
     kinds.setdefault(r[0], []).append(r)
