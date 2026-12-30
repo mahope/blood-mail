@@ -30,7 +30,7 @@ made = []
 
 
 def run(*a, **k):
-    subprocess.run(a, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, timeout=300, **k)
+    subprocess.run(a, check=True, stdout=subprocess.DEVNULL, timeout=300, **k)
 
 
 def way(name):
@@ -221,7 +221,7 @@ def _(name):
 
 @way("locked-owner.pdf")
 def _(name):
-    run("qpdf", "--encrypt", "", "b", "128", "--", "chrome-letter.pdf", name)
+    run("qpdf", "--allow-weak-crypto", "--encrypt", "", "b", "128", "--", "chrome-letter.pdf", name)
 
 
 @way("scanned.pdf")
