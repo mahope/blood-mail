@@ -9,6 +9,8 @@ import struct
 import sys
 import zlib
 
+import harder
+
 
 def png(w, h, dot):
     rows = b"".join(b"\0" + b"".join(bytes(dot(x / w, y / h)) for x in range(w)) for y in range(h))
@@ -114,6 +116,11 @@ MAILS = [
     ("09-receipt", "Your order 7731", SHOP, "utf-8", {}),
     ("10-plain", "The boat is ready", PLAIN, "utf-8", {}),
     ("11-comment", "Make the keel wider", FLEX, "utf-8", {}),
+    ("12-hybrid", "Welcome back", harder.HYBRID, "utf-8", {"photo1": PHOTO, "logo1": LOGO}),
+    ("13-old-tags", "Club night", harder.OLDTAGS, "utf-8", {"photo1": PHOTO, "logo1": LOGO}),
+    ("14-forward", "Fwd: The offer", harder.FORWARD, "utf-8", {}),
+    ("15-night", "Your week in numbers", harder.NIGHT, "utf-8", {"logo1": LOGO}),
+    ("16-hero", "Summer sale", harder.HERO, "utf-8", {"photo1": PHOTO}),
 ]
 
 
@@ -134,7 +141,9 @@ def main():
         with open(f"{out}/{name}.eml", "wb") as f:
             f.write(head.encode() + body)
         with open(f"{out}/{name}.html", "wb") as f:
-            f.write(html.encode("utf-8") if charset else b"<meta charset=windows-1252>" + raw)
+            # A page on the web that shows mail has this line, and then a table takes the size of the letters around it.
+            first = b"" if html.lower().startswith("<!doctype") else b"<!DOCTYPE html>"
+            f.write(first + (html.encode("utf-8") if charset else b"<meta charset=windows-1252>" + raw))
 
 
 if __name__ == "__main__":

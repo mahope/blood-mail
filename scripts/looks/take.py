@@ -65,7 +65,7 @@ def main():
         run(CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", "--host-resolver-rules=MAP * ~NOTFOUND", f"--window-size={ROOM},1900", f"--screenshot={OUT}/{n}-chrome.png", f"file://{work}/{n}.html", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for look in ("light", "dark"):
         for i, n in enumerate(names):
-            if look == "light" or n[:2] in ("04", "05", "10", "03"):
+            if look == "light" or n[:2] in ("03", "05", "10", "15"):
                 in_app(home, i, n, look)
                 print(n, look, flush=True)
 
