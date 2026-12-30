@@ -568,6 +568,57 @@ def sent():
     ok("without the count it would wait once more, so the count is what stops it", code == 0 and h.number("SELECT count(*) FROM posts") == 1, out)
 
 
+def asked():
+    """The owner has used the new one, and asks himself for the one from before. Both have the same format: `close`, `back` and `open`."""
+    h = Computer("asked", SIZE)
+    version = ABOUT["tray"]["version"]
+    code, out = h.go(package="tray", version=version, number=F1)
+    ok("the new one is put in place", code == 0 and h.stands() == "tray", out)
+    h.window()
+
+    title("he uses it")
+    first = json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"][0]["draft"]
+    h.mail("write", "--account", "1", "--to", "bo@example.test", "--subject", "Secretafter", "--body", "written in the new one", exe=h.exe)
+    choices = h.store.with_name("mail.db.choices")
+    choices.write_text("html no\nmark-read never\nstays no\nstay-told yes\n", encoding="ascii")
+    ok("the new one has been used", h.do("lost")[0] in (0, 2))
+
+    title("a message is on its way out")
+    h.mail("send", str(first), exe=h.exe)
+    code, out = h.do("close", change=[ALONE])
+    ok("it is said, and nothing is closed", code == 2 and "Nothing was closed" in out and ours() > 0, out)
+    r = h.mail("undo", exe=h.exe, may_fail=True)
+    ok("it can still be taken back", r.returncode == 0, r.stderr)
+    h.mail("send", str(first), "--at", "in 6 hours", exe=h.exe)
+    code, out = h.do("close", change=[ALONE])
+    ok("one that is planned holds it up too, and nothing is closed", code == 2 and "Nothing was closed" in out and ours() > 0, out)
+    r = h.mail("undo", exe=h.exe, may_fail=True)
+    ok("and it can be made a draft again", r.returncode == 0, r.stderr)
+
+    title("back, because he asks for it")
+    drafts, letters, secrets_, chosen = h.drafts(), h.number("SELECT count(*) FROM messages"), h.secrets(), choices.read_bytes()
+    began = time.monotonic()
+    code, out = h.do("close", change=[ALONE], show=True)
+    closed = time.monotonic() - began
+    ok("it closes", code == 0 and ours() == 0, out)
+    was, rows = sum_of(h.store), h.number("SELECT count(*) FROM drafts WHERE gone = 0 AND subject = 'Secretafter' AND body LIKE '%written in the new one%'")
+    then = time.monotonic()
+    code, out = h.do("back", show=True)
+    moved = time.monotonic() - then
+    ok("`back` is enough, without another word", code == 0 and h.stands() == "old" and "yes, because the old program can use it" in out, out)
+    ok("the store is byte for byte as the new one left it", sum_of(h.store) == was)
+    then = time.monotonic()
+    code, out = h.do("open", show=True)
+    opened = time.monotonic() - then
+    ok("the one from before is open", code == 0 and line(out, "version") == HERE_IS and bool(seen_windows()[0]), out)
+    print(f"      TIME {time.monotonic() - began:.0f} s in all: close {closed:.0f} s, back {moved:.0f} s, open {opened:.0f} s, and of that 20 s is waiting to see that the window stays", flush=True)
+    there = json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"]
+    ok("the draft from the new one is there, and all the others", rows == 1 and len(there) == drafts, (rows, len(there), drafts))
+    ok("so are the mail, the passwords and the choices", h.number("SELECT count(*) FROM messages") == letters and h.secrets() == secrets_ and choices.read_bytes() == chosen)
+    code, out = h.do("close", change=[ALONE])
+    ok("and it closes as always", code == 0 and ours() == 0, out)
+
+
 def seen_windows():
     """The windows of ours that can be seen."""
     import ctypes
@@ -683,7 +734,6 @@ def page():
     # Mail cannot be added to an account that has a server.
     h.mail("import", "--account", "Secretother", "--address", "me@example.test", str(eml), exe=h.exe)
     shutil.rmtree(eml)
-    message = h.number("SELECT max(id) FROM messages")
 
     def shown(what):
         # What a version leaves for the next one, so that the same message is open again.
@@ -933,7 +983,7 @@ def breaks():
         red += not good
 
 
-try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "page": page, "level": level, "large": large, "breaks": breaks}[WHAT]()
+try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "asked": asked, "page": page, "level": level, "large": large, "breaks": breaks}[WHAT]()
 finally:
     if ours(): print(f"      {ours()} of ours still run", flush=True)
 left = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
