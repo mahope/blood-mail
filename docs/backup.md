@@ -43,6 +43,34 @@ While the copy is made, mail comes and goes as always. The daemon stops moving c
 change while it is read. The copy is the mail as it was when the command began. The log can grow in the meantime, and is used up again afterwards.
 The passwords are copied last. An account that you add or remove while a copy is made can be in it without its password, or the password without the account.
 
+## When you remove an account
+
+Its mail, drafts and passwords go from this computer. **A copy that was made earlier is not changed**, so it can still have them. There are two kinds.
+
+**Copies that an update made.** They are beside the store, in `~/.local/state/mail` on Linux and `%LOCALAPPDATA%\mail` on Windows, or where the file given
+with `--store` is. Each has all the mail that was in the store at the time, and no passwords:
+
+| | |
+|---|---|
+| `mail.db.kept` | The store before an update changed it. `mail update back copy` uses it |
+| `mail.db.original-` and 16 numbers and letters | A second copy of the same |
+| `mail.db.replaced-` and a number | A store that made way when a copy was put back. It can have a log beside it, which ends in `-wal` |
+
+The program removes these by itself, about seven days after a new version has worked. When none has worked since, one can stay longer. To see which there are:
+
+```sh
+ls -l ~/.local/state/mail/mail.db.*          # Linux
+dir $env:LOCALAPPDATA\mail\mail.db.*         # Windows, in PowerShell
+```
+
+The other files in that list, such as `mail.db.passwords` and `mail.db.search`, are in use and not copies. Leave them.
+
+**Copies that you made**, with `mail backup` or by copying the folder. They are where you put them, and the program does not keep a list. Look for folders with a
+name such as `mail-2026-12-26-053645`. They have the encrypted passwords too, and stay until you delete them.
+
+Removing an account deletes none of these. A copy is one file with the mail of every account, so whoever deletes it also loses what the others had only there,
+and the way back from that update.
+
 ## Copying the key too
 
 `mail key` says whether the key is open, or closed by the system. An **open** key is a folder, `~/.config/mail` on Linux and `%APPDATA%\mail` on Windows.
