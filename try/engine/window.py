@@ -201,11 +201,29 @@ if box:
 w.close()
 
 # One that would take for ever, and one that is very deep. Then the text is shown, and the window goes on.
-for name, html in (("for-ever", "<div style='display:flex;flex-direction:column'>" * 40 + "The text of it" + "</div>" * 40), ("deep", "<table><tr><td>" * 24 + "The text of it" + "</td></tr></table>" * 24)):
+for name, html in (("for-ever", "<div style='display:flex;flex-direction:column'>" * 40 + "The text of it" + "</div>" * 40), ("deep", "<table><tr><td>" * 24 + "The text of it" + "</td></tr></table>" * 24),
+                   ("grids", "<div style='display:grid;grid-template-columns:auto 1fr;height:100%'>" * 40 + "The text of it" + "</div>" * 40),
+                   ("wraps", "<div style='display:flex;flex-wrap:wrap;height:90%;align-items:stretch'>" * 40 + "The text of it" + "</div>" * 40),
+                   ("fits", "<div style='float:left;width:fit-content;min-width:min-content'>" * 40 + "The text of it" + "</div>" * 40),
+                   ("many", "The text of it" + "<table><tr><td><div style='display:flex;filter:blur(2px)'>a<span>b</span></div></td></tr></table>" * 12000)):
     w = Open(store(name, f"<body><p style='background:#ff00ff'>Before</p>{html}</body>"))
     time.sleep(8)
     im = w.still(f"{name}-0")
     ok(f"{name}: there is something to read", w.p.poll() is None and len(im.crop((690, 200, 1450, 300)).getcolors(1 << 24) or []) > 5)
     print(f"      {name}: shown as {'HTML' if share(im, (255, 0, 255))[1] > 500 else 'text'}")
     ok(f"{name}: it closes", w.close())
+
+# The scale of Windows itself. Not every machine lets a program change it.
+db = store("scaled", (PAGES / "03-outlook.html").read_text("utf-8"))
+for step, percent in ((1, 125), (2, 150), (3, 175)):
+    user.SystemParametersInfoW(0x009F, step, None, 1)
+    time.sleep(3)
+    w = Open(db)
+    dpi = user.GetDpiForWindow(w.w) if w.w else 0
+    print(f"      Windows at {percent}: {dpi} dots to an inch")
+    if w.w and dpi == percent * 96 // 100:
+        im = w.still(f"windows-{percent}")
+        ok(f"Windows at {percent}: something is drawn", len(im.crop((im.width // 2, im.height // 3, im.width - 60, im.height - 60)).getcolors(1 << 24) or []) > 20)
+    w.close()
+user.SystemParametersInfoW(0x009F, 0, None, 1)
 sys.exit(1 if red else 0)
