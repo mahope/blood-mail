@@ -8,7 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 ENGINE, SEEDS, OUT = [os.path.abspath(a) for a in sys.argv[1:4]]
 COUNT = int(sys.argv[4]) if len(sys.argv) > 4 else 1000
 FILTER = os.path.abspath(sys.argv[5])
-BIG = 512 << 20
+BIG = 256 << 20
+BEFORE = os.path.abspath(sys.argv[6]) if len(sys.argv) > 6 else None
+PAIRS = []
 SECONDS = 10
 MEMORY = 1 << 30
 os.makedirs(OUT, exist_ok=True)
@@ -24,13 +26,13 @@ def limit(stack=None):
     resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 28, 1 << 28))
 
 
-def run(page, name, stack=None):
+def run(page, name, stack=None, engine=None, keep=False):
     """How it ended, seconds, megabytes, and what it said."""
     said = os.path.join(WORK, name + ".said")
     png = os.path.join(WORK, name + ".png")
     began = time.monotonic()
     with open(said, "wb") as f:
-        p = subprocess.Popen(["/usr/bin/time", "-f", "%M", "-o", said + ".kb", ENGINE, "shot", page, "-o", png, "--width", "700", "--height", "900"], stdin=subprocess.DEVNULL,
+        p = subprocess.Popen(["/usr/bin/time", "-f", "%M", "-o", said + ".kb", engine or ENGINE, "shot", page, "-o", png, "--width", "700", "--height", "900"], stdin=subprocess.DEVNULL,
                              stdout=f, stderr=f, preexec_fn=lambda: limit(stack), cwd=WORK, start_new_session=True)
         late = []
         timer = threading.Timer(SECONDS, lambda: (late.append(1), os.killpg(p.pid, 9)))
@@ -49,7 +51,7 @@ def run(page, name, stack=None):
     except (OSError, ValueError, IndexError):
         kb = 0
     drawn = os.path.exists(png) and os.path.getsize(png) > 0
-    if drawn:
+    if drawn and not keep:
         os.unlink(png)
     if late:
         end = "hung"
@@ -259,7 +261,19 @@ def one(kind, name, write, stack=None, filtered=False):
         for i in range(9):
             write_file(os.path.join(folder, "p", str(i)), data)
         page = os.path.join(folder, "paged.html")
-    end, seconds, megabytes, words = run(page, name, stack)
+    end, seconds, megabytes, words = run(page, name, stack, keep=BEFORE is not None)
+    if BEFORE and name.split("-")[0] == "f":
+        was = run(page, name + "-was", stack, BEFORE, True)
+        a, b = os.path.join(WORK, name + ".png"), os.path.join(WORK, name + "-was.png")
+        same = was[0] != "ok" or end != "ok" or open(a, "rb").read() == open(b, "rb").read()
+        with LOCK:
+            PAIRS.append((name, same, was[0], end, was[1], seconds))
+        if not same:
+            words = "not as before"
+            end = "other picture"
+    for q in (name + ".png", name + "-was.png"):
+        if end != "other picture" and os.path.exists(os.path.join(WORK, q)):
+            os.unlink(os.path.join(WORK, q))
     with LOCK:
         ROWS.append((kind, name, end, seconds, megabytes, words))
     # What it did not manage is kept, so that it can be tried again.
@@ -318,7 +332,7 @@ KINDS = {"div": ("<div>", ""), "span": ("<span>", ""), "table": ("<table><tr><td
          "inline-block": ("<div class=f>", ".f{display:inline-block}"), "float": ("<div class=f>", ".f{float:left}"), "list": ("<ul><li>", ""),
          "column-flex": ("<div class=f>", ".f{display:flex;flex-direction:column}"), "columns": ("<div class=f>", ".f{columns:2}"), "opacity": ("<div class=f>", ".f{opacity:.99}")}
 for name, (tag, css) in KINDS.items():
-    for n in (100,):
+    for n in (25, 60, 100):
         for mb in (32, 64):
             jobs.append(("deep %s %d" % (name, mb), "d-%s-%d-%d" % (name, mb, n), text_job("", "<!DOCTYPE html><style>%s</style>%sx" % (css, tag * n)), mb << 20))
 
@@ -351,6 +365,8 @@ for r in [r for r in ROWS if r[2] == "hung" and not r[1].startswith("s-") and no
 FILTERED = sorted(FILTERED) or [0]
 print("the filter took %d us in the middle, %d at most, for %d pages" % (FILTERED[len(FILTERED) // 2], FILTERED[-1], len(FILTERED)))
 ROWS = [r for r in ROWS if not r[1].startswith("d-")]
+print("as before: %d of %d; other pictures: %s" % (sum(1 for p in PAIRS if p[1]), len(PAIRS), " ".join(p[0] for p in PAIRS if not p[1])[:900]))
+print("done now and not before: %d; the other way: %s" % (sum(1 for p in PAIRS if p[2] != "ok" and p[3] == "ok"), " ".join(p[0] for p in PAIRS if p[2] == "ok" and p[3] not in ("ok", "other picture"))))
 kinds = collections.OrderedDict()
 for r in sorted(ROWS):
     kinds.setdefault(r[0], []).append(r)
