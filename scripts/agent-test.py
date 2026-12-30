@@ -280,6 +280,13 @@ def main():
                 home.daemon.wait()
             shutil.rmtree(folder)
     print("agent-test: all well")
+    # One test of the daemon needs the real program, for a process that a test is not.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run(["blood", "test", "daemon", "-k", "read for the index"], cwd=root, env=dict(os.environ, MAIL_PROGRAM=MAIL), capture_output=True, text=True, encoding="utf-8", timeout=1200)
+    if r.returncode != 0 or "passed=1" not in r.stdout + r.stderr:
+        print((r.stdout + r.stderr)[-4000:])
+        raise SystemExit("FAIL: a message leaves while the index is made")
+    print("ok    a message leaves while the index is made")
 
 
 main()
