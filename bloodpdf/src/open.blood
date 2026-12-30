@@ -1,0 +1,529 @@
+/// Reading a file: header, cross-reference chain, indirect objects, object streams,
+/// decryption, and rebuilding damaged files by scanning.
+namespace bloodpdf
+
+@derive(Copy)
+enum Loc { Unset, Free, At(u64), Packed { stm: u32, idx: u32 } }
+
+struct Xref { locs: Vec<Loc>, gens: Vec<u32>, trailer: Dict, is_stream: bool = false }
+
+const MAX_OBJECTS: u64 = 16_000_000
+
+/// Opens a document that needs no password (or whose user password is empty).
+pub fn open(data: [u8]) -> Doc fails { Error } { open_with(data, "")? }
+
+/// Opens a document with its user or owner password.
+pub fn open_with(data: [u8], password: str) -> Doc fails { Error } { open_doc(data, password, .None)? }
+
+/// Opens a document that is encrypted to certificates, with the private key and certificate of
+/// one of the recipients. Other documents open as with `open`.
+pub fn open_with_key(data: [u8], key: Signer) -> Doc fails { Error } { open_doc(data, "", .Some(key.clone()))? }
+
+priv fn open_doc(data: [u8], password: str, key: Option<Signer>) -> Doc fails { Error } {
+    let head = find_header(data)
+    if data.len() < 8 { fail .Invalid("not a PDF: the file is too short") }
+    let start: u64 = if head is .Some(h) { h } else { 0 }
+    let d: [u8] = data[start..]
+    let version = read_version(d)
+    let sx = find_startxref(d)
+    let xr = Xref { locs: [], gens: [], trailer: Dict.new() }
+    let ok = false
+    if sx is .Some(at) {
+        ok = (read_chain(d, at, mut xr) catch { _ => false }) && check_xref(d, xr)
+    }
+    let doc: Doc = blank(version)
+    if ok {
+        doc.startxref = sx ?? 0
+        doc.xref_is_stream = xr.is_stream
+        let r = try load_all(d, xr, mut doc, password, key)
+        match r {
+            .Ok(_) => ok = has_catalog(doc)
+            .Err(e) => {
+                if e is .WrongPassword | .NotRecipient(_) | .Unsupported(_) { fail e.clone() }
+                ok = false
+            }
+        }
+    }
+    if !ok {
+        doc = blank(version)
+        doc.repaired = true
+        let fixed = rebuild(d)
+        load_all(d, fixed, mut doc, password, key)?
+        find_root(mut doc)
+        if !has_catalog(doc) { fail .Invalid("no document catalog found, even after a rebuild") }
+    }
+    doc.original = d.to_vec()
+    apply_catalog_version(mut doc)
+    for i in 0..doc.dirty.len() { doc.dirty[i] = false }
+    doc
+}
+
+priv fn blank(version: (u8, u8)) -> Doc {
+    Doc { objs: [.Null], gens: [65535], dirty: [false], trailer: Dict.new(), version, original: [] }
+}
+
+priv fn has_catalog(d: Doc) -> bool {
+    if d.get(d.trailer, "Root") is .Dict(c) { d.get(c, "Pages") is .Dict(_) } else { false }
+}
+
+priv fn apply_catalog_version(mut d: Doc) {
+    let v: str = ""
+    if d.get(d.trailer, "Root") is .Dict(c) { v = d.get_name(c, "Version") }
+    let b: [u8] = v
+    if b.len() == 3 && is_digit(b[0]) && is_digit(b[2]) {
+        let n = (b[0] - '0', b[2] - '0')
+        if n.0 * 10 + n.1 > d.version.0 * 10 + d.version.1 { d.version = n }
+    }
+}
+
+priv fn find_header(d: [u8]) -> Option<u64> {
+    let lim = std.num.min(d.len(), 4096)
+    let i: u64 = 0
+    while i + 5 <= lim {
+        if d[i] == '%' && d[i + 1] == 'P' && d[i + 2] == 'D' && d[i + 3] == 'F' && d[i + 4] == '-' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn read_version(d: [u8]) -> (u8, u8) {
+    if d.len() >= 8 && is_digit(d[5]) && d[6] == '.' && is_digit(d[7]) { (d[5] - '0', d[7] - '0') } else { (1, 4) }
+}
+
+fn find_startxref(d: [u8]) -> Option<u64> {
+    let w: [u8] = "startxref"
+    if d.len() < 12 { return .None }
+    let i = d.len() - 9
+    let stop = if d.len() > 2048 { d.len() - 2048 } else { 0 }
+    while i > stop {
+        i -= 1
+        if d[i] == 's' && d[i + 1] == 't' {
+            let at = i
+            if eat_word(d, mut at, "startxref") { return read_uint(d, mut at) }
+        }
+    }
+    let _ = w.len()
+    .None
+}
+
+priv fn Xref.set(mut x: Xref, n: u64, l: Loc, gen: u32) {
+    if n >= MAX_OBJECTS { return }
+    while x.locs.len() <= n {
+        x.locs.push(.Unset)
+        x.gens.push(0)
+    }
+    if x.locs[n] is .Unset {
+        x.locs[n] = l
+        x.gens[n] = gen
+    }
+}
+
+/// Follows `/Prev` and `/XRefStm` from the newest section to the oldest.
+fn read_chain(d: [u8], start: u64, mut x: Xref) -> bool fails { Error } {
+    let todo: Vec<u64> = [start]
+    let seen: Vec<u64> = []
+    let first = true
+    while todo.len() > 0 {
+        let at = todo[0]
+        let _ = todo.remove(0) ?? 0
+        if seen.contains(at) { continue }
+        if at >= d.len() { return false }
+        seen.push(at)
+        if seen.len() > 4096 { fail .Limit("cross-reference chain") }
+        let p = at
+        let t: Dict = Dict.new()
+        if eat_word(d, mut p, "xref") {
+            t = read_table(d, p, mut x)?
+            if t.get("XRefStm") is .Some(.Int(n)) {
+                // Hybrid file: the stream's entries come before /Prev's.
+                if n > 0 && !seen.contains(n.to_u64()) && n.to_u64() < d.len() {
+                    seen.push(n.to_u64())
+                    let _ = read_xref_stream(d, n.to_u64(), mut x) catch { _ => Dict.new() }
+                }
+            }
+        } else {
+            t = read_xref_stream(d, at, mut x)?
+            if first { x.is_stream = true }
+        }
+        if t.get("Prev") is .Some(v) {
+            let n = v.as_int() ?? -1
+            if n > 0 { todo.push(n.to_u64()) }
+        }
+        for i in 0..t.len() {
+            if !x.trailer.has(t.keys[i]) { x.trailer.set(t.keys[i], t.vals[i].clone()) }
+        }
+        first = false
+    }
+    x.trailer.has("Root")
+}
+
+priv fn read_table(d: [u8], start: u64, mut x: Xref) -> Dict fails { Error } {
+    let at = start
+    while true {
+        if eat_word(d, mut at, "trailer") { break }
+        let .Some(first) = read_uint(d, mut at) else { fail .Syntax { what: "bad xref section", at } }
+        let .Some(count) = read_uint(d, mut at) else { fail .Syntax { what: "bad xref section", at } }
+        let base = first
+        for i in 0..count {
+            let .Some(off) = read_uint(d, mut at) else { fail .Syntax { what: "bad xref entry", at } }
+            let .Some(gen) = read_uint(d, mut at) else { fail .Syntax { what: "bad xref entry", at } }
+            skip_space(d, mut at)
+            if at >= d.len() { fail .Syntax { what: "xref ends early", at } }
+            let c = d[at]
+            at += 1
+            // Some producers number a table that holds object 0 from 1.
+            if i == 0 && first == 1 && c == 'f' && gen == 65535 { base = 0 }
+            if c == 'n' { x.set(base + i, if off == 0 { .Free } else { .At(off) }, gen.to_u32()) }
+            else if c == 'f' { x.set(base + i, .Free, gen.to_u32()) }
+            else { fail .Syntax { what: "bad xref entry", at } }
+        }
+    }
+    match parse_value(d, mut at, true)? {
+        .Dict(m) => m.clone()
+        _ => fail .Syntax { what: "bad trailer", at }
+    }
+}
+
+priv fn read_xref_stream(d: [u8], start: u64, mut x: Xref) -> Dict fails { Error } {
+    let at = start
+    let tmp = blank((1, 7))
+    let .Some(_) = read_uint(d, mut at) else { fail .Syntax { what: "no cross-reference section here", at } }
+    let .Some(_) = read_uint(d, mut at) else { fail .Syntax { what: "no cross-reference section here", at } }
+    if !eat_word(d, mut at, "obj") { fail .Syntax { what: "no cross-reference section here", at } }
+    let o = parse_body(d, mut at, [])?
+    let .Stream(s) = o else { fail .Syntax { what: "the cross-reference isn't a stream", at } }
+    if s.dict.get("Type") is .Some(t) { if !t.is_name("XRef") { fail .Invalid("not a cross-reference stream") } }
+    let data = tmp.decode(s)?
+    let w = tmp.get_nums(s.dict, "W")
+    if w.len() < 3 { fail .Invalid("bad /W in a cross-reference stream") }
+    let w0 = std.num.clamp(w[0].to_i64(), 0, 8).to_u64()
+    let w1 = std.num.clamp(w[1].to_i64(), 0, 8).to_u64()
+    let w2 = std.num.clamp(w[2].to_i64(), 0, 8).to_u64()
+    let row = w0 + w1 + w2
+    if row == 0 { fail .Invalid("bad /W in a cross-reference stream") }
+    let index = tmp.get_nums(s.dict, "Index")
+    if index.len() < 2 { index = [0.0, tmp.get_f64(s.dict, "Size", 0.0)] }
+    let p: u64 = 0
+    let k: u64 = 0
+    while k + 1 < index.len() {
+        let n = index[k].to_u64()
+        for i in 0..index[k + 1].to_u64() {
+            if p + row > data.len() { break }
+            let kind: u64 = if w0 == 0 { 1 } else { be_uint(data, p, w0) }
+            let a = be_uint(data, p + w0, w1)
+            let b = be_uint(data, p + w0 + w1, w2)
+            p += row
+            if kind == 0 { x.set(n + i, .Free, b.to_u32()) }
+            else if kind == 1 { x.set(n + i, .At(a), b.to_u32()) }
+            else if kind == 2 { x.set(n + i, .Packed { stm: a.to_u32(), idx: b.to_u32() }, 0) }
+        }
+        k += 2
+    }
+    s.dict.clone()
+}
+
+pub fn be_uint(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | d[at + i].to_u64() }
+    v
+}
+
+/// Every in-use entry must point at its own `N G obj`.
+fn check_xref(d: [u8], x: Xref) -> bool {
+    for n in 1..std.num.max(x.locs.len(), 1) {
+        if x.locs[n] is .At(off) {
+            let p = off
+            // Some producers list a missing object at offset 0.
+            if off == 0 { continue }
+            if off >= d.len() { return false }
+            let ok = (read_uint(d, mut p) ?? 0) == n && read_uint(d, mut p) is .Some(_) && eat_word(d, mut p, "obj")
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Parses the object after `N G obj`, up to its stream's end. `locs` finds an indirect `/Length`.
+priv fn parse_body(d: [u8], mut at: u64, locs: [Loc]) -> Obj fails { Error } {
+    let p = at
+    if eat_word(d, mut p, "endobj") {
+        at = p
+        return .Null
+    }
+    let v = parse_value(d, mut at, true)?
+    if !eat_word(d, mut at, "stream") { return v }
+    let .Dict(m) = move v else { return .Null }
+    if at < d.len() && d[at] == 32 { while at < d.len() && d[at] == 32 { at += 1 } }
+    if at < d.len() && d[at] == 13 { at += 1 }
+    if at < d.len() && d[at] == 10 { at += 1 }
+    let len: Option<u64> = .None
+    match m.get("Length") {
+        .Some(.Int(n)) => { if n >= 0 { len = .Some(n.to_u64()) } }
+        .Some(.Ref(n, _)) => {
+            if n.to_u64() < locs.len() {
+                if locs[n.to_u64()] is .At(off) {
+                    let q = off
+                    let _ = read_uint(d, mut q)
+                    let _ = read_uint(d, mut q)
+                    if eat_word(d, mut q, "obj") { len = read_uint(d, mut q) }
+                }
+            }
+        }
+        _ => {}
+    }
+    let end: u64 = d.len()
+    let good = false
+    if len is .Some(n) {
+        if at + n <= d.len() {
+            let q = at + n
+            if eat_word(d, mut q, "endstream") || eat_word(d, mut q, "endobj") {
+                end = at + n
+                good = true
+            }
+        }
+    }
+    if !good {
+        end = find_bytes(d, at, "endstream")
+        let alt = find_bytes(d, at, "endobj")
+        if alt < end { end = alt }
+        if end > at && d[end - 1] == 10 { end -= 1 }
+        if end > at && d[end - 1] == 13 { end -= 1 }
+    }
+    let data = d[at..end].to_vec()
+    at = end
+    m.set("Length", .Int(data.len().to_i64()))
+    .Stream(Stream { dict: m, data })
+}
+
+/// The offset of `word` at or after `from`, or the end of the data.
+pub fn find_bytes(d: [u8], from: u64, word: str) -> u64 {
+    if from >= d.len() { return d.len() }
+    std.bytes.find(d, from, d.len(), word)
+}
+
+priv fn load_all(d: [u8], x: Xref, mut doc: Doc, password: str, key: Option<Signer>) fails { Error } {
+    doc.trailer = x.trailer.clone()
+    for n in 1..std.num.max(x.locs.len(), 1) {
+        doc.objs.push(.Null)
+        doc.gens.push(x.gens[n])
+        doc.dirty.push(false)
+    }
+    // The encryption dictionary itself is never encrypted.
+    let enc_num: u64 = 0
+    let crypt: Option<Crypt> = .None
+    if doc.trailer.has("Encrypt") {
+        if doc.trailer.get("Encrypt") is .Some(.Ref(n, _)) {
+            enc_num = n.to_u64()
+            if enc_num < x.locs.len() {
+                if x.locs[enc_num] is .At(off) { doc.objs[enc_num] = load_one(d, off, x.locs) }
+            }
+        }
+        // It can point at others, such as the crypt filters and their lists of recipients.
+        for _ in 0..6 {
+            let more: Vec<u32> = []
+            if doc.get(doc.trailer, "Encrypt") is .Dict(m) { refs_in(doc, m, 0, mut more) }
+            if more.len() == 0 { break }
+            for n in more { if x.locs[n.to_u64()] is .At(off) { doc.objs[n.to_u64()] = load_one(d, off, x.locs) } }
+        }
+        let e: Dict = if doc.get(doc.trailer, "Encrypt") is .Dict(m) { m.clone() } else { Dict.new() }
+        if e.len() > 0 { crypt = .Some(if is_pubsec(doc, e) { open_pubsec(doc, e, key)? } else { open_crypt(doc, e, password)? }) }
+    }
+    let rng = Rng.new([])
+    for n in 1..std.num.max(x.locs.len(), 1) {
+        if x.locs[n] is .At(off) {
+            if n == enc_num { continue }
+            let o = load_one(d, off, x.locs)
+            if crypt is .Some(c) { o = c.apply(Id { num: n.to_u32(), gen: x.gens[n] }, move o, false, mut rng) }
+            doc.objs[n] = move o
+        }
+    }
+    // Object streams: unpack each one once.
+    let need: Vec<bool> = Vec.filled(x.locs.len() + 1, false)
+    for n in 1..std.num.max(x.locs.len(), 1) {
+        if x.locs[n] is .Packed { stm, .. } { if stm.to_u64() < x.locs.len() { need[stm.to_u64()] = true } }
+    }
+    for s in 1..std.num.max(x.locs.len(), 1) {
+        if !need[s] { continue }
+        let got: Vec<(u64, Obj)> = []
+        if doc.objs[s] is .Stream(st) { got = unpack(doc, st) catch { _ => [] } }
+        let i: u32 = 0
+        for g in move got {
+            let (n, o) = move g
+            if n < x.locs.len() {
+                if x.locs[n] is .Packed { stm, .. } { if stm.to_u64() == s { doc.objs[n] = move o } }
+            }
+            i += 1
+        }
+        // The container is rebuilt on save.
+        doc.objs[s] = .Null
+    }
+    doc.crypt = move crypt
+    if doc.trailer.has("Encrypt") {
+        if enc_num > 0 && enc_num < doc.objs.len() { doc.objs[enc_num] = .Null }
+    }
+    for k in ["Prev", "XRefStm", "W", "Index", "Type", "Filter", "DecodeParms", "Length", "Encrypt"] { doc.trailer.remove(k) }
+}
+
+priv fn ref_in(doc: Doc, v: Obj, mut out: Vec<u32>) {
+    if v is .Ref(n, _) { if n > 0 && n.to_u64() < doc.objs.len() { if doc.objs[n.to_u64()] is .Null && !out.contains(n) { out.push(n) } } }
+}
+
+/// The unloaded objects that a dictionary refers to, directly or through loaded ones.
+priv fn refs_in(doc: Doc, m: Dict, depth: u64, mut out: Vec<u32>) {
+    if depth > 4 { return }
+    for v in m.vals {
+        ref_in(doc, v, mut out)
+        if doc.resolve(v) is .Arr(xs) { for x in xs { if out.len() < 1000 { ref_in(doc, x, mut out) } } }
+        if doc.resolve(v) is .Dict(k) { if k.len() < 50 && out.len() < 100 && !k.has("Parent") { refs_in(doc, k, depth + 1, mut out) } }
+    }
+}
+
+fn load_one(d: [u8], off: u64, locs: [Loc]) -> Obj {
+    let p = off
+    let _ = read_uint(d, mut p)
+    let _ = read_uint(d, mut p)
+    if !eat_word(d, mut p, "obj") { return .Null }
+    parse_body(d, mut p, locs) catch { _ => Obj.Null }
+}
+
+/// The objects in an object stream, with their numbers.
+priv fn unpack(doc: Doc, s: Stream) -> Vec<(u64, Obj)> fails { Error } {
+    let data = doc.decode(s)?
+    let n = std.num.clamp(doc.get_int(s.dict, "N", 0), 0, 1_000_000).to_u64()
+    let first = std.num.max(doc.get_int(s.dict, "First", 0), 0).to_u64()
+    let out: Vec<(u64, Obj)> = []
+    let at: u64 = 0
+    for _ in 0..n {
+        let .Some(num) = read_uint(data, mut at) else { break }
+        let .Some(off) = read_uint(data, mut at) else { break }
+        let p = first + off
+        if p >= data.len() { continue }
+        let o = parse_value(data, mut p, true) catch { _ => Obj.Null }
+        out.push((num, move o))
+    }
+    out
+}
+
+/// Rebuilds the cross-reference by scanning for `N G obj`. The last definition of a number wins.
+fn rebuild(d: [u8]) -> Xref {
+    let x = Xref { locs: [.Free], gens: [0], trailer: Dict.new() }
+    let stms: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let edge = i == 0 || is_space(d[i - 1]) || is_delim(d[i - 1]) || (i >= 6 && d[i - 1] == 'j')
+        if edge && is_digit(c) {
+            let p = i
+            let n = read_uint(d, mut p) ?? 0
+            let after = p
+            if p < d.len() && is_space(d[p]) {
+                let g = read_uint(d, mut p)
+                if g is .Some(gen) {
+                    if eat_word(d, mut p, "obj") {
+                        while x.locs.len() <= n && n < MAX_OBJECTS {
+                            x.locs.push(.Unset)
+                            x.gens.push(0)
+                        }
+                        if n < MAX_OBJECTS {
+                            x.locs[n] = .At(i)
+                            x.gens[n] = gen.to_u32()
+                        }
+                        let q = p
+                        let o = parse_value(d, mut q, true) catch { _ => Obj.Null }
+                        if o is .Dict(m) {
+                            if m.get("Type") is .Some(t) {
+                                if t.is_name("ObjStm") { stms.push((n, p)) }
+                                if t.is_name("XRef") { merge_trailer(mut x.trailer, m) }
+                                if t.is_name("Catalog") && !x.trailer.has("Root") {
+                                    x.trailer.set("Root", .Ref(n.to_u32(), gen.to_u32()))
+                                }
+                            }
+                            // Skip binary stream data.
+                            let r = q
+                            if eat_word(d, mut r, "stream") {
+                                q = find_bytes(d, r, "endstream")
+                            }
+                            i = std.num.max(q, p)
+                            continue
+                        }
+                        i = p
+                        continue
+                    }
+                }
+            }
+            i = after
+            continue
+        }
+        if edge && c == 't' {
+            let p = i
+            if eat_word(d, mut p, "trailer") {
+                let o = parse_value(d, mut p, true) catch { _ => Obj.Null }
+                if o is .Dict(m) { merge_trailer(mut x.trailer, m) }
+                i = std.num.max(p, i + 1)
+                continue
+            }
+        }
+        i += 1
+    }
+    // Members of object streams that no plain object defines. Encrypted files can't be read
+    // here, but load_all decrypts the containers before it unpacks them.
+    let doc = blank((1, 7))
+    let enc = x.trailer.has("Encrypt")
+    for s in stms {
+        let at = s.1
+        let o = parse_body(d, mut at, x.locs) catch { _ => Obj.Null }
+        if o is .Stream(st) {
+            if enc { continue }
+            let got = unpack(doc, st) catch { _ => [] }
+            let idx: u32 = 0
+            for g in got {
+                let l: Loc = .Packed { stm: s.0.to_u32(), idx }
+                let n = g.0
+                if n < x.locs.len() { if x.locs[n] is .Packed { .. } { x.locs[n] = l } }
+                x.set(n, l, 0)
+                if g.1.dict() is .Some(m) {
+                    if m.get("Type") is .Some(t) {
+                        if t.is_name("Catalog") && !x.trailer.has("Root") { x.trailer.set("Root", .Ref(n.to_u32(), 0)) }
+                    }
+                }
+                idx += 1
+            }
+        }
+    }
+    x
+}
+
+priv fn merge_trailer(mut into: Dict, m: Dict) {
+    for k in ["Root", "Info", "ID", "Encrypt"] {
+        if m.get(k) is .Some(v) { into.set(k, v.to_owned()) }
+    }
+}
+
+/// After a rebuild: if `/Root` is unusable, take any catalog, else any page tree root.
+priv fn find_root(mut d: Doc) {
+    if has_catalog(d) { return }
+    let cat: u64 = 0
+    let pages: u64 = 0
+    for i in 1..std.num.max(d.objs.len(), 1) {
+        if d.objs[i] is .Dict(m) {
+            let t: view str = match m.get("Type") { .Some(x) => x.name_str(), .None => "" }
+            if t == "Catalog" { cat = i }
+            if t == "Pages" && !m.has("Parent") { pages = i }
+        }
+    }
+    if cat > 0 { d.trailer.set("Root", .Ref(cat.to_u32(), 0)) }
+    if has_catalog(d) || pages == 0 { return }
+    let c = Dict.typed("Catalog")
+    c.set("Pages", .Ref(pages.to_u32(), 0))
+    let id = d.add(.Dict(move c))
+    d.trailer.set("Root", id.obj())
+}
+
+/// Reads an FDF file's objects. The result has no pages; the form data is `/Root /FDF`.
+fn open_fdf(data: [u8]) -> Doc fails { Error } {
+    if find_bytes(data, 0, "%FDF-") >= std.num.min(data.len(), 1024) { fail .Invalid("not an FDF file") }
+    let doc = blank((1, 7))
+    let fixed = rebuild(data)
+    load_all(data, fixed, mut doc, "", .None)?
+    doc
+}

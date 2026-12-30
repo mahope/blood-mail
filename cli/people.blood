@@ -1,0 +1,113 @@
+namespace terminal
+
+// Notes, birthdays, groups of recipients and contacts on the command line. All of it stays on this device.
+
+@derive(cli.Command)
+enum PeopleCommand {
+    /// Show what you have written, your groups of recipients, and the contacts that were brought in
+    List,
+    /// Show or write the note, the birthday and the name for an address
+    About {
+        @cli.Command(positional: true, value_name: "ADDRESS")
+        address: str,
+        @cli.Command(value_name: "NAME", help: "what you call them. An empty one takes it away")
+        name: Option<str>,
+        @cli.Command(value_name: "TEXT", help: "a note that is shown beside mail from them. An empty one takes it away")
+        note: Option<str>,
+        @cli.Command(value_name: "DATE", help: "1990-04-09, or 04-09 without the year. An empty one takes it away")
+        birthday: Option<str>,
+    }
+    /// Make a group of recipients that you can write to by its name. Without addresses it is taken away
+    Group {
+        @cli.Command(positional: true, value_name: "NAME")
+        name: str,
+        @cli.Command(positional: true, value_name: "ADDRESS")
+        people: Vec<str>,
+    }
+    /// Bring in contacts from a vCard file. They take the place of those with the same title
+    Import {
+        @cli.Command(positional: true, value_name: "FILE")
+        file: str,
+        @cli.Command(value_name: "TITLE", help: "what to call them (default: the name of the file)")
+        title: str = "",
+    }
+    /// Bring in contacts from a server with CardDAV, once. It asks for the password, and does not keep it. Nothing is sent to the server but that and your name there
+    Fetch {
+        @cli.Command(positional: true, value_name: "URL", help: "https://, and the server or the address book")
+        url: str,
+        @cli.Command(value_name: "NAME", help: "your name at the server")
+        user: str,
+        @cli.Command(value_name: "TITLE", help: "what to call them (default: the name of the server)")
+        title: str = "",
+    }
+    /// Take away contacts that were brought in
+    Remove {
+        @cli.Command(positional: true, value_name: "TITLE")
+        title: str,
+    }
+}
+
+/// What is not a single call is done in people_done.
+fn people_call(c: PeopleCommand) -> actions.Call fails { actions.Refusal } {
+    match c {
+        .List => .KnownPeople,
+        .About { address, name: .None, note: .None, birthday: .None } => .AboutPerson { address: address.clone() },
+        .About { address, name, note, birthday } => .KeepPerson { address: address.clone(), name: name.clone(), note: note.clone(), birthday: birthday.clone() },
+        _ => fail .Invalid { why: "not a single action" },
+    }
+}
+
+priv fn known_people(mut d: Door, now: i64) -> (Vec<store.PeopleGroup>, Vec<store.Book>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if d.run(.KnownPeople, now)? is .KnownPeople { groups, books, .. } { return (groups.clone(), books.clone()) }
+    fail .Failed { why: "the daemon gave an answer that cannot be read" }
+}
+
+
+fn people_done(mut d: Door, c: PeopleCommand, passwords: Vec<str>, now: i64) -> actions.Output needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { actions.Refusal } {
+    match c {
+        .Group { name, people } => {
+            let (groups, _): (Vec<store.PeopleGroup>, Vec<store.Book>) = known_people(mut d, now)?
+            let id: str = ""
+            for g in groups { if g.name.lower() == name.trim().lower() { id = g.id.clone() } }
+            if id.len() == 0 && people.len() == 0 { fail .Invalid { why: "there is no group called ${core.clean_line(name)}" } }
+            d.run(.KeepPeopleGroup { group: id, name: name.clone(), people: people.clone() }, now)?
+        }
+        .Import { file, title } => {
+            let r: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(file, actions.MAX_CONTACT_FILE)
+            let read: std.bytes.Bytes = r ?? fail .Invalid { why: "${core.clean_line(file)} cannot be read, or is too large" }
+            let bytes: Vec<u8> = read.view_of().to_vec()
+            d.run(.ImportContacts { title: if title.len() > 0 { title.clone() } else { actions.contacts_title(file) }, from: "", user: "", file: bytes }, now)?
+        }
+        .Fetch { url, user, title } => {
+            // An agent is refused here, before anything is asked of the server.
+            let _ = known_people(mut d, now)?
+            if passwords.len() != 1 { fail .Invalid { why: "there is no password" } }
+            let r: Result<daemon.ContactFile, daemon.Failure> = try daemon.fetch_contacts(url, user, passwords[0], LIMITS)
+            match r {
+                .Ok(got) => d.run(.ImportContacts { title: if title.len() > 0 { title.clone() } else { got.host.clone() }, from: url.clone(), user: user.clone(), file: got.file.clone() }, now)?,
+                .Err(e) => fail e.refusal(),
+            }
+        }
+        .Remove { title } => {
+            let (_, books): (Vec<store.PeopleGroup>, Vec<store.Book>) = known_people(mut d, now)?
+            for b in books { if b.title.lower() == title.trim().lower() { return d.run(.RemoveContacts { book: b.id.clone() }, now)? } }
+            fail .Invalid { why: "there are no contacts called ${core.clean_line(title)}. See them with: ${program.NAME} contacts list" }
+        }
+        c => d.run(people_call(c)?, now)?,
+    }
+}
+
+fn somebody_text(p: store.Somebody) -> str {
+    let out: str = "${(core.Address { name: p.name.clone(), addr: p.address.clone() }).written()}\n"
+    if p.birthday.len() > 0 { out.push("  birthday ${p.birthday}\n") }
+    for l in p.note.split("\n") { if l.len() > 0 { out.push("  ${core.clean_line(l)}\n") } }
+    out
+}
+
+fn known_text(people: Vec<store.Somebody>, groups: Vec<store.PeopleGroup>, books: Vec<store.Book>) -> str {
+    let out: str = ""
+    for p in people { out.push(somebody_text(p)) }
+    for g in groups { out.push("group ${core.clean_line(g.name)}  ${std.text.join(g.people, ", ")}\n") }
+    for b in books { out.push("contacts ${core.clean_line(b.title)}  ${b.count}${if b.from.len() > 0 { ", from ${core.clean_line(b.from)}" } else { "" }}\n") }
+    if out.len() == 0 { "nothing is written about anybody\n" } else { out }
+}

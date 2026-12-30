@@ -1,0 +1,576 @@
+/// Stream filters (PDF 32000-1, 7.4): decoding, encoding and predictors.
+/// The image codecs live in `ccitt`, `jpeg`, `jbig2` and `jpx`.
+namespace bloodpdf
+
+/// What is left of a stream once its byte-level filters are undone.
+pub struct Decoded {
+    pub data: Vec<u8>
+    /// `DCTDecode`, `JPXDecode`, `JBIG2Decode` or `CCITTFaxDecode` when `data` is still
+    /// encoded by that image filter, else empty.
+    pub image_filter: str
+    pub parms: Dict
+}
+
+/// The full name of a filter, expanding the inline-image abbreviations.
+pub fn filter_name(n: str) -> str {
+    let out: str = ""
+    out.push(match n {
+        "Fl" => "FlateDecode"
+        "AHx" => "ASCIIHexDecode"
+        "A85" => "ASCII85Decode"
+        "LZW" => "LZWDecode"
+        "RL" => "RunLengthDecode"
+        "CCF" => "CCITTFaxDecode"
+        "DCT" => "DCTDecode"
+        _ => n
+    })
+    out
+}
+
+/// The filter names of a stream dictionary, in decoding order.
+pub fn Doc.filters(d: Doc, m: Dict) -> Vec<str> {
+    let out: Vec<str> = []
+    let f = d.get2(m, "Filter", "F")
+    match f {
+        .Name(n) => out.push(filter_name(n))
+        .Arr(xs) => {
+            for x in xs { out.push(filter_name(d.resolve(x).name_str())) }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The decode parameters of filter `i`, or an empty dictionary.
+pub fn Doc.filter_parms(d: Doc, m: Dict, i: u64) -> Dict {
+    let p = d.get2(m, "DecodeParms", "DP")
+    match p {
+        .Dict(x) => if i == 0 { return x.clone() }
+        .Arr(xs) => {
+            if i < xs.len() {
+                if d.resolve(xs[i]) is .Dict(x) { return x.clone() }
+            }
+        }
+        _ => {}
+    }
+    Dict.new()
+}
+
+/// Undoes every filter up to the first image codec.
+pub fn Doc.decode_bytes(d: Doc, s: Stream) -> Decoded fails { Error } {
+    let names = d.filters(s.dict)
+    if names.len() > 16 { fail .Limit("more than 16 filters") }
+    let data: Vec<u8> = []
+    let first = true
+    for i in 0..names.len() {
+        let parms = d.filter_parms(s.dict, i)
+        let n: view str = names[i]
+        if n == "DCTDecode" || n == "JPXDecode" || n == "JBIG2Decode" || n == "CCITTFaxDecode" {
+            if first { data = s.data.clone() }
+            return Decoded { data, image_filter: n.to_owned(), parms }
+        }
+        let next = if first { d.run_filter(n, s.data, parms)? } else { d.run_filter(n, data, parms)? }
+        data = move next
+        first = false
+    }
+    if first { data = s.data.clone() }
+    Decoded { data, image_filter: "", parms: Dict.new() }
+}
+
+/// Decodes a stream completely. An image codec yields its raw samples.
+pub fn Doc.decode(d: Doc, s: Stream) -> Vec<u8> fails { Error } {
+    let r = d.decode_bytes(s)?
+    if r.image_filter == "" { return r.data }
+    match r.image_filter {
+        "DCTDecode" => {
+            let j = decode_jpeg(r.data, d.get_int(r.parms, "ColorTransform", -1))?
+            j.data
+        }
+        "CCITTFaxDecode" => d.decode_ccitt_stream(r.data, r.parms, d.get_int(s.dict, "Height", 0))?
+        "JBIG2Decode" => {
+            let bm = d.decode_jbig2_stream(r.data, r.parms)?
+            bm.packed(true)
+        }
+        _ => {
+            let j = decode_jpx(r.data)?
+            j.data
+        }
+    }
+}
+
+/// Decodes the stream stored at `id`.
+pub fn Doc.stream_data(d: Doc, id: Id) -> Vec<u8> fails { Error } {
+    match d.at(id) {
+        .Stream(s) => d.decode(s)?
+        _ => fail .Invalid("object ${id.num} is not a stream")
+    }
+}
+
+priv fn Doc.run_filter(d: Doc, n: str, data: [u8], parms: Dict) -> Vec<u8> fails { Error } {
+    match n {
+        "FlateDecode" => d.unpredict(inflate(data, d.max_decode)?, parms)?
+        "LZWDecode" => d.unpredict(lzw_decode(data, d.get_int(parms, "EarlyChange", 1) != 0, d.max_decode)?, parms)?
+        "ASCIIHexDecode" => ascii_hex_decode(data)
+        "ASCII85Decode" => ascii85_decode(data)
+        "RunLengthDecode" => run_length_decode(data, d.max_decode)?
+        "Crypt" => data.to_vec()
+        _ => fail .Unsupported("filter $n")
+    }
+}
+
+/// Inflates zlib data. Damaged data yields what could be decoded before the damage, as
+/// every PDF viewer does; only an empty result from non-empty input is a failure.
+pub fn inflate(data: [u8], max: u64) -> Vec<u8> fails { Error } {
+    let hint = std.num.min(data.len() * 4, max)
+    let r = try std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options {
+        max_out: max, max_blocks: 100_000_000, size_hint: hint
+    })
+    match move r {
+        .Ok(v) => return v
+        .Err(_) => {}
+    }
+    let at: u64 = 0
+    while at < data.len() && is_space(data[at]) { at += 1 }
+    let out = inflate_lenient(data[at..], max)
+    if out.len() == 0 && data.len() > 8 { fail .Invalid("damaged Flate data") }
+    out
+}
+
+struct BitsLsb { at: u64, buf: u64 = 0, n: u64 = 0, over: bool = false }
+
+priv fn lsb(d: [u8], mut b: BitsLsb, k: u64) -> u64 {
+    while b.n < k {
+        if b.at < d.len() { b.buf |= d[b.at].to_u64() << b.n } else { b.over = true }
+        b.at += 1
+        b.n += 8
+    }
+    let v = b.buf & ((1 << k) - 1)
+    b.buf >>= k
+    b.n -= k
+    v
+}
+
+/// Canonical Huffman table as counts per length and symbols in code order.
+struct Huff { count: Vec<u64>, syms: Vec<u64> }
+
+priv fn huff_new(lens: [u64]) -> Huff {
+    let count: Vec<u64> = Vec.filled(16, 0)
+    for l in lens { count[l] += 1 }
+    count[0] = 0
+    let offs: Vec<u64> = Vec.filled(17, 0)
+    for i in 1..16 { offs[i + 1] = offs[i] + count[i] }
+    let syms: Vec<u64> = Vec.filled(lens.len(), 0)
+    for s in 0..lens.len() {
+        if lens[s] != 0 {
+            syms[offs[lens[s]]] = s
+            offs[lens[s]] += 1
+        }
+    }
+    Huff { count, syms }
+}
+
+priv fn huff_get(d: [u8], mut b: BitsLsb, h: Huff) -> Option<u64> {
+    let code: i64 = 0
+    let first: i64 = 0
+    let index: i64 = 0
+    for len in 1..16 {
+        code |= lsb(d, mut b, 1).to_i64()
+        let c = h.count[len].to_i64()
+        if code - c < first { return .Some(h.syms[(index + (code - first)).to_u64()]) }
+        index += c
+        first = (first + c) << 1
+        code <<= 1
+        if b.over { return .None }
+    }
+    .None
+}
+
+/// Bit-at-a-time inflate that keeps everything decoded before an error.
+priv fn inflate_lenient(d: [u8], max: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = BitsLsb { at: 0 }
+    if d.len() >= 2 && (d[0] & 15) == 8 && (d[0].to_u64() * 256 + d[1].to_u64()) % 31 == 0 { b.at = 2 }
+    let order: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    while !b.over {
+        let last = lsb(d, mut b, 1)
+        let kind = lsb(d, mut b, 2)
+        if kind == 0 {
+            b.buf = 0
+            b.n = 0
+            if b.at + 4 > d.len() { return out }
+            let n = d[b.at].to_u64() + d[b.at + 1].to_u64() * 256
+            b.at += 4
+            let end = std.num.min(b.at + n, d.len())
+            if out.len() + (end - b.at) > max { return out }
+            out.push_bytes(d[b.at..end])
+            b.at = end
+            if end == d.len() { return out }
+        } else if kind == 3 { return out } else {
+            let lit: Vec<u64> = []
+            let dist: Vec<u64> = []
+            if kind == 1 {
+                for i in 0..288u64 { lit.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+                dist = Vec.filled(30, 5)
+            } else {
+                let nl = lsb(d, mut b, 5) + 257
+                let nd = lsb(d, mut b, 5) + 1
+                let nc = lsb(d, mut b, 4) + 4
+                let cl: Vec<u64> = Vec.filled(19, 0)
+                for i in 0..nc { cl[order[i]] = lsb(d, mut b, 3) }
+                let ch = huff_new(cl)
+                let all: Vec<u64> = []
+                while all.len() < nl + nd {
+                    let s = huff_get(d, mut b, ch) ?? 99
+                    if s == 99 { return out }
+                    if s < 16 { all.push(s) } else {
+                        let prev: u64 = if s == 16 && all.len() > 0 { all[all.len() - 1] } else { 0 }
+                        let rep = if s == 16 { 3 + lsb(d, mut b, 2) } else if s == 17 { 3 + lsb(d, mut b, 3) } else { 11 + lsb(d, mut b, 7) }
+                        for _ in 0..rep { all.push(prev) }
+                    }
+                }
+                lit = all.view_of()[0..nl].to_vec()
+                dist = all.view_of()[nl..nl + nd].to_vec()
+            }
+            let lh = huff_new(lit)
+            let dh = huff_new(dist)
+            while true {
+                let s = huff_get(d, mut b, lh) ?? 999
+                if s == 999 || b.over || out.len() >= max { return out }
+                if s < 256 { out.push(s.to_u8()) } else if s == 256 { break } else {
+                    if s > 285 { return out }
+                    let len = std.compress.deflate.LENGTH_BASE[s - 257].to_u64() + lsb(d, mut b, std.compress.deflate.LENGTH_EXTRA[s - 257].to_u64())
+                    let ds = huff_get(d, mut b, dh) ?? 99
+                    if ds > 29 { return out }
+                    let back = std.compress.deflate.DIST_BASE[ds].to_u64() + lsb(d, mut b, std.compress.deflate.DIST_EXTRA[ds].to_u64())
+                    if back > out.len() || out.len() + len > max { return out }
+                    for _ in 0..len {
+                        let c = out[out.len() - back]
+                        out.push(c)
+                    }
+                }
+            }
+        }
+        if last == 1 { return out }
+    }
+    out
+}
+
+/// zlib-compresses `data`.
+pub fn deflate(data: [u8]) -> Vec<u8> { std.compress.deflate.deflate_zlib(data) }
+
+/// Reverses a PNG or TIFF predictor when the parameters ask for one.
+priv fn Doc.unpredict(d: Doc, move data: Vec<u8>, parms: Dict) -> Vec<u8> fails { Error } {
+    let p = d.get_int(parms, "Predictor", 1)
+    if p < 2 { return data }
+    let colors = std.num.clamp(d.get_int(parms, "Colors", 1), 1, 64).to_u64()
+    let bpc = std.num.clamp(d.get_int(parms, "BitsPerComponent", 8), 1, 16).to_u64()
+    let cols = std.num.clamp(d.get_int(parms, "Columns", 1), 1, 100_000_000).to_u64()
+    unpredict(data, p >= 10, colors, bpc, cols)
+}
+
+/// Undoes per-row prediction: PNG filters when `png`, else TIFF predictor 2.
+pub fn unpredict(data: [u8], png: bool, colors: u64, bpc: u64, cols: u64) -> Vec<u8> {
+    let bpp = std.num.max((colors * bpc + 7) / 8, 1)
+    let row = (cols * colors * bpc + 7) / 8
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    if png {
+        let prev: Vec<u8> = Vec.filled(row, 0)
+        let cur: Vec<u8> = Vec.filled(row, 0)
+        let at: u64 = 0
+        while at < data.len() {
+            let kind = data[at]
+            at += 1
+            let n = std.num.min(row, data.len() - at)
+            for i in 0..n {
+                let x = data[at + i]
+                let a: u8 = if i >= bpp { cur[i - bpp] } else { 0 }
+                let up = prev[i]
+                cur[i] = if kind == 0 { x }
+                else if kind == 1 { x.wrapping_add(a) }
+                else if kind == 2 { x.wrapping_add(up) }
+                else if kind == 3 { x.wrapping_add(((a.to_u32() + up.to_u32()) / 2).to_u8()) }
+                else if kind == 4 { x.wrapping_add(paeth(a, up, if i >= bpp { prev[i - bpp] } else { 0 })) }
+                else { x }
+            }
+            at += n
+            out.push_bytes(cur.view_of()[0..n])
+            std.mem.swap(mut prev, mut cur)
+        }
+        return out
+    }
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min(row, data.len() - at)
+        let base = out.len()
+        out.push_bytes(data[at..at + n])
+        if bpc == 8 {
+            for i in colors..std.num.max(n, colors) { out[base + i] = out[base + i].wrapping_add(out[base + i - colors]) }
+        } else if bpc == 16 {
+            let i = colors * 2
+            while i + 1 < n {
+                let a = out[base + i].to_u32() * 256 + out[base + i + 1].to_u32()
+                let b = out[base + i - colors * 2].to_u32() * 256 + out[base + i + 1 - colors * 2].to_u32()
+                let v = (a + b) & 0xFFFF
+                out[base + i] = (v >> 8).to_u8()
+                out[base + i + 1] = v.to_u8()
+                i += 2
+            }
+        } else {
+            let mask: u32 = (1 << bpc.to_u32()) - 1
+            let last: Vec<u32> = Vec.filled(colors, 0)
+            for k in 0..n * 8 / bpc {
+                let bit = k * bpc
+                let sh = (8 - bpc - bit % 8).to_u32()
+                let byte = out[base + bit / 8].to_u32()
+                let v = (((byte >> sh) & mask) + last[k % colors]) & mask
+                last[k % colors] = v
+                out[base + bit / 8] = ((byte & ~(mask << sh)) | (v << sh)).to_u8()
+            }
+        }
+        at += n
+    }
+    out
+}
+
+pub fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a.to_i32() + b.to_i32() - c.to_i32()
+    let pa = iabs(p - a.to_i32())
+    let pb = iabs(p - b.to_i32())
+    let pc = iabs(p - c.to_i32())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+pub fn iabs(x: i32) -> i32 { if x < 0 { -x } else { x } }
+
+pub fn ascii_hex_decode(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let hi: u8 = 0
+    let odd = false
+    for c in d {
+        if c == '>' { break }
+        if !is_hex(c) { continue }
+        if odd { out.push(hi * 16 + hex_val(c)) } else { hi = hex_val(c) }
+        odd = !odd
+    }
+    if odd { out.push(hi * 16) }
+    out
+}
+
+pub fn ascii_hex_encode(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len() * 2 + 1)
+    for c in d {
+        out.push(hex_digit(c >> 4))
+        out.push(hex_digit(c & 15))
+    }
+    out.push('>')
+    out
+}
+
+pub fn ascii85_decode(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v: u64 = 0
+    let n: u64 = 0
+    let at: u64 = 0
+    if d.len() > 1 && d[0] == '<' && d[1] == '~' { at = 2 }
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == '~' { break }
+        if c == 'z' && n == 0 {
+            for _ in 0..4 { out.push(0) }
+            continue
+        }
+        if c < '!' || c > 'u' { continue }
+        v = v * 85 + (c - '!').to_u64()
+        n += 1
+        if n == 5 {
+            out.push_u32_be(v.to_u32())
+            v = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..5 { v = v * 85 + 84 }
+        for i in 0..n - 1 { out.push((v >> (24 - 8 * i)).to_u8()) }
+    }
+    out
+}
+
+pub fn ascii85_encode(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let n = std.num.min(d.len() - i, 4)
+        let v: u64 = 0
+        for k in 0..4 { v = v * 256 + (if k < n { d[i + k].to_u64() } else { 0 }) }
+        if v == 0 && n == 4 { out.push('z') } else {
+            let c: Vec<u8> = Vec.filled(5, 0)
+            for k in 0..5 {
+                c[4 - k] = (v % 85).to_u8() + '!'
+                v /= 85
+            }
+            out.push_bytes(c.view_of()[0..n + 1])
+        }
+        i += 4
+    }
+    out.push('~')
+    out.push('>')
+    out
+}
+
+pub fn run_length_decode(d: [u8], max: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let n = d[i].to_u64()
+        i += 1
+        if n == 128 { break }
+        if n < 128 {
+            let end = std.num.min(i + n + 1, d.len())
+            out.push_bytes(d[i..end])
+            i = end
+        } else if i < d.len() {
+            for _ in 0..257 - n { out.push(d[i]) }
+            i += 1
+        }
+        if out.len() > max { fail .Limit("decoded stream size") }
+    }
+    out
+}
+
+pub fn run_length_encode(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let run: u64 = 1
+        while i + run < d.len() && run < 128 && d[i + run] == d[i] { run += 1 }
+        if run > 1 {
+            out.push((257 - run).to_u8())
+            out.push(d[i])
+            i += run
+        } else {
+            let end = i + 1
+            while end < d.len() && end - i < 128 && !(end + 1 < d.len() && d[end] == d[end + 1]) { end += 1 }
+            out.push((end - i - 1).to_u8())
+            out.push_bytes(d[i..end])
+            i = end
+        }
+    }
+    out.push(128)
+    out
+}
+
+pub fn lzw_decode(d: [u8], early: bool, max: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    // Every table entry is a run of `out`: it was written there when the entry was made.
+    let start: Vec<u64> = Vec.filled(4097, 0)
+    let len: Vec<u64> = Vec.filled(4097, 0)
+    let next: u64 = 258
+    let width: u64 = 9
+    let buf: u64 = 0
+    let have: u64 = 0
+    let prev: u64 = 9999
+    let e: u64 = if early { 1 } else { 0 }
+    for c in d {
+        buf = (buf << 8 | c.to_u64()) & 0xFFFF_FFFF
+        have += 8
+        while have >= width {
+            let code = (buf >> (have - width)) & ((1 << width) - 1)
+            have -= width
+            if code == 257 { return out }
+            if code == 256 {
+                next = 258
+                width = 9
+                prev = 9999
+                continue
+            }
+            let at = out.len()
+            if code < 256 { out.push(code.to_u8()) } else if code < next {
+                for k in 0..len[code] {
+                    let b = out[start[code] + k]
+                    out.push(b)
+                }
+            } else {
+                if prev == 9999 { return out }
+                let (s, n) = if prev < 256 { (at - 1, 1u64) } else { (start[prev], len[prev]) }
+                for k in 0..n {
+                    let b = out[s + k]
+                    out.push(b)
+                }
+                let b = out[s]
+                out.push(b)
+            }
+            if out.len() > max { fail .Limit("decoded stream size") }
+            if prev != 9999 && next < 4096 {
+                let n = if prev < 256 { 1u64 } else { len[prev] }
+                start[next] = at - n
+                len[next] = n + 1
+                next += 1
+            }
+            prev = code
+            width = if next + e >= 2048 { 12 } else if next + e >= 1024 { 11 } else if next + e >= 512 { 10 } else { 9 }
+        }
+    }
+    out
+}
+
+pub fn lzw_encode(d: [u8], early: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let table: Map<u64, u64> = Map.new()
+    let next: u64 = 258
+    let width: u64 = 9
+    let buf: u64 = 0
+    let have: u64 = 0
+    let e: u64 = if early { 1 } else { 0 }
+    let cur: u64 = 9999
+    let i: u64 = 0
+    // Codes to send, with a clear first, one per missed match, and EOD last.
+    let pend: Vec<u64> = [256]
+    while true {
+        for code in pend {
+            buf = (buf << width | code) & 0xFFFF_FFFF
+            have += width
+            while have >= 8 {
+                out.push((buf >> (have - 8)).to_u8())
+                have -= 8
+            }
+            if code == 256 {
+                next = 258
+                width = 9
+                table = Map.new()
+            } else if code != 257 {
+                width = if next + e > 2048 { 12 } else if next + e > 1024 { 11 } else if next + e > 512 { 10 } else { 9 }
+            }
+            if code == 257 {
+                if have > 0 { out.push((buf << (8 - have)).to_u8()) }
+                return out
+            }
+        }
+        pend.clear()
+        if i >= d.len() {
+            if cur != 9999 {
+                pend.push(cur)
+                next += 1
+                cur = 9999
+            }
+            pend.push(257)
+            continue
+        }
+        let c = d[i].to_u64()
+        i += 1
+        if cur == 9999 {
+            cur = c
+            continue
+        }
+        let key = cur * 256 + c
+        if table.lookup(key) is .Some(v) { cur = v } else {
+            pend.push(cur)
+            if next < 4094 {
+                table.insert(key, next)
+                next += 1
+            } else { pend.push(256) }
+            cur = c
+        }
+    }
+    out
+}

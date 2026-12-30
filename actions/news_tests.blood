@@ -1,0 +1,108 @@
+namespace actions
+
+/// Asks the owner to send this draft, and gives the request with its seal.
+priv fn requested(mut s: store.Store, agent: i64, draft: i64, version: i64 = 1) -> store.Request needs { std.sys.Fs } fails { Refusal } {
+    let .Requested { request, .. } = ask(mut s, agent, .RequestSend { draft, version })? else { fail .Failed { why: "not asked" } }
+    let .Request { request: r, .. } = run(mut s, Caller.owner(), .ReadRequest { request }, NOW)? else { fail .Failed { why: "not read" } }
+    r
+}
+
+priv fn news_for(mut s: store.Store, agent: i64, after: str) -> store.Newer needs { std.sys.Fs } fails { Refusal } {
+    let .News { news } = ask(mut s, agent, .WaitNews { after: after.clone(), seconds: 0, limit: 50 })? else { fail .Failed { why: "no news" } }
+    news
+}
+
+test "a no can have a reason, the agent gets it, and a yes has none" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let d: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        let mark: str = news_for(mut s, agent, "")?.after
+        let r: store.Request = requested(mut s, agent, d)?
+        let long: Result<Output, Refusal> = try run(mut s, me, .AnswerRequest { request: r.id, yes: false, seal: .None, why: "x".repeat(store.MOST_REASON + 1) }, NOW)
+        let odd: Result<Output, Refusal> = try run(mut s, me, .AnswerRequest { request: r.id, yes: true, seal: .Some(r.seal.clone()), why: "Fine" }, NOW)
+        assert long is .Err(.Invalid { .. }) && odd is .Err(.Invalid { .. }) && s.posts_count(a)? == 0 && s.requests()?.len() == 1
+        let _ = run(mut s, me, .AnswerRequest { request: r.id, yes: false, seal: .None, why: " Write to Ann,\u{1b} not Bo \n" }, NOW)?
+        let n: store.Newer = news_for(mut s, agent, mark)?
+        assert n.requests.len() == 1 && n.requests[0].state == .Refused && n.requests[0].note.starts_with("Write to Ann,") && !n.requests[0].note.contains("\u{1b}") && n.requests[0].note.ends_with("not Bo")
+        // It is not in the log, which has no text.
+        assert !s.audit(1)?[0].outcome.contains("Ann")
+        // The agent can try again.
+        let _ = ask(mut s, agent, .WriteDraft { draft: .Some(d), version: .None, what: store.Edit { to: .Some("ann@example.test") } })?
+        assert requested(mut s, agent, d, 2)?.id > r.id
+    }
+}
+
+test "the owner corrects what an agent asks to send, and the agent gets the difference when it is sent" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let .Saved { saved } = ask(mut s, agent, .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(a), to: .Some("bo@example.test"), subject: .Some("Hi"), body: .Some("Dear Bo\nYou owe us 10\nAnn") } })? else { assert false; return }
+        let mark: str = news_for(mut s, agent, "")?.after
+        let r: store.Request = requested(mut s, agent, saved.draft)?
+        let other: Result<Output, Refusal> = try run(mut s, me, .CorrectRequest { request: r.id, seal: "another" }, NOW)
+        assert other is .Err(.Stale { .. }) && s.requests()?.len() == 1
+        let .Requests { list } = run(mut s, me, .CorrectRequest { request: r.id, seal: r.seal.clone() }, NOW)? else { assert false; return }
+        assert list.len() == 1 && list[0].draft == saved.draft && list[0].state == .Correcting && s.requests()?.len() == 0
+        // Yes to what it was is not possible any more, and while it is changed there is no answer.
+        let late: Result<Output, Refusal> = try run(mut s, me, yes_to(r.id, r.seal), NOW)
+        assert late is .Err(.NotFound { .. }) && news_for(mut s, agent, mark)?.requests == []
+        let .Saved { saved: mine } = run(mut s, me, .WriteDraft { draft: .Some(saved.draft), version: .None, what: store.Edit { subject: .Some("Hello"), body: .Some("Dear Bo\nYou owe us 12\nAnn") } }, NOW)? else { assert false; return }
+        let _ = run(mut s, me, .SendDraft { draft: saved.draft, version: .Some(mine.version), tell: false }, NOW)?
+        let n: store.Newer = news_for(mut s, agent, mark)?
+        assert n.requests.len() == 1 && n.requests[0].id == r.id && n.requests[0].state == .Sent && s.posts_count(a)? == 1
+        let note: str = n.requests[0].note.clone()
+        assert note.contains("Subject was: Hi\nSubject is now: Hello") && note.contains("- You owe us 10\n+ You owe us 12") && !note.contains("To was") && !note.contains("- Dear Bo")
+    }
+}
+
+test "an agent is told nothing about another account that the owner sent it from, and that a draft was deleted" {
+    let first: store.Draft = store.Draft { id: 1, account: 1, kind: .New, about: .None, from: "", to: "bo@example.test", cc: "", bcc: "", subject: "", body: "Hi", quote: false, version: 1, changed: 0, actor: "owner" }
+    let moved: store.Draft = store.Draft { account: 2, to: "secret@example.test", from: "me@secret.example.com", body: "Secret", ..first.clone() }
+    assert what_changed(as_asked(first, []), as_asked(moved, [])) == "The owner sent it from another account."
+    assert what_changed(as_asked(first, []), as_asked(first, [])) == ""
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let d: i64 = draft_to(mut s, agent, a, "bo@example.test")?
+        let mark: str = news_for(mut s, agent, "")?.after
+        let r: store.Request = requested(mut s, agent, d)?
+        let _ = run(mut s, me, .CorrectRequest { request: r.id, seal: r.seal.clone() }, NOW)?
+        let _ = run(mut s, me, .DeleteDraft { draft: d, version: .None }, NOW)?
+        let n: store.Newer = news_for(mut s, agent, mark)?
+        assert n.requests.len() == 1 && n.requests[0].state == .Refused && n.requests[0].note == "The owner deleted the draft."
+    }
+}
+
+test "an agent hears only about the accounts that it has access to now, and looking for news leaves no line in the log" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s, .Read, false)?
+        let mark: str = news_for(mut s, agent, "")?.after
+        let call: Call = .WaitNews { after: mark.clone(), seconds: 50, limit: 50 }
+        let lines: u64 = s.audit(500)?.len()
+        let raw: Vec<u8> = std.bytes.of_str("From: bo@example.test\r\nSubject: hidden\r\nDate: Fri, 15 Jan 2027 07:00:00 +0000\r\nMessage-ID: <h@example.test>\r\n\r\nHi\r\n")
+        let _ = run(mut s, me, .Import { account: "other", address: "other@example.com", files: [raw], seen: false }, NOW)?
+        let here: Caller = Caller.agent(mut s, agent, NOW)?
+        let after_import: u64 = s.audit(500)?.len()
+        assert after_import > lines && !has_news(mut s, here, call, NOW)? && has_news(mut s, me, call, NOW)? && s.audit(500)?.len() == after_import
+        assert news_for(mut s, agent, mark)?.list == []
+        // It gets access, and has it as long as it lasts.
+        let all: Vec<store.Account> = s.accounts()?
+        let other: i64 = all[all.len() - 1].id
+        let _ = run(mut s, me, .SetPrivate { account: other, on: false }, NOW)?
+        let _ = run(mut s, me, .AllowAgent { agent: "helper", account: other, level: .Read, send: false, until: NOW + 60 }, NOW)?
+        let now: Caller = Caller.agent(mut s, agent, NOW)?
+        assert has_news(mut s, now, call, NOW)? && news_for(mut s, agent, mark)?.list.len() == 1
+        let later: Caller = Caller.agent(mut s, agent, NOW + 61)?
+        assert !has_news(mut s, later, call, NOW + 61)? && a != other
+    }
+}

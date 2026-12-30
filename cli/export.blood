@@ -1,0 +1,121 @@
+namespace terminal
+
+/// What `export` was told.
+struct Export { out: str, account: str, folder: str, mbox: bool }
+
+@derive(Copy)
+priv struct Written { files: u64, messages: u64, not_here: u64, folders: u64 }
+
+/// Writes mail out to files: one `.eml` file for each message, or one mbox file for each folder, in folders of the same names. Nothing
+/// is ever written over, and nothing changes in the program.
+fn write_out(mut d: Door, what: Export, json: bool, now: i64) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let named: Vec<store.Account> = [a.clone() for a in accounts(mut d, now)? if what.account.len() == 0 || a.name == what.account || "${a.id}" == what.account]
+    if named.len() == 0 { fail .NotFound { what: if what.account.len() > 0 { "an account called ${core.clean_line(what.account)}" } else { "any account" } } }
+    let w: Written = Written { files: 0, messages: 0, not_here: 0, folders: 0 }
+    let found: bool = false
+    for a in named {
+        let folders: Vec<store.Folder> = if d.run(.ListFolders { account: .Some(a.id) }, now)? is .Folders { list, .. } { list.clone() } else { [] }
+        for f in folders {
+            if what.folder.len() > 0 && f.name != what.folder { continue }
+            found = true
+            if f.total == 0 { continue }
+            write_folder(mut w, mut d, what, under_name(keep.joined(what.out, part_name(a.name)), f.name), f, now)?
+        }
+    }
+    if !found { fail .NotFound { what: "a folder called ${core.clean_line(what.folder)}" } }
+    if json {
+        let out: std.json.Writer = std.json.Writer.new()
+        out.begin_object()
+        out.field_u64("messages", w.messages)
+        out.field_u64("files", w.files)
+        out.field_u64("folders", w.folders)
+        out.field_u64("not_here", w.not_here)
+        out.end_object()
+        return "${out.finish()}\n"
+    }
+    let line: str = "wrote ${plural(w.messages, "message", "messages")} to ${plural(w.files, "file", "files")} under ${core.with_hidden_shown(what.out)}"
+    if w.not_here > 0 { line.push(". ${plural(w.not_here, "message is", "messages are")} not all on this device, and was not written") }
+    "$line\n"
+}
+
+/// A name from a stranger as one part of a path.
+priv fn part_name(name: str) -> str {
+    let safe: str = core.safe_filename(name.replace("/", "-").replace("\\", "-"))
+    if safe.len() == 0 { "_" } else { safe }
+}
+
+/// A folder name can be several folders inside each other.
+priv fn under_name(base: str, name: str) -> str {
+    let out: str = base.clone()
+    let from: u64 = 0
+    for i in 0..name.len() + 1 {
+        if i == name.len() || name.byte(i) == '/' || name.byte(i) == '\\' {
+            if i > from { out = keep.joined(out, part_name(name[from..i].clone())) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+priv fn write_folder(mut w: Written, mut d: Door, what: Export, path: str, f: store.Folder, now: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    w.folders += 1
+    let after: i64 = 0
+    let written: u64 = 0
+    let into: str = ""
+    while true {
+        let out: actions.Output = d.run(.ExportMail { folder: f.id, after, limit: 200 }, now)?
+        let .Originals { list, next } = move out else { fail .Failed { why: "the answer is not mail" } }
+        let block: Vec<u8> = []
+        for m in list {
+            written += 1
+            if what.mbox { block.append_copy(movein.mbox_entry(m.raw, m.seen, m.flagged)) } else { save_one(path, m)? }
+        }
+        if what.mbox && list.len() > 0 {
+            if into.len() == 0 {
+                into = new_mbox(path)?
+                w.files += 1
+            }
+            append(into, block)?
+        }
+        if next == 0 { break }
+        after = next
+    }
+    w.messages += written
+    if !what.mbox { w.files += written }
+    if f.total.to_u64() > written { w.not_here += f.total.to_u64() - written }
+}
+
+priv fn save_one(path: str, m: store.Original) needs { std.sys.Fs } fails { actions.Refusal } {
+    let parsed: Result<core.Message, core.TooLarge> = try core.parse(m.raw)
+    let subject: str = if parsed is .Ok(x) { x.subject.clone() } else { "" }
+    let named: str = core.thread_filename(subject, core.When { seconds: m.date, zone: 0 })
+    let kept: Result<str, keep.Trouble> = try keep.save(path, "${named[0..named.len() - 3]}.eml", m.raw)
+    if kept is .Err(t) { fail .Failed { why: t.why.clone() } }
+}
+
+/// A new, empty mbox file beside `path`, under a name that is not taken.
+priv fn new_mbox(path: str) -> str needs { std.sys.Fs } fails { actions.Refusal } {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i } }
+    let folder: str = if cut == 0 { "." } else { path[0..cut].clone() }
+    let name: str = if cut == 0 && !path.starts_with("/") { path.clone() } else { path[cut + 1..].clone() }
+    let kept: Result<str, keep.Trouble> = try keep.save(folder, "$name.mbox", [])
+    match kept {
+        .Ok(as_name) => keep.joined(folder, as_name),
+        .Err(t) => fail .Failed { why: t.why.clone() },
+    }
+}
+
+priv fn append(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { actions.Refusal } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadWrite)
+    let .Ok(fd) = move opened else { fail .Failed { why: "cannot write $path" } }
+    let at: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let size: u64 = if at is .Some(st) { st.len } else { 0 }
+    let done: u64 = 0
+    while done < bytes.len() {
+        let wrote: Option<u64> = try std.sys.Fs.write_at(fd, size + done, bytes[done..bytes.len()])
+        if wrote is .Some(n) && n > 0 { done += n } else { break }
+    }
+    let closed: Option<()> = try std.sys.Fs.close(move fd)
+    if done < bytes.len() || closed is .None { fail .Failed { why: "cannot write all of $path" } }
+}
