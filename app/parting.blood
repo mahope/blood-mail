@@ -7,23 +7,30 @@ namespace app
 @derive(Copy, Eq)
 enum Parting {
     No
-    /// It is asked now.
+    /// The store is asked what can still be taken back.
+    Looks
+    /// The owner is asked now.
     Asks
     /// What was on its way is being made drafts again, and then the window closes.
     Keeps
+    /// It is being said that it can go, and then the window closes.
+    Sends
 }
 
-/// `Ask` is what the button of the window means, and the other three are the answers.
+/// `Ask` is what the button of the window means, and the next three are the answers. `Late` is that the store has not answered.
 @derive(Copy, Eq)
-enum Closing { Ask, SendNow, Keep, Stay }
+enum Closing { Ask, SendNow, Keep, Stay, Late { turn: u64 } }
+
+/// So long a window waits for the store before it closes without having asked. Nothing is hurried then. See [[store.Store.keep_what_was_left]].
+const LATE_MS: i64 = 3000
 
 /// How many messages leave soon, and how many seconds there are until the last of them has.
 fn State.on_its_way(s: State) -> (u64, i64) {
     let (n, last): (u64, i64) = (0, 0)
-    for p in s.past {
-        if p.until <= s.hours.now { continue }
+    for p in s.going {
+        if p.due <= s.hours.now { continue }
         n += 1
-        last = std.num.max(last, p.until - s.hours.now)
+        last = std.num.max(last, p.due - s.hours.now)
     }
     (n, last)
 }
@@ -31,50 +38,76 @@ fn State.on_its_way(s: State) -> (u64, i64) {
 fn State.close_with(mut s: State, it: Closing, mut cmds: ui.Cmds<Msg>) {
     match it {
         .Ask => {
-            if s.parting is .Asks { return }
+            if !(s.parting is .No) { return }
             // Only the window goes, and nothing leaves sooner because of that. See stay.blood.
-            if s.stays() && s.parting is .No { return cmds.quit() }
-            // Without a connection nothing leaves and nothing can be taken back.
-            if s.parting is .Keeps || s.on_its_way().0 == 0 || s.broken.len() > 0 { return cmds.quit() }
-            s.palette = false
-            s.listing = .None
-            s.parting = .Asks
-            cmds.focus(parting_id("stay"))
+            if s.stays() { return cmds.quit() }
+            // Without a connection nothing can be asked, and nothing is hurried.
+            if s.broken.len() > 0 { return cmds.quit() }
+            s.parting = .Looks
+            s.part_turn += 1
+            cmds.after(std.time.millis(LATE_MS), .Close { it: .Late { turn: s.part_turn } })
+            s.follow_parting(mut cmds)
         }
-        // The daemon sends what waits when the window is gone. See `finish`.
-        .SendNow => if s.parting is .Asks { cmds.quit() }
+        .Late { turn } => if s.parting is .Looks && turn == s.part_turn { cmds.quit() }
+        .SendNow => if s.parting is .Asks {
+            s.parting = .Sends
+            s.todo.push(.SendNow { send: [p.undo for p in s.going] })
+        }
         .Keep => if s.parting is .Asks {
             s.keep_back()
             s.parting = .Keeps
             s.follow_parting(mut cmds)
         }
-        .Stay => {
-            s.parting = .No
-            s.beside.quits = false
-        }
+        .Stay => if s.parting is .Asks { s.not_kept() }
     }
 }
 
-/// Makes everything that is on its way a draft again, the newest first.
+/// Makes everything that was asked about a draft again, the newest first. Each is named by the number that the store gave, so nothing else that was
+/// done meanwhile is undone. Whether there still was time for it is for the store to say.
 priv fn State.keep_back(mut s: State) {
-    let i: u64 = s.past.len()
+    let i: u64 = s.going.len()
     while i > 0 {
         i -= 1
-        if s.past[i].until <= s.hours.now { continue }
-        let taken: Option<Past> = try s.past.remove(i)
-        if move taken is .Some(p) { s.take_back_change(Past { sent: false, ..p }) }
+        let change: i64 = s.going[i].undo
+        s.past = [p.clone() for p in s.past if p.change != change]
+        s.todo.push(.Undo { change, sent: false, parts: [] })
     }
     s.no_note()
 }
 
+/// What the store has not heard of cannot be in its answer.
+priv fn State.is_still_sending(s: State) -> bool { s.todo.view_of().any({ d => d is .Send | .Allow | .Undo }) || s.doing is .Some(.Send { .. } | .Allow { .. } | .Undo { .. }) || s.closing.view_of().any({ x => x.sending }) }
+
+/// Asks the store, once it has heard of everything that was sent here.
+fn State.look_what_leaves(mut s: State) { if !s.is_still_sending() && !s.awaits(.SendNow { send: [] }) { s.todo.push(.SendNow { send: [] }) } }
+
 /// The window closes when what was on its way has left, as was asked, or when all of it is a draft again.
 fn State.follow_parting(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    let done: bool = match s.parting {
-        .No => false,
-        .Asks => s.on_its_way().0 == 0,
-        .Keeps => !s.todo.view_of().any({ d => d is .Undo }) && !(s.doing is .Some(.Undo { .. })),
+    match s.parting {
+        .No | .Sends => {}
+        .Looks => s.look_what_leaves()
+        .Asks => if s.on_its_way().0 == 0 { cmds.quit() }
+        .Keeps => if !s.todo.view_of().any({ d => d is .Undo }) && !(s.doing is .Some(.Undo { .. })) { cmds.quit() }
     }
-    if done { cmds.quit() }
+    if s.parted { cmds.quit() }
+}
+
+/// The store has said what can still be taken back, or that what was `sent` goes now.
+fn State.told_waits(mut s: State, list: Vec<store.OnItsWay>, sent: bool) {
+    if s.parting is .Sends && sent {
+        s.parted = true
+        return
+    }
+    if !(s.parting is .Looks) { return }
+    s.going = list.clone()
+    if s.on_its_way().0 == 0 {
+        s.parted = true
+        return
+    }
+    s.palette = false
+    s.listing = .None
+    s.parting = .Asks
+    s.aim = .Some(parting_id("stay"))
 }
 
 /// One of them had just left, or it is not known. The window stays, and says so.
@@ -82,6 +115,17 @@ fn State.not_kept(mut s: State) {
     s.parting = .No
     s.beside.quits = false
 }
+
+/// The store did not answer. A window that was only to be closed still can be.
+fn State.not_asked(mut s: State, why: str) {
+    if s.parting is .Looks { s.parted = true } else {
+        s.not_kept()
+        s.say(why)
+    }
+}
+
+/// The question is on the screen. While the store is asked nothing is seen of it, because that takes a moment.
+fn State.is_parting(s: State) -> bool { !(s.parting is .No | .Looks) }
 
 fn State.parting_says(s: State) -> str {
     let (n, left): (u64, i64) = s.on_its_way()
@@ -103,9 +147,9 @@ fn parting(s: State, mut v: ui.View<Msg>, below: Ink) {
         let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.raise), border: .Some(k.edge), border_w: 1.0, radius: 14.0, squircle: true, shadow_blur: 70.0, shadow_dy: 24.0, shadow_alpha: 0.34, pad: ui.Insets.all(22.0) })
         v.col("card", ui.Box { w: .Fixed(std.num.min(520.0, v.vp().w - 40.0)), gap: 8.0, style: st }) { mut v =>
             let one: bool = s.on_its_way().0 == 1
-            para(mut v, "t", if s.parting is .Keeps { "Keeping it as a draft" } else { s.parting_says() }, 17.0, STRONG, k.ink)
+            para(mut v, "t", if s.parting is .Keeps { if one { "Keeping it as a draft" } else { "Keeping them as drafts" } } else if s.parting is .Sends { "Sending now" } else { s.parting_says() }, 17.0, STRONG, k.ink)
             para(mut v, "m", if one { "It can still be taken back. The window closes when it has left." } else { "They can still be taken back. The window closes when they have left." }, 14.0, REGULAR, k.ink2)
-            if s.parting is .Keeps { return }
+            if !(s.parting is .Asks) { return }
             v.row("ways", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 tool(mut v, "now", "Send now", "S", k, .Close { it: .SendNow })
                 tool(mut v, "keep", if one { "Keep it as a draft" } else { "Keep them as drafts" }, "K", k, .Close { it: .Keep })
