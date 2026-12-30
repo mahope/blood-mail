@@ -43,6 +43,8 @@ patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-scroll-by.patch"
 patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-windows-frame.patch"
 patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-right-button.patch"
 patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-pictures-on-dots.patch"
+patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-held-keys.patch"
+patch --quiet --fuzz=0 -p4 -d blood-ui.app < "$REPO/patches/ui-app-held-keys.patch"
 # What the app does with the changes, and its test.
 cp "$REPO"/patches/app/*.blood app/
 
