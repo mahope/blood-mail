@@ -623,55 +623,88 @@ fn Store.unread_words(mut s: Store, accounts: Vec<i64>) -> (i64, i64) needs { st
 
 // ---- searching
 
-/// The messages in `from..to` that have the words of every one of these, in one of the ways to write them, newest first. None of them is short.
-fn Store.deep_ids(mut s: Store, terms: Vec<core.Term>, from: i64, to: i64) -> Vec<i64> needs { std.sys.Fs } {
-    if !s.told.on { return [] }
-    s.settle_search()
-    let ways: Vec<Vec<core.Term>> = [terms.clone()]
-    // All of them are written in the same way: nobody writes "søren" and "moeller" in one message.
+/// The ways to write these terms that have to be looked for. All of them are written in the same way: nobody writes "søren" and "moeller" in one
+/// message. The index has the plain ways of each word beside it, so they find it as it was typed too. Only words that have to stand together do not
+/// stand so there.
+priv fn ways_to_find(terms: Vec<core.Term>) -> Vec<Vec<core.Term>> {
     let forms: Vec<Vec<Vec<str>>> = [core.other_ways(t.words) for t in terms]
+    let ways: Vec<Vec<core.Term>> = []
+    if forms.view_of().all({ f => f.len() == 0 }) || terms.view_of().any({ t => t.words.len() > 1 }) { ways.push(terms.clone()) }
     for i in 0..2u64 {
         if !forms.view_of().any({ f => f.len() > i }) { continue }
         let way: Vec<core.Term> = []
         for n in 0..terms.len() { way.push(core.Term { words: if forms[n].len() == 0 { terms[n].words.clone() } else { forms[n][std.num.min(i, forms[n].len() - 1)].clone() }, ..terms[n].clone() }) }
         ways.push(way)
     }
+    ways
+}
+
+/// How many letters a term has. A long one is likely to be rare.
+priv fn letters_in(t: core.Term) -> u64 {
+    let n: u64 = 0
+    for w in t.words { n += w.len() }
+    n
+}
+
+/// The messages in `from..to` that have the words of every one of these, in one of the ways to write them, newest first. None of them is short.
+fn Store.deep_ids(mut s: Store, terms: Vec<core.Term>, from: i64, to: i64) -> Vec<i64> needs { std.sys.Fs } {
+    if !s.told.on || terms.len() == 0 { return [] }
+    s.settle_search()
+    let ways: Vec<Vec<core.Term>> = ways_to_find(terms)
     s.with_deep({ mut s, mut d => try {
         let _ = s
         let out: Vec<i64> = []
+        let split: Set<i64> = Set.new()
+        for x in d.split { if x.high >= from && x.low < to { let _ = split.insert(x.piece) } }
         for p in d.pieces.clone() {
-            if p.messages == 0 || p.high < from || p.low >= to { continue }
+            if p.messages == 0 { continue }
+            let whole: bool = p.high >= from && p.low < to
+            // With one term the shares are asked for at once. With more, the words can be in different shares, see below.
+            let shares: bool = terms.len() == 1 && split.contains(p.id)
+            if !whole && !shares { continue }
             for way in ways {
-                let (sql, given): (str, Vec<bsqlite.OwnedVal>) = ("SELECT rowid FROM p${p.id} WHERE rowid >= ? AND rowid < ?", [num(std.num.max(from, 0)), num(to)])
+                let (sql, given): (str, Vec<bsqlite.OwnedVal>) = ("SELECT rowid FROM p${p.id} WHERE rowid >= ? AND rowid < ?", [num(if shares { std.i64.MIN } else { std.num.max(from, 0) }), num(if whole { to } else { 0 })])
                 for t in way {
                     sql.push(" AND ${column_of(t, p.id)} MATCH ?")
                     given.push(phrase_of(t.words, t.prefix))
                 }
                 let r: bsqlite.RowSet = d.rows(sql, given)?
-                for i in 0..r.len() { out.push(int(r, i, 0)) }
+                for i in 0..r.len() {
+                    let at: i64 = int(r, i, 0)
+                    if at >= 0 { if at >= from { out.push(at) } } else if d.shares.get_cloned(at) is .Some(id) && id >= from && id < to { out.push(id) }
+                }
             }
         }
-        // The words can be in different shares of a long message.
-        if d.split.len() > 0 { for way in ways {
-            let have: Option<Vec<i64>> = .None
-            for t in way {
-                let here: Vec<i64> = []
-                for x in d.split.clone() {
-                    if x.high < from || x.low >= to { continue }
-                    let n: i64 = x.piece
-                    let r: bsqlite.RowSet = d.rows("SELECT rowid FROM p$n WHERE rowid < 0 AND ${column_of(t, n)} MATCH ?", [phrase_of(t.words, t.prefix)])?
-                    for i in 0..r.len() { if d.shares.get_cloned(int(r, i, 0)) is .Some(id) && id >= from && id < to { here.push(id) } }
-                }
-                here.sort_by { a, b => b.cmp(a) }
-                here.dedup()
-                keep_common(mut have, move here)
-            }
-            for id in have ?? [] { out.push(id) }
-        } }
+        if terms.len() > 1 && split.len() > 0 { for way in ways { for id in d.in_shares(way, from, to)? { out.push(id) } } }
         out.sort_by { a, b => b.cmp(a) }
         out.dedup()
         out
     } }) ?? []
+}
+
+/// The long messages in `from..to` that have all of these, each in any of their shares, newest first. The rarest is looked for first, and the others
+/// only between the messages that have it.
+priv fn Deep.in_shares(mut d: Deep, way: Vec<core.Term>, from: i64, to: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let order: Vec<core.Term> = way.clone()
+    order.sort_by { a, b => letters_in(b).cmp(letters_in(a)) }
+    let have: Option<Vec<i64>> = .None
+    let (low, high): (i64, i64) = (from, to)
+    for t in order {
+        let here: Vec<i64> = []
+        for x in d.split.clone() {
+            if x.high < low || x.low >= high { continue }
+            let r: bsqlite.RowSet = d.rows("SELECT rowid FROM p${x.piece} WHERE rowid < 0 AND ${column_of(t, x.piece)} MATCH ?", [phrase_of(t.words, t.prefix)])?
+            for i in 0..r.len() { if d.shares.get_cloned(int(r, i, 0)) is .Some(id) && id >= low && id < high { here.push(id) } }
+        }
+        here.sort_by { a, b => b.cmp(a) }
+        here.dedup()
+        keep_common(mut have, move here)
+        let left: Vec<i64> = have ?? []
+        if left.len() == 0 { return [] }
+        high = left[0] + 1
+        low = left[left.len() - 1]
+    }
+    have ?? []
 }
 
 priv fn column_of(t: core.Term, piece: i64) -> str { match t.field { .Any => "p$piece", .From => "sender", .To => "recipients", .Subject => "subject", .File => "body" } }
