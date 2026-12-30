@@ -90,7 +90,7 @@ These words find something in the palette, or an honest sentence: delete, trash,
 
 ## Sizes
 
-All sizes are in points at 100 %. `Ctrl` with `+` scales the whole window, up to 150 %, and widths are counted in scaled points.
+All sizes are in points at 100 %. `Ctrl` with `+` and `-` scales everything in the window, from 90 to 130 %, and `Ctrl+0` goes back to what the system has. Widths are counted in scaled points.
 
 - **Edges**: text 48 from the left edge of its column and 32 from the right. In the margin: the bar of the chosen line at 8 (3 by 24), the box at 13 (14), the
   dot at 34 (6). Names, titles, buttons and text share the edge at 48.

@@ -42,6 +42,7 @@ build/mail read 1885266562394960 --html > page.html     # the HTML it came with,
 build/mail markdown --thread 1885266562394960          # several numbers make one text
 build/mail markdown --search "from:anna offer" --out notes # a file for each thread
 build/mail save 1885266562394960 --out papers          # the files of a message
+build/mail source 1885266562394960                     # the message itself as an .eml file, with all that stands over it
 build/mail files boat kind:picture larger:1mb          # the files in all mail, narrowed like a search
 build/mail archive 1885266562394960
 build/mail delete 1885266562394960       # to the bin of its account. `list --bin` shows it, and `put-back` takes it out
@@ -213,6 +214,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `B` | Take back what an agent is sending |
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
+| `Ctrl` with `+`, `-` or `0` | Everything larger, smaller, or as large as the system has it |
 | `V` | Update now, when there is a new version |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
 | `Ctrl+,` | [Settings](#settings) |
