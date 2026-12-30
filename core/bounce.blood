@@ -1,0 +1,158 @@
+namespace core
+
+// What a server says when it could not deliver a message. The form is that of RFC 3464, and what servers write that do not follow it. Anybody can
+// send such a message, so it only counts for one that the owner sent to that address: whoever asks has to look at that.
+
+/// Why a message did not arrive, as far as the answer says it in a way that can be trusted to mean the same everywhere.
+@derive(Copy, Eq, Show)
+pub enum Failed {
+    NoAddress
+    NoDomain
+    Full
+    TooLarge
+    /// The address is closed or takes no mail.
+    Closed
+    /// A rule or a filter stopped it.
+    Refused
+    /// The server gave up after having tried for a long time.
+    GaveUp
+    Unknown
+}
+
+/// One address that a message did not get to.
+@derive(Eq, Show)
+pub struct Bounce {
+    pub address: str
+    pub why: Failed
+    /// It is not over: the server still tries.
+    pub waits: bool
+    /// The Message-ID of the message that this is about, or empty.
+    pub about: str
+}
+
+/// More addresses than this are not read in one answer.
+priv const MOST_FAILED: u64 = 50
+/// So much of a part is read.
+priv const MOST_REPORT: u64 = 262_144
+
+pub fn Failed.name(f: Failed) -> str {
+    match f { .NoAddress => "no-address", .NoDomain => "no-domain", .Full => "full", .TooLarge => "too-large", .Closed => "closed", .Refused => "refused", .GaveUp => "gave-up", .Unknown => "unknown" }
+}
+
+pub fn Failed.from_name(name: str) -> Failed {
+    for f in [Failed.NoAddress, .NoDomain, .Full, .TooLarge, .Closed, .Refused, .GaveUp] { if f.name() == name { return f } }
+    .Unknown
+}
+
+/// Why, as the end of a sentence about an address.
+pub fn Failed.text(f: Failed) -> str {
+    match f {
+        .NoAddress => "there is no such address",
+        .NoDomain => "there is no such place after the @",
+        .Full => "the mailbox is full",
+        .TooLarge => "the message is too large for it",
+        .Closed => "the address takes no mail",
+        .Refused => "the server there refused it",
+        .GaveUp => "the server there did not answer",
+        .Unknown => "the server did not say why in a way that can be read",
+    }
+}
+
+/// Whether another address could help. What is full or too large is the same message to the same person.
+pub fn Failed.is_about_address(f: Failed) -> bool { f is .NoAddress | .NoDomain | .Closed }
+
+/// What this message says did not arrive. Nothing when it is not such an answer.
+pub fn Message.bounces(m: Message, raw: [u8]) -> Vec<Bounce> {
+    let out: Vec<Bounce> = []
+    if !from_a_server(m) && !m.parts.view_of().any({ p => p.kind == "message/delivery-status" || p.kind == "message/global-delivery-status" }) { return out }
+    let about: str = original_id(m, raw)
+    for p in m.parts {
+        if p.kind != "message/delivery-status" && p.kind != "message/global-delivery-status" { continue }
+        read_status(part_text(p, raw, MOST_REPORT), about, mut out)
+    }
+    if out.len() > 0 || !from_a_server(m) { return out }
+    // Some servers write it only in a field, and in words.
+    let told: str = m.text(raw)
+    let words: str = told[0..told.floor_char_boundary(std.num.min(MOST_REPORT, told.len()))].lower()
+    for a in parse_addresses(header_raw(m.headers, "x-failed-recipients")) {
+        if out.len() < MOST_FAILED && is_one_address(a.addr) { out.push(Bounce { address: a.addr.clone(), why: why_failed("", words), waits: false, about: about.clone() }) }
+    }
+    out
+}
+
+/// Whether it comes from the part of a server that says such things, and not from a person who passed one on.
+priv fn from_a_server(m: Message) -> bool {
+    if m.from.len() == 0 { return false }
+    let who: str = name_in(m.from[0].addr).replace("-", "")
+    who == "mailerdaemon" || who == "postmaster" || header_raw(m.headers, "return-path").trim() == "<>"
+}
+
+/// The fields for each address stand in a block of their own, with an empty line between. The first block is about all of them.
+priv fn read_status(text: str, about: str, mut out: Vec<Bounce>) {
+    for block in text.replace("\r\n", "\n").split("\n\n") {
+        if out.len() >= MOST_FAILED { return }
+        let raw: Vec<u8> = std.bytes.of_str("${block.trim()}\n\n")
+        let hs: Vec<Header> = []
+        let _ = read_headers(raw, 0, raw.len(), mut hs)
+        let action: str = header_raw(hs, "action").trim().lower()
+        if !action.starts_with("failed") && !action.starts_with("delayed") { continue }
+        // The one that was written to is known to the owner. The other can be where it was passed on to.
+        let to: str = address_after(header_raw(hs, "original-recipient"))
+        if to.len() == 0 { to = address_after(header_raw(hs, "final-recipient")) }
+        if to.len() == 0 || out.view_of().any({ b => b.address.lower() == to.lower() }) { continue }
+        out.push(Bounce { address: to, why: why_failed(header_raw(hs, "status").trim(), header_raw(hs, "diagnostic-code").lower()), waits: action.starts_with("delayed"), about: about.clone() })
+    }
+}
+
+/// "rfc822; bo@example.test" is the kind of address and the address.
+priv fn address_after(value: str) -> str {
+    let list: Vec<Address> = parse_addresses(value[(if (try value.find(";")).ok() is .Some(i) { i + 1 } else { 0 })..].clone())
+    if list.len() == 1 && is_one_address(list[0].addr) { list[0].addr.clone() } else { "" }
+}
+
+/// `status` is as "5.1.1", and `said` is what the other server answered, in small letters. The number counts first, unless it says nothing.
+priv fn why_failed(status: str, said: str) -> Failed {
+    let code: str = status[0..status.find(" ") ?? status.len()].clone()
+    let p: Vec<str> = code.split(".")
+    let detail: str = if p.len() == 3 { "${p[1]}.${p[2]}" } else { "" }
+    match detail {
+        "1.1" | "1.0" | "1.3" | "1.6" | "1.10" => return .NoAddress,
+        "1.2" | "4.4" => return .NoDomain,
+        "2.1" => return if says_any(said, NO_SUCH) { .NoAddress } else { .Closed },
+        "2.2" => return .Full,
+        "2.3" | "3.4" => return .TooLarge,
+        "4.1" | "4.7" | "4.2" => return .GaveUp,
+        _ => {}
+    }
+    if says_any(said, NO_SUCH) { return .NoAddress }
+    if says_any(said, ["host not found", "domain not found", "no such domain", "unrouteable", "unroutable", "nxdomain"]) { return .NoDomain }
+    if says_any(said, ["mailbox full", "mailbox is full", "over quota", "quota exceeded", "exceeded storage"]) { return .Full }
+    if says_any(said, ["too large", "size limit", "message size"]) { return .TooLarge }
+    if p.len() == 3 && p[1] == "7" { return .Refused }
+    if says_any(said, ["spam", "blocked", "blacklist", "blocklist", "policy", "rejected"]) { return .Refused }
+    if says_any(said, ["timed out", "timeout", "retry time", "retry timeout"]) { return .GaveUp }
+    .Unknown
+}
+
+priv const NO_SUCH: [str; 12] = ["user unknown", "unknown user", "no such user", "does not exist", "no such recipient", "recipient not found", "user not found", "no mailbox", "mailbox unavailable", "invalid recipient", "address not found", "recipientnotfound"]
+
+priv fn says_any(said: str, words: [str]) -> bool { words.any({ w => said.contains(w) }) }
+
+/// The Message-ID of the message that came back, which is a part of the answer, as a whole or only its fields.
+priv fn original_id(m: Message, raw: [u8]) -> str {
+    for p in m.parts {
+        if p.kind != "message/rfc822" && p.kind != "text/rfc822-headers" && p.kind != "message/global" && p.kind != "message/global-headers" { continue }
+        let data: Vec<u8> = decode_body(raw[p.from..p.to], p.encoding, MOST_REPORT)
+        let hs: Vec<Header> = []
+        let _ = read_headers(data, 0, data.len(), mut hs)
+        let ids: Vec<str> = message_ids(header_raw(hs, "message-id"))
+        if ids.len() > 0 { return ids[0].clone() }
+    }
+    // One that is only text has the fields at its end.
+    for l in m.text(raw).split("\n") {
+        if !l.trim().lower().starts_with("message-id:") { continue }
+        let ids: Vec<str> = message_ids(l.trim()[11..].clone())
+        if ids.len() > 0 { return ids[0].clone() }
+    }
+    if m.in_reply_to.len() > 0 { m.in_reply_to[0].clone() } else { "" }
+}

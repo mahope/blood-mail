@@ -1,0 +1,243 @@
+namespace core
+
+// "winmail.dat": what old versions of Outlook put a message and its files in, called TNEF ([MS-OXTNEF]). It is a list of pieces, each with a number,
+// a length and its bytes. Only the files, their names and the text are taken out of it. Every length is looked at before anything is read.
+
+/// A file that was in a `winmail.dat`.
+@derive(Eq)
+pub struct Packed { pub name: str, pub kind: str, pub data: Vec<u8> }
+
+priv const PACKED_MARK: u32 = 0x223E9F78
+priv const MOST_PACKED: u64 = 100
+/// Messages inside messages.
+priv const MOST_PACKED_DEPTH: u64 = 3
+/// What a mail program calls this kind of part.
+priv fn is_packed(p: Part) -> bool { p.kind == "application/ms-tnef" || p.kind == "application/vnd.ms-tnef" || p.filename.lower() == "winmail.dat" }
+
+/// Numbers in order, the small end first. Past the end they are 0, and `at` stays there.
+@derive(Copy)
+priv struct Reader { at: u64, end: u64 }
+
+priv fn Reader.left(r: Reader) -> u64 { r.end - r.at }
+
+priv fn Reader.small(mut r: Reader, b: [u8]) -> u32 {
+    if r.left() < 2 {
+        r.at = r.end
+        return 0
+    }
+    let n: u32 = b[r.at].to_u32() | (b[r.at + 1].to_u32() << 8)
+    r.at += 2
+    n
+}
+
+priv fn Reader.large(mut r: Reader, b: [u8]) -> u32 {
+    if r.left() < 4 {
+        r.at = r.end
+        return 0
+    }
+    let low: u32 = r.small(b)
+    low | (r.small(b) << 16)
+}
+
+/// The place of the next `n` bytes. When there are not so many, there are none.
+priv fn Reader.take(mut r: Reader, n: u64) -> (u64, u64) {
+    if n > r.left() {
+        r.at = r.end
+        return (r.end, r.end)
+    }
+    let from: u64 = r.at
+    r.at += n
+    (from, from + n)
+}
+
+/// The files in it. The text of the message is one of them when `text` is set, because it stands nowhere else then.
+pub fn read_winmail(data: [u8], text: bool) -> Vec<Packed> {
+    let out: Vec<Packed> = []
+    let room: u64 = MAX_MESSAGE
+    read_packed(data, 0, data.len(), text, "message", 0, mut out, mut room)
+    out
+}
+
+/// What is known so far about a file, or about the message.
+priv struct Half { name: str, long: str, kind: str, from: u64, to: u64 }
+
+priv fn read_packed(b: [u8], from: u64, to: u64, text: bool, name: str, depth: u64, mut out: Vec<Packed>, mut room: u64) {
+    let r: Reader = Reader { at: from, end: to }
+    if r.large(b) != PACKED_MARK { return }
+    let _ = r.small(b)
+    let letters: str = "windows-1252"
+    let now: Option<Half> = .None
+    while r.left() >= 9 {
+        let level: u8 = b[r.at]
+        r.at += 1
+        let id: u32 = r.large(b) & 0xFFFF
+        let size: u64 = r.large(b).to_u64()
+        let (f, t): (u64, u64) = r.take(size)
+        if t - f != size { break }
+        let _ = r.small(b)
+        if level == 1 {
+            if id == 0x9007 {
+                let page: Reader = Reader { at: f, end: t }
+                let n: u32 = page.large(b)
+                letters = if n == 65001 { "utf-8" } else if n == 932 { "shift_jis" } else if n == 936 { "gbk" } else if n == 949 { "euc-kr" } else if n == 950 { "big5" } else { "windows-$n" }
+            }
+            if id == 0x800C && text { add_packed(mut out, mut room, "$name.txt", "text/plain", without_zero(b, f, t).to_vec()) }
+            if id == 0x9003 { read_properties(b, f, t, letters, text, name, depth, .None, mut out, mut room) }
+            continue
+        }
+        if id == 0x9002 {
+            if now is .Some(h) { finish_file(b, h, mut out, mut room) }
+            now = .Some(Half { name: "", long: "", kind: "", from: 0, to: 0 })
+        }
+        let .Some(h) = now else { continue }
+        let file: Half = Half { ..h.clone() }
+        if id == 0x8010 { file.name = decode_charset(without_zero(b, f, t), letters) }
+        if id == 0x800F {
+            file.from = f
+            file.to = t
+        }
+        if id == 0x9005 { if read_properties(b, f, t, letters, false, file.name, depth, .Some(Half { ..file.clone() }), mut out, mut room) is .Some(more) { file = more } }
+        now = .Some(file)
+    }
+    if now is .Some(h) { finish_file(b, h, mut out, mut room) }
+}
+
+priv fn finish_file(b: [u8], h: Half, mut out: Vec<Packed>, mut room: u64) {
+    if h.to <= h.from { return }
+    let name: str = safe_filename(if h.long.len() > 0 { h.long.clone() } else { h.name.clone() })
+    let kind: str = if h.kind.contains("/") { clean_line(h.kind).lower() } else { media_type_of(name) }
+    add_packed(mut out, mut room, if name.len() > 0 { name } else { "file-${out.len() + 1}" }, kind, b[h.from..h.to].to_vec())
+}
+
+priv fn add_packed(mut out: Vec<Packed>, mut room: u64, name: str, kind: str, move data: Vec<u8>) {
+    if out.len() >= MOST_PACKED || data.len() > room || data.len() == 0 { return }
+    room -= data.len()
+    out.push(Packed { name: safe_filename(name), kind: kind.clone(), data })
+}
+
+/// A text ends with a zero.
+priv fn without_zero(b: [u8], from: u64, to: u64) -> [u8] {
+    let end: u64 = to
+    while end > from && b[end - 1] == 0 { end -= 1 }
+    b[from..end]
+}
+
+/// A list of properties of the message, or of the file that is given. What it is told of the file is given back.
+priv fn read_properties(b: [u8], from: u64, to: u64, letters: str, text: bool, name: str, depth: u64, file: Option<Half>, mut out: Vec<Packed>, mut room: u64) -> Option<Half> {
+    let r: Reader = Reader { at: from, end: to }
+    let known: Half = if file is .Some(h) { Half { ..h.clone() } } else { Half { name: "", long: "", kind: "", from: 0, to: 0 } }
+    let had_text: bool = false
+    let count: u64 = r.large(b).to_u64()
+    for _ in 0..std.num.min(count, 4096u64) {
+        if r.left() < 8 { break }
+        let form: u32 = r.small(b)
+        let id: u32 = r.small(b)
+        if id >= 0x8000 {
+            let _ = r.take(16)
+            if r.large(b) == 0 { let _ = r.large(b) } else {
+                let n: u64 = r.large(b).to_u64()
+                let _ = r.take(padded(n))
+            }
+        }
+        let many: bool = form & 0x1000 != 0
+        let base: u32 = form & 0xFFF
+        let varies: bool = base == 0x1E || base == 0x1F || base == 0x0D || base == 0x102
+        let values: u64 = if many || varies { r.large(b).to_u64() } else { 1 }
+        for v in 0..values {
+            if r.left() == 0 { break }
+            let size: u64 = if varies { r.large(b).to_u64() } else {
+                match base { 0x05 | 0x06 | 0x07 | 0x14 | 0x40 => 8, 0x48 => 16, 0x02 | 0x03 | 0x04 | 0x0A | 0x0B => 4, _ => return .Some(known) }
+            }
+            let (f, t): (u64, u64) = r.take(size)
+            let _ = r.take(std.num.min(padded(size) - size, r.left()))
+            if t - f != size || v > 0 || !varies { continue }
+            let word: str = if base == 0x1F { decode_charset(without_wide_zero(b, f, t), "utf-16le") } else if base == 0x1E { decode_charset(without_zero(b, f, t), letters) } else { "" }
+            match id {
+                0x3707 => { known.long = word }
+                0x3704 => { if known.name.len() == 0 { known.name = word } }
+                0x370E => { known.kind = word }
+                0x3701 => {
+                    // A message in the message has the number of its kind in front of it.
+                    if size > 20 && depth < MOST_PACKED_DEPTH && file is .Some(_) {
+                        let title: str = if known.long.len() > 0 { known.long.clone() } else if known.name.len() > 0 { known.name.clone() } else { "message" }
+                        let before: u64 = out.len()
+                        if base == 0x0D { read_packed(b, f + 16, t, true, title, depth + 1, mut out, mut room) }
+                        let alone: bool = out.len() == before
+                        known.from = if !alone { 0 } else if base == 0x0D { f + 16 } else { f }
+                        known.to = if alone { t } else { 0 }
+                    }
+                }
+                0x1013 => {
+                    if text && !had_text {
+                        had_text = true
+                        add_packed(mut out, mut room, "$name.html", "text/html", if base == 0x102 || base == 0x1E { b[f..t].to_vec() } else { std.bytes.of_str(word) })
+                    }
+                }
+                0x1009 => {
+                    if text && !had_text && base == 0x102 {
+                        let rtf: Vec<u8> = read_packed_rtf(b[f..t])
+                        had_text = rtf.len() > 0
+                        add_packed(mut out, mut room, "$name.rtf", "application/rtf", rtf)
+                    }
+                }
+                0x1000 => { if text && word.len() > 0 { add_packed(mut out, mut room, "$name.txt", "text/plain", std.bytes.of_str(word)) } }
+                _ => {}
+            }
+        }
+    }
+    .Some(known)
+}
+
+priv fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+priv fn without_wide_zero(b: [u8], from: u64, to: u64) -> [u8] {
+    let end: u64 = to
+    while end >= from + 2 && b[end - 1] == 0 && b[end - 2] == 0 { end -= 2 }
+    b[from..end]
+}
+
+/// What the dictionary has before the first byte, as [MS-OXRTFCP] says it.
+priv const RTF_WORDS: str = "{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx"
+priv const MOST_RTF: u64 = 16_777_216
+
+/// Text that Outlook has packed. What is damaged ends where the damage begins.
+priv fn read_packed_rtf(b: [u8]) -> Vec<u8> {
+    let r: Reader = Reader { at: 0, end: b.len() }
+    let _ = r.large(b)
+    let size: u64 = std.num.min(r.large(b).to_u64(), MOST_RTF)
+    let how: u32 = r.large(b)
+    let _ = r.large(b)
+    if how == 0x414C454D { return b[r.at..std.num.min(b.len(), r.at + size)].to_vec() }
+    if how != 0x75465A4C { return [] }
+    let book: Vec<u8> = Vec.filled<u8>(4096, 32)
+    let first: Vec<u8> = std.bytes.of_str(RTF_WORDS)
+    for i in 0..first.len() { book[i] = first[i] }
+    let write: u64 = first.len()
+    let out: Vec<u8> = []
+    while r.left() > 0 && out.len() < size {
+        let marks: u32 = b[r.at].to_u32()
+        r.at += 1
+        for bit in 0..8u32 {
+            if r.left() == 0 || out.len() >= size { break }
+            if (marks >> bit) & 1 == 0 {
+                out.push(b[r.at])
+                book[write] = b[r.at]
+                write = (write + 1) % 4096
+                r.at += 1
+                continue
+            }
+            if r.left() < 2 { return out }
+            let pair: u64 = (b[r.at].to_u64() << 8) | b[r.at + 1].to_u64()
+            r.at += 2
+            let from: u64 = pair >> 4
+            if from == write { return out }
+            for k in 0..(pair & 15) + 2 {
+                let c: u8 = book[(from + k) % 4096]
+                out.push(c)
+                book[write] = c
+                write = (write + 1) % 4096
+            }
+        }
+    }
+    out
+}
