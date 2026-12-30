@@ -151,3 +151,103 @@ test "the second index: a file that is something else is made again, and without
         assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])?.is_all() && found_by(mut s, "anchor")? == [one]
     }
 }
+
+/// A long text of words that are all different, with `mark` where it is said.
+priv fn long_text(n: u64, at: u64, mark: str) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    for i in 0..n { out.push_str(if i == at { "$mark " } else { "word$i " }) }
+    out.finish()
+}
+
+test "the second index: a long message goes in a share at a time, and is searched as one" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let other: i64 = fresh(s.add(inbox, [with_file("b@example.test", "two", "anchor", "bowsprit")], false, NOW)?[0])
+        let long: i64 = fresh(s.add(inbox, [with_file("a@example.test", "one", "x", long_text(30_000, 29_000, "bowsprit"))], false, NOW)?[0])
+        assert s.open_search(INDEX)
+        s.read_all({ m, raw => if m.subject.starts_with("a@") { (long_text(20_000, 10_000, "anchor"), 1) } else { plain_files(m, raw) } })?
+        assert s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 }
+        // The words stand far from each other, and one is in the file.
+        for text in ["bowsprit", "anchor bowsprit", "word3 word28999", "from:ask subject:example bowsprit", "\"word28999 bowsprit\"", "bowspr"] {
+            assert "$text ${found_by(mut s, text)?.contains(long)}" == "$text true"
+        }
+        assert found_by(mut s, "anchor bowsprit")? == [long, other] && found_by(mut s, "word3 nothing")? == [] && found_by(mut s, "from:bowsprit")? == []
+        assert s.is_in_file(long, core.parse_query("anchor")?) && !s.is_in_file(long, core.parse_query("bowsprit")?)
+        // It is still there when the index is opened again, and all of it goes with the message.
+        s.close_search()
+        assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 } && found_by(mut s, "anchor bowsprit")? == [long, other]
+        forget(mut s, long)?
+        assert found_by(mut s, "bowsprit")? == [other] && found_by(mut s, "word28999")? == [] && s.reach(core.parse_query("x")?, [a])?.is_all()
+    }
+}
+
+test "the second index: a long message is missing until its last share is there, and is read again when that never came" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let raw: Vec<u8> = with_file("a@example.test", "one", "x", long_text(30_000, 1, "bowsprit"))
+        let ids: Vec<i64> = [fresh(s.add(inbox, [raw.clone()], false, NOW)?[0])]
+        assert s.open_search(INDEX)
+        for stops in [true, false] {
+            assert s.to_read(9, std.i64.MAX) == ids
+            let left: Vec<Share> = shares_of(ids[0], words_of_message(core.parse(raw)?, raw))
+            let all: u64 = left.len()
+            left.reverse()
+            assert all > 3
+            s.keep_shares(mut left, { => true })
+            // One at a time, as long as nobody wants more.
+            assert left.len() == all - 1 && s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 1 }
+            if stops {
+                s.close_search()
+                assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 1 }
+                // What comes after a gap is not taken in.
+                s.keep_shares(mut left, { => false })
+                assert left.len() == 0 && s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 1 } && found_by(mut s, "word28999")? == []
+            } else {
+                s.keep_shares(mut left, { => false })
+                assert left.len() == 0 && s.reach(core.parse_query("x")?, [a])?.is_all() && found_by(mut s, "bowsprit word29999")? == ids
+            }
+        }
+        // One that goes while it is read is not waited for, and leaves nothing.
+        let next: Vec<u8> = with_file("b@example.test", "one", "x", long_text(30_000, 1, "capstan"))
+        let id: i64 = fresh(s.add(inbox, [next.clone()], false, NOW)?[0])
+        assert s.to_read(9, std.i64.MAX) == [id]
+        let left: Vec<Share> = shares_of(id, words_of_message(core.parse(next)?, next))
+        left.reverse()
+        s.keep_shares(mut left, { => true })
+        forget(mut s, id)?
+        s.keep_shares(mut left, { => false })
+        assert s.reach(core.parse_query("x")?, [a])?.is_all() && found_by(mut s, "capstan")? == [] && found_by(mut s, "word28999")? == ids
+    }
+}
+
+/// Where a share is in the text, when it begins less than a thousand bytes before `to`.
+priv fn begins_in(text: str, part: str, to: u64) -> Option<u64> {
+    let all: [u8] = text
+    let one: [u8] = part
+    for at in to - 1000..to + 1 { if at + one.len() <= all.len() && all[at..at + one.len()] == one { return .Some(at) } }
+    .None
+}
+
+test "the second index: no share is long, and nothing is left out between two" {
+    for text in [long_text(40_000, 0, "x"), std.text.join(["å$i" for i in 0..30_000u64], ""), std.text.join(["日本$i" for i in 0..20_000u64], "")] {
+        let list: Vec<Share> = shares_of(7, Words { subject: "s", sender: "f", recipients: "t", body: text.clone(), files: "end", missed: 2 })
+        let last: u64 = list.len() - 1
+        assert list[0].first && list[last].last && list[last].words.files == "end" && list[last].words.missed == 2 && list[0].words.subject == "s"
+        let to: u64 = 0
+        for i in 0..last {
+            let part: str = list[i].words.body.clone()
+            assert part.len() <= 65_536 && list[i].id == 7 && list[i].first == (i == 0) && !list[i].last
+            // Each begins no later than where the one before it ended.
+            let at: Option<u64> = if i == 0 { .Some(0) } else { begins_in(text, part, to) }
+            assert at is .Some(_)
+            to = (at ?? 0) + part.len()
+        }
+        assert to == text.len()
+    }
+}

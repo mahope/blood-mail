@@ -6,26 +6,38 @@ namespace store
 // found when it is opened.
 //
 // It is in pieces, because the engine now and then puts all of a table with words in order at once. A piece is never so large that anyone waits.
+// The words of a long message are put in a share at a time, so that nobody waits for all of them either.
 
 /// Goes up when a message is read in another way, so that all of them are read again.
-priv const DEEP_FORMAT: i64 = 1
+priv const DEEP_FORMAT: i64 = 2
 /// A piece is full with so many messages, or so many bytes of text.
 priv const PIECE_MESSAGES: i64 = 2048
 priv const PIECE_BYTES: i64 = 8_388_608
 priv const LONGEST_TERM: u64 = 30
+/// So many words of who a message is from and to, and what it is about, are remembered for those who write one wrong.
+priv const MOST_TERMS: u64 = 200
+/// A message with more text than this is put in a share at a time.
+priv const SHARE: u64 = 65_536
+/// So much of the end of a share is in the next one too, for words that are looked for together.
+priv const TWICE: u64 = 400
 /// So many messages are compared at a time when it is opened.
 priv const COMPARED: i64 = 20_000
 /// When more than this is gone from the store, a new index is made. That also takes the words of an account that was removed off the disk at once.
 priv const MANY_GONE: u64 = 2000
 
-/// Everything that is looked through in a message. `missed` is how many of its files have words that could not be read, and `again` that they are to
+/// Everything that is looked through in a message. `body` and `files` can be long, and have the plain ways of their words already: see [[both_ways]].
+/// `missed` is how many of its files have words that could not be read, and `again` that they are to
 /// be tried once more when the index is opened the next time.
 pub struct Words { pub subject: str, pub sender: str, pub recipients: str, pub body: str, pub files: str = "", pub missed: i64 = 0, pub again: bool = false }
 
+/// What is put in the index at once: a whole message, or a share of a long one. What it is about and whom it is from and to are in the first.
+pub struct Share { pub id: i64, pub words: Words, pub first: bool, pub last: bool }
+
 priv struct Piece { id: i64, low: i64, high: i64, messages: i64, bytes: i64 }
 
-/// The index while it is open. `todo` has what is not in it, the newest last.
-priv linear struct Deep { db: bsqlite.Database, path: str, pieces: Vec<Piece>, todo: Vec<(i64, i64)>, missed: Map<i64, i64>, waits: Map<i64, i64> }
+/// The index while it is open. `todo` has what is not in it, the newest last, and `taken` what somebody reads now, with its account. `shares` says which
+/// message a row below zero is a share of, `half` which message has only some of its shares yet, and `split` which pieces have any.
+priv linear struct Deep { db: bsqlite.Database, path: str, pieces: Vec<Piece>, todo: Vec<(i64, i64)>, missed: Map<i64, i64>, waits: Map<i64, i64>, taken: Map<i64, i64>, shares: Map<i64, i64>, split: Vec<i64>, half: i64 = 0 }
 
 /// What the store tells its index, when there is one: messages that came, with their accounts, and those that went.
 priv struct Told { on: bool = false, expected: bool = false, came: Vec<(i64, i64)> = [], went: Vec<i64> = [], all_new: bool = false }
@@ -38,7 +50,7 @@ pub fn search_files(store: str) -> Vec<str> { ["$store.search", "$store.search-w
 /// The words of a message that was read, without those in its files.
 pub fn words_of_message(m: core.Message, raw: [u8]) -> Words {
     let names: str = std.text.join([f.name.clone() for f in m.attachments(raw)], "\n")
-    Words { subject: core.compose(m.subject), sender: core.compose(people(m.from)), recipients: core.compose("${people(m.to)} ${people(m.cc)} ${people(m.bcc)}"), body: "${m.all_text(raw)}\n${core.compose(names)}" }
+    Words { subject: core.compose(m.subject), sender: core.compose(people(m.from)), recipients: core.compose("${people(m.to)} ${people(m.cc)} ${people(m.bcc)}"), body: both_ways("${m.all_text(raw)}\n${core.compose(names)}") }
 }
 
 // ---- opening and closing
@@ -92,7 +104,7 @@ priv fn open_deep(path: str) -> Deep needs { std.sys.Fs } fails { Error } {
     match move r {
         .Err(e) => fail from_engine(e),
         .Ok(db) => {
-            let d: Deep = Deep { db: move db, path: path.clone(), pieces: [], todo: [], missed: Map.new(), waits: Map.new() }
+            let d: Deep = Deep { db: move db, path: path.clone(), pieces: [], todo: [], missed: Map.new(), waits: Map.new(), taken: Map.new(), shares: Map.new(), split: [] }
             let set: Result<(), Error> = try prepare_deep(mut d)
             if set is .Err(e) {
                 bsqlite.Database.close(taken_apart(move d))
@@ -113,6 +125,8 @@ priv fn prepare_deep(mut d: Deep) needs { std.sys.Fs } fails { Error } {
             BEGIN IMMEDIATE;
             CREATE TABLE pieces(id INTEGER PRIMARY KEY, low INTEGER NOT NULL, high INTEGER NOT NULL, messages INTEGER NOT NULL, bytes INTEGER NOT NULL);
             CREATE TABLE done(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, hash INTEGER NOT NULL, piece INTEGER NOT NULL, missed INTEGER NOT NULL);
+            CREATE TABLE shares(id INTEGER PRIMARY KEY, message INTEGER NOT NULL, piece INTEGER NOT NULL);
+            CREATE INDEX shares_message ON shares(message);
             CREATE TABLE terms(id INTEGER PRIMARY KEY, word TEXT NOT NULL, long INTEGER NOT NULL, times INTEGER NOT NULL);
             PRAGMA user_version = $DEEP_FORMAT;
             COMMIT;
@@ -120,6 +134,32 @@ priv fn prepare_deep(mut d: Deep) needs { std.sys.Fs } fails { Error } {
     } else if have != DEEP_FORMAT { fail .Invalid { why: "another version made this index" } }
     let p: bsqlite.RowSet = d.rows("SELECT id, low, high, messages, bytes FROM pieces ORDER BY id", [])?
     d.pieces = [Piece { id: int(p, i, 0), low: int(p, i, 1), high: int(p, i, 2), messages: int(p, i, 3), bytes: int(p, i, 4) } for i in 0..p.len()]
+    // A message that was not finished is read again.
+    let done: Set<i64> = Set.new()
+    let whole: bsqlite.RowSet = d.rows("SELECT id FROM done WHERE piece = 0", [])?
+    for i in 0..whole.len() { let _ = done.insert(int(whole, i, 0)) }
+    let have_shares: bsqlite.RowSet = d.rows("SELECT id, message, piece FROM shares ORDER BY id", [])?
+    let broken: Vec<i64> = []
+    for i in 0..have_shares.len() {
+        d.has_share(int(have_shares, i, 0), int(have_shares, i, 1), int(have_shares, i, 2))
+        if !done.contains(int(have_shares, i, 1)) { broken.push(int(have_shares, i, 1)) }
+    }
+    broken.dedup()
+    for id in broken { d.drop_shares(id)? }
+}
+
+priv fn Deep.has_share(mut d: Deep, row: i64, message: i64, piece: i64) {
+    let _ = d.shares.insert(row, message)
+    if !d.split.contains(piece) { d.split.push(piece) }
+}
+
+priv fn Deep.drop_shares(mut d: Deep, id: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = d.rows("SELECT id, piece FROM shares WHERE message = ?", [num(id)])?
+    for i in 0..r.len() {
+        d.run("DELETE FROM p${int(r, i, 1)} WHERE rowid = ?", [num(int(r, i, 0))])?
+        d.run("DELETE FROM shares WHERE id = ?", [num(int(r, i, 0))])?
+        let _ = d.shares.remove(int(r, i, 0))
+    }
 }
 
 priv fn Deep.script(mut d: Deep, sql: str) needs { std.sys.Fs } fails { Error } {
@@ -155,7 +195,9 @@ priv fn compare(mut s: Store, mut d: Deep) -> bool needs { std.sys.Fs } fails { 
             let a: i64 = if i < here.len() { int(here, i, 0) } else { std.i64.MAX }
             let b: i64 = if j < there.len() { int(there, j, 0) } else { std.i64.MAX }
             let same: bool = a == b && int(here, i, 1) == int(there, j, 1) && int(here, i, 2) == int(there, j, 2)
-            if same { add_to(mut d.missed, int(here, i, 1), int(there, j, 3)) } else {
+            // Those of a message that is taken out below are counted too, because that takes them off again.
+            if b <= a && j < there.len() { add_to(mut d.missed, int(there, j, 1), int(there, j, 3)) }
+            if !same {
                 if b <= a { stale.push(b) }
                 if a <= b { d.wants(a, int(here, i, 1)) }
             }
@@ -183,8 +225,9 @@ priv fn Deep.take_out(mut d: Deep, ids: Vec<i64>) needs { std.sys.Fs } fails { E
     let r: Result<(), Error> = try {
         for id in ids {
             let was: bsqlite.RowSet = d.rows("SELECT account, piece, missed FROM done WHERE id = ?", [num(id)])?
+            // It can have some shares before it is done.
+            if was.len() == 0 || int(was, 0, 1) == 0 { d.drop_shares(id)? } else { d.run("DELETE FROM p${int(was, 0, 1)} WHERE rowid = ?", [num(id)])? }
             if was.len() == 0 { continue }
-            d.run("DELETE FROM p${int(was, 0, 1)} WHERE rowid = ?", [num(id)])?
             d.run("DELETE FROM done WHERE id = ?", [num(id)])?
             add_to(mut d.missed, int(was, 0, 0), 0 - int(was, 0, 2))
         }
@@ -263,6 +306,7 @@ pub fn Store.to_read(mut s: Store, most: u64, bytes: i64) -> Vec<i64> needs { st
             let _ = try d.todo.pop()
             // It still counts until its words are here.
             if row.len() == 0 { add_to(mut d.waits, account, -1) } else {
+                let _ = d.taken.insert(id, account)
                 out.push(id)
                 size += row[0]
             }
@@ -273,19 +317,73 @@ pub fn Store.to_read(mut s: Store, most: u64, bytes: i64) -> Vec<i64> needs { st
 
 /// Puts what was read in the index, all of it or nothing. What went meanwhile is left out.
 pub fn Store.keep_words(mut s: Store, list: Vec<(i64, Words)>) needs { std.sys.Fs } {
-    let _ = s.with_deep({ mut s, mut d => try {
+    let left: Vec<Share> = []
+    for (id, w) in list { left.append_move(shares_of(id, w)) }
+    left.reverse()
+    s.keep_shares(mut left, { => false })
+}
+
+/// Puts the last of these in the index, then the one before it, and so on until it is `enough`. At least one is put in and taken off the list.
+pub fn Store.keep_shares(mut s: Store, mut left: Vec<Share>, enough: || -> bool) needs { std.sys.Fs } {
+    let kept: Option<bool> = s.with_deep({ mut s, mut d => try {
         d.script("BEGIN IMMEDIATE")?
-        let r: Result<(), Error> = try { for (id, w) in list { put_words(mut s, mut d, id, w)? } }
+        let r: Result<(), Error> = try {
+            while true {
+                let next: Option<Share> = try left.pop()
+                let .Some(x) = next else { break }
+                put_share(mut s, mut d, x)?
+                if enough() { break }
+            }
+        }
         d.ends(r)?
         true
     } })
+    // Without an index there is no place for them.
+    if kept is .None { left.clear() }
 }
 
-priv fn put_words(mut s: Store, mut d: Deep, id: i64, w: Words) needs { std.sys.Fs } fails { Error } {
-    let row: bsqlite.RowSet = rows(mut s, "SELECT account, hash FROM messages WHERE id = ?", [num(id)])?
-    if row.len() == 0 || d.rows("SELECT id FROM done WHERE id = ?", [num(id)])?.len() > 0 { return }
-    let account: i64 = int(row, 0, 0)
-    let size: i64 = (w.subject.len() + w.sender.len() + w.recipients.len() + w.body.len() + w.files.len()).to_i64()
+/// What is put in the index at once of what was read in a message, in this order.
+pub fn shares_of(id: i64, w: Words) -> Vec<Share> {
+    if w.body.len() + w.files.len() <= SHARE { return [Share { id, words: w.clone(), first: true, last: true }] }
+    let out: Vec<Share> = [Share { id, words: Words { body: t.clone(), subject: "", sender: "", recipients: "" }, first: false, last: false } for t in cut_up(w.body)]
+    for t in cut_up(w.files) { out.push(Share { id, words: Words { body: "", subject: "", sender: "", recipients: "", files: t.clone() }, first: false, last: false }) }
+    let end: u64 = out.len() - 1
+    out[0].first = true
+    out[0].words.subject = w.subject.clone()
+    out[0].words.sender = w.sender.clone()
+    out[0].words.recipients = w.recipients.clone()
+    out[end].last = true
+    out[end].words.missed = w.missed
+    out[end].words.again = w.again
+    out
+}
+
+priv fn cut_up(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end: u64 = if text.len() - at <= SHARE { text.len() } else { gap_before(text, at + SHARE, SHARE / 2) }
+        out.push(text[at..end].clone())
+        if end == text.len() { break }
+        at = gap_before(text, end - TWICE, TWICE)
+    }
+    out
+}
+
+/// The nearest place before `at` where a word can begin, no more than `most` back. When there is none, a place between two letters.
+priv fn gap_before(text: str, at: u64, most: u64) -> u64 {
+    let i: u64 = at
+    while i > at - most {
+        if text.byte(i - 1) <= 32 { return i }
+        i -= 1
+    }
+    i = at
+    while (text.byte(i) & 192) == 128 { i -= 1 }
+    i
+}
+
+/// The piece that has room for this much more. A new one is begun when the last is full.
+priv fn Deep.piece_for(mut d: Deep, id: i64, size: i64) -> u64 needs { std.sys.Fs } fails { Error } {
     let last: u64 = d.pieces.len()
     if last == 0 || d.pieces[last - 1].messages >= PIECE_MESSAGES || d.pieces[last - 1].bytes + size > PIECE_BYTES && d.pieces[last - 1].messages > 0 {
         let next: i64 = if last == 0 { 1 } else { d.pieces[last - 1].id + 1 }
@@ -294,19 +392,55 @@ priv fn put_words(mut s: Store, mut d: Deep, id: i64, w: Words) needs { std.sys.
         d.pieces.push(Piece { id: next, low: id, high: id, messages: 0, bytes: 0 })
         last += 1
     }
-    for x in core.words_of("${w.subject} ${w.sender} ${w.recipients}") { d.counts(x)? }
-    let p: Piece = d.pieces[last - 1].clone()
-    d.run("INSERT INTO p${p.id}(rowid, subject, sender, recipients, body, files) VALUES(?, ?, ?, ?, ?, ?)", [num(id), txt(both_ways(w.subject)), txt(both_ways(w.sender)), txt(both_ways(w.recipients)), txt(both_ways(w.body)), txt(both_ways(w.files))])?
-    d.run("INSERT INTO done(id, account, hash, piece, missed) VALUES(?, ?, ?, ?, ?)", [num(id), num(account), num(if w.again { int(row, 0, 1) + 1 } else { int(row, 0, 1) }), num(p.id), num(w.missed)])?
-    p.low = std.num.min(p.low, id)
-    p.high = std.num.max(p.high, id)
+    last - 1
+}
+
+priv fn put_share(mut s: Store, mut d: Deep, x: Share) needs { std.sys.Fs } fails { Error } {
+    let (id, w): (i64, Words) = (x.id, x.words.clone())
+    // A share is of no use when those before it are not there.
+    if !x.first && d.half != id {
+        if x.last { d.is_read(id) }
+        return
+    }
+    d.half = 0
+    let row: bsqlite.RowSet = rows(mut s, "SELECT account, hash FROM messages WHERE id = ?", [num(id)])?
+    if row.len() == 0 || d.rows("SELECT id FROM done WHERE id = ?", [num(id)])?.len() > 0 {
+        if x.last { d.is_read(id) }
+        return
+    }
+    let account: i64 = int(row, 0, 0)
+    let size: i64 = (w.subject.len() + w.sender.len() + w.recipients.len() + w.body.len() + w.files.len()).to_i64()
+    let n: u64 = d.piece_for(id, size)?
+    let p: Piece = d.pieces[n].clone()
+    let whole: bool = x.first && x.last
+    // Those of long messages count down from -1.
+    let at: i64 = id
+    if !whole {
+        at = int(d.rows("SELECT min(id) FROM shares", [])?, 0, 0) - 1
+        d.run("INSERT INTO shares(id, message, piece) VALUES(?, ?, ?)", [num(at), num(id), num(p.id)])?
+        d.has_share(at, id, p.id)
+        if !x.last { d.half = id }
+    } else {
+        p.low = std.num.min(p.low, id)
+        p.high = std.num.max(p.high, id)
+    }
+    d.run("INSERT INTO p${p.id}(rowid, subject, sender, recipients, body, files) VALUES(?, ?, ?, ?, ?, ?)", [num(at), txt(both_ways(w.subject)), txt(both_ways(w.sender)), txt(both_ways(w.recipients)), txt(w.body), txt(w.files)])?
     p.messages += 1
     p.bytes += size
     d.run("UPDATE pieces SET low = ?, high = ?, messages = ?, bytes = ? WHERE id = ?", [num(p.low), num(p.high), num(p.messages), num(p.bytes), num(p.id)])?
-    d.pieces[last - 1] = p
-    add_to(mut d.waits, account, -1)
+    d.pieces[n] = p.clone()
+    if x.first {
+        let terms: Vec<str> = core.words_of("${w.subject} ${w.sender} ${w.recipients}")
+        for i in 0..std.num.min(terms.len(), MOST_TERMS) { d.counts(terms[i])? }
+    }
+    if !x.last { return }
+    d.run("INSERT INTO done(id, account, hash, piece, missed) VALUES(?, ?, ?, ?, ?)", [num(id), num(account), num(if w.again { int(row, 0, 1) + 1 } else { int(row, 0, 1) }), num(if whole { p.id } else { 0 }), num(w.missed)])?
     add_to(mut d.missed, account, w.missed)
+    d.is_read(id)
 }
+
+/// Nobody reads this message any more, so it is not waited for.
+priv fn Deep.is_read(mut d: Deep, id: i64) { if d.taken.remove(id) is .Some(account) { add_to(mut d.waits, account, -1) } }
 
 /// The words that somebody can have meant who writes one wrong. Those with a number in them, and the very long ones, are no words. One that is gone
 /// from the mail can still be here, so what is found with it is what counts.
@@ -327,8 +461,8 @@ fn Store.terms_of(mut s: Store, least: i64, most: i64) -> Vec<(str, i64)> needs 
     } }) ?? []
 }
 
-/// The text, and the plain ways of its words behind it.
-priv fn both_ways(text: str) -> str { "$text\n${core.plain_words(text)}" }
+/// The text, and the plain ways of its words behind it. That takes time when the text is long, so it is not done while the store is held.
+pub fn both_ways(text: str) -> str { "$text\n${core.plain_words(text)}" }
 
 /// Reads all that is missing at once, for a program that does nothing else, and for tests. `inside` reads the files of a message.
 pub fn Store.read_all(mut s: Store, inside: |core.Message, [u8]| -> (str, i64)) needs { std.sys.Fs } fails { Error } {
@@ -342,7 +476,7 @@ pub fn Store.read_all(mut s: Store, inside: |core.Message, [u8]| -> (str, i64)) 
             let .Ok(m) = move r else { continue }
             let w: Words = words_of_message(m, raw)
             let (text, missed): (str, i64) = inside(m, raw)
-            w.files = text
+            w.files = both_ways(text)
             w.missed = missed
             list.push((id, w))
         }
@@ -383,20 +517,39 @@ fn Store.deep_ids(mut s: Store, terms: Vec<core.Term>, from: i64, to: i64) -> Ve
         for p in d.pieces.clone() {
             if p.messages == 0 || p.high < from || p.low >= to { continue }
             for way in ways {
-                let (sql, given): (str, Vec<bsqlite.OwnedVal>) = ("SELECT rowid FROM p${p.id} WHERE rowid >= ? AND rowid < ?", [num(from), num(to)])
+                let (sql, given): (str, Vec<bsqlite.OwnedVal>) = ("SELECT rowid FROM p${p.id} WHERE rowid >= ? AND rowid < ?", [num(std.num.max(from, 0)), num(to)])
                 for t in way {
-                    sql.push(" AND ${match t.field { .Any => "p${p.id}", .From => "sender", .To => "recipients", .Subject => "subject", .File => "body" }} MATCH ?")
-                    given.push(txt("\"${std.text.join(t.words, " ")}\"${if t.prefix { "*" } else { "" }}"))
+                    sql.push(" AND ${column_of(t, p.id)} MATCH ?")
+                    given.push(phrase_of(t.words, t.prefix))
                 }
                 let r: bsqlite.RowSet = d.rows(sql, given)?
                 for i in 0..r.len() { out.push(int(r, i, 0)) }
             }
         }
+        // The words can be in different shares of a long message.
+        if d.split.len() > 0 { for way in ways {
+            let have: Option<Vec<i64>> = .None
+            for t in way {
+                let here: Vec<i64> = []
+                for n in d.split.clone() {
+                    let r: bsqlite.RowSet = d.rows("SELECT rowid FROM p$n WHERE rowid < 0 AND ${column_of(t, n)} MATCH ?", [phrase_of(t.words, t.prefix)])?
+                    for i in 0..r.len() { if d.shares.get_cloned(int(r, i, 0)) is .Some(id) && id >= from && id < to { here.push(id) } }
+                }
+                here.sort_by { a, b => b.cmp(a) }
+                here.dedup()
+                keep_common(mut have, move here)
+            }
+            for id in have ?? [] { out.push(id) }
+        } }
         out.sort_by { a, b => b.cmp(a) }
         out.dedup()
         out
     } }) ?? []
 }
+
+priv fn column_of(t: core.Term, piece: i64) -> str { match t.field { .Any => "p$piece", .From => "sender", .To => "recipients", .Subject => "subject", .File => "body" } }
+
+priv fn phrase_of(words: Vec<str>, prefix: bool) -> bsqlite.OwnedVal { txt("\"${std.text.join(words, " ")}\"${if prefix { "*" } else { "" }}") }
 
 /// Whether one of these words stands in a file of this message.
 pub fn Store.is_in_file(mut s: Store, id: i64, q: core.Query) -> bool needs { std.sys.Fs } {
@@ -404,11 +557,17 @@ pub fn Store.is_in_file(mut s: Store, id: i64, q: core.Query) -> bool needs { st
         let _ = s
         let was: bsqlite.RowSet = d.rows("SELECT piece FROM done WHERE id = ?", [num(id)])?
         let any: bool = false
-        if was.len() > 0 { for t in q.terms {
+        // Where it is, or where its shares are.
+        let places: Vec<(i64, i64)> = if was.len() > 0 && int(was, 0, 0) > 0 { [(int(was, 0, 0), id)] } else { [] }
+        if places.len() == 0 {
+            let r: bsqlite.RowSet = d.rows("SELECT piece, id FROM shares WHERE message = ?", [num(id)])?
+            for i in 0..r.len() { places.push((int(r, i, 0), int(r, i, 1))) }
+        }
+        for (piece, at) in places { for t in q.terms {
             if t.out || !(t.field is .Any) { continue }
             let ways: Vec<Vec<str>> = core.other_ways(t.words)
             ways.push(t.words.clone())
-            for w in ways { if !any && d.rows("SELECT rowid FROM p${int(was, 0, 0)} WHERE files MATCH ? AND rowid = ?", [txt("\"${std.text.join(w, " ")}\"${if t.prefix { "*" } else { "" }}"), num(id)])?.len() > 0 { any = true } }
+            for w in ways { if !any && d.rows("SELECT rowid FROM p$piece WHERE files MATCH ? AND rowid = ?", [phrase_of(w, t.prefix), num(at)])?.len() > 0 { any = true } }
         } }
         any
     } }) ?? false
