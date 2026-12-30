@@ -1,0 +1,150 @@
+namespace extract
+
+/// How much text one file gives. The rest is left out, and that is said.
+pub const MOST_TEXT: u64 = 1_048_576
+/// A larger file is not read.
+pub const MOST_FILE: u64 = 67_108_864
+/// How much is unpacked of one file, in all.
+priv const MOST_UNPACKED: u64 = 67_108_864
+/// How much is read of a file that is not packed.
+priv const MOST_PLAIN: u64 = 4_194_304
+
+/// How a file is read.
+@derive(Copy, Eq, Show)
+pub enum Sort { Text, Calendar, Page, Word, Sheet, Slides, Open, Pdf }
+
+/// Why nothing was read.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// It has a password.
+    Locked
+    /// It is not what its name says, or a part of it is missing.
+    Damaged
+    /// It has only pictures, or letters that the file does not say what are.
+    Wordless
+    /// It is larger than `MOST_FILE`.
+    TooLarge
+}
+
+/// `cut` is that there was more than this, and `gaps` that some of it could not be read, such as a page that is a picture.
+@derive(Eq, Show)
+pub struct Found { pub text: str, pub cut: bool = false, pub gaps: bool = false }
+
+/// How this file is read, or nothing when it is of a kind that is not. The name says it, and the kind when the name does not.
+pub fn sort_of(name: str, kind: str) -> Option<Sort> {
+    match core.ending_of(name) {
+        "txt" | "text" | "md" | "csv" | "tsv" | "log" | "json" | "xml" | "yml" | "yaml" | "ini" | "srt" => .Some(.Text),
+        "ics" | "vcs" | "vcf" => .Some(.Calendar),
+        "html" | "htm" | "xhtml" => .Some(.Page),
+        "docx" | "docm" | "dotx" | "dotm" => .Some(.Word),
+        "xlsx" | "xlsm" | "xltx" | "xltm" => .Some(.Sheet),
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" => .Some(.Slides),
+        "odt" | "ods" | "odp" | "ott" | "ots" | "otp" => .Some(.Open),
+        "pdf" => .Some(.Pdf),
+        "" => match kind.lower() {
+            "text/plain" | "text/csv" | "text/markdown" => .Some(.Text),
+            "text/calendar" | "text/vcard" | "text/x-vcard" => .Some(.Calendar),
+            "text/html" => .Some(.Page),
+            "application/pdf" | "application/x-pdf" => .Some(.Pdf),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => .Some(.Word),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => .Some(.Sheet),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" => .Some(.Slides),
+            "application/vnd.oasis.opendocument.text" | "application/vnd.oasis.opendocument.spreadsheet" | "application/vnd.oasis.opendocument.presentation" => .Some(.Open),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// The words in a file, in the order they stand. Whoever sent it decides what is in it, so the program calls this only in a process of its own:
+/// see `aside`.
+pub fn read(sort: Sort, data: [u8]) -> Found fails { Why } {
+    if data.len() > MOST_FILE { fail .TooLarge }
+    let more: bool = data.len() > MOST_PLAIN
+    let f: Found = match sort {
+        .Text => Found { text: core.decode_html_file(beginning(data)), cut: more },
+        .Calendar => Found { text: unfolded(core.decode_html_file(beginning(data))), cut: more },
+        .Page => Found { text: core.markdown_of_html(core.decode_html_file(beginning(data)), false), cut: more },
+        .Word | .Sheet | .Slides | .Open => packed(sort, data)?,
+        .Pdf => read_pdf(data)?,
+    }
+    within(move f)
+}
+
+/// As much as is read, and no half letter at the end, because then all of it would be read as another kind of letters.
+priv fn beginning(data: [u8]) -> [u8] {
+    if data.len() <= MOST_PLAIN { return data }
+    let end: u64 = MOST_PLAIN
+    for _ in 0..3 { if data[end] >= 0x80 && data[end] < 0xC0 { end -= 1 } }
+    data[0..end]
+}
+
+/// A calendar goes on in the next line with a space first, also in the middle of a word.
+priv fn unfolded(text: str) -> str {
+    text.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "").replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";")
+}
+
+/// No more than there may be, and without what a program that reads it must not get: see `core.clean_text`.
+priv fn within(move f: Found) -> Found {
+    let end: u64 = f.text.floor_char_boundary(std.num.min(f.text.len(), MOST_TEXT))
+    let clean: str = core.without_hidden(core.clean_text(f.text[0..end]))
+    Found { cut: f.cut || end < f.text.len(), gaps: f.gaps, text: clean }
+}
+
+/// The parts of a packed document that have words in them.
+priv fn has_words(sort: Sort, part: str) -> bool {
+    if !part.ends_with(".xml") { return false }
+    if part.starts_with("word/diagrams/data") || part.starts_with("xl/diagrams/data") || part.starts_with("ppt/diagrams/data") { return true }
+    match sort {
+        .Word => begins(part, ["word/document", "word/header", "word/footer", "word/footnotes", "word/endnotes", "word/comments.xml"]),
+        .Sheet => begins(part, ["xl/workbook.xml", "xl/sharedStrings", "xl/worksheets/sheet", "xl/comments", "xl/threadedComments/", "xl/drawings/drawing"]),
+        .Slides => begins(part, ["ppt/slides/slide", "ppt/notesSlides/notesSlide", "ppt/comments"]),
+        _ => part == "content.xml",
+    }
+}
+priv fn begins(part: str, with: [str]) -> bool {
+    for w in with { if part.starts_with(w) { return true } }
+    false
+}
+
+priv fn packed(sort: Sort, data: [u8]) -> Found fails { Why } {
+    // An office document with a password is a file of the old kind around it.
+    if data.len() > 8 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0 { fail .Locked }
+    let parts: Vec<Part> = parts_of(data)?
+    let out: std.text.Builder = std.text.Builder.new()
+    let left: u64 = MOST_UNPACKED
+    let (cut, gaps, any, locked): (bool, bool, bool, bool) = (false, false, false, false)
+    for p in parts {
+        if sort is .Open && is_locked(p, data) { fail .Locked }
+        if !has_words(sort, p.name) { continue }
+        if out.len() > MOST_TEXT || left == 0 {
+            cut = true
+            break
+        }
+        match try unpacked(p, data, left) {
+            .Ok((xml, whole)) => {
+                any = true
+                left -= xml.len()
+                if !whole { cut = true }
+                words_in(sort, p.name, xml, mut out)
+                out.push_byte('\n')
+            }
+            .Err(why) => {
+                gaps = true
+                if why == .Locked { locked = true }
+            }
+        }
+    }
+    if locked && !any { fail .Locked }
+    if !any { fail .Damaged }
+    Found { text: out.finish(), cut, gaps }
+}
+
+/// Whether this part of an open document says that the others are locked.
+priv fn is_locked(p: Part, data: [u8]) -> bool {
+    if p.name == "encrypted-package" { return true }
+    if p.name != "META-INF/manifest.xml" { return false }
+    let r: Option<(Vec<u8>, bool)> = try unpacked(p, data, 1_000_000)
+    let .Some((xml, _)) = r else { return false }
+    std.bytes.find(xml, 0, xml.len(), std.bytes.of_str("encryption-data")) < xml.len()
+}
