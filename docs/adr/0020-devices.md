@@ -1,6 +1,6 @@
 # 20. One account for all your devices, and a server that has what makes them alike but cannot read it
 
-Date: 2026-12-25, changed 2026-12-26. Status: accepted, apart from what is last here. The first two steps of the order below are written, as the packages
+Date: 2026-12-25, changed 2026-12-26 and 2026-12-30. Status: accepted, apart from what is last here. The first two steps of the order below are written, as the packages
 `share` and `hub`, and nothing uses them yet. **The server is not to be used yet**: it has not been run outside tests, no client is here, and what the two say to each other,
 and the formats of `share`, can change before one is. It is in no release. The daemon's part and the window's are not built.
 
@@ -46,8 +46,8 @@ again. A phone keeps the last months, and asks the mail server for what is older
 
 ### The keys
 
-Only what Blood's own library has is used, put together in ways that are known, and nothing is invented: Argon2id, HKDF-SHA256, AES-256-GCM, X25519 and Ed25519.
-Each is tested against the published vectors for it.
+Only functions that are known are used, put together in ways that are known, and nothing is invented: Argon2id, HKDF-SHA256, XChaCha20-Poly1305, X25519 and Ed25519.
+All five are done by [libsodium](https://libsodium.org), see "Which library does what" below. Each is tested against published vectors, and against Blood's own library.
 
 - **The account** is 16 random bytes, made on the first device. The name is only for signing in, and can change. All that is bound to the account is bound to those bytes.
 - **The account key** is 32 random bytes from the first device, and has a number. It encrypts all pieces.
@@ -61,8 +61,8 @@ Each is tested against the published vectors for it.
 - **A new password has at least 10 characters.** One that is there already is only asked for. A letter such as `å` can be one character or two, and that differs between systems.
   Blood's library has nothing public that makes them alike (NFC), so a password where characters join is refused with a clear error, and never changed. That is also so for some
   scripts, such as Thai and Hindi, and for some pictures. A few signs with two spellings of one character each are not found. When the library has NFC, it takes the place of this.
-- **The server says which salt and how much work**, and so a device has its own least: 64 MiB, 3 rounds, 4 lanes. Less is refused, and so is more than 1 GiB, 10
-  rounds or 16 lanes. A phone can have a lower limit, such as 256 MiB. A device remembers the work of the last time, and tells the owner when the server suddenly asks for less.
+- **The server says which salt and how much work**, and so a device has its own least: 64 MiB, 3 rounds, 1 lane. Less is refused, and so is more than 1 GiB or 10
+  rounds. libsodium has only one lane. That is no less work: it goes through as much memory as often, and somebody who guesses has fewer parts to do at the same time. A phone can have a lower limit, such as 256 MiB. A device remembers the work of the last time, and tells the owner when the server suddenly asks for less.
   Neither the password nor anything made from it is sent when the work is refused.
 - **Each device has two pairs of keys for each account**, X25519 to be sent something and Ed25519 to sign. The secret halves never leave it.
 - **The list of devices** has their names and public halves, and the sum of the last change of the key. It is encrypted as a piece is, and has a purpose of its own, `blood-mail/1/devices`, in
@@ -79,8 +79,30 @@ Each is tested against the published vectors for it.
   Another sum means that there are two branches, **or that a thief with a device wrote a false list**. So the owner looks at the devices first. If they are all known, a device that is signed in writes the list again.
   **If no other device is left**, the new one does not need that list: it makes a new key and a new code for itself alone, after the newest change that the server keeps. The owner is told that nobody else gets the new key.
 - **Each piece is bound to its place.** The account, the name of the piece, its number, the number of the key and the version of the format are authenticated
-  with it, so the server cannot give one for another, or an old one under a new number. The nonce is random and new each time.
+  with it, so the server cannot give one for another, or an old one under a new number. The nonce is random and new each time, and has 24 bytes, so none comes twice.
+- **What one signs in with has a purpose of its own**, `blood-mail/1/secret` in place of `blood-mail/1/piece`. The server sees no difference. A device never opens one as the other, so a password is not shown as a name or a signature.
 - **A device remembers the highest number of each piece, and its sum** (SHA-256 of what the server has). A lower number is refused. The same number with another sum means that there are two versions, and the owner is told.
+
+### Which library does what
+
+`share` used Blood's own cryptography at first, which nobody outside has reviewed. Before anybody had used the formats, it was changed to libsodium 1.0.23. Its files are in `share/sodium`, unchanged, and are built into the
+program as C, without assembler and without what only some processors have. `scripts/sodium.sh` compares them with the release. `share/share.c` is the only thing that calls them. It ends the program when the library does not start.
+
+| What | By whom |
+|---|---|
+| Encrypting and opening of pieces, the list of devices, the locked key and changes of the key. The work on the password. The keys that are made from others. Signatures on changes | libsodium |
+| Random numbers: from the system, through Blood's library, and nothing else when that fails. Wiping of secrets | Blood |
+| SHA-256 of what the server may see: the sum of a piece or a change, the mark of a device, the hash of a proof, and the comparison of that hash | Blood. Tested against libsodium |
+| All that the server does besides, such as the hashes of tokens | Blood |
+| TLS, to this server and to the mail servers | Blood |
+| The passwords on the device itself, as [ADR 23](0023-key-store.md) has it | Blood, and the key store of the system |
+| The signature on new versions of the program | Blood |
+
+- **AES-256-GCM became XChaCha20-Poly1305**, because libsodium has the first one only for some processors.
+- **libsodium was assessed from outside in 2017**, by Matthew Green, in the versions 1.0.12 and 1.0.13. He found
+  [no critical flaws](https://www.privateinternetaccess.com/blog/libsodium-audit-results/). That is not the version that is here. Much of it has changed since, and HKDF came in 1.0.19. We know of no assessment of a newer version.
+- **How we use it has been reviewed by ourselves only**: `share.c`, the formats, the changes of the key, and what the devices and the server say to each other.
+- 1000 random cases of each function are done by both libraries each time the tests are run. They have to give the same, open what the other sealed, believe what the other signed, and refuse what was changed.
 
 ### When a device is taken out
 
@@ -89,7 +111,7 @@ It takes the password, on a device that is signed in. That device
 1. tells the server to refuse the token of the one that goes, which it does from that moment,
 2. makes a new account key **and a new code**, because the one that is gone can know both,
 3. finds who stays **from the list that it keeps itself**, never from one that it just fetched. A thief can have put keys of its own in that one, or made it impossible to read,
-4. packs the new key for each device that stays: X25519 with a pair made for this one time, HKDF-SHA256 over both public halves, the account and the number of the key, and AES-256-GCM,
+4. packs the new key for each device that stays: X25519 with a pair made for this one time, HKDF-SHA256 over both public halves, the account and the number of the key, and XChaCha20-Poly1305,
 5. encrypts the new code, the list of those that stay and the names of the pieces that go for good with the new key, so the others can show the code,
 6. signs all of it, with the sum of the change before, with its own Ed25519 key,
 7. encrypts the pieces again, and asks the owner to keep the new code. The old one opens nothing that is made from then on.
@@ -257,10 +279,10 @@ new key, and when the account is made or deleted, and the one of a name that is 
   240 for the first 48 bits of an IPv6 one. These numbers are only in memory, for 20 000 at a time, and begin again when there are more. Somebody with very many networks can make that happen.
 - **Few cannot take all the places.** There are 64 connections at a time. Without a token it is 32 for all, 8 for an address and 16 for its neighbours, with 5 seconds for what is sent. With one it is 4 for a device and 16 for an account, one new key at a
   time for a device and two for an account.
-- **The file has at most 8 GiB of content.** An account can come to about 30 MB: 8 MiB of pieces, and 1000 changes of at most 22 KB. So 1000 accounts that are all full do not fit. Then nothing is added, and there are no new accounts. A new key is still
+- **The file has at most 8 GiB of content.** An account can come to about 32 MB: 8 MiB of pieces, and 1000 changes of at most 24 KB. So 1000 accounts that are all full do not fit. Then nothing is added, and there are no new accounts. A new key is still
   taken, so a device can always be taken out, and so the file can become a little larger than that. After 1000 changes of the key there is no new one. A token can still be refused, and the way on is a new account.
-- **The disk needs more than that: 12 GiB free from the start.** On top of the 8 GiB come what is written and not yet moved into the file, about as much as the largest request, and the new keys that are taken when it is full. Those are at most 22 MB for an
-  account, so 22 GB if each of 1000 accounts changed its key 1000 times. Nobody does that by accident, but whoever lets in people that they do not trust needs 32 GiB, or something that warns when the disk gets full. The file does not become smaller when something is
+- **The disk needs more than that: 12 GiB free from the start.** On top of the 8 GiB come what is written and not yet moved into the file, about as much as the largest request, and the new keys that are taken when it is full. Those are at most 24 MB for an
+  account, so 24 GB if each of 1000 accounts changed its key 1000 times. Nobody does that by accident, but whoever lets in people that they do not trust needs 32 GiB, or something that warns when the disk gets full. The file does not become smaller when something is
   deleted, and the room in it is used again. When the disk is full, nothing is taken, and what is there stays.
 - **A program that is ended, and a loss of power, are tried on a disk in memory**, before and after each step of a new key (`hub/cut_tests.blood`). That is not a real disk: one that says that something is kept when it is not can lose what was answered. It has
   not been tried with a real computer.
@@ -314,6 +336,6 @@ and the code come from a pipe or a file that only the owner can read. They are n
 
 - Where the server runs, who has the backup of it, and what it costs. That is chosen when there is something to run. It needs little: some megabytes for each
   account, and a backup is as unreadable as the server.
-- The cryptography. Blood's own has not been reviewed from outside, and [ADR 23](0023-key-store.md) uses it only for this computer. Until somebody
-  independent has reviewed it, no server is used for real accounts: not for passwords, and not for names, addresses, signatures or settings either.
-  Our own reading of the package `share` and its tests against published vectors are not that review.
+- When others may use a server that we run. **It is for the owner of this project alone until somebody independent has reviewed how the encryption is used.** The owner has chosen, on 2026-12-30, to have their own accounts, signatures and
+  settings on their own server before that, and the passwords of those accounts that they choose one by one. No password goes there unless it was chosen. What is shared is encrypted by a library that was assessed from outside in an older version,
+  and how we use it has been reviewed by ourselves and by nobody outside. Our own reading and our tests are not that review. The choice is about one person's own mail. It says nothing about whether it is safe for others, and no other user is covered by it.
