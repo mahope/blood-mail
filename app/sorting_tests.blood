@@ -1,0 +1,371 @@
+namespace app
+
+/// An account on a server with a folder for spam and two of its own, and four messages in its inbox: `name`0, the oldest, to `name`3. The last two are
+/// one thread, and the first of that is in "Trips". With `labels` its folders are labels.
+priv fn add_sorted(mut db: store.Store, name: str, read_only: bool = false, labels: bool = false, junk: bool = true) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    let a: i64 = db.add_server(name, "me@example.com", store.Login { url: "https://mail.example.test", user: "me" }, read_only)?
+    db.set_labels(a, labels)?
+    let list: Vec<store.RemoteFolder> = [store.RemoteFolder { remote: "I", path: "Inbox", role: "inbox" }, store.RemoteFolder { remote: "A", path: "Archive", role: "archive" }, store.RemoteFolder { remote: "S", path: "Sent", role: "sent" }, store.RemoteFolder { remote: "T", path: "Trips", role: "" }, store.RemoteFolder { remote: "B", path: "Boats", role: "" }]
+    if junk { list.push(store.RemoteFolder { remote: "J", path: "Spam", role: "junk" }) }
+    let _ = db.set_folders(a, list)?
+    db.start_again(a, "s1")?
+    let _ = db.listed(a, ["m$n" for n in 0..4], NOW)?
+    for n in 0..4 {
+        let head: str = "Subject: $name$n${if n == 3 { "\r\nIn-Reply-To: <${name}2@example.test>" } else { "" }}"
+        let at: Vec<str> = if labels { ["A", if n == 2 { "T" } else { "I" }] } else { [if n == 2 { "T" } else { "I" }] }
+        db.receive(a, [.Mail { seen: store.Seen { remote: "m$n", folders: at, seen: true, flagged: false, labels: [], rest: "" }, raw: mail("$name$n", head, "Mon, ${10 + n}", "zebra") }], NOW)?
+    }
+    let _ = db.listed(a, [], NOW)?
+    a
+}
+
+priv fn folder_of(s: State, account: i64, name: str) -> i64 {
+    for f in s.folders { if f.account == account && f.name == name { return f.id } }
+    0
+}
+
+/// The subjects in a folder, the newest first.
+priv fn in_folder(mut db: store.Store, id: i64) -> str needs { std.sys.Fs } fails { store.Error } { std.text.join([m.subject.clone() for m in db.messages(.Folder { id }, .None, 20)?], " ") }
+
+priv fn offers_in(s: State) -> str { if s.listing is .Some(l) { std.text.join([l.all[i].text.clone() for i in l.shown], ",") } else { "closed" } }
+
+priv fn to_folder(id: i64) -> Msg { .Sort { it: .To { folder: id } } }
+
+test "sorting: a thread is moved with the keys, only what is in the list goes, and it is one step to undo" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let a: i64 = add_sorted(mut db, "far")?
+        let s: State = started(mut db)
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        rest(mut w, mut s, mut shell, mut clock)
+        assert subjects(s) == "far3, far1, far0"
+        press(mut w, mut s, char("V"), ui.Mods { shift: true })
+        rest(mut w, mut s, mut shell, mut clock)
+        // Not where it is, and not where the server says who wrote it.
+        assert offers_in(s) == "Archive,Trips,Boats,Spam" && w.rect_of(list_id()) is .Some(_)
+        write_in(mut w, mut s, mut shell, mut clock, "boa")
+        assert offers_in(s) == "Boats" && s.items.len() == 3
+        press(mut w, mut s, .Enter, ui.Mods {})
+        assert s.listing is .None && subjects(s) == "far1, far0"
+        settle(mut s, mut db)
+        let (boats, trips): (i64, i64) = (folder_of(s, a, "Boats"), folder_of(s, a, "Trips"))
+        assert s.note == "Moved far3 to Boats" && s.note_undo == "Undo" && in_folder(mut db, boats)? == "far3" && in_folder(mut db, trips)? == "far2"
+        // The one that was used last comes first the next time.
+        play_all(mut s, mut db, [.Sort { it: .Folders }])
+        assert offers_in(s) == "Boats,Archive,Trips,Spam"
+        play_all(mut s, mut db, [.Back, .Undo])
+        assert s.listing is .None && subjects(s) == "far3, far1, far0" && in_folder(mut db, boats)? == ""
+        // The keys are about the list again, and several go together.
+        play_all(mut s, mut db, [.MarkAll, to_folder(trips)])
+        assert s.items.len() == 0 && s.note == "Moved 3 threads to Trips" && in_folder(mut db, trips)? == "far3 far2 far1 far0"
+        play_all(mut s, mut db, [.Undo])
+        assert subjects(s) == "far3, far1, far0" && in_folder(mut db, trips)? == "far2" && s.past.len() == 0
+    }
+}
+
+test "sorting: what is in several accounts cannot go to one folder, and spam of all of them is one step" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let (a, b, c): (i64, i64, i64) = (add_sorted(mut db, "far")?, add_sorted(mut db, "near")?, add_sorted(mut db, "old", false, false, false)?)
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.MarkAll, .Sort { it: .Folders }])
+        assert s.listing is .None && s.note == "These are in 3 accounts, and a folder is in one of them. Mark those of one account" && s.marks.len() == 9
+        play_all(mut s, mut db, [.Sort { it: .Spam }])
+        assert in_folder(mut db, folder_of(s, a, "Spam"))? == "far3 far1 far0" && in_folder(mut db, folder_of(s, b, "Spam"))? == "near3 near1 near0"
+        // The last one has no such folder, so its mail is there again.
+        assert s.note == "Marked 6 of 9 as spam. This account has no folder for spam" && s.items.len() == 3 && in_folder(mut db, folder_of(s, c, "Inbox"))? == "old3 old1 old0"
+        play_all(mut s, mut db, [.Undo])
+        assert s.items.len() == 9 && in_folder(mut db, folder_of(s, a, "Spam"))? == ""
+        // Alone it is refused before anything goes.
+        play_all(mut s, mut db, [.Go { place: .Folder { id: folder_of(s, c, "Inbox") } }])
+        send_all(mut s, [.Sort { it: .Spam }])
+        assert s.items.len() == 3 && s.todo.len() == 0 && s.note == "old has no folder for spam, so nothing was moved"
+        assert !s.can_sort(.Some(.Spam { on: true })) && s.can_sort(.None)
+    }
+}
+
+test "sorting: the key for spam puts back what is not, from the folder for it" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let a: i64 = add_sorted(mut db, "far")?
+        let s: State = started(mut db)
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, paint)
+        tap(mut w, mut s, mut db, mut shell, char("!"), ui.Mods { shift: true })
+        let spam: i64 = folder_of(s, a, "Spam")
+        assert s.note == "Marked far3 as spam" && in_folder(mut db, spam)? == "far3"
+        play_all(mut s, mut db, [.Go { place: .Folder { id: spam } }])
+        assert s.in_junk() && of(s, .Line { line: s.items[0].id() }).contains("Not spam")
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, paint)
+        tap(mut w, mut s, mut db, mut shell, char("!"), ui.Mods {})
+        assert s.note == "Moved far3 out of spam, and 1 change before it" && s.items.len() == 0 && in_folder(mut db, folder_of(s, a, "Inbox"))? == "far3 far1 far0"
+    }
+}
+
+test "sorting: a star is on the message that is meant, is seen on the line, and is taken off the whole thread" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let _ = add_sorted(mut db, "far")?
+        let s: State = started(mut db)
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        rest(mut w, mut s, mut shell, mut clock)
+        let line: ui.Id = row_id(s.items[0].id())
+        let when: ui.Rect = w.rect_of(line.child("when")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert w.rect_of(line.child("star")) is .None
+        press(mut w, mut s, char("b"), ui.Mods {})
+        // At once, before the store has been asked.
+        assert s.items[0].starred && s.line_says(s.items[0]).contains("Starred")
+        settle(mut s, mut db)
+        rest(mut w, mut s, mut shell, mut clock)
+        assert s.note == "Put a star on far3" && db.message(s.items[0].message)?.flagged && !db.message(s.items[1].message)?.flagged
+        // The time stays where it was.
+        assert w.rect_of(line.child("star")) is .Some(r) && r.x + r.w <= when.x && w.rect_of(line.child("when")) is .Some(now) && now.x == when.x
+        // The older message in the thread gets one too, and the key takes both off.
+        play_all(mut s, mut db, [.Open, .MeanNext { by: 1 }])
+        let older: i64 = s.is_about_message()
+        assert older != s.items[0].message
+        let _ = db.change([older], .Flagged { on: true }, "owner", "mark", NOW)?
+        play_all(mut s, mut db, [.Sort { it: .Star }])
+        assert s.note == "Took the star off far3" && !db.message(older)?.flagged && !db.message(s.items[0].message)?.flagged && !s.items[0].starred
+        play_all(mut s, mut db, [.Undo])
+        assert db.message(older)?.flagged && s.items[0].starred
+        // With several marked, one without a star means that all get one.
+        play_all(mut s, mut db, [.Back, .MarkAll])
+        assert !s.would_unstar()
+        play_all(mut s, mut db, [.Sort { it: .Star }])
+        assert s.items.view_of().all({ it => it.starred }) && s.note.starts_with("Put a star on 3 threads")
+    }
+}
+
+test "sorting: labels are put on, made and taken off, where they are folders and where they are not" {
+    for labels in [true, false] {
+        provide { std.sys.MemFs, Zone } {
+            let db: store.Store = store.Store.open("/mail.db")?
+            defer db.close()
+            let a: i64 = add_sorted(mut db, "far", false, labels)?
+            let s: State = started(mut db)
+            play_all(mut s, mut db, [.Move { by: 1 }, .Sort { it: .Labels }])
+            assert offers_in(s) == (if labels { "Boats,Trips" } else { "" })
+            // A name that is not there yet can be made, and one that is there is not made again.
+            play_all(mut s, mut db, [.TypeList { text: "Rowing" }])
+            assert offers_in(s) == "Make the label Rowing"
+            play_all(mut s, mut db, [.TakeChoice { at: .None }])
+            assert s.note == "Put Rowing on far1" && s.items.len() == 3 && s.items[1].labels == ["Rowing"] && db.labels(s.items[1].message)? == ["Rowing"]
+            play_all(mut s, mut db, [.Sort { it: .Labels }, .TypeList { text: "rowing" }])
+            assert offers_in(s) == "Rowing" && s.listing is .Some(l) && l.all[l.shown[0]].more == "Take off"
+            // On some of those that are marked, it is put on all of them.
+            play_all(mut s, mut db, [.Back, .MarkAll, .Sort { it: .Labels }])
+            assert s.listing is .Some(m) && m.all.view_of().any({ c => c.text == "Rowing" && c.more == "On some" })
+            play_all(mut s, mut db, [.TypeList { text: "rowing" }, .TakeChoice { at: .None }])
+            assert s.items.view_of().all({ it => it.labels.contains("Rowing") }) && s.note.starts_with("Put Rowing on 3 threads")
+            if !labels { continue }
+            // In the list of the label itself, taking it off takes the line away.
+            play_all(mut s, mut db, [.Go { place: .Folder { id: folder_of(s, a, "Rowing") } }])
+            assert s.items.len() == 3
+            send_all(mut s, [.Sort { it: .Label { name: "Rowing", on: false } }])
+            assert s.items.len() == 2
+            settle(mut s, mut db)
+            assert s.items.len() == 2 && in_folder(mut db, folder_of(s, a, "Rowing"))? == "far1 far0"
+            // Moved to another label from there, it is out of this one.
+            play_all(mut s, mut db, [to_folder(folder_of(s, a, "Boats"))])
+            assert in_folder(mut db, folder_of(s, a, "Rowing"))? == "far0" && in_folder(mut db, folder_of(s, a, "Boats"))? == "far1"
+        }
+    }
+}
+
+test "sorting: an account that only reads keeps its mail where it is, and says why before anything goes" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let a: i64 = add_sorted(mut db, "far", true)?
+        let s: State = started(mut db)
+        s.health = [actions.Health { account: a, name: "far", url: "", user: "", read_only: true, busy: false, synced: 0, problem: "", messages: 4, wanted: 0, skipped: 0, outbox: 0, sends_at: "", also_from: [] }]
+        for m in [Msg.Menu { it: .Folders }, .Sort { it: .Folders }, .Sort { it: .Labels }, .Sort { it: .Spam }, to_folder(folder_of(s, a, "Boats")), .Sort { it: .Label { name: "x", on: true } }] {
+            s.note = ""
+            send_all(mut s, [m.clone()])
+            assert s.note == "far is read-only, so nothing was changed" && s.items.len() == 3 && s.todo.len() == 0 && s.listing is .None
+        }
+        let there: Vec<str> = of(s, .Line { line: s.items[0].id() })
+        for text in ["Move to a folder", "Label", "This is spam"] { assert !there.contains(text) }
+        // A star needs no server.
+        assert there.contains("Put a star on")
+        play_all(mut s, mut db, [.Sort { it: .Star }])
+        assert s.items[0].starred && s.note.ends_with(" on this computer only") && s.items.len() == 3
+        assert db.waiting(9)?.len() == 0
+    }
+}
+
+test "sorting: a folder that is gone meanwhile is said, and the lines come back" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let a: i64 = add_sorted(mut db, "far")?
+        let s: State = started(mut db)
+        let boats: i64 = folder_of(s, a, "Boats")
+        let _ = db.set_folders(a, [store.RemoteFolder { remote: "I", path: "Inbox", role: "inbox" }, store.RemoteFolder { remote: "T", path: "Trips", role: "" }])?
+        // It is there until a round ends, and mail that is moved to it before that makes it again.
+        assert db.tidy(a)?
+        play_all(mut s, mut db, [to_folder(boats)])
+        assert s.note == "Folder $boats was not found"
+        assert subjects(s) == "far3, far1, far0"
+        assert s.past.len() == 0
+        play_all(mut s, mut db, [.Palette, .Typed { text: "folder move" }])
+        assert s.lines.len() == 1
+        play_all(mut s, mut db, [.Run])
+        // The archive stays: it is made at the server when something is moved to it.
+        assert offers_in(s) == "Archive,Trips"
+        // While a draft is written, none of this is about the list.
+        play_all(mut s, mut db, [.Back, .New, .Sort { it: .Star }])
+        assert s.todo.len() == 0 && !s.items[0].starred && !fits(s, .Move) && !fits(s, .Star)
+    }
+}
+
+test "sorting: a list is about the mail that it was opened for, and does nothing when that is gone meanwhile" {
+    for marked in [false, true] {
+        for it in [Sorting.Folders, .Labels] {
+            provide { std.sys.MemFs, Zone } {
+                let db: store.Store = store.Store.open("/mail.db")?
+                defer db.close()
+                let a: i64 = add_sorted(mut db, "far")?
+                let s: State = started(mut db)
+                let first: Item = s.items[0].clone()
+                if marked { play_all(mut s, mut db, [.MarkOne { message: first.id() }]) }
+                let what: ListOf = if it is .Folders { .Folders } else { .Labels }
+                play_all(mut s, mut db, [.Sort { it: if what is .Folders { .Folders } else { .Labels } }, .TypeList { text: if what is .Folders { "boats" } else { "new" } }])
+                assert s.listing is .Some(l) && l.what == what && l.shown.len() == 1
+                // Another program archives it, and the next line is where it was.
+                let rest: Vec<Item> = [i.clone() for i in s.items if i.id() != first.id()]
+                s.items = rest
+                s.sel = 0
+                if marked { s.unmark() }
+                play_all(mut s, mut db, [.TakeChoice { at: .None }])
+                assert s.listing is .None && s.past.len() == 0 && db.waiting(9)?.len() == 0 && in_folder(mut db, folder_of(s, a, "Boats"))? == ""
+                assert s.note == (if marked { "Other lines are marked now, so nothing was done" } else { "This is not in the list any more" })
+            }
+        }
+    }
+}
+
+test "sorting: the list of folders is inside the window at every size, and a click takes a folder" {
+    for (width, high) in [(640.0f32, 480.0f32), (1000.0, 600.0), (1700.0, 1000.0)] {
+        for open in [false, true] {
+            provide { std.sys.MemFs, Zone } {
+                let db: store.Store = store.Store.open("/mail.db")?
+                defer db.close()
+                let a: i64 = add_sorted(mut db, "far")?
+                let s: State = started(mut db)
+                let w: ui.Scene<Msg> = ui.Scene.open<Msg>(8192, width, high)
+                let shell = ui.Window.headless(.Light)
+                let clock: u64 = 0
+                play_all(mut s, mut db, [.Size { w: width, h: high }])
+                if open { play_all(mut s, mut db, [.Open]) }
+                play_all(mut s, mut db, [.Sort { it: .Folders }])
+                rest(mut w, mut s, mut shell, mut clock)
+                let card: ui.Rect = w.rect_of(list_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 9999.0 }
+                assert card.x > 0.0 && card.x + card.w <= width && card.y >= 0.0 && card.y + card.h <= high
+                click(mut w, mut s, mut db, mut shell, mut clock, list_id().child("one").index(2))
+                assert s.listing is .None && in_folder(mut db, folder_of(s, a, "Boats"))? == "far3"
+            }
+        }
+    }
+}
+
+test "sorting: a daemon of the version before moves and labels too, although it does not know all that is asked" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let a: i64 = add_sorted(mut db, "far")?
+        let boats: i64 = folder_of(started(mut db), a, "Boats")
+        for m in [Sorting.To { folder: boats }, .Label { name: "Trips", on: true }] {
+            let s: State = started(mut db)
+            send_all(mut s, [.Sort { it: m.clone() }])
+            let .Some(e) = s.next() else { assert false; return }
+            let t: Today = today()
+            let refused: u64 = 0
+            let got: Answer = fetch(e, t, { c =>
+                try {
+                    if c is .Move { partly: true, .. } | .Label { partly: true, .. } {
+                        refused += 1
+                        fail actions.Refusal.Invalid { why: "${c.action().spec().name} does not take partly" }
+                    }
+                    actions.run(mut db, actions.Caller.owner(), c, t.seconds)?
+                }
+            })
+            assert refused == 1 && got.failed is .None && got.got.view_of().any({ g => g is .Changed { undo: .Some(_), .. } })
+        }
+        // What it says no to for another reason is asked once.
+        let s: State = started(mut db)
+        send_all(mut s, [.Sort { it: .To { folder: boats } }])
+        let .Some(e) = s.next() else { assert false; return }
+        let asked: u64 = 0
+        let got: Answer = fetch(e, today(), { c =>
+            try {
+                if c is .Move { .. } { asked += 1 }
+                fail actions.Refusal.Failed { why: "the disk is full" }
+            }
+        })
+        assert asked == 1 && got.failed is .Some(_)
+    }
+}
+
+test "sorting: a label that another program put on stays through a move, a star, spam and undo" {
+    for labels in [true, false] {
+        provide { std.sys.MemFs, Zone } {
+            let db: store.Store = store.Store.open("/mail.db")?
+            defer db.close()
+            let a: i64 = add_sorted(mut db, "far", false, labels)?
+            let before: State = started(mut db)
+            let id: i64 = before.items[1].message
+            let _ = db.change([id], .Label { name: "Rowing", on: true }, "cli", "label", NOW)?
+            let s: State = started(mut db)
+            play_all(mut s, mut db, [.Move { by: 1 }])
+            assert s.items[1].message == id && db.labels(id)?.contains("Rowing")
+            play_all(mut s, mut db, [.Sort { it: .Star }])
+            assert db.message(id)?.flagged && db.labels(id)?.contains("Rowing")
+            play_all(mut s, mut db, [.Undo])
+            assert !db.message(id)?.flagged && db.labels(id)?.contains("Rowing")
+            play_all(mut s, mut db, [to_folder(folder_of(s, a, "Boats"))])
+            assert in_folder(mut db, folder_of(s, a, "Boats"))? == "far1" && db.labels(id)?.contains("Rowing")
+            play_all(mut s, mut db, [.Undo])
+            assert in_folder(mut db, folder_of(s, a, "Boats"))? == "" && db.labels(id)?.contains("Rowing")
+            // A window that begins again, so that the same line is the chosen one.
+            let again: State = started(mut db)
+            play_all(mut again, mut db, [.Move { by: 1 }, .Sort { it: .Spam }])
+            assert in_folder(mut db, folder_of(s, a, "Spam"))? == "far1"
+            // Where folders are labels, what is among the spam is only there. Undo gives back the rest.
+            assert labels || db.labels(id)?.contains("Rowing")
+            play_all(mut again, mut db, [.Undo])
+            assert in_folder(mut db, folder_of(s, a, "Spam"))? == "" && db.labels(id)?.contains("Rowing")
+        }
+    }
+}
+
+test "sorting: folders are made, named and deleted where they are labels" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let a: i64 = add_sorted(mut db, "far", false, true)?
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Move { by: 1 }, .Sort { it: .Folders }])
+        assert offers_in(s) == "Archive,Trips,Boats,Spam"
+        play_all(mut s, mut db, [.Back, to_folder(folder_of(s, a, "Boats"))])
+        assert in_folder(mut db, folder_of(s, a, "Boats"))? == "far1"
+        play_all(mut s, mut db, [folder_msg(.Make { account: a, name: "Rowing" })])
+        let rowing: i64 = folder_of(s, a, "Rowing")
+        assert rowing != 0
+        let trips: i64 = folder_of(s, a, "Trips")
+        play_all(mut s, mut db, [folder_msg(.Call { folder: trips, name: "Ships" })])
+        assert folder_of(s, a, "Ships") == trips
+        play_all(mut s, mut db, [folder_msg(.Remove { folder: rowing, name: "Rowing" })])
+        assert s.note == "Deleted the folder Rowing" && folder_of(s, a, "Rowing") == 0
+    }
+}

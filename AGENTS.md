@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk tray editor app phone
+blood lint core safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub devices update place keep daemon mcp terminal bench live program release look desk tray editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 ENGINE_FULL=1 blood test engine --release          # the engine with its real limits and long pages; do it after changing its rules or its
                                                   # drawing. Without it, that is tried with small limits; about a minute
@@ -21,6 +21,8 @@ MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdow
 scripts/agent-test.py build/mail                  # an agent, a daemon and MCP over real pipes; a few seconds
 scripts/search-test.py build/mail                 # a daemon, and what it finds with the second index or without it; some seconds
 scripts/files-test.py build/mail                  # the process that reads attached files, and files that are made to stop it; some seconds
+scripts/alike-test.py build/mail build/hub        # two devices of one owner, and the server between them; under a minute. Build that with
+                                                  # `blood build hub --dev -o build/hub`
 scripts/apart-test.py build/mail-app              # the process that draws messages, and what happens when it wants too much memory.
                                                   # Build it with `blood build app --dev -o build/mail-app`; some seconds
 scripts/update-test.sh                            # real processes that update a small program, 160 of them killed; under a minute.
@@ -62,7 +64,7 @@ tests both in a few seconds, without building anything.
 | `engine` | Lays out and draws HTML and CSS. Made by others: `engine/OURS.md` says where it is from and what we changed. Not linted | nothing outside itself |
 | `drawn` | A message drawn by the engine, in pieces, and where its words, links and pictures stand | `engine`, `safe` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
-| `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for | files |
+| `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for. What the owner has made, and what is said about threads and messages (`mine.blood`) | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
 | `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock. `door.blood` is where others connect to `hub` | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
@@ -71,7 +73,8 @@ tests both in a few seconds, without building anything.
 | `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, asks what a connection costs, lets the key store of the system close and open a few bytes, and takes a question to the process without rights that Android keeps for the app. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own. `key.blood` is the key for them, and moves it so that a good copy is always left: see ADR 23 | `own`, files, randomness |
 | `share` | What makes the devices of one owner alike, encrypted so that a server between them cannot read it: the account code, the keys to sign in with, pieces, devices, and a new key when one is taken out. The cryptography is libsodium, in C, in `share/sodium`: those files are never edited, and `scripts/sodium.sh` compares them with the release. See [ADR 20](docs/adr/0020-devices.md) | `core`, randomness |
-| `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. Not to be used yet. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
+| `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
+| `devices` | What a device does to be like the others: it decides from the store what to ask the server (`Desk`), and asks without the store (`Job`). See [ADR 27](docs/adr/0027-devices-client.md) | `share`, the store, `vault`, `net` |
 | `update` | What a release is, its signature, and the keys. Versions, and which one to use | `core` |
 | `place` | The versions that stand beside the installed program: puts them there, chooses, tries, and goes back. The first thing that each program does. Run `scripts/update-test.sh` after changing it | `own`, `update`, files, other programs |
 | `keep` | The owner's files, for the command line and the window: saves without writing over anything, marks what came from the internet on Windows, opens only what may be opened, and reads what goes in a draft | `core`, files, other programs |
@@ -83,7 +86,7 @@ tests both in a few seconds, without building anything.
 | `tray` | The icon beside the clock, one program for each store, messages about new mail, and what starts when the owner signs in. In C; only Windows has it. Run `scripts/background-try.py` on Windows after changing it. See [ADR 29](docs/adr/0029-background.md) | the system |
 | `desk` | HTML on the clipboard, and files that are dragged out of the window. In C; only Windows does all of it | the system |
 | `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
-| `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers. `join.blood` is the form for a new account | actions, the daemon, `ui`, `vault` |
+| `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers. `join.blood` is the form for a new account, and `ours.blood` the page about the owner's own devices | actions, the daemon, `ui`, `vault` |
 | `android` | The app for Android: what Java calls in `app`, and the Java. `app/phone.blood` and `app/pages.blood` are what is shown | `app`, Android |
 | `release` | Describes and signs a release, for `scripts/release.sh` | `update`, files |
 | `standin` | A small program in place of the real one, for `scripts/update-test.sh` | `place`, `fake` |
@@ -168,6 +171,8 @@ tests both in a few seconds, without building anything.
   an `Answer` or a call to the daemon, because those are copied. An account is tried with `NewAccount` in `daemon/join.blood` and in no other way.
 - A password is never in an argument, a message, the log or the database. Nor is the token of an agent: the database has its hash.
 - A released step in `store/schema.blood` is never edited. Add a new one.
+- The search index is called `words` and `marks`, or `words_b` and `marks_b` after an account was removed. Ask with `Store.words()` and `Store.marks()`, also in a new step of the schema. What is
+  left of a removed account is never said to be gone before `Store.clear_file` has ended ([ADR 26](docs/adr/0026-what-a-removed-account-leaves.md)).
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
 - A version is put in place only by `daemon.renew`, and only when nobody has the store open. The copy of a store is never put back without looking at the
   store first ([ADR 11](docs/adr/0011-updates.md)).
