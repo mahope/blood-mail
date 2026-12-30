@@ -24,8 +24,93 @@ test "reading for the index: it goes on by itself, and a search finds the end of
                 let read: bool = found_in_the_end(mut c)?
                 here && read
             }
-        })
+        }, reads_all: true)
         assert ok is .Ok(true) && std.sys.Fs.exists("$dir/mail.db.search")?
+    }
+}
+
+priv fn index_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [x.name.clone() for x in std.sys.Fs.list(dir)? if x.name.contains(".search")] }
+
+test "reading for the index: it is not switched on, and nothing but a test says otherwise" {
+    assert !READS_ALL && !(Config { store: "/mail.db", vault: vault.Vault.at("/p", "/k"), pace: PACE, limits: net.Limits {} }).reads_all
+}
+
+test "reading for the index: without it no file is made, nothing is read for it, and a file with its name is left alone" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for there in [false, true] {
+            let dir: str = new_folder()?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            if there { std.sys.Fs.write("$dir/mail.db.search", [1, 2, 3])? }
+            let ok: Result<bool, actions.Refusal> = try with_daemon(dir, .Socket, 3, { mut c, w, b, _ =>
+                try {
+                    let _ = fake.add(b, std.bytes.of_str("From: Bo <bo@example.test>\r\nTo: alice@example.test\r\nSubject: long\r\nDate: Tue, 1 Dec 2026 11:00:00 +0100\r\nMessage-ID: <long@example.test>\r\n\r\n${"word ".repeat(70_000)} lighthouse\r\n"), 990, "f0")
+                    let a: i64 = add(mut c, w, "work", false)?
+                    let here: bool = until(mut c, a, { h => !h.busy && h.messages == 4 })?
+                    // It would have begun by now.
+                    std.sys.Clock.sleep(std.time.millis(FIRST / 1_000_000 + 1000))
+                    let fine: bool = here
+                    // The end of a long text is not looked through, and nothing says that it comes. The rest is found as always.
+                    for (text, n) in [("lighthouse", 0u64), ("word", 1), ("letter", 3)] {
+                        let .Messages { list, reach, .. } = c.run(.SearchNewest { query: text, before: .None, limit: 5 })? else { return false }
+                        if list.len() != n || !reach.is_all() || reach.is_growing() || reach.text() != "" { fine = false }
+                    }
+                    fine
+                }
+            }, reads_all: false)
+            assert ok is .Ok(true)
+            assert index_files(dir)? == (if there { ["mail.db.search".clone()].to_vec() } else { [] })
+            if there { assert std.sys.Fs.read("$dir/mail.db.search")? == [1u8, 2, 3].to_vec() }
+        }
+    }
+}
+
+/// A message whose last word is after what the store looks through.
+priv fn long_with(word: str) -> Vec<u8> { std.bytes.of_str("From: Bo <bo@example.test>\r\nSubject: about $word\r\nMessage-ID: <$word@example.test>\r\n\r\n${"word ".repeat(70_000)} $word$word\r\n") }
+
+priv fn finds(mut c: Client, text: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if c.run(.SearchNewest { query: text, before: .None, limit: 20 })? is .Messages { list, .. } { list.len() } else { 99 }
+}
+
+test "reading for the index: switched on after a store was used without it, it is made of what is there then, and switched off it is not used" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // Mail comes, and an account goes with its mail, without the index. Then more comes, and can get the number of what is gone.
+        let first: Result<bool, actions.Refusal> = try with_daemon(dir, .Socket, 0, { mut c, _, _, _ =>
+            try {
+                let _ = c.run(.Import { account: "here", address: "here@example.test", files: [long_with("anchor"), long_with("capstan")], seen: false })?
+                let _ = c.run(.Import { account: "away", address: "away@example.test", files: [long_with("bowsprit")], seen: false })?
+                let had: bool = finds(mut c, "about")? == 3
+                if c.run(.ListAccounts)? is .Accounts { list } { for a in list { if a.name == "away" { let _ = c.run(.RemoveAccount { account: a.id })? } } }
+                let _ = c.run(.Import { account: "here", address: "here@example.test", files: [long_with("davit")], seen: false })?
+                std.sys.Clock.sleep(std.time.millis(FIRST / 1_000_000 + 1000))
+                had && finds(mut c, "about")? == 3 && finds(mut c, "bowsprit")? == 0 && finds(mut c, "anchoranchor")? == 0
+            }
+        }, reads_all: false)
+        assert first is .Ok(true) && index_files(dir)?.len() == 0
+        let second: Result<bool, actions.Refusal> = try with_daemon(dir, .Socket, 0, { mut c, _, _, _ =>
+            try {
+                let end: u64 = std.sys.Clock.now() + 30_000_000_000
+                let all: bool = false
+                while !all && std.sys.Clock.now() < end {
+                    if c.run(.SearchNewest { query: "about", before: .None, limit: 5 })? is .Messages { reach, .. } { all = reach.is_all() }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                let fine: bool = all && finds(mut c, "about")? == 3
+                for (text, n) in [("anchoranchor", 1u64), ("capstancapstan", 1), ("davitdavit", 1), ("bowspritbowsprit", 0), ("bowsprit", 0), ("word", 3)] { if finds(mut c, text)? != n { fine = false } }
+                fine
+            }
+        }, reads_all: true)
+        assert second is .Ok(true) && index_files(dir)?.contains("mail.db.search")
+        // Off again, what stands there is neither used nor changed.
+        let (left, was): (Vec<str>, Vec<u8>) = (index_files(dir)?, std.sys.Fs.read("$dir/mail.db.search")?)
+        let third: Result<bool, actions.Refusal> = try with_daemon(dir, .Socket, 0, { mut c, _, _, _ =>
+            try {
+                std.sys.Clock.sleep(std.time.millis(FIRST / 1_000_000 + 500))
+                finds(mut c, "about")? == 3 && finds(mut c, "anchoranchor")? == 0
+            }
+        }, reads_all: false)
+        assert third is .Ok(true) && index_files(dir)? == left && std.sys.Fs.read("$dir/mail.db.search")? == was
     }
 }
 
