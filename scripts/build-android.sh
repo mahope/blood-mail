@@ -56,6 +56,7 @@ blood --db build/db/android build phone --emit cdylib --target android-arm64 -o 
 
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"
 cp app/fonts/*.ttf app/fonts/OFL.txt "$work/assets/fonts/"
+cp core/ENCODING-LICENSE.txt "$work/assets/"
 more=() java=(android/java)
 if [ -n "$kind" ]; then
     mkdir -p "$work/$kind/values"

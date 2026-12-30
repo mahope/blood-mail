@@ -64,8 +64,8 @@ changed by the owner.
 
 **What an agent cannot see does not exist.** An account that it has no access to is "not found" in the same words as one that was
 never there, and it is left out of lists, search, people, counts, notices, drafts and undo. When several messages or threads
-are asked for at once and the rest is done, one that it cannot see is said not to be found, like one that is not there. Agents are not told when something
-changes, as the window is, because that would say when mail comes to the other accounts. Two things are left. Numbers of messages and drafts are
+are asked for at once and the rest is done, one that it cannot see is said not to be found, like one that is not there. An agent is not told when something
+changes, as the window is, because that would say when mail comes to the other accounts. It can wait for news from its own (below). Two things are left. Numbers of messages and drafts are
 counted for the whole store, so holes between them say that there is more. And how long an answer takes can depend on how much there is.
 Nothing is told about them: an agent's `sync` does not wait for an answer either.
 
@@ -129,6 +129,52 @@ not the name beside it, because the agent has written the name. `B` takes it bac
 whole address, all text, what it quotes and the names of the files. If there is more text than the window can draw, it says so. When the draft
 changes while the owner looks at it, there is nothing to say yes to any more.
 
+## No with a reason, and correcting
+
+**A no can say why**, in at most 2,000 bytes. The agent finds it with the request, as `note`, and can change the draft and ask again. A yes has no words with it.
+
+**The owner can correct it.** `correct-request` names the seal, as a yes does, and from then on it is a draft of the owner's: it is changed in the same place as any other and sent
+with the same key, with the same ten seconds. The request is `correcting` until then. The agent gets what is different when the draft is sent, and not while it is
+written: the recipients and the subject before and after, the names of files, and the lines of the text that are gone and new. If the draft is thrown away, it is told that. If the
+owner sends it from another account, it is told only so, because what is written there can be none of its business. A yes and this are the same to the limits: it is the owner who sends.
+
+How the draft was, and then the answer, stand in the same field as the word for how it went. A version from before that takes a word it does not know for a request that is over,
+so nothing can be sent by it.
+
+## Waiting for news
+
+`wait-for-news` gives what has come since a mark: messages from others in the accounts that the agent has access to, and the owner's answers to its requests. Each answer has the
+next mark. The first call has none and gives only a mark, so nobody gets a whole inbox as news. What was sent, thrown away or taken for spam is left out, and so is mail
+that was more than two days old when it came, because an account that is read for the first time has years of it.
+
+**It can wait up to 50 seconds** when there is nothing. The daemon holds the answer back, and looks again when something has changed, with the access that the agent has at that moment.
+It is answered when there is news for it, when its access is taken away, and when the time is up. What happens in another account is never a reason, so the agent does not learn of it. The log has
+a line for each call and none for each look. Only the daemon waits. Whoever waits is asked nothing else meanwhile and does not keep the program from renewing itself.
+50 seconds is less than the minute after which many programs give up on a tool.
+
+The mark is made of numbers and a time, and the program writes down nowhere who has read how far. So an agent that starts again goes on from the mark it kept, and two programs with one token
+do not take the news from each other.
+
+## Access that ends by itself
+
+The owner can say when access to an account ends. From that second on it is no access, for reading and for sending, whether the daemon has looked at the clock or not:
+who is asking is worked out again for each request. The daemon then takes it away as the owner would, so what the agent has asked for is over and what
+it has in line is a draft again, and the log says `ended`. It has a time for that and does not wait for somebody to ask.
+
+The time stands in the same field as the level, as `draft until 1790000000`. A version from before that knows no such level, and gives no access for a word it does
+not know. So going back to an older version never makes access last longer. A time that cannot be read has passed.
+
+**An agent that is done can give its access back**, with `end-access`. That is the one thing about access that an agent can change, because it only makes it less.
+
+## Making one in the window
+
+The token is made in the program of the window and not in the daemon, as on the command line. It goes in a file that only this user can read, in the folder
+`mail.db.agents` beside the mail, and the daemon gets the hash. The window shows where the file is and copies the line that starts `mail mcp`. It never shows the token. When the agent
+was not made, and when it is removed, the file goes too. When nobody knows whether it was made, the file stays.
+
+Removing an agent takes one more yes. Letting it send still takes the two that it took: for the account and for the agent. A phone shows the agents, but does not change
+what they can reach, because no agent runs there.
+
 ## Many changes
 
 **An agent that wants to change more than 200 messages in ten minutes is paused.** The change that goes past it is not made, not
@@ -150,7 +196,7 @@ like any other. It has no access of its own, and opens no store and no port. Whe
 has no beginning: each request says its version. The old one begins with `initialize`. The program answers both, and a request that has a version in it
 is always read as the new one.
 
-**There are fourteen tools for the catalog's many actions.** A model chooses better between few, and each takes room in what it can
+**There are 24 tools for the catalog's many actions.** A model chooses better between few, and each takes room in what it can
 read at a time. Each tool says which actions it is made of, and takes the words about its inputs from there. Tools for which this agent has no access on
 any account are left out. An agent with access to nothing gets `overview`, which tells it to ask the owner. A test fails when an action in the catalog is neither in a tool nor in the list of those left out.
 
@@ -158,6 +204,7 @@ any account are left out. An agent with access to nothing gets `overview`, which
 |---|---|---|
 | `overview` | list-agents, list-accounts, list-folders, status | What a model needs first: which accounts, what may be done there, which folders |
 | `find` | search, list-threads | Both give messages, newest first. Without words it is the inbox |
+| `wait_for_news` | wait-for-news | Waits 25 seconds when nobody says how long |
 | `read` | read, read-thread, get-html | One thing to read, with one number. HTML only when it is asked for, in parts, at most 400,000 bytes, and never the bytes of its pictures |
 | `read_attachment` | get-attachment | Only files that are text. Others are named, with kind and size |
 | `find_files` | list-files | Each line is a file and not a message, and there are other words to narrow it |
@@ -189,13 +236,10 @@ such as a subject at 1,000 bytes. Recipients of a draft are never cut without a 
 as it comes, so a line that never ends takes no more memory than that. The answer is given as text with JSON in it, and not one more time as structured content, because a model would
 read both.
 
-**Only tools are there.** Resources, prompts and subscriptions are answered with "no such method". An agent is not told when something changes.
+**Only tools are there.** Resources, prompts and subscriptions are answered with "no such method". An agent hears of new mail by asking with `wait_for_news`, which every client can do.
 
 ## What is left out
 
-- To choose a level of access in the window. It is on the command line.
-- A program for each task with access that ends by itself. Access is for the agent, until the owner changes it.
 - To follow what came from which message. An agent that can read one account and send from another can carry text between them. The program
   stops a draft that answers a message from moving to another account, and nothing else. Open an account for sending only to an agent that could be trusted
   with everything it can read.
-- A list of agents in the window.
