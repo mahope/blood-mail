@@ -24,8 +24,6 @@ find Søren. To read all of that when the mail comes would make fetching slow, a
   were typed, and in the plain ways to write them. The index has those plain ways beside the text.
 - **A search says what it did not look through**: mail that is not here, messages that are not read for the index yet, files that could not be
   read, and accounts that have stopped. It never says that there is nothing without that.
-- **The server looks too** while there is mail that is not here: it is asked for the same words, and what it finds is fetched first. What the
-  owner sees is still what is found here. When the server cannot do it, nothing is said, because the rest comes anyway.
 - **Words that are written wrong** are read as the nearest one among the subjects and names. Only the owner gets that. An agent could
   otherwise learn words from accounts that it may not see.
 

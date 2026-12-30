@@ -147,7 +147,7 @@ order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:r
 narrow it down. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
 searched, also the bin and spam; `-in:bin -in:spam` leaves those out. Where the server does not say which folders those are, they are known by
 their names, and the search says which it left out. When some mail is not on the computer yet or could not be read, or an account has stopped,
-the search says so. In the window the servers are then asked for the same words, and what they find is fetched first. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
+the search says so. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
 Words with letters such as æ, ø and å are found without them too: `soren` and `soeren` find Søren. A word that no mail has is read as the nearest
