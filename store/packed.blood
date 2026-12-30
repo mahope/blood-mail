@@ -1,0 +1,248 @@
+namespace store
+
+// How the bytes of a message are kept, so that the store is smaller. A file in a message stands there as base64, a third larger than it is. It is
+// taken out, kept once as it is however many messages have it, and written as base64 again when the message is read. What is around the files is
+// packed. A message comes out byte for byte as it came in, and that is tried before anything is thrown away. See docs/adr/0037-smaller-store.md.
+
+/// The step to format 23, in `schema.blood`. Messages from before stay in `raw`, and are moved a few at a time by [[Store.pack_some]].
+const STEP_PACKED: str = """
+    CREATE TABLE packed(id INTEGER PRIMARY KEY, how INTEGER NOT NULL, data BLOB NOT NULL);
+    CREATE TABLE pieces(id INTEGER PRIMARY KEY, hash TEXT NOT NULL, size INTEGER NOT NULL, refs INTEGER NOT NULL, how INTEGER NOT NULL, data BLOB NOT NULL);
+    CREATE UNIQUE INDEX pieces_hash ON pieces(hash);
+    """
+
+/// Shorter base64 stays where it is.
+priv const LONG_ENOUGH: u64 = 2048
+priv const AS_BYTES: u8 = 1
+priv const AS_FILE: u8 = 2
+
+/// The bytes packed, when that makes them fewer, and whether it did.
+priv fn pressed(data: Vec<u8>) -> (i64, Vec<u8>) {
+    let small: Vec<u8> = std.compress.deflate.deflate(data)
+    if small.len() < data.len() { (1, move small) } else { (0, data.clone()) }
+}
+
+priv fn loosened(how: i64, data: Vec<u8>) -> Vec<u8> fails { Error } {
+    if how == 0 { return data.clone() }
+    let r: Result<Vec<u8>, std.compress.deflate.Error> = try std.compress.deflate.inflate_raw(data, core.MAX_MESSAGE * 2)
+    match move r {
+        .Ok(out) => out.clone(),
+        .Err(_) => fail .Database { why: "a kept message cannot be unpacked" },
+    }
+}
+
+/// How base64 was laid out: the letters of a line, or 0 when it is one line, the line break, and whether one ends it.
+@derive(Copy, Eq)
+priv struct Lines { long: u64, crlf: bool, ends: bool }
+
+priv fn layout_of(body: [u8]) -> Lines {
+    let n: u64 = body.len()
+    let at: u64 = body.find_byte(0, n, '\n')
+    if at >= n { return Lines { long: 0, crlf: false, ends: false } }
+    let crlf: bool = at > 0 && body[at - 1] == '\r'
+    Lines { long: if crlf { at - 1 } else { at }, crlf, ends: body[n - 1] == '\n' }
+}
+
+priv fn written(data: Vec<u8>, how: Lines, mut out: Vec<u8>) {
+    let all: Vec<u8> = std.bytes.of_str(std.enc.base64_str(data, .Standard))
+    let n: u64 = all.len()
+    let long: u64 = if how.long == 0 { std.num.max(n, 1u64) } else { how.long }
+    let at: u64 = 0
+    while at < n {
+        let to: u64 = std.num.min(at + long, n)
+        out.append_copy(all[at..to].to_vec())
+        at = to
+        if at < n || how.ends {
+            if how.crlf { out.push('\r') }
+            out.push('\n')
+        }
+    }
+}
+
+priv fn put_number(mut out: Vec<u8>, n: u64, bytes: u64) {
+    let left: u64 = n
+    for _ in 0..bytes {
+        out.push((left % 256).to_u8())
+        left /= 256
+    }
+}
+
+priv fn number_at(data: Vec<u8>, at: u64, bytes: u64) -> u64 fails { Error } {
+    if at + bytes > data.len() { fail .Database { why: "a kept message cannot be read" } }
+    let n: u64 = 0
+    for i in 0..bytes { n = n * 256 + data[at + bytes - 1 - i].to_u64() }
+    n
+}
+
+priv fn literal(mut out: Vec<u8>, bytes: [u8]) {
+    if bytes.len() == 0 { return }
+    out.push(AS_BYTES)
+    put_number(mut out, bytes.len(), 4)
+    out.append_copy(bytes.to_vec())
+}
+
+/// Keeps one more message that has this file, and gives the number of it.
+priv fn piece_for(mut s: Store, file: Vec<u8>) -> i64 needs { std.sys.Fs } fails { Error } {
+    let hash: str = std.enc.base64_str(std.crypto.sha256(file), .UrlNoPad)
+    let have: Vec<i64> = ints(mut s, "SELECT id FROM pieces WHERE hash = ? AND size = ?", [txt(hash), num(file.len().to_i64())])?
+    if have.len() > 0 {
+        let _ = run(mut s, "UPDATE pieces SET refs = refs + 1 WHERE id = ?", [num(have[0])])?
+        return have[0]
+    }
+    let (how, data): (i64, Vec<u8>) = pressed(file)
+    let _ = run(mut s, "INSERT INTO pieces(hash, size, refs, how, data) VALUES(?, ?, 1, ?, ?)", [txt(hash), num(file.len().to_i64()), num(how), bsqlite.OwnedVal.blob(data)])?
+    s.db.last_insert_rowid()
+}
+
+/// Writes the bytes of a message that has none kept. A part of a change that has begun.
+priv fn keep_raw(mut s: Store, id: i64, raw: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    if version(mut s)? < PACKED_STEP {
+        let _ = run(mut s, "INSERT INTO raw(id, data) VALUES(?, ?)", [num(id), bsqlite.OwnedVal.blob(raw.clone())])?
+        return
+    }
+    let out: Vec<u8> = []
+    let done: u64 = 0
+    let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+    if parsed is .Ok(m) {
+        for i in 0..m.parts.len() {
+            let p: view core.Part = m.parts[i]
+            if !(p.encoding is .Base64) || p.from < done || p.to < p.from + LONG_ENOUGH || p.to > raw.len() { continue }
+            let body: [u8] = raw[p.from..p.to]
+            let how: Lines = layout_of(body)
+            let file: Vec<u8> = core.decode_base64(body, core.MAX_MESSAGE)
+            // Only what is written again exactly as it was.
+            let again: Vec<u8> = []
+            written(file, how, mut again)
+            if again != raw[p.from..p.to].to_vec() { continue }
+            literal(mut out, raw[done..p.from])
+            out.push(AS_FILE)
+            put_number(mut out, piece_for(mut s, file)?.to_u64(), 8)
+            put_number(mut out, how.long, 4)
+            out.push(if how.crlf { 1u8 } else { 0u8 })
+            out.push(if how.ends { 1u8 } else { 0u8 })
+            done = p.to
+        }
+    }
+    literal(mut out, raw[done..raw.len()])
+    let (how, data): (i64, Vec<u8>) = pressed(out)
+    let _ = run(mut s, "INSERT INTO packed(id, how, data) VALUES(?, ?, ?)", [num(id), num(how), bsqlite.OwnedVal.blob(data)])?
+}
+
+priv fn blob_of(r: bsqlite.RowSet, row: u64, column: u64) -> Vec<u8> {
+    if r.cell(row, column) is .Some(v) && v.as_blob() is .Some(b) { return b.to_vec() }
+    []
+}
+
+/// The start of what is said when what is kept of a message is damaged, which it will be the next time too.
+priv const UNREADABLE: str = "a kept message cannot be"
+
+/// As `rows`, but damage is told from what can pass, such as a disk that does not answer just now.
+priv fn kept_rows(mut s: Store, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    let r: Result<bsqlite.RowSet, bsqlite.Error> = try s.db.query_params(sql, params)
+    match move r {
+        .Ok(got) => got,
+        .Err(e) => {
+            if found_wrong(e) is .Damaged { fail .Database { why: "$UNREADABLE read" } }
+            fail from_engine(e)
+        }
+    }
+}
+
+/// The bytes of a message, or at least the first `enough` of them, or nothing when none are kept.
+priv fn kept_raw(mut s: Store, id: i64, enough: u64 = std.u64.MAX) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let old: bsqlite.RowSet = kept_rows(mut s, "SELECT data FROM raw WHERE id = ?", [num(id)])?
+    if old.len() > 0 { return .Some(blob_of(old, 0, 0)) }
+    if version(mut s)? < PACKED_STEP { return .None }
+    let r: bsqlite.RowSet = kept_rows(mut s, "SELECT how, data FROM packed WHERE id = ?", [num(id)])?
+    if r.len() == 0 { return .None }
+    let recipe: Vec<u8> = loosened(int(r, 0, 0), blob_of(r, 0, 1))?
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < recipe.len() && out.len() < enough {
+        if recipe[at] == AS_BYTES {
+            let n: u64 = number_at(recipe, at + 1, 4)?
+            if at + 5 + n > recipe.len() { fail .Database { why: "a kept message cannot be read" } }
+            out.append_copy(recipe[at + 5..at + 5 + n].to_vec())
+            at += 5 + n
+        } else {
+            let piece: u64 = number_at(recipe, at + 1, 8)?
+            let how: Lines = Lines { long: number_at(recipe, at + 9, 4)?, crlf: number_at(recipe, at + 13, 1)? == 1, ends: number_at(recipe, at + 14, 1)? == 1 }
+            let p: bsqlite.RowSet = kept_rows(mut s, "SELECT how, data FROM pieces WHERE id = ?", [num(piece.to_i64())])?
+            if p.len() == 0 { fail .Database { why: "$UNREADABLE read, because a file in it is missing" } }
+            written(loosened(int(p, 0, 0), blob_of(p, 0, 1))?, how, mut out)
+            at += 15
+        }
+    }
+    .Some(move out)
+}
+
+/// Which files a message is put together from, one as often as it is there.
+priv fn pieces_of(how: i64, data: Vec<u8>) -> Vec<i64> fails { Error } {
+    let recipe: Vec<u8> = loosened(how, data)?
+    let out: Vec<i64> = []
+    let at: u64 = 0
+    while at < recipe.len() {
+        if recipe[at] == AS_BYTES { at += 5 + number_at(recipe, at + 1, 4)? } else {
+            out.push(number_at(recipe, at + 1, 8)?.to_i64())
+            at += 15
+        }
+    }
+    out
+}
+
+/// Takes away the bytes of a message, and a file that no other message has. A part of a change that has begun.
+priv fn drop_raw(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "DELETE FROM raw WHERE id = ?", [num(id)])?
+    if version(mut s)? < PACKED_STEP { return }
+    let r: bsqlite.RowSet = rows(mut s, "SELECT how, data FROM packed WHERE id = ?", [num(id)])?
+    if r.len() == 0 { return }
+    // A message whose list is damaged can still be removed. Its files are left, because nobody can say which they are.
+    let list: Option<Vec<i64>> = try pieces_of(int(r, 0, 0), blob_of(r, 0, 1))
+    for piece in list ?? [] {
+        let _ = run(mut s, "UPDATE pieces SET refs = refs - 1 WHERE id = ?", [num(piece)])?
+        let _ = run(mut s, "DELETE FROM pieces WHERE id = ? AND refs <= 0", [num(piece)])?
+    }
+    let _ = run(mut s, "DELETE FROM packed WHERE id = ?", [num(id)])?
+}
+
+/// Packs at most this many of the messages from before format 23, and not many more bytes than [[PACKED_BYTES]], in one piece, and gives how many. 0 when
+/// none are left that can be. One that is damaged stays as it is, and does not keep the others from it.
+pub fn Store.pack_some(mut s: Store, most: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    if version(mut s)? < PACKED_STEP { return 0 }
+    let ids: Vec<i64> = ints(mut s, "SELECT id FROM raw ORDER BY id DESC LIMIT ?", [num((most + MOST_DAMAGED).to_i64())])?
+    if ids.len() == 0 { return 0 }
+    let (done, bytes): (u64, u64) = (0, 0)
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for id in ids {
+            if done == most || bytes >= PACKED_BYTES { break }
+            let .Some(raw) = sound_raw(mut s, id)? else { continue }
+            let _ = run(mut s, "DELETE FROM raw WHERE id = ?", [num(id)])?
+            keep_raw(mut s, id, raw)?
+            // Nothing is thrown away that does not come back as it was.
+            if sound_raw(mut s, id)? != .Some(raw.clone()) {
+                drop_raw(mut s, id)?
+                let _ = run(mut s, "INSERT INTO raw(id, data) VALUES(?, ?)", [num(id), bsqlite.OwnedVal.blob(raw)])?
+                continue
+            }
+            done += 1
+            bytes += raw.len()
+        }
+    }
+    finish(mut s, r)?
+    done
+}
+
+/// The daemon answers nobody while it packs.
+priv const PACKED_BYTES: u64 = 4_000_000
+/// So many damaged messages can be passed over.
+priv const MOST_DAMAGED: u64 = 200
+
+/// The format that this began with.
+priv const PACKED_STEP: i64 = 23
+
+/// How many messages have their bytes packed.
+priv fn packed_count(mut s: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    if version(mut s)? < PACKED_STEP { return 0 }
+    ints(mut s, "SELECT count(*) FROM packed", [])?[0]
+}

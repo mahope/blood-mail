@@ -43,6 +43,10 @@ case "$1 $2" in
             echo "the program for $system" > "$HUB/$NAME-$VERSION-$system-x64.tar.gz"
             [ "$MODE $system" != "one windows" ] || continue
             scripts/seal.sh lock "$lock" "$to/$system-x64" "$HUB/$NAME-$VERSION-$system-x64.tar.gz" > /dev/null
+            [ "$system" = windows ] && [ "$MODE" != bare ] || continue
+            echo "the program for windows, to install" > "$HUB/$NAME-$VERSION-windows-x64-setup.exe"
+            scripts/seal.sh lock "$lock" "$to/again" "$HUB/$NAME-$VERSION-windows-x64-setup.exe" > /dev/null
+            mv "$to/again"/* "$to/windows-x64/"; rmdir "$to/again"
         done
         if [ "$MODE" = damaged ]; then
             # The last bytes are what shows that nobody changed the file.
@@ -61,7 +65,7 @@ case "$1 $2" in
     "release upload")
         [ "$MODE" != full ] || exit 1
         [ "$MODE" != second ] || mkdir -p "$HUB/draft2"
-        for a in "$@"; do case "$a" in *.tar.gz)
+        for a in "$@"; do case "$a" in *.tar.gz|*.exe)
             [[ "$*" == *--clobber* ]] || [ ! -e "$HUB/draft1/${a##*/}" ] || exit 1
             cp "$a" "$HUB/draft1/"
             if first upload; then echo half > "$HUB/draft1/${a##*/}"; exit 1; fi ;;
@@ -93,6 +97,7 @@ for mode in good late; do
     try "$mode" || fail "$mode: a good build gives no draft"
     [ "$(cd "$dir/hub" && echo draft*)" = draft1 ] || fail "$mode: there is more than one draft"
     for system in linux windows; do cmp "$dir/hub/draft1/$name-$version-$system-x64.tar.gz" "$dir/hub/$name-$version-$system-x64.tar.gz" || fail "$mode: the file for $system is another one"; done
+    cmp "$dir/hub/draft1/$name-$version-windows-x64-setup.exe" "$dir/hub/$name-$version-windows-x64-setup.exe" || fail "$mode: the installer is another one"
     grep -q "^release create v$version -R $repo --draft --target $HEAD " "$dir/hub/log" || fail "$mode: it is not a draft of this commit"
 done
 [ "$(grep -c '^workflow run' "$dir/hub/log")" = 1 ] || fail "it did not start one build"
@@ -106,6 +111,7 @@ no other 'built another commit'
 no damaged 'cannot open .*windows'
 no stranger 'cannot open .*linux'
 no one 'did not give one file for each system'
+no bare 'and the installer'
 echo x > "$dir/work/new"; no dirty 'changes that are not committed'; [ ! -e "$dir/hub/id" ] || fail "it started a build"
 git -C "$dir/work" add new; as -C "$dir/work" commit -qm two; git -C "$dir/work" checkout -q --detach HEAD~1
 no old "not the newest commit on main"; [ ! -e "$dir/hub/id" ] || fail "it started a build of an old commit"

@@ -1,0 +1,286 @@
+namespace store
+
+// What the owner knows about people, beside what the mail says: a name, a note and a birthday, groups of recipients, and contacts that were brought in from
+// a file or a server. It is about addresses and not about accounts, it is only on this device, and an agent sees none of it. See
+// docs/adr/0034-people.md.
+
+/// The kinds of things. A book of contacts is one thing that says what it is, and others with the contacts.
+const PERSON: str = "person"
+const PEOPLE_GROUP: str = "people-group"
+const BOOK: str = "contact-book"
+const CONTACTS: str = "contacts"
+
+pub const LONGEST_NOTE: u64 = 2_000
+pub const MOST_IN_GROUP: u64 = 200
+pub const MOST_PEOPLE_GROUPS: u64 = 100
+pub const MOST_BOOKS: u64 = 10
+/// The value of a thing with contacts is not longer than this, so there are as many of them as are needed.
+priv const FULL_PAGE: u64 = 200_000
+
+/// What is known about an address. What the owner wrote goes before what a book says.
+@derive(Eq, Show)
+pub struct Somebody {
+    pub address: str
+    pub name: str = ""
+    pub note: str = ""
+    /// "2001-04-09", or "04-09" without a year.
+    pub birthday: str = ""
+    /// The book that something of this is from.
+    pub book: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PeopleGroup { pub id: str, pub name: str, pub people: Vec<str> }
+
+@derive(Eq, Show)
+pub struct Book {
+    pub id: str
+    pub title: str
+    /// Where it was fetched from, or empty for a file.
+    pub from: str = ""
+    /// The name it was fetched with.
+    pub user: str = ""
+    pub count: i64 = 0
+    pub at: i64 = 0
+}
+
+priv fn name_of_person(address: str) -> str { "$PERSON-${std.hash.xxh64(std.bytes.of_str(address), 0)}" }
+
+priv fn one_address(typed: str) -> str fails { Error } {
+    let out: str = typed.trim().lower()
+    if out.len() > LONGEST_ADDRESS || !core.is_one_address(out) { fail .Invalid { why: "that is not an address" } }
+    out
+}
+
+priv fn somebody_in(t: Thing) -> Somebody {
+    let all: Vec<(str, std.json.Value)> = fields_of(t.value)
+    Somebody { address: word_in(all, "address"), name: word_in(all, "name"), note: word_in(all, "note"), birthday: core.birthday_in(word_in(all, "birthday")) }
+}
+
+/// What the owner has written about an address.
+priv fn Store.own_words(mut s: Store, address: str) -> Somebody needs { std.sys.Fs } fails { Error } {
+    if s.thing(name_of_person(address))? is .Some(t) && t.kind == PERSON {
+        let out: Somebody = somebody_in(t)
+        // Two addresses can have the same number, and a note is never shown for somebody else.
+        if out.address == address { return out }
+    }
+    Somebody { address: address.clone() }
+}
+
+/// What is known about an address, from the owner and from the books.
+pub fn Store.somebody(mut s: Store, address: str) -> Somebody needs { std.sys.Fs } fails { Error } {
+    let whom: str = address.trim().lower()
+    let out: Somebody = s.own_words(whom)?
+    if out.name.len() > 0 && out.note.len() > 0 && out.birthday.len() > 0 { return out }
+    for b in s.books()? {
+        for c in s.contacts_in(b.id)? {
+            if c.address != whom { continue }
+            let more: bool = (out.name.len() == 0 && c.name.len() > 0) || (out.note.len() == 0 && c.note.len() > 0) || (out.birthday.len() == 0 && c.birthday.len() > 0)
+            if out.name.len() == 0 { out.name = c.name.clone() }
+            if out.note.len() == 0 { out.note = c.note.clone() }
+            if out.birthday.len() == 0 { out.birthday = c.birthday.clone() }
+            if more && out.book.len() == 0 { out.book = b.title.clone() }
+        }
+    }
+    out
+}
+
+/// Everybody that the owner has written something about.
+pub fn Store.somebodies(mut s: Store) -> Vec<Somebody> needs { std.sys.Fs } fails { Error } { [somebody_in(t) for t in s.things(PERSON)?] }
+
+/// Keeps what the owner writes about an address. With nothing left it is forgotten. Gives the number to undo it with.
+pub fn Store.keep_somebody(mut s: Store, who: Somebody, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let address: str = one_address(who.address)?
+    let name: str = called_well(who.name)?
+    let note: str = core.clean_text(who.note).trim().clone()
+    if note.len() > LONGEST_NOTE { fail .Invalid { why: "a note is at most $LONGEST_NOTE letters" } }
+    let birthday: str = core.birthday_in(who.birthday)
+    if who.birthday.trim().len() > 0 && birthday.len() == 0 { fail .Invalid { why: "write a birthday as 1990-04-09, or as 04-09 without the year" } }
+    let key: str = name_of_person(address)
+    if s.thing(key)? is .Some(t) && somebody_in(t).address != address { fail .Invalid { why: "nothing can be kept about this address" } }
+    if name.len() + note.len() + birthday.len() == 0 { return s.drop_things([key], actor, action, now)? }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("address", address)
+    w.field_str("name", name)
+    w.field_str("note", note)
+    w.field_str("birthday", birthday)
+    w.end_object()
+    s.keep_things([Thing { name: key, kind: PERSON, account: 0, place: 0, value: w.finish() }], actor, action, now)?
+}
+
+// ---- groups of recipients
+
+priv fn words_in(all: Vec<(str, std.json.Value)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in all { if k == name && v is .List { items } { for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } } } }
+    out
+}
+
+pub fn Store.people_groups(mut s: Store) -> Vec<PeopleGroup> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<PeopleGroup> = [PeopleGroup { id: t.name.clone(), name: word_in(fields_of(t.value), "name"), people: words_in(fields_of(t.value), "people") } for t in s.things(PEOPLE_GROUP)?]
+    out.sort_by { a, b => a.name.lower().cmp(b.name.lower()) }
+    out
+}
+
+/// Makes a group of recipients, or changes the one with this name. Without people it is taken away.
+pub fn Store.keep_people_group(mut s: Store, group: PeopleGroup, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let all: Vec<PeopleGroup> = s.people_groups()?
+    let known: bool = all.view_of().any({ g => g.id == group.id })
+    if group.people.len() == 0 {
+        if !known { fail .NotFound { what: "that group" } }
+        return s.drop_things([group.id.clone()], actor, action, now)?
+    }
+    let name: str = called_well(group.name)?
+    if name.len() == 0 { fail .Invalid { why: "a group needs a name" } }
+    if all.view_of().any({ g => g.id != group.id && g.name.lower() == name.lower() }) { fail .Invalid { why: "another group is called that" } }
+    if !known && all.len() >= MOST_PEOPLE_GROUPS { fail .Invalid { why: "there can be $MOST_PEOPLE_GROUPS groups" } }
+    let people: Vec<str> = []
+    for p in group.people {
+        let address: str = one_address(p)?
+        if !people.contains(address) { people.push(address) }
+    }
+    if people.len() > MOST_IN_GROUP { fail .Invalid { why: "a group has at most $MOST_IN_GROUP people" } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.key("people")
+    w.begin_array()
+    for p in people { w.str(p) }
+    w.end_array()
+    w.end_object()
+    s.keep_things([Thing { name: group.id.clone(), kind: PEOPLE_GROUP, account: 0, place: 0, value: w.finish() }], actor, action, now)?
+}
+
+// ---- books of contacts
+
+pub fn Store.books(mut s: Store) -> Vec<Book> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Book> = []
+    for t in s.things(BOOK)? {
+        let all: Vec<(str, std.json.Value)> = fields_of(t.value)
+        out.push(Book { id: t.name.clone(), title: word_in(all, "title"), from: word_in(all, "from"), user: word_in(all, "user"), count: whole_in(all, "count"), at: whole_in(all, "at") })
+    }
+    out
+}
+
+priv fn page_name(book: str, n: u64) -> str { "$book-$n" }
+
+/// Puts contacts in a book, in the place of what was in it. Each address is there once, with what is said about it first.
+pub fn Store.keep_book(mut s: Store, book: Book, list: Vec<core.Contact>, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let there: Vec<Book> = s.books()?
+    let known: bool = there.view_of().any({ b => b.id == book.id })
+    if !known && there.len() >= MOST_BOOKS { fail .Invalid { why: "there can be $MOST_BOOKS books of contacts" } }
+    let title: str = called_well(book.title)?
+    if title.len() == 0 { fail .Invalid { why: "the contacts need a name to be under" } }
+    if there.view_of().any({ b => b.id != book.id && b.title.lower() == title.lower() }) { fail .Invalid { why: "other contacts are called that" } }
+    let done: Set<str> = Set.new()
+    let pages: Vec<str> = []
+    let w: std.json.Writer = std.json.Writer.new()
+    let size: u64 = 0
+    w.begin_object()
+    w.key("list")
+    w.begin_array()
+    for c in list {
+        for a in c.addresses {
+            if done.len() >= core.MOST_CONTACTS || !done.insert(a.clone()) { continue }
+            let more: u64 = a.len() + c.name.len() + c.note.len() + c.birthday.len() + 60
+            if size + more > FULL_PAGE {
+                w.end_array()
+                w.end_object()
+                pages.push(w.finish())
+                w = std.json.Writer.new()
+                w.begin_object()
+                w.key("list")
+                w.begin_array()
+                size = 0
+            }
+            size += more
+            w.begin_object()
+            w.field_str("a", a)
+            w.field_str("n", c.name)
+            w.field_str("b", c.birthday)
+            w.field_str("t", c.note)
+            w.end_object()
+        }
+    }
+    if done.len() == 0 { fail .Invalid { why: "there are no contacts with an address in this" } }
+    w.end_array()
+    w.end_object()
+    pages.push(w.finish())
+    let head: std.json.Writer = std.json.Writer.new()
+    head.begin_object()
+    head.field_str("title", title)
+    head.field_str("from", book.from)
+    head.field_str("user", book.user)
+    head.field_i64("count", done.len().to_i64())
+    head.field_i64("at", now)
+    head.end_object()
+    let out: Vec<Thing> = [Thing { name: book.id.clone(), kind: BOOK, account: 0, place: 0, value: head.finish() }]
+    for i in 0..pages.len() { out.push(Thing { name: page_name(book.id, i), kind: CONTACTS, account: 0, place: i.to_i64(), value: pages[i].clone() }) }
+    // What an earlier one needed more is empty now, so that one step takes all of it back.
+    for t in s.pages_of(book.id)? { if !out.view_of().any({ o => o.name == t.name }) { out.push(Thing { value: "{\"list\":[]}", ..t.clone() }) } }
+    s.keep_things(out, actor, action, now)?
+}
+
+priv fn Store.pages_of(mut s: Store, book: str) -> Vec<Thing> needs { std.sys.Fs } fails { Error } { [t.clone() for t in s.things(CONTACTS)? if t.name.starts_with("$book-")] }
+
+pub fn Store.drop_book(mut s: Store, book: str, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    if !s.books()?.view_of().any({ b => b.id == book }) { fail .NotFound { what: "those contacts" } }
+    let names: Vec<str> = [book.clone()]
+    for t in s.pages_of(book)? { names.push(t.name.clone()) }
+    s.drop_things(names, actor, action, now)?
+}
+
+priv fn Store.contacts_in(mut s: Store, book: str) -> Vec<Somebody> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Somebody> = []
+    for t in s.pages_of(book)? { contacts_on(t, mut out) }
+    out
+}
+
+priv fn contacts_on(t: Thing, mut out: Vec<Somebody>) {
+    for (k, v) in fields_of(t.value) {
+        if k != "list" || !(v is .List { .. }) { continue }
+        let .List { items } = v else { continue }
+        for i in 0..items.len() {
+            let .Object { keys, values } = items[i] else { continue }
+            let c: Somebody = Somebody { address: "" }
+            for n in 0..keys.len() {
+                let .Str { value } = values[n] else { continue }
+                if keys[n] == "a" { c.address = value.clone() } else if keys[n] == "n" { c.name = value.clone() } else if keys[n] == "b" { c.birthday = value.clone() } else if keys[n] == "t" { c.note = value.clone() }
+            }
+            if c.address.len() > 0 { out.push(c) }
+        }
+    }
+}
+
+// ---- who can be written to
+
+/// As [[Store.people]], with the names that the owner gave, and after them those who are only in a book or in the owner's own words. This is for the owner.
+pub fn Store.people_known(mut s: Store, accounts: Vec<i64>, typed: str, limit: u64) -> Vec<Person> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Person> = s.people(accounts, typed, limit)?
+    if limit == 0 || wanted_words(typed).len() == 0 { return out }
+    let own: Vec<Somebody> = s.somebodies()?
+    let there: Set<str> = Set.new()
+    for i in 0..out.len() {
+        let _ = there.insert(out[i].address.clone())
+        for o in own { if o.name.len() > 0 && o.address == out[i].address { out[i].name = o.name.clone() } }
+    }
+    for o in own { add_known(o, typed, limit, mut there, mut out) }
+    if out.len() >= limit && !out.view_of().any({ p => p.name.len() == 0 }) { return out }
+    for t in s.things(CONTACTS)? {
+        let page: Vec<Somebody> = []
+        contacts_on(t, mut page)
+        for c in page {
+            if there.contains(c.address) { for i in 0..out.len() { if out[i].address == c.address && out[i].name.len() == 0 { out[i].name = c.name.clone() } } } else { add_known(c, typed, limit, mut there, mut out) }
+        }
+    }
+    out
+}
+
+priv fn add_known(who: Somebody, typed: str, limit: u64, mut there: Set<str>, mut out: Vec<Person>) {
+    if out.len() >= limit || there.contains(who.address) { return }
+    let p: Person = Person { address: who.address.clone(), name: who.name.clone(), wrote: 0, got: 0 }
+    if !p.matches(typed) { return }
+    let _ = there.insert(who.address.clone())
+    out.push(p)
+}

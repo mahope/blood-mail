@@ -1,0 +1,315 @@
+/// Fonts for new text: the 14 standard fonts, and embedded TrueType and OpenType files.
+namespace bloodpdf
+
+/// A font being written to. Text drawn with it records which glyphs it needs;
+/// `finish_font` then writes the font program, so call that once all text is drawn.
+pub struct OutFont {
+    pub id: Id
+    pub name: str
+    /// Font units are 1/1000 em, whatever the file uses.
+    pub ascent: f64
+    pub descent: f64
+    pub cap_height: f64
+    /// Characters asked for that the font doesn't have.
+    pub missing: Set<u32>
+    /// Standard fonts: character to code and code to width.
+    priv codes: Map<u32, u32>
+    priv widths: Vec<f64>
+    /// Embedded fonts.
+    priv ttf: Option<Ttf>
+    priv used: Map<u32, u32>
+    priv kern: Map<u64, i64>
+    /// Glyph to CID, for CID-keyed CFF; empty when they're the same.
+    priv cids: Vec<u32>
+}
+
+/// One of the 14 fonts every viewer has, such as `Helvetica-Bold`. Arial, Times New Roman and
+/// Courier New names work too. These cover Western European text only.
+pub fn Doc.standard_font(mut d: Doc, base: str) -> OutFont fails { Error } {
+    let .Some(n) = core_font_name(base) else { fail .Invalid("$base is not a standard font") }
+    let .Some(core) = CoreFont.load(n) else { fail .Invalid("$base is not a standard font") }
+    let id = d.add(.Dict(core_font_dict(n)))
+    core_out_font(core, id)
+}
+
+/// The font dictionary of a standard font.
+pub fn core_font_dict(n: str) -> Dict {
+    let m = Dict.typed("Font")
+    m.set("Subtype", name("Type1"))
+    m.set("BaseFont", name(n))
+    if n != "Symbol" && n != "ZapfDingbats" { m.set("Encoding", name("WinAnsiEncoding")) }
+    m
+}
+
+/// The writer's side of a standard font whose dictionary is `id`.
+fn core_out_font(core: CoreFont, id: Id) -> OutFont {
+    let n = core.name.clone()
+    let own = n == "Symbol" || n == "ZapfDingbats"
+    let names = GlyphNames.load()
+    let enc: Vec<str> = if own { core.encoding.clone() } else { base_encoding("WinAnsiEncoding") ?? [] }
+    let codes: Map<u32, u32> = Map.new()
+    let widths: Vec<f64> = Vec.filled(256, 0.0)
+    for i in 0..256u64 {
+        if i >= enc.len() || enc[i] == "" { continue }
+        widths[i] = core.widths.lookup(enc[i]) ?? 0.0
+        let cp = names.code_point(enc[i])
+        if cp != 0 && codes.lookup(cp) is .None { codes.insert(cp, i.to_u32()) }
+    }
+    if !own {
+        codes.insert(0xA0, codes.lookup(32) ?? 32)
+        codes.insert(0xAD, codes.lookup(45) ?? 45)
+    }
+    let (up, down) = if own { (core.bbox.y1, core.bbox.y0) } else { (core.ascent, core.descent) }
+    OutFont {
+        id, name: n, ascent: up, descent: down, cap_height: core.cap_height, missing: Set.new()
+        codes, widths, ttf: .None, used: Map.new(), kern: Map.new(), cids: []
+    }
+}
+
+/// Embeds a TrueType or OpenType font file. Only the glyphs that get used are written
+/// for TrueType outlines; OpenType fonts with CFF outlines are embedded whole.
+pub fn Doc.embed_font(mut d: Doc, data: [u8]) -> OutFont fails { Error } {
+    let t = Ttf.parse(data.to_vec())?
+    if t.glyphs == 0 { fail .Invalid("a font without glyphs") }
+    let i = t.info()
+    if !i.embeddable { fail .Invalid("${i.ps_name} does not allow embedding") }
+    let k = 1000.0 / t.units
+    let kern = t.kern_pairs()
+    let cids: Vec<u32> = []
+    if t.is_cff() {
+        let c = Cff.parse(t.table_data("CFF ").to_vec())?
+        if c.is_cid { cids = c.cids.clone() }
+    }
+    OutFont {
+        id: d.add(.Null), name: i.ps_name, ascent: t.ascent * k, descent: t.descent * k, cap_height: i.cap_height * k
+        missing: Set.new(), codes: Map.new(), widths: [], ttf: .Some(t), used: Map.new(), kern, cids
+    }
+}
+
+/// The code (standard font) or glyph (embedded font) for a character; nothing when it has none.
+priv fn OutFont.code(f: OutFont, cp: u32) -> Option<u32> {
+    if f.ttf is .Some(t) {
+        let g = t.glyph_for(cp)
+        if g == 0 && cp == 0xA0 { g = t.glyph_for(32) }
+        return if g == 0 { .None } else { .Some(g) }
+    }
+    f.codes.lookup(cp)
+}
+
+fn OutFont.code_width(f: OutFont, code: u32) -> f64 {
+    if f.ttf is .Some(t) { return t.advance(code) * 1000.0 / t.units }
+    f.widths[(code & 255).to_u64()]
+}
+
+fn simple_out_font(id: Id, name: str, ascent: f64, descent: f64, cap_height: f64, move codes: Map<u32, u32>, move widths: Vec<f64>) -> OutFont {
+    OutFont { id, name: name.clone(), ascent, descent, cap_height, missing: Set.new(), codes, widths, ttf: .None, used: Map.new(), kern: Map.new(), cids: [] }
+}
+
+/// Whether the font can show every character of `s`.
+pub fn OutFont.covers(f: OutFont, s: str) -> bool {
+    for ch in s.chars() { if f.code(ch) is .None { return false } }
+    true
+}
+
+/// The width of a line of text at `size`.
+pub fn OutFont.width(f: OutFont, s: str, size: f64) -> f64 {
+    let w: f64 = 0.0
+    let last: u32 = 0
+    for ch in s.chars() {
+        let c = f.code(ch) ?? f.fallback()
+        w += f.code_width(c) + f.kern_of(last, c)
+        last = c
+    }
+    w * size / 1000.0
+}
+
+priv fn OutFont.fallback(f: OutFont) -> u32 { if f.ttf is .Some(_) { 0 } else { f.codes.lookup(63) ?? 32 } }
+
+priv fn OutFont.kern_of(f: OutFont, a: u32, b: u32) -> f64 {
+    if f.kern.len() == 0 { return 0.0 }
+    let v = f.kern.lookup((a.to_u64() << 16) | b.to_u64()) ?? 0
+    if f.ttf is .Some(t) { v.to_f64() * 1000.0 / t.units } else { 0.0 }
+}
+
+/// A `TJ` array that shows `s`, with kerning. A character the font lacks shows as `?` or an
+/// empty box and is added to `missing`.
+pub fn OutFont.show(mut f: OutFont, s: str) -> Vec<Obj> {
+    let out: Vec<Obj> = []
+    let run: Vec<u8> = []
+    let last: u32 = 0
+    for ch in s.chars() {
+        let cp: u32 = ch
+        let hit = f.code(cp)
+        if hit is .None { let _ = f.missing.insert(cp) }
+        let c = hit ?? f.fallback()
+        let k = f.kern_of(last, c)
+        if k != 0.0 {
+            out.push(.Str(run.clone()))
+            run.clear()
+            out.push(.Real(-k))
+        }
+        if f.ttf is .Some(_) {
+            if f.used.lookup(c) is .None { f.used.insert(c, if c == 0 { 0xFFFD } else { cp }) }
+            run.push_u16_be(f.cid_of(c).to_u16())
+        } else { run.push(c.to_u8()) }
+        last = c
+    }
+    if run.len() > 0 { out.push(.Str(run)) }
+    out
+}
+
+priv fn OutFont.cid_of(f: OutFont, g: u32) -> u32 { if g.to_u64() < f.cids.len() { f.cids[g.to_u64()] } else { g } }
+
+/// Text as a string operand, without kerning.
+pub fn OutFont.encode(mut f: OutFont, s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for o in f.show(s) { if o is .Str(b) { out.push_bytes(b) } }
+    out
+}
+
+/// Writes an embedded font's program, widths and Unicode map. Does nothing for a standard font.
+/// More text can still be drawn afterwards if the font is finished again.
+pub fn Doc.finish_font(mut d: Doc, f: OutFont) fails { Error } {
+    let .Some(t) = f.ttf else { return }
+    let gids: Vec<u32> = [0]
+    for g in f.used.keys() { if g != 0 { gids.push(g) } }
+    gids.sort()
+    let i = t.info()
+    let k = 1000.0 / t.units
+    let cff = t.is_cff()
+    let prog = Dict.new()
+    let body: Vec<u8> = []
+    if cff {
+        prog.set("Subtype", name("CIDFontType0C"))
+        body = t.table_data("CFF ").to_vec()
+    } else {
+        body = t.subset(gids)
+        prog.set("Length1", .Int(body.len().to_i64()))
+    }
+    let prog_id = d.add(.Stream(Stream { dict: prog, data: body }))
+    // Six letters derived from the glyphs mark a subset.
+    let h: u64 = 7
+    for g in gids { h = (h * 1_000_003 + g.to_u64()) % 308_915_776 }
+    let full: str = ""
+    if !cff {
+        for _ in 0..6 {
+            full.push_byte((h % 26).to_u8() + 'A')
+            h /= 26
+        }
+        full.push("+")
+    }
+    full.push(f.name)
+    let fd = Dict.typed("FontDescriptor")
+    fd.set("FontName", name(full))
+    let fl: i64 = 4
+    if i.fixed { fl += 1 }
+    if i.italic != 0.0 { fl += 64 }
+    fd.set("Flags", .Int(fl))
+    fd.set("FontBBox", reals([t.bbox.x0 * k, t.bbox.y0 * k, t.bbox.x1 * k, t.bbox.y1 * k]))
+    fd.set("ItalicAngle", .Real(i.italic))
+    fd.set("Ascent", .Real(f.ascent))
+    fd.set("Descent", .Real(f.descent))
+    fd.set("CapHeight", .Real(f.cap_height))
+    fd.set("XHeight", .Real(i.x_height * k))
+    fd.set("StemV", .Int(if i.weight >= 600 { 140 } else { 80 }))
+    fd.set(if cff { "FontFile3" } else { "FontFile2" }, prog_id.obj())
+    let fd_id = d.add(.Dict(move fd))
+    let w: Vec<Obj> = []
+    let at: u64 = 0
+    while at < gids.len() {
+        let run: Vec<Obj> = []
+        let first = f.cid_of(gids[at])
+        while at < gids.len() && f.cid_of(gids[at]) == first + run.len().to_u32() {
+            run.push(.Real(std.f64.round(f.code_width(gids[at]) * 100.0) / 100.0))
+            at += 1
+        }
+        w.push(.Int(first.to_i64()))
+        w.push(.Arr(run))
+    }
+    let si = Dict.new()
+    si.set("Registry", text("Adobe"))
+    si.set("Ordering", text("Identity"))
+    si.set("Supplement", .Int(0))
+    let df = Dict.typed("Font")
+    df.set("Subtype", name(if cff { "CIDFontType0" } else { "CIDFontType2" }))
+    df.set("BaseFont", name(full))
+    df.set("CIDSystemInfo", .Dict(move si))
+    df.set("FontDescriptor", fd_id.obj())
+    df.set("DW", .Int(1000))
+    df.set("W", .Arr(w))
+    if !cff { df.set("CIDToGIDMap", name("Identity")) }
+    let df_id = d.add(.Dict(move df))
+    let uni = d.add(.Stream(Stream { dict: Dict.new(), data: f.unicode_cmap(gids) }))
+    let m = Dict.typed("Font")
+    m.set("Subtype", name("Type0"))
+    m.set("BaseFont", name(full))
+    m.set("Encoding", name("Identity-H"))
+    m.set("DescendantFonts", .Arr([df_id.obj()]))
+    m.set("ToUnicode", uni.obj())
+    d.put(f.id, .Dict(move m))
+}
+
+priv fn push_hex(mut out: Vec<u8>, b: [u8]) {
+    for c in b {
+        out.push(hex_digit(c >> 4))
+        out.push(hex_digit(c & 15))
+    }
+}
+
+priv fn OutFont.unicode_cmap(f: OutFont, gids: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+    out.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let todo: Vec<(u32, u32)> = []
+    for g in gids { if f.used.lookup(g) is .Some(cp) { todo.push((f.cid_of(g), cp)) } }
+    let at: u64 = 0
+    while at < todo.len() {
+        let n = std.num.min(todo.len() - at, 100)
+        out.push_u64(n)
+        out.push_str(" beginbfchar\n")
+        for i in at..at + n {
+            let (g, cp) = todo[i]
+            out.push('<')
+            let gb: Vec<u8> = []
+            gb.push_u16_be(g.to_u16())
+            push_hex(mut out, gb)
+            out.push_str("> <")
+            let s: str = ""
+            push_cp(mut s, cp)
+            let u: Vec<u8> = []
+            push_utf16(mut u, s)
+            push_hex(mut out, u)
+            out.push_str(">\n")
+        }
+        out.push_str("endbfchar\n")
+        at += n
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    out
+}
+
+/// Pairs of the old `kern` table: `left << 16 | right` to font units.
+pub fn Ttf.kern_pairs(t: Ttf) -> Map<u64, i64> {
+    let out: Map<u64, i64> = Map.new()
+    let d = t.table_data("kern")
+    if u16_at(d, 0) != 0 { return out }
+    let at: u64 = 4
+    for _ in 0..std.num.min(u16_at(d, 2), 32) {
+        let len = u16_at(d, at + 2)
+        let cover = u16_at(d, at + 4)
+        // Format 0, horizontal, not minimum values or cross-stream.
+        if cover >> 8 == 0 && (cover & 7) == 1 {
+            let n = u16_at(d, at + 6)
+            for i in 0..n {
+                let e = at + 14 + i * 6
+                if e + 6 > d.len() { break }
+                out.insert((u16_at(d, e) << 16) | u16_at(d, e + 2), i16_at(d, e + 4))
+            }
+            // Long tables overflow the 16-bit length.
+            len = 14 + n * 6
+        }
+        if len == 0 { break }
+        at += len
+    }
+    out
+}
