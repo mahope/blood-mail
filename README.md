@@ -766,6 +766,7 @@ Western character sets are decoded, and folders can be made, renamed and removed
 
 [MIT](LICENSE)
 
-It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed. The
+It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed, and some files of
+[libsodium](share/sodium/README.md), under the [ISC license](share/sodium/LICENSE). The
 typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt). The test server, Stalwart, is a
 separate program under the AGPL. It is only downloaded and talked to by the tests: none of its code is here.
