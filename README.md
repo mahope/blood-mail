@@ -572,7 +572,7 @@ build/mail folder remove 12                                # the mail stays. Thi
 ### All accounts
 
 `mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes
-anything. You can read all of its mail. What you read, flag or archive is marked here, and its server is not told, also not when you let the account change mail later. Moving, labels and the bin
+anything. You can read all of its mail. What you read, flag or archive is marked here, and its server is not told, also not when you let the account change mail later (undo such a mark in this version, and not in one before 0.1.9). Moving, labels and the bin
 need the server, and are refused. Such an account never connects to a server for sending.
 
 **Passwords.** The password is typed without being shown, or read from standard input, and never taken from the

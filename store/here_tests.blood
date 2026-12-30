@@ -306,3 +306,104 @@ test "here: it is still there after going back to a copy, and goes with the acco
         assert ints(mut s, "SELECT id FROM changes WHERE account = $b", [])?.len() == 0
     }
 }
+
+/// Tells the server everything that waits, and gives where it was told to put the messages.
+priv fn tell_it(mut s: Store, account: i64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Outgoing> = s.send_next(account, 99)?
+    s.answered(account, [o.change for o in out], [], NOW)?
+    [names_of(o.folders) for o in out]
+}
+
+test "here: what was archived here and is taken out of the bin goes back to where the server had it, and is archived only here" {
+    // Undone before or after the server has heard of each, and also the bin itself after that.
+    for soon in [true, false] { for archive in [true, false] { provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_server("work", "alice@example.test", Login { url: "http://127.0.0.1/", user: "alice" }, true)?
+        let list: Vec<RemoteFolder> = [remote_folder("I", "Inbox", "inbox"), remote_folder("T", "Bin", "trash"), remote_folder("P", "Projects", "")]
+        if archive { list.push(remote_folder("A", "Archive", "archive")) }
+        let _ = s.set_folders(a, list)?
+        s.start_again(a, "s1")?
+        let _ = s.listed(a, ["m1"], NOW)?
+        s.receive(a, [arrives("m1", "I")], NOW)?
+        let _ = s.listed(a, [], NOW)?
+        let m: i64 = local_id(mut s, a, "m1")?
+        for what in [Change.Archive, .Seen { on: true }] { let _ = s.change([m], what, "owner", "x", NOW)? }
+        s.set_read_only(a, false)?
+        for round in 0..2 {
+            let bin: i64 = s.change([m], .Bin, "owner", "move-to-bin", NOW)? ?? 0
+            if !soon { assert tell_it(mut s, a)? == ["T"] }
+            let back: i64 = s.change([m], .PutBack, "owner", "put-back", NOW)? ?? 0
+            assert where_is(mut s, m)? == "Archive" && s.folder_to_make(a)? is .None
+            if !soon {
+                assert tell_it(mut s, a)? == ["I"]
+                says(mut s, a, "m1", "I", false)?
+            }
+            assert where_is(mut s, m)? == "Archive" && s.message(m)?.seen
+            if round == 0 { continue }
+            let _ = s.undo(back)?
+            assert where_is(mut s, m)? == "Bin"
+            if !soon {
+                assert tell_it(mut s, a)? == ["T"]
+                says(mut s, a, "m1", "T", false)?
+                assert where_is(mut s, m)? == "Bin"
+            }
+            let _ = s.undo(bin)?
+            assert where_is(mut s, m)? == "Archive" && s.folder_to_make(a)? is .None
+            if !soon { assert tell_it(mut s, a)? == ["I"] }
+        }
+        for w in s.waiting(99)? { assert w.folders != [folder_called(mut s, a, "Archive")?] }
+        let _ = tell_it(mut s, a)?
+        let _ = tell_it(mut s, a)?
+        says(mut s, a, "m1", "I", false)?
+        assert s.outbox_count(a)? == 0 && where_is(mut s, m)? == "Archive" && s.message(m)?.seen && s.check()? == []
+        // Put in another folder there after that, and then that counts.
+        says(mut s, a, "m1", "P", false)?
+        assert where_is(mut s, m)? == "Projects"
+    } } }
+}
+
+test "here: with labels, what is taken out of the bin has its inbox there, and not here" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, id): (i64, i64) = with_labels(mut s, ["I", "A", "W"])?
+        s.set_read_only(a, true)?
+        let _ = s.change([id], .Archive, "owner", "archive", NOW)?
+        s.set_read_only(a, false)?
+        let _ = s.change([id], .Bin, "owner", "move-to-bin", NOW)?
+        assert tell_it(mut s, a)? == ["T"]
+        let back: i64 = s.change([id], .PutBack, "owner", "put-back", NOW)? ?? 0
+        assert where_is(mut s, id)? == "Alle Work" && tell_it(mut s, a)? == ["A,I,W"]
+        s.receive(a, [.State { seen: in_all("m1", ["I", "A", "W"]) }], NOW)?
+        assert where_is(mut s, id)? == "Alle Work"
+        let _ = s.undo(back)?
+        assert where_is(mut s, id)? == "Papirkurv" && tell_it(mut s, a)? == ["T"] && s.check()? == []
+        // In spam and out again with undo, which is the same.
+        let _ = s.change([id], .PutBack, "owner", "put-back", NOW)?
+        assert tell_it(mut s, a)? == ["A,I,W"]
+        let spam: i64 = s.change([id], .Move { folder: folder_called(mut s, a, "Spam")? }, "owner", "move", NOW)? ?? 0
+        assert tell_it(mut s, a)? == ["J"]
+        let _ = s.undo(spam)?
+        assert where_is(mut s, id)? == "Alle Work" && tell_it(mut s, a)? == ["A,I,W"] && where_is(mut s, id)? == "Alle Work"
+    }
+}
+
+test "here: a mark that was covered does not count again when the server has moved the message, or its folder is gone" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = reading(mut s)?
+        let (one, two): (i64, i64) = (local_id(mut s, a, "m1")?, local_id(mut s, a, "m2")?)
+        let _ = s.change([one, two], .Archive, "owner", "archive", NOW)?
+        s.set_read_only(a, false)?
+        let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("P", "Projects", ""), remote_folder("N", "News", "")])?
+        let _ = s.change([one, two], .Move { folder: folder_called(mut s, a, "Projects")? }, "owner", "move", NOW)?
+        // Somebody else moves the first one, and then the server will do neither.
+        says(mut s, a, "m1", "N", false)?
+        script(mut s, "DELETE FROM folders WHERE account = $a AND role = 'archive';")?
+        let out: Vec<Outgoing> = s.send_next(a, 9)?
+        s.answered(a, [], [Refused { change: o.change, why: "no" } for o in out], NOW)?
+        assert where_is(mut s, one)? == "News" && where_is(mut s, two)? == "Inbox" && s.check()? == []
+    }
+}
