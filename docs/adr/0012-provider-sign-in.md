@@ -74,7 +74,7 @@ A refresh token is sent to one place, the address for tokens. That is what the v
 a server for mail.
 
 A provider can give a new refresh token when the old one is used (Microsoft does). Then the old one can stop working, so the new one is saved
-before the next thing is done.
+before the next thing is done. Saving it and removing the account wait for each other in the daemon, so nothing is saved for an account after it was removed.
 
 A connection can be ended while that happens: the owner changes how the account sends, or closes the program. Until the old token has begun to be
 sent, that stops as everything else does: at once, or when the attempt to connect is over. After that the answer is waited for, for at most
