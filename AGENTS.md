@@ -72,6 +72,7 @@ tests both in a few seconds, without building anything.
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
 | `program` | The name of the program and where its store is | `own`, the environment, files |
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
+| `tray` | The icon beside the clock, one program for each store, messages about new mail, and what starts when the owner signs in. In C; only Windows has it. Run `scripts/background-try.py` on Windows after changing it. See [ADR 29](docs/adr/0029-background.md) | the system |
 | `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers. `join.blood` is the form for a new account | actions, the daemon, `ui`, `vault` |
 | `android` | The app for Android: what Java calls in `app`, and the Java. `app/phone.blood` and `app/pages.blood` are what is shown | `app`, Android |

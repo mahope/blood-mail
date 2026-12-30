@@ -21,6 +21,9 @@
 
 static HANDLE taken, thread, asked;
 static volatile LONG asks;
+/* When the owner asked it to end, and for how long it is taken to be ending because of that. */
+static ULONGLONG quits_since;
+#define ENDING 3000
 static HWND hidden;
 static UINT taskbar_is_new;
 static wchar_t class_name[128], title[64];
@@ -75,6 +78,7 @@ static void ask(LONG what) {
         if (IsIconic(h)) { ShowWindow(h, SW_RESTORE); }
         SetForegroundWindow(h);
     }
+    if (what & TRAY_QUIT) { quits_since = GetTickCount64(); }
     InterlockedOr(&asks, what);
     SetEvent(asked);
 }
@@ -248,7 +252,11 @@ static LRESULT CALLBACK hears(HWND h, UINT m, WPARAM w, LPARAM l) {
                 case NIN_BALLOONUSERCLICK: ask(TRAY_OPEN | TRAY_MAIL); break;
             }
             return 0;
-        case FROM_ANOTHER: ask(TRAY_OPEN); return HEARD;
+        case FROM_ANOTHER:
+            /* The other one waits until this one is gone, and is the next. When this one goes on after all, it is heard then. */
+            if (quits_since != 0 && GetTickCount64() - quits_since < ENDING) { return 0; }
+            ask(TRAY_OPEN);
+            return HEARD;
         case SHOW_COUNT: show_count((int)w); return 0;
         case SHOW_ICON: wants_icon = w != 0; show_icon(); return 0;
         case TELL: tell(); return 0;
@@ -333,6 +341,8 @@ int32_t mail_tray_begin(const uint8_t *name, size_t length, const uint8_t *text,
             return r == WAIT_TIMEOUT && GetTickCount64() <= end ? 2 : -1;
         }
     }
+    quits_since = 0;
+    asks = 0;
     asked = CreateEventW(NULL, FALSE, FALSE, NULL);
     HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (asked != NULL && ready != NULL) { thread = CreateThread(NULL, 0, listen, ready, 0, NULL); }

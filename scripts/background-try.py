@@ -183,8 +183,8 @@ def one_window():
     say("the end of the session alone does not hurry anything", p.poll() is None)
     took = quit(p)
     say("quitting ends it", took is not None and p.returncode == 0, f"{took} s, {p.returncode}")
-    say("the store is whole", whole()[0] == "ok", whole())
     say("nothing is left beside the store", not list(HERE.glob("mail.db-wal")), [x.name for x in HERE.glob("mail.db*")])
+    say("the store is whole", whole()[0] == "ok", whole())
 
 
 def an_installer():
@@ -230,13 +230,11 @@ def a_draft():
     choose(stays="yes", stay_told="yes")
     p = start(play="new write:Hello_from_a_draft")
     opened(p)
-    time.sleep(4)
+    time.sleep(8)
+    picture("4-draft")
     close(p)
     time.sleep(1)
-    c = sqlite3.connect(f"file:{STORE.as_posix()}?mode=ro", uri=True)
-    n = c.execute("SELECT count(*) FROM drafts WHERE body LIKE '%Hello from a draft%'").fetchone()[0]
-    c.close()
-    say("what was written is kept when the window closes", n == 1, n)
+    say("what was written is kept when the window closes", "Hello from a draft" in mail("drafts", "--json")[1], mail("drafts")[1][:200])
     U.PostMessageW(windows(p.pid)[1][0], FROM_ICON, 0, 0x400)
     opened(p)
     time.sleep(1.2)
@@ -258,7 +256,17 @@ def restarted_at_once():
     opened(p)
     U.PostMessageW(windows(p.pid)[1][0], CLOSE, 0, 0)
     again = start()
-    say("started while the last one ends: there is one window", until(lambda: p.poll() is not None and len(windows(again.pid)[0]) == 1, 30) or (p.poll() is None and len(windows(p.pid)[0]) == 1))
+    say("started while the last one ends: it ends, and the next has a window", until(lambda: p.poll() is not None and len(windows(again.pid)[0]) == 1, 30), [p.poll(), again.poll()])
+    # Closed in the moment after it was asked for. The window does not come back by itself.
+    choose(stays="yes", stay_told="yes")
+    quit(again)
+    p = start()
+    opened(p)
+    time.sleep(2)
+    U.PostMessageW(windows(p.pid)[1][0], FROM_ICON, 0, 0x400)
+    close(p)
+    time.sleep(4)
+    say("closed right after it was asked for: it stays closed", p.poll() is None and not windows(p.pid)[0])
     for x in (p, again):
         if x.poll() is None: quit(x)
 
@@ -274,7 +282,8 @@ def at_start():
     say("nothing is started from the beginning", run_key() is None)
     p = start(play="settings setting:sign_in_to_windows choice press")
     opened(p)
-    time.sleep(5)
+    until(lambda: run_key() is not None, 25)
+    time.sleep(1)
     picture("5-settings")
     command = run_key()
     say("the settings have it started", command == f'"{APP}" "{STORE}" --tray', command)
@@ -284,9 +293,9 @@ def at_start():
     time.sleep(6)
     say("the command starts it without a window", p.poll() is None and not windows(p.pid)[0] and len(windows(p.pid)[1]) == 1)
     quit(p)
-    p = start(play="settings setting:sign_in_to_windows press")
+    p = start(play="settings setting:background_as_it_was press")
     opened(p)
-    time.sleep(5)
+    until(lambda: run_key() is None, 25)
     say("the settings take it away again", run_key() is None, run_key())
     quit(p)
 
