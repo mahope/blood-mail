@@ -87,10 +87,13 @@ class Box:
         end, honest = time.monotonic() + seconds, 0
         while time.monotonic() < end:
             got, complete = self.all_of(text)
-            if complete:
-                return got == whole and honest > 0, f"{len(got)} of {len(whole)} after {honest} answers that were not complete"
-            honest += 1
-        return False, "it was never complete"
+            if complete and got != whole:
+                return False, f"{len(got)} of {len(whole)} after {honest} answers that were not complete"
+            if complete and honest > 0:
+                return True, ""
+            # The daemon can need a moment to see that the process has gone. Until then it knows the answer from before.
+            honest += not complete
+        return False, f"{honest} answers were not complete, and none after them was"
 
     def found(self, text):
         r = self.run("search", text, "--json")
@@ -103,6 +106,34 @@ class Box:
 def stop(d):
     d.terminate() if not WINDOWS else kill(d.pid)
     d.wait(60)
+
+
+def pile():
+    """The process goes just after it has read all of a larger pile, with its index and without. Nobody is told too early that all was looked through."""
+    home = os.path.realpath(tempfile.mkdtemp(prefix="seek-"))
+    try:
+        b = Box(home)
+        index = b.store + ".search"
+        b.add(*["mizzen"] * 120)
+        d = b.daemon()
+        ok("all of a larger pile is read", until(lambda: b.all_of("mizzen")[1], 120))
+        whole, _ = b.all_of("mizzen")
+        ok("and found", len(whole) == 50 or len(whole) == 120, len(whole))
+        for lost in (False, True):
+            was = processes()
+            kill(was[0])
+            if lost:
+                until(lambda: was[0] not in processes(), 10)
+                for end in ("", "-wal", "-shm"):
+                    until(lambda: not os.path.exists(index + end) or not os.remove(index + end), 5)
+            good, how = b.never_too_little("mizzen", whole)
+            ok(f"the process is killed {'and its index is lost' if lost else 'when all is read'}: no search claims too much, and then the same is found", good, how)
+            ok("another process has it", until(lambda: [p for p in processes() if p not in was]))
+        stop(d)
+    finally:
+        for p in processes():
+            kill(p)
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def main():
@@ -126,22 +157,6 @@ def main():
         ok("without the process, ordinary words are found", b.found("about") == 4)
         ok("another process begins", until(lambda: [p for p in processes() if p not in was]))
         ok("and finds the same", until(lambda: b.found("anchor") == 1))
-
-        # It goes just after it has read all of a larger pile, with its index and without. Nobody is told that everything was looked through before it was.
-        b.add(*["mizzen"] * 120)
-        ok("all of a larger pile is read", until(lambda: b.all_of("mizzen")[1], 120))
-        whole, _ = b.all_of("mizzen")
-        ok("and found", len(whole) == 50 or len(whole) == 120, len(whole))
-        for lost in (False, True):
-            was = processes()
-            kill(was[0])
-            if lost:
-                until(lambda: was[0] not in processes(), 10)
-                for end in ("", "-wal", "-shm"):
-                    until(lambda: not os.path.exists(index + end) or not os.remove(index + end), 5)
-            good, how = b.never_too_little("mizzen", whole)
-            ok(f"the process is killed {'and its index is lost' if lost else 'when all is read'}: no search claims too much, and then the same is found", good, how)
-            ok("another process has it", until(lambda: [p for p in processes() if p not in was]))
 
         # The daemon is killed. The process is gone with it, and the next daemon has one.
         was = processes()
@@ -192,6 +207,7 @@ def main():
         for p in processes():
             kill(p)
         shutil.rmtree(home, ignore_errors=True)
+    pile()
     print("GREEN" if not bad else f"RED: {bad}", flush=True)
     return 1 if bad else 0
 
