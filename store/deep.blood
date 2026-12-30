@@ -54,11 +54,11 @@ priv struct Split { piece: i64, low: i64, high: i64 }
 /// The index while it is open. `todo` has what is not in it, the newest last, and `taken` what somebody reads now, with its account. `shares` says which
 /// message a row below zero is a share of, `half` which message has only some of its shares yet, `split` which pieces have any,
 /// and `again` what is in it without all of its files, because nobody could read them then.
-priv linear struct Deep { db: bsqlite.Database, path: str, pieces: Vec<Piece>, todo: Vec<(i64, i64)>, missed: Map<i64, i64>, waits: Map<i64, i64>, taken: Map<i64, i64>, shares: Map<i64, i64>, split: Vec<Split>, again: Vec<(i64, i64)>, half: i64 = 0, full: i64 = PIECE_BYTES }
+priv linear struct Deep { db: bsqlite.Database, path: str, pieces: Vec<Piece>, todo: Vec<(i64, i64)>, missed: Map<i64, i64>, waits: Map<i64, i64>, taken: Map<i64, i64>, shares: Map<i64, i64>, split: Vec<Split>, again: Vec<(i64, i64)>, half: i64 = 0, full: i64 = PIECE_BYTES, most: u64 = std.u64.MAX }
 
-/// What the store tells its index, when there is one: messages that came, with their accounts, and those that went. `why` is what went wrong when it was lost, and
-/// `too_much` that a question found more than the engine can keep.
-priv struct Told { on: bool = false, expected: bool = false, came: Vec<(i64, i64)> = [], went: Vec<i64> = [], all_new: bool = false, why: str = "", too_much: bool = false }
+/// What the store tells its index, when there is one: messages that came, with their accounts, and those that went. `why` is what went wrong when it was closed or
+/// lost, `too_much` that a question found more than the engine can keep, and `damaged` that it was taken away because it was damaged.
+priv struct Told { on: bool = false, expected: bool = false, came: Vec<(i64, i64)> = [], went: Vec<i64> = [], all_new: bool = false, why: str = "", too_much: bool = false, damaged: bool = false }
 
 pub fn search_path(store: str) -> str { "$store.search" }
 
@@ -73,23 +73,34 @@ pub fn words_of_message(m: core.Message, raw: [u8]) -> Words {
 
 // ---- opening and closing
 
-/// Uses the index at this path. The file is there already, when it has to be closed to others. One that cannot be used is made again. False when
-/// that did not work either: then a search finds what the store itself has.
+/// Uses the index at this path. The file is there already, when it has to be closed to others. One that is damaged, that another version made, or that
+/// has too much that is gone, is made again. Anything else that goes wrong, such as a disk that is full, leaves it as it is. False when it is not
+/// open: then a search finds what the store itself has.
 pub fn Store.open_search(mut s: Store, path: str) -> bool needs { std.sys.Fs } {
     s.close_search()
+    let harmed: bool = false
     for again in [false, true] {
         if again { clear_search(path) }
         let r: Result<Deep, Error> = try open_deep(path)
-        if move r is .Ok(d) {
-            let agreed: Result<bool, Error> = try compare(mut s, mut d)
-            if agreed == .Ok(true) {
-                shut(std.mem.replace(mut s.deep, .Some(move d)))
-                s.told = Told { on: true, expected: true }
-                return true
+        let wrong: Option<Error> = match move r {
+            .Err(e) => .Some(e.clone()),
+            .Ok(d) => {
+                let agreed: Result<bool, Error> = try compare(mut s, mut d)
+                if agreed == .Ok(true) {
+                    shut(std.mem.replace(mut s.deep, .Some(move d)))
+                    s.told = Told { on: true, expected: true, damaged: harmed }
+                    return true
+                }
+                bsqlite.Database.close(taken_apart(move d))
+                if agreed is .Err(e) { .Some(e.clone()) } else { .None }
             }
-            bsqlite.Database.close(taken_apart(move d))
+        }
+        if wrong is .Some(e) {
+            s.told.why = without_quoted(e.text())
+            if e == damage() { harmed = true } else if e != other_version() { return false }
         }
     }
+    s.told.damaged = harmed
     false
 }
 
@@ -110,7 +121,19 @@ fn Store.fills_pieces_with(mut s: Store, bytes: i64) needs { std.sys.Fs } {
     })
 }
 
-/// What went wrong when the index was lost since it was opened, or nothing. It is for a log, so nothing that the engine quotes is in it: that can be
+/// Has a question that finds more than this be one that finds too much, until the index is closed, for tests.
+fn Store.asks_for_at_most(mut s: Store, messages: u64) needs { std.sys.Fs } {
+    let _ = s.with_deep({ mut s, mut d =>
+        let _ = s
+        d.most = messages
+        .Ok(true)
+    })
+}
+
+/// Whether the index was taken away because it was damaged, since the last time. Whoever makes it again counts them.
+pub fn Store.search_damaged(mut s: Store) -> bool { std.mem.replace(mut s.told.damaged, false) }
+
+/// What went wrong when the index was closed or lost since it was opened, or nothing. It is for a log, so nothing that the engine quotes is in it: that can be
 /// what somebody looked for.
 pub fn Store.search_failed(s: Store) -> str { s.told.why.clone() }
 
@@ -146,7 +169,7 @@ priv fn clear_search(path: str) needs { std.sys.Fs } {
 priv fn open_deep(path: str) -> Deep needs { std.sys.Fs } fails { Error } {
     let r: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_rw_trusted(path)
     match move r {
-        .Err(e) => fail from_engine(e),
+        .Err(e) => fail if e is .Unsupported { damage() } else { from_deep(e) },
         .Ok(db) => {
             let d: Deep = Deep { db: move db, path: path.clone(), pieces: [], todo: [], missed: Map.new(), waits: Map.new(), taken: Map.new(), shares: Map.new(), split: [], again: [] }
             let set: Result<(), Error> = try prepare_deep(mut d)
@@ -163,7 +186,7 @@ priv fn prepare_deep(mut d: Deep) needs { std.sys.Fs } fails { Error } {
     // It can be made again, so what was written last does not have to be on the disk before anything else is done.
     d.script("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16384;")?
     let r: Result<bsqlite.RowSet, bsqlite.Error> = try d.db.returning("PRAGMA user_version")
-    let have: i64 = match move r { .Ok(got) => int(got, 0, 0), .Err(e) => fail from_engine(e) }
+    let have: i64 = match move r { .Ok(got) => int(got, 0, 0), .Err(e) => fail if e is .Unsupported { damage() } else { from_deep(e) } }
     if have == 0 {
         d.script("""
             BEGIN IMMEDIATE;
@@ -179,7 +202,7 @@ priv fn prepare_deep(mut d: Deep) needs { std.sys.Fs } fails { Error } {
             PRAGMA user_version = $DEEP_FORMAT;
             COMMIT;
             """)?
-    } else if have != DEEP_FORMAT { fail .Invalid { why: "another version made this index" } }
+    } else if have != DEEP_FORMAT { fail other_version() }
     let p: bsqlite.RowSet = d.rows("SELECT id, low, high, messages, bytes, gone, terms FROM pieces ORDER BY id", [])?
     d.pieces = [Piece { id: int(p, i, 0), low: int(p, i, 1), high: int(p, i, 2), messages: int(p, i, 3), bytes: int(p, i, 4), gone: int(p, i, 5), terms: int(p, i, 6) } for i in 0..p.len()]
     // A message that was not finished is read again.
@@ -271,18 +294,37 @@ priv fn Deep.drop_shares(mut d: Deep, id: i64, counted: bool = true) needs { std
 
 priv fn Deep.script(mut d: Deep, sql: str) needs { std.sys.Fs } fails { Error } {
     let r: Result<bsqlite.Outcome, bsqlite.Error> = try d.db.exec(sql)
-    if r is .Err(e) { fail from_engine(e) }
+    if r is .Err(e) { fail from_deep(e) }
 }
 
 priv fn Deep.run(mut d: Deep, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
     let r: Result<i64, bsqlite.Error> = try d.db.exec_params(sql, params)
-    if r is .Err(e) { fail from_engine(e) }
+    if r is .Err(e) { fail from_deep(e) }
 }
 
 priv fn Deep.rows(mut d: Deep, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
     let r: Result<bsqlite.RowSet, bsqlite.Error> = try d.db.query_params(sql, params)
-    match move r { .Ok(got) => got, .Err(e) => fail if e is .ResourceLimit { too_much() } else { from_engine(e) } }
+    match move r { .Ok(got) => got, .Err(e) => fail from_deep(e) }
 }
+
+/// The rows with these words. It can be that they are more than the engine can keep.
+priv fn Deep.finds(mut d: Deep, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    let r: Result<bsqlite.RowSet, bsqlite.Error> = try d.db.query_params(sql, params)
+    match move r {
+        .Ok(got) => {
+            if got.len() > d.most { fail too_much() }
+            got
+        }
+        .Err(e) => fail if e is .ResourceLimit { too_much() } else { from_deep(e) },
+    }
+}
+
+/// Only what says that the file itself is wrong is damage.
+priv fn from_deep(e: bsqlite.Error) -> Error { if e is .Corrupt | .InvalidHeader | .Truncated { damage() } else { from_engine(e) } }
+
+fn damage() -> Error { .Invalid { why: "the index is damaged" } }
+
+priv fn other_version() -> Error { .Invalid { why: "another version made this index" } }
 
 /// Finds what the index does not have, and takes out what the store does not have. A message is the same when its number and the sum of its bytes
 /// are. False when so much is gone that a new one is better.
@@ -351,7 +393,8 @@ priv fn Deep.take_out(mut d: Deep, ids: Vec<i64>) needs { std.sys.Fs } fails { E
 priv fn Deep.ends(mut d: Deep, r: Result<(), Error>) needs { std.sys.Fs } fails { Error } {
     if r is .Err(e) {
         d.script("ROLLBACK") ?? ()
-        fail e.clone()
+        // What is known of the pieces can be ahead of the file now, so it is closed.
+        fail if e == too_much() { Error.Database { why: "a step found too much" } } else { e.clone() }
     }
     d.script("COMMIT")?
 }
@@ -364,8 +407,8 @@ fn too_much() -> Error { .Invalid { why: "a question found too much" } }
 /// Whether a question since the last time found too much, so that its answer says nothing.
 pub fn Store.found_too_much(mut s: Store) -> bool { std.mem.replace(mut s.told.too_much, false) }
 
-/// Runs something with the index, and closes it for good when that fails: it is made again the next time the store is opened. What the
-/// store itself has is still searched.
+/// Runs something with the index, and closes it when that fails. It is taken away only when it is damaged. Else it is as it was after the last step that
+/// went well, and can be opened again. What the store itself has is still searched.
 fn Store.with_deep<T>(mut s: Store, work: |mut Store, mut Deep| -> Result<T, Error>) -> Option<T> needs { std.sys.Fs } {
     let had: Option<Deep> = std.mem.replace(mut s.deep, .None)
     let .Some(d) = move had else { return .None }
@@ -382,8 +425,9 @@ fn Store.with_deep<T>(mut s: Store, work: |mut Store, mut Deep| -> Result<T, Err
             }
             let path: str = d.path.clone()
             bsqlite.Database.close(taken_apart(move d))
-            clear_search(path)
-            s.told = Told { expected: true, why: without_quoted(e.text()) }
+            let harmed: bool = e == damage()
+            if harmed { clear_search(path) }
+            s.told = Told { expected: true, why: without_quoted(e.text()), damaged: harmed }
             .None
         }
     }
@@ -714,7 +758,7 @@ fn Store.deep_ids(mut s: Store, terms: Vec<core.Term>, from: i64, to: i64) -> Ve
                     sql.push(" AND ${column_of(t, p.id)} MATCH ?")
                     given.push(phrase_of(t.words, t.prefix))
                 }
-                let r: bsqlite.RowSet = d.rows(sql, given)?
+                let r: bsqlite.RowSet = d.finds(sql, given)?
                 for i in 0..r.len() {
                     let at: i64 = int(r, i, 0)
                     if at >= 0 { if at >= from { out.push(at) } } else if d.shares.get_cloned(at) is .Some(id) && id >= from && id < to { out.push(id) }
@@ -739,7 +783,7 @@ priv fn Deep.in_shares(mut d: Deep, way: Vec<core.Term>, from: i64, to: i64) -> 
         let here: Vec<i64> = []
         for x in d.split.clone() {
             if x.high < low || x.low >= high { continue }
-            let r: bsqlite.RowSet = d.rows("SELECT rowid FROM p${x.piece} WHERE rowid < 0 AND ${column_of(t, x.piece)} MATCH ?", [phrase_of(t.words, t.prefix)])?
+            let r: bsqlite.RowSet = d.finds("SELECT rowid FROM p${x.piece} WHERE rowid < 0 AND ${column_of(t, x.piece)} MATCH ?", [phrase_of(t.words, t.prefix)])?
             for i in 0..r.len() { if d.shares.get_cloned(int(r, i, 0)) is .Some(id) && id >= low && id < high { here.push(id) } }
         }
         here.sort_by { a, b => b.cmp(a) }
@@ -775,23 +819,23 @@ pub fn Store.is_in_file(mut s: Store, id: i64, q: core.Query) -> bool needs { st
             if t.out || !(t.field is .Any) { continue }
             let ways: Vec<Vec<str>> = core.other_ways(t.words)
             ways.push(t.words.clone())
-            for w in ways { if !any && d.rows("SELECT rowid FROM p$piece WHERE files MATCH ? AND rowid >= ? AND rowid <= ? LIMIT 1", [phrase_of(w, t.prefix), num(low), num(high)])?.len() > 0 { any = true } }
+            for w in ways { if !any && d.finds("SELECT rowid FROM p$piece WHERE files MATCH ? AND rowid >= ? AND rowid <= ? LIMIT 1", [phrase_of(w, t.prefix && !is_short_term(t)), num(low), num(high)])?.len() > 0 { any = true } }
         } }
         any
     } }) ?? false
 }
 
-/// The messages with one of these in a file, newest first. The first letter or two of a word are in nearly every file, so they are not looked for.
+/// The messages with one of these in a file, newest first. One or two letters are looked for as a whole word: nearly every file
+/// has a word that begins with them.
 fn Store.found_inside(mut s: Store, terms: Vec<core.Term>) -> Vec<i64> needs { std.sys.Fs } {
     s.with_deep({ mut s, mut d => try {
         let _ = s
         let out: Vec<i64> = []
         for p in d.pieces.clone() { if p.messages > 0 { for t in terms {
-            if is_short_term(t) { continue }
             let ways: Vec<Vec<str>> = core.other_ways(t.words)
             ways.push(t.words.clone())
             for w in ways {
-                let r: bsqlite.RowSet = d.rows("SELECT rowid FROM p${p.id} WHERE files MATCH ?", [phrase_of(w, t.prefix)])?
+                let r: bsqlite.RowSet = d.finds("SELECT rowid FROM p${p.id} WHERE files MATCH ?", [phrase_of(w, t.prefix && !is_short_term(t))])?
                 for i in 0..r.len() {
                     let at: i64 = int(r, i, 0)
                     if at >= 0 { out.push(at) } else if d.shares.get_cloned(at) is .Some(id) { out.push(id) }
