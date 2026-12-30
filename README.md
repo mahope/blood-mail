@@ -642,8 +642,10 @@ build/mail devices new-key --without Laptop
 ```
 
 `share` takes the whole choice each time, and `share none` ends all of it. What you leave out stays on every device that has it, and nothing is deleted. An account that you add
-later is not shared before you say so. If a device already has an account that another one shares, the two are joined, unless you have left it out on that device. The signatures and
-the name of an account go along with it, and so do all signatures that belong to no address, as soon as one account is shared.
+later is not shared before you say so. If a device already has an account that another one shares, the two are joined, unless you have left it out on that device.
+What each of them has said about that account stays, and only what you change after that goes to the others. A signature in other words than theirs stays that device's own. The signatures and
+the name of an account go along with it, and so do all signatures that belong to no address, as soon as one account is shared. While a device shares nothing, what you do to those there is not told to the others, and nothing changes
+them there. If you share again, a signature that you deleted in between comes back, and one that was changed is there twice. What you left out on a device is forgotten when you sign out there.
 
 Write the code down. Nobody can give you another one, and it is needed with the password on each new device. A new device shows you which devices are there
 before it takes anything, and the others ask you about the new one. An account that comes from another device is read-only and has no password there, until
