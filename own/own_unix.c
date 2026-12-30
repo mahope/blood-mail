@@ -35,6 +35,55 @@ int32_t mail_own_most_memory(uint64_t bytes) {
     if (most.rlim_cur > most.rlim_max) { most.rlim_cur = most.rlim_max; }
     return setrlimit(RLIMIT_DATA, &most) == 0 ? 1 : -1;
 }
+#elif defined(__APPLE__)
+#include <errno.h>
+#include <membership.h>
+#include <sys/acl.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/resource.h>
+
+/* A core file is the only dump of memory that macOS makes. The report of a crash has the registers and the calls, and not the memory. */
+int32_t mail_own_no_dumps(void) {
+    struct rlimit none = {0, 0};
+    return setrlimit(RLIMIT_CORE, &none) == 0 ? 1 : -1;
+}
+
+int32_t mail_own_has_no_dumps(void) {
+    struct rlimit now;
+    if (getrlimit(RLIMIT_CORE, &now) != 0) { return -1; }
+    return now.rlim_cur == 0 && now.rlim_max == 0;
+}
+
+int32_t mail_own_most_memory(uint64_t bytes) { (void)bytes; return 0; }
+
+/* The mode does not say everything here. A file with 0600 can have an access list that lets others in, also one that it took over
+   from its folder, and on a disk that ignores who owns what, everybody is the owner. 1 is that nobody else is let in that way, 0 is
+   that somebody is, and -1 is that the system did not say. What only keeps others out is no harm: each home folder has such a line. */
+static int32_t is_only_mine(int fd) {
+    struct statfs disk;
+    if (fstatfs(fd, &disk) != 0) { return -1; }
+    if (disk.f_flags & MNT_IGNORE_OWNERSHIP) { return 0; }
+    uuid_t me;
+    if (mbr_uid_to_uuid(geteuid(), me) != 0) { return -1; }
+    errno = 0;
+    acl_t list = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    /* A disk that knows no lists has none. */
+    if (list == NULL) { return errno == ENOENT || errno == ENOTSUP ? 1 : -1; }
+    int32_t out = 1;
+    acl_entry_t line;
+    for (int which = ACL_FIRST_ENTRY; out == 1 && acl_get_entry(list, which, &line) == 0; which = ACL_NEXT_ENTRY) {
+        acl_tag_t kind;
+        if (acl_get_tag_type(line, &kind) != 0) { out = -1; break; }
+        if (kind == ACL_EXTENDED_DENY) { continue; }
+        guid_t *who = acl_get_qualifier(line);
+        if (who == NULL) { out = -1; break; }
+        if (memcmp(who, me, sizeof(me)) != 0) { out = 0; }
+        acl_free(who);
+    }
+    acl_free(list);
+    return out;
+}
 #else
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
@@ -48,7 +97,12 @@ int32_t mail_own_check_handle(uint64_t handle) {
     struct stat st;
     if (fstat((int)handle, &st) != 0) { return -1; }
     if (st.st_uid != geteuid()) { return 2; }
-    return (st.st_mode & 077) == 0;
+    if ((st.st_mode & 077) != 0) { return 0; }
+#ifdef __APPLE__
+    return is_only_mine((int)handle);
+#else
+    return 1;
+#endif
 }
 
 int64_t mail_own_room(const uint8_t *path, size_t length) {
