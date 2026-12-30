@@ -191,17 +191,21 @@ CSS, and mail that is written today uses it. So `page` in `safe/page.blood` keep
 what it writes is a number of ours.** `p/3` is picture 3, `f/0` is font 0 and `l/7` is link 7, and what they stand for is in lists beside the HTML.
 Whoever shows the page gives it what the numbers stand for and nothing else, so nothing in the page can ask for more, whatever the CSS does.
 
-- Nothing is copied. HTML and CSS are read as tokens and written again, and a string is always written as a string. `url()`, and strings in `image-set()`
-  and its like, become numbers. `var()` and `attr()` cannot bring a string to a place where it is an address. `@import` is left out.
-- A font can only be on the net, in the message, or in the HTML. No string that looks like a file or another computer is kept anywhere, and in names `/`,
+- Nothing is copied. A sheet is read as rules and declarations, and what is on our lists of properties, functions and signs is written again. A value is read
+  for the property that it is written for, and is written whole or not at all. There are no comments in what is written. So whoever reads it finds the rules that we judged.
+- `var()`, `attr()` and properties of one's own (`--a`) are left out, because they bring something to a place where it was not judged. A declaration before
+  it that does without them counts again, as in a browser that does not know them. `@import` is left out too.
+- A font can only be on the net, in the message, or in the HTML. No string that looks like a file or another computer is kept as a name, and in names `/`,
   `\` and `:` become `_`: whoever lays out the page may look for a font by any of them, and on Windows that alone would tell another computer who the owner is.
 - Pictures on other computers are fetched only when the reader asks, and then all of them at once. If only those that are shown were fetched, `:hover` and
   `@media` would tell the sender what the reader does and how wide the window is.
-- Scripts, forms, frames, `svg` and `math` are gone. At most 100 elements are open at one time, because an engine calls itself for each of them. Lengths
-  in filters and shadows are kept to what can be seen.
-- What a link shows and where it leads is still judged by `clean`, which reads only the text. So rules can show signs, numbers and pictures before and after
-  something, and no letters, and nothing turns letters around. A page can still move the words of a link past each other. So the app asks `misleads` about
-  the words as they were drawn, too. A font that came with the message can draw one letter as another, and no text tells that. Only the address of the link itself does.
+- Scripts, forms, frames, `svg` and `math` are gone. At most 100 elements are open at one time, because an engine calls itself for each of them.
+- Nothing can be made larger than a page by multiplying: there is no `scale()`, `matrix()`, `skew()` or `zoom`, a sum has at most 8 numbers, and at most 10 columns stand beside
+  each other. Lengths in filters and shadows are kept to what can be seen. All CSS of a message together has at most 5,000 selectors and 400,000 words, in 4 MiB.
+- What a link shows and where it leads is still judged by `clean`, which reads only the text. So rules bring no words. `content` can be a picture or a few signs, without full stops,
+  colons and slashes. An item of a list can have a dot, a number or a letter, and no string and no name of a `@counter-style`. Nothing turns letters around. A page can still move the
+  words of a link past each other. So the app asks `misleads` about the words as they were drawn, too. A font that came with the message can draw one letter as another, and no text
+  tells that. Only the address of the link itself does. `cut` says when words were left out.
 - A picture that is hidden has a number, because a rule can show it again on a phone. When there is no such rule, `unseen` has the number, and it is not
   fetched: then all it can do is tell the sender something.
 
