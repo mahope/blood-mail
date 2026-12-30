@@ -18,6 +18,7 @@ The first commit of this folder is the source as it was. Everything after that i
 - On Windows the height of a line comes from the numbers in a font that Windows itself uses, as in browsers there.
 - `Doc.prefer_dark` says that the reader prefers dark, for `prefers-color-scheme`.
 - `Doc.dots` lays a page out for a screen with more than one dot to a pixel, with the rules that were there for `zoom`.
+- `Doc.letters` counts the letters that there is no font for.
 - `Doc.leaves` gives what is in the page in the order it was written.
 - The names that Android has for its fonts. A family that it does not have, such as `Inter`, is passed over for the next in the list.
 - `Doc.nearest` and `TextRun.node` say where a piece of text comes from.
