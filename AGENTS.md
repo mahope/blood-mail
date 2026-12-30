@@ -10,6 +10,8 @@ export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs 
 blood check                                       # types, ownership and access, about a second
 blood lint core safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
+ENGINE_FULL=1 blood test engine --release          # the engine with its real limits and long pages; do it after changing its rules or its
+                                                  # drawing. Without it, that is tried with small limits; about a minute
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 scripts/mutants.sh --check                        # only whether the broken code builds; much faster, do it first with new lines
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
