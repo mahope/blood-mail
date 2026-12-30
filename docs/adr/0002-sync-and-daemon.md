@@ -119,14 +119,15 @@ changed was not reviewed. The limits we know:
 - Certificate Transparency is not checked.
 - Only x86-64 Linux was measured for constant time.
 
-On a Mac `vault` still refuses, because the check of the file permissions has not been tried there. On Windows it was tried
+On a Mac `vault` refused until 2026-12-30, when the check of the file permissions was tried there: `scripts/mac-test.sh`. The mode of a file is not all
+there: an access list can let in others, and a disk can ignore who owns what. A file or folder with either is refused. On Windows it was tried
 the same day ([ADR 3](0003-app-and-daemon.md)), and so was TLS: a public server was let in, and a certificate signed by itself was
 refused with the reason. The system
 that the program was built for decides, and no setting or variable does. Released builds are never made with `--dev`.
 
 **Secrets are in as few places as possible.** They are moved and not copied, and the buffers that held a key or a
 password are wiped. That is the best we can do and not a promise: the compiler and the libraries can leave copies on a stack,
-and the daemon has the password of each account in its memory while it runs. So on Linux the programs also ask the system for no core dumps, both
+and the daemon has the password of each account in its memory while it runs. So on Linux and a Mac the programs also ask the system for no core dumps, both
 with the limit on their size and with the mark that counts when another program takes them. The package `own` does it in C,
 since Blood has no way to it. On other systems nothing does.
 
