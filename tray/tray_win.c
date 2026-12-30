@@ -81,7 +81,7 @@ static void ask(LONG what) {
 
 static HICON own_icon(void) {
     HICON i = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
-    return i != NULL ? i : LoadIconW(NULL, IDI_APPLICATION);
+    return i != NULL ? i : LoadIconW(NULL, MAKEINTRESOURCEW(32512));
 }
 
 static void describe(NOTIFYICONDATAW *d) {
@@ -144,10 +144,10 @@ static HICON number(int n) {
     HBITMAP large = CreateDIBSection(dc, &about, DIB_RGB_COLORS, (void **)&from, NULL, 0);
     about.bmiHeader.biWidth = size;
     about.bmiHeader.biHeight = -size;
-    HBITMAP small = CreateDIBSection(dc, &about, DIB_RGB_COLORS, (void **)&to, NULL, 0);
+    HBITMAP drawn = CreateDIBSection(dc, &about, DIB_RGB_COLORS, (void **)&to, NULL, 0);
     HBITMAP mask = CreateBitmap(size, size, 1, 1, NULL);
     HICON out = NULL;
-    if (dc != NULL && large != NULL && small != NULL && mask != NULL) {
+    if (dc != NULL && large != NULL && drawn != NULL && mask != NULL) {
         wchar_t text[4];
         if (n > 99) { wcscpy(text, L"99"); } else { _snwprintf(text, 3, L"%d", n); }
         text[3] = 0;
@@ -185,11 +185,11 @@ static HICON number(int n) {
         SelectObject(dc, was);
         DeleteObject(font);
         DeleteObject(red);
-        ICONINFO i = { .fIcon = TRUE, .hbmMask = mask, .hbmColor = small };
+        ICONINFO i = { .fIcon = TRUE, .hbmMask = mask, .hbmColor = drawn };
         out = CreateIconIndirect(&i);
     }
     if (mask != NULL) { DeleteObject(mask); }
-    if (small != NULL) { DeleteObject(small); }
+    if (drawn != NULL) { DeleteObject(drawn); }
     if (large != NULL) { DeleteObject(large); }
     if (dc != NULL) { DeleteDC(dc); }
     return out;
