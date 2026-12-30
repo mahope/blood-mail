@@ -33,6 +33,7 @@ static int composed, cover_on, stays;
 static volatile long cover, keys_ui;
 static RECT cover_at;
 static mv_view *held;
+static volatile long swapped;
 static char *pages[16];
 static int page_count;
 
@@ -123,12 +124,23 @@ void try_place(int32_t i, float x, float y, float w, float h, int32_t seen) {
         cover = seen;
         return;
     }
-    if (i < 0 || i >= count || !slots[i].v) return;
+    if (i < 0 || i >= count) return;
+    if (swapped && i < 2) i = 1 - i;
+    if (!slots[i].v) return;
     double s = scale();
     if (seen != slots[i].want) { slots[i].want = seen; wv_show(slots[i].v, seen); }
     if (seen) wv_place(slots[i].v, (int)lround(x * s), (int)lround(y * s), (int)lround(w * s), (int)lround(h * s));
 }
-void try_placed(void) { if (composed) wv_commit(); }
+int32_t try_order(void);
+HRESULT WINAPI DwmFlush(void);
+void try_placed(void) {
+    static RECT was[2];
+    RECT is[2] = {slots[0].v ? wv_at(slots[0].v) : was[0], slots[1].v ? wv_at(slots[1].v) : was[1]};
+    if (!composed || !memcmp(was, is, sizeof was)) { if (composed) wv_commit(); return; }
+    memcpy(was, is, sizeof was);
+    if (try_order() == 3) DwmFlush(); /* what `ui` has drawn is on the screen only now */
+    wv_commit();
+}
 
 /* On the thread of the window, for the other one. */
 typedef struct { int i; const char *a, *b; int n; } Asked;
@@ -325,7 +337,8 @@ static void whose_focus(const char *when) {
     HWND f = GetForegroundWindow();
     GetGUIThreadInfo(GetWindowThreadProcessId(f, NULL), &g);
     if (g.hwndFocus) GetClassNameA(g.hwndFocus, name, sizeof name);
-    note("focus", "%s: front=%d keys go to %s", when, f == window, g.hwndFocus == window ? "ui" : name);
+    DWORD pid = 0, tid = GetWindowThreadProcessId(g.hwndFocus, &pid);
+    note("focus", "%s: front=%d keys go to %s, in our process %d, on the thread of the window %d", when, f == window, g.hwndFocus == window ? "ui" : name, pid == GetCurrentProcessId(), tid == GetWindowThreadProcessId(window, NULL));
 }
 static void clipboard(const char *when) {
     char all[900] = "";
@@ -349,6 +362,72 @@ static const char PAINTED[] = "(()=>{const p=performance.getEntriesByName('first
 static double painted(int i) {
     for (int n = 0; n < 200; n++) { double t = atof(eval(i, PAINTED)); if (t > 0) return t; Sleep(5); }
     return -1;
+}
+
+/* How long until something else is seen in the message, by looking at the screen itself. */
+typedef struct { HDC screen, dc; HBITMAP b; uint32_t *bits, *old; int high; POINT p; } Eye;
+static Eye eye(int x_pt) {
+    Eye e = {0};
+    RECT r;
+    GetClientRect(window, &r);
+    e.high = r.bottom - 120;
+    e.p = (POINT){(LONG)(x_pt * scale()), 120};
+    ClientToScreen(window, &e.p);
+    e.screen = GetDC(NULL);
+    e.dc = CreateCompatibleDC(e.screen);
+    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), 1, -e.high, 1, 32, BI_RGB, 0, 0, 0, 0, 0}, {{0}}};
+    e.b = CreateDIBSection(e.dc, &info, DIB_RGB_COLORS, (void **)&e.bits, NULL, 0);
+    SelectObject(e.dc, e.b);
+    e.old = malloc(e.high * 4);
+    return e;
+}
+static void look(Eye *e) { BitBlt(e->dc, 0, 0, 1, e->high, e->screen, e->p.x, e->p.y, SRCCOPY); GdiFlush(); }
+static double until_seen(Eye *e, Work f, void *x) {
+    look(e);
+    memcpy(e->old, e->bits, e->high * 4);
+    double t = now();
+    on_ui(f, x);
+    while (now() - t < 4000) { look(e); if (memcmp(e->old, e->bits, e->high * 4)) return now() - t; }
+    return -1;
+}
+static long ui_swap(void *x) { (void)x; swapped = !swapped; PostMessageW(window, WM_NULL, 0, 0); return 0; }
+/* The page is written into the one that is there, by us, instead of a new one that is asked for. */
+static long ui_write(void *x) {
+    Asked *q = x;
+    int n;
+    char *t = whole(q->a, &n), *js = malloc(n * 6 + 200), *p = js;
+    p += sprintf(p, "document.body.lastElementChild.innerHTML=\"");
+    for (int i = 0; i < n; i++) {
+        unsigned char c = t[i];
+        if (c < 32 || c == '"' || c == '\\' || c == '<') p += sprintf(p, "\\u%04x", c); else *p++ = c;
+    }
+    strcpy(p, "\";0");
+    mv_test_eval(slots[q->i].v, js);
+    free(js);
+    free(t);
+    return 0;
+}
+static void switches(const char *when) {
+    Eye e = eye(640);
+    char a[300] = "", b[300] = "", c[300] = "";
+    for (int i = 0; i < 10; i++) {
+        double t = until_seen(&e, ui_show, &(Asked){.i = 0, .a = pages[(i + 1) % page_count]});
+        snprintf(a + strlen(a), sizeof a - strlen(a), " %.0f", t);
+        Sleep(400);
+    }
+    for (int i = 0; i < 10; i++) {
+        double t = until_seen(&e, ui_write, &(Asked){.i = 0, .a = pages[(i + 1) % page_count]});
+        snprintf(b + strlen(b), sizeof b - strlen(b), " %.0f", t);
+        Sleep(400);
+    }
+    for (int i = 0; i < 10; i++) {
+        double t = until_seen(&e, ui_swap, NULL);
+        snprintf(c + strlen(c), sizeof c - strlen(c), " %.0f", t);
+        Sleep(400);
+    }
+    note("seen", "%s, a new page, ms:%s", when, a);
+    note("seen", "%s, written into the page, ms:%s", when, b);
+    note("seen", "%s, two views change places, ms:%s", when, c);
 }
 
 static BOOL CALLBACK find(HWND w, LPARAM x) {
@@ -391,7 +470,26 @@ static DWORD WINAPI drive(LPVOID x) {
         if (slots[i].broken) goto end;
     }
     if (getenv("TRY_SHORT")) {
-        for (int i = 0; i < 3; i++) { follow(600, 60); Sleep(600); }
+        for (int i = 0; i < 2; i++) { follow(600, 60); Sleep(600); }
+        if (getenv("TRY_SWITCH")) {
+            switches("views ready");
+            memory("before a long one");
+            Eye e = eye(640);
+            double t = until_seen(&e, ui_show, &(Asked){.i = 0, .a = getenv("TRY_LONG")});
+            Sleep(3000);
+            measure_page(0);
+            note("long", "%ld points high, seen after %.0f ms", slots[0].height, t);
+            Sleep(3000);
+            memory("with a long one");
+            picture("9-long");
+            follow(600, 60);
+            on_ui(ui_home, NULL);
+            eval(0, "getSelection().selectAllChildren(document.body)");
+            clear_clipboard();
+            note("copy", "asked for by us, with the keys in ui: %s", eval(0, "document.execCommand('copy')"));
+            Sleep(500);
+            clipboard("copied by us");
+        }
         goto end;
     }
     Sleep(600);
@@ -467,6 +565,7 @@ static DWORD WINAPI drive(LPVOID x) {
         wait_for(&slots[0].loaded, n + 1, 8000);
         note("bridge", "scripts in the page have a way to the program: %s", eval(0, "String(!!(window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage))"));
         for (int way = 0; way < 4; way++) {
+            if (way == 2) continue; /* the browser's own way to save opens a box and waits */
             char w[80];
             snprintf(w, sizeof w, "%s", eval(0, way == 3 ? "(()=>{const b=document.querySelector('a').getBoundingClientRect();return [b.left+5,b.top+5].map(Math.round).join()})()"
                                                          : "(()=>{const b=document.querySelector('img').getBoundingClientRect();return [b.left+9,b.top+9].map(Math.round).join()})()"));
