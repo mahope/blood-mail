@@ -75,9 +75,20 @@ an account that is used here: that is a question of its own.
 
 ADR 20 said that an agent can be given these. It cannot. The command reads the password, the code and the invitation from the terminal or a pipe and puts them in the vault; the action has none of them, and only says that they are there. They need a daemon that runs.
 
-**When two have the same:** the first time that an account or a signature here meets one from another device, what is here stays. After that each field that was changed goes to the others, and if two changed the same
-one, the last to reach the server counts. A field that did not change there changes nothing here, also when it is another one than here. Of the addresses to send from, only what was put in or taken out is. A signature written at an address in other
-words than what all agreed on belongs to that device: it is not sent, and nothing from elsewhere writes over it or deletes it. What came and could not be done yet, such as using a signature that has not come, is noted on its row (`waits`) and is done later, and only that. If two devices shared the same mail account at the same moment, the piece with the smaller name stays, and the other is removed from the server.
+**When two have the same**, or change it, one function decides (`merged` in `devices/merge.blood`). It compares what all agreed on before, what came, and how it looked here when that was last put in place:
+
+- A field is taken in only when it differs from what all agreed on before. So another name on the desk, or a new key, does not bring the desk's old signature with it.
+- What the owner changed here in the meantime stays and is sent. If two changed the same one, the last to reach the server counts.
+- The first time that an account or an address here meets one from another device, what only one of them says is for both, and where both say something each keeps its own, until one of them is changed.
+- **No words are lost.** When a signature from elsewhere takes the place of one here that the others never had, or the other way round, the old one is kept beside it once, as a signature that belongs to no address, called "Kept from this device".
+- What something from another device does here, such as an address that loses the signature that was deleted there, is not a change by the owner, and is not sent back as one.
+- A signature that was written anew here and deleted there stays, and is a new one for the others.
+- Of the addresses to send from, each that was put in or taken out is one change.
+- Which signature an address uses is remembered by its number here, and not by the name of its piece, because it gets that name later. A signature that the others do not have is `?` for them, until it has one.
+- What came and could not be done yet, such as something about an address that the account has not said that it has, is noted on its row (`@waits`) and done later, and only that. The state says what waits.
+- A piece is in place together with its row, or neither is, wherever the program ends.
+
+If two devices shared the same mail account at the same moment, the piece with the smaller name stays, and the other is removed from the server.
 
 **What a hostile server can do:** say nothing, or say old things. An answer that does not get any further is not asked for again at once, and one that the store would not have is said as a problem and
 stops nothing else. The same piece twice in one reading, or one that comes in the wrong order, is not taken, and after 100 pages or 5000 pieces it is not listened to until later. When it
