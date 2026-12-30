@@ -16,7 +16,7 @@ and kept in the store. The draft goes away in the same step, so a message is a d
 **It waits for ten seconds first**, and can be taken back. The owner can choose 5, 20 or 30 instead in the window. An agent cannot. `undo` puts the draft back as it was. **When the window is
 closed before that**, it asks: send it now, keep it as a draft, or do not close. It asks the store what is on its way, so a message from another window or from the command line
 is in the question too. It says how many seconds are left, and closes by itself when they are gone. Sent now, it has at most
-20 seconds. What does not get away is sent the next time. **When the system ends the program without asking**, nothing is hurried. The next time the program starts, the message is a
+20 seconds. What does not get away is sent the next time. **When the system ends the program without asking**, nothing is hurried. When the program starts after the message was to leave, it is a
 draft again, and a notice says so: nobody would see it go days later. A message that had already been tried, or that the owner said could go, is still sent.
 What an agent sent becomes a draft instead ([ADR 8](0008-agents.md)).
 

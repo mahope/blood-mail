@@ -49,7 +49,7 @@ has worked. Nothing that can still be taken back is waiting then, or the new ver
 An installer that uses the Restart Manager is heard, and so is `WM_CLOSE` to the hidden window, whose class begins with `mail.window.`. Both mean "quit". A
 `WM_CLOSE` to the window that can be seen only means what the button does, so a program that wants the files has to ask the hidden one too.
 When Windows itself is ending, the program does nothing: it is stopped where it is, the store can take that, and a message that could still be taken
-back is not sent sooner because of it. It is a draft again the next time, and that is said.
+back is not sent sooner because of it. When the program starts after its time, it is a draft again, and that is said.
 
 ## Not done
 
