@@ -234,10 +234,11 @@ for name, html in (("for-ever", "<div style='display:flex;flex-direction:column'
     print(f"      {name}: shown as {'HTML' if share(im, (255, 0, 255))[1] > 500 else 'text'}")
     ok(f"{name}: it closes", w.close())
 
-# A page that takes for ever. The rule looks for a `b` before nine paragraphs, and there is none, so every choice of nine among them all is tried.
+# A page that takes for ever: at the word in the first one, this trial makes what draws stand still, see still.py. The rule in the second looks for a
+# `b` before nine paragraphs, and there is none. An engine that tries every choice of nine never ends, and one that does not shows the page.
 # After the time that a message has, what draws is stopped and the text is shown. Meanwhile the window answers.
-for name, rule in (("hangs", "b~p~p~p~p~p~p~p~p~p"),):
-    hang = f"<style>{rule}{{color:red}}</style><p style='background:#ff00ff'>Before</p>" + "<p>The text of it</p>" * 400
+for name, rule, first in (("hangs", "p", "trystandstill"), ("chooses", "b~p~p~p~p~p~p~p~p~p", "Before")):
+    hang = f"<style>{rule}{{color:red}}</style><p style='background:#ff00ff'>{first}</p>" + "<p>The text of it</p>" * 400
     began = time.monotonic()
     w = Open(store(name, f"<body>{hang}</body>"))
     drew = set()
@@ -256,9 +257,13 @@ for name, rule in (("hangs", "b~p~p~p~p~p~p~p~p~p"),):
     im = w.still(f"{name}-0")
     left = set(kids(w.p.pid)) & drew
     print(f"      {name}: words after {words and round(words, 1)} s, asked {frames} times, slowest answer {slow:.2f} s, drew {len(drew)}, still there {len(left)}")
-    ok(f"{name}: the text is shown and not the page", words is not None and share(im, (255, 0, 255))[1] < 500)
-    ok(f"{name}: something had begun to draw it", len(drew) > 0)
-    ok(f"{name}: what drew it is stopped", not left, left)
+    ok(f"{name}: there is something to read", words is not None)
+    page = share(im, (255, 0, 255))[1] >= 500
+    print(f"      {name}: shown as {'HTML' if page else 'text'}")
+    if name == "hangs":
+        ok(f"{name}: the text is shown and not the page", not page)
+        ok(f"{name}: something had begun to draw it", len(drew) > 0)
+        ok(f"{name}: what drew it is stopped", not left, left)
     ok(f"{name}: the window answers all the time", slow < 1.0, slow)
     ok(f"{name}: it closes", w.close())
 
