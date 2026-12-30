@@ -145,9 +145,17 @@ store that an earlier version made on Linux keeps the files as they were, so its
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
 order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `in:`, `date:`, `before:`, `after:` and `account:`
 narrow it down. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
-searched, also the bin and spam; `-in:bin -in:spam` leaves those out. When some mail is not on the computer yet, or could not be read, the
-search says how much. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
+searched, also the bin and spam; `-in:bin -in:spam` leaves those out. Where the server does not say which folders those are, they are known by
+their names, and the search says which it left out. When some mail is not on the computer yet or could not be read, or an account has stopped,
+the search says so. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
+
+Words with letters such as æ, ø and å are found without them too: `soren` and `soeren` find Søren. A word that no mail has is read as the nearest
+one that is there, and the window says so. `--best`, and "Best first" in the window, put what has the words in the subject or in names before
+what has them in the text.
+
+All of the text is searched. The end of long messages is in a second index, in `mail.db.search` beside the store. The daemon makes it in the
+background, and waits while there is little memory or less than 10 GB free on the disk. It can always be deleted: it is made again from the mail.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
 comes. Mail that is already here keeps what was written then, also when a new version reads mail better. A message that
@@ -345,7 +353,8 @@ button, over TLS with a full check. When it does not work, the form says why and
 The password is drawn as dots, is not said by a screen reader and cannot be copied. The form works in a window of 360 by 640 points without a
 keyboard. Signing in with a browser is still [on the command line](#accounts-and-the-daemon).
 
-**An account only reads until you say otherwise**: nothing is changed on its server, and nothing is sent. "Let an account send, or only read" opens it,
+**An account only reads until you say otherwise**: nothing is changed on its server, and nothing is sent.
+You can still mark its mail as read, flag it and archive it. That is [kept on this computer only](docs/adr/0028-kept-here.md). "Let an account send, or only read" opens it,
 and closes it again. With IMAP it first needs a server for sending, and signs in there once before anything is changed.
 
 The window has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
@@ -389,6 +398,13 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
 - **Keyboard shortcuts:** all of them.
 
 What you choose about reading, writing and searching is kept on this device only, beside the store, in a file that ends in `.choices`.
+
+**When the window is closed**, on Windows. Under "In the background" in the settings you choose what closing it means. From the start it ends the
+program. With "Keep it running" there is an icon beside the clock: mail is fetched, and what you have put off comes back and leaves at its time. A click
+on the icon opens the window where you left it, and "Quit" in its menu ends all of it. It can also start when you sign in to Windows, and then without a
+window. Starting it once more shows the window that is there. In the same place you choose whether Windows tells you about new mail: not at all,
+only from people who have written to you, or all of it, with or without the sender and subject, for which accounts, and in which hours not. The number on the
+button in the taskbar is how much is not read.
 
 A choice is kept at once. If it could not be, the page says why and shows how it is. Without a connection its row says that it waits.
 
@@ -589,7 +605,8 @@ build/mail folder remove 12                                # the mail stays. Thi
 ### All accounts
 
 `mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes
-anything. You can read all of its mail. What nobody has read stays unread, and the window says so over the message. Such an account never connects to a server for sending.
+anything. You can read all of its mail. What you read, flag or archive is marked here, and its server is not told, also not when you let the account change mail later (undo such a mark in this version, and not in one before 0.1.9). Moving, labels and the bin
+need the server, and are refused. Such an account never connects to a server for sending.
 
 **Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
 command line. It is kept in a file only you can read, encrypted with a key in another folder
@@ -756,6 +773,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [oauth](oauth) | Signs in at a provider with a browser, and keeps the tokens |
 | [sync](sync) | Keeps the store and a server the same |
 | [vault](vault) | The passwords |
+| [tray](tray) | The icon beside the clock on Windows, and messages about new mail |
 | [own](own) | Closes files to other users, and keeps passwords out of core dumps |
 | [keep](keep) | Saves and opens files from messages, and reads those that go in a draft |
 | [update](update), [place](place) | What a signed release is, and the versions that stand beside the program |

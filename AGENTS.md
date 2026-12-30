@@ -8,8 +8,10 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk editor app phone
+blood lint core safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk tray editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
+ENGINE_FULL=1 blood test engine --release          # the engine with its real limits and long pages; do it after changing its rules or its
+                                                  # drawing. Without it, that is tried with small limits; about a minute
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 scripts/mutants.sh --check                        # only whether the broken code builds; much faster, do it first with new lines
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
@@ -17,6 +19,7 @@ blood build cli --dev -o build/mail
 scripts/build-android.sh --try                    # the app for Android; needs an SDK with an NDK, and a JDK
 MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
 scripts/agent-test.py build/mail                  # an agent, a daemon and MCP over real pipes; a few seconds
+scripts/search-test.py build/mail                 # a daemon that makes the second index, and words in files; some seconds
 scripts/files-test.py build/mail                  # the process that reads attached files, and files that are made to stop it; some seconds
 scripts/apart-test.py build/mail-app              # the process that draws messages, and what happens when it wants too much memory.
                                                   # Build it with `blood build app --dev -o build/mail-app`; some seconds
@@ -77,6 +80,7 @@ tests both in a few seconds, without building anything.
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
 | `program` | The name of the program and where its store is | `own`, the environment, files |
 | `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
+| `tray` | The icon beside the clock, one program for each store, messages about new mail, and what starts when the owner signs in. In C; only Windows has it. Run `scripts/background-try.py` on Windows after changing it. See [ADR 29](docs/adr/0029-background.md) | the system |
 | `desk` | HTML on the clipboard, and files that are dragged out of the window. In C; only Windows does all of it | the system |
 | `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers. `join.blood` is the form for a new account | actions, the daemon, `ui`, `vault` |
@@ -111,8 +115,12 @@ tests both in a few seconds, without building anything.
   A picture for `cid:` is always a part of the same message ([ADR 4](docs/adr/0004-safe-html.md)).
 - Which signature a message has is the number in `Draft.sign`, or that of its address. `Store.signature_of` says it, and `actions.place_of` and `signature_place` say the
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
+- The second index, `mail.db.search`, is only a help: the store never needs it, and nothing in the store says that it is there. A search says what it
+  did not look through, with `Store.reach`. See [ADR 30](docs/adr/0030-search-in-everything.md).
 - An attached file is read by `extract.read` only in the process of `aside`, never in the program itself, also not when no process can be started. Each byte that
-  is looked at or unpacked there is counted, so a new kind of file needs no clock to end. Run `scripts/files-test.py build/mail` after changing either.
+  is looked at, unlocked or unpacked there is counted, so a new kind of file needs no clock to end. Run `scripts/files-test.py build/mail` after changing either.
+  A PDF that is locked only against changes is opened with the empty password, as every reader does. No other password is ever tried. `extract/cipher.blood` is for
+  that alone and protects nothing.
 - No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
 - The audit log never holds addresses, subjects or text.
 - A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken.

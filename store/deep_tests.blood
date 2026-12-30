@@ -1,0 +1,371 @@
+namespace store
+
+priv const INDEX: str = "/mail.db.search"
+
+/// A file in these tests has its words as they are, and one that is called "locked" cannot be read.
+priv fn plain_files(m: core.Message, raw: [u8]) -> (str, i64) {
+    let (out, missed): (str, i64) = ("", 0)
+    for f in m.attachments(raw) { if f.name == "locked" { missed += 1 } else { out.push("${std.text.from_utf8_lossy(m.parts[f.part].bytes(raw))}\n") } }
+    (out, missed)
+}
+
+priv fn with_file(id: str, name: str, words: str, body: str) -> Vec<u8> {
+    let t: str = "From: Ask <ask@example.test>\r\nTo: me@example.com\r\nSubject: $id\r\nMessage-ID: <$id>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\n$body\r\n--b\r\nContent-Type: application/x-words\r\nContent-Disposition: attachment; filename=\"$name\"\r\n\r\n$words\r\n--b--\r\n"
+    std.bytes.of_str(t)
+}
+
+priv fn found_by(mut s: Store, text: str) -> Vec<i64> needs { std.sys.Fs } fails { Error, core.BadQuery } {
+    let all: Vec<i64> = [a.id for a in s.accounts()?]
+    s.search_ids(core.parse_query(text)?, all)?
+}
+
+/// Whether the message has the word, in one of the ways to write it.
+priv fn has_like(m: Plain, t: core.Term) -> bool {
+    let within: Vec<Vec<str>> = match t.field { .From => [m.from.clone()], .To => [m.to.clone()], .Subject => [m.subject.clone()], _ => [m.from.clone(), m.to.clone(), m.subject.clone(), m.body.clone()] }
+    within.view_of().any({ list => list.view_of().any({ w => core.is_like(w, t.words[0], t.prefix) }) })
+}
+
+test "the second index: with it a search finds the same and other ways to write a word, whatever part of the mail is in it" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let s: Store = filled(seed, 60)?
+        defer s.close()
+        assert s.open_search(INDEX) && s.has_search()
+        let everyone: Vec<i64> = [a.id for a in s.accounts()?]
+        let r: std.rand.Rng = std.rand.seeded(seed)
+        let source: gen.Source = gen.Source.new(seed)
+        let all: Vec<Plain> = plain_of(mut s)?
+        // A part of it is read, and then the rest.
+        for part in [r.below(60), 60] {
+            for id in s.to_read(part, std.i64.MAX) {
+                let raw: Vec<u8> = s.raw(id)?
+                let m: core.Message = core.parse(raw)?
+                s.keep_words([(id, words_of_message(m, raw))])
+            }
+            let whole: bool = s.reach(core.parse_query("x")?, everyone)?.is_all()
+            assert whole == (part == 60)
+            for _ in 0..30 {
+                let f: gen.Fake = source.at(r.below(60))
+                let (name, from) = match r.below(4) { 0 => ("from:", f.from_name.clone()), 1 => ("subject:", f.subject.clone()), _ => ("", f.text.clone()) }
+                let words: Vec<str> = [w.clone() for w in core.words_of(from) if w.char_count() > 2]
+                if words.len() == 0 { continue }
+                let w: str = words[r.below(words.len())].clone()
+                // Written as it is, or as somebody without those letters writes it.
+                let typed: str = if core.plain_forms(w) is .Some((a, b)) { [w.clone(), a, b][r.below(3)].clone() } else { w }
+                let text: str = if r.below(3) == 0 { "$name\"$typed\"" } else { "$name$typed" }
+                let q: core.Query = core.parse_query(text)?
+                let got: Vec<i64> = s.search_ids(q, everyone)?
+                let exact: Vec<i64> = slowly(all, q, everyone)
+                let like: Vec<i64> = [m.row.id for m in all if has_like(m, q.terms[0])]
+                assert exact.view_of().all({ id => got.contains(id) }) && got.view_of().all({ id => like.contains(id) })
+                if whole { assert "$text $got" == "$text $like" }
+            }
+        }
+    }
+}
+
+test "the second index: the end of a long text and the words in files are found, and what could not be read is counted" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let long: i64 = fresh(s.add(inbox, [mail("a@example.test", "", "${"word ".repeat(70_000)} lighthouse")], false, NOW)?[0])
+        let file: i64 = fresh(s.add(inbox, [with_file("b@example.test", "plan.words", "The keel of R\u{F8}dspætten", "See the plan")], false, NOW)?[0])
+        let _ = s.add(inbox, [with_file("c@example.test", "locked", "secret", "Nobody can open this")], false, NOW)?
+        assert found_by(mut s, "lighthouse")? == [] && found_by(mut s, "keel")? == []
+        assert s.open_search(INDEX)
+        assert s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 3 } && s.reach(core.parse_query("x")?, [a])?.text() == "The files and long texts of 3 messages are not read yet"
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 } && s.reach(core.parse_query("x")?, [a])?.is_short() && !s.reach(core.parse_query("x")?, [a])?.is_all() && !(Reach { closed: 1 }).is_growing()
+        assert found_by(mut s, "lighthouse")? == [long] && found_by(mut s, "keel plan")? == [file] && found_by(mut s, "keel sail")? == []
+        // A word in a file is not a word in the subject, or in the name of a file.
+        assert found_by(mut s, "subject:keel")? == [] && found_by(mut s, "file:keel")? == [] && found_by(mut s, "file:plan keel")? == [file]
+        assert [found_by(mut s, x)? for x in ["rødspætten", "roedspaetten", "rodspaetten", "\"rodspaetten\"", "keel or lighthouse", "see -keel"]] == [[file], [file], [file], [file], found_by(mut s, "keel or lighthouse")?, []]
+        assert found_by(mut s, "keel or lighthouse")?.len() == 2
+        assert s.is_in_file(file, core.parse_query("keel")?) && !s.is_in_file(file, core.parse_query("plan")?) && !s.is_in_file(long, core.parse_query("lighthouse")?)
+    }
+}
+
+test "the second index: it follows the mail that comes and goes, also while it is closed" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let first: i64 = fresh(s.add(inbox, [with_file("a@example.test", "one", "anchor", "x")], false, NOW)?[0])
+        assert s.open_search(INDEX)
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        // One comes.
+        let second: i64 = fresh(s.add(inbox, [with_file("b@example.test", "two", "anchor", "x")], false, NOW)?[0])
+        assert s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 1 } && found_by(mut s, "anchor")? == [first]
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert found_by(mut s, "anchor")?.len() == 2
+        // One goes.
+        forget(mut s, first)?
+        assert found_by(mut s, "anchor")? == [second]
+        // One comes and one goes while nobody looks, as when an older version of the program is used for a while.
+        s.close_search()
+        forget(mut s, second)?
+        let third: i64 = fresh(s.add(inbox, [with_file("c@example.test", "three", "anchor", "x")], false, NOW)?[0])
+        assert s.open_search(INDEX)
+        assert found_by(mut s, "anchor")? == [] && s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 1 }
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert found_by(mut s, "anchor")? == [third]
+        // One whose files could not be tried is read again when the index is opened the next time, and not before.
+        let fourth: i64 = fresh(s.add(inbox, [with_file("e@example.test", "five", "keel", "x")], false, NOW)?[0])
+        let _ = s.to_read(9, 9_000_000)
+        s.keep_words([(fourth, Words { subject: "", sender: "", recipients: "", body: "x", missed: 1, again: true })])
+        assert s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 }
+        s.close_search()
+        // It stays in it until its turn comes, and is left alone when nobody can read files now either.
+        assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 }
+        s.leave_files()
+        assert s.to_read(9, 9_000_000) == [] && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 }
+        s.close_search()
+        assert s.open_search(INDEX)
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert found_by(mut s, "keel")? == [fourth] && s.reach(core.parse_query("x")?, [a])?.is_all()
+        // With an account all of its words go, also those in the file.
+        let b: i64 = s.add_account("work", "me@example.org")?
+        let there: i64 = inbox_of(mut s, b)?
+        let kept: i64 = fresh(s.add(there, [with_file("d@example.test", "four", "anchor", "x")], false, NOW)?[0])
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        s.remove_account(a)?
+        assert s.reach(core.parse_query("x")?, [b])? == Reach { to_read: 1 }
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert found_by(mut s, "anchor")? == [kept]
+    }
+}
+
+test "the second index: a file that is something else is made again, and without one the search is as before" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let one: i64 = fresh(s.add(inbox, [with_file("a@example.test", "one", "anchor", "harbour")], false, NOW)?[0])
+        std.sys.Fs.write(INDEX, std.bytes.of_str("this is no index, and it is long enough to be taken for one ".repeat(200)))?
+        assert s.open_search(INDEX)
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        assert found_by(mut s, "anchor")? == [one]
+        s.close_search()
+        assert found_by(mut s, "anchor")? == [] && found_by(mut s, "harbour")? == [one]
+        // Then it says what was not looked through, but not when nobody asked for words.
+        assert s.reach(core.parse_query("x")?, [a])? == Reach { shallow: true } && s.reach(core.parse_query("is:starred")?, [a])?.is_all() && Reach { shallow: true }.text().contains("words in files")
+        // What was read stays read.
+        assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])?.is_all() && found_by(mut s, "anchor")? == [one]
+    }
+}
+
+/// A long text of words that are all different, with `mark` where it is said.
+priv fn long_text(n: u64, at: u64, mark: str) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    for i in 0..n { out.push_str(if i == at { "$mark " } else { "word$i " }) }
+    out.finish()
+}
+
+test "the second index: a long message goes in a share at a time, and is searched as one" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let other: i64 = fresh(s.add(inbox, [with_file("b@example.test", "two", "anchor", "bowsprit")], false, NOW)?[0])
+        let long: i64 = fresh(s.add(inbox, [with_file("a@example.test", "one", "x", long_text(30_000, 29_000, "bowsprit"))], false, NOW)?[0])
+        assert s.open_search(INDEX)
+        s.read_all({ m, raw => if m.subject.starts_with("a@") { (long_text(20_000, 10_000, "anchor"), 1) } else { plain_files(m, raw) } })?
+        assert s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 }
+        // The words stand far from each other, and one is in the file.
+        for text in ["bowsprit", "anchor bowsprit", "word3 word28999", "from:ask subject:example bowsprit", "\"word28999 bowsprit\"", "bowspr"] {
+            assert "$text ${found_by(mut s, text)?.contains(long)}" == "$text true"
+        }
+        assert found_by(mut s, "anchor bowsprit")? == [long, other] && found_by(mut s, "word3 nothing")? == [] && found_by(mut s, "from:bowsprit")? == []
+        assert s.is_in_file(long, core.parse_query("anchor")?) && !s.is_in_file(long, core.parse_query("bowsprit")?)
+        // It is still there when the index is opened again, and all of it goes with the message.
+        s.close_search()
+        assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 } && found_by(mut s, "anchor bowsprit")? == [long, other]
+        forget(mut s, long)?
+        assert found_by(mut s, "bowsprit")? == [other] && found_by(mut s, "word28999")? == [] && s.reach(core.parse_query("x")?, [a])?.is_all()
+    }
+}
+
+test "the second index: a long message is missing until its last share is there, and is read again when that never came" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let raw: Vec<u8> = with_file("a@example.test", "one", "x", long_text(30_000, 1, "bowsprit"))
+        let ids: Vec<i64> = [fresh(s.add(inbox, [raw.clone()], false, NOW)?[0])]
+        assert s.open_search(INDEX)
+        for stops in [true, false] {
+            assert s.to_read(9, std.i64.MAX) == ids
+            let left: Vec<Share> = shares_of(ids[0], words_of_message(core.parse(raw)?, raw))
+            let all: u64 = left.len()
+            left.reverse()
+            assert all > 3
+            s.keep_shares(mut left, { => true })
+            // One at a time, as long as nobody wants more.
+            assert left.len() == all - 1 && s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 1 }
+            if stops {
+                s.close_search()
+                assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 1 }
+                // What comes after a gap is not taken in.
+                s.keep_shares(mut left, { => false })
+                assert left.len() == 0 && s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 1 } && found_by(mut s, "word28999")? == []
+            } else {
+                s.keep_shares(mut left, { => false })
+                assert left.len() == 0 && s.reach(core.parse_query("x")?, [a])?.is_all() && found_by(mut s, "bowsprit word29999")? == ids
+            }
+        }
+        // One that goes while it is read is not waited for, and leaves nothing.
+        let next: Vec<u8> = with_file("b@example.test", "one", "x", long_text(30_000, 1, "capstan"))
+        let id: i64 = fresh(s.add(inbox, [next.clone()], false, NOW)?[0])
+        assert s.to_read(9, std.i64.MAX) == [id]
+        let left: Vec<Share> = shares_of(id, words_of_message(core.parse(next)?, next))
+        left.reverse()
+        s.keep_shares(mut left, { => true })
+        forget(mut s, id)?
+        s.keep_shares(mut left, { => false })
+        assert s.reach(core.parse_query("x")?, [a])?.is_all() && found_by(mut s, "capstan")? == [] && found_by(mut s, "word28999")? == ids
+    }
+}
+
+/// Where a share is in the text, when it begins less than a thousand bytes before `to`.
+priv fn begins_in(text: str, part: str, to: u64) -> Option<u64> {
+    let all: [u8] = text
+    let one: [u8] = part
+    for at in to - 1000..to + 1 { if at + one.len() <= all.len() && all[at..at + one.len()] == one { return .Some(at) } }
+    .None
+}
+
+test "the second index: no share is long, and nothing is left out between two" {
+    for text in [long_text(40_000, 0, "x"), std.text.join(["å$i" for i in 0..30_000u64], ""), std.text.join(["日本$i" for i in 0..20_000u64], "")] {
+        let list: Vec<Share> = shares_of(7, Words { subject: "s", sender: "f", recipients: "t", body: text.clone(), files: "end", missed: 2 })
+        let last: u64 = list.len() - 1
+        assert list[0].first && list[last].last && list[last].words.files == "end" && list[last].words.missed == 2 && list[0].words.subject == "s"
+        let to: u64 = 0
+        for i in 0..last {
+            let part: str = list[i].words.body.clone()
+            assert part.len() <= 65_536 && list[i].id == 7 && list[i].first == (i == 0) && !list[i].last
+            // Each begins no later than where the one before it ended.
+            let at: Option<u64> = if i == 0 { .Some(0) } else { begins_in(text, part, to) }
+            assert at is .Some(_)
+            to = (at ?? 0) + part.len()
+        }
+        assert to == text.len()
+    }
+}
+
+test "the second index: many messages whose files could not be tried do not have it made again" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let raws: Vec<Vec<u8>> = [mail("$i@example.test", "", "sail $i") for i in 0..2100]
+        let _ = s.add(inbox, raws, false, NOW)?
+        assert s.open_search(INDEX)
+        while true {
+            let ids: Vec<i64> = s.to_read(500, 9_000_000)
+            if ids.len() == 0 { break }
+            s.keep_words([(id, Words { subject: "", sender: "", recipients: "", body: "x", missed: 1, again: true }) for id in ids])
+        }
+        s.close_search()
+        assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 2100 }
+        // Some of them at a time.
+        assert s.to_read(500, 9_000_000).len() == 16 && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 2084, to_read: 16 }
+    }
+}
+
+test "the second index: when enough of a piece is gone, the words of what is gone leave it too" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        // Three of 4 MB fill one piece and begin the next.
+        let ids: Vec<i64> = []
+        for name in ["capstan", "bowsprit", "halyard"] { ids.push(fresh(s.add(inbox, [note_of(name, "Bo <bo@x.test>", name, "$name ${"sail ".repeat(700_000)}", "1 Dec")], false, NOW)?[0])) }
+        let again: i64 = fresh(s.add(inbox, [note_of("e", "Bo <bo@x.test>", "capstan", "short", "1 Dec")], false, NOW)?[0])
+        assert s.open_search(INDEX)
+        s.read_all({ _, _ => ("", 0) })?
+        assert s.all_terms().contains("halyard")
+        for id in [ids[2], ids[1]] { forget(mut s, id)? }
+        s.read_all({ _, _ => ("", 0) })?
+        assert found_by(mut s, "capstan")? == [again, ids[0]] && found_by(mut s, "halyard")? == [] && s.reach(core.parse_query("x")?, [a])?.is_all()
+        // Nothing of it is among the words either.
+        let left: Vec<str> = s.all_terms()
+        assert !left.contains("halyard") && left.contains("capstan")
+    }
+}
+
+test "the second index: the words for one that is written wrong are in two messages, not in spam, and only so many" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let junk: i64 = new_folder(mut s, a, "Spam", "junk")?
+        let letters: Vec<str> = "a b c d e f g h i j k l m n o p q r s t u v w x y z".split(" ")
+        let words: Vec<str> = []
+        for x in letters { for y in letters { for z in letters { if words.len() < 4000 { words.push("sail$x$y$z") } } } }
+        // Each in two messages, a hundred at a time.
+        let raws: Vec<Vec<u8>> = []
+        for n in 0..2 { for i in 0..40 { raws.push(note_of("$n-$i", "Bo <bo@x.test>", std.text.join([words[k].clone() for k in i * 100..(i + 1) * 100], " "), "x", "1 Dec")) } }
+        raws.push(note_of("one", "Bo <bo@x.test>", "lighthouse lighthouse", "x", "1 Dec"))
+        for n in 0..2 { raws.push(note_of("order$n", "Bo <bo@x.test>", "order2026", "x", "1 Dec")) }
+        let _ = s.add(inbox, raws, false, NOW)?
+        let _ = s.add(junk, [note_of("spam$n", "Bo <bo@x.test>", "winnings", "x", "1 Dec") for n in 0..3u64], false, NOW)?
+        assert s.open_search(INDEX)
+        s.read_all({ _, _ => ("", 0) })?
+        assert s.terms_of(7, 7).len() == 1500 && s.terms_of(5, 9).len() < 1600
+        assert s.terms_of(10, 10).len() == 0 && s.terms_of(8, 8).len() == 0
+        // One with a number in it is no word.
+        assert !s.all_terms().view_of().any({ w => w.contains("2026") })
+    }
+}
+
+test "the second index: making a piece again does not make the one beside it so too" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        for name in ["capstan", "bowsprit", "halyard", "anchor"] { let _ = s.add(inbox, [note_of(name, "Bo <bo@x.test>", name, "$name ${"sail ".repeat(750_000)}", "1 Dec")], false, NOW)? }
+        let gone: i64 = fresh(s.add(inbox, [note_of("gone", "Bo <bo@x.test>", "gone", "sail ".repeat(400_000), "1 Dec")], false, NOW)?[0])
+        assert s.open_search(INDEX)
+        s.read_all({ _, _ => ("", 0) })?
+        forget(mut s, gone)?
+        // It comes to an end.
+        let turns: u64 = 0
+        while turns < 40 {
+            let ids: Vec<i64> = s.to_read(9, std.i64.MAX)
+            if ids.len() == 0 { break }
+            for id in ids {
+                let raw: Vec<u8> = s.raw(id)?
+                s.keep_words([(id, words_of_message(core.parse(raw)?, raw))])
+            }
+            turns += 1
+        }
+        assert turns > 0 && turns < 8 && s.reach(core.parse_query("x")?, [a])?.is_all() && found_by(mut s, "sail")?.len() == 4
+    }
+}
+
+test "the second index: a word is found in all the ways it was, also when it is asked for only in some" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let ids: Vec<i64> = []
+        let filler: str = long_text(20_000, 0, "x")
+        for (id, body) in [("a", "Søren Møller"), ("b", "Soeren Moeller"), ("c", "Soren Moller"), ("d", "før"), ("e", "$filler Søren $filler Møller"), ("f", "café")] { ids.push(fresh(s.add(inbox, [with_file("$id@example.test", "one", "x", body)], false, NOW)?[0])) }
+        assert s.open_search(INDEX)
+        s.read_all({ m, raw => plain_files(m, raw) })?
+        // The number is how many of them have it.
+        for (text, many) in [("søren", 4u64), ("soeren", 3), ("soren", 3), ("søren møller", 4), ("møller søren", 4), ("\"søren møller\"", 3), ("\"møller søren\"", 0), ("før", 1), ("foer", 1), ("café", 1), ("cafe", 1), ("søre", 3), ("søren word7", 1), ("word19999 møl", 1)] {
+            assert "$text ${found_by(mut s, text)?.len()}" == "$text $many"
+        }
+    }
+}
