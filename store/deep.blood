@@ -14,8 +14,10 @@ namespace store
 priv const DEEP_FORMAT: i64 = 3
 /// A piece is full with so many messages and shares of messages, or so many bytes of text. The engine puts sixteen parts together to one each time. With
 /// 16 x 16 x 16 rows it would write the whole piece again, and a search waited nine seconds for that. This is one less than sixteen parts of 256.
+/// The engine keeps no more than 128 MB of what one question finds, before it says which messages those are: each word that begins so counts, in each
+/// message, with some 100 bytes. With this much text the words that begin with three letters are far from that.
 priv const PIECE_MESSAGES: i64 = 3840
-priv const PIECE_BYTES: i64 = 268_435_456
+priv const PIECE_BYTES: i64 = 67_108_864
 priv const LONGEST_TERM: u64 = 30
 /// So many words of who a message is from and to, and what it is about, are remembered for those who write one wrong.
 priv const MOST_TERMS: u64 = 200
@@ -54,8 +56,9 @@ priv struct Split { piece: i64, low: i64, high: i64 }
 /// and `again` what is in it without all of its files, because nobody could read them then.
 priv linear struct Deep { db: bsqlite.Database, path: str, pieces: Vec<Piece>, todo: Vec<(i64, i64)>, missed: Map<i64, i64>, waits: Map<i64, i64>, taken: Map<i64, i64>, shares: Map<i64, i64>, split: Vec<Split>, again: Vec<(i64, i64)>, half: i64 = 0, full: i64 = PIECE_BYTES }
 
-/// What the store tells its index, when there is one: messages that came, with their accounts, and those that went. `why` is what went wrong when it was lost.
-priv struct Told { on: bool = false, expected: bool = false, came: Vec<(i64, i64)> = [], went: Vec<i64> = [], all_new: bool = false, why: str = "" }
+/// What the store tells its index, when there is one: messages that came, with their accounts, and those that went. `why` is what went wrong when it was lost, and
+/// `too_much` that a question found more than the engine can keep.
+priv struct Told { on: bool = false, expected: bool = false, came: Vec<(i64, i64)> = [], went: Vec<i64> = [], all_new: bool = false, why: str = "", too_much: bool = false }
 
 pub fn search_path(store: str) -> str { "$store.search" }
 
@@ -278,7 +281,7 @@ priv fn Deep.run(mut d: Deep, sql: str, params: [bsqlite.OwnedVal]) needs { std.
 
 priv fn Deep.rows(mut d: Deep, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
     let r: Result<bsqlite.RowSet, bsqlite.Error> = try d.db.query_params(sql, params)
-    match move r { .Ok(got) => got, .Err(e) => fail from_engine(e) }
+    match move r { .Ok(got) => got, .Err(e) => fail if e is .ResourceLimit { too_much() } else { from_engine(e) } }
 }
 
 /// Finds what the index does not have, and takes out what the store does not have. A message is the same when its number and the sum of its bytes
@@ -355,9 +358,15 @@ priv fn Deep.ends(mut d: Deep, r: Result<(), Error>) needs { std.sys.Fs } fails 
 
 // ---- following the store
 
+/// What a question ends with that finds more than the engine can keep. Nothing is wrong with the index then.
+fn too_much() -> Error { .Invalid { why: "a question found too much" } }
+
+/// Whether a question since the last time found too much, so that its answer says nothing.
+pub fn Store.found_too_much(mut s: Store) -> bool { std.mem.replace(mut s.told.too_much, false) }
+
 /// Runs something with the index, and closes it for good when that fails: it is made again the next time the store is opened. What the
 /// store itself has is still searched.
-priv fn Store.with_deep<T>(mut s: Store, work: |mut Store, mut Deep| -> Result<T, Error>) -> Option<T> needs { std.sys.Fs } {
+fn Store.with_deep<T>(mut s: Store, work: |mut Store, mut Deep| -> Result<T, Error>) -> Option<T> needs { std.sys.Fs } {
     let had: Option<Deep> = std.mem.replace(mut s.deep, .None)
     let .Some(d) = move had else { return .None }
     match work(mut s, mut d) {
@@ -366,6 +375,11 @@ priv fn Store.with_deep<T>(mut s: Store, work: |mut Store, mut Deep| -> Result<T
             .Some(got)
         }
         .Err(e) => {
+            if e == too_much() {
+                shut(std.mem.replace(mut s.deep, .Some(move d)))
+                s.told.too_much = true
+                return .None
+            }
             let path: str = d.path.clone()
             bsqlite.Database.close(taken_apart(move d))
             clear_search(path)
@@ -767,12 +781,13 @@ pub fn Store.is_in_file(mut s: Store, id: i64, q: core.Query) -> bool needs { st
     } }) ?? false
 }
 
-/// The messages with one of these in a file, newest first.
+/// The messages with one of these in a file, newest first. The first letter or two of a word are in nearly every file, so they are not looked for.
 fn Store.found_inside(mut s: Store, terms: Vec<core.Term>) -> Vec<i64> needs { std.sys.Fs } {
     s.with_deep({ mut s, mut d => try {
         let _ = s
         let out: Vec<i64> = []
         for p in d.pieces.clone() { if p.messages > 0 { for t in terms {
+            if is_short_term(t) { continue }
             let ways: Vec<Vec<str>> = core.other_ways(t.words)
             ways.push(t.words.clone())
             for w in ways {
