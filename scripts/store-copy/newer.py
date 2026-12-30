@@ -5,6 +5,7 @@
 #     python -I -X utf8 - in FILE SHA256 VERSION FORMAT INSTALLED COPY < JOINED
 #     python -I -X utf8 - go-on < JOINED                         ends an `in` or a `back` that was cut off, the way it was going
 #     python -I -X utf8 - lost < JOINED                          what the owner has done that a `back` would lose. It changes nothing
+#     python -I -X utf8 - format < JOINED                        the format of the installed program, when nothing is half done
 #     python -I -X utf8 - back [anyway] < JOINED                 the program and the store from before. `anyway` is only for the owner to say
 #     python -I -X utf8 - open < JOINED                          opens the window again, when `close` closed it
 #     python -I -X utf8 - folder|sum|clear|copies|room < JOINED  what is needed around it
@@ -330,6 +331,15 @@ def say_lost():
     return 0
 
 
+def say_format():
+    """Whether an `in` could begin, and the format of the installed program. It works also while the program runs."""
+    others_are_at_rest()
+    j = read(NEWER)
+    if j is not None and j["step"] not in AT_REST: raise Stop("a change has begun and not ended. Use `go-on` or `back` first")
+    say("format", told(used_program()[1])["store"])
+    return 0
+
+
 def open_newer():
     j = read(NEWER)
     if j is not None and j["step"] not in AT_REST: raise Stop("a change has begun and not ended. Use `go-on` or `back` first")
@@ -345,9 +355,9 @@ def close_newer():
 def main():
     say("time", datetime.datetime.now().strftime("%d/%m-%Y %H:%M:%S"))
     what, words = (sys.argv[1:] or [""])[0], sys.argv[2:]
-    does = {"see": (0, lambda: see() and 0), "close": (0, close_newer), "count": (0, count), "open": (0, open_newer), "in": (6, install_newer), "go-on": (0, go_on_newer), "lost": (0, say_lost), "back": (len(words) if words in ([], ["anyway"]) else -1, take_back_newer),
+    does = {"see": (0, lambda: see() and 0), "close": (0, close_newer), "count": (0, count), "open": (0, open_newer), "in": (6, install_newer), "go-on": (0, go_on_newer), "lost": (0, say_lost), "format": (0, say_format), "back": (len(words) if words in ([], ["anyway"]) else -1, take_back_newer),
             **{x: (0, lambda x=x: handle(x)) for x in ("folder", "sum", "clear", "copies", "room")}}
-    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION FORMAT INSTALLED COPY, go-on, lost, back [anyway], open, folder, sum, clear, copies or room")
+    if what not in does or len(words) != does[what][0]: raise Stop("say see, count, close, in FILE SHA256 VERSION FORMAT INSTALLED COPY, go-on, lost, format, back [anyway], open, folder, sum, clear, copies or room")
     WORK.mkdir(exist_ok=True)
     with open(WORK / "lock", "a+b") as f:
         # The same lock as swap.py has. Windows lets go of it when this ends, however it ends.
