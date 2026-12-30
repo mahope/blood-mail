@@ -51,7 +51,7 @@ def job(number, html, given=()):
 
 
 def piece(number, top):
-    return framed(struct.pack("<QBQQQfB", 1, 2, number, top, 512, 1.0, 1))
+    return framed(struct.pack("<QBQQQfBQQ", 1, 2, number, top, 512, 1.0, 1, 0, 0))
 
 
 def most_used(p):
