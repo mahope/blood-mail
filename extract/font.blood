@@ -1,0 +1,169 @@
+namespace extract
+
+// Which letters the numbers in a PDF file stand for. The best that a file can say is a table from number to letter ("ToUnicode"). Without one the
+// names of the glyphs say it, and without those nobody can know. Such letters are counted and not guessed.
+
+/// Numbers from `low` to `high`, and what the first of them stands for: `start` and then the letter `last`. The next number is the next letter.
+struct Span { low: u32, high: u32, start: str, last: u32 }
+
+/// How a string is cut in numbers.
+@derive(Copy, Eq)
+enum Cut { One, Two, Mixed, Listed }
+
+struct Font {
+    cut: Cut = .One
+    /// From the file's own table, in the order of the numbers.
+    spans: Vec<Span> = []
+    /// For numbers of one byte: what the names say.
+    letters: Vec<str> = []
+    /// The numbers are letters themselves, as in UTF-16.
+    plain: bool = false
+    /// Only signs, such as the dots of a list. That nobody can read them is no loss.
+    signs: bool = false
+    /// How long the numbers are, when `cut` is `Listed`: from, to and bytes.
+    lengths: Vec<(u32, u32, u64)> = []
+    /// Of numbers of one byte, and of the others in the order of the numbers.
+    wide: Vec<f64> = []
+    ranges: Vec<(u32, u32, f64)> = []
+    usual: f64 = 1.0
+}
+
+/// A letter as it is searched for. What cannot be one gives nothing.
+priv fn letter(n: u32) -> str {
+    match n {
+        0xFB00 => return "ff",
+        0xFB01 => return "fi",
+        0xFB02 => return "fl",
+        0xFB03 => return "ffi",
+        0xFB04 => return "ffl",
+        0xFB05 | 0xFB06 => return "st",
+        _ => {}
+    }
+    if n == 0 || n == 0xFFFD || n == 0xFFFF || (n >= 0xD800 && n < 0xF900) || n > 0x10FFFF { return "" }
+    let out: std.text.Builder = std.text.Builder.new()
+    let _ = out.push_scalar(n)
+    out.finish()
+}
+
+fn Font.written(f: Font, code: u32) -> str {
+    // The last one that begins at this number or before it. Two that overlap are rare, so only a few are tried.
+    let (low, high): (u64, u64) = (0, f.spans.len())
+    while low < high {
+        let mid: u64 = (low + high) / 2
+        if f.spans[mid].low <= code { low = mid + 1 } else { high = mid }
+    }
+    for back in 1..=std.num.min(low, 4) {
+        let s: view Span = f.spans[low - back]
+        if code > s.high { continue }
+        let end: str = letter(s.last + (code - s.low))
+        let all: str = "${s.start}$end"
+        if all.len() > 0 { return all }
+    }
+    if f.plain { return letter(code) }
+    if code < f.letters.len().to_u32() { return f.letters[code.to_u64()].clone() }
+    ""
+}
+
+fn Font.width(f: Font, code: u32) -> f64 {
+    if code.to_u64() < f.wide.len() { return f.wide[code.to_u64()] }
+    let (low, high): (u64, u64) = (0, f.ranges.len())
+    while low < high {
+        let mid: u64 = (low + high) / 2
+        if f.ranges[mid].0 <= code { low = mid + 1 } else { high = mid }
+    }
+    if low > 0 && f.ranges[low - 1].1 >= code { f.ranges[low - 1].2 } else { f.usual }
+}
+
+/// The next number in a string, and how many bytes it has.
+fn Font.next(f: Font, b: [u8], at: u64) -> (u32, u64) {
+    let one: u32 = b[at].to_u32()
+    let two: u32 = if at + 1 < b.len() { one * 256 + b[at + 1].to_u32() } else { one }
+    match f.cut {
+        .One => (one, 1),
+        .Two => (two, 2),
+        .Mixed => if one < 0x81 || (one >= 0xA0 && one < 0xE0 && f.plain) { (one, 1) } else { (two, 2) },
+        .Listed => {
+            let n: u32 = 0
+            for long in 1..=std.num.min(4, b.len() - at) {
+                n = n << 8 | b[at + long - 1].to_u32()
+                for (from, to, bytes) in f.lengths { if bytes == long && n >= from && n <= to { return (n, long) } }
+            }
+            (two, 2)
+        }
+    }
+}
+
+/// Text in UTF-16, as these tables have it: all but the last letter, and that one.
+priv fn letters_of(b: [u8]) -> (str, u32) {
+    if b.len() == 1 { return ("", b[0].to_u32()) }
+    let out: str = ""
+    let last: u32 = 0
+    let high: u32 = 0
+    for i in 0..std.num.min(b.len() / 2, 32) {
+        let c: u32 = b[i * 2].to_u32() * 256 + b[i * 2 + 1].to_u32()
+        if c >= 0xD800 && c < 0xDC00 {
+            high = c
+            continue
+        }
+        if last != 0 { out.push(letter(last)) }
+        last = if c >= 0xDC00 && c < 0xE000 { if high > 0 { (high - 0xD800) * 1024 + (c - 0xDC00) + 0x10000 } else { 0 } } else { c }
+        high = 0
+    }
+    (out, last)
+}
+
+priv fn code_of(b: [u8]) -> u32 {
+    let n: u32 = 0
+    for i in 0..std.num.min(b.len(), 4) { n = n << 8 | b[i].to_u32() }
+    n
+}
+
+/// How many lengths of numbers one font can have.
+priv const MOST_LENGTHS: u64 = 100
+
+/// Reads a table from numbers to letters. `room` is how many lines there still are for all fonts together.
+priv fn read_table(b: [u8], mut f: Font, mut work: u64, mut room: u64) {
+    let c: Cursor = Cursor { work }
+    let said: Vec<Thing> = []
+    while room > 0 {
+        c.things = 100_000
+        match thing_in(b, mut c, 0) {
+            .End => break,
+            .Word(w) => {
+                match w {
+                    "endcodespacerange" => for i in 0..said.len() / 2 {
+                        if said[i * 2] is .Text(low) && said[i * 2 + 1] is .Text(high) && f.lengths.len() < MOST_LENGTHS { f.lengths.push((code_of(low), code_of(high), low.len())) }
+                    },
+                    "endbfchar" => for i in 0..said.len() / 2 {
+                        if said[i * 2] is .Text(code) && said[i * 2 + 1] is .Text(to) { f.takes(code_of(code), code_of(code), to, mut room) }
+                    },
+                    "endbfrange" => for i in 0..said.len() / 3 {
+                        if said[i * 3] is .Text(low) && said[i * 3 + 1] is .Text(high) {
+                            let first: u32 = code_of(low)
+                            match said[i * 3 + 2] {
+                                .Text(to) => f.takes(first, code_of(high), to, mut room),
+                                .List(each) => for k in 0..each.len() {
+                                    if each[k] is .Text(to) && first < std.u32.MAX - k.to_u32() { f.takes(first + k.to_u32(), first + k.to_u32(), to, mut room) }
+                                },
+                                _ => {}
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+                said.clear()
+            }
+            x => if said.len() < 50_000 { said.push(x) },
+        }
+    }
+    work = c.work
+    f.spans.sort_by() { (a: Span, b: Span) -> Ordering => a.low.cmp(b.low) }
+}
+
+fn Font.takes(mut f: Font, low: u32, high: u32, to: [u8], mut room: u64) {
+    if room == 0 || high < low || to.len() == 0 { return }
+    room -= 1
+    let (start, last): (str, u32) = letters_of(to)
+    // No table is about more letters than two bytes can say.
+    f.spans.push(Span { low, high: std.num.min(high, low + std.num.min(std.u32.MAX - low, 0xFFFF)), start, last })
+}

@@ -29,7 +29,7 @@ file is written beside the old one first, and takes its place when all of it is 
 there nothing is written over.
 
 **A file that is dragged out is a real file first.** It is put in a folder of this user alone, beside the store, with the mark that it came from the
-internet, and that folder is emptied with the next one and when the program starts. Only Windows can do it for now. A program can be dragged like any
+internet, and what is there is taken away ten minutes later with the next one, and when the program starts. Only Windows can do it for now. A program can be dragged like any
 other file, because it is not opened by that.
 
 **The task that talks to the daemon reads and writes the files, not the window and not the daemon.** The daemon gives and takes bytes through the
@@ -38,6 +38,12 @@ catalog and never a path, so an agent cannot ask it to read a file of the owner'
 **A draft has its own copy.** The bytes go in the store when the file is added, so what is sent is what was added, also when the
 file on the disk is changed or gone. The list of files is a part of the draft with its version, so two that change it at once do not lose anything, and taking a
 file out can be undone. A copy goes away with its draft.
+
+**A photo says nothing about where it was taken.** What the owner adds from the window or the command line, and is a JPEG, PNG or WebP, loses
+its Exif, XMP, IPTC, comments and whatever stands after the end of the picture, without touching the dots. Only how it is to be turned, and the
+colour profile, stay. The owner can have it made medium (2048 dots on the longest side) or small (1024), and then it is turned first. The file on the
+computer is never changed. A photo that cannot be read to its end is made again from its dots, and when that cannot be done either it is not added.
+Other formats, such as HEIC, and what an agent attaches over MCP, go as they are.
 
 **How large a message can be is known before it is sent.** JMAP says it when we sign in. With SMTP the server is asked for `SIZE` once each time the program starts, because it can change. The draft says about how large it will be,
 and the window has a line as soon as that is more than the server takes.

@@ -98,8 +98,8 @@ left out as far as there is room, and the document says how many they were.
 Deleting is moving to the trash folder of the account, over JMAP and IMAP and with labels, and nothing else. The program never deletes a
 message forever, not even for the owner: the server empties its own trash. A server without one gets the answer that it has none, and
 never a mark of deletion. An account that is read-only says so, and nothing is changed. Deleting a folder moves its messages to trash. Where
-folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. There labels can be made, renamed and removed now
-(`make-label`, `rename-label`, `remove-label`). Elsewhere folders cannot yet.
+folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. Labels and folders can be made, renamed and removed
+(`make-label`, `rename-label`, `remove-label`), and a folder that is not a label only when it is empty.
 
 ## Agents
 
@@ -224,7 +224,7 @@ follows direction 5, *Line*, in `spikes/inbox`.
 - **Send and archive is one step back.** What takes the message back puts the thread back in the inbox. It is off until the owner turns it on for answers, or asks for it.
 - **A message can be written again, or forwarded as a file**, byte for byte. An agent cannot move what is in one account to another this way.
 - **Undo stands beside what it undoes**, and Stop holds back everything an agent has written, also what is on its way.
-- **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads.
+- **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads. Formatted and plain text are in the menus, and the settings can give the keys to one of them.
 - **Marks** are for doing one thing to many: `X`, `Shift` with a move or a click, `Ctrl` with a click, `Ctrl+A`. A mark belongs
   to the thread and not to its place, so the list can change under it. A box with a cross says so, and not only a colour.
   One row under the list says how many, with what can be done. It is there only while something is marked, and `Esc` lets
@@ -362,10 +362,10 @@ parts above that they build on.
 |---|---|
 | Copy | 21. Copy only what is new in a thread since it was last copied. |
 | | 22. An introduction of your own before the Markdown, and names, addresses and numbers replaced by roles. The size is shown first. |
-| Approve | 23. Correct what an agent asks to send, and send it. The agent gets the difference. |
-| | 24. Say no with a reason, so that the agent can try again. |
+| Approve | 23. Correct what an agent asks to send, and send it. The agent gets the difference (built). |
+| | 24. Say no with a reason, so that the agent can try again (built). |
 | | 25. A trial for a new agent: what it would change is one pile of proposals, until you trust it. |
-| | 26. Access that ends by itself, after a time or when a task is done. |
+| | 26. Access that ends by itself, after a time or when a task is done (built). |
 | Write | 27. Spelling, with the dictionary that the system has. Nothing leaves the computer. |
 | | 28. Attach a file from a message that is here, and be told when the recipient has it already or there is a newer one. |
 | | 29. Earlier versions of a draft, seen and brought back. |
