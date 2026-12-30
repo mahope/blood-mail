@@ -219,6 +219,8 @@ static int64_t through(int open, const uint8_t *in, size_t length, uint8_t *out,
     return n;
 }
 
+uint64_t mail_own_ask_apart(const uint8_t *asked, size_t length, uint64_t patience_ms) { (void)asked; (void)length; (void)patience_ms; return 0; }
+int32_t mail_own_take_apart(uint8_t *out, size_t room) { (void)out; (void)room; return 0; }
 int64_t mail_own_wrap(const uint8_t *plain, size_t length, uint8_t *out, size_t room) { return through(0, plain, length, out, room); }
 int64_t mail_own_unwrap(const uint8_t *closed, size_t length, uint8_t *out, size_t room) { return through(1, closed, length, out, room); }
 int32_t mail_own_keeps(const uint8_t *some, size_t length) {

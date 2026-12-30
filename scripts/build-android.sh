@@ -56,6 +56,11 @@ blood --db build/db/android build phone --emit cdylib --target android-arm64 -o 
 
 "$tools/aapt2" compile --dir android/res -o "$work/res.zip"
 cp app/fonts/*.ttf app/fonts/OFL.txt "$work/assets/fonts/"
+# These ask to be with every copy of the program, also of what it was built into.
+mkdir -p "$work/assets/licenses"
+cp LICENSE "$work/assets/licenses/LICENSE.txt"
+cp share/sodium/LICENSE "$work/assets/licenses/LICENSE-libsodium.txt"
+scripts/engine-licenses.sh > "$work/assets/licenses/LICENSE-engine.txt"
 more=() java=(android/java)
 if [ -n "$kind" ]; then
     mkdir -p "$work/$kind/values"

@@ -8,8 +8,10 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe extract aside compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk tray editor app phone
+blood lint core safe extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk tray editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
+ENGINE_FULL=1 blood test engine --release          # the engine with its real limits and long pages; do it after changing its rules or its
+                                                  # drawing. Without it, that is tried with small limits; about a minute
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 scripts/mutants.sh --check                        # only whether the broken code builds; much faster, do it first with new lines
 blood test core                                   # one package; add -k TEXT for some tests, --seeds N for more cases
@@ -19,7 +21,7 @@ MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdow
 scripts/agent-test.py build/mail                  # an agent, a daemon and MCP over real pipes; a few seconds
 scripts/search-test.py build/mail                 # a daemon that makes the second index, and words in files; some seconds
 scripts/files-test.py build/mail                  # the process that reads attached files, and files that are made to stop it; some seconds
-scripts/apart-test.py build/mail-app              # the process that places messages, and what happens when it wants too much memory.
+scripts/apart-test.py build/mail-app              # the process that draws messages, and what happens when it wants too much memory.
                                                   # Build it with `blood build app --dev -o build/mail-app`; some seconds
 scripts/update-test.sh                            # real processes that update a small program, 160 of them killed; under a minute.
                                                   # Run it after changing place/
@@ -57,6 +59,8 @@ tests both in a few seconds, without building anything.
 | `compose` | Reads what the owner wrote, and makes the HTML, the text version, the Markdown that is stored and the lines on the screen from it. Writes the bytes of a message to send. Answers, forwards, and reads the lists of recipients | `core` |
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
 | `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
+| `engine` | Lays out and draws HTML and CSS. Made by others: `engine/OURS.md` says where it is from and what we changed. Not linted | nothing outside itself |
+| `drawn` | A message drawn by the engine, in pieces, and where its words, links and pictures stand | `engine`, `safe` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
 | `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
@@ -64,7 +68,7 @@ tests both in a few seconds, without building anything.
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
 | `oauth` | Signing in at a provider with a browser: the port, the state, the tokens and the one keeper of them for each account. What is known about each provider is in `provider.blood` | `net`, randomness |
 | `sync` | What to do next (`Progress`, has the store) and doing it (`Link`, has the network), over JMAP or IMAP. `wire`, `book`, `listen` and `places` are only for IMAP, `labels` for a server whose folders are labels, `token` for signing in without a password, and `post` for SMTP | the store, `net`, `jmap`, `imap`, `smtp`, `oauth` |
-| `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, asks what a connection costs, and lets the key store of the system close and open a few bytes. In C, one file for Windows and one for the rest | the system, files |
+| `own` | Makes files and folders that only this user can use, says whether one is, turns off core dumps, asks what a connection costs, lets the key store of the system close and open a few bytes, and takes a question to the process without rights that Android keeps for the app. In C, one file for Windows and one for the rest | the system, files |
 | `vault` | Passwords, encrypted in files of their own. `key.blood` is the key for them, and moves it so that a good copy is always left: see ADR 23 | `own`, files, randomness |
 | `share` | What makes the devices of one owner alike, encrypted so that a server between them cannot read it: the account code, the keys to sign in with, pieces, devices, and a new key when one is taken out. The cryptography is libsodium, in C, in `share/sodium`: those files are never edited, and `scripts/sodium.sh` compares them with the release. See [ADR 20](docs/adr/0020-devices.md) | `core`, randomness |
 | `hub` | The server between the devices: accounts, tokens, the list of devices, sealed pieces with numbers, and one new key at a time. A program of its own, that no other package uses. It opens nothing, because it has no key. Not to be used yet. See [ADR 20](docs/adr/0020-devices.md) | `share`, `net`, `own`, files, randomness |
@@ -107,7 +111,7 @@ tests both in a few seconds, without building anything.
 - A new action is in a tool in `mcp/tools.blood`, or in the list there of those left out.
 - HTML in a signature comes from `safe.clean_signature` and from nowhere else, and is cleaned again before it is shown or sent. Its pictures are fetched
   by the daemon in `net/gather.blood`, once, when the owner keeps it, and by nothing else ([ADR 19](docs/adr/0019-who-it-is-from.md)).
-- The HTML of a message comes out of the program only through `get-html`, which gives what `safe.clean` has written, and only when somebody asks for it.
+- The HTML of a message comes out of the program only through `get-html`, which gives what `safe.clean` has written, and for the engine what `safe.page` has written, and only when somebody asks for it.
   A picture for `cid:` is always a part of the same message ([ADR 4](docs/adr/0004-safe-html.md)).
 - Which signature a message has is the number in `Draft.sign`, or that of its address. `Store.signature_of` says it, and `actions.place_of` and `signature_place` say the
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).

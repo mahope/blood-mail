@@ -42,6 +42,7 @@ if [ ! -d blood-ui ]; then echo "patched-source: blood-ui is not in package.lock
 patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-scroll-by.patch"
 patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-windows-frame.patch"
 patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-right-button.patch"
+patch --quiet --fuzz=0 -p3 -d blood-ui < "$REPO/patches/ui-pictures-on-dots.patch"
 # What the app does with the changes, and its test.
 cp "$REPO"/patches/app/*.blood app/
 

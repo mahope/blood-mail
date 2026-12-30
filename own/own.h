@@ -57,6 +57,14 @@ int32_t mail_own_keeps(const uint8_t *some, size_t length);
 typedef int64_t (*mail_own_store)(int32_t what, const uint8_t *in, size_t length, uint8_t *out, size_t room);
 void mail_own_use_store(mail_own_store store);
 
+/* On Android a process without rights is also on the side of Java. `ask` takes a question there and says how long the answer is, or 0 when none came in
+   so many thousandths of a second. The same thread then gets it with `take`, which says 1 when `out` was exactly that long. Nothing answers on the others. */
+typedef uint64_t (*mail_own_ask)(const uint8_t *asked, size_t length, uint64_t patience_ms);
+typedef int32_t (*mail_own_take)(uint8_t *out, size_t room);
+void mail_own_use_apart(mail_own_ask ask, mail_own_take take);
+uint64_t mail_own_ask_apart(const uint8_t *asked, size_t length, uint64_t patience_ms);
+int32_t mail_own_take_apart(uint8_t *out, size_t room);
+
 /* Whether the system says that the disk with a file or folder is encrypted: 1 or 0, and -1 is that it does not say. It only
    asks. */
 int32_t mail_own_disk(const uint8_t *path, size_t length);

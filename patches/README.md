@@ -8,6 +8,7 @@ when a release we use has the fix.
 | `ui-scroll-by.patch` | Lets a program scroll a text itself, for keys such as Page Down | [#1390](https://github.com/anomalyco/blood/issues/1390) | `scripts/patched-source.sh` |
 | `ui-windows-frame.patch` | On Windows, gives the title bar the color of the window under it, and the window the icon that is linked in as resource 1, from `app/icon/app.rc` | [#220](https://github.com/anomalyco/blood/issues/220), [#2959](https://github.com/anomalyco/blood/issues/2959) | `scripts/patched-source.sh` |
 | `ui-right-button.patch` | Tells the program about the right button of the mouse, and about the menu key as F10. `ui` could already take the button in, and no system sent it | Not reported yet | `scripts/patched-source.sh` |
+| `ui-pictures-on-dots.patch` | On Windows and Linux, puts a picture that has one dot for each dot of the screen on whole dots. Between them it is soft, and messages in HTML are such pictures | Not reported yet | `scripts/patched-source.sh` |
 
 `ui-windows-frame.patch` changes only Windows. The command line and the daemon need no patch on any system.
 
