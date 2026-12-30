@@ -6,8 +6,10 @@ are some gigabytes and take most of an hour. Nothing else should be running. It 
 MEASURE_INDEX is an index of the same messages to begin with, and MEASURE_KEEP where the one that was made is left.
 EARLIER is the program as it was before a change: it is asked the same with the same index, and what it finds is compared.
 """
+import contextlib
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -46,6 +48,10 @@ def asked(program, store, env, home):
             raise SystemExit("FAIL: it was not asked for everything")
         print(f"the daemon had at most {most_memory(d.pid)} MB of memory, and {before} MB when it began", flush=True)
         print(f"the second index: {size(store + '.search', store + '.search-wal')} MB", flush=True)
+        # It is made again when that happens, and then what is measured after it says little.
+        with contextlib.closing(sqlite3.connect(store)) as s:
+            for (outcome,) in s.execute("SELECT outcome FROM audit WHERE action = 'read-all-mail' ORDER BY id"):
+                print(f"the process with the index ended: {outcome}", flush=True)
         return found
     finally:
         d.terminate()
