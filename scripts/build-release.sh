@@ -41,7 +41,8 @@ if [ -f "$STAGE/$NAME-app$END" ]; then
     cp app/fonts/*.ttf app/fonts/OFL.txt "$STAGE/fonts/"
 fi
 if [ "$SYSTEM" = windows-x64 ]; then python scripts/windows-imports.py "$STAGE/$NAME$END" "$STAGE/$NAME-app$END"; fi
-cp LICENSE "$STAGE/LICENSE.txt"
+# With the licenses of the code and the tables of others that are in the programs.
+cat LICENSE bloodpdf/FROM.md bloodpdf/LICENSE bloodpdf/THIRD-PARTY.md > "$STAGE/LICENSE.txt"
 [ "$("$STAGE/$NAME$END" --version)" = "$VERSION" ] || { echo "build-release: the program does not say $VERSION" >&2; exit 1; }
 for f in "$STAGE/$NAME$END" "$STAGE/$NAME-app$END"; do
     [ -f "$f" ] || continue
