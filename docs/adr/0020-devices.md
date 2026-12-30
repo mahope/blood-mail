@@ -86,7 +86,8 @@ All five are done by [libsodium](https://libsodium.org), see "Which library does
 ### Which library does what
 
 `share` used Blood's own cryptography at first, which nobody outside has reviewed. Before anybody had used the formats, it was changed to libsodium 1.0.23. Its files are in `share/sodium`, unchanged, and are built into the
-program as C, without assembler. On Linux and Android that is the portable code, with the code for all arm64 processors for the work on the password. On Windows libsodium itself takes in code for newer instructions too, and asks the processor when it starts. `scripts/sodium.sh` compares them with the release. `share/share.c` is the only thing that calls them. It ends the program when the library does not start.
+program as C, without assembler. On Linux and Android that is the portable code, with the code for all arm64 processors for the work on the password. On Windows libsodium itself takes in code for newer instructions too, and asks the processor when it starts. `scripts/sodium.sh` compares them with the release. `share/share.c` is the only thing that calls them. It ends the program when the library does not start. Of the flags that libsodium builds itself with, `-fno-strict-aliasing` is
+there, and `-fno-strict-overflow` and `-fstack-protector` are not: Blood does not take them for C in a package.
 
 | What | By whom |
 |---|---|
