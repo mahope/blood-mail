@@ -215,6 +215,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
 | `Ctrl+F` | Find words in the open message and the rest of its thread. `Enter` goes to the next one, `Shift+Enter` to the one before. In a list it searches all mail |
+| `Ctrl+P` | Print the open message, or save it as a PDF. The whole thread is in `Ctrl+K` and the menu of the right button |
 | `Ctrl` with `+`, `-` or `0` | Everything larger, smaller, or as large as the system has it |
 | `V` | Update now, when there is a new version |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
@@ -314,6 +315,9 @@ Pictures that came as files are shown right under the text, up to 480 by 320 and
 
 "Save this message as a file" in `Ctrl+K` or a menu saves a message as it came, as an `.eml` file, and "Show the source" shows all that stands over
 it, as text. "Open a saved message" shows such a file with the same safe view, and puts nothing in an account.
+
+To print, the browser opens a page with the message or the whole thread on it, and asks for the printer. "Save as PDF" is one of the printers there. The
+page fetches nothing, so pictures from other computers are not on it.
 
 "Copy a link to this message" gives a link such as `mid:abc@example.com`, for a list of things to do, a note or a calendar. Pasted in `Ctrl+K`, or given to
 the program when it starts, it opens the message again. It is made of the id that the message has everywhere, so it works on each device that has the
