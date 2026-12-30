@@ -1,0 +1,217 @@
+namespace app
+
+// The three ways to read a message, and the three ways to copy one. A message is shown as its sender made it (HTML), with its text as Markdown and
+// nothing else of its look, or as plain text. What the owner chooses for a message is remembered for its sender. What is copied is always made from
+// the same Markdown. See docs/adr/0027-reading-and-copying.md.
+
+@derive(Copy, Eq, Show)
+enum Reads { Html, Marked, Plain }
+
+@derive(Copy, Eq, Show)
+enum CopyAs { Markdown, Rich, Plain }
+
+/// The senders that something was chosen for, kept on this device only, one on each line, in a small file beside the store.
+priv const MOST_VIEWED: u64 = 2000
+priv const MOST_VIEWS: u64 = 262_144
+
+fn views_path(store: str) -> str { "$store.views" }
+
+fn Reads.word(r: Reads) -> str { match r { .Html => "html", .Marked => "markdown", .Plain => "text" } }
+
+/// What stands on a button.
+fn Reads.label(r: Reads) -> str { match r { .Html => "HTML", .Marked => "Markdown", .Plain => "Plain text" } }
+
+fn CopyAs.word(c: CopyAs) -> str { match c { .Markdown => "markdown", .Rich => "formatted", .Plain => "text" } }
+
+/// How it is said after "Copied": "Copied as Markdown".
+fn CopyAs.said(c: CopyAs) -> str { match c { .Markdown => "as Markdown", .Rich => "with its formatting", .Plain => "as plain text" } }
+
+// ---- reading
+
+/// A line of the file: an address and a word.
+priv fn view_in(line: str) -> Option<(str, Reads)> {
+    let at: u64 = line.find(" ") ?? return .None
+    let word: str = line[at + 1..].trim().clone()
+    for r in [Reads.Html, .Marked, .Plain] { if word == r.word() && line[0..at].contains("@") { return .Some((line[0..at].clone(), r)) } }
+    .None
+}
+
+fn kept_views(path: str) -> Vec<(str, Reads)> needs { std.sys.Fs } {
+    let kept: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, MOST_VIEWS)
+    let text: str = if kept is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    let out: Vec<(str, Reads)> = []
+    for l in text.split("\n") { if out.len() < MOST_VIEWED && view_in(l.trim()) is .Some(x) { out.push(x) } }
+    out
+}
+
+/// Writes down what was chosen, if that is new.
+fn settle_views(post: std.sync.Shared<std.sync.Mutex<Post>>, store: str) needs { own.Guard, std.sys.Fs, std.sys.Random } {
+    if post.with_mutex({ mut p => std.mem.replace(mut p.views, .None) }) is .Some(list) {
+        let _ = try vault.write_private(views_path(store), std.text.join(["${x.0} ${x.1.word()}\n" for x in list], ""))
+    }
+}
+
+/// How the owner wants to read this message: what was chosen for it, or for its sender, or in the settings.
+fn State.wants(s: State, message: i64) -> Reads {
+    for x in s.picks { if x.0 == message { return x.1 } }
+    let from: str = s.sender_of(message)
+    if from.len() > 0 { for x in s.viewed { if x.0 == from { return x.1 } } }
+    s.usual_way()
+}
+
+priv fn State.usual_way(s: State) -> Reads { if s.choices.html { .Html } else if s.choices.marked { .Marked } else { .Plain } }
+
+/// How it is shown now. Without HTML it is its text, with the marks read when the sender wrote them.
+fn State.shown_as(s: State, message: i64) -> Reads {
+    if !s.is_paper(message) { return .Plain }
+    if s.paper(message) is .Some(i) && s.papers[i].marked { .Marked } else { .Html }
+}
+
+/// The ways there are for it that do not look the same. Ordinary text has only one, and then there is nothing to choose,
+/// unless it is Markdown that the owner sees because the settings or an earlier choice say so: then there is a way out of it, and back.
+fn State.ways_for(s: State, message: i64) -> Vec<Reads> {
+    let .Some(i) = s.paper(message) else { return [] }
+    if s.has_html(message) { [.Html, .Marked, .Plain] } else if s.papers[i].rich || s.papers[i].written || s.papers[i].marked || s.usual_way() is .Marked { [.Marked, .Plain] } else { [] }
+}
+
+/// What to ask for, so that it can be shown as the owner wants it.
+fn State.paper_for(s: State, message: i64) -> Do { .Paper { message, marked: s.wants(message) is .Marked } }
+
+/// Whether what came is not what the owner wants any more. It was asked for before that was chosen.
+fn State.is_late(s: State, p: Paper) -> bool {
+    match s.wants(p.message) {
+        .Html => p.marked && p.rich,
+        .Marked => !p.marked && p.html.len() > 0,
+        .Plain => false,
+    }
+}
+
+/// Shows a message another way, and the next ones from its sender too.
+fn State.read_as(mut s: State, message: i64, way: Reads) {
+    s.mean(message)
+    s.picks = [x for x in s.picks if x.0 != message]
+    s.picks.push((message, way))
+    s.remember_way(message, way)
+    s.turn_paper(message, way)
+}
+
+/// The next way for the message that is meant. See meant.blood.
+fn State.next_way(mut s: State) {
+    let message: i64 = s.is_about_message()
+    if message == 0 || !s.letters.view_of().any({ m => m.message == message && m.open }) { return }
+    let ways: Vec<Reads> = s.ways_for(message)
+    if s.paper(message) is .None { return s.say("This message is not read yet. Try again in a moment") }
+    if ways.len() == 0 { return s.say("This is ordinary text, and looks the same in every way") }
+    // What was asked for and has not come counts, or a second press would ask for the same again.
+    let now: Reads = if s.awaits(s.paper_for(message)) { s.wants(message) } else { s.shown_as(message) }
+    let at: u64 = 0
+    for i in 0..ways.len() { if ways[i] == now { at = i } }
+    let next: Reads = ways[(at + 1) % ways.len()]
+    s.read_as(message, next)
+    s.say("Shown as ${next.label()}")
+}
+
+priv fn State.remember_way(mut s: State, message: i64, way: Reads) {
+    let from: str = s.sender_of(message)
+    if from.len() == 0 { return }
+    let rest: Vec<(str, Reads)> = [x.clone() for x in s.viewed if x.0 != from]
+    if rest.len() == MOST_VIEWED { let _ = try rest.remove(0) }
+    // The settings say the same, so there is nothing to remember.
+    if way != s.usual_way() { rest.push((from, way)) }
+    if rest != s.viewed {
+        s.viewed = rest
+        s.new_views = true
+    }
+}
+
+priv fn State.turn_paper(mut s: State, message: i64, way: Reads) {
+    s.todo = [d.clone() for d in s.todo if !(d is .Paper { message: m, .. } && m == message)]
+    if s.paper(message) is .Some(i) {
+        s.papers[i].as_text = way is .Plain
+        if way is .Plain || (s.papers[i].html.len() > 0 && s.papers[i].marked == (way is .Marked)) {
+            if !(way is .Plain) {
+                if s.papers[i].failed { s.try_again(i) }
+                s.unrisk(i)
+            }
+            return
+        }
+        s.papers[i].failed = false
+    }
+    let ask: Do = .Paper { message, marked: way is .Marked }
+    if !s.awaits(ask) { s.todo.push(ask) }
+}
+
+/// The owner wants to see it all the same, with its pictures.
+fn State.unrisk(mut s: State, i: u64) {
+    if !s.risky.contains(s.papers[i].message) { return }
+    s.papers[i].stopped = false
+    let message: i64 = s.papers[i].message
+    s.risky = [n for n in s.risky if n != message]
+    // Nobody has looked at its pictures yet.
+    if s.papers[i].unseen && !s.awaits(s.paper_for(message)) { s.todo.push(s.paper_for(message)) }
+}
+
+/// Reads a message for the window. One that has no HTML is asked for once more when its sender wrote it as Markdown.
+fn page_for(message: i64, marked: bool, pictures: bool, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Option<actions.Page> fails { actions.Refusal } {
+    let .Page { page } = ask(.GetHtml { message, pictures, marked })? else { return .None }
+    if page.has_html || page.marked || !page.written { return .Some(page.clone()) }
+    let .Page { page: text } = ask(.GetHtml { message, pictures: false, marked: true })? else { return .None }
+    .Some(text.clone())
+}
+
+/// The buttons for that, side by side, with the one in force marked.
+fn ways_row(s: State, mut v: ui.View<Msg>, message: i64, k: Ink) {
+    let now: Reads = s.shown_as(message)
+    let around: ui.StyleId = v.style(ui.Style { border: .Some(k.edge), border_w: 1.0, radius: 7.0, clip_children: true })
+    v.row("ways", ui.Box { w: .Hug, h: .Fixed(k.least), align: .Center, style: around }) { mut v =>
+        for r in s.ways_for(message) {
+            let on: bool = r == now
+            let st: ui.StyleId = v.style(ui.Style { bg: if on { .Some(k.on) } else { .None }, hover_bg: if on { .None } else { .Some(k.hover) }, pad: ui.Insets.xy(10.0, 0.0) })
+            v.row(r.word(), ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
+                does(mut v, .Paper { it: .As { message, way: r } })
+                if on { v.describe(ui.SELECTED, "") }
+                word(mut v, "t", r.label(), 13.0, if on { STRONG } else { REGULAR }, if on { k.ink } else { k.ink2 })
+                v.decorative()
+                spoken(mut v, "Show as ${r.label()}")
+            }
+        }
+    }
+}
+
+// ---- copying
+
+/// Copies the message or the thread in this form, or all that is marked.
+fn State.copy_as(mut s: State, thread: bool, form: CopyAs) {
+    s.palette = false
+    if s.marks.len() > 0 { return s.copy_marked(form) }
+    let .Some(it) = s.mail() else { return }
+    if thread { s.todo.push(.CopyThread { thread: it.thread, form }) } else { s.copy_message(s.is_about_message(), form) }
+}
+
+/// Copies this one message of what is open or chosen.
+fn State.copy_message(mut s: State, message: i64, form: CopyAs) {
+    let .Some(it) = s.mail() else { return }
+    // What the owner sees is what is copied, so quoted text is there when it is shown.
+    let without: bool = !s.quotes && s.letters.view_of().any({ m => m.message == message && quoted_from(m.blocks) < m.blocks.len() && !core.is_passed_on(it.subject, [b.text.clone() for b in m.blocks]) })
+    s.todo.push(.CopyMessage { message, form, quotes: s.quotes, without })
+}
+
+/// Text for the clipboard, and the same as HTML when the formatting goes with it. `heads` is the level of the heading that each message has in
+/// a copy of several, or 0.
+fn copied(text: str, form: CopyAs, note: str, heads: u64) -> Got {
+    match form {
+        .Markdown => .Clip { text: text.clone(), note: note.clone() },
+        .Rich => if compose.page_html(text) is .Some(html) { .Clip { text: compose.page_text(text, heads), html, note: note.clone() } } else {
+            .Clip { text: compose.page_text(text, heads), note: "$note. It is too long for that, so it is plain text" }
+        },
+        .Plain => .Clip { text: compose.page_text(text, heads), note: note.clone() },
+    }
+}
+
+/// What is said when a thread was copied. `absent`: so many of its messages answer one that is not here.
+fn thread_note(form: CopyAs, absent: u64) -> str {
+    let out: str = "Copied the thread ${form.said()}"
+    if absent == 1 { out.push(". 1 message in it answers one that is not here, and the text says so") }
+    if absent > 1 { out.push(". $absent messages in it answer ones that are not here, and the text says so") }
+    out
+}
