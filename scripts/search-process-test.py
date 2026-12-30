@@ -49,6 +49,17 @@ def kill(pid):
         os.kill(pid, signal.SIGKILL)
 
 
+def gone(path):
+    """Takes a file away. On Windows that can fail for a moment after the process that had it was killed."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return True
+    except PermissionError:
+        return False
+    return True
+
+
 def letter(n, end):
     text = "word " * 70_000 + end
     return f"From: Bo <bo@example.test>\r\nTo: a@example.test\r\nSubject: about {n}\r\nDate: Tue, 1 Dec 2026 11:{n % 60:02}:00 +0100\r\nMessage-ID: <{n}-{end}@example.test>\r\n\r\n{text}\r\n"
@@ -123,9 +134,9 @@ def pile():
             was = processes()
             kill(was[0])
             if lost:
-                until(lambda: was[0] not in processes(), 10)
-                for end in ("", "-wal", "-shm"):
-                    until(lambda: not os.path.exists(index + end) or not os.remove(index + end), 5)
+                # At once, before the daemon starts another one. To list the processes can take longer than that.
+                for end in ("-wal", "-shm", ""):
+                    until(lambda: gone(index + end), 5)
             good, how = b.never_too_little("mizzen", whole)
             ok(f"the process is killed {'and its index is lost' if lost else 'when all is read'}: no search claims too much, and then the same is found", good, how)
             ok("another process has it", until(lambda: [p for p in processes() if p not in was]))
