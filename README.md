@@ -371,6 +371,13 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
 
 What you choose about reading, writing and searching is kept on this device only, beside the store, in a file that ends in `.choices`.
 
+**When the window is closed**, on Windows. Under "In the background" in the settings you choose what closing it means. From the start it ends the
+program. With "Keep it running" there is an icon beside the clock: mail is fetched, and what you have put off comes back and leaves at its time. A click
+on the icon opens the window where you left it, and "Quit" in its menu ends all of it. It can also start when you sign in to Windows, and then without a
+window. Starting it once more shows the window that is there. In the same place you choose whether Windows tells you about new mail: not at all,
+only from people who have written to you, or all of it, with or without the sender and subject, for which accounts, and in which hours not. The number on the
+button in the taskbar is how much is not read.
+
 A choice is kept at once. If it could not be, the page says why and shows how it is. Without a connection its row says that it waits.
 
 ```sh
@@ -737,6 +744,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [oauth](oauth) | Signs in at a provider with a browser, and keeps the tokens |
 | [sync](sync) | Keeps the store and a server the same |
 | [vault](vault) | The passwords |
+| [tray](tray) | The icon beside the clock on Windows, and messages about new mail |
 | [own](own) | Closes files to other users, and keeps passwords out of core dumps |
 | [keep](keep) | Saves and opens files from messages, and reads those that go in a draft |
 | [update](update), [place](place) | What a signed release is, and the versions that stand beside the program |
