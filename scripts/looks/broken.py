@@ -246,7 +246,7 @@ def one(kind, name, write, stack=None, filtered=False):
     page = write(folder)
     if filtered:
         f = subprocess.run([FILTER, folder], capture_output=True, timeout=60, check=False)
-        took = f.stdout.decode().strip()
+        took = f.stdout.decode("utf-8", "replace").split("\n")[0].strip()
         if f.returncode or not took.isdigit():
             with LOCK:
                 ROWS.append(("filter alone", name, "exit %d" % f.returncode, 0, 0, took + f.stderr.decode("utf-8", "replace")[:3000]))
