@@ -1,15 +1,15 @@
-# Tries newer.py in Windows with three versions and invented mail: one that is installed, a small change with the same format of the store, and one
-# with a newer format. First the released 0.1.3 is changed to the installed one with swap.py, so everything that lies there is what lies on a real
+# Tries newer.py in Windows with four versions and invented mail: one that is installed, a small change with the same format of the store, one that
+# stays beside the clock when its window is closed, and one with a newer format. First the released 0.1.3 is changed to the installed one with swap.py, so everything that lies there is what lies on a real
 # computer after that. All stores are made anew each time. For a machine that is thrown away. Every line that begins with RED is a mistake.
-#     python -I -X utf8 try-newer.py FOLDER OLD SMALL NEW cuts|used|refused|chain|large|breaks GIGABYTES
+#     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|large|breaks GIGABYTES
 import pathlib, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
-TOP, PACKAGES, WHAT = pathlib.Path(sys.argv[1]), dict(zip(("old", "small", "new"), (pathlib.Path(a).resolve() for a in sys.argv[2:5]))), sys.argv[5]
+TOP, PACKAGES, WHAT = pathlib.Path(sys.argv[1]), dict(zip(("old", "small", "tray", "new"), (pathlib.Path(a).resolve() for a in sys.argv[2:6]))), sys.argv[6]
 # What try-swap.py has for a computer of its own is used as it is: everything but its own tries.
 text = (HERE / "try-swap.py").read_text("utf-8")
 first, rest = text.split("\ndef steps():\n")
-sys.argv = [sys.argv[0], sys.argv[1], sys.argv[2], WHAT, sys.argv[6]]
+sys.argv = [sys.argv[0], sys.argv[1], sys.argv[2], WHAT, sys.argv[7]]
 exec(first)
 exec(rest[rest.index("\nTOP.mkdir(parents=True)\n"):rest.index('\ntry: {"steps": steps')])
 
@@ -470,6 +470,68 @@ def chain():
     h.is_well("directly", "new")
 
 
+def seen_windows():
+    """The windows of ours that can be seen."""
+    import ctypes
+    from ctypes import wintypes as w
+    U, found = ctypes.WinDLL("user32"), []
+    pids = {int(x) for x in re.findall(r'"mail-app\.exe","(\d+)"', subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq mail-app.exe"], capture_output=True, text=True).stdout)}
+    def one(h, _):
+        pid = w.DWORD()
+        U.GetWindowThreadProcessId(w.HWND(h), ctypes.byref(pid))
+        if pid.value in pids and U.IsWindowVisible(w.HWND(h)): found.append(h)
+        return True
+    U.EnumWindows(ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)(one), 0)
+    return found, lambda: [U.PostMessageW(w.HWND(h), 0x10, 0, 0) for h in found]
+
+
+def tray():
+    """The program goes on when its window is closed. Then it still has to end when it is asked, before a change and before the way back."""
+    h = Computer("tray", SIZE)
+    version, by_same = ABOUT["tray"]["version"], ABOUT["tray"]["store"] == F1
+    if by_same: code, out = h.end(h.start("same", "in", str(PACKAGES["tray"]), SUMS["tray"], version, VERSION, h.last), False)
+    else: code, out = h.go(package="tray", version=version)
+    ok("the one that stays is put in place", code == 0 and h.stands() == "tray", out)
+    h.store.with_name("mail.db.choices").write_text("stays yes\nstay-told yes\n", encoding="ascii")
+    def beside_the_clock():
+        code, out = h.do("open")
+        ok("its window opens", code == 0, out)
+        found, close = seen_windows()
+        close()
+        time.sleep(4)
+        ok("its window is closed, and it goes on", found and not seen_windows()[0] and ours() == 1, (len(found), ours()))
+    beside_the_clock()
+    code, out = h.end(h.start("same", "close", change=[ALONE]), False)
+    ok("the helper from before cannot end it, and forces nothing", code == 2 and ours() == 1, out)
+    code, out = h.do("see", show=True)
+    ok("it is seen", code == 0 and line(out, "the window runs") == "yes" and line(out, "windows of ours") == "0", out)
+    code, out = h.go()
+    ok("nothing is put in place while it runs", code == 2 and "the program runs" in out, out)
+    code, out = h.do("close", change=[USED])
+    ok("nothing is ended while somebody is there", code == 2 and ours() == 1, out)
+    code, out = h.do("close", change=[ALONE], show=True)
+    ok("it ends when it is asked", code == 0 and ours() == 0 and not h.wal() and "1 and 1, all are there: yes" in out, out)
+    code, out = h.do("open")
+    ok("the window opens again", code == 0 and len(seen_windows()[0]) >= 1, out)
+    code, out = h.do("close", change=[ALONE])
+    ok("one with an open window ends too", code == 0 and ours() == 0, out)
+    if by_same:
+        h.fresh()
+        code, out = h.go(installed=version)
+        ok("the new format can come after it", code == 0 and h.stands() == "new", out)
+        h.back("back to the one that stays", which="tray")
+    beside_the_clock()
+    code, out = h.do("close", change=[ALONE])
+    ok("it ends before the way back", code == 0 and ours() == 0, out)
+    if by_same: code, out = h.end(h.start("same", "back"), False)
+    else: code, out = h.do("back")
+    ok("back from the one that stays", code == 0 and h.stands() == "old", out)
+    code, out = h.do("open")
+    ok("the one from before opens", code == 0 and line(out, "version") == VERSION, out)
+    code, out = h.do("close", change=[ALONE])
+    ok("and closes", code == 0 and ours() == 0, out)
+
+
 def large():
     h = Computer("large", SIZE, bulk=3000)
     ok("the store is large", h.store.stat().st_size >= 1_000_000_000, h.store.stat().st_size)
@@ -559,7 +621,7 @@ def breaks():
         red += not good
 
 
-try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "large": large, "breaks": breaks}[WHAT]()
+try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "large": large, "breaks": breaks}[WHAT]()
 finally:
     if ours(): print(f"      {ours()} of ours still run", flush=True)
 left = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout

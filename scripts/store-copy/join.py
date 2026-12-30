@@ -27,10 +27,28 @@ def same(swap, *names, says="Puts another version"):
     return f"# Made by join.py from swap.py and {' and '.join(names)}. What it does is said at `{says}` below.\n" + swap[:at] + "\n" + "".join((HERE / n).read_text("utf-8") for n in names) + swap[at:]
 
 
+# A program that stays beside the clock has no window that can be seen, or goes on when that one is closed. It always has a hidden one that means
+# "quit" when it is closed, with a class that begins with this. Older versions have none, and there it is as before.
+HEARS = '''def hears(pids):
+    found = []
+    def one(h, _):
+        pid, name = w.DWORD(), ctypes.create_unicode_buffer(200)
+        U.GetWindowThreadProcessId(w.HWND(h), ctypes.byref(pid))
+        U.GetClassNameW(w.HWND(h), name, 200)
+        if pid.value in pids and name.value.startswith("mail.window."): found.append(h)
+        return True
+    U.EnumWindows(CALL(one), 0)
+    return found
+
+
+'''
+
+
 def newer():
-    """While the store is changed the disk is looked at all the time, and the change is ended before it has too little room."""
+    """While the store is changed the disk is looked at all the time, and the change is ended before it has too little room. And a program beside the
+    clock can be closed."""
     line = "            least = min(least, shutil.disk_usage(STORE.parent).free)\n"
-    return same(change(text_of("swap.py"), (line, line + '            if least < KEEP_FREE: raise Stop("there is too little room")\n')), "same.py", "newer.py", says="Puts a version with a newer format")
+    return same(change(text_of("swap.py"), (line, line + '            if least < KEEP_FREE: raise Stop("there is too little room")\n'), ("def idle():\n", HEARS + "def idle():\n"), ("        found = windows(apps)\n        for h in found", "        found = hears(apps) or windows(apps)\n        for h in found")), "same.py", "newer.py", says="Puts a version with a newer format")
 
 
 def copy(version):

@@ -259,7 +259,7 @@ def install_newer(archive, want, version, number, installed, copy_name):
     j = {"old": now, "version": version, "format": number, "copy": copy_name, "size": s.st_size, "changed": s.st_mtime_ns, "old files": sums(PROGRAM), "new files": files,
          "beside": sorted(p.name for p in STORE.parent.iterdir()), "files beside": {n: x for n, x in beside().items() if n.startswith("mail.db.") and not n.endswith(".lock")}}
     if any(os.path.lexists(p) for p in (*names(j), BACK)): raise Stop("something is left of an earlier change")
-    free, needs = shutil.disk_usage(STORE.parent).free, room_to_change(s.st_size) + archive.stat().st_size * 10
+    free, needs = shutil.disk_usage(STORE.parent).free, room_to_change(s.st_size) + s.st_size + archive.stat().st_size * 10  # and for the way back afterwards
     say("free", f"{gb(free)}, asked for {gb(needs)}")
     if free < needs: raise Stop("there is too little room")
     j["sum"] = sum_of(copy)
