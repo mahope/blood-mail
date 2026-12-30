@@ -26,3 +26,11 @@ int32_t mail_desk_drag(const uint8_t *paths, size_t length) {
     (void)length;
     return 0;
 }
+
+int32_t mail_desk_listen(void) { return 0; }
+
+int64_t mail_desk_dropped(uint8_t *out, size_t length) {
+    (void)out;
+    (void)length;
+    return 0;
+}

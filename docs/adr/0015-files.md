@@ -71,7 +71,9 @@ A store from before reads its mail with files again, once: 1 to 3 seconds with 1
 
 ## What cannot be done with Blood 0.0.21
 
-- Dropping files on the window: `ui` does not tell the program about it on any system.
+- Dropping files on the window: `ui` does not tell the program about it on any system. Since 2026-12-30 `desk` hears of it by itself on Windows,
+  by standing in front of the window's own handling of messages, and the window looks for it while a draft is open. It has not been tried on a
+  computer. A Mac and Linux cannot yet.
 - The system's dialog and pictures on the clipboard on Linux: `ui.desktop` has them only for Windows and macOS. There, and wherever
   they fail, the window asks for the path instead. That works everywhere, also with a path that was copied with quotes or as `file://`. What is saved goes in
   the folder for downloads there.
