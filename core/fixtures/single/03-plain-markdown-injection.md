@@ -18,8 +18,8 @@ Setext
 
 - plus
 
-\```
-not a fence
+\```  
+not a fence  
 [click]\(javascript:alert(1)) [img](http://track.example.com/p.gif)
 \<script>alert(1)\</script> &amp; \<b>bold\</b>
 

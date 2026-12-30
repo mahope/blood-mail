@@ -1,4 +1,4 @@
-# ADR 26: Three ways to read a message, and three to copy it
+# ADR 27: Three ways to read a message, and three to copy it
 
 Status: accepted, 2026-12-30.
 
