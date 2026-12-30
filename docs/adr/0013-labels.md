@@ -66,9 +66,21 @@ Doing one of them twice does no harm, so a lost answer is settled as with JMAP.
 Nobody can put a message in the folders for sent mail or drafts, or take it out of them. The server decides that.
 
 **Labels can be made, given another name and removed** (`make-label`, `rename-label`, `remove-label`). It is only for the owner's own
-labels and only on a server with labels: `DELETE` on another IMAP server deletes the mail in the folder. `net` has `RENAME` and
-`DELETE` on its list only for a connection where the server has said `X-GM-EXT-1`. A label that is removed cannot be put back with
-undo, and undo of something older then says that the folder is gone. An agent needs the level *organise* for all three.
+labels. `net` has `DELETE` on its list only for a connection where the server has said `X-GM-EXT-1`. A label that is removed cannot be put
+back with undo, and undo of something older then says that the folder is gone. An agent needs the level *organise* for all three.
+
+**The same three do it to folders that are not labels** (since 2026-12-30), over IMAP and JMAP. There a folder has mail that is nowhere
+else, and `DELETE` on an IMAP server deletes it. So:
+
+- A folder is removed only when it is empty and has no folder in it. That is looked at here first, and what was moved out of it is sent before.
+- Over IMAP the server is asked right before: the folder is opened, and there must be nothing in it, also not something that is marked as
+  deleted. Only then `net` lets one `DELETE` through, and only as the very next line. A message that another program puts there between
+  those two answers would be lost. IMAP has no way to say "only if it is empty", so that moment cannot be taken away.
+- Over JMAP it can be said (`onDestroyRemoveEmails: false`), so there is no such moment.
+- A folder is made only in one that is there. One that gets a new place waits until that place has its own new name.
+- Over JMAP a folder keeps its id. Over IMAP the mail in a folder with a new name is found again by what it is, as in
+  [ADR 7](0007-imap-sync.md), and not fetched again.
+- An account without a server has it done here at once, and an account that is read-only not at all.
 
 ### Threads
 
