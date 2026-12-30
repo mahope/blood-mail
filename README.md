@@ -222,7 +222,7 @@ understood. A thread that has come back says why in its row: "Snoozed until now"
 Unread mail from people is bold. What a list or a machine sent has only the mark of its account while it is unread.
 
 A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
-Without that it would be far down in the list, and nobody would see it.
+Without that it would be far down in the list, and nobody would see it. When many come at once, somebody has moved old mail to the account, and they stay where their dates put them.
 
 When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
