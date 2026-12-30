@@ -345,7 +345,8 @@ button, over TLS with a full check. When it does not work, the form says why and
 The password is drawn as dots, is not said by a screen reader and cannot be copied. The form works in a window of 360 by 640 points without a
 keyboard. Signing in with a browser is still [on the command line](#accounts-and-the-daemon).
 
-**An account only reads until you say otherwise**: nothing is changed on its server, and nothing is sent. "Let an account send, or only read" opens it,
+**An account only reads until you say otherwise**: nothing is changed on its server, and nothing is sent.
+You can still mark its mail as read, flag it and archive it. That is [kept on this computer only](docs/adr/0028-kept-here.md). "Let an account send, or only read" opens it,
 and closes it again. With IMAP it first needs a server for sending, and signs in there once before anything is changed.
 
 The window has been tried on Windows 11. On Linux its tests have run, and its pictures have been looked at, but nobody has used it. It has not been tried on a Mac. On Windows it follows the
@@ -596,7 +597,8 @@ build/mail folder remove 12                                # the mail stays. Thi
 ### All accounts
 
 `mail account add --read-only`, or `mail account read-only 1 on`, makes an account that never sends a request that changes
-anything. You can read all of its mail. What nobody has read stays unread, and the window says so over the message. Such an account never connects to a server for sending.
+anything. You can read all of its mail. What you read, flag or archive is marked here, and its server is not told, also not when you let the account change mail later. Moving, labels and the bin
+need the server, and are refused. Such an account never connects to a server for sending.
 
 **Passwords.** The password is typed without being shown, or read from standard input, and never taken from the
 command line. It is kept in a file only you can read, encrypted with a key in another folder
