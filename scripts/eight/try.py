@@ -220,6 +220,7 @@ def run(accounts, *words, **more):
 
 
 before = len(status())
+print("  the log of tasks is on:", subprocess.run(["wevtutil", "sl", "Microsoft-Windows-TaskScheduler/Operational", "/e:true"], capture_output=True).returncode == 0)
 code, out = run(EIGHT)
 ok("it only looks, and asks Bitwarden for nothing", code == 0 and asked() == 0 and len(status()) == before)
 
@@ -300,7 +301,7 @@ logs = power("Get-WinEvent -ListLog * -ErrorAction SilentlyContinue | Where-Obje
 import html
 logs = html.unescape(logs)
 print(f"  {len(logs)} letters in the logs of Windows, {logs.count('blood-mail-accounts')} times our task")
-ok("no password in the logs of Windows", len(logs) > 100000 and not any(p in logs for p in WORDS))
+ok("no password in the logs of Windows", len(logs) > 100000 and "blood-mail-accounts" in logs and not any(p in logs for p in WORDS))
 
 title("the pipe, and what is left when it is cut off")
 PC = (HERE / "pc.py").read_text("utf-8")
@@ -323,20 +324,41 @@ def tasks(): return power("Get-ScheduledTask | ForEach-Object TaskName")[1].coun
 
 ASK = {"what": "add", "address": "nobody@example.com", "url": URL, "room": 1}
 had = len(status())
+WORD = "Xy7-invented-Word"
+code, out, err = power(f"New-LocalUser stranger -Password (ConvertTo-SecureString '{WORD}' -AsPlainText -Force) | Out-Null")
+ok("there is another user", code == 0, err)
+
+
+def stranger(path):
+    """Opens it as the other user. Gives who that was, and what Windows says about it and about a file that everybody can read."""
+    A, C = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+    C.CreateFileW.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE)
+    C.CreateFileW.restype = w.HANDLE
+    C.CloseHandle.argtypes = A.ImpersonateLoggedOnUser.argtypes = (w.HANDLE,)
+    token, said = w.HANDLE(), []
+    if not A.LogonUserW("stranger", ".", WORD, 3, 0, ctypes.byref(token)) or not A.ImpersonateLoggedOnUser(token): return ("no", ctypes.get_last_error(), 0)
+    try:
+        n, room = w.DWORD(256), ctypes.create_unicode_buffer(256)
+        A.GetUserNameW(room, ctypes.byref(n))
+        for f, rights in (path, 0xC0000000), (r"C:\Windows\win.ini", 0x80000000):
+            ctypes.set_last_error(0)
+            h = C.CreateFileW(f, rights, 3, None, 3, 0, None)
+            if h == w.HANDLE(-1).value: said.append(ctypes.get_last_error())
+            else:
+                said.append(0)
+                C.CloseHandle(h)
+        return (room.value, *said)
+    finally: A.RevertToSelf()
+
+
 # The task is not started, so the pipe waits for somebody.
 p = other(lambda t: t.replace(MARK, "        if not made:"), ASK)
 end = time.monotonic() + 30
 while not pipes() and time.monotonic() < end: time.sleep(0.2)
 name = pipes()[0]
 ok("its name is random", re.fullmatch(r"blood-mail-[0-9a-f]{32}", name), name)
-(pathlib.Path(os.environ["PUBLIC"]) / "open.ps1").write_text("try { $p = New-Object IO.Pipes.NamedPipeClientStream('.', $args[0], 'InOut'); $p.Connect(3000); 'opened' } catch { $_.Exception.GetBaseException().GetType().Name }")
-code, out, err = power(f"""$s = ConvertTo-SecureString 'Xy7-invented-Word' -AsPlainText -Force
-New-LocalUser stranger -Password $s | Out-Null
-$c = New-Object Management.Automation.PSCredential("$env:COMPUTERNAME\\stranger", $s)
-$o = "$env:PUBLIC\\said.txt"
-Start-Process powershell -Credential $c -LoadUserProfile -WorkingDirectory $env:PUBLIC -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',"& '$env:PUBLIC\\open.ps1' {name} | Set-Content '$env:PUBLIC\\from-stranger.txt'"
-Get-Content "$env:PUBLIC\\from-stranger.txt" """)
-ok("another user cannot open it", out.strip() == "UnauthorizedAccessException", out + err[-500:])
+as_stranger = stranger("\\\\.\\pipe\\" + name)
+ok("another user cannot open it, and can open what is for all", as_stranger == ("stranger", 5, 0), as_stranger)
 # The same user with another program: it is let in by Windows, gets nothing, and the pipe is used up.
 got = None
 try:
