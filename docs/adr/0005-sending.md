@@ -13,7 +13,7 @@ loses some without a word. Both are worse than any other fault a mail client can
 **What the owner approved is what is sent.** The bytes of the message are made once, in the moment the owner sends the draft,
 and kept in the store. The draft goes away in the same step, so a message is a draft or on its way, never both.
 
-**It waits for ten seconds first**, and can be taken back. `undo` puts the draft back as it was. When the window is
+**It waits for ten seconds first**, and can be taken back. The owner can choose 5, 20 or 30 instead in the window. An agent cannot. `undo` puts the draft back as it was. When the window is
 closed, what waits is sent at once, for at most 20 seconds. What does not get away is sent the next time.
 What an agent sent becomes a draft instead ([ADR 8](0008-agents.md)).
 
