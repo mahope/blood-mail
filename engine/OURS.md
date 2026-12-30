@@ -31,3 +31,5 @@ The first commit of this folder is the source as it was. Everything after that i
   100 million points, a line has at most 20,000 dots or dashes, and there are at most 1,000 columns.
 - A selector is tried as in Servo: what failed says whether another brother, another one further out or nothing can still help. `~` goes once back through
   the brothers. All selectors of a page together have `MOST_STEPS`, and `Doc.gave_up` says when that was too little.
+- A picture is kept no finer than a page is shown, and all those of a page together have `MOST_KEPT` dots. One that there is no room for is not shown.
+  `Doc.dots_kept` says how many there are.
