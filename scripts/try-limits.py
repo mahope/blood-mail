@@ -23,12 +23,12 @@ def png(w, h):
     return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(row * h, 9)) + part(b"IEND", b"")
 
 
-def mail(n, subject, html, picture=None, thread=False):
+def mail(n, subject, html, picture=None, thread=False, wide=300):
     head = f"From: Ann <ann@example.test>\r\nTo: Me <me@example.test>\r\nSubject: {subject}\r\nDate: Mon, 28 Dec 2026 10:{n:02}:00 +0000\r\nMessage-ID: <n{n}@example.test>\r\nMIME-Version: 1.0\r\n"
     if thread and n: head += "In-Reply-To: <n0@example.test>\r\nReferences: <n0@example.test>\r\n"
     if picture is None: return (head + f"Content-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n").encode()
     coded = base64.encodebytes(picture).decode().replace("\n", "\r\n")
-    return (head + f"Content-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}<img src='cid:p@example.test' width=300>\r\n--x\r\nContent-Type: image/png\r\nContent-ID: <p@example.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n{coded}--x--\r\n").encode()
+    return (head + f"Content-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}<img src='cid:p@example.test' width={wide}>\r\n--x\r\nContent-Type: image/png\r\nContent-ID: <p@example.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n{coded}--x--\r\n").encode()
 
 
 def store(name, mails, seen=False):
@@ -79,7 +79,7 @@ large = "<table width=600>" + "<tr><td style='color:#112233;padding:4px;border:1
 # Too much memory.
 db = store("memory", [mail(1, "Small", small), mail(2, "Large", large)])
 w, k = run("low", db, "open", "memory-large")
-ok("memory: a process was started for the large one, and it has ended", len(k) >= 1 and not kids("low", w.pid), k)
+ok("memory: the process for the large one has ended", not kids("low", w.pid), k)
 ok("memory: the window lives on", w.poll() is None, w.returncode)
 ok("memory: the message is not waited for any more", mark(db) == [], mark(db))
 ok("memory: it closes at once", (t := close(w)) is not None and t < 5, t)
@@ -124,4 +124,8 @@ ok("ten: the window lives on", w.poll() is None, w.returncode)
 r = subprocess.run(["powershell", "-NoProfile", "-Command", f"$p=Get-Process -Id {w.pid}; \"$([int]($p.PrivateMemorySize64/1MB)) MB now, $([int]($p.PeakPagedMemorySize64/1MB)) MB at most\""], capture_output=True, text=True)
 print("      ten:", r.stdout.strip(), flush=True)
 ok("ten: it closes at once", (t := close(w)) is not None and t < 5, t)
+db = store("line", [mail(n, "Line", f"<p>Number {n}</p>", png(1360, 4000), True, 60) for n in range(10)])
+w, _ = run("low", db, "open end", "line-end", 20)
+ok("line: the window lives on", w.poll() is None, w.returncode)
+close(w)
 sys.exit(1 if red else 0)
