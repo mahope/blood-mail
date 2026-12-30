@@ -184,10 +184,14 @@ their keys, but `Ctrl+K` does. The keys:
 | `Home`, `End` | The start and the end of the open message |
 | `O` | Unfold or fold the messages of a thread |
 | `→`, `←` | Go to the next message of the thread, or the one before, and unfold it. A click in a message chooses it too |
-| `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
+| `M`, `Shift+M` | Copy the message, or the thread, as Markdown, or in the form chosen in the settings |
+| `Shift+T` | Show the message as HTML, as Markdown or as plain text |
 | `X` | Mark the line, and move on |
 | `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
 | `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
+| Drag, two clicks, three clicks | In an open message: mark words, one word, a paragraph. `Shift` with a click or an arrow goes on from there |
+| `Ctrl+C`, `Ctrl+A` | In an open message: copy what is marked with its looks, or mark all of the message |
+| Right button, menu key, `Shift+F10` | What can be done with what is there: a message, words, a link, a picture, a file, a folder |
 | `E`, `Z` | Archive, undo |
 | `Del` or `#` | Delete: move to the bin |
 | `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
@@ -200,7 +204,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `Ctrl+Shift+A` | While you write: tell me if nobody has answered in 3 days. Again for 7, 14 and not at all |
 | `D` | Drafts |
 | `P` | Open a file in the message |
-| `W`, `Shift+W` | Save a file, or all of them |
+| `W`, `Shift+W` | Save a file under a name that you choose, or all of them in a folder |
 | `N` | Copy the name of a file |
 | `Shift+P` | The files in all mail. There, `/` chooses which |
 | `U` | Mark as read or unread |
@@ -222,7 +226,7 @@ understood. A thread that has come back says why in its row: "Snoozed until now"
 Unread mail from people is bold. What a list or a machine sent has only the mark of its account while it is unread.
 
 A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
-Without that it would be far down in the list, and nobody would see it.
+Without that it would be far down in the list, and nobody would see it. When many come at once, somebody has moved old mail to the account, and they stay where their dates put them.
 
 When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
@@ -281,7 +285,9 @@ goes from the account that is open, and otherwise from the address that you used
 
 HTML mail is shown as it was made, with its colours, pictures and layout. The app draws it itself, without a browser: no script in it is
 ever run, and a picture on another computer is fetched only when you ask, unless you choose otherwise in the settings. A message that is
-too large or too odd to draw is shown as text, and in the settings you can have all mail as text. `mail read --html` gives the HTML that a message came with, made safe
+too large or too odd to draw is shown as text. Each message can be shown as HTML, as Markdown, which is only what it says with headings, lists, tables and
+links, or as plain text. That is remembered for its sender, and the settings say what the rest begin with. Text that its sender wrote as Markdown is shown
+with its formatting ([more](docs/adr/0027-reading-and-copying.md)). `mail read --html` gives the HTML that a message came with, made safe
 to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
 where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
@@ -294,7 +300,7 @@ beside the time, and nothing in the line moves.
 
 The files of a message are listed under it with name, kind and size, and pictures also show small. A click opens one, and it is
 saved in your folder for downloads first, never over another file. A program, a script, a shortcut, a web page or a document that can have
-macros is only saved, and the window says why. When there are several, the keys ask which. [ADR 15](docs/adr/0015-files.md) says more.
+macros is only saved, and the window says why. When there are several, the keys ask which. On Windows a file can also be dragged to a folder or another program. [ADR 15](docs/adr/0015-files.md) says more.
 
 `Shift+P`, or Files on the left, lists the files in all mail, newest first, with who sent each and its subject. `/` narrows them by one kind,
 or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` with picture, document, sheet, archive or other, `larger:` and
@@ -368,7 +374,7 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   you leave the page. "Reset all" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
   one: on Windows and Android, from 90 to 130 %. macOS and Linux do not. A phone has no small text and no close lines, because a finger needs the
   room. Nothing that you send changes.
-- **Reading:** mail as it was made or as text, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
+- **Reading:** mail as it was made, as Markdown or as text, what is copied, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
   you say so), and whether the next message or the list comes after archiving and deleting.
 - **Writing:** how long a message can be taken back (5, 10, 20 or 30 seconds), whether `R` answers the sender or everybody, which account new mail is
   from, and whether it is sent with formatting.

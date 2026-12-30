@@ -218,7 +218,7 @@ follows direction 5, *Line*, in `spikes/inbox`.
   used last. Any signature can be chosen for one message, and another address takes its own again
   ([decision](docs/adr/0019-who-it-is-from.md)).
 - **Undo stands beside what it undoes**, and Stop holds back everything an agent has written, also what is on its way.
-- **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads.
+- **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads. Formatted and plain text are in the menus, and the settings can give the keys to one of them.
 - **Marks** are for doing one thing to many: `X`, `Shift` with a move or a click, `Ctrl` with a click, `Ctrl+A`. A mark belongs
   to the thread and not to its place, so the list can change under it. A box with a cross says so, and not only a colour.
   One row under the list says how many, with what can be done. It is there only while something is marked, and `Esc` lets
