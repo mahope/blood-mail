@@ -51,6 +51,7 @@ build/mail reply 1885266562394960 --body "Yes, on Friday."
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
 build/mail attach 1 plan.pdf boat.jpg    # the draft gets a copy of each; `detach 1 2` takes the second out
+build/mail attach 1 boat.jpg --size small # photos can be made medium or small; where one was taken is always left out
 build/mail account signature 1 "**Ida**, Example Ltd"   # under everything that account sends. See Signatures below
 build/mail send 1                        # leaves after ten seconds; `undo` takes it back
 build/mail send 1 --at "fri 9"           # leaves then, while the program or a daemon runs. See Until later below
@@ -213,6 +214,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `U` | Mark as read or unread |
 | `L` | Open a link in the message, after showing where it goes |
 | `Q` | Show or hide the quoted text at the end |
+| `Shift+O` | Read the message one word at a time: `Space` waits, the arrows move and change the speed, `Esc` stops |
 | `G` | All inboxes |
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
 | `Ctrl+Shift+Y` | Send once more what can have arrived already, after the window has said so. Also while you write |
@@ -314,6 +316,8 @@ macros is only saved, and the window says why. When there are several, the keys 
 or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` with picture, document, sheet, archive or other, `larger:` and
 `smaller:`. They work in every search. The words are looked for in the whole message, and the names of its files are a part of it. `Enter` goes to the
 message. Small pictures that belong to signatures and the layout are left out until you ask for them.
+
+"Photos: full size" beside "Add a file" says how large the photos are that you add from then on. Where a photo was taken is always left out.
 
 `Ctrl+Shift+F` adds a file to what you write. On Windows and a Mac that is the system's own dialog, and `Ctrl+V` also takes files and
 pictures that were copied in another program. On Linux you write or paste the path, because `ui` has neither there yet, and
