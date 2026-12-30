@@ -1,6 +1,6 @@
 # Tries in Windows that messages in HTML are placed by a process of their own, and that the window lives on when that one does not. For a machine that
 # is thrown away. Every line that begins with RED is a mistake, and then it ends with 1.
-#     python -I -X utf8 try-apart.py FOLDER ARCHIVE
+#     python -I -X utf8 try-apart.py FOLDER ARCHIVE [worst]
 import os, pathlib, struct, subprocess, sys, tarfile, time
 
 TOP, NEW = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
@@ -22,8 +22,8 @@ def ours():
 def text(s): return struct.pack("<Q", len(s.encode())) + s.encode()
 
 
-def job(version, number, html):
-    b = text(version) + struct.pack("<QQ", number, 1) + text(html) + b"\1" + struct.pack("<f", 600.0) + b"\0" + struct.pack("<QQ", 0, 0)
+def job(version, number, html, known={}):
+    b = text(version) + struct.pack("<QQ", number, 1) + text(html) + b"\1" + struct.pack("<f", 600.0) + b"\0" + struct.pack("<QQ", 0, len(known)) + b"".join(text(k) + struct.pack("<f", x) for k, x in known.items())
     return struct.pack("<Q", len(b)) + b
 
 
@@ -39,6 +39,125 @@ env = {**os.environ, "LOCALAPPDATA": str(TOP / "local"), "APPDATA": str(TOP / "r
 for f in "home", "local", "roam", "eml": (TOP / f).mkdir()
 version = subprocess.run([str(mail), "version"], capture_output=True, text=True).stdout.split()
 version = next(w for w in version if w[0].isdigit())
+
+SHORT = [True]
+
+
+def key(word, size, *on):
+    """As the window calls a word in one look. Whether a whole size ends with .0 there is found out with the smallest mail."""
+    n = next(x for x in (f"{size:.{d}g}" for d in range(1, 10)) if "e" not in x and struct.pack("<f", float(x)) == struct.pack("<f", size))
+    if "." not in n and not SHORT[0]: n += ".0"
+    return " ".join([n, *("true" if x else "false" for x in on), word])
+
+
+def worst():
+    """How much memory the process takes at most, and how long, for the largest mails that are let through. As `safe.clean` writes them."""
+    import ctypes, threading
+    from ctypes import wintypes as w
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", w.DWORD), ("faults", w.DWORD)] + [(n, ctypes.c_size_t) for n in ("peak_set", "set", "pp", "p", "pn", "n", "page", "peak_page")]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.c_void_p, w.DWORD]
+
+    def memory(p):
+        c = Counters()
+        c.cb = ctypes.sizeof(c)
+        if not k.K32GetProcessMemoryInfo(int(p._handle), ctypes.byref(c), c.cb): return 0, 0
+        return c.peak_page / 1e6, c.peak_set / 1e6
+
+    def page(body, css=""): return (f"<style>\n{css}</style>" if css else "") + f'<div class="safe-mail" style="overflow:auto">{body}</div>'
+
+    MOST = 1_990_000
+    def fill(one, start="", end="", css="", elements=19_900, each=1):
+        room = MOST - len(page(start + end, css).encode())
+        return page(start + one * min(room // len(one.encode()), elements // each) + end, css)
+
+    many = "".join(f" x-c{n}" for n in range(40)).strip()
+    rules = "".join(f".safe-mail .x-c{n % 40} .x-c{(n * 7) % 40}{{color:#{n % 4096:03x};margin:0 {n % 5}px;padding:{n % 3}px}}\n" for n in range(4999))
+    slow = "".join(f".safe-mail{' .x-c0' * (n % 9 + 1)}{{color:#{n % 4096:03x}}}\n" for n in reversed(range(4999)))
+    deep = 95 // 3
+    grid = "<tr>" + "<td>one word</td>" * 9 + "</tr>"
+    style100 = ";".join(f"padding-left:{n}px" for n in range(99))
+    mails = {
+        "small": page("<p>Hello</p>"),
+        "2 MB of words": fill("word and more ", "<p>", "</p>"),
+        "words of a different kind each": page("<p>" + " ".join(f"w{n:x}" for n in range(300_000))[:MOST - 100] + "</p>"),
+        "one word of 2 MB": page("<p>" + "x" * MOST + "</p>"),
+        "long words": page("<p>" + " ".join(f"{n:x}" + "y" * 200 for n in range(9500))[:MOST - 100] + "</p>"),
+        "20,000 paragraphs": fill("<p>Some words that are read</p>"),
+        "20,000 small elements": fill("<b>x</b>"),
+        "11,000 grounds": page('<div style="background-color:red;height:2px;border:1px solid blue">a</div>' * 2300),
+        "5,000 rules on all": fill(f'<p class="{many}"><b class="{many}">a</b></p>', css=rules, each=2),
+        "5,000 long selectors in the worst order": fill('<div class="x-c0"><b class="x-c0">a</b></div>', '<div class="x-c0">' * 80, "</div>" * 80, slow, each=2),
+        "tables in tables, 31 deep": page('<table width="100%"><tr><td>' * deep + "x" + "</td></tr></table>" * deep),
+        "tables in tables, three of each": page(("<table><tr>" + "<td>") * 10 + (f"<table>{grid * 6}</table>") * 60 + "</td></tr></table>" * 10),
+        "one table of 4,000 cells": page(f"<table>{grid * 440}</table>"),
+        "a table of 60 columns that share": page("<table>" + ("<tr>" + '<td colspan="7">word</td>' * 8 + "</tr>") * 480 + "</table>"),
+        "tables that leave out the end": fill("<table><tr><td>a b c</td></tr></table>", each=3, elements=11_900),
+        "9,900 boxes at the side": fill('<b style="float:left;width:0"></b><wbr>', each=2),
+        "39 boxes at the side with much after": page(('<b style="float:left;width:0">a</b>' + "<i>word word</i>" * 400) * 39),
+        "boxes at the side and what ends them": fill('<div style="float:left;width:30%">word word</div><p style="clear:both">word</p>', each=2),
+        "flex in flex": page('<div style="display:flex;flex-wrap:wrap;gap:4px">' * 90 + "<div>one two</div>" * 5000 + "</div>" * 90),
+        "100 declarations on each": fill(f'<p style="{style100}">a</p>'),
+        "19,000 large pictures": fill('<img src="cid:a@example.com" width="9999" height="9999">'),
+        "19,000 pictures, each another": page("".join(f'<img src="cid:{n}@example.com" width="4000" height="4000" alt="A b">' for n in range(19_000))),
+        "2,000 links": page("".join(f'<a href="https://example.com/{n}">a link</a> ' for n in range(1990))),
+        "120 elements in each other": page("<div>" * 95 + "word " * 380_000 + "</div>" * 95),
+    }
+    results = []
+    for name, html in mails.items():
+        if len(html.encode()) > 2_000_000: ok(f"{name}: small enough to be asked for", False, len(html.encode()))
+        p = subprocess.Popen([str(app), "--place-messages"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+        known, times, what, size = {}, [], "", 0
+        # The window measures the words, and has it placed again. It does that three times at most.
+        for turn in range(4):
+            box, began = [], time.monotonic()
+            def run(p=p, box=box, known=known):
+                try:
+                    p.stdin.write(job(version, 5, html, known))
+                    p.stdin.flush()
+                    box.append(answer(p))
+                except (OSError, struct.error): box.append(None)
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            t.join(60)
+            times.append(time.monotonic() - began)
+            a = box[0] if box else b""
+            what = "no answer in 60 s" if not box else f"it stopped with {p.wait(10)}" if a is None else "placed" if placed(a)[0] else "as text"
+            size = max(size, len(a or b""))
+            new = placed(a)[1] if a else {}
+            if turn == 1 and name == "small" and new: SHORT[0] = False
+            if what != "placed" or not new: break
+            known.update(new)
+        page_, set_ = memory(p)
+        results.append((page_, set_, max(times), name, what))
+        print(f"      {name}: {len(html) / 1e6:.2f} MB, {what}, {' + '.join(f'{x:.2f}' for x in times)} s, at most {page_:.0f} MB asked for and {set_:.0f} MB in use, answer {size / 1e6:.2f} MB", flush=True)
+        p.kill()
+        p.wait()
+    for n, unit in (0, "MB asked for"), (1, "MB in use"), (2, "s"):
+        most = max(results, key=lambda r: r[n])
+        print(f"      the most: {most[n]:.1f} {unit}, {most[3]}", flush=True)
+    ok("none stopped the process", not [r for r in results if r[4].startswith("it stopped")], [r[3:] for r in results if r[4].startswith("it stopped")])
+    print(f"      longer than 8 s: {[r[3] for r in results if r[2] > 8]}", flush=True)
+
+
+def placed(a):
+    """Whether there is a card in the answer, and the words that are to be measured with their widths."""
+    n, at, new = struct.unpack("<Q", a[16:24])[0], 24, {}
+    for _ in range(n):
+        long = struct.unpack("<Q", a[at:at + 8])[0]
+        word, face = a[at + 8:at + 8 + long].decode(), a[at + 8 + long:at + 15 + long]
+        size = struct.unpack("<f", face[:4])[0]
+        new[key(word, size, *face[4:7])] = len(word) * size * 0.5
+        at += 15 + long
+    return a[at] == 1, new
+
+
+if sys.argv[3:] == ["worst"]:
+    worst()
+    sys.exit(1 if red else 0)
 
 p = subprocess.Popen([str(app), "--place-messages"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
 for n in 5, 6:
