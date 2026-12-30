@@ -198,7 +198,8 @@ The program keeps itself up to date without a question, and never leaves its own
 | 3 | Gmail, Google Workspace | App password, or OAuth with the user's own client id | Both are there, and labels are folders ([ADR 12](docs/adr/0012-provider-sign-in.md), [ADR 13](docs/adr/0013-labels.md)). Not tried with a real account yet. A client id in "testing" signs out after 7 days |
 | 4 | Microsoft 365 | OAuth through Graph with the user's own client id | Work accounts often need an administrator's consent |
 
-A server that cannot speak TLS 1.3 is refused with an explanation.
+A server that cannot speak TLS 1.3 is refused with an explanation. One that only hangs up does not get the blame for its
+version: then the text says what else it can be.
 
 ## Design
 
@@ -313,7 +314,7 @@ Each phase ends with something the owner can use.
 8. **Android** ([decision](docs/adr/0022-android.md)). The app runs in an emulator. It fetches in the background and tells of new mail. It
    follows the text size of the system ([decision](docs/adr/0025-size.md)). Left: a real phone.
 9. **A server that keeps the accounts the same on all devices** ([proposal](docs/adr/0020-devices.md)). It has accounts, signatures and settings, encrypted, and never
-   mail. You can run it yourself, and nothing needs it.
+   mail. You can run it yourself, and nothing needs it. The server, the daemon and the command line are [built](docs/adr/0027-devices-client.md). Left: the window, the phone, and using it outside tests.
 
 Our own review of TLS had to be finished before phase 3, and is. Each new version of Blood needs a look at what changed there.
 
