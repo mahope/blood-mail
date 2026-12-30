@@ -8,6 +8,8 @@ Date: 2026-12-26. Status: the third step of [ADR 20](0020-devices.md), built for
 - An account that is not in the choice gets a row with a no. That holds until the owner says something else on that device, also when another device shares the account again.
 - An account without a row was never asked about, such as one that is added later. It is not sent. If another device shares the same account, the two are joined, because the owner chose it there.
 - What is left out stays on all devices. Its mark says that it was *left* and not removed, so the others are told (`unshared`) and are not asked whether to remove anything.
+- Signatures that belong to no address are shared only while an account is, in all ways: a new one, a change and a deletion. When nothing is shared, their pieces are let go, and say nothing about a signature here. Shared again, a
+  piece is linked with a signature that says the same, or comes as a new one. So a deletion from that time is never sent, and what was changed is there twice rather than lost.
 
 **What travels:** accounts (name, address, servers, sender addresses), and for each address the signatures, the name and what is used where. A signature that belongs to no address is a piece of its own, and goes along as soon as one account is shared, because any address can use it. An address says which one it uses by the
 name of that piece. When a device does not have it, its own choice stays, and the state says so. **No mail and no password.** A device says which
