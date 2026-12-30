@@ -1,0 +1,105 @@
+namespace daemon
+
+// Once a day, a small copy of what is only on this device, in a folder beside the store. The last seven stay. See docs/backup.md.
+
+/// How many there are.
+pub const SMALL_COPIES: u64 = 7
+priv const COPY_EVERY: i64 = 86_400
+/// After it went wrong, it is tried again when so many seconds have gone.
+priv const COPY_AGAIN: i64 = 3600
+priv const NAMED: str = "mail-"
+priv const ENDS: str = ".db"
+priv const NOT_DONE: str = ".unfinished"
+
+/// The folder of the small copies of this store.
+pub fn small_folder(path: str) -> str { "$path.small" }
+
+/// Such as `mail-2026-12-30-053645.db`, with the time in UTC, so that the names sort by time.
+fn small_name(now: i64) -> str {
+    let t: str = std.time.format_rfc3339(std.time.Timestamp { ns: now * 1_000_000_000 })
+    "$NAMED${t[0..10]}-${t[11..13]}${t[14..16]}${t[17..19]}$ENDS"
+}
+
+/// When a copy with this name was made, or nothing when it is not the name of one.
+fn small_time(name: str) -> Option<i64> {
+    if name.len() != 25 || !name.starts_with(NAMED) || !name.ends_with(ENDS) { return .None }
+    let b: [u8] = name
+    for i in 5..22u64 { if i != 9 && i != 12 && i != 15 && (b[i] < '0' || b[i] > '9') { return .None } }
+    let t: Option<std.time.Timestamp> = try std.time.parse_rfc3339("${name[5..15]}T${name[16..18]}:${name[18..20]}:${name[20..22]}Z")
+    let .Some(at) = t else { return .None }
+    // One that is only like a time, such as the 31st of June.
+    if small_name(at.ns / 1_000_000_000) == name { .Some(at.ns / 1_000_000_000) } else { .None }
+}
+
+/// The small copies of this store, the newest first.
+pub fn small_copies(path: str) -> Vec<store.SmallCopy> needs { std.sys.Fs } {
+    let folder: str = small_folder(path)
+    let out: Vec<store.SmallCopy> = []
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let .Some(all) = list else { return out }
+    for e in all {
+        let .Some(at) = small_time(e.name) else { continue }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat("$folder/${e.name}")
+        if st is .Some(x) { out.push(store.SmallCopy { at, name: e.name.clone(), size: x.len.to_i64() }) }
+    }
+    out.sort_by { a, b => b.at.cmp(a.at) }
+    out
+}
+
+/// Makes one now, and takes away those that are too many. Only what has the name of a small copy is ever taken away, and only after there is a new one.
+pub fn make_small_copy(mut s: store.Store, path: str, now: i64) -> store.Small needs { own.Guard, std.sys.Fs } fails { store.Error } {
+    let folder: str = small_folder(path)
+    if !own.make_folder(folder) { fail .Invalid { why: "cannot make the folder $folder" } }
+    // What a program that was ended left.
+    let left: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let .Some(all) = left else { fail .Invalid { why: "cannot look in $folder" } }
+    for e in all { if e.name.starts_with(NAMED) && e.name.contains(NOT_DONE) { std.sys.Fs.remove("$folder/${e.name}") ?? () } }
+    let to: str = "$folder/${small_name(now)}"
+    if std.sys.Fs.exists(to) ?? true { fail .Invalid { why: "there is a small copy from this second already" } }
+    let made: store.Small = s.small_copy("$to$NOT_DONE", { p => own.make_file(p) }, now)?
+    let named: Option<()> = try std.sys.Fs.rename("$to$NOT_DONE", to)
+    if named is .None {
+        std.sys.Fs.remove("$to$NOT_DONE") ?? ()
+        fail .Invalid { why: "cannot give the small copy its name" }
+    }
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))
+    let have: Vec<store.SmallCopy> = small_copies(path)
+    // Those with a time that has not come are from when the clock was wrong, or it is wrong now. They go when there are enough others.
+    let kept: u64 = 0
+    for c in have { if c.at <= now { kept += 1 } }
+    let past: u64 = 0
+    for c in have {
+        if c.at <= now { past += 1 }
+        if past > SMALL_COPIES || c.at > now && kept >= SMALL_COPIES { std.sys.Fs.remove("$folder/${c.name}") ?? () }
+    }
+    made
+}
+
+/// Makes the copy of today when it is time and nobody has asked for anything for a while, and gives how many seconds there are until the next look.
+fn Hall.copy_small(mut h: Hall) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Clock } {
+    let now: i64 = sync.wall_seconds()
+    let have: Vec<store.SmallCopy> = small_copies(h.config.store)
+    let said: store.SmallCopies = h.store.small_copies()
+    let why: str = said.why.clone()
+    h.store.set_small_copies(store.SmallCopies { list: have.clone(), ..said })
+    // Not one for a store that nothing has been put in.
+    let some: Option<Vec<store.Account>> = try h.store.accounts()
+    if some is .None || some is .Some(none) && none.len() == 0 { return COPY_AGAIN }
+    let asked: bool = h.daily.copy_now
+    h.daily.copy_now = false
+    // One with a time that has not come is from when the clock was wrong.
+    if !asked && have.len() > 0 && have[0].at <= now && now - have[0].at < COPY_EVERY && why.len() == 0 { return have[0].at + COPY_EVERY - now }
+    let quiet: i64 = now - h.used
+    if h.daily.copy_since == 0 || h.daily.copy_since > now { h.daily.copy_since = now }
+    // A program can ask for something all the time.
+    if !asked && quiet >= 0 && quiet < h.config.copy_after && now - h.daily.copy_since < COPY_AGAIN { return h.config.copy_after - quiet }
+    h.daily.copy_since = 0
+    let r: Result<store.Small, store.Error> = try make_small_copy(mut h.store, h.config.store, now)
+    let trouble: str = match r {
+        .Ok(m) => if m.left > 0 { "it does not have the mail of accounts without a server, because there is ${m.left / 1_000_000} MB of that. Make a whole copy too" } else { "" },
+        .Err(e) => e.text(),
+    }
+    h.store.set_small_copies(store.SmallCopies { list: small_copies(h.config.store), why: if r is .Err(_) { trouble.clone() } else { "" }, lacks: if r is .Ok(_) { trouble.clone() } else { "" } })
+    h.changed()
+    if r is .Ok(_) { COPY_EVERY } else { COPY_AGAIN }
+}

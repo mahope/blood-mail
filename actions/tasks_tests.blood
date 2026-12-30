@@ -1,0 +1,95 @@
+namespace actions
+
+priv fn tasks_of(o: Output) -> Vec<store.Task> { if o is .Tasks { list, .. } { list.clone() } else { [] } }
+
+test "tasks: the agent that was asked finds it and answers once, and the owner sees it beside the thread" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, message, agent): (i64, i64, i64) = trusted(mut s, .Read, false)?
+        let thread: i64 = s.message(message)?.thread
+        let mark: str = news_for(mut s, agent, "")?.after
+        let given: Output = run(mut s, me, .GiveTask { thread, agent: "helper", what: "other", words: " Which day\u{200B} is it?\u{1b} " }, NOW + 1)?
+        assert given is .Tasks { undo: .Some(_), .. } && tasks_of(given)[0].words.starts_with("Which day is it?") && !tasks_of(given)[0].words.contains("\u{1b}")
+        assert news_for(mut s, agent, mark)?.tasks == 1 && has_news(mut s, Caller.agent(mut s, agent, NOW)?, .WaitNews { after: mark, seconds: 0, limit: 5 }, NOW + 2)?
+        let mine: Vec<store.Task> = tasks_of(ask(mut s, agent, .ListTasks { thread: .None })?)
+        assert mine.len() == 1 && mine[0].thread == thread && tasks_of(ask(mut s, agent, .ListTasks { thread: .Some(thread) })?).len() == 1
+        // With only read access it can answer, because it was asked to.
+        let empty: Result<Output, Refusal> = try ask(mut s, agent, .AnswerTask { task: mine[0].name.clone(), text: " \u{200B}", draft: .None })
+        let long: Result<Output, Refusal> = try ask(mut s, agent, .AnswerTask { task: mine[0].name.clone(), text: "x".repeat(MOST_ANSWER + 1), draft: .None })
+        assert empty is .Err(.Invalid { .. }) && long is .Err(.Invalid { .. })
+        assert tasks_of(ask(mut s, agent, .AnswerTask { task: mine[0].name.clone(), text: "Friday\u{200B}\n", draft: .None })?).len() == 0
+        let again: Result<Output, Refusal> = try ask(mut s, agent, .AnswerTask { task: mine[0].name.clone(), text: "Monday", draft: .None })
+        assert again is .Err(.Invalid { .. }) && tasks_of(ask(mut s, agent, .ListTasks { thread: .None })?).len() == 0
+        let seen: store.Task = tasks_of(run(mut s, me, .ListTasks { thread: .Some(thread) }, NOW)?)[0].clone()
+        assert seen.answer == "Friday" && !seen.waits() && seen.agent == "helper"
+        // The log says that it was done, and nothing of what was said.
+        for e in s.audit(20)? { assert !e.outcome.contains("Friday") && !e.action.contains("day") }
+        // Nothing was sent, and no server was told.
+        assert s.posts_count(a)? == 0 && s.waiting(9)?.len() == 0
+        // What it did can be undone with the rest, and what the owner takes away can come back.
+        let gone: Output = run(mut s, me, .DropTask { task: seen.name.clone() }, NOW)?
+        assert tasks_of(gone).len() == 0 && run(mut s, me, .Undo { change: .None, partly: false }, NOW)? is .Undone { .. }
+        assert tasks_of(run(mut s, me, .ListTasks { thread: .None }, NOW)?).len() == 1
+    }
+}
+
+test "tasks: an agent hears nothing of a task for another, and can neither give nor take one away" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, message, agent): (i64, i64, i64) = trusted(mut s)?
+        let thread: i64 = s.message(message)?.thread
+        let _ = run(mut s, me, .AddAgent { agent: "scout", hash: HASH.replace("0", "3") }, NOW)?
+        // One that cannot read it is not asked, and hears nothing.
+        let blind: Result<Output, Refusal> = try run(mut s, me, .GiveTask { thread, agent: "scout", what: "sum-up", words: "" }, NOW)
+        assert blind is .Err(.Invalid { why }) && why.contains("no access") && s.tasks([a])?.len() == 0
+        let _ = run(mut s, me, .AllowAgent { agent: "scout", account: a, level: .Manage, send: false }, NOW)?
+        let _ = run(mut s, me, .GiveTask { thread, agent: "scout", what: "sum-up", words: "" }, NOW)?
+        let name: str = s.tasks([a])?[0].name.clone()
+        assert tasks_of(ask(mut s, agent, .ListTasks { thread: .None })?).len() == 0
+        let (theirs, none): (Result<Output, Refusal>, Result<Output, Refusal>) = (try ask(mut s, agent, .AnswerTask { task: name.clone(), text: "x", draft: .None }), try ask(mut s, agent, .AnswerTask { task: "zz", text: "x", draft: .None }))
+        assert theirs is .Err(.NotFound { what: one }) && none is .Err(.NotFound { what: other }) && one.replace(name, "zz") == other
+        let give: Result<Output, Refusal> = try ask(mut s, agent, .GiveTask { thread, agent: "scout", what: "sum-up", words: "" })
+        let take: Result<Output, Refusal> = try ask(mut s, agent, .DropTask { task: name.clone() })
+        let own: Result<Output, Refusal> = try run(mut s, me, .AnswerTask { task: name.clone(), text: "x", draft: .None }, NOW)
+        assert give is .Err(.NotAllowed { .. }) && take is .Err(.NotFound { .. }) && own is .Err(.Invalid { .. })
+        // Without access it is gone for the one that was asked too.
+        let scout: i64 = s.agent_called("scout")?.id
+        assert tasks_of(ask(mut s, scout, .ListTasks { thread: .None })?).len() == 1
+        let _ = run(mut s, me, .AllowAgent { agent: "scout", account: a, level: .Nothing, send: false }, NOW)?
+        let after: Result<Output, Refusal> = try ask(mut s, scout, .AnswerTask { task: name, text: "x", draft: .None })
+        assert after is .Err(.NotFound { .. })
+    }
+}
+
+test "tasks: a draft comes with an answer only from the account of the thread, and what is asked for has to make sense" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, message, agent): (i64, i64, i64) = trusted(mut s)?
+        let thread: i64 = s.message(message)?.thread
+        for (what, words) in [("dance", ""), ("translate", " "), ("other", ""), ("draft", "x".repeat(MOST_WORDS + 1))] {
+            let r: Result<Output, Refusal> = try run(mut s, me, .GiveTask { thread, agent: "helper", what: what.clone(), words: words.clone() }, NOW)
+            assert r is .Err(.Invalid { .. })
+        }
+        let _ = run(mut s, me, .GiveTask { thread, agent: "helper", what: "draft", words: "Say yes" }, NOW)?
+        let name: str = s.tasks([a])?[0].name.clone()
+        let other: i64 = s.add_server("else", "me@example.org", store.Login { url: "https://mail.example.org", user: "me" }, false)?
+        let hidden: i64 = s.new_draft(other, .New, .None, store.Edit { subject: .Some("Theirs") }, "owner", store.GROWS, NOW)?.draft
+        let unseen: Result<Output, Refusal> = try ask(mut s, agent, .AnswerTask { task: name.clone(), text: "", draft: .Some(hidden) })
+        assert unseen is .Err(.NotFound { .. })
+        let _ = run(mut s, me, .AllowAgent { agent: "helper", account: other, level: .Draft, send: false }, NOW)?
+        let elsewhere: Result<Output, Refusal> = try ask(mut s, agent, .AnswerTask { task: name.clone(), text: "", draft: .Some(hidden) })
+        assert elsewhere is .Err(.Invalid { .. })
+        let .Saved { saved } = ask(mut s, agent, .Reply { message, all: false, body: "Ja" })? else { assert false; return }
+        let _ = ask(mut s, agent, .AnswerTask { task: name, text: "Yes", draft: .Some(saved.draft) })?
+        assert s.tasks([a])?[0].draft == saved.draft && s.tasks([a])?[0].answer == "Yes" && s.posts_count(a)? == 0
+        for n in 0..store.MOST_WAITING { let _ = s.keep_task(store.Task { name: "w$n", thread, agent: "helper", what: "sum-up", asked: NOW }, "owner", "give-task", NOW)? }
+        let full: Result<Output, Refusal> = try run(mut s, me, .GiveTask { thread, agent: "helper", what: "sum-up", words: "" }, NOW)
+        assert full is .Err(.Invalid { .. })
+    }
+}

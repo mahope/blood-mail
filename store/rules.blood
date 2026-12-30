@@ -1,0 +1,494 @@
+namespace store
+
+// What is done with mail when it comes: people whose mail is not wanted, and rules that the owner has made. A rule finds mail with the same words as a
+// search, and with the same code, so what the trial shows on old mail is what happens to new mail. Where an account cannot be changed at its server, what
+// takes mail out of the inbox is done here alone: the thread is set aside. See docs/adr/0030-rules.md.
+
+/// The kinds of things in `things`, and of facts about threads and messages.
+const RULE: str = "rule"
+const BLOCKED: str = "blocked"
+const ASIDE: str = "aside"
+/// Who has done it, in the log and in what can be undone.
+pub const BY_RULES: str = "rules"
+
+/// What a rule does. Those with a name are by name, because a number is only on this device.
+@derive(Eq, Show)
+pub enum Duty {
+    /// Out of the inbox here, and nothing is told to a server.
+    Aside
+    Archive
+    Read
+    Star
+    Spam
+    Bin
+    Label { name: str }
+    Move { folder: str }
+    /// Writes a draft, which leaves when the owner sends it and not before.
+    Forward { to: str }
+}
+
+pub fn Duty.word(d: Duty) -> str {
+    match d { .Aside => "aside", .Archive => "archive", .Read => "read", .Star => "star", .Spam => "spam", .Bin => "bin", .Label => "label", .Move => "move", .Forward => "forward" }
+}
+
+/// The name or the address that it is done with, or nothing.
+pub fn Duty.with(d: Duty) -> str { match d { .Label { name } => name.clone(), .Move { folder } => folder.clone(), .Forward { to } => to.clone(), _ => "" } }
+
+pub fn Duty.from_words(word: str, with: str) -> Option<Duty> {
+    let named: bool = with.trim().len() > 0
+    match word {
+        "aside" => .Some(.Aside),
+        "archive" => .Some(.Archive),
+        "read" => .Some(.Read),
+        "star" => .Some(.Star),
+        "spam" => .Some(.Spam),
+        "bin" => .Some(.Bin),
+        "label" if named => .Some(.Label { name: with.trim().clone() }),
+        "move" if named => .Some(.Move { folder: with.trim().clone() }),
+        "forward" if named => .Some(.Forward { to: with.trim().clone() }),
+        _ => .None,
+    }
+}
+
+/// Whether it takes mail out of the inbox.
+pub fn Duty.hides(d: Duty) -> bool { d is .Aside | .Archive | .Spam | .Bin | .Move { .. } }
+
+/// What it does, as a person says it.
+pub fn Duty.text(d: Duty) -> str {
+    match d {
+        .Aside => "set aside on this device",
+        .Archive => "archive",
+        .Read => "mark as read",
+        .Star => "put a star on",
+        .Spam => "move to spam",
+        .Bin => "delete",
+        .Label { name } => "label $name",
+        .Move { folder } => "move to $folder",
+        .Forward { to } => "write a draft that forwards it to $to",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Rule {
+    /// The name of its thing. Empty for one that is new.
+    pub id: str = ""
+    /// What the owner calls it.
+    pub name: str
+    /// Only this account, or 0 for all of them.
+    pub account: i64 = 0
+    /// What it finds, in the words of a search.
+    pub query: str
+    pub deed: Duty
+    pub on: bool = false
+    /// It was tried on the mail that is here since it was last changed.
+    pub tried: bool = false
+    /// It is for what comes from this time on.
+    pub since: i64 = 0
+}
+
+/// Somebody whose mail is not wanted.
+@derive(Eq, Show)
+pub struct Block { pub address: str, pub since: i64 }
+
+/// A rule looks at this many of the newest messages in the inboxes when it is tried or done on old mail.
+pub const MOST_AT_ONCE: u64 = 5_000
+priv const LONGEST_RULE: u64 = 1_000
+priv const LONGEST_TITLE: u64 = 120
+
+// ---- as they are kept
+
+priv fn Rule.value(r: Rule) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", r.name)
+    w.field_str("query", r.query)
+    w.field_str("does", r.deed.word())
+    w.field_str("with", r.deed.with())
+    w.field_bool("on", r.on)
+    w.field_bool("tried", r.tried)
+    w.field_i64("since", r.since)
+    w.end_object()
+    w.finish()
+}
+
+priv fn in_value(value: str) -> Vec<(str, std.json.Value)> {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes(value, 3)
+    let .Some(.Object { keys, values }) = v else { return [] }
+    [(keys[i].clone(), values[i].clone()) for i in 0..keys.len()]
+}
+
+priv fn text_of(all: Vec<(str, std.json.Value)>, name: str) -> str {
+    for (k, v) in all { if k == name && v is .Str { value } { return value.clone() } }
+    ""
+}
+
+priv fn yes_of(all: Vec<(str, std.json.Value)>, name: str) -> bool {
+    for (k, v) in all { if k == name && v is .Bool { value } { return value } }
+    false
+}
+
+priv fn number_from(all: Vec<(str, std.json.Value)>, name: str) -> i64 {
+    for (k, v) in all { if k == name && v is .Number { value } { return number_in(value.text) } }
+    0
+}
+
+/// Nothing when a newer version has written what this one does not know. Such a rule does nothing here.
+priv fn rule_in(t: Thing) -> Option<Rule> {
+    let all: Vec<(str, std.json.Value)> = in_value(t.value)
+    let .Some(deed) = Duty.from_words(text_of(all, "does"), text_of(all, "with")) else { return .None }
+    .Some(Rule { id: t.name.clone(), name: text_of(all, "name"), account: t.account, query: text_of(all, "query"), deed, on: yes_of(all, "on"), tried: yes_of(all, "tried"), since: number_from(all, "since") })
+}
+
+/// All of them, in the order that they are done in.
+pub fn Store.rules(mut s: Store) -> Vec<Rule> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Rule> = []
+    for t in s.things(RULE)? { if rule_in(t) is .Some(r) { out.push(r.clone()) } }
+    out
+}
+
+pub fn Store.rule(mut s: Store, id: str) -> Rule needs { std.sys.Fs } fails { Error } {
+    for r in s.rules()? { if r.id == id { return r.clone() } }
+    fail .NotFound { what: "that rule" }
+}
+
+/// Those whose mail is not wanted, by address.
+pub fn Store.blocked(mut s: Store) -> Vec<Block> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Block> = [Block { address: text_of(in_value(t.value), "address"), since: number_from(in_value(t.value), "since") } for t in s.things(BLOCKED)?]
+    out.sort_by { a, b => a.address.cmp(b.address) }
+    out
+}
+
+/// Keeps a thing as a part of a change that has begun, see [[Store.keep_things]].
+priv fn keep_in(mut s: Store, t: Thing, undo: Option<i64>, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    check_thing(mut s, t)?
+    let new: Thing = Thing { changed: now, ..t.clone() }
+    let (account, before): (i64, str) = (t.account, "")
+    if s.thing(t.name)? is .Some(old) {
+        if (Thing { changed: now, ..old.clone() }) == new { return undo }
+        account = old.account
+        before = old.line()
+    }
+    let number: i64 = number_of(mut s, undo, actor, action, now)?
+    put_thing(mut s, new)?
+    note_thing(mut s, number, t.name, t.account, account, before, new.line())?
+    .Some(number)
+}
+
+// ---- the owner's rules
+
+/// Fails when a rule cannot be understood, or would find everything or send from where nothing may be sent.
+priv fn check_rule(mut s: Store, r: Rule) needs { std.sys.Fs } fails { Error } {
+    if r.name.trim().len() == 0 || r.name.len() > LONGEST_TITLE || r.name.contains("\n") { fail .Invalid { why: "a rule needs a short name" } }
+    if r.query.len() > LONGEST_RULE || r.deed.with().len() > LONGEST_TITLE * 2 { fail .Invalid { why: "that is too long for a rule" } }
+    let _ = words_of_rule(r)?
+    if r.deed is .Forward { to } {
+        if !core.is_one_address(to) { fail .Invalid { why: "a rule forwards to one address" } }
+        if r.account == 0 { fail .Invalid { why: "say which account the rule forwards from" } }
+        if s.server(r.account)? is .Some(v) && v.read_only { fail .Invalid { why: "nothing can be sent from this account, because it is read-only" } }
+    }
+}
+
+/// What a rule finds. It has to be about something that never changes, or the trial would not say what happens later.
+priv fn words_of_rule(r: Rule) -> core.Query fails { Error } {
+    let read: Result<core.Query, core.BadQuery> = try core.parse_query(r.query)
+    match move read {
+        .Err(e) => fail .Invalid { why: "${e.part} cannot be in a rule" },
+        .Ok(q) => {
+            if q.unread is .Some(_) || q.starred is .Some(_) || q.aside is .Some(_) || q.within.len() > 0 || q.account.len() > 0 || q.after is .Some(_) || q.before is .Some(_) { fail .Invalid { why: "a rule is about what a message says and who it is from, and not about dates, accounts, folders, or what is read or has a star" } }
+            if !q.terms.view_of().any({ t => !t.out }) && !q.attachment && !q.without && q.kind is .None && q.larger is .None && q.smaller is .None { fail .Invalid { why: "say what the rule is to find" } }
+            q
+        }
+    }
+}
+
+/// Keeps a rule. One that finds or does something else than before is off, until it was tried and is switched on. Gives its id, and the number to undo it with.
+pub fn Store.keep_rule(mut s: Store, r: Rule, actor: str, action: str, now: i64) -> (str, Option<i64>) needs { std.sys.Fs } fails { Error } {
+    let new: Rule = Rule { name: core.clean_line(r.name).trim().clone(), query: r.query.trim().clone(), on: false, tried: false, since: 0, ..r.clone() }
+    check_rule(mut s, new)?
+    let place: i64 = 0
+    if r.id.len() > 0 {
+        let old: Rule = s.rule(r.id)?
+        if old.query == new.query && old.deed == new.deed && old.account == new.account {
+            new.on = old.on
+            new.tried = old.tried
+            new.since = old.since
+        }
+        if s.thing(r.id)? is .Some(t) { place = t.place }
+    } else {
+        new.id = s.new_key()?
+        for t in s.things(RULE)? { place = std.num.max(place, t.place + 1) }
+    }
+    let undo: Option<i64> = s.keep_things([Thing { name: new.id.clone(), kind: RULE.clone(), account: new.account, place, value: new.value() }], actor, action, now)?
+    (new.id.clone(), undo)
+}
+
+/// Switches a rule on for what comes from now on, or off. One that was not tried cannot be switched on.
+pub fn Store.switch_rule(mut s: Store, id: str, on: bool, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let r: Rule = s.rule(id)?
+    if on && !r.tried { fail .Invalid { why: "try the rule on the mail that is here first, and see what it finds" } }
+    if on { check_rule(mut s, r)? }
+    if on == r.on { return .None }
+    keep_as(mut s, Rule { on, since: if on { now } else { r.since }, ..r.clone() }, actor, action, now)?
+}
+
+priv fn keep_as(mut s: Store, r: Rule, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let .Some(t) = s.thing(r.id)? else { fail .NotFound { what: "that rule" } }
+    s.keep_things([Thing { value: r.value(), ..t.clone() }], actor, action, now)?
+}
+
+pub fn Store.remove_rule(mut s: Store, id: str, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let _ = s.rule(id)?
+    s.drop_things([id.clone()], actor, action, now)?
+}
+
+/// What a rule finds in the inboxes now, the newest first. Nothing is done with it.
+priv fn rule_finds(mut s: Store, r: Rule) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let accounts: Vec<i64> = [a.id for a in s.accounts()? if r.account == 0 || a.id == r.account]
+    let inbox: Set<i64> = newer_in(mut s, "inbox", 0)?
+    let hidden: Vec<i64> = all_aside(mut s)?
+    let out: Vec<i64> = []
+    for id in s.ids_between(words_of_rule(r)?, accounts, 0, std.i64.MAX)? {
+        if out.len() == MOST_AT_ONCE { break }
+        if inbox.contains(id) && !hidden.contains(s.message(id)?.thread) { out.push(id) }
+    }
+    out
+}
+
+/// Tries a rule on the mail that is here: what it would have been done to, the newest first. After that it can be switched on.
+pub fn Store.try_rule(mut s: Store, id: str, now: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let r: Rule = s.rule(id)?
+    let out: Vec<i64> = rule_finds(mut s, r)?
+    if !r.tried {
+        // That it was tried is nothing to undo.
+        let .Some(t) = s.thing(id)? else { fail .NotFound { what: "that rule" } }
+        put_thing(mut s, Thing { value: (Rule { tried: true, ..r.clone() }).value(), changed: now, ..t.clone() })?
+    }
+    out
+}
+
+/// Does what a rule says to the mail that is here, as one change to undo. Gives how many messages it found too.
+pub fn Store.run_rule(mut s: Store, id: str, actor: str, action: str, now: i64) -> (Option<i64>, u64) needs { std.sys.Fs } fails { Error } {
+    let r: Rule = s.rule(id)?
+    if !r.tried { fail .Invalid { why: "try the rule on the mail that is here first, and see what it finds" } }
+    if r.deed is .Forward { .. } { fail .Invalid { why: "a rule that forwards is only for what comes" } }
+    let ids: Vec<i64> = rule_finds(mut s, r)?
+    begin(mut s)?
+    let done: Result<Option<i64>, Error> = try do_deed(mut s, ids, r.deed, r.id, .None, actor, action, now)
+    (finish(mut s, done)?, ids.len())
+}
+
+// ---- people whose mail is not wanted
+
+/// Mail from this address goes to spam from now on, and with `old` what is in the inbox too. All of it is one change to undo.
+pub fn Store.block(mut s: Store, address: str, old: bool, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let who: str = address.trim().lower()
+    if who.len() > LONGEST_ADDRESS || !core.is_one_address(who) { fail .Invalid { why: "that is not one address" } }
+    for a in s.accounts()? { if is_own(mut s, a.id, who)? { fail .Invalid { why: "that is an address of your own" } } }
+    let known: bool = s.blocked()?.view_of().any({ b => b.address == who })
+    let ids: Vec<i64> = if old { inbox_from(mut s, who)? } else { [] }
+    let name: str = s.new_key()?
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try {
+        let undo: Option<i64> = .None
+        if !known {
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("address", who)
+            w.field_i64("since", now)
+            w.end_object()
+            undo = keep_in(mut s, Thing { name, kind: BLOCKED.clone(), value: w.finish() }, undo, actor, action, now)?
+        }
+        do_deed(mut s, ids, .Spam, BLOCKED, undo, actor, action, now)?
+    }
+    finish(mut s, r)?
+}
+
+/// Mail from this address is as other mail again. What was moved stays where it is.
+pub fn Store.unblock(mut s: Store, address: str, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let who: str = address.trim().lower()
+    s.drop_things([t.name.clone() for t in s.things(BLOCKED)? if text_of(in_value(t.value), "address") == who], actor, action, now)?
+}
+
+priv fn inbox_from(mut s: Store, address: str) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT DISTINCT m.id, m.address FROM messages m JOIN placed p ON p.message = m.id JOIN folders f ON f.id = p.folder WHERE f.role = 'inbox' ORDER BY m.id DESC", [])?
+    let all: Vec<i64> = [int(r, i, 0) for i in 0..r.len() if text(r, i, 1).lower() == address]
+    all.truncate(MOST_AT_ONCE)
+    all
+}
+
+// ---- what is done
+
+/// Does it to these messages, as a part of the change `undo`. When the account cannot do it at its server, because it is read-only or has no such
+/// folder, what takes a message out of the inbox is done here alone, and the rest is left.
+priv fn do_deed(mut s: Store, ids: Vec<i64>, deed: Duty, why: str, undo: Option<i64>, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let number: Option<i64> = undo
+    let aside: Vec<i64> = []
+    for id in ids {
+        if change_for(mut s, s.message(id)?.account, deed)? is .Some(what) {
+            script(mut s, "SAVEPOINT one")?
+            let one: Result<Option<i64>, Error> = try change_one(mut s, id, what, number, actor, action, now)
+            match one {
+                .Ok(n) => {
+                    script(mut s, "RELEASE one")?
+                    number = n
+                    continue
+                }
+                .Err(e) => leave_one(mut s, e)?,
+            }
+        }
+        if deed.hides() { aside.push(id) }
+    }
+    set_aside(mut s, aside, why, number, actor, action, now)?
+}
+
+/// The change that does this in an account, or nothing when it has no such folder.
+priv fn change_for(mut s: Store, account: i64, deed: Duty) -> Option<Change> needs { std.sys.Fs } fails { Error } {
+    match deed {
+        .Archive => .Some(.Archive),
+        .Read => .Some(.Seen { on: true }),
+        .Star => .Some(.Flagged { on: true }),
+        .Bin => .Some(.Bin),
+        .Label { name } => .Some(.Label { name: name.clone(), on: true }),
+        .Spam => {
+            for f in s.folders(.Some(account))? { if f.role == "junk" { return .Some(.Move { folder: f.id }) } }
+            .None
+        }
+        .Move { folder } => {
+            for f in s.folders(.Some(account))? { if f.name == folder { return .Some(.Move { folder: f.id }) } }
+            .None
+        }
+        .Aside | .Forward => .None,
+    }
+}
+
+// ---- what is set aside here
+
+/// Says of messages that they are not to be in the inbox here. A thread is out of it when that is so of everything it has there, so what somebody
+/// else has written is never hidden with it.
+priv fn set_aside(mut s: Store, ids: Vec<i64>, why: str, undo: Option<i64>, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let number: Option<i64> = undo
+    let threads: Vec<i64> = []
+    for id in ids {
+        note_in(mut s, id, ASIDE, why)?
+        threads.push(s.message(id)?.thread)
+    }
+    for t in each_once(threads) {
+        if s.thread_fact(t, ASIDE)?.len() > 0 || !is_all_aside(mut s, t)? { continue }
+        number = .Some(say_aside(mut s, t, why, number, actor, action, now)?)
+    }
+    number
+}
+
+priv fn say_aside(mut s: Store, thread: i64, why: str, undo: Option<i64>, actor: str, action: str, now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let account: i64 = account_of_thread(mut s, thread)?
+    let before: str = fact_line(mut s, thread, ASIDE)?
+    let number: i64 = number_of(mut s, undo, actor, action, now)?
+    put_fact(mut s, account, thread, ASIDE, why, now)?
+    let after: str = fact_line(mut s, thread, ASIDE)?
+    let _ = run(mut s, "INSERT INTO thread_fact_undos(undo, account, thread, kind, before, after) VALUES(?, ?, ?, ?, ?, ?)", [num(number), num(account), num(thread), txt(ASIDE), txt(before), txt(after)])?
+    number
+}
+
+priv fn is_all_aside(mut s: Store, thread: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = ints(mut s, "SELECT m.id FROM messages m JOIN placed p ON p.message = m.id JOIN folders f ON f.id = p.folder WHERE m.thread = ? AND f.role = 'inbox'", [num(thread)])?
+    for id in ids { if s.message_fact(id, ASIDE)?.len() == 0 { return false } }
+    ids.len() > 0
+}
+
+/// Something has come to these threads. One that was set aside is in the inbox again when it has a message there that nothing was said about.
+priv fn look_aside(mut s: Store, threads: Vec<i64>, now: i64) needs { std.sys.Fs } fails { Error } {
+    for t in each_once(threads) {
+        if s.thread_fact(t, ASIDE)?.len() == 0 || is_all_aside(mut s, t)? { continue }
+        put_fact(mut s, account_of_thread(mut s, t)?, t, ASIDE, "", now)?
+    }
+}
+
+/// Every thread that is set aside. A copy from before an update can be in a format that knows of none.
+priv fn all_aside(mut s: Store) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    if version(mut s)? < MINE_STEP { return [] }
+    s.threads_marked(ASIDE, [a.id for a in s.accounts()?])?.keys()
+}
+
+/// The messages in `from..to` that are in a thread that is set aside, the newest first.
+fn put_aside(mut s: Store, from: i64, to: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<i64> = []
+    for t in all_aside(mut s)? { out.append_copy(ints(mut s, "SELECT id FROM messages WHERE thread = ? AND id >= ? AND id < ?", [num(t), num(from), num(to)])?) }
+    out.sort_by { a, b => b.cmp(a) }
+    out
+}
+
+/// The threads that are set aside in these accounts, the newest first.
+pub fn Store.aside(mut s: Store, accounts: Vec<i64>, limit: u64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<i64> = scope_folders(mut s, .Inboxes { accounts: accounts.clone() })?
+    let out: Vec<ThreadRow> = []
+    for t in all_aside(mut s)? { if thread_row(mut s, t, folders, .None)? is .Some(row) { out.push(row.clone()) } }
+    out.sort_by { a, b => b.newest.id.cmp(a.newest.id) }
+    out.truncate(limit)
+    out
+}
+
+/// Puts threads that were set aside into the inbox again. Nothing else that comes in them is hidden because of what was there.
+pub fn Store.bring_back(mut s: Store, threads: Vec<i64>, actor: str, action: str, now: i64, agent: Option<i64> = .None) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let undo: Option<i64> = s.set_thread_facts(threads, ASIDE, "", actor, action, now, agent)?
+    if undo is .Some(_) { for t in each_once(threads) { s.note_messages([(id, "") for id in ints(mut s, "SELECT id FROM messages WHERE thread = ?", [num(t)])?], ASIDE)? } }
+    undo
+}
+
+// ---- when mail comes
+
+/// Does what the owner has said to messages that were just added, each with when it came to its server. It is a part of the change that added them, so that a
+/// message is never there without it. A rule that goes wrong is left out: it may not keep mail away.
+priv fn follow_rules(mut s: Store, account: i64, new: Vec<(i64, i64)>, now: i64) needs { std.sys.Fs } fails { Error } {
+    if new.len() == 0 || version(mut s)? < MINE_STEP { return }
+    let people: Vec<Block> = s.blocked()?
+    let rules: Vec<Rule> = [r.clone() for r in s.rules()? if r.on && (r.account == 0 || r.account == account)]
+    let undo: Option<i64> = .None
+    if people.len() > 0 || rules.len() > 0 {
+        for (id, at) in new {
+            if !is_message_in_inbox(mut s, id)? { continue }
+            let from: str = s.message(id)?.address.lower()
+            if people.view_of().any({ b => b.address == from && at >= b.since }) {
+                undo = do_deed(mut s, [id], .Spam, BLOCKED, undo, BY_RULES, "block-sender", now)?
+                continue
+            }
+            for r in rules {
+                if at < r.since { continue }
+                let found: Result<Vec<i64>, Error> = try s.ids_between(words_of_rule(r)?, [account], id, id + 1)
+                match found {
+                    .Ok(ids) => if ids.len() == 0 { continue },
+                    .Err(e) => {
+                        if !(e is .Invalid) { fail e.clone() }
+                        continue
+                    }
+                }
+                if r.deed is .Forward { .. } { note_in(mut s, id, FORWARD, r.id)? } else { undo = do_deed(mut s, [id], r.deed, r.id, undo, BY_RULES, "run-rule", now)? }
+                // What is not in the inbox any more is not for the rules below.
+                if r.deed.hides() { break }
+            }
+        }
+    }
+    undo = sift_spam(mut s, new, undo, now)?
+    look_aside(mut s, [s.message(id)?.thread for (id, _) in new], now)?
+    if undo is .Some(_) { let _ = s.log(BY_RULES, "run-rule", account, "done", now)? }
+}
+
+priv fn is_message_in_inbox(mut s: Store, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT f.id FROM placed p JOIN folders f ON f.id = p.folder WHERE p.message = ? AND f.role = 'inbox' LIMIT 1", [num(id)])?.len() > 0
+}
+
+/// Of a message that a rule wants to forward: the rule, until there is a draft.
+const FORWARD: str = "forward"
+
+/// The messages that wait for a draft that forwards them, with the rule that wants it, the oldest first.
+pub fn Store.to_forward(mut s: Store) -> Vec<(i64, Rule)> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<(i64, Rule)> = []
+    for r in s.rules()? { if r.deed is .Forward { .. } { for id in s.messages_with(FORWARD, r.id, [a.id for a in s.accounts()?], .None, MOST_AT_ONCE)? { out.push((id, r.clone())) } } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// There is a draft now, or there cannot be one. With `account`, the owner is told that it waits for them.
+pub fn Store.forwarded(mut s: Store, message: i64, account: Option<i64>, name: str, now: i64) needs { std.sys.Fs } fails { Error } {
+    s.note_message(message, FORWARD, "")?
+    if account is .Some(a) { notice(mut s, a, message, 0, "The rule $name has written a draft that forwards this. It is not sent before you send it", now, FORWARD)? }
+}
