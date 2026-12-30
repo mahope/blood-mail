@@ -26,3 +26,7 @@ The first commit of this folder is the source as it was. Everything after that i
   a name in a font that ends in the middle of a sign is read.
 - What is inside something that is only measured is answered from memory too, so columns in columns do not take twice as long for each.
 - Columns stand in at most four others with columns, and the lists of signs in a font are read once, also when they say the same again.
+- What comes out of a sum has a limit as a length written by itself has. A blur keeps its limit when the page is made larger, a surface has at most
+  100 million points, a line has at most 20,000 dots or dashes, and there are at most 1,000 columns.
+- A selector is tried as in Servo: what failed says whether another brother, another one further out or nothing can still help. `~` goes once back through
+  the brothers. All selectors of a page together have `MOST_STEPS`, and `Doc.gave_up` says when that was too little.
