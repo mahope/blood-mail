@@ -194,7 +194,7 @@ def main():
     win32gui.MoveWindow(w, 0, 0, 1000, 620, True)
     time.sleep(3)
     click(500, 10)
-    exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "steps.py")).read(), dict(globals(), papers=papers, w=w))
+    exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.environ.get("TRY_STEPS", "steps.py"))).read(), dict(globals(), papers=papers, w=w, p=p))
     p.terminate()
     print("wrong:", bad)
     sys.exit(1 if bad else 0)
