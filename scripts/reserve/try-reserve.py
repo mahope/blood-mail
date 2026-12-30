@@ -14,18 +14,7 @@ if sys.argv[1] == "--console":
     k.FreeConsole()
     if not k.AttachConsole(int(sys.argv[2])): sys.exit(3)
     what = sys.argv[3]
-    if what == "cross":
-        # The newer window of Windows has the cross, and not the console that is in it.
-        found = []
-        def one(h, _):
-            name = ctypes.create_unicode_buffer(99)
-            u.GetClassNameW(w.HWND(h), name, 99)
-            if name.value == "CASCADIA_HOSTING_WINDOW_CLASS": found.append(h)
-            return True
-        u.EnumWindows(ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)(one), 0)
-        for h in found: u.PostMessageW(w.HWND(h), 0x10, 0, 0)
-        out.write(str(len(found)).encode())
-    elif what == "end": u.EndTask(ctypes.c_void_p(k.GetConsoleWindow()), False, False)
+    if what == "end": u.EndTask(ctypes.c_void_p(k.GetConsoleWindow()), False, False)
     elif what == "read":
         class Info(ctypes.Structure): _fields_ = [("wide", w.SHORT), ("high", w.SHORT), ("x", w.SHORT), ("y", w.SHORT), ("rest", w.SHORT * 7)]
         k.GetConsoleScreenBufferInfo.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
@@ -86,10 +75,22 @@ def pids(word):
 def other(pid, what): return subprocess.run([sys.executable, "-I", "-X", "utf8", __file__, "--console", str(pid), what], capture_output=True)
 
 
+def crosses():
+    """The newer windows of Windows with a cross. The console that is in one does not have it. The one that this trial runs in is one too."""
+    u, found = ctypes.WinDLL("user32"), set()
+    def one(h, _):
+        name = ctypes.create_unicode_buffer(99)
+        u.GetClassNameW(w.HWND(h), name, 99)
+        if name.value == "CASCADIA_HOSTING_WINDOW_CLASS" and u.IsWindowVisible(w.HWND(h)): found.add(h)
+        return True
+    u.EnumWindows(ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)(one), 0)
+    return found
+
+
 class Window:
     """What the owner sees after he has double-clicked."""
     def __init__(self, home, how="start"):
-        had = pids("skift.py")
+        had, crossed = pids("skift.py"), crosses()
         if how == "start": subprocess.run(["cmd", "/c", "start", "", str(START)], env=home.env, check=True)
         else:
             # What Explorer does with a file that is double-clicked. It is here that Windows would ask about a file from the internet.
@@ -104,6 +105,7 @@ class Window:
                 self.pid = max(new)
                 break
             time.sleep(0.25)
+        self.crosses = crosses() - crossed
         ok("a window came", self.pid is not None)
         if self.pid is None: raise SystemExit("RED   no window, so there is nothing more to try")
 
@@ -140,11 +142,11 @@ class Window:
 
     def close(self):
         """The cross in the corner."""
-        found = other(self.pid, "cross").stdout.decode()
+        if len(self.crosses) == 1: ctypes.WinDLL("user32").PostMessageW(w.HWND(*self.crosses), 0x10, 0, 0)
         time.sleep(2)
         by = "the cross" if self.pid not in pids("skift.py") else "Windows, as a task that is ended"
         if by != "the cross": other(self.pid, "end")
-        ok(f"the window was closed with {by} ({found} windows)", self.gone())
+        ok(f"the window was closed with {by} ({len(self.crosses)} new windows)", self.gone())
         for _ in range(40):
             if not mails(): break
             time.sleep(0.25)
