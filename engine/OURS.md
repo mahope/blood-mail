@@ -17,4 +17,5 @@ The first commit of this folder is the source as it was. Everything after that i
 - A picture that cannot be shown takes no room when its `alt` is empty and it has no size, and one of a single point does not lift its line.
 - `Doc.prefer_dark` says that the reader prefers dark, for `prefers-color-scheme`.
 - `Doc.dots` lays a page out for a screen with more than one dot to a pixel, with the rules that were there for `zoom`.
+- `Doc.leaves` gives what is in the page in the order it was written.
 - `Doc.nearest` and `TextRun.node` say where a piece of text comes from.
