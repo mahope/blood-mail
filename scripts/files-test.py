@@ -19,7 +19,6 @@ import zlib
 MAIL = os.path.abspath(sys.argv[1])
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VERSION = re.search(r'const VERSION: str = "([^"]+)"', (ROOT / "program/program.blood").read_text(encoding="utf-8")).group(1)
-MOST_MEMORY = int(re.search(r"const MOST_MEMORY: u64 = ([0-9_]+)", (ROOT / "aside/aside.blood").read_text(encoding="utf-8")).group(1).replace("_", ""))
 SORTS = ["text", "calendar", "page", "word", "sheet", "slides", "open", "pdf"]
 WHYS = ["locked", "damaged", "wordless", "too large"]
 ENDINGS = dict(txt=0, csv=0, md=0, ics=1, html=2, docx=3, xlsx=4, pptx=5, odt=6, ods=6, odp=6, pdf=7)
