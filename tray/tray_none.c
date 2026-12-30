@@ -14,6 +14,7 @@ void mail_tray_tell(const uint8_t *title, size_t title_length, const uint8_t *te
     (void)title; (void)title_length; (void)text; (void)length;
 }
 void mail_tray_count(int32_t n) { (void)n; }
+void mail_tray_show(void) {}
 int32_t mail_tray_front(void) { return 0; }
 int32_t mail_tray_unused(void) { return 0; }
 void mail_tray_rest(void) {}

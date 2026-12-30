@@ -72,12 +72,15 @@ static HWND shown(void) {
     return s.found;
 }
 
+void mail_tray_show(void) {
+    HWND h = shown();
+    if (h == NULL) { return; }
+    if (IsIconic(h)) { ShowWindow(h, SW_RESTORE); }
+    SetForegroundWindow(h);
+}
+
 static void ask(LONG what) {
-    HWND h = what & TRAY_OPEN ? shown() : NULL;
-    if (h != NULL) {
-        if (IsIconic(h)) { ShowWindow(h, SW_RESTORE); }
-        SetForegroundWindow(h);
-    }
+    if (what & TRAY_OPEN) { mail_tray_show(); }
     if (what & TRAY_QUIT) { quits_since = GetTickCount64(); }
     InterlockedOr(&asks, what);
     SetEvent(asked);
