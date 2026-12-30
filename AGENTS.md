@@ -54,7 +54,7 @@ tests both in a few seconds, without building anything.
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
 | `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
-| `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for | files |
+| `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for. What the owner has made, and what is said about threads and messages (`mine.blood`) | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
 | `net` | The one network module: HTTP, TLS, event streams, the connection for IMAP and SMTP and the list of what may be said on it, limits, the read-only lock. `door.blood` is where others connect to `hub` | the network |
 | `jmap` | JMAP: session, folders, messages, changes | `net` |
