@@ -200,7 +200,8 @@ their keys, but `Ctrl+K` does. The keys:
 | `Ctrl+Shift+Enter` | Send later. It is under Drafts until then, where `Enter` opens it and `E` takes it back. Both make it a draft again |
 | `Ctrl+Shift+A` | While you write: tell me if nobody has answered in 3 days. Again for 7, 14 and not at all |
 | `D` | Drafts |
-| `P` | Open a file in the message |
+| `P` | Open a file in the message. A PDF opens here |
+| In a PDF | `Space`, arrows, `Home` and `End` move, `+` `-` `0` change the size, `M` copies the words of the page, `S` puts a picture of your signature on it, `W` saves it or the signed copy, `R` answers with that copy, and `P` opens the PDF in another program |
 | `W`, `Shift+W` | Save a file under a name that you choose, or all of them in a folder |
 | `N` | Copy the name of a file |
 | `Shift+P` | The files in all mail. There, `/` chooses which |
@@ -773,6 +774,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [core](core) | Reads mail, writes text and Markdown, finds threads and search words |
 | [compose](compose) | Reads what you write, and makes the message to send from it |
 | [editor](editor) | The text you write in, with its formatting |
+| [pdf](pdf), [bloodpdf](bloodpdf) | Shows a PDF and puts a picture of a signature in a copy, and the library it uses for that |
 | [store](store) | The database, search, undo, the queue of changes for the server, and the audit log |
 | [actions](actions) | The catalog of actions: the one way to do anything, with access checks |
 | [net](net) | The only code that opens connections: HTTPS, limits, and the read-only lock |
