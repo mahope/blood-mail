@@ -1,0 +1,291 @@
+namespace app
+
+// What the owner knows about people: a note, a birthday and a name of their own for an address, groups of recipients, and contacts from a file or a
+// server. It is only on this device. The card about somebody writes the first three (person.blood), the settings show all of it, and the groups are
+// offered where a recipient is typed (names.blood).
+
+/// As the store has it. The contacts themselves stay there.
+@derive(Eq)
+struct Folk { people: Vec<store.Somebody> = [], groups: Vec<store.PeopleGroup> = [], books: Vec<store.Book> = [] }
+
+/// What can be written about somebody.
+@derive(Copy, Eq, Show)
+enum Jotting { Note, Birthday, Name }
+
+enum Folking {
+    /// The part of the settings with all of it.
+    Show
+    /// Asks the system for a file with contacts.
+    Browse
+    Take { path: str }
+    /// Asks the server of this account for the contacts there.
+    Fetch { account: i64 }
+}
+
+/// How the fields in the settings are named, instead of an address of the owner's own.
+priv const OF_FOLK: str = "folk "
+priv const FOLK_NOTE: str = "folk note "
+priv const FOLK_DAY: str = "folk day "
+priv const FOLK_NAME: str = "folk name "
+priv const FOLK_GROUP: str = "folk group "
+const FOLK_FILE: str = "folk file"
+
+/// So many are offered while a recipient is typed.
+priv const MOST_GROUPS_OFFERED: u64 = 2
+const LONGEST_SAID: u64 = store.LONGEST_NOTE
+
+fn folk_now(ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Folk fails { actions.Refusal } {
+    if ask(.KnownPeople)? is .KnownPeople { people, groups, books, .. } { Folk { people: people.clone(), groups: groups.clone(), books: books.clone() } } else { Folk {} }
+}
+
+/// What the owner has written about an address.
+fn State.words_about(s: State, address: str) -> store.Somebody {
+    for p in s.folk.people { if p.address == address { return p.clone() } }
+    store.Somebody { address: address.clone() }
+}
+
+/// "9 April", or "9 April 1990", or nothing.
+fn day_in_words(birthday: str) -> str {
+    let n: u64 = birthday.len()
+    if n < 5 { return "" }
+    let (m, d): (i64, i64) = (std.num.parse_i64(birthday[n - 5..n - 3]) ?? 0, std.num.parse_i64(birthday[n - 2..n]) ?? 0)
+    if m == 0 || d == 0 { return "" }
+    "$d ${month_name(m)}${if n == 10 { " ${birthday[0..4]}" } else { "" }}"
+}
+
+/// Whether it is today where the owner is.
+fn State.is_birthday(s: State, birthday: str) -> bool {
+    if birthday.len() < 5 { return false }
+    let today: str = core.date_text(s.hours.now, s.hours.zone(s.hours.now))
+    today.len() >= 10 && today[5..10] == birthday[birthday.len() - 5..birthday.len()]
+}
+
+/// What stands by a message from somebody that the owner has written about.
+fn State.note_by(s: State, address: str) -> str {
+    let p: store.Somebody = s.words_about(address)
+    let parts: Vec<str> = []
+    if s.is_birthday(p.birthday) { parts.push(s.tr("Their birthday is today.")) }
+    if p.note.len() > 0 { parts.push(s.fill("Your note: {}", ["${short(core.with_hidden_shown(p.note.replace("\n", " ")), 300)}"])) }
+    std.text.join(parts, " ")
+}
+
+fn told_about(address: str, what: Jotting, text: str) -> actions.Call {
+    let said: str = text.trim().clone()
+    match what {
+        .Note => .KeepPerson { address: address.clone(), name: .None, note: .Some(said), birthday: .None },
+        .Birthday => .KeepPerson { address: address.clone(), name: .None, note: .None, birthday: .Some(said) },
+        .Name => .KeepPerson { address: address.clone(), name: .Some(said), note: .None, birthday: .None },
+    }
+}
+
+fn Jotting.now(t: Jotting, p: store.Somebody) -> str { match t { .Note => p.note.replace("\n", " "), .Birthday => p.birthday.clone(), .Name => p.name.clone() } }
+
+/// What an empty field says.
+fn Jotting.hint(t: Jotting, tongue: Tongue = .English) -> str { match t { .Note => tongue.tr("Such as: would rather have a call"), .Birthday => tongue.tr("1990-04-09, or 04-09 without the year"), .Name => tongue.tr("What you call them") } }
+
+// ---- groups of recipients
+
+/// All of a group, as it is put in a field.
+fn all_in(g: store.PeopleGroup) -> str { std.text.join(g.people, ", ") }
+
+/// The groups that fit what is typed and have somebody who is not a recipient yet.
+fn State.groups_for(s: State, typed: str, there: Vec<str>) -> Vec<store.Person> {
+    let out: Vec<store.Person> = []
+    for g in s.folk.groups {
+        if out.len() == MOST_GROUPS_OFFERED { break }
+        let p: store.Person = store.Person { address: all_in(g), name: g.name.clone(), wrote: 0, got: 0 }
+        if (store.Person { address: "", ..p.clone() }).matches(typed) && !g.people.view_of().all({ a => there.contains(a) }) { out.push(p) }
+    }
+    out
+}
+
+/// Whether what was offered is a group, and not somebody.
+fn State.is_people_group(s: State, address: str) -> bool { s.folk.groups.view_of().any({ g => all_in(g) == address }) }
+
+/// "Board: ida@example.com, bo@example.com" as a name and the addresses. Without an address it is not taken for a wish to remove the group.
+priv fn group_in_words(text: str) -> (str, Vec<str>) {
+    let cut: u64 = text.find(":") ?? 0
+    let people: Vec<str> = [a.addr.lower() for a in core.parse_addresses(text[std.num.min(cut + 1, text.len())..text.len()])]
+    (text[0..cut].trim().clone(), if people.len() == 0 { [""] } else { people })
+}
+
+/// The recipients of what is being written, each of them once.
+fn State.recipients_now(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in core.parse_addresses("${s.sheet.to}, ${s.sheet.cc}, ${s.sheet.bcc}") { if a.addr.len() > 0 && !out.contains(a.addr.lower()) { out.push(a.addr.lower()) } }
+    out
+}
+
+fn State.group_these(mut s: State, name: str) {
+    if name.len() == 0 { return }
+    s.arrange(.KeepPeopleGroup { group: "", name: name.clone(), people: s.recipients_now() })
+    s.say(s.fill("{} is offered when you type its name as a recipient", ["${short(name, 40)}"]))
+}
+
+/// Puts somebody in a group, or takes them out. The last one stays, because a group without people is no group.
+fn State.swap_in_group(mut s: State, group: str, address: str) {
+    for g in s.folk.groups.clone() {
+        if g.id != group { continue }
+        let people: Vec<str> = [a.clone() for a in g.people if a != address]
+        if people.len() == g.people.len() { people.push(address.clone()) }
+        if people.len() == 0 { return s.say_for(s.fill("They are the only one in {}. The group is removed in the settings", ["${short(g.name, 40)}"]), 5000) }
+        s.arrange(.KeepPeopleGroup { group: g.id.clone(), name: g.name.clone(), people })
+    }
+}
+
+// ---- fields in the settings, as for the names in arranged.blood
+
+fn is_of_folk(account: i64, address: str) -> bool { account == 0 && address.starts_with(OF_FOLK) }
+
+/// Whether what the field is about is there.
+fn State.has_folk(s: State, address: str) -> bool {
+    if !address.starts_with(FOLK_GROUP) || address.len() == FOLK_GROUP.len() { return true }
+    s.folk.groups.view_of().any({ g => address == "$FOLK_GROUP${g.id}" })
+}
+
+/// Who a field is about, and what is written in it.
+priv fn told_in(address: str) -> Option<(str, Jotting)> {
+    for (head, what) in [(FOLK_NOTE, Jotting.Note), (FOLK_DAY, Jotting.Birthday), (FOLK_NAME, Jotting.Name)] { if address.starts_with(head) { return .Some((address[head.len()..address.len()].clone(), what)) } }
+    .None
+}
+
+fn State.folk_words(s: State, address: str) -> str {
+    if told_in(address) is .Some((who, what)) { return what.now(s.words_about(who)) }
+    for g in s.folk.groups { if address == "$FOLK_GROUP${g.id}" { return "${g.name}: ${all_in(g)}" } }
+    ""
+}
+
+fn State.keeps_folk(s: State, address: str, text: str) -> actions.Call {
+    if told_in(address) is .Some((who, what)) { return told_about(who, what, text) }
+    let (name, people): (str, Vec<str>) = group_in_words(text)
+    .KeepPeopleGroup { group: address[std.num.min(FOLK_GROUP.len(), address.len())..address.len()].clone(), name, people }
+}
+
+/// What an empty field in the settings says.
+fn folk_hint(address: str, tongue: Tongue = .English) -> str {
+    if told_in(address) is .Some((_, what)) { what.hint(tongue) } else if address == FOLK_FILE { tongue.tr("The whole path of a vCard file") } else { tongue.tr("Board: ida@example.com, bo@example.com") }
+}
+
+fn State.folk_rows(s: State, mut out: Vec<SetRow>) {
+    for g in s.folk.groups {
+        let address: str = "$FOLK_GROUP${g.id}"
+        let (mine, ways): (bool, Vec<Pick>) = s.naming_ways(0, address, s.tr("Change it"))
+        if !mine { ways.push(sets("part", s.tr("Remove the group"), .KeepPeopleGroup { group: g.id.clone(), name: g.name.clone(), people: [] }, false)) }
+        out.push(SetRow { part: .People, key: name_key(0, address), title: s.fill("Recipients: {}", ["${shown_text(g.name)}"]), words: "group list distribution", about: short(all_in(g), 200), named: mine, ways })
+    }
+    if s.folk.groups.len() < store.MOST_PEOPLE_GROUPS {
+        let (mine, ways): (bool, Vec<Pick>) = s.naming_ways(0, FOLK_GROUP, s.tr("Make a group"))
+        out.push(SetRow { part: .People, key: name_key(0, FOLK_GROUP), title: s.tr("A new group of recipients"), words: "distribution list", about: s.tr("Write its name, a colon and the addresses. Its name is offered where you type a recipient."), named: mine, ways })
+    }
+    for p in s.folk.people { s.person_rows(p, mut out) }
+    s.book_rows(mut out)
+}
+
+priv fn State.person_rows(s: State, p: store.Somebody, mut out: Vec<SetRow>) {
+    let parts: Vec<str> = []
+    if p.name.len() > 0 { parts.push("${shown_text(p.address)}.") }
+    if p.birthday.len() > 0 { parts.push(s.fill("Birthday {}.", ["${day_in_words(p.birthday)}"])) }
+    if p.note.len() > 0 { parts.push(short(core.with_hidden_shown(p.note.replace("\n", " ")), 300)) }
+    let writes: Option<str> = .None
+    for head in [FOLK_NOTE, FOLK_DAY, FOLK_NAME] { if s.settings.naming == .Some((0, "$head${p.address}")) { writes = .Some("$head${p.address}") } }
+    let ways: Vec<Pick> = []
+    if writes is .Some(address) { for w in s.naming_ways(0, address, "").1 { ways.push(w.clone()) } } else {
+        for (head, label) in [(FOLK_NOTE, s.tr("Note")), (FOLK_DAY, s.tr("Birthday")), (FOLK_NAME, s.tr("Name"))] { ways.push(does_it(label.lower(), label, .Rename { account: 0, address: "$head${p.address}" })) }
+        ways.push(sets("part", s.tr("Forget"), .KeepPerson { address: p.address.clone(), name: .Some(""), note: .Some(""), birthday: .Some("") }, false))
+    }
+    // The field is found by its name, so the row has that for as long as something is written.
+    out.push(SetRow { part: .People, key: if writes is .Some(address) { name_key(0, address) } else { "person ${p.address}" }, title: shown_text(if p.name.len() > 0 { p.name.clone() } else { p.address.clone() }), words: "note birthday person", about: std.text.join(parts, " "), named: writes is .Some(_), ways })
+}
+
+priv fn State.book_rows(s: State, mut out: Vec<SetRow>) {
+    for b in s.folk.books {
+        let zone: i64 = s.hours.zone(b.at)
+        let about: str = s.fill("{} {}{}. Brought in {}.", ["${grouped(b.count)}", "${if b.count == 1 { "address" } else { "addresses" }}", "${if b.from.len() > 0 { s.fill(", from {}", ["${shown_text(b.from)}"]) } else { "" }}", "${short_when(b.at, zone, Today { seconds: s.hours.now, zone })}"])
+        out.push(SetRow { part: .People, key: "book ${b.id}", title: s.fill("Contacts: {}", ["${shown_text(b.title)}"]), words: "address book vcard carddav", about, ways: [sets("part", s.tr("Remove"), .RemoveContacts { book: b.id.clone() }, false)] })
+    }
+    let (mine, ways): (bool, Vec<Pick>) = s.naming_ways(0, FOLK_FILE, s.tr("From a path"))
+    if !mine {
+        // A phone has no list of files for this yet.
+        ways = if s.touch { [] } else { [Pick { key: "file", label: s.tr("From a file"), does: .Folk { it: .Browse } }, ways[0].clone()] }
+        for h in s.health {
+            if h.url.len() == 0 || h.provider.len() > 0 { continue }
+            ways.push(Pick { key: "server ${h.account}", label: s.fill("From the server of {}", ["${name_or_end(shown_text(s.account_name(h.account)), 180.0, 13.5)}"]), does: .Folk { it: .Fetch { account: h.account } } })
+        }
+    }
+    if ways.len() == 0 { return }
+    out.push(SetRow { part: .People, key: name_key(0, FOLK_FILE), title: s.tr("Bring in contacts"), words: "address book vcard carddav import", about: s.tr("Their names are offered where you type a recipient. They come once, when you ask. A server is asked with the name and password that the account has, and nothing is changed there."), named: mine, ways })
+}
+
+// ---- what the owner does
+
+fn State.folk_with(mut s: State, it: Folking, mut cmds: ui.Cmds<Msg>) {
+    match it {
+        .Show => {
+            s.set_with(.Open, mut cmds)
+            if s.in_settings() { s.set_with(.Topic { part: .People }, mut cmds) }
+        }
+        .Browse => {
+            s.palette = false
+            s.wants_contacts = true
+        }
+        .Take { path } => {
+            // As it is when it was copied from a list of files.
+            let bare: str = if path.len() > 1 && path.starts_with("\"") && path.ends_with("\"") { path[1..path.len() - 1].clone() } else { path.clone() }
+            if bare.len() > 0 { s.todo.push(.TakeContacts { path: bare }) }
+        }
+        .Fetch { account } => {
+            s.say_for(s.fill("Asking the server of {} for contacts", ["${shown_text(s.account_name(account))}"]), 20_000)
+            s.todo.push(.FetchContacts { account })
+        }
+    }
+}
+
+/// There is no list of files here, so the path is written.
+fn State.writes_path(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.folk_with(.Show, mut cmds)
+    if s.in_settings() { s.set_with(.Rename { account: 0, address: FOLK_FILE }, mut cmds) }
+}
+
+/// Asks the system for the file.
+fn contacts_from(mut s: State) -> Option<Msg> needs { ui.desktop.Host } {
+    s.wants_contacts = false
+    let r: Result<Option<Vec<str>>, ui.desktop.Error> = try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(s.tr("Contacts in a vCard file")), allows_multiple: false })
+    match r {
+        .Ok(.Some(list)) if list.len() > 0 => .Some(.Folk { it: .Take { path: list[0].clone() } }),
+        .Ok(_) => .None,
+        .Err(_) => .Some(.ContactsPath),
+    }
+}
+
+/// Reads the file and gives it to the store.
+fn take_contacts(path: str, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) needs { std.sys.Fs } fails { actions.Refusal } {
+    if !std.path.is_abs(path) { fail .Invalid { why: "write the whole path of the file, from the top" } }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, actions.MAX_CONTACT_FILE)
+    let .Some(b) = raw else { fail .Invalid { why: "this file cannot be read, or it is too large" } }
+    let _ = ask(.ImportContacts { title: actions.contacts_title(path), from: "", user: "", file: b.view_of().to_vec() })?
+}
+
+// ---- contacts from the server of an account
+
+/// A server that is asked for contacts, in the task that asks servers. The password is read there and is nowhere else.
+struct Shelf { account: i64, what: daemon.NewAccount, done: bool = false, file: Vec<u8> = [], why: str = "" }
+
+/// Which server that is.
+fn shelf_for(account: i64, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> Shelf fails { actions.Refusal } {
+    let .Status { list, .. } = ask(.Status { account: .Some(account) })? else { fail .Failed { why: "the daemon gave an answer that cannot be read" } }
+    if list.len() == 0 { fail .NotFound { what: "account $account" } }
+    Shelf { account, what: daemon.NewAccount.of(list[0])? }
+}
+
+fn Shelf.ask_server(mut x: Shelf, config: daemon.Config, stop: daemon.Bell) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    x.done = true
+    let r: Result<daemon.ContactFile, daemon.Failure> = try daemon.contacts_of(x.what, config.vault, config.limits, .Some(stop.fd()))
+    match r { .Ok(got) => x.file = got.file.clone(), .Err(e) => x.why = e.why.clone() }
+}
+
+/// Gives what came to the store, and says how it went.
+fn Shelf.put_away(x: Shelf, ask: |actions.Call| -> Result<actions.Output, actions.Refusal>) -> str {
+    if x.why.len() > 0 { return "No contacts were brought in: ${x.why}" }
+    let r: Result<actions.Output, actions.Refusal> = ask(.ImportContacts { title: x.what.name.clone(), from: daemon.contacts_url(x.what.url), user: x.what.user.clone(), file: x.file.clone() })
+    match r { .Ok(_) => "The contacts of ${x.what.name} are here", .Err(e) => "No contacts were brought in: ${e.text()}" }
+}

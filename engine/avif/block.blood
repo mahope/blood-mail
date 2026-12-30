@@ -1,0 +1,515 @@
+/// Cuts a tile into blocks and rebuilds each: what it is made with, its guess, its coefficients.
+/// Follows rav1d 1.1.0 (the Rust port of dav1d, BSD-2-Clause, see `LICENSE-DAV1D`).
+namespace avif
+
+/// A block. Its place and size are in units of 4 pixels, `lw` and `lh` are the logarithms of its size.
+struct Block {
+    size: i32 = 0, x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, lw: i32 = 0, lh: i32 = 0, colored: bool = false,
+    seg: u64 = 0, skip: bool = false, intra: bool = true, mode: i32 = 0, angle: i32 = 0, uv_mode: i32 = 0, uv_angle: i32 = 0,
+    alpha: [i32; 2] = [0; 2], pal: [i32; 2] = [0; 2], tx: i32 = 0, uv_tx: i32 = 0,
+}
+
+const NO_MOVE: i32 = -100000
+
+fn Decoder.set_quantizers(mut t: Decoder) {
+    let deep: i32 = if t.s.depth == 8 { 0 } else if t.s.depth == 10 { 1 } else { 2 }
+    for i in 0u64..8 {
+        let q = if t.f.segmented { clamp(t.q + t.f.segments[i].q, 0, 255) } else { t.q }
+        for p in 0u64..3 {
+            for k in 0u64..2 {
+                let at = clamp(q + t.f.dq[p * 2 + k], 0, 255)
+                t.dq[i][p][k] = DQ[((deep * 256 + at) * 2 + k.to_i32()).to_u64()].to_i32()
+            }
+        }
+    }
+}
+
+fn Decoder.set_levels(mut t: Decoder) {
+    for i in 0u64..8 {
+        for k in 0u64..4 {
+            let base = t.f.lf[k]
+            if (t.f.lf[0] == 0 && t.f.lf[1] == 0) || (k > 1 && base == 0) { t.levels[i][k] = 0; continue }
+            let v = clamp(base + t.lf_delta[if t.f.lf_many { k } else { 0 }], 0, 63)
+            if t.f.segmented { v = clamp(v + t.f.segments[i].lf[k], 0, 63) }
+            t.levels[i][k] = clamp(v + t.f.lf_ref * (if v >= 32 { 2 } else { 1 }), 0, 63)
+        }
+    }
+}
+
+/// Decodes the tile between `x0`, `y0`, `x1` and `y1`, started already.
+fn Decoder.tile(mut t: Decoder) fails { Bad } {
+    let step: i32 = if t.s.sb128 { 32 } else { 16 }
+    t.q = t.f.q
+    t.set_quantizers()
+    t.set_levels()
+    let y = t.y0
+    while y < t.y1 {
+        t.side[1].clear()
+        let x = t.x0
+        while x < t.x1 {
+            t.sx = x; t.sy = y
+            for p in 0..t.planes {
+                let ssx = if p > 0 { t.ssx } else { 0 }; let ssy = if p > 0 { t.ssy } else { 0 }
+                let w = (t.x1 - x) >> ssx; let h = (t.y1 - y) >> ssy
+                for i in 0u64..34 * 34 { t.done[p][i] = false }
+                for i in 0i32..(step >> ssx) + 2 { t.done[p][i.to_u64()] = i - 1 < w }
+                for i in 0i32..(step >> ssy) + 1 { t.done[p][(i * 34).to_u64()] = i - 1 < h }
+            }
+            for i in 0i32..(if t.s.sb128 { 4 } else { 1 }) { let at = t.cdef_at(x + (i & 1) * 16, y + (i >> 1) * 16); t.cdef[at] = -1 }
+            t.read_units(x, y, step)
+            t.square(if t.s.sb128 { 0 } else { 1 }, x, y)?
+            x += step
+        }
+        if t.cnt <= -15 { fail Bad { why: "the picture is cut short" } }
+        y += step
+    }
+}
+
+fn Decoder.cdef_at(t: Decoder, x: i32, y: i32) -> u64 { (y >> 4).to_u64() * t.cdef_w + (x >> 4).to_u64() }
+
+priv const SPLITS: [u8; 5] = [7, 9, 9, 9, 3]
+
+/// Decodes a square of `128 >> level` pixels, cut or not.
+@overflow(wrap)
+priv fn Decoder.square(mut t: Decoder, level: i32, x: i32, y: i32) fails { Bad } {
+    let half: i32 = 16 >> level
+    let wide = t.bw > x + half
+    let tall = t.bh > y + half
+    if !wide && !tall { t.square(level + 1, x, y)?; return }
+    let ax = (x >> 1).to_u64(); let ly = ((y & 31) >> 1).to_u64()
+    let lv = level.to_u64()
+    let bit: u8 = (4 - level).to_u8()
+    let ctx = ((t.side[0].split[ax] >> bit) & 1).to_u64() + 2 * ((t.side[1].split[ly] >> bit) & 1).to_u64()
+    let at = M_PARTITION + (lv * 4 + ctx) * 16
+    let how: i32 = 0
+    if wide && tall {
+        how = t.symbol(at, SPLITS[lv].to_u64())
+        if t.ssx == 1 && t.ssy == 0 && t.planes == 3 && (how == 2 || how == 9 || how == 6 || how == 7) { fail Bad { why: "a split that 4:2:2 forbids" } }
+    } else {
+        let p: [i32; 9] = [0; 9]
+        for i in 0u64..9 { p[i] = t.ch[at + i].to_i32() }
+        let odds = if wide { p[1] - p[4] + p[5] + (if level != 0 { p[8] - p[7] } else { 0 }) }
+        else { p[0] - p[1] + p[2] - p[6] + (if level != 0 { p[7] - p[8] } else { 0 }) }
+        how = if t.odds(odds.to_u32()) { 3 } else if wide { 1 } else { 2 }
+        if how == 2 && t.ssx == 1 && t.ssy == 0 && t.planes == 3 { fail Bad { why: "a split that 4:2:2 forbids" } }
+    }
+    let row = (lv * 10 + how.to_u64()) * 2
+    let a = BLOCK_SIZES[row].to_i32()
+    let b = BLOCK_SIZES[row + 1].to_i32()
+    let quarter: i32 = half >> 1
+    match how {
+        0 => t.block(a, x, y)?
+        1 => { t.block(a, x, y)?; if tall { t.block(a, x, y + half)? } }
+        2 => { t.block(a, x, y)?; if wide { t.block(a, x + half, y)? } }
+        3 => {
+            for i in 0i32..4 {
+                let bx = x + (i & 1) * half; let by = y + (i >> 1) * half
+                if level == 4 { t.block(21, bx, by)? } else if bx < t.bw && by < t.bh { t.square(level + 1, bx, by)? }
+            }
+        }
+        4 => { t.block(a, x, y)?; t.block(a, x + half, y)?; t.block(b, x, y + half)? }
+        5 => { t.block(a, x, y)?; t.block(b, x, y + half)?; t.block(b, x + half, y + half)? }
+        6 => { t.block(a, x, y)?; t.block(a, x, y + half)?; t.block(b, x + half, y)? }
+        7 => { t.block(a, x, y)?; t.block(b, x + half, y)?; t.block(b, x + half, y + half)? }
+        8 => { for i in 0i32..4 { if y + i * quarter < t.bh { t.block(a, x, y + i * quarter)? } } }
+        _ => { for i in 0i32..4 { if x + i * quarter < t.bw { t.block(a, x + i * quarter, y)? } } }
+    }
+    if how != 3 || level == 4 {
+        for i in 0..half.to_u64() {
+            t.side[0].split[ax + i] = AL_PART_CTX[lv * 10 + how.to_u64()]
+            t.side[1].split[ly + i] = AL_PART_CTX[50 + lv * 10 + how.to_u64()]
+        }
+    }
+}
+
+priv fn uncoil(d: i32, ref: i32, max: i32) -> i32 {
+    if ref == 0 { return d }
+    if ref + 1 >= max { return max - (d + 1) }
+    let near = if 2 * ref < max { 2 * ref } else { 2 * (max - ref - 1) }
+    if d <= near { return if (d & 1) == 1 { ref + ((d + 1) >> 1) } else { ref - (d >> 1) } }
+    if 2 * ref < max { d } else { max - (d + 1) }
+}
+
+/// Reads which segment the block is in, near what its neighbours are in; `guess` stops at that.
+priv fn Decoder.segment(mut t: Decoder, b: Block, guess: bool) -> u64 {
+    let at = b.y.to_u64() * t.stride + b.x.to_u64()
+    let ref: i32 = 0
+    let ctx: u64 = 0
+    if b.x > t.x0 && b.y > t.y0 {
+        let l = t.seg[at - 1]; let a = t.seg[at - t.stride]; let k = t.seg[at - t.stride - 1]
+        ctx = if l == a && k == l { 2 } else if l == a || k == l || a == k { 1 } else { 0 }
+        ref = (if a == k { a } else { l }).to_i32()
+    } else if b.x > t.x0 { ref = t.seg[at - 1].to_i32() } else if b.y > t.y0 { ref = t.seg[at - t.stride].to_i32() }
+    if guess { return ref.to_u64() }
+    let v = uncoil(t.symbol(M_SEG_ID + ctx * 8, 7), ref, t.f.last_seg + 1)
+    if v < 0 || v > t.f.last_seg { 0 } else { v.to_u64() }
+}
+
+/// Reads a small change, most often none.
+priv fn Decoder.change(mut t: Decoder, at: u64) -> i32 {
+    let v = t.symbol(at, 3)
+    if v == 3 { let n = 1 + t.bits(3); v = t.bits(n) + 1 + (1 << n) }
+    if v != 0 && t.flip() { -v } else { v }
+}
+
+priv fn Decoder.block(mut t: Decoder, size: i32, x: i32, y: i32) fails { Bad } {
+    let s = size.to_u64() * 4
+    let b = Block { size, x, y, w: BLOCK_DIMS[s].to_i32(), h: BLOCK_DIMS[s + 1].to_i32(), lw: BLOCK_DIMS[s + 2].to_i32(), lh: BLOCK_DIMS[s + 3].to_i32() }
+    let ax = x.to_u64(); let ly = (y & 31).to_u64()
+    b.colored = t.planes == 3 && (b.w > t.ssx || (x & 1) == 1) && (b.h > t.ssy || (y & 1) == 1)
+    let w_in = std.num.min(b.w, t.bw - x); let h_in = std.num.min(b.h, t.bh - y)
+
+    if t.f.segmented && t.f.preskip { b.seg = t.segment(b, false) }
+    if t.f.segmented && t.f.preskip && t.f.segments[b.seg].skip { b.skip = true }
+    else { b.skip = t.yes(M_SKIP + (t.side[0].skip[ax] + t.side[1].skip[ly]).to_u64() * 2) }
+    if t.f.segmented && !t.f.preskip { b.seg = t.segment(b, b.skip) }
+
+    if !b.skip {
+        let at = t.cdef_at(x, y)
+        if t.cdef[at] == -1 {
+            let v = t.bits(t.f.cdef_bits).to_i8()
+            t.cdef[at] = v
+            if b.w > 16 { t.cdef[at + 1] = v }
+            if b.h > 16 { t.cdef[at + t.cdef_w] = v }
+            if b.w == 32 && b.h == 32 { t.cdef[at + t.cdef_w + 1] = v }
+        }
+    }
+
+    if x == t.sx && y == t.sy && t.f.q_delta >= 0 && (size != (if t.s.sb128 { 0 } else { 3 }) || !b.skip) {
+        let d = t.change(M_DELTA_Q) * (1 << t.f.q_delta)
+        t.q = clamp(t.q + d, 1, 255)
+        if d != 0 { t.set_quantizers() }
+        if t.f.lf_delta >= 0 {
+            let n: u64 = if !t.f.lf_many { 1 } else if t.planes == 3 { 4 } else { 2 }
+            for i in 0..n {
+                let v = t.change(M_DELTA_LF + (if t.f.lf_many { i + 1 } else { 0 }) * 4) * (1 << t.f.lf_delta)
+                t.lf_delta[i] = clamp(t.lf_delta[i] + v, -63, 63)
+            }
+            t.set_levels()
+        }
+    }
+
+    let copied = t.f.copies && t.yes(M_INTRABC)
+    // What the filters will ask of the block.
+    let of: [u8; 4] = [t.levels[b.seg][0].to_u8(), t.levels[b.seg][1].to_u8(), t.levels[b.seg][2].to_u8(), t.levels[b.seg][3].to_u8()]
+    for j in 0..h_in.to_u64() {
+        let o = (y.to_u64() + j) * t.stride + ax
+        for i in 0..w_in.to_u64() {
+            t.seg[o + i] = b.seg.to_u8()
+            t.skip[o + i] = if b.skip { 1 } else { 0 }
+            for k in 0u64..4 { t.level[(o + i) * 4 + k] = of[k] }
+        }
+    }
+    if copied { t.copied(mut b)?; return }
+
+    let row = M_KFYM + (MODE_CTX[t.side[0].mode[ax].to_u64()] * 5 + MODE_CTX[t.side[1].mode[ly].to_u64()]).to_u64() * 16
+    b.mode = t.symbol(row, 12)
+    let turns = b.lw + b.lh >= 2
+    if turns && b.mode >= 1 && b.mode <= 8 { b.angle = t.symbol(M_ANGLE_DELTA + (b.mode - 1).to_u64() * 8, 6) - 3 }
+    let cw = (b.w + t.ssx) >> t.ssx; let ch = (b.h + t.ssy) >> t.ssy
+    if b.colored {
+        let follows = if t.f.lossless[b.seg] { cw == 1 && ch == 1 } else { b.lw <= 3 && b.lh <= 3 }
+        b.uv_mode = t.symbol(M_UV_MODE + ((if follows { 13u64 } else { 0u64 }) + b.mode.to_u64()) * 16, if follows { 13 } else { 12 })
+        if b.uv_mode == 13 {
+            let sign = t.symbol(M_CFL_SIGN, 7) + 1
+            let of = [sign / 3, sign % 3]
+            for i in 0u64..2 {
+                if of[i] == 0 { continue }
+                let v = t.symbol(M_CFL_ALPHA + ((if of[i] == 2 { 3 } else { 0 }) + of[1 - i]).to_u64() * 16, 15) + 1
+                b.alpha[i] = if of[i] == 1 { -v } else { v }
+            }
+        } else if turns && b.uv_mode >= 1 && b.uv_mode <= 8 { b.uv_angle = t.symbol(M_ANGLE_DELTA + (b.uv_mode - 1).to_u64() * 8, 6) - 3 }
+    }
+    if t.f.screen && b.w <= 16 && b.h <= 16 && b.w + b.h >= 4 {
+        let ctx = (b.lw + b.lh - 2).to_u64()
+        if b.mode == 0 {
+            let near = (if t.side[0].pal[ax] > 0 { 1u64 } else { 0u64 }) + (if t.side[1].pal[ly] > 0 { 1u64 } else { 0u64 })
+            if t.yes(M_PAL_Y + (ctx * 3 + near) * 2) { b.pal[0] = t.palette(0, ctx, ax, ly) }
+        }
+        if b.colored && b.uv_mode == 0 && t.yes(M_PAL_UV + (if b.pal[0] > 0 { 2u64 } else { 0u64 })) {
+            b.pal[1] = t.palette(1, ctx, ax, ly)
+            t.palette_v(b.pal[1])
+        }
+    }
+    if b.mode == 0 && b.pal[0] == 0 && b.lw <= 3 && b.lh <= 3 && t.s.filter_intra && t.yes(M_USE_FILTER_INTRA + size.to_u64() * 2) {
+        b.mode = 13
+        b.angle = t.symbol(M_FILTER_INTRA, 4)
+    }
+    if b.pal[0] != 0 { t.pick(0, b.pal[0], w_in, h_in, b.w) }
+    if b.pal[1] != 0 { t.pick(1, b.pal[1], (w_in + t.ssx) >> t.ssx, (h_in + t.ssy) >> t.ssy, cw) }
+
+    if !t.f.lossless[b.seg] {
+        let m = size.to_u64() * 4
+        b.tx = MAX_TX[m].to_i32()
+        b.uv_tx = MAX_TX[m + t.layout()].to_i32()
+        let big = dim(b.tx, 5)
+        if t.f.tx_switch && big > 0 {
+            let lw = dim(b.tx, 2); let lh = dim(b.tx, 3)
+            // Kept one higher than it is, zero being none.
+            let ctx = (if t.side[1].tx_intra[ly].to_i32() > lh { 1u64 } else { 0u64 }) + (if t.side[0].tx_intra[ax].to_i32() > lw { 1u64 } else { 0u64 })
+            let n = t.symbol(M_TXSZ + ((big - 1).to_u64() * 3 + ctx) * 4, std.num.min(big, 2).to_u64())
+            for _ in 0..n { b.tx = dim(b.tx, 6) }
+        }
+    }
+    t.rebuild(b, w_in, h_in)
+
+    let mode = if b.mode == 13 { 0 } else { b.mode }
+    let n = [b.w.to_u64(), b.h.to_u64()]
+    let from = [ax, ly]
+    let c_from = [(x >> t.ssx).to_u64(), ((y & 31) >> t.ssy).to_u64()]
+    let cn = [cw.to_u64(), ch.to_u64()]
+    for d in 0u64..2 {
+        let l = dim(b.tx, 2 + d).to_u8()
+        for i in from[d]..from[d] + n[d] {
+            t.side[d].tx_intra[i] = l + 1; t.side[d].tx[i] = l; t.side[d].mode[i] = mode.to_u8(); t.side[d].pal[i] = b.pal[0].to_u8()
+            t.side[d].pal_uv[i] = b.pal[1].to_u8(); t.side[d].skip[i] = if b.skip { 1 } else { 0 }
+            for p in 0u64..2 { if b.pal[p] > 0 { for k in 0..b.pal[p].to_u64() { t.side[d].colors[i * 16 + p * 8 + k] = t.colors[p][k] } } }
+        }
+        if b.colored { for i in c_from[d]..c_from[d] + cn[d] { t.side[d].uv_mode[i] = b.uv_mode.to_u8() } }
+    }
+    if t.f.copies { t.note_move(b, w_in, h_in, NO_MOVE, NO_MOVE) }
+}
+
+
+/// Where the colours' transforms are in `MAX_TX`.
+fn Decoder.layout(t: Decoder) -> u64 { if t.planes == 1 { 0 } else if t.ssy == 1 { 1 } else if t.ssx == 1 { 2 } else { 3 } }
+
+fn Decoder.note_move(mut t: Decoder, b: Block, w: i32, h: i32, dy: i32, dx: i32) {
+    for j in 0..h.to_u64() {
+        let o = (b.y.to_u64() + j) * t.stride + b.x.to_u64()
+        for i in 0..w.to_u64() { t.size[o + i] = b.size.to_u8(); t.move_y[o + i] = dy; t.move_x[o + i] = dx }
+    }
+}
+
+priv fn gentle(mode: u8) -> bool { mode >= 9 && mode <= 11 }
+
+/// Guesses and completes a block, transform by transform.
+priv fn Decoder.rebuild(mut t: Decoder, b: Block, w_in: i32, h_in: i32) {
+    let ax = b.x.to_u64(); let ly = (b.y & 31).to_u64()
+    let cx = b.x >> t.ssx; let cy = b.y >> t.ssy
+    let cw = (w_in + t.ssx) >> t.ssx; let ch = (h_in + t.ssy) >> t.ssy
+    let smooth = gentle(t.side[0].mode[ax]) || gentle(t.side[1].mode[ly])
+    let uv_smooth = gentle(t.side[0].uv_mode[cx.to_u64()]) || gentle(t.side[1].uv_mode[((b.y & 31) >> t.ssy).to_u64()])
+    let bends = t.s.intra_edge
+    if b.pal[0] != 0 { t.paint_palette(0, 0, b.x, b.y, w_in, h_in, b.w) }
+    let iy: i32 = 0
+    while iy < h_in {
+        let ix: i32 = 0
+        while ix < w_in {
+            let y = iy
+            while y < std.num.min(h_in, iy + 16) {
+                let x = ix
+                while x < std.num.min(w_in, ix + 16) {
+                    if b.pal[0] == 0 { t.guess(0, b.x + x, b.y + y, b.tx, b.mode, b.angle, smooth, bends) }
+                    let _ = t.complete(b, 0, b.x + x, b.y + y, b.tx, 0)
+                    x += dim(b.tx, 0)
+                }
+                y += dim(b.tx, 1)
+            }
+            if b.colored {
+                let fw = (b.w + t.ssx) >> t.ssx; let fh = (b.h + t.ssy) >> t.ssy
+                if b.uv_mode == 13 { t.luma_strays(b, fw, fh, cw, ch) }
+                for p in 1u64..3 {
+                    if b.pal[1] != 0 && ix == 0 && iy == 0 { t.paint_palette(p, 1, cx, cy, cw, ch, fw) }
+                    y = iy >> t.ssy
+                    while y < std.num.min(ch, (iy + 16) >> t.ssy) {
+                        let x = ix >> t.ssx
+                        while x < std.num.min(cw, (ix + 16) >> t.ssx) {
+                            if b.pal[1] == 0 {
+                                t.guess(p, cx + x, cy + y, b.uv_tx, if b.uv_mode == 13 { 0 } else { b.uv_mode }, b.uv_angle, uv_smooth, bends)
+                                if b.uv_mode == 13 && b.alpha[p - 1] != 0 {
+                                    t.follow_luma(p, ((cy + y) * 4).to_u64() * t.pw[p] + ((cx + x) * 4).to_u64(), (fw * 4).to_u64(), (fh * 4).to_u64(), b.alpha[p - 1])
+                                }
+                            }
+                            let _ = t.complete(b, p, cx + x, cy + y, b.uv_tx, 0)
+                            x += dim(b.uv_tx, 0)
+                        }
+                        y += dim(b.uv_tx, 1)
+                    }
+                }
+            }
+            ix += 16
+        }
+        iy += 16
+    }
+}
+
+/// Adds its coefficients to a transform block at `x`, `y` of plane `p`, and notes that it is there. Gives the transform type.
+fn Decoder.complete(mut t: Decoder, b: Block, p: u64, x: i32, y: i32, tx: i32, luma: i32) -> i32 {
+    let ssx = if p > 0 { t.ssx } else { 0 }; let ssy = if p > 0 { t.ssy } else { 0 }
+    let w = dim(tx, 0).to_u64(); let h = dim(tx, 1).to_u64()
+    let ax = x.to_u64(); let ly = (y - ((b.y & ~31) >> ssy)).to_u64()
+    let kind: i32 = 0
+    if b.skip {
+        for i in 0..w { t.side[0].coef[p][ax + i] = 0x40 }
+        for i in 0..h { t.side[1].coef[p][ly + i] = 0x40 }
+    } else {
+        let r = t.coefs(b, p, tx, ax, ly, luma)
+        kind = r.1
+        if r.0 >= 0 { t.add_transform(p, (y * 4).to_u64() * t.pw[p] + (x * 4).to_u64(), tx, kind, r.0) }
+    }
+    let row = (y - (t.sy >> ssy) + 1).to_u64(); let col = (x - (t.sx >> ssx) + 1).to_u64()
+    let v = TX_DIMS[tx.to_u64() * 8 + 2] | (TX_DIMS[tx.to_u64() * 8 + 3] << 4)
+    for j in 0..h {
+        let o = (y.to_u64() + j) * t.stride + ax
+        let d = (row + j) * 34 + col
+        for i in 0..w { t.txs[p][o + i] = v; t.done[p][d + i] = true }
+    }
+    kind
+}
+
+/// Reads a palette of `p` (0 luma, 1 blue) and gives its size.
+@overflow(wrap)
+priv fn Decoder.palette(mut t: Decoder, p: u64, ctx: u64, ax: u64, ly: u64) -> i32 {
+    let n = (t.symbol(M_PAL_SZ + (p * 7 + ctx) * 8, 6) + 2).to_u64()
+    let near: [u64; 2] = [0; 2]
+    let at: [u64; 2] = [ax * 16 + p * 8, ly * 16 + p * 8]
+    near[1] = (if p == 0 { t.side[1].pal[ly] } else { t.side[1].pal_uv[ly] }).to_u64()
+    if (ly & 15) != 0 { near[0] = (if p == 0 { t.side[0].pal[ax] } else { t.side[0].pal_uv[ax] }).to_u64() }
+    let cache: [u16; 16] = [0; 16]
+    let cached: u64 = 0
+    let i: [u64; 2] = [0; 2]
+    while i[0] < near[0] || i[1] < near[1] {
+        let d: u64 = if i[1] >= near[1] { 0 } else if i[0] >= near[0] { 1 }
+            else if t.side[1].colors[at[1] + i[1]] < t.side[0].colors[at[0] + i[0]] { 1 } else { 0 }
+        let v = t.side[d].colors[at[d] + i[d]]
+        i[d] += 1
+        if cached == 0 || cache[cached - 1] != v { cache[cached] = v; cached += 1 }
+    }
+    let used: [u16; 8] = [0; 8]
+    let kept: u64 = 0
+    for k in 0..cached {
+        if kept >= n { break }
+        if t.flip() { used[kept] = cache[k]; kept += 1 }
+    }
+    let fresh: [u16; 8] = [0; 8]
+    let m: u64 = 0
+    if kept < n {
+        let gap: i32 = if p == 0 { 1 } else { 0 }
+        let v = t.bits(t.s.depth)
+        fresh[0] = v.to_u16(); m = 1
+        if kept + m < n {
+            let bits = t.s.depth + t.bits(2) - 3
+            let max = (1 << t.s.depth) - 1
+            while kept + m < n {
+                v = std.num.min(v + t.bits(bits) + gap, max)
+                fresh[m] = v.to_u16(); m += 1
+                if v + gap >= max { while kept + m < n { fresh[m] = max.to_u16(); m += 1 }; break }
+                bits = std.num.min(bits, 1 + log2(max - v - gap))
+            }
+        }
+    }
+    let a: u64 = 0
+    let b: u64 = 0
+    for k in 0..n {
+        if a < kept && (b >= m || used[a] <= fresh[b]) { t.colors[p][k] = used[a]; a += 1 } else { t.colors[p][k] = fresh[b]; b += 1 }
+    }
+    n.to_i32()
+}
+
+@overflow(wrap)
+priv fn Decoder.palette_v(mut t: Decoder, n: i32) {
+    if t.flip() {
+        let bits = t.s.depth + t.bits(2) - 4
+        let v = t.bits(t.s.depth)
+        t.colors[2][0] = v.to_u16()
+        for i in 1..n.to_u64() {
+            let d = t.bits(bits)
+            if d != 0 && t.flip() { d = -d }
+            v = (v + d) & ((1 << t.s.depth) - 1)
+            t.colors[2][i] = v.to_u16()
+        }
+    } else { for i in 0..n.to_u64() { t.colors[2][i] = t.bits(t.s.depth).to_u16() } }
+}
+
+/// Reads which colour of the palette each pixel has, along the diagonals.
+priv fn Decoder.pick(mut t: Decoder, p: u64, n: i32, w_in: i32, h_in: i32, w: i32) {
+    let row = (w * 4).to_u64()
+    let map = M_COLOR_MAP + (p * 7 + (n - 2).to_u64()) * 40
+    t.picks[p][0] = t.uniform(n).to_u8()
+    for i in 1i32..4 * (w_in + h_in) - 1 {
+        let j = std.num.min(i, w_in * 4 - 1)
+        let last = std.num.max(i + 1 - h_in * 4, 0)
+        while j >= last {
+            let o = (i - j).to_u64() * row + j.to_u64()
+            let ctx: u64 = 0
+            let first: [u8; 3] = [0; 3]
+            let k: u64 = 1
+            if j == 0 { first[0] = t.picks[p][o - row] }
+            else if i == j { first[0] = t.picks[p][o - 1] }
+            else {
+                let l = t.picks[p][o - 1]; let a = t.picks[p][o - row]; let d = t.picks[p][o - row - 1]
+                if a == l && a == d { ctx = 4; first[0] = a }
+                else if a == l { ctx = 3; first[0] = a; first[1] = d; k = 2 }
+                else if a == d || l == d { ctx = 2; first[0] = d; first[1] = if a == d { l } else { a }; k = 2 }
+                else { ctx = 1; first[0] = std.num.min(a, l); first[1] = std.num.max(a, l); first[2] = d; k = 3 }
+            }
+            let v = t.symbol(map + ctx * 8, (n - 1).to_u64()).to_u64()
+            if v < k { t.picks[p][o] = first[v] }
+            else {
+                // The others follow in order.
+                let left = v - k
+                let c: u8 = 0
+                while true {
+                    if c != first[0] && (k < 2 || c != first[1]) && (k < 3 || c != first[2]) { if left == 0 { break }; left -= 1 }
+                    c += 1
+                }
+                t.picks[p][o] = c
+            }
+            j -= 1
+        }
+    }
+}
+
+priv fn Decoder.paint_palette(mut t: Decoder, p: u64, picks: u64, x: i32, y: i32, w_in: i32, h_in: i32, w: i32) {
+    let at = (y * 4).to_u64() * t.pw[p] + (x * 4).to_u64()
+    for j in 0..(h_in * 4).to_u64() {
+        for i in 0..(w_in * 4).to_u64() { t.px[p][at + j * t.pw[p] + i] = t.colors[p][t.picks[picks][j * (w * 4).to_u64() + i].to_u64()] }
+    }
+}
+
+/// Reads how the finishing filter of the units that start in this superblock goes.
+priv fn Decoder.read_units(mut t: Decoder, x: i32, y: i32, step: i32) {
+    for p in 0..t.planes {
+        let kind = t.f.lr[p]
+        if kind == 0 { continue }
+        let ssx = if p > 0 { t.ssx } else { 0 }; let ssy = if p > 0 { t.ssy } else { 0 }
+        let log = t.f.lr_size[if p > 0 { 1 } else { 0 }]
+        let half = (1 << log) >> 1
+        let py = (y * 4) >> ssy
+        let h = (t.f.h + ssy) >> ssy
+        if (py & ((1 << log) - 1)) != 0 || (py != 0 && py + half > h) { continue }
+        let row = (py >> log) * t.units_w[p]
+        if t.f.denom != 8 {
+            let round = (8 << log) - 1
+            let a = (((4 * x * t.f.denom) >> ssx) + round) >> (log + 3)
+            let b = std.num.min((((4 * (x + step) * t.f.denom) >> ssx) + round) >> (log + 3), t.units_w[p])
+            for i in a..b { t.read_unit(p, (row + i).to_u64(), kind) }
+        } else {
+            let px = (x * 4) >> ssx
+            let w = (t.f.w + ssx) >> ssx
+            if (px & ((1 << log) - 1)) != 0 || (px != 0 && px + half > w) { continue }
+            t.read_unit(p, (row + (px >> log)).to_u64(), kind)
+        }
+    }
+}
+
+priv fn Decoder.read_unit(mut t: Decoder, p: u64, at: u64, kind: i32) {
+    let u = t.unit_ref[p]
+    u.kind = if kind == 1 { let k = t.symbol(M_RESTORE_SWITCHABLE, 2); if k == 0 { 0 } else { k + 1 } }
+        else if t.yes(if kind == 2 { M_RESTORE_WIENER } else { M_RESTORE_SGRPROJ }) { kind } else { 0 }
+    if u.kind == 2 {
+        if p == 0 { u.v[0] = t.near(u.v[0] + 5, 16, 1) - 5 } else { u.v[0] = 0 }
+        u.v[1] = t.near(u.v[1] + 23, 32, 2) - 23
+        u.v[2] = t.near(u.v[2] + 17, 64, 3) - 17
+        if p == 0 { u.h[0] = t.near(u.h[0] + 5, 16, 1) - 5 } else { u.h[0] = 0 }
+        u.h[1] = t.near(u.h[1] + 23, 32, 2) - 23
+        u.h[2] = t.near(u.h[2] + 17, 64, 3) - 17
+    } else if u.kind == 3 {
+        u.set = t.bits(4).to_u64()
+        u.w[0] = if SGR_PARAMS[u.set * 2] != 0 { t.near(u.w[0] + 96, 128, 4) - 96 } else { 0 }
+        u.w[1] = if SGR_PARAMS[u.set * 2 + 1] != 0 { t.near(u.w[1] + 32, 128, 4) - 32 } else { 95 }
+    }
+    if u.kind != 0 { t.unit_ref[p] = u }
+    t.units[p][at] = u
+}
