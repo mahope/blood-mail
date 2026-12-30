@@ -1,0 +1,182 @@
+# Measures the search with its index in a process of its own, over invented mail. It has no secrets and writes nothing anywhere.
+name: search-apart
+
+on:
+  push:
+    branches: [try/search-apart, try/search-apart-large]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency: { group: "search-apart-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: |
+          export PATH="$(scripts/install-blood.sh):$PATH"
+          sed -i 's/^pub const READS_ALL: bool = false$/pub const READS_ALL: bool = true/' daemon/serve.blood
+          grep -q '^pub const READS_ALL: bool = true$' daemon/serve.blood
+          git commit -qam on --author "t <t@example.test>" || git -c user.name=t -c user.email=t@example.test commit -qam on
+          scripts/patched-source.sh "$RUNNER_TEMP/patched"
+          tar -czf patched.tar.gz -C "$RUNNER_TEMP/patched" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source
+          path: patched.tar.gz
+          retention-days: 1
+
+  tests:
+    needs: source
+    if: github.ref == 'refs/heads/try/search-apart'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: source, path: source }
+      - run: mkdir patched && tar -xzf source/patched.tar.gz -C patched
+      - name: Test the packages that are changed, with the index switched off as in the source
+        run: |
+          export BLOOD_CC="$(command -v clang-18)" PATH="$(patched/scripts/install-blood.sh):$PATH"
+          cd patched && blood pkg fetch
+          sed -i 's/^pub const READS_ALL: bool = true$/pub const READS_ALL: bool = false/' daemon/serve.blood
+          grep -q '^pub const READS_ALL: bool = false$' daemon/serve.blood
+          BLOOD_JOBS=2 scripts/test.sh app store
+
+  linux:
+    needs: source
+    if: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: source, path: source }
+      - run: mkdir patched && tar -xzf source/patched.tar.gz -C patched
+      - name: Build
+        run: |
+          export BLOOD_CC="$(command -v clang-18)" PATH="$(patched/scripts/install-blood.sh):$PATH"
+          cd patched && blood pkg fetch
+          blood build cli --release -o ../mail
+          blood build bench --release -o ../bench
+      - name: How the process lives
+        run: timeout 900 python3 patched/scripts/search-process-test.py ./mail
+      - name: A message leaves while the index is made
+        if: ${{ always() }}
+        run: |
+          export BLOOD_CC="$(command -v clang-18)" PATH="$(patched/scripts/install-blood.sh):$PATH" MAIL_PROGRAM="$PWD/mail"
+          cd patched && blood test daemon -k "read for the index" | tee said.txt
+          grep -q 'between true' said.txt
+      - name: Measure
+        if: ${{ always() }}
+        run: |
+          rm -f steps.txt
+          timeout 1200 python3 patched/scripts/measure-large.py ./bench ./mail 3000
+          tail -n 400 steps.txt
+
+  windows:
+    needs: source
+    if: github.ref == 'refs/heads/try/search-apart'
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults: { run: { shell: bash } }
+    steps: &build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: source, path: source }
+      - run: mkdir patched && tar -xzf source/patched.tar.gz -C patched
+      - name: Find the build tools
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'no C++ build tools' }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(PATH|INCLUDE|LIB|LIBPATH)=' } | Add-Content $env:GITHUB_ENV
+      - run: cygpath -w "$(patched/scripts/install-blood.sh)" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          cd patched && blood pkg fetch
+          export LINK="libcmt.lib libvcruntime.lib -nodefaultlib:libucrt"
+          blood build cli --release -o ../mail.exe
+          blood build bench --release -o ../bench.exe
+      - name: Have every file that is opened looked through, as on most computers
+        if: ${{ matrix.scan != 'off' }}
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          Start-Sleep 10
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, OnAccessProtectionEnabled | Format-List
+      - name: How the process lives
+        run: timeout 900 python patched/scripts/search-process-test.py ./mail.exe
+      - name: Test what is about the process
+        if: ${{ always() }}
+        run: |
+          cd patched
+          sed -i 's/^pub const READS_ALL: bool = true$/pub const READS_ALL: bool = false/' daemon/serve.blood
+          # The tests make their folders there.
+          mkdir -p /c/tmp /d/tmp || true
+          blood test store -k "another process" && blood test daemon -k "index" && blood test daemon -k "process that searches"
+
+  large:
+    needs: source
+    if: github.ref == 'refs/heads/try/search-apart-large'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        scan: ["on", "off"]
+        index: [made, there]
+    name: "large ${{ matrix.index }}, scan ${{ matrix.scan }}"
+    runs-on: windows-2025
+    timeout-minutes: 175
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: source, path: source }
+      - run: mkdir patched && tar -xzf source/patched.tar.gz -C patched
+      - name: Find the build tools
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'no C++ build tools' }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(PATH|INCLUDE|LIB|LIBPATH)=' } | Add-Content $env:GITHUB_ENV
+      - run: cygpath -w "$(patched/scripts/install-blood.sh)" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          cd patched && blood pkg fetch
+          export LINK="libcmt.lib libvcruntime.lib -nodefaultlib:libucrt"
+          blood build cli --release -o ../mail.exe
+          blood build bench --release -o ../bench.exe
+      - name: Have every file that is opened looked through, as on most computers
+        if: matrix.scan == 'on'
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          Start-Sleep 10
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, OnAccessProtectionEnabled | Format-List
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.index == 'there'
+        with:
+          name: index
+          path: index
+          run-id: 52746622079
+          github-token: ${{ github.token }}
+      - name: Measure
+        env:
+          MEASURE_INDEX: ${{ matrix.index == 'there' && 'index/index.search' || '' }}
+        run: |
+          powershell -NoProfile -File patched/scripts/cost.ps1 > cost.txt & cost=$!
+          python patched/scripts/measure-large.py ./bench.exe ./mail.exe 33000 | tee said.txt
+          kill $cost || true
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "large-${{ matrix.index }}-${{ matrix.scan }}"
+          path: |
+            said.txt
+            steps.txt
+            cost.txt
+          retention-days: 7
