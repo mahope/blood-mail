@@ -1,0 +1,1124 @@
+namespace safe
+
+// The HTML of a message for something that lays out pages itself, and knows newer CSS than `clean` keeps. Here most of
+// CSS is kept, but no words: what a message says is in its HTML. So this has one promise to keep: every
+// address in what it writes is a number of ours. `p/3` is picture 3, `f/0` font 0 and `l/7` link 7, and what they stand
+// for is only in the lists beside the HTML. Who shows the page gives it what the numbers stand for, and nothing else.
+//
+// Nothing is copied from the message. HTML and CSS are read as tokens, and only tokens we know how to write are written.
+// What is a string or an address is thus always written as one.
+
+/// Where a picture or a font comes from.
+@derive(Eq)
+pub enum Source {
+    /// Another computer. It is asked for only when the reader wants it, and then together with all the others.
+    Far { address: str }
+    /// A part of the message, by its Content-ID.
+    Part { name: str }
+    /// The HTML itself: `data:`, a kind, and base64.
+    Inside { data: str }
+}
+
+pub struct Page {
+    pub html: str
+    pub pictures: Vec<Source>
+    /// The numbers of pictures that nobody can see, whatever the window is like. They are not to be fetched: all they can do is tell the sender something.
+    pub unseen: Vec<u64>
+    pub fonts: Vec<Source>
+    /// Where the links lead, in the plain form that `clean` gives them. The numbers are not those of `Safe.links`: a warning belongs to an address.
+    pub links: Vec<str>
+    /// Something was left out because there was too much of it.
+    pub cut: bool
+}
+
+/// Elements that are open at one time. What is deeper is left out, and the text in it is kept.
+/// What lays out a page calls itself for each of them, so this also says how much room it needs.
+pub const MAX_PAGE_DEPTH: u64 = 100
+/// Pictures, fonts and links.
+priv const MAX_SOURCES: u64 = 2000
+/// Elements like `b` that were never closed. A browser opens every one of them again in each block that follows.
+priv const MAX_UNCLOSED: u64 = 16
+priv const MAX_ATTR: u64 = 4000
+
+priv struct Level { name: str, sight: Sight }
+
+priv struct Draft {
+    out: std.bytes.Bytes
+    pictures: Vec<Source> = []
+    fonts: Vec<Source> = []
+    links: Vec<str> = []
+    /// The number of a source that was seen before.
+    places: Map<str, u64>
+    data_left: u64 = MAX_DATA_IMAGES
+    cut: bool = false
+    open: Vec<Level> = []
+    /// Elements that were left out and are still to be closed.
+    skipped: Map<str, u64>
+    elements: u64 = 0
+    unclosed: u64 = 0
+    begun: bool = false
+    /// Pictures that are hidden where they stand, and whether there is a rule that can show them again.
+    hidden: Set<u64>
+    shows: bool = false
+    /// Is there an element with the attribute `hidden`, and a rule that gives something a way to be shown?
+    hides: bool = false
+    displays: bool = false
+    doctype: str = ""
+    /// The names in `PAGE_PROPERTIES`.
+    known: Set<str>
+    /// The names of the message's own colours (`--a`), and of what it calls so and is something else.
+    colours: Set<str>
+    others: Set<str>
+    /// A value was left out because of a `var()`.
+    varied: bool = false
+    room: CssRoom = CssRoom {}
+}
+
+priv fn new_draft() -> Draft {
+    let known: Set<str> = Set.new()
+    for name in PAGE_PROPERTIES.split(" ") { let _ = known.insert(name.clone()) }
+    Draft { out: std.bytes.Bytes.new(), places: Map.new(), skipped: Map.new(), hidden: Set.new(), known, colours: Set.new(), others: Set.new() }
+}
+
+priv const PAGE_KEPT: str = "a abbr acronym address article aside b bdi big blockquote body br button caption center cite code col colgroup dd del details dfn dir div dl dt em figcaption figure font footer h1 h2 h3 h4 h5 h6 head header hgroup hr html i img ins kbd li main mark menu nav nobr ol p picture pre q rp rt ruby s samp search section small source span strike strong sub summary sup table tbody td tfoot th thead time tr tt u ul var wbr"
+priv const PAGE_VOID: str = "br col hr img source wbr"
+priv const PAGE_FORMAT: str = "a b big code em font i nobr s small strike strong tt u"
+/// What ends when another of its kind begins, or when what it is in ends.
+priv const PAGE_LOOSE: str = "li dt dd p td th tr thead tbody tfoot colgroup caption rt rp"
+/// Attributes that hold words and numbers and never an address.
+priv const PAGE_ATTRS: str = "align alt bgcolor border bordercolor cellpadding cellspacing class clear color cols colspan compact dir face frame headers height hspace id lang link noshade nowrap reversed role rows rowspan rules scope size span start summary text title type valign value vspace width"
+
+/// Does a link that shows this text lead somewhere else than it says? For the text as it was drawn: a page can move the words of a link, so that they
+/// are read in another order than `clean` read them in. `address` is one of `Page.links`.
+pub fn misleads(text: str, address: str) -> bool { if link_target(address) is .Some(t) { is_misleading(text, t) } else { false } }
+
+/// Makes a page of the HTML of a message, which is in UTF-8: what the message says about its letters was used before, and is not read here.
+pub fn page(html: [u8]) -> Page fails { TooLarge } {
+    if html.len() > MAX_BYTES { fail TooLarge {} }
+    let src: str = std.text.from_utf8_lossy(html)
+    let d: Draft = new_draft()
+    read_page(mut d, src)
+    if d.out.len() > MAX_BYTES { fail TooLarge {} }
+    let unseen: Vec<u64> = if d.shows || (d.hides && d.displays) { [] } else { [n for n in 0..d.pictures.len() if d.hidden.contains(n)] }
+    let Draft { out, pictures, fonts, links, cut, doctype, .. } = move d
+    Page { html: "$doctype<meta charset=\"utf-8\">${std.text.from_utf8_lossy(out.view_of())}", pictures, unseen, fonts, links, cut }
+}
+
+priv fn read_page(mut d: Draft, src: str) {
+    let b: [u8] = src
+    let at: u64 = 0
+    let gone: str = ""
+    let depth: u64 = 0
+    loop {
+        if d.out.len() > MAX_BYTES { return }
+        let k: Token = next_token(src, mut at)
+        if k.kind == .End { return }
+        if depth > 0 {
+            let foreign: bool = gone == "svg" || gone == "math"
+            if k.kind == .Close && k.name == gone { depth -= 1 }
+            if k.kind == .Open && k.name == gone && !(foreign && b[k.to - 2] == '/') { depth += 1 }
+            if k.kind == .Open && !foreign && listed(RAW, k.name) { at = raw_end(b, at, k.name) }
+            if !(k.kind == .Open && foreign && listed(ENDS_FOREIGN, k.name)) { continue }
+            depth = 0
+        }
+        match k.kind {
+            .Text => {
+                push_text(mut d.out, decode(src[k.from..k.to], false))
+                if !is_blank(b[k.from..k.to]) { d.begun = true }
+            }
+            .Skip => { if !d.begun && d.doctype.len() == 0 { d.doctype = doctype_of(src[k.from..k.to]) } }
+            .Close => { if k.name == "br" { d.out.push_str("<br>") } else { page_close(mut d, k.name) } }
+            .Open => {
+                d.begun = true
+                if k.name == "plaintext" { return }
+                if listed(RAW, k.name) {
+                    let end: u64 = raw_end(b, at, k.name)
+                    if k.name == "style" { page_sheet(mut d, src[at..end], attr(k.attrs, "media") ?? "") }
+                    at = end
+                } else if listed(GONE, k.name) || k.name == "audio" {
+                    if (k.name == "svg" || k.name == "math") && b[k.to - 2] == '/' { continue }
+                    gone = k.name.clone()
+                    depth = 1
+                } else if k.name == "meta" {
+                    // The page can say that it has a look for dark.
+                    if lower(attr(k.attrs, "name") ?? "") == "color-scheme" && attr(k.attrs, "content") is .Some(v) {
+                        d.out.push_str("<meta name=\"color-scheme\"")
+                        push_page_attr(mut d, "content", limited(v, 100))
+                        d.out.push_str(">")
+                    }
+                } else {
+                    page_open(mut d, k)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a doctype says about how old the page is: new, a little old, or, when nothing is said, very old.
+priv fn doctype_of(s: str) -> str {
+    let t: str = lower(s)
+    if !t.starts_with("<!doctype") || !t.contains("html") { return "" }
+    if !t.contains("public") { return "<!DOCTYPE html>" }
+    let loose: bool = t.contains("transitional") || t.contains("frameset")
+    if t.contains("xhtml 1.") || t.contains("html 4.01") {
+        if !loose { return "<!DOCTYPE html>" }
+        if t.contains("xhtml") || t.contains("http") { return "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"\">" }
+    }
+    ""
+}
+
+priv fn page_sheet(mut d: Draft, css: str, media: str) {
+    let inner: str = page_css(mut d, css, false, true)
+    if inner.len() == 0 { return }
+    d.out.push_str("<style")
+    if media.trim().len() > 0 { push_page_attr(mut d, "media", limited(media, MAX_ATTR)) }
+    d.out.push_str(">")
+    d.out.push_str(inner)
+    d.out.push_str("</style>")
+}
+
+priv fn push_page_attr(mut d: Draft, name: str, value: str) {
+    d.out.push_str(" $name=\"")
+    push_text(mut d.out, value)
+    d.out.push_byte('"')
+}
+
+priv fn page_sight(d: Draft) -> Sight { if d.open.len() == 0 { Sight {} } else { d.open[d.open.len() - 1].sight } }
+
+priv fn page_open(mut d: Draft, k: Token) {
+    let name: str = match k.name { "image" | "video" => "img", "form" | "fieldset" | "legend" => "div", _ => k.name.clone() }
+    if !listed(PAGE_KEPT, name) { return }
+    // A film shows the picture that stands for it.
+    let source: str = if k.name == "video" { attr(k.attrs, "poster") ?? "" } else { attr(k.attrs, "src") ?? "" }
+    if k.name == "video" && source.len() == 0 { return }
+    let empty: bool = listed(PAGE_VOID, name)
+    if !empty { page_ends(mut d, name) }
+    if d.elements >= MAX_ELEMENTS || (!empty && d.open.len() >= MAX_PAGE_DEPTH) {
+        d.cut = true
+        if !empty { let _ = d.skipped.insert(k.name.clone(), (d.skipped.lookup_str(k.name) ?? 0) + 1) }
+        return
+    }
+    d.elements += 1
+    let style: str = attr(k.attrs, "style") ?? ""
+    let decls: Vec<Decl> = if style.len() > 0 { style_decls(style) } else { [] }
+    let own: Sight = own_sight(decls, false)
+    if attr(k.attrs, "hidden") is .Some(_) {
+        own.gone = true
+        d.hides = true
+    }
+    let sight: Sight = within(page_sight(d), own)
+    let unseen: bool = hides_image(sight)
+    d.out.push_str("<$name")
+    if name == "img" || name == "source" {
+        let from: str = source
+        if from.trim().len() == 0 { from = first_in_set(attr(k.attrs, "srcset") ?? "") }
+        // One that is too small to see is there to tell the sender something.
+        if name == "img" && is_tiny(k.attrs, decls) && far_address(squeezed(from)) is .Some(_) { from = "" }
+        if source_number(mut d, from, unseen, false) is .Some(n) { push_page_attr(mut d, if name == "img" { "src" } else { "srcset" }, "p/$n") }
+        if name == "source" { for key in ["media", "type"] { if attr(k.attrs, key) is .Some(v) { push_page_attr(mut d, key, limited(v, MAX_ATTR)) } } }
+    }
+    if name == "a" {
+        let to: str = attr(k.attrs, "href") ?? ""
+        if link_target(to) is .Some(t) {
+            if d.links.len() < MAX_SOURCES {
+                push_page_attr(mut d, "href", "l/${d.links.len()}")
+                d.links.push(t.address.clone())
+            } else { d.cut = true }
+        } else if to.starts_with("#") { push_page_attr(mut d, "href", limited(plain_name(to), MAX_ATTR)) }
+        if attr(k.attrs, "name") is .Some(v) { push_page_attr(mut d, "name", limited(plain_name(v), MAX_ATTR)) }
+    }
+    if name == "details" { d.out.push_str(" open") }
+    if attr(k.attrs, "background") is .Some(raw) && source_number(mut d, raw, unseen, false) is .Some(n) { push_page_attr(mut d, "background", "p/$n") }
+    if attr(k.attrs, "hidden") is .Some(_) { d.out.push_str(" hidden") }
+    if style.len() > 0 {
+        let v: str = page_css(mut d, style, unseen)
+        if v.len() > 0 { push_page_attr(mut d, "style", v) }
+    }
+    for a in k.attrs {
+        if !listed(PAGE_ATTRS, a.name) || (name == "source" && a.name == "type") { continue }
+        if a.name == "face" && is_path(a.value) { continue }
+        // A large number is a word when it is written with letters.
+        if (a.name == "value" || a.name == "start") && !is_small(a.value) {
+            d.cut = true
+            continue
+        }
+        if a.value.len() > MAX_ATTR { d.cut = true }
+        push_page_attr(mut d, a.name, limited(if listed("class id headers", a.name) { plain_name(a.value) } else { a.value }, MAX_ATTR))
+    }
+    d.out.push_str(">")
+    if !empty { d.open.push(Level { name: name.clone(), sight }) }
+}
+
+/// Is it a whole number that is at most two letters in a list from a to z?
+priv fn is_small(s: str) -> bool {
+    let b: [u8] = s.trim()
+    let v: u64 = 0
+    for i in 0..b.len() {
+        if i == 0 && (b[0] == '-' || b[0] == '+') { continue }
+        if !is_digit(b[i]) { return false }
+        v = std.num.min(v * 10 + (b[i] - '0').to_u64(), 1000)
+    }
+    v <= 702
+}
+
+/// Closes what ends because this begins, so that a list or a table without closing tags does not count as deep.
+priv fn page_ends(mut d: Draft, name: str) {
+    let ends: str = match name {
+        "li" => "li",
+        "dt" | "dd" => "dt dd",
+        "td" | "th" => "td th caption colgroup",
+        "tr" => "tr td th caption colgroup",
+        "thead" | "tbody" | "tfoot" => "thead tbody tfoot tr td th caption colgroup",
+        "p" | "div" | "table" | "ul" | "ol" | "dl" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "center" | "pre" | "section" | "article" => "p",
+        _ => return,
+    }
+    let walls: str = match name { "li" => "ul ol menu dir table td th", "dt" | "dd" => "dl table td th", "p" | "div" => "table td th button", _ => if ends == "p" { "table td th button" } else { "table" } }
+    let i: u64 = d.open.len()
+    let to: u64 = i
+    while i > 0 {
+        i -= 1
+        if listed(ends, d.open[i].name) { to = i } else if listed(walls, d.open[i].name) { break }
+    }
+    page_drop(mut d, to)
+}
+
+/// Forgets what is open from there on. Too many like `b` that nobody closed are closed here.
+priv fn page_drop(mut d: Draft, to: u64) {
+    let i: u64 = d.open.len()
+    while i > to {
+        i -= 1
+        if listed(PAGE_FORMAT, d.open[i].name) {
+            if d.unclosed >= MAX_UNCLOSED { d.out.push_str("</${d.open[i].name}>") } else { d.unclosed += 1 }
+        }
+    }
+    d.open.truncate(to)
+}
+
+priv fn page_close(mut d: Draft, tag: str) {
+    if d.skipped.lookup_str(tag) is .Some(n) && n > 0 {
+        let _ = d.skipped.insert(tag.clone(), n - 1)
+        return
+    }
+    let name: str = match tag { "form" | "fieldset" | "legend" => "div", _ => tag.clone() }
+    if !listed(PAGE_KEPT, name) || listed(PAGE_VOID, name) { return }
+    let i: u64 = d.open.len()
+    while i > 0 {
+        i -= 1
+        if d.open[i].name == name {
+            page_drop(mut d, i + 1)
+            d.open.truncate(i)
+            d.out.push_str("</$name>")
+            return
+        }
+        // Nothing in a cell closes what is around its table.
+        if d.open[i].name == "table" && !listed(PAGE_LOOSE, name) && name != "body" && name != "html" { break }
+    }
+    if d.unclosed > 0 && listed(PAGE_FORMAT, name) {
+        d.unclosed -= 1
+        d.out.push_str("</$name>")
+    }
+    // As browsers do: it parts what is before it from what comes after.
+    if name == "p" && d.elements < MAX_ELEMENTS {
+        d.elements += 1
+        d.out.push_str("<p></p>")
+    }
+}
+
+/// The first address in a `srcset`.
+priv fn first_in_set(set: str) -> str {
+    let s: str = set.trim().clone()
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && !is_space(b[i]) { i += 1 }
+    let out: str = s[0..i].clone()
+    if out.ends_with(",") { out[0..out.len() - 1].clone() } else { out }
+}
+
+/// The number of what is at an address, or nothing when it is none that can be shown.
+priv fn source_number(mut d: Draft, raw: str, unseen: bool, font: bool) -> Option<u64> {
+    let s: str = squeezed(raw)
+    let colon: u64 = scheme_end(s)
+    let scheme: str = lower(s[0..colon])
+    let rest: str = if colon > 0 { s[colon + 1..].clone() } else { "" }
+    let (key, from): (str, Source) = if scheme == "cid" {
+        let .Some(name) = part_name(rest) else { return .None }
+        ("cid:$name", .Part { name })
+    } else if scheme == "data" {
+        let .Some(data) = (if font { data_font(rest) } else { data_image(rest) }) else { return .None }
+        (data.clone(), .Inside { data })
+    } else {
+        let .Some(address) = far_address(s) else { return .None }
+        (address.clone(), .Far { address })
+    }
+    let place: str = if font { "f$key" } else { "p$key" }
+    if d.places.lookup_str(place) is .Some(n) {
+        if !unseen && !font { let _ = d.hidden.remove(n) }
+        return .Some(n)
+    }
+    let n: u64 = if font { d.fonts.len() } else { d.pictures.len() }
+    if from is .Inside { data } {
+        if data.len() > d.data_left {
+            d.cut = true
+            return .None
+        }
+        d.data_left -= data.len()
+    }
+    if n >= MAX_SOURCES {
+        d.cut = true
+        return .None
+    }
+    if unseen && !font && from is .Far { .. } { let _ = d.hidden.insert(n) }
+    if font { d.fonts.push(from) } else { d.pictures.push(from) }
+    let _ = d.places.insert(place, n)
+    .Some(n)
+}
+
+/// A font in the HTML itself.
+priv fn data_font(rest: str) -> Option<str> {
+    if rest.len() > MAX_DATA_IMAGE { return .None }
+    let comma: u64 = rest.find(",") ?? return .None
+    if comma > 80 { return .None }
+    let kind: str = lower(rest[0..comma])
+    if !kind.contains("font") || !kind.ends_with(";base64") { return .None }
+    let bytes: str = percent_decoded(rest[comma + 1..].clone()).replace(" ", "")
+    let b: [u8] = bytes
+    let end: u64 = b.len()
+    while end > 0 && end + 2 > b.len() && b[end - 1] == '=' { end -= 1 }
+    if end == 0 { return .None }
+    for i in 0..end { if !std.text.is_ascii_alnum(b[i]) && b[i] != '+' && b[i] != '/' { return .None } }
+    .Some("data:font/any;base64,$bytes")
+}
+
+// CSS -----------------------------------------------------------------------------------------------------------
+//
+// A sheet is read as rules and declarations, and only what is on the lists here is written, from what was read. So
+// whoever reads the page finds the same rules as we did, and each value belongs to the property that it was judged for.
+
+/// The properties that are kept. None of them brings words, apart from `content` and `list-style`, which have rules of their own.
+priv const PAGE_PROPERTIES: str = "accent-color align-content align-items align-self animation animation-delay animation-direction animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state animation-timing-function appearance -webkit-appearance aspect-ratio backdrop-filter -webkit-backdrop-filter backface-visibility background background-attachment background-blend-mode background-clip -webkit-background-clip background-color background-image background-origin background-position background-position-x background-position-y background-repeat background-size -webkit-background-size baseline-shift block-size border border-block border-block-color border-block-end border-block-end-color border-block-end-style border-block-end-width border-block-start border-block-start-color border-block-start-style border-block-start-width border-block-style border-block-width border-bottom border-bottom-color border-bottom-left-radius border-bottom-right-radius border-bottom-style border-bottom-width border-collapse border-color border-end-end-radius border-end-start-radius border-image border-image-outset border-image-repeat border-image-slice border-image-source border-image-width border-inline border-inline-color border-inline-end border-inline-end-color border-inline-end-style border-inline-end-width border-inline-start border-inline-start-color border-inline-start-style border-inline-start-width border-inline-style border-inline-width border-left border-left-color border-left-style border-left-width border-radius -webkit-border-radius -moz-border-radius border-right border-right-color border-right-style border-right-width border-spacing -webkit-border-spacing border-start-end-radius border-start-start-radius border-style border-top border-top-color border-top-left-radius border-top-right-radius border-top-style border-top-width border-width bottom box-decoration-break -webkit-box-decoration-break box-shadow -webkit-box-shadow box-sizing -webkit-box-sizing -moz-box-sizing -webkit-box-align -webkit-box-flex -webkit-box-orient -webkit-box-pack break-after break-before break-inside caption-side caret-color clear clip clip-path -webkit-clip-path color color-scheme column-count -webkit-column-count column-fill column-gap -webkit-column-gap column-rule column-rule-color column-rule-style column-rule-width column-span column-width columns contain container container-name container-type content content-visibility cursor direction display empty-cells filter -webkit-filter flex -webkit-flex flex-basis flex-direction -webkit-flex-direction flex-flow flex-grow flex-shrink flex-wrap -webkit-flex-wrap float font font-family font-feature-settings -webkit-font-feature-settings font-kerning font-optical-sizing font-size font-size-adjust -webkit-font-smoothing font-stretch font-style font-synthesis font-variant font-variant-caps font-variant-east-asian font-variant-ligatures font-variant-numeric font-variant-position font-variation-settings font-weight gap grid grid-area grid-auto-columns grid-auto-flow grid-auto-rows grid-column grid-column-end grid-column-gap grid-column-start grid-gap grid-row grid-row-end grid-row-gap grid-row-start grid-template grid-template-areas grid-template-columns grid-template-rows height hyphens -webkit-hyphens image-orientation image-rendering inline-size inset inset-block inset-block-end inset-block-start inset-inline inset-inline-end inset-inline-start isolation justify-content -webkit-justify-content justify-items justify-self left letter-spacing line-break line-clamp -webkit-line-clamp line-height list-style list-style-image list-style-position list-style-type margin margin-block margin-block-end margin-block-start margin-bottom margin-inline margin-inline-end margin-inline-start margin-left margin-right margin-top mask -webkit-mask mask-clip mask-composite mask-image -webkit-mask-image mask-mode mask-origin mask-position -webkit-mask-position mask-repeat -webkit-mask-repeat mask-size -webkit-mask-size max-block-size max-height max-inline-size max-width min-block-size min-height min-inline-size min-width mix-blend-mode object-fit object-position opacity order orphans outline outline-color outline-offset outline-style outline-width overflow overflow-wrap overflow-x overflow-y padding padding-block padding-block-end padding-block-start padding-bottom padding-inline padding-inline-end padding-inline-start padding-left padding-right padding-top page-break-after page-break-before page-break-inside place-content place-items place-self pointer-events position -webkit-print-color-adjust quotes resize right row-gap scrollbar-width shape-image-threshold shape-margin shape-outside tab-size -moz-tab-size table-layout text-align text-align-last text-decoration -webkit-text-decoration text-decoration-color text-decoration-line text-decoration-skip-ink text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style -webkit-text-fill-color text-indent text-justify text-orientation text-overflow text-rendering text-shadow -webkit-text-size-adjust text-size-adjust -webkit-text-stroke -webkit-text-stroke-color -webkit-text-stroke-width text-transform text-underline-offset text-underline-position text-wrap top transform -webkit-transform transform-origin transform-style transition transition-delay transition-duration transition-property transition-timing-function unicode-bidi vertical-align visibility white-space widows width will-change word-break word-spacing word-wrap writing-mode z-index"
+/// Those in `@font-face`.
+priv const FONT_PROPERTIES: str = "font-family src font-weight font-style font-stretch font-display unicode-range size-adjust ascent-override descent-override line-gap-override"
+/// What an item of a list can have before it. None of these is a name that the message made up.
+priv const LIST_WORDS: str = "none disc circle square decimal decimal-leading-zero lower-alpha upper-alpha lower-latin upper-latin lower-roman upper-roman inside outside inherit initial unset"
+priv const VALUE_FUNCTIONS: str = "url rgb rgba hsl hsla hwb lab lch oklab oklch color color-mix light-dark linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient -webkit-linear-gradient -webkit-radial-gradient -webkit-gradient from to color-stop image-set -webkit-image-set image cross-fade -webkit-cross-fade translate translatex translatey rotate blur brightness contrast drop-shadow grayscale hue-rotate invert opacity saturate sepia repeat minmax fit-content circle ellipse inset polygon rect xywh cubic-bezier steps linear"
+priv const SUMS: str = "calc min max clamp"
+/// How many numbers there may be in the sums of one value, and how large they may be when they are multiplied by each other.
+priv const MAX_SUM_TERMS: u64 = 8
+priv const MAX_PRODUCT: u64 = 100_000_000
+priv const MAX_COLUMNS: u64 = 10
+priv const SELECTOR_FUNCTIONS: str = "not is where has matches nth-child nth-last-child nth-of-type nth-last-of-type lang dir"
+/// Functions in which a string is an address.
+priv const NAMES_PICTURES: str = "image-set -webkit-image-set image cross-fade -webkit-cross-fade"
+/// What may be inside those.
+priv const AMONG_PICTURES: str = "url type image-set -webkit-image-set image linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient calc rgb rgba hsl hsla hwb lab lch oklab oklch color color-mix"
+
+/// Where a colour can be one that the message gave a name. It is judged as a colour when it gets its name, and in these it can be nothing else.
+priv const COLOURED: str = "color background background-color background-image border border-color border-top border-right border-bottom border-left border-top-color border-right-color border-bottom-color border-left-color border-block border-inline border-block-color border-inline-color outline outline-color column-rule column-rule-color text-decoration text-decoration-color -webkit-text-fill-color -webkit-text-stroke-color text-emphasis-color caret-color accent-color box-shadow -webkit-box-shadow text-shadow"
+priv const COLOUR_FUNCTIONS: str = "rgb rgba hsl hsla hwb lab lch oklab oklch"
+priv const MAX_COLOURS: u64 = 200
+/// Those that say how letters look, and what is behind them.
+priv const OF_LETTERS: str = "color -webkit-text-fill-color"
+priv const BEHIND_LETTERS: str = "background background-color background-image"
+
+/// The longest name of a property, and of anything else.
+priv const MAX_PROPERTY: u64 = 64
+priv const MAX_NAME: u64 = 200
+/// Rules in each other, and brackets in one value.
+priv const MAX_BLOCKS: u64 = 12
+priv const MAX_BRACKETS: u64 = 32
+/// For all CSS of a message together: the selectors, the words and numbers, and the bytes that are written. Each element is held against each of
+/// the selectors, so these say how long it takes to lay it out.
+priv const MAX_PAGE_SELECTORS: u64 = 5000
+priv const MAX_PAGE_WORDS: u64 = 400_000
+priv const MAX_PAGE_CSS: u64 = 4_194_304
+
+@derive(Copy, Eq)
+priv enum Within { Rules, Style, Frames, Font }
+
+/// Where something is written, and what it may still take.
+priv struct CssRoom { selectors: u64 = MAX_PAGE_SELECTORS, words: u64 = MAX_PAGE_WORDS, bytes: u64 = MAX_PAGE_CSS }
+
+/// CSS with numbers in place of the addresses. Everything that is opened in it is closed too.
+priv fn page_css(mut d: Draft, css: str, unseen: bool = false, sheet: bool = false) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    page_block(mut d, css, mut at, mut out, 0, if sheet { .Rules } else { .Style }, unseen)
+    if out.len() > d.room.bytes {
+        d.cut = true
+        return ""
+    }
+    d.room.bytes -= out.len()
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads to the end of a block, or of all of it when `depth` is 0.
+priv fn page_block(mut d: Draft, b: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64, what: Within, unseen: bool) {
+    let attribute: bool = depth == 0 && what == .Style
+    let pair: Pair = Pair {}
+    loop {
+        if out.len() > d.room.bytes || d.room.words == 0 {
+            d.cut = true
+            at = b.len()
+            return
+        }
+        let from: u64 = at
+        let t: CssToken = css_token(b, mut at)
+        if t.kind == .End || (is_sign(t, '}') && depth > 0) {
+            pair.settle(mut out)
+            return
+        }
+        if is_sign(t, '}') {
+            continue
+        }
+        if is_sign(t, ';') || is_comment_mark(b, mut at, t) { continue }
+        if t.kind == .At {
+            page_at(mut d, b, mut at, mut out, t.text, depth, what, unseen)
+            continue
+        }
+        at = from
+        let (to, end): (u64, u8) = piece_end(b, mut at)
+        if end != '{' {
+            if what == .Style || what == .Font { page_decl(mut d, b[from..to], mut out, what, attribute, unseen, mut pair) }
+            continue
+        }
+        if attribute || what == .Font || !room_for_rule(mut d, depth) {
+            skip_block(b, mut at)
+            continue
+        }
+        let before: Option<str> = page_prelude(mut d, b[from..to], true, what == .Style)
+        if before is .Some(v) {
+            out.push_str(v)
+            out.push_byte('{')
+            page_block(mut d, b, mut at, mut out, depth + 1, .Style, unseen)
+            out.push_byte('}')
+        } else { skip_block(b, mut at) }
+    }
+}
+
+/// The colours of the letters and of what is behind them in one block. Where they are written, and which of them was left out.
+priv struct Pair { places: Vec<(u64, u64)> = [], letters: bool = false, behind: bool = false, no_letters: bool = false, no_behind: bool = false }
+
+/// When one of the two is missing, the other goes too: white letters on what was to be dark cannot be read.
+priv fn Pair.settle(mut p: Pair, mut out: std.bytes.Bytes) {
+    if !((p.no_letters && !p.letters) || (p.no_behind && !p.behind)) || p.places.len() == 0 { return }
+    // Only what comes after the first of them is moved, and that is a part of this block.
+    let left: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first: u64 = p.places[0].0
+    let at: u64 = first
+    for place in p.places {
+        left.push_bytes(out.view_of()[at..place.0])
+        at = place.1
+    }
+    left.push_bytes(out.view_of()[at..])
+    out.truncate(first)
+    out.push_bytes(left.view_of())
+}
+
+/// Is there room for one more rule here?
+priv fn room_for_rule(mut d: Draft, depth: u64) -> bool {
+    if depth < MAX_BLOCKS && d.room.selectors > 0 { return true }
+    d.cut = true
+    false
+}
+
+/// Where a declaration, or what comes before a block, ends, and the sign that ends it. `at` is then after that sign, but for a "}", which ends the block
+/// that this is in.
+priv fn piece_end(b: [u8], mut at: u64) -> (u64, u8) {
+    let shut: Vec<u8> = []
+    loop {
+        let before: u64 = at
+        let t: CssToken = css_token(b, mut at)
+        if t.kind == .End { return (before, 0) }
+        if t.kind == .Function { shut.push(')') }
+        if t.kind != .Sign { continue }
+        if shut.len() == 0 {
+            if t.sign == '}' { at = before }
+            if t.sign == ';' || t.sign == '{' || t.sign == '}' { return (before, t.sign) }
+        } else if shut[shut.len() - 1] == t.sign {
+            shut.truncate(shut.len() - 1)
+            continue
+        }
+        if t.sign == '(' { shut.push(')') }
+        if t.sign == '[' { shut.push(']') }
+        if t.sign == '{' { shut.push('}') }
+    }
+}
+
+priv fn page_at(mut d: Draft, b: [u8], mut at: u64, mut out: std.bytes.Bytes, name: str, depth: u64, what: Within, unseen: bool) {
+    let from: u64 = at
+    let (to, end): (u64, u8) = piece_end(b, mut at)
+    let query: bool = listed("media supports layer container", name) && (what == .Rules || (what == .Style && depth > 0))
+    if end != '{' {
+        // The order of layers.
+        if end == ';' && query && name == "layer" && page_prelude(mut d, b[from..to], false, false) is .Some(v) { out.push_str("@layer $v;") }
+        return
+    }
+    let frames: bool = what == .Rules && listed("keyframes -webkit-keyframes", name)
+    let font: bool = what == .Rules && name == "font-face"
+    // It makes words that `clean` has not seen.
+    if name == "counter-style" { d.cut = true }
+    if !(query || frames || font) || !room_for_rule(mut d, depth) {
+        skip_block(b, mut at)
+        return
+    }
+    let before: Option<str> = page_prelude(mut d, b[from..to], false, false)
+    let .Some(v) = before else {
+        skip_block(b, mut at)
+        return
+    }
+    d.room.selectors -= 1
+    out.push_str(if v.len() > 0 { "@$name $v{" } else { "@$name{" })
+    page_block(mut d, b, mut at, mut out, depth + 1, if frames { .Frames } else if font { .Font } else { what }, unseen)
+    out.push_byte('}')
+}
+
+/// Moves past spaces and comments. Was there anything?
+priv fn skip_space(b: [u8], mut at: u64) -> bool {
+    let from: u64 = at
+    loop {
+        while at < b.len() && is_space(b[at]) { at += 1 }
+        if at + 1 < b.len() && b[at] == '/' && b[at + 1] == '*' { at = std.num.min(b.find(at + 2, b.len(), b"*/") + 2, b.len()) } else { return at > from }
+    }
+}
+
+/// Writes what comes next so that it is read as something by itself.
+priv fn push_piece(mut out: std.bytes.Bytes, piece: std.bytes.Bytes, spaced: bool, value: bool) {
+    if piece.len() == 0 { return }
+    if out.len() > 0 {
+        let (last, first): (u8, u8) = (out.view_of()[out.len() - 1], piece.view_of()[0])
+        let apart: bool = joins(last, first) || (last == '-' && first == '>') || (last == '<' && first != '=') || (last == '/' && first == '*') || ((last == 'e' || last == 'E') && first == '+')
+            || (value && (is_name(last) || last == '%' || last == '"' || last == ')' || last == ']' || last == '+') && !(first == ',' || first == ')' || first == ']' || first == '/' || first == '*'))
+        if spaced || apart { out.push_byte(' ') }
+    }
+    out.push_bytes(piece.view_of())
+}
+
+/// Takes one word of what there is room for.
+priv fn takes_word(mut d: Draft) -> bool {
+    if d.room.words == 0 {
+        d.cut = true
+        return false
+    }
+    d.room.words -= 1
+    true
+}
+
+/// What comes before a block: selectors, or what `@media` and its like ask. Nothing when there is something in it that we do not write.
+priv fn page_prelude(mut d: Draft, b: [u8], selector: bool, nested: bool) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shut: Vec<u8> = []
+    let at: u64 = 0
+    let count: u64 = 1
+    loop {
+        let spaced: bool = skip_space(b, mut at)
+        if at >= b.len() { break }
+        if !takes_word(mut d) { return .None }
+        let piece: std.bytes.Bytes = std.bytes.Bytes.new()
+        if starts_number(b, at) { let _ = page_number(b, mut at, mut piece, MOST_NUMBER) } else {
+            let t: CssToken = css_token(b, mut at)
+            if t.text.len() > MAX_NAME { return .None }
+            match t.kind {
+                .Ident => {
+                    // `--a:{` is a property and no rule.
+                    if t.text == "--" || (selector && out.len() == 0 && t.text.starts_with("--")) { return .None }
+                    write_name(mut piece, t.text)
+                }
+                .Hash => {
+                    piece.push_byte('#')
+                    write_name(mut piece, t.text, true)
+                }
+                .Text => {
+                    // What an attribute says. In a rule that is in another, a path could be taken for a value of a property.
+                    if !selector || shut.len() == 0 || shut[shut.len() - 1] != ']' || (nested && is_path(t.text)) { return .None }
+                    write_string(mut piece, t.text)
+                }
+                .Function => {
+                    if !listed(if selector { SELECTOR_FUNCTIONS } else { "and or not calc min max selector" }, t.text) || shut.len() >= MAX_BRACKETS { return .None }
+                    piece.push_str("${t.text}(")
+                    shut.push(')')
+                }
+                .Sign => {
+                    let c: u8 = t.sign
+                    let square: bool = shut.len() > 0 && shut[shut.len() - 1] == ']'
+                    let good: bool = match c {
+                        ',' | ':' | '>' | '+' | '*' | ')' => true,
+                        '.' | '~' | '&' => selector,
+                        '[' => selector && !square,
+                        ']' => selector,
+                        '^' | '$' | '|' => square,
+                        '=' => square || !selector,
+                        '(' | '<' | '/' | '-' => !selector,
+                        _ => false,
+                    }
+                    if !good { return .None }
+                    if c == ',' && shut.len() == 0 { count += 1 }
+                    if c == '(' || c == '[' {
+                        if shut.len() >= MAX_BRACKETS { return .None }
+                        shut.push(if c == '(' { ')' } else { ']' })
+                    }
+                    if c == ')' || c == ']' {
+                        if shut.len() == 0 || shut[shut.len() - 1] != c { return .None }
+                        shut.truncate(shut.len() - 1)
+                    }
+                    piece.push_byte(c)
+                }
+                _ => return .None,
+            }
+        }
+        push_piece(mut out, piece, spaced && out.len() > 0, false)
+    }
+    if shut.len() > 0 || (selector && out.len() == 0) { return .None }
+    if selector {
+        if count > d.room.selectors {
+            d.cut = true
+            return .None
+        }
+        d.room.selectors -= count
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// One declaration. It is written whole or not at all.
+priv fn page_decl(mut d: Draft, b: [u8], mut out: std.bytes.Bytes, what: Within, attribute: bool, unseen: bool, mut pair: Pair) {
+    let at: u64 = 0
+    let t: CssToken = css_token(b, mut at)
+    if t.kind != .Ident || t.text.len() > MAX_PROPERTY { return }
+    if t.text.starts_with("--") {
+        if what == .Style && is_sign(css_token(b, mut at), ':') { page_named(mut d, b, at, mut out, t.text) }
+        return
+    }
+    let name: str = lower(t.text)
+    let known: bool = if what == .Font { listed(FONT_PROPERTIES, name) } else { d.known.contains(name) }
+    if !known || !is_sign(css_token(b, mut at), ':') { return }
+    let value: std.bytes.Bytes = std.bytes.Bytes.new()
+    let important: bool = false
+    if name == "content" { important = page_content(mut d, b, at, mut value, unseen) } else {
+        // The first time only to see that all of it can be written: a picture gets no number for a value that is left out.
+        let look: std.bytes.Bytes = std.bytes.Bytes.new()
+        d.varied = false
+        if page_value(mut d, b, at, mut look, name, what == .Font, unseen, true) is .None {
+            if listed("quotes list-style list-style-type text-overflow text-emphasis text-emphasis-style", name) { d.cut = true }
+            if d.varied {
+                d.cut = true
+                if listed(OF_LETTERS, name) { pair.no_letters = true }
+                if listed(BEHIND_LETTERS, name) { pair.no_behind = true }
+            }
+            return
+        }
+        important = page_value(mut d, b, at, mut value, name, what == .Font, unseen, false) ?? false
+    }
+    if value.len() == 0 { return }
+    let v: str = std.text.from_utf8_lossy(value.view_of())
+    if !attribute && listed("display visibility opacity", name) && !listed("none hidden collapse 0", v) {
+        // Only what is important wins over what an element says about itself, and anything wins over the attribute `hidden`.
+        if important { d.shows = true }
+        if name == "display" { d.displays = true }
+    }
+    let from: u64 = out.len()
+    out.push_str("$name:$v${if important { "!important" } else { "" }};")
+    if listed(OF_LETTERS, name) { pair.letters = true } else if listed(BEHIND_LETTERS, name) { pair.behind = true } else { return }
+    pair.places.push((from, out.len()))
+}
+
+/// A name that the message gives to a colour. What is no colour gets none.
+priv fn page_named(mut d: Draft, b: [u8], from: u64, mut out: std.bytes.Bytes, name: str) {
+    let at: u64 = from
+    let value: std.bytes.Bytes = std.bytes.Bytes.new()
+    let good: bool = is_own_name(name) && (d.colours.contains(name) || d.colours.len() < MAX_COLOURS) && page_colour(mut d, b, mut at, mut value, 0)
+    let t: CssToken = css_token(b, mut at)
+    let important: bool = is_sign(t, '!') && is_word(css_token(b, mut at), "important")
+    if !good || !(t.kind == .End || (important && css_token(b, mut at).kind == .End)) {
+        let _ = d.others.insert(name.clone())
+        return
+    }
+    let _ = d.colours.insert(name.clone())
+    out.push_str("$name:${std.text.from_utf8_lossy(value.view_of())}${if important { "!important" } else { "" }};")
+}
+
+/// `--` and letters, digits, "-" and "_".
+priv fn is_own_name(name: str) -> bool {
+    let b: [u8] = name
+    for c in b { if !is_name(c) || c >= 128 { return false } }
+    b.len() > 2 && b.len() <= MAX_PROPERTY && name.starts_with("--")
+}
+
+/// Reads one colour: a word, "#", numbers in a function, or another name of the message.
+priv fn page_colour(mut d: Draft, b: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64) -> bool {
+    if !takes_word(mut d) { return false }
+    let t: CssToken = css_token(b, mut at)
+    let text: [u8] = t.text
+    if t.kind == .Hash {
+        for c in text { if !(std.enc.hex_nibble(c) is .Some(_)) { return false } }
+        out.push_str("#${t.text}")
+        return text.len() == 3 || text.len() == 4 || text.len() == 6 || text.len() == 8
+    }
+    if t.kind == .Ident {
+        for c in text { if !is_letter(c) { return false } }
+        out.push_str(t.text)
+        return text.len() <= 30 && !listed("inherit initial unset revert none", lower(t.text))
+    }
+    if t.kind != .Function { return false }
+    if t.text == "var" { return page_var(mut d, b, mut at, mut out, depth) }
+    if !listed(COLOUR_FUNCTIONS, t.text) { return false }
+    out.push_str("${t.text}(")
+    for _ in 0..16 {
+        let spaced: bool = skip_space(b, mut at)
+        if at >= b.len() || !takes_word(mut d) { return false }
+        let piece: std.bytes.Bytes = std.bytes.Bytes.new()
+        if starts_number(b, at) { let _ = page_number(b, mut at, mut piece, MOST_NUMBER) } else {
+            let v: CssToken = css_token(b, mut at)
+            if is_word(v, "none") { piece.push_str("none") } else if is_sign(v, ',') || is_sign(v, '/') || is_sign(v, ')') { piece.push_byte(v.sign) } else { return false }
+            if is_sign(v, ')') {
+                out.push_byte(')')
+                return true
+            }
+        }
+        push_piece(mut out, piece, spaced, true)
+    }
+    false
+}
+
+/// `var()`, after its "(". One that has no name here gives what stands after its comma.
+priv fn page_var(mut d: Draft, b: [u8], mut at: u64, mut out: std.bytes.Bytes, depth: u64) -> bool {
+    let name: CssToken = css_token(b, mut at)
+    let next: CssToken = css_token(b, mut at)
+    let other: std.bytes.Bytes = std.bytes.Bytes.new()
+    let spare: bool = false
+    if is_sign(next, ',') {
+        let from: u64 = at
+        spare = depth < 3 && page_colour(mut d, b, mut at, mut other, depth + 1) && is_sign(css_token(b, mut at), ')')
+        if !spare {
+            at = from
+            skip_round(b, mut at)
+        }
+    } else if !is_sign(next, ')') { return false }
+    if name.kind != .Ident { return false }
+    if d.colours.contains(name.text) && !d.others.contains(name.text) {
+        out.push_str("var(${name.text}")
+        // One with another name in it would be looked up as well, and again for each name on the way.
+        if spare && !other.view_of().starts_with(b"var(") {
+            out.push_byte(',')
+            out.push_bytes(other.view_of())
+        }
+        out.push_byte(')')
+        return true
+    }
+    out.push_bytes(other.view_of())
+    spare
+}
+
+/// Writes a value, and says whether it is important, or nothing when there is something in it that we do not write. With `look` no address gets a number.
+priv fn page_value(mut d: Draft, b: [u8], from: u64, mut out: std.bytes.Bytes, name: str, font: bool, unseen: bool, look: bool) -> Option<bool> {
+    let shut: Vec<u8> = []
+    // How many brackets were open when a list of pictures began.
+    let pictures: u64 = 0
+    let most: u64 = most_for(name)
+    let list: bool = name == "list-style" || name == "list-style-type"
+    let columns: bool = listed("columns column-width column-count -webkit-column-count", name)
+    // The sums: how many there are open, and what they have so far.
+    let sums: u64 = 0
+    // How many were open when colours that go into each other began.
+    let blend: u64 = 0
+    let (terms, product, times, over): (u64, u64, bool, bool) = (0, 1, false, false)
+    let at: u64 = from
+    loop {
+        let spaced: bool = skip_space(b, mut at)
+        if at >= b.len() { break }
+        if !takes_word(mut d) { return .None }
+        let piece: std.bytes.Bytes = std.bytes.Bytes.new()
+        if name == "unicode-range" && (b[at] == 'U' || b[at] == 'u') && at + 1 < b.len() && b[at + 1] == '+' {
+            let start: u64 = at
+            at += 2
+            while at < b.len() && at < start + 16 && (std.enc.hex_nibble(b[at]) is .Some(_) || b[at] == '?' || b[at] == '-') { at += 1 }
+            piece.push_bytes(b[start..at])
+        } else if starts_number(b, at) {
+            if list { return .None }
+            let (size, bare): (u64, bool) = page_number(b, mut at, mut piece, most)
+            if columns && (if bare { size > MAX_COLUMNS } else { !is_wide(lower(piece.view_of()), size) }) { return .None }
+            if sums > 0 {
+                // What is divided by almost nothing is as large as what is multiplied.
+                if terms >= MAX_SUM_TERMS || (over && size == 0) { return .None }
+                terms += 1
+                product = std.num.min(product, MAX_PRODUCT) * std.num.max(size, 1)
+            }
+            over = false
+        } else {
+            let t: CssToken = css_token(b, mut at)
+            if (t.kind != .Text && t.kind != .Url && t.text.len() > MAX_NAME) || over { return .None }
+            match t.kind {
+                .Ident => {
+                    let word: str = lower(t.text)
+                    // Nothing turns the letters of a link around, and no word is the name of something else in the page.
+                    if word.starts_with("--") || (list && !listed(LIST_WORDS, word)) || (name == "unicode-bidi" && !listed("normal embed isolate plaintext", word)) { return .None }
+                    write_name(mut piece, t.text)
+                }
+                .Hash => {
+                    piece.push_byte('#')
+                    write_name(mut piece, t.text, true)
+                }
+                .Text => {
+                    if pictures > 0 { value_source(mut d, mut piece, t.text, unseen, font, look) }
+                        else if name == "font" || name == "font-family" || name == "src" { write_string(mut piece, if is_path(t.text) || t.text.len() > MAX_NAME { "" } else { t.text }) }
+                        else if listed("grid grid-template grid-template-areas font-feature-settings -webkit-font-feature-settings font-variation-settings", name) && is_plain(t.text) { write_string(mut piece, t.text) }
+                        else { return .None }
+                }
+                .Url => value_source(mut d, mut piece, t.text, unseen, font, look),
+                .Bad => { if t.text == "url" { piece.push_str("url(\"\")") } else { return .None } }
+                .Function => {
+                    if t.text == "url" || t.text == "type" || t.text == "format" || t.text == "local" || t.text == "tech" {
+                        if (t.text == "type" && pictures == 0) || (listed("format local tech", t.text) && name != "src") { return .None }
+                        let v: CssToken = css_token(b, mut at)
+                        if t.text == "url" {
+                            if v.kind == .Text { value_source(mut d, mut piece, v.text, unseen, font, look) } else { piece.push_str("url(\"\")") }
+                        } else {
+                            let said: str = if t.text == "type" { v.text.replace("\\", "").replace(":", "") } else { plain_name(v.text) }
+                            let path: bool = is_path(v.text)
+                            // A name without quotes can be several words.
+                            while v.kind == .Ident && said.len() <= MAX_NAME {
+                                v = css_token(b, mut at)
+                                if v.kind == .Ident { said = "$said ${plain_name(v.text)}" }
+                                path = path || is_path(v.text)
+                            }
+                            if (v.kind != .Text && !is_sign(v, ')')) || said.len() == 0 || said.len() > MAX_NAME || (t.text == "local" && path) { return .None }
+                            piece.push_str("${t.text}(")
+                            write_string(mut piece, said)
+                            piece.push_byte(')')
+                        }
+                        if !is_sign(v, ')') { skip_round(b, mut at) }
+                    } else if t.text == "var" {
+                        if !listed(COLOURED, name) || pictures > 0 || (shut.len() > 0 && shut.len() != blend) || !page_var(mut d, b, mut at, mut piece, 0) {
+                            d.varied = true
+                            return .None
+                        }
+                    } else {
+                        // `attr()` and its like bring what was not read here.
+                        let sum: bool = listed(SUMS, t.text)
+                        // The number that comes out of a sum is not known, so there is none where the number has a limit.
+                        if shut.len() >= MAX_BRACKETS || list || (sum && columns) || !(sum || listed(VALUE_FUNCTIONS, t.text)) || (sum && most < MOST_NUMBER) || (pictures > 0 && !listed(AMONG_PICTURES, t.text)) { return .None }
+                        piece.push_str("${t.text}(")
+                        shut.push(')')
+                        if sum && sums == 0 { sums = shut.len() }
+                        if t.text.ends_with("gradient") { blend = shut.len() }
+                        if pictures == 0 && listed(NAMES_PICTURES, t.text) { pictures = shut.len() }
+                    }
+                }
+                .Sign => {
+                    let c: u8 = t.sign
+                    if c == '!' {
+                        let w: CssToken = css_token(b, mut at)
+                        let _ = skip_space(b, mut at)
+                        if w.kind != .Ident || lower(w.text) != "important" || at < b.len() || shut.len() > 0 || over || (times && product > MAX_PRODUCT) { return .None }
+                        return .Some(true)
+                    }
+                    let good: bool = match c {
+                        ',' | '/' => true,
+                        '+' | '-' | '*' | '(' | ')' => shut.len() > 0,
+                        '[' | ']' => name.starts_with("grid"),
+                        _ => false,
+                    }
+                    if !good { return .None }
+                    if c == '(' || c == '[' {
+                        if shut.len() >= MAX_BRACKETS { return .None }
+                        shut.push(if c == '(' { ')' } else { ']' })
+                    }
+                    if c == ')' || c == ']' {
+                        if shut.len() == 0 || shut[shut.len() - 1] != c { return .None }
+                        shut.truncate(shut.len() - 1)
+                        if shut.len() < pictures { pictures = 0 }
+                        if shut.len() < sums { sums = 0 }
+                    }
+                    if sums > 0 && c == '*' { times = true }
+                    over = sums > 0 && c == '/'
+                    piece.push_byte(c)
+                }
+                _ => return .None,
+            }
+        }
+        push_piece(mut out, piece, spaced && out.len() > 0, true)
+    }
+    if shut.len() > 0 || over || (times && product > MAX_PRODUCT) { .None } else { .Some(false) }
+}
+
+priv fn value_source(mut d: Draft, mut out: std.bytes.Bytes, address: str, unseen: bool, font: bool, look: bool) {
+    if look { out.push_str("url(\"\")") } else { write_source(mut d, mut out, address, unseen, font) }
+}
+
+/// Is it wide enough for a column? As many as there is room for stand beside each other. How wide an "em" is depends on letters that can be tiny.
+priv fn is_wide(length: str, size: u64) -> bool { length.ends_with("px") && size >= 40 }
+
+/// Letters, digits, spaces and what stands between the names of the areas of a grid.
+priv fn is_plain(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !(is_name(c) || is_space(c) || c == '.') { return false } }
+    b.len() <= 1000
+}
+
+/// What a rule puts before or after something. It can be a picture or a sign, and no words: `clean`, which judges what a link says, does not see
+/// them. What is left out becomes nothing, and its box is still there. Says whether it is important.
+priv fn page_content(mut d: Draft, b: [u8], from: u64, mut out: std.bytes.Bytes, unseen: bool) -> bool {
+    let at: u64 = from
+    // After a "/" are words for whoever cannot see it.
+    let aside: bool = false
+    loop {
+        let t: CssToken = css_token(b, mut at)
+        if t.kind == .End || !takes_word(mut d) { return false }
+        if is_sign(t, '!') { return css_token(b, mut at).kind == .Ident }
+        if t.kind == .Function && t.text != "url" { skip_round(b, mut at) }
+        let piece: std.bytes.Bytes = std.bytes.Bytes.new()
+        if t.kind == .Ident && listed("none normal inherit initial unset open-quote close-quote no-open-quote no-close-quote", lower(t.text)) { piece.push_str(lower(t.text)) }
+            else if t.kind == .Url { if !aside { write_source(mut d, mut piece, t.text, unseen, false) } }
+            else if t.kind == .Function && t.text == "url" {
+                let v: CssToken = css_token(b, mut at)
+                if v.kind == .Text && !aside { write_source(mut d, mut piece, v.text, unseen, false) } else { piece.push_str("\"\"") }
+                if !is_sign(v, ')') { skip_round(b, mut at) }
+            } else if t.kind == .Text && is_ornament(t.text) { write_string(mut piece, t.text) }
+            else if is_sign(t, '/') { aside = true }
+            else {
+                // One full stop is an old way to make a box with nothing in it.
+                if t.text != "." && !aside { d.cut = true }
+                piece.push_str("\"\"")
+            }
+        if !aside { push_piece(mut out, piece, true, true) }
+    }
+}
+
+/// Is it a few signs, with nothing in it that can be a part of an address or a word, or that turns around what is beside it?
+priv fn is_ornament(s: str) -> bool {
+    let list: Vec<u64> = code_points(s)
+    if list.len() > 8 { return false }
+    for v in list {
+        if v < 128 {
+            if v < 32 || v == 127 || std.text.is_ascii_alnum(v.to_u8()) || v == 46 || v == 47 || v == 58 || v == 64 || v == 92 { return false }
+            continue
+        }
+        // Signs, arrows, dashes, quotes and pictures, without what turns text, and without what looks like letters, full stops, colons and slashes.
+        let sign: bool = (v >= 0xA0 && v < 0xAA) || (v > 0xAA && v < 0xB2) || v == 0xB4 || v == 0xB6 || v == 0xB7 || v == 0xBB || v == 0xBF || v == 0xD7 || v == 0xF7
+            || (v >= 0x2000 && v < 0x200C) || (v >= 0x2010 && v < 0x2024) || v == 0x2026 || v == 0x200D || (v >= 0x202F && v < 0x2044) || (v >= 0x2045 && v < 0x2060) || (v >= 0x20A0 && v < 0x20D0)
+            || (v >= 0x2190 && v < 0x2460 && v != 0x2215 && v != 0x2236 && v != 0x2571 && v != 0x22C5) || (v >= 0x2500 && v < 0x2C00 && v != 0x2571 && v != 0x29F8)
+            || (v >= 0x3000 && v < 0x3021 && v != 0x3002 && v != 0x3005 && v != 0x3006 && v != 0x3007) || v == 0xFE0F || (v >= 0x1F300 && v < 0x1FB00)
+        if !sign { return false }
+    }
+    true
+}
+
+/// A name without what makes a file or another computer of it. Names of classes and those that a sheet looks for are written the same way.
+priv fn plain_name(s: str) -> str { s.replace("/", "_").replace("\\", "_").replace(":", "_") }
+
+/// No font is called something like this, and a file or another computer can be. Whoever lays out the page may look for a font by its name.
+priv fn is_path(name: str) -> bool {
+    let b: [u8] = name
+    for c in b { if c == '/' || c == '\\' || c == ':' { return true } }
+    false
+}
+
+/// Would the two be read as one, when the first ends with `a` and the next begins with `b`?
+priv fn joins(a: u8, b: u8) -> bool {
+    if !(is_name(a) || a == '#' || a == '@' || a == '%') { return false }
+    is_letter(b) || b == '_' || b >= 128 || b == '\\' || (is_name(a) && (b == '(' || b == '-' || is_digit(b))) || ((a == '#' || a == '@') && is_name(b))
+}
+
+/// Skips to after the ")" that closes what was just opened.
+priv fn skip_round(b: [u8], mut at: u64) {
+    let depth: u64 = 1
+    while depth > 0 {
+        let t: CssToken = css_token(b, mut at)
+        if t.kind == .End { return }
+        if t.kind == .Function || is_sign(t, '(') { depth += 1 }
+        if is_sign(t, ')') { depth -= 1 }
+    }
+}
+
+priv fn write_source(mut d: Draft, mut out: std.bytes.Bytes, address: str, unseen: bool, font: bool) {
+    match source_number(mut d, address, unseen, font) {
+        .Some(n) => out.push_str(if font { "url(f/$n)" } else { "url(p/$n)" }),
+        .None => out.push_str("url(\"\")"),
+    }
+}
+
+/// A byte as an escape that ends itself.
+priv fn write_escape(mut out: std.bytes.Bytes, c: u8) {
+    let digits: [u8] = b"0123456789abcdef"
+    out.push_byte('\\')
+    out.push_byte(digits[(c >> 4).to_u64()])
+    out.push_byte(digits[(c & 15).to_u64()])
+    out.push_byte(' ')
+}
+
+priv fn write_name(mut out: std.bytes.Bytes, name: str, hash: bool = false) {
+    let b: [u8] = name
+    for i in 0..b.len() {
+        let c: u8 = if b[i] == '/' || b[i] == '\\' || b[i] == ':' { '_' } else { b[i] }
+        let digit: bool = !hash && is_digit(c) && (i == 0 || (i == 1 && b[0] == '-'))
+        if !is_name(c) || digit || (c == '-' && b.len() == 1) { write_escape(mut out, c) } else { out.push_byte(c) }
+    }
+}
+
+priv fn write_string(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('"')
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c < 32 || c == 127 || c == '"' || c == '\\' || c == '<' { write_escape(mut out, c) } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+/// The longest length in a property that is painted far outside its box. A blur takes as much room as it is wide.
+priv fn most_for(property: str) -> u64 {
+    if listed("filter backdrop-filter -webkit-filter -webkit-backdrop-filter", property) { 200 } else if listed("box-shadow text-shadow -webkit-box-shadow", property) { 2000 } else { MOST_NUMBER }
+}
+
+priv const MOST_NUMBER: u64 = 1_000_000
+
+/// A number as it is written, with its unit. One that is larger than anything on a page is made smaller, and so is a length above `most`.
+/// Gives how large it is, which is 0 for less than 1, and whether it has no unit.
+priv fn page_number(b: [u8], mut at: u64, mut out: std.bytes.Bytes, most: u64) -> (u64, bool) {
+    let n: u64 = b.len()
+    if b[at] == '+' || b[at] == '-' {
+        out.push_byte(b[at])
+        at += 1
+    }
+    let from: u64 = at
+    while at < n && is_digit(b[at]) { at += 1 }
+    let whole: [u8] = b[from..at]
+    let point: u64 = at
+    if at + 1 < n && b[at] == '.' && is_digit(b[at + 1]) {
+        at += 1
+        while at < n && is_digit(b[at]) { at += 1 }
+    }
+    let part: [u8] = b[point..at]
+    let power: u64 = 0
+    let below: bool = false
+    if at + 1 < n && (b[at] == 'e' || b[at] == 'E') && (is_digit(b[at + 1]) || (at + 2 < n && (b[at + 1] == '-' || b[at + 1] == '+') && is_digit(b[at + 2]))) {
+        at += 1
+        below = b[at] == '-'
+        if !is_digit(b[at]) { at += 1 }
+        while at < n && is_digit(b[at]) {
+            power = std.num.min(power * 10 + (b[at] - '0').to_u64(), 1000)
+            at += 1
+        }
+    }
+    let unit: str = ""
+    if at < n && b[at] == '%' { at += 1 } else if starts_name(b, at) { unit = css_name(b, mut at) } else { unit = " " }
+    let value: u64 = 0
+    for c in whole { value = std.num.min(value * 10 + (c - '0').to_u64(), MOST_NUMBER) }
+    let top: u64 = if unit == "" || unit == " " || listed("deg grad rad turn s ms fr x dpi dpcm dppx", lower(unit)) { MOST_NUMBER } else { most }
+    if value >= MOST_NUMBER || (power > 3 && !below) || (value > top) || (power > 0 && !below && top < MOST_NUMBER) { out.push_str("$top") }
+        else if power > 6 { out.push_byte('0') }
+        else {
+            out.push_bytes(whole)
+            out.push_bytes(part[0..std.num.min(part.len(), 8)])
+            if power > 0 { out.push_str(if below { "e-$power" } else { "e$power" }) }
+        }
+    if unit == "" { out.push_byte('%') } else if unit != " " {
+        // "1" and a unit that begins as "e9" would be read as one number.
+        let u: [u8] = unit
+        if (u[0] == 'e' || u[0] == 'E') && u.len() > 1 && (is_digit(u[1]) || u[1] == '-') {
+            write_escape(mut out, u[0])
+            write_name(mut out, unit[1..].clone(), true)
+        } else { write_name(mut out, unit) }
+    }
+    let size: u64 = if below { 0 } else if power > 3 { top } else { std.num.min(value * (match power { 0 => 1, 1 => 10, 2 => 100, _ => 1000 }), top) }
+    (size, unit == " ")
+}
