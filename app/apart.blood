@@ -7,10 +7,16 @@ namespace app
 /// What the program is started with when it is to place messages.
 const PLACING: str = "--place-messages"
 
+/// The program does not wait longer than this for the task that places when it closes. Starting a process cannot be called off, and neither can
+/// placing a message here, where the system starts none.
+const LEAVE_NS: u64 = 5_000_000_000
+
 /// How long one message can take, and how much there can be on the way there and on the way back.
 priv const PLACE_NS: u64 = 8_000_000_000
 priv const MOST_THERE: u64 = 134_217_728
 priv const MOST_BACK: u64 = 67_108_864
+/// What the process can have in memory. The system ends it when it asks for more.
+const MOST_MEMORY: u64 = 1_073_741_824
 /// So often it is seen whether the window is closing.
 priv const PEEK_NS: u64 = 50_000_000
 /// Nothing in a card is further away or larger than this, and no letter is higher.
@@ -262,23 +268,39 @@ priv fn Apart.starts(a: Apart) -> Option<std.sys.IoChild> needs { std.sys.Proces
     try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false })
 }
 
-/// Hands one over and waits for what comes back. Nothing when it did not come, or was not what was asked for: then the process cannot be used any
-/// more. `gives_up` is asked meanwhile.
-priv fn asks_other(mut c: std.sys.IoChild, a: Apart, j: Job, gives_up: || -> bool) -> Option<Laid> needs { std.sys.Clock } {
-    let end: u64 = std.sys.Clock.now() + a.patience
-    let all: Vec<u8> = framed(j.packed())
+/// Hands over all of it. On Windows one piece waits until the other end reads, so another task ends that when there is no more time, or when
+/// nobody waits for it any more.
+priv fn hands_all(mut c: std.sys.IoChild, all: Vec<u8>, end: u64, gives_up: || -> bool) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let at: u64 = 0
-    while at < all.len() {
-        if std.sys.Clock.now() >= end || gives_up() { return .None }
-        let r: Result<u64, std.sys.IoError> = try c.write_some(all[at..std.num.min(at + 65_536, all.len())])
-        match r {
-            .Ok(n) => at += n,
-            .Err(e) => {
-                if !(e.kind is .WouldBlock) { return .None }
-                std.sys.Clock.sleep(std.time.millis(1))
+    scope {
+        let here: std.tasks.CancelToken = std.tasks.scope_token()
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+            while !over.load(.Acquire) && std.sys.Clock.now() < end && !gives_up() { let _ = here.wait_timeout(PEEK_NS) }
+            here.cancel()
+        }
+        while at < all.len() && !here.is_cancelled() {
+            let r: Result<u64, std.sys.IoError> = try c.write_some(all[at..std.num.min(at + 65_536, all.len())])
+            match r {
+                .Ok(n) => at += n,
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) { break }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
             }
         }
+        over.store(true, .Release)
+        here.cancel()
+        std.tasks.Task.join_ok(move t)
     }
+    at == all.len()
+}
+
+/// Hands one over and waits for what comes back. Nothing when it did not come, or was not what was asked for: then the process cannot be used any
+/// more. `gives_up` is asked meanwhile.
+priv fn asks_other(mut c: std.sys.IoChild, a: Apart, j: Job, gives_up: || -> bool) -> Option<Laid> needs { std.sys.Clock, std.tasks.Tasks } {
+    let end: u64 = std.sys.Clock.now() + a.patience
+    if !hands_all(mut c, framed(j.packed()), end, gives_up) { return .None }
     let got: std.bytes.Bytes = std.bytes.Bytes.new()
     let wants: u64 = 8
     while got.len() < wants {
@@ -304,7 +326,7 @@ priv fn asks_other(mut c: std.sys.IoChild, a: Apart, j: Job, gives_up: || -> boo
 
 /// Places one message in the process of `kid`, that is started when it is not there. A message that cannot be placed comes back without a card.
 /// When the system starts no process at all, it is placed here. Then mark.blood is what is left: a message can stop the program once.
-fn Apart.lays(a: Apart, mut kid: Option<std.sys.IoChild>, j: Job, gives_up: || -> bool) -> Laid needs { std.sys.Clock, std.sys.Process } {
+fn Apart.lays(a: Apart, mut kid: Option<std.sys.IoChild>, j: Job, gives_up: || -> bool) -> Laid needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     if a.inside { return j.lay() }
     let had: Option<std.sys.IoChild> = std.mem.replace(mut kid, .None)
     let now: Option<std.sys.IoChild> = match move had {
@@ -322,6 +344,16 @@ fn Apart.lays(a: Apart, mut kid: Option<std.sys.IoChild>, j: Job, gives_up: || -
     }
     if !started && a.program.len() > 0 { return j.lay() }
     Laid { message: j.message, stamp: j.stamp, card: .None, wanted: [] }
+}
+
+/// Waits until it is so, but no longer than this. False when it was not.
+fn is_over_within(over: std.sync.Atomic<bool>, patience: u64) -> bool needs { std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + patience
+    while !over.load(.Acquire) {
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
 }
 
 fn let_go(move kid: Option<std.sys.IoChild>) needs { std.sys.Process } { if move kid is .Some(c) { std.sys.IoChild.abort(move c) } }

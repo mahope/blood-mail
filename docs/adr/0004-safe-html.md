@@ -213,10 +213,15 @@ Every step reads forward only, and looking back goes no further than the 100 ope
   once, and not each when the view wants it. The step that shows HTML in the app must have a test of that.
 - Hidden text is not removed. It is in the text version too, and is a question for what an agent is shown.
 
-A message can still find a mistake in the code that places or draws it, and that ends the program. So its number is in a small file
-beside the store until it has been seen in the window. One that is there at the next start is shown as text, with a line that says why,
-until the owner asks for its HTML. See `app/mark.blood`.
+A message can still find a mistake in the code that decodes its pictures, places it or draws it, and that ends the program. So its number is in a small
+file beside the store before its pictures are decoded, and until it has been seen in the window. One that is there at the next start is shown as text,
+with a line that says why, and nobody looks at its pictures until the owner asks for its HTML. See `app/mark.blood`.
 
 The window does not place messages itself either. A process of the same program does it, without a window, a store or files, and what it says is
 checked before it is used. When it stops, takes more than 8 seconds or says something wrong, the message is shown as text and the next one gets a
-new process. Where the system starts no process at all, the window places it, and then the small file is what is left. See `app/apart.blood`.
+new process. That process has 1 GB of memory at most, and ends when it asks for more. macOS has no such limit. Where the system starts no process at all, the
+window places it, and then the small file is what is left. That, and starting a process, cannot be called off. So a window that closes waits 5 seconds for it at most, and then
+the program ends. The mail is saved before that. See `app/apart.blood`.
+
+The pictures in all the messages that are open have 40 million dots together, which is 160 MB. Those that there is no room for are shown when another message is
+folded, and a line over the message says so.
