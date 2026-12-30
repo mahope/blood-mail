@@ -86,7 +86,7 @@ All five are done by [libsodium](https://libsodium.org), see "Which library does
 ### Which library does what
 
 `share` used Blood's own cryptography at first, which nobody outside has reviewed. Before anybody had used the formats, it was changed to libsodium 1.0.23. Its files are in `share/sodium`, unchanged, and are built into the
-program as C, without assembler and without what only some processors have. `scripts/sodium.sh` compares them with the release. `share/share.c` is the only thing that calls them. It ends the program when the library does not start.
+program as C, without assembler. On Linux and Android that is the portable code, with the code for all arm64 processors for the work on the password. On Windows libsodium itself takes in code for newer instructions too, and asks the processor when it starts. `scripts/sodium.sh` compares them with the release. `share/share.c` is the only thing that calls them. It ends the program when the library does not start.
 
 | What | By whom |
 |---|---|
@@ -98,7 +98,7 @@ program as C, without assembler and without what only some processors have. `scr
 | The passwords on the device itself, as [ADR 23](0023-key-store.md) has it | Blood, and the key store of the system |
 | The signature on new versions of the program | Blood |
 
-- **AES-256-GCM became XChaCha20-Poly1305**, because libsodium has the first one only for some processors.
+- **AES-256-GCM became XChaCha20-Poly1305**, because libsodium has the first one only for some processors. The version of the formats became 2, so nothing from the tests before that is opened, and it is said why.
 - **libsodium was assessed from outside in 2017**, by Matthew Green, in the versions 1.0.12 and 1.0.13. He found
   [no critical flaws](https://www.privateinternetaccess.com/blog/libsodium-audit-results/). That is not the version that is here. Much of it has changed since, and HKDF came in 1.0.19. We know of no assessment of a newer version.
 - **How we use it has been reviewed by ourselves only**: `share.c`, the formats, the changes of the key, and what the devices and the server say to each other.
@@ -166,7 +166,7 @@ A token can also run out: after 90 days without being used. A device gets anothe
 | All devices | Sign in on a new one with the password and the code. If the server has got another name since the last device was signed in, its old name is needed too |
 | All devices, and the password or the code | Make a new account. The server cannot help, and whoever runs it can only delete the old one. The mail is still at the mail servers |
 
-**A device that was stolen has what it had**, until it is wiped: its mail, and the passwords for mail that were written there. Taking it out does not change that. So the owner is
+**A device that was stolen has what it had**, until it is wiped: its mail, and the passwords for mail that were written there or shared with it. Taking it out does not change that. So the owner is
 told which accounts it had, and that only a new password at each mail server shuts it out from the mail.
 
 ### Changes, and a server that is set back
@@ -274,7 +274,7 @@ new key, and when the account is made or deleted, and the one of a name that is 
 - **The wait after wrong passwords** is kept for names that are no account too, so it tells nothing. A right one clears the name and not the address: who has an account could otherwise go on guessing at others. An IPv6 address counts as its first half, and
   together with its neighbours.
 - **Everything has a most**, and is measured before it is read: 1000 accounts, 64 devices, 2000 pieces and 8 MiB in each, 1000 changes of the key, and 12 MiB in one request.
-- **How often somebody asks is counted for each device**: 300 times a minute, and 3000 for all devices of an account. To refuse a token, to change the key and to delete the account have a most of their own, 20 a minute for the device that asks.
+- **How often somebody asks is counted for each device**: 300 times a minute, and 3000 for all devices of an account. To ask whether the password is right, to refuse a token, to change the key and to delete the account have a most of their own, 20 a minute together for the device that asks.
   So a device that was stolen cannot use up what the owner needs to take it out. It can change pieces all the time, and then a new key comes too late each time. That is why its token is refused first. Without a token it is 60 for an address and
   240 for the first 48 bits of an IPv6 one. These numbers are only in memory, for 20 000 at a time, and begin again when there are more. Somebody with very many networks can make that happen.
 - **Few cannot take all the places.** There are 64 connections at a time. Without a token it is 32 for all, 8 for an address and 16 for its neighbours, with 5 seconds for what is sent. With one it is 4 for a device and 16 for an account, one new key at a
