@@ -52,6 +52,8 @@ build/mail draft 1                       # as it will be sent, with what it quot
 build/mail write 1 --cc bo@example.com
 build/mail attach 1 plan.pdf boat.jpg    # the draft gets a copy of each; `detach 1 2` takes the second out
 build/mail account signature 1 "**Ida**, Example Ltd"   # under everything that account sends. See Signatures below
+build/mail forward 1885266562394960 --to bo@example.com --whole # the message as a file, unchanged and with all its headers
+build/mail again 1885266562394960        # a new draft with its text and files, and its recipients when you sent it
 build/mail send 1                        # leaves after ten seconds; `undo` takes it back
 build/mail send 1 --at "fri 9"           # leaves then, while the program or a daemon runs. See Until later below
 build/mail waiting                       # who you owe an answer, and who owes you one. See Until later below
@@ -143,8 +145,10 @@ not encrypted. The files of the store, and the folder it makes for them, are clo
 store that an earlier version made on Linux keeps the files as they were, so its folder must be closed.
 
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
-order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `in:`, `date:`, `before:`, `after:` and `account:`
-narrow it down. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
+order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `label:`, `in:`, `date:`, `before:`, `after:` and `account:`
+narrow it down. `label:` takes the whole name of a label, or its last part, with quotes around a name with spaces. The window shows the labels of a
+thread on its line, two of them and how many more, where the whole subject leaves room for them, and over the open mail those of the line, up
+to twenty, where pressing one searches for it. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
 searched, also the bin and spam; `-in:bin -in:spam` leaves those out. Where the server does not say which folders those are, they are known by
 their names, and the search says which it left out. When some mail is not on the computer yet or could not be read, or an account has stopped,
 the search says so. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
@@ -199,12 +203,16 @@ their keys, but `Ctrl+K` does. The keys:
 | Right button, menu key, `Shift+F10` | What can be done with what is there: a message, words, a link, a picture, a file, a folder |
 | `E`, `Z` | Archive, undo |
 | `Del` or `#` | Delete: move to the bin |
+| `Shift+V` | Move to a folder. Write part of its name. Those used last come first |
+| `B` | Star, or take the star off the thread |
+| `!` | Mark as spam. In the folder for spam: not spam, so back where it was |
 | `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
 | `Y` | See who waits for an answer |
 | `I` | Say that the thread needs no answer. In the bin: put back where it was |
 | `C` | Write a new message |
 | `R`, `A`, `F` | Reply, reply to all, forward. In a thread it is the message that you chose, which has a tone behind its first line. Each message has its own buttons too |
 | `Ctrl+Enter` | Send. `Z` takes it back for ten seconds, or as long as you choose in the settings |
+| `Ctrl+Alt+Enter` | In an answer: send, and archive the thread. `Z` takes both back |
 | `Ctrl+Shift+Enter` | Send later. It is under Drafts until then, where `Enter` opens it and `E` takes it back. Both make it a draft again |
 | `Ctrl+Shift+A` | While you write: tell me if nobody has answered in 3 days. Again for 7, 14 and not at all |
 | `D` | Drafts |
@@ -218,9 +226,10 @@ their keys, but `Ctrl+K` does. The keys:
 | `G` | All inboxes |
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
 | `Ctrl+Shift+Y` | Send once more what can have arrived already, after the window has said so. Also while you write |
-| `B` | Take back what an agent is sending |
+| `B` | Take back what an agent is sending, as long as it can be |
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
+| `Ctrl` with `+`, `-` or `0` | Everything larger, smaller, or as large as the system has it |
 | `V` | Update now, when there is a new version |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
 | `Ctrl+,` | [Settings](#settings) |
@@ -233,9 +242,14 @@ Unread mail from people is bold. What a list or a machine sent has only the mark
 A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
 Without that it would be far down in the list, and nobody would see it. When many come at once, somebody has moved old mail to the account, and they stay where their dates put them.
 
-When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
+When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I`, `U`, `B`, `!` and `Shift+V` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
+
+When no folder has the name that you write for `Shift+V`, it makes one. The menu of the right button on a folder makes one in it, gives it another name, or deletes it when it is empty; `Ctrl+K` does the same for the folder that is open.
+Labels are in `Ctrl+K` and in the menu of the right button. One that is on all the lines is taken off, and a new name makes a label. Only what of a
+thread is in the list is moved: your answers stay in sent mail. An account that only reads keeps its mail where it is, and says so. A star
+on it is kept on this computer.
 
 After a change a line at the bottom says what was done, with a button for `Z`. It stays for ten seconds, and as long as the pointer is on it.
 Several changes right after each other are one line, and `Z` takes them back one by one. Later, "Undo" with what it undoes is near the top of `Ctrl+K`.
@@ -270,6 +284,21 @@ While you write:
 | `Ctrl+Shift+G` | All your signatures, to choose another one for this message |
 | `Ctrl+Shift+S` | Leaves the signature out of this message, or puts it back |
 | `Ctrl+Shift+F` | Add a file |
+
+"Edit the quote" under an answer puts the quoted message in your text, so that you can answer it line by line or take out what nobody needs. `Enter` in a quote splits
+it, and `Enter` on two empty lines after each other leaves it. It is text from then on, without its layout and pictures.
+
+**Send and archive** is `Ctrl+Alt+Enter`, or always for answers when you choose that in the settings. It is off until you do. Mail that came
+into the thread after the one you answer, and that you have not read, stays in the inbox. A message that is sent later archives nothing.
+
+`Ctrl+K` also has "Write this again as a new message" and "Forward as a file, just as it is". The first takes the recipients only from a message
+that you sent yourself, which is one that is in your sent mail. The second attaches the message byte for byte, so whoever gets it sees all its
+headers, also the hidden recipients and the servers it passed, when the message has them. It is refused for a message that files were taken out of
+here, until they are fetched back.
+
+In a window of 1000 points or more, an answer stands beside the message that it answers, when that is open. In a smaller one it takes its place.
+
+On Windows, Settings can give `Ctrl+Alt+Shift+M` the job of beginning a new message while you are in another program. Blood Mail has to be running.
 
 You see the formatting and never the marks, and a `*` that you type is a `*`. What you paste is text, because `ui` does not give the
 formatting of what was copied in another program yet. An address that you paste on chosen words makes them a link.
@@ -306,7 +335,7 @@ beside the time, and nothing in the line moves.
 
 The files of a message are listed under it with name, kind and size, and pictures also show small. A click opens one, and it is
 saved in your folder for downloads first, never over another file. A program, a script, a shortcut, a web page or a document that can have
-macros is only saved, and the window says why. When there are several, the keys ask which. On Windows a file can also be dragged to a folder or another program. [ADR 15](docs/adr/0015-files.md) says more.
+macros is only saved, and the window says why. When there are several, the keys ask which. On Windows a file can also be dragged to a folder or another program, and files that are dropped on the window go in the draft that is open. [ADR 15](docs/adr/0015-files.md) says more.
 
 `Shift+P`, or Files on the left, lists the files in all mail, newest first, with who sent each and its subject. `/` narrows them by one kind,
 or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` with picture, document, sheet, archive or other, `larger:` and
@@ -316,7 +345,7 @@ message. Small pictures that belong to signatures and the layout are left out un
 `Ctrl+Shift+F` adds a file to what you write. On Windows and a Mac that is the system's own dialog, and `Ctrl+V` also takes files and
 pictures that were copied in another program. On Linux you write or paste the path, because `ui` has neither there yet, and
 that works everywhere, through `Ctrl+K`. The draft keeps its own copy. When the message gets larger than the server takes, a line says so. Files
-cannot be dropped on the window yet, because `ui` does not tell us.
+can be dropped on the window on Windows. On macOS and Linux they cannot yet, because `ui` does not tell us.
 
 When you send something that looks like a mistake, it stays, and a line for each thing says why: the text speaks of a file and there is none (in English or
 Danish), there is no subject or text, an address is nearly one that you often write to, or an answer goes from another account than the one it
@@ -380,7 +409,8 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   and buttons and lines grow with it. The lines of the list can be close, usual or roomy. Two lines show how it looks, and the rest follows when
   you leave the page. "Reset all" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
   one: on Windows and Android, from 90 to 130 %. macOS and Linux do not. A phone has no small text and no close lines, because a finger needs the
-  room. Nothing that you send changes.
+  room. Nothing that you send changes. The language of the window is here too: English, or Danish if you choose it. Your mail, folders and accounts keep their own words, and
+  the command line stays in English ([decision](docs/adr/0043-languages.md)).
 - **Reading:** mail as it was made, as Markdown or as text, what is copied, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
   you say so), and whether the next message or the list comes after archiving and deleting.
 - **Writing:** how long a message can be taken back (5, 10, 20 or 30 seconds), whether `R` answers the sender or everybody, which account new mail is
@@ -395,7 +425,7 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   itself says why.
 - **Keyboard shortcuts:** all of them.
 
-What you choose about reading, writing and searching is kept on this device only, beside the store, in a file that ends in `.choices`.
+What you choose about reading, writing, searching and the language is kept on this device only, beside the store, in a file that ends in `.choices`.
 
 **When the window is closed**, on Windows. Under "In the background" in the settings you choose what closing it means. From the start it ends the
 program. With "Keep it running" there is an icon beside the clock: mail is fetched, and what you have put off comes back and leaves at its time. A click
@@ -587,6 +617,7 @@ password it is `mail account sending 1 smtps://smtp.gmail.com`. What you signed 
 build/mail archive 1885266562394960                        # takes it out of the inbox, and nothing else
 build/mail label Travel 1885266562394960                   # puts a label on, and makes it if it is not there
 build/mail move 12 1885266562394960 --from 9               # puts on the label of folder 12 and takes off that of 9
+build/mail spam 1885266562394960                           # to the folder for spam. With --off, back where it was
 build/mail folder make 1 Travel/Norway
 build/mail folder rename 12 Trips                          # and those inside it
 build/mail folder remove 12                                # the mail stays. This cannot be undone
@@ -791,9 +822,11 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [spikes/html](spikes/html) | Can Windows' web view show hostile HTML mail without scripts or network traffic? |
 | [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
 
-Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, folders can be made, renamed and
-removed only where they are labels, as at Gmail, and mail in other
-character sets that was fetched by an older version keeps the subject, the name and the search words that were noted then.
+Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, a folder that is not a label
+can be removed only when it is empty, and mail in other
+character sets that was fetched by an older version keeps the subject, the name and the search words that were noted then. A window that
+talks to a program from version 0.1.9 or older, which still runs in the background, gets no labels from it, and a search with `label:` looks
+for those words in the mail instead. Quit the program and start it again, so that both are the same version.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
 [PRIVACY.md](PRIVACY.md) says what the program sends and to whom, which is not much.

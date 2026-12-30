@@ -24,6 +24,9 @@ saved too. That is a nuisance for some, and they can open the file from the fold
 moment is safe too. Half a file is taken away. On Windows it gets the mark `Zone.Identifier`, which says that it came from the internet and makes
 other programs careful.
 
+A file that is only opened is saved too, because another program has to find it. When the same file is there from the last time, byte for byte, that one
+is opened. The folder is the one that the system says, also when the owner has moved it to another drive.
+
 There is one exception, since 2026-12-30: the owner chose the name in the dialog of the system, which asks before a file is replaced. Then the new
 file is written beside the old one first, and takes its place when all of it is there. All files of a message go in one folder that is chosen once, and
 there nothing is written over.
@@ -65,7 +68,9 @@ A store from before reads its mail with files again, once: 1 to 3 seconds with 1
 
 ## What cannot be done with Blood 0.0.21
 
-- Dropping files on the window: `ui` does not tell the program about it on any system.
+- Dropping files on the window on macOS and Linux: `ui` does not tell the program about it on any system. On Windows we ask the system ourselves:
+  `desk` stands in front of the window's own handling of messages, and the window looks for what was dropped while a draft is open. It has not been
+  tried on a computer.
 - The system's dialog and pictures on the clipboard on Linux: `ui.desktop` has them only for Windows and macOS. There, and wherever
   they fail, the window asks for the path instead. That works everywhere, also with a path that was copied with quotes or as `file://`. What is saved goes in
   the folder for downloads there.

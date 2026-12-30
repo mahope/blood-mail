@@ -113,3 +113,9 @@ Tables are text. Two blocks of code right after each other become one, because n
   0.5 ms from the key to a picture that is ready to be drawn, on average of 2,000 keys. That machine has no graphics card. Drawn by the
   processor, a key is on the screen after 19 to 24 ms, and after 18 to 22 ms in a short text, so the length of the text hardly counts.
   With a graphics card it has not been measured.
+
+## Drafts that begin from a message
+
+Writing a message again and forwarding it as a file are made by `actions`, so the window, the command line and an agent do the same. Recipients are
+taken only from a message that the owner sent, because those of another are written by a stranger. A file is the stored bytes, so nothing in it is
+read as the owner's words.

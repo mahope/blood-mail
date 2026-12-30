@@ -12,7 +12,12 @@ priv const MOST_ZONE: i64 = 14 * 60
 fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
     match call {
         .ListAccounts => .Accounts { list: [a.clone() for a in s.accounts()? if accounts.contains(a.id)] },
-        .ListFolders => .Folders { list: awake(mut s, [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)])? },
+        .ListFolders => {
+            let list: Vec<store.Folder> = [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)]
+            // Not one in an account that an agent has lost its access to.
+            let lately: Vec<i64> = [id for id in s.moved_to_lately(who.actor())? if list.view_of().any({ f => f.id == id })]
+            .Folders { list: awake(mut s, list)?, labels: s.tags(accounts)?, lately }
+        }
         .ListThreads { folder, before, limit } => {
             let scope: store.Scope = if folder is .Some(f) { .Folder { id: f } } else { .Inboxes { accounts: accounts.clone() } }
             // Those whose time has come are there, also when no daemon has looked at the clock.
@@ -85,8 +90,9 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .Archive { messages, partly } => changed(mut s, who, "archive", messages, .Archive, partly, now)?,
         .MoveToBin { messages, partly } => changed(mut s, who, "move-to-bin", messages, .Bin, partly, now)?,
         .PutBack { messages, partly } => changed(mut s, who, "put-back", messages, .PutBack, partly, now)?,
-        .Move { messages, folder, from } => changed(mut s, who, "move", messages, .Move { folder, from }, false, now)?,
-        .Label { messages, label, on } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, false, now)?,
+        .Move { messages, folder, from, partly } => changed(mut s, who, "move", messages, .Move { folder, from }, partly, now)?,
+        .Label { messages, label, on, partly } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, partly, now)?,
+        .MarkSpam { messages, on, partly } => changed(mut s, who, "mark-spam", messages, .Junk { on }, partly, now)?,
         .Undo { partly, .. } => {
             let (messages, missed): (Vec<i64>, Vec<store.Missed>) = if partly { s.undo_some(undo)? } else { (s.undo(undo)?, []) }
             .Undone { messages, draft: s.draft_changed(undo)?, missed }
@@ -138,6 +144,8 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             let what: store.Edit = store.Edit { from: .Some(from), to: .Some(to.clone()), subject: .Some(m.answer(.Forward, "").subject), body: .Some(body.clone()) }
             .Saved { saved: s.new_draft(accounts[0], .Forward, .Some(message), what, who.actor(), "forward", now)? }
         }
+        .WriteAgain { message, account } => write_again(mut s, who, message, account, now)?,
+        .ForwardWhole { message, account, to, body } => forward_whole(mut s, who, message, account, to, body, now)?,
         .DeleteDraft { draft, version } => .Saved { saved: s.delete_draft(draft, version, who.actor(), "delete-draft", now)? },
         .SendDraft { draft, version, tell, wait, .. } => {
             let r: Result<Output, store.Error> = try send(mut s, who, s.draft(draft)?, version, now, wait)
@@ -557,9 +565,9 @@ pub fn headline(n: store.Notice) -> str {
         "move" => "A message was not moved"
         "mark" => "A message was not marked"
         "label" => "A message was not labelled"
-        "make-label" => "A label was not made"
-        "rename-label" => "A label has its old name again"
-        "remove-label" => "A label was not removed"
+        "make-label" => "A folder or label was not made"
+        "rename-label" => "A folder or label has its old name again"
+        "remove-label" => "A folder or label was not removed"
         "send-draft" => "A message was not sent, and is under Drafts"
         "no-answer" => "Nobody has answered a message that you sent"
         "send-late" => "A message was too late to be sent, and is under Drafts"
@@ -736,6 +744,7 @@ priv fn understood(mut s: store.Store, query: str, accounts: Vec<i64>, now: i64,
     }
     // Only the accounts that are searched count, so nobody learns what folders another one has.
     for f in q.within { if !f.out && !s.has_folder(f, within)? { fail .NotFound { what: "folder ${f.name}" } } }
+    for l in q.labelled { if !l.out && !s.has_label(l, within)? { fail .NotFound { what: "label ${l.name}" } } }
     (q, within)
 }
 
@@ -762,12 +771,12 @@ priv fn in_a_file(mut s: store.Store, message: i64) -> core.Excerpt needs { std.
 
 priv fn by_thread(mut s: store.Store, who: Caller, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool, now: i64, zone: i64, best: bool) -> Output needs { std.sys.Fs } fails { store.Error } {
     let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts, now, zone)?
-    let found: Vec<store.ThreadRow> = if limit == 0 { [] } else if best { s.best_threads(q, within, limit, now)? } else { s.search_threads(q, within, before, limit)? }
+    let found: Vec<store.ThreadRow> = if limit == 0 { [] } else if best { s.best_threads(q, within, limit, now, true)? } else { s.search_threads(q, within, before, limit, true)? }
     // Another agent may not see what is being written, nor what words there are in the mail of others.
     let drafts: Vec<store.Draft> = if who.owner && before is .None { s.find_drafts(q, within, MOST_DRAFTS)? } else { [] }
     let meant: Vec<store.Meant> = []
     if who.owner && q.terms.len() > 0 && found.len() + drafts.len() == 0 && (limit > 0 && before is .None || s.search_newest(q, within, .None, 1)?.len() == 0) && s.put_right(q)? is .Some((right, words)) {
-        found = if limit == 0 { [] } else if best { s.best_threads(right, within, limit, now)? } else { s.search_threads(right, within, before, limit)? }
+        found = if limit == 0 { [] } else if best { s.best_threads(right, within, limit, now, true)? } else { s.search_threads(right, within, before, limit, true)? }
         if found.len() > 0 || s.search_newest(right, within, .None, 1)?.len() > 0 {
             q = right.clone()
             meant = words.clone()
@@ -777,16 +786,22 @@ priv fn by_thread(mut s: store.Store, who: Caller, query: str, accounts: Vec<i64
     let left: i64 = MOST_LOOKED_AT
     let text: u64 = core.MOST_OF_ALL
     if limit > 0 {
-        for t in found {
+        for i in 0..found.len() {
+            let t: store.Row = found[i].newest.clone()
             let why: Option<core.Excerpt> = .None
-            if q.terms.len() > 0 && t.newest.size <= left {
-                left -= t.newest.size
-                let raw: Vec<u8> = s.raw(t.newest.id)?
-                why = parsed(raw)?.excerpt(raw, q, mut text, s.looks_deep())
+            if q.terms.len() > 0 && t.size <= left {
+                left -= t.size
+                let raw: Vec<u8> = s.raw(t.id)?
+                let m: core.Message = parsed(raw)?
+                why = m.excerpt(raw, q, mut text, s.looks_deep())
+                // It is read now, and not once more for the name.
+                s.say_from(mut found, i, m)
             }
-            if why is .None && t.newest.files > 0 && s.is_in_file(t.newest.id, q) { why = .Some(in_a_file(mut s, t.newest.id)?) }
-            list.push(Hit { thread: t.clone(), why, binned: s.is_binned(t.newest)? })
+            if why is .None && t.files > 0 && s.is_in_file(t.id, q) { why = .Some(in_a_file(mut s, t.id)?) }
+            list.push(Hit { thread: found[i].clone(), why, binned: s.is_binned(t)? })
         }
+        s.say_rest(mut found)?
+        for i in 0..list.len() { list[i].thread = found[i].clone() }
     }
     .Found { list, drafts, meant, total: if count { .Some(s.count_threads(q, within)?) } else { .None }, reach: s.reach(q, within)? }
 }
