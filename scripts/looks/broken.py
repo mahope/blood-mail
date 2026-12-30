@@ -318,8 +318,8 @@ KINDS = {"div": ("<div>", ""), "span": ("<span>", ""), "table": ("<table><tr><td
          "inline-block": ("<div class=f>", ".f{display:inline-block}"), "float": ("<div class=f>", ".f{float:left}"), "list": ("<ul><li>", ""),
          "column-flex": ("<div class=f>", ".f{display:flex;flex-direction:column}"), "columns": ("<div class=f>", ".f{columns:2}"), "opacity": ("<div class=f>", ".f{opacity:.99}")}
 for name, (tag, css) in KINDS.items():
-    for n in (4, 6, 8, 10, 12, 14, 16, 20, 25, 30, 40, 60, 100):
-        for mb in (64, 256):
+    for n in (100,):
+        for mb in (32, 64):
             jobs.append(("deep %s %d" % (name, mb), "d-%s-%d-%d" % (name, mb, n), text_job("", "<!DOCTYPE html><style>%s</style>%sx" % (css, tag * n)), mb << 20))
 
 began = time.monotonic()
