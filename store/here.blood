@@ -1,0 +1,114 @@
+namespace store
+
+// What is marked as read, flagged or archived in an account that only reads. It is kept on this computer, and shown on top of what the
+// server says. No server is ever told, also when the account may change mail later: there is no way from here to the queue.
+//
+// It is a row in `changes` whose `state` begins with "local". What is sent is read with `open_changes`, which has only "waiting" and
+// "sending". An older version of this program does the same, so it does not send them either. `base` is what the server said when the
+// mark was made. When that is different later, somebody has changed it there, and then the server is right.
+
+/// It counts.
+priv const HERE: str = "local"
+/// It does not count any more: another one took its place, or the server has said something new.
+priv const OVER: str = "local over"
+
+/// A change for the server took its place. It counts again when that one is undone, and still only here.
+priv fn under(undo: i64) -> str { "local under $undo" }
+
+/// Whether it can be done here without the server.
+fn Change.can_stay(c: Change) -> bool { c is .Seen { .. } | .Flagged { .. } | .Archive }
+
+/// The marks of a message in that state.
+priv fn marks_here(mut s: Store, account: i64, message: i64, state: str) -> Vec<Open> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, undo, was, wanted, base, state FROM changes WHERE message = ? ORDER BY id", [num(message)])?
+    let out: Vec<Open> = []
+    let all: i64 = 0
+    for i in 0..r.len() {
+        if text(r, i, 5) != state { continue }
+        if out.len() == 0 { all = whole_folder(mut s, account)? }
+        out.push(Open { id: int(r, i, 0), message, undo: int(r, i, 1), sending: false, was: parse_state(text(r, i, 2))?, wanted: parse_state(text(r, i, 3))?, base: text(r, i, 4), touched: false, all })
+    }
+    out
+}
+
+priv fn put_mark(mut s: Store, c: Open, state: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut s, "UPDATE changes SET state = ? WHERE id = ?", [txt(state), num(c.id)])?
+}
+
+/// The folders that are in one of them only.
+priv fn only_in_one(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = [f for f in a if !b.contains(f)]
+    for f in b { if !a.contains(f) { out.push(f) } }
+    out
+}
+
+/// Whether going from `was` to `wanted` is about the same thing as the mark.
+fn Open.is_about(c: Open, was: State, wanted: State) -> bool {
+    if c.was.seen != c.wanted.seen && was.seen != wanted.seen { return true }
+    if c.was.flagged != c.wanted.flagged && was.flagged != wanted.flagged { return true }
+    if c.was.folders == c.wanted.folders || was.folders == wanted.folders { return false }
+    if !c.labels() || !was.folders.contains(c.all) || !wanted.folders.contains(c.all) { return true }
+    let mine: Vec<i64> = only_in_one(c.was.folders, c.wanted.folders)
+    only_in_one(was.folders, wanted.folders).view_of().any({ f => mine.contains(f) })
+}
+
+/// Whether the server still says what it said when the mark was made, and the mark makes a difference.
+fn Open.holds(c: Open, server: State) -> bool fails { Error } {
+    let then: State = parse_state(c.base)?
+    if c.was.seen != c.wanted.seen && server.seen != then.seen { return false }
+    if c.was.flagged != c.wanted.flagged && server.flagged != then.flagged { return false }
+    // While a folder is not known, nothing is known about where the message is.
+    if c.was.folders != c.wanted.folders && server.folders.len() > 0 {
+        if !c.labels() { if server.folders != then.folders { return false } } else {
+            let mine: Vec<i64> = only_in_one(c.was.folders, c.wanted.folders)
+            mine.push(c.all)
+            if mine.view_of().any({ f => server.folders.contains(f) != then.folders.contains(f) }) { return false }
+        }
+    }
+    c.over(server) != server
+}
+
+/// The server's state with the marks on top. Those that do not hold any more are over, when `end` says so.
+priv fn with_marks(mut s: Store, account: i64, id: i64, server: State, end: bool) -> State needs { std.sys.Fs } fails { Error } {
+    let out: State = server.clone()
+    for c in marks_here(mut s, account, id, HERE)? { if c.holds(server)? { out = c.over(out) } else if end { put_mark(mut s, c, OVER)? } }
+    out
+}
+
+/// Notes a change that is only here.
+priv fn keep_here(mut s: Store, account: i64, id: i64, undo: i64, was: State, wanted: State) needs { std.sys.Fs } fails { Error } {
+    for c in marks_here(mut s, account, id, HERE)? { if c.is_about(was, wanted) { put_mark(mut s, c, OVER)? } }
+    // A message that no server has, such as one that was imported, is as it is here.
+    let server: State = on_server_soon(mut s, account, id)? ?? was.clone()
+    let _ = run(mut s, "INSERT INTO changes(account, message, undo, wanted, state, was, base) VALUES(?, ?, ?, ?, ?, ?, ?)", [num(account), num(id), num(undo), txt(wanted.text()), txt(HERE), txt(was.text()), txt(server.text())])?
+    let new: i64 = s.db.last_insert_rowid()
+    for c in marks_here(mut s, account, id, HERE)? { if c.id == new && !c.holds(server)? { put_mark(mut s, c, OVER)? } }
+}
+
+/// Whether what `undo` did with a message was only done here. Then it is undone only here, whatever the account may do by now.
+priv fn was_here(mut s: Store, undo: i64, message: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT state FROM changes WHERE undo = ? AND message = ?", [num(undo), num(message)])?
+    for i in 0..r.len() { if text(r, i, 0).starts_with(HERE) { return true } }
+    false
+}
+
+/// A change for the server is about the same thing, so the owner has said something new.
+priv fn cover(mut s: Store, account: i64, id: i64, undo: i64, was: State, wanted: State) needs { std.sys.Fs } fails { Error } {
+    for c in marks_here(mut s, account, id, HERE)? { if c.is_about(was, wanted) { put_mark(mut s, c, under(undo))? } }
+}
+
+/// What the server is to have when `undo` is undone and the message is to look like `back` here: the same without the marks that were
+/// covered, so that undoing something does not tell the server about them.
+priv fn without_marks(mut s: Store, account: i64, id: i64, undo: i64, back: State) -> State needs { std.sys.Fs } fails { Error } {
+    let out: State = back.clone()
+    for c in marks_here(mut s, account, id, under(undo))? { out = Open { was: c.wanted.clone(), wanted: c.was.clone(), ..c.clone() }.over(out) }
+    out
+}
+
+/// The change that covered them is undone, or was not made.
+priv fn uncover(mut s: Store, account: i64, id: i64, undo: i64) needs { std.sys.Fs } fails { Error } {
+    for c in marks_here(mut s, account, id, under(undo))? {
+        let server: State = on_server_soon(mut s, account, id)? ?? c.was.clone()
+        let _ = run(mut s, "UPDATE changes SET state = ?, base = ? WHERE id = ?", [txt(HERE), txt(server.text()), num(c.id)])?
+    }
+}
