@@ -26,3 +26,4 @@ The first commit of this folder is the source as it was. Everything after that i
   a name in a font that ends in the middle of a sign is read.
 - What is inside something that is only measured is answered from memory too, so columns in columns do not take twice as long for each.
 - Columns stand in at most four others with columns, and the lists of signs in a font are read once, also when they say the same again.
+- `Doc.plain_pictures` gives an image that cannot be shown a plain place of its size with its text, and nothing where it is very small.
