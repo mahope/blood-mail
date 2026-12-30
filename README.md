@@ -270,7 +270,8 @@ take over what the server has, and change your name.
 
 From is the first line of a message. A click on it, or `Enter` when it has the focus, shows your addresses right under it: the five that you used last,
 and then all of them by account, each with its signature. Write a part of an address, a name or an account to find one. An account that is
-read-only is there and says so. An answer goes from the address that the message came to, also when that was a copy. A new message
+read-only is there and says so. When an answer is from one, that stands over the text at once, with a button for the address that you can answer from. The address
+is never changed without that. An answer goes from the address that the message came to, also when that was a copy. A new message
 goes from the account that is open, and otherwise from the address that you used last ([more](docs/adr/0019-who-it-is-from.md)).
 
 HTML mail is shown as it was made, with its colours, pictures and layout. The app draws it itself, without a browser: no script in it is
