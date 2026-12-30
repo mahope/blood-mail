@@ -88,6 +88,12 @@ int32_t mail_own_keeps(const uint8_t *some, size_t length) {
     return n > 0 && asked(3, closed, (size_t)n, again, sizeof(again)) == (int64_t)length && memcmp(some, again, length) == 0;
 }
 
+static mail_own_ask ask_there;
+static mail_own_take take_there;
+void mail_own_use_apart(mail_own_ask ask, mail_own_take take) { ask_there = ask; take_there = take; }
+uint64_t mail_own_ask_apart(const uint8_t *asked_for, size_t length, uint64_t patience_ms) { return ask_there ? ask_there(asked_for, length, patience_ms) : 0; }
+int32_t mail_own_take_apart(uint8_t *out, size_t room) { return take_there ? take_there(out, room) : 0; }
+
 #if defined(__linux__) && !defined(__ANDROID__)
 /* A disk can lie on others: a volume on an encrypted one is encrypted. All that it lies on have to be. */
 /* The same family has kinds that only check what is read, and those hide nothing. */
