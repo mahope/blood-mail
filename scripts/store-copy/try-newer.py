@@ -872,12 +872,39 @@ def wait_box(most=30):
 
 def own():
     """The way back that the owner takes himself, from the shortcut in the Start menu, as he sees it."""
+    import ctypes, threading
+    from ctypes import wintypes as w
     h = Computer("own", SIZE)
     was, now = HERE_IS, ABOUT["tray"]["version"]
     file = h.top / "came.pyw"
     file.write_bytes(join("own", was, now))
     print("SUM own", sum_of(file), flush=True)
     link, there = h.top / "roam/Microsoft/Windows/Start Menu/Programs" / f"G\u00e5 tilbage til Blood Mail {was}.lnk", h.work / f"back to {was}.pyw"
+
+    blinks = set()
+
+    def consoles():
+        found, call = set(), ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+
+        def one(b, _):
+            kind = ctypes.create_unicode_buffer(60)
+            U.GetClassNameW(w.HWND(b), kind, 60)
+            if kind.value in ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS") and U.IsWindowVisible(w.HWND(b)): found.add(b)
+            return True
+        U.EnumWindows(call(one), 0)
+        return found
+
+    def apps(): return set(re.findall(r'"mail-app.exe","(\d+)"', subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq mail-app.exe"], capture_output=True, text=True).stdout))
+
+    def altered(*pairs):
+        """The same file with something in it changed, where the shortcut finds it."""
+        text = file.read_bytes()
+        for a, b in pairs:
+            assert text.count(a) == 1, a
+            text = text.replace(a, b)
+        there.write_bytes(text)
+
+    def noted(): return json.loads((h.work / "new-format.json").read_text())["step"]
 
     def run(word):
         r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(file), word], env=h.env, stdin=subprocess.DEVNULL, capture_output=True)
@@ -900,7 +927,12 @@ def own():
         time.sleep(1)
 
     def end(most=240):
-        b, text = wait_box(most)
+        """What it says when it is done. Until then no black window for a program may be seen."""
+        stop, before, b, text = time.monotonic() + most, consoles(), None, ""
+        while time.monotonic() < stop and not b:
+            blinks.update(consoles() - before)
+            if x := boxes(): b, text = x[0]
+            time.sleep(0.02)
         if b: U.PostMessageW(b, 0x111, 2, 0)  # its only button
         time.sleep(2)
         return text
@@ -925,17 +957,31 @@ def own():
     b, text = click()
     U.PostMessageW(b, 0x10, 0, 0)
     time.sleep(1)
-    ok("nor when the question is closed", not boxes() and ours() > 0 and h.stands() == "tray")
+    # Windows gives a question with yes and no no way to be closed, so it stays until it is answered.
+    ok("the question cannot be closed without an answer", len(boxes()) == 1 and ours() > 0 and h.stands() == "tray")
+    answer(b, False)
 
     title("a message is on its way out")
     n = str(json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"][0]["draft"])
-    h.mail("send", n, exe=h.exe)
+    had = apps()
     b, text = click()
-    answer(b, True)
+    h.mail("send", n, exe=h.exe)
+    U.PostMessageW(b, 0x111, 6, 0)
+    time.sleep(0.5)
     text = end()
-    count = h.number("SELECT count(*) FROM posts") if ours() == 0 else None
-    ok("it says so, moves nothing, and the new one is open again", "ved at blive sendt" in text and h.stands() == "tray" and ours() > 0, (text, count))
-    h.mail("undo", exe=h.exe, may_fail=True)
+    ok("it says so before anything is closed", "ved at blive sendt" in text and "Intet er ændret" in text and h.stands() == "tray" and had <= apps(), (text, had, apps()))
+    took = h.mail("undo", "--json", exe=h.exe, may_fail=True)
+    ok("it can still be taken back", took.returncode == 0 and any(str(d["draft"]) == n for d in json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"]) and sum(a["outbox"] for a in json.loads(h.mail("status", "--json", exe=h.exe).stdout)["status"]) == 0, (took.stdout, took.stderr))
+    # It is sent between the question to the program and its end.
+    altered((b"if leaves_now(): return WAITS", b"pass"))
+    b, text = click()
+    h.mail("send", n, exe=h.exe)
+    U.PostMessageW(b, 0x111, 6, 0)
+    time.sleep(0.5)
+    text = end()
+    ok("one that came after that is seen too, nothing is moved, and the new one is open again", ("er åbnet igen" in text or "Blood Mail er, som den var" in text) and h.stands() == "tray" and ours() > 0 and noted() == "done", text)
+    print("    " + text.replace("\n", " "), flush=True)
+    there.write_bytes(file.read_bytes())
     h.quit()
     # The invented server never answers, so what was sent is taken out of the line here.
     h.write("DELETE FROM posts", "UPDATE drafts SET gone = 0")
@@ -1003,6 +1049,58 @@ def own():
         code, out = h.go(package="tray", version=now, number=F1)
         ok("and forward again", code == 0 and h.stands() == "tray", out)
 
+    title("a file of the program is held by another program")
+    aside = h.program.parent / f"Blood Mail {was} before format {F1}"
+    code, out = run("put")
+    ok("the shortcut is made", code == 0, out)
+    h.window()
+    held = open(h.program / "mail.exe", "rb")
+    began = time.monotonic()
+    b, text = click()
+    answer(b, True)
+    text = end()
+    print(f"      it took {time.monotonic() - began:.0f} s", flush=True)
+    ok("the first move cannot be made: the new one stands there and is open", "Blood Mail er, som den var" in text and h.stands() == "tray" and ours() > 0 and bool(seen_windows()[0]) and noted() == "done" and link.exists(), (text, noted()))
+    held.close()
+    held = open(aside / "mail.exe", "rb")
+    b, text = click()
+    answer(b, True)
+    text = end()
+    ok("the second cannot be made: he is told to choose the same again", "i Startmenuen igen" in text and h.stands() is None and ours() == 0 and link.exists(), text)
+    held.close()
+    b, text = click()
+    answer(b, True)
+    text = end()
+    ok("and then it is done", f"Du har nu Blood Mail {was} igen" in text and h.stands() == "old" and ours() > 0, text)
+    h.quit()
+    h.fresh()
+    code, out = h.go(package="tray", version=now, number=F1)
+    ok("and forward again", code == 0 and h.stands() == "tray", out)
+    code, out = run("put")
+    h.window()
+    held = open(h.program / "mail.exe", "rb")
+    b, text = click()
+    threading.Timer(35, held.close).start()
+    answer(b, True)
+    text = end()
+    ok("one that is held for 35 seconds is waited for", f"Du har nu Blood Mail {was} igen" in text and h.stands() == "old" and ours() > 0, text)
+    h.quit()
+    h.fresh()
+    code, out = h.go(package="tray", version=now, number=F1)
+    ok("and forward again", code == 0 and h.stands() == "tray", out)
+
+    title("nothing can be written in the log")
+    code, out = run("put")
+    h.window()
+    (h.work / "own.log").rename(h.top / "own.log")
+    (h.work / "own.log").mkdir()
+    b, text = click()
+    answer(b, True)
+    text = end()
+    ok("he is told, and nothing is closed or moved", "Skriv til os" in text and h.stands() == "tray" and ours() > 0, text)
+    (h.work / "own.log").rmdir()
+    h.quit()
+
     title("the one from before is not whole")
     code, out = run("put")
     aside = h.program.parent / f"Blood Mail {was} before format {F1}"
@@ -1016,6 +1114,7 @@ def own():
     h.quit()
     code, out = run("take")
     ok("both can be taken away again", code == 0 and not link.exists() and not there.exists(), out)
+    ok("no black window was seen at any time", not blinks, len(blinks))
 
 
 def large():
