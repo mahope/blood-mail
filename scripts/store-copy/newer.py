@@ -80,6 +80,21 @@ def on_its_way(path):
     finally: c.close()
 
 
+def none_waits_in(copy):
+    """Mail that waits in the copy would wait again when the copy is put back, also when it has been sent since, and then it goes out twice. So there
+    may be none, before the change and before the way back. It is counted in the copy itself. The owner cannot say `anyway` to this."""
+    n = on_its_way(copy)
+    say("mail that waits to be sent in the copy", n)
+    if n: raise Stop(f"{n} waits to be sent in the copy, and could be sent twice. Nothing was moved")
+
+
+def say_new_drafts(j):
+    """How many drafts a way back takes out of sight. They stay in the store that is put aside."""
+    try: n = "not known, because the store has a log" if log() else "none, because there is no store" if not STORE.exists() else len(set(look(STORE)["ids"]) - set(j["before"]["ids"]))
+    except sqlite3.DatabaseError: n = "not known, because the store cannot be read"
+    say("drafts that are only in the new version", n)
+
+
 def stands(j):
     """Which of the two stands where the program belongs: `old`, `new`, `damaged` when it is what is left of the new one, or None."""
     if not os.path.lexists(PROGRAM): return None
@@ -192,6 +207,8 @@ def go_backward(j, anyway=False):
         if not anyway: raise
         keeps = False
     if not keeps:
+        say_new_drafts(j)
+        none_waits_in(copy)
         if not anyway: none_lost(j)
         if copy.stat().st_size != j["size"] or sum_of(copy) != j["sum"]: raise Stop("the copy is not what it was. Nothing was moved")
         if not BACK.exists() and STORE.exists() and shutil.disk_usage(STORE.parent).free < j["size"] + KEEP_FREE: raise Stop("there is too little room to put the copy back. Nothing was moved")
@@ -265,6 +282,7 @@ def install_newer(archive, want, version, number, installed, copy_name):
     j["sum"] = sum_of(copy)
     if sum_of(STORE) != j["sum"]: raise Stop("the store has changed since the copy. Make a new copy")
     say("the copy is the same as the store", f"yes, {since()}")
+    none_waits_in(copy)
     j["before"] = look(STORE)
     show("in the store before", j["before"]["counts"])
     if on_its_way(STORE): raise Stop("something waits to be sent, or is on its way")
@@ -328,6 +346,7 @@ def say_lost():
     j = begun_newer()
     if j["step"] == "back: done": raise Stop("the old program is in place, so nothing is lost")
     must_be_closed(also_log=False)
+    say_new_drafts(j)
     done = lost(j)
     if done: show("only in the new version", done)
     say("`back` can be used without losing anything", "NO" if done else "yes")
