@@ -338,13 +338,16 @@ for k in sorted(deep):
 # Where the slowest of them are.
 for r in [r for r in ROWS if r[2] == "hung" and not r[1].startswith("s-") and not r[1].startswith("d-")][:12]:
     page = os.path.join(WORK, r[1], "paged.html" if r[1].startswith("f-") else "page.html")
-    p = subprocess.Popen([ENGINE, "shot", page, "-o", os.path.join(WORK, "x.png"), "--width", "700", "--height", "900"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=lambda: limit(BIG))
-    for wait in (2, 2):
-        time.sleep(wait)
-        said = subprocess.run(["gdb", "-batch", "-p", str(p.pid), "-ex", "bt 25"], capture_output=True, text=True, check=False).stdout
-        print("hung", r[1], " < ".join(re.findall(r"^#\d+\s+(?:0x[0-9a-f]+ in )?([^\s(]+)", said, re.M))[:900])
-    p.kill()
-    p.wait()
+    p = subprocess.Popen(["gdb", "-batch", "-ex", "run", "-ex", "bt 25", "--args", ENGINE, "shot", page, "-o", os.path.join(WORK, "x.png"), "--width", "700", "--height", "900"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, preexec_fn=lambda: limit(BIG))
+    time.sleep(4)
+    subprocess.run(["pkill", "-INT", "-x", "shot"], check=False)
+    try:
+        said = p.communicate(timeout=20)[0]
+    except subprocess.TimeoutExpired:
+        p.kill()
+        said = ""
+    print("hung", r[1], " < ".join(re.findall(r"^#\d+\s+(?:0x[0-9a-f]+ in )?([^\s(]+)", said, re.M))[:900])
 FILTERED = sorted(FILTERED) or [0]
 print("the filter took %d us in the middle, %d at most, for %d pages" % (FILTERED[len(FILTERED) // 2], FILTERED[-1], len(FILTERED)))
 ROWS = [r for r in ROWS if not r[1].startswith("d-")]
