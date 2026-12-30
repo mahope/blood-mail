@@ -17,6 +17,7 @@ blood build cli --dev -o build/mail
 scripts/build-android.sh --try                    # the app for Android; needs an SDK with an NDK, and a JDK
 MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
 scripts/agent-test.py build/mail                  # an agent, a daemon and MCP over real pipes; a few seconds
+scripts/search-test.py build/mail                 # a daemon that makes the second index, and words in files; some seconds
 scripts/files-test.py build/mail                  # the process that reads attached files, and files that are made to stop it; some seconds
 scripts/apart-test.py build/mail-app              # the process that places messages, and what happens when it wants too much memory.
                                                   # Build it with `blood build app --dev -o build/mail-app`; some seconds
