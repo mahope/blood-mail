@@ -141,6 +141,10 @@ A message with HTML is shown as HTML in the window, and `Shift T` shows its text
 picture stands, with the rules in its `style` element, and gives a list of marks with fixed limits. That is done outside the window, which measures the words and draws what
 can be seen. What cannot be placed is shown as text. A link opens in the browser of the system, and one that misleads is shown first, with where it goes.
 
+**Letters.** A message stands in the first of the fonts it names that this computer has, as in a browser. Only fifteen fonts that come with systems are looked for, by where
+their files are (`safe/letters.blood`, `app/letters.blood`). No font is fetched or sent with the app. When none of them is here it is Times New Roman, and a message that names
+no font at all stands in the font of the app.
+
 **Pictures on other computers** are fetched only when the owner says so, for one message with `Show pictures`, or for everything from a sender with `Always from`. That list
 is in a file beside the store, on this device only. The sender's address is what the message says, so somebody who writes with that name gets the same. The daemon does it, with
 the action `fetch-message-pictures`: only by `https`, without cookies or where they are asked from, never from an address in the local network, at most 60 pictures of 5 MiB and 24
@@ -176,6 +180,31 @@ part. All in the list that mislead are there, then others until there are 50, an
 taken for honest.
 
 An older daemon answers that it does not know the action, in words that a newer program recognises. So the number of the protocol is the same.
+
+## A page for an engine
+
+`clean` writes HTML that is safe in any browser, and keeps the CSS that our own drawing knows. An engine that lays out pages by itself knows far more
+CSS, and mail that is written today uses it. So `page` in `safe/page.blood` keeps most of CSS, and makes one promise instead of many: **every address in
+what it writes is a number of ours.** `p/3` is picture 3, `f/0` is font 0 and `l/7` is link 7, and what they stand for is in lists beside the HTML.
+Whoever shows the page gives it what the numbers stand for and nothing else, so nothing in the page can ask for more, whatever the CSS does.
+
+- Nothing is copied. A sheet is read as rules and declarations, and what is on our lists of properties, functions and signs is written again. A value is read
+  for the property that it is written for, and is written whole or not at all. There are no comments in what is written. So whoever reads it finds the rules that we judged.
+- `var()`, `attr()` and properties of one's own (`--a`) are left out, because they bring something to a place where it was not judged. A declaration before
+  it that does without them counts again, as in a browser that does not know them. `@import` is left out too.
+- A font can only be on the net, in the message, or in the HTML. No string that looks like a file or another computer is kept as a name, and in names `/`,
+  `\` and `:` become `_`: whoever lays out the page may look for a font by any of them, and on Windows that alone would tell another computer who the owner is.
+- Pictures on other computers are fetched only when the reader asks, and then all of them at once. If only those that are shown were fetched, `:hover` and
+  `@media` would tell the sender what the reader does and how wide the window is.
+- Scripts, forms, frames, `svg` and `math` are gone. At most 100 elements are open at one time, because an engine calls itself for each of them.
+- Nothing can be made larger than a page by multiplying: there is no `scale()`, `matrix()`, `skew()` or `zoom`, a sum has at most 8 numbers, and at most 10 columns stand beside
+  each other. Lengths in filters and shadows are kept to what can be seen. All CSS of a message together has at most 5,000 selectors and 400,000 words, in 4 MiB.
+- What a link shows and where it leads is still judged by `clean`, which reads only the text. So rules bring no words. `content` can be a picture or a few signs, without full stops,
+  colons and slashes. An item of a list can have a dot, a number or a letter, and no string and no name of a `@counter-style`. Nothing turns letters around. A page can still move the
+  words of a link past each other. So the app asks `misleads` about the words as they were drawn, too. A font that came with the message can draw one letter as another, and no text
+  tells that. Only the address of the link itself does. `cut` says when words were left out.
+- A picture that is hidden has a number, because a rule can show it again on a phone. When there is no such rule, `unseen` has the number, and it is not
+  fetched: then all it can do is tell the sender something.
 
 ## Limits
 
