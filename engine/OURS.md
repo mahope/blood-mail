@@ -14,5 +14,6 @@ The first commit of this folder is the source as it was. Everything after that i
 - Left out: `shot` and `bench`, the command lines. They open the files that a page points at.
 - A table does not hand on to what is in it that it was centred by `align` or `<center>`, as in browsers.
 - `-apple-system` is a name that Windows does not know, so the next one in the list is used.
+- A picture that cannot be shown takes no room when its `alt` is empty and it has no size, and one of a single point does not lift its line.
 - `Doc.prefer_dark` says that the reader prefers dark, for `prefers-color-scheme`.
 - `Doc.nearest` and `TextRun.node` say where a piece of text comes from.
