@@ -50,11 +50,12 @@ class Reader:
 
     def __init__(self):
         self.p = subprocess.Popen([MAIL, "--read-files"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        n = struct.unpack("<Q", self.p.stdout.read(8))[0]
+        assert self.p.stdout.read(n).decode() == VERSION
 
-    def read(self, sort, data, version=VERSION):
+    def read(self, sort, data):
         """What it is, the text, how long it took, and the most memory there was."""
-        v = version.encode()
-        ask = struct.pack("<QQ", len(v) + 9 + len(data), len(v)) + v + bytes((SORTS.index(sort),)) + data
+        ask = struct.pack("<Q", 1 + len(data)) + bytes((SORTS.index(sort),)) + data
         began, late = time.monotonic(), []
         stop = threading.Timer(60, lambda: (late.append(1), self.p.kill()))
         stop.start()
@@ -71,7 +72,7 @@ class Reader:
             return ("hung" if late else "ended"), "", took, most
         if back[0] == 1:
             return "read" + (", cut" if back[1] else "") + (", gaps" if back[2] else ""), back[3:].decode("utf-8"), took, most
-        return (WHYS[back[1]] if back[0] == 2 else "other version"), "", took, most
+        return (WHYS[back[1]] if back[0] == 2 else "wrong"), "", took, most
 
     def close(self):
         self.p.stdin.close()
@@ -88,6 +89,14 @@ def packed(parts):
         for name, text in parts:
             z.writestr(name, text)
     return b.getvalue()
+
+
+def same_part(body, times):
+    """An archive where many names are the same bytes, that are packed already."""
+    out = struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0, 8, 0, 0, 0, len(body), 0, 1, 0) + b"x" + body
+    names = [b"word/document%d.xml" % n for n in range(times)]
+    rows = b"".join(struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, 8, 0, 0, 0, len(body), 0, len(n), 0, 0, 0, 0, 0, 0) + n for n in names)
+    return out + rows + struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, times, times, len(rows), len(out), 0)
 
 
 def pdf(page, more=b"", tree=b"2 0 obj << /Kids [3 0 R] /Resources << /Font << /F1 4 0 R >> /XObject << /X 8 0 R >> >> >> endobj "):
@@ -115,7 +124,6 @@ def ordinary():
     ]:
         how, text, took, most = r.read(sort, data)
         check(how == "read" and "Hull and mast, b" in text, f"{sort} is read in {took * 1000:.0f} ms, {most >> 20} MiB")
-    check(r.read("text", b"x", "0.0.1")[0] == "other version", "another version is not answered")
     check(r.close() == 0, "the process ends when nobody asks any more")
 
 
@@ -123,8 +131,16 @@ def hostile():
     space = zlib.compress(b" " * 200_000_000, 9)
     form = b"8 0 obj << /Subtype /Form >> stream\n" + b"/X Do " * 1000 + b"\nendstream endobj "
     much = 60_000_000
+    # A block of the third kind does not exist, so all of this is unpacked for nothing.
+    begun = zlib.compressobj(9, wbits=-15)
+    broken = begun.compress(b" " * 60_000_000) + begun.flush(zlib.Z_SYNC_FLUSH) + b"\xff" * 9
+    again = b"3 0 obj << /Type /Page /Contents [" + b"5 0 R " * 100_000 + b"] >> endobj 5 0 obj << /Filter [%s] >> stream\n%s\nendstream endobj "
     for name, sort, data in [
         ("a page of 200 MB in 200 KB", "pdf", pdf(b"", b"5 0 obj << /Filter /FlateDecode >> stream\n" + space + b"\nendstream endobj ")),
+        ("a broken page, 100,000 times", "pdf", pdf(b"", again % (b"/FlateDecode", b"\x78\x9c" + broken))),
+        ("a page that is nothing in the end, 100,000 times", "pdf", pdf(b"", again % (b"/FlateDecode /ASCIIHexDecode", space))),
+        ("one broken part with 5000 names", "word", same_part(broken, 5000)),
+        ("one empty part of 40 MB with 5000 names", "word", same_part(b"\0\0\0\xff\xff" * 8_000_000 + b"\1\0\0\xff\xff", 5000)),
         ("a drawing that draws itself", "pdf", pdf(b"/X Do " * 1000, form)),
         ("a page that never stops moving", "pdf", pdf(b"BT /F1 9 Tf " + b"[1 2 3] TJ " * 5_000_000)),
         ("numbers and nothing else", "pdf", pdf(b"1 " * 30_000_000)),
