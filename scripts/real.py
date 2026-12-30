@@ -29,6 +29,20 @@ def mail(*words):
 def running(): return subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq mail-app.exe"], capture_output=True, text=True).stdout.count('"mail-app.exe"')
 
 
+def closes():
+    subprocess.run(["taskkill", "/IM", "mail-app.exe"], capture_output=True)
+    for _ in range(80):
+        if not running(): break
+        time.sleep(0.25)
+    ok("it closes when it is asked", running() == 0)
+
+
+# The first time there is no store at all.
+p = subprocess.Popen([str(program / "mail-app.exe")], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(25)
+ok("the window runs after 25 seconds, with nothing there", p.poll() is None and running() > 0, f"{running()} processes, ended with {p.poll()}")
+closes()
+ok("it made a store", store.exists())
 about = json.loads(mail("version", "--json"))
 ok("the version and the format", about["version"] == "0.1.7" and about["store"] == 19, str(about))
 eml = top / "eml"
@@ -37,15 +51,12 @@ eml.mkdir()
 mail("import", "--account", "home", "--address", "me@example.test", "--unread", str(eml))
 ok("the message is there", "One" in mail("list", "--json"))
 ok("and is found", "One" in mail("search", "from:ann is:unread", "--json"))
-p = subprocess.Popen([str(program / "mail-app.exe")], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(40)
-ok("the window runs after 40 seconds", p.poll() is None and running() > 0, f"{running()} processes, ended with {p.poll()}")
-ok("it answers", "One" in mail("list", "--json"))
-subprocess.run(["taskkill", "/IM", "mail-app.exe"], capture_output=True)
-for _ in range(80):
-    if not running(): break
-    time.sleep(0.25)
-ok("it closes when it is asked", running() == 0)
+for what in "with one message", "and once more":
+    p = subprocess.Popen([str(program / "mail-app.exe")], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(25)
+    ok(f"the window runs after 25 seconds, {what}", p.poll() is None and running() > 0, f"{running()} processes, ended with {p.poll()}")
+    ok("it answers", "One" in mail("list", "--json"))
+    closes()
 ok("no log is left beside the store", not pathlib.Path(str(store) + "-wal").exists())
 ok("it is still the version that was put there", json.loads(mail("version", "--json"))["version"] == "0.1.7", str(sorted(x.name for x in program.iterdir())))
 print("ALL GREEN" if not red else f"{red} RED")
