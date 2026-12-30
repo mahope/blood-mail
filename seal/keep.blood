@@ -1,0 +1,402 @@
+namespace seal
+
+// The owner's own keys, as other programs give them away: a file "p12" or "pfx" with a certificate (RFC 7292), or a secret key of OpenPGP.
+// They are taken out of the file once, with the password of the file, and what is left is only the numbers that opening needs.
+
+@derive(Copy, Eq, Show)
+pub enum NoKeys {
+    WrongPassword
+    /// It is locked in a way that was given up long ago, or in one that is not known here.
+    OtherLock
+    /// There is no key in it that can open mail.
+    Nothing
+}
+
+/// The keys of one person, from one file.
+pub struct Held {
+    pub keys: Vec<Mine>
+    pub name: str
+    pub addresses: Vec<str>
+    /// The fingerprint of the certificate or of the main key.
+    pub print: str
+    pub smime: bool
+}
+
+pub fn Held.wipe(mut h: Held) { for k in mut h.keys { k.wipe() } }
+
+/// The most times that a password is stirred. More is a file that wants to keep the program busy.
+priv const MOST_TURNS: u64 = 10_000_000
+
+/// Reads a file with a secret key of either kind.
+pub fn own_keys(file: [u8], password: str) -> Held fails { NoKeys } {
+    if file.len() == 0 || file.len() > core.MAX_KEY { fail .Nothing }
+    let pgp: Vec<Vec<u8>> = unarmored(file, "PRIVATE KEY BLOCK")
+    if pgp.len() > 0 { return from_pgp(pgp[0], password)? }
+    let read: Option<Vec<u8>> = try short_form(file)
+    let .Some(b) = move read else { fail .Nothing }
+    from_p12(b, password)?
+}
+
+// ---- a file with a certificate
+
+/// What stops the reading of one, before it is known whether it is the password.
+priv fn from_p12(b: [u8], password: str) -> Held fails { NoKeys } {
+    let r: Result<Held, Stop> = try p12(b, password)
+    match move r {
+        .Ok(h) => h,
+        .Err(.No { why }) => fail why,
+        .Err(.Bad) => fail .Nothing,
+    }
+}
+
+priv enum Stop { No { why: NoKeys }, Bad }
+
+priv fn p12(b: [u8], password: str) -> Held fails { Stop } {
+    let whole: Vec<Item> = fine(try inside(b, only_one(b)?, 0x30))?
+    if whole.len() < 2 { fail .Bad }
+    let first: Vec<Item> = fine(try inside(b, whole[1], 0x30))?
+    if first.len() != 2 { fail .Bad }
+    let data: Vec<u8> = bytes_of(b, first[1])?
+    if whole.len() == 3 { check_mark(b, whole[2], data, password)? }
+    let bags: Vec<Vec<u8>> = []
+    let safe: Vec<u8> = fine(try short_form(data))?
+    for part in fine(try inside(safe, only_one(safe)?, 0x30))? {
+        let two: Vec<Item> = fine(try inside(safe, part, 0x30))?
+        if two.len() != 2 { fail .Bad }
+        match fine(try oid(safe, two[0]))? {
+            "2a864886f70d010701" => bags.push(fine(try short_form(bytes_of(safe, two[1])?))?),
+            "2a864886f70d010706" => {
+                let one: Vec<Item> = fine(try inside(safe, two[1], 0xa0))?
+                if one.len() != 1 { fail .Bad }
+                let f: Vec<Item> = fine(try inside(safe, one[0], 0x30))?
+                if f.len() < 2 { fail .Bad }
+                let what: Vec<Item> = fine(try inside(safe, f[1], 0x30))?
+                if what.len() != 3 { fail .Bad }
+                let sealed: Vec<u8> = if what[2].tag == 0x80 { safe[what[2].from..what[2].to].to_vec() } else { fine(try joined(safe[what[2].from..what[2].to]))? }
+                bags.push(fine(try short_form(unlocked(safe, what[1], sealed, password)?))?)
+            }
+            _ => {}
+        }
+    }
+    let keys: Vec<Mine> = []
+    let certs: Vec<Vec<u8>> = []
+    for bag in bags {
+        for one in fine(try inside(bag, only_one(bag)?, 0x30))? {
+            let f: Vec<Item> = fine(try inside(bag, one, 0x30))?
+            if f.len() < 2 { fail .Bad }
+            let v: Vec<Item> = fine(try inside(bag, f[1], 0xa0))?
+            if v.len() != 1 { fail .Bad }
+            match fine(try oid(bag, f[0]))? {
+                "2a864886f70d010c0a0101" => { if secret_in(bag[v[0].whole..v[0].to]) is .Some(k) { keys.push(k) } }
+                "2a864886f70d010c0a0102" => {
+                    let two: Vec<Item> = fine(try inside(bag, v[0], 0x30))?
+                    if two.len() != 2 || two[1].tag != 4 { fail .Bad }
+                    let clear: Vec<u8> = unlocked(bag, two[0], bag[two[1].from..two[1].to], password)?
+                    if secret_in(clear) is .Some(k) { keys.push(k) }
+                    clear.zeroize()
+                }
+                "2a864886f70d010c0a0103" => {
+                    let two: Vec<Item> = fine(try inside(bag, v[0], 0x30))?
+                    if two.len() == 2 && certs.len() < MOST_CERTS { certs.push(bytes_of(bag, two[1])?) }
+                }
+                _ => {}
+            }
+        }
+    }
+    for k in keys {
+        for c in certs {
+            if !is_key_of(k, c) { continue }
+            let o: Owned = fine(try owned(c))?
+            let mine: Mine = Mine { kind: k.kind, n: k.n.clone(), d: k.d.clone(), cert: c.clone() }
+            return Held { keys: [mine], name: if o.name.len() > 0 { o.name.clone() } else { o.company.clone() }, addresses: o.addresses.clone(), print: std.enc.hex_str(std.crypto.sha256(c)), smime: true }
+        }
+    }
+    fail .No { why: .Nothing }
+}
+
+priv fn fine<T>(move r: Result<T, Unreadable>) -> T fails { Stop } {
+    match move r {
+        .Ok(v) => v,
+        .Err(_) => fail .Bad,
+    }
+}
+
+priv fn only_one(b: [u8]) -> Item fails { Stop } { fine(try only(b))? }
+
+/// The bytes in "[0] OCTET STRING".
+priv fn bytes_of(b: [u8], x: Item) -> Vec<u8> fails { Stop } {
+    let one: Vec<Item> = fine(try inside(b, x, 0xa0))?
+    if one.len() != 1 || one[0].tag != 4 { fail .Bad }
+    b[one[0].from..one[0].to].to_vec()
+}
+
+/// The mark over the whole file, which says whether the password is right.
+priv fn check_mark(b: [u8], x: Item, data: [u8], password: str) fails { Stop } {
+    let f: Vec<Item> = fine(try inside(b, x, 0x30))?
+    if f.len() < 2 || f[1].tag != 4 { fail .Bad }
+    let two: Vec<Item> = fine(try inside(b, f[0], 0x30))?
+    if two.len() != 2 || two[1].tag != 4 { fail .Bad }
+    let name: str = fine(try algorithm(b, two[0]))?.0
+    // The newest files have another mark. Then the padding of what is inside says it.
+    if name == "2a864886f70d01050e" { return }
+    let turns: u64 = if f.len() > 2 { fine(try small(b, f[2]))? } else { 1 }
+    if turns > MOST_TURNS { fail .No { why: .OtherLock } }
+    let block: u64 = if name == "608648016503040202" || name == "608648016503040203" { 128 } else { 64 }
+    // The password as two bytes for each letter, with a zero after it.
+    let wide: Vec<u8> = []
+    for c in password.chars() {
+        if c > 0xffff { fail .No { why: .WrongPassword } }
+        wide.push_bytes([((c >> 8) & 255).to_u8(), (c & 255).to_u8()])
+    }
+    wide.push_bytes([0u8, 0])
+    let long: Vec<u8> = [3u8 for _ in 0..block]
+    for from in [b[f[1].from..f[1].to].to_vec(), wide.clone()] {
+        if from.len() == 0 { continue }
+        let n: u64 = (from.len() + block - 1) / block * block
+        for i in 0..n { long.push(from[i % from.len()]) }
+    }
+    for _ in 0..std.num.max(turns, 1) { long = fine(try hashed(name, long))? }
+    let mark: Option<Vec<u8>> = match name {
+        "2b0e03021a" => .Some(std.crypto.hmac_sha1(long, data).to_vec()),
+        "608648016503040201" => .Some(std.crypto.hmac_sha256(long, data).to_vec()),
+        "608648016503040202" => .Some(std.crypto.hmac_sha384(long, data).to_vec()),
+        "608648016503040203" => .Some(std.crypto.hmac_sha512(long, data).to_vec()),
+        _ => .None,
+    }
+    wide.zeroize()
+    let .Some(m) = mark else { fail .No { why: .OtherLock } }
+    if !std.crypto.ct_eq(m, b[two[1].from..two[1].to]) { fail .No { why: .WrongPassword } }
+}
+
+/// Opens what is locked with a password: PBKDF2 and AES (RFC 8018).
+priv fn unlocked(b: [u8], how: Item, sealed: [u8], password: str) -> Vec<u8> fails { Stop } {
+    let (name, settings): (str, Option<Item>) = fine(try algorithm(b, how))?
+    let .Some(set) = settings else { fail .Bad }
+    if name != "2a864886f70d01050d" { fail .No { why: .OtherLock } }
+    let two: Vec<Item> = fine(try inside(b, set, 0x30))?
+    if two.len() != 2 { fail .Bad }
+    let (stir, with): (str, Option<Item>) = fine(try algorithm(b, two[0]))?
+    let (cipher, start): (str, Option<Item>) = fine(try algorithm(b, two[1]))?
+    let size: u64 = match cipher { "60864801650304012a" => 32, "608648016503040116" => 24, "608648016503040102" => 16, _ => fail .No { why: .OtherLock } }
+    if stir != "2a864886f70d01050c" { fail .No { why: .OtherLock } }
+    let (.Some(w), .Some(iv)) = (with, start) else { fail .Bad }
+    let f: Vec<Item> = fine(try inside(b, w, 0x30))?
+    if f.len() < 2 || f[0].tag != 4 || iv.tag != 4 { fail .Bad }
+    let turns: u64 = fine(try small(b, f[1]))?
+    if turns == 0 || turns > MOST_TURNS { fail .No { why: .OtherLock } }
+    let last: Item = f[f.len() - 1]
+    let hash: str = if last.tag == 0x30 { fine(try algorithm(b, last))?.0 } else { "2a864886f70d0207" }
+    let salt: [u8] = b[f[0].from..f[0].to]
+    let key: Option<Vec<u8>> = match hash {
+        "2a864886f70d0207" => try std.crypto.pbkdf2_hmac_sha1(password, salt, turns.to_u32(), size),
+        "2a864886f70d0209" => try std.crypto.pbkdf2_hmac_sha256(password, salt, turns.to_u32(), size),
+        "2a864886f70d020b" => try std.crypto.pbkdf2_hmac_sha512(password, salt, turns.to_u32(), size),
+        _ => .None,
+    }
+    let .Some(k) = move key else { fail .No { why: .OtherLock } }
+    let out: Option<Vec<u8>> = try open_cbc(k, b[iv.from..iv.to], sealed)
+    k.zeroize()
+    let .Some(clear) = move out else { fail .No { why: .WrongPassword } }
+    clear
+}
+
+/// The numbers of a secret key (RFC 5958).
+priv fn secret_in(b: [u8]) -> Option<Mine> {
+    let r: Option<Option<Mine>> = try {
+        let f: Vec<Item> = inside(b, only(b)?, 0x30)?
+        if f.len() < 3 || f[2].tag != 4 { fail Unreadable {} }
+        let (name, settings): (str, Option<Item>) = algorithm(b, f[1])?
+        let key: Vec<u8> = b[f[2].from..f[2].to].to_vec()
+        defer key.zeroize()
+        let k: Vec<Item> = inside(key, only(key)?, 0x30)?
+        if name == "2a864886f70d010101" && k.len() >= 4 {
+            .Some(Mine { kind: .Rsa, n: number(key, k[1])?, d: number(key, k[3])? })
+        } else if name == "2a8648ce3d0201" && k.len() >= 2 && k[1].tag == 4 && settings is .Some(s) {
+            let d: Vec<u8> = key[k[1].from..k[1].to].to_vec()
+            match oid(b, s)? {
+                "2a8648ce3d030107" if d.len() == 32 => .Some(Mine { kind: .P256, d }),
+                "2b81040022" if d.len() == 48 => .Some(Mine { kind: .P384, d }),
+                _ => .None,
+            }
+        } else { .None }
+    }
+    (move r) ?? .None
+}
+
+/// Whether the certificate has the public half of this key.
+priv fn is_key_of(m: Mine, der: [u8]) -> bool {
+    let c: Option<tls.Cert> = try tls.Cert.parse(der)
+    let .Some(cert) = c else { return false }
+    match cert.key {
+        .Rsa { n, .. } => {
+            let there: [u8] = span(der, n)
+            let from: u64 = 0
+            while from < there.len() && there[from] == 0 { from += 1 }
+            m.kind is .Rsa && there[from..] == m.n[..]
+        }
+        .P256 { point } => {
+            if !(m.kind is .P256) || !tls.p256_scalar_valid(tls.array32(m.d)) { return false }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            tls.p256_public(tls.array32(m.d), mut out)
+            out.view_of() == span(der, point)
+        }
+        .P384 { point } => {
+            let d: [u8; 48] = [0u8; 48]
+            if !(m.kind is .P384) { return false }
+            let _ = std.slice.copy_bytes(mut d, m.d)
+            if !tls.p384_scalar_valid(d) { return false }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            tls.p384_public(d, mut out)
+            std.mem.volatile_zero(mut d)
+            out.view_of() == span(der, point)
+        }
+        _ => false,
+    }
+}
+
+// ---- a key of OpenPGP
+
+priv fn from_pgp(file: [u8], password: str) -> Held fails { NoKeys } {
+    let read: Option<Vec<Packet>> = try packets(file)
+    let .Some(list) = move read else { fail .Nothing }
+    // The same with only the public halves says whose it is.
+    let open: Vec<Packet> = []
+    let keys: Vec<Mine> = []
+    let why: NoKeys = .Nothing
+    for p in list {
+        if p.tag == 5 && open.len() > 0 { break }
+        if p.tag != 5 && p.tag != 7 {
+            open.push(Packet { tag: p.tag, body: p.body.clone() })
+            continue
+        }
+        let h: Option<(Half, u64)> = try half_in(p.body)
+        let .Some((half, at)) = move h else { continue }
+        open.push(Packet { tag: if p.tag == 5 { 6u8 } else { 14 }, body: half.body.clone() })
+        let kind: Kind = match half.algo { .Rsa => .Rsa, .EcdhP256 => .P256, .EcdhP384 => .P384, .Ecdh25519 => .X25519, _ => { continue } }
+        let r: Result<Vec<u8>, NoKeys> = try number_in(p.body[at..], password)
+        match move r {
+            .Err(e) => why = e,
+            .Ok(d) => {
+                let v: Vec<u8> = d.clone()
+                if kind is .X25519 {
+                    // This one is written the other way round.
+                    let w: Option<Vec<u8>> = try wide(d, 32)
+                    let .Some(all) = move w else { continue }
+                    v = [all[31 - i] for i in 0..32u64]
+                    all.zeroize()
+                }
+                d.zeroize()
+                keys.push(Mine { kind, n: if kind is .Rsa { half.nums[0].clone() } else { [] }, d: v, half: half.body.clone() })
+            }
+        }
+    }
+    let left: u64 = MOST_MARKS
+    let who: Option<Key> = if open.len() > 0 && open[0].tag == 6 { key_from(open, 0, open.len(), mut left) } else { .None }
+    let .Some(k) = move who else { fail .Nothing }
+    if keys.len() == 0 { fail why }
+    let one: Vec<core.Address> = if k.names.len() > 0 { core.parse_addresses(k.names[0]) } else { [] }
+    Held { keys, name: if one.len() > 0 { one[0].name.clone() } else { "" }, addresses: k.addresses.clone(), print: k.print(), smime: false }
+}
+
+/// The first secret number after the public half, which is the one that opens.
+priv fn number_in(b: [u8], password: str) -> Vec<u8> fails { NoKeys } {
+    if b.len() < 4 { fail .Nothing }
+    let clear: Vec<u8> = []
+    defer clear.zeroize()
+    if b[0] == 0 {
+        // Not locked: the numbers, and their sum.
+        let sum: u64 = 0
+        for x in b[1..b.len() - 2] { sum += x.to_u64() }
+        if sum & 0xffff != big(b[b.len() - 2..]) { fail .Nothing }
+        clear = b[1..b.len() - 2].to_vec()
+    } else {
+        if b[0] != 254 { fail .OtherLock }
+        let size: u64 = match b[1] { 7 => 16, 8 => 24, 9 => 32, _ => fail .OtherLock }
+        let salted: u64 = if b[2] == 3 { 9 } else if b[2] == 1 { 8 } else { fail .OtherLock }
+        let at: u64 = 4 + salted
+        if b.len() < at + 16 + 20 { fail .Nothing }
+        let count: u64 = if b[2] == 3 { (16 + (b[12] & 15).to_u64()) << ((b[12] >> 4).to_u32() + 6) } else { 0 }
+        let key: Vec<u8> = stirred(b[3], b[4..12], password, count, size) ?? fail .OtherLock
+        let out: Option<Vec<u8>> = try open_cfb(key, b[at..at + 16], b[at + 16..])
+        key.zeroize()
+        let .Some(all) = move out else { fail .Nothing }
+        let end: u64 = all.len() - 20
+        let right: bool = std.crypto.ct_eq(std.crypto.sha1(all[0..end]), all[end..])
+        if right { clear = all[0..end].to_vec() }
+        all.zeroize()
+        if !right { fail .WrongPassword }
+    }
+    let r: Reader = Reader { at: 0 }
+    let n: Option<Vec<u8>> = try r.number(clear)
+    (move n) ?? fail .Nothing
+}
+
+/// A key from a password, which is read again and again until `count` bytes went in.
+priv fn stirred(hash: u8, salt: [u8], password: str, count: u64, size: u64) -> Option<Vec<u8>> {
+    let unit: Vec<u8> = salt.to_vec()
+    unit.push_str(password)
+    let all: u64 = std.num.max(count, unit.len())
+    // Many at a time, because it is many millions.
+    let many: Vec<u8> = []
+    while many.len() < 65_536 { many.push_bytes(unit) }
+    let out: Vec<u8> = []
+    let turn: u64 = 0
+    while out.len() < size {
+        let zeros: Vec<u8> = [0u8 for _ in 0..turn]
+        match hash {
+            2 => {
+                let h: std.crypto.Sha1 = std.crypto.Sha1.new()
+                h.update(zeros)
+                let left: u64 = all
+                while left > 0 {
+                    let n: u64 = std.num.min(left, many.len())
+                    h.update(many[0..n])
+                    left -= n
+                }
+                out.push_bytes(h.finish())
+            }
+            8 => {
+                let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+                h.update(zeros)
+                let left: u64 = all
+                while left > 0 {
+                    let n: u64 = std.num.min(left, many.len())
+                    h.update(many[0..n])
+                    left -= n
+                }
+                out.push_bytes(h.finish())
+            }
+            10 => {
+                let h: std.crypto.Sha512 = std.crypto.Sha512.new()
+                h.update(zeros)
+                let left: u64 = all
+                while left > 0 {
+                    let n: u64 = std.num.min(left, many.len())
+                    h.update(many[0..n])
+                    left -= n
+                }
+                out.push_bytes(h.finish())
+            }
+            _ => return .None,
+        }
+        turn += 1
+    }
+    unit.zeroize()
+    many.zeroize()
+    out.truncate(size)
+    .Some(out)
+}
+
+/// The secret numbers as one line, for the file where they are kept encrypted. What everybody may know is not in it.
+pub fn Mine.line(m: Mine) -> str {
+    let kind: str = match m.kind { .Rsa => "rsa", .P256 => "p256", .P384 => "p384", .X25519 => "x25519" }
+    "$kind:${std.enc.base64_str(m.n, .Standard)}:${std.enc.base64_str(m.d, .Standard)}"
+}
+
+/// Puts a key together again from that line and from what everybody may know.
+pub fn mine_from(line: str, cert: Vec<u8>, half: Vec<u8>) -> Option<Mine> {
+    let p: Vec<str> = [x.clone() for x in line.split(":")]
+    if p.len() != 3 { return .None }
+    let kind: Kind = match p[0] { "rsa" => .Rsa, "p256" => .P256, "p384" => .P384, "x25519" => .X25519, _ => { return .None } }
+    .Some(Mine { kind, n: core.decode_base64(p[1], 2048), d: core.decode_base64(p[2], 2048), cert, half })
+}
