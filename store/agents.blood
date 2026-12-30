@@ -34,6 +34,25 @@ pub struct Grant {
     /// Whether the account is open for agents to send from.
     pub open: bool
     pub limits: Limits
+    /// When it ends by itself, or 0 when it lasts until the owner changes it.
+    pub until: i64 = 0
+}
+
+/// Whether it is still there. What ended a moment ago can still be in the store: see [[Store.end_access]].
+pub fn Grant.lasts(g: Grant, now: i64) -> bool { g.until == 0 || g.until > now }
+
+// When access ends stands in the same word as how much it is: "draft until 1790000000". A version from before that knows no such word, and
+// a word that is not known gives access to nothing.
+priv const UNTIL: str = " until "
+
+priv fn level_word(level: str, until: i64) -> str { if until == 0 { level.clone() } else { "$level$UNTIL$until" } }
+
+priv fn read_level(word: str) -> (str, i64) {
+    let found: Option<u64> = try word.find(UNTIL)
+    let .Some(at) = found else { return (word.clone(), 0) }
+    let until: Option<i64> = try std.num.parse_i64(word[at + UNTIL.len()..word.len()])
+    // What cannot be read has ended.
+    (word[0..at].clone(), if until is .Some(t) && t > 0 { t } else { 1 })
 }
 
 @derive(Eq)
@@ -108,7 +127,11 @@ pub fn Store.agent(mut s: Store, id: i64) -> Option<Agent> needs { std.sys.Fs } 
     let r: bsqlite.RowSet = rows(mut s, "SELECT name, state, why, made FROM agents WHERE id = ? AND state <> 'gone'", [num(id)])?
     if r.len() == 0 { return .None }
     let g: bsqlite.RowSet = rows(mut s, "SELECT g.account, g.level, g.send, g.hour, g.day, g.people, g.fresh, a.agents_send FROM grants g JOIN accounts a ON a.id = g.account WHERE g.agent = ? AND a.private = 0 ORDER BY g.account", [num(id)])?
-    let grants: Vec<Grant> = [Grant { account: int(g, i, 0), level: text(g, i, 1), send: int(g, i, 2) != 0, open: int(g, i, 7) != 0, limits: Limits { hour: int(g, i, 3), day: int(g, i, 4), each: int(g, i, 5), fresh: int(g, i, 6) } } for i in 0..g.len()]
+    let grants: Vec<Grant> = []
+    for i in 0..g.len() {
+        let (level, until): (str, i64) = read_level(text(g, i, 1))
+        grants.push(Grant { account: int(g, i, 0), level, send: int(g, i, 2) != 0, open: int(g, i, 7) != 0, limits: Limits { hour: int(g, i, 3), day: int(g, i, 4), each: int(g, i, 5), fresh: int(g, i, 6) }, until })
+    }
     // Anything else than a word for open is paused.
     .Some(Agent { id, name: text(r, 0, 0), paused: text(r, 0, 1) != "open", why: text(r, 0, 2), made: int(r, 0, 3), grants })
 }
@@ -182,17 +205,19 @@ pub fn Store.resume_agent(mut s: Store, id: i64) needs { std.sys.Fs } fails { Er
 }
 
 /// Gives an agent access to an account. What it had there before is replaced, and its limits stay. Without `writes` it can have no
-/// drafts there, so what it asked for is over.
-pub fn Store.allow(mut s: Store, agent: i64, account: i64, level: str, send: bool, now: i64, writes: bool = true) needs { std.sys.Fs } fails { Error } {
+/// drafts there, so what it asked for is over. With `until`, it ends by itself then.
+pub fn Store.allow(mut s: Store, agent: i64, account: i64, level: str, send: bool, now: i64, writes: bool = true, until: i64 = 0) needs { std.sys.Fs } fails { Error } {
     let r: bsqlite.RowSet = rows(mut s, "SELECT private FROM accounts WHERE id = ?", [num(account)])?
     if r.len() == 0 { fail .NotFound { what: "account $account" } }
     if int(r, 0, 0) != 0 { fail .Invalid { why: "this account is private. Take the mark off before you let an agent in" } }
+    if until != 0 && until <= now { fail .Invalid { why: "access has to end later than now" } }
+    let word: str = level_word(level, until)
     let l: Limits = Limits {}
     begin(mut s)?
     let done: Result<(), Error> = try {
         let have: Vec<i64> = ints(mut s, "SELECT id FROM grants WHERE agent = ? AND account = ?", [num(agent), num(account)])?
-        let _ = if have.len() > 0 { run(mut s, "UPDATE grants SET level = ?, send = ? WHERE id = ?", [txt(level), flag(send), num(have[0])])? } else {
-            run(mut s, "INSERT INTO grants(agent, account, level, send, hour, day, people, fresh) VALUES(?, ?, ?, ?, ?, ?, ?, ?)", [num(agent), num(account), txt(level), flag(send), num(l.hour), num(l.day), num(l.each), num(l.fresh)])?
+        let _ = if have.len() > 0 { run(mut s, "UPDATE grants SET level = ?, send = ? WHERE id = ?", [txt(word), flag(send), num(have[0])])? } else {
+            run(mut s, "INSERT INTO grants(agent, account, level, send, hour, day, people, fresh) VALUES(?, ?, ?, ?, ?, ?, ?, ?)", [num(agent), num(account), txt(word), flag(send), num(l.hour), num(l.day), num(l.each), num(l.fresh)])?
         }
         if !writes { withdraw(mut s, "agent = ? AND account = ?", [num(agent), num(account)])? }
         if !send { hold_back(mut s, "agent = ? AND account = ?", [num(agent), num(account)], now)? }
@@ -209,6 +234,27 @@ pub fn Store.deny(mut s: Store, agent: i64, account: i64, now: i64) needs { std.
         hold_back(mut s, "agent = ? AND account = ?", [num(agent), num(account)], now)?
     }
     finish(mut s, r)?
+}
+
+/// Takes away the access that has ended by itself, and everything that goes with it, as when the owner does it. Gives whether there was any.
+pub fn Store.end_access(mut s: Store, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let any: bool = false
+    for a in s.agents()? {
+        for g in a.grants {
+            if g.lasts(now) { continue }
+            let _ = s.log(actor_of(a.name), "allow-agent", g.account, "ended", now)?
+            s.deny(a.id, g.account, now)?
+            any = true
+        }
+    }
+    any
+}
+
+/// When the next access ends by itself.
+pub fn Store.next_end(mut s: Store) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let out: Option<i64> = .None
+    for a in s.agents()? { for g in a.grants { if g.until != 0 { out = .Some(std.num.min(g.until, out ?? g.until)) } } }
+    out
 }
 
 /// What is left out stays as it is.
@@ -268,8 +314,9 @@ priv fn text_of_limit(l: Limit, most: i64) -> str {
 /// message in line, so two at a time cannot both have the last place. One that is to leave `at` a later time is counted both now and
 /// among those that leave around then. Otherwise an agent could line up a little every hour, and let all of it leave in the same minute.
 priv fn count_agent_post(mut s: Store, agent: i64, account: i64, to: Vec<str>, now: i64, at: i64) needs { std.sys.Fs } fails { Error } {
-    let r: bsqlite.RowSet = rows(mut s, "SELECT g.hour, g.day, g.people, g.fresh FROM grants g JOIN agents a ON a.id = g.agent JOIN accounts c ON c.id = g.account WHERE g.agent = ? AND g.account = ? AND g.send = 1 AND a.state = 'open' AND c.agents_send = 1 AND c.private = 0", [num(agent), num(account)])?
-    if r.len() == 0 { fail .Invalid { why: "this account is not open for this agent to send from" } }
+    let r: bsqlite.RowSet = rows(mut s, "SELECT g.hour, g.day, g.people, g.fresh, g.level FROM grants g JOIN agents a ON a.id = g.agent JOIN accounts c ON c.id = g.account WHERE g.agent = ? AND g.account = ? AND g.send = 1 AND a.state = 'open' AND c.agents_send = 1 AND c.private = 0", [num(agent), num(account)])?
+    let until: i64 = if r.len() == 0 { 0 } else { read_level(text(r, 0, 4)).1 }
+    if r.len() == 0 || (until != 0 && until <= now) { fail .Invalid { why: "this account is not open for this agent to send from" } }
     let l: Limits = Limits { hour: int(r, 0, 0), day: int(r, 0, 1), each: int(r, 0, 2), fresh: int(r, 0, 3) }
     // One that is later than now was written before the clock was set back, and counts.
     for (window, most, which) in [(HOUR, l.hour, Limit.Hour), (DAY, l.day, Limit.Day)] {
