@@ -190,13 +190,17 @@ Whoever shows the page gives it what the numbers stand for and nothing else, so 
 
 - Nothing is copied. HTML and CSS are read as tokens and written again, and a string is always written as a string. `url()`, and strings in `image-set()`
   and its like, become numbers. `var()` and `attr()` cannot bring a string to a place where it is an address. `@import` is left out.
-- A font can only be on the net, in the message, or in the HTML. A name of a font that looks like a file or another computer is left out: whoever lays out
-  the page may look for it, and on Windows that alone would tell another computer who the owner is.
+- A font can only be on the net, in the message, or in the HTML. No string that looks like a file or another computer is kept anywhere, and in names `/`,
+  `\` and `:` become `_`: whoever lays out the page may look for a font by any of them, and on Windows that alone would tell another computer who the owner is.
 - Pictures on other computers are fetched only when the reader asks, and then all of them at once. If only those that are shown were fetched, `:hover` and
   `@media` would tell the sender what the reader does and how wide the window is.
 - Scripts, forms, frames, `svg` and `math` are gone. At most 100 elements are open at one time, because an engine calls itself for each of them. Lengths
   in filters and shadows are kept to what can be seen.
-- What a link shows and where it leads is still judged by `clean`.
+- What a link shows and where it leads is still judged by `clean`, which reads only the text. So rules can show signs, numbers and pictures before and after
+  something, and no letters, and nothing turns letters around. A page can still move the words of a link past each other. So the app asks `misleads` about
+  the words as they were drawn, too. A font that came with the message can draw one letter as another, and no text tells that. Only the address of the link itself does.
+- A picture that is hidden has a number, because a rule can show it again on a phone. When there is no such rule, `unseen` has the number, and it is not
+  fetched: then all it can do is tell the sender something.
 
 ## Limits
 
