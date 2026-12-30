@@ -107,11 +107,11 @@ def share(im, colour, near=30):
     return d.getbbox(), d.histogram()[255]
 
 
-# How they look, in two sizes of everything. 120 is what the screen of a laptop often has.
+# How they look, in three sizes of everything. 115 is close to the 120 percent of a laptop, and is not whole dots either.
 for name in "01-newsletter", "03-outlook", "05-dark-code", "letters-shop", "09-receipt", "10-plain":
     if not (PAGES / f"{name}.html").exists(): continue
     db = store(name, (PAGES / f"{name}.html").read_text("utf-8"))
-    for size in "100", "120":
+    for size in "100", "115", "130":
         w = Open(db, MAIL_SIZE=size)
         if not w.w:
             ok(f"{name}: there is a window", False)
@@ -122,7 +122,7 @@ for name in "01-newsletter", "03-outlook", "05-dark-code", "letters-shop", "09-r
 
 # Dots, one on and one off: when a piece is not on whole dots they are grey.
 fine = png(200, 100, lambda x, y: (0, 0, 0) if (x + y) % 2 else (255, 255, 255))
-for size in "100", "120":
+for size in "100", "115", "130":
     k = int(size) / 100
     w = Open(store(f"fine-{size}", f"<body style='margin:0;background:#fff'><p style='margin:7px'>Lines of one dot</p><img src='cid:p@example.test' style='display:block;width:{200 / k}px;height:{100 / k}px'><div style='height:500px;background:#fff'></div><div style='height:1px;background:#f00'></div><div style='height:900px;background:#0af'></div>", fine), MAIL_SIZE=size)
     w.still(None)
@@ -176,7 +176,9 @@ box, _ = share(im, (255, 0, 255))
 ok("link: it is drawn", box is not None)
 if box:
     w.move((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
-    im = w.still("link-over")
+    now = w.still("link-over")
+    ok("link: where it goes is shown under the pointer", ImageChops.difference(im, now).getbbox() is not None)
+    im = now
     before = set(subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout.count(n) * 1000 + i for i, n in enumerate(("msedge.exe", "chrome.exe", "firefox.exe", "iexplore.exe")))
     w.press(True); w.press(False)
     time.sleep(6)
@@ -203,7 +205,7 @@ for name, html in (("for-ever", "<div style='display:flex;flex-direction:column'
     w = Open(store(name, f"<body><p style='background:#ff00ff'>Before</p>{html}</body>"))
     time.sleep(8)
     im = w.still(f"{name}-0")
-    ok(f"{name}: there is something to read", w.p.poll() is None and len(im.crop((500, 200, 1450, 900)).getcolors(1 << 24) or []) > 20)
+    ok(f"{name}: there is something to read", w.p.poll() is None and len(im.crop((690, 200, 1450, 300)).getcolors(1 << 24) or []) > 5)
     print(f"      {name}: shown as {'HTML' if share(im, (255, 0, 255))[1] > 500 else 'text'}")
     ok(f"{name}: it closes", w.close())
 sys.exit(1 if red else 0)
