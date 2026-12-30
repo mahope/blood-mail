@@ -1,0 +1,305 @@
+namespace core
+
+// Reads what a site gives out about what is new on it, as RSS or Atom, and writes each article as a message, so that everything that can be done with
+// mail can be done with it. What comes is as hostile as mail: nothing in it is trusted, and reading it is linear. See docs/adr/0031-feeds.md.
+
+/// How much of one feed is read, in articles and in bytes of one text.
+pub const MOST_ARTICLES: u64 = 100
+priv const MOST_ARTICLE: u64 = 524_288
+priv const MOST_WORD: u64 = 2_000
+
+/// What articles are from. Nobody can have a name that ends like this (RFC 2606), so an article is never taken for mail from somebody.
+pub const FEED_DOMAIN: str = "feed.invalid"
+
+@derive(Eq, Show)
+pub struct Article {
+    /// What the feed calls it, which is the same the next time.
+    pub id: str = ""
+    pub title: str = ""
+    /// A page, or nothing.
+    pub link: str = ""
+    pub by: str = ""
+    /// HTML, as it came. It is as safe as the HTML in a message.
+    pub html: str = ""
+    /// Seconds since 1970, or `.None` when it does not say.
+    pub at: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Feed { pub title: str, pub articles: Vec<Article> }
+
+/// The text of an XML file. Bytes that are not UTF-8 have letters that its first line names.
+priv fn xml_text(raw: [u8]) -> str {
+    let head: str = std.text.from_utf8_lossy(raw[0..std.num.min(raw.len(), 200)])
+    if !raw.is_valid_utf8() && head.starts_with("<?xml") && head.contains("encoding=") {
+        let rest: str = head[(head.find("encoding=") ?? 0) + 9..].clone().replace("\"", " ").replace("'", " ").replace("?", " ")
+        let word: str = rest.trim_start().clone()
+        let name: str = word[0..word.find(" ") ?? word.len()].clone()
+        if !name.lower().starts_with("utf-16") { return decode_charset(raw, name) }
+    }
+    decode_html_file(raw)
+}
+
+/// Whether this tag closes itself, as `<link/>`. HTML does not know that.
+priv fn is_whole(b: [u8], t: Tag) -> bool { t.to >= 2 && t.to <= b.len() && b[t.to - 1] == '>' && b[t.to - 2] == '/' }
+
+/// What is inside the tag that was just read, until it is closed. `whole` keeps the tags in it, and otherwise only the text is taken.
+priv fn inside(b: [u8], mut at: u64, name: str, whole: bool) -> str {
+    let out: str = ""
+    let deep: u64 = 1
+    while at < b.len() {
+        if b[at..].starts_with(b"<![CDATA[") {
+            let from: u64 = at + 9
+            let end: u64 = b.find(from, b.len(), b"]]>")
+            if out.len() < MOST_ARTICLE { out.push(std.text.from_utf8_lossy(b[from..std.num.min(end, from + MOST_ARTICLE)])) }
+            at = std.num.min(end + 3, b.len())
+            continue
+        }
+        let t: Tag = next_tag(b, mut at)
+        if t.kind is .End { break }
+        if t.kind is .Open && t.name == name && !is_whole(b, t) { deep += 1 }
+        if t.kind is .Close && t.name == name {
+            deep -= 1
+            if deep == 0 { break }
+        }
+        if out.len() >= MOST_ARTICLE { continue }
+        let part: str = std.text.from_utf8_lossy(b[t.from..std.num.min(t.to, t.from + MOST_ARTICLE)])
+        if whole { out.push(part) } else if t.kind is .Text { out.push(decode_entities(part)) }
+    }
+    out
+}
+
+/// One line without tags. Many write a title as HTML inside the XML.
+priv fn plain_line(s: str) -> str {
+    let some: str = s[0..s.floor_char_boundary(std.num.min(s.len(), MOST_WORD * 4))].clone()
+    let b: [u8] = some
+    let out: str = ""
+    let at: u64 = 0
+    loop {
+        let t: Tag = next_tag(b, mut at)
+        if t.kind is .End { break }
+        if t.kind is .Text { out.push(std.text.from_utf8_lossy(b[t.from..t.to])) }
+    }
+    let line: str = clean_line(decode_entities(out))
+    line[0..line.floor_char_boundary(std.num.min(line.len(), MOST_WORD))].clone()
+}
+
+/// Text that is written as HTML.
+priv fn as_html(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+/// A page that can be opened, or nothing.
+priv fn page_link(s: str) -> str {
+    let l: str = clean_line(s)
+    let low: str = l[0..l.floor_char_boundary(std.num.min(l.len(), 8))].lower()
+    if l.len() > MOST_WORD || l.contains(" ") || !(low.starts_with("https://") || low.starts_with("http://")) { "" } else { l }
+}
+
+priv fn digits(b: [u8], from: u64, to: u64) -> Option<i64> { if to <= b.len() { number(std.text.from_utf8_lossy(b[from..to])) } else { .None } }
+
+/// Reads a time like 2026-12-30T09:52:23+01:00, as Atom has it. The time of the day can be missing.
+priv fn iso_time(s: str) -> Option<i64> {
+    let text: str = clean_line(s)
+    let b: [u8] = text
+    if b.len() < 10 || b[4] != '-' || b[7] != '-' { return .None }
+    let (.Some(y), .Some(m), .Some(d)) = (digits(b, 0, 4), digits(b, 5, 7), digits(b, 8, 10)) else { return .None }
+    if !real_day(y, m, d) { return .None }
+    let day: i64 = days_from(y, m, d) * DAY
+    let (.Some(h), .Some(min)) = (digits(b, 11, 13), digits(b, 14, 16)) else { return .Some(day) }
+    if h > 23 || min > 59 { return .Some(day) }
+    let sec: i64 = digits(b, 17, 19) ?? 0
+    let at: u64 = 16
+    while at < b.len() && b[at] != '+' && b[at] != '-' && b[at] != 'Z' && b[at] != 'z' { at += 1 }
+    let zone: i64 = if at < b.len() { zone_minutes(std.text.from_utf8_lossy(b[at..]).replace(":", "")) ?? 0 } else { 0 }
+    .Some(std.num.max(day + h * 3600 + min * 60 + std.num.min(sec, 59) - zone * 60, 0))
+}
+
+priv fn any_time(s: str) -> Option<i64> { if iso_time(s) is .Some(t) { .Some(t) } else if parse_date(s) is .Some(w) { .Some(w.seconds) } else { .None } }
+
+/// Which of the texts of an article is taken: the whole one before a part of it.
+priv struct Making { a: Article, best: u64 = 0, dated: u64 = 0, named: bool = false }
+
+/// Reads a feed, or gives `.None` when it is something else.
+pub fn read_feed(raw: [u8]) -> Option<Feed> {
+    let text: str = xml_text(raw)
+    let b: [u8] = text
+    let f: Feed = Feed { title: "", articles: [] }
+    let now: Option<Making> = .None
+    let known: bool = false
+    let at: u64 = 0
+    while at < b.len() && f.articles.len() < MOST_ARTICLES {
+        let t: Tag = next_tag(b, mut at)
+        if t.kind is .End { break }
+        if !known {
+            // The first tag says what it is.
+            if t.kind is .Close || (t.kind is .Text && std.text.from_utf8_lossy(b[t.from..t.to]).trim().len() > 0) { return .None }
+            if t.kind is .Open {
+                if t.name != "rss" && t.name != "feed" && t.name != "rdf:rdf" { return .None }
+                known = true
+            }
+            continue
+        }
+        if t.kind is .Close && (t.name == "item" || t.name == "entry") {
+            if now is .Some(m) && finished(m.a) is .Some(a) { f.articles.push(a) }
+            now = .None
+            continue
+        }
+        if !(t.kind is .Open) { continue }
+        if t.name == "item" || t.name == "entry" {
+            now = .Some(Making { a: Article {} })
+            continue
+        }
+        let empty: bool = is_whole(b, t)
+        let .Some(m) = now else {
+            // The picture of a feed and the field to search in have a title too.
+            if (t.name == "image" || t.name == "textinput") && !empty { let _ = inside(b, mut at, t.name, false) }
+            if t.name == "title" && !empty && f.title.len() == 0 { f.title = plain_line(inside(b, mut at, t.name, false)) }
+            continue
+        }
+        let new: Making = m.clone()
+        if t.name == "link" && has_attr(t, "href") {
+            let rel: str = attr(t, "rel").lower()
+            if (rel.len() == 0 || rel == "alternate") && new.a.link.len() == 0 { new.a.link = page_link(attr(t, "href")) }
+            now = .Some(new)
+            continue
+        }
+        if empty { continue }
+        match t.name {
+            "title" => { new.a.title = plain_line(inside(b, mut at, t.name, false)) }
+            "link" => { new.a.link = page_link(inside(b, mut at, t.name, false)) }
+            "guid" | "id" => { new.a.id = clean_line(inside(b, mut at, t.name, false)) }
+            // The article that it is taken from has all of this too.
+            "source" => { let _ = inside(b, mut at, t.name, false) }
+            "author" | "dc:creator" => {
+                let all: str = inside(b, mut at, t.name, true)
+                let own: [u8] = all
+                let from: u64 = own.find(0, own.len(), b"<name>")
+                if new.a.by.len() == 0 { new.a.by = plain_line(if from < own.len() { all[from + 6..find_close(own, from, "name")].clone() } else { all }) }
+            }
+            "pubdate" | "published" | "dc:date" | "updated" => {
+                let when: Option<i64> = any_time(inside(b, mut at, t.name, false))
+                // When it was changed is only taken when nothing says when it came.
+                let worth: u64 = if t.name == "updated" { 1 } else { 2 }
+                if when is .Some(_) && worth > new.dated {
+                    new.a.at = when
+                    new.dated = worth
+                }
+            }
+            "content:encoded" | "content" | "description" | "summary" => {
+                let kind: str = attr(t, "type").lower()
+                let worth: u64 = if t.name == "content:encoded" || t.name == "content" { 3 } else if t.name == "description" { 2 } else { 1 }
+                let got: str = inside(b, mut at, t.name, kind == "xhtml")
+                // In Atom a text is only a text when nothing else is said.
+                let text_only: bool = kind == "text" || kind == "text/plain" || (kind.len() == 0 && (t.name == "summary" || t.name == "content"))
+                if worth > new.best && got.trim().len() > 0 {
+                    new.a.html = if text_only { as_html(got).replace("\n", "<br>\n") } else { got }
+                    new.best = worth
+                }
+            }
+            _ => {}
+        }
+        now = .Some(new)
+    }
+    if known { .Some(f) } else { .None }
+}
+
+/// An article has to say something. What it is called is made from the rest when the feed does not say it.
+priv fn finished(a: Article) -> Option<Article> {
+    if a.title.len() == 0 && a.html.len() == 0 && a.link.len() == 0 { return .None }
+    let out: Article = a.clone()
+    if out.id.len() == 0 { out.id = if a.link.len() > 0 { a.link.clone() } else { "${a.title}\n${a.at ?? 0}" } }
+    if out.link.len() == 0 { out.link = page_link(out.id) }
+    .Some(out)
+}
+
+/// Where a page says that its feed is, as it is written there.
+pub fn feed_link(raw: [u8]) -> Option<str> {
+    let text: str = decode_html_file(raw[0..std.num.min(raw.len(), 262_144)])
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() {
+        let t: Tag = next_tag(b, mut at)
+        if t.kind is .End { break }
+        if !(t.kind is .Open) || t.name != "link" { continue }
+        let kind: str = attr(t, "type").lower()
+        if attr(t, "rel").lower().split(" ").contains("alternate") && (kind == "application/rss+xml" || kind == "application/atom+xml") && attr(t, "href").trim().len() > 0 { return .Some(clean_line(attr(t, "href"))) }
+    }
+    .None
+}
+
+/// A short name for an address or an article, the same each time and on each device.
+pub fn feed_mark(of: str) -> str { std.enc.hex_str(std.crypto.sha256(of)[0..12]) }
+
+/// The Message-ID of an article, without the brackets. It is found by this, so that the same article does not come twice.
+pub fn Article.message_id(a: Article, feed: str) -> str { "${feed_mark("$feed\n${a.id}")}@$FEED_DOMAIN" }
+
+/// Words in a header, encoded when they have other letters than those of ASCII.
+priv fn header_words(s: str) -> str {
+    let b: [u8] = s
+    let plain: bool = true
+    for c in b { if c < 32 || c > 126 { plain = false } }
+    if plain && s.len() < 200 && !s.contains("=?") { return s.clone() }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < s.len() {
+        let to: u64 = s.floor_char_boundary(std.num.min(s.len(), from + 45))
+        out.push("=?utf-8?B?${std.enc.base64_str(b[from..to], .Standard)}?=")
+        from = to
+    }
+    std.text.join(out, "\r\n ")
+}
+
+/// The article as the bytes of a message from the feed. It says that a machine wrote it, and nobody can answer.
+pub fn Article.as_mail(a: Article, feed: str, called: str, now: i64) -> Vec<u8> {
+    let subject: str = if a.title.len() > 0 { a.title.clone() } else { called.clone() }
+    let from: str = header_words(clean_line(called).replace("\"", "'").replace("\\", "/"))
+    let body: str = "<html><body>"
+    if a.by.len() > 0 { body.push("<p>By ${as_html(a.by)}</p>\n") }
+    body.push(a.html)
+    if a.link.len() > 0 { body.push("\n<p><a href=\"${as_html(a.link)}\">${as_html(a.link)}</a></p>") }
+    body.push("</body></html>\n")
+    let out: str = "From: ${if from.starts_with("=?") { from } else { "\"$from\"" }} <no-reply@$FEED_DOMAIN>\r\nSubject: ${header_words(clean_line(subject))}\r\nDate: ${mail_date(std.num.min(a.at ?? now, now))}\r\nMessage-ID: <${a.message_id(feed)}>\r\nAuto-Submitted: auto-generated\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    let coded: str = std.enc.base64_str(std.bytes.of_str(body), .Standard)
+    let at: u64 = 0
+    while at < coded.len() {
+        let to: u64 = std.num.min(coded.len(), at + 76)
+        out.push(coded[at..to])
+        out.push("\r\n")
+        at = to
+    }
+    std.bytes.of_str(out)
+}
+
+priv const MONTHS_SAID: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The date of a header, in UTC.
+priv fn mail_date(seconds: i64) -> str {
+    let at: i64 = std.num.clamp(seconds, 0, LAST_SECOND)
+    let c: Civil = civil(at, 0)
+    "${c.day} ${MONTHS_SAID[(c.month - 1).to_u64()]} ${c.year} ${two(c.hour)}:${two(c.minute)}:${two(at % 60)} +0000"
+}
+
+/// The address of a feed or a page, from what somebody writes. Only pages that are encrypted are asked for, so that is what it becomes.
+pub fn feed_address(written: str) -> Option<str> {
+    let t: str = clean_line(written).trim().clone()
+    let low: str = t.lower()
+    let rest: str = t.clone()
+    for head in ["feed:https://", "feed:http://", "feed://", "https://", "http://"] {
+        if low.starts_with(head) {
+            rest = t[head.len()..].clone()
+            break
+        }
+    }
+    let host: str = rest[0..rest.find("/") ?? rest.len()].clone()
+    let name: str = host[0..host.find("?") ?? host.len()].clone()
+    if t.len() > MOST_WORD || rest.contains(" ") || !name.contains(".") || name.starts_with(".") || name.contains("@") { return .None }
+    .Some("https://${name.lower()}${if rest.len() > name.len() { rest[name.len()..].clone() } else { "/" }}")
+}
+
+/// The name of the site in an address.
+pub fn feed_host(address: str) -> str {
+    let rest: str = address[(address.find("://") ?? 0) + (if address.contains("://") { 3 } else { 0 })..].clone()
+    let host: str = rest[0..rest.find("/") ?? rest.len()].clone()
+    if host.starts_with("www.") { host[4..].clone() } else { host }
+}

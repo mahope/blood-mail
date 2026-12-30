@@ -1,0 +1,729 @@
+/// Runs a content stream and records what it draws: a flat list of page objects, each with
+/// its geometry in page space. Rendering, text extraction and object inspection all read it.
+namespace bloodpdf
+
+@derive(Copy, Eq, Show)
+pub enum Blend {
+    Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference
+    Exclusion, Hue, Saturation, Color, Luminosity
+}
+
+/// A resolved paint: a colour, or an index into `Drawing.patterns`.
+@derive(Copy)
+pub struct Paint { pub rgb: Rgb, pub pattern: Option<u64> = .None }
+
+/// The state an object is painted with.
+@derive(Copy)
+pub struct Look {
+    pub fill: Paint
+    pub stroke: Paint
+    pub fill_alpha: f64 = 1.0
+    pub stroke_alpha: f64 = 1.0
+    pub blend: Blend = .Normal
+    pub mask: Option<u64> = .None
+    /// Index into `Drawing.transfers`.
+    pub transfer: Option<u64> = .None
+    /// Index into `Drawing.clips`; 0 is unclipped.
+    pub clip: u64 = 0
+}
+
+pub struct LineStyle {
+    pub width: f64 = 1.0
+    pub cap: u64 = 0
+    pub join: u64 = 0
+    pub miter: f64 = 10.0
+    pub dash: Vec<f64>
+    pub phase: f64 = 0.0
+}
+
+/// One clip; the effective clip is it and all its ancestors.
+pub struct Clip { pub parent: u64, pub path: Path, pub even_odd: bool }
+
+pub struct SoftMask { pub form: Obj, pub ctm: Matrix, pub luminosity: bool, pub backdrop: Vec<f64>, pub transfer: Option<Function> }
+
+/// A tiling or shading pattern in use. `base` is the space its matrix is relative to.
+pub struct PatternUse { pub obj: Obj, pub base: Matrix, pub rgb: Rgb }
+
+pub struct Glyph {
+    pub char: Char
+    /// Maps the 1-unit em to page space.
+    pub matrix: Matrix
+    /// The pen's movement to the next glyph, in page space.
+    pub advance: (f64, f64)
+}
+
+pub struct TextRun {
+    /// Index into `Drawing.fonts`.
+    pub font: u64
+    pub size: f64
+    pub glyphs: Vec<Glyph>
+    pub mode: u64
+    /// The drawing of a Type 3 run follows as separate items.
+    pub type3: bool
+}
+
+pub enum Item {
+    /// `path` is in user space; `ctm` maps it to the page.
+    Path { path: Path, ctm: Matrix, fill: bool, even_odd: bool, stroke: bool, line: LineStyle, look: Look }
+    Text { run: TextRun, ctm: Matrix, line: LineStyle, look: Look }
+    /// The image fills the unit square of `ctm`.
+    Image { image: Obj, res: Dict, ctm: Matrix, look: Look }
+    Shading { shading: Obj, res: Dict, ctm: Matrix, look: Look }
+    GroupStart { isolated: bool, knockout: bool, look: Look }
+    GroupEnd
+    MarkStart { tag: str, mcid: Option<i64>, actual_text: Option<str> }
+    MarkEnd
+}
+
+/// Everything a content stream draws, in order.
+pub struct Drawing {
+    pub items: Vec<Item>
+    pub fonts: Vec<Font>
+    pub clips: Vec<Clip>
+    pub masks: Vec<SoftMask>
+    /// Transfer functions as 256-entry tables for red, green and blue.
+    pub transfers: Vec<Vec<Vec<u8>>>
+    pub patterns: Vec<PatternUse>
+}
+
+struct State {
+    ctm: Matrix
+    fcs: u64 = 0
+    scs: u64 = 0
+    look: Look
+    line: LineStyle
+    tc: f64 = 0.0
+    tw: f64 = 0.0
+    th: f64 = 1.0
+    tl: f64 = 0.0
+    font: Option<u64> = .None
+    size: f64 = 0.0
+    rise: f64 = 0.0
+    mode: u64 = 0
+}
+
+/// The interpreter. Reuse one across pages to share loaded fonts.
+pub struct Interp {
+    pub out: Drawing
+    priv st: State
+    priv stack: Vec<State>
+    priv spaces: Vec<ColorSpace>
+    priv font_keys: Map<str, u64>
+    priv names: GlyphNames
+    priv fallbacks: Vec<Fallback>
+    priv hidden_ocgs: Set<u32>
+    priv hidden: Vec<bool>
+    priv tm: Matrix
+    priv tlm: Matrix
+    priv base: Matrix
+    priv text_clip: Option<Path>
+    priv ops: u64
+    /// Inside an uncoloured pattern or `d1` glyph: colour operators are ignored.
+    priv fixed_color: bool
+}
+
+const MAX_OPS: u64 = 50_000_000
+
+priv fn State.new(ctm: Matrix) -> State {
+    let p = Paint { rgb: BLACK }
+    State { ctm, look: Look { fill: p, stroke: p }, line: LineStyle { dash: [] } }
+}
+
+pub fn Interp.new(d: Doc, move fallbacks: Vec<Fallback>) -> Interp {
+    Interp {
+        out: Drawing.new(), st: State.new(Matrix {}), stack: [], spaces: [.Gray, .Rgb, .Cmyk, .Pattern(.None)]
+        font_keys: Map.new(), names: GlyphNames.load(), fallbacks, hidden_ocgs: d.hidden_layers(), hidden: []
+        tm: Matrix {}, tlm: Matrix {}, base: Matrix {}, text_clip: .None, ops: 0, fixed_color: false
+    }
+}
+
+pub fn Drawing.new() -> Drawing {
+    Drawing { items: [], fonts: [], clips: [Clip { parent: 0, path: Path.new(), even_odd: false }], masks: [], transfers: [], patterns: [] }
+}
+
+/// Everything a page draws, in default user space. Annotations are not included.
+pub fn Doc.draw_page(d: Doc, page: Id) -> Drawing {
+    let it = Interp.new(d, [])
+    it.run_page(d, page, Matrix {})
+    let out = std.mem.replace(mut it.out, Drawing.new())
+    out
+}
+
+/// Interprets a page's content into `it.out`, under `ctm`.
+pub fn Interp.run_page(mut it: Interp, d: Doc, page: Id, ctm: Matrix) {
+    it.start(ctm)
+    let res = d.page_resources(page)
+    let data = d.page_content(page)
+    it.run(d, data, res, 0)
+}
+
+/// Resets the graphics state for a fresh stream.
+pub fn Interp.start(mut it: Interp, ctm: Matrix) {
+    it.st = State.new(ctm)
+    it.stack.clear()
+    it.base = ctm
+    it.hidden.clear()
+    it.text_clip = .None
+    it.fixed_color = false
+}
+
+/// The groups the default configuration turns off.
+pub fn Doc.hidden_layers(d: Doc) -> Set<u32> {
+    let s: Set<u32> = Set.new()
+    let .Dict(c) = d.get(d.trailer, "Root") else { return s }
+    let .Some(oc) = d.get_dict(c, "OCProperties") else { return s }
+    let .Some(cfg) = d.get_dict(oc, "D") else { return s }
+    if d.get_name(cfg, "BaseState") == "OFF" {
+        if d.get_arr(oc, "OCGs") is .Some(xs) { for x in xs { if x is .Ref(n, _) { let _ = s.insert(n) } } }
+        if d.get_arr(cfg, "ON") is .Some(xs) { for x in xs { if x is .Ref(n, _) { let _ = s.remove(n) } } }
+    }
+    // A layer meant for print only stays off the screen.
+    if d.get_arr(oc, "OCGs") is .Some(xs) {
+        for x in xs {
+            let .Some(g) = d.resolve(x).dict() else { continue }
+            let .Some(u) = d.get_dict(g, "Usage") else { continue }
+            let .Some(v) = d.get_dict(u, "View") else { continue }
+            if x is .Ref(n, _) { if d.get_name(v, "ViewState") == "OFF" { let _ = s.insert(n) } }
+        }
+    }
+    if d.get_arr(cfg, "OFF") is .Some(xs) { for x in xs { if x is .Ref(n, _) { let _ = s.insert(n) } } }
+    s
+}
+
+/// Whether an optional-content group or membership dictionary is visible.
+pub fn Doc.layer_visible(d: Doc, o: Obj, hidden: Set<u32>) -> bool {
+    if o is .Ref(n, _) { if hidden.contains(n) { return false } }
+    let .Some(m) = d.resolve(o).dict() else { return true }
+    if d.get_name(m, "Type") != "OCMD" { return true }
+    if d.get_arr(m, "VE") is .Some(ve) { return d.visibility_expr(ve, hidden, 0) }
+    let on: u64 = 0
+    let off: u64 = 0
+    match m.get("OCGs") {
+        .Some(g) => {
+            if g is .Ref(n, _) { if d.resolve(g) is .Dict(_) { if hidden.contains(n) { off += 1 } else { on += 1 } } }
+            if d.resolve(g) is .Arr(xs) { for x in xs { if x is .Ref(n, _) { if hidden.contains(n) { off += 1 } else { on += 1 } } } }
+        }
+        .None => {}
+    }
+    if on + off == 0 { return true }
+    match d.get_name(m, "P") {
+        "AllOn" => off == 0
+        "AnyOff" => off > 0
+        "AllOff" => on == 0
+        _ => on > 0
+    }
+}
+
+priv fn Doc.visibility_expr(d: Doc, e: [Obj], hidden: Set<u32>, depth: u64) -> bool {
+    if e.len() == 0 || depth > 16 { return true }
+    let op = d.resolve(e[0]).name_str().to_owned()
+    let all = true
+    let any = false
+    for i in 1..e.len() {
+        let v = match d.resolve(e[i]) {
+            .Arr(xs) => d.visibility_expr(xs, hidden, depth + 1)
+            _ => d.layer_visible(e[i], hidden)
+        }
+        if v { any = true } else { all = false }
+    }
+    if op == "Or" { any } else if op == "Not" { !any } else { all }
+}
+
+priv fn num(op: Op, i: u64) -> f64 { if i < op.args.len() { op.args[i].as_f64() ?? 0.0 } else { 0.0 } }
+
+priv fn arg_name(op: Op, i: u64) -> str { if i < op.args.len() { op.args[i].name_str().to_owned() } else { "" } }
+
+priv fn Interp.visible(it: Interp) -> bool {
+    for h in it.hidden { if h { return false } }
+    true
+}
+
+priv fn Interp.emit(mut it: Interp, move i: Item) { if it.visible() { it.out.items.push(move i) } }
+
+fn Interp.add_clip(mut it: Interp, move path: Path, even_odd: bool) {
+    it.out.clips.push(Clip { parent: it.st.look.clip, path, even_odd })
+    it.st.look.clip = it.out.clips.len() - 1
+}
+
+/// Runs one content stream with its resources.
+pub fn Interp.run(mut it: Interp, d: Doc, data: [u8], res: Dict, depth: u64) {
+    if depth > 24 { return }
+    let floor = it.stack.len()
+    let marks = it.hidden.len()
+    let path = Path.new()
+    let cur: (f64, f64) = (0.0, 0.0)
+    let clip_next: u64 = 0
+    let at: u64 = 0
+    while true {
+        let .Some(op) = next_op(data, mut at) else { break }
+        it.ops += 1
+        if it.ops > MAX_OPS { break }
+        let n = op.args.len()
+        match op.name {
+            "q" => { if it.stack.len() < 4096 { it.stack.push(it.st.clone()) } }
+            "Q" => { if it.stack.len() > floor { if (try it.stack.pop()).ok() is .Some(s) { it.st = s.clone() } } }
+            "cm" => { if n >= 6 { it.st.ctm = Matrix.new(num(op, 0), num(op, 1), num(op, 2), num(op, 3), num(op, 4), num(op, 5)).then(it.st.ctm) } }
+            "w" => it.st.line.width = fabs(num(op, 0))
+            "J" => it.st.line.cap = fclamp(num(op, 0), 0.0, 2.0).to_u64()
+            "j" => it.st.line.join = fclamp(num(op, 0), 0.0, 2.0).to_u64()
+            "M" => it.st.line.miter = num(op, 0)
+            "d" => { if n >= 1 { it.set_dash(d.nums(op.args[0]), num(op, 1)) } }
+            "gs" => it.ext_state(d, res, arg_name(op, 0))
+            "m" => {
+                cur = (num(op, 0), num(op, 1))
+                path.move_to(cur.0, cur.1)
+            }
+            "l" => {
+                cur = (num(op, 0), num(op, 1))
+                if path.is_empty() { path.move_to(cur.0, cur.1) } else { path.line_to(cur.0, cur.1) }
+            }
+            "c" => {
+                path.curve_to(num(op, 0), num(op, 1), num(op, 2), num(op, 3), num(op, 4), num(op, 5))
+                cur = (num(op, 4), num(op, 5))
+            }
+            "v" => {
+                path.curve_to(cur.0, cur.1, num(op, 0), num(op, 1), num(op, 2), num(op, 3))
+                cur = (num(op, 2), num(op, 3))
+            }
+            "y" => {
+                path.curve_to(num(op, 0), num(op, 1), num(op, 2), num(op, 3), num(op, 2), num(op, 3))
+                cur = (num(op, 2), num(op, 3))
+            }
+            "h" => path.close()
+            "re" => {
+                path.rect(num(op, 0), num(op, 1), num(op, 2), num(op, 3))
+                cur = (num(op, 0), num(op, 1))
+            }
+            "W" => clip_next = 1
+            "W*" => clip_next = 2
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
+                let o: view str = op.name
+                if o == "s" || o == "b" || o == "b*" { path.close() }
+                let fill = o == "f" || o == "F" || o == "f*" || o == "B" || o == "B*" || o == "b" || o == "b*"
+                let stroke = o == "S" || o == "s" || o == "B" || o == "B*" || o == "b" || o == "b*"
+                let done = std.mem.replace(mut path, Path.new())
+                if (fill || stroke) && !done.is_empty() {
+                    it.emit(.Path {
+                        path: done.clone(), ctm: it.st.ctm, fill, even_odd: o.ends_with("*"), stroke, line: it.st.line.clone()
+                        look: it.st.look
+                    })
+                }
+                if clip_next > 0 { it.add_clip(done.transform(it.st.ctm), clip_next == 2) }
+                clip_next = 0
+            }
+            "g" | "rg" | "k" | "G" | "RG" | "K" => {
+                let cs: u64 = if op.name == "g" || op.name == "G" { 0 } else if op.name == "rg" || op.name == "RG" { 1 } else { 2 }
+                let v: Vec<f64> = []
+                for i in 0..n { v.push(num(op, i)) }
+                it.set_color(op.name == "g" || op.name == "rg" || op.name == "k", cs, v, .None)
+            }
+            "cs" | "CS" => {
+                let nm = arg_name(op, 0)
+                let i = it.space(d, name(nm), res)
+                let init = it.spaces[i].initial()
+                it.set_color(op.name == "cs", i, init, .None)
+            }
+            "sc" | "scn" | "SC" | "SCN" => {
+                let fill = op.name == "sc" || op.name == "scn"
+                let v: Vec<f64> = []
+                let pat: Option<u64> = .None
+                for i in 0..n {
+                    if op.args[i] is .Name(pn) { pat = it.pattern(d, res, pn) } else { v.push(num(op, i)) }
+                }
+                let cs = if fill { it.st.fcs } else { it.st.scs }
+                it.set_color(fill, cs, v, pat)
+            }
+            "sh" => {
+                let nm = arg_name(op, 0)
+                if d.get_dict(res, "Shading") is .Some(m) {
+                    if m.get(nm) is .Some(s) { it.emit(.Shading { shading: s.to_owned(), res: res.clone(), ctm: it.st.ctm, look: it.st.look }) }
+                }
+            }
+            "BI" => { if n == 1 { it.emit(.Image { image: op.args[0].clone(), res: res.clone(), ctm: it.st.ctm, look: it.st.look }) } }
+            "Do" => {
+                let nm = arg_name(op, 0)
+                if d.get_dict(res, "XObject") is .Some(m) {
+                    if m.get(nm) is .Some(x) { it.xobject(d, x, res, depth) }
+                }
+            }
+            "BT" => {
+                it.tm = Matrix {}
+                it.tlm = Matrix {}
+            }
+            "ET" => { if it.text_clip is .Some(p) {
+                let q = p.clone()
+                it.text_clip = .None
+                it.add_clip(move q, false)
+            } }
+            "Tc" => it.st.tc = num(op, 0)
+            "Tw" => it.st.tw = num(op, 0)
+            "Tz" => it.st.th = num(op, 0) / 100.0
+            "TL" => it.st.tl = num(op, 0)
+            "Ts" => it.st.rise = num(op, 0)
+            "Tr" => it.st.mode = fclamp(num(op, 0), 0.0, 7.0).to_u64()
+            "Tf" => {
+                it.st.font = it.font(d, res, arg_name(op, 0))
+                it.st.size = num(op, 1)
+            }
+            "Td" => it.next_line(num(op, 0), num(op, 1))
+            "TD" => {
+                it.st.tl = -num(op, 1)
+                it.next_line(num(op, 0), num(op, 1))
+            }
+            "Tm" => {
+                it.tlm = Matrix.new(num(op, 0), num(op, 1), num(op, 2), num(op, 3), num(op, 4), num(op, 5))
+                it.tm = it.tlm
+            }
+            "T*" => it.next_line(0.0, -it.st.tl)
+            "Tj" => { if n >= 1 { it.show(d, op.args.view_of()[0..1], res, depth) } }
+            "TJ" => { if n >= 1 { if op.args[0] is .Arr(xs) { it.show(d, xs, res, depth) } } }
+            "'" => {
+                it.next_line(0.0, -it.st.tl)
+                if n >= 1 { it.show(d, op.args.view_of()[0..1], res, depth) }
+            }
+            "\"" => {
+                it.st.tw = num(op, 0)
+                it.st.tc = num(op, 1)
+                it.next_line(0.0, -it.st.tl)
+                if n >= 3 { it.show(d, op.args.view_of()[2..3], res, depth) }
+            }
+            "BMC" | "BDC" => it.begin_mark(d, op, res)
+            "EMC" => {
+                if it.hidden.len() > marks {
+                    it.emit(.MarkEnd)
+                    it.hidden.truncate(it.hidden.len() - 1)
+                }
+            }
+            "d1" => it.fixed_color = true
+            _ => {}
+        }
+    }
+    while it.hidden.len() > marks {
+        it.emit(.MarkEnd)
+        it.hidden.truncate(it.hidden.len() - 1)
+    }
+    if it.stack.len() > floor {
+        it.st = it.stack[floor].clone()
+        it.stack.truncate(floor)
+    }
+}
+
+priv fn Interp.set_dash(mut it: Interp, move v: Vec<f64>, phase: f64) {
+    let sum: f64 = 0.0
+    for x in v {
+        if x < 0.0 { sum = -1.0e30 }
+        sum += x
+    }
+    it.st.line.dash = if sum > 0.0 { v } else { [] }
+    it.st.line.phase = phase
+}
+
+priv fn Interp.begin_mark(mut it: Interp, d: Doc, op: Op, res: Dict) {
+    let tag = arg_name(op, 0)
+    let hide = false
+    let mcid: Option<i64> = .None
+    let actual: Option<str> = .None
+    if op.args.len() >= 2 {
+        let props: view Obj = op.args[1]
+        if props is .Name(pn) {
+            if d.get_dict(res, "Properties") is .Some(ps) {
+                if ps.get(pn) is .Some(v) {
+                    if tag == "OC" { hide = !d.layer_visible(v, it.hidden_ocgs) }
+                    props = d.resolve(v)
+                }
+            }
+        }
+        if props.dict() is .Some(m) {
+            if m.has("MCID") { mcid = .Some(d.get_int(m, "MCID", 0)) }
+            actual = d.get_text(m, "ActualText")
+        }
+    }
+    it.hidden.push(hide)
+    it.emit(.MarkStart { tag, mcid, actual_text: actual })
+}
+
+/// Index of a colour space, loading it when it isn't a device space.
+priv fn Interp.space(mut it: Interp, d: Doc, o: Obj, res: Dict) -> u64 {
+    if o is .Name(n) {
+        // A default space overrides its device space.
+        let def: view str = match n { "DeviceGray" => "DefaultGray", "DeviceRGB" => "DefaultRGB", "DeviceCMYK" => "DefaultCMYK", _ => "" }
+        let over = false
+        if def != "" { if d.get_dict(res, "ColorSpace") is .Some(m) { over = m.has(def) } }
+        if over { return it.space(d, name(def), res) }
+        if n == "DeviceGray" || n == "G" { return 0 }
+        if n == "DeviceRGB" || n == "RGB" { return 1 }
+        if n == "DeviceCMYK" || n == "CMYK" { return 2 }
+        if n == "Pattern" { return 3 }
+    }
+    let c = d.color_space(o, res) catch { _ => ColorSpace.Gray }
+    it.spaces.push(move c)
+    it.spaces.len() - 1
+}
+
+priv fn Interp.set_color(mut it: Interp, fill: bool, cs: u64, v: [f64], pat: Option<u64>) {
+    if it.fixed_color { return }
+    let rgb = BLACK
+    let c: view ColorSpace = it.spaces[cs]
+    if c is .Pattern(b) {
+        if b is .Some(x) { if v.len() > 0 { rgb = x.view().to_rgb(v) } }
+        if pat is .Some(i) { it.out.patterns[i].rgb = rgb }
+    } else { rgb = c.to_rgb(v) }
+    let p = Paint { rgb, pattern: pat }
+    if fill {
+        it.st.fcs = cs
+        it.st.look.fill = p
+    } else {
+        it.st.scs = cs
+        it.st.look.stroke = p
+    }
+}
+
+priv fn Interp.pattern(mut it: Interp, d: Doc, res: Dict, n: str) -> Option<u64> {
+    let .Some(m) = d.get_dict(res, "Pattern") else { return .None }
+    let .Some(p) = m.get(n) else { return .None }
+    if d.resolve(p).dict() is .None { return .None }
+    it.out.patterns.push(PatternUse { obj: p.to_owned(), base: it.base, rgb: BLACK })
+    .Some(it.out.patterns.len() - 1)
+}
+
+pub fn blend_named(n: str) -> Option<Blend> {
+    match n {
+        "Normal" | "Compatible" => .Some(.Normal)
+        "Multiply" => .Some(.Multiply)
+        "Screen" => .Some(.Screen)
+        "Overlay" => .Some(.Overlay)
+        "Darken" => .Some(.Darken)
+        "Lighten" => .Some(.Lighten)
+        "ColorDodge" => .Some(.ColorDodge)
+        "ColorBurn" => .Some(.ColorBurn)
+        "HardLight" => .Some(.HardLight)
+        "SoftLight" => .Some(.SoftLight)
+        "Difference" => .Some(.Difference)
+        "Exclusion" => .Some(.Exclusion)
+        "Hue" => .Some(.Hue)
+        "Saturation" => .Some(.Saturation)
+        "Color" => .Some(.Color)
+        "Luminosity" => .Some(.Luminosity)
+        _ => .None
+    }
+}
+
+priv fn Interp.ext_state(mut it: Interp, d: Doc, res: Dict, n: str) {
+    let .Some(all) = d.get_dict(res, "ExtGState") else { return }
+    let .Some(g) = d.get_dict(all, n) else { return }
+    if g.has("LW") { it.st.line.width = d.get_f64(g, "LW", 1.0) }
+    if g.has("LC") { it.st.line.cap = std.num.clamp(d.get_int(g, "LC", 0), 0, 2).to_u64() }
+    if g.has("LJ") { it.st.line.join = std.num.clamp(d.get_int(g, "LJ", 0), 0, 2).to_u64() }
+    if g.has("ML") { it.st.line.miter = d.get_f64(g, "ML", 10.0) }
+    if d.get_arr(g, "D") is .Some(xs) { if xs.len() >= 2 { it.set_dash(d.nums(xs[0]), d.resolve(xs[1]).as_f64() ?? 0.0) } }
+    if d.get_arr(g, "Font") is .Some(xs) {
+        if xs.len() >= 2 {
+            it.st.font = it.font_obj(d, xs[0])
+            it.st.size = d.resolve(xs[1]).as_f64() ?? 0.0
+        }
+    }
+    if g.has("ca") { it.st.look.fill_alpha = fclamp(d.get_f64(g, "ca", 1.0), 0.0, 1.0) }
+    if g.has("CA") { it.st.look.stroke_alpha = fclamp(d.get_f64(g, "CA", 1.0), 0.0, 1.0) }
+    match d.get(g, "BM") {
+        .Name(b) => it.st.look.blend = blend_named(b) ?? .Normal
+        .Arr(xs) => {
+            let done = false
+            for x in xs { if !done { if blend_named(d.resolve(x).name_str()) is .Some(b) {
+                it.st.look.blend = b
+                done = true
+            } } }
+        }
+        _ => {}
+    }
+    let tk = if g.has("TR2") { "TR2" } else { "TR" }
+    if g.has(tk) {
+        it.st.look.transfer = .None
+        let fs: Vec<Obj> = []
+        match d.get(g, tk) {
+            .Name(_) | .Null => {}
+            .Arr(xs) => { for x in xs { fs.push(x.clone()) } }
+            _ => { for _ in 0..3 { fs.push(g.take_copy(tk)) } }
+        }
+        if fs.len() >= 3 {
+            let tables: Vec<Vec<u8>> = []
+            for i in 0..3u64 {
+                let t: Vec<u8> = []
+                let f = d.function(fs[i]) catch { _ => Function.Identity }
+                for k in 0..256u64 { t.push(unit8(nth(f.eval([k.to_f64() / 255.0]), 0))) }
+                tables.push(t)
+            }
+            it.out.transfers.push(tables)
+            it.st.look.transfer = .Some(it.out.transfers.len() - 1)
+        }
+    }
+    match d.get(g, "SMask") {
+        .Name(_) => it.st.look.mask = .None
+        .Dict(m) => {
+            let tr: Option<Function> = .None
+            if m.get("TR") is .Some(t) { if !d.resolve(t).is_name("Identity") { tr = (try d.function(t)).ok() } }
+            it.out.masks.push(SoftMask {
+                form: m.take_copy("G"), ctm: it.st.ctm, luminosity: d.get_name(m, "S") == "Luminosity"
+                backdrop: d.get_nums(m, "BC"), transfer: tr
+            })
+            it.st.look.mask = .Some(it.out.masks.len() - 1)
+        }
+        _ => {}
+    }
+}
+
+priv fn Interp.xobject(mut it: Interp, d: Doc, x: Obj, res: Dict, depth: u64) {
+    let .Stream(s) = d.resolve(x) else { return }
+    if s.dict.get("OC") is .Some(oc) { if !d.layer_visible(oc, it.hidden_ocgs) { return } }
+    let sub = d.get_name(s.dict, "Subtype")
+    if sub == "Image" {
+        it.emit(.Image { image: x.clone(), res: res.clone(), ctm: it.st.ctm, look: it.st.look })
+        return
+    }
+    if sub == "Form" || s.dict.has("BBox") { it.form(d, s, res, depth) }
+}
+
+/// Runs a form XObject under the current state.
+pub fn Interp.form(mut it: Interp, d: Doc, s: Stream, res: Dict, depth: u64) {
+    if depth > 20 { return }
+    let saved = it.st.clone()
+    let base = it.base
+    let tm = it.tm
+    let tlm = it.tlm
+    it.st.ctm = Matrix.from_nums(d.get_nums(s.dict, "Matrix")).then(it.st.ctm)
+    it.base = it.st.ctm
+    if Rect.from_nums(d.get_nums(s.dict, "BBox")) is .Some(b) { it.add_clip(Path.of_rect(b).transform(it.st.ctm), false) }
+    let group = false
+    if d.get_dict(s.dict, "Group") is .Some(g) {
+        if d.get_name(g, "S") == "Transparency" {
+            let knock = d.get_bool(g, "K", false)
+            let l = it.st.look
+            // A plain non-isolated group is the same as drawing its parts directly.
+            if d.get_bool(g, "I", false) || knock || l.fill_alpha < 1.0 || !(l.blend is .Normal) || l.mask is .Some(_) {
+                group = true
+                it.emit(.GroupStart { isolated: d.get_bool(g, "I", false), knockout: knock, look: l })
+                it.st.look.fill_alpha = 1.0
+                it.st.look.stroke_alpha = 1.0
+                it.st.look.blend = .Normal
+                it.st.look.mask = .None
+            }
+        }
+    }
+    let data = d.decode(s) catch { _ => [] }
+    let own: Dict = match d.get_dict(s.dict, "Resources") { .Some(r) => r.to_owned(), .None => res.clone() }
+    let hid = it.hidden.len()
+    it.run(d, data, own, depth + 1)
+    it.hidden.truncate(hid)
+    if group { it.emit(.GroupEnd) }
+    it.st = move saved
+    it.base = base
+    it.tm = tm
+    it.tlm = tlm
+}
+
+priv fn Interp.font(mut it: Interp, d: Doc, res: Dict, n: str) -> Option<u64> {
+    if d.get_dict(res, "Font") is .Some(m) { if m.get(n) is .Some(o) { return it.font_obj(d, o) } }
+    // Text in an unknown font is still text: use Helvetica.
+    let f = Dict.typed("Font")
+    f.set("Subtype", name("Type1"))
+    f.set("BaseFont", name("Helvetica"))
+    it.font_obj(d, .Dict(f))
+}
+
+priv fn Interp.font_obj(mut it: Interp, d: Doc, o: Obj) -> Option<u64> {
+    let key: str = ""
+    if o is .Ref(r, _) { key = "R$r" } else {
+        let b: Vec<u8> = []
+        write_obj(mut b, o)
+        key = std.text.from_utf8_lossy(b)
+    }
+    if it.font_keys.lookup(key) is .Some(i) { return .Some(i) }
+    let .Some(m) = d.resolve(o).dict() else { return .None }
+    let f = try d.load_font(m, it.names, it.fallbacks)
+    match move f {
+        .Ok(x) => {
+            it.out.fonts.push(x)
+            let i = it.out.fonts.len() - 1
+            it.font_keys.insert(key, i)
+            .Some(i)
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn Interp.next_line(mut it: Interp, x: f64, y: f64) {
+    it.tlm = Matrix.translate(x, y).then(it.tlm)
+    it.tm = it.tlm
+}
+
+/// Shows strings, with `TJ` adjustments between them.
+priv fn Interp.show(mut it: Interp, d: Doc, parts: [Obj], res: Dict, depth: u64) {
+    let .Some(fi) = it.st.font else { return }
+    let size = it.st.size
+    let th = it.st.th
+    let glyphs: Vec<Glyph> = []
+    let f = std.mem.replace(mut it.out.fonts[fi], empty_font())
+    let type3 = f.kind is .Type3
+    let unit = if type3 { fabs(f.matrix.a) } else { 0.001 }
+    if type3 && unit == 0.0 { unit = 0.001 }
+    for p in parts {
+        if p is .Str(s) {
+            for c in f.decode(s) {
+                let trm = Matrix.new(size * th, 0.0, 0.0, size, 0.0, it.st.rise).then(it.tm).then(it.st.ctm)
+                if f.vertical { trm = Matrix.translate(-c.origin.0 / 1000.0, -c.origin.1 / 1000.0).then(trm) }
+                let extra = it.st.tc + (if c.bytes == 1 && c.code == 32 { it.st.tw } else { 0.0 })
+                let adv = c.width * unit * size + extra
+                let (dx, dy): (f64, f64) = if f.vertical { (0.0, adv) } else { (adv * th, 0.0) }
+                let before = it.tm.then(it.st.ctm)
+                it.tm = Matrix.translate(dx, dy).then(it.tm)
+                let after = it.tm.then(it.st.ctm)
+                glyphs.push(Glyph { char: c.clone(), matrix: trm, advance: (after.e - before.e, after.f - before.f) })
+            }
+        } else if p.as_f64() is .Some(k) {
+            let t = -k / 1000.0 * size
+            it.tm = if f.vertical { Matrix.translate(0.0, t).then(it.tm) } else { Matrix.translate(t * th, 0.0).then(it.tm) }
+        }
+    }
+    let mode = it.st.mode
+    if mode >= 4 && !type3 {
+        let p = match it.text_clip { .Some(x) => x.clone(), .None => Path.new() }
+        for g in glyphs { p.append(f.outline(g.char), g.matrix) }
+        it.text_clip = .Some(p)
+    }
+    let procs: Vec<(Matrix, Stream)> = []
+    let own: Dict = res.clone()
+    if type3 && depth < 8 && mode != 3 {
+        if f.resources is .Some(r) { own = r.clone() }
+        for g in glyphs {
+            let n: view str = f.encoding[g.char.code.to_u64() & 255]
+            if n == "" { continue }
+            if d.get(f.char_procs, n) is .Stream(s) { procs.push((f.matrix.then(g.matrix), s.clone())) }
+        }
+    }
+    it.out.fonts[fi] = move f
+    let run = TextRun { font: fi, size, glyphs, mode, type3 }
+    it.emit(.Text { run, ctm: it.st.ctm, line: it.st.line.clone(), look: it.st.look })
+    for p in procs {
+        let saved = it.st.clone()
+        let tm = it.tm
+        let tlm = it.tlm
+        let fixed = it.fixed_color
+        it.st.ctm = p.0
+        it.st.line = LineStyle { dash: [] }
+        let data = d.decode(p.1) catch { _ => [] }
+        it.run(d, data, own, depth + 1)
+        it.st = move saved
+        it.tm = tm
+        it.tlm = tlm
+        it.fixed_color = fixed
+    }
+}
+
+priv fn empty_font() -> Font {
+    Font {
+        kind: .Type1, name: "", embedded: false, vertical: false, encoding: [], char_procs: Dict.new(), resources: .None
+        matrix: Matrix {}, ascent: 0.0, descent: 0.0, flags: 0, program: .None, widths: [], cid_widths: Map.new()
+        default_width: 0.0, v_default: (0.0, 0.0), v_metrics: Map.new(), cmap: CMap.new(), to_unicode: .None
+        cid_unicode: .None, cid_to_gid: [], gid_unicode: Map.new(), gids: [], texts: [], fake_bold: false
+        fake_italic: false, substitute: false
+    }
+}

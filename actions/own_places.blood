@@ -1,0 +1,141 @@
+namespace actions
+
+// Coloured marks, 1 to 9, and folders that are only in this program. Which threads are there is a fact about them: store/own_places.blood. What a
+// mark is called, and that a folder is there, is a thing. See docs/adr/0028-things.md.
+
+/// A mark, or a folder of the owner's own.
+@derive(Eq, Show)
+pub struct OwnPlace {
+    /// From 1 to 9 for a mark. A folder has a higher number.
+    pub place: i64
+    pub name: str
+    /// How many threads are there, as far as the caller sees them.
+    pub threads: i64 = 0
+}
+
+pub fn OwnPlace.is_mark(p: OwnPlace) -> bool { p.place <= store.MOST_MARKS }
+
+/// Whether the program decides what is there: new senders, and those that the owner does not let in. See store/new_senders.blood.
+pub fn OwnPlace.is_room(p: OwnPlace) -> bool { p.place == store.NEW_SENDERS || p.place == store.KEPT_OUT }
+
+priv const MARK_KIND: str = "mark"
+priv const FOLDER_KIND: str = "folder"
+/// What the marks are called until the owner gives them other names.
+priv const MARK_NAMES: [str; 9] = ["Urgent", "Paid", "To do", "Waiting", "Important", "Private", "Work", "Later", "Idea"]
+
+priv fn name_of_thing(t: store.Thing) -> str {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes(t.value, 8)
+    if v is .Some(x) && part(x, "name") is .Some(.Str { value }) { value.clone() } else { "" }
+}
+
+/// The marks in their order, and then the folders by name. An agent hears of a folder only when something that it may see is there: what a folder is
+/// called can say something about the rest.
+priv fn own_places(mut s: store.Store, who: Caller) -> Vec<OwnPlace> needs { std.sys.Fs } fails { store.Error } {
+    let counts: Map<i64, i64> = s.own_counts([a.id for a in s.accounts()? if who.sees(a.id)])?
+    let names: Map<i64, str> = Map.new()
+    for t in s.things(MARK_KIND)? { let _ = names.insert(t.place, name_of_thing(t)) }
+    let out: Vec<OwnPlace> = []
+    for i in 0..MARK_NAMES.len() {
+        let n: i64 = i.to_i64() + 1
+        let own: str = names.get_cloned(n) ?? ""
+        out.push(OwnPlace { place: n, name: if own.len() > 0 { own } else { MARK_NAMES[i].clone() }, threads: counts.get_cloned(n) ?? 0 })
+    }
+    if s.keeps_apart()? {
+        let (new, kept): (i64, i64) = s.held_counts([a.id for a in s.accounts()? if who.sees(a.id)])?
+        out.push(OwnPlace { place: store.NEW_SENDERS, name: "New senders", threads: new })
+        out.push(OwnPlace { place: store.KEPT_OUT, name: "Not let in", threads: kept })
+    }
+    let folders: Vec<OwnPlace> = []
+    for t in s.things(FOLDER_KIND)? {
+        let place: i64 = number_named(t.name)
+        let name: str = name_of_thing(t)
+        // One that another version made, and this one does not understand, is left alone.
+        if place <= store.KEPT_OUT || name.len() == 0 { continue }
+        let threads: i64 = counts.get_cloned(place) ?? 0
+        if who.owner || threads > 0 { folders.push(OwnPlace { place, name, threads }) }
+    }
+    folders.sort_by { a, b => a.name.lower().cmp(b.name.lower()) }
+    for f in folders { out.push(f.clone()) }
+    out
+}
+
+priv fn number_named(name: str) -> i64 {
+    let n: Option<i64> = try std.text.parse_i64(name)
+    n ?? 0
+}
+
+priv fn need_place(mut s: store.Store, who: Caller, place: i64) -> OwnPlace needs { std.sys.Fs } fails { store.Error } {
+    for p in own_places(mut s, who)? { if p.place == place { return p.clone() } }
+    fail .NotFound { what: "place $place" }
+}
+
+/// The same, for one that the owner fills.
+priv fn need_own(mut s: store.Store, who: Caller, place: i64) needs { std.sys.Fs } fails { store.Error } {
+    let p: OwnPlace = need_place(mut s, who, place)?
+    if p.is_room() { fail .Invalid { why: "the program decides what is in ${p.name}. Let a sender in, or keep it out" } }
+}
+
+priv fn put_own(mut s: store.Store, who: Caller, threads: Vec<i64>, place: i64, on: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    need_own(mut s, who, place)?
+    .Changed { undo: s.set_thread_facts(threads, store.own_kind(place), if on { "yes" } else { "" }, who.actor(), Action.PutOwn.spec().name, now, who.agent)?, missed: [] }
+}
+
+priv fn good_own_name(mut s: store.Store, who: Caller, name: str, own: i64) -> str needs { std.sys.Fs } fails { store.Error } {
+    let n: str = core.clean_line(name).trim().clone()
+    if n.len() == 0 { fail .Invalid { why: "it needs a name" } }
+    if n.len() > store.MAX_NAME { fail .Invalid { why: "the name is too long" } }
+    let mark: bool = own != 0 && own <= store.MOST_MARKS
+    for p in own_places(mut s, who)? { if p.place != own && p.is_mark() == mark && p.name.lower() == n.lower() { fail .Invalid { why: "there is one called ${p.name} already" } } }
+    n
+}
+
+priv fn thing_called(place: i64, name: str) -> store.Thing {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.end_object()
+    if place <= store.MOST_MARKS { store.Thing { name: "mark-$place", kind: MARK_KIND.clone(), place, value: w.finish() } } else { store.Thing { name: "$place", kind: FOLDER_KIND.clone(), value: w.finish() } }
+}
+
+priv fn name_own(mut s: store.Store, who: Caller, place: i64, name: str, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    need_own(mut s, who, place)?
+    let n: str = good_own_name(mut s, who, name, place)?
+    let undo: Option<i64> = s.keep_things([thing_called(place, n)], who.actor(), Action.NameOwn.spec().name, now)?
+    .Own { list: own_places(mut s, who)?, undo }
+}
+
+/// Makes a folder that no server knows of.
+priv fn make_own(mut s: store.Store, who: Caller, name: str, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let n: str = good_own_name(mut s, who, name, 0)?
+    let undo: Option<i64> = s.keep_things([thing_called(s.new_place()?, n)], who.actor(), Action.MakeOwn.spec().name, now)?
+    .Own { list: own_places(mut s, who)?, undo }
+}
+
+/// Takes a folder away. The mail stays where it is, and what was in the folder is there again when this is undone.
+priv fn remove_own(mut s: store.Store, who: Caller, place: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    need_own(mut s, who, place)?
+    if place <= store.MOST_MARKS { fail .Invalid { why: "a mark can get another name, and cannot be removed" } }
+    let undo: Option<i64> = s.drop_things(["$place"], who.actor(), Action.RemoveOwn.spec().name, now)?
+    .Own { list: own_places(mut s, who)?, undo }
+}
+
+priv fn put_own_places(mut w: std.json.Writer, list: Vec<OwnPlace>, undo: Option<i64>) {
+    w.key("places")
+    w.begin_array()
+    for p in list {
+        w.begin_object()
+        w.field_i64("place", p.place)
+        w.field_str("kind", if p.is_mark() { MARK_KIND } else if p.is_room() { "senders" } else { FOLDER_KIND })
+        w.field_str("name", p.name)
+        w.field_i64("threads", p.threads)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_opt("undo", undo)
+}
+
+priv fn own_places_in(v: std.json.Value) -> Vec<OwnPlace> fails { Refusal } {
+    let out: Vec<OwnPlace> = []
+    for x in list_in(v, "places")? { out.push(OwnPlace { place: int_in(x, "place")?, name: str_in(x, "name")?, threads: int_in(x, "threads")? }) }
+    out
+}
