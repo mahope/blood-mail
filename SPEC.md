@@ -218,6 +218,8 @@ follows direction 5, *Line*, in `spikes/inbox`.
   list under it, an answer goes from the address that the message came to, and a new message from the account that is open or the address
   used last. Any signature can be chosen for one message, and another address takes its own again
   ([decision](docs/adr/0019-who-it-is-from.md)).
+- **A template never goes out half filled in.** What is not known is a field with a name, `Tab` goes to the next, and `actions` refuses to send a message with one left,
+  whoever asks and however often. An address is never used as a name. Short answers are templates that are sent with two keys, and can be taken back as all mail can.
 - **Undo stands beside what it undoes**, and Stop holds back everything an agent has written, also what is on its way.
 - **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads.
 - **Marks** are for doing one thing to many: `X`, `Shift` with a move or a click, `Ctrl` with a click, `Ctrl+A`. A mark belongs

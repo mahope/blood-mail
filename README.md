@@ -114,6 +114,14 @@ build/mail signature remove 1 --short
 build/mail write 1 --signature "The shop"                  # only this message. Or a number, none, or on for that of the address
 ```
 
+Texts that you use again are templates. What stands in braces is filled in, or has to be before the message can be sent:
+
+```sh
+build/mail template write "Meeting" "Hello {first name}, it is on {date}."   # --quick makes it a short answer
+build/mail template list                                                     # with what has to be filled in
+build/mail template use 12 "Meeting"                                         # in draft 12, over what is written there
+```
+
 A signature from an HTML file is sent as it was, with its tables, styles and pictures by `https` address. Scripts, forms, style sheets, hidden
 text and everything else that is not known to be harmless are left out, and you are told what. Its pictures are fetched
 once when you keep it, to show them in the window, and again only with `mail signature fetch 1`. Whoever has them learns your internet address then. What is sent has only their address.
@@ -262,6 +270,19 @@ While you write:
 | `Ctrl+Shift+G` | All your signatures, to choose another one for this message |
 | `Ctrl+Shift+S` | Leaves the signature out of this message, or puts it back |
 | `Ctrl+Shift+F` | Add a file |
+| `Ctrl+Shift+T` | Your templates, to put one where the cursor is |
+| `Tab`, `Shift+Tab` when a template has fields | The next field, or the one before |
+
+A template is a text that you keep, with places to fill in: "Hello {first name}, it is on {date}". `{first name}`, `{name}` and `{subject}` are filled in from the
+message, when the recipient has a name. An address is never used as one. Any other words in braces are a field that you fill in, and a message with a field left is never
+sent: not by pressing Send twice, not at a later time, and not by the command line or an agent. Braces that you write yourself are only braces. Write
+templates under Settings, Signatures, or save what you have written with `Ctrl+K` and "Save this as a template".
+
+`Shift+R` on a message shows short answers, such as "Thank you!", and a digit sends one at once to the one who wrote. It can be taken back for as long as
+other messages. Mark a template as a short answer, and yours are there in the place of ours.
+
+"Edit the quote" under an answer puts the quoted message in your text, so that you can answer it line by line or take out what nobody needs. `Enter` in a quote splits
+it, and `Enter` on two empty lines after each other leaves it. It is text from then on, without its layout and pictures.
 
 You see the formatting and never the marks, and a `*` that you type is a `*`. What you paste is text, because `ui` does not give the
 formatting of what was copied in another program yet. An address that you paste on chosen words makes them a link.

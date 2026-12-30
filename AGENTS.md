@@ -116,6 +116,8 @@ tests both in a few seconds, without building anything.
   the server for something that was just put there.
 - What looks like a mistake before sending is found in `compose/check.blood` and `actions/findings.blood`, never in the window or the command line. It
   never stops anybody, and says nothing that who asks cannot read ([ADR 16](docs/adr/0016-check-before-sending.md)).
+- A field of a template is `[{name}](fill:)` in a draft, and is made by `compose/template.blood` and nothing else. `no_fields` in `actions/send.blood` refuses to
+  send a message with one, every time and for everybody. Braces that somebody wrote are letters.
 - A message with a chosen time is in the same queue, and nothing may hurry it: `posts.at` is looked at wherever `posts.due` is. 12 hours late is a draft again
   ([ADR 18](docs/adr/0018-later.md)).
 - A time is read from words once, by `core.when`, and is a moment in UTC from then on. The clock and the zone are passed in. Only the daemon looks at the clock for it.

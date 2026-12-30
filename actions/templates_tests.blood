@@ -1,0 +1,90 @@
+namespace actions
+
+/// Keeps a template, and gives its name.
+priv fn kept_text(mut s: store.Store, title: str, text: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let .Templates { list, .. } = run(mut s, Caller.owner(), .WriteTemplate { template: Template { title: title.clone(), text: text.clone() } }, NOW)? else { fail .Failed { why: "no templates" } }
+    for t in list { if t.title == title { return t.name.clone() } }
+    fail .Failed { why: "it is not kept" }
+}
+
+priv fn plan_to(mut s: store.Store, account: i64, to: str, body: str) -> store.Saved needs { std.sys.Fs } fails { Refusal, store.Error } {
+    saved(mut s, Caller.owner(), .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(account), to: .Some(to.clone()), subject: .Some("Plan"), body: .Some(body.clone()) } })?
+}
+
+test "nobody sends a message with a field in it: not now, not later, not when asked again, and not an agent" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let (a, _): (i64, i64) = connected(mut s)?
+        let t: str = kept_text(mut s, "Hello", "Hello {first name}, on {date}.")?
+        let d: store.Saved = plan_to(mut s, a, "Ida Berg <ida@example.test>", "")?
+        let u: store.Saved = saved(mut s, me, .UseTemplate { draft: d.draft, version: .Some(d.version), template: t })?
+        let .Draft { sheet } = run(mut s, me, .ReadDraft { draft: d.draft }, NOW)? else { assert false; return }
+        assert sheet.draft.body == "Hello Ida, on [{date}](fill:)." && sheet.findings == [.Field { name: "date" }]
+        let _ = run(mut s, me, .AddAgent { agent: "helper", hash: HASH }, NOW)?
+        let _ = run(mut s, me, .SetAgentsSend { account: a, on: true }, NOW)?
+        let _ = run(mut s, me, .AllowAgent { agent: "helper", account: a, level: .Draft, send: true }, NOW)?
+        let helper: Caller = Caller.agent(mut s, s.agents()?[0].id)?
+        let now: Option<i64> = .Some(u.version)
+        for (who, call) in [
+            (me, Call.SendDraft { draft: d.draft, version: now, tell: false }), (me, .SendDraft { draft: d.draft, version: now, tell: false }), (me, .SendDraft { draft: d.draft, version: now, tell: true, again: true }),
+            (me, .SendLater { draft: d.draft, version: now, at: NOW + 3600, tell: false }), (helper, .SendDraft { draft: d.draft, version: now, tell: false }),
+            (helper, .SendLater { draft: d.draft, version: now, at: NOW + 3600, tell: false }), (helper, .RequestSend { draft: d.draft, version: u.version }),
+        ] {
+            let r: Result<Output, Refusal> = try run(mut s, who, call, NOW)
+            assert r is .Err(.Invalid { why }) && why.contains("fill in date")
+        }
+        assert s.next_post(a, NOW + 7200)? is .None
+        // With words in its place it goes.
+        let done: store.Saved = saved(mut s, me, .WriteDraft { draft: .Some(d.draft), version: now, what: store.Edit { body: .Some("Hello Ida, on {Friday}.") } })?
+        let _ = sent(mut s, d.draft, .Some(done.version))?
+    }
+}
+
+test "what a draft was asked to be sent with cannot get a field before the owner says yes" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _): (i64, i64) = connected(mut s)?
+        let d: store.Saved = plan_to(mut s, a, "ida@example.test", "In the way")?
+        let t: str = kept_text(mut s, "Hi", "Hi {first name}")?
+        let u: store.Saved = saved(mut s, Caller.owner(), .UseTemplate { draft: d.draft, version: .None, template: t })?
+        // Over what was written, and nobody is called by an address.
+        let now: store.Draft = s.draft(d.draft)?
+        assert now.body == "Hi [{first name}](fill:)\n\nIn the way" && u.undo is .Some(_)
+        let _ = run(mut s, Caller.owner(), .Undo { change: u.undo, partly: false }, NOW)?
+        assert s.draft(d.draft)?.body == "In the way"
+        // It is refused when the draft is another by now.
+        let r: Result<Output, Refusal> = try run(mut s, Caller.owner(), .UseTemplate { draft: d.draft, version: .Some(d.version), template: t }, NOW)
+        assert r is .Err(.Stale { .. })
+    }
+}
+
+test "templates: made, changed, deleted and put back, and two are never called the same" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let me: Caller = Caller.owner()
+        let b: str = kept_text(mut s, "b", "Two")?
+        let a: str = kept_text(mut s, "A", "One {x}\n")?
+        let .Templates { list, .. } = run(mut s, me, .ListTemplates, NOW)? else { assert false; return }
+        assert [t.title.clone() for t in list] == ["A", "b"] && list[0].text == "One {x}" && list[0].fields() == ["x"]
+        for t in [Template { title: "a", text: "x" }, Template { title: " ", text: "x" }, Template { title: "c", text: " \n" }, Template { title: "c", text: "x".repeat(50_000) }, Template { title: "x".repeat(300), text: "x" }] {
+            assert (try run(mut s, me, .WriteTemplate { template: t }, NOW)) is .Err(.Invalid { .. })
+        }
+        assert (try run(mut s, me, .WriteTemplate { template: Template { name: "nothing", title: "c", text: "x" } }, NOW)) is .Err(.NotFound { .. })
+        let .Templates { list: more, undo } = run(mut s, me, .WriteTemplate { template: Template { name: a, title: "a", text: "Other", quick: true } }, NOW)? else { assert false; return }
+        assert more.len() == 2 && more[0] == (Template { name: a, title: "a", text: "Other", quick: true }) && undo is .Some(_)
+        let .Templates { list: fewer, undo: back } = run(mut s, me, .DeleteTemplate { template: b }, NOW)? else { assert false; return }
+        assert fewer.len() == 1
+        let _ = run(mut s, me, .Undo { change: back, partly: false }, NOW)?
+        assert templates(mut s)?.len() == 2
+        // Something of another kind is no template, and what cannot be read is left alone.
+        let _ = s.keep_things([store.Thing { name: "n1", kind: "note", value: "{}" }, store.Thing { name: "t1", kind: TEMPLATE.clone(), value: "{\"later\":1}" }], "owner", "x", NOW)?
+        assert templates(mut s)?.len() == 2
+        assert (try run(mut s, me, .DeleteTemplate { template: "n1" }, NOW)) is .Err(.NotFound { .. })
+        // The log says that it was done, and not what is in it.
+        for e in s.audit(50)? { assert !e.action.contains("Other") && !e.action.contains(a) }
+    }
+}
