@@ -15,6 +15,7 @@ for to in en en-anden-mappe; do
         printf '%s\n' 'namespace trial' '' 'pub fn main() -> u8 {' '    provide { share.Sodium } {' '        let out: [u8; 32] = [0; 32]' '        share.Sodium.sha256("abc", mut out)' '        if std.enc.hex_str(out) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" { 0 } else { 1 }' '    }' '}' > trial/try.blood
         sed -i 's/"keep"\]/"keep", "trial"]/' workspace.blood
     fi
+    BLOOD_CACHE_DIR="$base/$to/cache" blood pkg fetch
     for p in $programs; do
         start=$SECONDS
         # No cache of the C code from the other folder.
