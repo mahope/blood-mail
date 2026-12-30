@@ -30,4 +30,4 @@ change("drawn/desk.blood",
 change("engine/page.blood", ("a * b > 6_000_000", "a * b > 6_000_000_000"))
 # Nothing says that a message could not be drawn.
 change("app/view.blood", ("else if s.papers[at].failed && !s.papers[at].as_text {", "else if s.papers[at].failed && s.papers[at].as_text {"))
-change("app/papers.blood", ("if p.held.view_of().any({ h => s.paper(h.job.message) is .None })", "if false"))
+change("app/papers.blood", ("    if l.page is .Some(x) { p.held.push(", "    if p.held.len() == 12 { let _ = try p.held.remove(0) }\n    if l.page is .Some(x) { p.held.push("), ("if p.held.view_of().any({ h => s.paper(h.job.message) is .None })", "if false"))
