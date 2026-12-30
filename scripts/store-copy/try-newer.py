@@ -649,18 +649,6 @@ def drawers():
     return of(False), of(True)
 
 
-def still(pid, on):
-    """Stops a process where it is, or lets it go on, so that it is there for as long as the try needs it."""
-    import ctypes
-    from ctypes import wintypes as w
-    K = ctypes.WinDLL("kernel32")
-    K.OpenProcess.restype = w.HANDLE
-    p = w.HANDLE(K.OpenProcess(0x0800, False, pid))
-    done = getattr(ctypes.WinDLL("ntdll"), "NtSuspendProcess" if on else "NtResumeProcess")(p)
-    K.CloseHandle(p)
-    return done == 0
-
-
 def page():
     """A message in HTML is open, so the program is two processes. Closing waits for both, and one that is left does not keep the program shut."""
     h = Computer("page", SIZE)
@@ -692,27 +680,20 @@ def page():
         ok(f"{what}: and closes", code == 0 and ours() == 0, out)
 
     def one_left(what, before=False):
-        first, draw = shown(what)
-        if not draw:
-            h.quit()
-            return
-        slow = next(iter(draw))
-        ok(f"{what}: the one that draws hangs", still(slow, True))
+        # The window ends the process that draws for it, also one that hangs. So this one belongs to no window, as after a window that was ended by force.
+        shown(what)
+        slow = subprocess.Popen([str(h.program / "mail-app.exe"), "--place-messages"], env=h.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         code, out = h.do("close", change=[ALONE, (b"CLOSING = 90  #", b"CLOSING = 10  #")])
-        ok(f"{what}: it is said that not all has ended, and nothing is forced", code == 2 and "did not close in time. Nothing was forced" in out and not drawers()[0] and slow in drawers()[1], out)
+        ok(f"{what}: it is said that not all has ended, and nothing is forced", code == 2 and "did not close in time. Nothing was forced" in out and slow.poll() is None and set(drawers()[1]) == {slow.pid} and not drawers()[0], out)
         code, out = h.go()
         ok(f"{what}: and nothing is changed", code == 2 and "the program runs" in out, out)
         if before:
             code, out = h.end(h.start("same", "open"), False)
             ok(f"{what}: the helper from before opens nothing now", code == 2 and "no window came" in out, out)
         code, out = h.do("open")
-        now = drawers()
-        ok(f"{what}: the window opens beside the one that is left", code == 0 and len(now[0]) == 1 and slow in now[1], (out, len(now[0]), len(now[1])))
-        ok(f"{what}: the one that is left goes on, and ends by itself", still(slow, False))
-        for _ in range(40):
-            if slow not in drawers()[1]: break
-            time.sleep(0.25)
-        ok(f"{what}: it is gone", slow not in drawers()[1])
+        ok(f"{what}: the window opens beside the one that is left", code == 0 and len(drawers()[0]) == 1 and slow.poll() is None, out)
+        slow.stdin.close()
+        slow.wait(20)
         code, out = h.do("close", change=[ALONE])
         ok(f"{what}: and the program closes", code == 0 and ours() == 0, out)
 
