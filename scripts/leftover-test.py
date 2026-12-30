@@ -85,7 +85,8 @@ def beside(home, store):
         ok("it is still there on Windows, and only there", os.path.exists(index) == WINDOWS)
         ok("the others are gone", not os.path.exists(piece))
     ok("it goes the next time", started(store, env) and not os.path.exists(index))
-    other = os.path.join(home, "other")
+    # Written as the store is: Windows gives no second name from one disk to another, also when both are the same.
+    other = os.path.join(os.path.dirname(store), "other")
     write(other, words)
     os.link(other, index)
     with open(index, "rb"):
