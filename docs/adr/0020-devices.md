@@ -98,6 +98,7 @@ It takes the password, on a device that is signed in. That device
 nothing, and keeps every change for as long as there is an account. Before it is sent, the device puts the new key and the new code beside the old ones, and it keeps the old ones until the server has said yes. If it stops in between, it asks the server for the
 change with that number: its own means that it goes on with the new key, and none means that it sends it again.
 If it is one that another device made, its own is thrown away, and it follows the other one as any device does. Then the owner takes the device out again, if it is still there. The server wants a new proof from the password for each change, and takes one for each number.
+Before any of that the device asks the server whether the password is right (`check`), which answers yes or no and nothing else. Whoever is wrong there waits as with all that needs the password. The locked key is not given for it.
 
 **Another device takes the new key** only when a device that it knows has signed it, the number is the next one, and the sum of the change before is the one that it has. The first change has zeros there.
 It always says which device did it and that there is a new code to keep, also when no device came or went. A device that was away through several changes reads them one at a time, in order. If a change is missing on the server,
