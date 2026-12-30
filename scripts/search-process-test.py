@@ -143,6 +143,14 @@ def main():
         for end in ("", "-wal", "-shm"):
             if os.path.exists(index + end):
                 os.remove(index + end)
+        d = b.daemon()
+        ok("with no index there, ordinary words are found", b.found("about") == 4)
+        ok("and it is made", until(lambda: b.found("lighthouse") == 1))
+        stop(d)
+        until(lambda: not processes(), 10)
+        for end in ("", "-wal", "-shm"):
+            if os.path.exists(index + end):
+                os.remove(index + end)
         os.mkdir(index)
         d = b.daemon()
         time.sleep(6)
