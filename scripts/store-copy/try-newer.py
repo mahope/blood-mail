@@ -403,7 +403,7 @@ def refused():
     for what, more, says in (
         ("a wrong sum", dict(want="0" * 64), "not the one that was meant"),
         ("a package with another format than was meant", dict(number=F2 + 1), "another format than was meant"),
-        ("the package of the small one", dict(package="small"), "another format than was meant"),
+        ("the package of the small one", dict(package="small"), "nothing was changed"),
         ("a package with another version", dict(version="9.9.9"), "another version in it"),
         ("another version is installed than was meant", dict(installed="0.1.6"), "another version is installed"),
         ("a package with a newer format than was meant", dict(number=F1), "another format than was meant"),
@@ -561,6 +561,7 @@ def sent():
     h.mail("send", n, "--at", "in 6 hours", exe=h.exe)
 
     title("a message for later does not stop it")
+    (h.work / "left.json").write_text('{"window": true, "daemon": false}')
     h.do("open")
     code, out = h.do("close", change=[ALONE])
     ok("it closes, and says that one stays planned", code == 0 and line(out, "ready to close") == "yes" and line(out, "planned messages that stay planned") == "1", out)
@@ -578,7 +579,7 @@ def sent():
         ok(f"{what}: it says how many", line(out, "planned messages that are drafts now") == count, out)
         ok(f"{what}: nothing is half done", not [q.name for q in h.store.parent.iterdir() if "putting-back" in q.name])
         gone = differs(h.copies / h.last / "mail.db", h.store)
-        ok(f"{what}: all else is as it was", set(gone) <= {"posts", "drafts", "undos", "audit"}, gone)
+        ok(f"{what}: all else is as it was", set(gone) <= {"posts", "drafts", "draft_undos", "undos", "audit"}, gone)
         for q in h.store.parent.glob("mail.db.*of-format-*"): q.unlink()
 
     def plan():

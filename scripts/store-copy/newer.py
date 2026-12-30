@@ -186,8 +186,12 @@ def lost(j):
     if log(): raise Stop("the store has a log, so it cannot be seen what was done since. Open and close the program once, or let the owner say `anyway`. Nothing was moved")
     try:
         c = reading(STORE)
-        try: since_then = {r[0] for r in c.execute("SELECT DISTINCT action FROM audit WHERE id > ?", (j["before"]["log"],))}
+        try:
+            done = c.execute("SELECT actor = 'program', action, count(*) FROM audit WHERE id > ? GROUP BY 1, 2 ORDER BY 1, 2", (j["before"]["log"],)).fetchall()
+            since_then = {r[1] for r in done}
         finally: c.close()
+        # The names are fixed words of the program. Nothing that its owner wrote is in them.
+        say("done since that is not only reading", ", ".join(f"{a} {n}{' by the program itself' if own else ''}" for own, a, n in done if a not in KEPT_ELSEWHERE and not a.startswith("list-")) or "nothing")
         # Before the owner has opened it, what is not as it was is a mistake, and no work of theirs.
         if j["step"].startswith("in") and since_then <= QUIET: return {}
         out = what_was_done(j)
