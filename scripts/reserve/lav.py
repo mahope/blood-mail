@@ -17,7 +17,7 @@ if not defined PY for /d %%d in ("%LOCALAPPDATA%\Programs\Python\Python3*" "%Pro
 if not defined PY goto python
 "%PY%" -I -X utf8 "%HER%\skift.py"
 if not "%errorlevel%"=="0" goto galt
-exit /b 0
+exit 0
 
 :mappe
 echo.
@@ -36,7 +36,7 @@ type "%HER%\uventet.txt"
 echo.
 echo   Tryk en tast for at lukke dette vindue.
 pause >nul
-exit /b 1
+exit 1
 '''
 
 

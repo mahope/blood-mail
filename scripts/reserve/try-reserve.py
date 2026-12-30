@@ -90,7 +90,7 @@ def crosses():
 class Window:
     """What the owner sees after he has double-clicked."""
     def __init__(self, home, how="start"):
-        had, crossed = pids("skift.py"), crosses()
+        had, crossed, self.others = pids("skift.py"), crosses(), pids("Installer Blood Mail")
         if how == "start": subprocess.run(["cmd", "/c", "start", "", str(START)], env=home.env, check=True)
         else:
             # What Explorer does with a file that is double-clicked. It is here that Windows would ask about a file from the internet.
@@ -136,7 +136,7 @@ class Window:
 
     def gone(self):
         for _ in range(60):
-            if self.pid not in pids("skift.py"): return True
+            if self.pid not in pids("skift.py") and not pids("Installer Blood Mail") - self.others: return True
             time.sleep(0.25)
         return False
 
@@ -146,7 +146,7 @@ class Window:
         time.sleep(2)
         by = "the cross" if self.pid not in pids("skift.py") else "Windows, as a task that is ended"
         if by != "the cross": other(self.pid, "end")
-        ok(f"the window was closed with {by} ({len(self.crosses)} new windows)", self.gone())
+        ok(f"the window, and all of it, was closed with {by} ({len(self.crosses)} new windows)", self.gone())
         for _ in range(40):
             if not mails(): break
             time.sleep(0.25)
