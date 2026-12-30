@@ -7,8 +7,9 @@ namespace daemon
 /// What the task is to read, and what it has read. `ready` is that it is time to open the index, and `over` that the program is closing.
 struct Bench { wanted: Vec<(i64, Vec<u8>)> = [], done: Vec<store.Share> = [], busy: bool = false, ready: bool = false, over: bool = false }
 
-/// Where the main loop is with it. `left` is what was read and is not in the index yet, the next of it last.
-struct Reading { wires: Wires, left: Vec<store.Share> = [], opened: bool = false, any: bool = false }
+/// Where the main loop is with it. `left` is what was read and is not in the index yet, the next of it last. `more` is that
+/// the last step had something to do, so there can be another. Nothing is done before `until`.
+struct Reading { wires: Wires, left: Vec<store.Share> = [], opened: bool = false, any: bool = false, more: bool = false, pause: u64 = 0, until: u64 = 0 }
 
 /// The window comes first when the program starts.
 priv const FIRST: u64 = 1_500_000_000
@@ -17,6 +18,9 @@ priv const MOST_AT_ONCE: u64 = 16
 priv const BYTES_AT_ONCE: i64 = 2_000_000
 /// The main loop puts words in the index for so long at a time. Then it looks whether anybody wants something, for as long again.
 priv const BITE: u64 = 10_000_000
+/// When one step takes longer than this, the disk is slow or somebody else needs it. Then there is a pause, each twice as long as the one before.
+priv const SLOW: u64 = 200_000_000
+priv const MOST_PAUSE: u64 = 30_000_000_000
 /// After so many files in a row for which no process could be started, no more are tried until the program is started again.
 priv const MOST_IN_VAIN: u64 = 3
 /// No rest is longer than this, however long a message took.
@@ -129,29 +133,50 @@ fn words_in(raw: Vec<u8>, reads: |[u8], extract.Sort| -> FileWords) -> store.Wor
 priv fn has_words(name: str, kind: str) -> bool { extract.sort_of(name, kind) is .Some(_) || core.file_kind(name, kind) is .Document | .Sheet }
 
 /// How long the main loop can wait when this is how long it would.
-fn Reading.patience(r: Reading, other: Option<u64>) -> Option<u64> { if r.left.len() > 0 { .Some(std.num.min(other ?? BITE, BITE)) } else { other } }
+fn Reading.patience(r: Reading, other: Option<u64>, now: u64) -> Option<u64> {
+    let own: u64 = if r.until > now { r.until - now } else if r.left.len() > 0 { BITE } else if r.more { 0 } else { return other }
+    .Some(std.num.min(other ?? own, own))
+}
 
-/// Opens the index when it is time, takes in what was read, and hands out the next.
+/// Notes how long a step took. After a slow one nothing is done for a while, and after a quick one all is well again.
+fn Reading.took(mut r: Reading, ns: u64, now: u64) {
+    r.pause = if ns <= SLOW { 0 } else { std.num.min(std.num.max(r.pause * 2, ns * 2), MOST_PAUSE) }
+    r.until = now + r.pause
+}
+
+/// Does one step, if it is time. What does nothing says nothing about the disk.
 fn Hall.mind_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let began: u64 = std.sys.Clock.now()
+    if began < r.until { return }
+    r.more = h.steps_on(mut r, bench)
+    if r.more {
+        let now: u64 = std.sys.Clock.now()
+        r.took(now - began, now)
+    }
+}
+
+/// Opens the index when it is time, takes in what was read, and hands out the next. True when there was something to do.
+priv fn Hall.steps_on(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) -> bool needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     // A version that is being tried leaves everything as it is.
-    if h.trial is .Some(_) { return }
+    if h.trial is .Some(_) { return false }
     if !r.opened {
-        if !bench.with({ mut b => b.ready }) { return }
+        if !bench.with({ mut b => b.ready }) { return false }
         r.opened = true
         let path: str = store.search_path(h.config.store)
-        for name in store.search_files(h.config.store) { if !(std.os.target() is .Windows && name.ends_with("-shm")) && !own.make_file(name) { return } }
-        if !h.store.open_search(path) { return }
+        for name in store.search_files(h.config.store) { if !(std.os.target() is .Windows && name.ends_with("-shm")) && !own.make_file(name) { return true } }
+        let _ = h.store.open_search(path)
+        return true
     }
     if r.left.len() == 0 { r.left = bench.with({ mut b => std.mem.replace(mut b.done, []) }) }
     if r.left.len() > 0 {
         let end: u64 = std.sys.Clock.now() + BITE
         h.store.keep_shares(mut r.left, { => std.sys.Clock.now() >= end })
         r.any = true
-        if r.left.len() > 0 { return }
-        bench.with({ mut b => b.busy = false })
+        if r.left.len() == 0 { bench.with({ mut b => b.busy = false }) }
+        return true
     }
     let busy: bool = bench.with({ mut b => b.busy })
-    if busy { return }
+    if busy { return false }
     let next: Vec<(i64, Vec<u8>)> = []
     for id in h.store.to_read(MOST_AT_ONCE, BYTES_AT_ONCE) {
         let raw: Result<Vec<u8>, store.Error> = try h.store.raw(id)
@@ -162,11 +187,12 @@ fn Hall.mind_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) ne
         // A search that is on the screen can find more now.
         if r.any { h.changed() }
         r.any = false
-        return
+        return false
     }
     bench.with({ mut b =>
         b.wanted = std.mem.replace(mut next, [])
         b.busy = true
     })
     poke(r.wires.stir_far)
+    true
 }

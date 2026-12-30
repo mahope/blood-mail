@@ -22,6 +22,8 @@ find Søren. To read all of that when the mail comes would make fetching slow, a
   everybody waits meanwhile. In pieces that is never long.
 - **Words are put in for 10 milliseconds at a time**, and then whoever waits for the daemon comes first, also mail that is to be sent. A long
   message is cut into shares of 64 KB for that. It is searched as one, and counts as not read until its last share is there.
+  A disk that has too much to do can hold one step for longer. After one of more than 200 milliseconds the index rests, twice as long each time
+  and at most 30 seconds.
 - **A search looks in both**, so nothing is lost while the index is being made, and what is new is found at once. Words are looked for as they
   were typed, and in the plain ways to write them. The index has those plain ways beside the text.
 - **Only the daemon has it open.** A search from the command line without a daemon says that long texts and files were not looked through.
