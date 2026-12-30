@@ -141,6 +141,10 @@ A message with HTML is shown as HTML in the window, and `Shift T` shows its text
 picture stands, with the rules in its `style` element, and gives a list of marks with fixed limits. That is done outside the window, which measures the words and draws what
 can be seen. What cannot be placed is shown as text. A link opens in the browser of the system, and one that misleads is shown first, with where it goes.
 
+**Letters.** A message stands in the first of the fonts it names that this computer has, as in a browser. Only fifteen fonts that come with systems are looked for, by where
+their files are (`safe/letters.blood`, `app/letters.blood`). No font is fetched or sent with the app. When none of them is here it is Times New Roman, and a message that names
+no font at all stands in the font of the app.
+
 **Pictures on other computers** are fetched only when the owner says so, for one message with `Show pictures`, or for everything from a sender with `Always from`. That list
 is in a file beside the store, on this device only. The sender's address is what the message says, so somebody who writes with that name gets the same. The daemon does it, with
 the action `fetch-message-pictures`: only by `https`, without cookies or where they are asked from, never from an address in the local network, at most 60 pictures of 5 MiB and 24
