@@ -76,6 +76,9 @@ place of its own beside it, with its own ten seconds. **Undo belongs to the sent
 The line says that this is a search, and for what. "Close Esc" stands beside the words, also when something that was found is open. It goes back to the place,
 the line and the message that the search was begun from. What was found in the archive says so, and `E` puts it back.
 
+What can be done comes first, then folders, then what is offered, then mail. A folder that is found only by the name of its account comes after the mail,
+so `Enter` after "bo" opens a message, and not the inbox of the account "Boat shop".
+
 A name of more than one word is read as one person: "clara h", "from:clara h". The one who is taken stands in the place of all of it. After `from:` only those who
 have written are offered, and after `to:` only those the owner has written to.
 
