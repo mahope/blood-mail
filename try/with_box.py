@@ -33,6 +33,12 @@ def new_store(messages=3):
     t.say("the account is added", r.returncode == 0, (r.stdout + r.stderr).strip()[:200])
 
 
+def on_its_way():
+    """The script writes and sends in less than a second, and then the store has it in line for ten."""
+    code, text = t.mail("status", "--json")
+    return code == 0 and any(v.get("outbox", 0) > 0 for v in all_of(json.loads(text)))
+
+
 def drafts(): return t.mail("drafts", "--json")[1]
 
 
@@ -40,8 +46,7 @@ def sends(subject):
     """Has the window write and send a message, and comes back when it is on its way."""
     p = t.start(play=f"new to:bo@example.test subject:{subject} write:Hello send")
     t.opened(p)
-    t.say("it is written", t.until(lambda: subject in drafts(), 40))
-    ok = t.until(lambda: subject not in drafts(), 40)
+    ok = t.until(on_its_way, 40)
     t.say("it is on its way", ok)
     if not ok: t.picture(f"not-sent-{subject}")
     return p
@@ -201,7 +206,9 @@ def new_mail():
     t.quit(p)
     p = t.start("--tray")
     time.sleep(8)
-    t.say("after a new start nothing is told again", told() == after)
+    # The same time can stand in another order.
+    ids = lambda text: sorted(text.split("|")[3].split(","))
+    t.say("after a new start nothing is told again", ids(told()) == ids(after), f"{len(ids(after))} before, {len(ids(told()))} after, same text: {told() == after}")
     t.picture("9-started-again")
     U = t.U
     U.PostMessageW(t.windows(p.pid)[1][0], t.FROM_ICON, 0, 0x400)
