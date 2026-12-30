@@ -2,7 +2,7 @@
 # when what draws them stops, or a message is made to take for ever. For a machine that is thrown away.
 #     python -I -X utf8 window.py FOLDER PAGES
 # FOLDER has mail.exe and mail-app.exe. Each line that begins with RED is a mistake, and then it ends with 1. The pictures are in FOLDER/shots.
-import base64, ctypes, os, pathlib, struct, subprocess, sys, time, zlib
+import base64, ctypes, io, os, pathlib, struct, subprocess, sys, time, zlib
 from ctypes import wintypes
 from PIL import Image, ImageChops, ImageGrab
 
@@ -26,13 +26,17 @@ def png(w, h, dot=lambda x, y: (40, 120, 200)):
     return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows, 9)) + part(b"IEND", b"")
 
 
-def store(name, html, picture=None):
+def store(name, html, picture=None, photos=()):
     home = TOP / "stores" / name
     (home / "eml").mkdir(parents=True)
     head = f"From: Ann <ann@example.test>\r\nTo: Me <me@example.test>\r\nSubject: {name}\r\nDate: Mon, 28 Dec 2026 10:00:00 +0000\r\nMessage-ID: <{name}@example.test>\r\nMIME-Version: 1.0\r\n"
     page = base64.encodebytes(html.encode()).decode().replace("\n", "\r\n")
     if picture is None: m = head + f"Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{page}\r\n"
     else: m = head + f"Content-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{page}\r\n--x\r\nContent-Type: image/png\r\nContent-ID: <p@example.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n{base64.encodebytes(picture).decode()}--x--\r\n"
+    if photos:
+        m = head + f"Content-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{page}\r\n"
+        for n, one in enumerate(photos): m += f"--x\r\nContent-Type: image/jpeg\r\nContent-ID: <p{n}@example.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n{base64.encodebytes(one).decode()}"
+        m += "--x--\r\n"
     (home / "eml" / "1.eml").write_bytes(m.encode())
     r = subprocess.run([str(TOP / "mail.exe"), "--store", str(home / "mail.db"), "import", "--account", "home", "--address", "me@example.test", str(home / "eml")], capture_output=True, text=True, env=env)
     if r.returncode: ok(f"{name}: the message is brought in", False, r.stdout + r.stderr)
@@ -232,6 +236,26 @@ for name, html in (("for-ever", "<div style='display:flex;flex-direction:column'
     im = w.still(f"{name}-0")
     ok(f"{name}: there is something to read", w.p.poll() is None and len(im.crop((690, 200, 1450, 300)).getcolors(1 << 24) or []) > 5)
     print(f"      {name}: shown as {'HTML' if share(im, (255, 0, 255))[1] > 500 else 'text'}")
+    ok(f"{name}: it closes", w.close())
+
+# Photos as a phone or a camera takes them: how long it is until they are seen, and how much memory what draws them has had at most.
+for name, wide, high, count in ("photos-12", 4000, 3000, 5), ("photos-24", 6000, 4000, 5):
+    ramp = Image.linear_gradient("L").resize((wide, high))
+    grain = Image.effect_noise((wide // 4, high // 4), 40).resize((wide, high))
+    raw = io.BytesIO()
+    Image.merge("RGB", (ramp, grain, ramp.transpose(Image.Transpose.FLIP_TOP_BOTTOM))).save(raw, "JPEG", quality=80)
+    began = time.monotonic()
+    w = Open(store(name, "<body style='margin:0'><p style='margin:0;height:20px;background:#ff00ff'></p>" + "".join(f"<img src='cid:p{n}@example.test' width=400 style='display:block'>" for n in range(count)) + "</body>", photos=[raw.getvalue()] * count))
+    opened, seen = time.monotonic(), None
+    while seen is None and time.monotonic() - opened < 20:
+        if share(w.shot(), (255, 0, 255))[1] > 500: seen = time.monotonic() - opened
+        time.sleep(0.1)
+    im = w.still(f"{name}-0")
+    most = 0
+    for k in kids(w.p.pid): most = max(most, int(subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-Process -Id {k}).PeakPagedMemorySize64"], capture_output=True, text=True).stdout.strip() or 0))
+    print(f"      {name}: {len(raw.getvalue())} bytes each, seen after {seen and round(seen, 1)} s, what draws had {most // 1048576} MB at most")
+    ok(f"{name}: they are shown as HTML", seen is not None)
+    ok(f"{name}: what draws them had less than 700 MB", 0 < most < 700 * 1048576, most)
     ok(f"{name}: it closes", w.close())
 
 # A page that takes for ever: at the word in the first one, this trial makes what draws stand still, see still.py. The rule in the second looks for a
