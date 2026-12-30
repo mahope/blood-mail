@@ -9,7 +9,7 @@ struct Outgoing { piece: store.DevicePiece, content: str }
 /// What nobody can get back from the mail server. The app and the command line say the same where an account is removed.
 const LOST: str = "What is only here is lost: sent mail that the server has no copy of yet, changes that it has not got yet, drafts, signatures that no other account uses, what is snoozed, reminders and the settings of the account"
 
-priv fn read(text: str) -> Fields { Fields.read(text) ?? Fields.none() }
+fn read(text: str) -> Fields { Fields.read(text) ?? Fields.none() }
 
 /// The server has room for 2000 pieces, and gives up to 200 at once. With more than this it has no end.
 priv const MOST_NAMES: u64 = 5000
@@ -23,7 +23,7 @@ fn Desk.from_start(mut d: Desk) {
 }
 
 /// Takes in a page of pieces. After a new key all of them are read again, and that they were is kept only at the end.
-fn Desk.pieces_came(mut d: Desk, mut s: store.Store, w: store.Devices, v: std.json.Value, after: i64, now: i64) -> Option<()> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+fn Desk.pieces_came(mut d: Desk, mut s: store.Store, w: store.Devices, v: std.json.Value, after: i64, now: i64) -> Option<()> needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
     let (.Some(key), .Some(.List { items }), .Some(.Bool { value })) = (number_in(v, "key"), value_in(v, "pieces"), value_in(v, "more")) else { return .None }
     let more: bool = value
     if key.to_i64() != w.key {
@@ -36,7 +36,10 @@ fn Desk.pieces_came(mut d: Desk, mut s: store.Store, w: store.Devices, v: std.js
         let trouble: Option<share.Error> = .None
         for i in 0..items.len() {
             if trouble is .Some(_) { break }
-            match d.piece_came(mut s, k, items[i].clone(), last, now)? {
+            // A piece is in place with its row, or neither is, wherever the program ends.
+            s.begin_step()?
+            let one: Result<Result<i64, share.Error>, store.Error> = try d.piece_came(mut s, k, items[i].clone(), last, now)
+            match s.end_step(one)? {
                 .Ok(seq) => { last = seq }
                 .Err(e) => { trouble = .Some(e) }
             }
@@ -74,7 +77,7 @@ fn Desk.pieces_came(mut d: Desk, mut s: store.Store, w: store.Devices, v: std.js
 
 /// Takes in one piece. Gives its place in the order of the server, which is after `last`. A piece that cannot be read is no trouble: one of the devices can
 /// be stolen, and must not be able to stop the others with it. Trouble is only what the server itself does wrong.
-priv fn Desk.piece_came(mut d: Desk, mut s: store.Store, k: Keys, v: std.json.Value, last: i64, now: i64) -> Result<i64, share.Error> needs { std.sys.Fs } fails { store.Error } {
+priv fn Desk.piece_came(mut d: Desk, mut s: store.Store, k: Keys, v: std.json.Value, last: i64, now: i64) -> Result<i64, share.Error> needs { share.Sodium, std.sys.Fs } fails { store.Error } {
     let name: str = text_in(v, "name") ?? ""
     let (.Some(id), .Some(number), .Some(place), .Some(sealed)) = (id_of(name), number_in(v, "number"), number_in(v, "seq"), bytes_in(v, "sealed")) else { return .Err(.Damaged) }
     let seq: i64 = place.to_i64()
@@ -131,16 +134,14 @@ priv fn Desk.piece_came(mut d: Desk, mut s: store.Store, k: Keys, v: std.json.Va
 priv fn Desk.was_removed(mut d: Desk, mut s: store.Store, p: store.DevicePiece, now: i64) needs { std.sys.Fs } fails { store.Error } {
     if p.apart { return s.set_device_piece(p)? }
     if !p.removed && p.kind == ACCOUNT && read(p.base).get("left") != "" && local_of(mut s, p)? is .Some(l) {
-        // Nothing is said about it here from now on, so it is linked again when it is shared again.
-        s.forget_device_share(l.account)?
+        // Nothing is said about it here from now on, so it is linked again when it is shared again. A no that the owner said here holds.
+        if !is_left_out(mut s, l.account)? { s.forget_device_share(l.account)? }
         let words: str = "Another device does not share ${label(l.now)} any more. It stays here with its mail, its drafts and its password, and what you change about it here stays here too. The answer only takes this away"
         return s.ask_about_piece(store.DevicePiece { removed: true, account: 0, ..p.clone() }, store.DeviceQuestion { kind: "unshared", piece: p.name.clone(), number: p.number, words, at: now })?
     }
     if !p.removed && p.kind == ACCOUNT && local_of(mut s, p)? is .Some(l) { return s.ask_about_piece(store.DevicePiece { removed: true, apart: true, ..p.clone() }, removed_elsewhere(p, l, now))? }
-    if !p.removed && p.kind == SHELVED && shelved_id(p) != 0 {
-        // An address that had it has what was written for it, or that of its account, as where it was deleted.
-        let r: Result<(), store.Error> = try s.delete_sign(shelved_id(p))
-        if r is .Err(e) && !(e is .NotFound(_)) { fail e.clone() }
+    if !p.removed && p.kind == SHELVED && shelved_id(p) != 0 && is_sharing(mut s)? {
+        drop_shelved(mut s, p)?
         return s.set_device_piece(store.DevicePiece { removed: true, account: 0, address: "", here: "", ..p.clone() })?
     }
     s.set_device_piece(store.DevicePiece { removed: true, account: 0, ..p.clone() })?
@@ -161,7 +162,8 @@ fn local_of(mut s: store.Store, p: store.DevicePiece) -> Option<Local> needs { s
 /// Puts what a piece says in place here, together with its row.
 priv fn Desk.place(mut d: Desk, mut s: store.Store, p: store.DevicePiece, f: Fields, now: i64) needs { std.sys.Fs } fails { store.Error } {
     let kind: str = f.get("kind")
-    let r: Result<(), store.Error> = try {
+    s.begin_step()?
+    let done: Result<(), store.Error> = try {
         match kind {
             "account" => d.place_account(mut s, p, f, now)?,
             "signing" => place_signing(mut s, p, f)?,
@@ -169,6 +171,7 @@ priv fn Desk.place(mut d: Desk, mut s: store.Store, p: store.DevicePiece, f: Fie
             _ => s.set_device_piece(p)?,
         }
     }
+    let r: Result<(), store.Error> = try s.end_step(done)
     note(mut s, p, r)?
 }
 
@@ -187,16 +190,20 @@ priv fn Desk.place_account(mut d: Desk, mut s: store.Store, p: store.DevicePiece
     if row.account != 0 {
         // Without an account it was removed here a moment ago, and the others are told next.
         let .Some(l) = local_of(mut s, row)? else { return s.set_device_piece(row)? }
-        let then: Fields = read(row.here)
-        set_senders(mut s, l.account, on_top(f, then, l.now).get("senders"))?
-        let after: Fields = l.now.clone()
-        for x in accounts_here(mut s)? { if x.account == l.account { after = x.now.clone() } }
-        row.here = left_as(after, then, l.now).json()
+        let (then, old): (Fields, Fields) = (read(row.here), agreed_before(mut s, row)?)
+        if f.get("senders") != old.get("senders") {
+            let before: Vec<(str, Fields)> = all_looks(mut s)?
+            set_senders(mut s, l.account, lines_after(l.now.get("senders"), old.get("senders"), f.get("senders")))?
+            not_by_owner(mut s, before)?
+            // What was put in and taken out here since then still counts as a change, and one that there was no room for here is none.
+            then.set("senders", lines_after(std.text.join(s.senders(l.account)?, "\n"), l.now.get("senders"), then.get("senders")))
+            row.here = then.json()
+        }
         // Where a password goes is never changed without the owner, and what was changed here goes before what came.
         let sends: str = f.get("send_url")
-        if sends != then.get("send_url") && sends != l.now.get("send_url") && l.now.get("send_url") == then.get("send_url") && can_send_through(sends) {
+        if through(f) != through(old) && through(f) != through(l.now) && through(l.now) == through(then) && can_send_through(sends) {
             let words: str = "Another device changed where ${label(l.now)} sends its mail. It would send through $sends, as ${core.clean_line(f.get("send_user"))}. Yes, if you did that. Then it needs the password for that server"
-            return s.ask_about_piece(row, store.DeviceQuestion { kind: "sending", piece: row.name.clone(), number: row.number, seen: sends, words, at: now })?
+            return s.ask_about_piece(row, store.DeviceQuestion { kind: "sending", piece: row.name.clone(), number: row.number, seen: through(f), words, at: now })?
         }
         return s.set_device_piece(row)?
     }
@@ -213,7 +220,13 @@ priv fn Desk.place_account(mut d: Desk, mut s: store.Store, p: store.DevicePiece
         s.end_apart(l.account)?
         if !shared_here(mut s)?.contains(l.account) { s.set_device_share(store.DeviceShare { account: l.account, shared: true })? }
         row.account = l.account
-        row.here = l.now.json()
+        // Both send from all addresses that one of them has. What only this device has is sent next.
+        set_senders(mut s, l.account, lines_after(l.now.get("senders"), "", f.get("senders")))?
+        let seen: Fields = l.now.clone()
+        let came: str = f.get("senders")
+        let theirs: Vec<str> = came.split("\n")
+        seen.set("senders", std.text.join([x.clone() for x in s.senders(l.account)? if has_address(theirs, x)], "\n"))
+        row.here = seen.json()
         return s.set_device_piece(row)?
     }
     let made: Result<i64, store.Error> = try make_account(mut s, f)
@@ -231,6 +244,9 @@ priv fn Desk.place_account(mut d: Desk, mut s: store.Store, p: store.DevicePiece
     }
 }
 
+/// Where mail is sent through, and as whom.
+priv fn through(x: Fields) -> str { "${x.get("send_url")} ${core.clean_line(x.get("send_user"))}" }
+
 /// How something looks here after it was put in place, where a change by the owner that has not been sent yet still counts as one.
 priv fn left_as(after: Fields, then: Fields, before: Fields) -> Fields {
     let out: Fields = after.clone()
@@ -238,57 +254,34 @@ priv fn left_as(after: Fields, then: Fields, before: Fields) -> Fields {
     out
 }
 
-/// What is said about an address of an account, as it is here now.
-priv fn signing_now(mut s: store.Store, p: store.DevicePiece, account: str) -> Fields needs { std.sys.Fs } fails { store.Error } {
-    for l in signings_here(mut s, p.account, account, s.device_pieces()?)? { if l.address == p.address { return l.now.clone() } }
-    Fields.none()
-}
+/// What all agreed on before this came. The row in the store still has it.
+fn agreed_before(mut s: store.Store, p: store.DevicePiece) -> Fields needs { std.sys.Fs } fails { store.Error } { if s.device_piece(p.name)? is .Some(x) { read(x.base) } else { Fields.none() } }
 
-priv fn place_signing(mut s: store.Store, p: store.DevicePiece, f: Fields) needs { std.sys.Fs } fails { store.Error } {
-    let row: store.DevicePiece = store.DevicePiece { kind: if p.kind == DOUBLE { DOUBLE } else { SIGNING }, ..p.clone() }
-    let of: store.DevicePiece = s.device_piece(f.get("account"))? ?? store.DevicePiece {}
-    // The account can come later, and so can the addresses that it sends from.
-    if row.kind == DOUBLE || (row.account == 0 && (of.kind != ACCOUNT || of.account == 0 || of.removed)) { return s.set_device_piece(row)? }
-    // It was removed here, and the others have not been told yet. There is nothing left to put a signature on.
-    if row.account != 0 && !s.accounts()?.view_of().any({ a => a.id == row.account }) { return s.set_device_piece(row)? }
-    let first: bool = row.account == 0
-    if first {
-        row.account = of.account
-        row.address = f.get("address").lower()
-        for other in s.device_pieces()? {
-            if other.kind != SIGNING || other.account != row.account || other.address != row.address || other.removed || other.name == row.name { continue }
-            if other.name < row.name { return s.set_device_piece(p)? }
-            if !other.is_sent() { s.drop_device_piece(other.name)? } else { s.set_device_piece(store.DevicePiece { kind: DOUBLE, account: 0, ..other.clone() })? }
-        }
-    }
-    let owner: Option<store.DevicePiece> = piece_of(s.device_pieces()?, row.account)
-    let .Some(account) = owner else { return s.set_device_piece(p)? }
-    let before: Fields = signing_now(mut s, row, account.name)?
-    if first && before != Fields.none() {
-        // The owner has said something about this address here already, and it stays.
-        row.here = before.json()
-        return s.set_device_piece(row)?
-    }
-    let then: Fields = read(row.here)
-    if !put_signing(mut s, row.account, row.address, if first { f.clone() } else { on_top(f, then, before) }, s.device_pieces()?)? { return s.set_device_piece(p)? }
-    s.set_device_piece(row)?
-    let after: Fields = signing_now(mut s, row, account.name)?
-    row.here = if first { after.json() } else { left_as(after, then, before).json() }
-    s.set_device_piece(row)?
-}
+/// The row of a signature that this device does not share now. It says nothing about any signature here. When something is shared again, it is linked with one that
+/// says the same, or comes as a new one, so nothing that was deleted or changed on either side in between is lost on the other.
+priv fn let_go(p: store.DevicePiece) -> store.DevicePiece { store.DevicePiece { account: 0, address: "", here: "", ..p.clone() } }
 
 /// A signature that was written at no address.
 priv fn place_shelved(mut s: store.Store, p: store.DevicePiece, f: Fields) needs { std.sys.Fs } fails { store.Error } {
     let row: store.DevicePiece = store.DevicePiece { kind: SHELVED, ..p.clone() }
+    if !is_sharing(mut s)? { return s.set_device_piece(let_go(row))? }
     let id: i64 = shelved_id(row)
-    if id == 0 {
-        let made: i64 = put_shelved(mut s, 0, f, s.device_pieces()?)?
-        return s.set_device_piece(store.DevicePiece { account: ON_SHELF, address: "#$made", here: shelved_now(mut s, made)?.json(), ..row })?
+    let (then, before, old): (Fields, Fields, Fields) = (read(row.here), shelved_now(mut s, id)?, agreed_before(mut s, row)?)
+    let words: str = clean_sign(f.get("sign"))
+    // One that was deleted here comes back when another device wrote it anew in the meantime, because those words are nowhere else.
+    if id == 0 || (before == Fields.none() && words != "" && words != clean_sign(old.get("sign"))) {
+        let made: Result<i64, store.Error> = try put_shelved(mut s, 0, f, s.device_pieces()?)
+        match made {
+            .Ok(n) => s.set_device_piece(store.DevicePiece { account: ON_SHELF, address: "#$n", here: shelved_now(mut s, n)?.json(), ..row })?,
+            // It is no deletion here either, and is tried again.
+            .Err(.Invalid { why }) => s.set_device_piece(store.DevicePiece { trouble: "something from another device could not be put in place here: $why", ..let_go(row) })?,
+            .Err(e) => fail e.clone(),
+        }
+        return
     }
     // It was deleted here, and the others are told next.
-    let (then, before): (Fields, Fields) = (read(row.here), shelved_now(mut s, id)?)
     if before == Fields.none() { return s.set_device_piece(row)? }
-    let _ = put_shelved(mut s, id, on_top(f, then, before), [])?
+    let _ = put_shelved(mut s, id, taken_in(old, f, then, before), [])?
     row.here = left_as(shelved_now(mut s, id)?, then, before).json()
     s.set_device_piece(row)?
 }
@@ -316,7 +309,7 @@ fn change_sending(mut s: store.Store, p: store.DevicePiece, shown: str) needs { 
     let .Some(l) = local_of(mut s, p)? else { return }
     let f: Fields = read(p.base)
     // Only what was shown. It can have been changed again since, and then there is another question.
-    if f.get("send_url") != shown || !can_send_through(shown) { return }
+    if through(f) != shown || !can_send_through(f.get("send_url")) { return }
     let r: Result<(), store.Error> = try s.set_outlet(l.account, store.Login { url: f.get("send_url"), user: core.clean_line(f.get("send_user")) })
     if r is .Err(e) && !(e is .Invalid(_)) { fail e.clone() }
     let here: Fields = read(p.here)
@@ -339,7 +332,10 @@ fn Desk.unplaced(mut d: Desk, mut s: store.Store, now: i64) -> str needs { std.s
             d.place(mut s, store.DevicePiece { trouble: "", ..p.clone() }, f, now)?
             why = (s.device_piece(p.name)? ?? p.clone()).trouble.clone()
         }
-        if why == "" && not_chosen(mut s, p, s.device_pieces()?, false)? {
+        if why == "" && p.number > 0 && p.kind == SIGNING && p.account == 0 && known is .Some(f) && s.device_piece(f.get("account"))? is .Some(of) && of.account > 0 && !of.removed && !sends_from(mut s, of.account, f.get("address").lower())? {
+            why = "the name and signatures of ${core.clean_line(f.get("address"))} are here and wait, because the account has not said on this device that it sends from there. Give it its password here if it has none"
+        }
+        if why == "" && waits_for(mut s, p, s.device_pieces()?, false)? {
             why = "another device uses a signature for ${if p.address == "" { "an account" } else { p.address.clone() }} that is not shared with this one, so what is used here stays as it is"
         }
         if first == "" { first = why }
@@ -348,11 +344,23 @@ fn Desk.unplaced(mut d: Desk, mut s: store.Store, now: i64) -> str needs { std.s
 }
 
 /// The next thing that was changed here and that the others do not have, if there is one.
-fn Desk.outgoing(mut d: Desk, mut s: store.Store) -> Option<Outgoing> needs { std.sys.Fs, std.sys.Random } fails { store.Error } {
+fn Desk.outgoing(mut d: Desk, mut s: store.Store, now: i64) -> Option<Outgoing> needs { std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let sharing: bool = is_sharing(mut s)?
+    for p in s.device_pieces()? {
+        if p.kind != SHELVED || p.removed { continue }
+        if !sharing && p.account == ON_SHELF { if p.is_sent() { s.set_device_piece(let_go(p))? } else { s.drop_device_piece(p.name)? } }
+        if sharing && p.account == 0 && p.number > 0 && p.trouble == "" && Fields.read(p.base) is .Some(f) { d.place(mut s, p, f, now)? }
+    }
+    // One that another device shares, and that the owner has now said yes to here.
+    for p in s.device_pieces()? {
+        if p.kind != ACCOUNT || p.account != 0 || p.removed || p.number == 0 || p.trouble != "" { continue }
+        let .Some(f) = Fields.read(p.base) else { continue }
+        for l in accounts_here(mut s)? { if same_account(l.now, f) && shared_here(mut s)?.contains(l.account) && piece_of(s.device_pieces()?, l.account) is .None { d.place(mut s, p, f, now)? } }
+    }
     // What waited for its account, or for an address of it.
-    for p in s.device_pieces()? { if p.number > 0 && !p.removed && p.account == 0 && p.kind == SIGNING && p.trouble == "" && Fields.read(p.base) is .Some(f) { note(mut s, p, try place_signing(mut s, p, f))? } }
+    for p in s.device_pieces()? { if p.number > 0 && !p.removed && p.account == 0 && p.kind == SIGNING && p.trouble == "" && Fields.read(p.base) is .Some(f) { d.place(mut s, p, f, now)? } }
     // What an address uses can come after the address.
-    for p in s.device_pieces()? { if p.trouble == "" && not_chosen(mut s, p, s.device_pieces()?, true)? && Fields.read(p.base) is .Some(f) { note(mut s, p, try place_signing(mut s, p, f))? } }
+    for p in s.device_pieces()? { if p.trouble == "" && waits_for(mut s, p, s.device_pieces()?, true)? && Fields.read(p.base) is .Some(f) { d.place(mut s, p, f, now)? } }
     // One that the owner does not share is as one that is not here: the others are told that it is not shared, and nothing more is said about it.
     let shares: Vec<i64> = shared_here(mut s)?
     let have: Vec<Local> = accounts_here(mut s)?
@@ -368,7 +376,7 @@ fn Desk.outgoing(mut d: Desk, mut s: store.Store) -> Option<Outgoing> needs { st
     }
     // All of these go before what uses them, and none before an account is shared.
     let first: Vec<store.DevicePiece> = s.device_pieces()?
-    if first.view_of().any({ p => p.kind == ACCOUNT && p.account > 0 && !p.removed && p.is_sent() }) { for l in shelf { if changed(mut s, l, first)? is .Some(o) { return .Some(o.clone()) } } }
+    if sharing { for l in shelf { if changed(mut s, l, first)? is .Some(o) { return .Some(o.clone()) } } }
     let rows: Vec<store.DevicePiece> = s.device_pieces()?
     for l in here {
         if rows.view_of().any({ p => p.apart && p.account == l.account }) { continue }
@@ -383,6 +391,7 @@ fn Desk.outgoing(mut d: Desk, mut s: store.Store) -> Option<Outgoing> needs { st
 priv fn changed(mut s: store.Store, l: Local, rows: Vec<store.DevicePiece>) -> Option<Outgoing> needs { std.sys.Fs, std.sys.Random } fails { store.Error } {
     for p in rows {
         if p.removed || p.kind != l.kind || p.account != l.account || p.address != l.address { continue }
+        if l.kind == SIGNING { return changed_signing(mut s, l, p)? }
         let then: Fields = read(p.here)
         if p.number > 0 && then == l.now {
             // It was too large, and is as before again.
@@ -392,6 +401,11 @@ priv fn changed(mut s: store.Store, l: Local, rows: Vec<store.DevicePiece>) -> O
         // One that a newer version wrote cannot be changed here.
         let base: Fields = if p.number == 0 { Fields.none() } else { Fields.read(p.base) ?? return .None }
         let new: Fields = on_top(base, then, l.now)
+        // Words that another device wrote in the meantime: they are not lost because of the ones that go in their place.
+        let theirs: str = clean_sign(base.get("sign"))
+        if l.kind == SHELVED && theirs != "" && theirs != then.get("sign") && then.get("sign") != l.now.get("sign") && theirs != l.now.get("sign") { keep_text(mut s, theirs)? }
+        // Another device can have put one in or taken one out at the same time.
+        if l.kind == ACCOUNT { new.set("senders", lines_after(base.get("senders"), then.get("senders"), l.now.get("senders"))) }
         let row: store.DevicePiece = store.DevicePiece { here: l.now.json(), ..p.clone() }
         if new == base {
             s.set_device_piece(row)?
@@ -404,13 +418,14 @@ priv fn changed(mut s: store.Store, l: Local, rows: Vec<store.DevicePiece>) -> O
     // Its name is kept before it is sent, so a lost answer does not make two of it.
     let row: store.DevicePiece = store.DevicePiece { name: std.enc.hex_str(name), kind: l.kind.clone(), account: l.account, address: l.address.clone() }
     s.set_device_piece(row)?
+    if l.kind == SIGNING { return changed_signing(mut s, l, row)? }
     sendable(mut s, row, Outgoing { piece: store.DevicePiece { here: l.now.json(), ..row.clone() }, content: l.now.json() })?
 }
 
 const TOO_LARGE: str = "a signature or an account here is too large to be shared with your other devices. Make it smaller, and they get it"
 
 /// The same, or nothing when no piece can hold it. Then its row stays as it was, so it is still known that something was changed here.
-priv fn sendable(mut s: store.Store, now: store.DevicePiece, o: Outgoing) -> Option<Outgoing> needs { std.sys.Fs } fails { store.Error } {
+fn sendable(mut s: store.Store, now: store.DevicePiece, o: Outgoing) -> Option<Outgoing> needs { std.sys.Fs } fails { store.Error } {
     if o.content.len() <= share.MAX_PIECE { return .Some(o.clone()) }
     if now.trouble != TOO_LARGE { s.set_device_piece(store.DevicePiece { trouble: TOO_LARGE, ..now.clone() })? }
     .None

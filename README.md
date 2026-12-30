@@ -143,8 +143,10 @@ not encrypted. The files of the store, and the folder it makes for them, are clo
 store that an earlier version made on Linux keeps the files as they were, so its folder must be closed.
 
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
-order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `date:`, `before:`, `after:` and `account:`
-narrow it down. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
+order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `in:`, `date:`, `before:`, `after:` and `account:`
+narrow it down. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
+searched, also the bin and spam; `-in:bin -in:spam` leaves those out. When some mail is not on the computer yet, or could not be read, the
+search says how much. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
@@ -182,7 +184,8 @@ their keys, but `Ctrl+K` does. The keys:
 | `Home`, `End` | The start and the end of the open message |
 | `O` | Unfold or fold the messages of a thread |
 | `→`, `←` | Go to the next message of the thread, or the one before, and unfold it. A click in a message chooses it too |
-| `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
+| `M`, `Shift+M` | Copy the message, or the thread, as Markdown, or in the form chosen in the settings |
+| `Shift+T` | Show the message as HTML, as Markdown or as plain text |
 | `X` | Mark the line, and move on |
 | `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
 | `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
@@ -191,6 +194,9 @@ their keys, but `Ctrl+K` does. The keys:
 | Right button, menu key, `Shift+F10` | What can be done with what is there: a message, words, a link, a picture, a file, a folder |
 | `E`, `Z` | Archive, undo |
 | `Del` or `#` | Delete: move to the bin |
+| `Shift+V` | Move to a folder. Write part of its name. Those used last come first |
+| `B` | Star, or take the star off the thread |
+| `!` | Mark as spam. In the folder for spam: not spam, so back where it was |
 | `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
 | `Y` | See who waits for an answer |
 | `I` | Say that the thread needs no answer. In the bin: put back where it was |
@@ -210,7 +216,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `G` | All inboxes |
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, `N` does not, `Shift+N` does not and says why, and `C` lets you correct it first |
 | `Ctrl+Shift+Y` | Send once more what can have arrived already, after the window has said so. Also while you write |
-| `B` | Take back what an agent is sending |
+| `B` | Take back what an agent is sending, as long as it can be |
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
 | `V` | Update now, when there is a new version |
@@ -223,11 +229,15 @@ understood. A thread that has come back says why in its row: "Snoozed until now"
 Unread mail from people is bold. What a list or a machine sent has only the mark of its account while it is unread.
 
 A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
-Without that it would be far down in the list, and nobody would see it.
+Without that it would be far down in the list, and nobody would see it. When many come at once, somebody has moved old mail to the account, and they stay where their dates put them.
 
-When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
+When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I`, `U`, `B`, `!` and `Shift+V` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
+
+When no folder has the name that you write for `Shift+V`, it makes one. The menu of the right button on a folder makes one in it, gives it another name, or deletes it when it is empty; `Ctrl+K` does the same for the folder that is open.
+Labels are in `Ctrl+K` and in the menu of the right button. One that is on all the lines is taken off, and a new name makes a label. Only what of a
+thread is in the list is moved: your answers stay in sent mail. An account that only reads keeps its mail where it is, and says so.
 
 After a change a line at the bottom says what was done, with a button for `Z`. It stays for ten seconds, and as long as the pointer is on it.
 Several changes right after each other are one line, and `Z` takes them back one by one. Later, "Undo" with what it undoes is near the top of `Ctrl+K`.
@@ -282,10 +292,13 @@ goes from the account that is open, and otherwise from the address that you used
 
 HTML mail is shown as it was made, with its colours, pictures and layout. The app draws it itself, without a browser: no script in it is
 ever run, and a picture on another computer is fetched only when you ask, unless you choose otherwise in the settings. A message that is
-too large or too odd to draw is shown as text, and in the settings you can have all mail as text. `mail read --html` gives the HTML that a message came with, made safe
+too large or too odd to draw is shown as text. Each message can be shown as HTML, as Markdown, which is only what it says with headings, lists, tables and
+links, or as plain text. That is remembered for its sender, and the settings say what the rest begin with. Text that its sender wrote as Markdown is shown
+with its formatting ([more](docs/adr/0027-reading-and-copying.md)). `mail read --html` gives the HTML that a message came with, made safe
 to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
 where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
+A link that writes to somebody opens a draft here. All that the link filled in can be seen there, and nobody it asked for a copy to is added.
 The address of a link is taken out of the text, and ↗ stands where it was. `L` lists the links with who
 each one goes to and its address, and a click on a paragraph lists those in it. A name with letters of another alphabet is written out as `xn--`, apart from
 æ, ø, å, ä, ö and ü, and when the words before a link name another place than the address, the real one is shown beside
@@ -369,7 +382,7 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   you leave the page. "Reset all" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
   one: on Windows and Android, from 90 to 130 %. macOS and Linux do not. A phone has no small text and no close lines, because a finger needs the
   room. Nothing that you send changes.
-- **Reading:** mail as it was made or as text, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
+- **Reading:** mail as it was made, as Markdown or as text, what is copied, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
   you say so), and whether the next message or the list comes after archiving and deleting.
 - **Writing:** how long a message can be taken back (5, 10, 20 or 30 seconds), whether `R` answers the sender or everybody, which account new mail is
   from, and whether it is sent with formatting.
@@ -485,7 +498,7 @@ at once, are sent when the server can be reached, and are taken back with an exp
 
 The app has a daemon in it. If one runs already for the same store, the app uses that, and if that one ends, the app goes
 on with its own. So `mail` works while the app is open, with the same answers, and there is no need to start a daemon
-for the app. If you close the app while a message can still be taken back, it asks whether to send it now, keep it as a draft, or not to close. What an agent sent is a draft again. Changes that have not reached the
+for the app. If you close the app while a message can still be taken back, it asks whether to send it now, keep it as a draft, or not to close. It asks about messages from other windows and the command line too. If the computer shuts down first, the message is a draft again and you are told the next time. What an agent sent is a draft again. Changes that have not reached the
 server are sent the next time.
 
 Without any daemon the commands use the store themselves, and `mail sync` does one round. It can give up: when the
@@ -586,6 +599,7 @@ password it is `mail account sending 1 smtps://smtp.gmail.com`. What you signed 
 build/mail archive 1885266562394960                        # takes it out of the inbox, and nothing else
 build/mail label Travel 1885266562394960                   # puts a label on, and makes it if it is not there
 build/mail move 12 1885266562394960 --from 9               # puts on the label of folder 12 and takes off that of 9
+build/mail spam 1885266562394960                           # to the folder for spam. With --off, back where it was
 build/mail folder make 1 Travel/Norway
 build/mail folder rename 12 Trips                          # and those inside it
 build/mail folder remove 12                                # the mail stays. This cannot be undone
@@ -654,8 +668,10 @@ build/mail devices new-key --without Laptop
 ```
 
 `share` takes the whole choice each time, and `share none` ends all of it. What you leave out stays on every device that has it, and nothing is deleted. An account that you add
-later is not shared before you say so. If a device already has an account that another one shares, the two are joined, unless you have left it out on that device. The signatures and
-the name of an account go along with it, and so do all signatures that belong to no address, as soon as one account is shared.
+later is not shared before you say so. If a device already has an account that another one shares, the two are joined, unless you have left it out on that device.
+Each of them keeps what it has said about that account, and gets what only the other has said. After that a change is for both. When it takes the place of a signature that only one of them had, that one is kept beside it, as "Kept from this device". The signatures and
+the name of an account go along with it, and so do all signatures that belong to no address, as soon as one account is shared. While a device shares nothing, what you do to those there is not told to the others, and nothing changes
+them there. If you share again, a signature that you deleted in between comes back, and one that was changed is there twice. What you left out on a device is forgotten when you sign out there.
 
 Write the code down. Nobody can give you another one, and it is needed with the password on each new device. A new device shows you which devices are there
 before it takes anything, and the others ask you about the new one. An account that comes from another device is read-only and has no password there, until
@@ -811,8 +827,9 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [spikes/html](spikes/html) | Can Windows' web view show hostile HTML mail without scripts or network traffic? |
 | [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
 
-Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, only the common
-Western character sets are decoded, and folders can be made, renamed and removed only where they are labels, as at Gmail.
+Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, a folder that is not a label
+can be removed only when it is empty, and mail in other
+character sets that was fetched by an older version keeps the subject, the name and the search words that were noted then.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
 [PRIVACY.md](PRIVACY.md) says what the program sends and to whom, which is not much.
@@ -821,6 +838,8 @@ Western character sets are decoded, and folders can be made, renamed and removed
 
 [MIT](LICENSE)
 
-It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed. The
-typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt). The test server, Stalwart, is a
+It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed, and some files of
+[libsodium](share/sodium/README.md), under the [ISC license](share/sodium/LICENSE). The
+typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt), and the tables for older character sets are
+from the Encoding Standard, under the [BSD 3-Clause License](core/ENCODING-LICENSE.txt). The test server, Stalwart, is a
 separate program under the AGPL. It is only downloaded and talked to by the tests: none of its code is here.

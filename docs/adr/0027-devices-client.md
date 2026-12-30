@@ -8,6 +8,8 @@ Date: 2026-12-26. Status: the third step of [ADR 20](0020-devices.md), built for
 - An account that is not in the choice gets a row with a no. That holds until the owner says something else on that device, also when another device shares the account again.
 - An account without a row was never asked about, such as one that is added later. It is not sent. If another device shares the same account, the two are joined, because the owner chose it there.
 - What is left out stays on all devices. Its mark says that it was *left* and not removed, so the others are told (`unshared`) and are not asked whether to remove anything.
+- Signatures that belong to no address are shared only while an account is, in all ways: a new one, a change and a deletion. When nothing is shared, their pieces are let go, and say nothing about a signature here. Shared again, a
+  piece is linked with a signature that says the same, or comes as a new one. So a deletion from that time is never sent, and what was changed is there twice rather than lost.
 
 **What travels:** accounts (name, address, servers, sender addresses), and for each address the signatures, the name and what is used where. A signature that belongs to no address is a piece of its own, and goes along as soon as one account is shared, because any address can use it. An address says which one it uses by the
 name of that piece. When a device does not have it, its own choice stays, and the state says so. **No mail and no password.** A device says which
@@ -73,14 +75,27 @@ an account that is used here: that is a question of its own.
 
 ADR 20 said that an agent can be given these. It cannot. The command reads the password, the code and the invitation from the terminal or a pipe and puts them in the vault; the action has none of them, and only says that they are there. They need a daemon that runs.
 
-**When two have the same:** the first time that an account or a signature here meets one from another device, what is here stays. After that each field that was changed goes to the others, and if two changed the same
-one, the last to reach the server counts. If two devices shared the same mail account at the same moment, the piece with the smaller name stays, and the other is removed from the server.
+**When two have the same**, or change it, one function decides (`merged` in `devices/merge.blood`). It compares what all agreed on before, what came, and how it looked here when that was last put in place:
+
+- A field is taken in only when it differs from what all agreed on before. So another name on the desk, or a new key, does not bring the desk's old signature with it.
+- What the owner changed here in the meantime stays and is sent. If two changed the same one, the last to reach the server counts.
+- The first time that an account or an address here meets one from another device, what only one of them says is for both, and where both say something each keeps its own, until one of them is changed.
+- **No words are lost.** When a signature from elsewhere takes the place of one here that the others never had, or the other way round, the old one is kept beside it once, as a signature that belongs to no address, called "Kept from this device". That is also so for a signature that belongs to no address and was written anew on two devices.
+- What something from another device does here, such as an address that loses the signature that was deleted there, is not a change by the owner, and is not sent back as one.
+- A signature that was written anew on one device and deleted on another stays, whichever of the two is heard first.
+- Of the addresses to send from, each that was put in or taken out is one change. Capitals make no difference. One that there was no room for on a device is not taken out for the others.
+- Which signature an address uses is remembered by its number here, and not by the name of its piece, because it gets that name later. A signature that the others do not have is `?` for them, until it has one.
+- What came and could not be done yet, such as something about an address that the account has not said that it has, is noted on its row (`@waits`) and done later, and only that. The state says what waits.
+- A piece is in place together with its row, or neither is, wherever the program ends.
+
+If two devices shared the same mail account at the same moment, the piece with the smaller name stays, and the other is removed from the server.
 
 **What a hostile server can do:** say nothing, or say old things. An answer that does not get any further is not asked for again at once, and one that the store would not have is said as a problem and
 stops nothing else. The same piece twice in one reading, or one that comes in the wrong order, is not taken, and after 100 pages or 5000 pieces it is not listened to until later. When it
 asks for less work with the password than before, that is said each time a password is used. A new device sees the list of names before it gives or takes anything, but it has nothing to compare with: if all of the list is false, only the owner can see that.
 
-**When it asks:** every five minutes, and two seconds after something changed here. After a mistake it waits longer each time, up to an hour.
+**When it asks:** every five minutes, and two seconds after something changed here. While the owner waits for another device it asks every ten seconds, for ten minutes at the most: after an account was made, signed in to, answered for or
+chosen, and when the owner asks for news. Nothing keeps a phone awake for it. After a mistake it waits longer each time, up to an hour.
 
 **A signature that is too large** for a piece is not sent. The state says so until it is smaller, and the rest goes on.
 

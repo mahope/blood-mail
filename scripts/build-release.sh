@@ -41,7 +41,9 @@ if [ -f "$STAGE/$NAME-app$END" ]; then
     cp app/fonts/*.ttf app/fonts/OFL.txt "$STAGE/fonts/"
 fi
 if [ "$SYSTEM" = windows-x64 ]; then python scripts/windows-imports.py "$STAGE/$NAME$END" "$STAGE/$NAME-app$END"; fi
-cp LICENSE "$STAGE/LICENSE.txt"
+{ cat LICENSE; echo; cat core/ENCODING-LICENSE.txt; } > "$STAGE/LICENSE.txt"
+# The one of libsodium asks to be with every copy, also of what it was built into.
+cp share/sodium/LICENSE "$STAGE/LICENSE-libsodium.txt"
 [ "$("$STAGE/$NAME$END" --version)" = "$VERSION" ] || { echo "build-release: the program does not say $VERSION" >&2; exit 1; }
 for f in "$STAGE/$NAME$END" "$STAGE/$NAME-app$END"; do
     [ -f "$f" ] || continue
@@ -50,8 +52,8 @@ done
 
 # The files are in one order and have no owner or time, so the same files give the same archive.
 cd "$STAGE"
-FILES=("$NAME$END" LICENSE.txt)
-if [ -f "$NAME-app$END" ]; then FILES=("$NAME$END" "$NAME-app$END" LICENSE.txt fonts/*); fi
+FILES=("$NAME$END" LICENSE.txt LICENSE-libsodium.txt)
+if [ -f "$NAME-app$END" ]; then FILES=("$NAME$END" "$NAME-app$END" LICENSE.txt LICENSE-libsodium.txt fonts/*); fi
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' --mtime='2026-01-01 00:00Z' -cf - "${FILES[@]}" |
     gzip -9n > "$OUT/$NAME-$VERSION-$SYSTEM.tar.gz"
 ls -l "$OUT"

@@ -12,7 +12,7 @@ priv const MOST_ZONE: i64 = 14 * 60
 fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
     match call {
         .ListAccounts => .Accounts { list: [a.clone() for a in s.accounts()? if accounts.contains(a.id)] },
-        .ListFolders => .Folders { list: awake(mut s, [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)])? },
+        .ListFolders => .Folders { list: awake(mut s, [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)])?, labels: s.tags(accounts)?, lately: s.moved_to_lately(who.actor())? },
         .ListThreads { folder, before, limit } => {
             let scope: store.Scope = if folder is .Some(f) { .Folder { id: f } } else { .Inboxes { accounts: accounts.clone() } }
             // Those whose time has come are there, also when no daemon has looked at the clock.
@@ -32,12 +32,12 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .SearchThreads { query, before, limit, count, zone } => by_thread(mut s, query, accounts, before, std.num.min(limit, MOST), count, now, zone)?,
         .ListFiles { query, layout, before, limit, zone, .. } => {
             let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts, now, zone)?
-            .Files { list: s.find_files(q, within, layout, before, std.num.min(limit, MOST))? }
+            .Files { list: s.find_files(q, within, layout, before, std.num.min(limit, MOST))?, reach: s.reach(q, within)? }
         }
         .FindPeople { query, limit, .. } => .People { list: s.people(accounts, query, std.num.min(limit, MOST))? },
-        .MessageMarkdown { message } => {
+        .MessageMarkdown { message, quotes } => {
             let raw: Vec<u8> = s.raw(message)?
-            .Markdown { text: parsed(raw)?.markdown(raw), threads: [], missing: [] }
+            .Markdown { text: parsed(raw)?.markdown(raw, quotes), threads: [], missing: [] }
         }
         .ThreadMarkdown { thread } => one_thread(mut s, thread)?,
         .ThreadsMarkdown { threads } => together(mut s, who, threads)?,
@@ -49,7 +49,7 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             let f: core.Attachment = files[number - 1].clone()
             .File { file: File { name: f.name.clone(), kind: f.kind.clone(), size: f.size }, bytes: m.parts[f.part].bytes(raw) }
         }
-        .GetHtml { message, pictures } => .Page { page: page(mut s, message, pictures)? },
+        .GetHtml { message, pictures, marked } => .Page { page: page(mut s, message, pictures, marked)? },
         .ReadTime { words, zone } => {
             if zone < -MOST_ZONE || zone > MOST_ZONE { fail .Invalid { why: "zone is in minutes, such as 60" } }
             let r: Result<i64, core.BadTime> = try core.when(words, now, { _ => zone })
@@ -82,8 +82,9 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .Archive { messages, partly } => changed(mut s, who, "archive", messages, .Archive, partly, now)?,
         .MoveToBin { messages, partly } => changed(mut s, who, "move-to-bin", messages, .Bin, partly, now)?,
         .PutBack { messages, partly } => changed(mut s, who, "put-back", messages, .PutBack, partly, now)?,
-        .Move { messages, folder, from } => changed(mut s, who, "move", messages, .Move { folder, from }, false, now)?,
-        .Label { messages, label, on } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, false, now)?,
+        .Move { messages, folder, from, partly } => changed(mut s, who, "move", messages, .Move { folder, from }, partly, now)?,
+        .Label { messages, label, on, partly } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, partly, now)?,
+        .MarkSpam { messages, on, partly } => changed(mut s, who, "mark-spam", messages, .Junk { on }, partly, now)?,
         .Undo { partly, .. } => {
             let (messages, missed): (Vec<i64>, Vec<store.Missed>) = if partly { s.undo_some(undo)? } else { (s.undo(undo)?, []) }
             .Undone { messages, draft: s.draft_changed(undo)?, missed }
@@ -244,6 +245,10 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .ForgetSearches { query } => {
             s.forget_searches(query)?
             .Account { account: 0 }
+        }
+        .SendNow { changes } => {
+            s.send_now(changes)?
+            .Status { list: [], notices: [], leaving: s.can_be_kept(now)?, requests: [] }
         }
         .DismissNotice { notice } => {
             s.dismiss(notice)?
@@ -601,9 +606,9 @@ pub fn headline(n: store.Notice) -> str {
         "move" => "A message was not moved"
         "mark" => "A message was not marked"
         "label" => "A message was not labelled"
-        "make-label" => "A label was not made"
-        "rename-label" => "A label has its old name again"
-        "remove-label" => "A label was not removed"
+        "make-label" => "A folder or label was not made"
+        "rename-label" => "A folder or label has its old name again"
+        "remove-label" => "A folder or label was not removed"
         "send-draft" => "A message was not sent, and is under Drafts"
         "no-answer" => "Nobody has answered a message that you sent"
         "send-late" => "A message was too late to be sent, and is under Drafts"
@@ -666,8 +671,15 @@ priv fn one_thread(mut s: store.Store, thread: i64) -> Output needs { std.sys.Fs
         w.add(parsed(raw)?, raw)
     }
     let (topic, _) = topic_of(mut s, ids)?
-    .Markdown { text: w.finish(), threads: [as_written(thread, topic, false)], missing: [] }
+    let absent: u64 = w.answers_absent()
+    .Markdown { text: w.finish(), threads: [as_written(thread, topic, false, absent)], missing: [] }
 }
+
+/// Whether the answer is only that thread, and not a document with a list at the top.
+priv fn is_one(there: u64, missing: u64) -> bool { there == 1 && missing == 0 }
+
+/// The level of the heading that each message has in such an answer. Nothing in a message has one as high.
+pub fn heads_in(threads: Vec<Written>, missing: Vec<i64>) -> u64 { if is_one(threads.len(), missing.len()) { 2 } else { 3 } }
 
 /// Several threads as one document, in the order they were asked for. Those that there is no room for are not read.
 fn together(mut s: store.Store, who: Caller, threads: Vec<i64>, limit: u64 = core.MAX_DOCUMENT, read: u64 = core.MAX_DOCUMENT_READ) -> Output needs { std.sys.Fs } fails { store.Error } {
@@ -677,9 +689,10 @@ fn together(mut s: store.Store, who: Caller, threads: Vec<i64>, limit: u64 = cor
         if !once.insert(t) { continue }
         if thread_account(mut s, who, t)? is .Some(_) { there.push(t) } else { missing.push(t) }
     }
-    if there.len() == 1 && missing.len() == 0 { return one_thread(mut s, there[0])? }
+    if is_one(there.len(), missing.len()) { return one_thread(mut s, there[0])? }
     let w: core.DocumentWriter = core.DocumentWriter.new(limit, read)
     let topics: Vec<core.Topic> = []
+    let absent: Vec<u64> = []
     for t in there {
         let ids: Vec<i64> = s.thread(t)?
         let (topic, size) = topic_of(mut s, ids)?
@@ -689,15 +702,19 @@ fn together(mut s: store.Store, who: Caller, threads: Vec<i64>, limit: u64 = cor
                 let raw: Vec<u8> = s.raw(id)?
                 if !w.add(parsed(raw)?, raw) { break }
             }
+            absent.push(w.answers_absent())
             w.end()
-        } else { w.leave_out(topic) }
+        } else {
+            absent.push(0)
+            w.leave_out(topic)
+        }
         topics.push(topic)
     }
     let left_out: Vec<bool> = w.left_out()
-    .Markdown { text: w.finish(missing.len()), threads: [as_written(there[i], topics[i], left_out[i]) for i in 0..there.len()], missing }
+    .Markdown { text: w.finish(missing.len()), threads: [as_written(there[i], topics[i], left_out[i], if left_out[i] { 0 } else { absent[i] }) for i in 0..there.len()], missing }
 }
 
-priv fn as_written(thread: i64, t: core.Topic, left_out: bool) -> Written { Written { thread, subject: core.cut_at(t.subject, core.MAX_TOPIC), date: t.last.seconds, zone: t.last.zone, left_out } }
+priv fn as_written(thread: i64, t: core.Topic, left_out: bool, absent: u64 = 0) -> Written { Written { thread, subject: core.cut_at(t.subject, core.MAX_TOPIC), date: t.last.seconds, zone: t.last.zone, left_out, absent } }
 
 /// What a list says about a thread with these messages, the oldest first, and how many bytes they are together.
 priv fn topic_of(mut s: store.Store, ids: Vec<i64>) -> (core.Topic, u64) needs { std.sys.Fs } fails { store.Error } {
@@ -766,14 +783,16 @@ priv fn understood(mut s: store.Store, query: str, accounts: Vec<i64>, now: i64,
         within = [a.id for a in s.accounts()? if accounts.contains(a.id) && (a.name.lower() == name || a.address.lower() == name)]
         if within.len() == 0 { fail .NotFound { what: "account ${q.account}" } }
     }
+    // Only the accounts that are searched count, so nobody learns what folders another one has.
+    for f in q.within { if !f.out && !s.has_folder(f, within)? { fail .NotFound { what: "folder ${f.name}" } } }
     (q, within)
 }
 
 priv fn search(mut s: store.Store, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
     let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts, now, 0)?
-    if !count { return .Messages { list: s.search_newest(q, within, before, limit)?, total: .None } }
+    if !count { return .Messages { list: s.search_newest(q, within, before, limit)?, total: .None, reach: s.reach(q, within)? } }
     let found: store.Found = s.search(q, within, before, limit)?
-    .Messages { list: found.rows.clone(), total: .Some(found.total) }
+    .Messages { list: found.rows.clone(), total: .Some(found.total), reach: s.reach(q, within)? }
 }
 
 /// How many bytes of mail are read to say why each was found. Large ones come out of it fast, and then the rest have no more than
@@ -795,7 +814,7 @@ priv fn by_thread(mut s: store.Store, query: str, accounts: Vec<i64>, before: Op
             list.push(Hit { thread: t.clone(), why, binned: s.is_binned(t.newest)? })
         }
     }
-    .Found { list, total: if count { .Some(s.count_threads(q, within)?) } else { .None } }
+    .Found { list, total: if count { .Some(s.count_threads(q, within)?) } else { .None }, reach: s.reach(q, within)? }
 }
 
 priv fn bring_in(mut s: store.Store, account: str, address: str, files: Vec<Vec<u8>>, seen: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {

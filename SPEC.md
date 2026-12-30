@@ -98,8 +98,8 @@ left out as far as there is room, and the document says how many they were.
 Deleting is moving to the trash folder of the account, over JMAP and IMAP and with labels, and nothing else. The program never deletes a
 message forever, not even for the owner: the server empties its own trash. A server without one gets the answer that it has none, and
 never a mark of deletion. An account that is read-only says so, and nothing is changed. Deleting a folder moves its messages to trash. Where
-folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. There labels can be made, renamed and removed now
-(`make-label`, `rename-label`, `remove-label`). Elsewhere folders cannot yet.
+folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. Labels and folders can be made, renamed and removed
+(`make-label`, `rename-label`, `remove-label`), and a folder that is not a label only when it is empty.
 
 ## Agents
 
@@ -219,7 +219,7 @@ follows direction 5, *Line*, in `spikes/inbox`.
   used last. Any signature can be chosen for one message, and another address takes its own again
   ([decision](docs/adr/0019-who-it-is-from.md)).
 - **Undo stands beside what it undoes**, and Stop holds back everything an agent has written, also what is on its way.
-- **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads.
+- **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads. Formatted and plain text are in the menus, and the settings can give the keys to one of them.
 - **Marks** are for doing one thing to many: `X`, `Shift` with a move or a click, `Ctrl` with a click, `Ctrl+A`. A mark belongs
   to the thread and not to its place, so the list can change under it. A box with a cross says so, and not only a colour.
   One row under the list says how many, with what can be done. It is there only while something is marked, and `Esc` lets
