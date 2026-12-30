@@ -94,7 +94,8 @@ If two devices shared the same mail account at the same moment, the piece with t
 stops nothing else. The same piece twice in one reading, or one that comes in the wrong order, is not taken, and after 100 pages or 5000 pieces it is not listened to until later. When it
 asks for less work with the password than before, that is said each time a password is used. A new device sees the list of names before it gives or takes anything, but it has nothing to compare with: if all of the list is false, only the owner can see that.
 
-**When it asks:** every five minutes, and two seconds after something changed here. After a mistake it waits longer each time, up to an hour.
+**When it asks:** every five minutes, and two seconds after something changed here. While the owner waits for another device it asks every ten seconds, for ten minutes at the most: after an account was made, signed in to, answered for or
+chosen, and when the owner asks for news. Nothing keeps a phone awake for it. After a mistake it waits longer each time, up to an hour.
 
 **A signature that is too large** for a piece is not sent. The state says so until it is smaller, and the rest goes on.
 
