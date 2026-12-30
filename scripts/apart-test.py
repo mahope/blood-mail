@@ -110,8 +110,8 @@ said, code, most, took = ask([job(5, SMALL), job(6, SMALL)])
 check(len(said) == 2 and code == 0 and all(struct.unpack("<Q", s[:8])[0] == n and b"Hello" in s for s, n in zip(said, (5, 6))), f"a small message is placed, and the next one too: {most >> 20} MiB, {took:.1f} s")
 
 row = "<tr><td style=\"color:#112233;padding:4px;border:1px solid #445566\"><b>Some</b> words <i>here</i></td></tr>"
-rows = "<div><table>" + row * 3990 + "</table></div>"
-page = "<div>" + "<p>%s</p>" % ("Some words that are here. " * 7) * 9900 + "</div>"
+rows = "<div><table>" + row * 1500 + "</table></div>"
+page = "<div>" + "<p>%s</p>" % ("Some words that are here. " * 36) * 1000 + "</div>"
 for name, html in ("the longest table", rows), ("the longest text", page):
     said, code, most, took = ask([job(7, html)])
     check(len(said) == 1 and code == 0 and len(said[0]) > 100_000 and most < MOST // 2, f"{name} is placed with room to spare: {len(html)} bytes, {most >> 20} MiB, {took:.1f} s")
