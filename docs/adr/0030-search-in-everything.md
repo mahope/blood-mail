@@ -1,6 +1,7 @@
 # 30. A second index beside the store, for all of the text and the files
 
-Date: 2026-12-30. Status: accepted.
+Date: 2026-12-30. Status: accepted, and not switched on yet. `daemon.READS_ALL` is `false`, so no file is made and nothing is read for it. A search
+looks through what the store has, as in 0.1.8. The store is the same with and without it, so it can be switched on without a new format.
 
 ## Context
 
@@ -52,6 +53,21 @@ With pieces of 4096 messages, the longest time to put words in was 476 ms.
 
 To make it took 14 seconds without a rest. It is 65 MB, a little more than the text of the mail, and needed 14 MB of memory more than the
 store alone.
+
+## A mailbox of some gigabytes
+
+33,000 generated messages, 6.6 GB, with files of up to 20 MB, long messages and many rare words, 2026-12-30, on a machine from GitHub with 4 cores,
+Linux, release build, asked through a daemon. `scripts/measure-large.py` repeats it.
+
+| What | p95 | Worst |
+|---|---|---|
+| Every key press, the newest first | 64 ms | 96 ms |
+| Every key press, the best first | 159 ms | 429 ms |
+| A page of 200 | 269 ms | 450 ms |
+| The smallest question, while the index is made | 28 ms | 474 ms |
+
+All was in the index after 10 minutes. It is 1.7 GB, a quarter of the store, and the daemon had at most 151 MB of memory. The best first takes too
+long at every key, so only the command line has it.
 
 ## Going back to an older version
 
