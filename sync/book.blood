@@ -6,6 +6,8 @@ namespace sync
 /// What is remembered about an account between its jobs. All of it can be forgotten: then every folder is read again.
 struct Book {
     read_only: bool
+    /// What the fetch that is being done leaves on the server.
+    scope: store.Holds
     folders: Vec<imap.Folder>
     /// The keys of the folders that can be opened, in the order they are read.
     order: Vec<str>
@@ -47,7 +49,7 @@ struct Book {
 }
 
 priv fn new_book(sweep_ms: u64) -> Book {
-    Book { read_only: true, folders: [], order: [], due: [], sweep: true, sweep_at: 0, sweep_ns: sweep_ms * 1_000_000, said: "", marks: [], stale: false, deaf: false, opened: 0, again: 0, drops: 0, seen: Map.new(), labels: false, racks: [], labelled: Map.new(), hidden: Set.new(), names: "", listing: [], sizes: [1000, 2000, 5000, 10_000], day_from: 0, day_got: 0, day_most: DAY_BYTES }
+    Book { scope: store.Holds {}, read_only: true, folders: [], order: [], due: [], sweep: true, sweep_at: 0, sweep_ns: sweep_ms * 1_000_000, said: "", marks: [], stale: false, deaf: false, opened: 0, again: 0, drops: 0, seen: Map.new(), labels: false, racks: [], labelled: Map.new(), hidden: Set.new(), names: "", listing: [], sizes: [1000, 2000, 5000, 10_000], day_from: 0, day_got: 0, day_most: DAY_BYTES }
 }
 
 fn Book.know(mut b: Book, list: Vec<imap.Folder>) {
@@ -85,9 +87,13 @@ priv fn work_mail(mut w: Wire, mut b: Book, job: Job) -> Done needs { std.sys.Ne
         .News { since, all, .. } => .News { news: read_news(mut w, mut b, since, all)? },
         .List { after, limit } => .Listed { page: read_list(mut w, mut b, after, limit)? },
         .Identify { list } => .Identified { list: identify(mut w, mut b, list)? },
-        .Fetch { list, patient } => .Fetched { list: read_mail(mut w, mut b, if patient { list.clone() } else { [list[0].clone()] }, patient)?, wait: .None },
+        .Fetch { list, patient, scope } => {
+            b.scope = scope.clone()
+            .Fetched { list: read_mail(mut w, mut b, if patient { list.clone() } else { [list[0].clone()] }, patient)?, wait: .None }
+        }
         .MakeFolder { folder, name, .. } => .MadeFolder { folder, remote: make_folder(mut w, mut b, name)? },
         .Send { state, list } => carry_out(mut w, mut b, state, list)?,
+        .ChangeLabel { what } => refolder(mut w, mut b, what)?,
         .Post { e } => .Posted { p: look_or_file(mut w, mut b, e)? },
         .Errand { .. } => fail .Method { kind: .Other },
         _ => .Woken,
@@ -468,7 +474,7 @@ priv fn read_group(mut w: Wire, mut b: Book, g: Group, known: Set<str>, room: u6
             continue
         }
         let n: u64 = m.size ?? 0
-        if known.contains(s.text()) { out.push(.State { seen }) } else if n > core.MAX_MESSAGE { out.push(.Skipped { remote: s.text(), why: store.TOO_LARGE.clone() }) } else if n > LARGE { large.push((s.clone(), seen)) } else if size == 0 || size + n <= room {
+        if known.contains(s.text()) { out.push(.State { seen }) } else if b.scope.leaves(seen.folders, if m.date is .Some(d) { d.seconds } else { 0 }) { out.push(.Left { remote: s.text() }) } else if n > core.MAX_MESSAGE { out.push(.Skipped { remote: s.text(), why: store.TOO_LARGE.clone() }) } else if n > LARGE { large.push((s.clone(), seen)) } else if size == 0 || size + n <= room {
             size += std.num.max(n, 1u64)
             small.push((s.clone(), seen))
         }
@@ -526,6 +532,36 @@ priv fn make_folder(mut w: Wire, mut b: Book, path: str) -> Option<str> needs { 
     b.know(w.folders()?)
     let key: str = key_of(n.text)
     if b.folder(key) is .Some(_) { .Some(key) } else { .None }
+}
+
+/// Gives a folder another name, with those inside it, or removes one that is empty. The mail in a folder with another name is found again as
+/// what another program has renamed is.
+priv fn refolder(mut w: Wire, mut b: Book, what: store.Labelling) -> Done needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jmap.Error } {
+    let .Remove { folder, remote } = what else { return relabel(mut w, mut b, what)? }
+    b.know(w.folders()?)
+    let .Some(f) = b.folder(remote) else {
+        b.stale = true
+        return .Relabelled { folder, came: .Away }
+    }
+    if f.role is .Some(_) || f.name.text == "INBOX" { return .Relabelled { folder, came: .Refused { why: "the server keeps that folder itself" } } }
+    if f.delimiter.len() > 0 && b.folders.view_of().any({ x => x.name.text.starts_with("${f.name.text}${f.delimiter}") }) { return .Relabelled { folder, came: .Refused { why: "there are folders in it on the server" } } }
+    match w.enter(f, .None, false)? {
+        .Away => return .Relabelled { folder, came: .Away },
+        .Closed => return .Relabelled { folder, came: .Refused { why: "the server does not let us look into it" } },
+        // What is marked as deleted there counts too.
+        .Open { o, .. } => if o.messages > 0 { return .Relabelled { folder, came: .Refused { why: "there is mail in it on the server" } } },
+    }
+    if w.s.can(.Unselect) { let _ = w.ask(try w.s.close_folder())? }
+    w.talk.may_drop()
+    let r: Reply = w.ask(try w.s.delete_empty(f.name))?
+    // It was the one that is open.
+    w.open = .None
+    if r is .No { code, bad } {
+        if code is .Unavailable || code is .Limit { fail said_no(code, bad) }
+        return .Relabelled { folder, came: .Refused { why: "the server does not allow it" } }
+    }
+    b.know(w.folders()?)
+    .Relabelled { folder, came: .Removed }
 }
 
 /// What came of each change.

@@ -12,7 +12,8 @@ pub enum Job {
     List { after: str, limit: u64 }
     /// With `patient`, a message that is not complete is a failure, and is tried again later. Without
     /// it, that message is passed over, so it cannot hold up the rest for ever.
-    Fetch { list: Vec<store.Wanted>, patient: bool }
+    /// What `scope` leaves on the server is not fetched.
+    Fetch { list: Vec<store.Wanted>, patient: bool, scope: store.Holds }
     /// Asks what new messages are, to find one that is not where it was. There can be none, and then nothing is asked.
     Identify { list: Vec<str> }
     MakeFolder { folder: i64, name: str, role: str }
@@ -21,7 +22,7 @@ pub enum Job {
     Errand { e: Errand }
     /// The same over SMTP.
     Post { e: Handover }
-    /// Gives a label another name, or removes it. Only on a server with labels.
+    /// Gives a label or a folder another name, or removes it. A folder that is not a label is removed only when it is empty.
     ChangeLabel { what: store.Labelling }
     /// Nothing to do. Waits until the server or this program says something, or until a moment on the clock.
     Wait { until: u64 }
@@ -328,12 +329,46 @@ priv fn do_it(s: jmap.Session, mut c: net.Client, mut crew: Crew, job: Job) -> D
             .News { news: store.News { state: ch.state.clone(), more: ch.more, created: ask, updated: [seen_of(e) for e in list], destroyed: ch.destroyed.clone() } }
         }
         .List { after, limit } => .Listed { page: s.list(mut c, after, limit)? },
-        .Fetch { list, patient } => fetch(s, mut c, mut crew, list, patient)?,
-        .MakeFolder { folder, name, role } => .MadeFolder { folder, remote: s.make_mailbox(mut c, name, role)? },
+        .Fetch { list, patient, scope } => fetch(s, mut c, mut crew, list, patient, scope)?,
+        .MakeFolder { folder, name, role } => {
+            let (last, up): (str, str) = parted(name)
+            // One that this program has made by itself has its whole name at the top, when there is nothing to put it in.
+            let parent: Option<str> = if up.len() > 0 { mailbox_at(s.mailboxes(mut c)?.1, up) } else { .None }
+            .MadeFolder { folder, remote: if parent is .Some(id) { s.make_mailbox(mut c, last, role, id)? } else { s.make_mailbox(mut c, name, role)? } }
+        }
+        .ChangeLabel { what } => refolder_jmap(s, mut c, what)?,
         .Send { state, list } => send(s, mut c, state, list)?,
         .Errand { e } => .Came { c: run_errand(s, mut c, e)? },
         _ => .Woken,
     }
+}
+
+/// The last part of a path, and what is before it.
+priv fn parted(path: str) -> (str, str) {
+    let at: Option<u64> = try path.rfind("/")
+    if at is .Some(cut) { (path[cut + 1..].clone(), path[0..cut].clone()) } else { (path.clone(), "") }
+}
+
+priv fn mailbox_at(list: Vec<jmap.Mailbox>, path: str) -> Option<str> {
+    for f in folders(list) { if f.path == path { return .Some(f.remote.clone()) } }
+    .None
+}
+
+/// Gives a folder another name or another place, or removes one that is empty. The server refuses when there is mail in it, or another folder.
+priv fn refolder_jmap(s: jmap.Session, mut c: net.Client, what: store.Labelling) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { jmap.Error } {
+    let list: Vec<jmap.Mailbox> = s.mailboxes(mut c)?.1
+    let (folder, remote): (i64, str) = match what { .Rename { folder, remote, .. } => (folder, remote.clone()), .Remove { folder, remote } => (folder, remote.clone()) }
+    let there: Vec<jmap.Mailbox> = [m.clone() for m in list if m.id == remote]
+    if there.len() == 0 { return .Relabelled { folder, came: .Away } }
+    if there[0].role.len() > 0 { return .Relabelled { folder, came: .Refused { why: "the server keeps that folder itself" } } }
+    let .Rename { name, .. } = what else {
+        if there[0].total > 0 { return .Relabelled { folder, came: .Refused { why: "there is mail in it on the server" } } }
+        return .Relabelled { folder, came: if s.drop_mailbox(mut c, remote)? is .Some(why) { .Refused { why: why.clone() } } else { .Removed } }
+    }
+    let (last, up): (str, str) = parted(name)
+    let parent: str = if up.len() == 0 { "" } else { mailbox_at(list, up) ?? return .Relabelled { folder, came: .Refused { why: "there is no folder called $up to put it in" } } }
+    // Its id is the same, and so are those of what is in it.
+    .Relabelled { folder, came: if s.change_mailbox(mut c, remote, last, parent)? is .Some(why) { .Refused { why: why.clone() } } else { .Renamed { name: name.clone(), list: [] } } }
 }
 
 priv const ROLES: [str; 6] = ["inbox", "archive", "drafts", "sent", "trash", "junk"]
@@ -382,12 +417,12 @@ priv fn about_one(e: jmap.Error) -> bool {
 priv const MAX_TOGETHER: u64 = 1_048_576
 
 /// Those of the list whose bytes `fetch` will ask for that can be fetched together, as many as it takes at a time.
-priv fn to_carry(list: Vec<store.Wanted>, there: Vec<jmap.Email>, by_id: Map<str, u64>) -> Vec<Parcel> {
+priv fn to_carry(list: Vec<store.Wanted>, there: Vec<jmap.Email>, by_id: Map<str, u64>, scope: store.Holds = store.Holds {}) -> Vec<Parcel> {
     let out: Vec<Parcel> = []
     let size: u64 = 0
     for n in 0..list.len() {
         let .Some(i) = by_id.get_cloned(list[n].remote) else { continue }
-        if list[n].known || there[i].size > core.MAX_MESSAGE { continue }
+        if list[n].known || there[i].size > core.MAX_MESSAGE || scope.leaves(there[i].mailboxes, there[i].received) { continue }
         if size > 0 && size + there[i].size > MAX_BATCH { break }
         size += there[i].size
         if there[i].size <= MAX_TOGETHER { out.push(Parcel { at: n, blob: there[i].blob.clone(), size: there[i].size }) }
@@ -397,7 +432,7 @@ priv fn to_carry(list: Vec<store.Wanted>, there: Vec<jmap.Email>, by_id: Map<str
 
 /// Gets messages, or only their state when they are here. It can give fewer than it was asked for.
 /// When it is not patient, it takes only the first, and passes over it if that is what is wrong.
-priv fn fetch(s: jmap.Session, mut c: net.Client, mut crew: Crew, all: Vec<store.Wanted>, patient: bool) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { jmap.Error } {
+priv fn fetch(s: jmap.Session, mut c: net.Client, mut crew: Crew, all: Vec<store.Wanted>, patient: bool, scope: store.Holds) -> Done needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { jmap.Error } {
     let out: Vec<store.Fetched> = []
     let list: Vec<store.Wanted> = if patient { all.clone() } else { [all[0].clone()] }
     let asked: Result<(Vec<jmap.Email>, Vec<str>), jmap.Error> = try s.emails(mut c, [w.remote.clone() for w in list])
@@ -405,7 +440,7 @@ priv fn fetch(s: jmap.Session, mut c: net.Client, mut crew: Crew, all: Vec<store
     let there: Vec<jmap.Email> = asked?.0
     let by_id: Map<str, u64> = Map.new()
     for i in 0..there.len() { let _ = by_id.insert(there[i].id.clone(), i) }
-    let ahead: Map<u64, Vec<u8>> = crew.gather(s, c, to_carry(list, there, by_id))
+    let ahead: Map<u64, Vec<u8>> = crew.gather(s, c, to_carry(list, there, by_id, scope))
     let size: u64 = 0
     for n in 0..list.len() {
         let w: store.Wanted = list[n].clone()
@@ -415,6 +450,10 @@ priv fn fetch(s: jmap.Session, mut c: net.Client, mut crew: Crew, all: Vec<store
         }
         if w.known {
             out.push(.State { seen: seen_of(there[i]) })
+            continue
+        }
+        if scope.leaves(there[i].mailboxes, there[i].received) {
+            out.push(.Left { remote: w.remote.clone() })
             continue
         }
         if there[i].size > core.MAX_MESSAGE {
