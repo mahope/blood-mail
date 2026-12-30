@@ -230,6 +230,9 @@ Delete moves a thread to the bin of its account, here and on the server, and onl
 the program: the server empties its own bin when it wants to. Bin on the left shows what is there. An account that is read-only says so and changes
 nothing, and so does one whose server has no bin.
 
+Under an account stands how many of its messages could not be fetched and are only on the server. What became of a message that you sent, when it did not go as it should, stays there
+until you click it away, also when the window has been closed for weeks.
+
 A search shows each thread once, with the words around the one that was found, which is bold with a box behind it. The line above the list
 says that it is a search, for what, how many threads there are, and how to leave it.
 
