@@ -129,6 +129,18 @@ for name in "01-newsletter", "03-outlook", "letters-shop", "10-plain":
         ok(f"{name} at {dpi} dots to an inch: something is drawn", len(im.crop((700, 300, 1450, 900)).getcolors(1 << 24) or []) > 20)
         w.close()
 
+# A table in a page without a doctype, as Outlook and many newsletters send it, beside the same with one. The words have a colour of their own.
+old = "<table><tr><td><span style='background:#ff00ff;color:#ff00ff'>Words of the usual size in a table</span><br><br><b>Harbour News</b><br>See you at the pier on Friday, Ida.</td></tr></table>"
+for dpi in 96, 115, 144:
+    wide = []
+    for name, first in ("old-page", ""), ("new-page", "<!DOCTYPE html>"):
+        w = Open(store(f"{name}-{dpi}", f"{first}<html><body style='margin:0;font-family:Arial'>{old}</body></html>"), TRY_DPI=str(dpi))
+        box, _ = share(w.still(f"{name}-dpi{dpi}"), (255, 0, 255))
+        wide.append((box[2] - box[0], box[3] - box[1]) if box else (0, 0))
+        w.close()
+    ok(f"a page without a doctype at {dpi}: its table has letters as large as others", wide[0][0] > 100 and abs(wide[0][0] - wide[1][0]) < 3 and abs(wide[0][1] - wide[1][1]) < 3, wide)
+    print(f"      {dpi}: {wide}")
+
 # Dots, one on and one off: when a piece is not on whole dots they are grey.
 fine = png(200, 100, lambda x, y: (0, 0, 0) if (x + y) % 2 else (255, 255, 255))
 DOTS = [(f"{size}", int(size) / 100, {"MAIL_SIZE": size}) for size in ("100", "115", "130")] + [(f"dpi{d}", d / 96, {"TRY_DPI": str(d)}) for d in (96, 115, 120, 144, 168)]
