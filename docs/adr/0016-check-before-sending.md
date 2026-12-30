@@ -10,9 +10,11 @@ worse than none.
 
 ## Decisions
 
-**Ordinary code looks, and it says only what it is fairly sure of.** Five things: words about a file when there is none, an empty
-subject, an empty text, an address that is nearly one that the owner often writes to, and an answer that goes from another account
-than the one that the message came to.
+**Ordinary code looks, and it says only what it is fairly sure of.** Eight things: words about a file when there is none, an empty
+subject, an empty text, an address that is nearly one that the owner often writes to, an answer that goes from another account
+than the one that the message came to, an address that says itself that nobody reads it, a new message that shows at least ten people each other's
+addresses when five of them are from other places than the owner, and a new message to somebody that the owner has often written to from another account and
+never from this one.
 
 **The same check for everybody.** It is in the store's process, in `actions/findings.blood`, and the parts that need only the message are in
 `compose/check.blood`. `read-draft`, `send-draft` and `request-send` have `findings` in their answers, so the command line and agents get what the window gets.
@@ -62,6 +64,11 @@ differ only in digits are two people, and so are two with names of up to four le
 
 With 100,000 messages and 901 people known, the whole check takes 21 ms (p50) and 35 ms (p95), measured on a virtual machine with six cores that
 did other work too.
+
+**A field of a template that is not filled in stops the message, every time.** It is found with the rest and shown in the same line, but sending again does not send it:
+"Hello {first name}" is never what anybody meant to say. The stop is in `letter` in `actions/send.blood`, where every message is made, so it holds for
+the window, the command line, agents, a message with a chosen time and a yes to what an agent asked. Only what a template put there is a field. It is written as
+`[{first name}](fill:)` in the draft, so braces in code, in a quote or in ordinary text stop nothing. One that has lost a brace is still one.
 
 ## What is left out
 
