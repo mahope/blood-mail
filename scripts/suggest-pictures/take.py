@@ -35,6 +35,7 @@ SCENES = [
     ("l-all-found", WIDE, ["key:slash", "type:the is:read", "=1-typed"] + ["key:Down"] * 7 + ["=2-last", "key:Return", "=3-list", "key:Down", "=4-list-down", "key:slash", "=5-refine"]),
     ("m-click", WIDE, ["key:slash", "type:from:c", "=1-typed", "click:640,228", "=2-clicked", "type:hall", "=3-types-on", "clear", "click:640,320", "=4-click-again"]),
     ("n-small", SMALL, ["key:slash", "=1-empty", "type:bo", "=2-bo", "clear", "type:from:", "=3-from", "clear", "type:date:", "=4-date"]),
+    ("p-folder", WIDE, ["key:slash", "type:bo", "=1-bo", "key:Return", "=2-enter", "key:Escape", "key:Escape", "key:slash", "type:inbox bo", "=3-inbox-bo", "key:Return", "=4-enter"]),
     ("o-least", LEAST, ["key:slash", "=1-empty", "type:bo", "=2-bo", "clear", "type:from:", "=3-from"]),
 ]
 
