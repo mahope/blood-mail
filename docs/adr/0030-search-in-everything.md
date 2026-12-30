@@ -74,6 +74,10 @@ long at every key, so only the command line has it.
 Saved searches are in the store as earlier searches with numbers below 0. A version that does not know of that offers them as earlier ones, and
 forgets them when the owner has it forget all, or after 200 others.
 
+A version that knows nothing of the index leaves its files alone. That does the store no harm, but when an account is removed there, its words stay in
+the index. So a version that makes no index removes the files that a later one left, before it answers anyone: see `store/leftover.blood`. For the
+versions before that one, the README says which files to delete.
+
 ## Not chosen
 
 - To put it all in the store. That needs a new format, makes a backup larger, and holds the store while files are read.

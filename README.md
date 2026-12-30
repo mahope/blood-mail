@@ -664,7 +664,7 @@ minutes and nothing is being sent. Then one line says it. Only you can do or see
 - **When the store changes, a copy is made first**, and kept beside it for seven days as `mail.db.kept`. You can go back to it, but what you wrote since is
   lost, and mail that waited to be sent is a draft again. Changes that a server had not got are not done. The copy also has what you have deleted since. When another
   version has come after that, or you came from a version before 0.1.3, the copy cannot be used.
-- **A later version can have an index of all words beside the store.** This version removes one that it finds. 0.1.9 and older do not know of it: when you go back to one of those, close
+- **A later version can have an index of all words beside the store.** This version removes one that it finds when it starts, and tries again the next time if it could not. 0.1.10 and older do not know of it: when you go back to one of those, close
   the program and delete the files whose names begin with `mail.db.search`. The words of accounts that you remove would stay in them otherwise. It is always safe: the mail is not in them.
 - **It needs room for two copies of your mail** while the store is changed, and a fifth of one and 67 MB more. On a disk where a file cannot have two names it is three copies, but not for a version that you install by hand. The second one has `original` in its name, and no version puts it back by itself. It goes seven days after a new version has worked. If the new version did not work and you stay with 0.1.3 or older, it stays until you remove it.
 - **Nothing is put in place** where another program or an administrator looks after the files. Then you are only told.
