@@ -64,7 +64,7 @@ FILES = [
 ]
 
 
-WORDS = ["word", "wor", "see the file", '"see the"', "from:bo", "from:ida", "subject:message", "file:plan", "file:pdf", "file:letter.docx", "file:soeren", "file:s\u00f8ren", "s\u00f8ren", "soren", "soeren",
+WORDS = ["halyard", "sail halyard", '"the halyard"', "word", "wor", "see the file", '"see the"', "from:bo", "from:ida", "subject:message", "file:plan", "file:pdf", "file:letter.docx", "file:soeren", "file:s\u00f8ren", "s\u00f8ren", "soren", "soeren",
          "S\u00d8REN boat", "has:attachment", "see -has:attachment", "boat or see", "boat -see", "is:unread", "kind:document", "larger:100kb", "a", "me", "mesage", "invoice", "in:archive boat", "boat -in:bin"]
 
 
@@ -83,7 +83,7 @@ def without():
                 got = json.loads(mail(program, "search", "--limit", "50", "--threads", "--json", text))
                 one = json.loads(mail(program, "search", "--limit", "50", "--json", text))
                 files = json.loads(mail(program, "files", "--json", text))
-                out[text] = [got["total"], [(x["thread"], x["message"]) for x in got["threads"]], one.get("total"), [x["message"] for x in one["messages"]], [(x["message"], x["number"]) for x in files["files"]]]
+                out[text] = [got["total"], [(x["thread"], x["message"], x["from_message"].get("found")) for x in got["threads"]], one.get("total"), [x["message"] for x in one["messages"]], [(x["message"], x["number"]) for x in files["files"]]]
                 for x in (got, one, files):
                     if program == MAIL and set(x.get("missing", {})) & {"not_read_to_the_end", "files_not_readable", "long_texts_and_files_left_out"}:
                         check(False, f"nothing is said about an index for {text}")
@@ -108,6 +108,8 @@ def without():
             return found
 
         list_of = [(name, data) for name, data, _ in FILES] + [(None, None), ("s\u00f8ren.txt", b"nothing"), (None, None)]
+        # More than a page of long ones, each with a word near the end of what is looked through, in text and in HTML with many marks.
+        long = 8
         for n, (name, data) in enumerate(list_of):
             m = EmailMessage()
             m["From"], m["To"], m["Subject"], m["Message-ID"] = "Bo <bo@example.test>", "ida@example.com", f"Message {n}", f"<{n}@example.test>"
@@ -117,15 +119,26 @@ def without():
                 m.add_attachment(data, maintype="application", subtype="octet-stream", filename=name)
             with open(f"{home}/{n}.eml", "wb") as f:
                 f.write(bytes(m))
+        for n in range(long):
+            m = EmailMessage()
+            m["From"], m["To"], m["Subject"], m["Message-ID"] = "Ida <ida@example.test>", "ida@example.com", f"Long {n}", f"<long{n}@example.test>"
+            m["Date"] = f"Tue, 1 Dec 2026 11:00:0{n} +0100"
+            if n % 2:
+                m.set_content("<p class='a-long-name-for-a-small-word'>sail</p>\n" * 6000 + "<p>the halyard, Soeren and S\u00f8ren</p>\n", subtype="html")
+            else:
+                m.set_content("sail " * 50_000 + "\nthe halyard, S\u00f8ren and Soeren\n")
+            with open(f"{home}/{len(list_of) + n}.eml", "wb") as f:
+                f.write(bytes(m))
         first = EARLIER or MAIL
-        check("added 7" in mail(first, "import", *[f"{home}/{n}.eml" for n in range(7)], "--address", "ida@example.com"), "mail is imported")
+        check(f"added {len(list_of) + long}" in mail(first, "import", *[f"{home}/{n}.eml" for n in range(len(list_of) + long)], "--address", "ida@example.com"), "mail is imported")
         before = daemon(first, 0.5)
         no_index("before")
         now = daemon(MAIL, 5)
         no_index("after a daemon has run")
         alone = answers(MAIL)
         no_index("after a search without a daemon")
-        check(before == now == alone, "the same is found, in the same order, " + ("as by the earlier program" if EARLIER else "with a daemon and without one"))
+        check(before == now == alone, "the same is found, in the same order and with the same words around it, " + ("as by the earlier program" if EARLIER else "with a daemon and without one"))
+        check([bool(x[2]) and x[2]["word"] for x in now["halyard"][1]] == ["halyard"] * long, "each of a page of long messages says why it was found")
         check(all(now[w][0] for w in ("word", "s\u00f8ren", "file:plan")), "what the store has is found")
         for word in ["bowsprit"] + [w for _, _, w in FILES]:
             check(not json.loads(mail(MAIL, "search", word, "--json"))["messages"], f"{word}, in a file or at the end of a long text, is not found")
