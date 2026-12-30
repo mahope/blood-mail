@@ -619,7 +619,7 @@ def sent():
     title("the devices")
     plan()
     code, out = h.go()
-    columns = [r[1] for r in sqlite3.connect(h.store).execute("PRAGMA table_info(devices)")]
+    with contextlib.closing(sqlite3.connect(h.store)) as db: columns = [r[1] for r in db.execute("PRAGMA table_info(devices)")]
     ok("the store knows no account for several devices from the change itself", code == 0 and columns and h.number("SELECT count(*) FROM devices") == 0, columns)
     with contextlib.closing(sqlite3.connect(h.store)) as db:
         row(db, "devices", url="https://devices.example.test/", user="me", device="x")
@@ -1042,6 +1042,7 @@ def large():
     ok("forward", code == 0, out)
     print(f"      `in` took {time.monotonic() - began:.1f} s for {h.now and h.store.stat().st_size / 1e9:.2f} GB, and the disk has {(free - shutil.disk_usage(TOP).free) / 1e9:.2f} GB less", flush=True)
     h.is_well("forward", "new")
+    ok("it says how far it is while it is silent", len(re.findall(r"^the store is being changed: \d+ s so far, about \d+ s expected, 1200 s at most", out, re.M)) >= 1, out)
     ok("all messages are there", h.number("SELECT count(*) FROM messages") == letters + 3)
     (h.work / "left.json").write_text('{"window": true, "daemon": false}')
     code, out = h.do("open")

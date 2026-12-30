@@ -25,10 +25,27 @@ NEWER = WORK / "new-format.json"
 CHANGING = 20 * 60  # seconds that the new version may use for the store
 KEEP_FREE = 20 << 30  # bytes that are free at any time
 # What only reads or only asks a server, and has come since swap.py was made.
-KEPT_ELSEWHERE = KEPT_ELSEWHERE | {"devices"}
+# `send-now` is asked by the window each time it closes. It writes no mail: what it hurries was written and sent by other actions, that are counted.
+KEPT_ELSEWHERE = KEPT_ELSEWHERE | {"devices", "send-now"}
 QUIET = {"status"}  # what `in` itself makes the new program write in its log
 # Seconds that there have to be before a planned message leaves: when it is asked whether it can be closed, when it has been closed, and at `in`.
 BEFORE_CLOSING, WHEN_CLOSED, BEFORE_CHANGING = 60 * 60, 55 * 60, 30 * 60
+
+
+# The new version says nothing while it changes the store. Measured on Linux with 4.49 GB: 118 s. Windows can be much slower, so this is only a guess.
+GUESS = 118 / 4.49e9
+SAID = {"next": 0}
+
+
+def say_progress(began):
+    """How long it has taken, and how much of the copy and of the new store there is, twice a minute. So nobody takes the silence for a fault."""
+    took = time.monotonic() - began
+    if took < SAID["next"]: return
+    size = lambda name: gb(p.stat().st_size) if (p := STORE.with_name(name)).exists() else "none"
+    try: there = f"the copy that it makes {size('mail.db.original.new')}, the new store {size('mail.db.next')}, of {gb(STORE.stat().st_size)}"
+    except OSError: there = "the files are being moved"
+    say("the store is being changed", f"{took:.0f} s so far, about {STORE.stat().st_size * GUESS:.0f} s expected, {CHANGING} s at most; {there}" if STORE.exists() else f"{took:.0f} s so far, the files are being moved")
+    SAID["next"] = took + 30
 
 
 def names(j): return PROGRAMS / f"Blood Mail {j['old']} before format {j['format']}", PROGRAMS / f"Blood Mail format {j['format']} new"
