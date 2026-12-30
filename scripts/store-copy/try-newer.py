@@ -63,9 +63,11 @@ def differs(old, new):
         for n, p in ("a", old), ("b", new):
             db.execute(f"ATTACH ? AS {n}", (p.absolute().as_uri() + "?mode=ro&immutable=1",))
         out = []
+        # Whole messages are compared by their sums, or they would all be sorted.
+        db.create_function("sum_of", 1, lambda v: hashlib.sha256(v).digest(), deterministic=True)
         for t, sql in db.execute("SELECT name, sql FROM a.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall():
             if "VIRTUAL" in sql.upper(): continue
-            c = ", ".join(f'"{r[1]}"' for r in db.execute(f'PRAGMA a.table_info("{t}")'))
+            c = ", ".join(f'sum_of("{r[1]}")' if (t, r[1]) == ("raw", "data") else f'"{r[1]}"' for r in db.execute(f'PRAGMA a.table_info("{t}")'))
             try: gone = [db.execute(f'SELECT count(*) FROM (SELECT {c} FROM {x}."{t}" EXCEPT SELECT {c} FROM {y}."{t}")').fetchone()[0] for x, y in (("a", "b"), ("b", "a"))]
             except sqlite3.OperationalError: gone = [1, 1]
             if gone[0] or gone[1] and t != "audit": out.append(t)
@@ -547,7 +549,9 @@ def tray():
 
 
 def large():
-    h = Computer("large", SIZE, bulk=3000)
+    # As many messages as a real owner has, when a large store is asked for.
+    letters = 33_000 if SIZE >= 2_000_000_000 else 3000
+    h = Computer("large", SIZE, bulk=letters)
     ok("the store is large", h.store.stat().st_size >= 1_000_000_000, h.store.stat().st_size)
     half = pathlib.Path(str(h.store) + ".next")
     for who in "the command that changes the store", "all of it, then back", "all of it, then go-on":
@@ -579,10 +583,10 @@ def large():
     ok("forward", code == 0, out)
     print(f"      `in` took {time.monotonic() - began:.1f} s for {h.now and h.store.stat().st_size / 1e9:.2f} GB, and the disk has {(free - shutil.disk_usage(TOP).free) / 1e9:.2f} GB less", flush=True)
     h.is_well("forward", "new")
-    ok("all messages are there", h.number("SELECT count(*) FROM messages") == 3003)
+    ok("all messages are there", h.number("SELECT count(*) FROM messages") == letters + 3)
     (h.work / "left.json").write_text('{"window": true, "daemon": false}')
     code, out = h.do("open")
-    ok("the new window opens and stays", code == 0 and "messages 3003" in out, out)
+    ok("the new window opens and stays", code == 0 and f"messages {letters + 3}," in out, out)
     h.do("close", change=[ALONE])
     began = time.monotonic()
     code, out = h.do("back", show=True)
