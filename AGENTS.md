@@ -154,6 +154,8 @@ tests both in a few seconds, without building anything.
 - Each thing in the window that can be pressed has one name, as a sentence, from `spoken` or `cap` in `app`. What a change says in the line at the bottom is
   announced from there too. `app/voice_tests.blood` listens. No text is smaller than `SMALLEST`, and no button lower than `LEAST_HIGH`.
 - Nothing in a line of the list moves when the pointer comes. What shows then has a place of its own before.
+- A text in the window stands in English in `s.tr("…")` or `s.fill("… {}", […])`, with its Danish in `app/danish.blood`. `python3 scripts/texts.py --sort` puts new lines in their place, and without `--sort` it
+  says what is missing. A name, or anything from a message, is only ever put in where {} stands ([ADR 43](docs/adr/0043-languages.md)).
 - Only one process opens the store. Everything else asks the daemon, also the window.
 - While a version is on trial the store refuses to write (`store/trial.blood`). An action that only reads but still writes something has to end the trial
   first, in `Hall.act`, or leave that for later.
