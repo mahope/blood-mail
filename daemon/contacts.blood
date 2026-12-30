@@ -1,0 +1,101 @@
+namespace daemon
+
+// Fetches contacts from a server that speaks CardDAV, once, when the owner asks for it. It only reads. The password goes to that server and to no other, and
+// is not kept: whoever asks has it for as long as this takes. What came is a file, and goes the same way as one from the disk.
+
+/// So many books of one server are read, and so much of each.
+priv const MOST_SHELVES: u64 = 20
+priv const MOST_SAID: u64 = 4_194_304
+
+priv const WHO: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><d:resourcetype/><d:current-user-principal/><c:addressbook-home-set/></d:prop></d:propfind>"
+priv const ALL_OF_IT: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><c:addressbook-query xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><c:address-data><c:prop name=\"VERSION\"/><c:prop name=\"FN\"/><c:prop name=\"N\"/><c:prop name=\"EMAIL\"/><c:prop name=\"BDAY\"/><c:prop name=\"NOTE\"/></c:address-data></d:prop><c:filter><c:prop-filter name=\"EMAIL\"/></c:filter></c:addressbook-query>"
+
+/// All contacts of who signs in, as one vCard file, and the name of the server.
+@derive(Eq)
+pub struct ContactFile { pub file: Vec<u8>, pub host: str }
+
+/// Where the server of an account is asked for contacts.
+pub fn contacts_url(url: str) -> str {
+    let a: Option<net.Address> = try net.Address.parse(url)
+    if a is .Some(x) { x.web() } else { "" }
+}
+
+/// The contacts that an account has on its own server, with the password that is kept for it.
+pub fn contacts_of(what: NewAccount, v: vault.Vault, limits: net.Limits, bell: Option<i32>) -> ContactFile needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failure } {
+    let r: Result<str, vault.Error> = try v.read(vault.Owner { name: what.name.clone(), url: what.url.clone(), user: what.user.clone() })
+    match move r {
+        .Ok(password) => {
+            defer std.text.zeroize(mut password)
+            fetch_contacts(contacts_url(what.url), what.user, password, limits, bell)?
+        }
+        .Err(e) => fail plain(e.text()),
+    }
+}
+
+pub fn fetch_contacts(url: str, user: str, password: str, limits: net.Limits, bell: Option<i32> = .None) -> ContactFile needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failure } {
+    let a: Result<net.Address, net.Error> = try net.Address.parse(url)
+    let home: net.Address = match a { .Ok(x) => x.clone(), .Err(e) => fail not_fetched(e) }
+    let made: Result<net.Client, net.Error> = try net.Client.new(home, user, password, .ReadOnly, limits, bell)
+    match made {
+        .Ok(c) => {
+            let r: Result<Vec<u8>, Failure> = try all_contacts(mut c, home)
+            c.close()
+            ContactFile { file: r?, host: home.place() }
+        }
+        .Err(e) => fail not_fetched(e),
+    }
+}
+
+priv fn not_fetched(e: net.Error) -> Failure { Failure { snag: snag_of(e), why: e.text() } }
+
+/// What the server says about an address. Everything else than an answer with parts is an error.
+priv fn asks(mut c: net.Client, at: net.Address, how: net.Look, xml: str, most: u64) -> (net.Address, Vec<core.DavPart>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let r: Result<(net.Address, net.Answer), net.Error> = try c.look(at, how, xml, most)
+    match r {
+        .Err(e) => fail not_fetched(e),
+        .Ok((there, a)) => {
+            if a.status == 401 || a.status == 403 { fail Failure { snag: wrong_password(at.text()), why: "the server did not accept the name or the password" } }
+            if a.status != 207 { fail plain("the server has no contacts at this address. It answered ${a.status}") }
+            (there.clone(), core.read_dav(std.text.from_utf8_lossy(a.body)))
+        }
+    }
+}
+
+priv fn linked(at: net.Address, link: str) -> net.Address fails { Failure } {
+    let r: Result<net.Address, net.Error> = try at.join(link)
+    match r { .Ok(a) => a.clone(), .Err(e) => fail not_fetched(e) }
+}
+
+priv fn all_contacts(mut c: net.Client, home: net.Address) -> Vec<u8> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let from: net.Address = if home.is_root() { linked(home, "/.well-known/carddav")? } else { home.clone() }
+    let shelves: Vec<net.Address> = []
+    let at: net.Address = from
+    // From the address to who signs in, from there to where the books are, and then the books.
+    for _ in 0..3 {
+        let (there, parts): (net.Address, Vec<core.DavPart>) = asks(mut c, at, .What { inside: false }, WHO, MOST_SAID)?
+        if parts.len() == 0 { break }
+        let p: core.DavPart = parts[0].clone()
+        if p.book {
+            shelves.push(there)
+            break
+        }
+        if p.home.len() > 0 {
+            let (books_at, books): (net.Address, Vec<core.DavPart>) = asks(mut c, linked(there, p.home)?, .What { inside: true }, WHO, MOST_SAID)?
+            for b in books { if b.book && b.at.len() > 0 && shelves.len() < MOST_SHELVES { shelves.push(linked(books_at, b.at)?) } }
+            break
+        }
+        if p.principal.len() == 0 { break }
+        at = linked(there, p.principal)?
+    }
+    if shelves.len() == 0 { fail plain("no contacts were found there") }
+    let out: Vec<u8> = []
+    for s in shelves {
+        let (_, parts): (net.Address, Vec<core.DavPart>) = asks(mut c, s, .Contacts, ALL_OF_IT, actions.MAX_CONTACT_FILE)?
+        for p in parts {
+            if out.len() + p.card.len() > actions.MAX_CONTACT_FILE { return out }
+            for x in std.bytes.of_str(p.card) { out.push(x) }
+            out.push('\n')
+        }
+    }
+    out
+}

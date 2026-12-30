@@ -12,6 +12,24 @@ mail backup check FOLDER    # reads the newest copy there, or that one copy, and
 the system has closed stays closed. For another computer you bring the key yourself, or write the passwords again there.
 The mail is **not** encrypted: whoever has the copy can read it.
 
+## The small copy of each day
+
+Once a day, when nobody has asked for anything for a minute, the program makes a small copy of what is only on this device. It is in the folder `mail.db.small`
+beside the store, and the last seven stay. The settings say when the last one was made, and can make one now.
+
+It has the accounts, drafts with their files, what waits to be sent, signatures, notes, rules and the like, what is pinned, snoozed or waited for, searches, settings and the rights of agents. It has
+**no** mail that a server has, and **no** passwords. The mail of an account without a server is in it up to 20 MB in all. When there is more, none of it is, and the settings say so.
+
+```sh
+mail backup small               # which there are
+mail backup small use NAME      # goes back to one, when no window and no daemon runs
+```
+
+Going back puts it in the place of `mail.db`. The store that was there is not deleted: it gets a name that ends with `.aside-` and a number, also when it is damaged. The mail is fetched again. What
+waited to be sent is a draft again, because it can have been sent since, and agents are paused. An account that you have removed since is there again.
+
+These copies are on the same disk, so they help when the store is damaged and not when the disk is. For that, make a whole copy somewhere else, as above. They are not encrypted either.
+
 ## What a copy is
 
 Each copy is a folder of its own, such as `mail-2026-12-26-053645`, with the time in UTC. In it are
@@ -27,7 +45,8 @@ Until all of it has been written and read again, the name ends with `.unfinished
 says so, takes away what it had made, and ends with an error.
 
 Copies that are there already are never changed or removed, so an earlier one is as good as it was when a new one fails. They also take room until you
-delete them. `FOLDER` cannot be a copy, a folder in one, or a folder with a file named `COPY` in it.
+delete them, and have the mail of an account that you have removed since. The copies that an update makes beside the store have it too
+([which, and for how long](adr/0026-what-a-removed-account-leaves.md#what-still-has-the-account)). `FOLDER` cannot be a copy, a folder in one, or a folder with a file named `COPY` in it.
 Keep the name of a copy: a folder inside one that was given another name is not known as such.
 
 `check` finds a file that is missing, cut off, changed, or that does not belong there. It only reads, so it can
