@@ -315,6 +315,10 @@ Pictures that came as files are shown right under the text, up to 480 by 320 and
 "Save this message as a file" in `Ctrl+K` or a menu saves a message as it came, as an `.eml` file, and "Show the source" shows all that stands over
 it, as text. "Open a saved message" shows such a file with the same safe view, and puts nothing in an account.
 
+"Copy a link to this message" gives a link such as `mid:abc@example.com`, for a list of things to do, a note or a calendar. Pasted in `Ctrl+K`, or given to
+the program when it starts, it opens the message again. It is made of the id that the message has everywhere, so it works on each device that has the
+message, and `mail search mid:abc@example.com` and an agent find it too.
+
 When you send something that looks like a mistake, it stays, and a line for each thing says why: the text speaks of a file and there is none (in English or
 Danish), there is no subject or text, an address is nearly one that you often write to, or an answer goes from another account than the one it
 came to. `Ctrl+Enter` again sends it, and the same is not said twice about a draft. `mail draft` and `mail send` say the same, and `mail send` sends it
