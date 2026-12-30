@@ -1,0 +1,238 @@
+namespace actions
+
+// What was found out about a message, through the catalog: what the owner is given, what an agent is not, and the drafts that are made of it.
+
+/// Puts a message in the folder with this mark in an account that [[connected]] has made, and gives its number.
+priv fn arrived(mut s: store.Store, account: i64, folder: str, id: str, raw: Vec<u8>) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    let _ = s.set_folders(account, [store.RemoteFolder { remote: "I", path: "Inbox", role: "inbox" }, store.RemoteFolder { remote: "S", path: "Sent", role: "sent" }])?
+    let _ = s.listed(account, [id.clone()], NOW)?
+    s.receive(account, [.Mail { seen: store.Seen { remote: id.clone(), folders: [folder.clone()], seen: false, flagged: false, labels: [], rest: "" }, raw: raw.clone() }], NOW)?
+    let at: i64 = 0
+    for f in s.folders(.Some(account))? { if f.role == (if folder == "S" { "sent" } else { "inbox" }) { for m in s.messages(.Folder { id: f.id }, .None, 50)? { if std.text.from_utf8_lossy(s.raw(m.id)?) == std.text.from_utf8_lossy(raw) { at = m.id } } } }
+    at
+}
+
+priv fn mail_text(id: str, from: str, to: str, subject: str, body: str, clock: str = "07:30", more: str = "") -> Vec<u8> {
+    std.bytes.of_str("From: $from\r\nTo: $to\r\nSubject: $subject\r\nDate: Fri, 15 Jan 2027 $clock:00 +0000\r\nMessage-ID: <$id@example.test>\r\n$more\r\n$body\r\n")
+}
+
+priv fn mail_out_of(o: Output) -> Mail fails { Refusal } { if o is .Mail { mail } { mail.clone() } else { fail .Failed { why: "not a message" } } }
+
+priv fn draft_made(mut s: store.Store, o: Output) -> Sheet needs { std.sys.Fs } fails { Refusal } {
+    let .Saved { saved } = o else { fail .Failed { why: "no draft was made" } }
+    if run(mut s, Caller.owner(), .ReadDraft { draft: saved.draft }, NOW)? is .Draft { sheet } { sheet.clone() } else { fail .Failed { why: "no draft" } }
+}
+
+test "extra: a code is the owner's, and an agent finds it nowhere" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let me: Caller = Caller.owner()
+        let m: i64 = arrived(mut s, a, "I", "c1", mail_text("code", "no-reply@example.test", "me@example.test", "482913 is your code", "Your code is 482913. It lasts ten minutes."))?
+        let thread: i64 = s.message(m)?.thread
+        assert mail_out_of(run(mut s, me, .Read { message: m }, NOW)?)?.extra.code == "482913"
+        let list: Output = run(mut s, me, .ListThreads { folder: .None, before: .None, limit: 9 }, NOW)?
+        assert list is .Threads { list: rows } && rows.view_of().any({ r => r.newest.id == m && r.code == "482913" })
+        // Everything that an agent can read of it, and nothing has the code.
+        let tried: u64 = 0
+        for call in [
+            Call.Read { message: m }, .ReadThread { thread, near: .None }, .ListThreads { folder: .None, before: .None, limit: 9 },
+            .MessageMarkdown { message: m }, .ThreadMarkdown { thread }, .SearchThreads { query: "code", before: .None, limit: 9, count: true, zone: 0 }, .Search { query: "code", before: .None, limit: 9 },
+            .ListToday { account: .None, until: NOW + 3600, zone: 0, limit: 9 }, .ListWaiting { account: .None, days: 3, limit: 9 },
+            .Arrange { folder: .None, limit: 9 }, .Arrange { folder: .None, wish: store.Wish { sort: .Subject }, limit: 9 },
+        ] {
+            let o: Output = ask(mut s, agent, call)?
+            assert !o.json().contains("482913") && !o.json().contains("\"code\"")
+            tried += 1
+        }
+        assert tried == 11
+        // The owner sees it on the line in the window too. What stands over that line would tell an agent how the code begins.
+        for (who, code, over) in [(me.clone(), "482913", "4"), (Caller.agent(mut s, agent, NOW)?, "", "")] {
+            let .Arranged { list: laid, .. } = run(mut s, who, .Arrange { folder: .None, wish: store.Wish { sort: .Subject }, limit: 9 }, NOW)? else { assert false; return }
+            assert [(r.code.clone(), r.heading.clone()) for r in laid if r.newest.id == m] == [(code.clone(), over.clone())]
+        }
+        // A search for the digits would say what they are, one at a time.
+        for q in ["482913", "4829", "subject:482913"] {
+            let r: Output = ask(mut s, agent, .SearchThreads { query: q.clone(), before: .None, limit: 9, count: true, zone: 0 })?
+            assert r is .Found { list: hits, total } && hits.len() == 0 && total is .None
+            assert run(mut s, me, .SearchThreads { query: q.clone(), before: .None, limit: 9, count: true, zone: 0 }, NOW)? is .Found { list: hits, .. } && hits.len() == 1
+            let all: Bunch = Bunch { query: .Some(q.clone()) }
+            assert ask(mut s, agent, .CountAll { all: all.clone(), what: .Read })? is .Counted { messages: 0 } && run(mut s, me, .CountAll { all, what: .Read }, NOW)? is .Counted { messages: 1 }
+        }
+        // It is still told what a search could not look through.
+        for call in [Call.SearchThreads { query: "-in:nowhere code", before: .None, limit: 9, count: false, zone: 0 }, .ListFiles { query: "-in:nowhere", account: .None, layout: false, before: .None, limit: 9 }] {
+            let (mine, theirs): (Output, Output) = (run(mut s, me, call, NOW)?, ask(mut s, agent, call)?)
+            assert mine.whole_json().contains("nowhere") && theirs.whole_json().contains("nowhere")
+        }
+        // It cannot be passed on, and not be read as it was made.
+        for call in [Call.GetHtml { message: m, pictures: false }, .Forward { message: m, to: "eva@example.test", body: "" }, .ForwardWhole { message: m, account: .None, to: "eva@example.test", body: "" }, .Reply { message: m, all: false, body: "" }, .MakeAppointment { message: m, at: .Some(NOW), minutes: .None, title: "", place: "" }] {
+            let r: Result<Output, Refusal> = try ask(mut s, agent, call)
+            assert r is .Err(e) && e.text().contains("only the owner")
+        }
+        let d: Sheet = draft_made(mut s, run(mut s, me, .Forward { message: m, to: "eva@example.test", body: "" }, NOW)?)?
+        let sent: Result<Output, Refusal> = try ask(mut s, agent, .SendDraft { draft: d.draft.id, version: .Some(d.draft.version), tell: false })
+        assert sent is .Err(e) && e.text().contains("only the owner") && !ask(mut s, agent, .ReadDraft { draft: d.draft.id })?.json().contains("482913") && !ask(mut s, agent, .ListDrafts { account: .None })?.json().contains("482913")
+    }
+}
+
+test "extra: a message that did not arrive says who did not get it, and goes again to them alone, as it was" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _): (i64, i64) = connected(mut s)?
+        let me: Caller = Caller.owner()
+        let sent: i64 = arrived(mut s, a, "S", "s1", to_us(mail_sent()))?
+        assert mail_out_of(run(mut s, me, .Read { message: sent }, NOW)?)?.extra.failed.len() == 0
+        assert (try run(mut s, me, .SendAgain { message: sent }, NOW)) is .Err(.Invalid { .. })
+        let back: i64 = arrived(mut s, a, "I", "r1", to_us(bounced()))?
+        let e: Extra = mail_out_of(run(mut s, me, .Read { message: sent }, NOW)?)?.extra
+        assert e.own && e.failed.len() == 1 && e.failed[0].address == "bo@example.test" && e.failed[0].why is .NoAddress && !e.failed[0].waits
+        let again: Sheet = draft_made(mut s, run(mut s, me, .SendAgain { message: sent }, NOW)?)?
+        assert again.draft.to == "bo@example.test" && again.draft.cc == "" && again.draft.subject == "The plan" && again.draft.kind is .New && again.files.len() == 1 && s.posts_count(a)? == 0
+        // It is one change, so it is gone after one undo.
+        let _ = run(mut s, me, .Undo { change: .None, partly: false }, NOW)?
+        assert s.drafts()?.len() == 0 && s.message(back)?.id == back
+    }
+}
+
+test "extra: an answer to an invitation is a draft to its host with a file that a calendar reads, and never from an account that only reads" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _): (i64, i64) = connected(mut s)?
+        let me: Caller = Caller.owner()
+        let m: i64 = arrived(mut s, a, "I", "v1", to_us(invites()))?
+        let e: Extra = mail_out_of(run(mut s, me, .Read { message: m }, NOW)?)?.extra
+        assert e.asks && e.says is .Nothing && e.event is .Some(x) && x.title == "Dinner" && x.place == "Harbour 4"
+        for (says, mark, part) in [(core.Rsvp.Yes, "Accepted: Dinner", "ACCEPTED"), (.Maybe, "Tentative: Dinner", "TENTATIVE"), (.No, "Declined: Dinner", "DECLINED")] {
+            let d: Sheet = draft_made(mut s, run(mut s, me, .AnswerInvitation { message: m, says }, NOW)?)?
+            assert d.draft.subject == mark && core.parse_addresses(d.draft.to)[0].addr == "ida@example.test" && d.files.len() == 1 && !d.draft.quote && s.posts_count(a)? == 0
+            let .Sending { .. } = run(mut s, me, .SendDraft { draft: d.draft.id, version: .Some(d.draft.version), tell: false }, NOW)? else { assert false; return }
+            let .Some(p) = s.next_post(a, NOW + 1000)? else { assert false; return }
+            let raw: str = std.text.from_utf8_lossy(s.post_raw(p.id)?)
+            assert raw.lower().contains("method=reply")
+            let read: Result<core.Message, core.TooLarge> = try core.parse(s.post_raw(p.id)?)
+            assert read is .Ok(x) && x.invitation(s.post_raw(p.id)?) is .Some(ev) && ev.purpose is .Answers && ev.uid == "dinner@example.test" && ev.sequence == 2 && ev.guests.len() == 1 && ev.guests[0].says == says
+            assert part.len() > 0
+            let _ = run(mut s, me, .Undo { change: .None, partly: false }, NOW)?
+            let _ = run(mut s, me, .DeleteDraft { draft: d.draft.id, version: .None }, NOW)?
+        }
+        assert (try run(mut s, me, .AnswerInvitation { message: m, says: .Nothing }, NOW)) is .Err(.Invalid { .. })
+        s.set_read_only(a, true)?
+        assert !mail_out_of(run(mut s, me, .Read { message: m }, NOW)?)?.extra.asks && (try run(mut s, me, .AnswerInvitation { message: m, says: .Yes }, NOW)) is .Err(_) && s.drafts()?.len() == 0
+        // The file for the owner's own calendar can be made all the same.
+        assert run(mut s, me, .MakeAppointment { message: m, at: .None, minutes: .None, title: "", place: "" }, NOW)? is .File { file, bytes } && file.name == "appointment.ics" && std.text.from_utf8_lossy(bytes).contains("SUMMARY:Dinner")
+    }
+}
+
+test "extra: an appointment has the time, title and place that the owner gave, and nothing in a title makes a line of its own" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _): (i64, i64) = connected(mut s)?
+        let me: Caller = Caller.owner()
+        let m: i64 = arrived(mut s, a, "I", "p1", mail_text("boat", "Bo <bo@example.test>", "me@example.test", "Boat", "On Wednesday?"))?
+        let .File { bytes, .. } = run(mut s, me, .MakeAppointment { message: m, at: .Some(NOW + 3600), minutes: .Some(30), title: "Sail; with, Bo\r\nATTENDEE:mailto:x@example.test", place: "Harbour" }, NOW)? else { assert false; return }
+        let text: str = std.text.from_utf8_lossy(bytes)
+        let all: Vec<core.Event> = core.read_calendar(text)
+        assert all.len() == 1 && all[0].start.seconds == NOW + 3600 && !all[0].start.wall && all[0].end is .Some(end) && end.seconds == NOW + 5400 && all[0].place == "Harbour" && all[0].guests.len() == 0 && all[0].title.starts_with("Sail; with, Bo")
+        for (at, minutes, title) in [(-1i64, 30i64, ""), (NOW, -1, ""), (NOW, 14 * 1440 + 1, ""), (NOW, 30, "x".repeat(301))] {
+            assert (try run(mut s, me, .MakeAppointment { message: m, at: .Some(at), minutes: .Some(minutes), title: title.clone(), place: "" }, NOW)) is .Err(.Invalid { .. })
+        }
+        assert (try run(mut s, me, .MakeAppointment { message: m, at: .None, minutes: .None, title: "", place: "" }, NOW)) is .Err(.Invalid { .. })
+    }
+}
+
+test "extra: the day has what comes back, what leaves and what has a time in it, until the owner is done with it" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, first): (i64, i64) = connected(mut s)?
+        let me: Caller = Caller.owner()
+        let m: i64 = arrived(mut s, a, "I", "p1", mail_text("boat", "Bo <bo@example.test>", "me@example.test", "Boat", "Shall we meet on 18 January 2027 at 14:00?"))?
+        let _ = run(mut s, me, .Snooze { threads: [s.message(first)?.thread], until: NOW + 7200 }, NOW)?
+        let .Saved { saved } = run(mut s, me, .WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(a), to: .Some("bo@example.test"), subject: .Some("Later") } }, NOW)? else { assert false; return }
+        let _ = run(mut s, me, later(saved.draft, NOW + 3600, .None), NOW)?
+        assert day_of(mut s, NOW + 7201)? == (1, 1, [m]) && day_of(mut s, NOW + 7200)? == (0, 1, [m]) && day_of(mut s, NOW + 60)? == (0, 0, [m])
+        let _ = run(mut s, me, .NeedsNoAnswer { threads: [s.message(m)?.thread], on: true }, NOW)?
+        assert day_of(mut s, NOW + 60)? == (0, 0, [])
+        for (until, zone) in [(NOW - 1, 0i64), (NOW + 3 * 86_400, 0), (NOW + 60, 9000)] { assert (try run(mut s, me, .ListToday { account: .None, until, zone, limit: 9 }, NOW)) is .Err(.Invalid { .. }) }
+    }
+}
+
+priv fn day_of(mut s: store.Store, until: i64) -> (u64, u64, Vec<i64>) needs { std.sys.Fs } fails { Refusal } {
+    if run(mut s, Caller.owner(), .ListToday { account: .None, until, zone: 60, limit: 9 }, NOW)? is .Today { back, leaves, dated } { (back.len(), leaves.len(), [d.thread.newest.id for d in dated]) } else { (9, 9, []) }
+}
+
+priv fn plans_in(mut s: store.Store, who: Caller, before: Option<i64>, limit: u64) -> Vec<store.ThreadRow> needs { std.sys.Fs } fails { Refusal } {
+    if run(mut s, who, .ListThreads { folder: .None, before, limit }, NOW)? is .Threads { list } { [t.clone() for t in list if t.newest.subject.ends_with("Plan")] } else { [] }
+}
+
+priv fn ids_in(o: Output) -> Vec<i64> { if o is .Thread { list, .. } { [m.row.id for m in list] } else { [] } }
+
+/// The same mail for the address of [[connected]].
+priv fn to_us(raw: Vec<u8>) -> Vec<u8> { std.bytes.of_str(std.text.from_utf8_lossy(raw).replace("me@example.test", "me@example.com")) }
+
+/// A question to the first account that was answered from the second, and an answer to that.
+priv fn two_accounts(mut s: store.Store, a: i64) -> (i64, i64, i64, i64) needs { std.sys.Fs } fails { store.Error } {
+    let b: i64 = s.add_server("other", "me@example.org", store.Login { url: "https://other.example.test", user: "me" }, false)?
+    s.start_again(b, "s1")?
+    let one: i64 = arrived(mut s, a, "I", "x1", mail_text("first", "Bo <bo@example.test>", "me@example.test", "Plan", "Shall we?", "07:31"))?
+    let two: i64 = arrived(mut s, b, "S", "x2", mail_text("two", "me@example.org", "bo@example.test", "Re: Plan", "Yes", "07:32", "In-Reply-To: <first@example.test>\r\n"))?
+    let three: i64 = arrived(mut s, b, "I", "x3", mail_text("three", "Bo <bo@example.test>", "me@example.org", "Re: Plan", "Good", "07:33", "In-Reply-To: <two@example.test>\r\nReferences: <first@example.test> <two@example.test>\r\n"))?
+    (b, one, two, three)
+}
+
+test "extra: a conversation in two accounts is one line and one thread for the owner, and an agent in one of them sees nothing of the other" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _, agent): (i64, i64, i64) = trusted(mut s)?
+        let me: Caller = Caller.owner()
+        let (_, one, two, three): (i64, i64, i64, i64) = two_accounts(mut s, a)?
+        let mine: Vec<store.ThreadRow> = plans_in(mut s, me, .None, 9)?
+        assert mine.len() == 1 && mine[0].newest.id == three && mine[0].count == 3 && mine[0].here == [three, one]
+        // The list in the window is laid out another way, and has the same line.
+        let laid: Vec<store.ThreadRow> = laid_plans(mut s, me, .None)?
+        assert laid.len() == 1 && laid[0].newest.id == three && laid[0].count == 3 && laid[0].unread == mine[0].unread && laid[0].here == [three, one]
+        assert laid_plans(mut s, me, .Some(store.Spot { id: three, rank: laid[0].rank }))?.len() == 0
+        assert [t.newest.id for t in laid_plans(mut s, Caller.agent(mut s, agent, NOW)?, .None)?] == [one]
+        // The next page does not have the older half again.
+        assert plans_in(mut s, me, .Some(three), 9)?.len() == 0
+        for m in [one, three] { assert ids_in(run(mut s, me, .ReadThread { thread: s.message(m)?.thread, near: .None }, NOW)?) == [one, two, three] }
+        let theirs: Vec<store.ThreadRow> = plans_in(mut s, Caller.agent(mut s, agent, NOW)?, .None, 9)?
+        assert theirs.len() == 1 && theirs[0].newest.id == one && theirs[0].count == 1 && ids_in(ask(mut s, agent, .ReadThread { thread: s.message(one)?.thread, near: .None })?) == [one]
+        // One line is put away as one, and comes back as one.
+        let _ = run(mut s, me, .Snooze { threads: [mine[0].newest.thread], until: NOW + 7200 }, NOW)?
+        assert plans_in(mut s, me, .None, 9)?.len() == 0
+        let _ = run(mut s, me, .Undo { change: .None, partly: false }, NOW)?
+        assert plans_in(mut s, me, .None, 9)?.len() == 1
+        let _ = ask(mut s, agent, .Snooze { threads: [s.message(one)?.thread], until: NOW + 7200 })?
+        let left: Vec<store.ThreadRow> = plans_in(mut s, me, .None, 9)?
+        assert left.len() == 1 && left[0].newest.id == three
+    }
+}
+
+test "extra: whoever reads the answer has the same as was found, also in words that are written to a program" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let (a, _): (i64, i64) = connected(mut s)?
+        let me: Caller = Caller.owner()
+        let sent: i64 = arrived(mut s, a, "S", "s1", to_us(mail_sent()))?
+        let _ = arrived(mut s, a, "I", "r1", to_us(bounced()))?
+        let m: i64 = arrived(mut s, a, "I", "v1", to_us(invites()))?
+        let _ = run(mut s, me, .WatchSent { message: sent, days: 7 }, NOW)?
+        for call in [Call.Read { message: sent }, .Read { message: m }, .ReadThread { thread: s.message(m)?.thread, near: .None }, .ListToday { account: .None, until: NOW + 60, zone: 60, limit: 9 }] {
+            let o: Output = run(mut s, me, call, NOW)?
+            let back: Output = Output.from_json(call.action(), std.json.decode_value_bytes(o.whole_json(), 32)?)?
+            assert back.whole_json() == o.whole_json() && back.json() == o.json()
+        }
+        assert mail_out_of(run(mut s, me, .Read { message: sent }, NOW)?)?.extra.watched == NOW + 7 * 86_400
+    }
+}
+
+priv fn laid_plans(mut s: store.Store, who: Caller, before: Option<store.Spot>) -> Vec<store.ThreadRow> needs { std.sys.Fs } fails { Refusal } {
+    if run(mut s, who, .Arrange { folder: .None, before, limit: 9 }, NOW)? is .Arranged { list, .. } { [t.clone() for t in list if t.newest.subject.ends_with("Plan")] } else { [] }
+}

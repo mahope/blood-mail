@@ -39,6 +39,12 @@ catalog and never a path, so an agent cannot ask it to read a file of the owner'
 file on the disk is changed or gone. The list of files is a part of the draft with its version, so two that change it at once do not lose anything, and taking a
 file out can be undone. A copy goes away with its draft.
 
+**A photo says nothing about where it was taken.** What the owner adds from the window or the command line, and is a JPEG, PNG or WebP, loses
+its Exif, XMP, IPTC, comments and whatever stands after the end of the picture, without touching the dots. Only how it is to be turned, and the
+colour profile, stay. The owner can have it made medium (2048 dots on the longest side) or small (1024), and then it is turned first. The file on the
+computer is never changed. A photo that cannot be read to its end is made again from its dots, and when that cannot be done either it is not added.
+Other formats, such as HEIC, and what an agent attaches over MCP, go as they are.
+
 **How large a message can be is known before it is sent.** JMAP says it when we sign in. With SMTP the server is asked for `SIZE` once each time the program starts, because it can change. The draft says about how large it will be,
 and the window has a line as soon as that is more than the server takes.
 
@@ -65,7 +71,9 @@ A store from before reads its mail with files again, once: 1 to 3 seconds with 1
 
 ## What cannot be done with Blood 0.0.21
 
-- Dropping files on the window: `ui` does not tell the program about it on any system.
+- Dropping files on the window: `ui` does not tell the program about it on any system. Since 2026-12-30 `desk` hears of it by itself on Windows,
+  by standing in front of the window's own handling of messages, and the window looks for it while a draft is open. It has not been tried on a
+  computer. A Mac and Linux cannot yet.
 - The system's dialog and pictures on the clipboard on Linux: `ui.desktop` has them only for Windows and macOS. There, and wherever
   they fail, the window asks for the path instead. That works everywhere, also with a path that was copied with quotes or as `file://`. What is saved goes in
   the folder for downloads there.

@@ -1,4 +1,4 @@
-/* The clipboard and dragging on Windows. Everything here is called by the thread that has the window. */
+/* The clipboard, dragging and dropping on Windows. Everything here is called by the thread that has the window. */
 #include "desk.h"
 
 #include <windows.h>
@@ -155,4 +155,68 @@ int32_t mail_desk_drag(const uint8_t *paths, size_t length) {
     for (UINT i = 0; i < n; i += 1) ILFree(all[i]);
     OleUninitialize();
     return out;
+}
+
+/* Files that are dropped on the window. `ui` does not hear of them, so the window gets a step of our own in front of its. */
+static WNDPROC before_drops = NULL;
+static HWND drops_to = NULL;
+/* What waits to be asked for. The first byte of `waiting_length` that is used is 0, and -1 says that it did not fit. */
+static uint8_t waiting[1u << 16];
+static int64_t waiting_length = 0;
+
+static void take_drop(HDROP drop) {
+    UINT n = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+    size_t at = 0;
+    int fits = n <= MOST;
+    for (UINT i = 0; fits && i < n; i += 1) {
+        wchar_t path[1024];
+        UINT wide = DragQueryFileW(drop, i, NULL, 0);
+        if (wide == 0 || wide >= 1024 || DragQueryFileW(drop, i, path, 1024) != wide) { fits = 0; break; }
+        if (at > 0) {
+            if (at >= sizeof(waiting)) { fits = 0; break; }
+            waiting[at++] = '\n';
+        }
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, path, (int)wide, (char *)waiting + at, (int)(sizeof(waiting) - at), NULL, NULL);
+        if (bytes <= 0) { fits = 0; break; }
+        at += (size_t)bytes;
+    }
+    waiting_length = fits ? (int64_t)at : -1;
+}
+
+static LRESULT CALLBACK with_drops(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_DROPFILES) {
+        take_drop((HDROP)w);
+        DragFinish((HDROP)w);
+        return 0;
+    }
+    return CallWindowProcW(before_drops, window, message, w, l);
+}
+
+static BOOL CALLBACK first_seen(HWND window, LPARAM out) {
+    if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER) != NULL) return TRUE;
+    *(HWND *)out = window;
+    return FALSE;
+}
+
+int32_t mail_desk_listen(void) {
+    HWND window = NULL;
+    EnumThreadWindows(GetCurrentThreadId(), first_seen, (LPARAM)&window);
+    if (!window) return -1;
+    if (window == drops_to) return 1;
+    /* A target of the other kind would be asked first, and these messages would never come. */
+    (void)RevokeDragDrop(window);
+    before_drops = (WNDPROC)SetWindowLongPtrW(window, GWLP_WNDPROC, (LONG_PTR)with_drops);
+    if (!before_drops) return -1;
+    drops_to = window;
+    DragAcceptFiles(window, TRUE);
+    return 1;
+}
+
+int64_t mail_desk_dropped(uint8_t *out, size_t length) {
+    int64_t n = waiting_length;
+    waiting_length = 0;
+    if (n <= 0) return n;
+    if ((size_t)n > length) return -1;
+    memcpy(out, waiting, (size_t)n);
+    return n;
 }
