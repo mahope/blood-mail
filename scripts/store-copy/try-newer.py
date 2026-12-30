@@ -1,0 +1,570 @@
+# Tries newer.py in Windows with three versions and invented mail: one that is installed, a small change with the same format of the store, and one
+# with a newer format. First the released 0.1.3 is changed to the installed one with swap.py, so everything that lies there is what lies on a real
+# computer after that. All stores are made anew each time. For a machine that is thrown away. Every line that begins with RED is a mistake.
+#     python -I -X utf8 try-newer.py FOLDER OLD SMALL NEW cuts|used|refused|chain|large|breaks GIGABYTES
+import pathlib, sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+TOP, PACKAGES, WHAT = pathlib.Path(sys.argv[1]), dict(zip(("old", "small", "new"), (pathlib.Path(a).resolve() for a in sys.argv[2:5]))), sys.argv[5]
+# What try-swap.py has for a computer of its own is used as it is: everything but its own tries.
+text = (HERE / "try-swap.py").read_text("utf-8")
+first, rest = text.split("\ndef steps():\n")
+sys.argv = [sys.argv[0], sys.argv[1], sys.argv[2], WHAT, sys.argv[6]]
+exec(first)
+exec(rest[rest.index("\nTOP.mkdir(parents=True)\n"):rest.index('\ntry: {"steps": steps')])
+
+SUMS, ABOUT, FILES, reds, plain_ok = {}, {}, {}, [], ok
+
+
+def ok(what, well, more=""):
+    plain_ok(what, well, more)
+    if not well: reds.append(what)
+
+
+for k, a in PACKAGES.items():
+    SUMS[k] = sum_of(a)
+    with tarfile.open(a) as t: FILES[k] = {m.name: hashlib.sha256(t.extractfile(m).read()).hexdigest() for m in t.getmembers() if m.isfile()}
+    with tarfile.open(a) as t: (TOP / f"ask-{k}.exe").write_bytes(t.extractfile("mail.exe").read())
+    ABOUT[k] = json.loads(subprocess.run([str(TOP / f"ask-{k}.exe"), "version", "--json"], capture_output=True, check=True).stdout)
+    print(f"SUM {k} {SUMS[k]} version {ABOUT[k]['version']} format {ABOUT[k]['store']}", flush=True)
+F1, F2 = ABOUT["old"]["store"], ABOUT["new"]["store"]
+ok("the small one has the same format, and the new one a newer", ABOUT["small"]["store"] == F1 < F2)
+join = lambda *w: subprocess.run([sys.executable, "-I", "-X", "utf8", str(HERE / "join.py"), *w], capture_output=True, check=True).stdout
+JOINED = {"newer": join("newer"), "same": join("same"), "copy": join("copy", f"format-{F2}")}
+for n, b in JOINED.items(): print("SUM", n, hashlib.sha256(b).hexdigest(), flush=True)
+SOURCE = JOINED["newer"].decode()
+STEPS = re.findall(r'mark_newer\(j, "([^"]+)"\)', SOURCE)
+FORWARD = ["in: the new program is to be unpacked", "in: the old program is to be put aside", "in: the new program is to be put in its place", "in: the store is to be changed", "in: the store is to be compared", "done"]
+BACKWARD = ["back: the new program is to be put aside", "back: the old program is to be put in its place", "back: the copy is to be put beside the store", "back: the new store is to be put aside", "back: the copy is to be put in the place of the store", "back: done"]
+assert sorted(STEPS) == sorted(FORWARD + BACKWARD)
+BEFORE = b"def mark_newer(j, step):\n    pass  # the trial ends it before this is noted\n"
+AFTER = b"    write(NEWER, j)\n    pass  # the trial ends it after this is noted\n"
+HALF = (b'            if f.read_bytes() != d: raise Stop("a file was not written well")\n', b"            if m is all[2]: os._exit(9)\n")
+HALF_COPY = (b"            while d := a.read(PART): b.write(d)\n", b"            b.write(a.read(PART))\n            os._exit(9)\n")
+COMPARED = b'    mark_newer(j, "in: the store is to be compared")\n'
+HARM = COMPARED + b"    c = sqlite3.connect(STORE)\n    c.execute(\"DELETE FROM changes WHERE state LIKE 'local%'\")\n    c.commit()\n    c.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n    c.close()\n"
+
+
+def cut(step, before):
+    a = BEFORE if before else AFTER
+    return (a, (a.decode().rsplit("    pass", 1)[0] + f"    if step == {step!r}: os._exit(9)\n").encode())
+
+
+def tree(top): return {p.relative_to(top).as_posix(): sum_of(p) for p in sorted(top.rglob("*")) if p.is_file()} if top.exists() else None
+
+
+def differs(old, new):
+    """The tables of the old store that do not have the same rows in the new one. This is another way to look than newer.py has."""
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        for n, p in ("a", old), ("b", new):
+            db.execute(f"ATTACH ? AS {n}", (p.absolute().as_uri() + "?mode=ro&immutable=1",))
+        out = []
+        for t, sql in db.execute("SELECT name, sql FROM a.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall():
+            if "VIRTUAL" in sql.upper(): continue
+            c = ", ".join(f'"{r[1]}"' for r in db.execute(f'PRAGMA a.table_info("{t}")'))
+            try: gone = [db.execute(f'SELECT count(*) FROM (SELECT {c} FROM {x}."{t}" EXCEPT SELECT {c} FROM {y}."{t}")').fetchone()[0] for x, y in (("a", "b"), ("b", "a"))]
+            except sqlite3.OperationalError: gone = [1, 1]
+            if gone[0] or gone[1] and t != "audit": out.append(t)
+        return out
+
+
+sqlite_connect = sqlite3.connect
+def uri_connect(where, *a, **k): return sqlite_connect(where, *a, **{**k, "uri": True}) if where == ":memory:" else sqlite_connect(where, *a, **k)
+sqlite3.connect = uri_connect
+
+
+class Computer(Home):
+    """As after the change with swap.py: its note, the program from before, the copy, and the copy that the program made itself."""
+
+    def __init__(self, name, size=0, bulk=0):
+        super().__init__(name, size, bulk=bulk)
+        self.break_it, self.exe = None, self.program / "mail.exe"
+        self.window()
+        code, out = self.swap("close", change=[ALONE], show=False)
+        ok("0.1.3 was open and closes", code == 0, out)
+        self.copy()
+        code, out = self.put(show=False)
+        ok("swap.py puts the installed one in its place", code == 0 and "in place: " + VERSION in out, out)
+        code, out = self.do("open")
+        ok("it has been open", code == 0, out)
+        code, out = self.do("close", change=[ALONE])
+        ok("and is closed", code == 0 and ours() == 0, out)
+        self.work = self.top / "blood-mail-swap"
+        # As a version with marks that are never sent leaves them. The number is that of a message that is there.
+        self.write("INSERT INTO changes(account, message, undo, wanted, state) SELECT 1, max(id), 900, 'x', 'local' FROM messages", "INSERT INTO changes(account, message, undo, wanted, state) SELECT 1, min(id), 901, 'y', 'local over' FROM messages",
+                   "INSERT INTO changes(account, message, undo, wanted, state) SELECT 1, min(id), 902, 'z', 'local under 900' FROM messages")
+        self.fresh()
+        self.lies = self.what_lies()
+        ok("what swap.py left lies there", all(self.lies.values()), {k: bool(v) for k, v in self.lies.items()})
+
+    def write(self, *sql):
+        with contextlib.closing(sqlite3.connect(self.store)) as db:
+            for q in sql: db.execute(q)
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def what_lies(self):
+        had = getattr(self, "lies", {}).get("original")
+        now = {p.name: sum_of(p) for p in self.store.parent.glob("mail.db.original-*")}
+        return {"note": tree(self.work).get("swap.json"), "0.1.3": tree(self.program.parent / f"Blood Mail 0.1.3 before {VERSION}"), "copy": sum_of(self.copies / self.name / "mail.db"), "original": now if had is None else {n: now.get(n) for n in had}}
+
+    def start(self, name, *words, change=None):
+        if name not in JOINED: return super().start(name, *words, change=change)
+        text = JOINED[name]
+        for a, b in [*(change or []), *([self.break_it] if self.break_it and name == "newer" else [])]:
+            assert text.count(a) == 1, a
+            text = text.replace(a, b)
+        p = subprocess.Popen([sys.executable, "-I", "-X", "utf8", "-", *words], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=self.env)
+        p.stdin.write(text)
+        p.stdin.close()
+        return p
+
+    def do(self, *words, change=None, show=False): return self.end(self.start("newer", *words, change=change), show)
+
+    def fresh(self):
+        had = {p.name for p in self.copies.iterdir()}
+        code, out = self.end(self.start("copy", "40"), False)
+        names = {p.name for p in self.copies.iterdir()} - had
+        ok("a copy is made", code == 0 and "all of it: GREEN" in out and len(names) == 1, out)
+        if code: sys.exit("RED   without a copy there is nothing more to try")
+        self.last, self.now = names.pop(), sum_of(self.store)
+        time.sleep(1)  # the name has only seconds in it
+
+    def words(self, package="new", want=None, version=None, number=None, installed=None, copy=None):
+        return "in", str(PACKAGES.get(package, package)), want or SUMS[package], version or ABOUT["new"]["version"], str(number or F2), installed or VERSION, copy or self.last
+
+    def go(self, *, change=None, show=False, **more): return self.do(*self.words(**more), change=change, show=show)
+
+    def stands(self):
+        now = {n: s for n, s in (tree(self.program) or {}).items() if not n.startswith("versions/")}
+        return next((k for k, f in FILES.items() if f == now), None)
+
+    def is_well(self, what, which, same=True):
+        ok(f"{what}: all of the {which} one stands there, and only that", self.stands() == which, self.stands())
+        if which == "new":
+            ok(f"{what}: the store has the new format and is whole", self.number("PRAGMA user_version") == F2 and self.number("PRAGMA quick_check(1)") == "ok" and not self.wal())
+            if same: ok(f"{what}: every row that was there is there", not (d := differs(self.copies / self.last / "mail.db", self.store)), d)
+        elif same: ok(f"{what}: the store is byte for byte as it was", self.store.exists() and sum_of(self.store) == self.now and not self.wal())
+        lies = self.what_lies()
+        ok(f"{what}: what swap.py left is as it was", lies == self.lies, [k for k in lies if lies[k] != self.lies[k]])
+        ok(f"{what}: the copy is as it was", sum_of(self.copies / self.last / "mail.db") == self.now)
+        ok(f"{what}: nothing is half done", not list(self.program.parent.glob("* new")) and not [p.name for p in self.store.parent.iterdir() if ".next" in p.name or "putting-back" in p.name or p.name.endswith(".new")])
+
+    def back(self, what, *words, which="old"):
+        code, out = self.do("back", *words)
+        ok(f"{what}: `back`", code == 0 and "in place: " in out, out)
+        self.is_well(what, which)
+        # Many of these would fill the disk.
+        for p in self.store.parent.glob("mail.db.of-format-*"): p.unlink()
+
+    def drafts(self, path=None): return self.number("SELECT count(*) FROM drafts WHERE gone = 0", path)
+    def draft(self, name, which): self.mail("write", "--account", "1", "--subject", name, "--body", "x", exe=self.exe)
+
+
+def cuts():
+    h = Computer("cuts", SIZE)
+    points = [("in the middle of unpacking", HALF)] + [(f"{'before' if b else 'after'} it noted `{s}`", cut(s, b)) for s in FORWARD for b in (True, False)]
+    for where, change in points:
+        for how in "back", "go-on":
+            nothing, early = where == f"before it noted `{FORWARD[0]}`", "middle" in where or FORWARD[0] in where
+            code, out = h.go(change=[change])
+            ok(f"cut off {where}", code == 9, (code, out))
+            if how == "back" and not nothing and FORWARD[-1] + "`" not in where.replace("before", ""):
+                code, out = h.go()
+                ok("it is not begun on top of that", code == 2 and "begun and not ended" in out, out)
+                code, out = h.do("open")
+                ok("and nothing is opened", code == 2 and ours() == 0, out)
+            for n in 1, 2:
+                code, out = h.do(how)
+                want = "old" if how == "back" or early else "new"
+                ok(f"`{how}` ends it ({n})", code == 0 or nothing and code == 2 or how == "go-on" and early and n == 1 and "Begin again" in out, out)
+                h.is_well(where, want)
+            if h.stands() == "new": h.back("back to the start")
+    points = [("in the middle of the copy", HALF_COPY)] + [(f"{'before' if b else 'after'} it noted `{s}`", cut(s, b)) for s in BACKWARD for b in (True, False)]
+    for where, change in points:
+        for how in "back", "go-on":
+            code, out = h.go()
+            ok("in place again", code == 0, out)
+            h.is_well("in place again", "new")
+            code, out = h.do("back", change=[change])
+            ok(f"cut off {where}", code == 9, (code, out))
+            stays = how == "go-on" and where == f"before it noted `{BACKWARD[0]}`"
+            for n in 1, 2:
+                code, out = h.do(how)
+                ok(f"`{how}` ends it ({n})", code == 0, out)
+                h.is_well(where, "new" if stays else "old")
+            if stays: h.back("back to the start")
+            for p in h.store.parent.glob("mail.db.of-format-*"): p.unlink()
+
+    title("the owner opens what stands there after a cut")
+    for step, how, ends in ((FORWARD[1], "go-on", "old"), (FORWARD[1], "back", "old"), (FORWARD[4], "go-on", "new"), (FORWARD[4], "back", None), (FORWARD[3], "go-on", "new")):
+        code, out = h.go(change=[cut(step, False)])
+        ok(f"cut off after it noted `{step}`", code == 9, (code, out))
+        there, had = h.stands(), h.drafts()
+        h.window()
+        h.draft("Secretbetween", there)
+        code, out = h.do(how)
+        ok(f"`{how}` waits while it runs", code == 2 and "the program runs" in out and h.stands() == there, out)
+        h.quit()
+        code, out = h.do(how)
+        if ends is None:
+            ok("`back` says what would be lost, and moves nothing", code == 2 and "that would be lost" in out and h.stands() == "new" and h.number("PRAGMA user_version") == F2, out)
+            code, out = h.do("go-on")
+            ends = "new"
+        ok(f"`{how}` ends it", h.stands() == ends and code == (0 if ends == "new" or how == "back" else 2), out)
+        ok("the draft is there", h.drafts() == had + 1, h.drafts())
+        if ends == "new":
+            h.is_well("the new one, used", "new", False)
+            h.back("the owner says it", "anyway")
+        h.fresh()
+
+    title("ended by force at any time")
+    random = __import__("random").Random(7)
+    for n in range(14):
+        p = h.start("newer", *h.words())
+        time.sleep(random.uniform(0.5, 6))
+        p.kill()
+        h.end(p, False)
+        for _ in range(40):
+            if ours() == 0: break
+            time.sleep(0.25)
+        print(f"      it was at `{json.loads((h.work / 'new-format.json').read_text())['step']}`", flush=True)
+        code, out = h.do("go-on" if n % 2 else "back")
+        ok("it ends well", code == 0 or code == 2 and "Begin again" in out, out)
+        h.is_well("after that", h.stands() if h.stands() == "new" else "old")
+        if h.stands() == "new": h.back("back to the start")
+
+
+def used():
+    h = Computer("used", SIZE)
+    title("forward with the window open, and used")
+    h.do("open")
+    h.draft("Secretnew", "old")
+    code, out = h.do("see", show=True)
+    ok("the window is seen", code == 0 and line(out, "the window runs") == "yes" and line(out, "version") == VERSION and "drafts 2" in out, out)
+    code, out = h.go()
+    ok("nothing is put in place while it runs", code == 2 and "the program runs" in out and h.stands() == "old", out)
+    code, out = h.do("close", change=[USED])
+    ok("nothing is closed while somebody is there", code == 2 and ours() > 0, out)
+    code, out = h.do("close", change=[ALONE])
+    ok("it closes, and both drafts are there", code == 0 and "2 and 2, all are there: yes" in out and ours() == 0, out)
+    code, out = h.go()
+    ok("a copy from before the draft is not enough", code == 2 and "has changed since the copy" in out and h.stands() == "old", out)
+    h.fresh()
+    secrets, kept = h.secrets(), tree(h.program / "versions")
+    code, out = h.go(show=True)
+    ok("it is put in place", code == 0 and f"with format {F2}" in out and "marks that are only here, all there: 3" in out, out)
+    h.is_well("forward", "new")
+    code, out = h.go()
+    ok("it is not done twice", code == 2 and "in place already" in out, out)
+    code, out = h.do("open", show=True)
+    ok("the new window opens and stays, with both drafts", code == 0 and line(out, "version") == ABOUT["new"]["version"] and "20 s: yes" in out and "2 and 2, all are there: yes" in out, out)
+    ok("it signs in with the password that is there", signs_in(90))
+    ok("the passwords are as they were", {n: h.secrets().get(n) for n in secrets} == secrets)
+    code, out = h.do("back")
+    ok("nothing is taken back while it runs", code == 2 and "the program runs" in out and h.stands() == "new", out)
+    code, out = h.do("close", change=[ALONE])
+    ok("it closes", code == 0 and ours() == 0, out)
+    with contextlib.closing(sqlite3.connect(h.store)) as db: print("      what it logged:", sorted(r[0] for r in db.execute("SELECT DISTINCT action FROM audit WHERE id > (SELECT max(id) - 30 FROM audit)")), flush=True)
+    title("back when it was only looked at")
+    code, out = h.do("lost")
+    ok("nothing is lost", code == 0 and "without losing anything: yes" in out, out)
+    h.back("back after looking")
+    ok("the folder for newer versions is as it was", tree(h.program / "versions") == kept)
+    code, out = h.do("open")
+    ok("the window from before opens", code == 0 and line(out, "version") == VERSION and "2 and 2" in out, out)
+    ok("it signs in", signs_in(90))
+    h.do("close", change=[ALONE])
+
+    title("work that is only in the new one")
+    h.fresh()
+    code, out = h.go()
+    ok("forward", code == 0, out)
+    h.do("open")
+    h.draft("Secretlater", "new")
+    h.do("close", change=[ALONE])
+    was = sum_of(h.store)
+    code, out = h.do("lost")
+    ok("it is said", code == 0 and "without losing anything: NO" in out and "drafts that are not as before" in out, out)
+    code, out = h.do("back")
+    ok("it is not thrown away", code == 2 and "that would be lost" in out and h.stands() == "new" and sum_of(h.store) == was, out)
+    code, out = h.do("back", "sure")
+    ok("another word is not enough", code == 2 and h.stands() == "new", out)
+    code, out = h.do("back", "anyway")
+    ok("unless the owner says it", code == 0, out)
+    h.is_well("anyway", "old")
+    ok("and the new store is kept", [h.drafts(p) for p in h.store.parent.glob("mail.db.of-format-*")] == [3])
+
+    title("a mark that is only in the new one")
+    code, out = h.go()
+    ok("forward", code == 0, out)
+    h.write("INSERT INTO changes(account, message, undo, wanted, state) SELECT 1, max(id), 903, 'x', 'local' FROM messages")
+    code, out = h.do("back")
+    ok("it is not thrown away", code == 2 and "marks that are only here" in out and h.stands() == "new", out)
+    h.back("the owner says it", "anyway")
+
+    title("the new one did not end well")
+    code, out = h.go()
+    ok("forward", code == 0, out)
+    h.window()
+    h.draft("Secretlast", "new")
+    subprocess.run(["taskkill", "/F", "/IM", "mail-app.exe"], capture_output=True)
+    time.sleep(2)
+    ok("there is a log beside the store", h.wal())
+    code, out = h.do("back")
+    ok("it is not guessed what was done", code == 2 and "has a log" in out and h.stands() == "new", out)
+    # Cut off between the log and the store.
+    line_of = b"            if pathlib.Path(str(STORE) + e).exists(): move(pathlib.Path(str(STORE) + e), pathlib.Path(str(aside) + e))\n        mark_newer"
+    code, out = h.do("back", "anyway", change=[(line_of, line_of.replace(b"\n        mark_newer", b"\n            if e == '-wal': os._exit(9)\n        mark_newer"))])
+    ok("cut off between the log and the store", code == 9, (code, out))
+    code, out = h.do("back", "anyway")
+    ok("it goes on from there", code == 0, out)
+    h.is_well("after that", "old")
+    aside = [p for p in h.store.parent.glob("mail.db.of-format-*") if p.name[-1].isdigit()]
+    ok("the new store and its log are together", len(aside) == 1 and pathlib.Path(str(aside[0]) + "-wal").exists(), len(aside))
+    with contextlib.closing(sqlite3.connect(aside[0])) as db: ok("and have the last draft", db.execute("SELECT count(*) FROM drafts WHERE gone = 0").fetchone()[0] == 3)
+
+    title("a daemon without a window")
+    subprocess.Popen([str(h.exe), "daemon"], env=h.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+    time.sleep(5)
+    (h.work / "left.json").unlink(missing_ok=True)
+    code, out = h.go()
+    ok("nothing is put in place while it runs", code == 2 and "the program runs" in out, out)
+    code, out = h.do("close", change=[ALONE])
+    ok("it ends by itself when it is asked", code == 0 and ours() == 0, out)
+    h.fresh()
+    code, out = h.go()
+    ok("forward", code == 0, out)
+    code, out = h.do("open")
+    ok("the daemon runs again, as the new one", code == 0 and ours() == 1 and line(out, "version") == ABOUT["new"]["version"], out)
+    code, out = h.do("close", change=[ALONE])
+    ok("and ends", code == 0 and ours() == 0, out)
+
+    title("the way back to 0.1.3 is as before, also from here")
+    code, out = h.swap("back", h.name)
+    ok("it says what is lost, as before", code == 2 and "Say `anyway`" in out and h.stands() == "new", out)
+    code, out = h.swap("back", h.name, "anyway")
+    ok("it goes back", code == 0, out)
+    h.as_before("0.1.3")
+    code, out = h.do("back")
+    ok("after that nothing here moves it", code == 2 and "another program is in place" in out, out)
+    h.as_before("after that")
+
+
+def refused():
+    h = Computer("refused", SIZE)
+    for what, more, says in (
+        ("a wrong sum", dict(want="0" * 64), "not the one that was meant"),
+        ("a package with another format than was meant", dict(number=F2 + 1), "another format than was meant"),
+        ("the package of the small one", dict(package="small"), "another format than was meant"),
+        ("a package with another version", dict(version="9.9.9"), "another version in it"),
+        ("another version is installed than was meant", dict(installed="0.1.6"), "another version is installed"),
+        ("the format that is there", dict(number=F1), "in place already"),
+        ("no such copy", dict(copy="before-none"), "no such copy"),
+        ("the copy that swap.py uses", dict(copy=h.name), "changed since the copy"),
+        ("too little room", dict(change=[(b"KEEP_FREE = 20 << 30", b"KEEP_FREE = 10**15")]), "too little room"),
+        ("the disk fills up while the store is changed", dict(change=[(b"if least < KEEP_FREE", b"if True")]), "too little room"),
+        ("the new version may use too little memory", dict(change=[(b"MEMORY = 1_500_000_000", b"MEMORY = 6_000_000")]), "nothing was changed"),
+        ("the new version takes too long", dict(change=[(b"CHANGING = 20 * 60", b"CHANGING = 0")]), "took too long"),
+        ("rows are gone after the change", dict(change=[(COMPARED, HARM)]), "not as it was: changes"),
+        ("a copy beside the store is gone after the change", dict(change=[(COMPARED, COMPARED + b"    j['files beside']['mail.db.original-x'] = [1, 1]\n")]), "a file beside the store"),
+    ):
+        code, out = h.go(**more)
+        ok(f"{what}: no", code == 2 and says in out, out)
+        h.is_well(what, "old")
+        for p in h.store.parent.glob("mail.db.of-format-*"): p.unlink()
+
+    title("another one is in the middle of something")
+    for name in "swap.json", "same-format.json":
+        f = h.work / name
+        was = f.read_bytes() if f.exists() else None
+        f.write_text(json.dumps({**json.loads(was or b"{}"), "step": "in: unpacked"}))
+        code, out = h.go()
+        ok(f"{name}: then this does not begin", code == 2 and "begun" in out and h.stands() == "old", out)
+        if was is None: f.unlink()
+        else: f.write_bytes(was)
+
+    title("what the way back needs")
+    code, out = h.go()
+    ok("in place", code == 0, out)
+    aside, copy = h.program.parent / f"Blood Mail {VERSION} before format {F2}", h.copies / h.last / "mail.db"
+    (aside / "mail-app.exe").rename(h.top / "held")
+    code, out = h.do("back")
+    ok("a file of the old program is gone: nothing is moved", code == 2 and "not whole. Nothing was moved" in out and h.stands() == "new", out)
+    (h.top / "held").rename(aside / "mail-app.exe")
+    copy.rename(h.top / "held")
+    copy.write_bytes(b"x")
+    code, out = h.do("back")
+    ok("the copy is another: nothing is moved", code == 2 and "not what it was. Nothing was moved" in out and h.stands() == "new", out)
+    copy.unlink()
+    (h.top / "held").rename(copy)
+    code, out = h.do("back", change=[(b"KEEP_FREE = 20 << 30", b"KEEP_FREE = 10**15")])
+    ok("too little room: nothing is moved", code == 2 and "Nothing was moved" in out and h.stands() == "new", out)
+    kept = h.program / "versions"
+    kept.mkdir(exist_ok=True)
+    (kept / "9.9.9").mkdir()
+    shutil.copy(h.exe, kept / "9.9.9" / "mail.exe")
+    (kept / "state").write_bytes(b"mail versions 1\nnow 9.9.9\nbefore 0 \nend\n")
+    code, out = h.do("back")
+    ok("a program that has taken a newer version by itself is left alone", code == 2 and "by itself" in out and h.stands() == "new", out)
+    shutil.rmtree(kept)
+    h.exe.unlink()
+    h.back("a file of the new one is gone, and that is when it is needed")
+
+    title("something is on its way out")
+    h.do("open")
+    n = str(json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"][0]["draft"])
+    h.mail("send", n, exe=h.exe)
+    code, out = h.do("see")
+    ok("a message that can still be taken back is seen", "on the way 1" in out and line(out, "ready to close") == "NO", out)
+    code, out = h.do("close", change=[ALONE])
+    ok("nothing is closed", code == 2 and "Nothing was closed" in out and ours() > 0, out)
+    h.mail("undo", exe=h.exe)
+    h.mail("send", n, "--at", time.strftime("%Y-%m-%d", time.localtime(time.time() + 30 * 86400)), exe=h.exe)
+    code, out = h.do("close", change=[ALONE])
+    ok("nor when it goes at a chosen time", code == 2 and "at a chosen time 1" in out and ours() > 0, out)
+    h.quit()
+    h.fresh()
+    code, out = h.go()
+    ok("and nothing is put in place", code == 2 and "waits to be sent" in out, out)
+    h.write("UPDATE posts SET draft = 0, stage = 'filing'")
+    code, out = h.do("close")
+    ok("sent mail that the server has no copy of is seen too", code == 2 and "on its way out" in out, out)
+    h.fresh()
+    code, out = h.go()
+    ok("and stops it", code == 2 and "on its way" in out and h.stands() == "old", out)
+
+
+def chain():
+    h = Computer("chain", SIZE)
+    locked = "4d2939d20a5b9c6b6cbccc45e93291f1f2aae32975547774d099a5969e8525f0"
+    ok("the script for the small change is the one that was judged", hashlib.sha256(JOINED["same"]).hexdigest() == locked)
+    small = ABOUT["small"]["version"]
+    first = h.last
+    code, out = h.end(h.start("same", "in", str(PACKAGES["small"]), SUMS["small"], small, VERSION, h.last), False)
+    ok("the small change is put in place", code == 0 and h.stands() == "small", out)
+    h.do("open")
+    h.draft("Secretsmall", "small")
+    code, out = h.do("close", change=[ALONE])
+    ok("it has been used", code == 0, out)
+    h.fresh()
+    code, out = h.go(installed=small, show=True)
+    ok("the new format is put in place of the small change", code == 0, out)
+    h.is_well("from the small one", "new")
+    code, out = h.end(h.start("same", "back"), False)
+    ok("the way back of the small change does nothing now", code == 2 and "Nothing was moved" in out and h.stands() == "new", out)
+    h.is_well("after that", "new")
+    code, out = h.do("open")
+    ok("it opens", code == 0 and "2 and 2" in out, out)
+    h.do("close", change=[ALONE])
+    h.back("to the small one", which="small")
+    ok("with the draft that was written in it", h.drafts() == 2)
+    code, out = h.end(h.start("same", "back"), False)
+    ok("and then the small change can be taken back", code == 0 and h.stands() == "old", out)
+    code, out = h.do("open")
+    ok("the installed one opens, with the same draft", code == 0 and line(out, "version") == VERSION and "2 and 2" in out, out)
+    h.do("close", change=[ALONE])
+    h.fresh()
+    code, out = h.go()
+    ok("and the new format can come without the small change", code == 0, out)
+    h.is_well("directly", "new")
+
+
+def large():
+    h = Computer("large", SIZE, bulk=3000)
+    ok("the store is large", h.store.stat().st_size >= 1_000_000_000, h.store.stat().st_size)
+    half = pathlib.Path(str(h.store) + ".next")
+    for who in "the command that changes the store", "all of it, then back", "all of it, then go-on":
+        title(f"{who} is ended in the middle of the change")
+        p = h.start("newer", *h.words())
+        while p.poll() is None and not (half.exists() and half.stat().st_size > h.store.stat().st_size // 2): time.sleep(0.02)
+        ok("it is in the middle", p.poll() is None)
+        if who.startswith("the command"):
+            subprocess.run(["taskkill", "/F", "/IM", "mail.exe"], capture_output=True)
+            code, out = h.end(p, False)
+            ok("it goes back by itself", code == 2 and "nothing was changed" in out, out)
+            h.is_well(who, "old")
+            continue
+        p.kill()
+        h.end(p, False)
+        for _ in range(40):
+            if ours() == 0: break
+            time.sleep(0.25)
+        ok("nothing of it goes on alone, and the store is as it was", ours() == 0 and sum_of(h.store) == h.now)
+        code, out = h.do(who.rsplit(" ", 1)[1])
+        ok("it is ended", code == 0, out)
+        h.is_well(who, "old" if "back" in who else "new")
+    h.back("back to the start")
+    for p in h.store.parent.glob("mail.db.original-*"):
+        if p.name not in h.lies["original"]: p.unlink()
+    title("to the end")
+    free, began = shutil.disk_usage(TOP).free, time.monotonic()
+    code, out = h.go(show=True)
+    ok("forward", code == 0, out)
+    print(f"      `in` took {time.monotonic() - began:.1f} s for {h.now and h.store.stat().st_size / 1e9:.2f} GB, and the disk has {(free - shutil.disk_usage(TOP).free) / 1e9:.2f} GB less", flush=True)
+    h.is_well("forward", "new")
+    ok("all messages are there", h.number("SELECT count(*) FROM messages") == 3003)
+    (h.work / "left.json").write_text('{"window": true, "daemon": false}')
+    code, out = h.do("open")
+    ok("the new window opens and stays", code == 0 and "messages 3003" in out, out)
+    h.do("close", change=[ALONE])
+    began = time.monotonic()
+    code, out = h.do("back", show=True)
+    ok("back", code == 0, out)
+    print(f"      `back` took {time.monotonic() - began:.1f} s", flush=True)
+    h.is_well("back", "old")
+
+
+def breaks():
+    """Each of these is a mistake in newer.py. The tries have to see it, or they say nothing."""
+    global red, reds
+    h = Computer("breaks", SIZE)
+    def once():
+        code, out = h.go(change=[HALF])
+        ok("cut off in the middle", code == 9, out)
+        h.do("go-on")
+        h.is_well("the middle", "old")
+        if h.stands() != "old": return
+        code, out = h.go(change=[] if h.break_it and h.break_it[0] == COMPARED else [(COMPARED, HARM)])
+        h.is_well("rows are gone", "old")
+        if h.stands() == "new": return
+        code, out = h.go()
+        h.is_well("forward", "new")
+        h.draft("Secretlater", "new")
+        code, out = h.do("back")
+        ok("work that is only there: it stays", h.stands() == "new", out)
+        h.do("back", "anyway")
+        h.is_well("back", "old")
+    keep = h.top.with_name("as it was")
+    shutil.copytree(h.top, keep)
+    for what, sees, change in (
+        ("none", None, None),
+        ("half a program counts as a whole one", "the middle: all of", (b"    try: return bool(files) and all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items())", b"    try: return folder.is_dir() and (folder.name != 'Blood Mail' or all((folder / n).is_file() and sum_of(folder / n) == s for n, s in files.items()))")),
+        ("the tables are not compared", "rows are gone: ", (b"    if differs: raise", b"    j['here only'] = here_only(STORE)\n    if False: raise")),
+        ("it is not looked at what would be lost", "work that is only there", (b"        if not anyway: none_lost(j)\n", b"")),
+        ("the store is not put back", "back: the store is byte for byte", (b'        mark_newer(j, "back: the new store is to be put aside")\n', b"        mark_newer(j, 'back: done')\n        return\n")),
+        ("a copy from before is cleaned up", "forward: what swap.py left", (b"    mark_newer(j, \"done\")\n", b"    for p in STORE.parent.glob('mail.db.original-*'): p.unlink()\n    mark_newer(j, \"done\")\n")),
+        ("the note of swap.py is used", "the middle: what swap.py left", (b'NEWER = WORK / "new-format.json"', b"NEWER = NOTE")),
+    ):
+        title(f"MISTAKE: {what}")
+        shutil.rmtree(h.top)
+        shutil.copytree(keep, h.top)
+        h.break_it, was, red, reds, h.now = change, red, 0, [], sum_of(h.store)
+        try: once()
+        except Exception as e: ok("it went on", False, type(e).__name__)
+        found, red = red, was
+        # The lines above are of something that was broken on purpose.
+        good = found == 0 if sees is None else any(x.startswith(sees) for x in reds)
+        print(f"{'SEEN ' if good else 'RED  '} {what}: {found} lines were red, the first is `{(reds or ['none'])[0]}`", flush=True)
+        red += not good
+
+
+try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "large": large, "breaks": breaks}[WHAT]()
+finally:
+    if ours(): print(f"      {ours()} of ours still run", flush=True)
+left = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+ok("no hidden task is left", "blood-mail-swap" not in left)
+hidden = [w for w in ("secret", "example.test", str(TOP).lower(), os.environ["USERNAME"].lower()) if w in "\n".join(said).lower()]
+ok("no mail, address, name or path was written", not hidden, len(hidden))
+print("ALL GREEN" if not red else f"RED: {red}")
+sys.exit(1 if red else 0)

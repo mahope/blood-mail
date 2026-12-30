@@ -1,6 +1,8 @@
 # Writes what is run on the computer, from swap.py and copy.py as they are. It stops when one of them is not the one that this was made for.
 #     python join.py same > same-joined.py           swap.py, with same.py in the place of its own `main`
+#     python join.py newer > newer-joined.py         swap.py, with same.py and newer.py in the place of its own `main`
 #     python join.py copy VERSION > copy-joined.py   copy.py for a program that was put there by hand, and with the room that this change needs
+#                                                    VERSION is only a part of the name of the copy: 0.1.8, or format-21
 import hashlib, pathlib, re, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -20,14 +22,19 @@ def change(text, *pairs):
     return text
 
 
-def same():
-    swap, end = text_of("swap.py"), "\ntry: code = main()\n"
-    at = swap.index(end)
-    return "# Made by join.py from swap.py and same.py. What it does is said at `Puts another version` below.\n" + swap[:at] + "\n" + (HERE / "same.py").read_text("utf-8") + swap[at:]
+def same(swap, *names, says="Puts another version"):
+    at = swap.index("\ntry: code = main()\n")
+    return f"# Made by join.py from swap.py and {' and '.join(names)}. What it does is said at `{says}` below.\n" + swap[:at] + "\n" + "".join((HERE / n).read_text("utf-8") for n in names) + swap[at:]
+
+
+def newer():
+    """While the store is changed the disk is looked at all the time, and the change is ended before it has too little room."""
+    line = "            least = min(least, shutil.disk_usage(STORE.parent).free)\n"
+    return same(change(text_of("swap.py"), (line, line + '            if least < KEEP_FREE: raise Stop("there is too little room")\n')), "same.py", "newer.py", says="Puts a version with a newer format")
 
 
 def copy(version):
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version): sys.exit("that is not a version")
+    if not re.fullmatch(r"\d+\.\d+\.\d+|format-\d+", version): sys.exit("that is not a version")
     return "# Made by join.py from copy.py, for a change that only needs room for the copy.\n" + change(
         text_of("copy.py"),
         ("import datetime, hashlib, os,", "import datetime, hashlib, json, os,"),
@@ -47,5 +54,5 @@ def copy(version):
     )
 
 
-made = same() if sys.argv[1:] == ["same"] else copy(sys.argv[2]) if sys.argv[1:2] == ["copy"] and len(sys.argv) == 3 else sys.exit("say same, or copy VERSION")
+made = same(text_of("swap.py"), "same.py") if sys.argv[1:] == ["same"] else newer() if sys.argv[1:] == ["newer"] else copy(sys.argv[2]) if sys.argv[1:2] == ["copy"] and len(sys.argv) == 3 else sys.exit("say same, newer, or copy VERSION")
 sys.stdout.buffer.write(made.encode("utf-8"))
