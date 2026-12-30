@@ -53,6 +53,11 @@ With pieces of 4096 messages, the longest time to put words in was 476 ms.
 To make it took 14 seconds without a rest. It is 65 MB, a little more than the text of the mail, and needed 14 MB of memory more than the
 store alone.
 
+## Going back to an older version
+
+Saved searches are in the store as earlier searches with numbers below 0. A version that does not know of that offers them as earlier ones, and
+forgets them when the owner has it forget all, or after 200 others.
+
 ## Not chosen
 
 - To put it all in the store. That needs a new format, makes a backup larger, and holds the store while files are read.
