@@ -23,6 +23,17 @@ What this costs: only 64-bit ARM, Android 9 or newer. That is nearly every phone
 44 points high. **Back** closes what lies on top, one step at a time, and leaves the app only from the first page. Commands that are only for keys are not shown,
 and neither is what is done to a message when none is open or marked, because no line looks chosen on a phone.
 
+### A swipe says what it does before it does it
+
+A short pull across a line of the list puts the thread away, as the button in it does. A long one snoozes it until tomorrow morning. It is the same to the
+left and to the right, because which side is which has to be learned and is forgotten. While the finger is there, the line says "Stays", "Archive" or "Snooze" with
+until when. Nothing happens before it lets go, and both can be undone in the line at the bottom.
+
+A finger that goes more up or down than across scrolls the list: Android's host decides that. One that begins across and is aslant scrolls too, as soon as that is
+seen, so it can never put anything away. Up to 8 points a finger only shakes, and that is a press. `ui` makes no press of one on what can be pulled, so
+`app/swipe.blood` does it. No swipe deletes. Where a line cannot be put away it cannot be pulled, and an account that is read-only does it here and its server
+is not told. A screen reader has the same two in the thread and its menu.
+
 ### Three threads go into Blood
 
 | Thread | Does |
@@ -59,6 +70,7 @@ save something are removed when the program starts, after a day.
 - Nothing without encryption, except to the phone itself, as everywhere else.
 - A file is given to another app through a provider that is closed to all others, for that file alone.
 - A picture of the screen can be taken, and the list of open apps shows the last page, as with most mail apps. A setting that stops both is not made yet.
+- The inbox can stand on the home screen, with only what the owner chose for it, see [53](0053-home-screen.md).
 
 The key for the passwords is closed by the Android Keystore, see [23](0023-key-store.md). The store with the mail is not encrypted: only the walls around the
 app and the encryption of the phone protect it.

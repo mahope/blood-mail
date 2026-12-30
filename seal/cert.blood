@@ -1,0 +1,218 @@
+namespace seal
+
+// Certificates of people: whose they are, and who vouches for them.
+
+priv const OTHER_NAMES: str = "551d11"
+priv const USES: str = "551d25"
+priv const FOR_MAIL: str = "2b06010505070304"
+priv const FOR_ALL: str = "551d2500"
+priv const BOUNDS: str = "551d1e"
+priv const KEY_USE: str = "551d0f"
+
+/// What a certificate says about somebody.
+pub struct Owned {
+    pub name: str
+    /// Mail addresses, as they are written.
+    pub addresses: Vec<str>
+    /// The company that is in the name, or empty.
+    pub company: str
+}
+
+/// The name, the addresses and the uses in a certificate. The certificate itself is checked by `tls`.
+fn owned(der: [u8]) -> Owned fails { Unreadable } {
+    let out: Owned = Owned { name: "", addresses: [], company: "" }
+    let tbs: Vec<Item> = body_of(der)?
+    // The version comes first when it is there, then number, algorithm, who made it, times and whose it is.
+    let k: u64 = if tbs.len() > 0 && tbs[0].tag == 0xa0 { 1 } else { 0 }
+    if tbs.len() < k + 6 { fail Unreadable {} }
+    for set in inside(der, tbs[k + 4], 0x30)? {
+        for pair in inside(der, set, 0x31)? {
+            let two: Vec<Item> = inside(der, pair, 0x30)?
+            if two.len() != 2 { fail Unreadable {} }
+            let text: str = words(der, two[1])
+            match oid(der, two[0])? {
+                "550403" => out.name = text,
+                "2a864886f70d010901" => out.addresses.push(text),
+                "55040a" => out.company = text,
+                _ => {}
+            }
+        }
+    }
+    if extension(der, tbs, OTHER_NAMES)? is .Some(x) {
+        for n in inside(der, x, 0x30)? { if n.tag == 0x81 && out.addresses.len() < 50 { out.addresses.push(std.text.from_utf8_lossy(der[n.from..n.to])) } }
+    }
+    out
+}
+
+/// What is signed in a certificate.
+priv fn body_of(der: [u8]) -> Vec<Item> fails { Unreadable } {
+    let whole: Vec<Item> = inside(der, only(der)?, 0x30)?
+    if whole.len() != 3 { fail Unreadable {} }
+    inside(der, whole[0], 0x30)?
+}
+
+/// The value of an extension. One that is there twice cannot be read.
+priv fn extension(der: [u8], tbs: Vec<Item>, name: str) -> Option<Item> fails { Unreadable } {
+    let out: Option<Item> = .None
+    for x in tbs {
+        if x.tag != 0xa3 { continue }
+        for wrap in items(der, x.from, x.to)? {
+            for one in inside(der, wrap, 0x30)? {
+                let list: Vec<Item> = inside(der, one, 0x30)?
+                if list.len() < 2 || list.len() > 3 { fail Unreadable {} }
+                if oid(der, list[0])? != name { continue }
+                let value: Item = list[list.len() - 1]
+                if value.tag != 4 || out is .Some(_) { fail Unreadable {} }
+                let within: Vec<Item> = items(der, value.from, value.to)?
+                if within.len() != 1 { fail Unreadable {} }
+                out = .Some(within[0])
+            }
+        }
+    }
+    out
+}
+
+/// A text of any of the kinds that a name can have.
+priv fn words(der: [u8], x: Item) -> str {
+    let b: [u8] = der[x.from..x.to]
+    if x.tag != 0x1e { return std.text.from_utf8_lossy(b) }
+    let out: str = ""
+    for i in 0..b.len() / 2 {
+        let c: u32 = b[2 * i].to_u32() * 256 + b[2 * i + 1].to_u32()
+        out.push_char(std.text.Char.check(c) ?? std.text.Char(0xfffd))
+    }
+    out
+}
+
+/// Whether a certificate may be used to sign mail, or to get it encrypted.
+fn is_for_mail(der: [u8], signs: bool) -> bool {
+    let r: Option<bool> = try {
+        let tbs: Vec<Item> = body_of(der)?
+        // The first bit is to sign, and the second to be bound by it. The third is to get a key, and the fifth to agree on one.
+        let bits: bool = match extension(der, tbs, KEY_USE)? {
+            .None => true,
+            .Some(x) => x.tag == 3 && x.to >= x.from + 2 && der[x.from + 1] & (if signs { 0xc0u8 } else { 0x28u8 }) != 0,
+        }
+        may_be_for_mail(der) && bits
+    }
+    r ?? false
+}
+
+/// Whether what a certificate says it is for has mail in it, or says nothing. On one between a person and a root it is about what it may make.
+priv fn may_be_for_mail(der: [u8]) -> bool {
+    let r: Option<bool> = try {
+        match extension(der, body_of(der)?, USES)? {
+            .None => true,
+            .Some(x) => {
+                let found: bool = false
+                for one in inside(der, x, 0x30)? {
+                    let name: str = oid(der, one)?
+                    if name == FOR_MAIL || name == FOR_ALL { found = true }
+                }
+                found
+            }
+        }
+    }
+    r ?? false
+}
+
+/// Whether a certificate is only for some names. Those limits are not worked out here, so nothing is vouched for through one.
+priv fn has_bounds(der: [u8]) -> bool {
+    let r: Option<bool> = try { extension(der, body_of(der)?, BOUNDS)? is .Some(_) }
+    r ?? true
+}
+
+/// The certificates that this device trusts, as the system has them.
+pub struct Roots { ders: Vec<Vec<u8>>, denied: Vec<Vec<u8>> }
+
+pub fn Roots.none() -> Roots { Roots { ders: [], denied: [] } }
+
+pub fn Roots.from(source: std.sys.RootSource) -> Roots {
+    match source {
+        .Der { certs, denied, .. } => Roots { ders: certs.clone(), denied: denied.clone() },
+        .Pem { bytes } => Roots { ders: armored(bytes, "CERTIFICATE", 2000), denied: [] },
+    }
+}
+
+/// The blocks "-----BEGIN what-----" in a text, as bytes.
+fn armored(text: [u8], what: str, most: u64) -> Vec<Vec<u8>> {
+    let (begin, end): (str, str) = ("-----BEGIN $what-----", "-----END $what-----")
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < text.len() && out.len() < most {
+        let .Some(from) = place_of(text, begin, at) else { break }
+        let .Some(to) = place_of(text, end, from + begin.len()) else { break }
+        out.push(core.decode_base64(text[from + begin.len()..to], MOST_BYTES))
+        at = to + end.len()
+    }
+    out
+}
+
+/// Where `what` is in `b`, at the start of a line and not before `from`.
+fn place_of(b: [u8], what: [u8], from: u64) -> Option<u64> {
+    let at: u64 = from
+    while at + what.len() <= b.len() {
+        let hit: u64 = b.find_byte(at, b.len(), what[0])
+        if hit + what.len() > b.len() { return .None }
+        if (hit == 0 || b[hit - 1] == '\n') && b[hit..hit + what.len()] == what { return .Some(hit) }
+        at = hit + 1
+    }
+    .None
+}
+
+/// How long a chain can be, and how many signatures are worked out for one message.
+priv const LONGEST: u64 = 6
+priv const MOST_CHECKS: u64 = 40
+
+/// Who vouches for the first certificate in `chain` at the time `at`: the name in one that this device trusts. The rest of `chain` is what came with
+/// the message, and only helps to find the way. Nobody is asked whether a certificate has been called back.
+pub fn Roots.vouches(r: Roots, chain: Vec<Vec<u8>>, at: i64) -> Option<str> {
+    if chain.len() == 0 || chain.len() > MOST_CERTS || !is_for_mail(chain[0], true) { return .None }
+    let read: Option<tls.Cert> = try tls.Cert.parse(chain[0])
+    let .Some(leaf) = read else { return .None }
+    if at < leaf.not_before || at > leaf.not_after || r.denied.contains(chain[0]) { return .None }
+    let used: Vec<u64> = [0]
+    let left: u64 = MOST_CHECKS
+    r.above(chain, chain[0], leaf, 0, at, mut used, mut left)
+}
+
+/// The most certificates that are read with one signature.
+const MOST_CERTS: u64 = 30
+
+fn span(b: [u8], s: std.bytes.Span) -> [u8] from { b } { b[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()] }
+
+/// Looks for one that made `below`. `depth` is how many stand between the first certificate and the one that is looked for.
+priv fn Roots.above(r: Roots, chain: Vec<Vec<u8>>, der: [u8], below: tls.Cert, depth: u64, at: i64, mut used: Vec<u64>, mut left: u64) -> Option<str> {
+    if depth > LONGEST { return .None }
+    for root in r.ders {
+        let read: Option<tls.Cert> = try tls.Cert.parse_anchor(root)
+        let .Some(c) = read else { continue }
+        if span(root, c.subject) != span(der, below.issuer) { continue }
+        if made(root, c, der, below, depth, at, mut left) && !r.denied.contains(root) {
+            let o: Option<Owned> = try owned(root)
+            let .Some(who) = o else { return .Some("") }
+            return .Some(if who.name.len() > 0 { who.name.clone() } else { who.company.clone() })
+        }
+    }
+    for i in 0..chain.len() {
+        if used.contains(i) { continue }
+        let read: Option<tls.Cert> = try tls.Cert.parse(chain[i])
+        let .Some(c) = read else { continue }
+        if span(chain[i], c.subject) != span(der, below.issuer) || r.denied.contains(chain[i]) || !c.ca || !may_be_for_mail(chain[i]) { continue }
+        if !made(chain[i], c, der, below, depth, at, mut left) { continue }
+        used.push(i)
+        if r.above(chain, chain[i], c, depth + 1, at, mut used, mut left) is .Some(who) { return .Some(who) }
+    }
+    .None
+}
+
+/// Whether `c` made `below`, and was allowed to.
+priv fn made(der: [u8], c: tls.Cert, below_der: [u8], below: tls.Cert, depth: u64, at: i64, mut left: u64) -> bool {
+    if at < c.not_before || at > c.not_after || has_bounds(der) { return false }
+    if c.key_usage is .Some(u) && !u.key_cert_sign { return false }
+    if c.path_len is .Some(n) && n.to_u64() < depth { return false }
+    if below.sig_alg is .RsaPkcs1Sha1 || below.sig_alg is .EcdsaSha1 || left == 0 { return false }
+    left -= 1
+    let r: Option<()> = try tls.verify_signature(below.sig_alg, c.key, der, span(below_der, below.tbs), span(below_der, below.signature))
+    r is .Some(_)
+}

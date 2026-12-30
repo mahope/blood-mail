@@ -6,8 +6,8 @@ import struct
 import sys
 
 # What our programs use, and Windows 10 and 11 have. A new name fails until somebody has looked it up and put it here.
-WINDOWS = """advapi32 api-ms-win-core-synch-l1-2-0 bcrypt crypt32 d3d12 dbghelp dcomp dwmapi dwrite dxgi gdi32 imm32 kernel32 ntdll ole32 oleaut32
-propsys shell32 uiautomationcore user32 ws2_32""".split()
+WINDOWS = """advapi32 api-ms-win-core-synch-l1-2-0 api-ms-win-core-winrt-l1-1-0 api-ms-win-core-winrt-string-l1-1-0 bcrypt crypt32 d3d12 dbghelp dcomp dwmapi dwrite dxgi gdi32 imm32 kernel32 ntdll ole32 oleaut32
+propsys shell32 uiautomationcore user32 winmm ws2_32""".split()
 # The C library of Windows itself has many of these. Others with such names are looked up one by one: older versions do not have them all.
 C_LIBRARY = "api-ms-win-crt-"
 

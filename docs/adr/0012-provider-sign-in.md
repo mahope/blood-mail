@@ -24,12 +24,13 @@ Google calls what a desktop program gets a secret and says that it is not one. I
 ### Only what is known about a provider is different
 
 `oauth/provider.blood` has one entry for each: where the browser goes, where tokens come from, what is asked for, and the addresses of
-the servers for mail. The rest of the code never asks which provider it is. Google is the only entry now. The addresses are fixed in the
+the servers for mail. The rest of the code never asks which provider it is. Google and Microsoft are there. The addresses are fixed in the
 code: a client id cannot be sent to another place by a setting.
 
 ### Signing in
 
-`mail account add NAME gmail ADDRESS --sign-in` and `mail account sign-in ACCOUNT` do this, in the command line and not in the daemon:
+`mail account add NAME gmail ADDRESS --sign-in` and `mail account sign-in ACCOUNT` do this, in the command line and not in the daemon. The form in the window does the same
+([ADR 36](0036-microsoft-sign-in.md), which also has Microsoft):
 
 1. A port on `127.0.0.1` is opened. The system chooses the number. No other computer can reach it.
 2. A `state` and a verifier are made, each from 32 random bytes. The address for the browser has the state and the SHA-256 of the verifier (S256).
@@ -74,7 +75,7 @@ A refresh token is sent to one place, the address for tokens. That is what the v
 a server for mail.
 
 A provider can give a new refresh token when the old one is used (Microsoft does). Then the old one can stop working, so the new one is saved
-before the next thing is done.
+before the next thing is done. Saving it and removing the account wait for each other in the daemon, so nothing is saved for an account after it was removed.
 
 A connection can be ended while that happens: the owner changes how the account sends, or closes the program. Until the old token has begun to be
 sent, that stops as everything else does: at once, or when the attempt to connect is over. After that the answer is waited for, for at most
