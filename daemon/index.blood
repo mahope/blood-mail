@@ -5,12 +5,13 @@ namespace daemon
 // for either. It has the store, so it is the one that reads the mail, a little at a time.
 
 /// What is between the main loop and the task. `out` is to be said, and `got` was heard. `up` counts how often a process has begun, and `down` how often
-/// one has gone.
-struct Bench { out: Vec<Vec<u8>> = [], got: Vec<Vec<u8>> = [], up: u64 = 0, down: u64 = 0, over: bool = false }
+/// one has gone. With `enough` no other is started.
+struct Bench { out: Vec<Vec<u8>> = [], got: Vec<Vec<u8>> = [], up: u64 = 0, down: u64 = 0, enough: bool = false, over: bool = false }
 
 /// Where the main loop is with it. `up` is which process it talks to, or 0. `from` is the last message that was listed for it, or nothing when all are.
-/// `wants` are the messages it has asked for. `asked` are questions without an answer yet, and `late` that somebody got a search without them.
-struct Reading { wires: Wires, up: u64 = 0, from: Option<i64> = .None, news: u64 = 0, version: u64 = 0, wants: Vec<i64> = [], asked: Vec<str> = [], late: bool = false, busy: bool = false, more: bool = false, pause: u64 = 0, until: u64 = 0 }
+/// `wants` are the messages it has asked for. `asked` are questions without an answer yet, `late` that somebody got a search without them, and
+/// `damaged` how often the index was damaged since the daemon began. `last` is why the process goes, which can be heard before it has gone.
+struct Reading { wires: Wires, up: u64 = 0, from: Option<i64> = .None, news: u64 = 0, version: u64 = 0, wants: Vec<i64> = [], asked: Vec<str> = [], late: bool = false, busy: bool = false, more: bool = false, pause: u64 = 0, until: u64 = 0, damaged: u64 = 0, last: Vec<Vec<u8>> = [] }
 
 /// A search that waits for the index.
 struct Awaited { id: i64, call: actions.Call, until: u64 }
@@ -30,6 +31,10 @@ priv const PEEK_NS: u64 = 10_000_000
 /// How long until another process is started when one has ended, twice as long each time.
 priv const AGAIN: u64 = 2_000_000_000
 priv const MOST_AGAIN: u64 = 600_000_000_000
+/// When the index has been damaged so often, something else is wrong, and making it once more would only use the disk. The next daemon tries again.
+priv const MOST_DAMAGED: u64 = 3
+/// So often it is seen whether the process is there still, while nobody asks it anything.
+priv const GLANCE_NS: u64 = 20_000_000_000
 /// One that has worked for so long has not failed at once.
 priv const WORKED: u64 = 60_000_000_000
 
@@ -61,7 +66,7 @@ fn carry(bench: std.sync.Mutex<Bench>, stir: i32, bell: i32, tell: i32, seeker: 
         }
         if bench.with({ mut b => b.over }) { return }
         again = if std.sys.Clock.now() - began > WORKED { AGAIN } else { std.num.min(again * 2, MOST_AGAIN) }
-        if !rests(bell, again) { return }
+        if !rests(bell, again) || bench.with({ mut b => b.enough }) { return }
     }
 }
 
@@ -79,10 +84,11 @@ priv fn talk(mut c: std.sys.IoChild, bench: std.sync.Mutex<Bench>, stir: i32, be
         }
         if bench.with({ mut b => b.over }) { return }
         if idle || said == 0 {
-            let r: Option<net.Heard> = try net.pause(.Some(bell), .Some(stir), std.sys.Clock.now() + HOUR)
+            let r: Option<net.Heard> = try net.pause(.Some(bell), .Some(stir), std.sys.Clock.now() + GLANCE_NS)
             drain(stir)
             if r is .None || r is .Some(.Stopped) { return }
-            continue
+            // Nobody has something to say to it, so it is only seen whether it has gone.
+            if !(r is .Some(.Late)) { continue }
         }
         let r: Result<u64, std.sys.IoError> = try c.read_stdout_within(mut heard, PEEK_NS)
         match r {
@@ -158,19 +164,28 @@ fn Hall.mind_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) ne
     }
 }
 
+/// Why a process went, which it says before that when it can, and whether the index was damaged.
+fn end_of(before: Vec<Vec<u8>>, got: Vec<Vec<u8>>) -> (str, bool) {
+    let (why, damaged): (str, bool) = ("no reason was given", false)
+    for list in [before.clone(), got.clone()] { for one in list {
+        if one[0] != 'X' { continue }
+        let p: Parcel = Parcel { data: one.clone(), at: 1 }
+        why = p.text()
+        damaged = p.at < p.data.len() && p.data[p.at] == 1
+    } }
+    (why, damaged)
+}
+
 /// True when something came that a client can be waiting for.
-priv fn Hall.hears_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+fn Hall.hears_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let (up, down, got): (u64, u64, Vec<Vec<u8>>) = bench.with({ mut b => (b.up, b.down, std.mem.replace(mut b.got, [])) })
     if r.up > 0 && (down >= r.up || up > r.up) {
         h.store.end_apart()
-        // It says why before it goes, when it can.
-        let why: str = "no reason was given"
-        for one in got { if one[0] == 'X' {
-            let p: Parcel = Parcel { data: one.clone(), at: 1 }
-            why = p.text()
-        } }
-        let _: Option<i64> = try h.store.log("program", "read-all-mail", 0, "stopped: $why", sync.wall_seconds())
-        r = Reading { wires: r.wires, until: r.until, pause: r.pause }
+        let (why, damaged): (str, bool) = end_of(r.last, got)
+        r = Reading { wires: r.wires, until: r.until, pause: r.pause, damaged: r.damaged + (if damaged { 1u64 } else { 0u64 }) }
+        let last: bool = r.damaged >= MOST_DAMAGED
+        if last { bench.with({ mut b => b.enough = true }) }
+        let _: Option<i64> = try h.store.log("program", "read-all-mail", 0, "stopped: $why${if last { ", and it is not made again until the program starts" } else { "" }}", sync.wall_seconds())
         h.changed()
         return true
     }
@@ -205,15 +220,16 @@ priv fn Hall.hears_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Benc
             }
             'A' => {
                 let key: str = p.text()
-                let word: bool = p.at < p.data.len() && p.data[p.at] == 1
+                let kind: u8 = if p.at < p.data.len() { p.data[p.at] } else { 2 }
                 p.at += 1
-                h.store.knows(key, if word { .Word { word: p.text() } } else { .Ids { list: p.nums() } }, std.sys.Clock.now())
+                h.store.knows(key, if kind == 0 { .Ids { list: p.nums() } } else if kind == 1 { .Word { word: p.text() } } else { .TooMuch }, std.sys.Clock.now())
                 r.asked = [k.clone() for k in r.asked if k != key]
                 if r.late && r.asked.len() == 0 {
                     r.late = false
                     h.changed()
                 }
             }
+            'X' => { r.last = [one.clone()] }
             _ => {}
         }
     }
