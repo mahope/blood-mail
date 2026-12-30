@@ -1,0 +1,377 @@
+namespace movein
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s).view_of().to_vec() }
+
+priv fn cuts(file: str, piece: u64) -> Vec<str> {
+    let data: Vec<u8> = bytes(file)
+    let split: Split = Split.new()
+    let out: Vec<Cut> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let to: u64 = std.num.min(at + piece, data.len())
+        split.feed(data.view_of()[at..to], mut out)
+        at = to
+    }
+    split.finish(mut out)
+    [match out[i] { .Mail { raw } => std.text.from_utf8_lossy(raw), .TooLarge => "<too large>" } for i in 0..out.len()]
+}
+
+priv const BOX: str = "From - Mon Dec 28 10:00:00 2026\nSubject: one\n\nHello\n>From the start\n>>From the second\nFrom me: not a new one\nFrom here on\nNote: it goes on\n\nFrom alone, after an empty line\nand text\n\nFrom bo@example.test Mon Dec 28 10:00:01 2026\nSubject: two\n\nBye\n"
+
+test "an mbox file is cut where a message starts, whatever the size of the pieces" {
+    for piece in [1u64, 2, 7, 64, 100_000] {
+        let got: Vec<str> = cuts(BOX, piece)
+        assert got.len() == 2
+        assert got[0] == "Subject: one\n\nHello\nFrom the start\n>From the second\nFrom me: not a new one\nFrom here on\nNote: it goes on\n\nFrom alone, after an empty line\nand text\n"
+        assert got[1] == "Subject: two\n\nBye\n"
+    }
+    assert cuts("no mail here\n", 3).len() == 0
+    assert cuts("", 3).len() == 0
+}
+
+test "what Thunderbird has deleted is told apart, and what is read" {
+    let m: Marks = marks_of(bytes("X-Mozilla-Status: 0009\nSubject: x\n\n"))
+    assert m.seen && m.deleted
+    let n: Marks = marks_of(bytes("Subject: x\r\nX-Mozilla-Status: 0000\r\n\r\n"))
+    assert !n.seen && !n.deleted
+    assert marks_of(bytes("Status: RO\n\n")).seen && !marks_of(bytes("Status: O\n\n")).seen
+    // Only in the headers.
+    assert !marks_of(bytes("Subject: x\n\nX-Mozilla-Status: 0008\n")).deleted
+}
+
+priv fn made(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+test "the folders of Thunderbird and of Apple Mail are found, and other files passed over" {
+    provide { std.sys.MemFs } {
+        let root: str = "/t"
+        std.sys.Fs.make_dir_all("$root/Mail/Local Folders/Work.sbd")?
+        std.sys.Fs.make_dir_all("$root/Old.mbox")?
+        std.sys.Fs.make_dir_all("$root/maildir/cur")?
+        let one: str = "From - x\nSubject: s\n\nb\n"
+        made("$root/Mail/Local Folders/INBOX", one)?
+        made("$root/Mail/Local Folders/Work", one)?
+        made("$root/Mail/Local Folders/Work.msf", "// index")?
+        made("$root/Mail/Local Folders/Work.sbd/Ann", one)?
+        made("$root/Mail/Local Folders/msgFilterRules.dat", one)?
+        made("$root/Mail/Local Folders/notes", "not mail")?
+        made("$root/Old.mbox/mbox", one)?
+        made("$root/maildir/cur/17.host", "Subject: m\n\nb\n")?
+        made("$root/letter.eml", "Subject: e\n\nb\n")?
+        std.sys.Fs.make_dir_all("$root/deeper")?
+        made("$root/deeper/x.eml", "Subject: f\n\nb\n")?
+        let found: Vec<Source> = []
+        sources(root, mut found)?
+        let said: Vec<str> = ["${s.folder} ${match s.kind { .Eml => "eml", .Mbox => "mbox", .Pst => "pst" }}" for s in found]
+        said.sort()
+        assert said == [" eml", " eml", "Inbox mbox", "Old mbox", "Work mbox", "Work/Ann mbox", "maildir eml"]
+    }
+}
+
+// A data file of Outlook, made here the way the specification says, with one folder and one message.
+
+priv struct Made { file: Vec<u8>, blocks: Vec<(u64, u64, u64)>, nodes: Vec<Node>, next: u64 }
+
+priv fn store_le(mut out: Vec<u8>, n: u64, size: u64) {
+    let left: u64 = n
+    for _ in 0..size {
+        out.push((left % 256).to_u8())
+        left = left / 256
+    }
+}
+
+priv fn pad(mut out: Vec<u8>, to: u64) { while out.len() % to != 0 { out.push(0u8) } }
+
+/// Adds a block, scrambled as Outlook does when `crypt` is 1, and gives its id.
+priv fn block(mut m: Made, data: Vec<u8>, internal: bool, crypt: bool) -> u64 {
+    pad(mut m.file, 64)
+    let id: u64 = m.next * 4 + if internal { 2u64 } else { 0 }
+    m.next += 1
+    m.blocks.push((id, m.file.len(), data.len()))
+    for b in data { m.file.push(if crypt && !internal { SCRAMBLE[b.to_u64()] } else { b }) }
+    pad(mut m.file, 64)
+    id
+}
+
+/// A heap in one block: the items, and then where each one is.
+priv fn heap_block(client: u64, root: u64, items: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 0, 0xEC, client.to_u8()]
+    store_le(mut out, root, 4)
+    store_le(mut out, 0, 4)
+    let at: Vec<u64> = [out.len()]
+    for item in items {
+        out.append_copy(item)
+        at.push(out.len())
+    }
+    pad(mut out, 2)
+    let map: u64 = out.len()
+    store_le(mut out, items.len(), 2)
+    store_le(mut out, 0, 2)
+    for a in at { store_le(mut out, a, 2) }
+    out[0] = (map % 256).to_u8()
+    out[1] = (map / 256).to_u8()
+    out
+}
+
+priv fn hid(n: u64) -> u64 { n * 32 }
+
+priv enum Value {
+    Number { id: u64, value: u64 }
+    Words { id: u64, value: str }
+    Data { id: u64, kind: u64, value: Vec<u8> }
+}
+
+priv fn wide_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        let n: u64 = c.to_u64()
+        store_le(mut out, n % 65_536, 2)
+    }
+    out
+}
+
+/// A list of properties: item 1 is the header of the tree, item 2 its records, and each value that does not fit in a record is an item.
+priv fn properties(values: Vec<Value>) -> Vec<u8> {
+    let records: Vec<u8> = []
+    let items: Vec<Vec<u8>> = []
+    for v in values {
+        match v {
+            .Number { id, value } => {
+                store_le(mut records, id, 2)
+                store_le(mut records, 3, 2)
+                store_le(mut records, value, 4)
+            }
+            .Words { id, value } => {
+                store_le(mut records, id, 2)
+                store_le(mut records, 0x1F, 2)
+                store_le(mut records, hid(3 + items.len()), 4)
+                items.push(wide_bytes(value))
+            }
+            .Data { id, kind, value } => {
+                store_le(mut records, id, 2)
+                store_le(mut records, kind, 2)
+                store_le(mut records, hid(3 + items.len()), 4)
+                items.push(value.clone())
+            }
+        }
+    }
+    let head: Vec<u8> = [0xB5u8, 2, 6, 0]
+    store_le(mut head, hid(2), 4)
+    let all: Vec<Vec<u8>> = [head, records]
+    for i in items { all.push(i.clone()) }
+    heap_block(0xBC, hid(1), all)
+}
+
+/// A recipient table with one row: kind, name and address.
+priv fn recipient_table(name: str, addr: str) -> Vec<u8> {
+    let info: Vec<u8> = [0x7Cu8, 3]
+    for n in [12u64, 12, 12, 13] { store_le(mut info, n, 2) }
+    store_le(mut info, 0, 4)
+    store_le(mut info, hid(2), 4)
+    store_le(mut info, 0, 4)
+    for (tag, at, bit) in [(0x0C15_0003u64, 0u64, 0u64), (0x3001_001F, 4, 1), (0x39FE_001F, 8, 2)] {
+        store_le(mut info, tag, 4)
+        store_le(mut info, at, 2)
+        store_le(mut info, 4, 1)
+        store_le(mut info, bit, 1)
+    }
+    let row: Vec<u8> = []
+    store_le(mut row, 1, 4)
+    store_le(mut row, hid(3), 4)
+    store_le(mut row, hid(4), 4)
+    row.push(0xE0u8)
+    heap_block(0x7C, hid(1), [info, row, wide_bytes(name), wide_bytes(addr)])
+}
+
+priv fn subnode_list(mut m: Made, entries: Vec<(u64, u64, u64)>) -> u64 {
+    let out: Vec<u8> = [2u8, 0]
+    store_le(mut out, entries.len(), 2)
+    store_le(mut out, 0, 4)
+    for (id, data, sub) in entries {
+        store_le(mut out, id, 8)
+        store_le(mut out, data, 8)
+        store_le(mut out, sub, 8)
+    }
+    block(mut m, out, true, false)
+}
+
+priv fn page(mut file: Vec<u8>, kind: u64, size: u64, entries: Vec<Vec<u8>>) -> u64 {
+    pad(mut file, 512)
+    let at: u64 = file.len()
+    let out: Vec<u8> = []
+    for e in entries { out.append_copy(e.clone()) }
+    while out.len() < 488 { out.push(0u8) }
+    store_le(mut out, entries.len(), 1)
+    store_le(mut out, 20, 1)
+    store_le(mut out, size, 1)
+    store_le(mut out, 0, 1)
+    store_le(mut out, 0, 4)
+    store_le(mut out, kind, 1)
+    store_le(mut out, kind, 1)
+    while out.len() < 512 { out.push(0u8) }
+    file.append_copy(out)
+    at
+}
+
+/// A whole file: the folder "Projects" under the top of the mail, with one message that has a file, and one that is a contact.
+priv fn data_file(crypt: bool) -> Vec<u8> {
+    let m: Made = Made { file: [0u8 for _ in 0..1024], blocks: [], nodes: [], next: 1 }
+    let store_id: Vec<u8> = [0u8 for _ in 0..20]
+    store_le(mut store_id, 0x8022, 4)
+    let store: u64 = block(mut m, properties([.Data { id: 0x35E0, kind: 0x0102, value: store_id }]), false, crypt)
+    m.nodes.push(Node { id: 0x21, data: store, sub: 0, parent: 0 })
+    let root: u64 = block(mut m, properties([]), false, crypt)
+    m.nodes.push(Node { id: 0x122, data: root, sub: 0, parent: 0x122 })
+    let top: u64 = block(mut m, properties([.Words { id: 0x3001, value: "Top of Outlook data file" }]), false, crypt)
+    m.nodes.push(Node { id: 0x8022, data: top, sub: 0, parent: 0x122 })
+    let folder: u64 = block(mut m, properties([.Words { id: 0x3001, value: "Projects" }]), false, crypt)
+    m.nodes.push(Node { id: 0x8042, data: folder, sub: 0, parent: 0x8022 })
+
+    let file: u64 = block(mut m, properties([
+        .Words { id: 0x3707, value: "plan.txt" },
+        .Data { id: 0x3701, kind: 0x0102, value: bytes("the plan") },
+    ]), false, crypt)
+    let table: u64 = block(mut m, recipient_table("Bo Jensen", "bo@example.test"), false, crypt)
+    let subs: u64 = subnode_list(mut m, [(0x8025u64, file, 0u64), (0x692, table, 0)])
+    let message: u64 = block(mut m, properties([
+        .Words { id: 0x001A, value: "IPM.Note" },
+        .Words { id: 0x0037, value: "Møde on Friday" },
+        .Words { id: 0x0C1A, value: "Ann Example" },
+        .Words { id: 0x5D01, value: "ann@example.test" },
+        .Words { id: 0x1000, value: "See you then." },
+        .Number { id: 0x0E07, value: 1 },
+    ]), false, crypt)
+    m.nodes.push(Node { id: 0x20_0004, data: message, sub: subs, parent: 0x8042 })
+    let contact: u64 = block(mut m, properties([.Words { id: 0x001A, value: "IPM.Contact" }]), false, crypt)
+    m.nodes.push(Node { id: 0x20_0024, data: contact, sub: 0, parent: 0x8042 })
+
+    let block_entries: Vec<Vec<u8>> = []
+    for (id, at, len) in m.blocks {
+        let e: Vec<u8> = []
+        store_le(mut e, id, 8)
+        store_le(mut e, at, 8)
+        store_le(mut e, len, 2)
+        store_le(mut e, 2, 2)
+        store_le(mut e, 0, 4)
+        block_entries.push(e)
+    }
+    let node_entries: Vec<Vec<u8>> = []
+    for n in m.nodes {
+        let e: Vec<u8> = []
+        store_le(mut e, n.id, 8)
+        store_le(mut e, n.data, 8)
+        store_le(mut e, n.sub, 8)
+        store_le(mut e, n.parent, 4)
+        store_le(mut e, 0, 4)
+        node_entries.push(e)
+    }
+    let bbt: u64 = page(mut m.file, 0x80, 24, block_entries)
+    let nbt: u64 = page(mut m.file, 0x81, 32, node_entries)
+    let out: Vec<u8> = m.file.clone()
+    let magic: Vec<u8> = bytes("!BDN")
+    for i in 0..4 { out[i] = magic[i] }
+    out[10] = 23u8
+    for i in 0..8 {
+        let shift: u64 = 1u64 << (i * 8).to_u32()
+        out[224 + i] = (nbt / shift % 256).to_u8()
+        out[240 + i] = (bbt / shift % 256).to_u8()
+    }
+    if crypt { out[513] = 1u8 }
+    out
+}
+
+priv fn read_all(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, NotPst } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    let got: Result<Vec<str>, NotPst> = try read_from(fd)
+    std.sys.Fs.close(move fd)?
+    got?
+}
+
+priv fn read_from(fd: std.os.Fd) -> Vec<str> needs { std.sys.Fs } fails { NotPst } {
+    let file: PstFile = PstFile.open(fd)?
+    let out: Vec<str> = []
+    while file.next(fd) is .Some(item) {
+        match item {
+            .Mail { folder, raw, seen } => out.push("$folder|$seen|${std.text.from_utf8_lossy(raw)}"),
+            .NotMail => out.push("not mail"),
+            .TooLarge => out.push("too large"),
+            .Unreadable => out.push("unreadable"),
+        }
+    }
+    out
+}
+
+test "a data file of Outlook gives its mail with folder, addresses, text and files, also when it is scrambled" {
+    provide { std.sys.MemFs } {
+        for crypt in [false, true] {
+            let path: str = "/a.pst"
+            std.sys.Fs.write(path, data_file(crypt))?
+            let got: Vec<str> = read_all(path)?
+            let again: Vec<str> = read_all(path)?
+            assert got.len() == 2 && got == again
+            assert got[1] == "not mail"
+            assert got[0].starts_with("Projects|true|From: Ann Example <ann@example.test>\r\nTo: Bo Jensen <bo@example.test>\r\n")
+            let raw: str = got[0][got[0].find("From:") ?? 0..].clone()
+            let m: core.Message = core.parse(std.bytes.of_str(raw))?
+            assert m.subject == "Møde on Friday"
+            assert m.text(std.bytes.of_str(raw).view_of()).contains("See you then.")
+            let files: Vec<core.Attachment> = m.attachments(std.bytes.of_str(raw).view_of())
+            assert files.len() == 1 && files[0].name == "plan.txt"
+            assert m.file_bytes(std.bytes.of_str(raw).view_of(), files[0]) == bytes("the plan")
+        }
+    }
+}
+
+test "a damaged data file is refused or gives what can be read, and never stops the program" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let rng = std.rand.seeded(seed)
+        let good: Vec<u8> = data_file(true)
+        let path: str = "/broken.pst"
+        for _ in 0..60 {
+            let t: Vec<u8> = good.clone()
+            for _ in 0..1 + rng.range_u64(0, 12) { t[rng.range_u64(0, t.len())] = rng.range_u64(0, 256).to_u8() }
+            if rng.range_u64(0, 5) == 0 { t.truncate(rng.range_u64(0, t.len())) }
+            std.sys.Fs.write(path, t)?
+            let got: Option<Vec<str>> = try read_all(path)
+            if got is .Some(list) { assert list.len() <= 20 }
+        }
+    }
+}
+
+test "what is not a data file of Outlook is refused as that" {
+    provide { std.sys.MemFs } {
+        let path: str = "/other.pst"
+        for (content, why) in [("Subject: x\n\n", "other"), ("!BDN", "other")] {
+            std.sys.Fs.write(path, std.bytes.of_str(content))?
+            let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+            let got: Result<PstFile, NotPst> = try PstFile.open(fd)
+            std.sys.Fs.close(move fd)?
+            assert why == "other" && got is .Err(e) && e is .Other
+        }
+    }
+}
+
+test "the two ways of scrambling undo themselves" {
+    let text: Vec<u8> = bytes("The quick brown fox jumps over the lazy dog, \x00 and back.")
+    let cyclic: Vec<u8> = text.clone()
+    unscramble(mut cyclic, 2, 0x1234_5678)
+    assert cyclic != text
+    unscramble(mut cyclic, 2, 0x1234_5678)
+    assert cyclic == text
+    // The numbers of the permutation, as the specification starts its second table.
+    let first: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6, 7]
+    unscramble(mut first, 1, 0)
+    assert first == [71u8, 241, 180, 230, 11, 106, 114, 72]
+}
+
+test "a message with a status header of its own comes back from an mbox file with the marks that it had" {
+    let theirs: Vec<u8> = std.bytes.of_str("Subject: x\nX-Mozilla-Status: 0008\nStatus: O\n\nHi\n").view_of().to_vec()
+    let once: Vec<u8> = mbox_entry(theirs, true, false)
+    let start: u64 = (std.bytes.of_str("From - Thu Jan  1 00:00:00 1970\n")).len()
+    let inside: Vec<u8> = once[start..once.len() - 1].to_vec()
+    let m: Marks = marks_of(inside)
+    assert m.seen && !m.deleted
+    // Out and in again, its own line is replaced and not added to.
+    assert mbox_entry(inside, true, false) == once
+}

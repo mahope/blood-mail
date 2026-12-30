@@ -5,7 +5,8 @@ Status: accepted. Date: 2026-12-30.
 ## Why
 
 Only UTF-8 and the sets of western Europe were read. Mail in Polish, Russian, Greek, Turkish, Chinese, Japanese or Korean, and mail in UTF-16, was
-unreadable in the subject and in the text.
+unreadable in the subject and in the text. The subject, the name, the start and the words for the search are noted when a message comes, so what was
+noted wrong stays wrong after an update.
 
 ## What was decided
 
@@ -18,10 +19,14 @@ unreadable in the subject and in the text.
 - **The other sets are not guessed at.** UTF-8 that is called KOI8-R or Big5 comes out wrong, as in a browser.
 - **What cannot be read is `U+FFFD`,** and a byte that is a letter of ASCII by itself is never lost with it. Otherwise half a letter could hide a `<`.
 - **UTF-16 that does not say which half comes first** is read the way that has zeros in the first half, as spaces and line breaks have.
-- **What is noted when a message comes stays as it was:** the subject, the name, the start and the words for the search of mail that is here already
-  are not noted again. Its text is read with these sets when it is shown.
+- **Mail that is here already is read again in small parts,** the newest first, between the questions of the clients. Only a message that names one of
+  these sets is noted again. The mail itself is never changed, no server hears of it, and it is not in the audit log, because nobody asked for it.
+- **A message that goes wrong is passed over,** so that it does not keep the older ones from being read. Nobody is added to those there are to write to.
+- **How far that has come is a row in `remains`,** so the format of the store is the same. A version on trial does not do it, and it waits while a
+  copy of the mail is made.
 
 ## What it costs
 
 - The program is about 250 KB larger.
 - The rare Japanese letters of JIS X 0212, which take three bytes in EUC-JP, are not read. Neither are UTF-7, HZ and the Chinese and Korean forms of ISO 2022.
+- All mail is looked through once after the update. In a store with several GB that takes some minutes, a small part at a time.

@@ -1,0 +1,428 @@
+/// Facts about a document: metadata, attached files, layers and the structure tree.
+namespace bloodpdf
+
+/// An entry of the information dictionary, such as `Title` or `Author`; empty when missing.
+pub fn Doc.info(d: Doc, key: str) -> str {
+    if d.get(d.trailer, "Info") is .Dict(m) { return d.get_text(m, key) ?? "" }
+    ""
+}
+
+/// Sets an information entry; an empty value removes it. Call `sync_xmp` after the last one.
+pub fn Doc.set_info(mut d: Doc, key: str, value: str) {
+    let id: Option<Id> = .None
+    if d.trailer.get("Info") is .Some(.Ref(n, g)) { if d.at(Id { num: n, gen: g }) is .Dict(_) { id = .Some(Id { num: n, gen: g }) } }
+    if id is .None {
+        let old = Dict.new()
+        if d.get(d.trailer, "Info") is .Dict(m) { old = m.clone() }
+        let fresh = d.add(.Dict(move old))
+        d.trailer.set("Info", fresh.obj())
+        id = .Some(fresh)
+    }
+    if id is .Some(i) { if value == "" { d.remove_at(i, key) } else { d.set_at(i, key, text(value)) } }
+}
+
+/// The document's XMP packet; empty when it has none.
+pub fn Doc.xmp(d: Doc) -> Vec<u8> {
+    if d.get(d.trailer, "Root") is .Dict(c) { if d.get(c, "Metadata") is .Stream(s) { return d.decode(s) catch { _ => [] } } }
+    []
+}
+
+pub fn Doc.set_xmp(mut d: Doc, packet: [u8]) {
+    let .Some(root) = d.root() else { return }
+    let m = Dict.typed("Metadata")
+    m.set("Subtype", name("XML"))
+    // Left uncompressed so that other programs can find it.
+    m.set("Filter", .Arr([]))
+    let id = d.add(.Stream(Stream { dict: m, data: packet.to_vec() }))
+    d.set_at(root, "Metadata", id.obj())
+}
+
+/// One XMP property by its local name, such as `title` or `CreatorTool`. A list gives its
+/// first entry.
+pub fn Doc.xmp_value(d: Doc, key: str) -> Option<str> {
+    let p = d.xmp()
+    if p.len() == 0 { return .None }
+    let r = try parse_xml(std.text.from_utf8_lossy(p))
+    let .Ok(x) = move r else { return .None }
+    xmp_find(x, key)
+}
+
+priv fn xmp_find(x: Xml, key: str) -> Option<str> {
+    if x.name == "Description" { if x.attr(key) is .Some(v) { return .Some(v) } }
+    for c in x.children {
+        if c.name == key {
+            if c.find("li") is .Some(l) { return .Some(l.text.clone()) }
+            return .Some(c.text.trim().clone())
+        }
+        if xmp_find(c, key) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn iso_date(s: str) -> str {
+    let .Some(t) = parse_date(s) else { return "" }
+    let out: str = ""
+    pad_num(mut out, t.year.to_u64(), 4)
+    out.push("-")
+    pad_num(mut out, t.month.to_u64(), 2)
+    out.push("-")
+    pad_num(mut out, t.day.to_u64(), 2)
+    out.push("T")
+    pad_num(mut out, t.hour.to_u64(), 2)
+    out.push(":")
+    pad_num(mut out, t.minute.to_u64(), 2)
+    out.push(":")
+    pad_num(mut out, t.second.to_u64(), 2)
+    if t.offset_min == 0 { out.push("Z") } else {
+        let a = (if t.offset_min < 0 { -t.offset_min } else { t.offset_min }).to_u64()
+        out.push(if t.offset_min < 0 { "-" } else { "+" })
+        pad_num(mut out, a / 60, 2)
+        out.push(":")
+        pad_num(mut out, a % 60, 2)
+    }
+    out
+}
+
+/// Writes an XMP packet that says the same as the information dictionary.
+pub fn Doc.sync_xmp(mut d: Doc) {
+    let s: str = "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\">\n"
+    let title = d.info("Title")
+    if title != "" { s.push("<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">${xml_escape(title)}</rdf:li></rdf:Alt></dc:title>\n") }
+    let author = d.info("Author")
+    if author != "" { s.push("<dc:creator><rdf:Seq><rdf:li>${xml_escape(author)}</rdf:li></rdf:Seq></dc:creator>\n") }
+    let subject = d.info("Subject")
+    if subject != "" { s.push("<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">${xml_escape(subject)}</rdf:li></rdf:Alt></dc:description>\n") }
+    for p in [("Keywords", "pdf:Keywords"), ("Producer", "pdf:Producer"), ("Creator", "xmp:CreatorTool")] {
+        let v = d.info(p.0)
+        if v != "" { s.push("<${p.1}>${xml_escape(v)}</${p.1}>\n") }
+    }
+    for p in [("CreationDate", "xmp:CreateDate"), ("ModDate", "xmp:ModifyDate")] {
+        let v = iso_date(d.info(p.0))
+        if v != "" { s.push("<${p.1}>$v</${p.1}>\n") }
+    }
+    s.push("</rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n")
+    for _ in 0..20 { s.push("                                                                                \n") }
+    s.push("<?xpacket end=\"w\"?>")
+    d.set_xmp(s)
+}
+
+// Attached files.
+
+pub struct Attachment {
+    /// The key in the document's list; empty for one that only an annotation uses.
+    pub key: Vec<u8>
+    pub name: str
+    pub description: str
+    pub mime: str
+    pub created: str
+    pub modified: str
+    pub spec: Obj
+}
+
+priv fn Doc.attachment_of(d: Doc, move key: Vec<u8>, o: Obj) -> Option<Attachment> {
+    let m = d.resolve(o).dict()?
+    let ef = d.get_dict(m, "EF")?
+    let a = Attachment {
+        key, name: d.get_text(m, "UF") ?? (d.get_text(m, "F") ?? ""), description: d.get_text(m, "Desc") ?? "", mime: "", created: "", modified: "", spec: o.clone()
+    }
+    for k in ["UF", "F"] {
+        if d.get(ef, k) is .Stream(s) {
+            a.mime = d.get_name(s.dict, "Subtype")
+            if d.get_dict(s.dict, "Params") is .Some(p) {
+                a.created = d.get_text(p, "CreationDate") ?? ""
+                a.modified = d.get_text(p, "ModDate") ?? ""
+            }
+        }
+    }
+    .Some(a)
+}
+
+/// Files attached to the document, and to its pages by annotations.
+pub fn Doc.attachments(d: Doc) -> Vec<Attachment> {
+    let out: Vec<Attachment> = []
+    let seen: Set<u32> = Set.new()
+    for e in d.names("EmbeddedFiles") {
+        if e.1 is .Ref(n, _) { let _ = seen.insert(n) }
+        if d.attachment_of(e.0.clone(), e.1) is .Some(a) { out.push(a) }
+    }
+    for p in d.pages() {
+        for x in d.annotations(p) {
+            if x.kind != "FileAttachment" { continue }
+            let .Some(m) = d.dict_at(x.id) else { continue }
+            let fs = m.take_copy("FS")
+            if fs is .Ref(n, _) {
+                if seen.contains(n) { continue }
+                let _ = seen.insert(n)
+            }
+            if d.attachment_of([], fs) is .Some(a) { out.push(a) }
+        }
+    }
+    out
+}
+
+pub fn Doc.attachment_data(d: Doc, a: Attachment) -> Vec<u8> fails { Error } {
+    if d.resolve(a.spec).dict() is .Some(m) {
+        if d.get_dict(m, "EF") is .Some(ef) { for k in ["UF", "F", "DOS", "Unix", "Mac"] { if d.get(ef, k) is .Stream(s) { return d.decode(s)? } } }
+    }
+    fail .Invalid("${a.name} has no data")
+}
+
+/// Makes a file specification with its data, for `attach` or `add_file_note`.
+pub fn Doc.embed_file(mut d: Doc, file: str, data: [u8], mime: str, description: str) -> Id {
+    let m = Dict.typed("EmbeddedFile")
+    if mime != "" { m.set("Subtype", name(mime)) }
+    let p = Dict.new()
+    p.set("Size", .Int(data.len().to_i64()))
+    p.set("CheckSum", .Str(std.crypto.md5(data).to_vec()))
+    m.set("Params", .Dict(move p))
+    let sid = d.add(.Stream(Stream { dict: m, data: data.to_vec() }))
+    let ef = Dict.new()
+    ef.set("F", sid.obj())
+    ef.set("UF", sid.obj())
+    let fs = Dict.typed("Filespec")
+    fs.set("F", text(file))
+    fs.set("UF", text(file))
+    if description != "" { fs.set("Desc", text(description)) }
+    fs.set("EF", .Dict(move ef))
+    d.add(.Dict(move fs))
+}
+
+/// Attaches a file to the document, replacing one of the same name.
+pub fn Doc.attach(mut d: Doc, file: str, data: [u8], mime: str, description: str) -> Id {
+    let id = d.embed_file(file, data, mime, description)
+    let key = encode_text(file)
+    let next: Vec<(Vec<u8>, Obj)> = []
+    for e in d.names("EmbeddedFiles") { if e.0 != key { next.push(e.clone()) } }
+    next.push((key, id.obj()))
+    d.set_names("EmbeddedFiles", next)
+    id
+}
+
+/// Removes a file from the document's list. False when there is none by that name.
+pub fn Doc.detach(mut d: Doc, file: str) -> bool {
+    let hit: Vec<u8> = []
+    let found = false
+    for a in d.attachments() {
+        if a.name == file && a.key.len() > 0 {
+            hit = a.key.clone()
+            found = true
+        }
+    }
+    if !found { return false }
+    let next: Vec<(Vec<u8>, Obj)> = []
+    for e in d.names("EmbeddedFiles") { if e.0 != hit { next.push(e.clone()) } }
+    d.set_names("EmbeddedFiles", next)
+    true
+}
+
+// Layers.
+
+pub struct LayerInfo { pub id: Id, pub name: str, pub visible: bool }
+
+/// The document's layers (optional content groups).
+pub fn Doc.layers(d: Doc) -> Vec<LayerInfo> {
+    let out: Vec<LayerInfo> = []
+    let .Dict(c) = d.get(d.trailer, "Root") else { return out }
+    let .Some(oc) = d.get_dict(c, "OCProperties") else { return out }
+    let hidden = d.hidden_layers()
+    if d.get_arr(oc, "OCGs") is .Some(xs) {
+        for x in xs {
+            let .Some(id) = x.as_ref() else { continue }
+            if d.dict_at(id) is .Some(m) { out.push(LayerInfo { id, name: d.get_text(m, "Name") ?? "", visible: !hidden.contains(id.num) }) }
+        }
+    }
+    out
+}
+
+/// Adds a layer; draw on it with `Canvas.begin_layer`.
+pub fn Doc.add_layer(mut d: Doc, title: str, visible: bool) -> Option<Id> {
+    let _ = d.root()?
+    let g = Dict.typed("OCG")
+    g.set("Name", text(title))
+    let id = d.add(.Dict(move g))
+    d.register_layer(id, visible)
+    .Some(id)
+}
+
+fn Doc.register_layer(mut d: Doc, id: Id, visible: bool) {
+    let .Some(root) = d.root() else { return }
+    let oc = d.own_dict(root, "OCProperties", "")
+    d.append_at(oc, "OCGs", id.obj())
+    let cfg = d.own_dict(oc, "D", "")
+    d.append_at(cfg, "Order", id.obj())
+    d.set_layer_visible(id, visible)
+}
+
+/// Turns a layer on or off in the default view.
+pub fn Doc.set_layer_visible(mut d: Doc, layer: Id, on: bool) {
+    let .Some(root) = d.root() else { return }
+    let oc = d.own_dict(root, "OCProperties", "")
+    let cfg = d.own_dict(oc, "D", "")
+    for key in ["ON", "OFF"] {
+        let keep: Vec<Obj> = []
+        if d.dict_at(cfg) is .Some(m) {
+            if d.get_arr(m, key) is .Some(xs) {
+                for x in xs {
+                    if x is .Ref(n, _) { if n == layer.num { continue } }
+                    keep.push(x.clone())
+                }
+            }
+        }
+        if (key == "ON") == on { keep.push(layer.obj()) }
+        d.set_at(cfg, key, .Arr(keep))
+    }
+}
+
+// Structure.
+
+/// An element of the structure tree. The tree is a flat list in reading order.
+pub struct StructItem {
+    pub id: Id
+    pub level: u64
+    /// The standard tag, after `/RoleMap`, such as `P`, `H1` or `Figure`.
+    pub tag: str
+    /// The tag as written.
+    pub own_tag: str
+    pub title: str
+    /// `/Alt` text, for figures.
+    pub alt: str
+    pub actual_text: str
+    pub lang: str
+    /// Content directly inside: page object and marked-content id.
+    pub content: Vec<(Id, i64)>
+}
+
+pub fn Doc.is_tagged(d: Doc) -> bool {
+    if d.get(d.trailer, "Root") is .Dict(c) { if d.get_dict(c, "MarkInfo") is .Some(m) { return d.get_bool(m, "Marked", false) } }
+    false
+}
+
+pub fn Doc.structure(d: Doc) -> Vec<StructItem> {
+    let out: Vec<StructItem> = []
+    let .Dict(c) = d.get(d.trailer, "Root") else { return out }
+    let .Some(t) = d.get_dict(c, "StructTreeRoot") else { return out }
+    let roles = Dict.new()
+    if d.get_dict(t, "RoleMap") is .Some(r) { roles = r.to_owned() }
+    let seen: Set<u32> = Set.new()
+    d.walk_struct(t.take_copy("K"), 0, Id { num: 0, gen: 0 }, roles, mut out, mut seen)
+    out
+}
+
+priv fn Doc.walk_struct(d: Doc, o: Obj, level: u64, page: Id, roles: Dict, mut out: Vec<StructItem>, mut seen: Set<u32>) {
+    if level > 200 { return }
+    if d.resolve(o) is .Arr(xs) {
+        for x in xs { d.walk_struct(x, level, page, roles, mut out, mut seen) }
+        return
+    }
+    let .Some(id) = o.as_ref() else { return }
+    if seen.contains(id.num) { return }
+    let _ = seen.insert(id.num)
+    let .Some(m) = d.dict_at(id) else { return }
+    if !m.has("S") { return }
+    let pg = page
+    if m.get("Pg") is .Some(.Ref(n, g)) { pg = Id { num: n, gen: g } }
+    let own = d.get_name(m, "S")
+    let tag = own.clone()
+    for _ in 0..8 {
+        let next = d.get_name(roles, tag)
+        if next == "" || next == tag { break }
+        tag = next
+    }
+    let content: Vec<(Id, i64)> = []
+    let kids: Vec<Obj> = if d.get_arr(m, "K") is .Some(xs) { xs.to_vec() } else if m.has("K") { [m.take_copy("K")] } else { [] }
+    for k in kids {
+        match d.resolve(k) {
+            .Int(n) => content.push((pg, n))
+            .Dict(r) => {
+                if d.get_name(r, "Type") == "MCR" {
+                    let at = pg
+                    if r.get("Pg") is .Some(.Ref(n, g)) { at = Id { num: n, gen: g } }
+                    let n = d.get_int(r, "MCID", -1)
+                    content.push((at, n))
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push(StructItem {
+        id, level, tag, own_tag: own, title: d.get_text(m, "T") ?? "", alt: d.get_text(m, "Alt") ?? ""
+        actual_text: d.get_text(m, "ActualText") ?? "", lang: d.get_text(m, "Lang") ?? "", content
+    })
+    for k in kids { d.walk_struct(k, level + 1, pg, roles, mut out, mut seen) }
+}
+
+/// The text of each structure element, in the order of `structure`.
+pub fn Doc.structure_text(d: Doc, items: [StructItem]) -> Vec<str> {
+    let by_page: Map<u32, Vec<TextChar>> = Map.new()
+    let out: Vec<str> = []
+    for i in items {
+        let cs: Vec<TextChar> = []
+        for c in i.content {
+            if by_page.get_view(c.0.num) is .None { by_page.insert(c.0.num, d.page_chars(c.0)) }
+            if by_page.get_view(c.0.num) is .Some(all) { for k in 0..all.len() { if all[k].mcid == c.1 { cs.push(all[k].clone()) } } }
+        }
+        out.push(text_of(cs, TextOptions {}).trim().clone())
+    }
+    out
+}
+
+/// Adds a structure element. `content` holds ids from `Canvas.begin_tagged` for text drawn on
+/// `page`; without a parent the element goes to the top level.
+pub fn Doc.add_struct(mut d: Doc, parent: Option<Id>, tag: str, page: Id, content: [i64]) -> Option<Id> {
+    let root = d.root()?
+    let tree = d.own_dict(root, "StructTreeRoot", "StructTreeRoot")
+    let mark = d.own_dict(root, "MarkInfo", "")
+    d.set_at(mark, "Marked", .Bool(true))
+    let up = parent ?? tree
+    let m = Dict.typed("StructElem")
+    m.set("S", name(tag))
+    m.set("P", up.obj())
+    m.set("Pg", page.obj())
+    let ks: Vec<Obj> = []
+    for c in content { ks.push(.Int(c)) }
+    m.set("K", .Arr(ks))
+    let id = d.add(.Dict(move m))
+    d.append_at(up, "K", id.obj())
+    if content.len() == 0 { return .Some(id) }
+    // The parent tree leads from a page's marked content back to its elements.
+    let next: i64 = 0
+    let mine: Option<i64> = .None
+    let nums: Vec<Obj> = []
+    if d.dict_at(tree) is .Some(t) {
+        next = d.get_int(t, "ParentTreeNextKey", 0)
+        for e in d.tree_entries(t.take_copy("ParentTree"), "Nums") {
+            nums.push(e.0.clone())
+            nums.push(e.1.clone())
+            next = std.num.max(next, (e.0.as_int() ?? 0) + 1)
+        }
+    }
+    if d.dict_at(page) is .Some(p) { if p.get("StructParents") is .Some(.Int(k)) { mine = .Some(k) } }
+    let key = mine ?? next
+    if mine is .None {
+        d.set_at(page, "StructParents", .Int(key))
+        d.set_at(tree, "ParentTreeNextKey", .Int(key + 1))
+    }
+    let row: Vec<Obj> = []
+    let slot: Option<u64> = .None
+    for i in 0..nums.len() / 2 {
+        if nums[i * 2].as_int() is .Some(k) {
+            if k == key {
+                slot = .Some(i * 2 + 1)
+                if d.resolve(nums[i * 2 + 1]) is .Arr(xs) { row = xs.clone() }
+            }
+        }
+    }
+    for c in content {
+        if c < 0 || c > 1_000_000 { continue }
+        while row.len() <= c.to_u64() { row.push(.Null) }
+        row[c.to_u64()] = id.obj()
+    }
+    if slot is .Some(s) { nums[s] = .Arr(row) } else {
+        nums.push(.Int(key))
+        nums.push(.Arr(row))
+    }
+    let pt = Dict.new()
+    pt.set("Nums", .Arr(nums))
+    d.set_at(tree, "ParentTree", .Dict(move pt))
+    .Some(id)
+}

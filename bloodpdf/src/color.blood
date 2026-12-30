@@ -1,0 +1,307 @@
+/// Colour spaces (PDF 32000-1, 8.6) and their conversion to sRGB.
+///
+/// ICC profiles are honoured when they are gray or matrix/TRC RGB. A profile built from
+/// lookup tables falls back to the device space with as many components.
+namespace bloodpdf
+
+@derive(Copy, Eq, Show)
+pub struct Rgb { pub r: f64, pub g: f64, pub b: f64 }
+
+const BLACK: Rgb = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+
+pub enum ColorSpace {
+    Gray
+    Rgb
+    Cmyk
+    CalGray { white: Vec<f64>, gamma: f64 }
+    /// `m` maps linear components to D50 or the given white's XYZ.
+    CalRgb { white: Vec<f64>, gamma: Vec<f64>, m: Vec<f64> }
+    Lab { white: Vec<f64>, range: Vec<f64> }
+    Icc { n: u64, curves: Vec<Vec<f64>>, m: Vec<f64> }
+    Indexed { base: Box<ColorSpace>, hival: u64, table: Vec<u8> }
+    /// Separation and DeviceN. `none` paints nothing.
+    Tint { n: u64, alt: Box<ColorSpace>, f: Function, none: bool }
+    Pattern(Option<Box<ColorSpace>>)
+}
+
+pub fn ColorSpace.components(c: ColorSpace) -> u64 {
+    match c {
+        .Gray | .CalGray { .. } | .Indexed { .. } => 1
+        .Rgb | .CalRgb { .. } | .Lab { .. } => 3
+        .Cmyk => 4
+        .Icc { n, .. } => n
+        .Tint { n, .. } => n
+        .Pattern(b) => match b { .Some(x) => x.view().components(), .None => 0 }
+    }
+}
+
+/// The colour a space starts with.
+pub fn ColorSpace.initial(c: ColorSpace) -> Vec<f64> {
+    match c {
+        .Cmyk => [0.0, 0.0, 0.0, 1.0]
+        .Tint { n, .. } => Vec.filled(n, 1.0)
+        .Icc { n, .. } => if n == 4 { [0.0, 0.0, 0.0, 1.0] } else { Vec.filled(n, 0.0) }
+        _ => Vec.filled(c.components(), 0.0)
+    }
+}
+
+/// The `/Decode` array an image in this space has by default.
+pub fn ColorSpace.default_decode(c: ColorSpace, bpc: u64) -> Vec<f64> {
+    match c {
+        .Indexed { .. } => [0.0, ((1u64 << bpc) - 1).to_f64()]
+        .Lab { range, .. } => [0.0, 100.0, range[0], range[1], range[2], range[3]]
+        _ => {
+            let v: Vec<f64> = []
+            for _ in 0..c.components() {
+                v.push(0.0)
+                v.push(1.0)
+            }
+            v
+        }
+    }
+}
+
+/// Resolves a colour space name or array. `res` supplies named and default spaces.
+pub fn Doc.color_space(d: Doc, o: Obj, res: Dict) -> ColorSpace fails { Error } { d.color_space_at(o, res, 0)? }
+
+priv fn Doc.color_space_at(d: Doc, o: Obj, res: Dict, depth: u64) -> ColorSpace fails { Error } {
+    if depth > 8 { fail .Limit("nested colour spaces") }
+    let r = d.resolve(o)
+    if r is .Name(n) {
+        match n {
+            "DeviceGray" | "G" | "CalGray" => return .Gray
+            "DeviceRGB" | "RGB" | "CalRGB" => return .Rgb
+            "DeviceCMYK" | "CMYK" => return .Cmyk
+            "Pattern" => return .Pattern(.None)
+            _ => {}
+        }
+        if d.get_dict(res, "ColorSpace") is .Some(m) {
+            if m.get(n) is .Some(v) {
+                if d.resolve(v).is_name(n) { fail .Invalid("colour space $n names itself") }
+                return d.color_space_at(v, res, depth + 1)?
+            }
+        }
+        fail .Invalid("unknown colour space $n")
+    }
+    let .Arr(xs) = r else { fail .Invalid("bad colour space") }
+    if xs.len() == 0 { fail .Invalid("empty colour space") }
+    let kind = d.resolve(xs[0]).name_str().to_owned()
+    if xs.len() == 1 { return d.color_space_at(xs[0], res, depth + 1)? }
+    let arg = d.resolve(xs[1])
+    match kind {
+        "CalGray" => {
+            let .Some(m) = arg.dict() else { return .Gray }
+            .CalGray { white: white_of(d, m), gamma: d.get_f64(m, "Gamma", 1.0) }
+        }
+        "CalRGB" => {
+            let .Some(m) = arg.dict() else { return .Rgb }
+            let gamma = d.get_nums(m, "Gamma")
+            if gamma.len() < 3 { gamma = [1.0, 1.0, 1.0] }
+            let mx = d.get_nums(m, "Matrix")
+            if mx.len() < 9 { mx = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+            .CalRgb { white: white_of(d, m), gamma, m: mx }
+        }
+        "Lab" => {
+            let .Some(m) = arg.dict() else { fail .Invalid("bad Lab colour space") }
+            let range = d.get_nums(m, "Range")
+            if range.len() < 4 { range = [-100.0, 100.0, -100.0, 100.0] }
+            .Lab { white: white_of(d, m), range }
+        }
+        "ICCBased" => {
+            let .Stream(s) = arg else { fail .Invalid("bad ICC colour space") }
+            let n = std.num.clamp(d.get_int(s.dict, "N", 3), 1, 4).to_u64()
+            let data = d.decode(s) catch { _ => [] }
+            if parse_icc(data, n) is .Some(c) { return c }
+            if s.dict.get("Alternate") is .Some(a) {
+                let alt = try d.color_space_at(a, res, depth + 1)
+                match move alt {
+                    .Ok(c) => if c.components() == n { return c }
+                    .Err(_) => {}
+                }
+            }
+            if n == 1 { .Gray } else if n == 4 { .Cmyk } else { .Rgb }
+        }
+        "Indexed" | "I" => {
+            if xs.len() < 4 { fail .Invalid("bad Indexed colour space") }
+            let base = d.color_space_at(xs[1], res, depth + 1)?
+            let table: Vec<u8> = match d.resolve(xs[3]) {
+                .Str(s) => s.clone()
+                .Stream(s) => d.decode(s)?
+                _ => []
+            }
+            .Indexed { base: Box.new(base), hival: std.num.clamp(d.resolve(xs[2]).as_int() ?? 0, 0, 255).to_u64(), table }
+        }
+        "Separation" | "DeviceN" => {
+            if xs.len() < 4 { fail .Invalid("bad $kind colour space") }
+            let n: u64 = 1
+            let none = arg.is_name("None")
+            if arg is .Arr(ns) {
+                n = ns.len()
+                none = n > 0
+                for x in ns { if !d.resolve(x).is_name("None") { none = false } }
+            }
+            let alt = d.color_space_at(xs[2], res, depth + 1)?
+            .Tint { n, alt: Box.new(alt), f: d.function(xs[3])?, none }
+        }
+        "Pattern" => {
+            let base = d.color_space_at(xs[1], res, depth + 1)?
+            .Pattern(.Some(Box.new(base)))
+        }
+        _ => fail .Invalid("unknown colour space $kind")
+    }
+}
+
+priv fn white_of(d: Doc, m: Dict) -> Vec<f64> {
+    let w = d.get_nums(m, "WhitePoint")
+    if w.len() < 3 { [0.9505, 1.0, 1.089] } else { w }
+}
+
+/// Reads a gray or matrix/TRC profile; nothing for other kinds.
+priv fn parse_icc(d: [u8], n: u64) -> Option<ColorSpace> {
+    if d.len() < 132 || n == 4 || n == 2 { return .None }
+    let tags = u32_at(d, 128)
+    if tags > 200 { return .None }
+    let find: Vec<str> = if n == 1 { ["kTRC"] } else { ["rTRC", "gTRC", "bTRC", "rXYZ", "gXYZ", "bXYZ"] }
+    let at: Vec<u64> = []
+    for f in find {
+        let hit: u64 = 0
+        for i in 0..tags {
+            let e = 132 + i * 12
+            if e + 12 <= d.len() { if std.text.from_utf8_lossy(d[e..e + 4]) == f { hit = u32_at(d, e + 4) } }
+        }
+        if hit == 0 || hit + 12 > d.len() { return .None }
+        at.push(hit)
+    }
+    let curves: Vec<Vec<f64>> = []
+    for i in 0..n { curves.push(icc_curve(d, at[i])) }
+    let m: Vec<f64> = []
+    if n == 3 { for i in 3..6 { for k in 0..3 { m.push(u32_at(d, at[i] + 8 + k * 4).to_u32().to_i32().to_f64() / 65536.0) } } }
+    .Some(.Icc { n, curves, m })
+}
+
+/// A tone curve sampled at 256 points.
+priv fn icc_curve(d: [u8], at: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let kind = std.text.from_utf8_lossy(d[at..at + 4])
+    let n = u32_at(d, at + 8)
+    for i in 0..256u64 {
+        let x = i.to_f64() / 255.0
+        if kind == "para" {
+            let f = u16_at(d, at + 8)
+            let p: Vec<f64> = []
+            for k in 0..7 { p.push(u32_at(d, at + 12 + k * 4).to_u32().to_i32().to_f64() / 65536.0) }
+            out.push(if f == 0 { std.f64.pow(x, p[0]) }
+            else if f == 1 { (if x >= -p[2] / p[1] { std.f64.pow(p[1] * x + p[2], p[0]) } else { 0.0 }) }
+            else if f == 2 { (if x >= -p[2] / p[1] { std.f64.pow(p[1] * x + p[2], p[0]) + p[3] } else { p[3] }) }
+            else if f == 3 { (if x >= p[4] { std.f64.pow(p[1] * x + p[2], p[0]) } else { p[3] * x }) }
+            else { (if x >= p[4] { std.f64.pow(p[1] * x + p[2], p[0]) + p[5] } else { p[3] * x + p[6] }) })
+        } else if n == 0 { out.push(x) }
+        else if n == 1 { out.push(std.f64.pow(x, u16_at(d, at + 12).to_f64() / 256.0)) }
+        else {
+            let p = x * (n - 1).to_f64()
+            let k = p.to_u64()
+            let a = u16_at(d, at + 12 + k * 2).to_f64()
+            let b = u16_at(d, at + 12 + std.num.min(k + 1, n - 1) * 2).to_f64()
+            out.push((a + (b - a) * (p - k.to_f64())) / 65535.0)
+        }
+    }
+    out
+}
+
+priv fn curve_at(c: Vec<f64>, x: f64) -> f64 {
+    let p = fclamp(x, 0.0, 1.0) * 255.0
+    let k = std.num.min(p.to_u64(), 254)
+    c[k] + (c[k + 1] - c[k]) * (p - k.to_f64())
+}
+
+pub fn srgb_gamma(x: f64) -> f64 {
+    let v = fclamp(x, 0.0, 1.0)
+    if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+}
+
+/// XYZ relative to `w` to sRGB, adapting the white by scaling (von Kries in XYZ).
+priv fn xyz_to_rgb(x: f64, y: f64, z: f64, w: [f64]) -> Rgb {
+    let X = x / fmax(w[0], 1.0e-6) * 0.95047
+    let Y = y / fmax(w[1], 1.0e-6)
+    let Z = z / fmax(w[2], 1.0e-6) * 1.08883
+    Rgb {
+        r: srgb_gamma(3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z)
+        g: srgb_gamma(-0.969266 * X + 1.8760108 * Y + 0.041556 * Z)
+        b: srgb_gamma(0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z)
+    }
+}
+
+/// DeviceCMYK to sRGB: a polynomial fit to a common press profile, as used by pdf.js.
+pub fn cmyk_to_rgb(c0: f64, m0: f64, y0: f64, k0: f64) -> Rgb {
+    let c = fclamp(c0, 0.0, 1.0)
+    let m = fclamp(m0, 0.0, 1.0)
+    let y = fclamp(y0, 0.0, 1.0)
+    let k = fclamp(k0, 0.0, 1.0)
+    let r = 255.0 + c * (-4.387332384609988 * c + 54.48615194189176 * m + 18.82290502165302 * y + 212.25662451639585 * k - 285.2331026137004) + m * (1.7149763477362134 * m - 5.6096736904047315 * y - 17.873870861415444 * k - 5.497006427196366) + y * (-2.5217340131683033 * y - 21.248923337353073 * k + 17.5119270841813) + k * (-21.86122147463605 * k - 189.48180835922747)
+    let g = 255.0 + c * (8.841041422036149 * c + 60.118027045597366 * m + 6.871425592049007 * y + 31.159100130055922 * k - 79.2970844816548) + m * (-15.310361306967817 * m + 17.575251261109482 * y + 131.35250912493976 * k - 190.9453302588951) + y * (4.444339102852739 * y + 9.8632861493405 * k - 24.86741582555878) + k * (-20.737325471181034 * k - 187.80453709719578)
+    let b = 255.0 + c * (0.8842522430003296 * c + 8.078677503112928 * m + 30.89978309703729 * y - 0.23883238689178934 * k - 14.183576799673286) + m * (10.49593273432072 * m + 63.02378494754052 * y + 50.606957656360734 * k - 112.23884253719248) + y * (0.03296041114873217 * y + 115.60384449646641 * k - 193.58209356861505) + k * (-22.33816807309886 * k - 180.12613974708367)
+    Rgb { r: fclamp(r / 255.0, 0.0, 1.0), g: fclamp(g / 255.0, 0.0, 1.0), b: fclamp(b / 255.0, 0.0, 1.0) }
+}
+
+priv fn nth(v: [f64], i: u64) -> f64 { if i < v.len() { v[i] } else { 0.0 } }
+
+pub fn ColorSpace.to_rgb(c: ColorSpace, v: [f64]) -> Rgb {
+    match c {
+        .Gray => {
+            let g = fclamp(nth(v, 0), 0.0, 1.0)
+            Rgb { r: g, g, b: g }
+        }
+        .Rgb => Rgb { r: fclamp(nth(v, 0), 0.0, 1.0), g: fclamp(nth(v, 1), 0.0, 1.0), b: fclamp(nth(v, 2), 0.0, 1.0) }
+        .Cmyk => cmyk_to_rgb(nth(v, 0), nth(v, 1), nth(v, 2), nth(v, 3))
+        .CalGray { white, gamma } => {
+            let y = std.f64.pow(fclamp(nth(v, 0), 0.0, 1.0), gamma)
+            xyz_to_rgb(white[0] * y, white[1] * y, white[2] * y, white)
+        }
+        .CalRgb { white, gamma, m } => {
+            let a = std.f64.pow(fclamp(nth(v, 0), 0.0, 1.0), gamma[0])
+            let b = std.f64.pow(fclamp(nth(v, 1), 0.0, 1.0), gamma[1])
+            let e = std.f64.pow(fclamp(nth(v, 2), 0.0, 1.0), gamma[2])
+            xyz_to_rgb(m[0] * a + m[3] * b + m[6] * e, m[1] * a + m[4] * b + m[7] * e, m[2] * a + m[5] * b + m[8] * e, white)
+        }
+        .Lab { white, range } => {
+            let l = (fclamp(nth(v, 0), 0.0, 100.0) + 16.0) / 116.0
+            let x = l + fclamp(nth(v, 1), range[0], range[1]) / 500.0
+            let z = l - fclamp(nth(v, 2), range[2], range[3]) / 200.0
+            xyz_to_rgb(white[0] * lab_g(x), white[1] * lab_g(l), white[2] * lab_g(z), white)
+        }
+        .Icc { n, curves, m } => {
+            let d50: [f64; 3] = [0.9642, 1.0, 0.8249]
+            if n == 1 {
+                let y = curve_at(curves[0], nth(v, 0))
+                return xyz_to_rgb(d50[0] * y, y, d50[2] * y, d50)
+            }
+            let r = curve_at(curves[0], nth(v, 0))
+            let g = curve_at(curves[1], nth(v, 1))
+            let b = curve_at(curves[2], nth(v, 2))
+            // D50 XYZ to linear sRGB (Bradford).
+            let x = m[0] * r + m[3] * g + m[6] * b
+            let y = m[1] * r + m[4] * g + m[7] * b
+            let z = m[2] * r + m[5] * g + m[8] * b
+            Rgb {
+                r: srgb_gamma(3.1338561 * x - 1.6168667 * y - 0.4906146 * z)
+                g: srgb_gamma(-0.9787684 * x + 1.9161415 * y + 0.033454 * z)
+                b: srgb_gamma(0.0719453 * x - 0.2289914 * y + 1.4052427 * z)
+            }
+        }
+        .Indexed { base, hival, table } => {
+            let i = std.num.min(fmax(nth(v, 0), 0.0).to_u64(), hival)
+            let n = base.view().components()
+            let dec = base.view().default_decode(8)
+            let comps: Vec<f64> = []
+            for k in 0..n {
+                let b = if i * n + k < table.len() { table[i * n + k].to_f64() / 255.0 } else { 0.0 }
+                comps.push(dec[k * 2] + b * (dec[k * 2 + 1] - dec[k * 2]))
+            }
+            base.view().to_rgb(comps)
+        }
+        .Tint { alt, f, .. } => alt.view().to_rgb(f.eval(v))
+        .Pattern(_) => BLACK
+    }
+}
+
+priv fn lab_g(x: f64) -> f64 { if x >= 6.0 / 29.0 { x * x * x } else { 108.0 / 841.0 * (x - 4.0 / 29.0) } }

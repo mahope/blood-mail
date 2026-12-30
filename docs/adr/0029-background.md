@@ -44,8 +44,17 @@ has worked. When the window was open, it stays open, also if Windows had started
 - A message that was not sent as it should is told whatever is chosen about new mail, when there is no window. It is told without its recipient or subject,
   and again when the program starts without a window, until the owner has clicked it away in the window. When the answer of the store was lost, it says that it is not known, and to look in Sent first. It also stands under the pointer on the icon.
 - The sender and subject can be left out. Each account can be left out too.
-- `Shell_NotifyIcon` shows it, without a sound, and Windows holds it back when the owner has asked for that. The newer kind of message needs a
-  shortcut in the Start menu, which this program does not put there.
+- `Shell_NotifyIcon` shows it, without a sound, and Windows holds it back when the owner has asked for that. That kind has no buttons.
+
+**With buttons when Windows knows the program**, from a package or from the installer, that makes the shortcut the newer kind of message needs
+([ADR 35](0035-installing.md)). See `tray/toast_win.c` and `app/press.blood`.
+
+- Only a message about one mail has them, and only when it says which: nobody should delete what they cannot see. They are for that mail, not its thread.
+- What comes back is a word and a number that the program wrote itself. Anything else is nothing. Sender and subject are escaped, so a mail cannot add a button.
+- An account that only reads has no Delete, and "read" and "archived" stay on this device ([ADR 28](0028-kept-here.md)). Nor has one without a bin.
+- It is done like any other choice of the owner: through the daemon, in the log, and it can be undone in the window.
+- Nobody hears a button when the program has ended. So its messages are taken away when it ends, and when it starts after it was stopped. Windows could start it for
+  one, but that takes a part of the program that anybody on the computer can call.
 
 ## Ending it from outside
 
@@ -56,5 +65,4 @@ back is not sent sooner because of it. When the program starts after its time, i
 
 ## Not done
 
-Linux and macOS have none of this. It is not a service of Windows, so nothing is fetched before the owner has signed in. There are no buttons in the
-messages.
+Linux and macOS have none of this. It is not a service of Windows, so nothing is fetched before the owner has signed in.
