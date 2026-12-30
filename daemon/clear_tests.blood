@@ -1,0 +1,606 @@
+namespace daemon
+
+priv fn about(subject: str, body: str) -> Vec<u8> { std.bytes.of_str("From: bo@example.test\r\nMessage-ID: <$subject@example.test>\r\nSubject: $subject\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\n\r\nWords about $body.\r\n") }
+
+priv fn has(all: [u8], what: [u8]) -> bool { all.find(0, all.len(), what) < all.len() }
+
+/// Whether a word is anywhere in the files of the store. The index has it in small letters.
+priv fn is_left(path: str, word: str) -> bool needs { std.sys.Fs } fails { actions.Refusal } {
+    let found: Option<bool> = try {
+        let any: bool = false
+        for end in ["", "-wal", "-shm"] {
+            if !std.sys.Fs.exists("$path$end")? { continue }
+            let all: Vec<u8> = std.sys.Fs.read("$path$end")?
+            if has(all, std.bytes.of_str(word)) || has(all, std.bytes.of_str(word.lower())) { any = true }
+        }
+        any
+    }
+    found ?? fail .Failed { why: "the files cannot be read" }
+}
+
+priv fn remains(mut c: Client) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } { if c.run(.Status { account: .None })? is .Status { remains: said, .. } { said.clone() } else { "?" } }
+
+/// Waits until nothing is said to be left, for at most twenty seconds.
+priv fn is_cleared(mut c: Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let end: u64 = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < end {
+        if remains(mut c)? == "" { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn finds(mut c: Client, word: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } { if c.run(.Search { query: word.clone(), before: .None, limit: 9 })? is .Messages { list, .. } { list.len() } else { 0 } }
+
+test "a removed account is cleared out of the files while the daemon runs, its server hears nothing of it, and a copy that is being made comes first" {
+    for (by, mail) in accounts() { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 3, { mut c, w, b, _ =>
+                try {
+                    let path: str = "${w.dir}/mail.db"
+                    let _ = fake.add(b, about("first", "QXJORVIK"), 3000, "f0")
+                    let _ = c.run(.Import { account: "home", address: "carol@example.test", files: [about("second", "XWBRIXOT")], seen: false })?
+                    let a: i64 = add(mut c, w, "work", false)?
+                    let came: bool = until(mut c, a, { h => !h.busy && h.messages == 4 })?
+                    let there: bool = is_left(path, "QXJORVIK")? && finds(mut c, "QXJORVIK")? == 1
+                    let (writes, items): (u64, u64) = (fake.writes(b), fake.items(b).len())
+                    let number: i64 = if c.run(.BeginBackup)? is .Held { number: n } { n } else { 0 }
+                    let _ = c.run(.RemoveAccount { account: a })?
+                    // The owner is not told that it is gone before it is. Each question gives the daemon a turn.
+                    let told: bool = is_left(path, "QXJORVIK")?
+                    for _ in 0..30 { if !remains(mut c)?.contains("can still be read") { told = false } }
+                    if !is_left(path, "QXJORVIK")? { told = false }
+                    let _ = c.run(.EndBackup { number })?
+                    let cleared: bool = is_cleared(mut c)? && !is_left(path, "QXJORVIK")?
+                    let other: bool = finds(mut c, "XWBRIXOT")? == 1 && is_left(path, "XWBRIXOT")? && finds(mut c, "QXJORVIK")? == 0
+                    came && there && told && cleared && other && fake.writes(b) == writes && fake.items(b).len() == items
+                }
+        }, 0, mail)?
+    } }
+}
+
+/// A store where an account was removed, and the program ended before anything was cleared away.
+priv fn cut_off(path: str) needs { std.sys.Fs } fails { store.Error, actions.Refusal } {
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    for (name, word) in [("work", "QXJORVIK"), ("home", "XWBRIXOT")] { let _ = actions.run(mut s, actions.Caller.owner(), .Import { account: name.clone(), address: "$name@example.test", files: [about(name, word)], seen: false }, 1_800_000_000)? }
+    s.remove_account(s.accounts()?[0].id)?
+}
+
+test "what was not cleared away before the program ended is cleared away at the next start" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        cut_off("$dir/mail.db")?
+        assert is_left("$dir/mail.db", "QXJORVIK")? && is_left("$dir/mail.db", "XWBRIXOT")?
+        assert with_daemon(dir, Transport.here(), 0, { mut c, _, _, _ => try { is_cleared(mut c)? && finds(mut c, "XWBRIXOT")? == 1 } })?
+        assert !is_left("$dir/mail.db", "QXJORVIK")? && is_left("$dir/mail.db", "XWBRIXOT")?
+    }
+}
+
+/// A disk with next to no room.
+priv layer Cramped: own.Guard needs { own.Guard } {
+    fn memory(whole: i32) -> i64 { own.Guard.memory(whole) }
+    fn no_dumps() -> i32 { own.Guard.no_dumps() }
+    fn has_no_dumps() -> i32 { own.Guard.has_no_dumps() }
+    fn make(path: [u8], folder: i32) -> i32 { own.Guard.make(path, folder) }
+    fn close(path: [u8], folder: i32) -> i32 { own.Guard.close(path, folder) }
+    fn check(path: [u8], folder: i32) -> i32 { own.Guard.check(path, folder) }
+    fn check_handle(handle: u64) -> i32 { own.Guard.check_handle(handle) }
+    fn room(_path: [u8]) -> i64 { 1_000_000 }
+    fn hold(path: [u8]) -> i64 { own.Guard.hold(path) }
+    fn let_go(handle: i64) { own.Guard.let_go(handle) }
+    fn ignore_breaks() { own.Guard.ignore_breaks() }
+    fn costs() -> i32 { own.Guard.costs() }
+    fn wrap(plain: [u8], mut out: [u8]) -> i64 { own.Guard.wrap(plain, mut out) }
+    fn unwrap(closed: [u8], mut out: [u8]) -> i64 { own.Guard.unwrap(closed, mut out) }
+    fn keeps(some: [u8]) -> i32 { own.Guard.keeps(some) }
+    fn disk(path: [u8]) -> i32 { own.Guard.disk(path) }
+}
+
+/// A clock that is so many seconds ahead.
+priv layer Ahead(by: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + by * 1_000_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+/// The copies that can be beside a store, by the ends of their names. The last three do not go after a while: one that was cut off, and two
+/// from a program of 0.1.3 or older. A log can be alone, when a program was cut off before it had noted where the store went.
+priv const COPIES: [str; 10] = [".before", ".kept", ".original-0123456789abcdef", ".original.new", ".replaced-1", ".replaced-1-wal", ".replaced-2-wal", ".before.new", ".damaged", ".damaged-wal"]
+
+/// The copies that are there and have the words of both accounts, each with what is in it.
+priv fn copies_of(path: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for end in COPIES {
+        if !std.sys.Fs.exists("$path$end")? { continue }
+        let all: Vec<u8> = std.sys.Fs.read("$path$end")?
+        if has(all, std.bytes.of_str("QXJORVIK")) && has(all, std.bytes.of_str("XWBRIXOT")) { out.push((end.clone(), all)) }
+    }
+    out
+}
+
+/// A store with two accounts and every kind of copy of it. Then one account was removed, and the program ended in the middle of clearing it away.
+priv fn with_copies(path: str) needs { std.sys.Fs } fails { store.Error, actions.Refusal, std.sys.IoError } {
+    for n in 0..2 {
+        let s: store.Store = store.Store.open(path)?
+        defer s.close()
+        for (name, word) in [("work", "QXJORVIK"), ("home", "XWBRIXOT")] { let _ = actions.run(mut s, actions.Caller.owner(), .Import { account: name.clone(), address: "$name@example.test", files: [about("$name$n", word)], seen: false }, 1_800_000_000)? }
+        // The second messages are only in the log, as in a store that a program had open when it ended.
+        if n == 1 {
+            for end in [".replaced-1", ".damaged"] { for log in ["", "-wal"] { std.sys.Fs.write("$path$end$log", std.sys.Fs.read("$path$log")?)? } }
+            std.sys.Fs.write("$path.replaced-2-wal", std.sys.Fs.read("$path-wal")?)?
+        }
+    }
+    for end in [".before", ".kept", ".original-0123456789abcdef", ".original.new", ".before.new"] { std.sys.Fs.write("$path$end", std.sys.Fs.read(path)?)? }
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    s.remove_account(s.accounts()?[0].id)?
+    s.index_again(1)?
+}
+
+test "each copy beside the store keeps a removed account until its time is over, and the other account is whole all the while" {
+    provide { share.Sodium } {
+        let week: i64 = place.KEPT_FOR
+        // Who takes the copies away knows where its versions are. The app on a phone does not, and there they stay.
+        for tends in [true, false] {
+            let starts: Vec<(i64, u64)> = if tends { [(0, 10), (week - 600, 10), (week + 600, 3), (week * 60, 3)] } else { [(0, 10), (week * 60, 10)] }
+            provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+                let dir: str = new_folder()?
+                defer { let _ = try std.sys.Fs.remove_tree(dir) }
+                let path: str = "$dir/mail.db"
+                with_copies(path)?
+                std.sys.Fs.create_dir_mode("$dir/versions", 0o700)?
+                let at: Option<place.Place> = if tends { .Some(place.Place { root: dir.clone(), inside: "" }) } else { .None }
+                let all: Vec<(str, Vec<u8>)> = copies_of(path)?
+                assert all.len() == 10 && is_left(path, "QXJORVIK")?
+                for (later, left) in starts {
+                    // Each time is a start of its own.
+                    provide { std.sys.Clock = Ahead(later) } {
+                        assert with_daemon(dir, Transport.here(), 0, { mut c, _, _, _ => try { is_cleared(mut c)? && finds(mut c, "XWBRIXOT")? == 2 && finds(mut c, "QXJORVIK")? == 0 } }, 0, false, 5, "", 0, "", false, at)?
+                    }
+                    assert !is_left(path, "QXJORVIK")? && is_left(path, "XWBRIXOT")?
+                    // Nothing in them was changed, so they are still the way back.
+                    let now: Vec<(str, Vec<u8>)> = copies_of(path)?
+                    assert now == all[10 - left..].to_vec()
+                    if left == 3 { for end in COPIES[..7] { assert !std.sys.Fs.exists("$path$end")? } }
+                }
+                let s: store.Store = store.Store.open("$path.damaged")?
+                defer s.close()
+                assert s.count()? == 4 && s.accounts()?.len() == 2
+            }
+        }
+    }
+}
+
+test "without room on the disk the file is left as it is, that is said, and noted in the log once" {
+    // A command waits as long as the daemon does, but not when another account was removed since.
+    for another in [false, true] { provide { own.Real, std.sys.Host } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        cut_off("/mail.db")?
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        provide { own.Guard = Cramped } {
+            clear_now(mut s, "/mail.db")
+            provide { std.sys.Clock = Ahead(3_700) } { clear_now(mut s, "/mail.db") }
+        }
+        assert s.left_over() is .Index && s.says_left().contains("68 MB of free room on the disk") && is_left("/mail.db", "QXJORVIK")?
+        let failed: u64 = 0
+        for e in s.audit(9)? { if e.action == "clear-store" && e.outcome == "failed" { failed += 1 } }
+        assert failed == 1
+        provide { std.sys.Clock = Ahead(3_800) } { clear_now(mut s, "/mail.db") }
+        assert s.left_over() is .Index
+        if another {
+            s.remove_account(s.accounts()?[0].id)?
+            clear_now(mut s, "/mail.db")
+        } else { provide { std.sys.Clock = Ahead(7_400) } { clear_now(mut s, "/mail.db") } }
+        assert s.says_left() == "" && !is_left("/mail.db", "QXJORVIK")? && s.count()? == if another { 0 } else { 1 }
+        assert s.audit(1)?[0].action == "clear-store" && s.audit(1)?[0].outcome == "ok"
+    } } }
+}
+
+/// A disk that is full for what has this word in it, as long as there is a file `flag`. The engine then gives up the store.
+priv layer Stuffed(move flag: str, move word: str): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if has(bytes, std.bytes.of_str(word)) && std.sys.Fs.exists(flag)? { fail std.sys.io(std.sys.IoKind.Denied, "") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "a daemon that cannot write goes on, says why, and does not try again before it is time, also when it is started again" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        cut_off("$dir/mail.db")?
+        std.sys.Fs.write("$dir/full", [])?
+        // The index has it in small letters, and nothing else that the daemon writes has it at all.
+        provide { std.sys.Fs = Stuffed("$dir/full", "xwbrixot") } {
+            for _ in 0..2 {
+                assert with_daemon(dir, Transport.here(), 0, { mut c, _, _, _ =>
+                        try {
+                            let end: u64 = std.sys.Clock.now() + 20_000_000_000
+                            while !remains(mut c)?.contains("could not be cleared away yet") && std.sys.Clock.now() < end {}
+                            let good: bool = true
+                            for _ in 0..30 { if !remains(mut c)?.contains("could not be cleared away yet") || finds(mut c, "XWBRIXOT")? != 1 { good = false } }
+                            good
+                        }
+                })?
+            }
+        }
+        std.sys.Fs.remove("$dir/full")?
+        let s: store.Store = store.Store.open("$dir/mail.db")?
+        defer s.close()
+        let tried: u64 = 0
+        for e in s.audit(500)? { if e.action == "clear-store" { tried += 1 } }
+        assert tried == 1 && s.tries_again() > sync.wall_seconds()
+        provide { std.sys.Clock = Ahead(3_700) } { clear_now(mut s, "$dir/mail.db") }
+        assert s.says_left() == "" && !is_left("$dir/mail.db", "QXJORVIK")? && s.count()? == 1
+    }
+}
+
+test "a store that the engine gave up is opened again for this user only, also when that did not work the first time" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        // As the program makes it. The database itself makes a file that others can read.
+        assert own.make_store(path)
+        cut_off(path)?
+        provide { std.sys.Fs = Stuffed("$dir/full", "xwbrixot") } {
+            let s: store.Store = open_ours(path)?
+            defer s.close()
+            std.sys.Fs.write("$dir/full", [])?
+            assert (try s.index_again()) is .Err(_) && s.is_lost()
+            // Here it stopped the first time, with the file closed.
+            s.put_down()?
+            assert s.is_lost() && (try s.count()) is .Err(_)
+            // The engine takes these away when it closes a store that is well.
+            for end in ["-wal", "-shm"] { let _ = try std.sys.Fs.remove("$path$end") }
+            mend(mut s, path)?
+            assert !s.is_lost() && s.count()? == 1 && s.left_over() is .Index
+            assert all_ours(path)
+            // A store that is whole takes two of the files away when it is closed, so they are made again.
+            std.sys.Fs.remove("$dir/full")?
+            s.put_down()?
+            mend(mut s, path)?
+            assert !s.is_lost() && s.count()? == 1
+            assert all_ours(path)
+        }
+    }
+}
+
+/// Somebody who had the store takes its log and its index away right after they were made for this user, once, when there is a file `flag`.
+priv layer Emptied(move path: str, move flag: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(p: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(p, how, mode)?
+        // The index is made last.
+        if p.eq_bytes(std.bytes.of_str("$path-shm")) && (std.sys.Fs.exists(flag) ?? false) {
+            for x in [flag.clone(), "$path-wal", "$path-shm"] { std.sys.Fs.remove(x) ?? () }
+        }
+        fd
+    }
+    ..
+}
+
+test "a store whose files went away before it was opened is opened once more, for this user only, also after the engine gave it up" {
+    // There are no such modes on Windows, and no index.
+    if std.os.target() is .Windows { return }
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (path, flag): (str, str) = ("$dir/mail.db", "$dir/goes")
+        assert own.make_store(path)
+        cut_off(path)?
+        provide { std.sys.Fs = Emptied(path.clone(), flag.clone()) } {
+            std.sys.Fs.write(flag, [])?
+            let s: store.Store = open_ours(path)?
+            defer s.close()
+            assert !std.sys.Fs.exists(flag)? && all_ours(path) && s.count()? == 1
+            std.sys.Fs.write(flag, [])?
+            s.put_down()?
+            mend(mut s, path)?
+            assert !std.sys.Fs.exists(flag)? && all_ours(path) && !s.is_lost() && s.count()? == 1
+        }
+    }
+}
+
+test "a clock that is set back does not put the clearing off" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        cut_off("$dir/mail.db")?
+        let d: Daemon = Daemon.open(World { dir: dir.clone(), url: "" }.config())?
+        let Daemon { hall: h, listener } = move d
+        for _ in 0..9 { if h.store.left_over() is .Index { let _ = h.clear_up() } }
+        let ready: bool = h.store.left_over() is .File
+        h.used = sync.wall_seconds() + 86_400
+        let _ = h.clear_up()
+        let done: bool = h.store.left_over() is .Nothing
+        let Hall { store: open, poll, peers, .. } = move h
+        for x in move peers { x.close() }
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Poll.close(mut poll) ?? ()
+        open.close()
+        assert ready && done
+    }
+}
+
+test "somebody who asks for something all the time puts the clearing off for a day at most, also after it went wrong" {
+    for wrong in [false, true] { provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        cut_off("$dir/mail.db")?
+        let c: Config = World { dir: dir.clone(), url: "" }.config()
+        c.pace.rest = 5
+        let d: Daemon = Daemon.open(c)?
+        let Daemon { hall: h, listener } = move d
+        for _ in 0..9 { if h.store.left_over() is .Index { let _ = h.clear_up() } }
+        let left: Vec<bool> = []
+        // A clock that was a year ahead when this began does not make it a year.
+        for later in [31_536_000i64, 0, 43_200, 86_000, 86_500] {
+            provide { std.sys.Clock = Ahead(later) } {
+                h.used = sync.wall_seconds()
+                if wrong { provide { own.Guard = Cramped } { let _ = h.clear_up() } } else { let _ = h.clear_up() }
+            }
+            left.push(h.store.left_over() is .File)
+        }
+        // It went wrong when the day was over, and an hour later it may be tried again. The day begins anew then.
+        for later in [90_200i64, 176_000, 177_000] {
+            provide { std.sys.Clock = Ahead(later) } {
+                h.used = sync.wall_seconds()
+                let _ = h.clear_up()
+            }
+            left.push(h.store.left_over() is .File)
+        }
+        let Hall { store: open, poll, peers, .. } = move h
+        for x in move peers { x.close() }
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Poll.close(mut poll) ?? ()
+        open.close()
+        assert left == if wrong { [true, true, true, true, true, true, true, false] } else { [true, true, true, true, false, false, false, false] }
+    } }
+}
+
+test "with a damaged message the file is not cleared, the owner is told why and it is tried again later, and the rest of the mail is there" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        cut_off("/mail.db")?
+        {
+            let s: store.Store = store.Store.open("/mail.db")?
+            defer s.close()
+            let _ = actions.run(mut s, actions.Caller.owner(), .Import { account: "home", address: "home@example.test", files: [about("long", "${"some words\r\n".repeat(1_000)}${"DEEPWORD\r\n".repeat(3_000)}")], seen: false }, 1_800_000_000)?
+        }
+        // Only the pages of the message itself have the word, and their first four bytes say which one comes next.
+        let all: Vec<u8> = std.sys.Fs.read("/mail.db")?
+        let at: u64 = all.view_of().find(0, all.len(), std.bytes.of_str("DEEPWORD")) / 4096 * 4096
+        for i in 0..4 { all[at + i] = 0 }
+        std.sys.Fs.write("/mail.db", all)?
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        clear_now(mut s, "/mail.db")
+        let a: i64 = s.accounts()?[0].id
+        assert !s.is_lost() && s.search_ids(core.parse_query("xwbrixot"), [a])?.len() == 1 && s.search_ids(core.parse_query("subject:long"), [a])?.len() == 1
+        assert s.audit(1)?[0].action == "clear-store" && s.audit(1)?[0].outcome == "failed"
+        assert s.left_over() is .File && s.says_left().contains("could not be cleared away yet: ") && s.tries_again() > sync.wall_seconds()
+    } }
+}
+
+/// What a daemon did during a trial, and after it.
+priv struct Tried { waits: bool = false, unbegun: bool = false, asleep: bool = false, during: bool = false, alone: bool = false, cleared: bool = false, over: bool = false, awake: bool = false, others: bool = false }
+
+/// How much unread mail the inboxes show. Asking for that brings nothing back that is put away.
+priv fn new_mail(mut c: Client) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let n: i64 = 0
+    if c.run(.ListFolders { account: .None })? is .Folders { list } { for f in list { if f.role == "inbox" { n += f.unread } } }
+    n
+}
+
+test "nothing is cleared away or brought back while a version is on trial, and both happen by themselves when it has ended" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        cut_off(path)?
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            // Its time came an hour ago.
+            let now: i64 = sync.wall_seconds()
+            let home: i64 = s.accounts()?[0].id
+            let thread: i64 = s.threads(.Inboxes { accounts: [home] }, .None, 9)?[0].newest.thread
+            let put_away: Option<i64> = s.snooze([thread], now - 3_600, "owner", "snooze", now - 7_200)?
+            assert put_away is .Some(_)
+            // And a message should have left more than twelve hours ago. Nothing answers there.
+            let far: i64 = s.add_server("far", "alice@example.test", store.Login { url: "http://127.0.0.1:1", user: "alice" }, false)?
+            s.start_again(far, "s1")?
+            s.set_identities(far, true, [store.Identity { remote: "i1", name: "", address: "alice@example.test" }])?
+            let d: store.Saved = s.new_draft(far, .New, .None, store.Edit { to: .Some("bo@example.test") }, "owner", store.GROWS, now - 90_000)?
+            let _ = s.send_draft(d.draft, d.version, store.Letter { key: "k@example.test", sender: "alice@example.test", to: ["bo@example.test"], raw: std.bytes.of_str("x") }, "owner", "send-later", now - 90_000, now - 43_300, .None, now - 43_300)?
+            assert s.has_later()?
+            // There is something to clear away, and nothing has been done about it.
+            assert s.left_over() is .Index
+            assert s.tries_again() == 0
+        }
+        assert is_left(path, "QXJORVIK")?
+        assert !is_left(path, "words_b")?
+        std.sys.Fs.create_dir_mode("$dir/versions", 0o700)?
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str("mail versions 1\nnow 0.1.5\nbefore 17 0.1.4\ntrial 1 app\nend\n"))?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.5" }
+        assert p.state().trial is .Some(_)
+        let .Some((proves, proved)) = wire(Transport.here()) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let seen: std.sync.Mutex<Tried> = std.sync.Mutex.new<Tried>(Tried {})
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, other =>
+            std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+            try {
+                // The daemon looks for something to clear away after each answer, and all of it takes three times. So when the last of these is
+                // answered it has looked nine times, however fast anything is.
+                let (waits, asleep): (bool, bool) = (true, true)
+                for _ in 0..5 {
+                    if !remains(mut mine)?.contains("It is cleared away when") { waits = false }
+                    if new_mail(mut mine)? != 0 { asleep = false }
+                }
+                let unbegun: bool = !is_left(path, "words_b")? && is_left(path, "QXJORVIK")?
+                let during: bool = p.state().trial is .Some(_)
+                seen.with { mut t =>
+                    t.waits = waits
+                    t.asleep = asleep
+                    t.unbegun = unbegun
+                    t.during = during
+                }
+                poke(proves)
+                // Nobody asks the daemon for anything now. What is gone stays gone, so it cannot be missed.
+                let end: u64 = std.sys.Clock.now() + 60_000_000_000
+                while is_left(path, "QXJORVIK")? && std.sys.Clock.now() < end { pass_time(5) }
+                let alone: bool = !is_left(path, "QXJORVIK")?
+                let cleared: bool = is_cleared(mut mine)?
+                let over: bool = p.state().trial is .None
+                let awake: bool = new_mail(mut mine)? == 1
+                let others: bool = finds(mut mine, "XWBRIXOT")? == 1
+                seen.with { mut t =>
+                    t.alone = alone
+                    t.cleared = cleared
+                    t.over = over
+                    t.awake = awake
+                    t.others = others
+                }
+                true
+            }
+        })
+        cut(proves)
+        cut(proved)
+        let t: Tried = std.sync.Mutex.into_inner(move seen)
+        assert ok == .Ok(true)
+        assert left == .Ok(false)
+        // While it was on trial.
+        assert t.during
+        assert t.waits
+        assert t.unbegun
+        assert t.asleep
+        // When it had ended.
+        assert t.over
+        assert t.alone
+        assert t.cleared
+        assert t.awake
+        assert t.others
+        let s: store.Store = store.Store.open(path)?
+        defer s.close()
+        let noted: Vec<str> = [e.outcome.clone() for e in s.audit(500)? if e.action == "clear-store"]
+        assert noted == ["ok"]
+        assert !s.has_later()?
+    }
+}
+
+test "while a trial cannot be ended, what is left of a removed account is said and stays, and it goes when the trial has ended" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        cut_off(path)?
+        std.sys.Fs.create_dir_mode("$dir/versions", 0o700)?
+        std.sys.Fs.write("$dir/versions/state", std.bytes.of_str("mail versions 1\nnow 0.1.5\nbefore 17 0.1.4\ntrial 1 app\ncopy $path\nend\n"))?
+        std.sys.Fs.write(place.copy_of(path), [3u8])?
+        // A folder has the name of what the trial has to write to end, so it cannot end.
+        let way: str = "${place.kept_of(path)}.from"
+        std.sys.Fs.create_dir_mode(way, 0o700)?
+        std.sys.Fs.write("$way/x", [1u8])?
+        let p: place.Place = place.Place { root: dir.clone(), inside: "0.1.5" }
+        let .Some((proves, proved)) = wire(Transport.here()) else { assert false }
+        let c: Config = config_in(dir)
+        c.trial = .Some(Trial { place: p.clone(), proved })
+        let seen: std.sync.Mutex<Tried> = std.sync.Mutex.new<Tried>(Tried {})
+        let (left, ok): (Result<bool, actions.Refusal>, Result<bool, actions.Refusal>) = stand(c, true, { mut mine, other =>
+            std.sys.Net.close_quiet(std.os.from_raw(other.fd))
+            try {
+                poke(proves)
+                let (hindered, said): (bool, str) = (false, "")
+                let end: u64 = std.sys.Clock.now() + 10_000_000_000
+                while !hindered && std.sys.Clock.now() < end {
+                    if mine.run(.Status { account: .None })? is .Status { list, remains: now, .. } {
+                        hindered = list.view_of().any({ h => h.problem.contains("no mail is fetched or sent yet") })
+                        said = now.clone()
+                    }
+                    pass_time(5)
+                }
+                let waits: bool = hindered && said.contains("It is cleared away when")
+                let unbegun: bool = !is_left(path, "words_b")? && is_left(path, "QXJORVIK")?
+                let during: bool = p.state().trial is .Some(_)
+                std.sys.Fs.remove_tree(way) ?? fail actions.Refusal.Failed { why: "it stays" }
+                // Nobody asks the daemon for anything now.
+                end = std.sys.Clock.now() + 60_000_000_000
+                while is_left(path, "QXJORVIK")? && std.sys.Clock.now() < end { pass_time(5) }
+                let cleared: bool = is_cleared(mut mine)?
+                seen.with { mut t =>
+                    t.waits = waits
+                    t.unbegun = unbegun
+                    t.during = during
+                    t.cleared = cleared
+                }
+                true
+            }
+        })
+        cut(proves)
+        cut(proved)
+        let t: Tried = std.sync.Mutex.into_inner(move seen)
+        assert ok == .Ok(true)
+        assert left == .Ok(false)
+        assert t.waits
+        assert t.unbegun
+        assert t.during
+        assert t.cleared
+        assert p.state().trial is .None && !is_left(path, "QXJORVIK")? && is_left(path, "XWBRIXOT")?
+    }
+}
+
+test "what is not in use counts neither for the room nor for how long nobody may have asked" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let before: u64 = s.size_in_use()?
+        let long: Vec<u8> = about("long", "word ".repeat(400_000))
+        let _ = actions.run(mut s, actions.Caller.owner(), .Import { account: "work", address: "work@example.test", files: [long], seen: false }, 1_800_000_000)?
+        assert s.size_in_use()? > before + 1_000_000
+        s.remove_account(s.accounts()?[0].id)?
+        let _ = s.hold()?
+        s.drop_hold()?
+        assert std.sys.Fs.stat("/mail.db")?.len > before + 1_500_000 && s.size_in_use()? < before + 1_000_000
+    } }
+}
+
+/// A disk with room for the index, but not for the file too.
+priv layer Narrow: own.Guard needs { own.Guard } {
+    fn room(_path: [u8]) -> i64 { SPARE.to_i64() }
+    ..
+}
+
+test "with room for the index only, the index is made anew, and the file waits until there is room for all that is in use" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        cut_off("/mail.db")?
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        provide { own.Guard = Narrow } { clear_now(mut s, "/mail.db") }
+        assert s.left_over() is .File && s.says_left().contains("MB of free room on the disk") && s.count()? == 1
+        provide { std.sys.Clock = Ahead(3_700) } { clear_now(mut s, "/mail.db") }
+        assert s.says_left() == "" && !is_left("/mail.db", "QXJORVIK")? && s.count()? == 1
+    } }
+}
+
+test "the owner is told of new numbers in the same trouble, and the log is not" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        cut_off("/mail.db")?
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let told: Vec<bool> = [note_clearing(mut s, "/mail.db", .Err(.Invalid { why: "it needs $n MB" })) for n in [300u64, 300, 1200]]
+        let noted: u64 = 0
+        for e in s.audit(9)? { if e.action == "clear-store" { noted += 1 } }
+        assert told == [true, false, true] && noted == 1 && s.says_left().contains("1200 MB")
+    } }
+}
+
+test "a large file needs more room, and waits longer until nobody uses the program" {
+    assert quiet_for(5, 0) == 5 && quiet_for(5, 500_000_000) == 55
+    assert too_little(100_000_000, .None) == "" && too_little(100_000_000, .Some(300_000_000)) == "" && too_little(100_000_000, .Some(210_000_000)).contains("268 MB")
+}

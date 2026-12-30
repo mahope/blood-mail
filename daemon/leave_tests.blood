@@ -1,0 +1,116 @@
+namespace daemon
+
+/// A store with a message from a list that is left with one request.
+priv fn from_a_list(dir: str) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { store.Error, actions.Refusal } {
+    let s: store.Store = open_ours("$dir/mail.db")?
+    defer s.close()
+    let raw: str = "From: News <news@example.org>\r\nTo: me@example.com\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\nMessage-ID: <n1@example.org>\r\nSubject: Spring\r\nList-Unsubscribe: <https://news.example.org/off?u=1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nHi\r\n"
+    let _ = (try actions.run(mut s, actions.Caller.owner(), .Import { account: "home", address: "me@example.com", files: [std.bytes.of_str(raw)], seen: true }, sync.wall_seconds()))?
+    s.threads(.Inboxes { accounts: [a.id for a in s.accounts()?] }, .None, 5)?[0].newest.id
+}
+
+/// How it is left, when nobody is being asked any more.
+priv fn came_of(mut c: Client, message: i64) -> actions.Leave needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end {
+        if c.run(.GetUnsubscribe { message })? is .Leave { about } && about.state != "asking" { return about.clone() }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail actions.Refusal.NotFound { what: "an answer" }
+}
+
+test "leaving a list: nothing is asked before the owner says yes, two clicks are one request, and it is known after a new start" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let m: i64 = from_a_list(dir)?
+        let (none, quiet): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { _ => fake.answer(200, "", "") }, { mut c =>
+            try {
+                for call in [actions.Call.Read { message: m }, .GetHtml { message: m, pictures: true }, .Search { query: "spring", before: .None, limit: 5 }, .ListNewsletters { account: .None, limit: 5 }] { let _ = c.run(call)? }
+                let l: actions.Leave = came_of(mut c, m)?
+                l.how == "click" && l.to == "https://news.example.org/off?u=1" && l.from == "news@example.org" && l.state == "" && !l.signed
+            }
+        })
+        assert none == .Ok(true) && quiet.len() == 0
+        let (r, asked): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { _ => fake.answer(200, "", "") }, { mut c =>
+            try {
+                for _ in 0..2 { let _ = c.run(.Unsubscribe { message: m })? }
+                let first: bool = came_of(mut c, m)?.state == "asked"
+                let _ = c.run(.Unsubscribe { message: m })?
+                first && came_of(mut c, m)?.state == "asked"
+            }
+        })
+        assert r == .Ok(true) && asked == ["/off?u=1"]
+        let (later, more): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { _ => fake.answer(200, "", "") }, { mut c =>
+            try {
+                let _ = c.run(.Unsubscribe { message: m })?
+                came_of(mut c, m)?.state == "asked"
+            }
+        })
+        assert later == .Ok(true) && more.len() == 0
+    }
+}
+
+test "leaving a list: a server that says no is told of, and only another yes asks it again" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let m: i64 = from_a_list(dir)?
+        // As a program that was ended while it asked has left it.
+        {
+            let s: store.Store = open_ours("$dir/mail.db")?
+            defer s.close()
+            s.note_message(m, store.LEFT_LIST, "asking")?
+        }
+        let (r, asked): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { _ => fake.answer(500, "", "") }, { mut c =>
+            try {
+                let before: actions.Leave = came_of(mut c, m)?
+                let _ = c.run(.Unsubscribe { message: m })?
+                let l: actions.Leave = came_of(mut c, m)?
+                before.state == "failed" && before.why == actions.NOT_HEARD && l.state == "failed" && l.why.contains("500")
+            }
+        })
+        assert r == .Ok(true) && asked == ["/off?u=1"]
+        let (again, second): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { _ => fake.answer(202, "", "") }, { mut c =>
+            try {
+                let still: bool = came_of(mut c, m)?.why.contains("500")
+                let _ = c.run(.Unsubscribe { message: m })?
+                still && came_of(mut c, m)?.state == "asked"
+            }
+        })
+        assert again == .Ok(true) && second == ["/off?u=1"]
+    }
+}
+
+test "leaving a list: what cannot be written down is not sent, the owner hears why, and another yes sends it" {
+    // On Windows the engine has the whole file, and there is no such lock.
+    if std.os.target() is .Windows { return }
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let m: i64 = from_a_list(dir)?
+        let busy: str = "$dir/busy"
+        let (first, handed, second, waits): (actions.Leave, bool, actions.Leave, bool) = (actions.Leave { message: m, account: 0 }, false, actions.Leave { message: m, account: 0 }, false)
+        provide { std.sys.Fs = Hindered(busy.clone(), "$dir/full") } {
+            let d: Daemon = Daemon.open(World { dir: dir.clone(), url: "" }.config())?
+            let Daemon { hall: h, listener } = move d
+            // Another program holds the lock to write, so the store can be read and not written in.
+            let made: Option<()> = try std.sys.Fs.write(busy, [])
+            h.begin_leaving(m)
+            first = h.with_leaving(first)
+            handed = made is .Some(_) && h.leaves_lists.len() == 1 && h.leaves_lists[0].handed
+            let gone: Option<()> = try std.sys.Fs.remove(busy)
+            h.begin_leaving(m)
+            second = h.with_leaving(second)
+            waits = gone is .Some(_) && h.leaves_lists.len() == 1 && !h.leaves_lists[0].handed
+            let Hall { store: open, poll, peers, .. } = move h
+            for x in move peers { x.close() }
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Poll.close(mut poll) ?? ()
+            open.close()
+        }
+        // Nothing is handed out to be sent the first time.
+        assert first.state == "failed" && first.why == NOT_NOTED && handed
+        assert second.state == "asking" && second.why == "" && waits
+    }
+}

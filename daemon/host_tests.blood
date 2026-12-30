@@ -4,7 +4,7 @@ namespace daemon
 priv struct Seen { connected: u64, lost: u64, said: Vec<str>, accounts: i64 }
 
 /// The program: it asks for the accounts each time it is connected, and each time something is new.
-priv fn program_here(config: Config, leave: std.sync.Atomic<bool>, bell: Bell, seen: std.sync.Mutex<Seen>) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+priv fn program_here(config: Config, leave: std.sync.Atomic<bool>, bell: Bell, seen: std.sync.Mutex<Seen>) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     attend(config, leave, { mut c => visit(mut c, leave, bell, seen) }, { why => note(seen, why) })
 }
 
@@ -47,7 +47,7 @@ priv fn leave_now(leave: std.sync.Atomic<bool>, bell: Bell) needs { std.sys.Net 
 }
 
 test "a program without a daemon runs one itself, and others use the store meanwhile" {
-    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for by in ways() { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let config: Config = config_at(dir)
@@ -87,7 +87,7 @@ test "a program without a daemon runs one itself, and others use the store meanw
 }
 
 test "what is left of a daemon that was killed does not keep the window waiting" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let config: Config = config_at(dir)
@@ -119,6 +119,57 @@ test "what is left of a daemon that was killed does not keep the window waiting"
     }
 }
 
+/// A computer that gives no program a port to listen at while `out` is set. It counts how often it was asked then.
+priv layer Spent(out: std.sync.Atomic<bool>, asked: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net } {
+    fn listen(at: std.sys.SocketAddr, how: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        if out.load(.Acquire) {
+            let _ = asked.fetch_add(1, .AcqRel)
+            fail std.sys.io_of(24, "")
+        }
+        std.sys.Net.listen(at, how)?
+    }
+    ..
+}
+
+priv fn spent_program(out: std.sync.Atomic<bool>, asked: std.sync.Atomic<u64>, config: Config, leave: std.sync.Atomic<bool>, bell: Bell, seen: std.sync.Mutex<Seen>) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { std.sys.Net = Spent(out, asked) } { program_here(config, leave, bell, seen) }
+}
+
+test "a program that can make no connections inside this computer says so, and goes on by itself when it can" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The computer has some again, or the window closes before that.
+        for comes in [true, false] {
+            let dir: str = new_folder()?
+            defer { let _ = try std.sys.Fs.remove_tree(dir) }
+            let config: Config = config_at(dir)
+            config.transport = .Loopback
+            let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+            let out: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+            let asked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            let seen: std.sync.Mutex<Seen> = nothing_seen()
+            let bell: Bell = Bell.new() ?? Bell { near: 0, far: 0 }
+            let (said, up, took): (bool, bool, u64) = (false, false, 0)
+            scope {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { spent_program(out, asked, config, leave, bell, seen) }
+                said = wait_until(seen, { x => x.said.len() > 1 && x.said[0].contains("no connections for this program") })
+                if comes {
+                    out.store(false, .Release)
+                    up = wait_until(seen, { x => x.accounts == 0 })
+                }
+                let before: u64 = std.sys.Clock.now()
+                leave_now(leave, bell)
+                std.tasks.Task.join_ok(move t)
+                took = std.sys.Clock.now() - before
+            }
+            bell.close()
+            let _ = std.sync.Mutex.into_inner(move seen)
+            assert said && up == comes && took < 10 * SECOND
+            // It is asked again now and then, and not without a rest.
+            assert asked.load(.Acquire) >= 2 && asked.load(.Acquire) < 100
+        }
+    }
+}
+
 /// Looks for a daemon while ours is still opening the store, for as long as nobody says that it is up.
 priv fn waits_for_ours(path: str, leave: std.sync.Atomic<bool>, own: std.sync.Mutex<Own>, want: i32) needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random } {
     tend(path, leave, own, want, { mut _ => }, { _ => })
@@ -145,7 +196,7 @@ test "however long our own daemon needs to open the store, nobody is asked at th
         let config: Config = config_at(dir)
         vault.private_folder(socket_folder(config.store))?
         let (silent, _): (std.os.Fd, Secret) = open_port(config.store)?
-        let (want_far, want): (i32, i32) = wire(.Socket) ?? (0, 0)
+        let (want_far, want): (i32, i32) = wire(Transport.here()) ?? (0, 0)
         let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
         // Nobody runs it, so it is as one that is not done yet.
         let own: std.sync.Mutex<Own> = std.sync.Mutex.new<Own>(Own { runs: false, up: false, why: "" })
@@ -165,7 +216,7 @@ test "however long our own daemon needs to open the store, nobody is asked at th
 }
 
 /// Another program that is the daemon.
-priv fn other_daemon(config: Config) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+priv fn other_daemon(config: Config) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let own: std.sync.Mutex<Own> = std.sync.Mutex.new<Own>(Own { runs: true, up: false, why: "" })
     host(config, own)
     let _ = std.sync.Mutex.into_inner(move own)
@@ -189,7 +240,7 @@ priv fn is_said_within(ms: i64, seen: std.sync.Mutex<Seen>) -> bool needs { std.
 }
 
 test "a program goes on with a daemon of its own when the one it used ends" {
-    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for by in ways() { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let seen: std.sync.Mutex<Seen> = nothing_seen()
@@ -285,11 +336,11 @@ priv fn go_on_until(done: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.
 }
 
 test "while a daemon of our own rests after it failed, that of another program is found, and the window can close" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
-        let (stop_far, stop): (i32, i32) = wire(.Socket) ?? (0, 0)
-        let (want_far, want): (i32, i32) = wire(.Socket) ?? (0, 0)
+        let (stop_far, stop): (i32, i32) = wire(Transport.here()) ?? (0, 0)
+        let (want_far, want): (i32, i32) = wire(Transport.here()) ?? (0, 0)
         let bell: Bell = Bell.new() ?? Bell { near: 0, far: 0 }
         let theirs: Config = config_at(dir)
         theirs.stop = .Some(stop)
@@ -352,7 +403,7 @@ test "while a daemon of our own rests after it failed, that of another program i
 }
 
 test "it is known of a daemon that ended whether it had begun" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let config: Config = config_at(dir)
@@ -377,7 +428,7 @@ test "it is known of a daemon that ended whether it had begun" {
 }
 
 test "a store that another program holds is explained, and used as soon as it is free" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let config: Config = config_at(dir)
