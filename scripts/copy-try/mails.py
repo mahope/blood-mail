@@ -48,3 +48,4 @@ mail(2, "Prices for spring", "Prices", """<body><h2>Prices for <i>spring</i></h2
 <p><img src="cid:boat" width="240" height="120" alt="The boat"></p><p>Regards, Clara</p></body>""", picture=True)
 mail(3, "Three files", "Here are the files.\n", files=[
     ("plan.pdf", "application/pdf", b"%PDF-1.4 invented"), ("sums.txt", "text/plain", b"1 2 3"), ("bill.pdf.exe", "application/octet-stream", b"not a program")])
+mail(4, "A long one", "\n\n".join(f"Part {n} of a long message, which goes on below what can be seen." for n in range(1, 61)) + "\n")
