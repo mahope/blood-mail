@@ -223,5 +223,6 @@ new process. That process has 1 GB of memory at most, and ends when it asks for 
 window places it, and then the small file is what is left. That, and starting a process, cannot be called off. So a window that closes waits 5 seconds for it at most, and then
 the program ends. The mail is saved before that. See `app/apart.blood`.
 
-The pictures in all the messages that are open have 40 million dots together, which is 160 MB. Those that there is no room for are shown when another message is
-folded, and a line over the message says so.
+The pictures in all the messages that are open have 40 million dots together, which is 160 MB. One that is shown as text takes none of that.
+Those that there is no room for are shown when other messages are folded, and a line over the message says so. Another line says how many cannot be shown even when it is
+open alone. While a message gets more of its pictures, it has those from before too, so there can be up to twice as much for a moment.
