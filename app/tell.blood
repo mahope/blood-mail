@@ -1,0 +1,252 @@
+namespace app
+
+// Messages of the system about new mail, on a computer. What is new is found by the rule that the phone has: see tidings.blood. The task that talks to
+// the daemon finds it, writes down what was found, and only then hands it to the thread with the icon. So nothing is told twice, also when the
+// program is stopped in between. See docs/adr/0029-background.md.
+
+/// About which mail there is a message.
+@derive(Copy, Eq, Show)
+enum Telling { Nothing, People, Everything }
+
+/// When there are no messages. The hours are those of this computer.
+@derive(Copy, Eq, Show)
+enum Quiet { Never, Nights, Evenings, Off }
+
+/// Whether it is quiet at this hour and day. 0 is Monday.
+fn Quiet.is_now(q: Quiet, hour: i64, day: i64) -> bool {
+    match q {
+        .Never => false,
+        .Nights => hour >= 22 || hour < 7,
+        .Evenings => hour >= 17 || hour < 8,
+        .Off => hour >= 17 || hour < 8 || day >= 5,
+    }
+}
+
+/// The hour and the day of the week. 1 January 1970 was a Thursday.
+fn hour_and_day(at: i64, zone: i64) -> (i64, i64) {
+    let here: i64 = at + zone * 60
+    (here % 86_400 / 3600, (here / 86_400 + 3) % 7)
+}
+
+/// What the task needs to know.
+@derive(Copy, Eq)
+struct Wish { telling: Telling = .Nothing, texts: bool = true, quiet: Quiet = .Never }
+
+/// What is to be told: one message, or how many.
+struct Fresh {
+    title: str
+    text: str
+    /// The message that a click opens, or 0 for the inboxes.
+    message: i64 = 0
+}
+
+/// Mail comes in handfuls. It is told when no more has come for this long, or this long after the first of it.
+priv const SETTLED_NS: u64 = 2_000_000_000
+priv const SOON_NS: u64 = 12_000_000_000
+/// A mark is not longer than this: fifty threads with a hundred messages each.
+priv const MOST_MARK: u64 = 262_144
+/// So many accounts can be left out.
+priv const MOST_MUTED: u64 = 200
+priv const LONGEST_MUTED: u64 = 65_536
+/// The waiting threads that are looked through for one that a person has written in.
+priv const MOST_ASKING: u64 = 100
+
+fn told_path(store: str) -> str { "$store.told" }
+fn muted_path(store: str) -> str { "$store.not-told" }
+
+/// The accounts that nothing is told about, as [[called_by]] names them.
+fn kept_muted(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let kept: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, LONGEST_MUTED)
+    let text: str = if kept is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    let out: Vec<str> = []
+    for l in text.split("\n") { if l.trim().len() > 0 && out.len() < MOST_MUTED { out.push(l.clone()) } }
+    out
+}
+
+/// Writes down which accounts the owner has left out, if that is new.
+fn settle_muted(post: std.sync.Shared<std.sync.Mutex<Post>>, store: str) needs { own.Guard, std.sys.Fs, std.sys.Random } {
+    if post.with_mutex({ mut p => std.mem.replace(mut p.muted, .None) }) is .Some(list) { let _ = try vault.write_private(muted_path(store), std.text.join(list, "\n")) }
+}
+
+/// When the task looks for new mail the next time. It is a value of the task alone.
+struct Watch { first: u64 = 0, last: u64 = 0, begun: bool = false }
+
+/// Something has come, or can have come.
+fn Watch.hears(mut w: Watch, now: u64) {
+    if w.first == 0 { w.first = now }
+    w.last = now
+}
+
+/// When it is time to look, or nothing when nothing has come.
+fn Watch.due(w: Watch) -> Option<u64> { if w.first == 0 { .None } else { .Some(std.num.min(w.last + SETTLED_NS, w.first + SOON_NS)) } }
+
+/// Looks for new mail when it is time, and gives what is to be told. Whatever goes wrong, nothing is told.
+fn Watch.look(mut w: Watch, mut c: daemon.Client, store: str, wish: Wish, muted: Vec<str>) -> Option<Fresh> needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let now: u64 = std.sys.Clock.now()
+    if !(w.due() is .Some(at) && now >= at) { return .None }
+    w.first = 0
+    let path: str = told_path(store)
+    if wish.telling is .Nothing {
+        // When it is turned on again, only what comes after that is new.
+        if !w.begun { std.sys.Fs.remove(path) ?? () }
+        w.begun = true
+        return .None
+    }
+    w.begun = false
+    let r: Result<Option<Fresh>, actions.Refusal> = try find_fresh(mut c, path, wish, muted)
+    if r is .Ok(f) { f.clone() } else { .None }
+}
+
+priv fn find_fresh(mut c: daemon.Client, path: str, wish: Wish, muted: Vec<str>) -> Option<Fresh> needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { actions.Refusal } {
+    let kept: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, MOST_MARK)
+    let text: str = if kept is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+    let t: Tidings = tidings_now(mut c, read_mark(text), false, true, states(mut c)?)?
+    let next: str = t.mark.text()
+    if next == text { return .None }
+    // Without it nothing is told, because it would be told again and again.
+    let held: Option<()> = try vault.write_private(path, next)
+    if held is .None { return .None }
+    let accounts: Vec<store.Account> = if c.run(.ListAccounts)? is .Accounts { list } { list.clone() } else { [] }
+    let left_out: Vec<i64> = [a.id for a in accounts if muted.contains(called_by(a))]
+    let rows: Vec<store.Row> = [r.clone() for r in t.rows if !left_out.contains(r.account)]
+    if rows.len() > 0 && wish.telling is .People {
+        let asks: Vec<i64> = if c.run(.ListWaiting { account: .None, days: 0, limit: MOST_ASKING })? is .Waiting { owe, .. } { [o.newest.thread for o in owe] } else { [] }
+        rows = [r.clone() for r in rows if asks.contains(r.thread)]
+    }
+    let now: i64 = std.time.wall_ns() / 1_000_000_000
+    let (hour, day): (i64, i64) = hour_and_day(now, zone_at(now))
+    if wish.quiet.is_now(hour, day) { return .None }
+    fresh_of(rows, wish.texts)
+}
+
+/// One message is told by its sender and subject. Of several, the senders. Without `texts`, only that there is something.
+fn fresh_of(rows: Vec<store.Row>, texts: bool) -> Option<Fresh> {
+    if rows.len() == 0 { return .None }
+    let one: bool = rows.len() == 1
+    let count: str = if one { "1 new message" } else { "${grouped(rows.len().to_i64())} new messages" }
+    let message: i64 = if one { rows[0].id } else { 0 }
+    if !texts { return .Some(Fresh { title: program.TITLE, text: count, message }) }
+    if one {
+        let subject: str = a_line(rows[0].subject)
+        return .Some(Fresh { title: teller(rows[0]), text: if subject.trim().len() > 0 { subject } else { "No subject" }, message })
+    }
+    let names: Vec<str> = []
+    for r in rows {
+        let name: str = short(teller(r), 40)
+        if !names.contains(name) && names.len() < 4 { names.push(name) }
+    }
+    .Some(Fresh { title: count, text: std.text.join(names, ", "), message })
+}
+
+/// Who it is from. A name with another address in it can be somebody else's, so then it is the address that is true.
+priv fn teller(r: store.Row) -> str {
+    let name: str = a_line(r.sender).trim().clone()
+    if name.len() == 0 || core.poses_as_another(r.sender, r.address) { a_line(r.address) } else { name }
+}
+
+// The side of the window.
+
+fn State.wish(s: State) -> Wish { if s.beside.here { Wish { telling: s.choices.telling, texts: s.choices.tell_texts, quiet: s.choices.quiet } } else { Wish {} } }
+
+/// Whether the icon is there: for the program when it has no window, and because a message has to come from somewhere.
+fn State.has_icon(s: State) -> bool { s.choices.stays || !(s.choices.telling is .Nothing) }
+
+/// Hands on what the owner has chosen, and takes what is to be told.
+fn State.trade_tellings(mut s: State, mut p: Post) needs { std.sys.Net } {
+    p.wish = s.wish()
+    if s.beside.mutes {
+        s.beside.mutes = false
+        p.muted = .Some(s.beside.muted.clone())
+        p.mutes = s.beside.muted.clone()
+        if p.go is .Some(b) { b.ring() }
+    }
+    let f: Option<Fresh> = std.mem.replace(mut p.fresh, .None)
+    if f is .Some(x) { s.beside.fresh = .Some(x.clone()) }
+}
+
+/// Tells about new mail. Somebody who has the window in front sees it there.
+fn State.tell_fresh(mut s: State, seen: bool) needs { tray.Sys } {
+    let f: Option<Fresh> = std.mem.replace(mut s.beside.fresh, .None)
+    let .Some(x) = f else { return }
+    if seen { return }
+    s.beside.told = x.message
+    tray.tell(x.title, x.text)
+}
+
+/// Tells that something was not sent as it should, once, also when the owner wants to hear nothing about new mail. It says nothing of the message, and
+/// it is only for when there is no window. A program that starts without one tells it again until the owner has clicked it away.
+fn State.tell_unsent(mut s: State) needs { tray.Sys } {
+    let news: bool = s.beside.unsent != 0 && (s.beside.unsent > s.beside.said || s.beside.unsent_at > s.beside.said_at)
+    let own: bool = s.beside.unheard.len() > 0 && !s.beside.unheard_told
+    if !news && !own { return }
+    // That it is not known comes first: whoever sends the message again could send it twice.
+    let what: str = if own && (!news || s.beside.unheard == MAYBE_SENT) { s.beside.unheard.clone() } else { s.beside.unsent_says.clone() }
+    s.beside.unheard_told = true
+    if news { s.has_said() }
+    // A click opens the window, where the rest stands.
+    s.beside.told = 0
+    tray.tell(program.TITLE, what)
+}
+
+const NOT_SENT: str = "A message was not sent, and is under Drafts"
+/// The store was asked to send it, and the answer was lost.
+const MAYBE_SENT: str = "It is not known whether a message was sent. Look in Sent before you send it again"
+
+/// What came of a message is known, and there is no window to say it in.
+fn State.hears_nobody(mut s: State, what: str) {
+    if !s.ending && !s.beside.alone { return }
+    s.beside.unheard = what.clone()
+    s.beside.unheard_told = false
+}
+
+/// There is a window now, and it says what was not heard.
+fn State.is_heard(mut s: State) {
+    s.beside.alone = false
+    if s.beside.unheard.len() == 0 { return }
+    s.say_for(s.beside.unheard, 12_000)
+    s.beside.unheard = ""
+}
+
+/// The owner has been told, or has the window where it stands.
+fn State.has_said(mut s: State) {
+    s.beside.said = s.beside.unsent
+    s.beside.said_at = s.beside.unsent_at
+}
+
+/// Goes to what the last message was about. The window can be about something else, and a draft is kept as always.
+fn State.go_to_told(mut s: State) {
+    s.palette = false
+    s.menu = .None
+    let v: View = View { w: s.w, h: s.h, place: .Inboxes, message: s.beside.told, open: s.beside.told != 0, draft: 0 }
+    go(mut s, .Inboxes)
+    s.back = .Some(v)
+}
+
+// The rows in the settings.
+
+fn State.telling_rows(s: State, mut out: Vec<SetRow>) {
+    let c: Choices = s.choices
+    out.push(SetRow { part: .Background, key: "telling", title: "Tell me about new mail", words: "notification notify toast banner desktop alert", about: match c.telling { .Nothing => "Nothing is shown when mail comes.", .People => "When a person has written to you. Not for newsletters and what programs send.", .Everything => "For all new mail in the inboxes." }, ways: [chooses("nothing", "No", Choices { telling: .Nothing, ..c }, c.telling is .Nothing), chooses("people", "From people", Choices { telling: .People, ..c }, c.telling is .People), chooses("all", "All mail", Choices { telling: .Everything, ..c }, c.telling is .Everything)] })
+    if !(c.telling is .Nothing) {
+        out.push(SetRow { part: .Background, key: "tell texts", title: "What it says", under: true, words: "notification preview private hide sender subject", about: if c.tell_texts { "It can be seen by others who see your screen, also when it is locked." } else { "Only that there is new mail." }, ways: [chooses("texts", "Sender and subject", Choices { tell_texts: true, ..c }, c.tell_texts), chooses("count", "Only how many", Choices { tell_texts: false, ..c }, !c.tell_texts)] })
+        out.push(SetRow { part: .Background, key: "quiet", title: "Quiet", under: true, words: "notification hours night weekend disturb", about: "What comes then is not told about later. Windows also holds messages back when you have asked it not to disturb.", ways: [chooses("never", "Never", Choices { quiet: .Never, ..c }, c.quiet is .Never), chooses("nights", "22 to 7", Choices { quiet: .Nights, ..c }, c.quiet is .Nights), chooses("evenings", "17 to 8", Choices { quiet: .Evenings, ..c }, c.quiet is .Evenings), chooses("off", "17 to 8 and weekends", Choices { quiet: .Off, ..c }, c.quiet is .Off)] })
+        if s.accounts.len() > 1 {
+            for a in s.accounts {
+                let off: bool = s.beside.muted.contains(called_by(a))
+                out.push(SetRow { part: .Background, key: "tells ${a.id}", title: "About ${shown_text(a.name)}", under: true, words: "notification account ${a.address}", ways: [does_it("no", "No", .Mute { account: a.id, on: true }, off), does_it("yes", "Yes", .Mute { account: a.id, on: false }, !off)] })
+            }
+        }
+    }
+    out.push(SetRow { part: .Background, key: "badge", title: "Number on the button in the taskbar", words: "badge count unread icon", about: if c.badge { "How many messages in the inboxes are not read." } else { "" }, ways: [chooses("no", "No", Choices { badge: false, ..c }, !c.badge), chooses("yes", "Yes", Choices { badge: true, ..c }, c.badge)] })
+}
+
+/// Leaves an account out of what is told, or takes it in again.
+fn State.mute(mut s: State, account: i64, off: bool) {
+    for a in s.accounts {
+        if a.id != account { continue }
+        let name: str = called_by(a)
+        s.beside.muted = [m.clone() for m in s.beside.muted if m != name]
+        if off { s.beside.muted.push(name) }
+        s.beside.mutes = true
+    }
+}
