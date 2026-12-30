@@ -42,8 +42,9 @@ def started(store, env):
 
 
 def main():
-    home = os.path.realpath(tempfile.mkdtemp(prefix="left-"))
+    home = os.path.realpath(tempfile.mkdtemp(prefix="left æøå here "))
     try:
+        # A folder as people have them, with a space and other letters, and on Windows with backslashes.
         store, words = os.path.join(home, "mail.db"), b"words of all mail " * 1000
         env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=f"{home}/c", XDG_STATE_HOME=f"{home}/t", APPDATA=f"{home}/a", LOCALAPPDATA=f"{home}/l")
         index, piece, notes = store + ".search", store + ".search" + PIECE, store + ".search-notes"
