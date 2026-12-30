@@ -18,13 +18,14 @@ pub struct IndexNews { pub afresh: bool, pub gone: Vec<i64>, pub came: Vec<Liste
 pub enum Reply { Ids { list: Vec<i64> }, Word { word: str }, TooMuch }
 
 /// One answer that is kept, and when it came. It was `used` when a search has had it, and then it goes when the index knows more. One that nobody has
-/// had yet is `old` then, and goes soon after: see [[Store.drops_old]].
-priv struct Kept { seen: Reply, used: bool, at: u64 = 0, old: bool = false }
+/// had yet is `old` then, and goes soon after: see [[Store.drops_old]]. It is `whole` when the index proved with it that it has all of the mail.
+priv struct Kept { seen: Reply, used: bool, at: u64 = 0, old: bool = false, whole: bool = false }
 
 /// What the daemon knows about the index. `on` is that a process has it, `open` that it can be asked, `missing` what the last search would have asked, `much` that
-/// one of its answers was that there is too much, and `gone` which
+/// one of its answers was that there is too much, `part` that one of them did not prove that it is from the whole index, `there` the messages that the process
+/// was told of, and `gone` which
 /// messages went that the process has not heard of yet.
-priv struct Apart { on: bool = false, open: bool = false, kept: Map<str, Kept> = Map.new(), missing: Vec<str> = [], much: bool = false, gone: Set<i64> = Set.new(), waits: Map<i64, i64> = Map.new(), missed: Map<i64, i64> = Map.new() }
+priv struct Apart { on: bool = false, open: bool = false, kept: Map<str, Kept> = Map.new(), missing: Vec<str> = [], much: bool = false, part: bool = false, there: Set<i64> = Set.new(), gone: Set<i64> = Set.new(), waits: Map<i64, i64> = Map.new(), missed: Map<i64, i64> = Map.new() }
 
 /// So long an answer that nobody has had waits for the search that asked for it, also when the index knows more since then.
 priv const KEPT_NS: u64 = 3_000_000_000
@@ -87,7 +88,9 @@ pub fn Store.is_apart(s: Store) -> bool { s.apart.open }
 /// The messages after `from`, oldest first, for the process to compare its index with.
 pub fn Store.listed_after(mut s: Store, from: i64, most: u64) -> Vec<Listed> needs { std.sys.Fs } fails { Error } {
     let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, hash, size FROM messages WHERE id > ? ORDER BY id LIMIT ?", [num(from), num(most.to_i64())])?
-    [Listed { id: int(r, i, 0), account: int(r, i, 1), hash: int(r, i, 2), size: int(r, i, 3) } for i in 0..r.len()]
+    let out: Vec<Listed> = [Listed { id: int(r, i, 0), account: int(r, i, 1), hash: int(r, i, 2), size: int(r, i, 3) } for i in 0..r.len()]
+    if s.apart.on { for x in out { let _ = s.apart.there.insert(x.id) } }
+    out
 }
 
 /// What the process has to hear, or nothing.
@@ -106,8 +109,14 @@ pub fn Store.news_apart(mut s: Store) -> Option<IndexNews> needs { std.sys.Fs } 
         let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, hash, size FROM messages WHERE id = ?", [num(id)])?
         if r.len() > 0 { came.push(Listed { id, account: int(r, 0, 1), hash: int(r, 0, 2), size: int(r, 0, 3) }) }
     }
-    for id in gone { let _ = s.apart.gone.insert(id) }
-    for x in came { add_to(mut s.apart.waits, x.account, 1) }
+    for id in gone {
+        let _ = s.apart.gone.insert(id)
+        let _ = s.apart.there.remove(id)
+    }
+    for x in came {
+        add_to(mut s.apart.waits, x.account, 1)
+        let _ = s.apart.there.insert(x.id)
+    }
     .Some(IndexNews { afresh: false, gone, came })
 }
 
@@ -126,10 +135,11 @@ pub fn Store.apart_is(mut s: Store, open: bool, all: bool, changed: bool, list: 
         }
     }
     if !changed { return }
+    let done: bool = all && list.view_of().all({ x => x.1 == 0 })
     // What nobody has had yet stays, or a search that waited for it would wait again and again.
     for key in s.apart.kept.keys() {
         let .Some(k) = s.apart.kept.get_cloned(key) else { continue }
-        if k.used { let _ = s.apart.kept.remove(key) } else if !k.old { let _ = s.apart.kept.insert(key.clone(), Kept { seen: k.seen.clone(), used: false, at: k.at, old: true }) }
+        if k.used || !k.whole && done { let _ = s.apart.kept.remove(key) } else if !k.old { let _ = s.apart.kept.insert(key.clone(), Kept { seen: k.seen.clone(), used: false, at: k.at, old: true, whole: k.whole }) }
     }
 }
 
@@ -138,10 +148,12 @@ pub fn Store.drops_old(mut s: Store, now: u64) {
     for key in s.apart.kept.keys() { if s.apart.kept.get_cloned(key) is .Some(k) && k.old && now > k.at + KEPT_NS { let _ = s.apart.kept.remove(key) } }
 }
 
-/// Keeps an answer that came at `at`. What went meanwhile is taken out.
-pub fn Store.knows(mut s: Store, key: str, seen: Reply, at: u64 = 0) {
+/// Keeps an answer that came at `at`. What went meanwhile is taken out. `have` is how many messages the index itself had when it gave the answer, or -1
+/// when the process had not heard everything then. Only when that is all of them, the answer is taken for all there is. What the process says at other
+/// times does not count for that: its index can be lost between the two.
+pub fn Store.knows(mut s: Store, key: str, seen: Reply, at: u64 = 0, have: i64 = -1) {
     if s.apart.kept.len() >= MOST_KEPT { s.apart.kept = Map.new() }
-    let _ = s.apart.kept.insert(key.clone(), Kept { seen: if seen is .Ids { list } { .Ids { list: s.still_there(list) } } else { seen.clone() }, used: false, at })
+    let _ = s.apart.kept.insert(key.clone(), Kept { seen: if seen is .Ids { list } { .Ids { list: s.still_there(list) } } else { seen.clone() }, used: false, at, whole: have == s.apart.there.len().to_i64() })
 }
 
 /// Those of these questions that have no answer yet.
@@ -150,6 +162,7 @@ pub fn Store.unknown_of(s: Store, keys: Vec<str>) -> Vec<str> { if s.apart.open 
 /// What was asked since the last time and has no answer yet.
 pub fn Store.take_missing(mut s: Store) -> Vec<str> {
     s.apart.much = false
+    s.apart.part = false
     std.mem.replace(mut s.apart.missing, [])
 }
 
@@ -157,8 +170,8 @@ pub fn Store.take_missing(mut s: Store) -> Vec<str> {
 priv fn Store.seen(mut s: Store, key: str) -> Option<Reply> {
     if !s.apart.open { return .None }
     if s.apart.kept.get_cloned(key) is .Some(k) {
-        if !k.used { let _ = s.apart.kept.insert(key.clone(), Kept { seen: k.seen.clone(), used: true, at: k.at }) }
-        if k.seen is .TooMuch { s.apart.much = true }
+        if !k.used { let _ = s.apart.kept.insert(key.clone(), Kept { seen: k.seen.clone(), used: true, at: k.at, whole: k.whole }) }
+        if k.seen is .TooMuch { s.apart.much = true } else if !k.whole { s.apart.part = true }
         return .Some(k.seen.clone())
     }
     if !s.apart.missing.contains(key) { s.apart.missing.push(key.clone()) }
@@ -167,6 +180,9 @@ priv fn Store.seen(mut s: Store, key: str) -> Option<Reply> {
 
 /// Whether the last search would have found more with answers that are not here.
 fn Store.lacks_answers(s: Store) -> bool { s.apart.open && s.apart.missing.len() > 0 }
+
+/// Whether the last search had an answer that was not proved to be from the whole index.
+pub fn Store.had_part(s: Store) -> bool { s.apart.open && s.apart.part }
 
 /// Whether the last search found too much to look through all of it.
 fn Store.had_too_much(s: Store) -> bool { s.apart.open && s.apart.much }
@@ -256,6 +272,17 @@ pub fn Store.index_state(mut s: Store) -> Vec<(i64, i64, i64)> needs { std.sys.F
         out.push((a, waits, missed))
     }
     out
+}
+
+/// How many messages are in the index with all of their words, counted in its file now, or -1 when there is no index. It goes with every answer.
+pub fn Store.index_has(mut s: Store) -> i64 needs { std.sys.Fs } {
+    // What was said to have gone is taken out first.
+    let _ = s.unread_words([])
+    s.with_deep({ mut s, mut d => try {
+        let _ = s
+        let (all, part): (bsqlite.RowSet, bsqlite.RowSet) = (d.rows("SELECT COUNT(*) FROM done", [])?, d.rows("SELECT COUNT(*) FROM done WHERE piece = 0", [])?)
+        int(all, 0, 0) - int(part, 0, 0)
+    } }) ?? -1
 }
 
 /// Answers a question. One that is not understood has no answer.

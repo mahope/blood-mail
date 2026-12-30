@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Looks at the process that makes the second index, as it is with a real daemon: that it ends with it, that only one has the index, and that a
-search works without it. Usage: scripts/search-process-test.py MAIL, where MAIL is a program that is built with the index switched on."""
+search works without it. ROUNDS says how often it is killed at any
+time, and SEED which times those are. Usage: scripts/search-process-test.py MAIL, where MAIL is a program that is built with the index switched on."""
 import json
 import os
+import random
 import shutil
 import signal
 import subprocess
@@ -147,6 +149,82 @@ def pile():
         shutil.rmtree(home, ignore_errors=True)
 
 
+def children(pid):
+    """The processes that this one started, fast enough to be asked at any time."""
+    if not WINDOWS:
+        r = subprocess.run(["ps", "-o", "pid=,stat=", "--ppid", str(pid)], capture_output=True, text=True).stdout.splitlines()
+        return [int(l.split()[0]) for l in r if not l.split()[1].startswith("Z")]
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD), ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent", wintypes.DWORD), ("base", wintypes.LONG), ("flags", wintypes.DWORD), ("name", ctypes.c_char * 260)]
+
+    k = ctypes.WinDLL("kernel32")
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k.Process32First.argtypes = k.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap, e, out = k.CreateToolhelp32Snapshot(2, 0), Entry(), []
+    e.size = ctypes.sizeof(Entry)
+    more = k.Process32First(snap, ctypes.byref(e))
+    while more:
+        if e.parent == pid and e.name.lower() == b"mail.exe":
+            out.append(e.pid)
+        more = k.Process32Next(snap, ctypes.byref(e))
+    k.CloseHandle(snap)
+    return out
+
+
+def rounds(count, seed):
+    """Kills the process at any time, often with its index lost as well, and asks all the while. No answer that says that everything was looked through may
+    have less than there is. Each round has a daemon of its own, because one that loses its process often waits longer and longer before the next."""
+    r = random.Random(seed)
+    home = os.path.realpath(tempfile.mkdtemp(prefix="seek-"))
+    asked = claims = lost = killed = 0
+    wrong = []
+    try:
+        b = Box(home)
+        index = b.store + ".search"
+        b.add(*["mizzen"] * 40)
+        whole = sorted(m["message"] for m in json.loads(b.run("search", "about", "--limit", "50", "--json").stdout)["messages"])
+        ok("the pile for the rounds is there", len(whole) == 40, len(whole))
+        for n in range(count):
+            d = b.daemon()
+            kid = until(lambda: children(d.pid), 20)
+            if not kid:
+                wrong.append((n, "no process began"))
+            time.sleep(r.choice([0, 0.05, 0.3, 1, 2, 4]) * r.random())
+            for _ in range(r.choice([0, 1, 3])):
+                got, complete = b.all_of("mizzen")
+                asked, claims = asked + 1, claims + complete
+                if complete and got != whole:
+                    wrong.append((n, "before", len(got)))
+            for pid in children(d.pid):
+                kill(pid)
+                killed += 1
+            if r.random() < 0.6:
+                lost += all([until(lambda: gone(index + end), 5) for end in ("-wal", "-shm", "")])
+            # Nothing new is asked in some rounds, so that the daemon has to see by itself that the process has gone.
+            end, done = time.monotonic() + 90, 0
+            while time.monotonic() < end and done < 3:
+                got, complete = b.all_of("mizzen" if r.random() < 0.7 else "word mizzen")
+                asked, claims = asked + 1, claims + complete
+                if complete and got != whole:
+                    wrong.append((n, "after", len(got)))
+                done += complete and len(children(d.pid)) == 1
+                time.sleep(r.random() * 0.2)
+            if done < 3:
+                wrong.append((n, "never complete again"))
+            stop(d)
+    finally:
+        for p in processes():
+            kill(p)
+        shutil.rmtree(home, ignore_errors=True)
+    ok(f"{count} rounds, seed {seed}: {killed} processes killed, {lost} times without the index after it, {asked} searches, {claims} that said that everything was looked through", not wrong and killed >= count * 0.9 and lost > 0, wrong)
+
+
 def main():
     home = os.path.realpath(tempfile.mkdtemp(prefix="seek-"))
     try:
@@ -219,6 +297,7 @@ def main():
             kill(p)
         shutil.rmtree(home, ignore_errors=True)
     pile()
+    rounds(int(os.environ.get("ROUNDS", "5")), int(os.environ.get("SEED") or random.randrange(10**6)))
     print("GREEN" if not bad else f"RED: {bad}", flush=True)
     return 1 if bad else 0
 
