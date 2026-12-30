@@ -1,0 +1,100 @@
+namespace daemon
+
+/// Asks and does not wait for the answer.
+priv fn asks_for_news(mut c: Client, id: i64, after: str, seconds: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } { c.send(request(id, .WaitNews { after: after.clone(), seconds, limit: 50 }))? }
+
+/// What has been said within so many milliseconds, or nothing.
+priv fn heard(mut c: Client, ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let l: Option<std.bytes.Bytes> = c.line(std.sys.Clock.now() + ms * 1_000_000)?
+    if l is .Some(b) { .Some(std.text.from_utf8_lossy(b)) } else { .None }
+}
+
+/// A message without a date, so it is from when it came, in an account that is only here.
+priv fn arrives(mut c: Client, name: str, subject: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let mail: Vec<u8> = std.bytes.of_str("From: bo@example.test\r\nMessage-ID: <$subject@example.test>\r\nSubject: $subject\r\n\r\nHello.\r\n")
+    let _ = c.run(.Import { account: name.clone(), address: "$name@example.test", files: [mail], seen: false })?
+}
+
+priv fn mark_of(mut c: Client) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } { if c.run(.WaitNews { after: "", seconds: 50, limit: 5 })? is .News { news } { news.after.clone() } else { "" } }
+
+test "who waits for news is answered when it comes, and not for what happens in an account it cannot see" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
+                try {
+                    let (home, _): (i64, i64) = (local(mut c, "home", "one")?, local(mut c, "work", "two")?)
+                    hire(mut c, "helper", secret_number(1), [home], .Read)?
+                    let one: Client = as_agent(lines, secret_number(1))?
+                    defer one.close()
+                    let r: Result<bool, actions.Refusal> = try {
+                        // Without a mark there is an answer at once, however long it would wait.
+                        let mark: str = mark_of(mut one)?
+                        asks_for_news(mut one, 100, mark, 50)?
+                        arrives(mut c, "work", "elsewhere")?
+                        let quiet: bool = heard(mut one, 400)? is .None
+                        // Others are answered meanwhile.
+                        let others: bool = c.run(.ListAccounts)? is .Accounts(_)
+                        arrives(mut c, "home", "here")?
+                        let said: str = heard(mut one, 10_000)? ?? ""
+                        quiet && others && said.starts_with("{\"id\":100,") && said.contains("\"here\"") && !said.contains("elsewhere") && one.run(.ListAccounts)? is .Accounts(_)
+                    }
+                    r?
+                }
+        })?
+    } }
+}
+
+test "who waits is answered when the time is up, and a request after it waits for its turn" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
+                try {
+                    let home: i64 = local(mut c, "home", "one")?
+                    hire(mut c, "helper", secret_number(1), [home], .Read)?
+                    let one: Client = as_agent(lines, secret_number(1))?
+                    defer one.close()
+                    let r: Result<bool, actions.Refusal> = try {
+                        let mark: str = mark_of(mut one)?
+                        let began: u64 = std.sys.Clock.now()
+                        asks_for_news(mut one, 100, mark, 1)?
+                        one.send(request(101, .ListAccounts))?
+                        let first: str = heard(mut one, 20_000)? ?? ""
+                        let took: u64 = std.sys.Clock.now() - began
+                        let second: str = heard(mut one, 20_000)? ?? ""
+                        first.starts_with("{\"id\":100,") && first.contains("\"messages\":[]") && took >= 900_000_000 && second.starts_with("{\"id\":101,")
+                    }
+                    r?
+                }
+        })?
+    } }
+}
+
+test "an agent that waits hears the owner's no with the reason, and one that is paused does not wait on" {
+    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, by, 0, { mut c, w, _, lines =>
+                try {
+                    let a: i64 = add(mut c, w, "work", false)?
+                    let _ = until(mut c, a, { h => !h.busy })?
+                    hire(mut c, "helper", secret_number(1), [a], .Draft)?
+                    let one: Client = as_agent(lines, secret_number(1))?
+                    defer one.close()
+                    let r: Result<bool, actions.Refusal> = try {
+                        let mark: str = mark_of(mut one)?
+                        let .Saved { saved } = one.run(.WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(a), to: .Some("bo@example.test"), subject: .Some("Hi"), body: .Some("Words") } })? else { fail lost() }
+                        let .Requested { request: number, .. } = one.run(.RequestSend { draft: saved.draft, version: saved.version })? else { fail lost() }
+                        asks_for_news(mut one, 100, mark, 50)?
+                        let _ = c.run(.AnswerRequest { request: number, yes: false, seal: .None, why: "Too early" })?
+                        let said: str = heard(mut one, 10_000)? ?? ""
+                        asks_for_news(mut one, 101, mark_of(mut one)?, 50)?
+                        let _ = c.run(.PauseAgent { agent: .Some("helper"), on: true })?
+                        said.contains("\"refused\"") && said.contains("Too early") && is_closed(mut one)
+                    }
+                    r?
+                }
+        })?
+    } }
+}

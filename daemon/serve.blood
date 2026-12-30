@@ -537,6 +537,8 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { share.Sodium, own.Guard, 
                     let (key, stir, bell): (u64, i32, i32) = (n.key, n.wires.stir, n.wires.bell)
                     tasks.push(fork { toil(board, key, stir, bell, tell, limits, safe) })
                 }
+                // What came just now is news for those who wait.
+                if h.has_waited() { more = true }
                 h.look_at_clock()?
                 if h.make_alike(mut alike, board, tray)? { more = true }
                 h.tell_all()
@@ -574,9 +576,9 @@ priv const LOOKS: u64 = 60_000_000_000
 const GLANCES: i64 = 30
 
 /// How long to wait for something to happen, or `.None` when there is nothing to do before that.
-priv fn Hall.patience(h: Hall, more: bool, ends: bool) -> Option<u64> {
+priv fn Hall.patience(h: Hall, more: bool, ends: bool) -> Option<u64> needs { std.sys.Clock } {
     let wait: Option<u64> = if more { .Some(0) } else if ends { .Some(100_000_000) } else if h.unfinished || h.wished { .Some(1_000_000_000) } else if h.due { .Some(LOOKS) } else { .None }
-    match (wait, h.glance) {
+    match (wait, h.first_end()) {
         (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
         (a, .None) => a,
         (.None, b) => b,
@@ -642,11 +644,12 @@ priv fn Hall.look_at_clock(mut h: Hall) needs { own.Guard, std.sys.Fs, std.sys.C
         if h.store.wake(now)? { h.changed() }
         if h.store.drop_late(now)? { h.changed() }
         if h.store.tell_unanswered(now)? { h.changed() }
+        if h.store.end_access(now)? { h.changed() }
         let next: Option<i64> = h.store.next_wake()?
         // The task of the account measures its wait by the clock that can stand still.
         if h.leave is .Some(at) && at <= now { h.stir(.None, false) }
         h.leave = h.store.next_leave(now)?
-        for t in [next, h.leave, h.store.next_unanswered(now)?, if h.store.has_later()? { .Some(now + GLANCES) } else { .None }, h.clears_at()] {
+        for t in [next, h.leave, h.store.next_unanswered(now)?, h.store.next_end()?, if h.store.has_later()? { .Some(now + GLANCES) } else { .None }, h.clears_at()] {
             if t is .Some(at) {
                 let wait: u64 = std.num.min(std.num.max(at - now, 1), GLANCES).to_u64() * 1_000_000_000
                 h.glance = .Some(std.num.min(wait, h.glance ?? wait))
@@ -959,7 +962,8 @@ fn Hall.serve_peers(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, events: Vec<s
         // Whoever is wrong here, or too slow, is not told anything.
         if alive && !p.is_proven() { alive = h.secret is .Some(s) && p.prove(s) && (p.is_proven() || !p.is_too_late(clock)) }
         // Time that the daemon itself needs for an answer does not count against the client.
-        if p.greeted && (p.writing || p.held is .Some(_)) { p.since = clock }
+        if p.greeted && (p.writing || p.held is .Some(_) || p.waits is .Some(_)) { p.since = clock }
+        if alive && !p.ending { h.end_wait(mut p, clock) }
         if alive && (p.is_too_much(clock) || (total > MOST_WAITING && p.rx.len() >= most)) {
             total = 0
             p.say(reply(0, .Err(.Invalid { why: "that is too much at a time, or it took too long" })))
@@ -975,14 +979,14 @@ fn Hall.serve_peers(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, events: Vec<s
                 p.say(text)
             }
         }
-        if alive && p.tx.len() == 0 && !p.ending && p.held is .None {
+        if alive && p.tx.len() == 0 && !p.ending && p.held is .None && p.waits is .None {
             if p.line() is .Some(l) {
                 h.answer(board, mut p, l)
             }
         }
         if alive { alive = h.pass(mut p) }
         // The poller only tells about what is not read yet.
-        if alive && p.tx.len() == 0 && !p.ending && p.held is .None && p.has_line() { more = true }
+        if alive && p.tx.len() == 0 && !p.ending && p.held is .None && p.waits is .None && p.has_line() { more = true }
         if alive && p.is_unfinished() { h.unfinished = true }
         if alive { left.push(move p) } else { p.close() }
     }
@@ -995,13 +999,13 @@ fn Hall.serve_peers(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, events: Vec<s
 }
 
 /// Whether an agent is there and not paused. When the store does not say, it is not.
-priv fn Hall.is_open(mut h: Hall, agent: i64) -> bool needs { std.sys.Fs } {
-    let r: Result<actions.Caller, actions.Refusal> = try actions.Caller.agent(mut h.store, agent)
+priv fn Hall.is_open(mut h: Hall, agent: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let r: Result<actions.Caller, actions.Refusal> = try actions.Caller.agent(mut h.store, agent, sync.wall_seconds())
     r is .Ok(_)
 }
 
 /// Finds out who is there. This is the only place where that is decided.
-priv fn Hall.greet(mut h: Hall, mut p: Peer, line: [u8]) needs { std.sys.Fs } {
+priv fn Hall.greet(mut h: Hall, mut p: Peer, line: [u8]) needs { std.sys.Fs, std.sys.Clock } {
     let r: Result<str, actions.Refusal> = match read_greeting(line) {
         .Owner => {
             p.greeted = true
@@ -1016,7 +1020,7 @@ priv fn Hall.greet(mut h: Hall, mut p: Peer, line: [u8]) needs { std.sys.Fs } {
         .Agent { token } => try {
             let known: Option<Option<i64>> = try h.store.agent_with(token_hash(token))
             let .Some(.Some(id)) = known else { fail actions.Refusal.Stopped { why: "no agent has this token" } }
-            let who: actions.Caller = actions.Caller.agent(mut h.store, id)?
+            let who: actions.Caller = actions.Caller.agent(mut h.store, id, sync.wall_seconds())?
             let here: u64 = 0
             for g in h.guests { if g == id { here += 1 } }
             if here >= MOST_OF_ONE { fail actions.Refusal.Invalid { why: "this agent has $MOST_OF_ONE connections already" } }
@@ -1038,8 +1042,9 @@ priv fn Hall.greet(mut h: Hall, mut p: Peer, line: [u8]) needs { std.sys.Fs } {
 }
 
 /// Does what was asked, as the one whose connection it came on. An agent is read again from the store each time.
-priv fn Hall.act(mut h: Hall, mut p: Peer, call: actions.Call) -> actions.Output needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
-    h.used = sync.wall_seconds()
+fn Hall.act(mut h: Hall, mut p: Peer, call: actions.Call) -> actions.Output needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { actions.Refusal } {
+    // Whoever only waits does not use the program, so it can still be renewed and tidied up meanwhile.
+    if !(call is .WaitNews) { h.used = sync.wall_seconds() }
     let r: Result<actions.Output, actions.Refusal> = try {
         if h.trial is .Some(_) {
             // It could have ended the trial before the owner has seen that the new version works. Nothing is done, so there is nothing to log.
@@ -1047,7 +1052,7 @@ priv fn Hall.act(mut h: Hall, mut p: Peer, call: actions.Call) -> actions.Output
             // What the owner changes stays, so it is done by a version that stays. These two write in the store too.
             if !call.action().spec().reads || call is .Sync { .. } | .BeginBackup { h.prove(true)? }
         }
-        let who: actions.Caller = if p.agent is .Some(id) { actions.Caller.agent(mut h.store, id)? } else { actions.Caller.owner() }
+        let who: actions.Caller = if p.agent is .Some(id) { actions.Caller.agent(mut h.store, id, sync.wall_seconds())? } else { actions.Caller.owner() }
         let out: actions.Output = actions.run(mut h.store, who, call, sync.wall_seconds())?
         // No account works until then, and only this one knows why.
         if h.trial is .Some(_) && h.hindered.len() > 0 && out is .Status { list, notices, leaving, requests, remains } {
@@ -1103,6 +1108,10 @@ fn Hall.answer(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, mut p: Peer, line:
             if r is .Ok(_) && name.len() > 0 {
                 let gone: Result<(), vault.Error> = try forget_all(board, h.config.vault, name)
                 if gone is .Err(e) { r = .Err(failed("the account is removed, but not its password: ${e.text()}")) }
+            }
+            if r is .Ok(out) && waits_on(out, call) is .Some(ns) {
+                p.waits = .Some(Waiting { id, call: call.clone(), seen: h.version, end: std.sys.Clock.now() + ns })
+                return
             }
             // When a connection that could write is to end, that has happened before this is answered.
             if ending is .Some(key) { p.held = .Some((key, reply(id, r))) } else { p.say(reply(id, r)) }

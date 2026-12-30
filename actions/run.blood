@@ -18,14 +18,16 @@ pub fn Caller.owner() -> Caller { Caller { name: OWNER, owner: true, grants: [],
 
 /// An agent as the store has it now. It is asked for each time something is done, so what the owner changes counts at once. One
 /// that is paused or gone is nobody.
-pub fn Caller.agent(mut s: store.Store, id: i64) -> Caller needs { std.sys.Fs } fails { Refusal } {
+/// Access that has ended by itself is no access, also before it is taken out of the store.
+pub fn Caller.agent(mut s: store.Store, id: i64, now: i64) -> Caller needs { std.sys.Fs } fails { Refusal } {
     let r: Result<Option<store.Agent>, store.Error> = try s.agent(id)
     match r {
         .Err(e) => fail from_store(e),
         .Ok(.None) => fail .Stopped { why: "this agent has been removed" },
         .Ok(.Some(a)) => {
             if a.paused { fail .Stopped { why: if a.why.len() > 0 { "this agent is paused: it ${a.why}. The owner can let it go on" } else { "this agent is paused. The owner can let it go on" } } }
-            Caller { name: store.actor_of(a.name), owner: false, grants: [(g.account, Access.from_name(g.level)) for g in a.grants], agent: .Some(id), sends: [g.account for g in a.grants if g.send && g.open] }
+            let live: Vec<store.Grant> = [g.clone() for g in a.grants if g.lasts(now)]
+            Caller { name: store.actor_of(a.name), owner: false, grants: [(g.account, Access.from_name(g.level)) for g in live], agent: .Some(id), sends: [g.account for g in live if g.send && g.open] }
         }
     }
 }
@@ -169,14 +171,22 @@ pub enum Call {
     RemoveAgent { agent: str }
     /// Without `agent`, all of them.
     PauseAgent { agent: Option<str>, on: bool }
-    AllowAgent { agent: str, account: i64, level: Access, send: bool }
+    /// With `until`, it ends by itself then.
+    AllowAgent { agent: str, account: i64, level: Access, send: bool, until: i64 = 0 }
     LimitAgent { agent: str, account: i64, hour: Option<i64>, day: Option<i64>, recipients: Option<i64>, new: Option<i64> }
+    /// Only an agent asks for this, about itself.
+    EndAccess { account: i64 }
     SetPrivate { account: i64, on: bool }
     SetAgentsSend { account: i64, on: bool }
     AgentChanges { agent: str, since: i64 }
     UndoAgent { agent: str, since: i64 }
     ReadRequest { request: i64 }
-    AnswerRequest { request: i64, yes: bool, seal: Option<str>, again: bool = false }
+    /// `why` is what the agent is told with a no.
+    AnswerRequest { request: i64, yes: bool, seal: Option<str>, again: bool = false, why: str = "" }
+    /// The owner is going to change the draft and send it. The agent hears what was changed.
+    CorrectRequest { request: i64, seal: str }
+    /// What has come since `after`. For so many seconds nothing is no answer yet: only a daemon can wait.
+    WaitNews { after: str, seconds: i64, limit: u64 }
     Devices
     /// The password, the code and the invitation are in the vault already.
     MakeDevices { url: str, user: str, device: str }
@@ -263,6 +273,8 @@ pub fn Call.action(c: Call) -> Action {
         .Sync => .Sync,
         .Status => .Status,
         .RequestSend => .RequestSend,
+        .CorrectRequest => .CorrectRequest,
+        .WaitNews => .WaitNews,
         .ListRequests => .ListRequests,
         .UpdateStatus => .UpdateStatus,
         .BeginBackup => .BeginBackup,
@@ -277,6 +289,7 @@ pub fn Call.action(c: Call) -> Action {
         .PauseAgent => .PauseAgent,
         .AllowAgent => .AllowAgent,
         .LimitAgent => .LimitAgent,
+        .EndAccess => .EndAccess,
         .SetPrivate => .SetPrivate,
         .SetAgentsSend => .SetAgentsSend,
         .AgentChanges => .AgentChanges,
@@ -433,6 +446,7 @@ pub enum Output {
     /// What agents send now and ask to send is only for the owner, and so is `remains`: what can still be read of an account that was removed.
     Status { list: Vec<Health>, notices: Vec<store.Notice>, leaving: Vec<store.OnItsWay>, requests: Vec<store.Request>, remains: str = "" }
     Requested { request: i64, findings: Vec<compose.Finding> }
+    News { news: store.Newer }
     Requests { list: Vec<store.Request> }
     /// The draft as the owner is asked to send it.
     Request { request: store.Request, sheet: Sheet }
@@ -652,7 +666,7 @@ priv fn touched(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i64) 
 priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i64) needs { std.sys.Fs } fails { store.Error } {
     let out: Vec<i64> = []
     match call {
-        .ListAccounts | .ReadTime | .ListSnoozed { account: .None, .. } | .ListWaiting { account: .None, .. } | .ListScheduled { account: .None } | .ListAgents | .Devices | .ListRequests | .ListSignatures { account: .None } | .ListFolders { account: .None } | .ListThreads { folder: .None, .. } | .ListBin | .Search | .SearchNewest | .SearchThreads | .ListFiles { account: .None, .. } | .FindPeople { account: .None, .. } | .ListDrafts { account: .None } | .Sync { account: .None } | .Status { account: .None } => {
+        .ListAccounts | .ReadTime | .WaitNews | .ListSnoozed { account: .None, .. } | .ListWaiting { account: .None, .. } | .ListScheduled { account: .None } | .ListAgents | .Devices | .ListRequests | .ListSignatures { account: .None } | .ListFolders { account: .None } | .ListThreads { folder: .None, .. } | .ListBin | .Search | .SearchNewest | .SearchThreads | .ListFiles { account: .None, .. } | .FindPeople { account: .None, .. } | .ListDrafts { account: .None } | .Sync { account: .None } | .Status { account: .None } => {
             for a in s.accounts()? { if who.access(a.id).allows(.Read) { out.push(a.id) } }
             if out.len() == 0 && !who.owner { fail .NotFound { what: "any account" } }
         }
@@ -669,7 +683,7 @@ priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i6
             out.push(0)
         }
         .ReadSignature { account: a, .. } | .SetSignature { account: a, .. } | .ImportSignature { account: a, .. } | .FetchPictures { account: a, .. } | .RemoveSignature { account: a, .. } if a == store.SHELF && who.owner => out.push(store.SHELF)
-        .ListFiles { account: .Some(a), .. } | .FindPeople { account: .Some(a), .. } | .ListSnoozed { account: .Some(a), .. } | .ListWaiting { account: .Some(a), .. } | .ListScheduled { account: .Some(a) } | .ListFolders { account: .Some(a) } | .ListDrafts { account: .Some(a) } | .Sync { account: .Some(a) } | .Status { account: .Some(a) } | .RemoveAccount { account: a } | .SetReadOnly { account: a, .. } | .SetSignature { account: a, .. } | .ListSignatures { account: .Some(a) } | .ReadSignature { account: a, .. } | .FetchPictures { account: a, .. } | .ImportSignature { account: a, .. } | .UseSignature { account: a, .. } | .RemoveSignature { account: a, .. } | .SetName { account: a, .. } | .SetSending { account: a, .. } | .SetSignIn { account: a, .. } | .NewPassword { account: a } | .MakeLabel { account: a, .. } | .SetSender { account: a, .. } | .AllowAgent { account: a, .. } | .LimitAgent { account: a, .. } | .SetPrivate { account: a, .. } | .SetAgentsSend { account: a, .. } => {
+        .ListFiles { account: .Some(a), .. } | .FindPeople { account: .Some(a), .. } | .ListSnoozed { account: .Some(a), .. } | .ListWaiting { account: .Some(a), .. } | .ListScheduled { account: .Some(a) } | .ListFolders { account: .Some(a) } | .ListDrafts { account: .Some(a) } | .Sync { account: .Some(a) } | .Status { account: .Some(a) } | .RemoveAccount { account: a } | .EndAccess { account: a } | .SetReadOnly { account: a, .. } | .SetSignature { account: a, .. } | .ListSignatures { account: .Some(a) } | .ReadSignature { account: a, .. } | .FetchPictures { account: a, .. } | .ImportSignature { account: a, .. } | .UseSignature { account: a, .. } | .RemoveSignature { account: a, .. } | .SetName { account: a, .. } | .SetSending { account: a, .. } | .SetSignIn { account: a, .. } | .NewPassword { account: a } | .MakeLabel { account: a, .. } | .SetSender { account: a, .. } | .AllowAgent { account: a, .. } | .LimitAgent { account: a, .. } | .SetPrivate { account: a, .. } | .SetAgentsSend { account: a, .. } => {
             is_there(mut s, who, a)?
             out.push(a)
         }
@@ -681,7 +695,7 @@ priv fn touched_in(mut s: store.Store, who: Caller, call: Call) -> (Vec<i64>, i6
             let x: Option<store.Sign> = s.sign(sign)?
             if x is .Some(one) && who.sees(one.account) { out.push(one.account) } else { fail .NotFound { what: "signature $sign" } }
         }
-        .ReadRequest { request } | .AnswerRequest { request, .. } => {
+        .ReadRequest { request } | .AnswerRequest { request, .. } | .CorrectRequest { request, .. } => {
             let a: Option<i64> = s.request_account(request)?
             if a is .Some(x) && who.sees(x) { out.push(x) } else { fail .NotFound { what: "request $request" } }
         }

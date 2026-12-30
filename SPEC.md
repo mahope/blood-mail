@@ -357,10 +357,10 @@ parts above that they build on.
 |---|---|
 | Copy | 21. Copy only what is new in a thread since it was last copied. |
 | | 22. An introduction of your own before the Markdown, and names, addresses and numbers replaced by roles. The size is shown first. |
-| Approve | 23. Correct what an agent asks to send, and send it. The agent gets the difference. |
-| | 24. Say no with a reason, so that the agent can try again. |
+| Approve | 23. Correct what an agent asks to send, and send it. The agent gets the difference (built). |
+| | 24. Say no with a reason, so that the agent can try again (built). |
 | | 25. A trial for a new agent: what it would change is one pile of proposals, until you trust it. |
-| | 26. Access that ends by itself, after a time or when a task is done. |
+| | 26. Access that ends by itself, after a time or when a task is done (built). |
 | Write | 27. Spelling, with the dictionary that the system has. Nothing leaves the computer. |
 | | 28. Attach a file from a message that is here, and be told when the recipient has it already or there is a newer one. |
 | | 29. Earlier versions of a draft, seen and brought back. |
