@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
 /** The way to the library. The store and the network have a thread for as long as the process lives, also without a window. */
 final class Bridge {
     /** What the library asks for, and what it is told. The numbers are the same in `app/phone.blood`. */
-    static final int WAKE = 1, COPY = 2, BROWSE = 3, PICK = 4, OPEN = 5, TELL = 6, LOOK = 7, SAVE = 8, STOPPED = 9, SIZE = 10;
+    static final int WAKE = 1, COPY = 2, BROWSE = 3, PICK = 4, OPEN = 5, TELL = 6, LOOK = 7, SAVE = 8, STOPPED = 9, SIZE = 10, VEIL = 12;
     static final int SAYS_LOOK = 1, SAYS_CLOCK = 2, SAYS_NEWS = 3, SAYS_FILES = 4, SAYS_LEAVES = 5, SAYS_STOPPED = 6;
 
     /** What stands in the notification, for `tidings`. The numbers are the same in `main.blood`. */

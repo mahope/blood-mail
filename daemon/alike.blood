@@ -1,0 +1,130 @@
+namespace daemon
+
+// One task asks the server that makes the owner's devices alike. As with the accounts, it never sees the store: it finds a job on the tray, and puts
+// back what came of it. What to ask, and what follows from an answer, is decided by [[devices.Desk]]. See docs/adr/0027-devices-client.md.
+
+struct Tray { job: Option<devices.Job> = .None, got: Option<devices.Got> = .None }
+
+/// What the main loop knows about that task.
+struct Alike {
+    wires: Wires
+    desk: devices.Desk
+    /// The version of the store that was looked at last.
+    looked: u64 = 0
+    /// This device has no account with others, as nearly all have not.
+    alone: bool = true
+}
+
+/// Wipes the secrets in what nobody came for.
+fn clear(move t: Tray) {
+    let Tray { job, got } = move t
+    if move job is .Some(j) {
+        let last: devices.Job = move j
+        last.wipe()
+    }
+    if move got is .Some(g) {
+        let last: devices.Got = move g
+        last.wipe()
+    }
+}
+
+/// Asks the server until the bell rings.
+fn ask_for_all(tray: std.sync.Mutex<Tray>, stir: i32, bell: i32, tell: i32, limits: net.Limits) needs { share.Sodium, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    while true {
+        let found: Option<devices.Job> = tray.with({ mut t => std.mem.replace(mut t.job, .None) })
+        let .Some(taken) = move found else {
+            let r: Option<net.Heard> = try net.pause(.Some(bell), .Some(stir), std.sys.Clock.now() + 3600 * 1_000_000_000)
+            drain(stir)
+            if r is .None || r is .Some(.Stopped) { return }
+            continue
+        }
+        let job: devices.Job = move taken
+        let got: Option<devices.Got> = job.run({ word, token, body => devices.ask_server(job.url, word, token, body, limits, .Some(bell)) })
+        job.wipe()
+        // It was told to stop.
+        if got is .None { return }
+        tray.with({ mut t => t.got = std.mem.replace(mut got, .None) })
+        poke(tell)
+    }
+}
+
+/// Takes in what came of the last job, and gives the task the next one. True when something is different here, such as a new account.
+fn Hall.make_alike(mut h: Hall, mut a: Alike, board: std.sync.Mutex<Vec<Desk>>, tray: std.sync.Mutex<Tray>) -> bool needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { actions.Refusal } {
+    // A version that is being tried leaves the store alone.
+    if h.trial is .Some(_) { return false }
+    let r: Result<bool, store.Error> = try {
+        let step: Result<(), store.Error> = try h.next_step(mut a, tray)
+        match step {
+            .Ok(_) => {}
+            // It is about something that came from outside. The mail goes on as before.
+            .Err(.Invalid { why }) => a.desk.trip(mut h.store, why, sync.wall_seconds())?,
+            .Err(.NotFound { what }) => a.desk.trip(mut h.store, "$what was not found", sync.wall_seconds())?,
+            .Err(e) => fail e.clone(),
+        }
+        // As when the owner removes one here: a task that is still ending saves nothing after this.
+        for name in std.mem.replace(mut a.desk.removed, []) {
+            let gone: Result<(), vault.Error> = try forget_all(board, h.config.vault, name)
+            if gone is .Err(e) { a.desk.trip(mut h.store, "an account is removed, but not its password: ${e.text()}", sync.wall_seconds())? }
+        }
+        // Their passwords are gone, or belong to another server than before.
+        for account in std.mem.replace(mut a.desk.touched, []) { let _ = h.retire(board, account) }
+        let moved: bool = std.mem.replace(mut a.desk.moved, false)
+        if moved {
+            actions.need_pictures(mut h.store)?
+            h.changed()
+        }
+        if !a.alone && a.desk.wait(sync.wall_seconds()) is .Some(n) {
+            let wait: u64 = std.num.min(std.num.max(n, 1), GLANCES).to_u64() * 1_000_000_000
+            h.glance = .Some(std.num.min(wait, h.glance ?? wait))
+        }
+        moved
+    }
+    match r {
+        .Ok(moved) => moved,
+        .Err(e) => fail failed(e.text()),
+    }
+}
+
+/// How soon the server between the devices is asked because of something that somebody did here.
+enum Haste { Nothing, Once, OftenForAWhile }
+
+/// Only what the owner does about the devices is waited for. News is asked for by a clock too: Android does that each quarter of an hour, and must not keep the phone awake.
+fn haste_of(call: actions.Call) -> Haste {
+    match call {
+        .Sync { account: .None } => .Once,
+        .MakeDevices { .. } | .JoinDevices { .. } | .AnswerDevices { .. } | .ChooseShared { .. } | .ChangeDevicesKey { .. } => .OftenForAWhile,
+        _ => .Nothing,
+    }
+}
+
+priv fn Hall.next_step(mut h: Hall, mut a: Alike, tray: std.sync.Mutex<Tray>) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { store.Error } {
+    let now: i64 = sync.wall_seconds()
+    let got: Option<devices.Got> = tray.with({ mut t => std.mem.replace(mut t.got, .None) })
+    let fresh: bool = got is .Some(_) || a.looked != h.version
+    if a.looked != h.version {
+        a.looked = h.version
+        a.alone = h.store.devices()? is .None
+        a.desk.stir(now)
+    }
+    if move got is .Some(g) {
+        let all: devices.Got = move g
+        defer all.wipe()
+        a.desk.heard(mut h.store, all, now)?
+    }
+    if a.alone {
+        // What somebody wrote for an account can be there, when the program ended before it was used. No server is asked anything.
+        a.desk.tidy(mut h.store)?
+        return
+    }
+    match std.mem.replace(mut h.haste, .Nothing) {
+        .Nothing => {}
+        .Once => a.desk.look_now(now),
+        .OftenForAWhile => a.desk.hurry(now),
+    }
+    if !(fresh || a.desk.wait(now) == .Some(0)) { return }
+    let next: Option<devices.Job> = a.desk.next(mut h.store, now)?
+    if next is .None { return }
+    // Moved and not copied: the one on the tray is the one that is wiped.
+    tray.with({ mut t => t.job = std.mem.replace(mut next, .None) })
+    poke(a.wires.stir_far)
+}

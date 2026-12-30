@@ -147,20 +147,28 @@ priv fn change_one(mut s: Store, id: i64, what: Change, undo: Option<i64>, actor
     let old: State = state_of(mut s, id)?
     let new: State = changed(mut s, row, old, what)?
     if new == old { return undo }
+    // What is taken out of the bin goes to where the server had it, and is shown where it was here.
+    let shown: State = new.clone()
+    if what is .PutBack { shown.folders = came_from(mut s, row, bin_of(mut s, row.account)?)?.here }
     let number: i64 = 0
     if undo is .Some(n) { number = n } else {
         let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
         number = s.db.last_insert_rowid()
     }
-    set_state(mut s, id, old, new)?
-    let _ = run(mut s, "INSERT INTO undo_items(undo, message, before, after) VALUES(?, ?, ?, ?)", [num(number), num(id), txt(old.text()), txt(new.text())])?
-    queue(mut s, row.account, id, number, old, new)?
+    set_state(mut s, id, old, shown)?
+    let _ = run(mut s, "INSERT INTO undo_items(undo, message, before, after) VALUES(?, ?, ?, ?)", [num(number), num(id), txt(old.text()), txt(shown.text())])?
+    if what.can_stay() && only_reads(mut s, row.account)? { keep_here(mut s, row.account, id, number, old, new)? } else { queue(mut s, row.account, id, number, old, new)? }
+    if shown != new { keep_here(mut s, row.account, id, number, new, shown)? }
     .Some(number)
 }
 
-/// Every change that the server is to be told about comes through here, so a read-only account has none.
+priv fn only_reads(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails { Error } { s.server(account)? is .Some(v) && v.read_only }
+
+/// Every change that the server is to be told about comes through here, so a read-only account has none. What can be done without the
+/// server goes to `keep_here` instead.
 priv fn queue(mut s: Store, account: i64, id: i64, undo: i64, was: State, wanted: State) needs { std.sys.Fs } fails { Error } {
-    if s.server(account)? is .Some(v) && v.read_only { fail .Invalid { why: "this account is read-only" } }
+    if only_reads(mut s, account)? { fail .Invalid { why: "this account is read-only" } }
+    cover(mut s, account, id, undo, was, wanted)?
     let _ = run(mut s, "INSERT INTO changes(account, message, undo, wanted, state, was) VALUES(?, ?, ?, ?, 'waiting', ?)", [num(account), num(id), num(undo), txt(wanted.text()), txt(was.text())])?
 }
 
@@ -189,7 +197,7 @@ priv fn changed(mut s: Store, row: Row, old: State, what: Change) -> State needs
         .PutBack => {
             let bin: i64 = bin_of(mut s, row.account)?
             if bin == 0 || !old.folders.contains(bin) { return new }
-            new.folders = came_from(mut s, row, bin)?
+            new.folders = came_from(mut s, row, bin)?.server
         }
         .Label { name, on } => {
             if s.has_labels(row.account)? {
@@ -217,20 +225,26 @@ pub fn Store.is_binned(mut s: Store, row: Row) -> bool needs { std.sys.Fs } fail
     bin != 0 && s.folders_of(row.id)?.contains(bin)
 }
 
+/// Where a message was before something was done with it: on the server, and here, where it can have been archived while the account
+/// only read.
+priv struct Before { server: Vec<i64>, here: Vec<i64> }
+
 /// Where a message was before it was put in the bin. When it was put there somewhere else, or a folder is gone since, it is the inbox.
-priv fn came_from(mut s: Store, row: Row, bin: i64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
-    let r: bsqlite.RowSet = rows(mut s, "SELECT i.before, i.after FROM undo_items i JOIN undos u ON u.id = i.undo WHERE i.message = ? AND u.done = 0 ORDER BY i.undo DESC", [num(row.id)])?
+priv fn came_from(mut s: Store, row: Row, bin: i64) -> Before needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT i.before, i.after, i.undo FROM undo_items i JOIN undos u ON u.id = i.undo WHERE i.message = ? AND u.done = 0 ORDER BY i.undo DESC", [num(row.id)])?
     let there: Vec<i64> = [f.id for f in s.folders(.Some(row.account))?]
     for i in 0..r.len() {
         let (was, then): (State, State) = (parse_state(text(r, i, 0))?, parse_state(text(r, i, 1))?)
         if !then.folders.contains(bin) { break }
-        if was.folders.contains(bin) { continue }
-        if was.folders.len() > 0 && was.folders.view_of().all({ f => there.contains(f) }) { return was.folders.clone() }
-        break
+        let server: Vec<i64> = without_marks(mut s, row.account, row.id, int(r, i, 2), was)?.folders.clone()
+        if was.folders.contains(bin) || server.contains(bin) { continue }
+        if server.len() == 0 || !server.view_of().all({ f => there.contains(f) }) { break }
+        return Before { here: if was.folders.view_of().all({ f => there.contains(f) }) { was.folders.clone() } else { server.clone() }, server }
     }
     let inbox: Vec<i64> = ints(mut s, "SELECT id FROM folders WHERE account = ? AND role = 'inbox'", [num(row.account)])?
     if inbox.len() == 0 { fail .NotFound { what: "the inbox" } }
-    if s.has_labels(row.account)? { moved(mut s, row.account, [bin], inbox[0], .None)? } else { [inbox[0]] }
+    let to: Vec<i64> = if s.has_labels(row.account)? { moved(mut s, row.account, [bin], inbox[0], .None)? } else { [inbox[0]] }
+    Before { server: to.clone(), here: to }
 }
 
 /// The label that whoever asks for `name` means. What a server says goes to `label_id`, because there it is the name itself.
@@ -285,6 +299,7 @@ pub fn Store.undoable(mut s: Store, id: Option<i64>, actor: str) -> Undoable nee
     let accounts: Vec<i64> = ints(mut s, "SELECT DISTINCT account FROM changes WHERE undo = ?", [num(int(r, 0, 0))])?
     if accounts.len() == 0 { accounts = draft_accounts(mut s, int(r, 0, 0))? }
     if accounts.len() == 0 { accounts = snooze_accounts(mut s, int(r, 0, 0))? }
+    if accounts.len() == 0 { accounts = mine_accounts(mut s, int(r, 0, 0))? }
     Undoable { id: int(r, 0, 0), actor: text(r, 0, 1), action: text(r, 0, 2), accounts }
 }
 
@@ -312,6 +327,8 @@ priv fn undo_all(mut s: Store, id: i64, partly: bool) -> (Vec<i64>, Vec<Missed>)
     let missed: Vec<Missed> = []
     let first: Option<Error> = undo_snooze(mut s, id, partly, mut missed)?
     undo_settled(mut s, id)?
+    undo_things(mut s, id)?
+    if undo_facts(mut s, id, partly, mut missed)? is .Some(e) { first = .Some(e.clone()) }
     for i in 0..r.len() {
         let message: i64 = int(r, i, 0)
         if !partly {
@@ -340,13 +357,18 @@ priv fn undo_one(mut s: Store, id: i64, message: i64, before: str, after: str) n
     let back: State = parse_state(before)?
     for f in back.folders { if ints(mut s, "SELECT id FROM folders WHERE id = ?", [num(f)])?.len() == 0 { fail .Invalid { why: "the folder that the message was in is gone" } } }
     set_state(mut s, message, now, back)?
+    let account: i64 = s.message(message)?.account
+    if was_here(mut s, id, message)? { return keep_here(mut s, account, message, id, now, back)? }
+    end_own(mut s, account, message, id)?
+    let far: State = without_marks(mut s, account, message, id, back)?
     // A change the server has not seen is taken out of the queue. Otherwise it gets a new one.
     if each(mut s, "UPDATE changes SET state = 'cancelled' WHERE id = ?", "SELECT id FROM changes WHERE undo = ? AND message = ? AND state = 'waiting'", [num(id), num(message)])? == 0 {
-        queue(mut s, s.message(message)?.account, message, id, now, back)?
-    } else if underneath(mut s, s.message(message)?.account, message)? is .Some(server) && server != back {
+        if now != far || far == back { queue(mut s, account, message, id, now, far)? }
+    } else if underneath(mut s, account, message)? is .Some(server) && server != far {
         // Someone made the same change on the server meanwhile, and there it must be undone too.
-        queue(mut s, s.message(message)?.account, message, id, server, back)?
+        queue(mut s, account, message, id, server, far)?
     }
+    uncover(mut s, account, message, id)?
 }
 
 /// A change the server has not been told about.
