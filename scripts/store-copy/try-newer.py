@@ -838,6 +838,186 @@ def level():
     ok("without the look at the store it would have gone back, so that look is what stops it", code == 0 and h.stands() == "old", out)
 
 
+U = __import__("ctypes").WinDLL("user32")
+
+
+def boxes(title="Blood Mail"):
+    """The message boxes that are seen, each with what it says."""
+    import ctypes
+    from ctypes import wintypes as w
+    U.SendMessageW.restype, U.SendMessageW.argtypes = ctypes.c_ssize_t, (w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+    U.PostMessageW.argtypes, U.GetDlgItem.restype, U.GetDlgItem.argtypes = (w.HWND, w.UINT, w.WPARAM, w.LPARAM), w.HWND, (w.HWND, ctypes.c_int)
+    found, call = [], ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+
+    def one(h, _):
+        room, kind = ctypes.create_unicode_buffer(300), ctypes.create_unicode_buffer(60)
+        U.GetWindowTextW(w.HWND(h), room, 300)
+        U.GetClassNameW(w.HWND(h), kind, 60)
+        if room.value == title and kind.value == "#32770" and U.IsWindowVisible(w.HWND(h)):
+            text = ctypes.create_unicode_buffer(1000)
+            U.GetWindowTextW(w.HWND(U.GetDlgItem(h, 0xFFFF)), text, 1000)
+            found.append((h, text.value))
+        return True
+    U.EnumWindows(call(one), 0)
+    return found
+
+
+def wait_box(most=30):
+    end = time.monotonic() + most
+    while time.monotonic() < end:
+        if b := boxes(): return b[0]
+        time.sleep(0.25)
+    return None, ""
+
+
+def own():
+    """The way back that the owner takes himself, from the shortcut in the Start menu, as he sees it."""
+    h = Computer("own", SIZE)
+    was, now = HERE_IS, ABOUT["tray"]["version"]
+    file = h.top / "came.pyw"
+    file.write_bytes(join("own", was, now))
+    print("SUM own", sum_of(file), flush=True)
+    link, there = h.top / "roam/Microsoft/Windows/Start Menu/Programs" / f"G\u00e5 tilbage til Blood Mail {was}.lnk", h.work / f"back to {was}.pyw"
+
+    def run(word):
+        r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(file), word], env=h.env, stdin=subprocess.DEVNULL, capture_output=True)
+        out = r.stdout.decode("utf-8", "replace").replace("\r", "")
+        said.append(out)
+        return r.returncode, out
+
+    def click():
+        """As a click on it in the Start menu."""
+        keep = dict(os.environ)
+        os.environ.update(h.env)
+        try: os.startfile(link)
+        finally:
+            os.environ.clear()
+            os.environ.update(keep)
+        return wait_box()
+
+    def answer(b, yes):
+        U.PostMessageW(b, 0x111, 6 if yes else 7, 0)
+        time.sleep(1)
+
+    def end(most=240):
+        b, text = wait_box(most)
+        if b: U.PostMessageW(b, 0x111, 2, 0)  # its only button
+        time.sleep(2)
+        return text
+
+    title("before the change")
+    code, out = run("put")
+    ok("there is no shortcut to a version that nobody has left", code == 2 and not link.exists() and not there.exists(), out)
+    code, out = h.go(package="tray", version=now, number=F1)
+    ok("the change is made", code == 0 and h.stands() == "tray", out)
+    code, out = run("put")
+    ok("the shortcut is made", code == 0 and link.exists() and sum_of(there) == sum_of(file), out)
+    (h.work / "left.json").write_text('{"window": true, "daemon": false}')
+    code, out = h.do("open")
+    ok("the new one is open", code == 0 and line(out, "version") == now, out)
+
+    title("by accident")
+    b, text = click()
+    ok("it asks, and says what it does", b and f"tilbage til Blood Mail {was}?" in text and "mails, kladder og indstillinger bliver" in text, text)
+    ok("no is chosen beforehand", U.SendMessageW(b, 0x400, 0, 0) & 0xFFFF == 7)
+    answer(b, False)
+    ok("after a no nothing is closed or moved", not boxes() and ours() > 0 and h.stands() == "tray" and link.exists() and not (h.work / "own.log").exists())
+    b, text = click()
+    U.PostMessageW(b, 0x10, 0, 0)
+    time.sleep(1)
+    ok("nor when the question is closed", not boxes() and ours() > 0 and h.stands() == "tray")
+
+    title("a message is on its way out")
+    n = str(json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"][0]["draft"])
+    h.mail("send", n, exe=h.exe)
+    b, text = click()
+    answer(b, True)
+    text = end()
+    count = h.number("SELECT count(*) FROM posts") if ours() == 0 else None
+    ok("it says so, moves nothing, and the new one is open again", "ved at blive sendt" in text and h.stands() == "tray" and ours() > 0, (text, count))
+    h.mail("undo", exe=h.exe, may_fail=True)
+    h.quit()
+    # The invented server never answers, so what was sent is taken out of the line here.
+    h.write("DELETE FROM posts", "UPDATE drafts SET gone = 0")
+
+    title("he goes back")
+    h.mail("write", "--account", "1", "--to", "bo@example.test", "--subject", "Secretown", "--body", "x", exe=h.exe)
+    h.mail("write", "--account", "1", "--to", "bo@example.test", "--subject", "Secretplanned", "--body", "x", exe=h.exe)
+    last = str(h.number("SELECT max(id) FROM drafts"))
+    h.mail("send", last, "--at", "in 6 hours", exe=h.exe)
+    h.store.with_name("mail.db.choices").write_text("stays yes\nstay-told yes\n", encoding="ascii")
+    h.do("open") if (h.work / "left.json").exists() else h.window()
+    drafts, letters, secrets_, choices = h.drafts(), h.number("SELECT count(*) FROM messages"), h.secrets(), h.store.with_name("mail.db.choices").read_bytes()
+    began = time.monotonic()
+    b, text = click()
+    answer(b, True)
+    text = end()
+    print(f"      it took {time.monotonic() - began:.0f} s", flush=True)
+    ok("it says that it is done", f"Du har nu Blood Mail {was} igen" in text, text)
+    ok("the one from before stands there, and its window is open", h.stands() == "old" and ours() > 0 and bool(seen_windows()[0]))
+    said_ = h.mail("status", "--json", exe=h.exe)
+    ok("it can read the store", said_.returncode == 0)
+    ok("the mail, the drafts and the choices are there", h.drafts() == drafts and h.number("SELECT count(*) FROM messages") == letters and h.secrets() == secrets_ and h.store.with_name("mail.db.choices").read_bytes() == choices, (h.drafts(), drafts))
+    ok("what was planned is still planned, once", len(json.loads(h.mail("scheduled", "--json", exe=h.exe).stdout)["scheduled"]) == 1)
+    ok("the shortcut is gone, and so is its file", not link.exists() and not there.exists())
+    log = (h.work / "own.log").read_text("utf-8")
+    said.append(log)
+    print("\n".join("    " + x for x in log.splitlines()), flush=True)
+
+    title("once more, when it has been done")
+    subprocess.Popen([str(pathlib.Path(sys.executable).with_name("pythonw.exe")), "-I", "-X", "utf8", str(file)], env=h.env)
+    b, text = wait_box()
+    answer(b, True)
+    text = end()
+    ok("it does nothing", "ikke den udgave" in text and h.stands() == "old" and ours() > 0, text)
+    code, out = h.do("close", change=[ALONE])
+    h.quit() if ours() else None
+    h.write("DELETE FROM posts")
+
+    title("cut off in the middle, and taken up again with the same shortcut")
+    h.fresh()
+    code, out = h.go(package="tray", version=now, number=F1)
+    ok("the change is made again", code == 0 and h.stands() == "tray", out)
+    whole = file.read_bytes()
+    for step in "back: the new program is to be put aside", "back: the old program is to be put in its place":
+        a, b_ = cut(step, False)
+        assert whole.count(a) == 1
+        file.write_bytes(whole.replace(a, b_))
+        code, out = run("put")
+        ok("the shortcut is made", code == 0, out)
+        b, text = click()
+        answer(b, True)
+        for _ in range(240):
+            if not json.loads((h.work / "new-format.json").read_text())["step"] == "done": break
+            time.sleep(0.5)
+        time.sleep(3)
+        ok(f"it was cut off at `{step}`", json.loads((h.work / "new-format.json").read_text())["step"] == step and not boxes())
+        there.write_bytes(whole)
+        b, text = click()
+        answer(b, True)
+        text = end()
+        ok("the same shortcut ends it", f"Du har nu Blood Mail {was} igen" in text and h.stands() == "old" and ours() > 0, text)
+        h.quit()
+        file.write_bytes(whole)
+        h.fresh()
+        code, out = h.go(package="tray", version=now, number=F1)
+        ok("and forward again", code == 0 and h.stands() == "tray", out)
+
+    title("the one from before is not whole")
+    code, out = run("put")
+    aside = h.program.parent / f"Blood Mail {was} before format {F1}"
+    (aside / "mail-app.exe").rename(h.top / "held")
+    h.window()
+    b, text = click()
+    answer(b, True)
+    text = end()
+    ok("nothing is closed or moved, and he is told to write", "Skriv til os" in text and h.stands() == "tray" and ours() > 0, text)
+    (h.top / "held").rename(aside / "mail-app.exe")
+    h.quit()
+    code, out = run("take")
+    ok("both can be taken away again", code == 0 and not link.exists() and not there.exists(), out)
+
+
 def large():
     # As many messages as a real owner has, when a large store is asked for.
     letters = 33_000 if SIZE >= 2_000_000_000 else 3000
@@ -933,7 +1113,7 @@ def breaks():
         red += not good
 
 
-try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "page": page, "level": level, "large": large, "breaks": breaks}[WHAT]()
+try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "own": own, "page": page, "level": level, "large": large, "breaks": breaks}[WHAT]()
 finally:
     if ours(): print(f"      {ours()} of ours still run", flush=True)
 left = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout

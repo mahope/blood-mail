@@ -88,5 +88,13 @@ def copy(version):
     )
 
 
-made = same(text_of("swap.py"), "same.py") if sys.argv[1:] == ["same"] else newer() if sys.argv[1:] == ["newer"] else copy(sys.argv[2]) if sys.argv[1:2] == ["copy"] and len(sys.argv) == 3 else sys.exit("say same, newer, or copy VERSION")
+def own(was, now):
+    """The way back that the owner has in the Start menu: `newer`, with own.py in the place of its `main`."""
+    if not all(re.fullmatch(r"\d+\.\d+\.\d+", v) for v in (was, now)): sys.exit("that is not a version")
+    text = newer()
+    at = text.index("\ntry: code = main()\n")
+    return text[:at] + f'\n\nFROM, TO = "{was}", "{now}"\n' + (HERE / "own.py").read_text("utf-8") + text[at:]
+
+
+made = own(*sys.argv[2:]) if sys.argv[1:2] == ["own"] and len(sys.argv) == 4 else same(text_of("swap.py"), "same.py") if sys.argv[1:] == ["same"] else newer() if sys.argv[1:] == ["newer"] else copy(sys.argv[2]) if sys.argv[1:2] == ["copy"] and len(sys.argv) == 3 else sys.exit("say same, newer, copy VERSION, or own FROM TO")
 sys.stdout.buffer.write(made.encode("utf-8"))
