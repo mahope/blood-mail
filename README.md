@@ -241,8 +241,7 @@ When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, 
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
 
 When no folder has the name that you write for `Shift+V`, it makes one. The menu of the right button on a folder makes one in it, gives it another name, or deletes it when it is empty; `Ctrl+K` does the same for the folder that is open.
-The window does not put labels on or take them off yet, because it does not show the labels of a message. The command line does both, and where folders
-are labels, as at Gmail, they are moved to, made, renamed and deleted as folders. Only what of a
+Labels are in `Ctrl+K` and in the menu of the right button. One that is on all the lines is taken off, and a new name makes a label. Only what of a
 thread is in the list is moved: your answers stay in sent mail. An account that only reads keeps its mail where it is, and says so. A star
 on it is kept on this computer.
 
