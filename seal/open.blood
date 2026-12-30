@@ -1,0 +1,449 @@
+namespace seal
+
+// Opens what was encrypted to the owner. S/MIME: RFC 5652, 5083, 5753 and 8017. OpenPGP: RFC 9580, and the older form with OCB that GnuPG writes.
+//
+// Everything that is wrong is said in one way, `Unreadable`, so that nobody learns from the answer how far it came. Nothing is given out that was not
+// checked first, where the way of encrypting has a check. The one that has none is CBC in S/MIME, and `Opened.guarded` says so.
+
+/// The secret number of a key. Whoever has one wipes it.
+pub enum Secret {
+    /// The modulus and the secret exponent.
+    Rsa { n: Vec<u8>, d: Vec<u8> }
+    P256 { d: Vec<u8> }
+    P384 { d: Vec<u8> }
+    /// The last byte first, as the curve has it.
+    X25519 { d: Vec<u8> }
+}
+
+/// A key of the owner: the secret, and what others call it by.
+pub struct Mine {
+    pub secret: Secret
+    /// The certificate, for S/MIME.
+    pub cert: Vec<u8> = []
+    /// The packet with the public half, for OpenPGP.
+    pub half: Vec<u8> = []
+}
+
+pub fn Mine.wipe(mut m: Mine) {
+    match mut m.secret {
+        .Rsa { d, .. } => blank(mut d),
+        .P256 { d } => blank(mut d),
+        .P384 { d } => blank(mut d),
+        .X25519 { d } => blank(mut d),
+    }
+}
+
+fn blank(mut b: Vec<u8>) { std.mem.volatile_zero(mut b[..]) }
+
+/// What was inside.
+pub struct Opened {
+    pub content: Vec<u8>
+    /// Nobody can have changed it on the way without its being noticed. CBC cannot say that by itself.
+    pub guarded: bool
+    /// Who signed it, when the signature was inside with it. Only for OpenPGP: in S/MIME that is a message of its own.
+    pub signers: Vec<Signer> = []
+}
+
+priv const ENVELOPED: str = "2a864886f70d010703"
+priv const GUARDED_ENVELOPED: str = "2a864886f70d0109100117"
+
+/// Whether a file of S/MIME is one that is encrypted.
+pub fn is_encrypted(file: [u8]) -> bool {
+    // Only the start is looked at, because the rest can be large.
+    let name: Option<bool> = try {
+        let (_, from, _): (u8, u64, Option<u64>) = head_at(file, 0, file.len())?
+        let (tag, begins, len): (u8, u64, Option<u64>) = head_at(file, from, file.len())?
+        let n: u64 = len ?? 0
+        if tag != 6 || begins + n > file.len() || n > 32 { fail Unreadable {} }
+        let which: str = std.enc.hex_str(file[begins..begins + n])
+        which == ENVELOPED || which == GUARDED_ENVELOPED
+    }
+    name ?? false
+}
+
+/// Opens a file of S/MIME with one of the owner's keys.
+pub fn open_cms(file: [u8], keys: Vec<Mine>) -> Opened fails { Unreadable } {
+    let b: Vec<u8> = short_form(file)?
+    let outer: Vec<Item> = inside(b, only(b)?, 0x30)?
+    if outer.len() != 2 { fail Unreadable {} }
+    let kind: str = oid(b, outer[0])?
+    if kind != ENVELOPED && kind != GUARDED_ENVELOPED { fail Unreadable {} }
+    let wrap: Vec<Item> = inside(b, outer[1], 0xa0)?
+    if wrap.len() != 1 { fail Unreadable {} }
+    let f: Vec<Item> = inside(b, wrap[0], 0x30)?
+    let k: u64 = if f.len() > 1 && f[1].tag == 0xa0 { 2 } else { 1 }
+    if f.len() < k + 2 { fail Unreadable {} }
+    let what: Vec<Item> = inside(b, f[k + 1], 0x30)?
+    if what.len() != 3 || (what[2].tag != 0x80 && what[2].tag != 0xa0) { fail Unreadable {} }
+    let content: Vec<u8> = if what[2].tag == 0x80 { b[what[2].from..what[2].to].to_vec() } else { joined(b[what[2].from..what[2].to])? }
+    let (way, settings): (str, Option<Item>) = algorithm(b, what[1])?
+    let .Some(set) = settings else { fail Unreadable {} }
+    let size: u64 = match way {
+        "60864801650304012a" | "60864801650304012e" => 32,
+        "608648016503040116" | "60864801650304011a" => 24,
+        "608648016503040102" | "608648016503040106" => 16,
+        _ => fail Unreadable {},
+    }
+    let tried: u64 = 0
+    for r in inside(b, f[k], 0x31)? {
+        for m in keys {
+            if m.cert.len() == 0 || tried >= 20 { continue }
+            let got: Option<Vec<u8>> = try key_for(b, r, m)
+            let .Some(key) = move got else { continue }
+            tried += 1
+            defer blank(mut key)
+            if key.len() != size { continue }
+            if kind == ENVELOPED {
+                if set.tag != 4 { fail Unreadable {} }
+                let out: Option<Vec<u8>> = try open_cbc(key, b[set.from..set.to], content)
+                if move out is .Some(plain) { return Opened { content: plain, guarded: false } }
+            } else {
+                let two: Vec<Item> = inside(b, set, 0x30)?
+                let last: Item = f[f.len() - 1]
+                if two.len() == 0 || two[0].tag != 4 || last.tag != 4 || last.to - last.from != 16 { fail Unreadable {} }
+                // Attributes that are signed with it are written as a set.
+                let beside: Vec<u8> = []
+                if f.len() > k + 3 && f[k + 2].tag == 0xa1 {
+                    beside.push(0x31)
+                    beside.push_bytes(b[f[k + 2].whole + 1..f[k + 2].to])
+                }
+                let sealed: Vec<u8> = content.clone()
+                sealed.push_bytes(b[last.from..last.to])
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                let ok: Option<()> = try std.crypto.aes_gcm_open(key, b[two[0].from..two[0].to], beside, sealed, mut out)
+                if ok is .Some(_) { return Opened { content: out.view_of().to_vec(), guarded: true } }
+            }
+        }
+    }
+    fail Unreadable {}
+}
+
+/// The key for the content, when `r` is for `m`.
+priv fn key_for(b: [u8], r: Item, m: Mine) -> Vec<u8> fails { Unreadable } {
+    if r.tag == 0x30 {
+        let f: Vec<Item> = items(b, r.from, r.to)?
+        if f.len() != 4 || f[3].tag != 4 || !is_named(b, f[1], m.cert) { fail Unreadable {} }
+        let .Rsa { n, d } = m.secret else { fail Unreadable {} }
+        let sealed: [u8] = b[f[3].from..f[3].to]
+        let (name, settings): (str, Option<Item>) = algorithm(b, f[2])?
+        return match name {
+            "2a864886f70d010101" => pkcs1(rsa(n, d, sealed)?)?,
+            "2a864886f70d010107" => oaep(b, settings, rsa(n, d, sealed)?)?,
+            _ => fail Unreadable {},
+        }
+    }
+    let f: Vec<Item> = inside(b, r, 0xa1)?
+    if f.len() < 4 { fail Unreadable {} }
+    let origin: Vec<Item> = inside(b, f[1], 0xa0)?
+    if origin.len() != 1 { fail Unreadable {} }
+    let half: Vec<Item> = inside(b, origin[0], 0xa1)?
+    if half.len() != 2 || half[1].tag != 3 || half[1].to < half[1].from + 2 { fail Unreadable {} }
+    let point: [u8] = b[half[1].from + 1..half[1].to]
+    let more: bool = f[2].tag == 0xa1
+    let k: u64 = if more { 3 } else { 2 }
+    let (name, settings): (str, Option<Item>) = algorithm(b, f[k])?
+    let .Some(set) = settings else { fail Unreadable {} }
+    let size: u64 = match algorithm(b, set)?.0 { "60864801650304012d" => 32, "608648016503040119" => 24, "608648016503040105" => 16, _ => fail Unreadable {} }
+    // What both know besides the secret.
+    let known: Vec<u8> = b[set.whole..set.to].to_vec()
+    if more { known.push_bytes(b[f[2].whole..f[2].to]) }
+    known.push_bytes([0xa2u8, 6, 4, 4, 0, 0, ((size * 8) >> 8).to_u8(), ((size * 8) & 255).to_u8()])
+    let shared: Vec<u8> = agreed(m.secret, point)?
+    defer blank(mut shared)
+    let seed: Vec<u8> = shared.clone()
+    defer blank(mut seed)
+    seed.push_bytes([0u8, 0, 0, 1])
+    put_head(mut seed, 0x30, known.len())
+    seed.push_bytes(known)
+    let long: Vec<u8> = match name {
+        "2b81051086483f0002" | "2b81051086483f0003" => {
+            let two: Vec<u8> = std.crypto.sha1(seed).to_vec()
+            seed[shared.len() + 3] = 2
+            two.push_bytes(std.crypto.sha1(seed))
+            two
+        }
+        "2b8104010b01" | "2b8104010e01" => std.crypto.sha256(seed).to_vec(),
+        "2b8104010b02" | "2b8104010e02" => std.crypto.sha384(seed).to_vec(),
+        "2b8104010b03" | "2b8104010e03" => std.crypto.sha512(seed).to_vec(),
+        _ => fail Unreadable {},
+    }
+    defer blank(mut long)
+    for one in inside(b, f[k + 1], 0x30)? {
+        let two: Vec<Item> = inside(b, one, 0x30)?
+        if two.len() != 2 || two[1].tag != 4 { fail Unreadable {} }
+        // By the name of its key it is one value further in.
+        let id: Item = two[0]
+        if id.tag == 0xa0 {
+            let within: Vec<Item> = items(b, id.from, id.to)?
+            if within.len() == 0 || within[0].tag != 4 { continue }
+            id = Item { tag: 0x80, whole: within[0].whole, from: within[0].from, to: within[0].to }
+        }
+        if is_named(b, id, m.cert) { return unwrap(long[0..size], b[two[1].from..two[1].to])? }
+    }
+    fail Unreadable {}
+}
+
+/// The number that both ends of a curve come to.
+priv fn agreed(s: Secret, point: [u8]) -> Vec<u8> fails { Unreadable } {
+    let r: Option<Vec<u8>> = try {
+        match s {
+            .P256 { d } => {
+                let z: tls.Secret32 = tls.p256_shared(tls.array32(wide(d, 32)?), point)?
+                let v: Vec<u8> = z.expose().to_vec()
+                z.wipe()
+                v
+            }
+            .P384 { d } => {
+                let k: [u8; 48] = [0u8; 48]
+                let _ = std.slice.copy_bytes(mut k, wide(d, 48)?)
+                let z: tls.Secret48 = tls.p384_shared(k, point)?
+                std.mem.volatile_zero(mut k)
+                let v: Vec<u8> = z.expose().to_vec()
+                z.wipe()
+                v
+            }
+            .X25519 { d } => {
+                if point.len() != 32 || d.len() != 32 { fail Unreadable {} }
+                std.crypto.x25519_shared(tls.array32(d), tls.array32(point))?.to_vec()
+            }
+            .Rsa { .. } => fail Unreadable {},
+        }
+    }
+    r ?? fail Unreadable {}
+}
+
+/// `sealed` to the power of the secret exponent, as many bytes as the modulus.
+priv fn rsa(n: [u8], d: [u8], sealed: [u8]) -> Vec<u8> fails { Unreadable } {
+    if n.len() < 128 || n.len() > 1024 { fail Unreadable {} }
+    // Zeros in front are left out in OpenPGP.
+    let base: Vec<u8> = wide(sealed, n.len())?
+    if !(std.slice.cmp(base[..], n) is .Less) { fail Unreadable {} }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer out.zeroize()
+    tls.rsa_modpow(base, d, n, mut out)
+    wide(out.view_of(), n.len())?
+}
+
+/// Takes away the padding of RSA in its first form.
+fn pkcs1(move b: Vec<u8>) -> Vec<u8> fails { Unreadable } {
+    defer blank(mut b)
+    let zero: u64 = b.view_of().find_byte(std.num.min(2, b.len()), b.len(), 0)
+    if b.len() < 11 || b[0] != 0 || b[1] != 2 || zero < 10 || zero == b.len() { fail Unreadable {} }
+    b[zero + 1..].to_vec()
+}
+
+/// Takes away the padding of RSA in its second form. Without settings it is made with SHA-1, which is not broken for this.
+priv fn oaep(b: [u8], settings: Option<Item>, move em: Vec<u8>) -> Vec<u8> fails { Unreadable } {
+    defer blank(mut em)
+    let (hash, mask): (str, str) = ("2b0e03021a", "2b0e03021a")
+    if settings is .Some(s) {
+        for one in inside(b, s, 0x30)? {
+            let within: Vec<Item> = items(b, one.from, one.to)?
+            if within.len() != 1 { fail Unreadable {} }
+            let (name, more): (str, Option<Item>) = algorithm(b, within[0])?
+            if one.tag == 0xa0 { hash = name } else if one.tag == 0xa1 && name == "2a864886f70d010108" && more is .Some(x) { mask = algorithm(b, x)?.0 } else { fail Unreadable {} }
+        }
+    }
+    let empty: Vec<u8> = hashed(hash, [])?
+    let h: u64 = empty.len()
+    if em.len() < 2 * h + 2 { fail Unreadable {} }
+    let seed: Vec<u8> = stretched(mask, em[h + 1..], h)?
+    for i in 0..h { seed[i] ^= em[1 + i] }
+    let db: Vec<u8> = stretched(mask, seed, em.len() - h - 1)?
+    defer blank(mut db)
+    for i in 0..db.len() { db[i] ^= em[1 + h + i] }
+    let at: u64 = h
+    while at < db.len() && db[at] == 0 { at += 1 }
+    if em[0] != 0 || !std.crypto.ct_eq(db[0..h], empty) || at == db.len() || db[at] != 1 { fail Unreadable {} }
+    db[at + 1..].to_vec()
+}
+
+fn hashed(name: str, b: [u8]) -> Vec<u8> fails { Unreadable } {
+    match name {
+        "2b0e03021a" => std.crypto.sha1(b).to_vec(),
+        "608648016503040201" => std.crypto.sha256(b).to_vec(),
+        "608648016503040202" => std.crypto.sha384(b).to_vec(),
+        "608648016503040203" => std.crypto.sha512(b).to_vec(),
+        _ => fail Unreadable {},
+    }
+}
+
+/// So many bytes that are worked out from `seed` (MGF1).
+priv fn stretched(name: str, seed: [u8], len: u64) -> Vec<u8> fails { Unreadable } {
+    let out: Vec<u8> = []
+    let n: u32 = 0
+    while out.len() < len {
+        let one: Vec<u8> = seed.to_vec()
+        one.push_bytes([(n >> 24).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()])
+        out.push_bytes(hashed(name, one)?)
+        n += 1
+    }
+    out.truncate(len)
+    out
+}
+
+// ---- OpenPGP
+
+/// How much a compressed message can grow to.
+priv const MOST_OUT: u64 = 67_108_864
+
+/// Opens a message of OpenPGP with one of the owner's keys. `keys` are those of others, for a signature inside.
+pub fn open_pgp(file: [u8], mine: Vec<Mine>, keys: Vec<Key>) -> Opened fails { Unreadable } {
+    let blocks: Vec<Vec<u8>> = unarmored(file, "MESSAGE")
+    if blocks.len() != 1 { fail Unreadable {} }
+    let list: Vec<Packet> = packets(blocks[0])?
+    if list.len() < 2 { fail Unreadable {} }
+    let last: view Packet = list[list.len() - 1]
+    // 9 is encrypted without a check, and whoever changed it would not be noticed. It is not opened.
+    if last.tag != 18 && last.tag != 20 { fail Unreadable {} }
+    let tried: u64 = 0
+    for p in list {
+        if p.tag != 1 { continue }
+        for m in mine {
+            if m.half.len() == 0 || tried >= 20 { continue }
+            let got: Option<(u8, Vec<u8>)> = try session(p.body, m)
+            let .Some((cipher, key)) = move got else { continue }
+            tried += 1
+            defer blank(mut key)
+            let plain: Option<Vec<u8>> = if last.tag == 18 { try guarded(last.body, cipher, key) } else { try in_chunks(last.body, cipher, key) }
+            if move plain is .Some(text) { return told(text, keys, 0)? }
+        }
+    }
+    fail Unreadable {}
+}
+
+/// How many bytes the key of a cipher has. Only AES is known here.
+priv fn key_size(cipher: u8) -> u64 fails { Unreadable } { match cipher { 7 => 16, 8 => 24, 9 => 32, _ => fail Unreadable {} } }
+
+/// The cipher and the key that a packet holds for `m`.
+priv fn session(b: [u8], m: Mine) -> (u8, Vec<u8>) fails { Unreadable } {
+    let (h, _): (Half, u64) = half_in(m.half)?
+    let r: Reader = Reader { at: 0 }
+    if r.take(b, 1)?[0] != 3 { fail Unreadable {} }
+    let id: str = std.enc.hex_str(r.take(b, 8)?)
+    // Only zeros is a sender who does not say who it is for.
+    if id != h.id() && id != "0000000000000000" { fail Unreadable {} }
+    let algo: u8 = r.take(b, 1)?[0]
+    let clear: Vec<u8> = match m.secret {
+        .Rsa { n, d } => {
+            if algo != 1 && algo != 2 { fail Unreadable {} }
+            pkcs1(rsa(n, d, r.number(b)?)?)?
+        }
+        _ => {
+            if algo != 18 { fail Unreadable {} }
+            let point: Vec<u8> = r.number(b)?
+            if h.algo is .Ecdh25519 {
+                if point.len() != 33 || point[0] != 0x40 { fail Unreadable {} }
+                point = point[1..].to_vec()
+            }
+            let sealed: Vec<u8> = r.take(b, r.take(b, 1)?[0].to_u64())?
+            let shared: Vec<u8> = agreed(m.secret, point)?
+            defer blank(mut shared)
+            let seed: Vec<u8> = [0u8, 0, 0, 1]
+            seed.push_bytes(shared)
+            // The name of the curve with its length stands after the version, the time and the kind.
+            seed.push_bytes(h.body[6..7 + h.body[6].to_u64()])
+            seed.push_bytes([18u8, 3, 1, h.wraps.0, h.wraps.1])
+            seed.push_bytes("Anonymous Sender    ")
+            seed.push_bytes(h.print)
+            let long: Vec<u8> = match h.wraps.0 { 8 => std.crypto.sha256(seed).to_vec(), 9 => std.crypto.sha384(seed).to_vec(), 10 => std.crypto.sha512(seed).to_vec(), _ => fail Unreadable {} }
+            blank(mut seed)
+            defer blank(mut long)
+            let padded: Vec<u8> = unwrap(long[0..key_size(h.wraps.1)?], sealed)?
+            let pad: u64 = padded[padded.len() - 1].to_u64()
+            if pad == 0 || pad > 8 || !padded[padded.len() - pad..].all({ x => x.to_u64() == pad }) { fail Unreadable {} }
+            padded.truncate(padded.len() - pad)
+            padded
+        }
+    }
+    defer blank(mut clear)
+    if clear.len() < 3 { fail Unreadable {} }
+    let n: u64 = clear.len() - 3
+    if n != key_size(clear[0])? { fail Unreadable {} }
+    let sum: u64 = 0
+    for i in 0..n { sum += clear[1 + i].to_u64() }
+    if sum & 0xffff != big(clear[n + 1..]) { fail Unreadable {} }
+    (clear[0], clear[1..n + 1].to_vec())
+}
+
+/// A packet that ends with a digest of all of it.
+priv fn guarded(b: [u8], cipher: u8, key: [u8]) -> Vec<u8> fails { Unreadable } {
+    if key.len() != key_size(cipher)? || b.len() < 1 + 18 + 22 || b[0] != 1 { fail Unreadable {} }
+    let clear: Vec<u8> = open_cfb(key, [0u8; 16], b[1..])?
+    let end: u64 = clear.len() - 22
+    if clear[end] != 0xd3 || clear[end + 1] != 0x14 || !std.crypto.ct_eq(std.crypto.sha1(clear[0..end + 2]), clear[end + 2..]) { fail Unreadable {} }
+    clear[18..end].to_vec()
+}
+
+/// The packet that GnuPG writes with OCB: pieces with a mark each, and a last mark that says how much there was.
+priv fn in_chunks(b: [u8], cipher: u8, key: [u8]) -> Vec<u8> fails { Unreadable } {
+    if b.len() < 4 + 15 + 32 || b[0] != 1 || b[1] != cipher || b[2] != 2 || b[3] > 16 || key.len() != key_size(cipher)? { fail Unreadable {} }
+    let a: Aes = Aes.new(key)?
+    defer a.wipe()
+    let size: u64 = 64u64 << b[3].to_u32()
+    let out: Vec<u8> = Vec.with_capacity_u8(b.len())
+    let at: u64 = 19
+    let end: u64 = b.len() - 16
+    let n: u64 = 0
+    let beside: Vec<u8> = [0xd4u8, b[0], b[1], b[2], b[3]]
+    while at < end {
+        let to: u64 = std.num.min(at + size + 16, end)
+        let extra: Vec<u8> = beside.clone()
+        extra.push_bytes(eight(n))
+        out.push_bytes(open_ocb(a, at_chunk(b[4..19], n), extra, b[at..to])?)
+        at = to
+        n += 1
+    }
+    beside.push_bytes(eight(n))
+    beside.push_bytes(eight(out.len()))
+    let _ = open_ocb(a, at_chunk(b[4..19], n), beside, b[end..])?
+    out
+}
+
+priv fn eight(n: u64) -> Vec<u8> { [((n >> (8 * (7 - i))) & 255).to_u8() for i in 0..8u64] }
+
+priv fn at_chunk(start: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = start.to_vec()
+    let k: Vec<u8> = eight(n)
+    for i in 0..8u64 { out[7 + i] ^= k[i] }
+    out
+}
+
+/// The text in the packets that were encrypted, and who signed it.
+priv fn told(b: [u8], keys: Vec<Key>, depth: u64) -> Opened fails { Unreadable } {
+    let list: Vec<Packet> = packets(b)?
+    if list.len() == 0 { fail Unreadable {} }
+    if list[0].tag == 8 {
+        if depth > 0 || list.len() != 1 || list[0].body.len() == 0 { fail Unreadable {} }
+        let z: view Vec<u8> = list[0].body
+        let most: std.compress.deflate.Options = std.compress.deflate.Options { max_out: MOST_OUT }
+        let r: Option<Vec<u8>> = match z[0] {
+            0 => .Some(z[1..].to_vec()),
+            1 => try std.compress.deflate.inflate(z[1..], most),
+            // Two bytes in front, and a sum at the end that the check of the whole makes needless.
+            2 if z.len() > 6 => try std.compress.deflate.inflate(z[3..z.len() - 4], most),
+            _ => .None,
+        }
+        let .Some(more) = move r else { fail Unreadable {} }
+        return told(more, keys, 1)?
+    }
+    let text: Option<Vec<u8>> = .None
+    let marks: Vec<Vec<u8>> = []
+    for p in list {
+        match p.tag {
+            11 => {
+                if text is .Some(_) || p.body.len() < 2 { fail Unreadable {} }
+                let from: u64 = 6 + p.body[1].to_u64()
+                if from > p.body.len() { fail Unreadable {} }
+                text = .Some(p.body[from..].to_vec())
+            }
+            2 => if marks.len() < MOST_SIGNERS { marks.push(p.body.clone()) },
+            // Says that a signature comes, and what fills up.
+            4 | 21 | 10 => {}
+            _ => fail Unreadable {},
+        }
+    }
+    let .Some(content) = move text else { fail Unreadable {} }
+    let signers: Vec<Signer> = [signed_by(m, content, keys) for m in marks]
+    Opened { content, guarded: true, signers }
+}

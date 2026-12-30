@@ -1,0 +1,480 @@
+namespace seal
+
+// Keys and signatures of OpenPGP, RFC 9580, in version 4, which is what programs for mail write. Newer ones are said to be unknown.
+
+/// One packet: what it is, and what it holds.
+struct Packet { tag: u8, body: Vec<u8> }
+
+priv const MOST_PACKETS: u64 = 4000
+
+/// The packets in `b`. One that came in pieces is put together.
+fn packets(b: [u8]) -> Vec<Packet> fails { Unreadable } {
+    if b.len() > MOST_BYTES { fail Unreadable {} }
+    let out: Vec<Packet> = []
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] < 128 || out.len() >= MOST_PACKETS { fail Unreadable {} }
+        let old: bool = b[at] & 64 == 0
+        let tag: u8 = if old { (b[at] >> 2) & 15 } else { b[at] & 63 }
+        let body: Vec<u8> = []
+        if old {
+            let form: u8 = b[at] & 3
+            let n: u64 = if form == 0 { 1 } else if form == 1 { 2 } else if form == 2 { 4 } else { 0 }
+            if at + 1 + n > b.len() { fail Unreadable {} }
+            let len: u64 = if n == 0 { b.len() - at - 1 } else { big(b[at + 1..at + 1 + n]) }
+            at += 1 + n
+            if len > b.len() - at { fail Unreadable {} }
+            body = b[at..at + len].to_vec()
+            at += len
+        } else {
+            at += 1
+            let more: bool = true
+            while more {
+                if at >= b.len() { fail Unreadable {} }
+                let first: u64 = b[at].to_u64()
+                more = first >= 224 && first < 255
+                let len: u64 = first
+                if more {
+                    len = 1u64 << (first & 31)
+                    at += 1
+                } else if first < 192 { at += 1 } else {
+                    let n: u64 = if first == 255 { 5 } else { 2 }
+                    if at + n > b.len() { fail Unreadable {} }
+                    len = if n == 5 { big(b[at + 1..at + 5]) } else { (first - 192) * 256 + b[at + 1].to_u64() + 192 }
+                    at += n
+                }
+                if len > b.len() - at { fail Unreadable {} }
+                body.push_bytes(b[at..at + len])
+                at += len
+            }
+        }
+        out.push(Packet { tag, body })
+    }
+    out
+}
+
+/// A number with the largest digit first.
+fn big(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for x in b { n = (n << 8) | x.to_u64() }
+    n
+}
+
+/// Whether bytes are a text with "-----BEGIN PGP" in it, and then what is in all blocks of the kind `what`.
+fn unarmored(b: [u8], what: str) -> Vec<Vec<u8>> {
+    if b.len() > 0 && b[0] >= 128 { return [b.to_vec()] }
+    let out: Vec<Vec<u8>> = []
+    let (begin, end): (str, str) = ("-----BEGIN PGP $what-----", "-----END PGP $what-----")
+    let at: u64 = 0
+    while out.len() < 20 {
+        let .Some(from) = place_of(b, begin, at) else { break }
+        let .Some(to) = place_of(b, end, from) else { break }
+        // Lines such as "Version: 2" come first, and then an empty one.
+        let line: u64 = b.find_byte(from, to, '\n') + 1
+        let empty: bool = false
+        while !empty && line < to {
+            let stop: u64 = b.find_byte(line, to, '\n')
+            empty = std.text.from_utf8_lossy(b[line..stop]).trim().len() == 0
+            line = stop + 1
+        }
+        let text: Vec<u8> = []
+        while line < to {
+            let stop: u64 = b.find_byte(line, to, '\n')
+            // The last line can be a checksum, which protects nobody.
+            if b[line] != '=' { text.push_bytes(b[line..stop]) }
+            line = stop + 1
+        }
+        out.push(core.decode_base64(text, MOST_BYTES))
+        at = to + 1
+    }
+    out
+}
+
+/// What the numbers of a key are for.
+@derive(Copy, Eq, Show)
+enum Algo { Rsa, EcdsaP256, EcdsaP384, Ed25519, EcdhP256, EcdhP384, Ecdh25519, X25519, Other }
+
+/// The public half of a key, or of one that belongs to it.
+struct Half {
+    algo: Algo
+    /// The packet, as it is counted into what is signed.
+    body: Vec<u8>
+    created: i64
+    /// The modulus and the exponent, or the point.
+    nums: Vec<Vec<u8>>
+    /// The digest and the cipher that a secret is wrapped with, for the kinds that agree on one.
+    wraps: (u8, u8) = (0, 0)
+    print: Vec<u8>
+    ends: Option<i64> = .None
+    signs: bool = false
+    opens: bool = false
+}
+
+/// A key of somebody: the main one, those that belong to it, and the names that the owner has put on it.
+pub struct Key {
+    main: Half
+    subs: Vec<Half>
+    /// Each as "Name <address>".
+    pub names: Vec<str>
+    pub addresses: Vec<str>
+}
+
+/// The fingerprint, as hexadecimal digits.
+pub fn Key.print(k: Key) -> str { std.enc.hex_str(k.main.print) }
+
+/// Reads numbers with their length in bits in front.
+struct Reader { at: u64 }
+
+fn Reader.take(mut r: Reader, b: [u8], n: u64) -> Vec<u8> fails { Unreadable } {
+    if n > b.len() - std.num.min(r.at, b.len()) { fail Unreadable {} }
+    r.at += n
+    b[r.at - n..r.at].to_vec()
+}
+
+fn Reader.number(mut r: Reader, b: [u8]) -> Vec<u8> fails { Unreadable } {
+    let bits: u64 = big(r.take(b, 2)?)
+    if bits > 16_384 { fail Unreadable {} }
+    let v: Vec<u8> = r.take(b, (bits + 7) / 8)?
+    let from: u64 = 0
+    while from < v.len() && v[from] == 0 { from += 1 }
+    v[from..].to_vec()
+}
+
+/// `v` with zeros in front until it has `n` bytes.
+fn wide(v: [u8], n: u64) -> Vec<u8> fails { Unreadable } {
+    if v.len() > n { fail Unreadable {} }
+    let out: Vec<u8> = [0u8 for _ in v.len()..n]
+    out.push_bytes(v)
+    out
+}
+
+/// Reads the public half at the start of a packet. Gives where the rest begins.
+fn half_in(b: [u8]) -> (Half, u64) fails { Unreadable } {
+    let r: Reader = Reader { at: 0 }
+    if r.take(b, 1)?[0] != 4 { fail Unreadable {} }
+    let created: i64 = big(r.take(b, 4)?).to_i64()
+    let kind: u8 = r.take(b, 1)?[0]
+    let nums: Vec<Vec<u8>> = []
+    let algo: Algo = .Other
+    let wraps: (u8, u8) = (0, 0)
+    match kind {
+        1 | 2 | 3 => {
+            nums = [r.number(b)?, r.number(b)?]
+            algo = .Rsa
+        }
+        18 | 19 | 22 => {
+            let curve: str = std.enc.hex_str(r.take(b, r.take(b, 1)?[0].to_u64())?)
+            nums = [r.number(b)?]
+            algo = match (kind, curve) {
+                (19, "2a8648ce3d030107") => .EcdsaP256,
+                (19, "2b81040022") => .EcdsaP384,
+                (18, "2a8648ce3d030107") => .EcdhP256,
+                (18, "2b81040022") => .EcdhP384,
+                (18, "2b060104019755010501") => .Ecdh25519,
+                (22, "2b06010401da470f01") => .Ed25519,
+                _ => .Other,
+            }
+            if algo is .Ed25519 || algo is .Ecdh25519 {
+                // A byte in front says that it is written in the way of the curve.
+                if nums[0].len() != 33 || nums[0][0] != 0x40 { fail Unreadable {} }
+                nums[0] = nums[0][1..].to_vec()
+            }
+            if kind == 18 {
+                let how: Vec<u8> = r.take(b, r.take(b, 1)?[0].to_u64())?
+                if how.len() != 3 || how[0] != 1 { fail Unreadable {} }
+                wraps = (how[1], how[2])
+            }
+        }
+        25 | 27 => {
+            nums = [r.take(b, 32)?]
+            algo = if kind == 25 { .X25519 } else { .Ed25519 }
+        }
+        _ => {}
+    }
+    let end: u64 = if algo is .Other { b.len() } else { r.at }
+    let body: Vec<u8> = b[0..end].to_vec()
+    let print: Vec<u8> = std.crypto.sha1(framed(body)).to_vec()
+    (Half { algo, body, created, nums, wraps, print }, end)
+}
+
+/// A key as it is counted into a signature and into its fingerprint.
+fn framed(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x99u8, ((body.len() >> 8) & 255).to_u8(), (body.len() & 255).to_u8()]
+    out.push_bytes(body)
+    out
+}
+
+/// The last eight bytes of a fingerprint, which many things name a key by.
+fn Half.id(h: Half) -> str { std.enc.hex_str(h.print[h.print.len() - 8..]) }
+
+/// A signature, before anybody has looked whether it fits.
+struct Mark {
+    kind: u8
+    algo: u8
+    hash: Digest
+    /// What of it is signed too.
+    head: Vec<u8>
+    left: Vec<u8>
+    nums: Vec<Vec<u8>>
+    created: i64 = 0
+    /// Seconds after the key was made, when it says that the key ends. 0 is never.
+    key_lasts: i64 = 0
+    /// Who made it, as far as it says so: a whole fingerprint, or the last of one.
+    print: str = ""
+    id: str = ""
+    flags: Option<u8> = .None
+    /// A signature inside: a key that signs says itself whose it is.
+    back: Vec<u8> = []
+    /// Something in it has to be understood, and is not.
+    strange: bool = false
+}
+
+fn mark_in(b: [u8]) -> Mark fails { Unreadable } {
+    let r: Reader = Reader { at: 0 }
+    let first: Vec<u8> = r.take(b, 6)?
+    if first[0] != 4 { fail Unreadable {} }
+    let _ = r.take(b, big(first[4..6]))?
+    let head: Vec<u8> = b[0..r.at].to_vec()
+    let hash: Digest = match first[3] { 8 => .Good { hash: .Sha256 }, 9 => .Good { hash: .Sha384 }, 10 => .Good { hash: .Sha512 }, 1 | 2 | 3 => .Weak, _ => .Unknown }
+    let m: Mark = Mark { kind: first[1], algo: first[2], hash, head, left: [], nums: [] }
+    m.notes(m.head[6..].to_vec(), true)?
+    let loose: Vec<u8> = r.take(b, big(r.take(b, 2)?))?
+    m.notes(loose, false)?
+    m.left = r.take(b, 2)?
+    match m.algo {
+        1 | 3 => m.nums = [r.number(b)?],
+        17 | 19 | 22 => m.nums = [r.number(b)?, r.number(b)?],
+        27 => m.nums = [r.take(b, 64)?],
+        _ => {}
+    }
+    m
+}
+
+/// Reads the notes in a signature. Those that are not signed only help to find the key.
+priv fn Mark.notes(mut m: Mark, b: [u8], signed: bool) fails { Unreadable } {
+    let r: Reader = Reader { at: 0 }
+    while r.at < b.len() {
+        let first: u64 = b[r.at].to_u64()
+        r.at += 1
+        let len: u64 = if first < 192 { first } else if first < 255 { (first - 192) * 256 + r.take(b, 1)?[0].to_u64() + 192 } else { big(r.take(b, 4)?) }
+        if len == 0 { fail Unreadable {} }
+        let one: Vec<u8> = r.take(b, len)?
+        let (kind, v): (u8, Vec<u8>) = (one[0] & 127, one[1..].to_vec())
+        match kind {
+            16 if v.len() == 8 => m.id = std.enc.hex_str(v),
+            32 => m.back = v,
+            33 if v.len() == 21 && signed => m.print = std.enc.hex_str(v[1..]),
+            2 if v.len() == 4 && signed => m.created = big(v).to_i64(),
+            9 if v.len() == 4 && signed => m.key_lasts = big(v).to_i64(),
+            27 if v.len() > 0 && signed => m.flags = .Some(v[0]),
+            // What the owner likes, and where the key can be had. These change nothing here, also when they say that they are important.
+            3 | 11 | 21 | 22 | 23 | 24 | 25 | 26 | 28 | 30 | 34 | 39 | 7 | 33 | 29 | 16 => {}
+            _ => if one[0] >= 128 && signed { m.strange = true },
+        }
+    }
+}
+
+/// Whether `m` was made with the key `h` over `data`.
+fn Mark.fits(m: Mark, h: Half, data: [u8]) -> Check {
+    let .Good { hash } = m.hash else { return if m.hash is .Weak { .Weak } else { .Unknown } }
+    let all: Vec<u8> = data.to_vec()
+    all.push_bytes(m.head)
+    all.push_bytes([4u8, 255])
+    for i in 0..4u64 { all.push(((m.head.len() >> (8 * (3 - i))) & 255).to_u8()) }
+    let d: Vec<u8> = digest(hash, all)
+    if d[0..2] != m.left[..] { return .Broken }
+    let r: Option<bool> = try {
+        match h.algo {
+            .Rsa if (m.algo == 1 || m.algo == 3) && m.nums.len() == 1 => {
+                if !tls.rsa_key_ok(h.nums[0], h.nums[1]) { return .Weak }
+                tls.rsa_pkcs1_verify(h.nums[0], h.nums[1], hash, d, wide(m.nums[0], h.nums[0].len())?)?
+                true
+            }
+            .EcdsaP256 if m.algo == 19 && m.nums.len() == 2 => {
+                tls.ecdsa_verify(.P256, h.nums[0], d, two_numbers(m.nums[0], m.nums[1]))?
+                true
+            }
+            .EcdsaP384 if m.algo == 19 && m.nums.len() == 2 => {
+                tls.ecdsa_verify(.P384, h.nums[0], d, two_numbers(m.nums[0], m.nums[1]))?
+                true
+            }
+            .Ed25519 if (m.algo == 22 && m.nums.len() == 2) || (m.algo == 27 && m.nums.len() == 1) => {
+                let s: Vec<u8> = if m.algo == 27 { m.nums[0].clone() } else { wide(m.nums[0], 32)? }
+                if m.algo == 22 { s.push_bytes(wide(m.nums[1], 32)?) }
+                std.crypto.ed25519_verify_bytes(tls.array32(h.nums[0]), d, s) is .Valid
+            }
+            _ => return .Unknown,
+        }
+    }
+    if r == .Some(true) { .Fits } else { .Broken }
+}
+
+/// Two numbers in the form that a signature with a curve has in S/MIME.
+priv fn two_numbers(a: [u8], b: [u8]) -> Vec<u8> {
+    let inner: Vec<u8> = []
+    let list: [Vec<u8>; 2] = [a.to_vec(), b.to_vec()]
+    for n in list {
+        let lead: bool = n.len() == 0 || n[0] >= 128
+        put_head(mut inner, 2, n.len() + (if lead { 1u64 } else { 0 }))
+        if lead { inner.push(0) }
+        inner.push_bytes(n)
+    }
+    let out: Vec<u8> = []
+    put_head(mut out, 0x30, inner.len())
+    out.push_bytes(inner)
+    out
+}
+
+/// So many signatures in one file of keys are worked out.
+priv const MOST_MARKS: u64 = 120
+
+/// The keys in a file, as text or as bytes. Only what the owner of a key has signed is believed: names, other keys, and when it ends. One that was
+/// called back is left out.
+pub fn keys_in(file: [u8]) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let left: u64 = MOST_MARKS
+    let blocks: Vec<Vec<u8>> = unarmored(file, "PUBLIC KEY BLOCK")
+    for block in blocks {
+        let r: Option<Vec<Packet>> = try packets(block)
+        let .Some(list) = move r else { continue }
+        let at: u64 = 0
+        while at < list.len() && out.len() < 20 {
+            if list[at].tag != 6 {
+                at += 1
+                continue
+            }
+            let end: u64 = at + 1
+            while end < list.len() && list[end].tag != 6 { end += 1 }
+            if key_from(list, at, end, mut left) is .Some(k) { out.push(k) }
+            at = end
+        }
+    }
+    out
+}
+
+/// The key in the packets from `at` to `end`.
+fn key_from(list: Vec<Packet>, at: u64, end: u64, mut left: u64) -> Option<Key> {
+    let read: Option<(Half, u64)> = try half_in(list[at].body)
+    let .Some((main, _)) = move read else { return .None }
+    let out: Key = Key { main, subs: [], names: [], addresses: [] }
+    let own: Vec<u8> = framed(out.main.body)
+    let i: u64 = at + 1
+    let newest: i64 = -1
+    // What the signatures after the main key, a name or another key are about.
+    let about: Vec<u8> = own.clone()
+    let name: Option<str> = .None
+    let sub: Option<Half> = .None
+    let best: i64 = -1
+    while i <= end {
+        let tag: u8 = if i < end { list[i].tag } else { 0 }
+        if tag == 2 && left > 0 {
+            let m: Option<Mark> = try mark_in(list[i].body)
+            if move m is .Some(m) && (!m.strange || m.kind == 0x20 || m.kind == 0x28 || m.kind == 0x30) && (m.id.len() == 0 || m.id == out.main.id()) && (m.print.len() == 0 || m.print == out.print()) {
+                left -= 1
+                if m.fits(out.main, about) is .Fits {
+                    match m.kind {
+                        0x20 => return .None,
+                        0x28 | 0x30 => best = std.i64.MAX,
+                        // Said about the key itself, or about a name on it. The newest one counts.
+                        0x1f | 0x10 | 0x11 | 0x12 | 0x13 if sub is .None && (m.kind == 0x1f) == (name is .None) => {
+                            if m.created > best { best = m.created }
+                            if m.created > newest {
+                                newest = m.created
+                                out.main.ends = if m.key_lasts > 0 { .Some(out.main.created + m.key_lasts) } else { .None }
+                                if m.flags is .Some(f) { out.main.signs = f & 2 != 0 } else { out.main.signs = true }
+                                if m.flags is .Some(f) { out.main.opens = f & 12 != 0 }
+                            }
+                        }
+                        0x18 if m.created > best => if sub is .Some(there) {
+                            let s: Half = there.clone()
+                            let f: u8 = m.flags ?? 0
+                            best = m.created
+                            s.ends = if m.key_lasts > 0 { .Some(s.created + m.key_lasts) } else { .None }
+                            s.opens = f & 12 != 0
+                            // Without its own word somebody could call the key of another one theirs.
+                            let back: Option<Mark> = try mark_in(m.back)
+                            s.signs = f & 2 != 0 && back is .Some(w) && w.kind == 0x19 && w.fits(s, about) is .Fits
+                            sub = .Some(s)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if tag != 2 {
+            // What came before is done with.
+            if best >= 0 && best < std.i64.MAX {
+                if name is .Some(n) && out.names.len() < 50 {
+                    out.names.push(n.clone())
+                    for a in core.parse_addresses(n) { if a.addr.len() > 0 { out.addresses.push(a.addr.clone()) } }
+                }
+                if sub is .Some(s) && out.subs.len() < 50 { out.subs.push(s.clone()) }
+            }
+            best = -1
+            name = .None
+            sub = .None
+            about = own.clone()
+            if tag == 13 {
+                name = .Some(std.text.from_utf8_lossy(list[i].body))
+                let n: u64 = list[i].body.len()
+                about.push(0xb4)
+                for k in 0..4u64 { about.push(((n >> (8 * (3 - k))) & 255).to_u8()) }
+                about.push_bytes(list[i].body)
+            } else if tag == 14 || tag == 7 {
+                let h: Option<(Half, u64)> = try half_in(list[i].body)
+                if move h is .Some((s, _)) {
+                    about.push_bytes(framed(s.body))
+                    sub = .Some(s)
+                } else { best = std.i64.MAX }
+            } else {
+                // A picture, or something newer. Nothing is believed about it.
+                best = std.i64.MAX
+            }
+        }
+        i += 1
+    }
+    if newest < 0 { return .None }
+    .Some(out)
+}
+
+/// Whether a key counted at the time `at`.
+priv fn Half.stands(h: Half, at: i64) -> bool { h.created <= at && !(h.ends is .Some(e) && at >= e) }
+
+/// Looks at a signature of OpenPGP beside what it signs. `keys` are those that are here.
+pub fn pgp_signature(file: [u8], signed: [u8], keys: Vec<Key>) -> Vec<Signer> fails { Unreadable } {
+    let blocks: Vec<Vec<u8>> = unarmored(file, "SIGNATURE")
+    if blocks.len() != 1 { fail Unreadable {} }
+    let marks: Vec<Vec<u8>> = []
+    for p in packets(blocks[0])? { if p.tag == 2 && marks.len() < MOST_SIGNERS { marks.push(p.body.clone()) } }
+    if marks.len() == 0 { fail Unreadable {} }
+    [signed_by(m, signed, keys) for m in marks]
+}
+
+/// Whose signature the packet `body` is.
+fn signed_by(body: [u8], signed: [u8], keys: Vec<Key>) -> Signer {
+    let read: Option<Mark> = try mark_in(body)
+    // Another version, which also newer programs write for new kinds of keys.
+    let .Some(m) = move read else { return Signer { check: .Unknown } }
+    let out: Signer = Signer { check: .NoKey, key: if m.print.len() > 0 { m.print.clone() } else { m.id.clone() }, at: if m.created > 0 { .Some(m.created) } else { .None } }
+    // Bytes, or text with the ends of lines that mail has.
+    if m.kind > 1 || m.strange || m.created == 0 {
+        out.check = .Unknown
+        return out
+    }
+    for k in keys {
+        let halves: Vec<Half> = [k.main.clone()]
+        halves.append_cloned(k.subs)
+        for h in halves {
+            if !(if m.print.len() > 0 { m.print == std.enc.hex_str(h.print) } else { m.id.len() > 0 && m.id == h.id() }) { continue }
+            out.key = k.print()
+            if k.names.len() > 0 {
+                let one: Vec<core.Address> = core.parse_addresses(k.names[0])
+                out.name = if one.len() > 0 && one[0].name.len() > 0 { one[0].name.clone() } else { k.names[0].clone() }
+            }
+            out.addresses = k.addresses.clone()
+            out.check = m.fits(h, signed)
+            if out.check is .Fits && (!h.signs || !h.stands(m.created) || !k.main.stands(m.created)) { out.check = .WrongKey }
+            return out
+        }
+    }
+    out
+}
