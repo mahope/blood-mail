@@ -40,12 +40,17 @@ priv fn sort_of(n: i64) -> core.FileKind {
 /// Notes the files of a message that was just added.
 priv fn note_files(mut s: Store, id: i64, account: i64, m: core.Message, raw: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     let list: Vec<core.Attachment> = m.attachments(raw)
-    for i in 0..std.num.min(list.len(), PLACES.to_u64() - 1) {
+    list.truncate(PLACES.to_u64() - 1)
+    let pictures: Vec<core.Attachment> = [f.clone() for f in list if core.file_kind(f.name, f.kind) is .Picture && f.size <= SMALL_PICTURE]
+    let hashes: Vec<i64> = [std.hash.xxh64(b, 0).to_i64() for b in m.bytes_of(raw, pictures)]
+    let next: u64 = 0
+    for i in 0..list.len() {
         let f: core.Attachment = list[i].clone()
         let sort: core.FileKind = core.file_kind(f.name, f.kind)
         let small: bool = sort is .Picture && f.size <= SMALL_PICTURE
         // Only what is small is compared, so this is quick.
-        let hash: i64 = if small { std.hash.xxh64(m.parts[f.part].bytes(raw), 0).to_i64() } else { 0 }
+        let hash: i64 = if small { hashes[next] } else { 0 }
+        if small { next += 1 }
         let layout: bool = small && (f.size <= TINY_PICTURE || is_inline(m, f.part))
         if small && !layout {
             let r: bsqlite.RowSet = rows(mut s, "SELECT id, layout FROM files WHERE hash = ? AND +size = ? AND +account = ? LIMIT 20", [num(hash), num(f.size.to_i64()), num(account)])?
@@ -72,6 +77,46 @@ fn fill_files(mut s: Store) needs { std.sys.Fs } fails { Error } {
         let raw: Vec<u8> = s.raw(int(r, i, 0))?
         let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
         if parsed is .Ok(m) { note_files(mut s, int(r, i, 0), int(r, i, 1), m, raw)? }
+    }
+}
+
+/// Before format 23 a `winmail.dat` was one file, and now the files in it are. So the files after it have other numbers, and those are noted here and in the
+/// drafts that pass such a message on without some of its files. A message that has the new numbers already is left as it is.
+fn number_files_again(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, name, kind FROM files ORDER BY id", [])?
+    let messages: Vec<i64> = []
+    for i in 0..r.len() {
+        let (m, kind): (i64, str) = ((int(r, i, 0) - 1) / PLACES, text(r, i, 2))
+        if (kind == "application/ms-tnef" || kind == "application/vnd.ms-tnef" || text(r, i, 1).lower() == "winmail.dat") && (messages.len() == 0 || messages[messages.len() - 1] != m) { messages.push(m) }
+    }
+    for id in messages {
+        let raw: Vec<u8> = s.raw(id)?
+        let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+        let .Ok(m) = parsed else { continue }
+        let list: Vec<core.Attachment> = m.attachments(raw)
+        // The part that each file was, by its old number.
+        let old: Vec<u64> = []
+        for f in list { if old.len() == 0 || old[old.len() - 1] != f.part { old.push(f.part) } }
+        let noted: u64 = ints(mut s, "SELECT count(*) FROM files WHERE id > ? AND id <= ?", [num(id * PLACES), num((id + 1) * PLACES)])?[0].to_u64()
+        if noted != std.num.min(old.len(), PLACES.to_u64() - 1) || !list.view_of().any({ f => f.inner > 0 }) { continue }
+        let account: i64 = ints(mut s, "SELECT account FROM messages WHERE id = ?", [num(id)])?.get_cloned(0) ?? 0
+        forget_files(mut s, id)?
+        note_files(mut s, id, account, m, raw)?
+        let _ = run(mut s, "UPDATE messages SET files = ? WHERE id = ?", [num(list.len().to_i64()), num(id)])?
+        for table in ["drafts", "draft_undos"] {
+            let d: bsqlite.RowSet = rows(mut s, "SELECT rowid, files FROM $table WHERE about = ? AND files <> ''", [num(id)])?
+            for i in 0..d.len() {
+                let now: Vec<str> = []
+                for n in numbers_of(text(d, i, 1)) {
+                    if n > 0 || (0 - n).to_u64() > old.len() {
+                        now.push("$n")
+                        continue
+                    }
+                    for k in 0..list.len() { if list[k].part == old[(0 - n).to_u64() - 1] { now.push("-${k + 1}") } }
+                }
+                let _ = run(mut s, "UPDATE $table SET files = ? WHERE rowid = ?", [txt(std.text.join(now, ",")), num(int(d, i, 0))])?
+            }
+        }
     }
 }
 
@@ -112,7 +157,7 @@ pub fn Store.find_files(mut s: Store, q: core.Query, accounts: Vec<i64>, layout:
     let newest: Vec<i64> = ints(mut s, "SELECT id FROM files WHERE id < ? ORDER BY id DESC LIMIT 1", [num(top)])?
     if newest.len() == 0 { return [] }
     let which: Which = Which { q: q.clone(), accounts: accounts.clone(), layout, every: [a.id for a in s.accounts()?].view_of().all({ a => accounts.contains(a) }) }
-    let ids: Vec<i64> = if q.terms.len() == 0 && q.unread is .None && q.starred is .None && q.within.len() == 0 { listed_files(mut s, which, low, newest[0] + 1, limit)? } else { found_files(mut s, which, low, newest[0] + 1, limit)? }
+    let ids: Vec<i64> = if q.terms.len() == 0 && q.unread is .None && q.id.len() == 0 && q.starred is .None && q.aside is .None && q.within.len() == 0 && q.labelled.len() == 0 { listed_files(mut s, which, low, newest[0] + 1, limit)? } else { found_files(mut s, which, low, newest[0] + 1, limit)? }
     let out: Vec<FileRow> = []
     for id in ids {
         let r: bsqlite.RowSet = rows(mut s, "SELECT name, kind, sort, size FROM files WHERE id = ?", [num(id)])?
@@ -235,7 +280,7 @@ priv const ONE_BY_ONE: u64 = 400
 
 /// With words: the messages that the search finds, and then their files. The last two months first, and then the rest.
 priv fn found_files(mut s: Store, w: Which, low: i64, to: i64, limit: u64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
-    let about: core.Query = core.Query { terms: [t.clone() for t in w.q.terms], unread: w.q.unread, attachment: false, after: .None, before: .None, account: "", kind: .None, larger: .None, smaller: .None, within: [f.clone() for f in w.q.within], starred: w.q.starred }
+    let about: core.Query = core.Query { terms: [t.clone() for t in w.q.terms], unread: w.q.unread, attachment: false, after: .None, before: .None, account: "", kind: .None, larger: .None, smaller: .None, within: [f.clone() for f in w.q.within], starred: w.q.starred, aside: w.q.aside, labelled: [l.clone() for l in w.q.labelled] }
     let out: Vec<i64> = []
     let top: i64 = (to - 1) / PLACES + 1
     let middle: i64 = std.num.max(low, top - FIRST_SPAN * SLOT)

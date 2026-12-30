@@ -30,7 +30,8 @@ These three are built first and polished most. There is one inbox for all accoun
 ### Not in version 1
 
 Calendar, chat, shared team inboxes, end-to-end encryption (PGP, S/MIME), a phone app, and a hosted service.
-The last two come later, as phases 8 and 9.
+The last two come later, as phases 8 and 9. Since then mail that is signed or encrypted can be read, but not written ([ADR 33](docs/adr/0033-signed-and-encrypted.md)), and PDFs
+are shown in the window ([ADR 32](docs/adr/0032-pdf.md)).
 Shared OAuth credentials: each user registers their own client id with Google or Microsoft.
 
 ## Architecture
@@ -79,10 +80,10 @@ Undo: **yes**, **window** (can be withdrawn for a short time) or **no**.
 | Senders | accept, block, priority, category | yes | sort |
 | Trash | move to trash, put back where it was | yes | sort |
 | Write | create, edit and delete drafts, with formatting; snippets | yes | draft |
-| Send | send, send later, unsubscribe | window | send |
+| Send | send, send later | window | send |
 | Organise | create, rename and merge folders and labels; filters, with a dry run before they apply | yes | organise |
 | Settings | add and edit accounts, aliases, notifications | yes | manage |
-| Owner | give access, approve, change the sending policy, change signatures and names, remove an account, delete forever | no | owner only |
+| Owner | leave a list, give access, approve, change the sending policy, change signatures and names, remove an account, delete forever | no | owner only |
 
 A change to many messages is all or none. Archiving, marking and undoing can also be asked to do as many as can be done, and then
 answer with those that were left as they were, and why. The audit log says for each account whether it was done, done in part or
@@ -97,14 +98,22 @@ left out as far as there is room, and the document says how many they were.
 
 Deleting is moving to the trash folder of the account, over JMAP and IMAP and with labels, and nothing else. The program never deletes a
 message forever, not even for the owner: the server empties its own trash. A server without one gets the answer that it has none, and
-never a mark of deletion. An account that is read-only says so, and nothing is changed. Deleting a folder moves its messages to trash. Where
-folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. There labels can be made, renamed and removed now
-(`make-label`, `rename-label`, `remove-label`). Elsewhere folders cannot yet.
+never a mark of deletion. An account that is read-only says so, and nothing is changed. A folder with mail in it is not deleted before the owner has moved the mail.
+Where folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. Labels and folders can be made, renamed and removed
+(`make-label`, `rename-label`, `remove-label`), and a folder that is not a label only when it is empty.
+
+The owner has nine coloured marks and any number of folders that are only in the program (`put-own`, `make-own`). They hold threads from any account, also one that is read-only, and no
+server hears of them. They say something about a thread and are not a copy of it: mail that the server deletes is gone from them too.
+
+Mail from somebody who has never written to an account before can wait in a place of its own until the owner lets the sender in (`set-new-senders`, `let-in`). It is off at first, moves nothing, and only the owner answers.
 
 ## Agents
 
 The owner wants agents to do everything with mail, including accounts, filters and folders. So the
 default for a trusted agent on an ordinary account is **manage**: every row above except *Send* and *Owner*.
+
+Rules, blocked senders, learning what spam is, the answer while the owner is away ([ADR 49](docs/adr/0049-rules.md)) and feeds ([ADR 31](docs/adr/0031-feeds.md)) are only the
+owner's: what an agent had set going would go on after it was stopped.
 
 Names, tokens, access for each account, sending, limits, the MCP server and undoing as a group are there
 ([ADR 8](docs/adr/0008-agents.md)). An agent can read signatures and never change them, because they go out with every message
@@ -127,7 +136,7 @@ and everything under *Help with mail*. A new agent has access to nothing until t
   addresses, subjects or text. Everything an agent did can be listed and undone as a group.
 - **Help with mail**: ask your mail, summaries with links to the source message, drafts in your own style, and filters written in
   plain language. The program has no language model of its own and sends no text to one. An agent that the owner chose does it, and
-  sees only what its access lets it. Who is waiting for you is found by ordinary code.
+  sees only what its access lets it. The owner asks for it at a thread (`give-task`), and the answer stands over that thread. Who is waiting for you is found by ordinary code.
 
 ### Prompt injection
 
@@ -158,7 +167,7 @@ The testable list is in [docs/research/prompt-injection.md](docs/research/prompt
 | A forged server | TLS 1.3 with full certificate and host checks and no bypass |
 | Another local program | Socket limited to the user; agents need tokens; owner actions need proof |
 | Another user of the computer | Files that only the owner can use, checked on the file that was opened; on Windows an access list of their own |
-| A crash | On Linux no core dump of a process that can hold a password |
+| A crash | On Linux and a Mac no core dump of a process that can hold a password |
 | A false or broken new version | A signature with a key that is not on GitHub, a trial before it is used, and the version before beside it. See [New versions](#new-versions) |
 | A stolen disk | Credentials in the system's credential store, or in a file encrypted with a key kept outside the data folder on a server. The mail store itself relies on disk encryption in version 1 |
 | A bug that loses mail | See below |
@@ -170,8 +179,8 @@ The testable list is in [docs/research/prompt-injection.md](docs/research/prompt
 certificates are not detected, Certificate Transparency is not checked, and only x86-64 Linux was measured for constant time. Released builds are never made with
 `--dev`. We report holes privately to the Blood project.
 
-**Where a password may go.** To a server on another computer only over TLS, and for now only from Linux and Windows. A
-Mac follows when the check of file permissions has been tried there. No setting changes it.
+**Where a password may go.** To a server on another computer only over TLS, from Linux, Windows and a Mac, where
+the check of file permissions has been tried. No setting changes it.
 
 **Not losing mail.** Early versions connect only to test servers. Real accounts are then added one at a time and
 start read-only. The client never deletes forever by itself. A send is never
@@ -186,7 +195,7 @@ The program keeps itself up to date without a question, and never leaves its own
 
 - **There now:** signed releases, the daily question, fetching in parts, putting a version in place when nobody notices, the trial, going back by itself and
   when asked, a copy of the store before it changes, and the choice between automatic, only telling and off. It works in the app, in the daemon and on the command line.
-- **Not there yet:** the app in the release for Linux. A Mac.
+- **Not there yet:** a release for a Mac. There the app is built by hand. The app for Linux is built in the release, and has not been used by anybody.
 - **Never:** a dialog, an administrator, a service, or an update that an agent can start, stop or see.
 
 ## Accounts
@@ -196,9 +205,11 @@ The program keeps itself up to date without a question, and never leaves its own
 | 1 | JMAP | Password or token | Fastest sync, and push |
 | 2 | IMAP + SMTP | Password, one for each | Most hosting providers. Both are there: reading, changing and sending |
 | 3 | Gmail, Google Workspace | App password, or OAuth with the user's own client id | Both are there, and labels are folders ([ADR 12](docs/adr/0012-provider-sign-in.md), [ADR 13](docs/adr/0013-labels.md)). Not tried with a real account yet. A client id in "testing" signs out after 7 days |
-| 4 | Microsoft 365 | OAuth through Graph with the user's own client id | Work accounts often need an administrator's consent |
+| 4 | Outlook.com, Microsoft 365 | OAuth with the user's own client id, over IMAP and SMTP | It is there ([ADR 36](docs/adr/0036-microsoft-sign-in.md)). Not tried with a real account yet. Work accounts often need an administrator's consent |
 
-A server that cannot speak TLS 1.3 is refused with an explanation.
+A server that cannot speak TLS 1.3 is refused with an explanation, and with a message to send to whoever runs it
+([what it takes](docs/old-servers.md)). One that only hangs up does not get the blame for its
+version: then the text says what else it can be.
 
 ## Design
 
@@ -217,6 +228,11 @@ follows direction 5, *Line*, in `spikes/inbox`.
   list under it, an answer goes from the address that the message came to, and a new message from the account that is open or the address
   used last. Any signature can be chosen for one message, and another address takes its own again
   ([decision](docs/adr/0019-who-it-is-from.md)).
+- **A template never goes out half filled in.** What is not known is a field with a name, `Tab` goes to the next, and `actions` refuses to send a message with one left,
+  whoever asks and however often. An address is never used as a name. Short answers are templates that are sent with two keys, and can be taken back as all mail can.
+- **A copy of everything is put in the draft, never in a message on its way.** Who gets it is seen and can be taken out, and only the owner says who it is.
+- **Send and archive is one step back.** What takes the message back puts the thread back in the inbox. It is off until the owner turns it on for answers, or asks for it.
+- **A message can be written again, or forwarded as a file**, byte for byte. An agent cannot move what is in one account to another this way.
 - **Undo stands beside what it undoes**, and Stop holds back everything an agent has written, also what is on its way.
 - **Copy as Markdown is always one key**: `M` for the message, `Shift+M` for the thread, and both for all marked threads. Formatted and plain text are in the menus, and the settings can give the keys to one of them.
 - **Marks** are for doing one thing to many: `X`, `Shift` with a move or a click, `Ctrl` with a click, `Ctrl+A`. A mark belongs
@@ -235,7 +251,9 @@ follows direction 5, *Line*, in `spikes/inbox`.
 - **Stopping agents is always at hand**: a key, the palette, and a button where the name of one is seen. A draft that an agent wrote
   or changed last says so, in the list and when it is open.
 - **The agent is one quiet line** under the message until it is needed.
-- **Keyboard for everything**, with a palette (`Ctrl+K`) that takes commands, searches and plain language.
+- **Keyboard for everything**, with a palette (`Ctrl+K`) that takes commands, searches and plain language. A command can have another key, chosen in
+  the settings, and the key it came with then says so.
+- **The window is in English, and in Danish for who chooses it.** What is in a message is never translated by the program ([decision](docs/adr/0043-languages.md)).
 - **What is written looks as it will be read.** Bold, lists, links, quotes and code are seen while writing, in the type and the
   distances of a message that is read, and no marks are. A letter that is typed is that letter. Each kind of formatting has a key, and
   buttons show while something is chosen. The signature stands under the text and is changed there
@@ -306,14 +324,15 @@ Each phase ends with something the owner can use.
 4. **Agents.** MCP server, tokens, access per account, sending rules, audit, group undo, and the server daemon.
    *Done when:* every action passes the access test, and the injection set causes nothing to leave the machine from
    an account that is closed for sending.
-5. **Gmail and Microsoft 365**, one account at a time. The code for Gmail is there, and tested against a scripted server only.
+5. **Gmail and Microsoft 365**, one account at a time. The code for both is there, and tested against a scripted server only.
 6. **Work for agents.** Summaries, search by meaning, translation and drafts in your style. The program has no language model of its
    own: an agent that the owner has let in does it, with the access it has.
-7. **macOS**.
+7. **macOS**. The app and the command line are built and tested there, and `scripts/build-mac-app.sh` makes the app that Finder shows. Left: a signature with a
+   name, releases, and using it outside tests.
 8. **Android** ([decision](docs/adr/0022-android.md)). The app runs in an emulator. It fetches in the background and tells of new mail. It
    follows the text size of the system ([decision](docs/adr/0025-size.md)). Left: a real phone.
-9. **A server that keeps the accounts the same on all devices** ([proposal](docs/adr/0020-devices.md)). It has accounts, signatures and settings, encrypted, and never
-   mail. You can run it yourself, and nothing needs it.
+9. **A server that keeps the accounts the same on all devices** ([proposal](docs/adr/0020-devices.md)). It has the accounts that you choose and your signatures, encrypted, and never
+   mail. You can run it yourself, and nothing needs it. The server, the daemon and the command line are [built](docs/adr/0027-devices-client.md). Left: the window, the phone, and using it outside tests.
 
 Our own review of TLS had to be finished before phase 3, and is. Each new version of Blood needs a look at what changed there.
 
@@ -356,10 +375,10 @@ parts above that they build on.
 |---|---|
 | Copy | 21. Copy only what is new in a thread since it was last copied. |
 | | 22. An introduction of your own before the Markdown, and names, addresses and numbers replaced by roles. The size is shown first. |
-| Approve | 23. Correct what an agent asks to send, and send it. The agent gets the difference. |
-| | 24. Say no with a reason, so that the agent can try again. |
+| Approve | 23. Correct what an agent asks to send, and send it. The agent gets the difference (built). |
+| | 24. Say no with a reason, so that the agent can try again (built). |
 | | 25. A trial for a new agent: what it would change is one pile of proposals, until you trust it. |
-| | 26. Access that ends by itself, after a time or when a task is done. |
+| | 26. Access that ends by itself, after a time or when a task is done (built). |
 | Write | 27. Spelling, with the dictionary that the system has. Nothing leaves the computer. |
 | | 28. Attach a file from a message that is here, and be told when the recipient has it already or there is a newer one. |
 | | 29. Earlier versions of a draft, seen and brought back. |
