@@ -92,14 +92,17 @@ priv const MAX_LABEL: u64 = 225
 
 priv fn good_name(name: str) -> str fails { Error } {
     let n: str = name.trim().clone()
-    if n.len() == 0 { fail .Invalid { why: "a label needs a name" } }
-    if n.len() > MAX_LABEL { fail .Invalid { why: "the name of the label is too long" } }
-    if core.clean_line(n) != n { fail .Invalid { why: "the name of a label cannot have control characters in it" } }
-    if n.starts_with("\\") || n.split("/").view_of().any({ p => p.trim().len() == 0 }) { fail .Invalid { why: "a label cannot be called that" } }
+    if n.len() == 0 { fail .Invalid { why: "it needs a name" } }
+    if n.len() > MAX_LABEL { fail .Invalid { why: "the name is too long" } }
+    if core.clean_line(n) != n { fail .Invalid { why: "the name cannot have control characters in it" } }
+    if n.starts_with("\\") || n.split("/").view_of().any({ p => p.trim().len() == 0 }) { fail .Invalid { why: "it cannot be called that" } }
     n
 }
 
-// ---- making, renaming and removing labels
+// ---- making, renaming and removing labels, and folders where they are not labels
+
+// A folder that is not a label has mail in it that is nowhere else. So it is removed only when it is empty, here and at the server, which is asked
+// right before. See docs/adr/0013-labels.md.
 
 /// Something to do with a label on the server. One that is made has no `remote`.
 @derive(Eq, Show)
@@ -108,7 +111,7 @@ pub enum Labelling {
     Remove { folder: i64, remote: str }
 }
 
-/// The account of a folder that is a label of the owner's own.
+/// A folder, or a label, of the owner's own.
 priv fn own_label(mut s: Store, folder: i64) -> Folder needs { std.sys.Fs } fails { Error } {
     for f in s.folders(.None)? {
         if f.id != folder { continue }
@@ -120,9 +123,28 @@ priv fn own_label(mut s: Store, folder: i64) -> Folder needs { std.sys.Fs } fail
 }
 
 priv fn may_label(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
-    let .Some(v) = s.server(account)? else { fail .Invalid { why: "this account has no labels on a server" } }
-    if !s.has_labels(account)? { fail .Invalid { why: "the folders on this server are not labels, so this could take mail away" } }
-    if v.read_only { fail .Invalid { why: "this account is read-only" } }
+    if ints(mut s, "SELECT id FROM accounts WHERE id = ?", [num(account)])?.len() == 0 { fail .NotFound { what: "account $account" } }
+    if s.server(account)? is .Some(v) && v.read_only { fail .Invalid { why: "this account is read-only" } }
+}
+
+/// Where folders are not labels, one can only be made in a folder that is there: some servers make those in between, and some refuse.
+priv fn has_place(mut s: Store, account: i64, name: str) needs { std.sys.Fs } fails { Error } {
+    let at: Option<u64> = try name.rfind("/")
+    let .Some(cut) = at else { return }
+    if s.has_labels(account)? { return }
+    let up: str = name[0..cut].clone()
+    for f in s.folders(.Some(account))? { if f.name == up && !(task_of(mut s, f.id)? is .Some(("remove", _))) { return } }
+    fail .Invalid { why: "there is no folder called $up to put it in" }
+}
+
+/// Whether a folder has to wait until something else is done: what is moved in it or out of it, or the folder that it gets its new place in.
+priv fn has_to_wait(mut s: Store, account: i64, folder: i64, what: str, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if s.has_labels(account)? { return false }
+    if what == "remove" { return pending_into(mut s, account, folder)? }
+    let at: Option<u64> = try name.rfind("/")
+    let .Some(cut) = at else { return false }
+    for f in s.folders(.Some(account))? { if f.name == name[0..cut] && task_of(mut s, f.id)? is .Some(_) { return true } }
+    false
 }
 
 priv fn is_free(mut s: Store, account: i64, name: str, own: i64) needs { std.sys.Fs } fails { Error } {
@@ -134,10 +156,12 @@ pub fn Store.make_label(mut s: Store, account: i64, name: str) -> i64 needs { st
     let n: str = good_name(name)?
     may_label(mut s, account)?
     is_free(mut s, account, n, 0)?
+    has_place(mut s, account, n)?
+    let server: bool = s.server(account)? is .Some(_)
     begin(mut s)?
     let r: Result<i64, Error> = try {
         let id: i64 = new_folder(mut s, account, n, "")?
-        to_do(mut s, account, id, "make", "")?
+        if server { to_do(mut s, account, id, "make", "")? }
         id
     }
     finish(mut s, r)?
@@ -148,17 +172,19 @@ pub fn Store.rename_label(mut s: Store, folder: i64, name: str) needs { std.sys.
     let n: str = good_name(name)?
     let f: Folder = own_label(mut s, folder)?
     if n == f.name { return }
-    if n.starts_with("${f.name}/") { fail .Invalid { why: "a label cannot be inside itself" } }
+    if n.starts_with("${f.name}/") { fail .Invalid { why: "it cannot be inside itself" } }
     is_free(mut s, f.account, n, folder)?
+    has_place(mut s, f.account, n)?
+    let server: bool = s.server(f.account)? is .Some(_)
     begin(mut s)?
     let r: Result<(), Error> = try {
         let had: Option<(str, str)> = task_of(mut s, folder)?
         call_it(mut s, f.account, f.name, n)?
         // One that is not made yet is made with the new name. The first name is the one that the server knows.
         match had {
-            .Some(("remove", _)) => fail .Invalid { why: "that label is being removed" },
+            .Some(("remove", _)) => fail .Invalid { why: "it is being removed" },
             .Some((_, _)) => {}
-            .None => to_do(mut s, f.account, folder, "rename", f.name)?,
+            .None => if server { to_do(mut s, f.account, folder, "rename", f.name)? },
         }
     }
     finish(mut s, r)?
@@ -173,9 +199,13 @@ priv fn call_it(mut s: Store, account: i64, old: str, new: str) needs { std.sys.
     }
 }
 
-/// Removes a label. The messages stay where they are otherwise. It cannot be undone.
+/// Removes a label. The messages stay where they are otherwise. It cannot be undone. A folder that is not a label has to be empty.
 pub fn Store.remove_label(mut s: Store, folder: i64) needs { std.sys.Fs } fails { Error } {
     let f: Folder = own_label(mut s, folder)?
+    if !s.has_labels(f.account)? {
+        if f.total > 0 { fail .Invalid { why: "there is mail in ${f.name}. Move it somewhere else first" } }
+        if s.folders(.Some(f.account))?.view_of().any({ x => x.name.starts_with("${f.name}/") }) { fail .Invalid { why: "there are folders in ${f.name}. Remove those first" } }
+    }
     begin(mut s)?
     let r: Result<(), Error> = try {
         let linked: bool = ints(mut s, "SELECT folder FROM folder_links WHERE folder = ?", [num(folder)])?.len() > 0
@@ -204,6 +234,7 @@ pub fn Store.label_to_change(mut s: Store, account: i64) -> Option<Labelling> ne
         let .Some((what, _)) = task_of(mut s, id)? else { continue }
         let r: bsqlite.RowSet = rows(mut s, "SELECT l.remote, f.name FROM folder_links l JOIN folders f ON f.id = l.folder WHERE l.folder = ?", [num(id)])?
         if what == "make" { continue }
+        if r.len() > 0 && has_to_wait(mut s, account, id, what, text(r, 0, 1))? { continue }
         if r.len() == 0 {
             // Somebody else has removed it, or given it another name.
             let _ = run(mut s, "DELETE FROM label_tasks WHERE folder = ?", [num(id)])?
