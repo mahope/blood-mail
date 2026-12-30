@@ -21,7 +21,8 @@ same, and there is only one thing to draw. No picture is in it. A picture that a
 
 **Text is taken for Markdown only when it has something that nobody writes for another reason:** a link with words, words between `**`, code
 between lines of backticks, a table with a line under its headings, or a heading that stands alone. A list, a `*`, a `_` in the name of a file
-or a line of dashes is not enough. When in doubt it is ordinary text. The owner can still choose Markdown for it.
+or a line of dashes is not enough. When in doubt it is ordinary text. That would look
+the same as Markdown, so then there are no buttons to choose with.
 
 **Drawings and columns** in a text keep their spaces, and are shown in letters of one width. That is so when more than half of the lines in a paragraph,
 and at least two, have columns that are far apart or are drawn with signs. What is under the line before a signature never is, and neither are lines such as "From:" and "Sent:" above an earlier message.
