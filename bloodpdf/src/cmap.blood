@@ -1,0 +1,382 @@
+/// CMaps: character codes to CIDs (PDF 32000-1, 9.7.5) and to Unicode (9.10.3).
+namespace bloodpdf
+
+@derive(Copy)
+struct CodeRange { n: u32, lo: u32, hi: u32, to: u32 }
+
+pub struct CMap {
+    /// Vertical writing.
+    pub vertical: bool = false
+    priv spaces: Vec<CodeRange>
+    priv ranges: Vec<CodeRange>
+    /// CIDs that stand in for codes without one.
+    priv spare: Vec<CodeRange> = []
+    priv texts: Map<u64, str>
+    priv sorted: bool = false
+}
+
+pub fn CMap.new() -> CMap { CMap { spaces: [], ranges: [], texts: Map.new() } }
+
+/// Two-byte codes that are CIDs already.
+pub fn CMap.identity(vertical: bool) -> CMap {
+    let c = CMap.new()
+    c.vertical = vertical
+    c.spaces.push(CodeRange { n: 2, lo: 0, hi: 0xFFFF, to: 0 })
+    c.ranges.push(CodeRange { n: 2, lo: 0, hi: 0xFFFF, to: 0 })
+    c.sorted = true
+    c
+}
+
+/// One of Adobe's predefined CMaps, such as `UniJIS-UTF16-H`.
+pub fn CMap.predefined(name: str) -> Option<CMap> {
+    if name == "Identity-H" || name == "Identity" { return .Some(CMap.identity(false)) }
+    if name == "Identity-V" { return .Some(CMap.identity(true)) }
+    let .Some(d) = packed_entry(name) else { return .None }
+    let c = CMap.new()
+    load_packed_cmap(d, mut c)
+    c.sort()
+    .Some(c)
+}
+
+priv fn packed_entry(name: str) -> Option<Vec<u8>> {
+    for l in CMAP_INDEX.lines() {
+        let w = l.split(" ")
+        if w.len() == 3 && w[0] == name {
+            let at = std.num.parse_u64(w[1]) ?? 0
+            let n = std.num.parse_u64(w[2]) ?? 0
+            let all = unpack_data(CMAP_DATA)
+            if at + n > all.len() { return .None }
+            return .Some(all.view_of()[at..at + n].to_vec())
+        }
+    }
+    .None
+}
+
+priv fn varint(d: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    let sh: u64 = 0
+    while at < d.len() && sh < 63 {
+        let b = d[at].to_u64()
+        at += 1
+        v |= (b & 127) << sh
+        if b < 128 { break }
+        sh += 7
+    }
+    v
+}
+
+priv fn zigzag(v: u64) -> i64 { if v % 2 == 0 { (v / 2).to_i64() } else { -((v / 2).to_i64()) - 1 } }
+
+priv fn load_packed_cmap(d: [u8], mut c: CMap) {
+    if d.len() < 2 { return }
+    let n = d[1].to_u64()
+    if n > 0 {
+        let base = std.text.from_utf8_lossy(d[2..2 + n])
+        if packed_entry(base) is .Some(b) { load_packed_cmap(b, mut c) }
+    }
+    c.vertical = d[0] == 1
+    let at = 2 + n
+    for _ in 0..varint(d, mut at) {
+        let k = varint(d, mut at).to_u32()
+        let lo = varint(d, mut at).to_u32()
+        let hi = varint(d, mut at).to_u32()
+        c.spaces.push(CodeRange { n: k, lo, hi, to: 0 })
+    }
+    let count = varint(d, mut at)
+    let ph: u64 = 0
+    let pc: i64 = 0
+    let pk: u64 = 0
+    // Ranges read later override earlier ones, so a -V map goes after its -H base.
+    for _ in 0..count {
+        let k = varint(d, mut at)
+        if k != pk { ph = 0 }
+        pk = k
+        let lo = ph + varint(d, mut at)
+        let hi = lo + varint(d, mut at)
+        let cid = pc + zigzag(varint(d, mut at))
+        c.ranges.push(CodeRange { n: k.to_u32(), lo: lo.to_u32(), hi: hi.to_u32(), to: cid.to_u32() })
+        ph = hi
+        pc = cid + (hi - lo).to_i64()
+    }
+}
+
+/// The CID to Unicode table of an Adobe character collection such as `Adobe-Japan1`.
+pub fn CMap.collection_unicode(collection: str) -> Option<CMap> {
+    let .Some(d) = packed_entry("$collection-UCS2") else { return .None }
+    let c = CMap.new()
+    let at: u64 = 0
+    let pc: u64 = 0
+    let pu: i64 = 0
+    for _ in 0..varint(d, mut at) {
+        let lo = pc + varint(d, mut at)
+        let hi = lo + varint(d, mut at)
+        let u = pu + zigzag(varint(d, mut at))
+        c.ranges.push(CodeRange { n: 2, lo: lo.to_u32(), hi: hi.to_u32(), to: u.to_u32() })
+        pc = hi
+        pu = u + (hi - lo).to_i64()
+    }
+    c.sorted = true
+    .Some(c)
+}
+
+/// Sorts for binary search. Overlaps are flattened so that the later definition wins.
+priv fn CMap.sort(mut c: CMap) {
+    let plain = true
+    for i in 1..std.num.max(c.ranges.len(), 1) {
+        let a = c.ranges[i - 1]
+        let b = c.ranges[i]
+        if b.n < a.n || (b.n == a.n && b.lo <= a.hi) { plain = false }
+    }
+    c.sorted = plain
+    if plain { return }
+    // Split the first map's ranges around every later override.
+    let idx: Vec<(u64, u64)> = []
+    for i in 0..c.ranges.len() { idx.push(((c.ranges[i].n.to_u64() << 32) | c.ranges[i].lo.to_u64(), i)) }
+    idx.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<CodeRange> = []
+    let owner: Vec<u64> = []
+    for p in idx {
+        let r = c.ranges[p.1]
+        while true {
+            if out.len() == 0 { break }
+            let last = out[out.len() - 1]
+            if last.n != r.n || last.hi < r.lo { break }
+            let who = owner[owner.len() - 1]
+            if who > p.1 {
+                // The range in place is newer: keep only what sticks out past it.
+                if r.hi <= last.hi {
+                    r.n = 0
+                    break
+                }
+                r = CodeRange { n: r.n, lo: last.hi + 1, hi: r.hi, to: r.to + (last.hi + 1 - r.lo) }
+                break
+            }
+            // The new one is newer: cut the old one, keeping its tail.
+            out.truncate(out.len() - 1)
+            owner.truncate(owner.len() - 1)
+            if last.lo < r.lo {
+                out.push(CodeRange { n: last.n, lo: last.lo, hi: r.lo - 1, to: last.to })
+                owner.push(who)
+            }
+            out.push(r)
+            owner.push(p.1)
+            if last.hi > r.hi {
+                out.push(CodeRange { n: last.n, lo: r.hi + 1, hi: last.hi, to: last.to + (r.hi + 1 - last.lo) })
+                owner.push(who)
+            }
+            r.n = 0
+            break
+        }
+        if r.n != 0 {
+            out.push(r)
+            owner.push(p.1)
+        }
+    }
+    c.ranges = move out
+    c.sorted = true
+}
+
+/// Parses an embedded CMap or ToUnicode stream.
+pub fn CMap.parse(d: [u8]) -> CMap {
+    let c = CMap.new()
+    let at: u64 = 0
+    let last: Obj = .Null
+    let before: Obj = .Null
+    while true {
+        let t = next_token(d, mut at)
+        match move t {
+            .Eof => break
+            .Word(w) => {
+                if w == "usecmap" {
+                    if CMap.predefined(last.name_str()) is .Some(b) {
+                        c.spaces = b.spaces.clone()
+                        c.ranges = b.ranges.clone()
+                    } else if last.name_str().ends_with("-UCS2") {
+                        let n = last.name_str()
+                        if CMap.collection_unicode(n[0..n.len() - 5]) is .Some(b) { c.ranges = b.ranges.clone() }
+                    }
+                } else if w == "def" {
+                    if before.is_name("WMode") { c.vertical = (last.as_int() ?? 0) == 1 }
+                } else if w == "begincodespacerange" { read_ranges(d, mut at, mut c, 0) }
+                else if w == "begincidrange" { read_ranges(d, mut at, mut c, 1) }
+                else if w == "begincidchar" { read_ranges(d, mut at, mut c, 2) }
+                else if w == "beginnotdefrange" { read_ranges(d, mut at, mut c, 5) }
+                else if w == "beginnotdefchar" { read_ranges(d, mut at, mut c, 6) }
+                else if w == "beginbfrange" { read_ranges(d, mut at, mut c, 3) }
+                else if w == "beginbfchar" { read_ranges(d, mut at, mut c, 4) }
+            }
+            .Value(v) => {
+                before = move last
+                last = move v
+            }
+            _ => {}
+        }
+    }
+    c.sort()
+    c
+}
+
+priv fn code_of(b: [u8]) -> u32 {
+    let v: u32 = 0
+    for i in 0..std.num.min(b.len(), 4) { v = (v << 8) | b[i].to_u32() }
+    v
+}
+
+priv fn text_key(n: u32, code: u32) -> u64 { (n.to_u64() << 32) | code.to_u64() }
+
+priv fn read_ranges(d: [u8], mut at: u64, mut c: CMap, kind: u64) {
+    while true {
+        let a = next_token(d, mut at)
+        let .Value(.Str(lo)) = a else { return }
+        let n = std.num.min(lo.len(), 4).to_u32()
+        let l = code_of(lo)
+        if kind == 6 {
+            let v = next_token(d, mut at)
+            if v is .Value(.Int(cid)) { c.spare.push(CodeRange { n, lo: l, hi: l, to: cid.to_u32() }) }
+            continue
+        }
+        if kind == 2 {
+            let v = next_token(d, mut at)
+            if v is .Value(.Int(cid)) { c.ranges.push(CodeRange { n, lo: l, hi: l, to: cid.to_u32() }) }
+            continue
+        }
+        if kind == 4 {
+            let v = next_token(d, mut at)
+            if v is .Value(.Str(s)) { c.texts.insert(text_key(n, l), bf_text(s)) }
+            continue
+        }
+        let b = next_token(d, mut at)
+        let .Value(.Str(hi)) = b else { return }
+        let h = code_of(hi)
+        if kind == 0 {
+            c.spaces.push(CodeRange { n, lo: l, hi: h, to: 0 })
+            continue
+        }
+        let v = next_token(d, mut at)
+        if kind == 1 {
+            if v is .Value(.Int(cid)) { if h >= l { c.ranges.push(CodeRange { n, lo: l, hi: h, to: cid.to_u32() }) } }
+            continue
+        }
+        if kind == 5 {
+            if v is .Value(.Int(cid)) { c.spare.push(CodeRange { n, lo: l, hi: h, to: cid.to_u32() }) }
+            continue
+        }
+        if h < l || h - l > 0xFFFF { continue }
+        if v is .Value(.Str(s)) {
+            // Only the last byte counts up.
+            let u = bf_text(s)
+            let one: Vec<u32> = []
+            for ch in u.chars() { let v: u32 = ch
+                one.push(v) }
+            if one.len() == 1 { c.ranges.push(CodeRange { n, lo: l, hi: h, to: one[0] }) }
+            else if one.len() > 1 {
+                for k in 0..h - l + 1 {
+                    let t: str = ""
+                    for i in 0..one.len() { push_cp(mut t, if i + 1 == one.len() { one[i] + k } else { one[i] }) }
+                    c.texts.insert(text_key(n, l + k), move t)
+                }
+            }
+        } else if v is .ArrOpen {
+            let k = l
+            while true {
+                let e = next_token(d, mut at)
+                if e is .Value(.Str(s)) {
+                    if k <= h { c.texts.insert(text_key(n, k), bf_text(s)) }
+                    k += 1
+                } else { break }
+            }
+        }
+    }
+}
+
+priv fn bf_text(s: [u8]) -> str {
+    if s.len() == 1 {
+        let t: str = ""
+        push_cp(mut t, s[0].to_u32())
+        return t
+    }
+    utf16_text(s, true)
+}
+
+/// Takes the next code from a string: its value and byte length.
+pub fn CMap.next_code(c: CMap, s: [u8], at: u64) -> (u32, u64) {
+    let v: u32 = 0
+    let shortest: u64 = 4
+    for n in 1..5u64 {
+        if at + n > s.len() { break }
+        v = (v << 8) | s[at + n - 1].to_u32()
+        for r in c.spaces {
+            if r.n.to_u64() == n && in_space(r, v) { return (v, n) }
+            if r.n.to_u64() < shortest { shortest = r.n.to_u64() }
+        }
+    }
+    if c.spaces.len() == 0 { shortest = 2 }
+    // Not in any code space: consume the shortest code's length.
+    let n = std.num.min(shortest, s.len() - at)
+    (code_of(s[at..at + n]), n)
+}
+
+/// Each byte has its own range, so `<8140> <9FFC>` doesn't hold `<8200>`.
+priv fn in_space(r: CodeRange, v: u32) -> bool {
+    let i: u32 = 0
+    while i < r.n {
+        let sh = i * 8
+        let b = (v >> sh) & 255
+        if b < ((r.lo >> sh) & 255) || b > ((r.hi >> sh) & 255) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The CID (or, in a ToUnicode map, the code point) for a code of `n` bytes.
+pub fn CMap.lookup(c: CMap, code: u32, n: u64) -> Option<u32> {
+    if !c.sorted {
+        let i = c.ranges.len()
+        while i > 0 {
+            i -= 1
+            let r = c.ranges[i]
+            if r.n.to_u64() == n && code >= r.lo && code <= r.hi { return .Some(r.to + (code - r.lo)) }
+        }
+        return .None
+    }
+    let lo: u64 = 0
+    let hi = c.ranges.len()
+    let k = n.to_u32()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = c.ranges[mid]
+        if r.n < k || (r.n == k && r.hi < code) { lo = mid + 1 }
+        else if r.n > k || r.lo > code { hi = mid }
+        else { return .Some(r.to + (code - r.lo)) }
+    }
+    .None
+}
+
+/// The CID to show for a code of `n` bytes, which can be the map's stand-in for unknown codes.
+pub fn CMap.cid(c: CMap, code: u32, n: u64) -> u32 {
+    if c.lookup(code, n) is .Some(v) { return v }
+    for r in c.spare { if r.n.to_u64() == n && code >= r.lo && code <= r.hi { return r.to } }
+    0
+}
+
+/// Puts another map on top: where both have a code, `over` wins.
+fn CMap.overlay(mut c: CMap, over: CMap) {
+    for r in over.spaces { c.spaces.push(r) }
+    for r in over.ranges { c.ranges.push(r) }
+    for r in over.spare { c.spare.push(r) }
+    c.sort()
+}
+
+/// The Unicode text for a code, from a ToUnicode map. Producers often get the code length
+/// wrong, so any length matches when the exact one doesn't.
+pub fn CMap.text(c: CMap, code: u32, n: u64) -> Option<str> {
+    for k in [n, 1u64, 2, 3, 4] {
+        if c.texts.lookup(text_key(k.to_u32(), code)) is .Some(s) { return .Some(s) }
+        if c.lookup(code, k) is .Some(u) {
+            let s: str = ""
+            push_cp(mut s, u)
+            return .Some(s)
+        }
+    }
+    .None
+}

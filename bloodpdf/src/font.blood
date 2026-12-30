@@ -1,0 +1,584 @@
+/// PDF font dictionaries: character codes to glyphs, widths and Unicode.
+namespace bloodpdf
+
+@derive(Copy, Eq, Show)
+pub enum FontKind { Type1, TrueType, Type0, Type3 }
+
+enum Program { None, TrueType(Ttf), Cff(Cff) }
+
+/// A font ready to decode and draw text.
+pub struct Font {
+    pub kind: FontKind
+    /// `/BaseFont`, without a subset prefix.
+    pub name: str
+    pub embedded: bool
+    pub vertical: bool
+    /// Glyph names of a simple font by code.
+    pub encoding: Vec<str>
+    /// Type 3: glyph procedures by name, and the font's resources.
+    pub char_procs: Dict
+    pub resources: Option<Dict>
+    pub matrix: Matrix
+    pub ascent: f64
+    pub descent: f64
+    pub flags: u64
+    priv program: Program
+    priv widths: Vec<f64>
+    priv cid_widths: Map<u32, f64>
+    priv default_width: f64
+    priv v_default: (f64, f64)
+    priv v_metrics: Map<u32, (f64, f64, f64)>
+    priv cmap: CMap
+    priv to_unicode: Option<CMap>
+    priv cid_unicode: Option<CMap>
+    priv cid_to_gid: Vec<u8>
+    priv gid_unicode: Map<u32, u32>
+    priv gids: Vec<u32>
+    priv texts: Vec<str>
+    priv fake_bold: bool
+    priv fake_italic: bool
+    /// Widths of the substitute's own glyphs, to squeeze it into the PDF's widths.
+    priv substitute: bool
+}
+
+/// One decoded character.
+pub struct Char {
+    pub code: u32
+    pub bytes: u64
+    pub cid: u32
+    pub gid: u32
+    /// Advance in 1/1000 em: horizontal, or vertical (negative is down) in vertical fonts.
+    pub width: f64
+    /// Offset from the horizontal to the vertical origin, for vertical fonts.
+    pub origin: (f64, f64)
+    pub text: str
+}
+
+/// Extra fonts to use for text whose font isn't embedded.
+pub struct Fallback { pub name: str, pub data: Vec<u8> }
+
+pub fn Doc.load_font(d: Doc, m: Dict, names: GlyphNames, fallbacks: [Fallback]) -> Font fails { Error } {
+    let sub = d.get_name(m, "Subtype")
+    let kind: FontKind = match sub {
+        "Type0" => .Type0
+        "Type3" => .Type3
+        "TrueType" => .TrueType
+        _ => .Type1
+    }
+    let base = d.get_name(m, "BaseFont")
+    let bb: [u8] = base
+    let short: str = if bb.len() > 7 && bb[6] == '+' { base[7..].clone() } else { base.clone() }
+    let f = Font {
+        kind, name: short, embedded: false, vertical: false, encoding: Vec.filled(256, ""), char_procs: Dict.new()
+        resources: .None, matrix: Matrix.scale(0.001, 0.001), ascent: 750.0, descent: -250.0, flags: 0, program: .None
+        widths: Vec.filled(256, 0.0), cid_widths: Map.new(), default_width: 0.0, v_default: (880.0, -1000.0)
+        v_metrics: Map.new(), cmap: CMap.new(), to_unicode: .None, cid_unicode: .None, cid_to_gid: []
+        gid_unicode: Map.new(), gids: Vec.filled(256, 0), texts: Vec.filled(256, ""), fake_bold: false
+        fake_italic: false, substitute: false
+    }
+    if d.get(m, "ToUnicode") is .Stream(s) {
+        let data = d.decode(s) catch { _ => [] }
+        if data.len() > 0 { f.to_unicode = .Some(CMap.parse(data)) }
+    }
+    if kind is .Type0 { d.load_type0(m, mut f, names, fallbacks)? } else { d.load_simple(m, mut f, names, fallbacks) }
+    f
+}
+
+priv fn Doc.descriptor(d: Doc, m: Dict, mut f: Font) {
+    let .Some(fd) = d.get_dict(m, "FontDescriptor") else { return }
+    f.flags = std.num.max(d.get_int(fd, "Flags", 0), 0).to_u64()
+    let a = d.get_f64(fd, "Ascent", 0.0)
+    let de = d.get_f64(fd, "Descent", 0.0)
+    if a != 0.0 { f.ascent = a }
+    if de != 0.0 { f.descent = if de > 0.0 { -de } else { de } }
+    f.default_width = d.get_f64(fd, "MissingWidth", 0.0)
+    for k in ["FontFile", "FontFile2", "FontFile3"] {
+        if d.get(fd, k) is .Stream(s) {
+            let data = d.decode(s) catch { _ => [] }
+            if data.len() < 4 { continue }
+            f.program = load_program(data)
+            if !(f.program is .None) {
+                f.embedded = true
+                return
+            }
+        }
+    }
+}
+
+/// Recognises a font program by its content, because `/Subtype` is often wrong.
+priv fn load_program(data: Vec<u8>) -> Program {
+    let k = u32_at(data, 0)
+    if k == 0x00010000 || k == 0x74727565 || k == 0x4F54544F || k == 0x74746366 {
+        let t = try Ttf.parse(data.clone())
+        match move t {
+            .Ok(x) => {
+                if x.is_cff() {
+                    let c = try Cff.parse(x.table_data("CFF ").to_vec())
+                    match move c {
+                        .Ok(y) => return .Cff(y)
+                        .Err(_) => return .None
+                    }
+                }
+                return .TrueType(x)
+            }
+            .Err(_) => return .None
+        }
+    }
+    let c = if data[0] == 1 { try Cff.parse(data.clone()) } else { try Cff.parse_type1(data) }
+    match move c {
+        .Ok(y) => .Cff(y)
+        .Err(_) => .None
+    }
+}
+
+priv fn Doc.load_simple(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallbacks: [Fallback]) {
+    d.descriptor(m, mut f)
+    let core_name = core_font_name(f.name)
+    let symbolic = (f.flags & 4) != 0 && (f.flags & 32) == 0
+    // Encoding: the base, then /Differences.
+    let enc = d.get(m, "Encoding")
+    let base: Option<Vec<str>> = .None
+    let named = false
+    if enc is .Name(n) { base = base_encoding(n) }
+    if enc is .Dict(e) { base = base_encoding(d.get_name(e, "BaseEncoding")) }
+    if base is .Some(_) { named = true }
+    if base is .Some(v) { f.encoding = v.clone() } else {
+        let own = false
+        if f.program is .Cff(c) {
+            f.encoding = c.encoding.clone()
+            own = true
+        }
+        if !own {
+            let done = false
+            if core_name is .Some(cn) {
+                if cn == "Symbol" || cn == "ZapfDingbats" {
+                    if CoreFont.load(cn) is .Some(cf) {
+                        f.encoding = cf.encoding.clone()
+                        done = true
+                    }
+                }
+            }
+            if !done && !(symbolic && f.embedded) { f.encoding = table_names(ENC_STANDARD) }
+        }
+    }
+    let diffs = false
+    if enc is .Dict(e) {
+        if d.get_arr(e, "Differences") is .Some(xs) {
+            let code: u64 = 0
+            for x in xs {
+                match d.resolve(x) {
+                    .Name(n) => {
+                        if code < 256 { f.encoding[code] = n.clone() }
+                        code += 1
+                        diffs = true
+                    }
+                    v => { if v.as_int() is .Some(i) { code = std.num.max(i, 0).to_u64() } }
+                }
+            }
+        }
+    }
+    if f.kind is .Type3 {
+        if d.get_dict(m, "CharProcs") is .Some(cp) { f.char_procs = cp.to_owned() }
+        if d.get_dict(m, "Resources") is .Some(r) { f.resources = .Some(r.to_owned()) }
+        f.matrix = Matrix.from_nums(d.get_nums(m, "FontMatrix"))
+        f.embedded = true
+    }
+    // Widths.
+    let first = d.get_int(m, "FirstChar", 0)
+    let ws = d.get_nums(m, "Widths")
+    let have: Vec<bool> = Vec.filled(256, false)
+    for i in 0..ws.len() {
+        let c = first + i.to_i64()
+        if c >= 0 && c < 256 {
+            f.widths[c.to_u64()] = ws[i]
+            have[c.to_u64()] = true
+        }
+    }
+    // Substitute a program when none is embedded.
+    let cn: str = ""
+    if !f.embedded {
+        for fb in fallbacks {
+            if fb.name == f.name && f.program is .None { f.program = load_program(fb.data) }
+        }
+        cn = match core_name {
+            .Some(n) => n.clone()
+            .None => guess_core(f)
+        }
+        if f.program is .None {
+            let c = try Cff.parse(core_font_program(cn))
+            match move c {
+                .Ok(y) => f.program = .Cff(y)
+                .Err(_) => {}
+            }
+        }
+        f.substitute = true
+    }
+    if ws.len() == 0 && !(f.kind is .Type3) {
+        if core_name is .Some(n) {
+            if CoreFont.load(n) is .Some(cf) {
+                for c in 0..256 {
+                    if cf.widths.lookup(f.encoding[c]) is .Some(w) {
+                        f.widths[c] = w
+                        have[c] = true
+                    }
+                }
+                f.ascent = if cf.ascent != 0.0 { cf.ascent } else { cf.bbox.y1 }
+                f.descent = if cf.descent != 0.0 { cf.descent } else { cf.bbox.y0 }
+            }
+        }
+    }
+    for c in 0..256 {
+        f.gids[c] = if f.kind is .Type3 { 0 } else { simple_gid(f, c.to_u32(), names, named || diffs, symbolic) }
+        if !have[c] {
+            f.widths[c] = f.default_width
+            if ws.len() == 0 && f.default_width == 0.0 && !(f.kind is .Type3) { f.widths[c] = f.program_width(f.gids[c]) ?? 0.0 }
+        }
+        f.texts[c] = simple_text(f, c.to_u32(), names)
+    }
+}
+
+/// The best standard font for an unknown, unembedded one.
+priv fn guess_core(f: Font) -> str {
+    let n = std.text.ascii_lower_str(f.name)
+    let bold = (f.flags & 0x40000) != 0 || n.contains("bold") || n.contains("black") || n.contains("heavy") || n.contains("demi")
+    let it = (f.flags & 64) != 0 || n.contains("italic") || n.contains("oblique")
+    let fixed = (f.flags & 1) != 0 || n.contains("mono") || n.contains("consol") || n.contains("typewriter")
+    let serif = (f.flags & 2) != 0 || n.contains("serif") || n.contains("roman") || n.contains("georgia") || n.contains("garamond") || n.contains("minion") || n.contains("cambria") || n.contains("palatino") || n.contains("bookman")
+    if n.contains("sans") { serif = false }
+    if n.contains("wingdings") || n.contains("dingbat") { return "ZapfDingbats" }
+    core_name(if fixed { 3 } else if serif { 2 } else { 1 }, bold, it)
+}
+
+priv fn simple_text(f: Font, code: u32, names: GlyphNames) -> str {
+    if f.to_unicode is .Some(u) { if u.text(code, 1) is .Some(s) { return s.clone() } }
+    let n = f.encoding[code.to_u64()].clone()
+    if n != "" {
+        // `a65` is a dingbat only in a dingbats font.
+        let named = numbered_name(n)
+        if named >= 32 && !f.name.contains("ingbat") { return char_text(named) }
+        if names.text(n) is .Some(s) { return s.clone() }
+    }
+    if f.program is .TrueType(t) {
+        let g = f.gids[code.to_u64()]
+        if g != 0 && n == "" {
+            for p in t.unicode_pairs() { if p.1 == g && (p.0 < 0xF000 || p.0 > 0xF0FF) { return char_text(p.0) } }
+        }
+    }
+    // Nothing says what the glyph means: the code itself is the best guess, as in PDFium.
+    if code >= 32 && code != 127 { char_text(code) } else { "" }
+}
+
+/// The number in names such as `g65`, `a65` or `C0065`, which stands for the code in many
+/// subset fonts; 0 if the name is not of that form.
+priv fn numbered_name(n: str) -> u32 {
+    let b: [u8] = n
+    let i: u64 = 0
+    while i < b.len() && i < 2 && (b[i] >= 'A' && b[i] <= 'Z' || b[i] >= 'a' && b[i] <= 'z') { i += 1 }
+    if i == 0 || i == b.len() || b.len() - i > 4 { return 0 }
+    let v: u32 = 0
+    for k in i..b.len() {
+        if b[k] < '0' || b[k] > '9' { return 0 }
+        v = v * 10 + (b[k] - '0').to_u32()
+    }
+    if v < 256 { v } else { 0 }
+}
+
+priv fn char_text(cp: u32) -> str {
+    let s: str = ""
+    push_cp(mut s, cp)
+    s
+}
+
+/// Glyph selection for simple fonts (9.6.6.4 for TrueType).
+priv fn simple_gid(f: Font, code: u32, names: GlyphNames, has_enc: bool, symbolic: bool) -> u32 {
+    let n: view str = f.encoding[code.to_u64()]
+    match f.program {
+        .None => 0
+        .Cff(c) => {
+            if c.is_cid { return c.glyph_for_cid(code) }
+            if n == "" { return 0 }
+            if c.glyph_named(n) is .Some(g) { return g }
+            // Same character under another name.
+            let cp = names.code_point(n)
+            if cp != 0 {
+                let other = names.name_of(cp)
+                if c.glyph_named(other) is .Some(g) { return g }
+                if f.substitute { for i in 0..c.names.len() { if c.names[i] != "" && names.code_point(c.names[i]) == cp { return i.to_u32() } } }
+            }
+            0
+        }
+        .TrueType(t) => {
+            let g: u32 = 0
+            if (has_enc && !symbolic) || f.substitute {
+                if n != "" {
+                    let cp = names.code_point(n)
+                    if cp != 0 { g = t.glyph_for(cp) }
+                    if g == 0 && t.has_cmap(1, 0) {
+                        let mac = table_names(ENC_MACROMAN)
+                        for k in 0..256 { if g == 0 && mac[k] == n { g = t.map(1, 0, k.to_u32()) } }
+                    }
+                    if g == 0 { g = t.glyph_named(n) }
+                }
+                if g != 0 { return g }
+            }
+            if t.has_cmap(3, 0) {
+                for hi in [0u32, 0xF000, 0xF100, 0xF200] { if g == 0 { g = t.map(3, 0, hi + code) } }
+            }
+            if g == 0 { g = t.map(1, 0, code) }
+            if g == 0 && n != "" {
+                let cp = names.code_point(n)
+                if cp != 0 { g = t.glyph_for(cp) }
+                if g == 0 { g = t.glyph_named(n) }
+            }
+            if g == 0 && n == "" { g = t.glyph_for(code) }
+            // A subset with no usable character map at all: codes are glyphs.
+            if g == 0 && t.cmaps.len() == 0 && t.names.len() == 0 && code.to_u64() < t.glyphs { g = code }
+            g
+        }
+    }
+}
+
+priv fn Doc.load_type0(d: Doc, m: Dict, mut f: Font, names: GlyphNames, fallbacks: [Fallback]) fails { Error } {
+    let .Some(ds) = d.get_arr(m, "DescendantFonts") else { fail .Invalid("Type0 font without a descendant") }
+    if ds.len() == 0 { fail .Invalid("Type0 font without a descendant") }
+    let .Some(df) = d.resolve(ds[0]).dict() else { fail .Invalid("bad descendant font") }
+    d.descriptor(df, mut f)
+    let enc_name: str = ""
+    match d.get(m, "Encoding") {
+        .Name(n) => {
+            enc_name = n.clone()
+            f.cmap = match CMap.predefined(n) {
+                .Some(c) => c.clone()
+                .None => CMap.identity(n.ends_with("-V"))
+            }
+        }
+        .Stream(s) => {
+            let c = CMap.parse(d.decode(s)?)
+            if c.spaces.len() == 0 { c.spaces = CMap.identity(false).spaces.clone() }
+            if d.get_int(s.dict, "WMode", 0) == 1 { c.vertical = true }
+            if d.get(s.dict, "UseCMap") is .Stream(b) {
+                // The map it builds on is embedded as well.
+                let under = CMap.parse(d.decode(b)?)
+                under.vertical = c.vertical
+                under.overlay(c)
+                                c = move under
+            } else if s.dict.get("UseCMap") is .Some(b) {
+                if c.ranges.len() == 0 { if CMap.predefined(d.resolve(b).name_str()) is .Some(p) { c.ranges = p.ranges.clone() } }
+            }
+            f.cmap = move c
+        }
+        _ => f.cmap = CMap.identity(false)
+    }
+    f.vertical = f.cmap.vertical
+    // Character collection, for Unicode when there's no ToUnicode map.
+    let ordering: str = ""
+    if d.get_dict(df, "CIDSystemInfo") is .Some(si) {
+        ordering = d.get_text(si, "Ordering") ?? ""
+        if ordering != "Identity" && ordering != "" {
+            f.cid_unicode = CMap.collection_unicode("Adobe-$ordering")
+        }
+    }
+    f.default_width = d.get_f64(df, "DW", 1000.0)
+    if d.get_arr(df, "W") is .Some(w) {
+        let i: u64 = 0
+        while i + 1 < w.len() {
+            let c = std.num.max(d.resolve(w[i]).as_int() ?? 0, 0).to_u32()
+            if d.resolve(w[i + 1]) is .Arr(xs) {
+                let k: u32 = 0
+                for x in xs {
+                    f.cid_widths.insert(c + k, d.resolve(x).as_f64() ?? 0.0)
+                    k += 1
+                }
+                i += 2
+            } else {
+                if i + 2 >= w.len() { break }
+                let last = std.num.min((d.resolve(w[i + 1]).as_int() ?? 0).to_u32(), 65535)
+                let v = d.resolve(w[i + 2]).as_f64() ?? 0.0
+                for k in c..std.num.max(last + 1, c) { f.cid_widths.insert(k, v) }
+                i += 3
+            }
+        }
+    }
+    let dw2 = d.get_nums(df, "DW2")
+    if dw2.len() >= 2 { f.v_default = (dw2[0], dw2[1]) }
+    if d.get_arr(df, "W2") is .Some(w) {
+        let i: u64 = 0
+        while i + 1 < w.len() {
+            let c = std.num.max(d.resolve(w[i]).as_int() ?? 0, 0).to_u32()
+            if d.resolve(w[i + 1]) is .Arr(_) {
+                let v = d.nums(w[i + 1])
+                let k: u64 = 0
+                while k + 3 <= v.len() {
+                    f.v_metrics.insert(c + (k / 3).to_u32(), (v[k], v[k + 1], v[k + 2]))
+                    k += 3
+                }
+                i += 2
+            } else {
+                if i + 4 >= w.len() { break }
+                let last = std.num.min((d.resolve(w[i + 1]).as_int() ?? 0).to_u32(), 65535)
+                let a = d.resolve(w[i + 2]).as_f64() ?? 0.0
+                let b = d.resolve(w[i + 3]).as_f64() ?? 0.0
+                let e = d.resolve(w[i + 4]).as_f64() ?? 0.0
+                for k in c..std.num.max(last + 1, c) { f.v_metrics.insert(k, (a, b, e)) }
+                i += 5
+            }
+        }
+    }
+    if d.get(df, "CIDToGIDMap") is .Stream(s) { f.cid_to_gid = d.decode(s) catch { _ => [] } }
+    if !f.embedded {
+        for fb in fallbacks { if f.program is .None && (fb.name == f.name || fb.name == ordering) { f.program = load_program(fb.data) } }
+        if f.program is .None {
+            let c = try Cff.parse(core_font_program(guess_core(f)))
+            match move c {
+                .Ok(y) => f.program = .Cff(y)
+                .Err(_) => {}
+            }
+        }
+        f.substitute = true
+        // The substitute is reached through Unicode.
+        if f.program is .Cff(c) {
+            for i in 0..c.names.len() {
+                let cp = names.code_point(c.names[i])
+                if cp != 0 && !f.gid_unicode.contains(cp) { f.gid_unicode.insert(cp, i.to_u32()) }
+            }
+        }
+    } else if f.to_unicode is .None && f.cid_unicode is .None {
+        // Last resort for text: the program's own character map, reversed.
+        if f.program is .TrueType(t) {
+            for p in t.unicode_pairs() { if !f.gid_unicode.contains(p.1) { f.gid_unicode.insert(p.1, p.0) } }
+        }
+    }
+    let _ = enc_name
+}
+
+/// Splits a shown string into characters.
+pub fn Font.decode(f: Font, s: [u8]) -> Vec<Char> {
+    let out: Vec<Char> = []
+    if !(f.kind is .Type0) {
+        for b in s {
+            let c = b.to_u64()
+            out.push(Char { code: b.to_u32(), bytes: 1, cid: b.to_u32(), gid: f.gids[c], width: f.widths[c], origin: (0.0, 0.0), text: f.texts[c].clone() })
+        }
+        return out
+    }
+    let at: u64 = 0
+    while at < s.len() {
+        let (code, n) = f.cmap.next_code(s, at)
+        at += std.num.max(n, 1)
+        let cid = f.cmap.cid(code, n)
+        let text: str = ""
+        let known = false
+        if f.to_unicode is .Some(u) { if u.text(code, n) is .Some(t) { text = t.clone()
+            known = true } }
+        if !known { if f.cid_unicode is .Some(u) { if u.lookup(cid, 2) is .Some(cp) { push_cp(mut text, cp)
+            known = true } } }
+        let gid = f.cid_gid(cid, text)
+        if !known && !f.substitute { if f.gid_unicode.lookup(gid) is .Some(cp) { push_cp(mut text, cp)
+            known = true } }
+        if !known && code >= 32 && f.to_unicode is .None { text = char_text(code) }
+        let w = f.cid_widths.lookup(cid) ?? f.default_width
+        let origin: (f64, f64) = (0.0, 0.0)
+        if f.vertical {
+            let vm = f.v_metrics.lookup(cid)
+            if vm is .Some(v) {
+                w = v.0
+                origin = (v.1, v.2)
+            } else {
+                origin = (w / 2.0, f.v_default.0)
+                w = f.v_default.1
+            }
+        }
+        out.push(Char { code, bytes: n, cid, gid, width: w, origin, text })
+    }
+    out
+}
+
+priv fn Font.cid_gid(f: Font, cid: u32, text: str) -> u32 {
+    if f.substitute {
+        for c in text.chars() {
+            let cp: u32 = c
+            if f.program is .TrueType(t) { return t.glyph_for(cp) }
+            return f.gid_unicode.lookup(cp) ?? 0
+        }
+        return 0
+    }
+    if f.cid_to_gid.len() > 0 { return u16_at(f.cid_to_gid, cid.to_u64() * 2).to_u32() }
+    if f.program is .Cff(c) { return c.glyph_for_cid(cid) }
+    cid
+}
+
+/// The program's own advance for a glyph, in 1/1000 em.
+pub fn Font.program_width(f: Font, gid: u32) -> Option<f64> {
+    match f.program {
+        .TrueType(t) => .Some(t.advance(gid) * 1000.0 / t.units)
+        .Cff(c) => {
+            let (_, w) = c.outline(gid)
+            match w {
+                .Some(x) => .Some(x * c.matrix.a * 1000.0)
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// The outline of a character on a 1-unit em. A substitute is squeezed to the PDF's width.
+pub fn Font.outline(f: Font, c: Char) -> Path {
+    let p = match f.program {
+        .TrueType(t) => t.outline(c.gid).transform(Matrix.scale(1.0 / t.units, 1.0 / t.units))
+        .Cff(x) => {
+            if c.gid == 0 && f.substitute { return Path.new() }
+            let (q, _) = x.outline(c.gid)
+            q.transform(x.matrix)
+        }
+        .None => Path.new()
+    }
+    if f.substitute && !f.vertical && c.width > 0.0 {
+        if f.program_width(c.gid) is .Some(w) {
+            if w > 0.0 && (c.width < w * 0.98 || (f.kind is .Type0 && c.width > w * 1.5)) {
+                return p.transform(Matrix.scale(fmin(c.width / w, 1.0), 1.0))
+            }
+        }
+    }
+    p
+}
+
+/// Encodes text for a simple font; a character it lacks is dropped.
+pub fn Font.encode_simple(f: Font, s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for ch in s.chars() {
+        let one: str = ""
+        push_cp(mut one, ch)
+        for c in 0..256 {
+            if f.texts[c] == one || (one == " " && f.encoding[c] == "space") {
+                out.push(c.to_u8())
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The width of text in a simple font, in 1/1000 em.
+pub fn Font.text_width(f: Font, s: str) -> f64 {
+    let w: f64 = 0.0
+    for b in f.encode_simple(s) { w += f.widths[b.to_u64()] }
+    w
+}
+
+/// Lets new text use a simple font that's already in the document.
+fn Font.writer(f: Font, id: Id) -> OutFont {
+    let codes: Map<u32, u32> = Map.new()
+    for c in 0..256u64 {
+        let n: u64 = 0
+        let cp: u32 = 0
+        for ch in f.texts[c].chars() {
+            n += 1
+            let v: u32 = ch
+            cp = v
+        }
+        if n == 1 && codes.lookup(cp) is .None && (f.widths[c] > 0.0 || f.encoding[c] != "") { codes.insert(cp, c.to_u32()) }
+    }
+    let up = if f.ascent > 0.0 { f.ascent } else { 750.0 }
+    simple_out_font(id, f.name, up, f.descent, up * 0.95, codes, f.widths.clone())
+}
