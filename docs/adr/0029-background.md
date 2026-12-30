@@ -16,7 +16,7 @@ all of it stopped when the window was closed. Whoever closes a mail program in t
   at the same place, message and draft, in the way that a new version already comes back.
 - **The daemon does not notice.** Nothing is hurried when only the window closes: what can still be taken back leaves when its time is over. Quitting
   beside the clock in those seconds, or from outside, asks the same question as the window does ([ADR 5](0005-sending.md)), in a window that is opened for
-  it. Without an answer the program ends when the message has left at its time.
+  it. The store knows what there is to ask about, also what was sent from the command line. Without an answer the program ends when the message has left at its time.
 - **One program for each store.** A program takes a name made from the path of its store. Whoever starts it again asks the one that has the name to show
   its window, and ends. The one that is started looks for it before anything else, so it does not count as a try of a new version. When the other one is
   ending, the new one waits for that and goes on.
@@ -30,7 +30,7 @@ all of it stopped when the window was closed. Whoever closes a mail program in t
 
 A program without a window counts as one that nobody uses. But a version that is tried has to draw its window, or nobody knows that it can. So it is only
 put in place from there when nobody has touched the computer for 15 minutes. Then the window of the new version is seen for a moment, and is gone when it
-has worked. A version on trial that is closed before that never stays: it ends, as before.
+has worked. Nothing that can still be taken back is waiting then, or the new version waits. A version on trial that is closed before that never stays: it ends, as before.
 
 ## Messages about new mail
 
@@ -49,7 +49,7 @@ has worked. A version on trial that is closed before that never stays: it ends, 
 An installer that uses the Restart Manager is heard, and so is `WM_CLOSE` to the hidden window, whose class begins with `mail.window.`. Both mean "quit". A
 `WM_CLOSE` to the window that can be seen only means what the button does, so a program that wants the files has to ask the hidden one too.
 When Windows itself is ending, the program does nothing: it is stopped where it is, the store can take that, and a message that could still be taken
-back is not sent sooner because of it.
+back is not sent sooner because of it. When the program starts after its time, it is a draft again, and that is said.
 
 ## Not done
 
