@@ -38,7 +38,7 @@ is fixed.
 - A certificate that has been revoked is not detected.
 - Certificate Transparency is not checked.
 - That the cryptography takes the same time whatever the secret is was only measured on x86-64 Linux.
-- Passwords for a server on another computer are only taken on Linux and Windows, and only over TLS. With `smtp://` the
+- Passwords for a server on another computer are only taken over TLS. With `smtp://` the
   connection begins in the open, and nothing but a greeting and the wish to encrypt is said before it is encrypted. A server
   that does not offer that is refused ([ADR 9](docs/adr/0009-smtp-sending.md)).
 - The check of signatures on new versions is Blood's own. We compared it with RFC 8032 ourselves, and nobody independent has
@@ -49,7 +49,7 @@ is fixed.
   controls the network can keep a new version away.
 - With SMTP, nobody can know whether a message was sent when the last answer of the server is lost. It is not sent again by
   itself, and the owner is told.
-- Only Linux keeps passwords out of core dumps.
+- Windows does not keep passwords out of core dumps. Linux and macOS do.
 - `ui` has no field for a password. The window draws dots and wipes what it had itself, but what is typed or pasted goes through `ui` and the keyboard
   of the system first, and they can leave copies in memory. A keyboard on a screen of a
   computer is not told that it is a password, so it can remember it. On a phone it is told, and the text goes through a field of Android, which
