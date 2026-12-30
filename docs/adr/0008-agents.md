@@ -129,6 +129,26 @@ not the name beside it, because the agent has written the name. `B` takes it bac
 whole address, all text, what it quotes and the names of the files. If there is more text than the window can draw, it says so. When the draft
 changes while the owner looks at it, there is nothing to say yes to any more.
 
+## Access that ends by itself
+
+The owner can say when access to an account ends. From that second on it is no access, for reading and for sending, whether the daemon has looked at the clock or not:
+who is asking is worked out again for each request. The daemon then takes it away as the owner would, so what the agent has asked for is over and what
+it has in line is a draft again, and the log says `ended`. It has a time for that and does not wait for somebody to ask.
+
+The time stands in the same field as the level, as `draft until 1790000000`. A version from before that knows no such level, and gives no access for a word it does
+not know. So going back to an older version never makes access last longer. A time that cannot be read has passed.
+
+**An agent that is done can give its access back**, with `end-access`. That is the one thing about access that an agent can change, because it only makes it less.
+
+## Making one in the window
+
+The token is made in the program of the window and not in the daemon, as on the command line. It goes in a file that only this user can read, in the folder
+`mail.db.agents` beside the mail, and the daemon gets the hash. The window shows where the file is and copies the line that starts `mail mcp`. It never shows the token. When the agent
+was not made, and when it is removed, the file goes too. When nobody knows whether it was made, the file stays.
+
+Removing an agent takes one more yes. Letting it send still takes the two that it took: for the account and for the agent. A phone shows the agents, but does not change
+what they can reach, because no agent runs there.
+
 ## Many changes
 
 **An agent that wants to change more than 200 messages in ten minutes is paused.** The change that goes past it is not made, not
@@ -193,9 +213,6 @@ read both.
 
 ## What is left out
 
-- To choose a level of access in the window. It is on the command line.
-- A program for each task with access that ends by itself. Access is for the agent, until the owner changes it.
 - To follow what came from which message. An agent that can read one account and send from another can carry text between them. The program
   stops a draft that answers a message from moving to another account, and nothing else. Open an account for sending only to an agent that could be trusted
   with everything it can read.
-- A list of agents in the window.

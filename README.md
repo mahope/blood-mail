@@ -378,7 +378,8 @@ go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at
   asks first. Letting agents send from an account takes one more yes.
 - **Signatures and names:** the name, the signature, and what answers get, for each address you send from. "Change the text" opens a new message
   with the signature open for writing, and the page is there again when you close it. Not on a phone.
-- **Agents:** what each can reach, and whether it goes on or is paused. What it can reach is changed with `mail agent allow`.
+- **Agents:** make one, and say what each can reach and until when, whether it can send and how much, and whether it goes on or is paused. Removing one
+  takes one more yes. Not on a phone, where no agent runs.
 - **New versions:** by themselves, only told about, or never asked for. Nothing is marked until you have chosen. A program that cannot update
   itself says why.
 - **Keyboard shortcuts:** all of them.
@@ -399,7 +400,10 @@ An agent that asks sees only the accounts it has access to and itself, and no co
 ## Agents
 
 An agent is a program that acts for you, such as a language model with tools. It gets a name, a token, and access to the
-accounts that you say, and to nothing else. This lets one read an account and write drafts there:
+accounts that you say, and to nothing else.
+
+In the window it is made under Settings, Agents: write a name, choose a level for each account, and copy what the program that is the agent has to be told.
+The token is in a file that only you can read, beside the mail, and is never shown. The same on the command line lets one read an account and write drafts there:
 
 ```sh
 build/mail agent add helper --out ~/.config/mail/helper.token   # only you can read the file
@@ -409,6 +413,9 @@ build/mail agent list
 
 The levels are `read`, `sort`, `draft`, `organise` and `manage`, and each has what comes before it. An account that the agent has
 no access to does not exist for it. `mail account private 1 on` closes an account to all of them.
+
+Access can end by itself: `mail agent allow helper 1 draft --until "in 3 days"`, or an hour, a day, 7 or 30 days in the window. What the agent has asked for or
+has in line then ends with it. An agent that is done can also give its access back, with `end_access`.
 
 **Connect it with MCP.** `mail mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io), versions 2026-07-28 and 2025-11-25, on
 standard input and output. It needs the daemon or the app to be running. Many programs take this:
