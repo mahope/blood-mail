@@ -88,9 +88,10 @@ the message for you is not asked to: that is not built, and neither is a message
 takes a thread off the lists until somebody writes in it again. A draft can ask to tell you if nobody has answered: `mail write 1 --remind 3`. That goes away by itself
 when an answer comes.
 
-The lists are made on this computer from headers, by rules that you can read in [core/turn.blood](core/turn.blood), and nobody is told. The text is not looked at, so they
-are wrong at times: a "thanks" looks like something to answer, and so does a receipt that does not say it is one. Of 1000 invented threads with newsletters, receipts
-and automatic answers, 80 were on the wrong list or missing. Mail that people really get has not been measured.
+The lists are made on this computer by rules that you can read in [core/turn.blood](core/turn.blood) and [core/machine.blood](core/machine.blood), and nobody is told. An
+answer that you sent from another of your accounts counts. What asks for something is first. The rules are wrong at times: of 1000 invented threads with newsletters,
+receipts and automatic answers, 20 were on the wrong list or missing. Mail that people really get has not been measured. `mail waiting --count` says only how many there
+are, and nothing about them.
 
 [ADR 18](docs/adr/0018-later.md) says what happens when a
 computer sleeps, its clock is changed or summer time starts.
