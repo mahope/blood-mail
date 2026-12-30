@@ -438,6 +438,80 @@ ok("the key is opened", code == 0, err)
 code, out = run([EIGHT[7]], "first")
 ok("the same way works with that too", code == 0)
 
+# ---- the watch
+title("the watch adds the eight by itself, first with the program closed")
+for a in EIGHT:
+    for h in status():
+        if h["user"] == a: mail("account", "remove", str(h["account"]))
+ok("they are gone", not set(EIGHT) & names())
+base = len(status())
+HWND = next(h for h in visible() if owner(h) == window.pid)
+U.PostMessageW.argtypes = (ctypes.c_void_p, w.UINT, w.WPARAM, w.LPARAM)
+ok("the window was never closed until now", window.poll() is None)
+r = json.loads(power(f"(Get-Process -Id {window.pid} | Select-Object WorkingSet64, PeakWorkingSet64 | ConvertTo-Json)")[1])
+print(f"  memory of the window: {r['WorkingSet64'] / 1e6:.0f} MB, at most {r['PeakWorkingSet64'] / 1e6:.0f} MB")
+U.PostMessageW(HWND, 0x10, 0, 0)
+window.wait(60)
+W = TOP / "watch"
+(W / "log").mkdir(parents=True)
+for a, b in ("add.py", "opret.py"), ("pc.py", "pc.py"), ("se.py", "se.py"), ("vagt.py", "vagt.py"): shutil.copy(HERE / a, W / b)
+import datetime, zoneinfo
+at = datetime.datetime.now(zoneinfo.ZoneInfo("Europe/Copenhagen")).replace(tzinfo=None, microsecond=0)
+(W / "times.txt").write_text(f"{at.isoformat()} {(at + datetime.timedelta(minutes=28)).isoformat()} {(at + datetime.timedelta(minutes=29)).isoformat()}\n")
+(W / "list.json").write_text(json.dumps({**BASE, "accounts": [{"address": a, "url": URL, "item": f"Mail: {a} (test)", "first": a == EIGHT[2]} for a in EIGHT]}), "utf-8")
+(W / "watch.json").write_text(json.dumps({"liste": "list.json", "tider": "times.txt", "spaerret": [], "stop": "STOP", "laas": None, "enheder": [], "slut": (at + datetime.timedelta(minutes=28)).isoformat(), "pause": 3}), "utf-8")
+(TOP / "items.json").write_text(json.dumps(items), "utf-8")
+code = subprocess.Popen([sys.executable, "-I", "-X", "utf8", str(W / "vagt.py"), str(W / "watch.json")], stdin=subprocess.DEVNULL, stdout=open(W / "out.txt", "wb"), stderr=subprocess.STDOUT, creationflags=HIDDEN)
+told = lambda: (W / "out.txt").read_text("utf-8", "replace")
+
+
+def until(word, most):
+    end = time.monotonic() + most
+    while word not in told() and time.monotonic() < end and code.poll() is None: time.sleep(1)
+    return word in told()
+
+
+ok("it waits while the program is closed", until("programmet er ikke åbent", 60), told())
+time.sleep(15)
+ok("and starts nothing itself", "mail.exe" not in power("Get-Process | ForEach-Object { $_.Name + '.exe' }")[1] and "mail-app.exe" not in power("Get-Process | ForEach-Object { $_.Name + '.exe' }")[1])
+window = subprocess.Popen([str(PROGRAM / "mail-app.exe")], cwd=PROGRAM, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ok("then it waits for two minutes", until("ikke været åbent i to minutter", 60), told())
+time.sleep(10)
+part = next((p for p in seen(window.pid, "before-writing") if p[4].split(",")[0] in ("Write", "Write C") and float(p[2]) > 0), None)
+ok("there is a button for writing", part is not None)
+if part: click(part)
+time.sleep(3)
+ok("a message is open to be written", any(p[4] == "Subject" for p in seen(window.pid, "writing")))
+# As if somebody goes to another program with the message open.
+note = subprocess.Popen(["notepad.exe"])
+time.sleep(3)
+ok("it waits while a message is open", until("der skrives måske", 200) and not set(EIGHT) & names(), told())
+note.terminate()
+time.sleep(20)
+ok("and goes on waiting", not set(EIGHT) & names())
+for h in visible():
+    if owner(h) == window.pid: U.SetForegroundWindow(h)
+part = next((p for p in seen(window.pid, "still-writing") if p[4].split(",")[0] in ("Close", "Close Esc") and float(p[2]) > 0), None)
+ok("there is a button that closes it", part is not None)
+if part: click(part)
+focus, new, tests, stop = set(), {}, 0, threading.Event()
+time.sleep(2)
+first_focus, first_seen = U.GetForegroundWindow(), visible()
+looker = threading.Thread(target=eyes, daemon=True)
+looker.start()
+try: code.wait(900)
+except subprocess.TimeoutExpired: code.kill()
+stop.set()
+looker.join()
+print("  | " + told().strip().replace("\n", "\n  | "))
+ok("the watch ends well, with all eight", code.returncode == 0 and set(EIGHT) <= names() and len(status()) == base + 8 and "af de otte 8" in told().splitlines()[-1], told()[-600:])
+order = [int(n) for n in re.findall(r"(\d): oprettet ja, som konto", told())]
+ok("the first one came first, and each was added once", order == [3, 1, 2, 4, 5, 6, 7, 8], order)
+ok("each only reads and has no server for sending", all(h["read_only"] and not h["sends_at"] for h in status()))
+ok("it writes no address or password", "@" not in told() and not any(p in told() for p in WORDS))
+ok(f"it took no focus and showed no window ({tests} looks)", focus == {first_focus} and not new, (first_focus, focus, new))
+ok("the window is still open, and nothing is left", window.poll() is None and not tasks() and not pipes())
+
 title("everything that was said to any server")
 every = {w for b in BOXES.values() for w, _ in b.said}
 print("  ", sorted(every))

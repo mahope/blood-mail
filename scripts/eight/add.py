@@ -17,7 +17,7 @@
 import datetime, json, pathlib, subprocess, sys, time, zoneinfo
 
 ROOM = 4_000_000_000  # bytes of memory that must be free there before each account and while its mail comes
-VERSION = "0.1.8"
+VERSIONS = ("0.1.7", "0.1.8")
 WAIT = 45 * 60  # seconds for one account to have all its mail
 PART = pathlib.Path(__file__).resolve().with_name("pc.py")
 # One item with exactly this name, or more with the same password. Anything else gives nothing.
@@ -105,14 +105,14 @@ def main():
     if sys.argv[2:]: time_for_one(conf)
     if len({a["address"].lower() for a in list}) != len(list) or not all(a["url"].startswith(("imaps://", "imap://127.0.0.1:")) and "@" in a["address"] for a in list): raise Stop("listen er ikke i orden")
     now = there(conf, {"what": "look", "accounts": [{"address": a["address"]} for a in list]})
-    say(f"version {VERSION}: {yes(now['version'] == VERSION)}")
+    say(f"version {' eller '.join(VERSIONS)}: {yes(now['version'] in VERSIONS)}")
     say(f"fri hukommelse: {now['free'] / 1e9:.1f} GB, nok: {yes(now['free'] >= ROOM)}, Backblaze i gang: {'ja' if now['backup'] else 'nej'}")
     say(f"konti før: {now['accounts']}, af listens {len(list)} findes {sum(x is not None for x in now['there'])}")
     before = now["accounts"]
     for n, s in enumerate(now["there"], 1):
         if s: tell(n, s)
     if any(s and not is_safe(s) for s in now["there"]): raise Stop("en konto på listen findes og er ikke en ren læsekonto. Intet er ændret")
-    if now["version"] != VERSION: raise Stop("en anden version. Intet er ændret")
+    if now["version"] not in VERSIONS: raise Stop("en anden version. Intet er ændret")
     if len(sys.argv) == 2: return 0
     lead = [n for n, a in enumerate(list) if a.get("first") is True]
     if len(lead) != 1: raise Stop("listen siger ikke, hvilken der er den første")
