@@ -75,8 +75,42 @@ def apps():
     return {int(l.split("|")[0]): l.split("|")[1].strip() for l in r.stdout.splitlines() if "|" in l}
 
 
+def with_a_window(version, backup):
+    """Windows started it, the owner opened the window, and asks for the new version there."""
+    import shutil
+    print("== with_a_window")
+    time.sleep(2)
+    shutil.rmtree(t.FOLDER)
+    shutil.copytree(backup, t.FOLDER)
+    shutil.rmtree(t.HERE)
+    t.HERE.mkdir(parents=True)
+    subprocess.run([sys.executable, str(HERE / "demo-store.py"), str(t.MAIL), str(t.STORE)], check=True)
+    t.choose(stays="yes", stay_told="yes")
+    p = t.start("--tray")
+    t.say("it starts without a window", t.until(lambda: len(t.windows(p.pid)[1]) == 1) and not t.windows(p.pid)[0])
+    time.sleep(3)
+    again = t.start()
+    t.say("the owner opens the window", t.opened(p))
+    again.wait(15)
+    time.sleep(2)
+    asks = subprocess.Popen([str(t.MAIL), "--store", str(t.STORE), "update"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    inside = f"versions{os.sep}{version}"
+    new = lambda: [pid for pid, path in apps().items() if inside in path.replace("/", os.sep)]
+    t.say("the next version runs", t.until(new, 90))
+    time.sleep(14)
+    n = new()
+    t.say("it has the window, and keeps it", len(n) == 1 and len(t.windows(n[0])[0]) == 1)
+    t.picture("16-updated-with-a-window")
+    t.say("the trial is over", "trial" not in (t.FOLDER / "versions" / "state").read_text())
+    if n: t.U.PostMessageW(t.windows(n[0])[1][0], t.CLOSE, 0, 0)
+    t.say("quitting ends all of them", t.until(lambda: not apps(), 20), apps())
+    if asks.poll() is None: asks.kill()
+
+
 def main():
     import shutil
+    backup = t.OUT.parent / "programs-before"
+    shutil.copytree(t.FOLDER, backup)
     if t.HERE.exists(): shutil.rmtree(t.HERE)
     t.HERE.mkdir(parents=True)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
@@ -130,6 +164,8 @@ def main():
     if new:
         t.U.PostMessageW(t.windows(new[0])[1][0], t.CLOSE, 0, 0)
         t.say("quitting ends all of them", t.until(lambda: not apps(), 20), apps())
+    subprocess.run(["taskkill", "/F", "/IM", "mail-app.exe"], capture_output=True)
+    with_a_window(version, backup)
     subprocess.run(["taskkill", "/F", "/IM", "mail-app.exe"], capture_output=True)
     print(f"{len(t.wrong)} wrong", *t.wrong, sep="\n  ")
     return 1 if t.wrong else 0
