@@ -32,6 +32,10 @@ list is known by the head of the message and never by its name. When a message a
 **When the rule is good enough.** Counted on 200 messages that people really got: at most 1 of 5 that are shown is wrong, and at most 1 of 10 is missing. Until
 then the group is not shown, and the list is in order of time alone.
 
+**Your way.** A line for each message, groups by sender, subject, size or files, what was archived kept faint for a week, and up to three lines of
+each message are choices, not the usual. So are hours for mail: between them the inbox is a page with the next hour and one button, "Show mail now".
+It is not a lock. Search, folders of other kinds and the daemon work as always, and nothing is said of numbers meanwhile.
+
 People are in full weight while unread. What machines send is quieter, and never bold. `P` shows only people, and says how many are hidden.
 
 ## A message and its answer
@@ -69,6 +73,9 @@ People are in full weight while unread. What machines send is quieter, and never
   and the line says so. If something had just left, the line says that too.
 - Stopping twice does not start them again. Starting is a choice of its own.
 - "No" takes one letter only while the request itself is in use, not after a click somewhere else.
+- A reason is written under the bar, over the message, so that the message can be read meanwhile. `Esc` takes the field away and not the request.
+- To correct a request opens it where drafts are written. It is the owner's from then on, and closing it sends nothing.
+- Making an agent and what it can reach are in the settings. The token is never shown, only what to copy for the program that is the agent.
 
 ## Undo, and what is on its way
 
