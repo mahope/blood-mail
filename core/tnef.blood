@@ -1,0 +1,308 @@
+namespace core
+
+// `winmail.dat`: what old Outlook makes of a message and its files (TNEF, [MS-OXTNEF]). Written from Microsoft's open
+// specifications. It is as hostile as the rest of the mail: every length is checked, and there are limits below.
+
+/// Files taken out of all such parts of a message, the ones in attached messages included.
+pub const MAX_PACKED_FILES: u64 = 100
+/// Attached messages inside each other that are opened.
+pub const MAX_PACKED_DEPTH: u64 = 3
+/// Attributes and properties that are read in all.
+pub const MAX_PACKED_FIELDS: u64 = 20_000
+
+/// What was inside.
+pub struct Packed {
+    pub files: Vec<PackedFile>
+    /// The message, when it was written as plain text, or as formatted text that is no HTML.
+    pub text: str
+    pub html: str
+    /// Something was left out: a limit, or the part is broken or cut off.
+    pub cut: bool
+}
+
+pub struct PackedFile {
+    pub name: str
+    pub kind: str
+    pub data: Vec<u8>
+}
+
+priv const SIGNATURE: u64 = 0x223E_9F78
+
+priv const ATT_SUBJECT: u64 = 0x0001_8004
+priv const ATT_BODY: u64 = 0x0002_800C
+priv const ATT_ATTACH_DATA: u64 = 0x0006_800F
+priv const ATT_ATTACH_TITLE: u64 = 0x0001_8010
+priv const ATT_ATTACH_REND: u64 = 0x0006_9002
+priv const ATT_MSG_PROPS: u64 = 0x0006_9003
+priv const ATT_ATTACHMENT: u64 = 0x0006_9005
+priv const ATT_CODEPAGE: u64 = 0x0006_9007
+
+priv const PR_BODY: u64 = 0x1000
+priv const PR_RTF: u64 = 0x1009
+priv const PR_HTML: u64 = 0x1013
+priv const PR_ATTACH_DATA: u64 = 0x3701
+priv const PR_ATTACH_FILENAME: u64 = 0x3704
+priv const PR_ATTACH_LONG_FILENAME: u64 = 0x3707
+priv const PR_ATTACH_MIME: u64 = 0x370E
+priv const PR_CODEPAGE: u64 = 0x3FDE
+
+/// Whether these bytes start as TNEF does.
+pub fn is_packed(data: [u8]) -> bool { data.len() >= 6 && le32(data, 0) == SIGNATURE }
+
+/// What is in it, or nothing when it is not TNEF.
+pub fn unpack(data: [u8]) -> Option<Packed> {
+    let room: u64 = MAX_TEXT
+    unpack_within(data, mut room)
+}
+
+/// The same, with a limit on formatted text that more than one of them share.
+fn unpack_within(data: [u8], mut room: u64) -> Option<Packed> {
+    if !is_packed(data) { return .None }
+    let out: Packed = Packed { files: [], text: "", html: "", cut: false }
+    let fields: u64 = 0
+    read_packed(data, 0, mut out, mut fields, mut room)
+    .Some(out)
+}
+
+priv fn le16(data: [u8], at: u64) -> u64 { data[at].to_u64() + data[at + 1].to_u64() * 256 }
+
+priv fn le32(data: [u8], at: u64) -> u64 { le16(data, at) + le16(data, at + 2) * 65_536 }
+
+/// Where one file is, while its attributes are read.
+priv struct Found { title: str, long: str, short: str, mime: str, from: u64, to: u64, embedded: bool }
+
+priv fn nothing_found() -> Found { Found { title: "", long: "", short: "", mime: "", from: 0, to: 0, embedded: false } }
+
+/// `room` is how many bytes of formatted text can still be unpacked, in all of it together.
+priv fn read_packed(data: [u8], depth: u64, mut out: Packed, mut fields: u64, mut room: u64) {
+    let codepage: u64 = 1252
+    let at: u64 = 6
+    let open: bool = false
+    let file: Found = nothing_found()
+    while at < data.len() {
+        // One byte of level, four of name, four of length, the value, and two of checksum.
+        if data.len() - at < 9 || fields >= MAX_PACKED_FIELDS {
+            out.cut = true
+            break
+        }
+        fields += 1
+        let id: u64 = le32(data, at + 1)
+        let size: u64 = le32(data, at + 5)
+        let from: u64 = at + 9
+        if size > data.len() - from {
+            out.cut = true
+            break
+        }
+        let to: u64 = from + size
+        let value: [u8] = data[from..to]
+        if id == ATT_CODEPAGE && size >= 4 { codepage = le32(value, 0) }
+        if id == ATT_ATTACH_REND {
+            if open { take_file(data, depth, codepage, file, mut out, mut fields, mut room) }
+            open = true
+            file = nothing_found()
+        }
+        if id == ATT_BODY && out.text.len() == 0 { out.text = packed_text(value, codepage) }
+        if id == ATT_ATTACH_TITLE { file.title = packed_text(value, codepage) }
+        if id == ATT_ATTACH_DATA {
+            file.from = from
+            file.to = to
+        }
+        if id == ATT_MSG_PROPS { read_message(value, codepage, mut out, mut fields, mut room) }
+        if id == ATT_ATTACHMENT { read_properties(value, from, codepage, mut file, mut out, mut fields) }
+        at = std.num.min(to + 2, data.len())
+    }
+    if open { take_file(data, depth, codepage, file, mut out, mut fields, mut room) }
+}
+
+priv fn take_file(data: [u8], depth: u64, codepage: u64, file: Found, mut out: Packed, mut fields: u64, mut room: u64) {
+    if file.to <= file.from { return }
+    let value: [u8] = data[file.from..file.to]
+    // An attached message is TNEF itself, after the 16 bytes that say so.
+    if file.embedded && value.len() > 16 && is_packed(value[16..value.len()]) {
+        if depth >= MAX_PACKED_DEPTH {
+            out.cut = true
+            return
+        }
+        let inner: Packed = Packed { files: [], text: "", html: "", cut: false }
+        read_packed(value[16..value.len()], depth + 1, mut inner, mut fields, mut room)
+        let said: str = if inner.html.len() > 0 { inner.html.clone() } else { inner.text.clone() }
+        if said.len() > 0 { push_file(if inner.html.len() > 0 { "attached message.html" } else { "attached message.txt" }, "", std.bytes.of_str(said).view_of().to_vec(), mut out) }
+        for f in inner.files { push_file(f.name, f.kind, f.data.clone(), mut out) }
+        if inner.cut { out.cut = true }
+        return
+    }
+    let name: str = if file.long.len() > 0 { file.long.clone() } else if file.short.len() > 0 { file.short.clone() } else { file.title.clone() }
+    push_file(name, file.mime, value.to_vec(), mut out)
+}
+
+priv fn push_file(name: str, mime: str, move data: Vec<u8>, mut out: Packed) {
+    if out.files.len() >= MAX_PACKED_FILES {
+        out.cut = true
+        return
+    }
+    let safe: str = safe_filename(name)
+    if safe.len() == 0 { safe = "file-${out.files.len() + 1}" }
+    let kind: str = clean_line(mime.lower())
+    if !kind.contains("/") || kind.len() > 200 { kind = media_type_of(safe) }
+    out.files.push(PackedFile { name: safe, kind, data })
+}
+
+priv fn packed_charset(codepage: u64) -> str { if codepage == 65001 { "utf-8" } else { "windows-$codepage" } }
+
+/// A string with a zero at its end, in the letters of the sender's computer.
+priv fn packed_text(value: [u8], codepage: u64) -> str {
+    let end: u64 = value.len()
+    while end > 0 && value[end - 1] == 0 { end -= 1 }
+    if end > MAX_TEXT { end = MAX_TEXT }
+    decode_charset(value[0..end], packed_charset(codepage))
+}
+
+priv fn wide_text(value: [u8]) -> str {
+    let end: u64 = std.num.min(value.len(), MAX_TEXT) / 2 * 2
+    while end > 0 && value[end - 2] == 0 && value[end - 1] == 0 { end -= 2 }
+    from_utf16(value[0..end], false)
+}
+
+/// One property: its number, its type, and where its first value is in the block.
+@derive(Copy)
+priv struct MapiProperty { id: u64, kind: u64, from: u64, to: u64 }
+
+/// The properties in a block, up to the first one that cannot be read.
+priv fn properties(block: [u8], mut out: Packed, mut fields: u64) -> Vec<MapiProperty> {
+    let found: Vec<MapiProperty> = []
+    if block.len() < 4 { return found }
+    let count: u64 = le32(block, 0)
+    let at: u64 = 4
+    for _ in 0..std.num.min(count, MAX_PACKED_FIELDS) {
+        if fields >= MAX_PACKED_FIELDS || block.len() - at < 4 {
+            out.cut = true
+            return found
+        }
+        fields += 1
+        let kind: u64 = le16(block, at)
+        let id: u64 = le16(block, at + 2)
+        at += 4
+        // A property with a name of its own has the name here, before its value.
+        if id >= 0x8000 {
+            if block.len() - at < 24 {
+                out.cut = true
+                return found
+            }
+            let named: bool = le32(block, at + 16) != 0
+            let n: u64 = le32(block, at + 20)
+            at += 24
+            if named {
+                if n > block.len() - at {
+                    out.cut = true
+                    return found
+                }
+                at = std.num.min(at + (n + 3) / 4 * 4, block.len())
+            }
+        }
+        let base: u64 = kind % 0x1000
+        let many: bool = kind / 0x1000 % 2 == 1
+        let width: u64 = fixed_width(base)
+        let sized: bool = base == 0x001E || base == 0x001F || base == 0x0102 || base == 0x000D
+        if width == 0 && !sized {
+            out.cut = true
+            return found
+        }
+        let values: u64 = 1
+        if many || sized {
+            if block.len() - at < 4 {
+                out.cut = true
+                return found
+            }
+            values = le32(block, at)
+            at += 4
+        }
+        for v in 0..values {
+            if fields >= MAX_PACKED_FIELDS {
+                out.cut = true
+                return found
+            }
+            fields += 1
+            let n: u64 = width
+            if sized {
+                if block.len() - at < 4 {
+                    out.cut = true
+                    return found
+                }
+                n = le32(block, at)
+                at += 4
+            }
+            if n > block.len() - at {
+                out.cut = true
+                return found
+            }
+            if v == 0 { found.push(MapiProperty { id, kind: base, from: at, to: at + n }) }
+            at = std.num.min(at + (n + 3) / 4 * 4, block.len())
+        }
+    }
+    found
+}
+
+/// Bytes of a value that has always the same size, before it is filled up to four.
+priv fn fixed_width(base: u64) -> u64 {
+    match base {
+        0x0002 => 2,
+        0x0003 => 4,
+        0x0004 => 4,
+        0x0005 => 8,
+        0x0006 => 8,
+        0x0007 => 8,
+        0x000A => 4,
+        0x000B => 2,
+        0x0014 => 8,
+        0x0040 => 8,
+        0x0048 => 16,
+        _ => 0,
+    }
+}
+
+priv fn property_text(block: [u8], p: MapiProperty, codepage: u64) -> str {
+    let value: [u8] = block[p.from..p.to]
+    if p.kind == 0x001F { wide_text(value) } else { packed_text(value, codepage) }
+}
+
+priv fn read_message(block: [u8], codepage: u64, mut out: Packed, mut fields: u64, mut room: u64) {
+    let all: Vec<MapiProperty> = properties(block, mut out, mut fields)
+    let letters: u64 = codepage
+    for p in all { if p.id == PR_CODEPAGE && p.to - p.from == 4 { letters = le32(block, p.from) } }
+    let rtf: Option<u64> = .None
+    for i in 0..all.len() {
+        let p: MapiProperty = all[i]
+        if p.id == PR_BODY && out.text.len() == 0 { out.text = property_text(block, p, letters) }
+        if p.id == PR_HTML && out.html.len() == 0 {
+            out.html = if p.kind == 0x0102 { packed_text(block[p.from..p.to], letters) } else { property_text(block, p, letters) }
+        }
+        if p.id == PR_RTF { rtf = .Some(i) }
+    }
+    // Old Outlook often sends the message only as compressed formatted text.
+    if rtf is .Some(i) && out.html.len() == 0 {
+        let p: MapiProperty = all[i]
+        if room == 0 {
+            out.cut = true
+        } else if unpack_rtf(block[p.from..p.to], room) is .Some(raw) {
+            // What fills all of it has most likely been cut.
+            if raw.len() >= room { out.cut = true }
+            room -= std.num.min(room, raw.len())
+            let read: RtfRead = read_rtf(raw)
+            if read.is_html { out.html = read.text.clone() } else if out.text.len() == 0 { out.text = read.text.clone() }
+        } else { out.cut = true }
+    }
+}
+
+/// `base` is where the block starts in the data, so that the file can be pointed to.
+priv fn read_properties(block: [u8], base: u64, codepage: u64, mut file: Found, mut out: Packed, mut fields: u64) {
+    for p in properties(block, mut out, mut fields) {
+        if p.id == PR_ATTACH_LONG_FILENAME { file.long = property_text(block, p, codepage) }
+        if p.id == PR_ATTACH_FILENAME { file.short = property_text(block, p, codepage) }
+        if p.id == PR_ATTACH_MIME { file.mime = property_text(block, p, codepage) }
+        if p.id == PR_ATTACH_DATA {
+            file.from = base + p.from
+            file.to = base + p.to
+            file.embedded = p.kind == 0x000D
+        }
+    }
+}

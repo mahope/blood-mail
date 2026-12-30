@@ -77,6 +77,8 @@ reads the whole list of a word each time.
   joins. The total is therefore exact.
 - **Opening** skips the check of every page. The file is our own, and a transaction that was cut short is rolled
   back either way. `Store.open_checked` does the check.
+- **The audit log** has a line for each thing that was asked for, also for each letter of a search. The lines about looking go after 90 days, 1000 at a time while the program runs.
+  Those about changes stay. Writing a line is as fast in a large log as in a small one, so this saves room and not time.
 - **WAL and `synchronous=FULL`**: a change that was confirmed is on disk.
 
 Two things in the engine cost time until we worked around them. A test with 100,000 messages finds them, one with

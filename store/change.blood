@@ -12,6 +12,8 @@ pub enum Change {
     Bin
     /// Out of the bin, to where it was before, or to the inbox when that is not known. What is not in the bin stays where it is.
     PutBack
+    /// Into the folder for spam of the account, or out of it, to where it was before. What is not in there is left alone by the second.
+    Junk { on: bool }
     /// Put a label on, or take it off. A new label is made when it is needed.
     Label { name: str, on: bool }
 }
@@ -150,16 +152,26 @@ priv fn change_one(mut s: Store, id: i64, what: Change, undo: Option<i64>, actor
     // What is taken out of the bin goes to where the server had it, and is shown where it was here.
     let shown: State = new.clone()
     if what is .PutBack { shown.folders = came_from(mut s, row, bin_of(mut s, row.account)?)?.here }
+    if what is .Junk { on: false } { shown.folders = came_from(mut s, row, junk_of(mut s, row.account)?)?.here }
     let number: i64 = 0
     if undo is .Some(n) { number = n } else {
         let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
         number = s.db.last_insert_rowid()
     }
     set_state(mut s, id, old, shown)?
-    let _ = run(mut s, "INSERT INTO undo_items(undo, message, before, after) VALUES(?, ?, ?, ?)", [num(number), num(id), txt(old.text()), txt(shown.text())])?
+    note_change(mut s, number, id, old, shown)?
     if what.can_stay() && only_reads(mut s, row.account)? { keep_here(mut s, row.account, id, number, old, new)? } else { queue(mut s, row.account, id, number, old, new)? }
     if shown != new { keep_here(mut s, row.account, id, number, new, shown)? }
     .Some(number)
+}
+
+/// Notes a message in a change. One that is in it already, as when two rules reach it, goes back to how it was before the first.
+priv fn note_change(mut s: Store, undo: i64, id: i64, old: State, new: State) needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT message FROM undo_items WHERE undo = ? AND message = ?", [num(undo), num(id)])?.len() > 0 {
+        let _ = run(mut s, "UPDATE undo_items SET after = ? WHERE undo = ? AND message = ?", [txt(new.text()), num(undo), num(id)])?
+        return
+    }
+    let _ = run(mut s, "INSERT INTO undo_items(undo, message, before, after) VALUES(?, ?, ?, ?)", [num(undo), num(id), txt(old.text()), txt(new.text())])?
 }
 
 priv fn only_reads(mut s: Store, account: i64) -> bool needs { std.sys.Fs } fails { Error } { s.server(account)? is .Some(v) && v.read_only }
@@ -199,6 +211,11 @@ priv fn changed(mut s: Store, row: Row, old: State, what: Change) -> State needs
             if bin == 0 || !old.folders.contains(bin) { return new }
             new.folders = came_from(mut s, row, bin)?.server
         }
+        .Junk { on } => {
+            let junk: i64 = junk_of(mut s, row.account)?
+            if junk == 0 { fail .Invalid { why: "this account has no folder for spam" } }
+            if on { new.folders = [junk] } else if old.folders.contains(junk) { new.folders = came_from(mut s, row, junk)?.server }
+        }
         .Label { name, on } => {
             if s.has_labels(row.account)? {
                 new.folders = labelled(mut s, row.account, old.folders, name, on)?
@@ -220,6 +237,11 @@ fn bin_of(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error 
     ints(mut s, "SELECT id FROM folders WHERE account = ? AND role = 'trash'", [num(account)])?.get_cloned(0) ?? 0
 }
 
+/// The same for spam.
+priv fn junk_of(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT id FROM folders WHERE account = ? AND role = 'junk'", [num(account)])?.get_cloned(0) ?? 0
+}
+
 pub fn Store.is_binned(mut s: Store, row: Row) -> bool needs { std.sys.Fs } fails { Error } {
     let bin: i64 = bin_of(mut s, row.account)?
     bin != 0 && s.folders_of(row.id)?.contains(bin)
@@ -229,7 +251,8 @@ pub fn Store.is_binned(mut s: Store, row: Row) -> bool needs { std.sys.Fs } fail
 /// only read.
 priv struct Before { server: Vec<i64>, here: Vec<i64> }
 
-/// Where a message was before it was put in the bin. When it was put there somewhere else, or a folder is gone since, it is the inbox.
+/// Where a message was before it was put in the bin, or in the folder for spam. When it was put there somewhere else, or a folder is gone
+/// since, it is the inbox.
 priv fn came_from(mut s: Store, row: Row, bin: i64) -> Before needs { std.sys.Fs } fails { Error } {
     let r: bsqlite.RowSet = rows(mut s, "SELECT i.before, i.after, i.undo FROM undo_items i JOIN undos u ON u.id = i.undo WHERE i.message = ? AND u.done = 0 ORDER BY i.undo DESC", [num(row.id)])?
     let there: Vec<i64> = [f.id for f in s.folders(.Some(row.account))?]
@@ -299,6 +322,7 @@ pub fn Store.undoable(mut s: Store, id: Option<i64>, actor: str) -> Undoable nee
     let accounts: Vec<i64> = ints(mut s, "SELECT DISTINCT account FROM changes WHERE undo = ?", [num(int(r, 0, 0))])?
     if accounts.len() == 0 { accounts = draft_accounts(mut s, int(r, 0, 0))? }
     if accounts.len() == 0 { accounts = snooze_accounts(mut s, int(r, 0, 0))? }
+    if accounts.len() == 0 { accounts = mine_accounts(mut s, int(r, 0, 0))? }
     Undoable { id: int(r, 0, 0), actor: text(r, 0, 1), action: text(r, 0, 2), accounts }
 }
 
@@ -326,6 +350,8 @@ priv fn undo_all(mut s: Store, id: i64, partly: bool) -> (Vec<i64>, Vec<Missed>)
     let missed: Vec<Missed> = []
     let first: Option<Error> = undo_snooze(mut s, id, partly, mut missed)?
     undo_settled(mut s, id)?
+    undo_things(mut s, id)?
+    if undo_facts(mut s, id, partly, mut missed)? is .Some(e) { first = .Some(e.clone()) }
     for i in 0..r.len() {
         let message: i64 = int(r, i, 0)
         if !partly {

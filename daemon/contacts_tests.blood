@@ -1,0 +1,99 @@
+namespace daemon
+
+priv const WHO_IS: str = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/</d:href><d:current-user-principal><d:href>/who/ida/</d:href></d:current-user-principal></d:response></d:multistatus>"
+priv const HOME_IS: str = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/who/ida/</d:href><addressbook-home-set><d:href>/books/ida/</d:href></addressbook-home-set></d:response></d:multistatus>"
+priv const BOOKS_ARE: str = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/books/ida/</d:href><d:resourcetype><d:collection/></d:resourcetype></d:response><d:response><d:href>/books/ida/one/</d:href><d:resourcetype><d:collection/><addressbook/></d:resourcetype></d:response><d:response><d:href>/books/ida/two/</d:href><d:resourcetype><addressbook/></d:resourcetype></d:response></d:multistatus>"
+
+priv fn card_in(name: str) -> str { "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/$name.vcf</d:href><address-data>BEGIN:VCARD\nFN:$name\nEMAIL:$name@example.test\nEND:VCARD</address-data></d:response></d:multistatus>" }
+
+/// What a good server says.
+priv fn good(r: fake.Request) -> Vec<fake.Act> {
+    let xml: str = "Content-Type: application/xml\r\n"
+    match r.target {
+        "/.well-known/carddav" => fake.answer(301, "Location: /dav/\r\n", ""),
+        "/dav/" => fake.answer(207, xml, WHO_IS),
+        "/who/ida/" => fake.answer(207, xml, HOME_IS),
+        "/books/ida/" => fake.answer(207, xml, BOOKS_ARE),
+        "/books/ida/one/" => fake.answer(207, xml, card_in("ida")),
+        "/books/ida/two/" => fake.answer(207, xml, card_in("bo")),
+        _ => fake.answer(404, "", ""),
+    }
+}
+
+/// What came of asking a server that answers like this, and everything that it was asked. Without a path the usual one is looked for.
+priv fn asked_there(path: str, script: fake.Request -> Vec<fake.Act>) -> (Result<ContactFile, Failure>, Vec<fake.Request>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { std.sys.IoError } {
+    let s: fake.Server = fake.Server.open()?
+    let url: str = "${s.url()}$path"
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let out: Result<ContactFile, Failure> = .Err(plain("nothing"))
+    let seen: Vec<fake.Request> = []
+    scope {
+        let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, script) }
+        out = try fetch_contacts(url, "ida", "secret", net.Limits { connect_ms: 2000, total_ms: 2000 })
+        stop.store(true, .Release)
+        seen = std.tasks.Task.join_ok(move t)
+    }
+    (move out, move seen)
+}
+
+test "contacts from a server: the books are found from the usual address, and only read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (r, seen): (Result<ContactFile, Failure>, Vec<fake.Request>) = asked_there("", { q => good(q) })?
+        let .Ok(got) = r else { assert false; return }
+        assert got.host.starts_with("127.0.0.1") && [c.name.clone() for c in core.read_contacts(got.file)] == ["ida", "bo"]
+        assert ["${q.method} ${q.target} ${q.header("depth")}" for q in seen] == ["PROPFIND /.well-known/carddav 0", "PROPFIND /dav/ 0", "PROPFIND /who/ida/ 0", "PROPFIND /books/ida/ 1", "REPORT /books/ida/one/ 1", "REPORT /books/ida/two/ 1"]
+        assert seen.view_of().all({ q => q.header("authorization").starts_with("Basic ") && q.header("content-type").starts_with("application/xml") })
+        // The address of one book is enough.
+        let (one, few): (Result<ContactFile, Failure>, Vec<fake.Request>) = asked_there("/books/ida/one/", { q => if q.method == "PROPFIND" { fake.answer(207, "", "<multistatus><response><href>/books/ida/one/</href><resourcetype><addressbook/></resourcetype></response></multistatus>") } else { good(q) } })?
+        assert one is .Ok(f) && core.read_contacts(f.file).len() == 1 && few.len() == 2
+    }
+}
+
+test "contacts from a server: the password goes nowhere else, and what went wrong is said" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // To another server by a redirect, by who signed in, by where the books are, and by a book.
+        // A link without a scheme has that of the page, which is http here, and the password goes to no other computer that way at all.
+        for (at, says, why) in [("/.well-known/carddav", "", "the server points to "), ("/dav/", WHO_IS.replace("/who/ida/", "https://other.example.test/who/"), "the server points to "), ("/who/ida/", HOME_IS.replace("/books/ida/", "//other.example.test/books/"), "other.example.test is not this computer"), ("/books/ida/", BOOKS_ARE.replace("/books/ida/one/", "http://127.0.0.1:1/one/"), "the server points to ")] {
+            let (r, seen): (Result<ContactFile, Failure>, Vec<fake.Request>) = asked_there("", { q => if q.target != at { good(q) } else if says == "" { fake.answer(302, "Location: https://other.example.test/dav/\r\n", "") } else { fake.answer(207, "", says) } })?
+            assert r is .Err(e) && e.why.starts_with(why) && seen[seen.len() - 1].target == at
+        }
+        let (no, _): (Result<ContactFile, Failure>, Vec<fake.Request>) = asked_there("", { _ => fake.answer(401, "", "the password is secret") })?
+        assert no is .Err(e) && e.why == "the server did not accept the name or the password"
+        let (none, _): (Result<ContactFile, Failure>, Vec<fake.Request>) = asked_there("", { _ => fake.answer(404, "", "") })?
+        assert none is .Err(e) && e.why == "the server has no contacts at this address. It answered 404"
+        let (empty, _): (Result<ContactFile, Failure>, Vec<fake.Request>) = asked_there("", { _ => fake.answer(207, "", "<a>") })?
+        assert empty is .Err(e) && e.why == "no contacts were found there"
+        // Round and round, and more than anybody has.
+        let (round, seen): (Result<ContactFile, Failure>, Vec<fake.Request>) = asked_there("", { q => fake.answer(207, "", WHO_IS.replace("/who/ida/", "${q.target}a/")) })?
+        assert round is .Err(_) && seen.len() == 3
+        let (large, _): (Result<ContactFile, Failure>, Vec<fake.Request>) = asked_there("", { _ => [fake.send("HTTP/1.1 207 X\r\nContent-Length: 99999999\r\n\r\n")] })?
+        assert large is .Err(e) && e.why.contains("larger than")
+        for bad in ["imaps://mail.example.test", "http://mail.example.test", "mail"] { assert (try fetch_contacts(bad, "ida", "secret", net.Limits { connect_ms: 500, total_ms: 500 })) is .Err(_) }
+    }
+}
+
+test "contacts from a server: that of an account is asked with the password that is kept for it, where the web answers" {
+    assert contacts_url("imaps://mail.example.test:993") == "https://mail.example.test/" && contacts_url("https://mail.example.test:8443/jmap/session") == "https://mail.example.test:8443/" && contacts_url("nothing") == ""
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let v: vault.Vault = vault.Vault.at("$dir/passwords", "$dir/config/key")
+        let s: fake.Server = fake.Server.open()?
+        let what: NewAccount = NewAccount { name: "work", url: "${s.url()}/session", user: "ida", address: "", read_only: true }
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let first: Result<ContactFile, Failure> = try contacts_of(what, v, net.Limits {}, .None)
+        v.save(vault.Owner { name: "work", url: what.url.clone(), user: "ida" }, "secret")?
+        let count: u64 = 0
+        let login: str = ""
+        scope {
+            let t: std.tasks.Task<Vec<fake.Request>, std.tasks.NoError> = fork { s.run(stop, { q => good(q) }) }
+            let r: Result<ContactFile, Failure> = try contacts_of(what, v, net.Limits { connect_ms: 2000, total_ms: 2000 }, .None)
+            stop.store(true, .Release)
+            let seen: Vec<fake.Request> = std.tasks.Task.join_ok(move t)
+            if r is .Ok(f) { count = core.read_contacts(f.file).len() }
+            if seen.len() > 0 { login = seen[0].header("authorization") }
+        }
+        // Without a password nobody is asked.
+        assert first is .Err(_) && count == 2 && login == "Basic ${std.enc.base64_str(std.bytes.of_str("ida:secret"), .Standard)}"
+    }
+}

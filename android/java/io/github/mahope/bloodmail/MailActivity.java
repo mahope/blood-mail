@@ -15,6 +15,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.WindowInsetsController;
 import android.widget.Toast;
 import java.io.File;
@@ -163,6 +164,10 @@ public final class MailActivity extends Activity {
                 break;
             case Bridge.LOOK:
                 bars(data.equals("1"));
+                break;
+            case Bridge.VEIL:
+                if (data.equals("1")) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
                 break;
             case Bridge.SIZE:
                 resize(Integer.parseInt(data));

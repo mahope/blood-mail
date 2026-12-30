@@ -4,7 +4,15 @@ namespace net
 // See docs/adr/0012-provider-sign-in.md.
 
 /// A port on 127.0.0.1 that the system has chosen.
-pub linear struct Landing { priv listener: std.os.Fd, priv port: u16 }
+pub linear struct Landing {
+    priv listener: std.os.Fd
+    priv port: u16
+    priv guests: Vec<Guest>
+    priv visits: u64
+    /// Who gave the answer that was waited for, and what is said to it when the port is closed.
+    priv chosen: Vec<Guest>
+    priv last: Option<Greeting>
+}
 
 /// What a browser asked for. The target can have a secret in it.
 pub struct Visit { pub method: str, pub target: str, priv headers: Vec<(str, str)> }
@@ -32,7 +40,7 @@ pub fn Landing.open() -> Landing needs { std.sys.Net } fails { Error } {
         .Ok(fd) => {
             let port: Option<u16> = try std.sys.Net.local_port(fd)
             let quiet: Option<()> = try std.sys.Net.set_nonblocking(fd, true)
-            if port is .Some(p) && quiet is .Some(_) { return Landing { listener: move fd, port: p } }
+            if port is .Some(p) && quiet is .Some(_) { return Landing { listener: move fd, port: p, guests: [], visits: 0, chosen: [], last: .None } }
             std.sys.Net.close_quiet(move fd)
             fail .Connect { host: "127.0.0.1" }
         }
@@ -41,9 +49,15 @@ pub fn Landing.open() -> Landing needs { std.sys.Net } fails { Error } {
 
 pub fn Landing.port(l: Landing) -> u16 { l.port }
 
-pub fn Landing.close(move l: Landing) needs { std.sys.Net } {
-    let Landing { listener, .. } = move l
+/// Closes the port. Then the visit that was the answer gets its page, and nothing after it is heard.
+pub fn Landing.close(move l: Landing) needs { std.sys.Net, std.sys.Clock } {
+    let Landing { listener, guests, chosen, last, .. } = move l
     std.sys.Net.close_quiet(move listener)
+    for g in move guests { g.close() }
+    for g in move chosen {
+        if last is .Some(what) { g.answer(what) }
+        g.close()
+    }
 }
 
 priv linear struct Guest { fd: std.os.Fd, rx: std.bytes.Bytes, until: u64 }
@@ -55,24 +69,23 @@ priv fn Guest.close(move g: Guest) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-/// Waits for the visit that `judge` says is the last, and gives it. Nothing when `deadline` has passed, or when too many others
-/// came. The port is closed before that visit gets its page, and nothing after it is heard.
-pub fn Landing.wait(move l: Landing, deadline: u64, judge: Visit -> Greeting) -> Option<Visit> needs { std.sys.Net, std.sys.Clock } {
-    let Landing { listener, .. } = move l
-    let guests: Vec<Guest> = []
-    let visits: u64 = 0
-    let found: Option<(Visit, Greeting)> = .None
-    let chosen: Vec<Guest> = []
-    while found is .None && visits < MOST_VISITS && std.sys.Clock.now() < deadline {
-        if guests.len() < MOST_GUESTS {
-            let r: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
+/// Whether so many others came that nobody is heard any more.
+pub fn Landing.is_crowded(l: Landing) -> bool { l.visits >= MOST_VISITS }
+
+/// Listens until the visit comes that `judge` says is the last, and gives it. Nothing when `until` has passed, and then this can be
+/// done again, or when too many others came. It listens at least once. That visit gets its page from [[Landing.close]].
+pub fn Landing.listen(mut l: Landing, until: u64, judge: Visit -> Greeting) -> Option<Visit> needs { std.sys.Net, std.sys.Clock } {
+    let found: Option<Visit> = .None
+    while found is .None && !l.is_crowded() {
+        if l.guests.len() < MOST_GUESTS {
+            let r: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(l.listener)
             if move r is .Some(fd) {
                 std.sys.Net.set_nonblocking(fd, true) ?? ()
-                guests.push(move Guest { fd: move fd, rx: std.bytes.Bytes.with_capacity(2 * MAX_VISIT), until: std.sys.Clock.now() + VISIT })
+                l.guests.push(move Guest { fd: move fd, rx: std.bytes.Bytes.with_capacity(2 * MAX_VISIT), until: std.sys.Clock.now() + VISIT })
             }
         }
         let left: Vec<Guest> = []
-        let now: Vec<Guest> = std.mem.replace(mut guests, [])
+        let now: Vec<Guest> = std.mem.replace(mut l.guests, [])
         for g in move now {
             if found is .Some(_) {
                 g.close()
@@ -82,11 +95,12 @@ pub fn Landing.wait(move l: Landing, deadline: u64, judge: Visit -> Greeting) ->
                 .Waits => left.push(move g),
                 .Gone => g.close(),
                 .Asks { v } => {
-                    visits += 1
+                    l.visits += 1
                     let what: Greeting = if v is .Some(x) { judge(x) } else { Greeting { status: 400, page: "", last: false } }
                     if what.last && v is .Some(x) {
-                        found = .Some((x.clone(), what.clone()))
-                        chosen.push(move g)
+                        found = .Some(x.clone())
+                        l.last = .Some(what.clone())
+                        l.chosen.push(move g)
                     } else {
                         g.answer(what)
                         g.close()
@@ -94,17 +108,13 @@ pub fn Landing.wait(move l: Landing, deadline: u64, judge: Visit -> Greeting) ->
                 }
             }
         }
-        for g in move left { guests.push(move g) }
-        if found is .None { std.sys.Clock.sleep(std.time.millis(5)) }
+        for g in move left { l.guests.push(move g) }
+        if found is .None {
+            if std.sys.Clock.now() >= until { return .None }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
     }
-    std.sys.Net.close_quiet(move listener)
-    for g in move guests { g.close() }
-    for g in move chosen {
-        if found is .Some((_, what)) { g.answer(what) }
-        g.close()
-    }
-    let .Some((v, _)) = found else { return .None }
-    .Some(v.clone())
+    found
 }
 
 priv enum Hears { Waits, Gone, Asks { v: Option<Visit> } }
