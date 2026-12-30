@@ -4,6 +4,8 @@
 
 /* Keeps the memory of this process out of core dumps: 1 is done, 0 is that this system is not handled, -1 is failed. */
 int32_t mail_own_no_dumps(void);
+/* From now on this process gets no more memory than this: 1 is done, 0 is that this system is not handled, -1 is failed. */
+int32_t mail_own_most_memory(uint64_t bytes);
 /* Whether it is so now: 1 or 0, and -1 is that this system does not say. */
 int32_t mail_own_has_no_dumps(void);
 
