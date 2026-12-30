@@ -1,0 +1,260 @@
+namespace actions
+
+// What a message says about who signed it, and what is in one that was encrypted. `seal` does the mathematics, and here it becomes something that a
+// person can read. Nothing here trusts anybody: the daemon adds who vouches for a key. See docs/adr/0033-signed-and-encrypted.md.
+
+/// What came of looking at the signature of a message, or that it is encrypted.
+@derive(Copy, Eq, Show)
+pub enum SealState { Fits, Broken, Weak, NoKey, Unknown, WrongKey, Unreadable, Encrypted, NotLooked }
+
+pub fn SealState.name(s: SealState) -> str {
+    match s {
+        .Fits => "fits",
+        .Broken => "does-not-fit",
+        .Weak => "too-weak",
+        .NoKey => "key-not-here",
+        .Unknown => "unknown-kind",
+        .WrongKey => "key-not-for-this",
+        .Unreadable => "unreadable",
+        .Encrypted => "encrypted",
+        .NotLooked => "not-looked-at",
+    }
+}
+
+fn SealState.from_name(name: str) -> Option<SealState> {
+    for s in [SealState.Fits, .Broken, .Weak, .NoKey, .Unknown, .WrongKey, .Unreadable, .Encrypted, .NotLooked] { if s.name() == name { return .Some(s) } }
+    .None
+}
+
+/// The signature of a message.
+@derive(Eq)
+pub struct Seal {
+    pub state: SealState
+    /// S/MIME, and otherwise OpenPGP.
+    pub smime: bool
+    /// It is of all that is shown. When it is not, somebody can have put text beside what was signed.
+    pub whole: bool
+    /// It was encrypted, and was opened to be read here. `guarded`: nobody can have changed it on the way unnoticed.
+    pub opened: bool = false
+    pub guarded: bool = false
+    /// Whose key it is, as the key itself says. Anybody can make a key that says so.
+    pub name: str = ""
+    pub address: str = ""
+    /// That address is the one that the message is from.
+    pub same: bool = false
+    /// The fingerprint of the key.
+    pub key: str = ""
+    /// When it was signed, as the signer says.
+    pub at: Option<i64> = .None
+    /// Who vouches for the key and is trusted by this device, or empty.
+    pub by: str = ""
+    /// The certificates, for whoever knows which to trust. They are not said to anybody.
+    pub chain: Vec<Vec<u8>> = []
+}
+
+/// The most messages of a thread whose signatures are looked at in one answer.
+priv const MOST_SEALS: u64 = 25
+/// The longest name of somebody in a key.
+priv const LONGEST_NAME: u64 = 200
+/// The most files with keys that are looked at in one message.
+priv const MOST_KEY_FILES: u64 = 3
+
+/// What is signed or encrypted in a message. `known` are the keys of OpenPGP that are here already. Without `look` it is only said that there is something.
+fn seal_of(m: core.Message, raw: [u8], known: Vec<seal.Key>, look: bool) -> Option<Seal> {
+    let .Some(w) = m.wrapped() else { return .None }
+    let out: Seal = Seal { state: .Encrypted, smime: w.wrap is .SignedCms | .Cms, whole: w.whole }
+    if w.wrap is .SealedPgp { return .Some(out) }
+    let file: Vec<u8> = m.parts[w.seal].bytes(raw)
+    if w.wrap is .Cms && seal.is_encrypted(file) { return .Some(out) }
+    out.state = .NotLooked
+    if !look { return .Some(out) }
+    let signers: Option<Vec<seal.Signer>> = match w.wrap {
+        .SignedPgp => {
+            let r: Option<Vec<seal.Signer>> = try seal.pgp_signature(file, w.signed(raw), keys_with(m, raw, known))
+            move r
+        }
+        _ => {
+            let beside: Vec<u8> = if w.wrap is .Cms { [] } else { w.signed(raw) }
+            let r: Option<seal.Signed> = try seal.cms_signature(file, beside)
+            if r is .Some(s) { .Some(s.signers.clone()) } else { .None }
+        }
+    }
+    let .Some(list) = move signers else {
+        out.state = .Unreadable
+        return .Some(out)
+    }
+    .Some(with_signer(out, m, list))
+}
+
+/// Puts in who signed. Of several it is the one that the message is from, when the signature of that one fits, and otherwise the first.
+priv fn with_signer(seal: Seal, m: core.Message, list: Vec<seal.Signer>) -> Seal {
+    let out: Seal = seal.clone()
+    // With two senders nobody can say which one is meant.
+    let from: str = if m.from.len() == 1 { m.from[0].addr.lower() } else { "" }
+    if list.len() == 0 { return out }
+    let n: u64 = 0
+    for i in 0..list.len() {
+        if list[i].check is .Fits && speaks_for(list[i], from) {
+            n = i
+            break
+        }
+    }
+    let s: seal.Signer = list[n].clone()
+    out.state = match s.check { .Fits => .Fits, .Broken => .Broken, .Weak => .Weak, .NoKey => .NoKey, .Unknown => .Unknown, .WrongKey => .WrongKey }
+    out.name = core.cut_at(core.without_hidden(core.clean_line(s.name)), LONGEST_NAME)
+    out.same = speaks_for(s, from)
+    let address: str = if out.same { from.clone() } else if s.addresses.len() > 0 { s.addresses[0].clone() } else { "" }
+    out.address = core.cut_at(core.with_hidden_marked(core.clean_line(address)), LONGEST_NAME)
+    out.key = s.key.clone()
+    out.at = s.at
+    out.chain = s.chain.clone()
+    out
+}
+
+priv fn speaks_for(s: seal.Signer, from: str) -> bool { from.len() > 0 && s.addresses.view_of().any({ a => a.lower() == from }) }
+
+/// The keys that are here, and those that came with the message. A key that came with it says that one person wrote both, and not who that is.
+priv fn keys_with(m: core.Message, raw: [u8], known: Vec<seal.Key>) -> Vec<seal.Key> {
+    let out: Vec<seal.Key> = known.clone()
+    let files: u64 = 0
+    for p in m.parts {
+        if p.kind != "application/pgp-keys" || p.to - p.from > 2 * core.MAX_KEY || files == MOST_KEY_FILES { continue }
+        files += 1
+        out.append_cloned(seal.keys_in(p.bytes(raw)))
+    }
+    if m.from.len() == 1 && m.key_in_header(m.from[0].addr) is .Some(b) { out.append_cloned(seal.keys_in(b)) }
+    out
+}
+
+/// The message as it was before it was put in a file and signed. Every other one is as it is.
+fn unfolded(move raw: Vec<u8>) -> Vec<u8> {
+    if !core.may_be_in_a_file(raw) { return raw }
+    let read: Option<core.Message> = try core.parse(raw)
+    let .Some(m) = move read else { return raw }
+    if !(m.wrapped() is .Some(w) && w.wrap is .Cms && w.whole) { return raw }
+    let r: Option<seal.Signed> = try seal.cms_signature(m.parts[0].bytes(raw), [])
+    if r is .Some(s) { m.with_inside(raw, s.content) } else { raw }
+}
+
+/// The bytes of a message, for whatever shows something of it.
+priv fn bytes_of_message(mut s: store.Store, id: i64) -> Vec<u8> needs { std.sys.Fs } fails { store.Error } { unfolded(s.raw(id)?) }
+
+/// Why an encrypted message was not opened.
+@derive(Copy, Eq, Show)
+pub enum NotOpened { NotEncrypted, NoKey }
+
+/// An encrypted message as it was before that, with what is said about it. `mine` are the owner's own keys, and `known` those of others.
+pub fn opened(raw: Vec<u8>, mine: Vec<seal.Mine>, known: Vec<seal.Key>) -> (Vec<u8>, Seal) fails { NotOpened } {
+    let read: Option<core.Message> = try core.parse(raw)
+    let .Some(m) = move read else { fail .NotEncrypted }
+    let .Some(w) = m.wrapped() else { fail .NotEncrypted }
+    let file: Vec<u8> = m.parts[w.seal].bytes(raw)
+    // Text beside it would be read as if it had been secret, and could carry the secret away. So it is all or nothing.
+    if !w.whole || !(w.wrap is .SealedPgp || (w.wrap is .Cms && seal.is_encrypted(file))) { fail .NotEncrypted }
+    let r: Option<seal.Opened> = if w.wrap is .Cms { try seal.open_cms(file, mine) } else { try seal.open_pgp(file, mine, known) }
+    let .Some(o) = move r else { fail .NoKey }
+    let inner: Vec<u8> = m.with_inside(raw, o.content)
+    let again: Option<core.Message> = try core.parse(inner)
+    let .Some(n) = move again else { fail .NoKey }
+    // Only signatures count from here. What is encrypted once more is a file.
+    let found: Seal = Seal { state: .Encrypted, smime: w.wrap is .Cms, whole: true }
+    if o.signers.len() > 0 { found = with_signer(found, m, o.signers) } else if seal_of(n, inner, known, true) is .Some(x) && !(x.state is .Encrypted) { found = x.clone() }
+    found.opened = true
+    found.guarded = o.guarded
+    (unfolded(inner), found)
+}
+
+/// The files of a message that was opened have numbers above this one, so that nobody takes them for those of the message that came.
+pub const INSIDE: u64 = 10_000
+
+/// An encrypted message as it is read with the owner's keys. The daemon asks for it, and nobody else: nothing of it is written down.
+pub fn mail_opened(mut s: store.Store, message: i64, mine: Vec<seal.Mine>, known: Vec<seal.Key>) -> Mail needs { std.sys.Fs } fails { Refusal } {
+    let (clear, seal): (Vec<u8>, Seal) = clear_of(mut s, message, mine, known)?
+    let r: Result<Mail, store.Error> = try shown_mail(mut s, Caller.owner(), message, clear, .Some(seal))
+    match move r {
+        .Ok(m) => move m,
+        .Err(e) => fail from_store(e),
+    }
+}
+
+/// One file in it. `number` is above [[INSIDE]].
+pub fn file_opened(mut s: store.Store, message: i64, number: u64, mine: Vec<seal.Mine>) -> Output needs { std.sys.Fs } fails { Refusal } {
+    let (clear, _): (Vec<u8>, Seal) = clear_of(mut s, message, mine, [])?
+    let read: Option<core.Message> = try core.parse(clear)
+    let .Some(m) = move read else { fail .Invalid { why: "the message is too large to read" } }
+    file_in(m, clear, number, INSIDE)?
+}
+
+/// The file with this number, when those of the message begin after `from`.
+priv fn file_in(m: core.Message, raw: Vec<u8>, number: u64, from: u64) -> Output fails { Refusal } {
+    let files: Vec<core.Attachment> = m.attachments(raw)
+    if number <= from || number - from > files.len() { fail .NotFound { what: "attachment $number" } }
+    let f: core.Attachment = files[number - from - 1].clone()
+    .File { file: File { name: f.name.clone(), kind: f.kind.clone(), size: f.size }, bytes: m.file_bytes(raw, f) }
+}
+
+priv fn clear_of(mut s: store.Store, message: i64, mine: Vec<seal.Mine>, known: Vec<seal.Key>) -> (Vec<u8>, Seal) needs { std.sys.Fs } fails { Refusal } {
+    let raw: Result<Vec<u8>, store.Error> = try s.raw(message)
+    if raw is .Err(e) { fail from_store(e) }
+    let .Ok(b) = move raw else { fail .NotFound { what: "message $message" } }
+    let r: Result<(Vec<u8>, Seal), NotOpened> = try opened(b, mine, known)
+    if r is .Err(e) {
+        fail .Invalid { why: match e {
+            .NotEncrypted => "this message is not encrypted, or only a part of it is",
+            .NoKey => if mine.len() == 0 { "this message is encrypted, and there is no key of yours here to open it with. Add one from its file" } else { "none of your keys here opens this message, or it was changed on the way" },
+        } }
+    }
+    let .Ok(x) = move r else { fail .Invalid { why: "this message cannot be opened" } }
+    x
+}
+
+/// Whether it came with a certificate that somebody can vouch for.
+pub fn Mail.has_certificate(m: Mail) -> bool { m.seal is .Some(s) && s.chain.len() > 0 && s.state is .Fits }
+
+/// The message with who vouches for the one that signed it. What counts is the time that the message says it is from.
+pub fn Mail.vouched(m: Mail, roots: seal.Roots) -> Mail {
+    if !m.has_certificate() { return m.clone() }
+    let out: Mail = m.clone()
+    let .Some(s) = m.seal.clone() else { return out }
+    s.by = core.clean_line(roots.vouches(s.chain, s.at ?? m.row.date) ?? "")
+    out.seal = .Some(s)
+    out
+}
+
+/// What a person is told about it.
+pub fn Seal.text(s: Seal) -> str {
+    if s.state is .Encrypted && !s.opened { return if s.whole { "This message is encrypted" } else { "Only a part of this message is encrypted" } }
+    let who: str = if s.address.len() > 0 { s.address.clone() } else if s.name.len() > 0 { s.name.clone() } else { "somebody without a name" }
+    let said: str = match s.state {
+        .Fits if !s.same => "Signed by someone other than the sender. The key says $who",
+        .Fits if s.by.len() > 0 => "Signed by $who. ${s.by} vouches for that",
+        .Fits => "Signed with a key that says $who (${short_key(s.key)}). Nobody that this device trusts vouches for it",
+        .Broken => "The signature does not fit. The message or the signature was changed after it was signed",
+        .Weak => "The signature is made in an old way that others can copy, so it proves nothing",
+        .NoKey => if s.key.len() > 0 { "Signed with a key that is not here (${short_key(s.key)}), so nothing is known about who signed" } else { "Signed with a key that is not here, so nothing is known about who signed" },
+        .Unknown => "Signed in a way that this program does not know",
+        .WrongKey => "Signed with a key that had ended, was called back or is not for signing mail. The key says $who",
+        .Unreadable => "There is a signature, and it cannot be read",
+        .NotLooked => "Signed. There are many signatures here, so this one was not looked at",
+        .Encrypted => "Nobody has signed it",
+    }
+    let out: str = ""
+    if s.opened { out.push(if s.guarded { "This message was encrypted, and was opened with your key. " } else { "This message was encrypted, and was opened with your key. It is encrypted in an old way that cannot show whether somebody changed it. " }) }
+    if !s.whole { out.push("Only a part of this message is signed, and it is not shown which. ") }
+    out.push(said)
+    out
+}
+
+/// Whether there is nothing in it to be careful about.
+pub fn Seal.is_good(s: Seal) -> bool { s.state is .Fits && s.whole && s.same && s.by.len() > 0 }
+
+/// The last 16 digits of a fingerprint, in fours, which is what other programs show.
+pub fn short_key(key: str) -> str {
+    let from: u64 = if key.len() > 16 { key.len() - 16 } else { 0 }
+    let out: str = ""
+    for i in from..key.len() {
+        if out.len() > 0 && (i - from) % 4 == 0 { out.push(" ") }
+        out.push(key[i..i + 1].upper())
+    }
+    out
+}

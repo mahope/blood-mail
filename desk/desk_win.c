@@ -1,0 +1,222 @@
+/* The clipboard, dragging and dropping on Windows. Everything here is called by the thread that has the window. */
+#include "desk.h"
+
+#include <windows.h>
+#include <ole2.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The same as UTF-16 with a zero at the end, in memory from GlobalAlloc. Nothing when it did not work. */
+static HGLOBAL wide_copy(const uint8_t *text, size_t length) {
+    if (length > 0x3fffffff) return NULL;
+    int n = length == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)length, NULL, 0);
+    if (length != 0 && n <= 0) return NULL;
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + 1) * sizeof(wchar_t));
+    if (!g) return NULL;
+    wchar_t *to = GlobalLock(g);
+    if (!to) { GlobalFree(g); return NULL; }
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)length, to, n);
+    to[n] = 0;
+    GlobalUnlock(g);
+    return g;
+}
+
+static HGLOBAL byte_copy(const uint8_t *bytes, size_t length) {
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, length + 1);
+    if (!g) return NULL;
+    uint8_t *to = GlobalLock(g);
+    if (!to) { GlobalFree(g); return NULL; }
+    memcpy(to, bytes, length);
+    to[length] = 0;
+    GlobalUnlock(g);
+    return g;
+}
+
+int32_t mail_desk_clip(const uint8_t *text, size_t length, const uint8_t *html, size_t html_length) {
+    UINT kind = RegisterClipboardFormatW(L"HTML Format");
+    HGLOBAL plain = wide_copy(text, length);
+    HGLOBAL rich = kind != 0 && html_length > 0 ? byte_copy(html, html_length) : NULL;
+    int32_t done = -1;
+    /* Without an owner nothing can be put there after it was emptied. */
+    HWND owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    if (plain && owner && OpenClipboard(owner)) {
+        if (EmptyClipboard()) {
+            /* What was taken belongs to the system. */
+            if (SetClipboardData(CF_UNICODETEXT, plain)) { plain = NULL; done = 1; }
+            if (done == 1 && rich && SetClipboardData(kind, rich)) rich = NULL;
+        }
+        CloseClipboard();
+    }
+    if (owner) DestroyWindow(owner);
+    if (plain) GlobalFree(plain);
+    if (rich) GlobalFree(rich);
+    return done;
+}
+
+/* The dots as the clipboard wants them: from the bottom, blue first, and on white, because most programs do not look at how solid they are. */
+static HGLOBAL bitmap_of(const uint8_t *dots, size_t length, uint32_t wide, uint32_t high) {
+    if (wide == 0 || high == 0 || wide > 65535 || high > 65535 || (uint64_t)wide * high * 4 != length || length > 0x20000000) return NULL;
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + length);
+    if (!g) return NULL;
+    uint8_t *to = GlobalLock(g);
+    if (!to) { GlobalFree(g); return NULL; }
+    BITMAPINFOHEADER head = {0};
+    head.biSize = sizeof(head);
+    head.biWidth = (LONG)wide;
+    head.biHeight = (LONG)high;
+    head.biPlanes = 1;
+    head.biBitCount = 32;
+    head.biCompression = BI_RGB;
+    head.biSizeImage = (DWORD)length;
+    memcpy(to, &head, sizeof(head));
+    to += sizeof(head);
+    for (uint32_t y = 0; y < high; y += 1) {
+        const uint8_t *from = dots + (size_t)(high - 1 - y) * wide * 4;
+        for (uint32_t x = 0; x < wide; x += 1, from += 4, to += 4) {
+            uint32_t solid = from[3], rest = 255 - solid;
+            to[0] = (uint8_t)((from[2] * solid + 255 * rest + 127) / 255);
+            to[1] = (uint8_t)((from[1] * solid + 255 * rest + 127) / 255);
+            to[2] = (uint8_t)((from[0] * solid + 255 * rest + 127) / 255);
+            to[3] = 255;
+        }
+    }
+    GlobalUnlock(g);
+    return g;
+}
+
+int32_t mail_desk_picture(const uint8_t *png, size_t length, const uint8_t *dots, size_t dots_length, uint32_t wide, uint32_t high) {
+    UINT kind = RegisterClipboardFormatW(L"PNG");
+    HGLOBAL file = kind != 0 && length > 0 ? byte_copy(png, length) : NULL;
+    HGLOBAL bitmap = bitmap_of(dots, dots_length, wide, high);
+    int32_t done = -1;
+    HWND owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    if ((file || bitmap) && owner && OpenClipboard(owner)) {
+        if (EmptyClipboard()) {
+            if (file && SetClipboardData(kind, file)) { file = NULL; done = 1; }
+            if (bitmap && SetClipboardData(CF_DIB, bitmap)) { bitmap = NULL; done = 1; }
+        }
+        CloseClipboard();
+    }
+    if (owner) DestroyWindow(owner);
+    if (file) GlobalFree(file);
+    if (bitmap) GlobalFree(bitmap);
+    return done;
+}
+
+int32_t mail_desk_held(void) {
+    int key = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    return (GetAsyncKeyState(key) & 0x8000) != 0 ? 1 : 0;
+}
+
+/* The most files that are dragged at once. */
+#define MOST 512
+
+int32_t mail_desk_drag(const uint8_t *paths, size_t length) {
+    if (length == 0 || length > 1u << 20) return -1;
+    HRESULT ole = OleInitialize(NULL);
+    if (FAILED(ole)) return -1;
+    PIDLIST_ABSOLUTE all[MOST];
+    PCUITEMID_CHILD names[MOST];
+    PIDLIST_ABSOLUTE folder = NULL;
+    UINT n = 0;
+    int32_t out = -1;
+    size_t from = 0;
+    while (from < length && n < MOST) {
+        size_t to = from;
+        while (to < length && paths[to] != 0) to += 1;
+        HGLOBAL g = wide_copy(paths + from, to - from);
+        wchar_t *path = g ? GlobalLock(g) : NULL;
+        PIDLIST_ABSOLUTE id = NULL;
+        if (path) {
+            for (wchar_t *c = path; *c; c += 1) if (*c == L'/') *c = L'\\';
+            id = ILCreateFromPathW(path);
+            GlobalUnlock(g);
+        }
+        if (g) GlobalFree(g);
+        if (!id) break;
+        all[n] = id;
+        names[n] = ILFindLastID(id);
+        n += 1;
+        from = to + 1;
+    }
+    /* All of them, or none. They are in the same folder. */
+    if (n > 0 && from >= length && (folder = ILClone(all[0])) != NULL && ILRemoveLastID(folder)) {
+        IDataObject *data = NULL;
+        if (SUCCEEDED(SHCreateDataObject(folder, n, names, NULL, &IID_IDataObject, (void **)&data)) && data) {
+            DWORD effect = DROPEFFECT_NONE;
+            HRESULT hr = SHDoDragDrop(NULL, data, NULL, DROPEFFECT_COPY, &effect);
+            out = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE ? 1 : FAILED(hr) ? -1 : 0;
+            data->lpVtbl->Release(data);
+        }
+    }
+    if (folder) ILFree(folder);
+    for (UINT i = 0; i < n; i += 1) ILFree(all[i]);
+    OleUninitialize();
+    return out;
+}
+
+/* Files that are dropped on the window. `ui` does not hear of them, so the window gets a step of our own in front of its. */
+static WNDPROC before_drops = NULL;
+static HWND drops_to = NULL;
+/* What waits to be asked for. The first byte of `waiting_length` that is used is 0, and -1 says that it did not fit. */
+static uint8_t waiting[1u << 16];
+static int64_t waiting_length = 0;
+
+static void take_drop(HDROP drop) {
+    UINT n = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+    size_t at = 0;
+    int fits = n <= MOST;
+    for (UINT i = 0; fits && i < n; i += 1) {
+        wchar_t path[1024];
+        UINT wide = DragQueryFileW(drop, i, NULL, 0);
+        if (wide == 0 || wide >= 1024 || DragQueryFileW(drop, i, path, 1024) != wide) { fits = 0; break; }
+        if (at > 0) {
+            if (at >= sizeof(waiting)) { fits = 0; break; }
+            waiting[at++] = '\n';
+        }
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, path, (int)wide, (char *)waiting + at, (int)(sizeof(waiting) - at), NULL, NULL);
+        if (bytes <= 0) { fits = 0; break; }
+        at += (size_t)bytes;
+    }
+    waiting_length = fits ? (int64_t)at : -1;
+}
+
+static LRESULT CALLBACK with_drops(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_DROPFILES) {
+        take_drop((HDROP)w);
+        DragFinish((HDROP)w);
+        return 0;
+    }
+    return CallWindowProcW(before_drops, window, message, w, l);
+}
+
+static BOOL CALLBACK first_seen(HWND window, LPARAM out) {
+    if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER) != NULL) return TRUE;
+    *(HWND *)out = window;
+    return FALSE;
+}
+
+int32_t mail_desk_listen(void) {
+    HWND window = NULL;
+    EnumThreadWindows(GetCurrentThreadId(), first_seen, (LPARAM)&window);
+    if (!window) return -1;
+    if (window == drops_to) return 1;
+    /* A target of the other kind would be asked first, and these messages would never come. */
+    (void)RevokeDragDrop(window);
+    before_drops = (WNDPROC)SetWindowLongPtrW(window, GWLP_WNDPROC, (LONG_PTR)with_drops);
+    if (!before_drops) return -1;
+    drops_to = window;
+    DragAcceptFiles(window, TRUE);
+    return 1;
+}
+
+int64_t mail_desk_dropped(uint8_t *out, size_t length) {
+    int64_t n = waiting_length;
+    waiting_length = 0;
+    if (n <= 0) return n;
+    if ((size_t)n > length) return -1;
+    memcpy(out, waiting, (size_t)n);
+    return n;
+}
