@@ -43,7 +43,7 @@ form that is chosen in the settings, which is Markdown at first.
 - One message is copied without what it quotes at the end, unless the quoted text is shown. A message that is passed on keeps it.
 - A thread has all its messages, from every folder, each text once. A message that answers one that is not here says so in the copy.
 - Markdown that a sender wrote is copied as it was written, but for what could do harm where it is put: pictures become links, HTML becomes letters, and
-  code that does not end does not take what is after it. A line of only `-` or `=`, which makes a heading of the line above it, is letters.
+  code that does not end does not take what is after it. What is in code stays as it is, when every reader would take it for code. A line of only `-` or `=`, which makes a heading of the line above it, is letters.
 - **A message cannot look like another one in a copy.** In Markdown nothing in it has a heading as high as the one that begins a message. In plain text
   what is in it stands four spaces further in than what is said about it, when the copy has a thread or more. With formatting, headings below the third
   level are bold words.
