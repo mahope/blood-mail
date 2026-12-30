@@ -17,7 +17,7 @@ echo "install exit 0 ($(( $(date +%s) - T0 )) s)"
 # The split follows measured time. A package that is in no part, or in two, is an error in every part.
 P1="sync place terminal actions hub mcp aside"
 P2="app look store daemon editor"
-P3="core safe extract compose imap smtp net jmap oauth own vault share update keep desk"
+P3="core safe extract engine drawn tray compose imap smtp net jmap oauth own vault share update keep desk"
 want=$(sed -n 's/^    packages=(\(.*\))$/\1/p' scripts/test.sh | tr ' ' '\n' | sort); have=$(printf '%s\n' $P1 $P2 $P3 | sort)
 [ -n "$want" ] && [ "$want" = "$have" ] || { echo "the parts are not the packages in scripts/test.sh:"; diff <(echo "$want") <(echo "$have"); exit 8; }
 mine=P$PART; mine=${!mine}; [ -n "$mine" ] || exit 8
