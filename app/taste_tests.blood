@@ -2,12 +2,24 @@ namespace app
 
 /// Makes a file that others can read. False when they cannot, because then it would look closed whatever is done with it later.
 /// So the tests that use it need a usual umask, as 022. With 077 they fail, and do not pass without having seen anything.
-priv fn for_all_to_read(path: str, text: str) -> bool needs { std.sys.Fs } {
+priv fn for_all_to_read(path: str, text: str) -> bool needs { own.Guard, std.sys.Fs, std.sys.Process } {
     let made: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644)
     let .Some(open) = move made else { return false }
     let wrote: Option<()> = try std.sys.Fs.write_all(open, std.bytes.of_str(text))
     std.sys.Fs.close(move open) ?? ()
-    wrote is .Some(_) && (try std.sys.Fs.stat(path)) is .Ok(f) && (std.os.target() is .Windows || f.mode & 0o077 != 0)
+    if wrote is .None { return false }
+    // There it has what its folder hands down, whatever mode it is made with, so its access list gets a line for everyone.
+    if std.os.target() is .Windows {
+        let list: std.sys.Command = std.sys.Command { program: "C:\\Windows\\System32\\icacls.exe", args: [path.replace("/", "\\"), "/grant", "*S-1-1-0:(R)"], cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0 }
+        return (try std.sys.Process.run_status(list)) is .Ok(o) && o.status is .Code(0) && own.Guard.check(path, 0) == 0
+    }
+    (try std.sys.Fs.stat(path)) is .Ok(f) && f.mode & 0o077 != 0
+}
+
+/// Whether only this user can use a file. Its mode says that, and on Windows its access list.
+fn is_ours_alone(path: str) -> bool needs { own.Guard, std.sys.Fs } {
+    if std.os.target() is .Windows { return own.Guard.check(path, 0) == 1 }
+    (try std.sys.Fs.stat(path)) is .Ok(f) && f.mode & 0o777 == 0o600
 }
 
 test "dark or light: what the owner chose is there the next time, and only this user can read it" {
@@ -22,7 +34,7 @@ test "dark or light: what the owner chose is there the next time, and only this 
         for chosen in [Option<bool>.Some(false), .Some(true), .None] {
             assert keep_look(path, chosen)
             assert kept_look(path) == chosen
-            assert std.os.target() is .Windows || std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+            assert is_ours_alone(path)
         }
         // Nothing else is left there.
         assert std.sys.Fs.list(dir)?.len() == 1
@@ -66,10 +78,10 @@ priv fn hangs_up(move l: Line) needs { std.sys.Net } {
 }
 
 test "dark or light: it is written down without a daemon, also when the window closes right after" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_place()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
-        let config: daemon.Config = daemon.Config { store: "$dir/mail.db", vault: vault.Vault.at("$dir/mail.db.passwords", "$dir/config/key"), pace: PACE, limits: net.Limits {}, transport: .Socket }
+        let config: daemon.Config = daemon.Config { store: "$dir/mail.db", vault: vault.Vault.at("$dir/mail.db.passwords", "$dir/config/key"), pace: PACE, limits: net.Limits {}, transport: daemon.Transport.here() }
         let path: str = look_path(config.store)
         // Another program has the store, so there is no connection all the time.
         let held: store.Store = store.Store.open(config.store)?
@@ -101,6 +113,65 @@ test "dark or light: it is written down without a daemon, also when the window c
         hangs_up(move l)
         assert kept
         assert kept_look(path) == .Some(true)
+    }
+}
+
+/// A computer that gives no program a port to listen at while `out` is set.
+priv layer Spent(out: std.sync.Atomic<bool>): std.sys.Net needs { std.sys.Net } {
+    fn listen(at: std.sys.SocketAddr, how: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        if out.load(.Acquire) { fail std.sys.io_of(24, "") }
+        std.sys.Net.listen(at, how)?
+    }
+    ..
+}
+
+priv fn spent_clerk(out: std.sync.Atomic<bool>, config: daemon.Config, dir: str, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell) needs { share.Sodium, own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
+    provide { std.sys.Net = Spent(out) } { clerk(config, Here { home: dir.clone(), folder: .Some(dir.clone()), phone: true }, leave, post, inward, outward) }
+}
+
+/// Other threads do the work meanwhile.
+priv fn a_moment() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(5)) }
+
+test "dark or light: it is written down when the computer has connections again, without a new start, and the owner is told meanwhile" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_place()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // A port on every system, because a pair of sockets cannot be refused here.
+        let config: daemon.Config = daemon.Config { store: "$dir/mail.db", vault: vault.Vault.at("$dir/mail.db.passwords", "$dir/config/key"), pace: PACE, limits: net.Limits {}, transport: .Loopback }
+        let path: str = look_path(config.store)
+        let .Some(l) = Line.new() else { assert false }
+        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let out: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+        let (post, inward, outward): (std.sync.Shared<std.sync.Mutex<Post>>, daemon.Bell, daemon.Bell) = (l.post.share(), l.inward, l.outward)
+        let p: Pocket = Pocket.new()
+        p.s.todo = []
+        let (told, kept, there): (bool, bool, bool) = (false, false, false)
+        scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { spent_clerk(out, config, dir, leave, post, inward, outward) }
+            let end: u64 = std.sys.Clock.now() + 10_000_000_000
+            while !told && std.sys.Clock.now() < end {
+                told = post.with_mutex({ mut p => p.why.contains("no connections") })
+                a_moment()
+            }
+            let _ = host_says(mut p, TOLD_LOOK, "0")
+            p.take(.Theme)
+            let _ = p.carry(l)
+            out.store(false, .Release)
+            kept = p.s.dark && is_kept(path, .Some(true))
+            // The mail is opened too.
+            end = std.sys.Clock.now() + 20_000_000_000
+            while !there && std.sys.Clock.now() < end {
+                there = post.with_mutex({ mut p => p.why == "" })
+                a_moment()
+            }
+            finish(mut p.s, post, inward, outward)
+            leave.store(true, .Release)
+            inward.ring()
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Shared.release_mutex(move post)
+        hangs_up(move l)
+        assert told && kept && there
     }
 }
 
@@ -149,7 +220,7 @@ priv fn ends_then(post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Be
 }
 
 test "dark or light: the part of the phone that has the store reads it by itself" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_place()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert keep_look(look_path(store_in(own_folder(dir))), .Some(true))

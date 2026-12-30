@@ -49,11 +49,12 @@ public final class News extends JobService {
         }
         Bridge.start(c);
         int how = stands(c.getSystemService(NotificationManager.class)) ? Bridge.STANDS : Bridge.NONE_STANDS;
-        ask(c, how, asking, lines -> tell(c, lines), () -> {
+        // The home screen has what was just fetched, before Android lets the phone sleep again.
+        ask(c, how, asking, lines -> tell(c, lines), () -> Widget.refresh(c, () -> Bridge.main.post(() -> {
             jobFinished(job, false);
             // The part that has the store is gone, and nobody has written anything here that could be lost. Android starts it again.
             if (Bridge.stopped && visits == 0) Runtime.getRuntime().exit(0);
-        });
+        })));
         return true;
     }
 

@@ -225,7 +225,7 @@ owner has to have a way back that does not wait for us. `mail update back` still
   new in it. A kill before that is written down leaves the copy, and one after it is brought to an end by the next start.
 - When the system has closed the key for the passwords, versions before 0.1.4 cannot read them. Then it says to open the key first.
 
-The copy has everything that was in the store then, also mail and accounts that the owner has removed since, and takes as much room. It goes at the first start or the first day after
+The copy has everything that was in the store then, also mail and accounts that the owner has removed since ([ADR 26](0026-what-a-removed-account-leaves.md)), and takes as much room. It goes at the first start or the first day after
 the seven days, counted from when the new version had worked and not from when it was last looked at. Copies from before 0.1.3 are kept and removed in the same way, but cannot be gone back to: what waits in them
 has another form, and that has not been tried. A backup that the new version made cannot be read by the version before.
 
@@ -274,7 +274,7 @@ whatever asks for it:
 - There is room for 1,000 lines. After that the owner cannot look at more until the trial has ended. It does not end by itself then, because a window that works
   has ended it long before.
 - "Sync now" and the start of a backup write in the store too, so they end the trial first, as a change does.
-- A thread that was put away comes back when the trial has ended. A request from an agent that is out of date is marked as that the next time it is opened.
+- A thread that was put away comes back when the trial has ended. What a removed account left is cleared away from then on ([ADR 26](0026-what-a-removed-account-leaves.md)). A request from an agent that is out of date is marked as that the next time it is opened.
 
 **A store that is a link to a file in another place is not used.** The changed file would take the place of the link, and the mail would move to another disk without a word. The engine does not open such a file either, but only says that
 it could not. So a version on trial says why and is not tried again, and one that is installed by hand says the same. A link to the whole folder works.

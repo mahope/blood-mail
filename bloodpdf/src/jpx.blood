@@ -1,0 +1,951 @@
+/// JPEG 2000 (ISO 15444-1): JP2 files and bare codestreams.
+namespace bloodpdf
+
+// Codestream parameters.
+
+/// Coding style of a component (COD or COC).
+priv struct JpxStyle {
+    levels: u64
+    xcb: u64
+    ycb: u64
+    /// 1 bypass, 2 reset, 4 terminate each pass, 8 vertically causal, 32 segmentation symbols.
+    modes: u8
+    reversible: bool
+    /// Precinct size exponents by resolution: `(x, y)`.
+    prec: Vec<(u64, u64)>
+}
+
+/// Quantisation (QCD or QCC): style 0 none, 1 derived, 2 expounded.
+priv struct JpxQuant { style: u64, guard: u64, steps: Vec<(u64, u64)> }
+
+priv struct JpxPoc { r0: u64, c0: u64, layers: u64, r1: u64, c1: u64, order: u64 }
+
+priv struct JpxCoding {
+    order: u64
+    layers: u64
+    mct: bool
+    sop: bool
+    eph: bool
+    style: Vec<JpxStyle>
+    /// Set by a component's own marker, which outranks a general one.
+    own_style: Vec<bool>
+    quant: Vec<JpxQuant>
+    own_quant: Vec<bool>
+    roi: Vec<u64>
+    poc: Vec<JpxPoc>
+}
+
+priv struct JpxComp { prec: u64, signed: bool, dx: u64, dy: u64 }
+
+priv struct JpxSize { x1: u64, y1: u64, x0: u64, y0: u64, tw: u64, th: u64, tx: u64, ty: u64, comps: Vec<JpxComp> }
+
+priv struct JpxTilePart { tile: u64, data: Vec<u8> }
+
+priv struct JpxTile { coding: Option<JpxCoding>, data: Vec<u8>, packed: Vec<u8> }
+
+priv fn up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+// Tag trees.
+
+priv struct TagTree { levels: Vec<(u64, u64)>, value: Vec<u32>, low: Vec<u32> }
+
+priv fn TagTree.new(w: u64, h: u64) -> TagTree {
+    let t = TagTree { levels: [], value: [], low: [] }
+    let (x, y) = (w, h)
+    let n: u64 = 0
+    while x > 0 && y > 0 {
+        t.levels.push((n, x))
+        n += x * y
+        if x * y == 1 { break }
+        x = (x + 1) / 2
+        y = (y + 1) / 2
+    }
+    t.value = Vec.filled(n, 0xFFFF)
+    t.low = Vec.filled(n, 0)
+    t
+}
+
+/// Reads until it's known whether the leaf's value is below `limit`.
+priv fn TagTree.below(mut t: TagTree, mut b: PacketBits, d: [u8], x: u64, y: u64, limit: u32) -> bool {
+    let low: u32 = 0
+    let k = t.levels.len()
+    let node: u64 = 0
+    while k > 0 {
+        k -= 1
+        let s = k.to_u32()
+        node = t.levels[k].0 + (y >> s) * t.levels[k].1 + (x >> s)
+        if low > t.low[node] { t.low[node] = low } else { low = t.low[node] }
+        while low < limit && low < t.value[node] { if b.bit(d) == 1 { t.value[node] = low } else { low += 1 } }
+        t.low[node] = low
+    }
+    t.value[node] < limit
+}
+
+/// Packet header bits: a byte after 0xFF carries only seven.
+priv struct PacketBits { at: u64, n: u32, cur: u32, end: u64, fill: u32 }
+
+priv fn PacketBits.bit(mut b: PacketBits, d: [u8]) -> u32 {
+    if b.n == 0 {
+        let was = b.cur
+        let past = b.at >= b.end
+        b.cur = if past { b.fill } else { d[b.at].to_u32() }
+        b.at += 1
+        b.n = if was == 255 && !past { 7 } else { 8 }
+    }
+    b.n -= 1
+    (b.cur >> b.n) & 1
+}
+
+priv fn PacketBits.bits(mut b: PacketBits, d: [u8], n: u32) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = (v << 1) | b.bit(d).to_u64() }
+    v
+}
+
+priv fn PacketBits.finish(mut b: PacketBits) {
+    // A trailing 0xFF is followed by a stuffed byte.
+    if b.cur == 255 { b.at += 1 }
+    b.n = 0
+    b.cur = 0
+}
+
+// Geometry.
+
+/// Coded data of one terminated run of passes.
+priv struct Segment { most: u64, passes: u64, data: Vec<u8> }
+
+priv struct Block { x0: u64, y0: u64, x1: u64, y1: u64, seen: bool, len_bits: u32, passes: u64, zero: u64, segs: Vec<Segment> }
+
+/// The code blocks of one precinct in one band.
+priv struct Cell { nx: u64, ny: u64, blocks: Vec<Block>, incl: TagTree, zeros: TagTree }
+
+priv struct Band { x0: u64, y0: u64, x1: u64, y1: u64, orient: u64, planes: u64, step: f64, roi: u64, cells: Vec<Cell> }
+
+priv struct Level { x0: u64, y0: u64, x1: u64, y1: u64, npx: u64, npy: u64, bands: Vec<Band>, next: Vec<u64>, pos: Vec<(u64, u64)> }
+
+priv struct TileComp { x0: u64, y0: u64, x1: u64, y1: u64, levels: Vec<Level>, px: Vec<f32> }
+
+/// Which blocks of a band fall into precinct `(px, py)`; the band's precincts are half size
+/// above the lowest resolution.
+priv fn make_cell(b: Band, lx: u64, ly: u64, pw: u64, ph: u64, cw: u64, ch: u64) -> Cell {
+    let x0 = std.num.max(lx, b.x0)
+    let y0 = std.num.max(ly, b.y0)
+    let x1 = std.num.min(lx + pw, b.x1)
+    let y1 = std.num.min(ly + ph, b.y1)
+    let c = Cell { nx: 0, ny: 0, blocks: [], incl: TagTree.new(0, 0), zeros: TagTree.new(0, 0) }
+    if x1 <= x0 || y1 <= y0 { return c }
+    let (bx0, by0) = (x0 / cw, y0 / ch)
+    c.nx = up(x1, cw) - bx0
+    c.ny = up(y1, ch) - by0
+    for j in 0..c.ny {
+        for i in 0..c.nx {
+            c.blocks.push(Block {
+                x0: std.num.max((bx0 + i) * cw, x0), y0: std.num.max((by0 + j) * ch, y0)
+                x1: std.num.min((bx0 + i + 1) * cw, x1), y1: std.num.min((by0 + j + 1) * ch, y1)
+                seen: false, len_bits: 3, passes: 0, zero: 0, segs: []
+            })
+        }
+    }
+    c.incl = TagTree.new(c.nx, c.ny)
+    c.zeros = TagTree.new(c.nx, c.ny)
+    c
+}
+
+priv fn band_edge(v: u64, o: u64, full: u64) -> u64 { if v > o { up(v - o, full) } else { 0 } }
+
+priv fn build_comp(tx0: u64, ty0: u64, tx1: u64, ty1: u64, c: JpxComp, st: JpxStyle, q: JpxQuant, roi: u64) -> TileComp fails { Error } {
+    let t = TileComp { x0: up(tx0, c.dx), y0: up(ty0, c.dy), x1: up(tx1, c.dx), y1: up(ty1, c.dy), levels: [], px: [] }
+    let total: u64 = 0
+    for r in 0..st.levels + 1 {
+        let s = 1u64 << (st.levels - r)
+        let l = Level { x0: up(t.x0, s), y0: up(t.y0, s), x1: up(t.x1, s), y1: up(t.y1, s), npx: 0, npy: 0, bands: [], next: [], pos: [] }
+        let (ppx, ppy) = st.prec[std.num.min(r, st.prec.len() - 1)]
+        if r > 0 && (ppx == 0 || ppy == 0) { fail .Invalid("bad JPEG 2000 precinct size") }
+        let (pw, ph) = (1u64 << ppx, 1u64 << ppy)
+        if l.x1 > l.x0 && l.y1 > l.y0 {
+            l.npx = up(l.x1, pw) - l.x0 / pw
+            l.npy = up(l.y1, ph) - l.y0 / ph
+        }
+        total += l.npx * l.npy
+        if total > 1_000_000 { fail .Limit("too many JPEG 2000 precincts") }
+        for j in 0..l.npy {
+            for i in 0..l.npx {
+                l.next.push(0)
+                l.pos.push((std.num.max((l.x0 / pw + i) * pw * s * c.dx, tx0), std.num.max((l.y0 / ph + j) * ph * s * c.dy, ty0)))
+            }
+        }
+        let kinds: Vec<u64> = if r == 0 { [0] } else { [1, 2, 3] }
+        for k in kinds {
+            let nb = if r == 0 { st.levels } else { st.levels - r + 1 }
+            let half: u64 = if nb == 0 { 0 } else { 1u64 << (nb - 1) }
+            let ox = if k == 1 || k == 3 { half } else { 0 }
+            let oy = if k == 2 || k == 3 { half } else { 0 }
+            let full = 1u64 << nb
+            let at = if r == 0 { 0 } else { 3 * (r - 1) + k }
+            let (e, m): (u64, u64) = (0, 0)
+            if q.style == 1 {
+                if q.steps.len() > 0 {
+                    e = q.steps[0].0
+                    m = q.steps[0].1
+                    if r > 0 { e = std.num.max(e, r - 1) - (r - 1) }
+                }
+            } else if at < q.steps.len() {
+                e = q.steps[at].0
+                m = q.steps[at].1
+            }
+            let gain: u64 = if k == 0 { 0 } else if k == 3 { 2 } else { 1 }
+            let step = if q.style == 0 { 1.0 } else { std.f64.pow(2.0, (c.prec + gain).to_f64() - e.to_f64()) * (1.0 + m.to_f64() / 2048.0) }
+            let b = Band {
+                x0: band_edge(t.x0, ox, full), y0: band_edge(t.y0, oy, full), x1: band_edge(t.x1, ox, full), y1: band_edge(t.y1, oy, full), orient: k
+                planes: std.num.max(q.guard + e + roi, 1) - 1, step, roi, cells: []
+            }
+            let d: u64 = if r == 0 { 1 } else { 2 }
+            let cw = 1u64 << std.num.min(st.xcb, if r == 0 { ppx } else { ppx - 1 })
+            let ch = 1u64 << std.num.min(st.ycb, if r == 0 { ppy } else { ppy - 1 })
+            for j in 0..l.npy {
+                for i in 0..l.npx { b.cells.push(make_cell(b, (l.x0 / pw + i) * (pw / d), (l.y0 / ph + j) * (ph / d), pw / d, ph / d, cw, ch)) }
+            }
+            l.bands.push(b)
+        }
+        t.levels.push(l)
+    }
+    t
+}
+
+// Packets.
+
+/// The number of new passes in a block, and the bytes of each segment they go to.
+priv fn read_passes(mut q: Block, mut b: PacketBits, h: [u8], modes: u8, bi: u64, k: u64, mut parts: Vec<(u64, u64, u64, u64)>) {
+    let n: u64 = 1
+    if b.bit(h) == 1 {
+        n = 2
+        if b.bit(h) == 1 {
+            n = 3 + b.bits(h, 2)
+            if n == 6 {
+                n = 6 + b.bits(h, 5)
+                if n == 37 { n = 37 + b.bits(h, 7) }
+            }
+        }
+    }
+    while b.bit(h) == 1 && q.len_bits < 40 { q.len_bits += 1 }
+    while n > 0 {
+        let s = q.segs.len()
+        let full = s == 0
+        if s > 0 { if q.segs[s - 1].passes >= q.segs[s - 1].most { full = true } }
+        if full {
+            let most: u64 = if modes & 4 != 0 { 1 } else if modes & 1 != 0 { if s == 0 { 10 } else if s % 2 == 1 { 2 } else { 1 } } else { 1000 }
+            q.segs.push(Segment { most, passes: 0, data: [] })
+            s += 1
+        }
+        let take = std.num.min(q.segs[s - 1].most - q.segs[s - 1].passes, n)
+        let lb: u32 = 0
+        while (2u64 << lb) <= take { lb += 1 }
+        let len = b.bits(h, std.num.min(q.len_bits + lb, 40))
+        parts.push((bi, k, s - 1, len))
+        q.segs[s - 1].passes += take
+        q.passes += take
+        n -= take
+    }
+}
+
+priv fn read_packet(mut l: Level, p: u64, layer: u64, d: [u8], mut at: u64, heads: [u8], mut hat: u64, c: JpxCoding, modes: u8) -> bool {
+    if at + 6 <= d.len() { if d[at] == 0xFF && d[at + 1] == 0x91 { at += 6 } }
+    let apart = heads.len() > 0
+    if !apart && at >= d.len() { return false }
+    let h: [u8] = if apart { heads } else { d }
+    let b = PacketBits { at: if apart { hat } else { at }, n: 0, cur: 0, end: h.len(), fill: 0 }
+    // `(band, block, segment, bytes)` in the order their data follows.
+    let parts: Vec<(u64, u64, u64, u64)> = []
+    if b.bit(h) == 1 {
+        for bi in 0..l.bands.len() {
+            let nx = l.bands[bi].cells[p].nx
+            for k in 0..l.bands[bi].cells[p].blocks.len() {
+                let (x, y) = (k % nx, k / nx)
+                let seen = l.bands[bi].cells[p].blocks[k].seen
+                let has = if seen { b.bit(h) == 1 } else { l.bands[bi].cells[p].incl.below(mut b, h, x, y, layer.to_u32() + 1) }
+                if !has { continue }
+                if !seen {
+                    let z: u32 = 1
+                    while z < 80 && !l.bands[bi].cells[p].zeros.below(mut b, h, x, y, z) { z += 1 }
+                    l.bands[bi].cells[p].blocks[k].zero = z.to_u64() - 1
+                    l.bands[bi].cells[p].blocks[k].seen = true
+                }
+                read_passes(mut l.bands[bi].cells[p].blocks[k], mut b, h, modes, bi, k, mut parts)
+            }
+        }
+    }
+    b.finish()
+    if b.at + 2 <= h.len() { if h[b.at] == 0xFF && h[b.at + 1] == 0x92 { b.at += 2 } }
+    if apart { hat = b.at } else { at = b.at }
+    let _ = c
+    for q in parts {
+        let from = std.num.min(at, d.len())
+        let to = std.num.min(at + q.3, d.len())
+        l.bands[q.0].cells[p].blocks[q.1].segs[q.2].data.push_bytes(d[from..to])
+        at += q.3
+        if at > d.len() { return false }
+    }
+    true
+}
+
+/// Reads packets in one progression.
+priv fn read_order(mut cs: Vec<TileComp>, c: JpxCoding, o: JpxPoc, d: [u8], mut at: u64, heads: [u8], mut hat: u64) -> bool {
+    // Every precinct in range, with its sorting key; layers go innermost except in order 0 and 1.
+    let list: Vec<(u64, u64, u64, u64, u64, u64)> = []
+    for ci in o.c0..std.num.min(o.c1, cs.len()) {
+        for r in o.r0..std.num.min(o.r1, cs[ci].levels.len()) {
+            for p in 0..cs[ci].levels[r].pos.len() {
+                let (x, y) = cs[ci].levels[r].pos[p]
+                let yx = (y << 32) | x
+                let k: (u64, u64, u64) = match o.order {
+                    0 | 1 => (r, ci, p)
+                    2 => (r, yx, ci)
+                    3 => (yx, ci, r)
+                    _ => (ci, yx, r)
+                }
+                list.push((k.0, k.1, k.2, ci, r, p))
+            }
+        }
+    }
+    list.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else if a.2 != b.2 { a.2.cmp(b.2) } else { a.5.cmp(b.5) } }
+    let layers = std.num.min(o.layers, c.layers)
+    if o.order == 0 {
+        for l in 0..layers { for e in list { if !step_packet(mut cs, c, e.3, e.4, e.5, l, d, mut at, heads, mut hat) { return false } } }
+    } else if o.order == 1 {
+        for r in o.r0..o.r1 { for l in 0..layers { for e in list {
+            if e.4 == r { if !step_packet(mut cs, c, e.3, e.4, e.5, l, d, mut at, heads, mut hat) { return false } }
+        } } }
+    } else {
+        for e in list { for l in 0..layers { if !step_packet(mut cs, c, e.3, e.4, e.5, l, d, mut at, heads, mut hat) { return false } } }
+    }
+    true
+}
+
+priv fn step_packet(mut cs: Vec<TileComp>, c: JpxCoding, ci: u64, r: u64, p: u64, l: u64, d: [u8], mut at: u64, heads: [u8], mut hat: u64) -> bool {
+    if cs[ci].levels[r].next[p] != l { return true }
+    cs[ci].levels[r].next[p] = l + 1
+    read_packet(mut cs[ci].levels[r], p, l, d, mut at, heads, mut hat, c, c.style[ci].modes)
+}
+
+// Block decoding (tier 1).
+
+const SIG: u8 = 1
+const NEG: u8 = 2
+const VISITED: u8 = 4
+const REFINED: u8 = 8
+
+priv struct Tier {
+    w: u64
+    h: u64
+    /// Flags with a border of one all round.
+    f: Vec<u8>
+    /// Magnitudes with one fraction bit.
+    mag: Vec<u32>
+    cx: Vec<u8>
+    orient: u64
+    causal: bool
+    raw: bool
+    mq: Mq
+    rb: PacketBits
+}
+
+priv fn fresh_contexts() -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(19, 0)
+    v[0] = 4 << 1
+    v[17] = 3 << 1
+    v[18] = 46 << 1
+    v
+}
+
+/// Significant neighbours: horizontal, vertical, diagonal.
+priv fn Tier.around(t: Tier, i: u64, y: u64) -> (u8, u8, u8) {
+    let s = t.w + 2
+    let up_ = i - s
+    let h = (t.f[i - 1] & 1) + (t.f[i + 1] & 1)
+    let v = t.f[up_] & 1
+    let d = (t.f[up_ - 1] & 1) + (t.f[up_ + 1] & 1)
+    if !(t.causal && y % 4 == 3) {
+        v += t.f[i + s] & 1
+        d += (t.f[i + s - 1] & 1) + (t.f[i + s + 1] & 1)
+    }
+    (h, v, d)
+}
+
+priv fn zero_context(orient: u64, n: (u8, u8, u8)) -> u64 {
+    let (h, v) = if orient == 1 { (n.1, n.0) } else { (n.0, n.1) }
+    let d = n.2
+    if orient == 3 {
+        let s = h + v
+        if d >= 3 { return 8 }
+        if d == 2 { return if s >= 1 { 7 } else { 6 } }
+        if d == 1 { return if s >= 2 { 5 } else if s == 1 { 4 } else { 3 } }
+        return if s >= 2 { 2 } else { s.to_u64() }
+    }
+    if h == 2 { return 8 }
+    if h == 1 { return if v >= 1 { 7 } else if d >= 1 { 6 } else { 5 } }
+    if v == 2 { return 4 }
+    if v == 1 { return 3 }
+    if d >= 2 { 2 } else { d.to_u64() }
+}
+
+priv fn pull(f: u8) -> i32 { if f & SIG == 0 { 0 } else if f & NEG != 0 { -1 } else { 1 } }
+
+priv fn Tier.sign(mut t: Tier, d: [u8], i: u64, y: u64) -> bool {
+    if t.raw { return t.rb.bit(d) == 1 }
+    let s = t.w + 2
+    let h = std.num.clamp(pull(t.f[i - 1]) + pull(t.f[i + 1]), -1, 1)
+    let below = if t.causal && y % 4 == 3 { 0 } else { pull(t.f[i + s]) }
+    let v = std.num.clamp(pull(t.f[i - s]) + below, -1, 1)
+    let flip = h < 0 || (h == 0 && v < 0)
+    if flip {
+        h = -h
+        v = -v
+    }
+    let c: u64 = if h == 1 { (12 + v).to_u64() } else if v == 1 { 10 } else { 9 }
+    (t.mq.bit(d, mut t.cx, c) == 1) != flip
+}
+
+priv fn Tier.found(mut t: Tier, d: [u8], i: u64, x: u64, y: u64, plane: u32) {
+    let neg = t.sign(d, i, y)
+    t.f[i] = t.f[i] | SIG | (if neg { NEG } else { 0 })
+    t.mag[y * t.w + x] = 3u32 << plane
+}
+
+priv fn Tier.pass(mut t: Tier, d: [u8], kind: u64, plane: u32) {
+    let s = t.w + 2
+    let top: u64 = 0
+    while top < t.h {
+        let bottom = std.num.min(top + 4, t.h)
+        for x in 0..t.w {
+            let y = top
+            if kind == 2 && bottom - top == 4 {
+                // Four quiet samples may be skipped together.
+                let quiet = true
+                for q in top..bottom {
+                    let i = (q + 1) * s + x + 1
+                    if t.f[i] & (SIG | VISITED) != 0 { quiet = false } else {
+                        let n = t.around(i, q)
+                        if n.0 + n.1 + n.2 != 0 { quiet = false }
+                    }
+                    if !quiet { break }
+                }
+                if quiet {
+                    if t.mq.bit(d, mut t.cx, 17) == 0 { continue }
+                    let r = (t.mq.bit(d, mut t.cx, 18) << 1) | t.mq.bit(d, mut t.cx, 18)
+                    y = top + r.to_u64()
+                    t.found(d, (y + 1) * s + x + 1, x, y, plane)
+                    y += 1
+                }
+            }
+            while y < bottom {
+                let i = (y + 1) * s + x + 1
+                let f = t.f[i]
+                if kind == 1 {
+                    if f & (SIG | VISITED) == SIG {
+                        let b: u32 = 0
+                        if t.raw { b = t.rb.bit(d) } else {
+                            let c: u64 = 16
+                            if f & REFINED == 0 {
+                                let n = t.around(i, y)
+                                c = if n.0 + n.1 + n.2 != 0 { 15 } else { 14 }
+                            }
+                            b = t.mq.bit(d, mut t.cx, c).to_u32()
+                        }
+                        // Halfway through what is still unknown.
+                        let k = y * t.w + x
+                        t.mag[k] = (t.mag[k] & ~((4u32 << plane) - 1)) | ((b * 2 + 1) << plane)
+                        t.f[i] = f | REFINED
+                    }
+                } else if f & (SIG | VISITED) == 0 {
+                    let n = t.around(i, y)
+                    if kind == 2 || n.0 + n.1 + n.2 != 0 {
+                        let b = if t.raw { t.rb.bit(d) } else { t.mq.bit(d, mut t.cx, zero_context(t.orient, n)).to_u32() }
+                        if b == 1 { t.found(d, i, x, y, plane) }
+                        if kind == 0 { t.f[i] = t.f[i] | VISITED }
+                    }
+                }
+                y += 1
+            }
+        }
+        top = bottom
+    }
+    if kind == 2 { for i in 0..t.f.len() { t.f[i] = t.f[i] & ~VISITED } }
+}
+
+/// Decodes a block into `out` at its place in the band.
+priv fn decode_block(b: Block, band: Band, modes: u8, roi: u64, reversible: bool, mut out: Vec<f32>, at: u64, stride: u64) {
+    let (w, h) = (b.x1 - b.x0, b.y1 - b.y0)
+    if b.passes == 0 || b.zero >= band.planes { return }
+    let planes = band.planes - b.zero
+    if planes > 30 { return }
+    let empty: [u8] = []
+    let t = Tier {
+        w, h, f: Vec.filled((w + 2) * (h + 2), 0), mag: Vec.filled(w * h, 0), cx: fresh_contexts(), orient: band.orient
+        causal: modes & 8 != 0, raw: false, mq: Mq.new(empty, 0, 0), rb: PacketBits { at: 0, n: 0, cur: 0, end: 0, fill: 255 }
+    }
+    let kind: u64 = 2
+    let plane = planes.to_u32()
+    let done: u64 = 0
+    for s in b.segs {
+        t.raw = modes & 1 != 0 && done >= 10 && kind != 2
+        if t.raw { t.rb = PacketBits { at: 0, n: 0, cur: 0, end: s.data.len(), fill: 255 } } else { t.mq = Mq.new(s.data, 0, s.data.len()) }
+        for _ in 0..s.passes {
+            if plane == 0 { break }
+            t.pass(s.data, kind, plane - 1)
+            if kind == 2 && modes & 32 != 0 { for _ in 0..4 { let _ = t.mq.bit(s.data, mut t.cx, 18) } }
+            if modes & 2 != 0 { t.cx = fresh_contexts() }
+            done += 1
+            if kind == 2 {
+                kind = 0
+                plane -= 1
+            } else { kind += 1 }
+        }
+    }
+    let scale = (band.step * 0.5).to_f32()
+    for y in 0..h {
+        for x in 0..w {
+            let m = t.mag[y * w + x]
+            if m == 0 { continue }
+            if roi > 0 { if (m >> 1) >= (1u32 << roi.to_u32()) { m >>= roi.to_u32() } }
+            let v: f32 = if reversible { (m >> 1).to_f32() } else { m.to_f32() * scale }
+            out[at + y * stride + x] = if t.f[(y + 1) * (w + 2) + x + 1] & NEG != 0 { -v } else { v }
+        }
+    }
+}
+
+// Wavelets.
+
+/// One inverse step on `a[0..n]`, whose first sample has the parity `odd`. The low half comes
+/// first in `a` on entry.
+priv fn lift(mut a: Vec<f32>, mut t: Vec<f32>, n: u64, odd: u64, reversible: bool) {
+    if n == 1 {
+        if odd == 1 { a[0] = if reversible { std.f64.floor(a[0].to_f64() / 2.0).to_f32() } else { a[0] / 2.0 } }
+        return
+    }
+    let nl = (n + 1 - odd) / 2
+    // Padding of four on both sides, by reflection.
+    for i in 0..nl { t[4 + 2 * i + odd] = a[i] }
+    for i in 0..n - nl { t[4 + 2 * i + 1 - odd] = a[nl + i] }
+    if !reversible {
+        for i in 0..n { t[4 + i] = t[4 + i] * (if (i + odd) % 2 == 0 { 1.230174105 } else { 0.8128930661 }) }
+    }
+    let p = 2 * (n - 1)
+    for i in 1..5u64 {
+        let l = i % p
+        t[4 - i] = t[4 + (if l < n { l } else { p - l })]
+        let r = (n - 1 + i) % p
+        t[4 + n - 1 + i] = t[4 + (if r < n { r } else { p - r })]
+    }
+    // Index 4 + i has the parity of i + odd.
+    if reversible {
+        let i = if odd == 0 { 4 } else { 3 }
+        while i < n + 5 {
+            t[i] = t[i] - std.f32.floor((t[i - 1] + t[i + 1] + 2.0) * 0.25)
+            i += 2
+        }
+        i = if odd == 0 { 5 } else { 4 }
+        while i < n + 4 {
+            t[i] = t[i] + std.f32.floor((t[i - 1] + t[i + 1]) * 0.5)
+            i += 2
+        }
+    } else {
+        let even = if odd == 0 { 4u64 } else { 3 }
+        lift_step(mut t, even - 2, n + 7, -0.443506852)
+        lift_step(mut t, even - 1, n + 6, -0.882911076)
+        lift_step(mut t, even, n + 5, 0.052980118)
+        lift_step(mut t, if odd == 0 { 5 } else { 4 }, n + 4, 1.586134342)
+    }
+    for i in 0..n { a[i] = t[4 + i] }
+}
+
+priv fn lift_step(mut t: Vec<f32>, from: u64, to: u64, k: f32) {
+    let i = from
+    while i < to {
+        t[i] = t[i] + k * (t[i - 1] + t[i + 1])
+        i += 2
+    }
+}
+
+/// Rebuilds a component from its bands.
+priv fn TileComp.synthesize(mut t: TileComp, st: JpxStyle) {
+    let w = t.x1 - t.x0
+    let h = t.y1 - t.y0
+    // Each band sits where the inverse transform wants it: low halves first.
+    t.px = Vec.filled(w * h, 0.0)
+    let tmp: Vec<f32> = Vec.filled(std.num.max(w, h) + 10, 0.0)
+    let line: Vec<f32> = Vec.filled(std.num.max(w, h) + 1, 0.0)
+    for r in 1..t.levels.len() {
+        let (lw, lh) = (t.levels[r].x1 - t.levels[r].x0, t.levels[r].y1 - t.levels[r].y0)
+        let (ox, oy) = (t.levels[r].x0 % 2, t.levels[r].y0 % 2)
+        let _ = (lw, lh)
+        if r == 1 { t.paste(0, 0, 0, 0, st, w) }
+        let nl = t.levels[r - 1].x1 - t.levels[r - 1].x0
+        let ml = t.levels[r - 1].y1 - t.levels[r - 1].y0
+        t.paste(r, 0, nl, 0, st, w)
+        t.paste(r, 1, 0, ml, st, w)
+        t.paste(r, 2, nl, ml, st, w)
+        for y in 0..lh {
+            for x in 0..lw { line[x] = t.px[y * w + x] }
+            lift(mut line, mut tmp, lw, ox, st.reversible)
+            for x in 0..lw { t.px[y * w + x] = line[x] }
+        }
+        for x in 0..lw {
+            for y in 0..lh { line[y] = t.px[y * w + x] }
+            lift(mut line, mut tmp, lh, oy, st.reversible)
+            for y in 0..lh { t.px[y * w + x] = line[y] }
+        }
+    }
+    if t.levels.len() == 1 { t.paste(0, 0, 0, 0, st, w) }
+}
+
+priv fn TileComp.paste(mut t: TileComp, r: u64, b: u64, ox: u64, oy: u64, st: JpxStyle, stride: u64) {
+    let px: Vec<f32> = std.mem.replace(mut t.px, [])
+    let band: view Band = t.levels[r].bands[b]
+    for c in band.cells {
+        for k in c.blocks { decode_block(k, band, st.modes, band.roi, st.reversible, mut px, (oy + k.y0 - band.y0) * stride + ox + k.x0 - band.x0, stride) }
+    }
+    t.px = px
+}
+
+// Markers.
+
+priv fn read_style(d: [u8], p: u64, end: u64, custom: bool) -> JpxStyle fails { Error } {
+    if p + 5 > end { fail .Invalid("short JPEG 2000 header") }
+    let levels = d[p].to_u64()
+    if levels > 32 { fail .Invalid("bad JPEG 2000 level count") }
+    let xcb = (d[p + 1] & 15).to_u64() + 2
+    let ycb = (d[p + 2] & 15).to_u64() + 2
+    if xcb > 10 || ycb > 10 || xcb + ycb > 12 { fail .Invalid("bad JPEG 2000 block size") }
+    if d[p + 3] & 0x40 != 0 { fail .Unsupported("high-throughput JPEG 2000") }
+    let prec: Vec<(u64, u64)> = []
+    for i in 0..levels + 1 {
+        if custom && p + 5 + i < end { prec.push(((d[p + 5 + i] & 15).to_u64(), (d[p + 5 + i] >> 4).to_u64())) } else { prec.push((15, 15)) }
+    }
+    JpxStyle { levels, xcb, ycb, modes: d[p + 3], reversible: d[p + 4] == 1, prec }
+}
+
+priv fn read_quant(d: [u8], from: u64, end: u64) -> JpxQuant {
+    let p = from
+    let s = byte_at(d, p)
+    p += 1
+    let q = JpxQuant { style: s & 31, guard: s >> 5, steps: [] }
+    while p < end {
+        if q.style == 0 {
+            q.steps.push(((d[p] >> 3).to_u64(), 0))
+            p += 1
+        } else {
+            let v = be16(d, p)
+            q.steps.push((v >> 11, v & 2047))
+            p += 2
+        }
+    }
+    q
+}
+
+priv fn read_marker(d: [u8], m: u64, p: u64, end: u64, n: u64, mut c: JpxCoding) fails { Error } {
+    let wide: u64 = if n < 257 { 1 } else { 2 }
+    let comp = if wide == 1 { byte_at(d, p) } else { be16(d, p) }
+    match m {
+        0xFF52 => {
+            let f = byte_at(d, p)
+            c.order = byte_at(d, p + 1)
+            c.layers = be16(d, p + 2)
+            c.mct = byte_at(d, p + 4) == 1
+            c.sop = f & 2 != 0
+            c.eph = f & 4 != 0
+            let s = read_style(d, p + 5, end, f & 1 == 1)?
+            for i in 0..n { if !c.own_style[i] { c.style[i] = s.clone() } }
+        }
+        0xFF53 => {
+            let f = byte_at(d, p + wide)
+            if comp < n {
+                c.style[comp] = read_style(d, p + wide + 1, end, f & 1 == 1)?
+                c.own_style[comp] = true
+            }
+        }
+        0xFF5C => {
+            let q = read_quant(d, p, end)
+            for i in 0..n { if !c.own_quant[i] { c.quant[i] = q.clone() } }
+        }
+        0xFF5D => {
+            if comp < n {
+                c.quant[comp] = read_quant(d, p + wide, end)
+                c.own_quant[comp] = true
+            }
+        }
+        0xFF5E => { if comp < n { c.roi[comp] = byte_at(d, p + wide + 1) } }
+        0xFF5F => {
+            let i = p
+            while i + 5 + 2 * wide <= end {
+                let r0 = byte_at(d, i)
+                let c0 = if wide == 1 { byte_at(d, i + 1) } else { be16(d, i + 1) }
+                let layers = be16(d, i + 1 + wide)
+                let r1 = byte_at(d, i + 3 + wide)
+                let c1 = if wide == 1 { byte_at(d, i + 4 + wide) } else { be16(d, i + 4 + wide) }
+                if c1 == 0 { c1 = 16384 }
+                c.poc.push(JpxPoc { r0, c0, layers, r1, c1, order: byte_at(d, i + 4 + 2 * wide) })
+                i += 5 + 2 * wide
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Decoded components at full size, before colour handling.
+priv struct Planes { w: u64, h: u64, prec: Vec<u64>, px: Vec<Vec<i32>> }
+
+priv fn decode_codestream(d: [u8], from: u64) -> Planes fails { Error } {
+    let p = from + 2
+    let sz = JpxSize { x1: 0, y1: 0, x0: 0, y0: 0, tw: 0, th: 0, tx: 0, ty: 0, comps: [] }
+    let main: JpxCoding = JpxCoding { order: 0, layers: 1, mct: false, sop: false, eph: false, style: [], own_style: [], quant: [], own_quant: [], roi: [], poc: [] }
+    let tiles: Vec<JpxTile> = []
+    let (ntx, nty): (u64, u64) = (0, 0)
+    let have_cod = false
+    while p + 4 <= d.len() {
+        let m = be16(d, p)
+        if m == 0xFFD9 { break }
+        if m < 0xFF00 { break }
+        let end = std.num.min(p + 2 + be16(d, p + 2), d.len())
+        let b = p + 4
+        if m == 0xFF51 {
+            let n = be16(d, b + 34)
+            sz = JpxSize { x1: be32(d, b + 2), y1: be32(d, b + 6), x0: be32(d, b + 10), y0: be32(d, b + 14), tw: be32(d, b + 18), th: be32(d, b + 22), tx: be32(d, b + 26), ty: be32(d, b + 30), comps: [] }
+            if n == 0 || n > 64 || b + 36 + 3 * n > d.len() { fail .Invalid("bad JPEG 2000 component count") }
+            if sz.x1 <= sz.x0 || sz.y1 <= sz.y0 || sz.tw == 0 || sz.th == 0 || sz.tx > sz.x0 || sz.ty > sz.y0 { fail .Invalid("bad JPEG 2000 size") }
+            check_size(sz.x1 - sz.x0, sz.y1 - sz.y0, n)?
+            for i in 0..n {
+                let v = d[b + 36 + 3 * i]
+                let c = JpxComp { prec: (v & 127).to_u64() + 1, signed: v & 128 != 0, dx: d[b + 37 + 3 * i].to_u64(), dy: d[b + 38 + 3 * i].to_u64() }
+                if c.dx == 0 || c.dy == 0 || c.prec > 24 { fail .Unsupported("JPEG 2000 component layout") }
+                sz.comps.push(c)
+                main.style.push(JpxStyle { levels: 0, xcb: 6, ycb: 6, modes: 0, reversible: true, prec: [(15, 15)] })
+                main.quant.push(JpxQuant { style: 0, guard: 2, steps: [] })
+                main.own_style.push(false)
+                main.own_quant.push(false)
+                main.roi.push(0)
+            }
+            ntx = up(sz.x1 - sz.tx, sz.tw)
+            nty = up(sz.y1 - sz.ty, sz.th)
+            if ntx * nty > 65535 { fail .Limit("too many JPEG 2000 tiles") }
+            for _ in 0..ntx * nty { tiles.push(JpxTile { coding: .None, data: [], packed: [] }) }
+        } else if m == 0xFF90 {
+            if sz.comps.len() == 0 || !have_cod { fail .Invalid("JPEG 2000 tile before its headers") }
+            let t = be16(d, b)
+            let len = be32(d, b + 2)
+            let stop = if len == 0 { d.len() } else { std.num.min(p + len, d.len()) }
+            if t >= tiles.len() { fail .Invalid("bad JPEG 2000 tile number") }
+            let c = match tiles[t].coding { .Some(x) => x.clone(), .None => main.clone() }
+            let q = end
+            let first_poc = tiles[t].coding is .None
+            while q + 4 <= stop {
+                let k = be16(d, q)
+                if k == 0xFF93 { break }
+                let e = std.num.min(q + 2 + be16(d, q + 2), stop)
+                if k == 0xFF61 { tiles[t].packed.push_bytes(d[std.num.min(q + 5, e)..e]) } else {
+                    if k == 0xFF52 || k == 0xFF5C { for i in 0..sz.comps.len() { if k == 0xFF52 { c.own_style[i] = false } else { c.own_quant[i] = false } } }
+                    if k == 0xFF5F && first_poc {
+                        c.poc = []
+                        first_poc = false
+                    }
+                    read_marker(d, k, q + 4, e, sz.comps.len(), mut c)?
+                }
+                q = e
+            }
+            if q + 2 < stop { tiles[t].data.push_bytes(d[q + 2..stop]) }
+            tiles[t].coding = .Some(c)
+            p = stop
+            continue
+        } else if m == 0xFF60 { fail .Unsupported("JPEG 2000 with packed packet headers in the main header") }
+        else {
+            if m == 0xFF52 { have_cod = true }
+            read_marker(d, m, b, end, sz.comps.len(), mut main)?
+        }
+        p = end
+    }
+    if sz.comps.len() == 0 { fail .Invalid("not JPEG 2000 data") }
+    let (w, h) = (sz.x1 - sz.x0, sz.y1 - sz.y0)
+    let n = sz.comps.len()
+    let out = Planes { w, h, prec: [], px: [] }
+    for c in sz.comps {
+        out.prec.push(c.prec)
+        out.px.push(Vec.filled(w * h, 0))
+    }
+    for t in 0..tiles.len() {
+        let .Some(c) = tiles[t].coding else { continue }
+        let x0 = std.num.max(sz.tx + (t % ntx) * sz.tw, sz.x0)
+        let y0 = std.num.max(sz.ty + (t / ntx) * sz.th, sz.y0)
+        let x1 = std.num.min(sz.tx + (t % ntx + 1) * sz.tw, sz.x1)
+        let y1 = std.num.min(sz.ty + (t / ntx + 1) * sz.th, sz.y1)
+        if x1 <= x0 || y1 <= y0 { continue }
+        let cs: Vec<TileComp> = []
+        for i in 0..n { cs.push(build_comp(x0, y0, x1, y1, sz.comps[i], c.style[i], c.quant[i], c.roi[i])?) }
+        let (at, hat): (u64, u64) = (0, 0)
+        if c.poc.len() > 0 {
+            for o in c.poc { if !read_order(mut cs, c, o, tiles[t].data, mut at, tiles[t].packed, mut hat) { break } }
+        } else {
+            let all = JpxPoc { r0: 0, c0: 0, layers: c.layers, r1: 33, c1: n, order: c.order }
+            let _ = read_order(mut cs, c, all, tiles[t].data, mut at, tiles[t].packed, mut hat)
+        }
+        for i in 0..n { cs[i].synthesize(c.style[i]) }
+        if c.mct && n >= 3 {
+            let k = cs[0].px.len()
+            if cs[1].px.len() == k && cs[2].px.len() == k {
+                for i in 0..k {
+                    let (a, b, r) = (cs[0].px[i], cs[1].px[i], cs[2].px[i])
+                    if c.style[0].reversible {
+                        let g = a - std.f32.floor((b + r) * 0.25)
+                        cs[0].px[i] = r + g
+                        cs[1].px[i] = g
+                        cs[2].px[i] = b + g
+                    } else {
+                        cs[0].px[i] = a + 1.402 * r
+                        cs[1].px[i] = a - 0.344136 * b - 0.714136 * r
+                        cs[2].px[i] = a + 1.772 * b
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            let k = sz.comps[i]
+            let top = (1i64 << k.prec.to_i64()) - 1
+            let shift: f32 = (1u64 << (k.prec - 1)).to_f32()
+            let tw = cs[i].x1 - cs[i].x0
+            if tw == 0 || cs[i].y1 == cs[i].y0 { continue }
+            for y in y0..y1 {
+                let cy = std.num.clamp(y / k.dy, cs[i].y0, cs[i].y1 - 1) - cs[i].y0
+                for x in x0..x1 {
+                    let cx = std.num.clamp(x / k.dx, cs[i].x0, cs[i].x1 - 1) - cs[i].x0
+                    let v = std.f32.floor(cs[i].px[cy * tw + cx] + shift + 0.5)
+                    out.px[i][(y - sz.y0) * w + x - sz.x0] = if v <= 0.0 { 0 } else if v >= top.to_f32() { top.to_i32() } else { v.to_i32() }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decodes to 8 bits per sample. Palettes are applied, alpha channels split off, and YCC
+/// turned into RGB.
+pub fn decode_jpx(d: [u8]) -> Raster fails { Error } {
+    let start: u64 = 0
+    let palette: Vec<Vec<u8>> = []
+    let map: Vec<(u64, bool, u64)> = []
+    // Channel meaning: 0 colour, otherwise opacity.
+    let defs: Vec<(u64, u64, u64)> = []
+    let space: u64 = 0
+    if !(d.len() > 4 && d[0] == 0xFF && d[1] == 0x4F) {
+        let boxes: Vec<(u64, u64)> = [(0, d.len())]
+        let found = false
+        while boxes.len() > 0 {
+            let (p, end) = boxes[boxes.len() - 1]
+            boxes.truncate(boxes.len() - 1)
+            if p + 8 > end { continue }
+            let len = be32(d, p)
+            let kind = be32(d, p + 4)
+            let b = p + 8
+            if len == 1 {
+                len = be32(d, p + 12)
+                b = p + 16
+            }
+            let stop = if len < 8 { end } else { std.num.min(p + len, end) }
+            boxes.push((stop, end))
+            if kind == 0x6A703263 {
+                start = b
+                found = true
+                break
+            } else if kind == 0x6A703268 { boxes.push((b, stop)) }
+            else if kind == 0x636F6C72 { if byte_at(d, b) == 1 && space == 0 { space = be32(d, b + 3) } }
+            else if kind == 0x70636C72 {
+                let entries = be16(d, b)
+                let cols = byte_at(d, b + 2)
+                let q = b + 3 + cols
+                for _ in 0..cols { palette.push([]) }
+                for _ in 0..entries {
+                    for c in 0..cols {
+                        let bits = (byte_at(d, b + 3 + c) & 127) + 1
+                        let v = if bits > 8 { be16(d, q) >> (bits - 8) } else { byte_at(d, q) * 255 / ((1u64 << bits) - 1) }
+                        q += if bits > 8 { 2 } else { 1 }
+                        palette[c].push((v & 255).to_u8())
+                    }
+                }
+            } else if kind == 0x636D6170 {
+                let q = b
+                while q + 4 <= stop {
+                    map.push((be16(d, q), d[q + 2] == 1, d[q + 3].to_u64()))
+                    q += 4
+                }
+            } else if kind == 0x63646566 {
+                let q = b + 2
+                while q + 6 <= stop {
+                    defs.push((be16(d, q), be16(d, q + 2), be16(d, q + 4)))
+                    q += 6
+                }
+            }
+        }
+        if !found {
+            let i: u64 = 0
+            while i + 4 < d.len() && !(d[i] == 0xFF && d[i + 1] == 0x4F && d[i + 2] == 0xFF && d[i + 3] == 0x51) { i += 1 }
+            if i + 4 >= d.len() { fail .Invalid("no JPEG 2000 codestream") }
+            start = i
+        }
+    }
+    let p = decode_codestream(d, start)?
+    let ch: Vec<Vec<u8>> = []
+    if palette.len() > 0 && map.len() > 0 {
+        for m in map {
+            if m.0 >= p.px.len() { fail .Invalid("bad JPEG 2000 palette") }
+            let v: Vec<u8> = Vec.filled(p.w * p.h, 0)
+            for i in 0..v.len() {
+                let s = p.px[m.0][i].to_u64()
+                v[i] = if m.1 && m.2 < palette.len() { if s < palette[m.2].len() { palette[m.2][s] } else { 0 } } else { (s & 255).to_u8() }
+            }
+            ch.push(v)
+        }
+    } else {
+        for c in 0..p.px.len() {
+            let v: Vec<u8> = Vec.filled(p.w * p.h, 0)
+            let b = p.prec[c].to_i32()
+            let top = (1i32 << b) - 1
+            for i in 0..v.len() { v[i] = if b == 8 { p.px[c][i].to_u8() } else if b > 8 { (p.px[c][i] >> (b - 8)).to_u8() } else { (p.px[c][i] * 255 / top).to_u8() } }
+            ch.push(v)
+        }
+    }
+    let color: Vec<u64> = []
+    let alpha: Option<u64> = .None
+    for i in 0..ch.len() {
+        let kind: u64 = 0
+        for q in defs { if q.0 == i { kind = q.1 } }
+        if kind == 0 { color.push(i) } else if kind == 1 || kind == 2 { alpha = .Some(i) }
+    }
+    if defs.len() == 0 && (ch.len() == 2 || (ch.len() == 4 && space == 16)) {
+        color.truncate(ch.len() - 1)
+        alpha = .Some(ch.len() - 1)
+    }
+    // Colours may be listed out of order.
+    for q in defs { if q.1 == 0 && q.2 >= 1 && q.2 <= color.len() && q.0 < ch.len() { color[q.2 - 1] = q.0 } }
+    let n: u64 = if color.len() >= 4 { 4 } else if color.len() == 3 { 3 } else { 1 }
+    if color.len() == 0 { fail .Invalid("JPEG 2000 image without colour") }
+    let out = Raster.new(p.w, p.h, n)
+    for i in 0..p.w * p.h {
+        for k in 0..n { out.data[i * n + k] = ch[color[k]][i] }
+        if space == 18 && n == 3 {
+            let y = out.data[i * 3].to_i32()
+            let cb = out.data[i * 3 + 1].to_i32() - 128
+            let cr = out.data[i * 3 + 2].to_i32() - 128
+            out.data[i * 3] = clamp8(y + ((91881 * cr + 32768) >> 16))
+            out.data[i * 3 + 1] = clamp8(y + ((-22554 * cb - 46802 * cr + 32768) >> 16))
+            out.data[i * 3 + 2] = clamp8(y + ((116130 * cb + 32768) >> 16))
+        }
+    }
+    if alpha is .Some(a) { out.alpha = ch[a].clone() }
+    out
+}
+
+/// Bits per sample of the first component, or 0 when this isn't JPEG 2000 data.
+fn jpx_bits(d: [u8]) -> u64 {
+    let boxed = d.len() > 12 && d[0] == 0 && d[4] == 'j' && d[5] == 'P'
+    let raw = d.len() > 4 && d[0] == 0xFF && d[1] == 0x4F
+    if !boxed && !raw { return 0 }
+    for i in 0..d.len() - 4 { if d[i] == 0xFF && d[i + 1] == 0x4F && d[i + 2] == 0xFF && d[i + 3] == 0x51 { return if i + 42 < d.len() { (d[i + 42] & 127).to_u64() + 1 } else { 0 } } }
+    0
+}

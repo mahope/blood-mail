@@ -1,0 +1,88 @@
+namespace daemon
+
+priv const LATE: i64 = 1_800_000_000
+
+priv fn names_of(path: str) -> Vec<str> needs { std.sys.Fs } { [c.name.clone() for c in small_copies(path)] }
+
+/// A store with one draft in it.
+priv fn one_draft(path: str) needs { std.sys.Fs } fails { store.Error } {
+    let s: store.Store = store.Store.open(path)?
+    defer s.close()
+    let a: i64 = s.add_account("home", "me@example.com")?
+    let _ = s.new_draft(a, .New, .None, store.Edit { body: .Some("The text") }, "owner", store.GROWS, LATE)?
+}
+
+test "small: a name says when it was made, and nothing else is taken for one" {
+    assert small_name(LATE) == "mail-2027-01-15-080000.db" && small_time(small_name(LATE)) == .Some(LATE)
+    for name in ["mail-2027-01-15-080000.db.unfinished", "mail-2027-13-15-080000.db", "mail-2027-01-15-080000", "mail-2027-01-15-08000a.db", "mail-2027/01-15-080000.db", "Mail-2027-01-15-080000.db", "mail.db", "", "mail-2027-02-31-080000.db"] {
+        assert "$name ${small_time(name) is .None}" == "$name true"
+    }
+}
+
+test "small: the last seven stay, and nothing goes that is not one, or before there is a new one" {
+    provide { share.Sodium, own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        one_draft(path)?
+        let s: store.Store = store.Store.open(path)?
+        defer s.close()
+        for i in 0..9i64 { assert make_small_copy(mut s, path, LATE + i * 86_400)?.drafts == 1 }
+        assert names_of(path) == [small_name(LATE + i * 86_400) for i in [8i64, 7, 6, 5, 4, 3, 2]]
+        for name in ["other.txt", "mail-2020-01-01-000000.db.unfinished"] { std.sys.Fs.write("${small_folder(path)}/$name", [1u8])? }
+        // There is one from this second, so there is no new one, and all are there.
+        assert (try make_small_copy(mut s, path, LATE + 8 * 86_400)) is .Err(_) && small_copies(path).len() == 7
+        // The clock is set far back, and what was made is not from now on. All of it stays until there are seven others.
+        for i in 0..6i64 { let _ = make_small_copy(mut s, path, 1_000_000_000 + i)? }
+        assert small_copies(path).len() == 13
+        let _ = make_small_copy(mut s, path, 1_000_000_006)?
+        assert small_copies(path).len() == 7 && small_copies(path)[0].at == 1_000_000_006
+        assert std.sys.Fs.exists("${small_folder(path)}/other.txt")? && !std.sys.Fs.exists("${small_folder(path)}/mail-2020-01-01-000000.db.unfinished")?
+        assert own.whose_folder(small_folder(path)) is .Ours && s.drafts()?.len() == 1
+    }
+}
+
+priv fn copies_said(mut c: Client) -> store.SmallCopies needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } { if c.run(.ListSmallCopies)? is .SmallCopies { copies } { copies.clone() } else { store.SmallCopies { why: "?" } } }
+
+/// The daemon makes the copy in a task of its own, so this waits for it, at most twenty seconds.
+priv fn wait_for_copy(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let end: u64 = std.sys.Clock.now() + 20_000_000_000
+    while copies_said(mut c)?.list.len() == 0 && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(20)) }
+}
+
+/// Time for what must not happen to happen.
+priv fn a_moment() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(1_000)) }
+
+test "a daemon makes a small copy when the owner asks, says so, and takes old lines about looking out of the audit log" {
+    for by in ways() { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = "$dir/mail.db"
+        one_draft(path)?
+        {
+            let s: store.Store = store.Store.open(path)?
+            defer s.close()
+            for i in 1..1500i64 { let _ = s.log("owner", if i % 100 == 0 { "archive" } else { "search" }, 1, "done", i)? }
+        }
+        assert with_daemon(dir, by, 0, { mut c, _, _, _ =>
+            try {
+                let none: bool = copies_said(mut c)?.list.len() == 0
+                let _ = c.run(.MakeSmallCopy)?
+                wait_for_copy(mut c)?
+                let said: store.SmallCopies = copies_said(mut c)?
+                // Two parts, with a moment between them.
+                a_moment()
+                let _ = copies_said(mut c)?
+                none && said.list.len() == 1 && said.why == "" && said.lacks == ""
+            }
+        })?
+        assert small_copies(path).len() == 1
+        let s: store.Store = store.Store.open(path)?
+        defer s.close()
+        let all: Vec<store.Entry> = s.audit(5000)?
+        assert all.view_of().all({ e => e.at > 5000 || e.action == "archive" }) && [e.at for e in all if e.at < 5000].len() == 14
+        let t: store.Store = store.Store.open("${small_folder(path)}/${small_copies(path)[0].name}")?
+        defer t.close()
+        assert t.drafts()?.len() == 1 && t.check()? == []
+    } }
+}
