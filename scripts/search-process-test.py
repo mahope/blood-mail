@@ -77,6 +77,21 @@ class Box:
         d.stdout.readline()
         return d
 
+    def all_of(self, text):
+        """What a search finds, and whether it says that everything was looked through."""
+        r = json.loads(self.run("search", text, "--limit", "50", "--json").stdout)
+        return sorted(m["message"] for m in r["messages"]), "missing" not in r
+
+    def never_too_little(self, text, whole, seconds=90):
+        """Asks until everything was looked through. True when no answer says so and has less than there is, and one was honest about it before."""
+        end, honest = time.monotonic() + seconds, 0
+        while time.monotonic() < end:
+            got, complete = self.all_of(text)
+            if complete:
+                return got == whole and honest > 0, f"{len(got)} of {len(whole)} after {honest} answers that were not complete"
+            honest += 1
+        return False, "it was never complete"
+
     def found(self, text):
         r = self.run("search", text, "--json")
         try:
@@ -111,6 +126,22 @@ def main():
         ok("without the process, ordinary words are found", b.found("about") == 4)
         ok("another process begins", until(lambda: [p for p in processes() if p not in was]))
         ok("and finds the same", until(lambda: b.found("anchor") == 1))
+
+        # It goes just after it has read all of a larger pile, with its index and without. Nobody is told that everything was looked through before it was.
+        b.add(*["mizzen"] * 120)
+        ok("all of a larger pile is read", until(lambda: b.all_of("mizzen")[1], 120))
+        whole, _ = b.all_of("mizzen")
+        ok("and found", len(whole) == 50 or len(whole) == 120, len(whole))
+        for lost in (False, True):
+            was = processes()
+            kill(was[0])
+            if lost:
+                until(lambda: was[0] not in processes(), 10)
+                for end in ("", "-wal", "-shm"):
+                    until(lambda: not os.path.exists(index + end) or not os.remove(index + end), 5)
+            good, how = b.never_too_little("mizzen", whole)
+            ok(f"the process is killed {'and its index is lost' if lost else 'when all is read'}: no search claims too much, and then the same is found", good, how)
+            ok("another process has it", until(lambda: [p for p in processes() if p not in was]))
 
         # The daemon is killed. The process is gone with it, and the next daemon has one.
         was = processes()
