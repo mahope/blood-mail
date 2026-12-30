@@ -14,6 +14,8 @@
 #
 # The new program changes a copy of the store itself, and puts it in the place of the store in one step. What is to be done is noted before it is
 # done, in a file of its own. After a cut it is looked at what stands where, and the note only says which files belong to which program.
+# FORMAT is the format that the new version is known to have, and it is never guessed: with another one nothing is put in place. When it is the format
+# that is there already, nothing is written in the store, neither forward nor back, and both programs can use it.
 # The rule for the way back: a store that still has the old format is never touched, because the old program can use it. One with the new format
 # is put aside, never removed, and the copy takes its place, but only when nothing was done that is nowhere else.
 NEWER = WORK / "new-format.json"
@@ -180,6 +182,7 @@ def left_alone(j):
 
 def go_forward(j):
     """From any point after the new program was unpacked."""
+    level = j["format"] == j["before"]["format"]
     old, new = names(j)
     must_be_closed()
     here = stands(j)
@@ -195,19 +198,22 @@ def go_forward(j):
         mark_newer(j, "in: the new program is to be put in its place")
         move(new, PROGRAM)
     if stands(j) != "new": raise Stop("the new program is not whole")
-    if store_format() == j["before"]["format"]:
+    if not level and store_format() == j["before"]["format"]:
         if not is_same(j): raise Stop("the store has changed since the copy. Make a new copy")
         mark_newer(j, "in: the store is to be changed")
         if shutil.disk_usage(STORE.parent).free < room_to_change(j["size"]): raise Stop("there is too little room")
         change(PROGRAM / "mail.exe")
     mark_newer(j, "in: the store is to be compared")
     must_be_closed()
-    c = reading(STORE)
-    try: used = {r[0] for r in c.execute("SELECT DISTINCT action FROM audit WHERE id > ?", (j["before"]["log"],))} - QUIET
-    finally: c.close()
+    if level: used = not is_same(j)
+    else:
+        c = reading(STORE)
+        try: used = {r[0] for r in c.execute("SELECT DISTINCT action FROM audit WHERE id > ?", (j["before"]["log"],))} - QUIET
+        finally: c.close()
     j.pop("after", None)
     if not used:
         j["after"] = stamp()
+        if level and sum_of(STORE) != j["sum"]: raise Stop("the store is not byte for byte as it was")
         compare_newer(j)
     else:
         if store_format() != j["format"] or not whole(STORE): raise Stop("the store is not whole, or does not have the new format")
@@ -291,12 +297,12 @@ def install_newer(archive, want, version, number, installed, copy_name):
     now, path = used_program()
     say("version", now)
     has_format = told(path)["store"]
-    if has_format == number: raise Stop("this format is in place already")
-    if now != installed: raise Stop("another version is installed than the one that was meant")
-    if has_format != store_format() or has_format > number: raise Stop("the installed program uses another format than the store has, or a newer one than was meant")
     if sum_of(archive) != want: raise Stop("the file is not the one that was meant")
     with tarfile.open(archive, "r:gz") as t: files = {m.name: hashlib.sha256(t.extractfile(m).read()).hexdigest() for m in t.getmembers() if m.isfile()}
     if "mail.exe" not in files: raise Stop("the file has something else in it than a program")
+    if has(PROGRAM, files): raise Stop("this version is in place already")
+    if now != installed: raise Stop("another version is installed than the one that was meant")
+    if has_format != store_format() or has_format > number: raise Stop("the installed program uses another format than the store has, or a newer one than was meant")
     copy, s = copy_of(copy_name), STORE.stat()
     j = {"old": now, "version": version, "format": number, "copy": copy_name, "size": s.st_size, "changed": s.st_mtime_ns, "old files": sums(PROGRAM), "new files": files,
          "beside": sorted(p.name for p in STORE.parent.iterdir()), "files beside": {n: x for n, x in beside().items() if n.startswith("mail.db.") and not n.endswith(".lock")}}
@@ -350,7 +356,7 @@ def go_on_newer():
     if here in ("old", None) and not has(names(j)[1], j["new files"]):
         go_backward(j)
         raise Stop("the new program was not whole yet, so the old one stays. Begin again with `in`")
-    if store_format() == j["before"]["format"] and not is_same(j):
+    if store_format() == j["before"]["format"] and not is_same(j) and not (here == "new" and j["format"] == j["before"]["format"]):
         go_backward(j)
         raise Stop("the store has been used since the copy, so the old program stays. Make a new copy, and begin again with `in`")
     go_forward(j)
@@ -371,7 +377,7 @@ def say_lost():
     j = begun_newer()
     if j["step"] == "back: done": raise Stop("the old program is in place, so nothing is lost")
     must_be_closed(also_log=False)
-    say_new_drafts(j)
+    if store_format() != j["before"]["format"]: say_new_drafts(j)
     done = lost(j)
     if done: show("only in the new version", done)
     say("`back` can be used without losing anything", "NO" if done else "yes")

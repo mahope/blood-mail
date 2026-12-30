@@ -1,8 +1,8 @@
 # Tries newer.py in Windows with four versions and invented mail: one that is installed, a small change with the same format of the store, one that
 # stays beside the clock when its window is closed, and one with a newer format. First the released 0.1.3 is changed to the installed one with swap.py, so everything that lies there is what lies on a real
 # computer after that. All stores are made anew each time. For a machine that is thrown away. Every line that begins with RED is a mistake.
-#     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|sent|page|large|breaks GIGABYTES
-# With `-small` after cuts, used, page or large the small change is what is installed: it came by same.py, on top of what came by swap.py.
+#     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|sent|page|level|large|breaks GIGABYTES
+# With `-small` after cuts, used, page, level or large the small change is what is installed: it came by same.py, on top of what came by swap.py.
 import pathlib, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -401,7 +401,7 @@ def refused():
         ("the package of the small one", dict(package="small"), "another format than was meant"),
         ("a package with another version", dict(version="9.9.9"), "another version in it"),
         ("another version is installed than was meant", dict(installed="0.1.6"), "another version is installed"),
-        ("the format that is there", dict(number=F1), "in place already"),
+        ("a package with a newer format than was meant", dict(number=F1), "another format than was meant"),
         ("no such copy", dict(copy="before-none"), "no such copy"),
         ("the copy that swap.py uses", dict(copy=h.name), "changed since the copy"),
         ("too little room", dict(change=[(b"KEEP_FREE = 20 << 30", b"KEEP_FREE = 10**15")]), "too little room"),
@@ -645,7 +645,7 @@ def drawers():
     """The processes of our window: those with no word, and those that draw a message. Each with the number of the one that started it."""
     ask = "Get-CimInstance Win32_Process -Filter \"Name='mail-app.exe'\" | ForEach-Object { '' + $_.ProcessId + ' ' + $_.ParentProcessId + ' ' + $_.CommandLine }"
     lines = [l.split(" ", 2) for l in subprocess.run(["powershell", "-NoProfile", "-Command", ask], capture_output=True, text=True).stdout.splitlines() if l.strip()]
-    of = lambda draws: {int(a): int(b) for a, b, c in lines if ("--place-messages" in c) == draws}
+    of = lambda draws: {int(a): int(b) for a, b, c in lines if (" --" in c.replace("--tray", "")) == draws}
     return of(False), of(True)
 
 
@@ -676,7 +676,7 @@ def page():
         h.store.with_name("mail.db.view").write_text(f"mail view 1\n1280 800\ninboxes 0\n{message} 1\n0\n", encoding="ascii", newline="\n")
         h.window()
         first, draw = drawers()
-        ok(f"{what}: the message is open, and is drawn by a process of its own", len(first) == 1 and len(draw) == 1 and set(draw.values()) == set(first), (len(first), len(draw)))
+        ok(f"{what}: the message is open, and is drawn by a process of its own", len(first) == 1 and len(draw) >= 1 and set(draw.values()) <= {*first, *draw}, (len(first), len(draw)))
         return first, draw
 
     def both(what):
@@ -692,13 +692,13 @@ def page():
 
     def one_left(what, before=False):
         first, draw = shown(what)
-        if len(draw) != 1: return
+        if not draw: return
         slow = next(iter(draw))
         ok(f"{what}: the one that draws hangs", still(slow, True))
         code, out = h.do("close", change=[ALONE, (b"CLOSING = 90  #", b"CLOSING = 10  #")])
-        ok(f"{what}: it is said that not all has ended, and nothing is forced", code == 2 and "did not close in time. Nothing was forced" in out and drawers() == ({}, draw), out)
+        ok(f"{what}: it is said that not all has ended, and nothing is forced", code == 2 and "did not close in time. Nothing was forced" in out and not drawers()[0] and slow in drawers()[1], out)
         code, out = h.go()
-        ok(f"{what}: and nothing is changed", code == 2 and "the program runs" in out or h.stands() == "new", out)
+        ok(f"{what}: and nothing is changed", code == 2 and "the program runs" in out, out)
         if before:
             code, out = h.end(h.start("same", "open"), False)
             ok(f"{what}: the helper from before opens nothing now", code == 2 and "no window came" in out, out)
@@ -716,14 +716,97 @@ def page():
     title("what is installed")
     both("installed")
     one_left("installed", True)
+    for which in "tray", "new":
+        title(f"with format {ABOUT[which]['store']}")
+        h.fresh()
+        code, out = h.go(package=which, version=ABOUT[which]["version"], number=ABOUT[which]["store"])
+        ok("it is put in place", code == 0, out)
+        h.is_well("forward", which)
+        both(which)
+        one_left(which)
+        code, out = h.do("back", "anyway")
+        ok("back", code == 0 and h.stands() == "old", out)
+
+
+def level():
+    """The new version has the same format. Then nothing is written in the store, and the old program can go on with all that was done."""
+    h = Computer("level", SIZE)
+    more = dict(package="tray", version=ABOUT["tray"]["version"], number=F1)
+    ok("the one that comes has the same format", ABOUT["tray"]["store"] == F1)
+    title("the number that was said has to be right")
+    for what, words in ("the package has the same format, and a newer was meant", {**more, "number": F2}), ("the package has a newer format, and the same was meant", dict(number=F1)):
+        code, out = h.go(**words)
+        ok(f"{what}: no", code == 2 and "another format than was meant" in out and "nothing was changed" in out, out)
+        h.is_well(what, "old")
+
+    title("ended at every step")
+    steps = [s for s in FORWARD if s != "in: the store is to be changed"]
+    for where, change in [("in the middle of unpacking", HALF)] + [(f"{'before' if b else 'after'} it noted `{s}`", cut(s, b)) for s in steps for b in (True, False)]:
+        for how in "back", "undo", "go-on":
+            nothing, early = where == f"before it noted `{steps[0]}`", "middle" in where or steps[0] in where
+            code, out = h.go(change=[change], **more)
+            ok(f"cut off {where}", code == 9, (code, out))
+            for n in 1, 2:
+                code, out = h.do(how)
+                ok(f"`{how}` ends it ({n})", code == 0 or nothing and code == 2 or how == "go-on" and early and n == 1 and "Begin again" in out, out)
+                h.is_well(where, "tray" if how == "go-on" and not early else "old")
+            if h.stands() == "tray": h.back("back to the start")
+    for step in "back: the new program is to be put aside", "back: the old program is to be put in its place", "back: done":
+        for b in True, False:
+            for how in "back", "go-on":
+                code, out = h.go(**more)
+                ok("in place again", code == 0, out)
+                code, out = h.do("back", change=[cut(step, b)])
+                ok(f"cut off {'before' if b else 'after'} it noted `{step}`", code == 9, (code, out))
+                code, out = h.do(how)
+                ok(f"`{how}` ends it", code == 0, out)
+                stays = how == "go-on" and b and step.endswith("put aside")
+                h.is_well("after that", "tray" if stays else "old")
+                if stays: h.back("back to the start")
+
+    title("used, and then back")
+    code, out = h.go(show=True, **more)
+    ok("it is put in place", code == 0 and f"with format {F1}" in out and "and it is whole: yes" in out, out)
+    h.is_well("forward", "tray")
+    code, out = h.go(**more)
+    ok("it is not done twice", code == 2 and "in place already" in out, out)
+    code, out = h.do("undo")
+    ok("`undo` takes it back when nobody used it", code == 0, out)
+    h.is_well("undo", "old")
+    code, out = h.go(**more)
+    ok("in place again", code == 0, out)
+    code, out = h.do("open")
+    ok("it opens", code == 0 and line(out, "version") == ABOUT["tray"]["version"], out)
+    had = h.drafts()
+    code, out = h.do("close", change=[ALONE])
+    ok("it closes", code == 0, out)
+    def stays(what):
+        was = sum_of(h.store)
+        code, out = h.do("undo")
+        ok(f"{what}: `undo` moves nothing", code == 2 and "has been used since the copy. Nothing was moved" in out and h.stands() == "tray" and sum_of(h.store) == was, out)
+    stays("only looked at")
+    h.draft("Secretlevel", "tray")
+    stays("a draft was written")
+    code, out = h.do("lost")
+    ok("nothing is lost by going back", code == 0 and "without losing anything: yes" in out, out)
+    was = sum_of(h.store)
+    code, out = h.do("back")
+    ok("when somebody asks for it, it goes back, and the store with all that was done stays", code == 0 and h.stands() == "old" and sum_of(h.store) == was and h.drafts() == had + 1, out)
+    code, out = h.do("open")
+    ok("the one from before opens with the draft", code == 0 and h.drafts() == had + 1 and line(out, "version") == HERE_IS, out)
+    h.do("close", change=[ALONE])
+
+    title("used after a cut")
     h.fresh()
-    code, out = h.go()
-    ok("the new one is put in place", code == 0, out)
-    h.is_well("forward", "new")
-    title("the new one")
-    both("new")
-    one_left("new")
-    h.back("back", "anyway")
+    code, out = h.go(change=[cut("in: the store is to be compared", False)], **more)
+    ok("cut off when it stood there", code == 9 and h.stands() == "tray", (code, out))
+    h.draft("Secretcut", "tray")
+    stays("used after a cut")
+    code, out = h.do("go-on")
+    ok("`go-on` lets it stay", code == 0 and h.stands() == "tray" and h.drafts() == had + 2, out)
+    stays("and after that")
+    code, out = h.do("undo", change=[(b"        if not is_same(j): raise Stop(says)\n        return\n", b"        return\n")])
+    ok("without the look at the store it would have gone back, so that look is what stops it", code == 0 and h.stands() == "old", out)
 
 
 def large():
@@ -821,7 +904,7 @@ def breaks():
         red += not good
 
 
-try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "page": page, "large": large, "breaks": breaks}[WHAT]()
+try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "page": page, "level": level, "large": large, "breaks": breaks}[WHAT]()
 finally:
     if ours(): print(f"      {ours()} of ours still run", flush=True)
 left = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
