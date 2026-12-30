@@ -8,7 +8,7 @@ and [docs/adr](docs/adr) why things are as they are. The repository is public an
 ```sh
 export PATH="$(scripts/install-blood.sh):$PATH"   # the pinned toolchain; needs Clang 16 or newer
 blood check                                       # types, ownership and access, about a second
-blood lint core safe compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk editor app phone
+blood lint core safe drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look desk editor app phone
 scripts/test.sh                                   # check, lint and all tests, side by side; also takes package names
 scripts/mutants.sh                                # breaks the code in copies, and checks that the tests notice
 scripts/mutants.sh --check                        # only whether the broken code builds; much faster, do it first with new lines
