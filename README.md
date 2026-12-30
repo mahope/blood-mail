@@ -232,6 +232,7 @@ When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, 
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
 
+When no folder has the name that you write for `Shift+V`, it makes one. The menu of the right button on a folder makes one in it, gives it another name, or deletes it when it is empty; `Ctrl+K` does the same for the folder that is open.
 Labels are in `Ctrl+K` and in the menu of the right button. One that is on all the lines is taken off, and a new name makes a label. Only what of a
 thread is in the list is moved: your answers stay in sent mail. An account that only reads keeps its mail where it is, and says so.
 
@@ -807,7 +808,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
 
 Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, only the common
-Western character sets are decoded, and folders can be made, renamed and removed only where they are labels, as at Gmail.
+Western character sets are decoded, and a folder that is not a label can be removed only when it is empty.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
 [PRIVACY.md](PRIVACY.md) says what the program sends and to whom, which is not much.
