@@ -80,10 +80,10 @@ ADR 20 said that an agent can be given these. It cannot. The command reads the p
 - A field is taken in only when it differs from what all agreed on before. So another name on the desk, or a new key, does not bring the desk's old signature with it.
 - What the owner changed here in the meantime stays and is sent. If two changed the same one, the last to reach the server counts.
 - The first time that an account or an address here meets one from another device, what only one of them says is for both, and where both say something each keeps its own, until one of them is changed.
-- **No words are lost.** When a signature from elsewhere takes the place of one here that the others never had, or the other way round, the old one is kept beside it once, as a signature that belongs to no address, called "Kept from this device".
+- **No words are lost.** When a signature from elsewhere takes the place of one here that the others never had, or the other way round, the old one is kept beside it once, as a signature that belongs to no address, called "Kept from this device". That is also so for a signature that belongs to no address and was written anew on two devices.
 - What something from another device does here, such as an address that loses the signature that was deleted there, is not a change by the owner, and is not sent back as one.
-- A signature that was written anew here and deleted there stays, and is a new one for the others.
-- Of the addresses to send from, each that was put in or taken out is one change.
+- A signature that was written anew on one device and deleted on another stays, whichever of the two is heard first.
+- Of the addresses to send from, each that was put in or taken out is one change. Capitals make no difference. One that there was no room for on a device is not taken out for the others.
 - Which signature an address uses is remembered by its number here, and not by the name of its piece, because it gets that name later. A signature that the others do not have is `?` for them, until it has one.
 - What came and could not be done yet, such as something about an address that the account has not said that it has, is noted on its row (`@waits`) and done later, and only that. The state says what waits.
 - A piece is in place together with its row, or neither is, wherever the program ends.
