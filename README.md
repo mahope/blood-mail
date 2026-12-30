@@ -190,7 +190,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `I` | Say that the thread needs no answer. In the bin: put back where it was |
 | `C` | Write a new message |
 | `R`, `A`, `F` | Reply, reply to all, forward |
-| `Ctrl+Enter` | Send. `Z` takes it back for ten seconds |
+| `Ctrl+Enter` | Send. `Z` takes it back for ten seconds, or as long as you choose in the settings |
 | `Ctrl+Shift+Enter` | Send later. It is under Drafts until then, where `Enter` opens it and `E` takes it back. Both make it a draft again |
 | `Ctrl+Shift+A` | While you write: tell me if nobody has answered in 3 days. Again for 7, 14 and not at all |
 | `D` | Drafts |
@@ -345,21 +345,29 @@ screen reader yet. `ui` has no screen reader on Linux, and the text you write is
 
 Everything that can be chosen is on one page. The wheel at the bottom of the left side opens it, and so do `Ctrl+,` and "Settings" in `Ctrl+K`. On a
 phone it is the last line under the places. `Esc` closes it. What you type at the top leaves the rows that match: "dark", "password", or the name of an
-account. The arrows go from row to row, `Tab` from choice to choice, and `Enter` does it.
+account. The parts stand to the left, or at the top of a narrow window: a click shows one, and so do `Ctrl+Page Down` and `Ctrl+Page Up`. The arrows
+go from row to row, `Tab` from choice to choice, and `Enter` does it. "Reset" at the end of a part takes back what was chosen there.
 
 - **Appearance:** light, dark, or what the system has. `T` changes the same. The text can be small, usual, large or larger (90, 100, 115 and 130 %),
   and buttons and lines grow with it. The lines of the list can be close, usual or roomy. Two lines show how it looks, and the rest follows when
-  you leave the page. "Reset both" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
+  you leave the page. "Reset all" takes it back ([decision](docs/adr/0025-size.md)). Until you choose, the size is that of the system where it says
   one: on Windows and Android, from 90 to 130 %. macOS and Linux do not. A phone has no small text and no close lines, because a finger needs the
   room. Nothing that you send changes.
-- **Accounts:** what each may do, and the forms to add one, give a new password, or remove it. An account that only reads is opened in its form, which
+- **Reading:** mail as it was made or as text, pictures from the internet, when an open message counts as read (at once, after 3 seconds or only when
+  you say so), and whether the next message or the list comes after archiving and deleting.
+- **Writing:** how long a message can be taken back (5, 10, 20 or 30 seconds), whether `R` answers the sender or everybody, which account new mail is
+  from, and whether it is sent with formatting.
+- **Search:** whether what you search for is remembered.
+- **Accounts:** what each may do, how it is with its server and "Sync now", and the forms to add one, give a new password, or remove it. An account that only reads is opened in its form, which
   asks first. Letting agents send from an account takes one more yes.
 - **Signatures and names:** the name, the signature, and what answers get, for each address you send from. "Change the text" opens a new message
   with the signature open for writing, and the page is there again when you close it. Not on a phone.
 - **Agents:** what each can reach, and whether it goes on or is paused. What it can reach is changed with `mail agent allow`.
 - **New versions:** by themselves, only told about, or never asked for. Nothing is marked until you have chosen. A program that cannot update
   itself says why.
-- **The keys:** all of them.
+- **Keyboard shortcuts:** all of them.
+
+What you choose about reading, writing and searching is kept on this device only, beside the store, in a file that ends in `.choices`.
 
 A choice is kept at once. If it could not be, the page says why and shows how it is. Without a connection its row says that it waits.
 
