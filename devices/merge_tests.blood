@@ -1,0 +1,1954 @@
+namespace devices
+
+// What becomes of the same address on several devices, in the cases that are known to be hard, and in ones that nobody thought of.
+
+priv const JMAP: str = "https://mail.example.test/"
+
+priv fn words_at(mut s: store.Store, account: i64, address: str = "") -> (str, str, str) needs { std.sys.Fs } fails { store.Error } {
+    let x: store.Signing = s.signing(account, address)?
+    (x.name.clone(), x.long.text.clone(), x.short.text.clone())
+}
+
+/// The words of the signatures that belong to no address, in order.
+priv fn on_shelf(mut s: store.Store) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<str> = [x.long.text.clone() for x in s.shelf()?]
+    out.sort()
+    out
+}
+
+priv fn text(words: str) -> store.Sign { store.Sign { text: words.clone() } }
+
+/// Signs a device in that knows the key, and lets all that are there say yes to the list.
+priv fn all_in(mut h: hub.Hub, mut boxes: Vec<Box>) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error } {
+    let account: [u8; 16] = share.new_id()?
+    let key: share.AccountKey = share.AccountKey.first()?
+    defer key.wipe()
+    for i in 0..boxes.len() {
+        let _ = boxes[i].put_in(mut h, "Device $i", key, account, i == 0)?
+        for _ in 0..5 {
+            for n in 0..i + 1 {
+                let _ = boxes[n].work(mut h, NOW)?
+                let _ = boxes[n].reply(true)?
+            }
+        }
+    }
+    for i in 0..boxes.len() { assert boxes[i].db.devices()? is .Some(w) && list_of(w.known).len() == boxes.len() }
+}
+
+/// Whether the owner is asked about an account that went. No test with these removes one.
+priv fn Box.thinks_it_went(mut b: Box) -> bool needs { std.sys.Fs } fails { store.Error } { b.db.device_questions()?.view_of().any({ q => q.kind == "account" || q.kind == "missing" }) }
+
+/// Goes on until nobody has anything more to say. What only tells something is answered. Gives whether that ever came.
+priv fn settled(mut h: hub.Hub, mut boxes: Vec<Box>, now: i64) -> bool needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    for _ in 0..12 {
+        let puts: bool = false
+        for i in 0..boxes.len() {
+            let words: Vec<str> = boxes[i].work(mut h, now)?
+            if words.contains("put") || words.contains("pieces") || words.contains("it never ends") { puts = true }
+            // It went on from what the server said before that, and somebody else can have written since.
+            if !words.contains("state") { puts = true }
+            assert !boxes[i].thinks_it_went()?
+            // What was answered goes the next time that the device works, so that is not the end either.
+            for q in boxes[i].db.device_questions()? {
+                if q.kind == "lost" {
+                    let had: Option<Vec<u8>> = try std.sys.Fs.read("/lost$i")
+                    let _ = try std.sys.Fs.write("/lost$i", std.bytes.of_str("${std.text.from_utf8_lossy(had ?? [])}\n${q.words}"))
+                }
+                if q.kind == "unshared" || q.kind == "lost" || q.kind == "passed" {
+                    boxes[i].db.answer_devices(q.id, true)?
+                    puts = true
+                }
+            }
+        }
+        if !puts { return true }
+    }
+    false
+}
+
+priv fn close_all(move boxes: Vec<Box>) needs { std.sys.Fs } { for b in move boxes { b.close() } }
+
+test "a signature that is deleted on one device and replaced there is replaced on the other, and is not chosen back" {
+    provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let id: i64 = mail_account(mut a.db)?
+        let (first, second, brief, third): (i64, i64, i64, i64) = (a.db.write_sign(0, "One", text("One"))?, a.db.write_sign(0, "Two", text("Two"))?, a.db.write_sign(0, "Brief", text("Brief"))?, a.db.write_sign(0, "Three", text("Three"))?)
+        a.db.use_sign(id, "sales@example.com", .None, .None, .Some(first), .Some(brief))?
+        let _ = two(mut h, mut a, mut b)?
+        both(mut h, mut a, mut b)?
+        let there: i64 = b.db.accounts()?[0].id
+        assert b.db.signature_for(there, "sales@example.com", false)?.text == "One" && b.db.signature_for(there, "sales@example.com", true)?.text == "Brief"
+        // Both steps are there when the phone asks the next time, and then with a round in between.
+        for n in 0..2 {
+            let (old, new): (i64, i64) = if n == 0 { (first, second) } else { (second, third) }
+            a.db.delete_sign(old)?
+            if n == 0 { a.db.delete_sign(brief)? } else { both(mut h, mut a, mut b)? }
+            a.db.use_sign(id, "sales@example.com", .None, .None, .Some(new), .Some(third))?
+            both(mut h, mut a, mut b)?
+            for (s, account) in [(a.db.signature_for(id, "sales@example.com", false)?, a.db.signature_for(id, "sales@example.com", true)?), (b.db.signature_for(there, "sales@example.com", false)?, b.db.signature_for(there, "sales@example.com", true)?)] { assert s.text == (if n == 0 { "Two" } else { "Three" }) && account.text == "Three" }
+        }
+    } }
+}
+
+test "a signature that is chosen on one device while another one deletes it is gone on both, and nobody waits for it" {
+    provide { share.Sodium } {
+        for (first, mine) in [(true, false), (false, false), (true, true), (false, true)] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                let id: i64 = mail_account(mut a.db)?
+                if mine {
+                    a.db.set_sign(id, "sales@example.com", false, text("The shop"))?
+                    a.db.set_sign(id, "sales@example.com", true, text("Shop"))?
+                }
+                let one: i64 = a.db.write_sign(0, "One", text("One"))?
+                let _ = two(mut h, mut a, mut b)?
+                both(mut h, mut a, mut b)?
+                let there: i64 = b.db.accounts()?[0].id
+                a.db.use_sign(id, "sales@example.com", .None, .None, .Some(one), .Some(one))?
+                b.db.delete_sign(b.db.shelf()?[0].long.id)?
+                if first { let _ = a.work(mut h, NOW)? } else { let _ = b.work(mut h, NOW)? }
+                both(mut h, mut a, mut b)?
+                let (x, y): (store.Signing, store.Signing) = (a.db.signing(id, "sales@example.com")?, b.db.signing(there, "sales@example.com")?)
+                assert x.used == y.used && x.answers == y.answers && x.lent.id == 0 && y.lent.id == 0 && x.brief.id == 0 && y.brief.id == 0
+                assert x.used == (if mine { store.Used.Own } else { store.Used.Account }) && x.answers == (if mine { store.Answers.Short } else { store.Answers.Account })
+                assert a.db.shelf()?.len() == 0 && b.db.shelf()?.len() == 0
+                for w in [a.db.devices()?, b.db.devices()?] { assert w is .Some(z) && z.problem == "" }
+                // A device that comes later never hears of it, so it would wait for ever.
+                let pieces: Vec<store.DevicePiece> = a.db.device_pieces()?
+                for p in pieces { if p.kind == SIGNING { assert !is_deleted(mut a.db, read(p.base).get("lent"), pieces)? && !is_deleted(mut a.db, read(p.base).get("brief"), pieces)? } }
+            } }
+        }
+    }
+}
+
+test "two devices that write at an address for the first time, at the same moment and while they share the account, end alike, and no words are lost" {
+    provide { share.Sodium } {
+        for (first, place) in [(true, ""), (false, ""), (true, "sales@example.com"), (false, "sales@example.com")] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                let id: i64 = mail_account(mut a.db)?
+                let _ = two(mut h, mut a, mut b)?
+                both(mut h, mut a, mut b)?
+                let there: i64 = b.db.accounts()?[0].id
+                a.db.set_name(id, place, "At the desk")?
+                a.db.set_sign(id, place, false, text("From the desk"))?
+                b.db.set_name(there, place, "On the phone")?
+                b.db.set_sign(there, place, false, text("From the phone"))?
+                if first { let _ = a.work(mut h, NOW)? } else { let _ = b.work(mut h, NOW)? }
+                both(mut h, mut a, mut b)?
+                // The second one to say it is the last.
+                assert words_at(mut a.db, id, place)? == (if first { ("On the phone", "From the phone", "") } else { ("At the desk", "From the desk", "") })
+                assert words_at(mut b.db, there, place)? == words_at(mut a.db, id, place)?
+                let kept: str = if first { "From the desk" } else { "From the phone" }
+                assert on_shelf(mut a.db)? == [kept.clone()] && on_shelf(mut b.db)? == [kept.clone()]
+            } }
+        }
+    }
+}
+
+/// All that an owner can say about an address: a name, the signature, the short one, one from the shelf for each of them, and none at all.
+priv const SAYS: [str; 6] = ["name", "long", "short", "lent", "brief", "none"]
+
+/// Says that on device `i`. Its words and what it chooses are its own.
+priv fn say_one(mut b: Box, i: u64, place: str, what: str) needs { std.sys.Fs } fails { store.Error } {
+    let id: i64 = b.db.accounts()?[0].id
+    let one: i64 = 0
+    for x in b.db.shelf()? { if x.long.text == "Shelf $i" { one = x.long.id } }
+    match what {
+        "name" => b.db.set_name(id, place, "Name $i")?,
+        "long" | "short" => b.db.set_sign(id, place, what == "short", text("Words $i"))?,
+        "lent" => b.db.use_sign(id, place, .None, .None, .Some(one))?,
+        "brief" => b.db.use_sign(id, place, .None, .None, .None, .Some(one))?,
+        _ => b.db.use_sign(id, place, .Some(.None), .None)?,
+    }
+}
+
+/// How it is to be on each device, as `looks_like` says it, and what is on the shelf then, when the devices in `order` were heard one after the other. The last
+/// that was said about something counts, and words that something else took the place of are on the shelf.
+priv fn said_in_turn(order: Vec<u64>, says: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let out: Vec<str> = ["", "", "", "account ", "account "]
+    let shelf: Vec<str> = ["Shelf $i" for i in 0..says.len()]
+    for i in order {
+        match says[i] {
+            "name" => { out[0] = "Name $i" }
+            "long" | "short" => {
+                let n: u64 = if says[i] == "long" { 1 } else { 2 }
+                if out[n] != "" { shelf.push(out[n].clone()) }
+                out[n] = "Words $i"
+                out[n + 2] = if n == 1 { "own " } else { "short " }
+            }
+            "lent" => { out[3] = "own Shelf $i" }
+            "brief" => { out[4] = "short Shelf $i" }
+            _ => { out[3] = "none " }
+        }
+    }
+    shelf.sort()
+    (out, shelf)
+}
+
+/// Each device says one thing about the same address, before it has heard of the others. Then they are heard in this order.
+priv fn all_at_once(order: Vec<u64>, says: Vec<str>, place: str) -> Option<str> needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error, std.sys.IoError, hub.Refusal } {
+    let h: hub.Hub = a_hub()?
+    defer h.close()
+    let boxes: Vec<Box> = []
+    defer close_all(move boxes)
+    for i in 0..says.len() {
+        let b: Box = a_box(["a", "b", "c"][i])?
+        boxes.push(move b)
+    }
+    let _ = mail_account(mut boxes[0].db)?
+    for i in 0..says.len() { let _ = boxes[0].db.write_sign(0, "", text("Shelf $i"))? }
+    all_in(mut h, mut boxes)?
+    assert settled(mut h, mut boxes, NOW)?
+    for i in 0..says.len() { say_one(mut boxes[i], i, place, says[i])? }
+    for i in order { let _ = boxes[i].work(mut h, NOW)? }
+    assert settled(mut h, mut boxes, NOW)?
+    let (wanted, shelf): (Vec<str>, Vec<str>) = said_in_turn(order, says)
+    for i in 0..says.len() {
+        let id: i64 = boxes[i].db.accounts()?[0].id
+        let (there, had): (Vec<str>, Vec<str>) = (looks_like(mut boxes[i].db, id, place)?, on_shelf(mut boxes[i].db)?)
+        if there != wanted || had != shelf || boxes[i].db.device_questions()?.len() > 0 {
+            return .Some("$says at '$place', heard in the order $order: device $i has $there and $had, and it is to be $wanted and $shelf")
+        }
+    }
+    .None
+}
+
+priv fn none_wrong(wrong: Vec<str>) {
+    for w in wrong { dbg(w.clone()) }
+    assert wrong.len() == 0
+}
+
+/// All pairs, where the second device is heard first when `other_way`. In two tests, because each of them takes a while.
+priv fn all_pairs(other_way: bool) needs { share.Sodium, own.Guard, std.sys.Random } fails { store.Error, share.Error, vault.Error, std.sys.IoError, hub.Refusal } {
+    let wrong: Vec<str> = []
+    let n: u64 = 0
+    for one in SAYS { for other in SAYS {
+        n += 1
+        let order: Vec<u64> = if other_way { [1, 0] } else { [0, 1] }
+        provide { std.sys.MemFs } { if all_at_once(order, [one.clone(), other.clone()], PLACES[(n + n / 6) % 2])? is .Some(w) { wrong.push(w.clone()) } }
+    } }
+    none_wrong(wrong)
+}
+
+/// Each three that there are, in one order. Those with the same `part` are in the same test.
+priv fn all_threes(part: u64) needs { share.Sodium, own.Guard, std.sys.Random } fails { store.Error, share.Error, vault.Error, std.sys.IoError, hub.Refusal } {
+    let wrong: Vec<str> = []
+    let orders: Vec<Vec<u64>> = [[0u64, 1, 2].to_vec(), [2u64, 0, 1].to_vec(), [1u64, 2, 0].to_vec(), [2u64, 1, 0].to_vec()]
+    let n: u64 = 0
+    for a in 0..SAYS.len() { for b in a..SAYS.len() { for c in b..SAYS.len() {
+        n += 1
+        if n % 3 != part { continue }
+        provide { std.sys.MemFs } { if all_at_once(orders[n % 4], [SAYS[a].clone(), SAYS[b].clone(), SAYS[c].clone()], PLACES[n / 4 % 2])? is .Some(w) { wrong.push(w.clone()) } }
+    } } }
+    none_wrong(wrong)
+}
+
+test "whatever two devices say about an address for the first time at the same moment, both have all of it, and the last counts where it is about the same" { provide { share.Sodium, own.Real, std.sys.Host } { all_pairs(false)? } }
+test "whatever two devices say about an address for the first time at the same moment, it is so also when the other one is heard first" { provide { share.Sodium, own.Real, std.sys.Host } { all_pairs(true)? } }
+test "whatever three devices say about an address for the first time at the same moment, all have all of it" { provide { share.Sodium, own.Real, std.sys.Host } { all_threes(0)? } }
+test "whatever three devices say about an address for the first time at the same moment, all have all of it, in another third" { provide { share.Sodium, own.Real, std.sys.Host } { all_threes(1)? } }
+test "whatever three devices say about an address for the first time at the same moment, all have all of it, in the last third" { provide { share.Sodium, own.Real, std.sys.Host } { all_threes(2)? } }
+
+/// Two devices that had the account before they shared it, each with words of its own under it. All agree on those of the first one.
+priv fn with_own_words(mut h: hub.Hub, mut a: Box, mut b: Box) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error } {
+    a.all = false
+    b.all = false
+    a.db.set_sign(mail_account(mut a.db)?, "", false, text("Of the desk"))?
+    b.db.set_sign(mail_account(mut b.db)?, "", false, text("Of the phone"))?
+    let _ = two(mut h, mut a, mut b)?
+    a.db.choose_shares([store.DeviceShare { account: a.db.accounts()?[0].id, shared: true }])?
+    for _ in 0..2 { both(mut h, mut a, mut b)? }
+    assert words_at(mut a.db, a.db.accounts()?[0].id)?.1 == "Of the desk" && words_at(mut b.db, b.db.accounts()?[0].id)?.1 == "Of the phone" && is_sharing(mut b.db)?
+}
+
+/// When the owner says on the desk that the account is shared again: never, before the others have heard that it was not, or after that.
+priv enum Again {
+    Never
+    Before
+    After
+}
+
+/// The owner stops sharing the account on the desk. Before anybody has heard of that, all that can be said about an account is changed on the phone.
+priv fn changed_elsewhere(again: Again) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error, std.sys.IoError, hub.Refusal } {
+    let h: hub.Hub = a_hub()?
+    defer h.close()
+    let a: Box = a_box("a")?
+    defer a.close()
+    let b: Box = a_box("b")?
+    defer b.close()
+    with_own_words(mut h, mut a, mut b)?
+    let (id, there): (i64, i64) = (a.db.accounts()?[0].id, b.db.accounts()?[0].id)
+    let was: Vec<Vec<str>> = [looks_like(mut a.db, id, "")?, looks_like(mut a.db, id, "sales@example.com")?]
+    a.db.choose_shares([store.DeviceShare { account: id, shared: false }])?
+    b.db.set_name(there, "", "Ida")?
+    b.db.set_sign(there, "", false, text(""))?
+    b.db.set_sign(there, "", true, text("Short"))?
+    b.db.set_name(there, "sales@example.com", "The shop")?
+    b.db.set_sender(there, "news@example.com", true)?
+    b.db.set_name(there, "news@example.com", "The news")?
+    b.db.set_sender(there, "sales@example.com", false)?
+    b.db.set_outlet(there, store.Login { url: "smtps://other.example.test", user: "me" })?
+    let _ = b.work(mut h, NOW)?
+    // The desk hears of that, and then wants to say that it does not share the account. Nothing has changed there, and nothing is asked.
+    let _ = a.up_to(mut h, "put")?
+    let kept: bool = [looks_like(mut a.db, id, "")?, looks_like(mut a.db, id, "sales@example.com")?].to_vec() == was && sends_as(mut a.db)? == "sales@example.com"
+    if !kept { dbg("the desk has ${looks_like(mut a.db, id, "")?}, sends from ${sends_as(mut a.db)?}") }
+    assert kept && a.db.device_questions()?.len() == 0
+    // It never got to say that.
+    a.starts_again()
+    if again is .Before {
+        a.db.choose_shares([store.DeviceShare { account: id, shared: true }])?
+    }
+    for _ in 0..2 { both(mut h, mut a, mut b)? }
+    if again is .After {
+        a.db.choose_shares([store.DeviceShare { account: id, shared: true }])?
+        for _ in 0..3 { both(mut h, mut a, mut b)? }
+    }
+    if again is .Never {
+        assert looks_like(mut a.db, id, "")? == was[0] && looks_like(mut a.db, id, "sales@example.com")? == was[1] && sends_as(mut a.db)? == "sales@example.com" && a.db.device_questions()?.len() == 0
+        return
+    }
+    // Shared again before anybody heard, it is as if nothing was said. After that they meet as for the first time.
+    let early: bool = again is .Before
+    assert sends_as(mut a.db)? == sends_as(mut b.db)? && sends_as(mut a.db)? == (if early { "news@example.com" } else { "news@example.com sales@example.com" })
+    if early {
+        // What was said about an address that is not used here any more waits, and is there when it is.
+        assert words_at(mut a.db, id, "sales@example.com")?.0 == ""
+        a.db.set_sender(id, "sales@example.com", true)?
+        for _ in 0..2 { both(mut h, mut a, mut b)? }
+        assert sends_as(mut a.db)? == "news@example.com sales@example.com" && sends_as(mut b.db)? == sends_as(mut a.db)?
+    }
+    for p in ["", "sales@example.com", "news@example.com"] {
+        let (one, other): (Vec<str>, Vec<str>) = (looks_like(mut a.db, id, p)?, looks_like(mut b.db, there, p)?)
+        if one != other { dbg("at '$p' the desk has $one and the phone $other") }
+        assert one == other
+    }
+    assert words_at(mut a.db, id, "news@example.com")?.0 == "The news" && words_at(mut a.db, id, "sales@example.com")?.0 == "The shop" && words_at(mut a.db, id)? == ("Ida", if early { "" } else { "Of the desk" }, "Short")
+    if early { assert on_shelf(mut a.db)? == ["Of the desk"] && on_shelf(mut b.db)? == ["Of the desk"] && [q.kind.clone() for q in a.db.device_questions()?] == ["sending"] }
+}
+
+test "what another device writes about an account changes nothing where the owner has just said that it is not shared" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { changed_elsewhere(.Never)? } } }
+test "what another device wrote about an account is there when the owner shares it again before anybody heard that it was not shared" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { changed_elsewhere(.Before)? } } }
+test "what another device wrote about an account is there when the owner shares it again after all have heard that it was not shared" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { changed_elsewhere(.After)? } } }
+
+test "words that a device writes over are sent before what takes their place, so nobody loses them when the sharing ends" {
+    provide { share.Sodium, own.Real, std.sys.Host } {
+        // Whether the desk has said that it does not share the account, before it hears of anything. Then its own stay.
+        for says_no in [false, true] { provide { std.sys.MemFs } {
+            let h: hub.Hub = a_hub()?
+            defer h.close()
+            let a: Box = a_box("a")?
+            defer a.close()
+            let b: Box = a_box("b")?
+            defer b.close()
+            with_own_words(mut h, mut a, mut b)?
+            let (id, there): (i64, i64) = (a.db.accounts()?[0].id, b.db.accounts()?[0].id)
+            b.db.set_sign(there, "", false, text("New"))?
+            // The phone says one thing and is gone for a while.
+            let j: Job = b.up_to(mut h, "put")?
+            assert j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(_)
+            b.starts_again()
+            if says_no { a.db.choose_shares([store.DeviceShare { account: id, shared: false }])? }
+            let _ = a.work(mut h, NOW)?
+            assert words_at(mut a.db, id)?.1 == "Of the desk"
+            b.db.choose_shares([store.DeviceShare { account: there, shared: false }])?
+            for _ in 0..2 { both(mut h, mut a, mut b)? }
+            assert words_at(mut a.db, id)?.1 == "Of the desk" && words_at(mut b.db, there)?.1 == "New" && all_words(mut b.db)?.contains("Of the desk")
+        } }
+    }
+}
+
+test "an account that is removed elsewhere is not asked about where the owner has just said that it is not shared" {
+    provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        with_own_words(mut h, mut a, mut b)?
+        let id: i64 = a.db.accounts()?[0].id
+        a.db.choose_shares([store.DeviceShare { account: id, shared: false }])?
+        b.db.remove_account(b.db.accounts()?[0].id)?
+        for _ in 0..2 { both(mut h, mut b, mut a)? }
+        assert a.db.accounts()?.len() == 1 && b.db.accounts()?.len() == 0 && a.db.device_questions()?.len() == 0 && words_at(mut a.db, id)?.1 == "Of the desk"
+    } }
+}
+
+test "a third device that shares the account after two have written at the same address keeps what it had before, and has what they change then" {
+    provide { share.Sodium } {
+        // It has the account with words of its own, or the account without any, or not at all.
+        for has in 0..3 {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let boxes: Vec<Box> = []
+                defer close_all(move boxes)
+                for n in ["a", "b", "c"] { boxes.push(a_box(n)?) }
+                // What is shared is said below: a no from before a device signs in does not count.
+                for i in 0..boxes.len() { boxes[i].all = false }
+                let id: i64 = mail_account(mut boxes[0].db)?
+                let third: i64 = if has > 0 { mail_account(mut boxes[2].db)? } else { 0 }
+                all_in(mut h, mut boxes)?
+                if has > 0 { boxes[2].db.choose_shares([store.DeviceShare { account: third, shared: false }])? }
+                boxes[0].db.choose_shares([store.DeviceShare { account: id, shared: true }])?
+                assert settled(mut h, mut boxes, NOW)?
+                let there: i64 = boxes[1].db.accounts()?[0].id
+                if has == 2 {
+                    // Written while the others share, but not this one.
+                    boxes[2].db.set_name(third, "", "The third")?
+                    boxes[2].db.set_sign(third, "", false, text("From the third"))?
+                }
+                boxes[0].db.set_sign(id, "", false, text("From the desk"))?
+                boxes[1].db.set_sign(there, "", false, text("From the phone"))?
+                assert settled(mut h, mut boxes, NOW)?
+                assert words_at(mut boxes[0].db, id)?.1 == "From the phone" && words_at(mut boxes[1].db, there)?.1 == "From the phone"
+                if has > 0 { boxes[2].db.choose_shares([store.DeviceShare { account: third, shared: true }])? }
+                boxes[2].starts_again()
+                assert settled(mut h, mut boxes, NOW)?
+                let last: i64 = boxes[2].db.accounts()?[0].id
+                assert boxes[2].db.accounts()?.len() == 1 && words_at(mut boxes[2].db, last)?.1 == (if has == 2 { "From the third" } else { "From the phone" })
+                assert words_at(mut boxes[0].db, id)?.1 == "From the phone" && on_shelf(mut boxes[2].db)? == ["From the desk"]
+                boxes[0].db.set_sign(id, "", false, text("Later"))?
+                assert settled(mut h, mut boxes, NOW)?
+                for (i, account) in [(0u64, id), (1, there), (2, last)] { assert words_at(mut boxes[i].db, account)?.1 == "Later" }
+                assert on_shelf(mut boxes[2].db)? == (if has == 2 { ["From the desk", "From the third"] } else { ["From the desk"] })
+                assert has != 2 || words_at(mut boxes[2].db, last)?.0 == "The third"
+            } }
+        }
+    }
+}
+
+test "when the answer to the first time that an account is sent is lost, nobody is told that it was removed, and it is there once" {
+    provide { share.Sodium } {
+        for (dies, changes) in [(false, false), (true, false), (false, true), (true, true)] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                a.all = false
+                b.all = false
+                let _ = two(mut h, mut a, mut b)?
+                let id: i64 = mail_account(mut a.db)?
+                a.db.set_sender(id, "shop@example.com", true)?
+                a.db.set_name(id, "", "Ida")?
+                a.db.choose_shares([store.DeviceShare { account: id, shared: true }])?
+                let j: Job = a.up_to(mut h, "put")?
+                // The server has it, and nobody hears that.
+                assert j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(_)
+                if dies { a.starts_again() } else { a.desk.heard(mut a.db, trouble("nobody answered", true), NOW)? }
+                let name: str = a.shared_accounts()?[0].clone()
+                if changes {
+                    a.db.set_sender(id, "shop@example.com", false)?
+                    a.db.set_sender(id, "info@example.com", true)?
+                }
+                // The phone looks after each step, so it sees what stays when the desk has no network from then on.
+                for _ in 0..30 {
+                    a.desk.due = 0
+                    let .Some(next) = a.desk.next(mut a.db, NOW)? else { break }
+                    if next.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(g) { a.desk.heard(mut a.db, g, NOW)? }
+                    let _ = b.work(mut h, NOW)?
+                    assert !b.thinks_it_went()? && b.db.device_questions()?.len() == 0
+                }
+                both(mut h, mut a, mut b)?
+                assert a.shared_accounts()? == [name.clone()] && b.shared_accounts()? == [name.clone()] && !b.db.device_pieces()?.view_of().any({ p => p.kind == ACCOUNT && p.removed })
+                let there: i64 = b.db.accounts()?[0].id
+                assert b.db.accounts()?.len() == 1 && words_at(mut b.db, there)?.0 == "Ida" && sends_as(mut a.db)? == sends_as(mut b.db)?
+                assert sends_as(mut b.db)? == (if changes { "info@example.com sales@example.com" } else { "sales@example.com shop@example.com" })
+            } }
+        }
+    }
+}
+
+/// Asks one thing, and hears the answer. Gives the word, or nothing when there is nothing to ask. No server in these tests was set back without a word about it.
+priv fn Box.one(mut b: Box, mut h: hub.Hub) -> Option<str> needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let .Some(j) = b.desk.next(mut b.db, NOW)? else { return .None }
+    let asked: str = if j.what is .Say { word, .. } { word.clone() } else { "with a password" }
+    if j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(g) { b.hears(g)? }
+    .Some(asked)
+}
+
+priv fn Box.is_stopped(mut b: Box) -> bool needs { std.sys.Fs } fails { store.Error } { b.db.devices()? is .Some(w) && w.problem == SET_BACK }
+
+test "what others write between two questions does not make a sound server look as if it was set back" {
+    provide { share.Sodium } {
+        for (list, compare) in [(false, false), (false, true), (true, false), (true, true)] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                let id: i64 = mail_account(mut a.db)?
+                let _ = two(mut h, mut a, mut b)?
+                both(mut h, mut a, mut b)?
+                let there: i64 = b.db.accounts()?[0].id
+                if compare { b.db.set_devices(store.Devices { seq: 0, compare: true, ..b.db.devices()? ?? fail share.Error.Kept })? }
+                b.starts_again()
+                if list { assert a.another_list(mut h, false)? == 200 } else {
+                    a.db.set_name(id, "", "One")?
+                    let _ = a.work(mut h, NOW)?
+                }
+                assert b.one(mut h)? == .Some("state")
+                // Now, before the phone asks the next thing.
+                if list { assert a.another_list(mut h, false)? == 200 } else {
+                    a.db.set_name(id, "", "Two")?
+                    a.db.set_sign(id, "", false, text("Two"))?
+                    let _ = a.work(mut h, NOW)?
+                }
+                for _ in 0..20 {
+                    let more: bool = b.one(mut h)? is .Some(_)
+                    assert !b.is_stopped()?
+                    if !more { break }
+                }
+                b.db.set_name(there, "", "From the phone")?
+                both(mut h, mut a, mut b)?
+                a.db.set_sign(id, "", false, text("From the desk"))?
+                both(mut h, mut a, mut b)?
+                assert words_at(mut a.db, id)? == ("From the phone", "From the desk", "") && words_at(mut b.db, there)? == ("From the phone", "From the desk", "") && !a.is_stopped()? && !b.is_stopped()?
+            } }
+        }
+    }
+}
+
+test "a name and an address of one device that the server said no to are not undone by another one that writes twice" {
+    provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let id: i64 = mail_account(mut a.db)?
+        a.db.set_name(id, "", "Before")?
+        let _ = two(mut h, mut a, mut b)?
+        both(mut h, mut a, mut b)?
+        let there: i64 = b.db.accounts()?[0].id
+        for sender in [false, true] {
+            if sender { a.db.set_sender(id, "info@example.com", true)? } else { a.db.set_name(id, "", "Ida")? }
+            let j: Job = a.up_to(mut h, "put")?
+            // The phone changes something else in the same piece, before that comes and once more after it.
+            for n in 0..2 {
+                if sender { b.db.set_sender(there, "extra$n@example.com", true)? } else { b.db.set_sign(there, "", false, text("Words $n"))? }
+                assert b.work(mut h, NOW)?.contains("put")
+                if n == 0 {
+                    let .Some(g) = j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) else { fail share.Error.Kept }
+                    a.desk.heard(mut a.db, g, NOW)?
+                    assert a.db.device_pieces()?.view_of().all({ p => p.sending == "" })
+                }
+            }
+            both(mut h, mut a, mut b)?
+            assert words_at(mut a.db, id)? == ("Ida", "Words 1", "") && words_at(mut b.db, there)? == ("Ida", "Words 1", "")
+        }
+        assert sends_as(mut a.db)? == sends_as(mut b.db)? && a.db.senders(id)?.contains("info@example.com") && a.db.senders(id)?.contains("extra1@example.com") && a.db.device_questions()?.len() == 0 && b.db.device_questions()?.len() == 0
+    } }
+}
+
+test "what another device chooses instead of a signature that it deletes is chosen here too, also when the answer to what was sent before was lost" {
+    provide { share.Sodium } {
+        for dies in [false, true] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                let id: i64 = mail_account(mut a.db)?
+                let one: i64 = a.db.write_sign(0, "One", text("One"))?
+                let _ = a.db.write_sign(0, "Two", text("Two"))?
+                a.db.use_sign(id, "", .None, .None, .Some(one), .None)?
+                let _ = two(mut h, mut a, mut b)?
+                both(mut h, mut a, mut b)?
+                let there: i64 = b.db.accounts()?[0].id
+                assert b.db.signature_for(there, "", false)?.text == "One"
+                a.db.set_name(id, "", "Ida")?
+                let j: Job = a.up_to(mut h, "put")?
+                assert j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(_)
+                if dies { a.starts_again() } else { a.desk.heard(mut a.db, trouble("nobody answered", true), NOW)? }
+                let _ = b.work(mut h, NOW)?
+                for x in b.db.shelf()? { if x.long.text == "One" { b.db.delete_sign(x.long.id)? } }
+                let _ = b.work(mut h, NOW)?
+                for x in b.db.shelf()? { if x.long.text == "Two" { b.db.use_sign(there, "", .None, .None, .Some(x.long.id), .None)? } }
+                let _ = b.work(mut h, NOW)?
+                both(mut h, mut a, mut b)?
+                for (text, name) in [(a.db.signature_for(id, "", false)?.text, words_at(mut a.db, id)?.0), (b.db.signature_for(there, "", false)?.text, words_at(mut b.db, there)?.0)] { assert text == "Two" && name == "Ida" }
+                assert on_shelf(mut a.db)? == ["Two"] && on_shelf(mut b.db)? == ["Two"]
+            } }
+        }
+    }
+}
+
+test "words whose answer was lost are kept when another device writes over them or deletes them, and not when the answer came" {
+    provide { share.Sodium } {
+        for (lost, shelf) in [(false, false), (true, false), (false, true), (true, true)] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                let id: i64 = mail_account(mut a.db)?
+                let one: i64 = a.db.write_sign(0, "One", text("Before"))?
+                let _ = two(mut h, mut a, mut b)?
+                both(mut h, mut a, mut b)?
+                let there: i64 = b.db.accounts()?[0].id
+                if shelf { let _ = a.db.write_sign(one, "One", text("Sent"))? } else { a.db.set_sign(id, "", false, text("Sent"))? }
+                let j: Job = a.up_to(mut h, "put")?
+                let .Some(g) = j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) else { fail share.Error.Kept }
+                a.desk.heard(mut a.db, if lost { trouble("nobody answered", true) } else { g }, NOW)?
+                let _ = b.work(mut h, NOW)?
+                if shelf { b.db.delete_sign(b.db.shelf()?[0].long.id)? } else { b.db.set_sign(there, "", false, text("From the phone"))? }
+                let _ = b.work(mut h, NOW)?
+                both(mut h, mut a, mut b)?
+                // Whether the other one ever saw it cannot be known here.
+                let kept: Vec<str> = if shelf { [] } else { ["Before"] }
+                if lost { kept.push("Sent") }
+                assert on_shelf(mut a.db)? == kept && on_shelf(mut b.db)? == kept
+                if !shelf { assert words_at(mut a.db, id)?.1 == "From the phone" && words_at(mut b.db, there)?.1 == "From the phone" }
+            } }
+        }
+    }
+}
+
+priv const NEW_USER: str = "ida.again@example.test"
+
+/// Has the errand done, with the words that belong to it.
+fn Box.asks(mut b: Box, user: str, errand: str, with: str, words: str, device: str) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, vault.Error } {
+    b.vault.save(owner_of(PASSWORD, URL, user), SECRET)?
+    if with != "" { b.vault.save(owner_of(with, URL, user), words)? }
+    if b.db.devices()? is .Some(w) { b.db.set_devices(store.Devices { errand: errand.clone(), errands: w.errands + 1, began: NOW, ..w.clone() })? } else { b.db.begin_devices(store.Devices { url: URL, user: user.clone(), device: device.clone(), errand: errand.clone(), errands: 1, began: NOW })? }
+}
+
+/// What the server knows is what it knew then.
+priv fn set_back(copy: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("/hub.db", copy)? }
+
+test "with a password: on a server that was set back a device that has seen more stops and says what helps, and a new account gives the newest to a new device" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { on_a_copy(0, false)? } } }
+test "with a password: on a server that was set back a device that has seen more stops, also when it was to take another one out" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { on_a_copy(0, true)? } } }
+test "with a password: on a server that was set back a device that has seen more stops, also when another one wrote there since" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { on_a_copy(1, false)? } } }
+test "with a password: on a server that was set back, where another one wrote as much, no words are lost" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { on_a_copy(2, false)? } } }
+test "with a password: on a server that was set back, where another one wrote as much and is taken out, no words are lost" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { on_a_copy(2, true)? } } }
+
+/// The others have written so often since then, before the desk signs in again. It `takes` the phone out then, or does not.
+priv fn on_a_copy(writes: u64, takes: bool) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error, std.sys.IoError, hub.Refusal } {
+    let a: Box = a_box("a")?
+    defer a.close()
+    let b: Box = a_box("b")?
+    defer b.close()
+    let c: Box = a_box("c")?
+    defer c.close()
+    let id: i64 = mail_account(mut a.db)?
+    a.db.set_sign(id, "", false, text("The old one"))?
+    let shelved: i64 = a.db.write_sign(0, "Short", text("Old and short"))?
+    a.asks(USER, "make", INVITATION, INVITED, "Desk")?
+    let h: hub.Hub = a_hub()?
+    let r: Result<(), store.Error> = try {
+        let _ = a.work(mut h, NOW)?
+        a.db.set_name(id, "", "Ida")?
+        let _ = a.work(mut h, NOW)?
+    }
+    h.close()
+    r?
+    let code: str = code_text(a.vault, URL, USER, (a.db.devices()? ?? fail share.Error.Kept).file)?
+    b.asks(USER, "sign-in", CODE, code, "Phone")?
+    let one: hub.Hub = hub.Hub.open("")?
+    let s: Result<(), store.Error> = try {
+        for _ in 0..3 {
+            let _ = b.work(mut one, NOW)?
+            let _ = b.reply(true)?
+            let _ = a.work(mut one, NOW)?
+            let _ = a.reply(true)?
+        }
+        both(mut one, mut a, mut b)?
+    }
+    one.close()
+    s?
+    let copy: Vec<u8> = std.sys.Fs.read("/hub.db")?
+    let there: i64 = b.db.accounts()?[0].id
+    assert words_at(mut b.db, there)?.1 == "The old one"
+    // The newest is on the server and on the desk, and the phone never heard of it.
+    a.db.set_sign(id, "", false, text("The newest"))?
+    let _ = a.db.write_sign(shelved, "Short", text("New and short"))?
+    let two: hub.Hub = hub.Hub.open("")?
+    let t: Result<Vec<str>, store.Error> = try a.work(mut two, NOW)
+    two.close()
+    assert t?.contains("put")
+    set_back(copy)?
+    let back: hub.Hub = hub.Hub.open("")?
+    let u: Result<(), store.Error> = try {
+        for n in 0..writes {
+            b.db.set_name(there, "", "The phone $n")?
+            for x in b.db.shelf()? { b.db.name_sign(x.long.id, "Short $n")? }
+            let _ = b.work(mut back, NOW)?
+        }
+    }
+    back.close()
+    u?
+    a.asks(USER, "sign-in", CODE, code, "Desk")?
+    let old: hub.Hub = hub.Hub.open("")?
+    let v: Result<Vec<str>, store.Error> = try {
+        if takes {
+            // Asked for before anything is read.
+            a.desk.due = 0
+            if a.desk.next(mut a.db, NOW)? is .Some(j) { if j.run({ word, token, body => .Ok(said(mut old, word, token, body, NOW)) }) is .Some(g) { a.desk.heard(mut a.db, g, NOW)? } }
+            if a.db.devices()? is .Some(w) {
+                let marks: Vec<str> = [std.enc.hex_str(x.mark(id_of(w.account) ?? [0; 16])) for x in list_of(w.known) if x.name == "Phone"]
+                a.vault.save(owner_of(PASSWORD, URL, USER), SECRET) ?? ()
+                a.db.set_devices(store.Devices { errand: "new-key", without: std.text.join(marks, " "), errands: w.errands + 1, began: NOW, ..w.clone() })?
+            }
+        }
+        let _ = a.work(mut old, NOW)?
+        // It is not asked again and again.
+        a.work(mut old, NOW + 400)?
+    }
+    old.close()
+    assert v?.len() == 0 || writes == 2
+    let w: store.Devices = a.db.devices()? ?? fail share.Error.Kept
+    assert all_words(mut a.db)?.contains("The newest") && all_words(mut a.db)?.contains("New and short")
+    if writes < 2 { assert !w.out && w.errand == "" && (w.trouble != "") == takes && w.problem == SET_BACK && w.problem.contains("sign out here") && words_at(mut a.db, id)? == ("Ida", "The newest", "") && on_shelf(mut a.db)? == ["New and short"] }
+    // The owner does what it says. The phone is still signed in to the copy.
+    a.asks(USER, "leave", "", "", "")?
+    std.sys.Fs.write("/invitation", std.bytes.of_str("another invitation for tests"))?
+    let new: hub.Hub = hub.Hub.open("")?
+    let x: Result<(), store.Error> = try { let _ = a.work(mut new, NOW + 400)? }
+    new.close()
+    x?
+    assert a.db.devices()? is .None && a.db.accounts()?.len() == 1
+    a.db.set_sign(id, "", false, text("The newest"))?
+    a.asks(NEW_USER, "make", INVITATION, "another invitation for tests", "Desk")?
+    let last: hub.Hub = hub.Hub.open("")?
+    let y: Result<(), store.Error> = try {
+        let _ = a.work(mut last, NOW)?
+        let _ = b.work(mut last, NOW)?
+    }
+    last.close()
+    y?
+    let key: str = code_text(a.vault, URL, NEW_USER, (a.db.devices()? ?? fail share.Error.Kept).file)?
+    c.asks(NEW_USER, "sign-in", CODE, key, "New phone")?
+    let end: hub.Hub = hub.Hub.open("")?
+    let z: Result<(), store.Error> = try {
+        for _ in 0..3 {
+            let _ = c.work(mut end, NOW)?
+            let _ = c.reply(true)?
+            let _ = a.work(mut end, NOW)?
+            let _ = a.reply(true)?
+        }
+        let _ = b.work(mut end, NOW)?
+    }
+    end.close()
+    z?
+    assert c.db.accounts()?.len() == 1 && words_at(mut c.db, c.db.accounts()?[0].id)?.1 == "The newest" && all_words(mut c.db)?.contains("New and short")
+    assert b.db.accounts()?.len() == 1 && a.db.accounts()?.len() == 1 && words_at(mut a.db, id)?.1 == "The newest"
+}
+
+test "with a password: a server that was set back to a copy that is as new as what the device has seen goes on as before" {
+    provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let a: Box = a_box("a")?
+        defer a.close()
+        let id: i64 = mail_account(mut a.db)?
+        a.db.set_sign(id, "", false, text("Mine"))?
+        a.asks(USER, "make", INVITATION, INVITED, "Desk")?
+        let h: hub.Hub = a_hub()?
+        let r: Result<(), store.Error> = try { let _ = a.work(mut h, NOW)? }
+        h.close()
+        r?
+        let code: str = code_text(a.vault, URL, USER, (a.db.devices()? ?? fail share.Error.Kept).file)?
+        set_back(std.sys.Fs.read("/hub.db")?)?
+        a.asks(USER, "sign-in", CODE, code, "Desk")?
+        a.db.set_sign(id, "", false, text("Mine, anew"))?
+        let back: hub.Hub = hub.Hub.open("")?
+        let s: Result<Vec<str>, store.Error> = try a.work(mut back, NOW)
+        back.close()
+        assert s?.contains("put") && a.db.devices()? is .Some(w) && !w.out && w.problem == "" && !w.compare && a.db.device_questions()?.len() == 0 && a.db.shelf()?.len() == 0
+    } }
+}
+
+test "a signature that is chosen and written anew on one device while another one deletes it is what both use, or neither" {
+    provide { share.Sodium } {
+        for (first, again) in [(true, false), (false, false), (true, true), (false, true)] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                let id: i64 = mail_account(mut a.db)?
+                let one: i64 = a.db.write_sign(0, "One", text("One"))?
+                let _ = two(mut h, mut a, mut b)?
+                both(mut h, mut a, mut b)?
+                let there: i64 = b.db.accounts()?[0].id
+                a.db.use_sign(id, "sales@example.com", .None, .None, .Some(one), .Some(one))?
+                let _ = a.work(mut h, NOW)?
+                // The phone has not heard of that, and the desk does not say this yet.
+                b.db.delete_sign(b.db.shelf()?[0].long.id)?
+                let _ = a.db.write_sign(one, "One", text("In other words"))?
+                if again { a.db.set_sign(id, "sales@example.com", false, text("The shop"))? }
+                if again { a.db.use_sign(id, "sales@example.com", .None, .None, .Some(one))? }
+                if first { let _ = a.work(mut h, NOW)? } else { let _ = b.work(mut h, NOW)? }
+                both(mut h, mut a, mut b)?
+                assert on_shelf(mut a.db)? == ["In other words"] && on_shelf(mut b.db)? == ["In other words"]
+                assert looks_like(mut a.db, id, "sales@example.com")? == looks_like(mut b.db, there, "sales@example.com")?
+                for w in [a.db.devices()?, b.db.devices()?] { assert w is .Some(z) && z.problem == "" }
+            } }
+        }
+    }
+}
+
+test "two devices that each use a signature of their own go on doing that when they share the account, and neither tells the other what to use" {
+    provide { share.Sodium } {
+        for again in [false, true] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                a.all = false
+                b.all = false
+                let (id, there): (i64, i64) = (mail_account(mut a.db)?, mail_account(mut b.db)?)
+                let (mine, theirs): (i64, i64) = (a.db.write_sign(0, "Desk", text("Desk"))?, b.db.write_sign(0, "Phone", text("Phone"))?)
+                a.db.use_sign(id, "", .None, .None, .Some(mine))?
+                b.db.use_sign(there, "", .None, .None, .Some(theirs))?
+                let _ = two(mut h, mut a, mut b)?
+                for turn in 0..2 {
+                    if turn > 0 && !again { break }
+                    a.db.choose_shares([store.DeviceShare { account: id, shared: true }])?
+                    both(mut h, mut a, mut b)?
+                    assert a.db.signature_for(id, "", false)?.text == "Desk" && b.db.signature_for(there, "", false)?.text == "Phone" && on_shelf(mut a.db)? == ["Desk", "Phone"] && on_shelf(mut b.db)? == ["Desk", "Phone"]
+                    if again {
+                        a.db.choose_shares([store.DeviceShare { account: id, shared: false }])?
+                        both(mut h, mut a, mut b)?
+                    }
+                }
+                if again { return }
+                // Chosen now, it is chosen for both.
+                for x in b.db.shelf()? { if x.long.text == "Desk" { b.db.use_sign(there, "", .None, .None, .Some(x.long.id))? } }
+                b.db.set_name(there, "", "Ida")?
+                both(mut h, mut a, mut b)?
+                for x in a.db.shelf()? { if x.long.text == "Phone" { a.db.use_sign(id, "", .None, .None, .Some(x.long.id))? } }
+                both(mut h, mut a, mut b)?
+                assert b.db.signature_for(there, "", false)?.text == "Phone" && a.db.signature_for(id, "", false)?.text == "Phone"
+            } }
+        }
+    }
+}
+
+test "what is said about an address that the account does not know of yet waits for it, is told, and goes both ways then" {
+    provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let id: i64 = a.db.add_server("work", "me@example.com", store.Login { url: JMAP, user: "me" }, false)?
+        let sends: Vec<store.Identity> = [store.Identity { remote: "i1", name: "", address: "me@example.com" }, store.Identity { remote: "i2", name: "", address: "sales@example.com" }]
+        a.db.set_identities(id, true, sends)?
+        a.db.set_name(id, "sales@example.com", "Shop")?
+        a.db.set_sign(id, "sales@example.com", false, text("The shop"))?
+        let _ = two(mut h, mut a, mut b)?
+        both(mut h, mut a, mut b)?
+        let there: i64 = b.db.accounts()?[0].id
+        assert b.db.devices()? is .Some(w) && w.problem.contains("sales@example.com") && w.problem.contains("wait")
+        // Another change comes while it waits.
+        a.db.set_name(id, "sales@example.com", "The shop")?
+        both(mut h, mut a, mut b)?
+        b.db.set_identities(there, true, sends)?
+        both(mut h, mut a, mut b)?
+        assert words_at(mut b.db, there, "sales@example.com")? == ("The shop", "The shop", "") && b.db.devices()? is .Some(x) && x.problem == ""
+        b.db.set_sign(there, "sales@example.com", false, text("Our shop"))?
+        both(mut h, mut a, mut b)?
+        assert words_at(mut a.db, id, "sales@example.com")? == ("The shop", "Our shop", "") && a.db.device_pieces()?.view_of().all({ p => p.kind != SIGNING || !p.removed })
+    } }
+}
+
+test "a signature that was written anew here stays when another device has deleted it, and one that was not goes" {
+    provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let _ = mail_account(mut a.db)?
+        for name in ["One", "Two"] { let _ = a.db.write_sign(0, name, text(name))? }
+        let _ = two(mut h, mut a, mut b)?
+        both(mut h, mut a, mut b)?
+        // The phone has no network, and there the first one is written anew. The desk deletes both.
+        for x in b.db.shelf()? { if x.long.text == "One" { let _ = b.db.write_sign(x.long.id, "One", text("One, in other words"))? } }
+        for x in a.db.shelf()? { a.db.delete_sign(x.long.id)? }
+        let _ = a.work(mut h, NOW)?
+        both(mut h, mut a, mut b)?
+        assert on_shelf(mut a.db)? == ["One, in other words"] && on_shelf(mut b.db)? == ["One, in other words"]
+    } }
+}
+
+test "a signature that belongs to no address and is written anew on two devices is not lost, whoever is heard first, and one that is deleted on the other stays too" {
+    provide { share.Sodium } {
+        for (deletes, first) in [(false, true), (false, false), (true, true), (true, false)] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                let _ = mail_account(mut a.db)?
+                let one: i64 = a.db.write_sign(0, "One", text("One"))?
+                let _ = two(mut h, mut a, mut b)?
+                both(mut h, mut a, mut b)?
+                let there: i64 = b.db.shelf()?[0].long.id
+                if deletes { a.db.delete_sign(one)? } else { let _ = a.db.write_sign(one, "One", text("From the desk"))? }
+                let _ = b.db.write_sign(there, "One", text("From the phone"))?
+                if first { let _ = a.work(mut h, NOW)? } else { let _ = b.work(mut h, NOW)? }
+                both(mut h, mut a, mut b)?
+                let all: Vec<str> = if deletes { ["From the phone"] } else { ["From the desk", "From the phone"] }
+                assert on_shelf(mut a.db)? == all && on_shelf(mut b.db)? == all
+                // Deleted now, by somebody who has seen the words, it is gone from both.
+                for x in a.db.shelf()? { a.db.delete_sign(x.long.id)? }
+                both(mut h, mut a, mut b)?
+                assert a.db.shelf()?.len() == 0 && b.db.shelf()?.len() == 0
+            } }
+        }
+    }
+}
+
+test "an address to send from that is written with other capitals on another device is the same one, and neither tells the other about it for ever" {
+    provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+        let h: hub.Hub = a_hub()?
+        defer h.close()
+        let a: Box = a_box("a")?
+        defer a.close()
+        let b: Box = a_box("b")?
+        defer b.close()
+        let (id, there): (i64, i64) = (mail_account(mut a.db)?, mail_account(mut b.db)?)
+        a.db.set_sender(id, "sales@example.com", false)?
+        a.db.set_sender(id, "Sales@example.com", true)?
+        let _ = two(mut h, mut a, mut b)?
+        both(mut h, mut a, mut b)?
+        assert a.db.senders(id)? == ["Sales@example.com"] && b.db.senders(there)? == ["sales@example.com"]
+        // Another one goes to both, and a change of the capitals to nobody.
+        b.db.set_sender(there, "shop@example.com", true)?
+        a.db.set_sender(id, "Sales@example.com", false)?
+        a.db.set_sender(id, "SALES@example.com", true)?
+        both(mut h, mut a, mut b)?
+        assert a.db.senders(id)? == ["SALES@example.com", "shop@example.com"] && b.db.senders(there)? == ["sales@example.com", "shop@example.com"]
+        a.db.set_sender(id, "SALES@example.com", false)?
+        both(mut h, mut a, mut b)?
+        assert a.db.senders(id)? == ["shop@example.com"] && b.db.senders(there)? == ["shop@example.com"]
+    } }
+}
+
+test "two devices with more addresses to send from than there is room for on one of them take none from each other" {
+    provide { share.Sodium } {
+        // Both have the account before, or the phone gets more of them when it is linked.
+        for later in [false, true] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let b: Box = a_box("b")?
+                defer b.close()
+                let (id, there): (i64, i64) = (mail_account(mut a.db)?, mail_account(mut b.db)?)
+                if later {
+                    let _ = two(mut h, mut a, mut b)?
+                    both(mut h, mut a, mut b)?
+                }
+                for n in 0..60 {
+                    a.db.set_sender(id, "desk$n@example.com", true)?
+                    b.db.set_sender(there, "phone$n@example.com", true)?
+                }
+                if !later { let _ = two(mut h, mut a, mut b)? }
+                both(mut h, mut a, mut b)?
+                let (mine, theirs): (Vec<str>, Vec<str>) = (a.db.senders(id)?, b.db.senders(there)?)
+                assert mine.len() == 100 && theirs.len() == 100
+                for n in 0..60 { assert mine.contains("desk$n@example.com") && theirs.contains("phone$n@example.com") }
+                // Taken out by the owner, it is taken out on both.
+                a.db.set_sender(id, "desk0@example.com", false)?
+                both(mut h, mut a, mut b)?
+                assert !b.db.senders(there)?.contains("desk0@example.com") && !a.db.senders(id)?.contains("desk0@example.com")
+                // That gave room for one more. The rest is said, and comes when there is room for it.
+                assert a.db.senders(id)?.len() == 100 && a.db.devices()? is .Some(w) && w.problem.contains("no room")
+                for n in 1..60 { a.db.set_sender(id, "desk$n@example.com", false)? }
+                both(mut h, mut a, mut b)?
+                assert a.db.senders(id)?.len() == 61 && b.db.senders(there)?.len() == 61 && a.db.devices()? is .Some(x) && x.problem == "" && b.db.devices()? is .Some(y) && y.problem == ""
+            } }
+        }
+    }
+}
+
+test "the first device is a phone that may send, and a computer with 20 accounts comes to it: it is one account on both, and nothing that was there is lost" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { with_many(20, true)? } } }
+test "the first device is a phone that may send, and a computer with 22 accounts comes to it: it is one account on both, and nothing that was there is lost" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { with_many(22, true)? } } }
+test "the first device is a computer with 22 accounts, and a phone that may send comes to it: it is one account on both, and nothing that was there is lost" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { with_many(22, false)? } } }
+
+priv fn with_many(many: i64, phone_first: bool) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error, std.sys.IoError, hub.Refusal } {
+    let h: hub.Hub = a_hub()?
+    defer h.close()
+    let phone: Box = a_box("a")?
+    defer phone.close()
+    let desk: Box = a_box("b")?
+    defer desk.close()
+    phone.all = false
+    desk.all = false
+    // The account that both have. On the phone the owner has let it send, and written a signature.
+    let there: i64 = mail_account(mut phone.db)?
+    phone.db.set_read_only(there, false)?
+    phone.db.set_sign(there, "", false, text("From the phone"))?
+    phone.db.set_name(there, "", "Ida on the phone")?
+    let ids: Vec<i64> = []
+    for n in 1..many {
+        let id: i64 = desk.db.add_server("account $n", "me$n@example.org", store.Login { url: "imaps://mail$n.example.org", user: "me$n" }, false)?
+        desk.db.set_outlet(id, store.Login { url: "smtps://mail$n.example.org", user: "me$n" })?
+        desk.db.set_sign(id, "", false, text("Number $n"))?
+        desk.db.set_name(id, "", "Ida $n")?
+        ids.push(id)
+    }
+    let id: i64 = mail_account(mut desk.db)?
+    desk.db.set_sign(id, "", false, text("From the desk"))?
+    desk.db.set_name(id, "", "Ida at the desk")?
+    let _ = desk.db.write_sign(0, "Formal", text("Kind regards"))?
+    ids.push(id)
+    let _ = if phone_first { two(mut h, mut phone, mut desk)? } else { two(mut h, mut desk, mut phone)? }
+    phone.db.choose_shares([store.DeviceShare { account: there, shared: true }])?
+    if phone_first { let _ = phone.work(mut h, NOW)? }
+    desk.db.choose_shares([store.DeviceShare { account: x, shared: true } for x in ids])?
+    // All of it within the same minute, so whatever the server lets a device ask in that time is enough.
+    let calls: u64 = 0
+    for n in 0..12 {
+        let words: Vec<str> = desk.work(mut h, NOW)?
+        calls += words.len()
+        let more: Vec<str> = phone.work(mut h, NOW)?
+        assert !words.contains("it never ends") || n < 11
+        if words.len() + more.len() == 2 { break }
+    }
+    both(mut h, mut phone, mut desk)?
+    dbg("$many accounts: $calls questions from the desk")
+    assert calls < 250
+    for x in [phone.db.devices()?, desk.db.devices()?] { assert x is .Some(w) && w.problem == "" && !w.out }
+    assert phone.db.accounts()?.len() == many.to_u64() && desk.db.accounts()?.len() == many.to_u64() && phone.shared_accounts()?.len() == many.to_u64() && phone.db.device_questions()?.len() == 0 && desk.db.device_questions()?.len() == 0
+    // It is one account on both. The phone may still send from it, and each has its own words.
+    assert phone.db.server(there)? is .Some(v) && !v.read_only && desk.db.server(id)? is .Some(y) && !y.read_only
+    assert words_at(mut phone.db, there)? == ("Ida on the phone", "From the phone", "") && words_at(mut desk.db, id)? == ("Ida at the desk", "From the desk", "")
+    // The others are there to be read, with their names and signatures.
+    for x in phone.db.accounts()? {
+        if x.id == there { continue }
+        assert phone.db.server(x.id)? is .Some(z) && z.read_only
+        let n: str = x.name["account ".len()..].clone()
+        assert words_at(mut phone.db, x.id)? == ("Ida $n", "Number $n", "") && x.address == "me$n@example.org"
+    }
+    assert on_shelf(mut phone.db)? == ["Kind regards"]
+    // What is changed after that is for both.
+    desk.db.set_name(id, "", "Ida Sand")?
+    both(mut h, mut phone, mut desk)?
+    assert words_at(mut phone.db, there)? == ("Ida Sand", "From the phone", "") && phone.db.server(there)? is .Some(u) && !u.read_only
+}
+
+test "with a password: when the answer to making the account is lost, stopping or waiting too long keeps its keys, and asking again gives the same account" {
+    provide { share.Sodium } {
+        for stops in [true, false] {
+            provide { own.Real, std.sys.Host } { provide { std.sys.MemFs } {
+                let h: hub.Hub = a_hub()?
+                defer h.close()
+                let a: Box = a_box("a")?
+                defer a.close()
+                let begun: store.Devices = store.Devices { url: URL, user: USER, device: "Desk", errand: "make", errands: 1, began: NOW }
+                a.vault.save(owner_of(PASSWORD, URL, USER), SECRET)?
+                a.vault.save(owner_of(INVITATION, URL, USER), INVITED)?
+                a.db.begin_devices(begun)?
+                let .Some(j) = a.desk.next(mut a.db, NOW)? else { assert false; return }
+                let made: Option<Got> = j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) })
+                assert made is .Some(.Joined { .. })
+                // Nobody hears that.
+                let account: str = if made is .Some(.Joined { keys, .. }) { keys.split(" ")[0].clone() } else { "" }
+                if stops {
+                    let w: store.Devices = a.db.devices()? ?? fail share.Error.Kept
+                    a.desk.leave(mut a.db, w)?
+                    assert a.db.devices()? is .None
+                } else {
+                    a.starts_again()
+                    assert a.desk.next(mut a.db, NOW + PATIENCE + 1)? is .None && a.db.devices()? is .Some(w) && w.errand == ""
+                }
+                a.starts_again()
+                a.vault.save(owner_of(PASSWORD, URL, USER), SECRET)?
+                a.vault.save(owner_of(INVITATION, URL, USER), INVITED)?
+                a.db.begin_devices(store.Devices { errands: 2, ..begun.clone() })?
+                let _ = a.work(mut h, NOW)?
+                assert a.db.devices()? is .Some(x) && x.file == 1 && x.trouble == "" && x.errand == "" && x.account == account
+                assert (try a.vault.read(owner_of(NEW_KEYS, "", ""))) is .Err(.Missing(_))
+            } }
+        }
+    }
+}
+
+// ---- by chance
+
+/// What the owner wrote, and on which device. Words that are written again are not in here: whether they are to be there is asked of the last choice.
+priv struct Note { words: str, device: u64 }
+
+/// What was there before the owner wrote something else in the same place, so that it can be written again.
+priv struct Was { device: u64, place: str, words: str }
+
+/// What the owner chose last on a device, in this round.
+priv struct Choice { device: u64, place: str, what: u64, words: str }
+
+/// What is known about one run: what the owner did, what is to be there because of it, and all that is wrong.
+priv struct Told {
+    notes: Vec<Note> = []
+    before: Vec<Was> = []
+    log: Vec<str> = []
+    wrong: Vec<str> = []
+    count: u64 = 0
+    /// Changes whose end the device does not know, and how often others have written in the same piece since.
+    open: Vec<Open> = []
+    hits: u64 = 0
+    checks: u64 = 0
+    deferred: u64 = 0
+    /// The owner often writes the same thing on two devices, and puts it back before it is sent.
+    often: bool = false
+    last: Last = Last {}
+}
+
+/// Who wrote something last, where and what, and whether that is put back now.
+priv struct Last { device: u64 = 0, place: str = "", what: u64 = 99, back: bool = false }
+
+/// What the owner does next when it is often the same thing: 0 puts back what was written last, 1 writes it on another device, 2 lets the others work and the one that
+/// wrote last only read, and anything else writes something.
+priv fn Told.next(mut t: Told, mut r: std.rand.Rng, devices: u64) -> (u64, str, u64) {
+    let all: Vec<u64> = [0, 2, 2, 4, 4, 7, 8, 5, 11, 9]
+    let what: u64 = all[r.below(all.len())]
+    let device: u64 = r.below(devices)
+    let place: str = PLACES[r.below(2)].clone()
+    t.last.back = false
+    let turn: u64 = if t.last.what == 99 { 9 } else { r.below(5) }
+    if turn == 0 {
+        t.last.back = true
+        return (t.last.device, t.last.place.clone(), t.last.what)
+    }
+    if turn == 1 { return ((t.last.device + 1 + r.below(devices - 1)) % devices, t.last.place.clone(), t.last.what) }
+    if turn == 2 { return (t.last.device, t.last.place.clone(), ONLY_READS) }
+    if what != 9 { t.last = Last { device, place: place.clone(), what } }
+    (device, place, what)
+}
+
+priv const ONLY_READS: u64 = 40
+
+priv struct Open { device: u64, piece: str, others: u64 }
+
+/// The piece that a question is about, or nothing.
+priv fn piece_in(body: [u8]) -> str { text_in(json_of(body), "name") ?? "" }
+
+/// Device `i` has asked about `piece`, and `taken` says whether the server took what it sent. `heard` says whether the device knows.
+priv fn Told.sent(mut t: Told, i: u64, piece: str, taken: bool, heard: bool) {
+    if piece == "" { return }
+    if taken { for x in mut t.open { if x.piece == piece && x.device != i { x.others += 1 } } }
+    for x in t.open { if x.device == i && x.piece == piece && x.others >= 2 { t.hits += 1 } }
+    t.open = [Open { device: x.device, piece: x.piece.clone(), others: x.others } for x in t.open if !(x.device == i && x.piece == piece)]
+    if !heard { t.open.push(Open { device: i, piece: piece.clone(), others: 0 }) }
+}
+
+/// What a device has told its owner that it could not decide.
+priv fn told_as_lost(i: u64) -> str needs { std.sys.Fs } {
+    let had: Option<Vec<u8>> = try std.sys.Fs.read("/lost$i")
+    std.text.from_utf8_lossy(had ?? [])
+}
+
+priv fn Told.is_wrong(mut t: Told, why: str) { if !t.wrong.contains(why) { t.wrong.push(why.clone()) } }
+
+/// What the owner wrote here last, before what is there now.
+priv fn Told.earlier(t: Told, device: u64, place: str) -> Option<str> {
+    let out: Option<str> = .None
+    for x in t.before { if x.device == device && x.place == place { out = .Some(x.words.clone()) } }
+    out
+}
+
+/// All words that are somewhere on a device.
+priv fn all_words(mut s: store.Store) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<str> = [x.long.text.clone() for x in s.shelf()?]
+    for a in s.accounts()? {
+        for x in s.signings(a.id)? {
+            out.push(x.long.text.clone())
+            out.push(x.short.text.clone())
+        }
+    }
+    out
+}
+
+/// What mail from an address has, for both kinds of mail, and what is written there.
+priv fn looks_like(mut s: store.Store, account: i64, address: str) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
+    let (name, long, short): (str, str, str) = words_at(mut s, account, address)?
+    let x: store.Signing = s.signing(account, address)?
+    [name, long, short, "${x.used.name()} ${x.lent.text}", "${x.answers.name()} ${x.brief.text}"]
+}
+
+priv const PLACES: [str; 2] = ["", "sales@example.com"]
+
+/// The addresses to send from, where capitals make no difference.
+priv fn sends_as(mut s: store.Store) -> str needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<str> = [x.lower() for x in s.senders(s.accounts()?[0].id)?]
+    out.sort()
+    std.text.join(out, " ")
+}
+
+/// The same again under the next number, as a new key does it. Gives whether the server took all of it.
+priv fn Box.once_more(mut b: Box, mut h: hub.Hub) -> bool needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error } {
+    let all: bool = true
+    for p in b.db.device_pieces()? { if p.number > 0 && !p.removed && p.base != "" && b.write(mut h, id_of(p.name) ?? [0; 16], p.number, std.bytes.of_str(p.base), false)? != 200 { all = false } }
+    all
+}
+
+/// The next thing to ask, at once.
+priv fn Box.wants(mut b: Box) -> Option<Job> needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    b.desk.due = 0
+    b.desk.next(mut b.db, NOW)?
+}
+
+priv fn Box.hears(mut b: Box, g: Got) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    b.desk.heard(mut b.db, g, NOW)?
+    b.notice()?
+}
+
+/// All five fields at both addresses, and the shelf.
+priv fn snapshot(mut s: store.Store) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
+    let accounts: Vec<store.Account> = s.accounts()?
+    if accounts.len() == 0 { return [] }
+    let id: i64 = accounts[0].id
+    let out: Vec<str> = []
+    for place in PLACES { for x in looks_like(mut s, id, place)? { out.push(x.clone()) } }
+    out.push(std.text.join(on_shelf(mut s)?, " | "))
+    out
+}
+
+/// Takes the picture of a device whose sharing has just ended, and throws it away when it shares.
+fn Box.notice(mut b: Box) needs { std.sys.Fs } fails { store.Error } {
+    if is_sharing(mut b.db)? {
+        b.was = true
+        b.picture = []
+    } else if b.was {
+        b.was = false
+        if b.picture.len() == 0 { b.picture = snapshot(mut b.db)? }
+    }
+}
+
+priv fn Box.has_its_own(mut b: Box, i: u64, when: str, mut t: Told) needs { std.sys.Fs } fails { store.Error } {
+    let now: Vec<str> = snapshot(mut b.db)?
+    if now != b.picture { t.is_wrong("device $i does not share, and $when something is there that its owner did not write: '${std.text.join(b.picture, " / ")}' is now '${std.text.join(now, " / ")}'") }
+}
+
+/// The program ended, and this is the next one: what it knew is only what is in its file.
+priv fn reopened(mut boxes: Vec<Box>, which: u64) needs { std.sys.Fs } fails { store.Error } {
+    let all: Vec<Box> = std.mem.replace(mut boxes, [])
+    let why: Option<store.Error> = .None
+    let n: u64 = 0
+    for b in move all {
+        if n == which {
+            let Box { db, vault: v, all: shares, was, picture: seen, .. } = move b
+            db.close()
+            let made: Result<store.Store, store.Error> = try store.Store.open("/${["a", "b", "c", "d", "e"][n]}.db")
+            match move made {
+                .Ok(s) => boxes.push(Box { db: move s, desk: Desk.at(v), vault: v, all: shares, was: was, picture: seen.clone() })
+                .Err(e) => why = .Some(e.clone())
+            }
+        } else { boxes.push(move b) }
+        n += 1
+    }
+    if why is .Some(e) { fail e.clone() }
+}
+
+/// Asks one thing. The question or the answer can be lost, others can write before it is asked, and the program can end before it hears the answer or after.
+/// False when there is nothing to ask.
+priv fn one_badly(mut h: hub.Hub, mut boxes: Vec<Box>, i: u64, mut r: std.rand.Rng, mut t: Told) -> bool needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let .Some(j) = boxes[i].wants()? else { return false }
+    let word: str = if j.what is .Say { word, .. } { word.clone() } else { "with a password" }
+    // What the server said about how much it has is older than what comes now.
+    if word != "state" && r.below(3) == 0 {
+        let other: u64 = (i + 1 + r.below(boxes.len() - 1)) % boxes.len()
+        for _ in 0..2 + r.below(10) {
+            let .Some(k) = boxes[other].wants()? else { break }
+            let name: str = ""
+            let taken: bool = false
+            if k.run({ word, token, body => {
+                if word == "put" { name = piece_in(body) }
+                let x: Heard = said(mut h, word, token, body, NOW)
+                taken = x.status == 200
+                .Ok(move x)
+            } }) is .Some(g) { boxes[other].hears(g)? }
+            t.sent(other, name, taken, true)
+        }
+        t.looks_at(mut boxes, other, "somebody else asked something")?
+    }
+    let name: str = ""
+    // The program is closed just before it asks, or the network goes down under it, so that nobody ever gets it.
+    if r.below(if word == "put" { 6 } else { 12 }) == 0 {
+        let none: Option<Got> = j.run({ word, _, body => {
+            if word == "put" { name = piece_in(body) }
+            .Err(.Broken { reached: true })
+        } })
+        t.sent(i, name, false, false)
+        if r.below(2) == 0 { boxes[i].starts_again() } else if none is .Some(g) { boxes[i].hears(g)? }
+        t.looks_at(mut boxes, i, word)?
+        return true
+    }
+    // The server says no, and keeps nothing of it.
+    if word == "put" && r.below(8) == 0 {
+        let why: str = ["full", "wait", "busy"][r.below(3)].clone()
+        let no: Option<Got> = j.run({ _, _, body => {
+            name = piece_in(body)
+            .Ok(Heard { status: if why == "full" { 507 } else if why == "wait" { 429 } else { 503 }, body: std.bytes.of_str("{\"error\":\"$why\"}") })
+        } })
+        t.sent(i, name, false, true)
+        if no is .Some(g) { boxes[i].hears(g)? }
+        t.looks_at(mut boxes, i, word)?
+        return true
+    }
+    let fate: u64 = r.below(if word == "put" { 5 } else { 8 })
+    if fate == 0 { boxes[i].hears(.Unasked { why: "nobody was asked" })? } else {
+        let taken: bool = false
+        let got: Option<Got> = j.run({ word, token, body => {
+            if word == "put" { name = piece_in(body) }
+            let x: Heard = said(mut h, word, token, body, NOW)
+            taken = x.status == 200
+            .Ok(move x)
+        } })
+        let .Some(g) = got else { return false }
+        t.sent(i, name, taken, !(fate == 1 || fate == 2 || fate == 3))
+        match fate {
+            1 => boxes[i].hears(trouble("nobody answered", true))?,
+            2 => reopened(mut boxes, i)?,
+            3 => {
+                boxes[i].hears(g)?
+                boxes[i].starts_again()
+            }
+            _ => boxes[i].hears(g)?,
+        }
+    }
+    t.looks_at(mut boxes, i, word)?
+    true
+}
+
+/// What may never be, not even for a moment, where the server is sound and nobody took an account out.
+priv fn Told.looks_at(mut t: Told, mut boxes: Vec<Box>, i: u64, word: str) needs { std.sys.Fs } fails { store.Error } {
+    if boxes[i].is_stopped()? { t.is_wrong("device $i says after \"$word\" that a sound server was set back") }
+    if boxes[i].thinks_it_went()? { t.is_wrong("device $i asks after \"$word\" about an account that nobody took out") }
+}
+
+priv fn work_badly(mut h: hub.Hub, mut boxes: Vec<Box>, i: u64, mut r: std.rand.Rng, mut t: Told) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    for _ in 0..r.below(14) { if !one_badly(mut h, mut boxes, i, mut r, mut t)? { return } }
+}
+
+/// Reads what there is, and has no network any more when it wants to say something.
+priv fn only_hears(mut h: hub.Hub, mut b: Box) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    b.desk.due = 0
+    for _ in 0..20 {
+        let .Some(j) = b.wants()? else { return }
+        let word: str = if j.what is .Say { word, .. } { word.clone() } else { "" }
+        if word == "put" { return b.hears(.Unasked { why: "nobody was asked" })? }
+        if j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(g) { b.hears(g)? }
+    }
+}
+
+/// How it is with each device that shares the account, and nothing for the others.
+priv struct Look { shares: bool, places: Vec<Vec<str>>, shelf: Vec<str>, sends: str }
+
+priv fn looks(mut boxes: Vec<Box>) -> Vec<Look> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<Look> = []
+    for i in 0..boxes.len() {
+        if !is_sharing(mut boxes[i].db)? {
+            out.push(Look { shares: false, places: [], shelf: [], sends: "" })
+            continue
+        }
+        let id: i64 = boxes[i].db.accounts()?[0].id
+        let places: Vec<Vec<str>> = []
+        for p in PLACES { places.push(looks_like(mut boxes[i].db, id, p)?) }
+        out.push(Look { shares: true, places, shelf: on_shelf(mut boxes[i].db)?, sends: sends_as(mut boxes[i].db)? })
+    }
+    out
+}
+
+/// Asks what there is to ask until there is nothing more, or until it is about to send something: then that is given back, not yet asked.
+priv fn alone(mut h: hub.Hub, mut boxes: Vec<Box>, i: u64, hold: bool, mut t: Told) -> Option<Job> needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    for _ in 0..60 {
+        let .Some(j) = boxes[i].wants()? else { return .None }
+        let word: str = if j.what is .Say { word, .. } { word.clone() } else { "with a password" }
+        if hold && word == "put" { return .Some(move j) }
+        let name: str = ""
+        let taken: bool = false
+        let got: Option<Got> = j.run({ word, token, body => {
+            if word == "put" { name = piece_in(body) }
+            let x: Heard = said(mut h, word, token, body, NOW)
+            taken = x.status == 200
+            .Ok(move x)
+        } })
+        let .Some(g) = got else { return .None }
+        boxes[i].hears(g)?
+        t.sent(i, name, taken, true)
+    }
+    .None
+}
+
+/// What the owner changes: 0 the name, 1 the long signature, 2 the short one, at this address, and 3 an address to send from.
+priv fn owner_changes(mut boxes: Vec<Box>, i: u64, field: u64, place: str, words: str, mut t: Told) needs { std.sys.Fs } fails { store.Error } {
+    let id: i64 = boxes[i].db.accounts()?[0].id
+    // Whatever the owner writes over is gone because of that: the words that this device has in this very field.
+    if field == 1 || field == 2 {
+        let there: str = looks_like(mut boxes[i].db, id, place)?[field].clone()
+        t.notes = [n.clone() for n in t.notes if n.words != there]
+    }
+    match field {
+        0 => boxes[i].db.set_name(id, place, words)?,
+        1 => boxes[i].db.set_sign(id, place, false, text(words))?,
+        2 => boxes[i].db.set_sign(id, place, true, text(words))?,
+        _ => boxes[i].db.set_sender(id, "${words.replace(" ", "-")}@example.com", true)?,
+    }
+    // Signature words that were written may not be gone later, unless somebody who has them writes over them.
+    if field == 1 || field == 2 { t.notes.push(Note { words: words.clone(), device: i }) }
+}
+
+priv fn shows_change(mut boxes: Vec<Box>, i: u64, field: u64, place: str, words: str) -> bool needs { std.sys.Fs } fails { store.Error } {
+    let id: i64 = boxes[i].db.accounts()?[0].id
+    if field < 3 {
+        let now: Vec<str> = looks_like(mut boxes[i].db, id, place)?
+        return now[field] == words
+    }
+    sends_as(mut boxes[i].db)?.contains("${words.replace(" ", "-")}@example.com")
+}
+
+/// The known fault, from start to end: one changes something, the answer to sending it is missed, and others write in the same piece
+/// before and after. `how`: 0 it never gets there, 1 another wrote first, so the server said no, 2 it was taken, 3 both others wrote first.
+priv fn injected(mut h: hub.Hub, mut boxes: Vec<Box>, mut r: std.rand.Rng, mut t: Told) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error } {
+    if !settled(mut h, mut boxes, NOW)? { return }
+    let sharing: Vec<u64> = []
+    for i in 0..boxes.len() { if is_sharing(mut boxes[i].db)? { sharing.push(i) } }
+    if sharing.len() < 2 {
+        for i in 0..2 {
+            let accounts: Vec<store.Account> = boxes[i].db.accounts()?
+            if accounts.len() == 0 { continue }
+            boxes[i].db.choose_shares([store.DeviceShare { account: accounts[0].id, shared: true }])?
+            boxes[i].picture = []
+            boxes[i].was = false
+        }
+        if !settled(mut h, mut boxes, NOW)? { return }
+        sharing = []
+        for i in 0..boxes.len() { if is_sharing(mut boxes[i].db)? { sharing.push(i) } }
+    }
+    if sharing.len() < 2 { return }
+    let at: u64 = r.below(sharing.len())
+    let a: u64 = sharing[at]
+    let b: u64 = sharing[(at + 1) % sharing.len()]
+    let third: u64 = sharing[(at + 2) % sharing.len()]
+    let c: u64 = if third == a { b } else { third }
+    let field: u64 = r.below(4)
+    let place: str = PLACES[r.below(2)].clone()
+    let how: u64 = r.below(4)
+    t.count += 1
+    let mine: str = "mine ${t.count}"
+    owner_changes(mut boxes, a, field, place, mine, mut t)?
+    let held: Option<Job> = alone(mut h, mut boxes, a, true, mut t)?
+    let other: u64 = if field == 3 { 3 } else { (field + 1) % 3 }
+    let next: u64 = if field == 3 { 3 } else { (field + 2) % 3 }
+    if how == 1 || how == 3 {
+        owner_changes(mut boxes, b, other, place, "theirs ${t.count}", mut t)?
+        let _ = alone(mut h, mut boxes, b, false, mut t)?
+    }
+    if how == 3 {
+        owner_changes(mut boxes, c, next, place, "third ${t.count}", mut t)?
+        let _ = alone(mut h, mut boxes, c, false, mut t)?
+    }
+    if held is .Some(j) {
+        let name: str = ""
+        let got: Option<Got> = j.run({ word, token, body => {
+            name = piece_in(body)
+            if how != 0 {
+                let _ = said(mut h, word, token, body, NOW)
+            }
+            .Err(.Broken { reached: true })
+        } })
+        t.sent(a, name, how == 2, false)
+        if got is .Some(g) { if r.below(2) == 0 { boxes[a].starts_again() } else { boxes[a].hears(g)? } }
+    } else {
+        dbg("injected: nothing was about to be sent")
+    }
+    if how == 0 || how == 2 {
+        owner_changes(mut boxes, b, other, place, "theirs ${t.count}", mut t)?
+        let _ = alone(mut h, mut boxes, b, false, mut t)?
+    }
+    if how != 3 {
+        owner_changes(mut boxes, c, next, place, "third ${t.count}", mut t)?
+        let _ = alone(mut h, mut boxes, c, false, mut t)?
+    }
+    if !settled(mut h, mut boxes, NOW)? { t.is_wrong("injected: they never have said all") }
+    for i in 0..boxes.len() {
+        if !is_sharing(mut boxes[i].db)? { continue }
+        t.checks += 1
+        if !shows_change(mut boxes, i, field, place, mine)? && !told_as_lost(a).contains(mine) { t.is_wrong("injected $how: device $a lost its own choice '$mine' of $field at '$place' on device $i") }
+        let theirs: str = "theirs ${t.count}"
+        let third: str = "third ${t.count}"
+        t.checks += 2
+        if !shows_change(mut boxes, i, other, place, theirs)? && !told_as_lost(b).contains(theirs) { t.is_wrong("injected $how: device $b lost its own choice '$theirs' of $other at '$place' on device $i") }
+        if !shows_change(mut boxes, i, next, place, third)? && !told_as_lost(c).contains(third) { t.is_wrong("injected $how: device $c lost its own choice '$third' of $next at '$place' on device $i") }
+    }
+}
+
+/// What the owner does in these rounds, on all devices, with a bad network. After each round all has come to rest, and is looked at.
+priv fn rounds(mut h: hub.Hub, mut boxes: Vec<Box>, mut r: std.rand.Rng, mut t: Told, from: u64, to: u64) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error } {
+    let when: u64 = from + r.below(to - from)
+    // What could not be checked in a round, because a device began to share in it, is checked in the next.
+    let older: Vec<Choice> = []
+    let older_addresses: Vec<Choice> = []
+    // Those that began to share in that round. They rightly keep what they had, until somebody changes it.
+    let joined: Vec<u64> = []
+    // Two more rounds at the end, in which nobody changes what is shared.
+    for round in from..to + 2 {
+        if round == when && from == 0 {
+            injected(mut h, mut boxes, mut r, mut t)?
+            older = []
+            older_addresses = []
+            joined = []
+        }
+        let start: Vec<Look> = looks(mut boxes)?
+        // What was chosen last in this round. What came over from a round that could not be checked is added before the check.
+        let chosen: Vec<Choice> = []
+        let addresses: Vec<Choice> = []
+        // Who changed the signatures that belong to no address, who chose one, and who changed the addresses to send from. The last two are not in `chosen`.
+        let shelf: Vec<Choice> = []
+        let choosers: Vec<u64> = []
+        let senders: Vec<Choice> = []
+        // The same three of a device whose owner had stopped sharing in this round. They count from the moment that it shares again, when nobody has heard that it stopped.
+        let aside: Vec<Choice> = []
+        let aside_addresses: Vec<Choice> = []
+        let aside_shelf: Vec<u64> = []
+        for _ in 0..1 + r.below(6) {
+            let (i, place, wanted): (u64, str, u64) = if t.often { t.next(mut r, boxes.len()) } else { (r.below(boxes.len()), PLACES[r.below(2)].clone(), 99) }
+            let back: bool = t.last.back
+            let shares: bool = is_sharing(mut boxes[i].db)?
+            t.count += 1
+            let words: str = "words ${t.count}"
+            let accounts: Vec<store.Account> = boxes[i].db.accounts()?
+            if accounts.len() == 0 { continue }
+            let id: i64 = accounts[0].id
+            let drawn: u64 = if wanted == 99 { r.below(17) } else { wanted }
+            let what: u64 = if round >= to && drawn == 9 { 0 } else { drawn }
+            t.log.push("$round: device $i does $what at '$place' ($words)")
+            let was: Vec<str> = looks_like(mut boxes[i].db, id, place)?
+            let field: u64 = match what { 0 | 1 => 0, 2 | 3 => 1, 4 => 2, 7 => 3, 8 => 4, _ => 9 }
+            let writes: bool = what <= 8 || what == 11
+            if writes && boxes[i].picture.len() > 0 { boxes[i].has_its_own(i, "before its owner writes,", mut t)? }
+            // Whatever the owner writes over or deletes is gone because of that.
+            match what {
+                0 | 1 => {
+                    let new: str = if back { t.earlier(i, "name $place") ?? "" } else if r.below(3) == 0 { t.earlier(i, "name $place") ?? words.clone() } else { words.clone() }
+                    t.log.push("   the name is now '$new'")
+                    boxes[i].db.set_name(id, place, new)?
+                    t.before.push(Was { device: i, place: "name $place", words: was[0].clone() })
+                }
+                2 | 3 | 4 => {
+                    let there: str = was[field].clone()
+                    let spot: str = "$field $place"
+                    let new: str = if back { if r.below(3) == 0 { "" } else { t.earlier(i, spot) ?? "" } } else { match r.below(6) { 0 => "", 1 | 2 => t.earlier(i, spot) ?? words.clone(), _ => words.clone() } }
+                    t.log.push("   '$there' is now '$new'")
+                    t.notes = [n.clone() for n in t.notes if n.words != there]
+                    boxes[i].db.set_sign(id, place, what == 4, text(new))?
+                    t.before.push(Was { device: i, place: spot, words: there })
+                    if new == words { t.notes.push(Note { words: new, device: i }) }
+                }
+                5 | 6 => {
+                    let all: Vec<store.Signing> = boxes[i].db.shelf()?
+                    if all.len() == 0 || (!back && r.below(3) == 0) {
+                        let _ = boxes[i].db.write_sign(0, "", text(words))?
+                        t.notes.push(Note { words: words.clone(), device: i })
+                        t.log.push("   a new one")
+                    } else {
+                        let one: store.Sign = all[r.below(all.len())].long.clone()
+                        let spot: str = "shelf ${one.id}"
+                        t.notes = [n.clone() for n in t.notes if n.words != one.text]
+                        if what == 5 {
+                            let new: str = if back || r.below(3) == 0 { t.earlier(i, spot) ?? words.clone() } else { words.clone() }
+                            t.log.push("   '${one.text}' is now '$new'")
+                            let _ = boxes[i].db.write_sign(one.id, one.name, text(new))?
+                            t.before.push(Was { device: i, place: spot, words: one.text.clone() })
+                            if new == words { t.notes.push(Note { words: new, device: i }) }
+                        } else {
+                            t.log.push("   '${one.text}' is deleted")
+                            boxes[i].db.delete_sign(one.id)?
+                        }
+                    }
+                    if shares { shelf.push(Choice { device: i, place: "", what: 0, words: std.text.join(on_shelf(mut boxes[i].db)?, " | ") }) } else { aside_shelf.push(i) }
+                }
+                7 | 8 => {
+                    let all: Vec<store.Signing> = boxes[i].db.shelf()?
+                    if all.len() == 0 && !back { continue }
+                    if back && what == 7 { boxes[i].db.use_sign(id, place, .Some(.Account), .None)? } else if back { boxes[i].db.use_sign(id, place, .None, .Some(.Account))? } else {
+                        let one: i64 = all[r.below(all.len())].long.id
+                        if what == 7 { boxes[i].db.use_sign(id, place, .None, .None, .Some(one))? } else { boxes[i].db.use_sign(id, place, .None, .None, .None, .Some(one))? }
+                    }
+                    choosers.push(i)
+                }
+                9 => {
+                    let yes: bool = r.below(3) > 0
+                    boxes[i].db.choose_shares([store.DeviceShare { account: id, shared: yes }])?
+                    boxes[i].was = yes && is_sharing(mut boxes[i].db)?
+                    if yes && !shares {
+                        if boxes[i].was {
+                            for c in aside {
+                                if c.device != i { continue }
+                                older = [x.clone() for x in older if x.place != c.place || x.what != c.what]
+                                chosen = [x.clone() for x in chosen if x.device != i || x.place != c.place || x.what != c.what]
+                                chosen.push(c.clone())
+                            }
+                            for c in aside_addresses {
+                                if c.device != i { continue }
+                                older_addresses = [x.clone() for x in older_addresses if x.place != c.place]
+                                addresses = [x.clone() for x in addresses if x.place != c.place || x.device != i]
+                                addresses.push(c.clone())
+                            }
+                            if aside_shelf.contains(i) { shelf.push(Choice { device: i, place: "", what: 0, words: std.text.join(on_shelf(mut boxes[i].db)?, " | ") }) }
+                        }
+                        aside = [c.clone() for c in aside if c.device != i]
+                        aside_addresses = [c.clone() for c in aside_addresses if c.device != i]
+                        aside_shelf = [x for x in aside_shelf if x != i]
+                    }
+                    if yes { boxes[i].picture = [] } else if boxes[i].picture.len() == 0 { boxes[i].picture = snapshot(mut boxes[i].db)? }
+                }
+                10 => { let _ = boxes[i].once_more(mut h)? }
+                11 => {
+                    // One is only written with other capitals, because there are words at that address.
+                    let name: str = ["sales", "shop", "info"][r.below(3)].clone()
+                    let one: str = if r.below(2) == 0 { "$name@example.com" } else { "${name.upper()}@example.com" }
+                    for x in boxes[i].db.senders(id)? { if x.lower() == one.lower() { boxes[i].db.set_sender(id, x, false)? } }
+                    let stays: bool = name == "sales" || r.below(3) > 0
+                    if stays { boxes[i].db.set_sender(id, one, true)? }
+                    if !shares {
+                        aside_addresses = [c.clone() for c in aside_addresses if c.place != one.lower() || c.device != i]
+                        aside_addresses.push(Choice { device: i, place: one.lower(), what: 0, words: if stays { "in" } else { "out" } })
+                    }
+                    if shares {
+                        let at: str = one.lower()
+                        older_addresses = [c.clone() for c in older_addresses if c.place != at]
+                        addresses = [c.clone() for c in addresses if c.place != at || c.device != i]
+                        addresses.push(Choice { device: i, place: at, what: 0, words: if stays { "in" } else { "out" } })
+                    }
+                    if shares { senders.push(Choice { device: i, place: "", what: 0, words: sends_as(mut boxes[i].db)? }) }
+                }
+                x if x == ONLY_READS => {
+                    for n in 0..boxes.len() { if n != i { let _ = boxes[n].work(mut h, NOW)? } }
+                    only_hears(mut h, mut boxes[i])?
+                }
+                12 | 13 => work_badly(mut h, mut boxes, i, mut r, mut t)?,
+                _ => for _ in 0..r.below(30) {
+                    let n: u64 = r.below(boxes.len())
+                    let _ = one_badly(mut h, mut boxes, n, mut r, mut t)?
+                },
+            }
+            if writes && boxes[i].picture.len() > 0 { boxes[i].picture = snapshot(mut boxes[i].db)? }
+            if field == 9 { continue }
+            let now: Vec<str> = looks_like(mut boxes[i].db, id, place)?
+            for f in 0..now.len() { if now[f] != was[f] {
+                if !shares {
+                    aside = [c.clone() for c in aside if c.device != i || c.place != place || c.what != f]
+                    aside.push(Choice { device: i, place: place.clone(), what: f, words: now[f].clone() })
+                    continue
+                }
+                older = [c.clone() for c in older if c.place != place || c.what != f]
+                chosen = [c.clone() for c in chosen if c.device != i || c.place != place || c.what != f]
+                chosen.push(Choice { device: i, place: place.clone(), what: f, words: now[f].clone() })
+            } }
+        }
+        // One of them can have no network until the next round.
+        if r.below(3) == 0 {
+            let i: u64 = r.below(boxes.len())
+            for _ in 0..2 { for n in 0..boxes.len() { if n != i { work_badly(mut h, mut boxes, n, mut r, mut t)? } } }
+        }
+        if !settled(mut h, mut boxes, NOW)? { t.is_wrong("they never have said all") }
+        let end: Vec<Look> = looks(mut boxes)?
+        let sharing: Vec<u64> = [i for i in 0..end.len() if end[i].shares]
+        // A device that began to share in this round can rightly have either, so this is checked when the next one has passed.
+        let open: bool = sharing.view_of().any({ i => !start[i].shares })
+        for i in 0..boxes.len() {
+            if boxes[i].picture.len() == 0 { continue }
+            t.checks += 1
+            boxes[i].has_its_own(i, "after round $round", mut t)?
+        }
+        if open { t.deferred += 1 }
+        let fresh: Vec<Choice> = [c.clone() for c in chosen]
+        for c in older { chosen.push(c.clone()) }
+        for c in older_addresses { addresses.push(c.clone()) }
+        if !open {
+            for c in addresses {
+                if !sharing.contains(c.device) { continue }
+                let alone: bool = !addresses.view_of().any({ x => x.place == c.place && x.device != c.device && sharing.contains(x.device) })
+                let there: Vec<bool> = [sends_as(mut boxes[i].db)?.split(" ").contains(c.place) for i in sharing]
+                t.checks += 1
+                if there.view_of().any({ x => x != there[0] }) { t.is_wrong("not alike whether they send from ${c.place}") }
+                if alone && there[0] != (c.words == "in") { t.is_wrong("device ${c.device} chose '${c.words}' for the address ${c.place}, and it is not so") }
+            }
+        }
+        if !open && sharing.len() > 0 {
+            let copies: bool = false
+            for p in 0..PLACES.len() { for f in 0..5u64 {
+                let last: Vec<Choice> = [c.clone() for c in chosen if c.what == f && c.place == PLACES[p] && sharing.contains(c.device)]
+                if last.len() == 0 { continue }
+                // Nobody has changed it since the round that could not be checked.
+                let long_ago: bool = !fresh.view_of().any({ c => c.what == f && c.place == PLACES[p] && sharing.contains(c.device) })
+                let those: Vec<u64> = [n for n in sharing if !long_ago || !joined.contains(n)]
+                // Nobody has written there, also not one who had heard that it was not shared, so those who shared before have it as they had it.
+                if long_ago && f < 3 && !aside.view_of().any({ c => c.what == f && c.place == PLACES[p] && sharing.contains(c.device) }) {
+                    for n in sharing {
+                        if joined.contains(n) && end[n].places[p][f] != start[n].places[p][f] {
+                            t.is_wrong("device $n had '${start[n].places[p][f]}' at '${PLACES[p]}', $f, and has '${end[n].places[p][f]}', and nobody wrote there")
+                        }
+                    }
+                }
+                if those.len() == 0 { continue }
+                t.checks += 1
+                let all: Vec<str> = [end[i].places[p][f].clone() for i in those]
+                let seen: str = "at '${PLACES[p]}', $f: ${std.text.join(all, " | ")}"
+                // One who writes the same again has not changed anything, so where they were not alike they can go on like that.
+                let alike: bool = !those.view_of().any({ i => start[i].places[p][f] != start[those[0]].places[p][f] })
+                let changed: bool = last.view_of().any({ c => c.words != start[c.device].places[p][f] && (long_ago || fresh.view_of().any({ x => x.device == c.device && x.place == c.place && x.what == c.what && x.words == c.words })) })
+                // Another one had words of its own there, from before they shared it, or wrote some now. Those are kept as a copy.
+                if (f == 1 || f == 2) && (last.len() > 1 || sharing.view_of().any({ i => start[i].places[p][f] != start[sharing[0]].places[p][f] })) { copies = true }
+                if (alike || changed) && all.view_of().any({ x => x != all[0] }) { t.is_wrong("not alike $seen") }
+                // Which signature is used is told with its words, so it is only compared where nobody else changed any.
+                if f > 2 && (shelf.len() > 0 || chosen.view_of().any({ c => c.device != last[0].device })) { continue }
+                for i in those { if (alike || changed) && !last.view_of().any({ c => c.words == end[i].places[p][f] || told_as_lost(c.device).contains(c.words) }) { t.is_wrong("the last choice ('${std.text.join([c.words.clone() for c in last], "' or '")}') is not what is there $seen") } }
+                if last.len() == 1 && end[last[0].device].places[p][f] != last[0].words && !told_as_lost(last[0].device).contains(last[0].words) { t.is_wrong("device ${last[0].device} lost the last choice of its owner, '${last[0].words}', $seen") }
+            } }
+            // Where only one of them wrote, the others have exactly that, and no copies that nobody asked for.
+            let same_shelf: bool = !sharing.view_of().any({ i => start[i].shelf != start[sharing[0]].shelf })
+            let who: u64 = if shelf.len() > 0 { shelf[0].device } else { sharing[0] }
+            // One who heard that the account was not shared, wrote, and then heard that it is shared again has both what was written and what the others have.
+            if same_shelf && !copies && !aside_shelf.view_of().any({ i => sharing.contains(i) }) && !shelf.view_of().any({ c => c.device != who }) && (shelf.len() == 0 || !choosers.view_of().any({ c => c != who })) {
+                let wanted: str = if shelf.len() > 0 { shelf[shelf.len() - 1].words.clone() } else { std.text.join(start[who].shelf, " | ") }
+                for i in sharing { if std.text.join(end[i].shelf, " | ") != wanted { t.is_wrong("device $i has '${std.text.join(end[i].shelf, " | ")}' at no address, and it is to be '$wanted'") } }
+            }
+        }
+        older = if open { [c.clone() for c in chosen] } else { [] }
+        joined = if open { [n for n in 0..end.len() if joined.contains(n) || (end[n].shares && !start[n].shares)] } else { [] }
+        older_addresses = if open { [c.clone() for c in addresses] } else { [] }
+        for i in sharing { if end[i].sends != end[sharing[0]].sends { t.is_wrong("device $i sends from ${end[i].sends}, and device ${sharing[0]} from ${end[sharing[0]].sends}") } }
+        for n in t.notes.clone() { if !all_words(mut boxes[n.device].db)?.contains(n.words) { t.is_wrong("'${n.words}' of device ${n.device} is gone") } }
+        if !boxes[0].once_more(mut h)? { t.is_wrong("device 0 did not know the last of something") }
+        for i in 0..boxes.len() {
+            let .Some(w) = boxes[i].db.devices()? else { continue }
+            if w.problem != "" { t.is_wrong("device $i says: ${w.problem}") }
+            for q in boxes[i].db.device_questions()? { t.is_wrong("device $i asks something: ${q.kind} ${if q.reply is .Open { "open" } else { "answered" }}: ${q.words}") }
+            // All of it once more changes nothing.
+            let was: Vec<str> = all_words(mut boxes[i].db)?
+            boxes[i].db.set_devices(store.Devices { seq: 0, compare: true, ..w.clone() })?
+            boxes[i].starts_again()
+            let words: Vec<str> = boxes[i].work(mut h, NOW)?
+            if words.contains("put") { t.is_wrong("device $i sent something when it read all again") }
+            if all_words(mut boxes[i].db)? != was { t.is_wrong("device $i changed something when it read all again") }
+        }
+        if t.wrong.len() > 0 {
+            for i in 0..boxes.len() { for p in boxes[i].db.device_pieces()? { t.log.push("device $i has ${row_said(p)}") } }
+            t.log.push("in round $round")
+            return
+        }
+    }
+}
+
+/// A row without what is in it.
+priv fn row_said(p: store.DevicePiece) -> str {
+    let sending: str = if p.sending == "" { "" } else { ", and nobody knows whether it was taken" }
+    "${p.kind} ${p.name.clone()} number ${p.number}, account ${p.account} '${p.address}'${if p.removed { ", removed" } else { "" }}${if p.apart { ", apart" } else { "" }}$sending"
+}
+
+/// The server has less than each of them has seen. All of them say so, send nothing, and keep all that they have, also what the owner writes now and after a new start.
+priv fn stopped_all(mut h: hub.Hub, mut boxes: Vec<Box>, mut t: Told) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    for i in 0..boxes.len() {
+        let was: Vec<str> = all_words(mut boxes[i].db)?
+        for turn in 0..3 {
+            if turn == 1 { reopened(mut boxes, i)? }
+            if turn == 2 && boxes[i].db.accounts()?.len() > 0 {
+                let id: i64 = boxes[i].db.accounts()?[0].id
+                boxes[i].db.set_name(id, "", "After the copy $i")?
+            }
+            let words: Vec<str> = boxes[i].work(mut h, NOW)?
+            if words.contains("put") { t.is_wrong("device $i sent something to a server that was set back, at $turn") }
+            if !boxes[i].is_stopped()? { t.is_wrong("device $i does not say that the server was set back, at $turn") }
+            if all_words(mut boxes[i].db)? != was { t.is_wrong("device $i changed something because of a server that was set back, at $turn") }
+        }
+    }
+}
+
+priv fn newest(mut boxes: Vec<Box>) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    let out: i64 = 0
+    for i in 0..boxes.len() { if boxes[i].db.devices()? is .Some(w) { out = std.num.max(out, w.seq) } }
+    out
+}
+
+/// Random numbers that are the same each time, so that a seed always gives the same run: which of two pieces goes first is decided by their names. How many there
+/// have been is in a file, because all devices take from the same ones.
+priv layer Repeated(seed: u64): std.sys.Random needs { std.sys.Fs } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let had: Option<Vec<u8>> = try std.sys.Fs.read("/taken")
+        let count: str = std.text.from_utf8_lossy(had ?? [])
+        let next: u64 = (std.num.parse_u64(count) ?? 0) + 1
+        let _ = try std.sys.Fs.write("/taken", std.bytes.of_str("$next"))
+        let out: Vec<u8> = []
+        let part: u64 = 0
+        while out.len() < n {
+            for b in std.crypto.sha256(std.bytes.of_str("$seed $next $part")) { if out.len() < n { out.push(b) } }
+            part += 1
+        }
+        out
+    }
+}
+
+/// One run, as the seed says.
+priv fn by_chance(seed: u64, often: bool = false) needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error, share.Error, vault.Error, std.sys.IoError, hub.Refusal } {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let t: Told = Told { often }
+    let boxes: Vec<Box> = []
+    defer close_all(move boxes)
+    for i in 0..3 + r.below(3) {
+        let b: Box = a_box(["a", "b", "c", "d", "e"][i])?
+        b.all = false
+        boxes.push(move b)
+    }
+    // Some have the account already, with words of their own.
+    for i in 0..boxes.len() {
+        if i > 0 && r.below(2) == 0 { continue }
+        let id: i64 = mail_account(mut boxes[i].db)?
+        if r.below(2) == 0 {
+            boxes[i].db.set_sign(id, "", false, text("begin $i"))?
+            t.notes.push(Note { words: "begin $i", device: i })
+        }
+    }
+    // In some runs the server is set back at the end to what it was before the last rounds.
+    let back: bool = r.below(3) == 0
+    let rest: u64 = if back { 1 + r.below(3) } else { 6 }
+    let h: hub.Hub = a_hub()?
+    let one: Option<()> = try {
+        all_in(mut h, mut boxes)?
+        let first: i64 = boxes[0].db.accounts()?[0].id
+        boxes[0].db.choose_shares([store.DeviceShare { account: first, shared: true }])?
+        // The first time that it is sent, the answer can be lost too, and somebody else can look in between.
+        for _ in 0..r.below(40) {
+            let n: u64 = r.below(boxes.len())
+            let _ = one_badly(mut h, mut boxes, n, mut r, mut t)?
+        }
+        if !settled(mut h, mut boxes, NOW)? { t.is_wrong("they never have said all at the start") }
+        rounds(mut h, mut boxes, mut r, mut t, 0, rest)?
+    }
+    h.close()
+    assert one is .Some(_)
+    if back && t.wrong.len() == 0 {
+        let copy: Vec<u8> = std.sys.Fs.read("/hub.db")?
+        let seen: i64 = newest(mut boxes)?
+        let later: hub.Hub = hub.Hub.open("")?
+        let two: Option<()> = try rounds(mut later, mut boxes, mut r, mut t, rest, rest + 2)
+        later.close()
+        assert two is .Some(_)
+        let more: bool = newest(mut boxes)? > seen
+        if t.wrong.len() == 0 && more {
+            set_back(copy)?
+            let old: hub.Hub = hub.Hub.open("")?
+            let three: Result<(), store.Error> = try stopped_all(mut old, mut boxes, mut t)
+            old.close()
+            three?
+        }
+    }
+    let lost: u64 = 0
+    for i in 0..boxes.len() { lost += told_as_lost(i).split("\n").len() - 1 }
+    if t.checks == 0 { t.is_wrong("nothing was checked") }
+    let _ = try std.sys.Fs.write("/counts", std.bytes.of_str("hits ${t.hits} checks ${t.checks} deferred ${t.deferred}"))
+    dbg("seed $seed: hits ${t.hits} lost $lost")
+    if lost > 0 { t.is_wrong("asks that it cannot be decided, $lost times") }
+    if t.wrong.len() > 0 {
+        for l in t.log { dbg(l.clone()) }
+        for w in t.wrong { dbg("seed $seed: $w") }
+    }
+    assert t.wrong.len() == 0
+}
+
+test "whatever is changed on two or three devices, in any order and with answers that are lost, the last choice is there on all, and no words of the owner are gone without a reason" (seed: u64) {
+    provide { share.Sodium, own.Real, std.sys.Host } {
+        let counts: str = ""
+        provide { std.sys.MemFs } {
+            provide { Repeated(seed) } { by_chance(seed)? }
+            counts = std.text.from_utf8_lossy(std.sys.Fs.read("/counts") ?? [])
+        }
+        std.sys.Fs.write("/tmp/strict-$seed", std.bytes.of_str(counts)) ?? ()
+    }
+}
+
+test "whatever the owner puts back before it is sent, while the same is written on other devices, the last choice is there on all, and no words are gone without a reason" (seed: u64) {
+    provide { share.Sodium, own.Real, std.sys.Host } {
+        let counts: str = ""
+        provide { std.sys.MemFs } {
+            provide { Repeated(seed) } { by_chance(seed, true)? }
+            counts = std.text.from_utf8_lossy(std.sys.Fs.read("/counts") ?? [])
+        }
+        std.sys.Fs.write("/tmp/strict-back-$seed", std.bytes.of_str(counts)) ?? ()
+    }
+}
+
+// These were wrong once.
+test "by chance, 412: what one device writes and another one chooses at the same moment is on all" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { provide { Repeated(412) } { by_chance(412)? } } } }
+test "by chance, 436: the same at an address to send from" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { provide { Repeated(436) } { by_chance(436)? } } } }
+test "by chance, 801: a no that a device never hears undoes nothing, when others have written twice" { provide { share.Sodium, own.Real, std.sys.Host } { provide { std.sys.MemFs } { provide { Repeated(801) } { by_chance(801)? } } } }
+
+// The steps of 801 themselves, because what a number leads to is another thing after most changes.
+test "a no that a device never hears undoes nothing: of three devices two write, one before it and one after it" {
+    provide { share.Sodium, own.Real, std.sys.Host } {
+        // The second time the program ends instead, and the last one does not hear its answer either way.
+        for ends in [false, true] { provide { std.sys.MemFs } {
+            let h: hub.Hub = a_hub()?
+            defer h.close()
+            let boxes: Vec<Box> = []
+            defer close_all(move boxes)
+            for n in ["a", "b", "c"] {
+                let b: Box = a_box(n)?
+                boxes.push(move b)
+            }
+            let first: i64 = mail_account(mut boxes[0].db)?
+            boxes[0].db.set_name(first, "", "Before")?
+            all_in(mut h, mut boxes)?
+            assert settled(mut h, mut boxes, NOW)?
+            let ids: Vec<i64> = [boxes[i].db.accounts()?[0].id for i in 0..3]
+            boxes[0].db.set_name(ids[0], "", "After")?
+            let j: Job = boxes[0].up_to(mut h, "put")?
+            boxes[1].db.set_sign(ids[1], "", false, text("Of the phone"))?
+            let _ = boxes[1].work(mut h, NOW)?
+            // The server says no, and the device hears only that something went wrong, or nothing at all.
+            assert j.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(.Answer { status, body }) && status == 409 && text_in(json_of(body), "error") == .Some("changed")
+            if ends { boxes[0].starts_again() } else { boxes[0].hears(trouble("nobody answered", true))? }
+            boxes[2].db.set_sign(ids[2], "", true, text("Of the tablet"))?
+            let k: Job = boxes[2].up_to(mut h, "put")?
+            assert k.run({ word, token, body => .Ok(said(mut h, word, token, body, NOW)) }) is .Some(.Answer { status, .. }) && status == 200
+            boxes[2].hears(trouble("nobody answered", true))?
+            // The number says what it would say if somebody had gone on from it.
+            for p in boxes[0].db.device_pieces()? { if sent_row(p) is .Some(x) { assert read(x.base).get("name") == "After" && [q.number for q in boxes[2].db.device_pieces()? if q.name == p.name] == [p.number + 1] && x.number == p.number + 1 } }
+            for i in 0..3 {
+                let _ = boxes[i].work(mut h, NOW)?
+                assert boxes[i].db.device_questions()?.len() == 0
+            }
+            assert settled(mut h, mut boxes, NOW)?
+            for i in 0..3 { assert words_at(mut boxes[i].db, ids[i])? == ("After", "Of the phone", "Of the tablet") }
+        } }
+    }
+}

@@ -1,8 +1,8 @@
 # 20. One account for all your devices, and a server that has what makes them alike but cannot read it
 
 Date: 2026-12-25, changed 2026-12-26 and 2026-12-30. Status: accepted, apart from what is last here. The first two steps of the order below are written, as the packages
-`share` and `hub`, and nothing uses them yet. **The server is not to be used yet**: it has not been run outside tests, no client is here, and what the two say to each other,
-and the formats of `share`, can change before one is. It is in no release. The daemon's part and the window's are not built.
+`share` and `hub`. The daemon and the command line use them as [ADR 27](0027-devices-client.md) says, which goes before this text where they differ. **The server is not to be used yet**: it has
+not been run outside tests, and what the two say to each other, and the formats of `share`, can change before it is. It is in no release. The window's part is not built.
 
 ## Context
 
@@ -38,7 +38,7 @@ again. A phone keeps the last months, and asks the mail server for what is older
 
 | What | How |
 |---|---|
-| Accounts: name, address, servers, read-only or not | Encrypted on the device |
+| Accounts: name, address, servers | Encrypted on the device |
 | Signatures, names, settings | Encrypted on the device |
 | Passwords, app passwords, tokens and all else that one signs in with | **Not at all, until the owner turns it on for that one account.** Then encrypted on the device, as a piece of its own. Never in the log or in an error |
 | A message that leaves later, if the owner lets other devices send it | Encrypted on the device, and gone when it has left or was taken back |
@@ -55,7 +55,7 @@ All five are done by [libsodium](https://libsodium.org), see "Which library does
 - **To sign in**, the password goes through Argon2id with a salt of 16 bytes. The result and the code go into HKDF-SHA256 (extract), and two keys come
   out of it (expand). `blood-mail/1/unlock`, with the account, opens the account key. `blood-mail/1/proof`, with the account and the name of the server, is shown to the
   server, which has a hash of it. So a proof that was given to a false server is of no use at the right one. When the server gets another name, a device that is signed in makes a new proof.
-  If there is none, the owner writes the old name of the server as well as the new address, and the device makes a new proof when it is in. **Only the owner says what the old name was.** The program never takes it from
+  If there is none, the owner writes the old name of the server as well as the new address, and the device makes a new proof when it is in. **Only the owner says what the old name was.** (There is no place to write it yet, see [ADR 27](0027-devices-client.md).) The program never takes it from
   the server or suggests one, because a false server would name the right one and get a proof that is good there. When nobody is let in, the error has the name of the server in it, and says that it can have had another.
 - **The server is given by its name, or by an IPv4 address.** An IPv6 address is refused with an error that says so: it has many spellings, and the proof needs one. `net` takes `[::1]`, so a test on one computer uses `127.0.0.1`.
 - **A new password has at least 10 characters.** One that is there already is only asked for. A letter such as `å` can be one character or two, and that differs between systems.
@@ -121,6 +121,7 @@ It takes the password, on a device that is signed in. That device
 nothing, and keeps every change for as long as there is an account. Before it is sent, the device puts the new key and the new code beside the old ones, and it keeps the old ones until the server has said yes. If it stops in between, it asks the server for the
 change with that number: its own means that it goes on with the new key, and none means that it sends it again.
 If it is one that another device made, its own is thrown away, and it follows the other one as any device does. Then the owner takes the device out again, if it is still there. The server wants a new proof from the password for each change, and takes one for each number.
+Before any of that the device asks the server whether the password is right (`check`), which answers yes or no and nothing else. Whoever is wrong there waits as with all that needs the password. The locked key is not given for it.
 
 **Another device takes the new key** only when a device that it knows has signed it, the number is the next one, and the sum of the change before is the one that it has. The first change has zeros there.
 It always says which device did it and that there is a new code to keep, also when no device came or went. A device that was away through several changes reads them one at a time, in order. If a change is missing on the server,
@@ -164,7 +165,7 @@ A token can also run out: after 90 days without being used. A device gets anothe
 | The password | A device that is signed in sets a new one. Without the old one it takes three days, and every other device says so and can stop it. Otherwise a thief with an open computer could shut the owner out at once |
 | The code | A device that is signed in shows it, when the password is written |
 | A device | Take it out from another. **There is a new code then, and it has to be kept in place of the old one** |
-| All devices | Sign in on a new one with the password and the code. If the server has got another name since the last device was signed in, its old name is needed too |
+| All devices | Sign in on a new one with the password and the code. If the server has got another name since the last device was signed in, its old name is needed too, and there is no place to write that yet |
 | All devices, and the password or the code | Make a new account. The server cannot help, and whoever runs it can only delete the old one. The mail is still at the mail servers |
 
 **A device that was stolen has what it had**, until it is wiped: its mail, and the passwords for mail that were written there or shared with it. Taking it out does not change that. So the owner is
@@ -231,7 +232,7 @@ Everything works as now. The server is a program that anybody can run, and no de
 | It gets | It never gets |
 |---|---|
 | The name of the account and its 16 bytes, a salt, how much work, the locked key and a hash of the proof | The password, the code, or the key |
-| Encrypted pieces with a random name, a number and a size that is rounded up, and the list of devices in the same way, but known as that | Which kind of piece it is, and the names, addresses and servers in it. That some piece is a password or a message can be guessed from its size and when it comes and goes |
+| Encrypted pieces with a random name, a number and a size that is rounded up, and the list of devices in the same way, but known as that. So also how many pieces and devices there are, and how often each is changed | Which kind of piece it is, and the names, addresses and servers in it. That some piece is a password or a message can be guessed from its size and when it comes and goes |
 | For each device a hash of its token, a mark and the day when it was last there | Subjects, who writes to whom, searches, or what an agent did |
 | Which device writes a piece or the list, and when. Which device makes a new key and when, who stays then, how many go, and which pieces go for good | Why, and what the devices are called |
 | The invitation, when an account is made. It is the same for all who have it | |
@@ -311,9 +312,8 @@ Not there yet: a new password or a new name for the server without a new key, a 
 The window, the command line and the phone all have the daemon in them, and only the daemon speaks to the server: JSON over HTTPS, with a version in it, through `net` as
 all else. A server that is newer or older says so, and nothing is changed until both can.
 
-Each step is an action in the catalog, so it has a check, a line in the log and an answer in JSON, and works on a computer without a screen. An agent can do each of them when
-the owner has given it that. As with adding an account, no agent has it from the start, and none can give it to itself. The password
-and the code come from a pipe or a file that only the owner can read. They are never an argument, in an answer to an agent, or in the log.
+Each step is an action in the catalog, so it has a check, a line in the log and an answer in JSON, and works on a computer without a screen. An agent can see how it goes, and can do none of them: they are the owner's. The password
+and the code come from the terminal or a pipe. They are never an argument, in an answer to an agent, or in the log.
 
 **What the daemon has to see to**, because `share` cannot:
 

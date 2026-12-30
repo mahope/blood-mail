@@ -1,21 +1,28 @@
 namespace daemon
 
-const PACE: sync.Pace = sync.Pace { first: 5, page: 7, batch: 4, send: 3, poll_ms: 200, calm_ms: 60_000, retry_ms: 5, longest_ms: 50, look_ms: 5 }
+const PACE: sync.Pace = sync.Pace { first: 5, page: 7, batch: 4, send: 3, poll_ms: 200, calm_ms: 60_000, retry_ms: 5, longest_ms: 50, look_ms: 5, rest: 0 }
 const LIMITS: net.Limits = net.Limits { connect_ms: 3000, total_ms: 3000 }
 
 fn letter(n: u64) -> Vec<u8> {
     std.bytes.of_str("From: Bo <bo@example.test>\r\nTo: alice@example.test\r\nSubject: letter $n\r\nDate: Tue, 1 Dec 2026 10:00:${n % 60} +0100\r\nMessage-ID: <$n@example.test>\r\n\r\nLetter number $n.\r\n")
 }
 
+/// Each way to the daemon that this system has. There are no sockets on Windows.
+fn ways() -> Vec<Transport> { if std.os.target() is .Windows { [.Loopback] } else { [.Socket, .Loopback] } }
 priv const BOTH: [Transport; 2] = [.Socket, .Loopback]
 /// Each way to the daemon with an account at a JMAP server, and one with an account at an IMAP server.
+fn accounts() -> Vec<(Transport, bool)> {
+    let out: Vec<(Transport, bool)> = [(w, false) for w in ways()]
+    out.push((Transport.here(), true))
+    out
+}
 priv const ACCOUNTS: [(Transport, bool); 3] = [(.Socket, false), (.Loopback, false), (.Socket, true)]
 
 /// Where a test keeps its files, and the address of its mail server.
 struct World { dir: str, url: str, post: str = "", tokens: str = "", limits: net.Limits = LIMITS }
 fn World.config(w: World) -> Config {
     let example: oauth.Provider = oauth.Provider { name: "example", page: "https://example.test/sign-in", tokens: w.tokens.clone(), scope: "https://mail.example.test/", more: [], mail: w.url.clone(), post: w.post.clone() }
-    Config { store: "${w.dir}/mail.db", vault: vault.Vault.at("${w.dir}/passwords", "${w.dir}/config/key"), pace: PACE, limits: w.limits, providers: [example] }
+    Config { store: "${w.dir}/mail.db", vault: vault.Vault.at("${w.dir}/passwords", "${w.dir}/config/key"), pace: PACE, limits: w.limits, transport: Transport.here(), providers: [example] }
 }
 
 
@@ -26,15 +33,25 @@ priv fn take(lines: std.sync.Mutex<Vec<Line>>) -> Line fails { actions.Refusal }
     got ?? fail .Failed { why: "no more connections" }
 }
 
-fn new_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    let dir: str = "/tmp/daemon-test-${std.enc.hex_str(std.sys.Random.bytes(6)?)}"
+/// Where tests make real folders. Windows has no /tmp, and says itself where such things go.
+fn temp_root() -> str needs { std.sys.Env } { if std.os.target() is .Windows { std.sys.Env.var("TEMP") ?? "." } else { "/tmp" } }
+
+/// Whether only this user can use a file. Its mode says that, and on Windows its access list.
+fn is_ours_alone(path: str) -> bool needs { own.Guard, std.sys.Fs } {
+    if std.os.target() is .Windows { return own.Guard.check(path, 0) == 1 }
+    (try std.sys.Fs.stat(path)) is .Ok(s) && s.mode & 0o777 == 0o600
+}
+
+fn new_folder() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let dir: str = "${temp_root()}/daemon-test-${std.enc.hex_str(std.sys.Random.bytes(6)?)}"
     std.sys.Fs.create_dir_mode(dir, 0o700)?
     dir
 }
 
 /// Runs a mail server with `mail` letters, and a daemon, until `work` is done. False too when `sent` is not how many
 /// messages have been sent when the daemon has ended, or `asked` how often it asked for new versions and got `news`. With `lines_only` the server speaks IMAP.
-fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<Vec<Line>>) -> Result<bool, actions.Refusal>, sent: u64 = 0, lines_only: bool = false, places: u64 = 5, news: str = "", asked: u64 = 0, tokens: str = "", reads_all: bool = READS_ALL) -> bool needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+/// `at` is where the versions of the program are, and then it never asks for new ones.
+fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<Vec<Line>>) -> Result<bool, actions.Refusal>, sent: u64 = 0, lines_only: bool = false, places: u64 = 5, news: str = "", asked: u64 = 0, tokens: str = "", reads_all: bool = READS_ALL, at: Option<place.Place> = .None) -> bool needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
     let (stop_far, stop): (i32, i32) = wire(by) ?? fail .Failed { why: "no pair" }
     let made: Option<fake.Server> = try fake.Server.open()
     let .Some(server) = move made else { fail .Failed { why: "no server" } }
@@ -59,6 +76,7 @@ fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World, std
     config.transport = by
     config.reads_all = reads_all
     if news.len() > 0 { config.upkeep = .Some(upkeep_at(page.url())) }
+    if at is .Some(_) { config.upkeep = .Some(Upkeep { place: at.clone(), usual: .Off, ..upkeep_at(page.url()) }) }
     let state: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
     let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let lines: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new<Vec<Line>>([])
@@ -96,7 +114,7 @@ fn with_daemon(dir: str, by: Transport, mail: u64, work: (mut Client, World, std
 }
 
 /// Runs the daemon here, and opens some connections as soon as that is possible.
-priv fn run_daemon(config: Config, lines: std.sync.Mutex<Vec<Line>>, state: std.sync.Atomic<u32>, places: u64) -> Result<(), actions.Refusal> needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+priv fn run_daemon(config: Config, lines: std.sync.Mutex<Vec<Line>>, state: std.sync.Atomic<u32>, places: u64) -> Result<(), actions.Refusal> needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     try {
         let d: Daemon = Daemon.open(config)?
         for _ in 0..places {
@@ -165,7 +183,7 @@ priv fn but_missing(text: str) -> str {
 }
 
 test "an account is fetched, a change reaches the server, and the answers are the same without the daemon" {
-    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for (by, mail) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let picked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
@@ -205,7 +223,7 @@ test "an account is fetched, a change reaches the server, and the answers are th
 }
 
 test "only one daemon has a store, and what one that was killed left behind is no hindrance" {
-    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for by in BOTH { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let path: str = "$dir/mail.db"
@@ -245,7 +263,7 @@ priv layer Stranger: std.sys.Unix needs { std.sys.Unix } {
 }
 
 test "a program that is not known to be of the same user is not answered" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let (a, b) = std.sys.Unix.pair()?
         let me: Option<u32> = own_user()
         let same: bool = is_same_user(a, me ?? 0)
@@ -337,7 +355,7 @@ priv fn raw_talk(line: Line, lines: Vec<str>, most: u64) -> Vec<str> needs { std
 }
 
 test "what a client says wrong is answered, and never ends the daemon" {
-    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for by in BOTH { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
@@ -359,7 +377,7 @@ test "what a client says wrong is answered, and never ends the daemon" {
 }
 
 test "someone who watches is told about news from the server at once, and about changes by others" {
-    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for (by, mail) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 3, { mut c, w, b, lines =>
@@ -388,7 +406,7 @@ test "someone who watches is told about news from the server at once, and about 
 }
 
 test "a thread that is snoozed comes back by itself, those who watch are told, and the server never hears of it" {
-    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for (by, mail) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 3, { mut c, w, b, _ =>
@@ -427,7 +445,7 @@ priv fn sent_yesterday(path: str) needs { std.sys.Fs, std.sys.Clock } fails { st
 }
 
 test "the owner is told when nobody has answered, at the time, and once" {
-    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for (by, mail) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         sent_yesterday("$dir/mail.db")?
@@ -451,7 +469,7 @@ priv fn notices(mut c: Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys
 }
 
 test "nothing is written to a server after its account was made read-only, and a removed one is left alone" {
-    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for (by, mail) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 30, { mut c, w, b, _ =>
@@ -490,7 +508,7 @@ test "nothing is written to a server after its account was made read-only, and a
 }
 
 test "an account without its password says so, and works when it is there" {
-    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for (by, mail) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 2, { mut c, w, _, _ =>
@@ -508,7 +526,7 @@ test "an account without its password says so, and works when it is there" {
 }
 
 test "ten accounts are followed at the same time, by asking when the server does not tell" {
-    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for (by, mail) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 3, { mut c, w, b, _ =>
@@ -541,7 +559,7 @@ priv fn push_only(line: Line, data: str) needs { std.sys.Net, std.sys.Random } {
 }
 
 test "one client cannot use up what the others need" {
-    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for by in BOTH { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
@@ -564,7 +582,7 @@ test "one client cannot use up what the others need" {
 }
 
 test "every request on a connection is answered, also after a large answer" {
-    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for by in BOTH { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 0, { mut c, _, _, lines =>
@@ -593,7 +611,7 @@ test "every request on a connection is answered, also after a large answer" {
 }
 
 test "an account goes on by itself after a problem, also when it was made read-only meanwhile" {
-    for (by, mail) in ACCOUNTS { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for (by, mail) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 2, { mut c, w, b, _ =>
@@ -620,7 +638,7 @@ fn post_one(mut c: Client, account: i64, n: u64) -> store.Leaving needs { std.sy
 }
 
 test "a program that closes sends what was waiting, but not what was taken back" {
-    for by in BOTH { provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    for by in BOTH { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, by, 2, { mut c, w, b, _lines =>
@@ -641,7 +659,7 @@ test "a program that closes sends what was waiting, but not what was taken back"
 }
 
 test "a password that can be read again is used without anyone asking, for reading and for sending" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, .Socket, 2, { mut c, w, b, _lines =>
@@ -662,8 +680,45 @@ test "a password that can be read again is used without anyone asking, for readi
     }
 }
 
+test "an account that may send without a password for it is told to the owner before there is anything to send, and still after a sync" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert with_daemon(dir, Transport.here(), 2, { mut c, w, b, _lines =>
+            try {
+                let _ = fake.make_place(b, "Sent", "sent")
+                let first: Option<()> = try w.config().vault.save(vault.Owner { name: "work", url: w.url.clone(), user: "alice" }, "correct horse")
+                let a: i64 = if c.run(.AddAccount { name: "work", address: "alice@example.test", url: w.url.clone(), user: "alice", read_only: false })? is .Account { account } { account } else { 0 }
+                let _ = c.run(.SetSending { account: a, url: w.post.clone(), user: "alice" })?
+                let _ = c.run(.SetReadOnly { account: a, on: true })?
+                let up: bool = until(mut c, a, { h => h.read_only && h.synced > 0 && h.messages == 2 })?
+                // While it only reads nothing is missing.
+                let quiet: bool = !health(mut c, a)?.sends_mute
+                let _ = c.run(.SetReadOnly { account: a, on: false })?
+                let mute: bool = until(mut c, a, { h => h.sends_mute && h.problem == "" })?
+                let before: i64 = health(mut c, a)?.synced
+                // The time is in whole seconds, so it is asked until that has moved.
+                let still: bool = false
+                let end: u64 = std.sys.Clock.now() + 20_000_000_000
+                while std.sys.Clock.now() < end {
+                    let _ = c.run(.Sync { account: .None })?
+                    if !until(mut c, a, { h => !h.busy && h.sends_mute })? { break }
+                    if health(mut c, a)?.synced > before {
+                        still = true
+                        break
+                    }
+                }
+                let second: Option<()> = try w.config().vault.save(vault.Owner.for_sending("work", w.post, "alice"), "battery staple")
+                let _ = c.run(.NewPassword { account: a })?
+                let good: bool = until(mut c, a, { h => !h.sends_mute && h.synced > 0 && !h.busy })?
+                first is .Some(_) && up && quiet && mute && still && second is .Some(_) && good && fake.sent(b).len() == 0
+            }
+        }, 0, true)?
+    }
+}
+
 test "an account that could always read sends by itself when only the password for sending was missing" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, .Socket, 2, { mut c, w, b, _lines =>
@@ -684,7 +739,7 @@ test "an account that could always read sends by itself when only the password f
 }
 
 test "an account on an IMAP server reads on while it cannot send, and sends when its other password is there" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, .Socket, 2, { mut c, w, b, _lines =>
@@ -710,7 +765,7 @@ test "an account on an IMAP server reads on while it cannot send, and sends when
 }
 
 test "a program that closes sends what was waiting from an account on an IMAP server" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         assert with_daemon(dir, .Socket, 1, { mut c, w, b, _lines =>
@@ -731,7 +786,7 @@ test "a program that closes sends what was waiting from an account on an IMAP se
 }
 
 test "a program that closes does not wait for a message that the server takes later" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let start: u64 = std.sys.Clock.now()
@@ -754,7 +809,7 @@ test "a program that closes does not wait for a message that the server takes la
 }
 
 test "a program that closes does not wait for an account that was made read-only" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let start: u64 = std.sys.Clock.now()
@@ -774,7 +829,7 @@ test "a program that closes does not wait for an account that was made read-only
 }
 
 test "a program that closes does not wait for a server that is away, and sends the next time" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_folder()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let start: u64 = std.sys.Clock.now()
@@ -799,7 +854,7 @@ test "a program that closes does not wait for a server that is away, and sends t
 }
 
 /// How far a message has come when the task of its account ends with `last` instead of an answer to whether the server will send it.
-priv fn left_at(last: sync.Done, retired: bool, gone: bool) -> Option<store.Stage> needs { own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn left_at(last: sync.Done, retired: bool, gone: bool) -> Option<store.Stage> needs { own.Guard, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let dir: str = new_folder() ?? return .None
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let opened: Option<Daemon> = try Daemon.open(World { dir: dir.clone(), url: "" }.config())
