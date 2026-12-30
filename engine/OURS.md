@@ -33,3 +33,4 @@ The first commit of this folder is the source as it was. Everything after that i
   the brothers. All selectors of a page together, and what they find for each element, have `MOST_STEPS`, and `Doc.gave_up` says when that was too little.
 - A picture is kept no finer than a page is shown, and all those of a page together have `MOST_KEPT` dots. One that there is no room for is not shown.
   `Doc.dots_kept` says how many there are.
+- `Doc.text_runs` and `Doc.seen_of` leave out what a box with `overflow` hides, so that nothing is clicked or copied that cannot be seen.
