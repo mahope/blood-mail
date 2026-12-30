@@ -60,21 +60,50 @@ def real(p): return os.path.normcase(os.path.realpath(p))
 
 
 def running(name):
-    """The numbers of the programs with this name."""
+    """The number of each program with one of these names, and that of the one that started it."""
     found, h, e = [], K.CreateToolhelp32Snapshot(2, 0), Entry()
     e.size = ctypes.sizeof(e)
     more = K.Process32FirstW(h, ctypes.byref(e))
     while more:
-        if e.threads and e.name.lower() in name: found.append(e.pid)
+        if e.threads and e.name.lower() in name: found.append((e.pid, e.parent))
         more = K.Process32NextW(h, ctypes.byref(e))
     K.CloseHandle(h)
     return found
 
 
+def line_of(pid):
+    """What a program was started with, or None when that cannot be seen."""
+    h = K.OpenProcess(0x1000, False, pid)
+    if not h: return None
+    try:
+        N = ctypes.WinDLL("ntdll")
+        N.NtQueryInformationProcess.argtypes = (w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG))
+        room, n = ctypes.create_string_buffer(70000), w.ULONG()
+        # It gives a length in bytes, and where in the same room the text is.
+        if N.NtQueryInformationProcess(h, 60, room, len(room), ctypes.byref(n)) != 0: return None
+        return ctypes.string_at(ctypes.c_void_p.from_buffer(room, 8).value, ctypes.c_ushort.from_buffer(room).value).decode("utf-16-le", "replace")
+    finally: K.CloseHandle(h)
+
+
+def pick(all):
+    """The one with the window, of (number, who started it, path, what it was started with). 0 when it is not certain which one that is."""
+    if any(not real(path).startswith(real(PROGRAM) + os.sep) for _, _, path, _ in all): return 0
+    # A message in HTML is placed by a process of its own, that has no window. It stays until the window is closed.
+    left = [p for p in all if "--place-messages" not in p[3]]
+    # The program that was installed waits for the version that it has started.
+    left = [p for p in left if not any(q[1] == p[0] for q in left)]
+    return left[0][0] if len(left) == 1 else 0
+
+
 def window():
-    """The number of the window's program, when exactly one runs and it is ours."""
-    found = running(("mail-app.exe",))
-    return found[0] if len(found) == 1 and real(path_of(found[0]) or "").startswith(real(PROGRAM) + os.sep) else 0
+    """The number of the program that has the window, when there is one and it is ours."""
+    for _ in range(15):
+        all = [(pid, parent, path_of(pid), line_of(pid)) for pid, parent in running(("mail-app.exe",))]
+        if all and not any(p is None for a in all for p in a): return pick(all)
+        if not all: return 0
+        # One of them has just begun or ended.
+        time.sleep(0.2)
+    return 0
 
 
 def free():

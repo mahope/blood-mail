@@ -32,6 +32,9 @@ class Box:
         self.mail = [f"From: Ann <ann@example.org>\r\nTo: me@example.com\r\nSubject: Letter {n}\r\nDate: Mon, 28 Dec 2026 10:{n % 60:02}:00 +0000\r\nMessage-ID: <{id(self)}.{n}@example.org>\r\n\r\nInvented {n}\r\n".encode() for n in range(1, count + 1)]
 
 
+
+# The newest of all, with formatting, so the program places it with a process of its own.
+PAINTED = b"""From: Bo <bo@example.org>\r\nTo: me@example.com\r\nSubject: Painted\r\nDate: Mon, 28 Dec 2026 15:00:00 +0000\r\nMessage-ID: <painted@example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><table><tr><td style="background:#eee;padding:20px"><h1>Invented</h1><p>Some <b>text</b> in <i>columns</i>.</p></td><td><p>More of it.</p></td></tr></table></body></html>\r\n"""
 BOXES = {}
 
 
@@ -78,7 +81,7 @@ class Mail(socketserver.StreamRequestHandler):
                             self.say(f"* {n} FETCH (UID {n}")
                             if "FLAGS" in rest: self.say(" FLAGS ()")
                             if "RFC822.SIZE" in rest: self.say(f" RFC822.SIZE {len(raw)}")
-                            if "INTERNALDATE" in rest: self.say(f' INTERNALDATE "28-Dec-2026 10:{n % 60:02}:00 +0000"')
+                            if "INTERNALDATE" in rest: self.say(f' INTERNALDATE "28-Dec-2026 {'15:00' if raw == PAINTED else f'10:{n % 60:02}'}:00 +0000"')
                             if "ENVELOPE" in rest: self.say(f' ENVELOPE (NIL NIL NIL NIL NIL NIL NIL NIL NIL "<{id(box)}.{n}@example.org>")')
                             if "BODY.PEEK[]" in rest: self.say(b" BODY[] {%d}\r\n" % len(raw) + raw)
                             self.say(")\r\n")
@@ -151,10 +154,36 @@ def click(part):
     U.mouse_event(4, 0, 0, 0, 0)
 
 
+def placing():
+    """How many processes of the program place messages, and how many it has in all."""
+    out = power("Get-CimInstance Win32_Process -Filter \"Name='mail-app.exe'\" | ForEach-Object { $_.CommandLine -match '--place-messages' }")[1].split()
+    return out.count("True"), len(out)
+
+
+def paint(name):
+    """Opens the message in HTML, as its owner does."""
+    for _ in range(5):
+        part = next((p for p in seen(window.pid, name) if "Painted" in p[4] and float(p[2]) > 0), None)
+        if part: click(part)
+        for _ in range(10):
+            if placing()[0]: return True
+            time.sleep(1)
+    return False
+
+
+def escape():
+    import ctypes
+    U = ctypes.WinDLL("user32")
+    U.keybd_event(0x1B, 0, 0, 0)
+    U.keybd_event(0x1B, 0, 2, 0)
+    time.sleep(2)
+
+
 title("the program is put in place and opened, with one account from before")
 PROGRAM.mkdir(parents=True)
 with tarfile.open(sys.argv[1]) as t: t.extractall(PROGRAM, filter="data")
 BOXES["old@example.com"] = Box("old password 1", 5)
+BOXES["old@example.com"].mail.append(PAINTED)
 window = subprocess.Popen([str(PROGRAM / "mail-app.exe")], cwd=PROGRAM, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(15)
 ok("the window runs", window.poll() is None)
@@ -273,8 +302,27 @@ code, out = run(EIGHT, "add")
 ok("without the first one it does not begin", code == 1 and asked() == 0 and len(status()) == before, out)
 code, out = run(EIGHT, "first")
 ok("only the first one is added, and it stops there", code == 0 and len(status()) == before + 1 and EIGHT[0] in names() and asked() == 1, out)
+ok("no message in HTML has been open yet", placing() == (0, 1), placing())
+opened = []
+
+
+def midway():
+    # When two of the seven are there.
+    while len(names() & set(EIGHT)) < 3: time.sleep(0.5)
+    at = len(names() & set(EIGHT))
+    opened.extend((at, paint("painted-midway"), len(names() & set(EIGHT))))
+
+
+other_one = threading.Thread(target=midway, daemon=True)
+other_one.start()
 code, out = run(EIGHT, "add")
-ok("add.py saw all eight in the window", out.count("uden genstart ja") == 8, out)
+other_one.join(120)
+ok("a message in HTML was opened while they were added", len(opened) == 3 and opened[1] and opened[0] < 8, opened)
+ok("the seven were added all the same", code == 0 and "oprettet nu: 7" in out, out)
+ok("there is one window and one that places messages", placing() == (1, 2), placing())
+escape()
+code, out = run(EIGHT, "add")
+ok("add.py saw all eight in the window", code == 0 and out.count("uden genstart ja") == 8, out)
 stop.set()
 looker.join()
 watcher.kill()
@@ -495,6 +543,8 @@ for h in visible():
 part = next((p for p in seen(window.pid, "still-writing") if p[4].split(",")[0] in ("Close", "Close Esc") and float(p[2]) > 0), None)
 ok("there is a button that closes it", part is not None)
 if part: click(part)
+time.sleep(2)
+ok("a message in HTML is open before the first account", paint("painted-before") and placing() == (1, 2) and "oprettet ja" not in told(), placing())
 focus, new, tests, stop = set(), {}, 0, threading.Event()
 time.sleep(2)
 first_focus, first_seen = U.GetForegroundWindow(), visible()
@@ -505,6 +555,7 @@ except subprocess.TimeoutExpired: code.kill()
 stop.set()
 looker.join()
 print("  | " + told().strip().replace("\n", "\n  | "))
+ok("the process that places messages was there all the time", placing() == (1, 2), placing())
 ok("the watch ends well, with all eight", code.returncode == 0 and set(EIGHT) <= names() and len(status()) == base + 8 and "af de otte 8" in told().splitlines()[-1], told()[-600:])
 order = [int(n) for n in re.findall(r"(\d): oprettet ja, som konto", told())]
 ok("the first one came first, and each was added once", order == [3, 1, 2, 4, 5, 6, 7, 8], order)
