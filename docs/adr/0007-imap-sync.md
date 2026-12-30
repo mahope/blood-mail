@@ -25,7 +25,7 @@ account:
 
 | Account | Commands |
 |---|---|
-| Read-only | `CAPABILITY`, `AUTHENTICATE`, `LOGIN`, `ENABLE`, `LIST`, `EXAMINE`, `UNSELECT`, `NOOP`, `IDLE`, `LOGOUT`, `UID FETCH`, `UID SEARCH` |
+| Read-only | `CAPABILITY`, `AUTHENTICATE`, `LOGIN`, `ENABLE`, `LIST`, `EXAMINE`, `UNSELECT`, `NOOP`, `IDLE`, `LOGOUT`, `UID FETCH`, `UID SEARCH`, `GETQUOTAROOT` |
 | Any other | The same, and `SELECT`, `CREATE`, `UID STORE`, `UID COPY`, `UID MOVE`, `UID EXPUNGE`, and `APPEND` since [ADR 9](0009-smtp-sending.md) |
 
 So a read-only account cannot change anything, whatever the code above asks for, and no account can send `EXPUNGE`, `CLOSE`,
