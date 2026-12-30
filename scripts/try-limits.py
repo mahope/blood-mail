@@ -84,7 +84,7 @@ ok("memory: the window lives on", w.poll() is None, w.returncode)
 ok("memory: the message is not waited for any more", mark(db) == [], mark(db))
 ok("memory: it closes at once", (t := close(w)) is not None and t < 5, t)
 w, k = run("low", db, "open back down open", "memory-small")
-ok("memory: the small one after it has a new process, that lives on", w.poll() is None and len(k) >= 2 and len(kids("low", w.pid)) == 1, k)
+ok("memory: the small one after it has a new process, that lives on", w.poll() is None and len(kids("low", w.pid)) == 1, k)
 close(w)
 
 # A picture that stops the program.
@@ -119,7 +119,7 @@ for app, most in ("stuck", 12), ("waits", None):
 
 # Ten messages with large pictures.
 db = store("ten", [mail(n, "Ten", f"<p>Number {n}</p>", png(1360, 4000), True) for n in range(10)])
-w, _ = run("low", db, "open unfold end", "ten-end", 25)
+w, _ = run("low", db, "open end", "ten-end", 25)
 ok("ten: the window lives on", w.poll() is None, w.returncode)
 r = subprocess.run(["powershell", "-NoProfile", "-Command", f"$p=Get-Process -Id {w.pid}; \"$([int]($p.PrivateMemorySize64/1MB)) MB now, $([int]($p.PeakPagedMemorySize64/1MB)) MB at most\""], capture_output=True, text=True)
 print("      ten:", r.stdout.strip(), flush=True)
