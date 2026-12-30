@@ -12,6 +12,7 @@ import time
 from ctypes import wintypes
 
 import pythoncom
+import uiautomation as reader
 import win32api
 import win32clipboard as cb
 import win32con
@@ -80,6 +81,50 @@ def key(what):
     for c in reversed(codes):
         win32api.keybd_event(c, win32api.MapVirtualKey(c, 0), win32con.KEYEVENTF_KEYUP, 0)
     time.sleep(0.4)
+
+
+def names(top=0):
+    """Everything that a screen reader finds in the window: its name and where it is."""
+    out, todo = [], [reader.ControlFromHandle(top or win32gui.GetForegroundWindow())]
+    while todo:
+        one = todo.pop()
+        r = one.BoundingRectangle
+        if one.Name and r.right > r.left and r.bottom > r.top:
+            out.append((one.Name, (r.left, r.top, r.right, r.bottom)))
+        todo += one.GetChildren()
+    return out
+
+
+def seen(name, among=(0, 5000), wait=5.0, top=0):
+    """Where the thing with this name is. One that is called exactly that comes first, then one that begins with it, and the first from the top."""
+    until = time.time() + wait
+    while True:
+        all_ = names(top)
+        for fits in (lambda n: n == name, lambda n: n.startswith(name)):
+            some = [r for n, r in all_ if fits(n) and among[0] <= r[0] < among[1]]
+            if some:
+                return min(some, key=lambda r: (r[1], r[0]))
+        if time.time() > until:
+            print("names:", [n for n, _ in all_][:80], flush=True)
+            return None
+        time.sleep(0.3)
+
+
+def mid(name, **more):
+    r = seen(name, **more)
+    check(r is not None, f"a screen reader finds {name!r}")
+    if r is None:
+        print("wrong:", bad)
+        os._exit(1)
+    return (r[0] + r[2]) // 2, (r[1] + r[3]) // 2
+
+
+def spot(dx, dy):
+    """A place in the message: so far from the left of the line that says who it is to, and so far under its middle."""
+    r = seen("To me@example.org")
+    if r is None:
+        mid("To me@example.org")
+    return r[0] + dx, (r[1] + r[3]) // 2 + dy
 
 
 def types(text):
