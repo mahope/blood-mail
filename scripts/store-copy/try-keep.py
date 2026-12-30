@@ -21,6 +21,12 @@ def sum_of(p):
     return h.hexdigest()
 
 
+# As in the folder where Windows keeps what belongs to one user. That of the disk itself gives more to whoever makes something.
+TOP.mkdir(parents=True)
+me = re.search(r"S-1-[0-9-]+", subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True).stdout).group()
+subprocess.run(["icacls", str(TOP), "/inheritance:r", "/grant:r", *(f"*{w}:(OI)(CI)F" for w in ("S-1-5-18", "S-1-5-32-544", me))], check=True, capture_output=True)
+
+
 class Computer:
     def __init__(self, size=40_000_000, seen=3.0):
         global n
