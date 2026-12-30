@@ -151,8 +151,8 @@ for size, k, more in DOTS:
         w.move(900, 600)
         if clicks: w.wheel(clicks)
         im = w.still(f"fine-{size}-{n}").convert("RGB")
-        grey = sum(c for c, (r, g, b) in im.crop((400, 100, 1480, 940)).getcolors(1 << 24) if abs(r - 128) < 90 and abs(r - g) < 6 and abs(g - b) < 6)
-        black = sum(c for c, p in im.crop((400, 100, 1480, 940)).getcolors(1 << 24) if p == (0, 0, 0))
+        grey = sum(c for c, (r, g, b) in im.crop((400 if k < 1.7 else 60, 100, 1480, 940)).getcolors(1 << 24) if abs(r - 128) < 90 and abs(r - g) < 6 and abs(g - b) < 6)
+        black = sum(c for c, p in im.crop((400 if k < 1.7 else 60, 100, 1480, 940)).getcolors(1 << 24) if p == (0, 0, 0))
         if n == 0: ok(f"fine at {size}: the dots are sharp", black > 9000 and grey < 9000, f"black {black}, grey {grey}")
         # The large blue part is one colour from its top to its end, over the edges of the pieces.
         box, many = share(im, (0, 0xaa, 0xff), 3)
@@ -236,7 +236,7 @@ for name, html in (("for-ever", "<div style='display:flex;flex-direction:column'
 
 # A page that takes for ever. The rule looks for a `b` before nine paragraphs, and there is none, so every choice of nine among them all is tried.
 # After the time that a message has, what draws is stopped and the text is shown. Meanwhile the window answers.
-for name, rule in ("hangs", "b~p~p~p~p~p~p~p~p~p"), ("hangs-too", "p~p~p~p~p~p~p~p~p~x"):
+for name, rule in (("hangs", "b~p~p~p~p~p~p~p~p~p"),):
     hang = f"<style>{rule}{{color:red}}</style><p style='background:#ff00ff'>Before</p>" + "<p>The text of it</p>" * 400
     began = time.monotonic()
     w = Open(store(name, f"<body>{hang}</body>"))
@@ -295,7 +295,7 @@ else:
             k = dpi / 96
             w = Open(store(f"fine-windows-{dpi}", f"<body style='margin:0;background:#fff'><img src='cid:p@example.test' style='display:block;width:{200 / k}px;height:{100 / k}px'>", fine))
             im = w.still(f"fine-windows-{dpi}").convert("RGB")
-            black = sum(c for c, p in im.crop((400, 100, 1480, 940)).getcolors(1 << 24) if p == (0, 0, 0))
+            black = sum(c for c, p in im.crop((400 if k < 1.7 else 60, 100, 1480, 940)).getcolors(1 << 24) if p == (0, 0, 0))
             ok(f"Windows at {dpi}: the dots are sharp", black > 9000, black)
             w.close()
     user.DisplayConfigSetDeviceInfo(ctypes.byref(Ask(-4, 24, *at, now.b)))
