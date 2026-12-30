@@ -180,6 +180,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Space`, `Shift+Space` or `Page Down`, `Page Up` | Scroll the open message |
 | `Home`, `End` | The start and the end of the open message |
 | `O` | Unfold or fold the messages of a thread |
+| `→`, `←` | Go to the next message of the thread, or the one before, and unfold it. A click in a message chooses it too |
 | `M`, `Shift+M` | Copy the message, or the thread, as Markdown |
 | `X` | Mark the line, and move on |
 | `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
@@ -190,7 +191,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Y` | See who waits for an answer |
 | `I` | Say that the thread needs no answer. In the bin: put back where it was |
 | `C` | Write a new message |
-| `R`, `A`, `F` | Reply, reply to all, forward |
+| `R`, `A`, `F` | Reply, reply to all, forward. In a thread it is the message that you chose, which has a tone behind its first line. Each message has its own buttons too |
 | `Ctrl+Enter` | Send. `Z` takes it back for ten seconds, or as long as you choose in the settings |
 | `Ctrl+Shift+Enter` | Send later. It is under Drafts until then, where `Enter` opens it and `E` takes it back. Both make it a draft again |
 | `Ctrl+Shift+A` | While you write: tell me if nobody has answered in 3 days. Again for 7, 14 and not at all |
@@ -304,7 +305,7 @@ is open. Such a draft is not sent again by itself, and by nobody who has not cho
 was sent. To press "Send" or `Ctrl+Enter` once more is never that choice.
 
 When a message went to others too, "Reply to all" is there and stands first. If you answer only the one who wrote, a line says who is
-left out, and a click takes them in. A draft that an agent wrote or changed last says so, in the list and over the text, and so does one that waits for
+left out, and a click takes them in. An answer to all does not go to your own other accounts. When the message did, a line says which, and a click takes them in. A draft that an agent wrote or changed last says so, in the list and over the text, and so does one that waits for
 your yes.
 
 A new message or an answer is written where the open thread was. It is saved each time you pause, and `Esc` closes it
