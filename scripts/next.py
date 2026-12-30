@@ -70,7 +70,7 @@ for n in range(1, 61):
     words = f"<table><tr><td>Hello number {n}</td><td>rope</td></tr></table>" if n % 2 else "<h1>Boats</h1><p style='color:red'>Only words here</p>"
     (eml / f"{n}.eml").write_bytes(f"From: {who} <{who.lower()}@example.test>\r\nTo: me@example.test\r\nSubject: Letter {n}\r\nDate: Mon, 28 Dec 2026 10:{n % 60:02}:00 +0000\r\nMessage-ID: <{n}@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{words}\r\n".encode())
 p.mail("import", "--account", "home", "--address", "me@example.test", "--unread", str(eml))
-p.mail("write", "1", "--to", "ann@example.test", "--subject", "Not sent", "--body", "A draft that stays")
+p.mail("write", "--account", "1", "--to", "ann@example.test", "--subject", "Not sent", "--body", "A draft that stays")
 first = p.runs("before", old)
 ok("60 messages and a draft are there", first["status"]["status"][0]["messages"] == 60 and len(first["drafts"]["drafts"]) == 1)
 ok("the searches find some and not all", 0 < first["search from:ann"]["total"] < 60 and 0 < first["search hello OR rope"]["total"] < 60, f"{first['search from:ann']['total']} and {first['search hello OR rope']['total']}")
