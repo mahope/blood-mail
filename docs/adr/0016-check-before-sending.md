@@ -65,6 +65,11 @@ differ only in digits are two people, and so are two with names of up to four le
 With 100,000 messages and 901 people known, the whole check takes 21 ms (p50) and 35 ms (p95), measured on a virtual machine with six cores that
 did other work too.
 
+**A field of a template that is not filled in stops the message, every time.** It is found with the rest and shown in the same line, but sending again does not send it:
+"Hello {first name}" is never what anybody meant to say. The stop is in `letter` in `actions/send.blood`, where every message is made, so it holds for
+the window, the command line, agents, a message with a chosen time and a yes to what an agent asked. Only what a template put there is a field. It is written as
+`[{first name}](fill:)` in the draft, so braces in code, in a quote or in ordinary text stop nothing. One that has lost a brace is still one.
+
 ## What is left out
 
 - Two mistakes in one address, and an address that is right but belongs to somebody else.

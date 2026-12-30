@@ -5,6 +5,31 @@ fn not_all(after: str, before: str = "") -> str { if daemon.READS_ALL { "${befor
 
 priv const NOW: i64 = 1_800_000_000
 
+/// Where tests make real folders. Windows has no /tmp, and says itself where such things go.
+fn temp_root() -> str needs { std.sys.Env } { if std.os.target() is .Windows { std.sys.Env.var("TEMP") ?? "." } else { "/tmp" } }
+
+/// Where a folder is that can be named from the one that the tests run in. On Windows no such name leads to another drive.
+fn near_root() -> str needs { std.sys.Env, std.sys.Fs } { if std.os.target() is .Windows { std.sys.Fs.resolve(".") ?? "." } else { temp_root() } }
+
+/// The same path, but not whole. There is nothing above the top, so it is right from every folder of that drive.
+fn from_here(path: str) -> str {
+    let up: str = ""
+    for _ in 0..40u64 { up = "$up../" }
+    let top: u64 = if std.os.target() is .Windows { 3 } else { 1 }
+    "$up${path[top..]}"
+}
+
+/// Lets every user of this computer read a file or a folder on Windows, as somebody else's program can have done. Elsewhere its mode says that.
+fn let_others_read(path: str) -> bool needs { std.sys.Process } { lists([path.clone(), "/grant", "*S-1-1-0:(R)"]) }
+
+/// Changes an access list on Windows, with the program that it has for that.
+priv fn lists(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let all: Vec<str> = [args[0].replace("/", "\\")]
+    for i in 1..args.len() { all.push(args[i].clone()) }
+    let r: Option<std.sys.Output> = try std.sys.Process.run_status(std.sys.Command { program: "C:\\Windows\\System32\\icacls.exe", args: all, cwd: "", env: .None, stdout: .Null, stderr: .Null, timeout_ns: 0 })
+    r is .Some(o) && o.status is .Code(0)
+}
+
 /// Where the tests have their files. The waits are short, because some of them wait for a server that is wrong.
 priv fn places() -> Places { Places { store: "/mail.db", key: "/config/key", pace: sync.Pace { retry_ms: 5, longest_ms: 50, look_ms: 5, grace: 0 } } }
 
@@ -36,8 +61,61 @@ priv fn number(json: str, key: str) -> str {
     json[from..end].clone()
 }
 
+test "mail is written out as eml files and as mbox files, and read in again as it was" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        std.sys.Fs.make_dir_all("/in")?
+        let body: str = "From the start\n>From a quote\nbye\n"
+        put("/in/a.eml", "Subject: first/../one\nFrom: a@example.test\nDate: Tue, 1 Dec 2026 10:00:00 +0100\n\n$body")?
+        put("/in/b.eml", "Subject: second\nFrom: a@example.test\nDate: Wed, 2 Dec 2026 10:00:00 +0100\n\nb\n")?
+        assert say(["import", "/in/a.eml", "--account", "home"]) == "added 1\n"
+        assert say(["import", "/in/b.eml", "--account", "home", "--unread"]) == "added 1\n"
+
+        assert say(["export", "/out", "--account", "home"]) == "wrote 2 messages to 2 files under /out\n"
+        let first: str = "/out/home/Inbox/2026-12-01 first_.._one.eml"
+        assert std.sys.Fs.read(first)? == std.sys.Fs.read("/in/a.eml")?
+        // Nothing is written over.
+        assert say(["export", "/out", "--account", "home"]).starts_with("wrote 2 messages")
+        assert std.sys.Fs.exists("/out/home/Inbox/2026-12-01 first_.._one (2).eml")?
+
+        assert say(["export", "/boxes", "--mbox"]) == "wrote 2 messages to 1 file under /boxes\n"
+        assert say(["import", "/boxes/home/Inbox.mbox", "--account", "again"]) == "added 2\n"
+        assert say(["export", "/back", "--account", "again"]).starts_with("wrote 2 messages")
+        let back: str = std.text.from_utf8_lossy(std.sys.Fs.read("/back/again/Inbox/2026-12-01 first_.._one.eml")?.view_of())
+        assert back.ends_with(body)
+        assert say(["search", "account:again", "is:unread"]).contains("second") && !say(["search", "account:again", "is:unread"]).contains("first")
+
+        assert say(["export", "/x", "--folder", "Nothing"]) == "refused: a folder called Nothing was not found"
+        assert say(["export", "/x", "--account", "nobody"]) == "refused: an account called nobody was not found"
+
+        // The report is shown, and saved only when that was said yes to.
+        std.sys.Fs.make_dir_all("/r")?
+        assert say(["report", "--save", "/r"]).contains("Accounts: 2") && !std.sys.Fs.exists("/r/mail-report.txt")?
+        assert say(["report", "--save", "/r", "--yes"]).contains("Accounts: 2")
+        let report: str = std.text.from_utf8_lossy(std.sys.Fs.read("/r/mail-report.txt")?.view_of())
+        assert report.contains("Account 2: no server") && !report.contains("home") && !report.contains("again") && !report.contains("example.test")
+    } }
+}
+
+test "mbox files and Thunderbird folders keep their folders, and leave out what was deleted there" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        std.sys.Fs.make_dir_all("/tb/Mail/Local Folders/Work.sbd")?
+        let one: str = "From - x\nX-Mozilla-Status: 0001\nSubject: read one\nFrom: a@example.test\nDate: Tue, 1 Dec 2026 10:00:00 +0100\n\nHi\n"
+        let gone: str = "From - x\nX-Mozilla-Status: 0009\nSubject: deleted one\nFrom: a@example.test\n\nNo\n"
+        let fresh: str = "From - x\nX-Mozilla-Status: 0000\nSubject: new one\nFrom: a@example.test\nDate: Wed, 2 Dec 2026 10:00:00 +0100\n\nHo\n"
+        put("/tb/Mail/Local Folders/Inbox", "$one\n$gone\n$fresh")?
+        put("/tb/Mail/Local Folders/Work.sbd/Ann", one.replace("read one", "filed one"))?
+        assert say(["import", "/tb", "--account", "old"]) == "added 3, deleted in the other program 1\n"
+        assert say(["import", "/tb", "--account", "old"]) == "added 0, already there 3, deleted in the other program 1\n"
+        let folders: str = say(["folders"])
+        assert folders.lines().view_of().any({ l => l.contains("Work/Ann") && l.contains(" 1 message") })
+        assert folders.lines().view_of().any({ l => l.contains("Inbox") && l.contains(" 2 messages, 1 unread") })
+        assert !say(["search", "subject:deleted"]).contains("deleted one")
+        assert say(["search", "is:unread"]).contains("new one") && !say(["search", "is:unread"]).contains("read one")
+    } }
+}
+
 test "import, look, change and undo from the command line" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         std.sys.Fs.make_dir_all("/in/deeper")?
         put("/in/a.eml", "From: Søren <s@example.test>\nSubject: Møde\nMessage-ID: <a@example.test>\nDate: Tue, 1 Dec 2026 10:00:00 +0100\n\nVi ses kl. 10.\n")?
         put("/in/deeper/b.EML", "From: s@example.test\nSubject: Re: Møde\nIn-Reply-To: <a@example.test>\nDate: Wed, 2 Dec 2026 10:00:00 +0100\n\nJa tak.\n")?
@@ -75,7 +153,7 @@ test "import, look, change and undo from the command line" {
 }
 
 test "a thread is snoozed with words, listed with its time, and is back later or when it is undone" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         std.sys.Fs.make_dir_all("/in")?
         for (n, subject) in [(1u64, "one"), (2, "two")] { put("/in/$n.eml", "From: s@example.test\nSubject: $subject\nMessage-ID: <$n@example.test>\nDate: Tue, $n Dec 2026 10:00:00 +0100\n\nHello\n")? }
         let _ = say(["import", "--account", "home", "/in"])
@@ -97,13 +175,34 @@ test "a thread is snoozed with words, listed with its time, and is back later or
     } }
 }
 
+test "a list has only what was asked for, threads are pinned, and everything that is found is changed when it is said twice" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        std.sys.Fs.make_dir_all("/in")?
+        for (n, subject, more) in [(1u64, "one", ""), (2, "two", ""), (3, "news", "List-Id: <x.example.test>\n")] { put("/in/$n.eml", "From: s$n@example.test\nTo: me@example.com\nSubject: $subject\n${more}Message-ID: <$n@example.test>\nDate: Tue, $n Dec 2026 10:00:00 +0100\n\nHello\n")? }
+        let _ = say(["import", "--account", "home", "--address", "me@example.com", "--unread", "/in"])
+        let people: str = say(["list", "--from", "people"])
+        assert people.contains("one") && people.contains("two") && !people.contains("news") && say(["list", "--from", "other", "--unread"]).contains("news") && !say(["list", "--flagged"]).contains("one")
+        assert say(["list", "--from", "them"]).starts_with("refused: ") && say(["list", "--sort", "luck"]).starts_with("refused: ") && say(["list", "--sort", "size"]).starts_with("Under 100 KB:\n")
+        let id: str = number(say(["--json", "search", "subject:one"]), "message")
+        assert say(["pin", id.clone()]).contains("undo") && say(["list", "--each"]).split("\n")[0].contains("(pinned)")
+        assert say(["pin", id.clone(), "--off"]).contains("undo") && !say(["list", "--each"]).contains("pinned") && say(["mute", id.clone()]).contains("undo") && say(["follow", id.clone()]).contains("undo")
+        assert say(["list", "--each"]).contains("(muted, followed)")
+        assert say(["sweep", "read", "from:example.test"]) == "3 messages. Nothing was changed. Do it with --yes\n" && say(["list", "--unread"]).contains("two")
+        assert say(["sweep", "read", "from:example.test", "--yes"]).contains("undo") && !say(["list", "--unread"]).contains("two")
+        assert say(["sweep", "burn", "x"]).starts_with("refused: ") && say(["sweep", "read"]).starts_with("refused: ") && say(["sweep"]).starts_with("refused: ")
+        assert say(["sender"]) == "nothing was said about anybody\n" && say(["sender", "first", "s1@example.test"]).contains("undo") && say(["sender"]) == "first     s1@example.test\n"
+        assert say(["sender", "best", "s1@example.test"]).starts_with("refused: ") && say(["sender", "nothing", "s1@example.test"]).contains("undo") && say(["sender"]) == "nothing was said about anybody\n"
+    } }
+}
+
 test "who waits for an answer is listed, and a thread is taken off until it is undone" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         std.sys.Fs.make_dir_all("/in")?
         for (n, subject, more) in [(1u64, "one", ""), (2, "two", ""), (3, "news", "List-Id: <x.example.test>\n")] { put("/in/$n.eml", "From: s@example.test\nTo: me@example.com\nSubject: $subject\n${more}Message-ID: <$n@example.test>\nDate: Tue, $n Dec 2026 10:00:00 +0100\n\nHello\n")? }
         let _ = say(["import", "--account", "home", "--address", "me@example.com", "/in"])
         let before: str = say(["waiting"])
         assert before.starts_with("you owe an answer:\n") && before.contains("two") && before.contains("one") && !before.contains("news") && before.ends_with("nobody owes you an answer\n")
+        assert say(["waiting", "--count", "--limit", "1"]) == "you owe 2\nthey owe 0\n" && say(["--json", "waiting", "--count"]) == "{\"you_owe\":2,\"they_owe\":0}\n"
         assert !say(["waiting", "--limit", "1"]).contains("one") && say(["waiting", "--days", "-1"]).starts_with("refused: ") && say(["waiting", "--days", "61"]).starts_with("refused: ")
         let id: str = number(say(["--json", "search", "subject:one"]), "message")
         assert say(["no-answer", id.clone()]).contains("undo") && !say(["waiting"]).contains("one") && say(["undo"]) == "put back\n" && say(["waiting"]) == before
@@ -115,8 +214,80 @@ test "who waits for an answer is listed, and a thread is taken off until it is u
     } }
 }
 
+test "a thread is put under a mark and in a folder that is only here, by number or by name" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        std.sys.Fs.make_dir_all("/in")?
+        for (n, subject) in [(1u64, "one"), (2, "two")] { put("/in/$n.eml", "From: s@example.test\nTo: me@example.com\nSubject: $subject\nMessage-ID: <$n@example.test>\nDate: Mon, 05 Jan 2026 10:00:0$n +0000\n\nHello")? }
+        let _ = say(["import", "--account", "home", "--address", "me@example.com", "/in"])
+        let id: str = number(say(["--json", "search", "subject:one"]), "message")
+        let first: str = say(["own"])
+        assert first.contains("Urgent") && first.contains("Idea") && !first.contains("folder")
+        assert say(["own", "2", "--put", id.clone()]).contains("undo") && say(["own", "paid"]).contains("one") && !say(["own", "paid"]).contains("two") && say(["own"]).contains("1 thread\n")
+        assert say(["undo"]) == "put back\n" && !say(["own", "2"]).contains("one")
+        assert say(["own", "Case 7", "--make"]).contains("Case 7") && say(["own", "case 7", "--put", id.clone()]).contains("undo") && say(["own", "Case 7", "--json"]).contains("\"subject\":\"one\"")
+        assert say(["own", "Case 7", "--rename", "Case 8"]).contains("Case 8") && say(["own", "Case 7"]).starts_with("refused: ") && say(["own", "Case 8"]).contains("one")
+        assert say(["own", "Case 8", "--take", id.clone()]).contains("undo") && !say(["own", "Case 8"]).contains("one")
+        assert say(["own", "Case 8", "--make", "--remove"]) == "refused: do one thing at a time" && say(["own", "--make"]) == "refused: say which place" && say(["own", "2", "--remove"]).contains("cannot be removed")
+        assert !say(["own", "Case 8", "--remove"]).contains("folder") && say(["list"]).contains("one")
+    } }
+}
+
+test "an agent is asked about the thread of a message, and the task is listed and taken back" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        std.sys.Fs.make_dir_all("/in")?
+        put("/in/1.eml", "From: ida@example.test\nTo: me@example.com\nSubject: Boats\nMessage-ID: <1@example.test>\nDate: Mon, 05 Jan 2099 10:00:00 +0000\n\nHello")?
+        let _ = say(["import", "--account", "home", "--address", "me@example.com", "/in"])
+        let id: str = number(say(["--json", "search", "subject:Boats"]), "message")
+        assert say(["tasks"]) == "no agent was asked for anything\n" && say(["ask", "helper", id.clone()]).starts_with("refused: ")
+        let _ = say(["agent", "add", "helper", "--out", "/helper.token"])
+        assert say(["ask", "helper", id.clone()]).contains("no access")
+        let _ = say(["agent", "allow", "helper", "1", "read"])
+        assert say(["ask", "helper", id.clone()]).contains("helper, sum-up: Boats") && say(["ask", "helper", id.clone(), "Which", "day?"]).contains("asked: Which day?")
+        assert say(["ask", "helper", id.clone(), "--translate", "Danish"]).contains("helper, translate: Boats") && say(["ask", "helper", id.clone(), "--draft", "Say", "yes"]).contains("helper, draft: Boats")
+        assert say(["ask", "helper", id, "--draft", "--translate", "Danish"]) == "refused: ask for one thing at a time"
+        let all: str = say(["tasks"])
+        assert all.contains("no answer yet") && [l.clone() for l in all.split("\n") if l.contains(": Boats")].len() == 4
+        let newest: str = all[0..32].clone()
+        assert say(["tasks", "--remove", newest.clone()]).contains("undo") && !say(["tasks"]).contains(newest) && say(["undo"]) == "put back\n" && say(["tasks"]).contains(newest)
+    } }
+}
+
+test "mail from new senders is kept apart only when that was asked for, and is let in by the number of a message" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        for (n, from) in [(1u64, "ida"), (2, "eva")] {
+            std.sys.Fs.make_dir_all("/in$n")?
+            put("/in$n/$n.eml", "From: $from@example.test\nTo: me@example.com\nSubject: from-$from\nMessage-ID: <$n@example.test>\nDate: Mon, 05 Jan 2099 10:00:0$n +0000\n\nHello")?
+        }
+        let _ = say(["import", "--account", "home", "--address", "me@example.com", "/in1"])
+        assert say(["new-senders"]).starts_with("refused: new senders are in the inbox") && say(["new-senders", "maybe"]) == "refused: say on or off"
+        assert say(["new-senders", "on"]).contains("New senders")
+        let _ = say(["import", "--account", "home", "--address", "me@example.com", "/in2"])
+        assert say(["new-senders"]).contains("from-eva") && !say(["new-senders"]).contains("from-ida") && !say(["list"]).contains("from-eva")
+        let (known, new): (str, str) = (number(say(["--json", "search", "subject:from-ida"]), "message"), number(say(["--json", "search", "subject:from-eva"]), "message"))
+        assert say(["let-in", known]) == "refused: nobody in it is a new sender"
+        assert say(["let-in", new.clone(), "--no"]).contains("undo") && !say(["new-senders"]).contains("from-eva") && say(["new-senders", "--out"]).contains("from-eva")
+        assert say(["let-in", new.clone()]).contains("undo") && say(["list"]).contains("from-eva")
+        assert say(["undo"]) == "put back\n" && !say(["list"]).contains("from-eva") && !say(["new-senders", "off"]).contains("New senders") && say(["list"]).contains("from-eva")
+    } }
+}
+
+test "how a list is left is said first, and without a daemon nothing is sent and nothing is claimed" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        std.sys.Fs.make_dir_all("/in")?
+        for (n, way) in [(1u64, "<https://news.example.test/off>\nList-Unsubscribe-Post: List-Unsubscribe=One-Click"), (2, "<mailto:off@example.test?subject=stop>"), (3, "<https://news.example.test/page>")] { put("/in/$n.eml", "From: news@example.test\nTo: me@example.com\nSubject: way$n\nList-Unsubscribe: $way\nMessage-ID: <$n@example.test>\nDate: Tue, $n Dec 2026 10:00:00 +0100\n\nHello\n")? }
+        let _ = say(["import", "--unread", "--account", "home", "--address", "me@example.com", "/in"])
+        let ids: Vec<str> = [number(say(["--json", "search", "subject:way$n"]), "message") for n in 1..4]
+        let one: str = say(["unsubscribe", ids[0].clone()])
+        assert one.contains("https://news.example.test/off") && one.contains("--yes") && one.contains("has not said that it is really from there") && one.contains("learns that this message was read")
+        assert say(["unsubscribe", ids[0].clone(), "--yes"]).contains("it does not run") && say(["unsubscribe", ids[0].clone()]) == one
+        assert say(["unsubscribe", ids[1].clone()]).contains("a message to off@example.test with the subject: stop") && say(["unsubscribe", ids[1].clone(), "--yes"]).starts_with("refused: ")
+        assert say(["unsubscribe", ids[2].clone()]).contains("in a browser") && say(["unsubscribe", ids[2].clone(), "--yes"]).starts_with("refused: ") && say(["unsubscribe", "99"]).starts_with("refused: ")
+        assert say(["newsletters"]).contains("3 messages, none read") && say(["newsletters", "--json"]).contains("\"count\":3")
+    } }
+}
+
 test "labels are made, renamed, moved between and removed from the command line" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         {
             let s: store.Store = store.Store.open("/mail.db")?
             defer s.close()
@@ -129,18 +300,20 @@ test "labels are made, renamed, moved between and removed from the command line"
             }
         }
         assert say(["folder", "make", "1", "Trips"]).contains("5  account 1  Trips")
-        assert say(["folder", "make", "2", "Trips"]).starts_with("refused: the folders on this server are not labels")
+        assert say(["folder", "make", "2", "None/Trips"]).starts_with("refused: there is no folder called None")
         assert say(["folder", "make", "1", "Cars"]).contains("6  account 1  Cars")
         let letter: str = number(say(["search", "account:tagged", "letter", "--json"]), "message")
         assert say(["move", "5", letter.clone()]).starts_with("changed") && say(["folders"]).contains("Trips                 1 messages")
         assert say(["move", "6", letter.clone(), "--from", "5"]).starts_with("changed") && say(["folders"]).contains("Trips                 0 messages") && say(["folders"]).contains("Cars                  1 messages")
         assert say(["folder", "rename", "6", "Cars/Red"]).starts_with("refused") && say(["folder", "rename", "6", "Red"]).contains("6  account 1  Red")
         assert !say(["folder", "remove", "5"]).contains("Trips") && say(["read", letter]).contains("letter")
+        // The same where folders are not labels.
+        assert say(["folder", "make", "2", "Trips"]).contains("account 2  Trips") && say(["folders"]).contains("Trips")
     } }
 }
 
 test "the signature of an account is set and shown with a draft, and stands in it once" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         put("/x.eml", "From: x@example.test\nSubject: Hi\n\nhi\n")?
         assert say(["import", "/x.eml"]) == "added 1\n"
         let account: str = number(say(["accounts", "--json"]), "account")
@@ -154,7 +327,7 @@ test "the signature of an account is set and shown with a draft, and stands in i
 }
 
 test "a signature is brought in from a file, shown first, used, and taken away, for each address" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         put("/x.eml", "From: x@example.test\nSubject: Hi\n\nhi\n")?
         assert say(["import", "/x.eml", "--address", "me@example.com"]) == "added 1\n"
         let a: str = number(say(["accounts", "--json"]), "account")
@@ -188,7 +361,7 @@ test "a signature is brought in from a file, shown first, used, and taken away, 
 }
 
 test "another signature is chosen by its name or its number, for one message or for an address, and has a name of its own" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         put("/x.eml", "From: x@example.test\nSubject: Hi\n\nhi\n")?
         assert say(["import", "/x.eml", "--address", "me@example.com"]) == "added 1\n" && say(["import", "/x.eml", "--account", "Club", "--address", "row@example.org"]).starts_with("added")
         for (account, text) in [("1", "Ida"), ("2", "The club")] { assert !say(["signature", "set", account.clone(), text.clone()]).starts_with("refused") }
@@ -215,7 +388,7 @@ test "another signature is chosen by its name or its number, for one message or 
 }
 
 test "a notice is shown with its number, and is gone when it is dismissed" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         put("/x.eml", "From: x@example.test\nSubject: Hi\n\nhi\n")?
         assert say(["import", "/x.eml"]) == "added 1\n"
         let id: str = number(say(["list", "--json"]), "message")
@@ -232,7 +405,7 @@ test "a notice is shown with its number, and is gone when it is dismissed" {
 }
 
 test "a message cannot drive the terminal, and an attachment replaces nothing" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         put("/x.eml", "From: =?utf-8?Q?=1B[31mred?= <x@example.test>\nSubject: =?utf-8?Q?a=1B]0;title=07=0Ab?=\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nhi \u{1b}[2J there\n--b\nContent-Disposition: attachment; filename=\"/mail.db\"\n\nnew\n--b--\n")?
         assert say(["import", "/x.eml"]) == "added 1\n"
         let id: str = number(say(["list", "--json"]), "message")
@@ -264,7 +437,7 @@ test "a message cannot drive the terminal, and an attachment replaces nothing" {
 priv fn a_part(name: str, text: str) -> str { "--b\nContent-Disposition: attachment; filename=\"$name\"\n\n$text\n" }
 
 test "all files of a message are saved, and nothing is written over" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         put("/x.eml", "From: x@example.test\nSubject: Files\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nhi\n${a_part("../a.txt", "one")}${a_part("a.txt", "two")}${a_part("CON.exe", "three")}--b--\n")?
         assert say(["import", "/x.eml"]) == "added 1\n"
         let id: str = number(say(["list", "--json"]), "message")
@@ -281,7 +454,7 @@ test "all files of a message are saved, and nothing is written over" {
 }
 
 test "the files in all mail are listed, narrowed, and gone on with" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         put("/x.eml", "From: Ida <ida@example.test>\nSubject: Boats\nDate: Tue, 1 Dec 2026 10:00:00 +0100\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n--b\n\nhi\n${a_part("plan.pdf", "one")}${a_part("sums.xlsx", "two")}${a_part("dot.png", "x")}--b--\n")?
         assert say(["import", "/x.eml"]) == "added 1\n"
         let id: str = number(say(["list", "--json"]), "message")
@@ -295,7 +468,7 @@ test "the files in all mail are listed, narrowed, and gone on with" {
 }
 
 test "a draft that looks like a mistake says so where it is shown, and as JSON" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         put("/m.eml", "From: x@example.test\nSubject: a\n\nhi\n")?
         let _ = say(["import", "/m.eml"])
         let _ = say(["write", "--account", "1", "--to", "bo@example.test", "--body", "It is attached"])
@@ -308,7 +481,7 @@ test "a draft that looks like a mistake says so where it is shown, and as JSON" 
 }
 
 test "files are put in a draft and taken out again, and the draft keeps its own copy" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         put("/m.eml", "From: x@example.test\nSubject: a\n\nhi\n")?
         assert say(["import", "/m.eml"]) == "added 1\n"
         put("/a.txt", "first")?
@@ -336,7 +509,7 @@ test "files are put in a draft and taken out again, and the draft keeps its own 
 }
 
 /// The whole answer, also what is said beside it.
-priv fn told(args: Vec<str>) -> (str, str) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } fails { actions.Refusal } {
+fn told(args: Vec<str>) -> (str, str) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } fails { actions.Refusal } {
     let r: Result<Options, cli.Usage> = try cli.parse<Options>(args.clone())
     let .Ok(o) = move r else { fail .Invalid { why: "usage" } }
     let s: Said = answer(o, places(), NOW)?
@@ -355,7 +528,7 @@ priv fn threads_about(subjects: Vec<str>) -> Vec<str> needs { own.Guard, std.sys
 }
 
 test "several threads are one text, in the order they are named, and one alone is as before" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         let t: Vec<str> = threads_about(["Offer", "Boat", "Tent"])?
         let one: str = say(["markdown", "--thread", t[1].clone()])
         assert one.contains("text1") && !one.starts_with("# 1 thread")
@@ -375,7 +548,7 @@ test "several threads are one text, in the order they are named, and one alone i
 }
 
 test "a search takes the newest threads, and says when there are more" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         let _ = threads_about(["Offer", "Boat", "Tent"])?
         // An answer is in a thread that was found already.
         put("/re.eml", "From: y@example.test\nMessage-ID: <re@example.test>\nIn-Reply-To: <m0@example.test>\nDate: 20 Dec 2026 10:00:00 +0100\nSubject: Re: Offer\n\nan answer, word\n")?
@@ -398,7 +571,7 @@ test "a search takes the newest threads, and says when there are more" {
 }
 
 test "a file for each thread: a hostile subject stays a name in the folder, on every system, and nothing is replaced" {
-    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
         let subjects: Vec<str> = ["../../etc/passwd", "..", "CON", "a:b*c?<d>|\"e\"", "C:\\Windows\\win.ini", "Ends with dots...", "Offer", "OFFER", "æ".repeat(300), "", "nul.txt ", "/abs", "line =?utf-8?Q?=0A=1B[31mred?="]
         let t: Vec<str> = threads_about([s.clone() for s in subjects])?
         let args: Vec<str> = ["markdown", "--out", "/out/deep", "--thread"]

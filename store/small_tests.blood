@@ -1,0 +1,233 @@
+namespace store
+
+priv fn small_at(mut s: Store, to: str) -> Small needs { std.sys.Fs } fails { Error } { s.small_copy(to, { p => empty_file(p) }, NOW)? }
+
+/// What only this device has, in a store with an account that has a server and one that has none.
+priv fn with_all(path: str) -> (i64, i64) needs { std.sys.Fs } fails { Error } {
+    let s: Store = Store.open(path)?
+    defer s.close()
+    let a: i64 = copied(mut s)?
+    let b: i64 = s.add_account("home", "me@example.com")?
+    let _ = come(mut s, b, "inbox", "one", MADE, NOW)?
+    let there: i64 = come(mut s, b, "archive", "two", MADE, NOW + 1, "one")?
+    s.set_signature(a, "Kind regards")?
+    let _ = s.new_draft(a, .New, .None, Edit { to: .Some("bo@example.test"), body: .Some("The text") }, "owner", GROWS, NOW)?
+    let answered: i64 = local_id(mut s, a, "m1")?
+    let _ = s.new_draft(a, .Reply, .Some(answered), Edit { body: .Some("An answer") }, "owner", "reply", NOW)?
+    let thread: i64 = s.message(answered)?.thread
+    let _ = s.set_thread_facts([thread, there], "pin", "1", "owner", "pin", NOW)?
+    let _ = s.keep_things([Thing { name: "x", kind: "note", value: "{}" }], "owner", "keep", NOW)?
+    let _ = s.snooze([thread], NOW + 60, "owner", "snooze", NOW)?
+    let _ = s.change([answered], .Flagged { on: true }, "owner", "mark", NOW)?
+    s.note_message(there, "machine", "yes")?
+    script(mut s, """
+        INSERT INTO drafts(id, account, kind, about, recipients, copies, hidden, subject, body, quote, gone, version, changed, actor) VALUES(50, $a, 'new', 0, 'bo@example.test', '', '', 'Plan', 'It waited', 0, 1, 2, $NOW, 'owner');
+        INSERT INTO posts(id, account, draft, undo, stage, due, message_id, sender, recipients, raw, remote, lost, tries, asks, rests, rounds) VALUES(3, $a, 50, 9, 'sending', $NOW, 'k', 'me@example.com', 'bo@example.test', x'78', 'there', 1, 0, 0, 0, 0);
+        INSERT INTO agents(id, name, hash, state, why, made, mark) VALUES(1, 'helper', 'x', 'open', '', $NOW, 0);
+        """)?
+    (a, b)
+}
+
+test "small: it has what is only here, and not the mail that a server has, and the store is as it was" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let (a, b): (i64, i64) = with_all("/mail.db")?
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            assert small_at(mut s, "/small.db")? == Small { drafts: 3, left: 0 }
+            assert s.has_post(NOW)? && ints(mut s, "SELECT id FROM agents WHERE state = 'open'", [])? == [1] && s.count()? == 5 && s.check()? == []
+        }
+        for end in ["-wal", "-shm", "-journal", ".lock"] { assert !std.sys.Fs.exists("/small.db$end")? }
+        let s: Store = Store.open("/small.db")?
+        defer s.close()
+        assert s.check()? == [] && s.count_in(a)? == 0 && s.count_in(b)? == 2
+        let said: Vec<str> = [d.body.clone() for d in s.drafts()?]
+        said.sort()
+        assert said == ["An answer", "It waited", "The text"] && s.accounts()?[0].signature == "Kind regards"
+        // Nothing leaves it, and nobody but the owner does anything in it.
+        assert !s.has_post(NOW)? && s.outbox_count(a)? == 0 && ints(mut s, "SELECT id FROM agents WHERE state = 'open'", [])? == []
+        let told: bsqlite.RowSet = rows(mut s, "SELECT why FROM notices", [])?
+        assert told.len() == 1 && text(told, 0, 0).contains("can have been sent since")
+        // It begins from the beginning with the server, and may do what it could.
+        assert s.server(a)? is .Some(v) && v.state == "" && !v.listed && v.asked && !v.read_only && v.synced == 0
+        // The mail that no server has is found as before.
+        assert [m.subject.clone() for m in s.messages(.Inboxes { accounts: [b] }, .None, 9)?] == ["one"] && s.search_ids(core.parse_query("two")?, [b])?.len() == 1
+        let local: i64 = s.threads_of_id("one", [b])?[0]
+        assert s.thread(local)?.len() == 2 && s.thread_fact(local, "pin")? == "1" && s.messages_with("machine", "yes", [a.id for a in s.accounts()?], .None, 9)?.len() == 1 && as_kept(mut s)? == "x={}"
+    }
+}
+
+test "small: what was said about a thread finds it again when its mail is fetched, in whatever order it comes" {
+    for newest_first in [true, false] { provide { std.sys.Fs = std.sys.MemFs } {
+        {
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            let a: i64 = s.add_server("work", "alice@example.test", Login { url: "http://127.0.0.1/", user: "alice" }, false)?
+            let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox")])?
+            s.start_again(a, "s1")?
+            let _ = s.listed(a, ["c", "b", "a"], NOW)?
+            // The one in the middle came first, so the thread has its number.
+            for id in ["b", "a", "c"] { s.receive(a, [talked(id)], NOW)? }
+            let t: i64 = s.message(local_id(mut s, a, "b")?)?.thread
+            assert s.thread(t)?.len() == 3 && t == local_id(mut s, a, "b")?
+            let _ = s.set_thread_facts([t], "pin", "1", "owner", "pin", NOW)?
+            let _ = s.snooze([t], NOW + 60, "owner", "snooze", NOW)?
+            let _ = small_at(mut s, "/small.db")?
+        }
+        let s: Store = Store.open("/small.db")?
+        defer s.close()
+        s.start_again(1, "s1")?
+        let _ = s.listed(1, ["c", "b", "a"], NOW)?
+        for id in if newest_first { ["c", "b", "a"] } else { ["a", "b", "c"] } { s.receive(1, [talked(id)], NOW - 7 * 86_400)? }
+        let t: i64 = s.message(local_id(mut s, 1, "a")?)?.thread
+        assert s.thread(t)?.len() == 3 && s.thread_fact(t, "pin")? == "1" && s.threads_marked("pin", [a.id for a in s.accounts()?])?.len() == 1
+        assert [x.newest.thread for x in s.snoozed([1], 9)?] == [t] && s.check()? == []
+    } }
+}
+
+/// Three messages in one thread, a day apart, that all name the first.
+priv fn talked(id: str) -> Fetched {
+    let day: str = match id { "a" => "1", "b" => "2", _ => "3" }
+    let raw: str = "From: bo@example.test\r\nSubject: $id\r\nDate: Tue, $day Dec 2026 10:00:00 +0000\r\nMessage-ID: <$id>\r\nReferences: <a>\r\n\r\nx\r\n"
+    .Mail { seen: on_server(id, "I", true), raw: std.bytes.of_str(raw) }
+}
+
+test "small: every table of the store is copied, or left out on purpose" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let r: bsqlite.RowSet = rows(mut s, "SELECT name FROM sqlite_schema WHERE type = 'table'", [])?
+        let nowhere: Vec<str> = []
+        for i in 0..r.len() {
+            let name: str = text(r, i, 0)
+            // Those that belong to the search index.
+            if name.starts_with("sqlite_") || name.starts_with("words_") || name.starts_with("marks_") { continue }
+            if TAKEN.to_vec().contains(name) == LEFT_OUT.to_vec().contains(name) { nowhere.push(name) }
+        }
+        assert nowhere == []
+        for name in TAKEN { let _ = ints(mut s, "SELECT count(*) FROM $name", [])? }
+    }
+}
+
+test "small: too much mail without a server is left out, and it says how much" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        let _ = with_all("/mail.db")?
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        script(mut s, "UPDATE messages SET size = ${MOST_LOCAL + 1} WHERE subject = 'one'")?
+        assert small_at(mut s, "/small.db")?.left > MOST_LOCAL
+        assert look_inside("/small.db")?.messages == 0
+        // One that is there already is never written over.
+        let was: Vec<u8> = std.sys.Fs.read("/small.db")?
+        assert (try small_at(mut s, "/small.db")) is .Err(.Invalid(_))
+        assert std.sys.Fs.read("/small.db")? == was
+    }
+}
+
+test "small: what comes to a name while the copy is made is left as it is, also the name of its log" {
+    for taken in ["/small.db", "/small.db-wal"] { provide { std.sys.Fs = std.sys.MemFs } {
+        let _ = with_all("/mail.db")?
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let r: Result<Small, Error> = try s.small_copy("/small.db", { p =>
+            if p == taken {
+                let _ = try std.sys.Fs.write(p, std.bytes.of_str("theirs"))
+                false
+            } else { empty_file(p) }
+        }, NOW)
+        assert r is .Err(.Database { .. })
+        assert std.sys.Fs.read(taken)? == std.bytes.of_str("theirs")
+        if taken != "/small.db" { assert !std.sys.Fs.exists("/small.db")? }
+    } }
+}
+
+test "small: a disk that is full or fails leaves no copy, and never harms the store" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        let _ = with_all("/r/mail.db")?
+        let s: Store = Store.open("/r/mail.db")?
+        defer s.close()
+        let failed: u64 = 0
+        for full in [true, false] {
+            for n in 1..60u64 {
+                std.sim.Disk.faults(if full { std.sim.SimFsFaults { eio_at: 0, space: n * 8_192 } } else { std.sim.SimFsFaults { eio_at: n, space: 0 } })
+                let r: Result<Small, Error> = try small_at(mut s, "/r/small.db")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if r is .Err(_) { failed += 1 } else { assert look_inside("/r/small.db")?.messages == 2 }
+                for end in ["", "-wal", "-shm", "-journal", ".lock"] { std.sys.Fs.remove("/r/small.db$end") ?? () }
+                assert !s.is_lost() && s.count()? == 5
+            }
+        }
+        assert failed > 10
+    } }
+}
+
+test "small: going back to one keeps the store that was there, also one that cannot be read, and wherever it stops all of it is there" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        for damaged in [false, true] { for refused in ["", "/mail.db.old", "/mail.db"] {
+            for x in std.sys.Fs.list("/")? { std.sys.Fs.remove("/${x.name}")? }
+            let _ = with_all("/mail.db")?
+            {
+                let s: Store = Store.open("/mail.db")?
+                defer s.close()
+                let _ = small_at(mut s, "/small.db")?
+                assert (try put_in_place("/small.db", "/mail.db", "/mail.db.old", { p => empty_file(p) }, { from, to => renamed(from, to) })) is .Err(.Busy)
+            }
+            if damaged { std.sys.Fs.write("/mail.db", std.bytes.of_str("not a store any more"))? }
+            let was: Vec<u8> = std.sys.Fs.read("/mail.db")?
+            let r: Result<bool, Error> = try put_in_place("/small.db", "/mail.db", "/mail.db.old", { p => empty_file(p) }, { from, to => to != refused && renamed(from, to) })
+            assert (r == .Ok(true)) == (refused == "") && (r is .Err(_)) == (refused != "")
+            assert std.sys.Fs.read(if refused == "/mail.db.old" { "/mail.db" } else { "/mail.db.old" })? == was
+            if refused != "" { continue }
+            let s: Store = Store.open("/mail.db")?
+            defer s.close()
+            assert s.drafts()?.len() == 3 && std.sys.Fs.exists("/small.db")?
+        } }
+        assert (try put_in_place("/none.db", "/mail.db", "/mail.db.x", { p => empty_file(p) }, { from, to => renamed(from, to) })) is .Err(.Invalid(_))
+        assert (try put_in_place("/small.db", "/mail.db", "/mail.db.old", { p => empty_file(p) }, { from, to => renamed(from, to) })) is .Err(.Invalid(_))
+    }
+}
+
+test "small: an answer while away that the server has not heard is not turned on by going back" {
+    provide { std.sys.MemFs } {
+        for told_before in [false, true] {
+            let s: Store = Store.open("/mail-$told_before.db")?
+            defer s.close()
+            let a: i64 = s.add_server("work", "me@example.test", Login { url: "https://mail.example.test", user: "me" }, false)?
+            s.offer_away(a, true, NOW)?
+            let first: AwayWish = AwayWish { on: true, text: "Away until Monday" }
+            if told_before {
+                let _ = s.set_away(a, first.clone(), "owner", "set-vacation", NOW)?
+                let .Some((_, kept)) = s.away_to_send(a)? else { assert false; return }
+                s.away_told(a, kept, "", NOW)?
+            }
+            let _ = s.set_away(a, AwayWish { on: true, text: "Gone for good" }, "owner", "set-vacation", NOW)?
+            assert s.away_to_send(a)? is .Some(_)
+            let _ = small_at(mut s, "/small-$told_before.db")?
+            let t: Store = Store.open("/small-$told_before.db")?
+            defer t.close()
+            let x: Away = t.away(a)?
+            assert t.away_to_send(a)? is .None && !x.waits && x.wish.on == told_before && x.offered
+            assert !told_before || x.wish == first
+            // What it was copied from waits as before.
+            assert s.away_to_send(a)? is .Some(_)
+        }
+    }
+}
+
+test "small: that an answer while away is to end is still told after going back" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_server("work", "me@example.test", Login { url: "https://mail.example.test", user: "me" }, false)?
+        s.offer_away(a, true, NOW)?
+        let _ = s.set_away(a, AwayWish { on: true, text: "Away" }, "owner", "set-vacation", NOW)?
+        let .Some((_, kept)) = s.away_to_send(a)? else { assert false; return }
+        s.away_told(a, kept, "", NOW)?
+        let _ = s.set_away(a, AwayWish {}, "owner", "set-vacation", NOW)?
+        let _ = small_at(mut s, "/small.db")?
+        let t: Store = Store.open("/small.db")?
+        defer t.close()
+        assert t.away_to_send(a)? is .Some((w, _)) && !w.on
+    }
+}

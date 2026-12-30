@@ -32,6 +32,11 @@ as long as they like. In a domain, its administrators have a key for it. Disk en
 key, exactly as Blood Mail does. The rights of its token are a rule in Blood Mail and not a wall around the agent. An agent that must not be
 able to reach the passwords runs as another user.
 
+**macOS: not closed for now.** Its keychain gives a key to the program that made it, and knows that program by its signature. Ours has none with a name, so
+each new version is another program to it: it would ask the owner, or refuse where nobody can answer, as in the daemon. That would break the rule that an update never
+closes a key. So the key is in a file that only this user can read, as on Linux without a key store. This is what Apple's documents say, and was not tried here. It is
+to be looked at again when releases for a Mac are signed with a name.
+
 ## The files
 
 `key` is what there was: 32 bytes. `key.closed` is new, and `key.closed2` is the same key closed once more. Each has `mailkey2`, the SHA-256 of the
