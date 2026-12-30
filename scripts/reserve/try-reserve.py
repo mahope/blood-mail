@@ -14,7 +14,18 @@ if sys.argv[1] == "--console":
     k.FreeConsole()
     if not k.AttachConsole(int(sys.argv[2])): sys.exit(3)
     what = sys.argv[3]
-    if what == "close": u.PostMessageW(ctypes.c_void_p(k.GetConsoleWindow()), 0x10, 0, 0)
+    if what == "cross":
+        # The newer window of Windows has the cross, and not the console that is in it.
+        found = []
+        def one(h, _):
+            name = ctypes.create_unicode_buffer(99)
+            u.GetClassNameW(w.HWND(h), name, 99)
+            if name.value == "CASCADIA_HOSTING_WINDOW_CLASS": found.append(h)
+            return True
+        u.EnumWindows(ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)(one), 0)
+        for h in found: u.PostMessageW(w.HWND(h), 0x10, 0, 0)
+        out.write(str(len(found)).encode())
+    elif what == "end": u.EndTask(ctypes.c_void_p(k.GetConsoleWindow()), False, False)
     elif what == "read":
         class Info(ctypes.Structure): _fields_ = [("wide", w.SHORT), ("high", w.SHORT), ("x", w.SHORT), ("y", w.SHORT), ("rest", w.SHORT * 7)]
         k.GetConsoleScreenBufferInfo.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
@@ -129,8 +140,11 @@ class Window:
 
     def close(self):
         """The cross in the corner."""
-        other(self.pid, "close")
-        ok("the window was closed with the cross", self.gone())
+        found = other(self.pid, "cross").stdout.decode()
+        time.sleep(2)
+        by = "the cross" if self.pid not in pids("skift.py") else "Windows, as a task that is ended"
+        if by != "the cross": other(self.pid, "end")
+        ok(f"the window was closed with {by} ({found} windows)", self.gone())
         for _ in range(40):
             if not mails(): break
             time.sleep(0.25)
@@ -235,6 +249,25 @@ def first():
     x.ends("FÆRDIG!")
     there(h, "after the copy that was cut off")
     ok("only the whole copy is left", len(list(h.copies.iterdir())) == 1)
+    again(h)
+
+    title("all of it stands still for a while in the middle, as when the computer sleeps")
+    h.window()
+    x = Window(h)
+    x.begin()
+    for _ in range(3000):
+        if list(h.copies.glob("*/trying/copy.db")): break
+        time.sleep(0.02)
+    n, k = ctypes.WinDLL("ntdll"), ctypes.WinDLL("kernel32")
+    k.OpenProcess.restype = ctypes.c_void_p
+    held = [ctypes.c_void_p(k.OpenProcess(0x800, False, p)) for p in {x.pid, *working()}]
+    for p in held: n.NtSuspendProcess(p)
+    a = x.screen()
+    time.sleep(30)
+    ok(f"{len(held)} programs stood still", len(held) > 1 and x.screen() == a)
+    for p in held: n.NtResumeProcess(p)
+    x.ends("FÆRDIG!")
+    there(h, "after it stood still")
     again(h)
 
     title("Blood Mail was not closed well, as when the computer is turned off")

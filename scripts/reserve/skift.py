@@ -74,8 +74,8 @@ def key(only=None):
 def clock(s): return f"{int(s) // 60} min {int(s) % 60:02} sek" if s >= 60 else f"{int(s)} sek"
 
 
-def while_it(text, work):
-    """Does the work, and shows that time goes."""
+def while_it(text, work, good=lambda r: True):
+    """Does the work, and shows that time goes. It says OK only when it went as it should."""
     answer, began = [], time.monotonic()
     def one():
         try: answer.append((True, work()))
@@ -86,7 +86,7 @@ def while_it(text, work):
         print(f"\r  ... {text} ({clock(time.monotonic() - began)})   ", end="", flush=True)
         t.join(1)
     well, what = answer[0]
-    print(f"\r  {'OK ' if well else '-  '} {text} ({clock(time.monotonic() - began)})   ", flush=True)
+    print(f"\r  {'OK ' if well and good(what) else '-  '} {text} ({clock(time.monotonic() - began)})   ", flush=True)
     if not well: raise what
     return what
 
@@ -219,7 +219,7 @@ def opened():
 
 def no_change(why, then=AGAIN):
     """Nothing was put in place. The program is opened again."""
-    if not while_it("Åbner Blood Mail igen", opened): raise End(f"{why}\nIntet er ændret, og din post er, som den var.\n\nBlood Mail kom ikke frem igen af sig selv. Åbn den, som du plejer.\nKommer den ikke frem, så skriv til {{who}}.")
+    if not while_it("Åbner Blood Mail igen", opened, bool): raise End(f"{why}\nIntet er ændret, og din post er, som den var.\n\nBlood Mail kom ikke frem igen af sig selv. Åbn den, som du plejer.\nKommer den ikke frem, så skriv til {{who}}.")
     raise End(f"{why}\nIntet er ændret, og Blood Mail er åben igen.\n\n{then}")
 
 
@@ -241,9 +241,9 @@ def back():
 
 
 def old_one(why):
-    r = while_it("Sætter den gamle udgave tilbage", back)
+    r = while_it("Sætter den gamle udgave tilbage", back, lambda r: r == "")
     if r: raise End(f"{why}\nDen gamle udgave kom heller ikke helt på plads.\n\n{SAFE}")
-    if not while_it("Åbner Blood Mail igen", opened): raise End(f"{why}\nDen gamle udgave er på plads igen med al din post.\n\nBlood Mail kom ikke frem af sig selv. Åbn den, som du plejer.\nKommer den ikke frem, så skriv til {{who}}.")
+    if not while_it("Åbner Blood Mail igen", opened, bool): raise End(f"{why}\nDen gamle udgave er på plads igen med al din post.\n\nBlood Mail kom ikke frem af sig selv. Åbn den, som du plejer.\nKommer den ikke frem, så skriv til {{who}}.")
     raise End(f"{why}\nDen gamle udgave er på plads igen med al din post, og den er åben.\n\nDu kan bruge Blood Mail, som du plejer.\nSkriv til {{who}}: \"Den nye udgave kom ikke på plads\".")
 
 
@@ -334,25 +334,25 @@ def change():
     room()
 
     say("\nLuk ikke dette vindue, og lad Blood Mail være, til jeg er færdig.\n")
-    code, out = while_it("Lukker Blood Mail", closed)
+    code, out = while_it("Lukker Blood Mail", closed, lambda r: r[0] == 0)
     before = line("in the store after", out) or line("in the store", out)
     if code or not before or "all are there: NO" in out:
         if "waits to be sent" in out: no_change("Der kom noget i udbakken, lige da jeg skulle til at lukke Blood Mail.")
         no_change("Blood Mail ville ikke lukke på den normale måde.", "Luk Blood Mail selv, og dobbeltklik så på filen igen.")
 
-    copy, why = while_it("Laver en ekstra kopi af al din post, cirka 5 minutter", copied)
+    copy, why = while_it("Laver en ekstra kopi af al din post, cirka 5 minutter", copied, lambda r: bool(r[0]))
     if not copy:
         if "too little room" in why: no_change("Der er for lidt plads på pc'en til en kopi af din post.")
         if re.search("the program runs|store is in use|store has changed", why): no_change("Blood Mail blev åbnet, mens jeg lavede kopien.")
         no_change("Kopien af din post blev ikke færdig.")
 
     stage = "changing"
-    code, out = while_it("Sætter den nye udgave ind, cirka 3 minutter", lambda: swap("in", str(HERE / ARCHIVE), SUMS[ARCHIVE], NEW, copy))
+    code, out = while_it("Sætter den nye udgave ind, cirka 3 minutter", lambda: swap("in", str(HERE / ARCHIVE), SUMS[ARCHIVE], NEW, copy), lambda r: r[0] == 0)
     if code or not line("in place", out).startswith(NEW): old_one("Den nye udgave kom ikke på plads.")
-    code, out = while_it("Tæller din post efter", lambda: swap("count"))
+    code, out = while_it("Tæller din post efter", lambda: swap("count"), lambda r: r[0] == 0 and same(before, line("in the store", r[1])))
     if not same(before, line("in the store", out)): old_one("Tallene passede ikke, da jeg talte efter.")
 
-    if not while_it("Åbner Blood Mail", opened):
+    if not while_it("Åbner Blood Mail", opened, bool):
         swap("close", change=CLOSE)
         old_one("Den nye udgave ville ikke åbne.")
     for n in range(6):
@@ -374,7 +374,7 @@ def change():
 def already(see):
     v = line("version", see)
     if runs(see): raise End(f"Blood Mail {v} er allerede på plads og åben.\n\nDu skal ikke gøre mere.")
-    if while_it("Åbner Blood Mail", opened): raise End(f"Blood Mail {v} er allerede på plads, og nu er den åben.\n\nDu skal ikke gøre mere.")
+    if while_it("Åbner Blood Mail", opened, bool): raise End(f"Blood Mail {v} er allerede på plads, og nu er den åben.\n\nDu skal ikke gøre mere.")
     raise End(f"Blood Mail {v} er allerede på plads, men vinduet kom ikke frem.\n\nÅbn Blood Mail, som du plejer. Kommer den ikke frem, så skriv til {{who}}.")
 
 
