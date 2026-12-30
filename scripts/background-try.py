@@ -257,9 +257,17 @@ def restarted_at_once():
     U.PostMessageW(windows(p.pid)[1][0], CLOSE, 0, 0)
     again = start()
     say("started while the last one ends: it ends, and the next has a window", until(lambda: p.poll() is not None and len(windows(again.pid)[0]) == 1, 30), [p.poll(), again.poll()])
-    # Closed in the moment after it was asked for. The window does not come back by itself.
+    # Both have come before the program looks. To quit is not forgotten.
     choose(stays="yes", stay_told="yes")
     quit(again)
+    p = start("--tray")
+    until(lambda: len(windows(p.pid)[1]) == 1)
+    time.sleep(5)
+    U.PostMessageW(windows(p.pid)[1][0], FROM_ICON, 0, 0x400)
+    U.PostMessageW(windows(p.pid)[1][0], CLOSE, 0, 0)
+    say("asked to open and to quit at once: it quits", until(lambda: p.poll() is not None, 15), p.poll())
+    if p.poll() is None: quit(p)
+    # Closed in the moment after it was asked for. The window does not come back by itself.
     p = start()
     opened(p)
     time.sleep(2)
