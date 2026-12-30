@@ -64,12 +64,15 @@ def main():
         store = ["--store", f"{home}/{n}.db"]
         run(MAIL, *store, "import", "--account", "home", "--address", "ida@example.com", f"{home}/{n}", env=env, check=True)
         with open(f"{OUT}/{n}.md", "w") as f:
-            run(MAIL, *store, "markdown", "1", env=env, stdout=f)
+            run(MAIL, *store, "markdown", "--search", "to:ida", env=env, stdout=f)
         text = n[0] == "2"
         ways = [("open", "marked"), ("open ways", "plain")] if text else [("open ways", "marked")]
+        forget = lambda: os.path.exists(f"{home}/{n}.db.views") and os.remove(f"{home}/{n}.db.views")
         for play, tag in ways:
+            forget()
             in_app(home, n, "light", play, tag)
         if n[:2] in ("02", "21", "22"):
+            forget()
             in_app(home, n, "dark", ways[0][0], ways[0][1])
         print(n, flush=True)
 
