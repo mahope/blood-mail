@@ -22,7 +22,7 @@ change("drawn/drawn.blood",
        ("    for (node, address) in s.doc.all_with(\"src\") {\n", "    let nth: u64 = 0\n    for (node, address) in s.doc.all_with(\"src\") {\n"),
        ("        let .Some(i) = picture_in(address) else { continue }\n", "        if picture_in(address) is .None && address != \"\" { continue }\n        let i: u64 = nth\n        nth += 1\n"))
 change("drawn/desk.blood",
-       ("given: move given })\n        return d.goes_on()", "given: move given })\n        if move d.busy is .Some(o) {\n            o.sheet.doc.trade_fonts(mut d.fonts.fonts)\n            d.busy = .Some(move o)\n        }\n        return d.goes_on()"),
+       ("given: move given })\n        return d.goes_on()", "given: move given })\n        if std.mem.replace(mut d.busy, .None) is .Some(o) {\n            o.sheet.doc.trade_fonts(mut d.fonts.fonts)\n            d.busy = .Some(move o)\n        }\n        return d.goes_on()"),
        ("    // Only the one that is asked for keeps a row.\n", "    d.opened[last].sheet.doc.trade_fonts(mut d.fonts.fonts)\n    // Only the one that is asked for keeps a row.\n"),
        (".sheet.piece(part)\n", ".sheet.piece(part)\n    d.opened[last].sheet.doc.trade_fonts(mut d.fonts.fonts)\n"),
        ("    out.placed(p)\n    o.given = []\n", "    out.placed(p)\n    o.sheet.doc.trade_fonts(mut d.fonts.fonts)\n    o.given = []\n"))
