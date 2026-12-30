@@ -97,9 +97,9 @@ left out as far as there is room, and the document says how many they were.
 
 Deleting is moving to the trash folder of the account, over JMAP and IMAP and with labels, and nothing else. The program never deletes a
 message forever, not even for the owner: the server empties its own trash. A server without one gets the answer that it has none, and
-never a mark of deletion. An account that is read-only says so, and nothing is changed. Deleting a folder moves its messages to trash. Where
-folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. There labels can be made, renamed and removed now
-(`make-label`, `rename-label`, `remove-label`). Elsewhere folders cannot yet.
+never a mark of deletion. An account that is read-only says so, and nothing is changed. A folder with mail in it is not deleted before the owner has moved the mail.
+Where folders are labels, as at Gmail, removing one leaves the messages where they are otherwise. Labels and folders can be made, renamed and removed
+(`make-label`, `rename-label`, `remove-label`), and a folder that is not a label only when it is empty.
 
 ## Agents
 
@@ -158,7 +158,7 @@ The testable list is in [docs/research/prompt-injection.md](docs/research/prompt
 | A forged server | TLS 1.3 with full certificate and host checks and no bypass |
 | Another local program | Socket limited to the user; agents need tokens; owner actions need proof |
 | Another user of the computer | Files that only the owner can use, checked on the file that was opened; on Windows an access list of their own |
-| A crash | On Linux no core dump of a process that can hold a password |
+| A crash | On Linux and a Mac no core dump of a process that can hold a password |
 | A false or broken new version | A signature with a key that is not on GitHub, a trial before it is used, and the version before beside it. See [New versions](#new-versions) |
 | A stolen disk | Credentials in the system's credential store, or in a file encrypted with a key kept outside the data folder on a server. The mail store itself relies on disk encryption in version 1 |
 | A bug that loses mail | See below |
@@ -170,8 +170,8 @@ The testable list is in [docs/research/prompt-injection.md](docs/research/prompt
 certificates are not detected, Certificate Transparency is not checked, and only x86-64 Linux was measured for constant time. Released builds are never made with
 `--dev`. We report holes privately to the Blood project.
 
-**Where a password may go.** To a server on another computer only over TLS, and for now only from Linux and Windows. A
-Mac follows when the check of file permissions has been tried there. No setting changes it.
+**Where a password may go.** To a server on another computer only over TLS, from Linux, Windows and a Mac, where
+the check of file permissions has been tried. No setting changes it.
 
 **Not losing mail.** Early versions connect only to test servers. Real accounts are then added one at a time and
 start read-only. The client never deletes forever by itself. A send is never
@@ -186,7 +186,7 @@ The program keeps itself up to date without a question, and never leaves its own
 
 - **There now:** signed releases, the daily question, fetching in parts, putting a version in place when nobody notices, the trial, going back by itself and
   when asked, a copy of the store before it changes, and the choice between automatic, only telling and off. It works in the app, in the daemon and on the command line.
-- **Not there yet:** the app in the release for Linux. A Mac.
+- **Not there yet:** a release for a Mac. There the app is built by hand. The app for Linux is built in the release, and has not been used by anybody.
 - **Never:** a dialog, an administrator, a service, or an update that an agent can start, stop or see.
 
 ## Accounts
@@ -309,7 +309,8 @@ Each phase ends with something the owner can use.
 5. **Gmail and Microsoft 365**, one account at a time. The code for Gmail is there, and tested against a scripted server only.
 6. **Work for agents.** Summaries, search by meaning, translation and drafts in your style. The program has no language model of its
    own: an agent that the owner has let in does it, with the access it has.
-7. **macOS**.
+7. **macOS**. The app and the command line are built and tested there, and `scripts/build-mac-app.sh` makes the app that Finder shows. Left: a signature with a
+   name, releases, and using it outside tests.
 8. **Android** ([decision](docs/adr/0022-android.md)). The app runs in an emulator. It fetches in the background and tells of new mail. It
    follows the text size of the system ([decision](docs/adr/0025-size.md)). Left: a real phone.
 9. **A server that keeps the accounts the same on all devices** ([proposal](docs/adr/0020-devices.md)). It has accounts, signatures and settings, encrypted, and never

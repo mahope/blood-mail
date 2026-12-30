@@ -26,6 +26,9 @@ scripts/apart-test.py build/mail-app              # the process that draws messa
 scripts/update-test.sh                            # real processes that update a small program, 160 of them killed; under a minute.
                                                   # Run it after changing place/
 scripts/update-try.sh                             # the real program updates itself from a page on this computer; some minutes
+scripts/mac-test.sh                               # on a Mac: who can read a file, the dark theme and the clipboard, against the real system; seconds
+scripts/build-mac-app.sh SOURCE OUT --test        # the app for a Mac, from the patched source; some minutes
+scripts/linux-window.sh DIR                       # what the window for Linux is built with, unpacked in a folder; prints the compiler to use
 scripts/patched-source.sh DIR                     # the source for the app and for Windows, see patches/README.md
 scripts/measure.sh                                # speed, about a minute; not in CI
 scripts/kill-test.sh                              # kills a writing process 160 times; run it after changing store/
@@ -79,9 +82,9 @@ tests both in a few seconds, without building anything.
 | `mcp` | The Model Context Protocol without a connection: lines in, what to ask the daemon, lines out. The tools for the catalog's actions | `core`, `actions` |
 | `cli` | The command line (package `terminal`), and `mcp.blood`, which joins `mcp` to the daemon | the daemon, `mcp`, actions, files, the terminal |
 | `program` | The name of the program and where its store is | `own`, the environment, files |
-| `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; only Windows answers | the system |
+| `look` | Whether the system is dark, and without movement; opens the graphics card early. In C; Windows and a Mac answer | the system |
 | `tray` | The icon beside the clock, one program for each store, messages about new mail, and what starts when the owner signs in. In C; only Windows has it. Run `scripts/background-try.py` on Windows after changing it. See [ADR 29](docs/adr/0029-background.md) | the system |
-| `desk` | HTML on the clipboard, and files that are dragged out of the window. In C; only Windows does all of it | the system |
+| `desk` | HTML on the clipboard, and files that are dragged out of the window. In C; Windows and a Mac do all of it | the system |
 | `editor` | Formatted text to write in: cursor, selection, undo, wrapping, lists, links. The field in `ui` cannot do it yet | `compose`, `ui` |
 | `app` | The window, a client of the daemon. Keys and clicks change `State`; `errand.blood` asks, in another task, and `work.blood` takes in the answers. `join.blood` is the form for a new account | actions, the daemon, `ui`, `vault` |
 | `android` | The app for Android: what Java calls in `app`, and the Java. `app/phone.blood` and `app/pages.blood` are what is shown | `app`, Android |
@@ -143,8 +146,8 @@ tests both in a few seconds, without building anything.
   failed or that `X-Real-IP` is missing, and no more. Everything that comes in has a size, a number of values and a time before it is read, and a change of several rows is one transaction.
 - No network code outside `net`, apart from the daemon's own socket and the test programs in `live`. No setting turns off a check of TLS.
 - We have reviewed Blood's TLS client and cryptography ourselves, and nobody independent has. Say it like that. `vault` takes a
-  password for a server on another computer only on Linux and Windows, and only over TLS. Do not lift that for a system where the check
-  of file permissions has not been tried.
+  password for a server on another computer only over TLS, and only on Linux, Windows and a Mac. Do not lift that for a system where the check
+  of file permissions has not been tried: `scripts/mac-test.sh` does it for a Mac.
 - On Android the same rules hold as on Linux, and it was tried there that a key others can read is refused. The program can be ended the moment the owner
   leaves it, so nothing that was written may wait for a timer then ([ADR 22](docs/adr/0022-android.md)).
 - Released builds are never made with `--dev`.
@@ -154,6 +157,8 @@ tests both in a few seconds, without building anything.
 - Each thing in the window that can be pressed has one name, as a sentence, from `spoken` or `cap` in `app`. What a change says in the line at the bottom is
   announced from there too. `app/voice_tests.blood` listens. No text is smaller than `SMALLEST`, and no button lower than `LEAST_HIGH`.
 - Nothing in a line of the list moves when the pointer comes. What shows then has a place of its own before.
+- A text in the window stands in English in `s.tr("…")` or `s.fill("… {}", […])`, with its Danish in `app/danish.blood`. `python3 scripts/texts.py --sort` puts new lines in their place, and without `--sort` it
+  says what is missing. A name, or anything from a message, is only ever put in where {} stands ([ADR 43](docs/adr/0043-languages.md)).
 - Only one process opens the store. Everything else asks the daemon, also the window.
 - While a version is on trial the store refuses to write (`store/trial.blood`). An action that only reads but still writes something has to end the trial
   first, in `Hall.act`, or leave that for later.
