@@ -51,7 +51,7 @@ tests both in a few seconds, without building anything.
 | `core` | Reads mail; writes text and Markdown; threads; search words; domains with other letters (`domain.blood`). A time in words (`when.blood`), and whose turn it is after a message (`turn.blood`) | nothing outside itself |
 | `safe` | Makes the HTML of a hostile mail safe to show, and that of a signature safe to send | nothing outside itself |
 | `bloodpdf` | A library that reads and writes PDF, copied in at one commit. Do not change it: see `bloodpdf/FROM.md` | nothing outside itself |
-| `pdf` | Opens a PDF within limits, draws its pages, and puts a picture of a signature in a copy. What is said to and by the process that does it (`wire.blood`). See [ADR 28](docs/adr/0028-pdf.md) | `bloodpdf` |
+| `pdf` | Opens a PDF within limits, draws its pages, and puts a picture of a signature in a copy. What is said to and by the process that does it (`wire.blood`). See [ADR 32](docs/adr/0032-pdf.md) | `bloodpdf` |
 | `compose` | Reads what the owner wrote, and makes the HTML, the text version, the Markdown that is stored and the lines on the screen from it. Writes the bytes of a message to send. Answers, forwards, and reads the lists of recipients | `core` |
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
 | `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
@@ -111,7 +111,7 @@ tests both in a few seconds, without building anything.
 - Which signature a message has is the number in `Draft.sign`, or that of its address. `Store.signature_of` says it, and `actions.place_of` and `signature_place` say the
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
 - A PDF is read by a process that has nothing (`app/pdf_apart.blood`), and by nothing else. What it says is checked in `pdf/wire.blood`, and its words are cleaned as those of a
-  message are. A picture of a signature is never called a digital signature, and the PDF that came is never changed: a copy begins with all of it ([ADR 28](docs/adr/0028-pdf.md)).
+  message are. A picture of a signature is never called a digital signature, and the PDF that came is never changed: a copy begins with all of it ([ADR 32](docs/adr/0032-pdf.md)).
 - No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
 - The audit log never holds addresses, subjects or text.
 - A message is sent again only when it is certain that nobody got it, and each step is in the store before it is taken.

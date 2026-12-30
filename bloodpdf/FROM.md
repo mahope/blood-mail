@@ -9,6 +9,6 @@ its tools and its check of PDF/A: `src/pdfa*.blood`, `src/xmp_model.blood` and `
 
 `package.blood` gives it no capabilities: no files, no network, no clock and no foreign functions, and the compiler sees to that. What is
 left is that a hostile file can make it stop, go on for long or use much memory. So nothing but the package `pdf` uses it, and the window
-runs that in a process of its own. See [ADR 28](../docs/adr/0028-pdf.md).
+runs that in a process of its own. See [ADR 28](../docs/adr/0032-pdf.md).
 
 To take a newer version: read what is different, copy the same files, and write the new commit here.
