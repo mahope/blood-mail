@@ -15,6 +15,7 @@ The first commit of this folder is the source as it was. Everything after that i
 - A table does not hand on to what is in it that it was centred by `align` or `<center>`, as in browsers.
 - `-apple-system` is a name that Windows does not know, so the next one in the list is used.
 - A picture that cannot be shown takes no room when its `alt` is empty and it has no size, and one of a single point does not lift its line.
+- On Windows the height of a line comes from the numbers in a font that Windows itself uses, as in browsers there.
 - `Doc.prefer_dark` says that the reader prefers dark, for `prefers-color-scheme`.
 - `Doc.dots` lays a page out for a screen with more than one dot to a pixel, with the rules that were there for `zoom`.
 - `Doc.leaves` gives what is in the page in the order it was written.
