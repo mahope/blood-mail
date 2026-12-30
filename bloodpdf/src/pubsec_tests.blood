@@ -1,0 +1,160 @@
+namespace bloodpdf
+
+priv fn hex(s: str) -> Vec<u8> { hex_bytes(s) }
+
+priv fn seed_of(n: u8) -> Vec<u8> { Vec.filled(32, n) }
+
+test "old block ciphers against published vectors" {
+    let zero: [u8; 8] = [0; 8]
+    // DES from FIPS 81's worked example, RC2 from RFC 2268.
+    assert des_cbc_decrypt(hex("133457799BBCDFF1"), zero, hex("85E813540F0AB405")) == hex("0123456789ABCDEF")
+    assert des_block(0x1334_5779_9BBC_DFF1, 0x0123_4567_89AB_CDEF, false) == 0x85E8_1354_0F0A_B405
+    assert rc2_cbc_decrypt(hex("0000000000000000"), 63, zero, hex("ebb773f993278eff")) == hex("0000000000000000")
+    assert rc2_cbc_decrypt(hex("ffffffffffffffff"), 64, zero, hex("278b27e42e2f0d49")) == hex("ffffffffffffffff")
+    assert rc2_cbc_decrypt(hex("88bca90e90875a7f0f79c384627bafb2"), 128, zero, hex("2269552ab0f85ca6")) == hex("0000000000000000")
+}
+
+test "AES key wrap against RFC 3394" {
+    let kek = hex("000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F")
+    let key = hex("00112233445566778899AABBCCDDEEFF000102030405060708090A0B0C0D0E0F")
+    let w = aes_wrap(kek, key)
+    assert w == hex("28C9F404C4B810F4CBCCB35CFB87F8263F5786E2D80ED326CBC7F0E71A99F43BFB988B9B7A02DD21")
+    assert (aes_unwrap(kek, w) ?? []) == key
+    w[5] = w[5] ^ 1
+    assert aes_unwrap(kek, w) is .None
+}
+
+test "files encrypted to a certificate by other programs open with the key" {
+    let r = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    for file in [
+        FX_CERT_BOX, FX_CERT_BOX_40, FX_CERT_HANKO, FX_CERT_HANKO_128, FX_CERT_HANKO_RC4, FX_CERT_OAEP
+        FX_CERT_DES3, FX_CERT_DES, FX_CERT_RC2, FX_CERT_KEYID, FX_CERT_META
+    ] {
+        let d = open_with_key(unpack_data(file), r)?
+        assert first_words(d, 1)? == "Second page (2)"
+        assert d.get_text(d.get(d.trailer, "Info").dict() ?? Dict.new(), "Title") == .Some("Fixture")
+    }
+    for x in [(FX_CERT_EC, FX_PEM_EC), (FX_CERT_EC384, FX_PEM_EC384), (FX_CERT_EC521, FX_PEM_EC521), (FX_CERT_X25519, FX_PEM_X25519)] {
+        assert first_words(open_with_key(unpack_data(x.0), Signer.from_pem(unpack_data(x.1))?)?, 1)? == "Second page (2)"
+    }
+}
+
+test "permissions come from the recipient's own envelope" {
+    let b = unpack_data(FX_CERT_BOX)
+    let d = open_with_key(b, Signer.from_pem(unpack_data(FX_PEM_RSA))?)?
+    let p = d.permissions()
+    assert !p.print && !p.modify && p.copy && p.fill_forms
+}
+
+test "without the right key it stays closed, and says who can open it" {
+    let b = unpack_data(FX_CERT_HANKO)
+    for r in [try open(b), try open_with(b, "secret"), try open_with_key(b, Signer.from_pem(unpack_data(FX_PEM_EC))?)] {
+        if r is .Err(.NotRecipient(who)) { assert who.contains("Test RSA") } else { assert false }
+    }
+    // The right certificate with someone else's key.
+    let k = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    let wrong = Signer { key: Signer.from_pem(unpack_data(FX_PEM_EC))?.key.clone(), certs: k.certs.clone() }
+    assert (try open_with_key(b, wrong)) is .Err(.Invalid(_))
+    if k.key is .Rsa(x) {
+        let y = x.clone()
+        y.d[9] = y.d[9] ^ 1
+        assert (try open_with_key(b, Signer { key: .Rsa(y), certs: k.certs.clone() })) is .Err(_)
+    } else { assert false }
+}
+
+test "encrypting to several certificates, each with its own permissions" {
+    let pems = [FX_PEM_RSA, FX_PEM_EC, FX_PEM_EC384, FX_PEM_EC521, FX_PEM_X25519]
+    let keys: Vec<Signer> = []
+    for p in pems { keys.push(Signer.from_pem(unpack_data(p))?) }
+    let to: Vec<Recipient> = []
+    for i in 0..keys.len() { to.push(Recipient { cert: keys[i].certs[0].clone(), permissions: Permissions { print: i == 1, copy: false }, owner: i == 0 }) }
+    let n: u8 = 0
+    for c in [Cipher.Aes256, .Aes128, .Rc4] {
+        n += 1
+        let b = open(unpack_data(FX_PDF_RL))?.save(SaveOptions {
+            object_streams: n == 2, encrypt_to: .Some(CertEncryptOptions { recipients: to.clone(), cipher: c, oaep: n == 2, entropy: seed_of(n) })
+        })?
+        assert find_bytes(b, 0, "Fixture") == b.len()
+        assert (try open(b)) is .Err(.NotRecipient(_))
+        for i in 0..keys.len() {
+            let d = open_with_key(b, keys[i])?
+            assert first_words(d, 1)? == "Second page (2)"
+            let p = d.permissions()
+            if i == 0 { assert p.copy && p.print } else { assert !p.copy && p.print == (i == 1) }
+        }
+    }
+}
+
+test "a document keeps its recipients when it is saved again" {
+    let k = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    for file in [FX_CERT_BOX, FX_CERT_HANKO, FX_CERT_META, FX_CERT_RC2] {
+        let d = open_with_key(unpack_data(file), k)?
+        d.set_info("Subject", "Changed")
+        for b in [d.save(SaveOptions {})?, d.save_incremental()?, d.save(SaveOptions { object_streams: true })?] {
+            assert (try open(b)) is .Err(.NotRecipient(_))
+            let e = open_with_key(b, k)?
+            assert first_words(e, 1)? == "Second page (2)"
+            assert e.get_text(e.get(e.trailer, "Info").dict() ?? Dict.new(), "Subject") == .Some("Changed")
+        }
+        d.remove_encryption()
+        assert first_words(open(d.save(SaveOptions {})?)?, 1)? == "Second page (2)"
+    }
+}
+
+test "metadata can stay readable" {
+    let k = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    let d = open(unpack_data(FX_PDF_RL))?
+    d.sync_xmp()
+    for clear in [true, false] {
+        let o = CertEncryptOptions { recipients: [Recipient { cert: k.certs[0].clone() }], encrypt_metadata: !clear, entropy: seed_of(9) }
+        let b = d.save(SaveOptions { compress: false, encrypt_to: .Some(o) })?
+        assert (find_bytes(b, 0, "<x:xmpmeta") < b.len()) == clear
+        assert std.text.from_utf8_lossy(open_with_key(b, k)?.xmp()).contains("Fixture")
+    }
+}
+
+test "attachments alone can be encrypted" {
+    let b = unpack_data(FX_CERT_FILES)
+    let shut = open(b)?
+    assert first_words(shut, 1)? == "Second page (2)"
+    let d = open_with_key(b, Signer.from_pem(unpack_data(FX_PEM_RSA))?)?
+    let xs = d.attachments()
+    assert xs.len() == 1
+    assert d.attachment_data(xs[0])? == std.bytes.of_str("attached text")
+    assert (try shut.attachment_data(shut.attachments()[0])) != .Ok(std.bytes.of_str("attached text"))
+}
+
+test "encrypting refuses what would not be safe" {
+    let k = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    let d = open(unpack_data(FX_PDF_RL))?
+    let one: Vec<Recipient> = [Recipient { cert: k.certs[0].clone() }]
+    assert (try d.save(SaveOptions { encrypt_to: .Some(CertEncryptOptions { recipients: one.clone(), entropy: [1, 2, 3] }) })) is .Err(.Invalid(_))
+    assert (try d.save(SaveOptions { encrypt_to: .Some(CertEncryptOptions { recipients: [], entropy: seed_of(1) }) })) is .Err(.Invalid(_))
+    assert (try d.save(SaveOptions {
+        encrypt: .Some(EncryptOptions { owner: "x", entropy: seed_of(1) }), encrypt_to: .Some(CertEncryptOptions { recipients: one, entropy: seed_of(1) })
+    })) is .Err(.Invalid(_))
+}
+
+test "damaged envelopes fail cleanly" {
+    let k = Signer.from_pem(unpack_data(FX_PEM_RSA))?
+    let rng = Rng.new(seed_of(3))
+    let e = make_envelope("a seed of twenty byte", k.certs[0], false, mut rng)?
+    assert (open_envelope(e, k)? ?? []) == std.bytes.of_str("a seed of twenty byte")
+    for i in 0..60u64 {
+        let _ = try open_envelope(e.view_of()[0..e.len() * i / 60], k)
+        let bad = e.clone()
+        bad[i] = bad[i] ^ 0x81
+        let _ = try open_envelope(bad, k)
+    }
+}
+
+test "the readme's certificate example works" {
+    let (ann_pem, bob_key_and_certificate) = (unpack_data(FX_PEM_RSA), unpack_data(FX_PEM_EC))
+    let d = open(unpack_data(FX_PDF_RL))?
+    let ann = Recipient { cert: read_certificates(ann_pem)?[0].clone(), owner: true }
+    let bob = Recipient { cert: read_certificates(bob_key_and_certificate)?[0].clone(), permissions: Permissions { print: false } }
+    let o = CertEncryptOptions { recipients: [ann, bob], entropy: seed_of(5) }
+    let locked = d.save(SaveOptions { encrypt_to: .Some(o) })?
+    let e = open_with_key(locked, Signer.from_pem(bob_key_and_certificate)?)?
+    assert e.page_count() == 2 && !e.permissions().print && e.permissions().copy
+}

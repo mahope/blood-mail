@@ -1,0 +1,847 @@
+/// Interactive forms: reading, filling, making and flattening fields.
+namespace bloodpdf
+
+@derive(Copy, Eq, Show)
+pub enum FieldKind { Text, Checkbox, Radio, Button, Combo, List, Signature, Unknown }
+
+pub const FIELD_READ_ONLY: i64 = 1
+pub const FIELD_REQUIRED: i64 = 2
+pub const FIELD_NO_EXPORT: i64 = 4
+pub const FIELD_MULTILINE: i64 = 4096
+pub const FIELD_PASSWORD: i64 = 8192
+pub const FIELD_NO_TOGGLE_OFF: i64 = 16384
+pub const FIELD_RADIO: i64 = 32768
+pub const FIELD_BUTTON: i64 = 65536
+pub const FIELD_COMBO: i64 = 131072
+pub const FIELD_EDIT: i64 = 262144
+pub const FIELD_MULTI_SELECT: i64 = 2097152
+pub const FIELD_COMB: i64 = 16777216
+
+pub struct Field {
+    pub id: Id
+    /// The full name, such as `address.city`.
+    pub name: str
+    pub kind: FieldKind
+    pub flags: i64
+    /// Text, a chosen state (`Off` when none), or chosen export values.
+    pub value: Vec<str>
+    pub default: Vec<str>
+    /// Choices: export value and shown text.
+    pub options: Vec<(str, str)>
+    /// On-states of check boxes and radio buttons, one per widget.
+    pub states: Vec<str>
+    pub widgets: Vec<Id>
+    pub max_len: Option<u64>
+    pub tooltip: str
+}
+
+/// A field attribute, following `/Parent`.
+fn Doc.field_attr(d: Doc, m: Dict, key: str) -> Obj {
+    let v = d.get(m, key)
+    if !(v is .Null) { return v.to_owned() }
+    let up = m.take_copy("Parent")
+    for _ in 0..32 {
+        let .Some(p) = d.resolve(up).dict() else { break }
+        let w = d.get(p, key)
+        if !(w is .Null) { return w.to_owned() }
+        let next = p.take_copy("Parent")
+        up = next
+    }
+    .Null
+}
+
+priv fn Doc.acro(d: Doc) -> Dict {
+    if d.get(d.trailer, "Root") is .Dict(c) { if d.get_dict(c, "AcroForm") is .Some(f) { return f.to_owned() } }
+    Dict.new()
+}
+
+pub fn Doc.has_form(d: Doc) -> bool { d.acro().len() > 0 }
+pub fn Doc.has_xfa(d: Doc) -> bool { d.acro().has("XFA") }
+
+/// Every field that can hold a value, in form order.
+pub fn Doc.fields(d: Doc) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let form = d.acro()
+    let seen: Set<u32> = Set.new()
+    if d.get_arr(form, "Fields") is .Some(xs) { for x in xs { d.walk_field(x, "", mut out, mut seen, 0) } }
+    out
+}
+
+pub fn Doc.field(d: Doc, full: str) -> Option<Field> {
+    for f in d.fields() { if f.name == full { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn Doc.walk_field(d: Doc, o: Obj, prefix: str, mut out: Vec<Field>, mut seen: Set<u32>, depth: u64) {
+    let .Some(id) = o.as_ref() else { return }
+    if depth > 32 || seen.contains(id.num) { return }
+    let _ = seen.insert(id.num)
+    let .Some(m) = d.dict_at(id) else { return }
+    let full = prefix.clone()
+    if d.get_text(m, "T") is .Some(t) {
+        if full != "" { full.push(".") }
+        full.push(t)
+    }
+    let kids: Vec<Obj> = if d.get_arr(m, "Kids") is .Some(ks) { ks.to_vec() } else { [] }
+    let inner = false
+    for k in kids { if d.resolve(k).dict() is .Some(c) { if c.has("T") { inner = true } } }
+    if inner {
+        for k in kids { d.walk_field(k, full, mut out, mut seen, depth + 1) }
+        return
+    }
+    let widgets: Vec<Id> = []
+    if kids.len() == 0 { widgets.push(id) } else { for k in kids { if k.as_ref() is .Some(w) { widgets.push(w) } } }
+    let flags = d.field_attr(m, "Ff").as_int() ?? 0
+    let kind = field_kind(d.field_attr(m, "FT").name_str(), flags)
+    let options: Vec<(str, str)> = []
+    if d.field_attr(m, "Opt") is .Arr(xs) {
+        for x in xs {
+            match d.resolve(x) {
+                .Str(s) => options.push((decode_text(s), decode_text(s)))
+                .Arr(p) => {
+                    if p.len() >= 2 {
+                        let (a, b) = (d.obj_text(p[0]), d.obj_text(p[1]))
+                        options.push((a, b))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let states: Vec<str> = []
+    if kind is .Checkbox | .Radio { for w in widgets { if d.dict_at(w) is .Some(x) { states.push(d.on_state(x)) } } }
+    let n = d.field_attr(m, "MaxLen").as_int() ?? -1
+    out.push(Field {
+        id, name: full, kind, flags, value: d.value_texts(d.field_attr(m, "V")), default: d.value_texts(d.field_attr(m, "DV"))
+        options, states, widgets, max_len: if n >= 0 { Option.Some(n.to_u64()) } else { .None }, tooltip: d.get_text(m, "TU") ?? ""
+    })
+}
+
+priv fn field_kind(ft: str, flags: i64) -> FieldKind {
+    match ft {
+        "Tx" => .Text
+        "Btn" => if flags & FIELD_BUTTON != 0 { .Button } else if flags & FIELD_RADIO != 0 { .Radio } else { .Checkbox }
+        "Ch" => if flags & FIELD_COMBO != 0 { .Combo } else { .List }
+        "Sig" => .Signature
+        _ => .Unknown
+    }
+}
+
+fn Doc.obj_text(d: Doc, o: Obj) -> str {
+    match d.resolve(o) {
+        .Str(s) => decode_text(s)
+        .Name(n) => {
+            let c = n.clone()
+            c
+        }
+        .Stream(s) => {
+            let b: Vec<u8> = d.decode(s) catch { _ => [] }
+            decode_text(b)
+        }
+        _ => ""
+    }
+}
+
+priv fn Doc.value_texts(d: Doc, v: Obj) -> Vec<str> {
+    match d.resolve(v) {
+        .Null | .Dict(_) => []
+        .Arr(xs) => {
+            let out: Vec<str> = []
+            for x in xs { out.push(d.obj_text(x)) }
+            out
+        }
+        _ => [d.obj_text(v)]
+    }
+}
+
+/// The state of a check box or radio button that isn't `Off`.
+priv fn Doc.on_state(d: Doc, w: Dict) -> str {
+    if d.get_dict(w, "AP") is .Some(ap) {
+        for which in ["N", "D"] { if d.get_dict(ap, which) is .Some(m) { for k in m.keys { if k != "Off" { return k.clone() } } } }
+    }
+    let s = d.get_name(w, "AS")
+    if s != "" && s != "Off" { s } else { "Yes" }
+}
+
+/// The value a widget shows.
+fn Doc.widget_value(d: Doc, w: Dict) -> Vec<str> { d.value_texts(d.field_attr(w, "V")) }
+
+priv struct Border { width: f64, style: str, edge: Vec<f64>, fill: Vec<f64> }
+
+priv fn paint_of(v: [f64]) -> Color {
+    match v.len() {
+        1 => .Gray(v[0])
+        3 => .Rgb(v[0], v[1], v[2])
+        4 => .Cmyk(v[0], v[1], v[2], v[3])
+        _ => .Gray(0.0)
+    }
+}
+
+/// The font a widget's default appearance names, or Helvetica when that can't show `s`.
+priv fn Doc.widget_font(d: Doc, form: Dict, w: Dict, n: str, s: str, mut c: Canvas) -> Option<OutFont> {
+    let hold: Obj = .Null
+    for place in [d.field_attr(w, "DR"), form.take_copy("DR")] {
+        if !(hold is .Null) { continue }
+        if d.resolve(place).dict() is .Some(dr) { if d.get_dict(dr, "Font") is .Some(fs) { hold = fs.take_copy(n) } }
+    }
+    if d.resolve(hold) is .Dict(m) {
+        if d.get_name(m, "Subtype") != "Type0" && d.get_name(m, "Subtype") != "Type3" {
+            let r = try d.load_font(m, GlyphNames.load(), [])
+            if r is .Ok(f) {
+                let id = hold.as_ref() ?? Id { num: 0xFFFE_0000, gen: 0 }
+                let o = f.writer(id)
+                if o.covers(s) {
+                    c.bind_font(id, n, hold.clone())
+                    return .Some(o)
+                }
+            }
+        }
+    }
+    c.own_font(core_font_name(n) ?? "Helvetica")
+}
+
+/// Draws a widget with the given value. `state` picks a check box's or radio button's state;
+/// empty means its current one.
+pub fn Doc.widget_look(d: Doc, w: Dict, value: [str], state: str) -> Option<Stream> { d.widget_look_with(w, value, state, .None) }
+
+priv fn Doc.widget_look_with(d: Doc, w: Dict, value: [str], state: str, font: Option<OutFont>) -> Option<Stream> {
+    let form = d.acro()
+    let r = Rect.from_nums(d.get_nums(w, "Rect"))?
+    let flags = d.field_attr(w, "Ff").as_int() ?? 0
+    let kind = field_kind(d.field_attr(w, "FT").name_str(), flags)
+    let mk = Dict.new()
+    if d.get_dict(w, "MK") is .Some(m) { mk = m.to_owned() }
+    let turn = ((d.get_int(mk, "R", 0) % 360 + 360) % 360).to_u64() / 90 * 90
+    let (wide, high) = if turn % 180 == 90 { (r.height(), r.width()) } else { (r.width(), r.height()) }
+    let c = Canvas.new()
+    let (bw, dash) = d.border_of(w)
+    let style: str = "S"
+    if d.get_dict(w, "BS") is .Some(bs) { style = d.get_name(bs, "S") }
+    let edge = d.get_nums(mk, "BC")
+    let fill = d.get_nums(mk, "BG")
+    if edge.len() == 0 && style != "B" && style != "I" { bw = if w.has("BS") || w.has("Border") { bw } else { 1.0 } }
+    let raw: Vec<u8> = []
+    match d.field_attr(w, "DA") {
+        .Str(s) => raw = s.clone()
+        _ => { if d.get(form, "DA") is .Str(s) { raw = s.clone() } }
+    }
+    let look = parse_look(raw)
+    let round = kind is .Radio
+    let all = Rect.new(0.0, 0.0, wide, high)
+    // Background and border.
+    let shape = Path.new()
+    if round {
+        let s = fmin(wide, high)
+        shape.ellipse(Rect.new((wide - s) / 2.0 + bw / 2.0, (high - s) / 2.0 + bw / 2.0, (wide + s) / 2.0 - bw / 2.0, (high + s) / 2.0 - bw / 2.0))
+    } else { shape.rect(bw / 2.0, bw / 2.0, fmax(wide - bw, 0.0), fmax(high - bw, 0.0)) }
+    if fill.len() > 0 {
+        c.fill_color(paint_of(fill))
+        if round { c.fill(shape) } else { c.fill_rect(0.0, 0.0, wide, high) }
+    }
+    if (style == "B" || style == "I") && !round && bw > 0.0 {
+        for up in [true, false] {
+            let light = up == (style == "B")
+            c.fill_color(.Gray(if light { 1.0 } else if style == "B" { 0.6 } else { 0.5 }))
+            let p = Path.new()
+            let (a, b) = (bw, bw * 2.0)
+            if up {
+                p.move_to(a, a)
+                p.line_to(a, high - a)
+                p.line_to(wide - a, high - a)
+                p.line_to(wide - b, high - b)
+                p.line_to(b, high - b)
+                p.line_to(b, b)
+            } else {
+                p.move_to(wide - a, high - a)
+                p.line_to(wide - a, a)
+                p.line_to(a, a)
+                p.line_to(b, b)
+                p.line_to(wide - b, b)
+                p.line_to(wide - b, high - b)
+            }
+            p.close()
+            c.fill(p)
+        }
+    }
+    if edge.len() > 0 && bw > 0.0 {
+        c.stroke_color(paint_of(edge))
+        c.line_width(bw)
+        if dash.len() > 0 { c.dash(dash, 0.0) }
+        if style == "U" { c.line(0.0, bw / 2.0, wide, bw / 2.0) } else { c.stroke(shape) }
+        if dash.len() > 0 { c.dash([], 0.0) }
+    }
+    let inset = if style == "B" || style == "I" { bw * 2.0 } else { bw }
+    match kind {
+        .Checkbox | .Radio => {
+            let now = if state != "" { state.clone() } else { d.get_name(w, "AS") }
+            if now != "" && now != "Off" {
+                let mark = d.get_text(mk, "CA") ?? (if round { "l" } else { "4" })
+                let f = c.own_font("ZapfDingbats")?
+                let s = if look.size > 0.0 { look.size } else { fmax(fmin(wide, high) - inset * 2.0, 1.0) * (if mark == "l" { 0.8 } else { 0.95 }) }
+                c.fill_color(look.color)
+                // `CA` holds a ZapfDingbats code, not text to look up.
+                let raw_mark: [u8] = mark
+                let code = if raw_mark.len() > 0 { raw_mark[0] } else { '4' }
+                let gw = f.code_width(code.to_u32()) * s / 1000.0
+                let drop = if mark == "l" { 0.36 } else { 0.35 }
+                c.op([], "BT")
+                c.font("OZapfDingbats", s)
+                c.op([(wide - gw) / 2.0, high / 2.0 - s * drop], "Td")
+                write_obj(mut c.out, .Str([code]))
+                c.op([], " Tj")
+                c.op([], "ET")
+            }
+        }
+        .Button => {
+            let s = d.get_text(mk, "CA") ?? ""
+            if s != "" {
+                let f = d.widget_font(form, w, look.font, s, mut c)?
+                let size = if look.size > 0.0 { look.size } else { auto_size(f, s, wide - inset * 4.0, high - inset * 2.0) }
+                c.fill_color(look.color)
+                c.text(mut f, size, (wide - f.width(s, size)) / 2.0, high / 2.0 - f.cap_height * size / 2000.0, s)
+            }
+        }
+        .Text | .Combo => {
+            let s: str = if value.len() > 0 { value[0].replace("\r\n", "\n").replace("\r", "\n") } else { "" }
+            if kind is .Combo { s = d.option_text(w, s) }
+            if flags & FIELD_PASSWORD != 0 && kind is .Text {
+                let n = chars_count(s)
+                s = ""
+                for _ in 0..n { s.push("*") }
+            }
+            c.op([], "/Tx BMC")
+            if s != "" {
+                let f = c.pick_font(d, form, w, look.font, s, font)?
+                let align = d.field_attr(w, "Q").as_int() ?? (d.get_int(form, "Q", 0))
+                let n = d.field_attr(w, "MaxLen").as_int() ?? 0
+                c.save()
+                let room = Path.new()
+                room.rect(inset, inset, fmax(wide - inset * 2.0, 0.0), fmax(high - inset * 2.0, 0.0))
+                c.clip(room, false)
+                c.fill_color(look.color)
+                let pad = inset + 2.0
+                if kind is .Text && flags & FIELD_MULTILINE != 0 {
+                    let size = look.size
+                    if size <= 0.0 {
+                        size = 12.0
+                        while size > 4.0 {
+                            let ls = wrap_text(f, size, wide - pad * 2.0, s)
+                            if ls.len().to_f64() * size * 1.15 <= high - pad * 2.0 { break }
+                            size -= 0.5
+                        }
+                    }
+                    let how: Align = match align { 1 => .Center, 2 => .Right, _ => .Left }
+                    let _ = c.text_box(mut f, size, Rect.new(pad, -size * 2.0, wide - pad, high - pad), s, how, 1.15)
+                } else {
+                    s = s.replace("\n", " ")
+                    let comb = kind is .Text && flags & FIELD_COMB != 0 && n > 0
+                    let size = if look.size > 0.0 { look.size } else if comb { fmin(auto_size(f, "X", 1000.0, high - inset * 2.0), wide / n.to_f64() * 1.2) } else { auto_size(f, s, wide - pad * 2.0, high - inset * 2.0) }
+                    let y = high / 2.0 - f.cap_height * size / 2000.0
+                    if comb {
+                        let cell = wide / n.to_f64()
+                        let i = 0.0
+                        if align == 2 { i = n.to_f64() - chars_count(s).to_f64() } else if align == 1 { i = std.f64.floor((n.to_f64() - chars_count(s).to_f64()) / 2.0) }
+                        for ch in s.chars() {
+                            let one: str = ""
+                            push_cp(mut one, ch)
+                            c.text(mut f, size, cell * i + (cell - f.width(one, size)) / 2.0, y, one)
+                            i += 1.0
+                        }
+                    } else {
+                        let tw = f.width(s, size)
+                        c.text(mut f, size, if align == 1 { (wide - tw) / 2.0 } else if align == 2 { wide - pad - tw } else { pad }, y, s)
+                    }
+                }
+                c.restore()
+            }
+            c.op([], "EMC")
+        }
+        .List => {
+            let shown: Vec<(str, bool)> = []
+            if d.field_attr(w, "Opt") is .Arr(xs) {
+                for x in xs {
+                    let (e, t) = d.option_pair(x)
+                    let on = false
+                    for v in value { if v == e { on = true } }
+                    shown.push((t, on))
+                }
+            }
+            c.op([], "/Tx BMC")
+            if shown.len() > 0 {
+                let every: str = ""
+                for x in shown { every.push(x.0) }
+                let f = c.pick_font(d, form, w, look.font, every, font)?
+                let size = if look.size > 0.0 { look.size } else { 12.0 }
+                let step = size * 1.15
+                c.save()
+                let room = Path.new()
+                room.rect(inset, inset, fmax(wide - inset * 2.0, 0.0), fmax(high - inset * 2.0, 0.0))
+                c.clip(room, false)
+                let y = high - inset
+                for i in std.num.max(d.field_attr(w, "TI").as_int() ?? 0, 0).to_u64()..shown.len() {
+                    if y < inset { break }
+                    let (t, on) = shown[i].clone()
+                    if on {
+                        c.fill_color(.Rgb(0.6, 0.75686, 0.8549))
+                        c.fill_rect(inset, y - step, wide - inset * 2.0, step)
+                    }
+                    c.fill_color(look.color)
+                    c.text(mut f, size, inset + 2.0, y - step + size * 0.27, t)
+                    y -= step
+                }
+                c.restore()
+            }
+            c.op([], "EMC")
+        }
+        .Signature | .Unknown => { if fill.len() == 0 && edge.len() == 0 { return .None } }
+    }
+    let m = Dict.typed("XObject")
+    m.set("Subtype", name("Form"))
+    m.set("BBox", all.obj())
+    let t = if turn == 90 { Matrix.new(0.0, 1.0, -1.0, 0.0, high, 0.0) }
+    else if turn == 180 { Matrix.new(-1.0, 0.0, 0.0, -1.0, wide, high) }
+    else if turn == 270 { Matrix.new(0.0, -1.0, 1.0, 0.0, 0.0, wide) }
+    else { Matrix {} }
+    if turn != 0 { m.set("Matrix", reals(t.nums())) }
+    m.set("Resources", .Dict(c.resources.clone()))
+    .Some(Stream { dict: m, data: c.out.clone() })
+}
+
+priv fn Canvas.pick_font(mut c: Canvas, d: Doc, form: Dict, w: Dict, n: str, s: str, given: Option<OutFont>) -> Option<OutFont> {
+    if given is .Some(f) { return .Some(f.clone()) }
+    d.widget_font(form, w, n, s, mut c)
+}
+
+/// The largest size at which one line fits, between 4 and 144 points.
+priv fn auto_size(f: OutFont, s: str, w: f64, h: f64) -> f64 {
+    let k = h / (fmax(f.ascent - f.descent, 100.0) / 1000.0)
+    let one = f.width(s, 1.0)
+    if one > 0.0 { k = fmin(k, w / one) }
+    fclamp(k, 4.0, 144.0)
+}
+
+priv fn Doc.option_pair(d: Doc, x: Obj) -> (str, str) {
+    if d.resolve(x) is .Arr(p) {
+        if p.len() >= 2 {
+            let (a, b) = (d.obj_text(p[0]), d.obj_text(p[1]))
+            return (a, b)
+        }
+    }
+    let s = d.obj_text(x)
+    (s.clone(), s)
+}
+
+/// The text shown for an export value.
+priv fn Doc.option_text(d: Doc, w: Dict, v: str) -> str {
+    if d.field_attr(w, "Opt") is .Arr(xs) { for x in xs {
+        let (e, t) = d.option_pair(x)
+        if e == v { return t }
+    } }
+    v.clone()
+}
+
+/// Fills in a field and redraws it. Text takes one value; a check box takes `Yes`/`On`/`true`,
+/// its own state name, or `Off`; a radio group takes a state or export value; choices take
+/// export values or shown texts.
+pub fn Doc.set_field(mut d: Doc, full: str, value: [str]) fails { Error } { d.fill(full, value, .None)? }
+
+/// Like `set_field`, with an embedded font for text the form's own fonts can't show. Call
+/// `finish_font` afterwards.
+pub fn Doc.set_field_with(mut d: Doc, full: str, value: [str], mut f: OutFont) fails { Error } {
+    for v in value { let _ = f.show(v) }
+    d.fill(full, value, .Some(f.clone()))?
+}
+
+priv fn Doc.fill(mut d: Doc, full: str, value: [str], font: Option<OutFont>) fails { Error } {
+    let .Some(f) = d.field(full) else { fail .Invalid("no field named $full") }
+    match f.kind {
+        .Text => {
+            let s: str = if value.len() > 0 { value[0].clone() } else { "" }
+            if f.max_len is .Some(n) { if n > 0 && chars_count(s) > n { fail .Invalid("$full takes at most $n characters") } }
+            d.set_at(f.id, "V", text(s))
+            d.remove_at(f.id, "RV")
+            d.redraw(f, [s], font)
+        }
+        .Combo | .List => {
+            let picked: Vec<str> = []
+            let index: Vec<Obj> = []
+            for v in value {
+                let hit = false
+                for i in 0..f.options.len() {
+                    let (e, t) = f.options[i].clone()
+                    if !hit && (e == v || t == v) {
+                        hit = true
+                        picked.push(e)
+                        index.push(.Int(i.to_i64()))
+                    }
+                }
+                if !hit {
+                    if f.kind is .Combo && f.flags & FIELD_EDIT != 0 { picked.push(v.clone()) } else { fail .Invalid("$v is not a choice of $full") }
+                }
+            }
+            if picked.len() > 1 && (f.kind is .Combo || f.flags & FIELD_MULTI_SELECT == 0) { fail .Invalid("$full takes one choice") }
+            if picked.len() == 0 { d.remove_at(f.id, "V") }
+            else if picked.len() == 1 { d.set_at(f.id, "V", text(picked[0])) }
+            else {
+                let xs: Vec<Obj> = []
+                for p in picked { xs.push(text(p)) }
+                d.set_at(f.id, "V", .Arr(xs))
+            }
+            if index.len() > 0 && index.len() == picked.len() { d.set_at(f.id, "I", .Arr(index)) } else { d.remove_at(f.id, "I") }
+            d.redraw(f, picked, font)
+        }
+        .Checkbox | .Radio => {
+            let v: str = if value.len() > 0 { value[0].clone() } else { "Off" }
+            let state: str = "Off"
+            for i in 0..f.states.len() {
+                if state != "Off" { continue }
+                let s = f.states[i].clone()
+                let same = s == v
+                if i < f.options.len() { if f.options[i].0 == v { same = true } }
+                if f.kind is .Checkbox && (v == "Yes" || v == "On" || v == "true" || v == "1") { same = true }
+                if same { state = s }
+            }
+            if state == "Off" && v != "Off" && v != "" && v != "false" && v != "No" && v != "0" { fail .Invalid("$v is not a state of $full") }
+            d.set_at(f.id, "V", name(state))
+            for i in 0..f.widgets.len() {
+                let w = f.widgets[i]
+                let on = f.states[i] == state
+                let has = false
+                if d.dict_at(w) is .Some(m) { if d.get_dict(m, "AP") is .Some(ap) { if d.get_dict(ap, "N") is .Some(_) { has = true } } }
+                if !has { d.make_states(w, f.states[i]) }
+                d.set_at(w, "AS", name(if on { state } else { "Off" }))
+            }
+        }
+        _ => fail .Invalid("$full cannot be filled in")
+    }
+}
+
+/// Draws the on and off looks of a check box or radio button.
+priv fn Doc.make_states(mut d: Doc, w: Id, on: str) {
+    let looks: Vec<Option<Stream>> = []
+    if d.dict_at(w) is .Some(m) { for s in [on.clone(), "Off"] { looks.push(d.widget_look(m, [], s)) } }
+    if looks.len() < 2 { return }
+    let n = Dict.new()
+    let i: u64 = 0
+    for x in looks {
+        if x is .Some(s) { n.set(if i == 0 { on } else { "Off" }, d.add(.Stream(s.clone())).obj()) }
+        i += 1
+    }
+    let ap = Dict.new()
+    ap.set("N", .Dict(move n))
+    d.set_at(w, "AP", .Dict(move ap))
+}
+
+priv fn Doc.redraw(mut d: Doc, f: Field, value: [str], font: Option<OutFont>) {
+    for w in f.widgets {
+        let s: Option<Stream> = .None
+        if d.dict_at(w) is .Some(m) { s = d.widget_look_with(m, value, "", font) }
+        if move s is .Some(x) {
+            let id = d.add(.Stream(x))
+            d.set_appearance(w, id)
+        }
+    }
+}
+
+/// Redraws every field from its value, for forms filled in without appearances.
+pub fn Doc.refresh_form(mut d: Doc) {
+    for f in d.fields() {
+        if f.kind is .Text | .Combo | .List { d.redraw(f, f.value, .None) }
+    }
+    if d.root() is .Some(root) {
+        let a = d.own_dict(root, "AcroForm", "")
+        d.remove_at(a, "NeedAppearances")
+    }
+}
+
+/// Puts every field back to its default value.
+pub fn Doc.reset_form(mut d: Doc) fails { Error } {
+    for f in d.fields() {
+        match f.kind {
+            .Text | .Combo | .List => {
+                if f.default.len() > 0 { d.set_field(f.name, f.default)? } else {
+                    d.remove_at(f.id, "V")
+                    d.redraw(f, [], .None)
+                }
+            }
+            .Checkbox | .Radio => {
+                let v: str = if f.default.len() > 0 { f.default[0].clone() } else { "Off" }
+                d.set_field(f.name, [v])?
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Draws all fields into their pages and removes the form.
+pub fn Doc.flatten_form(mut d: Doc) {
+    for p in d.pages() { d.flatten_annotations(p, ["Widget"]) }
+    if d.root() is .Some(root) { d.remove_at(root, "AcroForm") }
+}
+
+// Making fields.
+
+/// How a new field looks and behaves.
+pub struct FieldOptions {
+    pub flags: i64 = 0
+    /// Font size; 0 fits the text to the box.
+    pub size: f64 = 0.0
+    /// 0 left, 1 centre, 2 right.
+    pub align: i64 = 0
+    /// Components of 1, 3 or 4 numbers; empty for none.
+    pub border: Vec<f64>
+    pub background: Vec<f64>
+    pub border_width: f64 = 1.0
+    pub max_len: Option<u64> = .None
+    pub tooltip: str = ""
+}
+
+pub fn FieldOptions.new() -> FieldOptions { FieldOptions { border: [0.0], background: [] } }
+
+/// The form dictionary, made with standard fonts when it's missing.
+pub fn Doc.own_form(mut d: Doc) -> Option<Id> {
+    let root = d.root()?
+    let fresh = !d.has_form()
+    let a = d.own_dict(root, "AcroForm", "")
+    if fresh {
+        d.set_at(a, "Fields", .Arr([]))
+        d.set_at(a, "DA", text("/Helv 0 Tf 0 g"))
+        let helv = d.add(.Dict(core_font_dict("Helvetica")))
+        let zadb = d.add(.Dict(core_font_dict("ZapfDingbats")))
+        let fs = Dict.new()
+        fs.set("Helv", helv.obj())
+        fs.set("ZaDb", zadb.obj())
+        let dr = Dict.new()
+        dr.set("Font", .Dict(move fs))
+        d.set_at(a, "DR", .Dict(move dr))
+    }
+    .Some(a)
+}
+
+/// Adds an object to an array entry of a dictionary object.
+fn Doc.append_at(mut d: Doc, id: Id, key: str, move o: Obj) {
+    let xs: Vec<Obj> = []
+    if d.dict_at(id) is .Some(m) {
+        // One entry can stand without its array.
+        if d.get_arr(m, key) is .Some(old) { xs = old.to_vec() } else if !(d.get(m, key) is .Null) { xs.push(m.take_copy(key)) }
+    }
+    xs.push(move o)
+    d.set_at(id, key, .Arr(xs))
+}
+
+priv fn Doc.new_widget(mut d: Doc, page: Id, r: Rect, o: FieldOptions) -> Id {
+    let w = d.add_annotation(page, "Widget", r)
+    let mk = Dict.new()
+    if o.border.len() > 0 { mk.set("BC", reals(o.border)) }
+    if o.background.len() > 0 { mk.set("BG", reals(o.background)) }
+    if mk.len() > 0 { d.set_at(w, "MK", .Dict(move mk)) }
+    let bs = Dict.new()
+    bs.set("W", .Real(o.border_width))
+    bs.set("S", name("S"))
+    d.set_at(w, "BS", .Dict(move bs))
+    let da: Vec<u8> = []
+    da.push_str("/Helv ")
+    write_num(mut da, o.size)
+    da.push_str(" Tf 0 g")
+    d.set_at(w, "DA", .Str(da))
+    if o.align != 0 { d.set_at(w, "Q", .Int(o.align)) }
+    if o.tooltip != "" { d.set_at(w, "TU", text(o.tooltip)) }
+    w
+}
+
+priv fn Doc.register(mut d: Doc, id: Id, full: str) fails { Error } {
+    if d.field(full) is .Some(_) { fail .Invalid("there is already a field named $full") }
+    let .Some(a) = d.own_form() else { fail .Invalid("the document has no catalog") }
+    // Dotted names become a chain of parents, shared where they exist.
+    let parts = full.split(".")
+    let holder = a
+    let key: str = "Fields"
+    for i in 0..parts.len() - 1 {
+        let hit: Option<Id> = .None
+        if d.dict_at(holder) is .Some(m) {
+            if d.get_arr(m, key) is .Some(xs) {
+                for x in xs { if d.resolve(x).dict() is .Some(k) { if d.get_text(k, "T") is .Some(t) { if t == parts[i] { hit = x.as_ref() } } } }
+            }
+        }
+        let next = holder
+        if hit is .Some(h) { next = h } else {
+            let m = Dict.new()
+            m.set("T", text(parts[i]))
+            m.set("Kids", .Arr([]))
+            if i > 0 { m.set("Parent", holder.obj()) }
+            next = d.add(.Dict(move m))
+            d.append_at(holder, key, next.obj())
+        }
+        holder = next
+        key = "Kids"
+    }
+    d.set_at(id, "T", text(parts[parts.len() - 1]))
+    if parts.len() > 1 { d.set_at(id, "Parent", holder.obj()) }
+    d.append_at(holder, key, id.obj())
+}
+
+pub fn Doc.add_text_field(mut d: Doc, page: Id, r: Rect, full: str, value: str, o: FieldOptions) -> Id fails { Error } {
+    let w = d.new_widget(page, r, o)
+    d.set_at(w, "FT", name("Tx"))
+    if o.flags != 0 { d.set_at(w, "Ff", .Int(o.flags)) }
+    if o.max_len is .Some(n) { d.set_at(w, "MaxLen", .Int(n.to_i64())) }
+    d.register(w, full)?
+    d.set_field(full, [value.clone()])?
+    w
+}
+
+pub fn Doc.add_checkbox(mut d: Doc, page: Id, r: Rect, full: str, on: bool, o: FieldOptions) -> Id fails { Error } {
+    let w = d.new_widget(page, r, o)
+    d.set_at(w, "FT", name("Btn"))
+    if o.flags != 0 { d.set_at(w, "Ff", .Int(o.flags)) }
+    d.register(w, full)?
+    d.make_states(w, "Yes")
+    d.set_field(full, [if on { "Yes" } else { "Off" }])?
+    w
+}
+
+/// A group of radio buttons, each with its box and state name.
+pub fn Doc.add_radio_group(mut d: Doc, page: Id, full: str, buttons: [(str, Rect)], chosen: str, o: FieldOptions) -> Id fails { Error } {
+    let g = Dict.new()
+    g.set("FT", name("Btn"))
+    g.set("Ff", .Int(o.flags | FIELD_RADIO | FIELD_NO_TOGGLE_OFF))
+    g.set("Kids", .Arr([]))
+    if o.tooltip != "" { g.set("TU", text(o.tooltip)) }
+    let id = d.add(.Dict(move g))
+    for b in buttons {
+        let w = d.new_widget(page, b.1, o)
+        d.set_at(w, "Parent", id.obj())
+        d.append_at(id, "Kids", w.obj())
+        d.make_states(w, b.0)
+    }
+    d.register(id, full)?
+    d.set_field(full, [if chosen == "" { "Off" } else { chosen.clone() }])?
+    id
+}
+
+/// A drop-down (`combo`) or list box of `(export value, shown text)` choices.
+pub fn Doc.add_choice(mut d: Doc, page: Id, r: Rect, full: str, options: [(str, str)], chosen: [str], combo: bool, o: FieldOptions) -> Id fails { Error } {
+    let w = d.new_widget(page, r, o)
+    d.set_at(w, "FT", name("Ch"))
+    d.set_at(w, "Ff", .Int(o.flags | (if combo { FIELD_COMBO } else { 0 })))
+    let xs: Vec<Obj> = []
+    for p in options { xs.push(if p.0 == p.1 { text(p.0) } else { Obj.Arr([text(p.0), text(p.1)]) }) }
+    d.set_at(w, "Opt", .Arr(xs))
+    d.register(w, full)?
+    d.set_field(full, chosen)?
+    w
+}
+
+/// A push button; give it something to do by setting its `/A` with `action_obj`.
+pub fn Doc.add_button(mut d: Doc, page: Id, r: Rect, full: str, caption: str, o: FieldOptions) -> Id fails { Error } {
+    let w = d.new_widget(page, r, o)
+    d.set_at(w, "FT", name("Btn"))
+    d.set_at(w, "Ff", .Int(o.flags | FIELD_BUTTON))
+    let mk = Dict.new()
+    if d.dict_at(w) is .Some(m) { if d.get_dict(m, "MK") is .Some(x) { mk = x.to_owned() } }
+    mk.set("CA", text(caption))
+    d.set_at(w, "MK", .Dict(move mk))
+    d.register(w, full)?
+    if d.field(full) is .Some(f) { d.redraw(f, [], .None) }
+    w
+}
+
+/// An empty signature field. A zero-size rectangle makes it invisible.
+pub fn Doc.add_signature_field(mut d: Doc, page: Id, r: Rect, full: str) -> Id fails { Error } {
+    let w = d.add_annotation(page, "Widget", r)
+    d.set_at(w, "F", .Int(132))
+    d.set_at(w, "FT", name("Sig"))
+    d.register(w, full)?
+    w
+}
+
+// Exchanging form data.
+
+/// The form's values as an FDF file.
+pub fn Doc.export_fdf(d: Doc) -> Vec<u8> {
+    let xs: Vec<Obj> = []
+    for f in d.fields() {
+        if f.flags & FIELD_NO_EXPORT != 0 || f.kind is .Button | .Signature | .Unknown { continue }
+        let m = Dict.new()
+        m.set("T", text(f.name))
+        if f.kind is .Checkbox | .Radio { m.set("V", name(if f.value.len() > 0 { f.value[0] } else { "Off" })) }
+        else if f.value.len() == 1 { m.set("V", text(f.value[0])) }
+        else if f.value.len() > 1 {
+            let vs: Vec<Obj> = []
+            for v in f.value { vs.push(text(v)) }
+            m.set("V", .Arr(vs))
+        }
+        xs.push(.Dict(move m))
+    }
+    let fdf = Dict.new()
+    fdf.set("Fields", .Arr(xs))
+    let root = Dict.new()
+    root.set("FDF", .Dict(move fdf))
+    let out: Vec<u8> = []
+    out.push_str("%FDF-1.2\n1 0 obj\n")
+    write_dict(mut out, root)
+    out.push_str("\nendobj\ntrailer\n<</Root 1 0 R>>\n%%EOF\n")
+    out
+}
+
+/// Fills in fields from an FDF or XFDF file. Names the form lacks are returned.
+pub fn Doc.import_form_data(mut d: Doc, data: [u8]) -> Vec<str> fails { Error } {
+    let vals: Vec<(str, Vec<str>)> = []
+    if find_bytes(data, 0, "%FDF-") < std.num.min(data.len(), 1024) {
+        let src = open_fdf(data)?
+        if src.get(src.trailer, "Root") is .Dict(r) {
+            if src.get_dict(r, "FDF") is .Some(f) { if src.get_arr(f, "Fields") is .Some(xs) { for x in xs { src.fdf_values(x, "", mut vals, 0) } } }
+        }
+    } else {
+        let x = parse_xml(std.text.from_utf8_lossy(data))?
+        if x.child("fields") is .Some(fs) { for f in fs.children { xfdf_values(f, "", mut vals) } }
+    }
+    let lost: Vec<str> = []
+    for v in vals {
+        if d.field(v.0) is .None {
+            lost.push(v.0.clone())
+            continue
+        }
+        d.set_field(v.0, v.1)?
+    }
+    lost
+}
+
+priv fn Doc.fdf_values(d: Doc, o: Obj, prefix: str, mut out: Vec<(str, Vec<str>)>, depth: u64) {
+    let .Some(m) = d.resolve(o).dict() else { return }
+    if depth > 32 { return }
+    let full = prefix.clone()
+    if d.get_text(m, "T") is .Some(t) {
+        if full != "" { full.push(".") }
+        full.push(t)
+    }
+    if m.has("V") { out.push((full.clone(), d.value_texts(m.take_copy("V")))) }
+    if d.get_arr(m, "Kids") is .Some(ks) { for k in ks { d.fdf_values(k, full, mut out, depth + 1) } }
+}
+
+priv fn xfdf_values(x: Xml, prefix: str, mut out: Vec<(str, Vec<str>)>) {
+    if x.name != "field" { return }
+    let full = prefix.clone()
+    if full != "" { full.push(".") }
+    full.push(x.attr("name") ?? "")
+    let vs: Vec<str> = []
+    for c in x.children { if c.name == "value" { vs.push(c.text.clone()) } }
+    if vs.len() > 0 { out.push((full.clone(), vs)) }
+    for c in x.children { xfdf_values(c, full, mut out) }
+}
+
+/// The form's values as an XFDF file.
+pub fn Doc.export_xfdf(d: Doc) -> Vec<u8> {
+    let s: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xfdf xmlns=\"http://ns.adobe.com/xfdf/\" xml:space=\"preserve\">\n<fields>\n"
+    for f in d.fields() {
+        if f.flags & FIELD_NO_EXPORT != 0 || f.kind is .Button | .Signature | .Unknown { continue }
+        let parts = f.name.split(".")
+        for p in parts { s.push("<field name=\"${xml_escape(p)}\">") }
+        for v in f.value { s.push("<value>${xml_escape(v)}</value>") }
+        for _ in parts { s.push("</field>") }
+        s.push("\n")
+    }
+    s.push("</fields>\n</xfdf>\n")
+    let b: [u8] = s
+    b.to_vec()
+}
