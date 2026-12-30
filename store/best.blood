@@ -1,0 +1,118 @@
+namespace store
+
+// The search that has what fits best first, and what is searched for when a word is written wrong.
+
+/// So many of the newest are looked at from each side: those with the words in the subject, those from somebody who is called so, and the rest.
+priv const LOOKED_THROUGH: u64 = 200
+priv const ONE_DAY: i64 = 86_400
+
+/// Of the threads that match, those that fit best first. Words in the subject and in names count more than words in the text, and new mail more
+/// than old. There is no page after this one: when there are many, the newest of them and those with the words in the best places are looked at.
+pub fn Store.best_threads(mut s: Store, q: core.Query, accounts: Vec<i64>, limit: u64, now: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
+    let seen: Set<i64> = Set.new()
+    let all: Vec<(i64, Row)> = []
+    let words: Vec<core.Term> = [t.clone() for t in q.terms if !t.out]
+    let sides: Vec<core.Query> = [q.clone()]
+    if words.len() > 0 && words.view_of().all({ t => t.field is .Any && !t.joins }) {
+        for f in [core.Field.Subject, .From] { sides.push(core.Query { terms: [if t.out { t.clone() } else { core.Term { field: f, ..t.clone() } } for t in q.terms], ..q.clone() }) }
+    }
+    for side in sides {
+        let some: Vec<Row> = s.search_newest(side, accounts, .None, LOOKED_THROUGH)?
+        for r in some { if seen.insert(r.id) { all.push((worth(r, words, now), r.clone())) } }
+    }
+    all.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { b.1.id.cmp(a.1.id) } }
+    let out: Vec<ThreadRow> = []
+    let threads: Set<i64> = Set.new()
+    for (_, r) in all {
+        if out.len() == limit { break }
+        if !threads.insert(r.thread) { continue }
+        if thread_row(mut s, r.thread, s.folders_of(r.id)?, .Some(r.id))? is .Some(found) { out.push(found.clone()) }
+    }
+    out
+}
+
+/// How well a message fits, from what a list knows about it.
+priv fn worth(r: Row, terms: Vec<core.Term>, now: i64) -> i64 {
+    let n: i64 = if r.flagged { 3 } else { 0 }
+    let subject: Vec<str> = core.words_of(core.compose(r.subject))
+    let names: Vec<str> = core.words_of(core.compose("${r.sender} ${r.address}"))
+    for t in terms {
+        let best: i64 = 0
+        if t.field is .Any | .Subject { best = std.num.max(best, fits(subject, t, 12)) }
+        if t.field is .Any | .From { best = std.num.max(best, fits(names, t, 10)) }
+        n += best
+    }
+    let days: i64 = (now - r.date) / ONE_DAY
+    n + if days < 7 { 8 } else if days < 30 { 6 } else if days < 90 { 4 } else if days < 365 { 2 } else { 0 }
+}
+
+/// All of it for the words as they were typed, and a part of it for the start of a word, or for one that is written in another way.
+priv fn fits(have: Vec<str>, t: core.Term, all: i64) -> i64 {
+    let n: u64 = t.words.len()
+    if n == 0 || have.len() < n { return 0 }
+    let best: i64 = 0
+    for at in 0..have.len() - n + 1 {
+        let (same, like): (bool, bool) = (true, true)
+        for i in 0..n {
+            if have[at + i] != t.words[i] { same = false }
+            if !core.is_like(have[at + i], t.words[i], t.prefix && i + 1 == n) { like = false }
+        }
+        if same { return all }
+        if like { best = all * 2 / 3 }
+    }
+    best
+}
+
+// ---- words that are written wrong
+
+/// A word that was typed, and the one that was looked for instead.
+@derive(Eq, Show)
+pub struct Meant { pub typed: str, pub read: str }
+
+/// What the search is with the words that no message has put right, and which they are. Nothing when all of them are known, or nothing is near.
+/// The words come from subjects, names and the names of files in all accounts, so this is only for the owner.
+pub fn Store.put_right(mut s: Store, q: core.Query) -> Option<(core.Query, Vec<Meant>)> needs { std.sys.Fs } fails { Error } {
+    if !s.has_search() { return .None }
+    let accounts: Vec<i64> = [a.id for a in s.accounts()?]
+    let (terms, all): (Vec<core.Term>, Vec<Meant>) = ([], [])
+    for t in q.terms {
+        let words: Vec<str> = []
+        for i in 0..t.words.len() {
+            let w: str = t.words[i].clone()
+            words.push(w.clone())
+            if t.out || t.field is .File || w.char_count() < core.LEAST_NEAR { continue }
+            let alone: core.Query = core.Query { terms: [core.Term { field: .Any, words: [w.clone()], prefix: t.prefix && i + 1 == t.words.len() }], attachment: false, unread: .None, after: .None, before: .None, account: "" }
+            if s.search_newest(alone, accounts, .None, 1)?.len() > 0 { continue }
+            if s.near_word(w) is .Some(read) {
+                words[i] = read.clone()
+                all.push(Meant { typed: w, read })
+            }
+        }
+        terms.push(core.Term { words, ..t.clone() })
+    }
+    if all.len() == 0 { return .None }
+    .Some((core.Query { terms, ..q.clone() }, all))
+}
+
+/// The word that is nearest to this one, and of two that are as near the one that is there most.
+fn Store.near_word(mut s: Store, word: str) -> Option<str> needs { std.sys.Fs } {
+    let long: i64 = word.char_count().to_i64()
+    let most: u64 = core.most_mistakes(word.char_count())
+    if most == 0 { return .None }
+    let near: Option<str> = s.with_deep({ mut s, mut d => try {
+        let _ = s
+        let (best, least, times): (str, u64, i64) = ("", most + 1, 0)
+        // "æ" can be written with two letters, so a word can be some shorter than what was typed.
+        let r: bsqlite.RowSet = d.rows("SELECT word, times FROM terms WHERE long >= ? AND long <= ?", [num(long - most.to_i64() - 2), num(long + most.to_i64())])?
+        for i in 0..r.len() {
+            let have: str = text(r, i, 0)
+            if core.mistakes_in(word, have, most) is .Some(n) && (n < least || n == least && int(r, i, 1) > times) {
+                best = have
+                least = n
+                times = int(r, i, 1)
+            }
+        }
+        best
+    } })
+    if near is .Some(w) && w.len() > 0 && w != word { .Some(w.clone()) } else { .None }
+}
