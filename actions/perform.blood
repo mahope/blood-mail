@@ -20,11 +20,18 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             .Threads { list: s.threads(scope, before, std.num.min(limit, MOST))? }
         }
         .ListBin { before, limit } => .Threads { list: s.threads(.Bins { accounts: accounts.clone() }, before, std.num.min(limit, MOST))? },
-        .Read { message } => .Mail { mail: read(mut s, who, message)? },
+        .Read { message } => .Mail { mail: read(mut s, who, message, true)? },
         .ReadThread { thread, near } => {
             let ids: Vec<i64> = s.thread(thread, near)?
             let list: Vec<Mail> = []
-            for i in ids.len() - std.num.min(ids.len(), MOST_READ)..ids.len() { list.push(read(mut s, who, ids[i])?) }
+            // The newest are looked at first, and shown last.
+            let looked: u64 = 0
+            for i in 0..std.num.min(ids.len(), MOST_READ) {
+                let mail: Mail = read(mut s, who, ids[ids.len() - 1 - i], looked < MOST_SEALS)?
+                if mail.seal is .Some(_) { looked += 1 }
+                list.push(mail)
+            }
+            list.reverse()
             .Thread { list, total: ids.len() }
         }
         .Search { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), true, now)?,
@@ -36,13 +43,13 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         }
         .FindPeople { query, limit, .. } => .People { list: s.people(accounts, query, std.num.min(limit, MOST))? },
         .MessageMarkdown { message } => {
-            let raw: Vec<u8> = s.raw(message)?
+            let raw: Vec<u8> = bytes_of_message(mut s, message)?
             .Markdown { text: parsed(raw)?.markdown(raw), threads: [], missing: [] }
         }
         .ThreadMarkdown { thread } => one_thread(mut s, thread)?,
         .ThreadsMarkdown { threads } => together(mut s, who, threads)?,
         .GetAttachment { message, number } => {
-            let raw: Vec<u8> = s.raw(message)?
+            let raw: Vec<u8> = bytes_of_message(mut s, message)?
             let m: core.Message = parsed(raw)?
             let files: Vec<core.Attachment> = m.attachments(raw)
             if number == 0 || number > files.len() { fail .NotFound { what: "attachment $number" } }
@@ -501,7 +508,7 @@ priv fn sheet_of(mut s: store.Store, who: Caller, draft: store.Draft) -> Sheet n
     }
     let of_page: u64 = 0
     if out.draft.about is .Some(about) && (draft.quote || draft.kind is .Reply) {
-        let raw: Vec<u8> = s.raw(about)?
+        let raw: Vec<u8> = bytes_of_message(mut s, about)?
         let m: core.Message = parsed(raw)?
         if draft.quote {
             out.quoted = m.quoted(raw, if draft.kind is .Forward { .Forward } else { .One })
@@ -534,7 +541,7 @@ struct Piece { id: i64, file: File }
 priv fn pieces(mut s: store.Store, draft: store.Draft) -> Vec<Piece> needs { std.sys.Fs } fails { store.Error } {
     let out: Vec<Piece> = []
     if draft.kind is .Forward && draft.about is .Some(about) {
-        let raw: Vec<u8> = s.raw(about)?
+        let raw: Vec<u8> = bytes_of_message(mut s, about)?
         let without: Vec<i64> = s.left_behind(draft.id)?
         let list: Vec<File> = files_of(parsed(raw)?, raw)
         for i in 0..list.len() { if !without.contains(i.to_i64() + 1) { out.push(Piece { id: -1 - i.to_i64(), file: list[i].clone() }) } }
@@ -640,7 +647,7 @@ priv fn one_thread(mut s: store.Store, thread: i64) -> Output needs { std.sys.Fs
     let w: core.ThreadWriter = core.ThreadWriter.new()
     let ids: Vec<i64> = s.thread(thread)?
     for id in ids {
-        let raw: Vec<u8> = s.raw(id)?
+        let raw: Vec<u8> = bytes_of_message(mut s, id)?
         w.add(parsed(raw)?, raw)
     }
     let (topic, _) = topic_of(mut s, ids)?
@@ -664,7 +671,7 @@ fn together(mut s: store.Store, who: Caller, threads: Vec<i64>, limit: u64 = cor
         if w.has_room(size) {
             w.start(topic)
             for id in ids {
-                let raw: Vec<u8> = s.raw(id)?
+                let raw: Vec<u8> = bytes_of_message(mut s, id)?
                 if !w.add(parsed(raw)?, raw) { break }
             }
             w.end()
@@ -710,8 +717,15 @@ priv fn parsed(raw: Vec<u8>) -> core.Message fails { store.Error } {
     }
 }
 
-priv fn read(mut s: store.Store, who: Caller, id: i64) -> Mail needs { std.sys.Fs } fails { store.Error } {
-    let raw: Vec<u8> = s.raw(id)?
+/// `look`: whether the signature is looked at.
+priv fn read(mut s: store.Store, who: Caller, id: i64, look: bool) -> Mail needs { std.sys.Fs } fails { store.Error } {
+    let came: Vec<u8> = s.raw(id)?
+    let seal: Option<Seal> = seal_of(parsed(came)?, came, [], look)
+    shown_mail(mut s, who, id, unfolded(came), seal)?
+}
+
+/// The message `id` with what is in `raw`, which is another form of it.
+priv fn shown_mail(mut s: store.Store, who: Caller, id: i64, raw: Vec<u8>, seal: Option<Seal>) -> Mail needs { std.sys.Fs } fails { store.Error } {
     let m: core.Message = parsed(raw)?
     let to: str = ""
     for a in m.to {
@@ -730,6 +744,7 @@ priv fn read(mut s: store.Store, who: Caller, id: i64) -> Mail needs { std.sys.F
         files: files_of(m, raw),
         folders: s.folders_of(id)?,
         labels: s.labels(id)?,
+        seal: seal.clone(),
     }
 }
 
@@ -767,7 +782,7 @@ priv fn by_thread(mut s: store.Store, query: str, accounts: Vec<i64>, before: Op
             let why: Option<core.Excerpt> = .None
             if q.terms.len() > 0 && t.newest.size <= left {
                 left -= t.newest.size
-                let raw: Vec<u8> = s.raw(t.newest.id)?
+                let raw: Vec<u8> = bytes_of_message(mut s, t.newest.id)?
                 why = parsed(raw)?.excerpt(raw, q)
             }
             list.push(Hit { thread: t.clone(), why, binned: s.is_binned(t.newest)? })
