@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Looks at the process that makes the second index, as it is with a real daemon: that it ends with it, that only one has the index, and that a
-search works without it. ROUNDS says how often it is killed at any
-time, and SEED which times those are. Usage: scripts/search-process-test.py MAIL, where MAIL is a program that is built with the index switched on."""
+search works without it. Usage: scripts/search-process-test.py MAIL, where MAIL is a program that is built with the index switched on.
+ROUNDS says how often it is killed at any time, and SEED which times those are."""
 import json
 import os
 import random
