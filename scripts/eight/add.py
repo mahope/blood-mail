@@ -17,7 +17,7 @@
 import datetime, json, pathlib, subprocess, sys, time, zoneinfo
 
 ROOM = 4_000_000_000  # bytes of memory that must be free there before each account and while its mail comes
-VERSION = "0.1.7"
+VERSION = "0.1.8"
 WAIT = 45 * 60  # seconds for one account to have all its mail
 PART = pathlib.Path(__file__).resolve().with_name("pc.py")
 # One item with exactly this name, or more with the same password. Anything else gives nothing.
