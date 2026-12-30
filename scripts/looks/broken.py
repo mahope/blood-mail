@@ -254,12 +254,7 @@ def one(kind, name, write, stack=None, filtered=False):
                 ROWS.append(("filter alone", name, "exit %d" % f.returncode, 0, 0, took + f.stderr.decode("utf-8", "replace")[:3000]))
             return
         FILTERED.append(int(took))
-        # Whatever was asked for is this picture.
-        os.makedirs(os.path.join(folder, "p"), exist_ok=True)
-        with open(os.path.join(SEEDS, "whole.png"), "rb") as f:
-            data = f.read()
-        for i in range(9):
-            write_file(os.path.join(folder, "p", str(i)), data)
+        # Nothing that was asked for is here, as before the owner says yes.
         page = os.path.join(folder, "paged.html")
     end, seconds, megabytes, words = run(page, name, stack, keep=BEFORE is not None)
     if BEFORE and name.split("-")[0] == "f":
@@ -323,6 +318,13 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pages.py")) 
     exec("SMALL = {" + f.read().split("SMALL = {", 1)[1].split("\n}", 1)[0] + "\n}")
 for m in mails.MAILS:
     jobs.append(("mail/filter", "f-mail-" + m[0], text_job("", m[2]), BIG, True))
+# The first three have to change with the new rule, or it was never tried. The last two may not.
+IMG = "<table width=300 border=1><tr><td>%s<td>some words that stand beside it</table>"
+SMALL["wait-most"] = IMG % "<img src='https://example.com/a.png' alt='A picture' width=600 height=300 style='max-width:100%;height:auto'>"
+SMALL["wait-wide"] = IMG % "<img src='https://example.com/a.png' alt='A picture' height=100 style='width:100%'>"
+SMALL["wait-cell"] = "<table><tr><td width=200>%s<td width=200>beside</table>" % "<img src='https://example.com/a.png' alt='A picture' width=564 height=282 style='max-width:100%'>"
+SMALL["wait-plain"] = IMG % "<img src='https://example.com/a.png' alt='A picture' width=120 height=60>"
+SMALL["wait-none"] = IMG % "no picture"
 for k, v in SMALL.items():
     jobs.append(("mail/filter", "f-small-" + k, text_job("", "<!DOCTYPE html>" + v), BIG, True))
 for i in range(COUNT * 5):
@@ -346,6 +348,8 @@ for name, (tag, css) in KINDS.items():
         for mb in (32, 64):
             jobs.append(("deep %s %d" % (name, mb), "d-%s-%d-%d" % (name, mb, n), text_job("", "<!DOCTYPE html><style>%s</style>%sx" % (css, tag * n)), mb << 20))
 
+# Only what is drawn by both.
+jobs = [j for j in jobs if j[1].startswith("f-")]
 began = time.monotonic()
 with ThreadPoolExecutor(os.cpu_count()) as pool:
     for done in [pool.submit(one, *j) for j in jobs]:
