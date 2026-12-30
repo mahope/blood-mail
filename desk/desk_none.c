@@ -42,3 +42,9 @@ int32_t mail_desk_put(int32_t left, int32_t top, int32_t right, int32_t bottom, 
     (void)whole;
     return 0;
 }
+
+int64_t mail_desk_downloads(uint8_t *out, size_t room) {
+    (void)out;
+    (void)room;
+    return 0;
+}

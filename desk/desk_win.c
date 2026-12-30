@@ -207,3 +207,15 @@ int32_t mail_desk_put(int32_t left, int32_t top, int32_t right, int32_t bottom, 
     if (whole) ShowWindow(h, SW_SHOWMAXIMIZED);
     return 1;
 }
+
+/* The one that is set under "Location" in the properties of the folder, which can be on another drive or in OneDrive. */
+int64_t mail_desk_downloads(uint8_t *out, size_t room) {
+    wchar_t *path = NULL;
+    int64_t n = 0;
+    if (room > 0 && room < 0x10000 && SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Downloads, 0, NULL, &path)) && path) {
+        size_t length = wcslen(path);
+        if (length > 0 && length < 0x8000) n = WideCharToMultiByte(CP_UTF8, 0, path, (int)length, (char *)out, (int)room, NULL, NULL);
+    }
+    CoTaskMemFree(path);
+    return n > 0 ? n : 0;
+}

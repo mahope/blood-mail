@@ -17,6 +17,9 @@ int32_t mail_desk_held(void);
    back when the button is let go: 1 is that somebody took copies of them, 0 is that nobody did or that this system cannot, and -1 is failed. */
 int32_t mail_desk_drag(const uint8_t *paths, size_t length);
 
+/* The folder where the owner of this computer has what is fetched, in UTF-8: how long its path is, or 0 when the system does not say it. */
+int64_t mail_desk_downloads(uint8_t *out, size_t room);
+
 /* Where the window of this thread is on the screen. `mail_desk_at` looks, and gives 1 when there is one and the system says it, and 0 otherwise.
    Then `mail_desk_side` gives what was seen: 0 to 3 are left, top, right and bottom, as the system counts them, and 4 is 1 when it is as large as the
    screen now. The sides are those from before that. */

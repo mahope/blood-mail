@@ -73,3 +73,13 @@ int32_t mail_desk_put(int32_t left, int32_t top, int32_t right, int32_t bottom, 
         return 0;
     }
 }
+
+int64_t mail_desk_downloads(uint8_t *out, size_t room) {
+    @autoreleasepool {
+        NSArray<NSString *> *all = NSSearchPathForDirectoriesInDomains(NSDownloadsDirectory, NSUserDomainMask, YES);
+        NSData *path = [all.firstObject dataUsingEncoding:NSUTF8StringEncoding];
+        if (!path || path.length == 0 || path.length > room) return 0;
+        memcpy(out, path.bytes, path.length);
+        return (int64_t)path.length;
+    }
+}
