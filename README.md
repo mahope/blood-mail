@@ -487,6 +487,12 @@ address whose servers the program knows, such as one at gmail.com.
 When the domain does not say where its mail is, the usual names are given as **a guess**, and called that. In JSON `found` is `false` then, and the
 names are in `guess` and not in `servers`. When only the server for reading is known, the one for sending is the guess, and the only one in `guess`. When there is no answer, or it is not a domain on the internet, it says why, and the exit code is not 0.
 
+**Removing an account** (`mail account remove ACCOUNT`, or "Remove an account" in the app) is not the same as deleting mail, unless the account has no server. Deleting moves a message to the trash, also on the server.
+Removing an account takes the copy on this computer away, with its passwords. Nothing goes to the trash, and nothing is changed on the server. What is only here is lost: sent mail that the server has no copy of yet, changes that it has not got yet, drafts, signatures that no other account uses, what is snoozed, reminders and the settings of the account.
+**The mail of an account without a server, such as mail that you imported, is deleted, and that can be the only copy.** The account is gone at once. What is left of its text in the file is cleared away a little later, when nobody uses the program. It needs free room on the disk, and cannot be done with more than about 1 GB of mail. The app and `build/mail status` say so until it is
+done ([how, and what can stand in the way](docs/adr/0026-what-a-removed-account-leaves.md)). Copies made with `build/mail backup` still have it. So have the copies that an update made
+beside the store: most go after about seven days, but not on Android, in a program that you built yourself only with a command while no daemon runs, and never one named `mail.db.damaged` ([which, and for how long](docs/adr/0026-what-a-removed-account-leaves.md#what-still-has-the-account)).
+
 **An account on an IMAP server** has one address for reading, and another for sending:
 
 ```sh
@@ -606,6 +612,23 @@ Windows and a Mac they do not: a crash report there can have a password in it.
 **Building.** What you use, and what is released, is built with `--release`. A build with `--dev` is only for working on the
 code.
 
+## The same accounts on several devices
+
+This is new, and has only been used in tests. A server that you run yourself (the package `hub`) keeps your accounts, signatures and names the same on
+your devices. All of it is encrypted before it leaves a device, and the server has no key. **No mail and no password for mail travels.** A daemon has to run.
+
+```sh
+build/mail devices create https://sync.example.com me@example.com --device Desk     # asks for a password and the invitation, and shows a code
+build/mail devices sign-in https://sync.example.com me@example.com --device Laptop  # on the next one: the password and the code
+build/mail devices                       # how it goes, and what it asks you
+build/mail devices answer 1 yes
+build/mail devices new-key --without Laptop
+```
+
+Write the code down. Nobody can give you another one, and it is needed with the password on each new device. A new device shows you which devices are there
+before it takes anything, and the others ask you about the new one. An account that comes from another device is read-only and has no password there, until
+you give it one with `mail account password` and open it with `mail account read-only ACCOUNT off`. An agent sees only how it goes and how many questions wait.
+
 ## New versions
 
 This is about the programs from the [releases](https://github.com/mahope/blood-mail/releases). What you build yourself never asks the internet for a
@@ -628,7 +651,7 @@ minutes and nothing is being sent. Then one line says it. Only you can do or see
 - **A new version is tried first.** If it fails twice, the one before is used again by itself. Nothing is sent or changed before it has worked. If it is stopped before that, the audit log does not say
   what you looked at meanwhile.
 - **When the store changes, a copy is made first**, and kept beside it for seven days as `mail.db.kept`. You can go back to it, but what you wrote since is
-  lost, and mail that waited to be sent is a draft again. Changes that a server had not got are not done. The copy also has what you have deleted since. When another
+  lost, and mail that waited to be sent is a draft again. Changes that a server had not got are not done. The copy also has what you have deleted since, and accounts that you have removed. When another
   version has come after that, or you came from a version before 0.1.3, the copy cannot be used.
 - **It needs room for two copies of your mail** while the store is changed, and a fifth of one and 67 MB more. On a disk where a file cannot have two names it is three copies, but not for a version that you install by hand. The second one has `original` in its name, and no version puts it back by itself. It goes seven days after a new version has worked. If the new version did not work and you stay with 0.1.3 or older, it stays until you remove it.
 - **Nothing is put in place** where another program or an administrator looks after the files. Then you are only told.

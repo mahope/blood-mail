@@ -1,0 +1,178 @@
+namespace devices
+
+// How the accounts and signatures here look as pieces, and how pieces from other devices are put into the store. Everything from outside is as hostile
+// here as a mail is: one of the devices can be stolen.
+
+/// One account or one address here, with what its piece has to say.
+struct Local { kind: str, account: i64, address: str, now: Fields }
+
+const ACCOUNT: str = "account"
+const SIGNING: str = "signing"
+/// A piece for something that has another piece too. Two devices made one each at the same time. It is removed from the server.
+const DOUBLE: str = "double"
+
+/// What a removed piece says.
+fn removed_mark(kind: str) -> Fields { Fields.of([("kind", kind.clone()), ("removed", "yes")]) }
+
+/// The accounts that have a server, as they are now.
+fn accounts_here(mut s: store.Store) -> Vec<Local> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<Local> = []
+    for a in s.accounts()? {
+        let .Some(v) = s.server(a.id)? else { continue }
+        let f: Fields = Fields.of([("kind", ACCOUNT), ("name", a.name.clone()), ("address", a.address.clone()), ("url", v.url.clone()), ("user", v.user.clone()), ("provider", v.provider.clone())])
+        if store.needs_outlet(v.url) { f.set("senders", std.text.join(s.senders(a.id)?, "\n")) }
+        if s.outlet(a.id)? is .Some(o) {
+            f.set("send_url", o.url)
+            f.set("send_user", o.user)
+        }
+        out.push(Local { kind: ACCOUNT, account: a.id, address: "", now: f })
+    }
+    out
+}
+
+/// Whether both say that they are the same mail account. Nothing here can change these, so another one with the same number is not the same account.
+fn same_account(a: Fields, b: Fields) -> bool {
+    for name in ["address", "url", "user"] { if a.get(name) != b.get(name) { return false } }
+    a.get("url") != ""
+}
+
+/// The piece that an account here belongs to, when it is shared.
+fn piece_of(pieces: Vec<store.DevicePiece>, account: i64) -> Option<store.DevicePiece> {
+    for p in pieces { if p.kind == ACCOUNT && p.account == account && !p.removed { return .Some(p.clone()) } }
+    .None
+}
+
+/// What is said about the addresses of an account. `name` is the piece of the account. Without anything said there is nothing to share, unless there is
+/// a piece already.
+fn signings_here(mut s: store.Store, account: i64, name: str, pieces: Vec<store.DevicePiece>) -> Vec<Local> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<Local> = []
+    for x in s.signings(account)? {
+        let address: str = if x.own { "" } else { x.address.lower() }
+        let quiet: bool = x.used is .Account && x.answers is .Account && x.name == "" && x.long.is_empty() && x.short.is_empty() && x.lent.id == 0
+        if quiet && !pieces.view_of().any({ p => p.kind == SIGNING && p.account == account && p.address == address && !p.removed }) { continue }
+        out.push(Local { kind: SIGNING, account, address: address.clone(), now: signing_fields(x, name, address, pieces) })
+    }
+    out
+}
+
+priv fn signing_fields(x: store.Signing, name: str, address: str, pieces: Vec<store.DevicePiece>) -> Fields {
+    let f: Fields = Fields.of([("kind", SIGNING), ("account", name.clone()), ("address", address.clone()), ("used", x.used.name()), ("answers", x.answers.name()), ("name", x.name.clone()), ("long", sign_text(x.long)), ("short", sign_text(x.short))])
+    // One of an account that is not shared cannot be named to the others.
+    if x.lent.id != 0 && piece_of(pieces, x.lent.account) is .Some(p) { f.set("lent", "${p.name} ${x.lent.address.lower()}") }
+    f
+}
+
+/// A signature is one text, so that no device puts the words of one under the HTML of another.
+priv fn sign_text(s: store.Sign) -> str { if s.is_empty() { "" } else { Fields.of([("text", s.text.clone()), ("html", s.html.clone()), ("name", s.name.clone())]).json() } }
+
+/// The signature that was written as one text, with HTML that is safe to show and to send, or nothing.
+priv fn sign_from(text: str) -> Option<store.Sign> {
+    if text == "" { return .Some(store.Sign {}) }
+    let f: Fields = Fields.read(text)?
+    let html: str = ""
+    if f.get("html") != "" {
+        let r: Option<safe.Signature> = try safe.clean_signature(f.get("html"))
+        html = r?.html.clone()
+    }
+    .Some(store.Sign { text: core.clean_text(f.get("text")), html, name: f.get("name") })
+}
+
+// ---- from outside
+
+/// Why something was not put in place here.
+priv fn odd(why: str) -> store.Error { .Invalid { why: why.clone() } }
+
+/// Makes an account that came from another device. It is read-only here and has no password, until the owner says something else on this device.
+/// Where it sends is noted, and there is no password for that either.
+fn make_account(mut s: store.Store, f: Fields) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    let url: str = f.get("url")
+    let parsed: Option<net.Address> = try net.Address.parse(url)
+    let .Some(at) = parsed else { fail odd("another device has an account with an address of a server that cannot be used") }
+    if at.is_post() || at.text() != url || vault.refuses(url) is .Some(_) { fail odd("another device has an account with an address of a server that cannot be used") }
+    let (address, user): (str, str) = (core.clean_line(f.get("address")), core.clean_line(f.get("user")))
+    if address != f.get("address") || user != f.get("user") || user == "" || user.len() > MOST_NAME || address.len() > MOST_NAME { fail odd("another device has an account that cannot be used here") }
+    let provider: str = f.get("provider")
+    // What the owner signs in with there goes to the server of that provider and to no other.
+    if provider != "" && !(oauth.known(provider) is .Some(p) && net.same_place(p.mail, url)) { fail odd("another device has an account that signs in at ${core.clean_line(provider)}, with a server that is not theirs") }
+    if provider != "" && s.client_of(provider)? is .None { fail odd("another device has an account that signs in at ${core.clean_line(provider)}. Set the client id for that here first") }
+    let (senders, outlet): (Vec<str>, Option<store.Login>) = ([], .None)
+    if store.needs_outlet(url) {
+        senders = [l.clone() for l in f.get("senders").split("\n") if l != ""]
+        if can_send_through(f.get("send_url")) { outlet = .Some(store.Login { url: f.get("send_url"), user: core.clean_line(f.get("send_user")) }) }
+    }
+    s.receive_account(free_name(mut s, f.get("name"), address)?, address, store.Login { url, user }, provider, senders, outlet)?
+}
+
+priv const MOST_NAME: u64 = 320
+
+/// Whether this is an address to send through that a password may go to.
+fn can_send_through(url: str) -> bool {
+    let r: Option<net.Address> = try net.Address.parse(url)
+    r is .Some(a) && a.is_post() && a.text() == url && vault.refuses(url) is .None
+}
+
+/// The name, or another one when an account here is called that already.
+priv fn free_name(mut s: store.Store, wanted: str, address: str) -> str needs { std.sys.Fs } fails { store.Error } {
+    let name: str = core.clean_line(core.without_hidden(wanted)).trim().clone()
+    if name == "" || name.len() > MOST_NAME { name = if address == "" { "account" } else { address.clone() } }
+    let have: Vec<str> = [a.name.clone() for a in s.accounts()?]
+    if !have.contains(name) { return name }
+    let n: u64 = 2
+    while have.contains("$name ($n)") { n += 1 }
+    "$name ($n)"
+}
+
+/// Makes the addresses that an account sends from these. One that is no address is left out.
+fn set_senders(mut s: store.Store, account: i64, lines: str) needs { std.sys.Fs } fails { store.Error } {
+    if !(s.server(account)? is .Some(v) && store.needs_outlet(v.url)) { return }
+    let want: Vec<str> = [l.clone() for l in lines.split("\n") if l != ""]
+    let have: Vec<str> = s.senders(account)?
+    for h in have { if !want.view_of().any({ w => w.lower() == h.lower() }) { s.set_sender(account, h, false)? } }
+    for w in want {
+        if have.view_of().any({ h => h.lower() == w.lower() }) { continue }
+        let r: Result<(), store.Error> = try s.set_sender(account, w, true)
+        if r is .Err(e) && !(e is .Invalid(_)) { fail e.clone() }
+    }
+}
+
+/// Makes what is said about an address here as `want` says. Gives false when the account does not send from it, as far as is known here now.
+/// What cannot be done is left as it is: a signature that is not there cannot be used, and the text of another device is not to stop everything.
+fn put_signing(mut s: store.Store, account: i64, address: str, want: Fields, pieces: Vec<store.DevicePiece>) -> bool needs { std.sys.Fs } fails { store.Error } {
+    if address != "" && !s.signings(account)?.view_of().any({ x => x.address.lower() == address }) { return false }
+    let now: store.Signing = s.signing(account, address)?
+    for (text, old, short) in [(want.get("long"), now.long.clone(), false), (want.get("short"), now.short.clone(), true)] {
+        let .Some(new) = sign_from(text) else { continue }
+        if (new.text != old.text || new.html != old.html) && !(new.is_empty() && old.is_empty()) {
+            // There can be a short one where the long one is turned off, and it is written first.
+            if short && now.used is .None { settle(try s.use_sign(account, address, .Some(.Account), .None))? }
+            settle(try s.set_sign(account, address, short, store.Sign { text: new.text.clone(), html: new.html.clone() }))?
+        }
+        let there: store.Signing = s.signing(account, address)?
+        let id: i64 = if short { there.short.id } else { there.long.id }
+        if id != 0 { settle(try s.name_sign(id, new.name))? }
+    }
+    if core.clean_line(want.get("name")) != now.name { settle(try s.set_name(account, address, want.get("name")))? }
+    let (used, answers): (Option<store.Used>, Option<store.Answers>) = (store.Used.from_name(want.get("used")), store.Answers.from_name(want.get("answers")))
+    let lent: i64 = lent_here(mut s, want.get("lent"), pieces)?
+    if lent != 0 {
+        settle(try s.use_sign(account, address, .None, .None, .Some(lent)))?
+        if used is .Some(u) && u != .Own { settle(try s.use_sign(account, address, used, .None))? }
+    } else {
+        settle(try s.use_sign(account, address, used, .None))?
+    }
+    settle(try s.use_sign(account, address, .None, answers))?
+    true
+}
+
+/// Only what is wrong with the store itself stops it.
+priv fn settle(r: Result<(), store.Error>) fails { store.Error } { if r is .Err(e) && !(e is .Invalid(_)) && !(e is .NotFound(_)) { fail e.clone() } }
+
+/// The number here of a signature that another address has: the piece of its account, and that address.
+priv fn lent_here(mut s: store.Store, said: str, pieces: Vec<store.DevicePiece>) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    let cut: u64 = said.find(" ") ?? return 0
+    for p in pieces {
+        if p.name != said[0..cut] || p.kind != ACCOUNT || p.account <= 0 || p.removed { continue }
+        for x in s.signings(p.account)? { if x.address.lower() == said[cut + 1..] { return x.long.id } }
+    }
+    0
+}

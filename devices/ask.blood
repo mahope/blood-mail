@@ -1,0 +1,307 @@
+namespace devices
+
+// What waits for the owner: another list of devices, another key, and what was taken away elsewhere. The bytes that a question is about are kept with
+// it, and are read again when the answer comes, with what this device has at that moment.
+
+/// The sum of exactly what the owner is shown, with the keys that the names stand for.
+priv fn seen_sum(d: share.Difference, l: share.Losses, account: [u8; 16]) -> str {
+    let parts: Vec<str> = [list_json(x, account) for x in [d.added.clone(), d.gone.clone(), d.swapped.clone(), d.renamed.clone()]]
+    for x in [l.in_use.clone(), l.unheard.clone()] { parts.push(std.text.join([std.enc.hex_str(n) for n in x], " ")) }
+    std.enc.hex_str(std.crypto.sha256(std.text.join(parts, "\n")))
+}
+
+priv fn names_of(list: [share.Device]) -> str { std.text.join([x.name.clone() for x in list], ", ") }
+
+/// The difference in words. Each name is one that is safe to show, because `share` refuses others.
+priv fn in_words(d: share.Difference) -> str {
+    let out: Vec<str> = []
+    if d.added.len() > 0 { out.push("New: ${names_of(d.added)}") }
+    if d.gone.len() > 0 { out.push("Taken out: ${names_of(d.gone)}") }
+    if d.swapped.len() > 0 { out.push("Has other keys than before, or the name of another device: ${names_of(d.swapped)}") }
+    if d.renamed.len() > 0 { out.push("Has another name now: ${names_of(d.renamed)}") }
+    std.text.join(out, ". ")
+}
+
+/// What a piece is, for the owner.
+fn label(f: Fields) -> str {
+    let address: str = core.clean_line(f.get("address"))
+    if f.get("kind") == ACCOUNT { "the account ${core.clean_line(f.get("name"))}${if address == "" { "" } else { " ($address)" }}" } else if f.get("kind") == SIGNING { "the name and signatures of ${if address == "" { "an account" } else { address }}" } else { "something that this version of the program does not know" }
+}
+
+/// What this device knows about the pieces, as `share` wants it.
+priv fn pieces_of(mut s: store.Store) -> share.Pieces needs { std.sys.Fs } fails { store.Error } {
+    let held: Vec<share.Held> = []
+    for p in s.device_pieces()? { if p.is_sent() && id_of(p.name) is .Some(name) { held.push(share.Held { name, removed: p.removed }) } }
+    let gone: Vec<[u8; 16]> = []
+    for g in s.device_gone()? { if id_of(g) is .Some(name) && !held.view_of().any({ h => h.name == name }) { gone.push(name) } }
+    share.Pieces.known(held, gone)
+}
+
+/// An answer that could not be acted upon: when that is tried again, and why the owner has to wait, when somebody can say it.
+struct Late { id: i64, at: i64, why: str }
+
+priv const LATE: i64 = 60
+
+/// Does what follows from the answers. A yes is only for what was shown. An answer that cannot be acted upon now, such as a yes to removing an account
+/// that still has something to send, waits by itself, and only what has really changed is told.
+fn Desk.act(mut d: Desk, mut s: store.Store, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let answered: Vec<store.DeviceQuestion> = [q.clone() for q in s.device_questions()? if !(q.reply is .Open)]
+    d.late = [l.clone() for l in d.late if answered.view_of().any({ q => q.id == l.id })]
+    for q in answered {
+        // The clock can have been set back.
+        if d.late.view_of().any({ l => l.id == q.id && l.at > now && l.at <= now + LATE }) { continue }
+        // Also when something goes wrong on the way, it is not tried again at once.
+        d.late = [l.clone() for l in d.late if l.id != q.id]
+        d.late.push(Late { id: q.id, at: now + LATE, why: "" })
+        let due: i64 = d.due
+        d.due = now
+        d.follow_answer(mut s, q, now)?
+        if s.device_questions()?.view_of().any({ x => x.id == q.id }) {
+            if d.due == now { d.due = due }
+            continue
+        }
+        d.late = [l.clone() for l in d.late if l.id != q.id]
+        d.seen = .None
+        d.moved = true
+    }
+}
+
+priv fn Desk.follow_answer(mut d: Desk, mut s: store.Store, q: store.DeviceQuestion, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let .Some(w) = s.devices()? else { return s.end_question(q.id)? }
+    let yes: bool = q.reply is .Yes
+    match q.kind {
+        "list" if yes => d.list_came(mut s, w, q.number, q.sealed, .Some(q.clone()), now)?,
+        "list" => {
+            s.set_devices(store.Devices { refused_list: q.number, ..w.clone() })?
+            s.end_question(q.id)?
+            let _ = s.log("program", "refuse-list", 0, "done", now)?
+        }
+        "key" if yes => d.follow(mut s, w, q.sealed, .Some(q.clone()), now)?,
+        "key" => {
+            s.set_devices(store.Devices { refused_key: q.number, ..w.clone() })?
+            s.end_question(q.id)?
+            let _ = s.log("program", "refuse-key", 0, "done", now)?
+        }
+        "account" | "missing" => d.act_on_account(mut s, q, yes, now)?,
+        "sending" => {
+            if yes && s.device_piece(q.piece)? is .Some(p) {
+                change_sending(mut s, p)?
+                d.touched.push(p.account)
+            }
+            s.end_question(q.id)?
+        }
+        _ => s.end_question(q.id)?,
+    }
+}
+
+/// The account was removed on another device, or is not on the server. Yes takes it away here too.
+priv fn Desk.act_on_account(mut d: Desk, mut s: store.Store, q: store.DeviceQuestion, yes: bool, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    let .Some(p) = s.device_piece(q.piece)? else { return s.end_question(q.id)? }
+    let then: Fields = Fields.read(p.here) ?? Fields.none()
+    if yes {
+        for l in accounts_here(mut s)? {
+            if l.account != p.account || !same_account(l.now, then) { continue }
+            let r: Result<(), store.Error> = try s.remove_account(l.account)
+            if r is .Err(.Invalid { why }) {
+                // Something has not been sent yet, for example. It is tried again.
+                for i in 0..d.late.len() { if d.late[i].id == q.id { d.late[i].why = why.clone() } }
+                return d.problem(mut s, why)?
+            }
+            r?
+            d.touched.push(l.account)
+            let _ = try d.vault.forget(l.now.get("name"))
+            let _ = s.log("program", "remove-account", l.account, "done", now)?
+        }
+    }
+    // Without its row, one that stays is a new one for the other devices. With it, it stays apart.
+    let left: store.DevicePiece = s.device_piece(q.piece)? ?? p.clone()
+    if q.kind == "missing" || (!left.is_sent() && !left.apart) { s.drop_device_piece(p.name)? }
+    s.end_question(q.id)?
+}
+
+/// Reads a list of devices, and takes it when nobody has to be asked or the owner has said yes to just this.
+fn Desk.list_came(mut d: Desk, mut s: store.Store, w: store.Devices, number: i64, sealed: Vec<u8>, asked: Option<store.DeviceQuestion>, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let .Some(k) = d.keys(mut s, w, now)? else { return }
+    let r: Result<(), store.Error> = try d.look_at_list(mut s, w, k, number, sealed, asked, now)
+    k.wipe()
+    r?
+}
+
+priv fn Desk.look_at_list(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, number: i64, sealed: Vec<u8>, asked: Option<store.DeviceQuestion>, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    let known: Vec<share.Device> = list_of(w.known)
+    let id: i64 = if asked is .Some(q) { q.id } else { 0 }
+    let r: Result<share.FetchedList, share.Error> = try k.key.open_devices(k.account, number.to_u64(), w.list.to_u64(), known, last_of(w), sealed)
+    let list: share.FetchedList = match r {
+        .Ok(l) => l.clone(),
+        .Err(e) => {
+            // One that was asked about can belong to a key that is gone. The newest is fetched again.
+            if id != 0 { s.end_question(id)? }
+            d.problem(mut s, e.text())?
+            if id == 0 && w.errand == "new-key" {
+                return d.pass_over(mut s, number, "It could not be read", now)?
+            }
+            d.later(now, if id == 0 { EVERY } else { 0 })
+            return
+        }
+    }
+    let diff: share.Difference = list.difference.clone()
+    let sum: str = seen_sum(diff, share.Losses.none(), k.account)
+    let me: share.Device = k.mine.device(w.device)
+    // This device put itself there, and the answer was lost.
+    let only_me: bool = known.len() > 0 && diff == share.Difference { added: [me], ..share.Difference.none() }
+    if diff.is_empty() || only_me || (asked is .Some(q) && q.seen == sum) {
+        let taken: Result<share.DeviceList, share.Error> = try list.take(diff, share.Here { known, key: w.key.to_u64(), list: w.list.to_u64() })
+        match taken {
+            .Ok(l) => {
+                s.take_list(store.Devices { known: list_json(l.devices, k.account), list: number, refused_list: 0, problem: "", ..w.clone() }, id)?
+                if id != 0 { let _ = s.log("program", "take-list", 0, "done", now)? }
+                d.moved = true
+                return
+            }
+            .Err(e) => {
+                if id != 0 { s.end_question(id)? }
+                d.problem(mut s, e.text())?
+                d.later(now, EVERY)
+                return
+            }
+        }
+    }
+    // Somebody is being taken out, and what that one wrote cannot be told from what others wrote. Whoever came since then signs in again.
+    if w.errand == "new-key" && w.without != "" { return d.pass_over(mut s, number, in_words(diff), now)? }
+    let words: str = if known.len() == 0 { "These devices are signed in to the account: ${names_of(diff.added)}. Yes, if all of them are yours. This one is put beside them" } else { "The list of devices is not as this device knew it. ${in_words(diff)}. Yes, if you did that. No keeps the list as it was here, and then only a new key shuts out who wrote it" }
+    s.ask_devices(store.DeviceQuestion { kind: "list", number, sealed: sealed.clone(), seen: sum, words, at: now })?
+    d.moved = true
+}
+
+/// A list that the new key does not wait for. It counts as one that got a no, or whoever wrote it could never be taken out. The new key comes with
+/// another list. The owner has not seen this one, and is told `what` it was.
+priv fn Desk.pass_over(mut d: Desk, mut s: store.Store, number: i64, what: str, now: i64) needs { std.sys.Fs } fails { store.Error } {
+    s.ask_devices(store.DeviceQuestion { kind: "passed", number, words: "While a new key was asked for here, the server had a list of devices that you have not seen. $what. It was passed over. If you added a device at that time, it has to sign in again with the new code. The answer only takes this away", at: now })?
+    d.moved = true
+    if s.devices()? is .Some(x) { s.set_devices(store.Devices { refused_list: number, ..x.clone() })? }
+    if d.seen is .Some(v) && v.list != number { d.again(now) }
+}
+
+/// Reads a change of the account key, and follows it when nobody has to be asked or the owner has said yes to just this.
+fn Desk.follow(mut d: Desk, mut s: store.Store, w: store.Devices, change: Vec<u8>, asked: Option<store.DeviceQuestion>, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let .Some(k) = d.keys(mut s, w, now)? else { return }
+    let r: Result<(), store.Error> = try d.look_at_key(mut s, w, k, change, asked, now)
+    k.wipe()
+    r?
+}
+
+priv fn Desk.look_at_key(mut d: Desk, mut s: store.Store, w: store.Devices, k: Keys, change: Vec<u8>, asked: Option<store.DeviceQuestion>, now: i64) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { store.Error } {
+    let known: Vec<share.Device> = list_of(w.known)
+    let id: i64 = if asked is .Some(q) { q.id } else { 0 }
+    let r: Result<share.NewKey, share.Error> = try share.read_change(change, k.account, k.key, last_of(w), k.mine, known, w.list.to_u64())
+    let n: share.NewKey = match move r {
+        .Ok(x) => move x,
+        .Err(e) => {
+            if id != 0 { s.end_question(id)? }
+            if e is .NotForUs { return d.shut_out(mut s, e.text())? }
+            d.problem(mut s, e.text())?
+            d.later(now, EVERY)
+            return
+        }
+    }
+    let pieces: Result<share.Pieces, store.Error> = try pieces_of(mut s)
+    let had: share.Pieces = match pieces {
+        .Ok(p) => p.clone(),
+        .Err(e) => {
+            n.wipe()
+            fail e.clone()
+        }
+    }
+    let (diff, lost): (share.Difference, share.Losses) = (n.difference.clone(), n.losses(had))
+    let sum: str = seen_sum(diff, lost, k.account)
+    let mine: bool = is_own_turn(w, k, n.by, diff) && lost.is_empty()
+    if !(diff.is_empty() && lost.is_empty()) && !mine && !(asked is .Some(q) && q.seen == sum) {
+        let words: str = "${n.notice(had)}. ${in_words(diff)}"
+        n.wipe()
+        let more: str = lost_labels(mut s, lost)?
+        s.ask_devices(store.DeviceQuestion { kind: "key", number: w.key + 1, sealed: change.clone(), seen: sum, words: "$words$more. Yes, if you did that. No stays with the old key, and nothing more is exchanged", at: now })?
+        d.moved = true
+        return
+    }
+    let (new_sum, devices): (str, str) = (std.enc.hex_str(n.sum), list_json(n.devices, k.account))
+    let here: share.Here = share.Here { known, key: w.key.to_u64(), list: w.list.to_u64() }
+    let taken: Result<(share.AccountKey, share.Code), share.Error> = try n.take(diff, lost, here, mut had)
+    let (key, code): (share.AccountKey, share.Code) = match move taken {
+        .Ok((a, b)) => (move a, move b),
+        .Err(e) => {
+            if id != 0 { s.end_question(id)? }
+            d.problem(mut s, e.text())?
+            return d.later(now, EVERY)
+        }
+    }
+    // First the file, which does not count yet. Then all of the rest in one step, and with that the file counts.
+    let written: Result<i64, vault.Error> = d.write_new_keys(w, k, key, code)
+    key.wipe()
+    code.wipe()
+    let file: i64 = match written {
+        .Ok(x) => x,
+        .Err(e) => {
+            d.problem(mut s, e.text())?
+            return d.later(now, 60)
+        }
+    }
+    let new: store.Devices = store.Devices { file, key: w.key + 1, sum: new_sum, known: devices, refused_key: 0, refused_list: 0, new_code: true, compare: true, problem: "", ..w.clone() }
+    if mine {
+        new.errand = ""
+        new.without = ""
+        new.trouble = ""
+    }
+    // Yes to the key is not yes to removing the mail of an account that is still used here. That is a question of its own.
+    let asks: Vec<store.DeviceQuestion> = []
+    for name in lost.in_use {
+        let p: store.DevicePiece = s.device_piece(std.enc.hex_str(name))? ?? continue
+        if p.kind == ACCOUNT && local_of(mut s, p)? is .Some(l) { asks.push(removed_elsewhere(p, l, now)) }
+    }
+    if mine && left_out(mut s, w.key + 1, now)? is .Some(q) { asks.push(q) }
+    s.take_key(new, [std.enc.hex_str(g) for g in had.gone()], id, asks)?
+    d.throw_away("keys ${w.file}")
+    if mine { d.throw_words() }
+    d.from_start()
+    d.moved = true
+    let _ = s.log("program", "take-key", 0, "done", now)?
+}
+
+/// What the owner is told after a new key that was made here, when other devices had written something that could not be read.
+fn left_out(mut s: store.Store, key: i64, now: i64) -> Option<store.DeviceQuestion> needs { std.sys.Fs } fails { store.Error } {
+    let (known, others): (Vec<str>, u64) = ([], 0)
+    for p in s.device_pieces()? {
+        if p.unread == 0 || p.removed || p.account < 0 { continue }
+        if p.base == "" { others += 1 } else { known.push(label(read(p.base))) }
+    }
+    if known.len() + others == 0 { return .None }
+    let old: str = if known.len() == 0 { "" } else { " What was known here before is used again for ${std.text.join(known, ", ")}." }
+    let gone: str = if others == 0 { "" } else { " ${if others == 1 { "1 thing that was" } else { "$others things that were" }} never read here ${if others == 1 { "is" } else { "are" }} gone from what the devices share." }
+    .Some(store.DeviceQuestion { kind: "lost", number: key, words: "Another device or the server had something that could not be read here, so it is not under the new key.$old$gone Look at your other devices if something is missing. The answer only takes this away", at: now })
+}
+
+priv fn Desk.write_new_keys(d: Desk, w: store.Devices, k: Keys, key: share.AccountKey, code: share.Code) -> Result<i64, vault.Error> needs { own.Guard, std.sys.Fs, std.sys.Random } {
+    let parts: Vec<str> = k.text().split(" ")
+    parts[1] = "${key.number()}"
+    parts[2] = std.enc.hex_str(key.expose())
+    parts[3] = std.enc.hex_str(code.expose())
+    let text: str = std.text.join(parts, " ")
+    for i in 0..parts.len() { std.text.zeroize(mut parts[i]) }
+    let r: Result<i64, vault.Error> = try d.write_keys(w, text)
+    std.text.zeroize(mut text)
+    r
+}
+
+/// Whether it is the change that the owner asked for on this device: made here, with just those taken out, and nothing else in the list.
+priv fn is_own_turn(w: store.Devices, k: Keys, by: share.Device, diff: share.Difference) -> bool {
+    let me: share.Device = k.mine.device("")
+    if w.errand != "new-key" || by.sign != me.sign || by.open != me.open || diff.added.len() + diff.swapped.len() + diff.renamed.len() > 0 { return false }
+    let marks: Vec<str> = marks_in(w.without)
+    diff.gone.len() == marks.len() && diff.gone.view_of().all({ x => marks.contains(std.enc.hex_str(x.mark(k.account))) })
+}
+
+/// Which things here would go for good, by what they are called here.
+priv fn lost_labels(mut s: store.Store, l: share.Losses) -> str needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<str> = []
+    for name in l.in_use { if s.device_piece(std.enc.hex_str(name))? is .Some(p) { out.push(label(Fields.read(p.base) ?? Fields.none())) } }
+    if out.len() == 0 { "" } else { ". It takes away ${std.text.join(out, ", ")}" }
+}

@@ -109,11 +109,13 @@ linear struct Hall {
     copier: Option<u64>
     /// When a client last asked for something.
     used: i64
+    /// Since when the file with the mail could be written anew, if nobody asked for anything.
+    ready: Option<i64>
     /// It ends to come back as another version.
     leaves: bool
 }
 
-priv fn failed(why: str) -> actions.Refusal { .Failed { why: why.clone() } }
+fn failed(why: str) -> actions.Refusal { .Failed { why: why.clone() } }
 
 pub fn in_use() -> str { "the store is in use. Is the daemon running already?" }
 
@@ -363,7 +365,7 @@ pub fn Daemon.open(config: Config) -> Daemon needs { own.Guard, std.sys.Fs, std.
             fail e
         }
         .Ok((listener, secret, poll)) => {
-            let hall: Hall = Hall { albums: [], store: move s, poll, peers: [], seats: [], user, secret, next_token: FIRST_PEER, next_key: 1, version: 1, config: config.clone(), unfinished: false, stuck: Set.new(), again: .None, guests: [], parted: false, trial, begins: .None, ended: false, gone: false, hindered: "", due: false, wished: false, used: sync.wall_seconds(), leaves: false, glance: .Some(0), leave: .None, copier: .None }
+            let hall: Hall = Hall { albums: [], store: move s, poll, peers: [], seats: [], user, secret, next_token: FIRST_PEER, next_key: 1, version: 1, config: config.clone(), unfinished: false, stuck: Set.new(), again: .None, guests: [], parted: false, trial, begins: .None, ended: false, gone: false, hindered: "", due: false, wished: false, used: sync.wall_seconds(), ready: .None, leaves: false, glance: .Some(0), leave: .None, copier: .None }
             Daemon { hall: move hall, listener: move listener }
         }
     }
@@ -432,9 +434,12 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
     let gallery: Gallery = Gallery { wires: Wires { stir: hook, stir_far: hook_far, bell: off, bell_far: off_far } }
     let (.Some((far, near)), .Some((off_far2, off2))) = (wire(h.config.transport), wire(h.config.transport)) else { fail failed("cannot make a pair of sockets") }
     let ways: Wires = Wires { stir: near, stir_far: far, bell: off2, bell_far: off_far2 }
+    let (.Some((post_far, post)), .Some((halt_far, halt))) = (wire(h.config.transport), wire(h.config.transport)) else { fail failed("cannot make a pair of sockets") }
     let rack: std.sync.Mutex<Rack> = std.sync.Mutex.new<Rack>(Rack {})
     let instead: str = h.config.pictures.clone()
     let easel: std.sync.Mutex<Easel> = std.sync.Mutex.new<Easel>(Easel {})
+    let alike: Alike = Alike { wires: Wires { stir: post, stir_far: post_far, bell: halt, bell_far: halt_far }, desk: devices.Desk.at(h.config.vault) }
+    let tray: std.sync.Mutex<Tray> = std.sync.Mutex.new<Tray>(Tray {})
     let board: std.sync.Mutex<Vec<Desk>> = std.sync.Mutex.new<Vec<Desk>>([])
     let limits: net.Limits = h.config.limits
     let safe: vault.Vault = h.config.vault.clone()
@@ -457,6 +462,7 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
             }
             tasks.push(fork { fetch_pictures(rack, hook, off, tell, limits, instead) })
             for _ in 0..FETCHERS { tasks.push(fork { fetch_album(easel, near, far, off2, tell, limits, instead) }) }
+            tasks.push(fork { ask_for_all(tray, post, halt, tell, limits) })
             let events: Vec<std.sys.PollEvent> = []
             let more: bool = false
             // Set when a program with a window is closing. Then only what is to be sent is waited for.
@@ -511,12 +517,15 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
                 h.mind_copy()?
                 let newer: bool = h.collect(board)?
                 more = more || newer
+                // Not when the window is closing.
+                if end is .None && h.clear_up() { more = true }
                 let added: Vec<Seat> = h.settle(board)?
                 for n in added {
                     let (key, stir, bell): (u64, i32, i32) = (n.key, n.wires.stir, n.wires.bell)
                     tasks.push(fork { toil(board, key, stir, bell, tell, limits, safe) })
                 }
                 h.look_at_clock()?
+                if h.make_alike(mut alike, board, tray)? { more = true }
                 h.tell_all()
             }
         }
@@ -524,6 +533,7 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
         if keeping is .Some(k) { poke(k.wires.bell_far) }
         poke(gallery.wires.bell_far)
         poke(ways.bell_far)
+        poke(alike.wires.bell_far)
         for t in move tasks { std.tasks.Task.join_ok(move t) }
     }
     // All of them have ended, and this is only about what they had not sent yet.
@@ -536,6 +546,8 @@ priv fn work(mut h: Hall, listener: std.os.Fd) needs { own.Guard, std.sys.Fs, st
     close_wires(gallery.wires)
     let _ = std.sync.Mutex.into_inner(move easel)
     close_wires(ways)
+    clear(std.sync.Mutex.into_inner(move tray))
+    close_wires(alike.wires)
     cut(tell)
     cut(told)
     r?
@@ -546,7 +558,7 @@ priv const LOOKS: u64 = 60_000_000_000
 
 /// The longest wait while something is put off until a time. The wait itself is measured by a clock that can stand still while the
 /// computer sleeps, and that does not notice when the other one is set. So what the time is, is asked again this often.
-priv const GLANCES: i64 = 30
+const GLANCES: i64 = 30
 
 /// How long to wait for something to happen, or `.None` when there is nothing to do before that.
 priv fn Hall.patience(h: Hall, more: bool, ends: bool) -> Option<u64> {
@@ -621,7 +633,7 @@ priv fn Hall.look_at_clock(mut h: Hall) needs { own.Guard, std.sys.Fs, std.sys.C
         // The task of the account measures its wait by the clock that can stand still.
         if h.leave is .Some(at) && at <= now { h.stir(.None, false) }
         h.leave = h.store.next_leave(now)?
-        for t in [next, h.leave, h.store.next_unanswered(now)?, if h.store.has_later()? { .Some(now + GLANCES) } else { .None }] {
+        for t in [next, h.leave, h.store.next_unanswered(now)?, if h.store.has_later()? { .Some(now + GLANCES) } else { .None }, h.clears_at()] {
             if t is .Some(at) {
                 let wait: u64 = std.num.min(std.num.max(at - now, 1), GLANCES).to_u64() * 1_000_000_000
                 h.glance = .Some(std.num.min(wait, h.glance ?? wait))
@@ -1024,9 +1036,9 @@ priv fn Hall.act(mut h: Hall, mut p: Peer, call: actions.Call) -> actions.Output
         let who: actions.Caller = if p.agent is .Some(id) { actions.Caller.agent(mut h.store, id)? } else { actions.Caller.owner() }
         let out: actions.Output = actions.run(mut h.store, who, call, sync.wall_seconds())?
         // No account works until then, and only this one knows why.
-        if h.trial is .Some(_) && h.hindered.len() > 0 && out is .Status { list, notices, leaving, requests } {
+        if h.trial is .Some(_) && h.hindered.len() > 0 && out is .Status { list, notices, leaving, requests, remains } {
             let why: str = "no mail is fetched or sent yet, because ${h.hindered}"
-            .Status { list: [actions.Health { problem: why.clone(), ..x } for x in list], notices: notices.clone(), leaving: leaving.clone(), requests: requests.clone() }
+            .Status { list: [actions.Health { problem: why.clone(), ..x } for x in list], notices: notices.clone(), leaving: leaving.clone(), requests: requests.clone(), remains: remains.clone() }
         } else { out }
     }
     if p.agent is .Some(_) && r is .Err(.Stopped(_)) {
@@ -1075,7 +1087,7 @@ fn Hall.answer(mut h: Hall, board: std.sync.Mutex<Vec<Desk>>, mut p: Peer, line:
             let ending: Option<u64> = if r is .Ok(_) { h.after(board, call) } else { .None }
             // The password goes with its account, whichever program asked for it.
             if r is .Ok(_) && name.len() > 0 {
-                let gone: Result<(), vault.Error> = try h.config.vault.forget(name)
+                let gone: Result<(), vault.Error> = try forget_all(board, h.config.vault, name)
                 if gone is .Err(e) { r = .Err(failed("the account is removed, but not its password: ${e.text()}")) }
             }
             // When a connection that could write is to end, that has happened before this is answered.
