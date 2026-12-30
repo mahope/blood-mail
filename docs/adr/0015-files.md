@@ -39,6 +39,12 @@ catalog and never a path, so an agent cannot ask it to read a file of the owner'
 file on the disk is changed or gone. The list of files is a part of the draft with its version, so two that change it at once do not lose anything, and taking a
 file out can be undone. A copy goes away with its draft.
 
+**A photo says nothing about where it was taken.** What the owner adds from the window or the command line, and is a JPEG, PNG or WebP, loses
+its Exif, XMP, IPTC, comments and whatever stands after the end of the picture, without touching the dots. Only how it is to be turned, and the
+colour profile, stay. The owner can have it made medium (2048 dots on the longest side) or small (1024), and then it is turned first. The file on the
+computer is never changed. A photo that cannot be read to its end is made again from its dots, and when that cannot be done either it is not added.
+Other formats, such as HEIC, and what an agent attaches over MCP, go as they are.
+
 **How large a message can be is known before it is sent.** JMAP says it when we sign in. With SMTP the server is asked for `SIZE` once each time the program starts, because it can change. The draft says about how large it will be,
 and the window has a line as soon as that is more than the server takes.
 

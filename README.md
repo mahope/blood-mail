@@ -51,6 +51,7 @@ build/mail reply 1885266562394960 --body "Yes, on Friday."
 build/mail draft 1                       # as it will be sent, with what it quotes
 build/mail write 1 --cc bo@example.com
 build/mail attach 1 plan.pdf boat.jpg    # the draft gets a copy of each; `detach 1 2` takes the second out
+build/mail attach 1 boat.jpg --size small # photos can be made medium or small; where one was taken is always left out
 build/mail account signature 1 "**Ida**, Example Ltd"   # under everything that account sends. See Signatures below
 build/mail send 1                        # leaves after ten seconds; `undo` takes it back
 build/mail send 1 --at "fri 9"           # leaves then, while the program or a daemon runs. See Until later below
