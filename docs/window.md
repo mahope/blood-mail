@@ -69,6 +69,9 @@ People are in full weight while unread. What machines send is quieter, and never
   and the line says so. If something had just left, the line says that too.
 - Stopping twice does not start them again. Starting is a choice of its own.
 - "No" takes one letter only while the request itself is in use, not after a click somewhere else.
+- A reason is written under the bar, over the message, so that the message can be read meanwhile. `Esc` takes the field away and not the request.
+- To correct a request opens it where drafts are written. It is the owner's from then on, and closing it sends nothing.
+- Making an agent and what it can reach are in the settings. The token is never shown, only what to copy for the program that is the agent.
 
 ## Undo, and what is on its way
 

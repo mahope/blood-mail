@@ -208,7 +208,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `L` | Open a link in the message, after showing where it goes |
 | `Q` | Show or hide the quoted text at the end |
 | `G` | All inboxes |
-| `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
+| `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, `N` does not, `Shift+N` does not and says why, and `C` lets you correct it first |
 | `Ctrl+Shift+Y` | Send once more what can have arrived already, after the window has said so. Also while you write |
 | `B` | Take back what an agent is sending |
 | `Ctrl+Shift+H` | Stop all agents at once |
@@ -425,7 +425,12 @@ standard input and output. It needs the daemon or the app to be running. Many pr
 ```
 
 **Sending is closed.** An agent can ask with `request-send`. You see the message as it will be sent, with `S` in the app or
-`mail agent requests` and `mail agent request 1`, and your yes is for exactly that. To let it send by itself, say yes twice:
+`mail agent requests` and `mail agent request 1`, and your yes is for exactly that. You can say no with a reason (`Shift+N`, or `mail agent answer 1 no --because TEXT`), or
+correct it and send it yourself (`C`, or `mail agent correct 1 --seal SEAL`). The agent gets the reason, or what you changed.
+
+**It hears of new mail** with `wait_for_news`, or `mail news --after MARK --wait 50`: what has come to the accounts it has access to, and your answers. It learns nothing about other accounts.
+
+To let it send by itself, say yes twice:
 
 ```sh
 build/mail account agents-send 1 on
@@ -459,7 +464,7 @@ What this does not do:
   listens. What protects you is what the agent cannot do. Do not open an account for sending to an agent that reads something it must not pass on:
   it can carry text from one account to another.
 
-`mail agent --help` has the rest. The app cannot add agents or change their access yet.
+`mail agent --help` has the rest. On a phone nothing about agents can be changed, because none runs there.
 
 ## Accounts and the daemon
 
