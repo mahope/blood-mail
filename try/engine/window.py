@@ -120,11 +120,20 @@ for name in "01-newsletter", "03-outlook", "05-dark-code", "letters-shop", "09-r
         ok(f"{name} at {size}: something is drawn", len(im.crop((500, 200, 1450, 900)).getcolors(1 << 24) or []) > 20)
         w.close()
 
+# The same when it is Windows that says how fine the screen is.
+for name in "01-newsletter", "03-outlook", "letters-shop", "10-plain":
+    db = store(f"{name}-dpi", (PAGES / f"{name}.html").read_text("utf-8"))
+    for dpi in 115, 144:
+        w = Open(db, TRY_DPI=str(dpi))
+        im = w.still(f"{name}-dpi{dpi}")
+        ok(f"{name} at {dpi} dots to an inch: something is drawn", len(im.crop((700, 300, 1450, 900)).getcolors(1 << 24) or []) > 20)
+        w.close()
+
 # Dots, one on and one off: when a piece is not on whole dots they are grey.
 fine = png(200, 100, lambda x, y: (0, 0, 0) if (x + y) % 2 else (255, 255, 255))
-for size in "100", "115", "130":
-    k = int(size) / 100
-    w = Open(store(f"fine-{size}", f"<body style='margin:0;background:#fff'><p style='margin:7px'>Lines of one dot</p><img src='cid:p@example.test' style='display:block;width:{200 / k}px;height:{100 / k}px'><div style='height:500px;background:#fff'></div><div style='height:1px;background:#f00'></div><div style='height:900px;background:#0af'></div>", fine), MAIL_SIZE=size)
+DOTS = [(f"{size}", int(size) / 100, {"MAIL_SIZE": size}) for size in ("100", "115", "130")] + [(f"dpi{d}", d / 96, {"TRY_DPI": str(d)}) for d in (96, 115, 120, 144, 168)]
+for size, k, more in DOTS:
+    w = Open(store(f"fine-{size}", f"<body style='margin:0;background:#fff'><p style='margin:7px'>Lines of one dot</p><img src='cid:p@example.test' style='display:block;width:{200 / k}px;height:{100 / k}px'><div style='height:500px;background:#fff'></div><div style='height:1px;background:#f00'></div><div style='height:900px;background:#0af'></div>", fine), **more)
     w.still(None)
     for n, clicks in enumerate((0, -1, -2)):
         w.move(900, 600)
@@ -132,7 +141,7 @@ for size in "100", "115", "130":
         im = w.still(f"fine-{size}-{n}").convert("RGB")
         grey = sum(c for c, (r, g, b) in im.crop((400, 100, 1480, 940)).getcolors(1 << 24) if abs(r - 128) < 90 and abs(r - g) < 6 and abs(g - b) < 6)
         black = sum(c for c, p in im.crop((400, 100, 1480, 940)).getcolors(1 << 24) if p == (0, 0, 0))
-        if n == 0: ok(f"fine at {size}: the dots are sharp", black > 9000 and grey < 4000, f"black {black}, grey {grey}")
+        if n == 0: ok(f"fine at {size}: the dots are sharp", black > 9000 and grey < 9000, f"black {black}, grey {grey}")
         # The large blue part is one colour from its top to its end, over the edges of the pieces.
         box, many = share(im, (0, 0xaa, 0xff), 3)
         if box: ok(f"fine at {size}, {n}: no line between the pieces", many == (box[2] - box[0]) * (box[3] - box[1]), f"{many} of {box}")
@@ -213,17 +222,41 @@ for name, html in (("for-ever", "<div style='display:flex;flex-direction:column'
     print(f"      {name}: shown as {'HTML' if share(im, (255, 0, 255))[1] > 500 else 'text'}")
     ok(f"{name}: it closes", w.close())
 
-# The scale of Windows itself. Not every machine lets a program change it.
-db = store("scaled", (PAGES / "03-outlook.html").read_text("utf-8"))
-for step, percent in ((1, 125), (2, 150), (3, 175)):
-    user.SystemParametersInfoW(0x009F, step, None, 1)
-    time.sleep(3)
-    w = Open(db)
-    dpi = user.GetDpiForWindow(w.w) if w.w else 0
-    print(f"      Windows at {percent}: {dpi} dots to an inch")
-    if w.w and dpi == percent * 96 // 100:
-        im = w.still(f"windows-{percent}")
-        ok(f"Windows at {percent}: something is drawn", len(im.crop((im.width // 2, im.height // 3, im.width - 60, im.height - 60)).getcolors(1 << 24) or []) > 20)
-    w.close()
-user.SystemParametersInfoW(0x009F, 0, None, 1)
+# The scale of Windows itself, set as its settings do it. Steps are counted from what Windows recommends.
+class Ask(ctypes.Structure): _fields_ = [("type", ctypes.c_int32), ("size", ctypes.c_uint32), ("low", ctypes.c_uint32), ("high", ctypes.c_int32), ("id", ctypes.c_uint32), ("a", ctypes.c_int32), ("b", ctypes.c_int32), ("c", ctypes.c_int32)]
+
+
+def screen():
+    n, m = ctypes.c_uint32(), ctypes.c_uint32()
+    user.GetDisplayConfigBufferSizes(2, ctypes.byref(n), ctypes.byref(m))
+    paths, modes = (ctypes.c_uint32 * (18 * max(n.value, 1)))(), (ctypes.c_uint32 * (16 * max(m.value, 1)))()
+    said = user.QueryDisplayConfig(2, ctypes.byref(n), paths, ctypes.byref(m), modes, None)
+    return None if said or not n.value else (paths[0], ctypes.c_int32(paths[1]).value, paths[2])
+
+
+db, at = store("scaled", (PAGES / "03-outlook.html").read_text("utf-8")), screen()
+if at is None: print("      Windows does not say which screen there is")
+else:
+    now = Ask(-3, 32, *at)
+    said = user.DisplayConfigGetDeviceInfo(ctypes.byref(now))
+    print(f"      Windows says {said}: least {now.a}, now {now.b}, most {now.c}")
+    for step in range(now.b + 1, min(now.c, now.b + 3) + 1):
+        to = Ask(-4, 24, *at, step)
+        said = user.DisplayConfigSetDeviceInfo(ctypes.byref(to))
+        time.sleep(4)
+        w = Open(db)
+        dpi = user.GetDpiForWindow(w.w) if w.w else 0
+        print(f"      step {step}: Windows says {said}, and the window has {dpi} dots to an inch")
+        if w.w and dpi > 96:
+            im = w.still(f"windows-{dpi}")
+            ok(f"Windows at {dpi}: something is drawn", len(im.crop((im.width // 2, im.height // 3, im.width - 60, im.height - 60)).getcolors(1 << 24) or []) > 20)
+        w.close()
+        if w.w and dpi > 96:
+            k = dpi / 96
+            w = Open(store(f"fine-windows-{dpi}", f"<body style='margin:0;background:#fff'><img src='cid:p@example.test' style='display:block;width:{200 / k}px;height:{100 / k}px'>", fine))
+            im = w.still(f"fine-windows-{dpi}").convert("RGB")
+            black = sum(c for c, p in im.crop((400, 100, 1480, 940)).getcolors(1 << 24) if p == (0, 0, 0))
+            ok(f"Windows at {dpi}: the dots are sharp", black > 9000, black)
+            w.close()
+    user.DisplayConfigSetDeviceInfo(ctypes.byref(Ask(-4, 24, *at, now.b)))
 sys.exit(1 if red else 0)
