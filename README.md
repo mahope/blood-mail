@@ -275,6 +275,7 @@ too large or too odd to draw is shown as text, and in the settings you can have 
 to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
 where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
+A link that writes to somebody opens a draft here. All that the link filled in can be seen there, and nobody it asked for a copy to is added.
 The address of a link is taken out of the text, and ↗ stands where it was. `L` lists the links with who
 each one goes to and its address, and a click on a paragraph lists those in it. A name with letters of another alphabet is written out as `xn--`, apart from
 æ, ø, å, ä, ö and ü, and when the words before a link name another place than the address, the real one is shown beside

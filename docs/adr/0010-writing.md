@@ -56,6 +56,7 @@ this is still text that anybody can write. There are six colours with names, and
 because without the marks it would say the opposite.
 
 **The message that is quoted is never read as Markdown.** It is somebody else's text. Its marks stay as they are in both versions.
+The line over it is in the language of that message: Danish when its own words are, and otherwise English. `core/trim.blood` knows both again.
 
 **The HTML version has the layout of the message that is quoted.** It is what `safe.clean` leaves of it, so nothing in it runs or is fetched. A picture that came
 with the message goes along as a part of the new one. Of a picture on another computer only its words are left, and never the address, so nobody can see that
