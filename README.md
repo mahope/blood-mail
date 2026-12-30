@@ -780,8 +780,7 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [spikes/html](spikes/html) | Can Windows' web view show hostile HTML mail without scripts or network traffic? |
 | [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
 
-Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, only the common
-Western character sets are decoded, and folders can be made, renamed and removed only where they are labels, as at Gmail.
+Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, and folders can be made, renamed and removed only where they are labels, as at Gmail.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
 [PRIVACY.md](PRIVACY.md) says what the program sends and to whom, which is not much.
@@ -791,5 +790,6 @@ Western character sets are decoded, and folders can be made, renamed and removed
 [MIT](LICENSE)
 
 It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed. The
-typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt). The test server, Stalwart, is a
+typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt), and the tables for older character sets are
+from the Encoding Standard, under the [BSD 3-Clause License](core/ENCODING-LICENSE.txt). The test server, Stalwart, is a
 separate program under the AGPL. It is only downloaded and talked to by the tests: none of its code is here.
