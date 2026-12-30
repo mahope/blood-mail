@@ -1,0 +1,484 @@
+namespace actions
+
+// What the program has found out about a message, for whoever reads it: what was done with it, who it did not get to, the invitation and the code in it.
+// What to do about each of those is here too. Nothing here sends anything: it makes a draft, or a file, and the owner looks at that first.
+
+/// What is known about a message besides what is in it.
+@derive(Eq)
+pub struct Extra {
+    pub went: store.Went = store.Went {}
+    /// Who a message of the owner did not get to.
+    pub failed: Vec<core.Bounce> = []
+    pub event: Option<core.Event> = .None
+    /// What the owner has answered to the invitation.
+    pub says: core.Rsvp = .Nothing
+    /// The invitation asks for an answer, and this account can give one.
+    pub asks: bool = false
+    /// A code to sign in with. Only the owner is given one.
+    pub code: str = ""
+    /// The owner sent it to somebody who can answer, and when to be told that nobody has, or 0.
+    pub own: bool = false
+    pub watched: i64 = 0
+}
+
+/// A thread with a time in one of its messages.
+@derive(Eq)
+pub struct Appointment {
+    pub thread: store.ThreadRow
+    pub seconds: i64
+    /// `seconds` is what a clock on the wall shows, as if that were UTC, and not a moment.
+    pub wall: bool
+}
+
+/// How far ahead a time in a message is said to be coming, in seconds.
+priv const AHEAD: i64 = 14 * 86_400
+/// The longest title or place of an appointment, and how long one can be, in minutes.
+priv const MOST_TITLE: u64 = 300
+priv const MOST_MINUTES: i64 = 14 * 1440
+priv const USUAL_MINUTES: i64 = 60
+
+priv const HAS_CODE: str = "this message has a code to sign in with, so only the owner can do that"
+
+priv fn extra_of(mut s: store.Store, who: Caller, m: core.Message, raw: Vec<u8>, row: store.Row, now: i64) -> Extra needs { std.sys.Fs } fails { store.Error } {
+    let out: Extra = Extra { went: s.went(row.id)?, event: m.invitation(raw), failed: s.undelivered(row.account, m)?, own: s.is_own_letter(row.id)?, watched: s.watched_until(row.account, m.message_id)? }
+    if who.owner { out.code = s.code_in(row.id, now)? }
+    if out.event is .Some(e) && e.purpose is .Asks {
+        out.says = s.attends(row.account, e.uid)?
+        let own: str = address_of(mut s, row.account)?
+        out.asks = can_send(mut s, row.account)? && core.is_one_address(e.host.address) && !core.same_person(e.host.address, own)
+    }
+    out
+}
+
+/// Whether anything can leave from an account at all.
+priv fn can_send(mut s: store.Store, account: i64) -> bool needs { std.sys.Fs } fails { store.Error } { if s.server(account)? is .Some(v) { !v.read_only } else { false } }
+
+/// The rows of a list, with what was done with each and, for the owner, the code in it.
+priv fn dressed(mut s: store.Store, who: Caller, list: Vec<store.ThreadRow>, now: i64) -> Vec<store.ThreadRow> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<store.ThreadRow> = []
+    for t in list {
+        let row: store.ThreadRow = t.clone()
+        row.went = s.went(t.newest.id)?
+        if who.owner { row.code = s.code_in(t.newest.id, now)? }
+        out.push(row)
+    }
+    out
+}
+
+// ---- one conversation in several accounts
+
+/// The same conversation in the other accounts that the caller sees.
+priv fn linked(mut s: store.Store, who: Caller, thread: i64) -> Vec<i64> needs { std.sys.Fs } fails { store.Error } {
+    let among: Vec<i64> = [a.id for a in s.accounts()? if who.sees(a.id)]
+    if among.len() < 2 { [] } else { s.linked(thread, among)? }
+}
+
+/// These threads and what the owner has of the same conversations in other accounts, so that one line is not two after a change. `inbox`: only those that
+/// are in an inbox. An agent changes what it names and nothing else.
+priv fn with_linked(mut s: store.Store, who: Caller, threads: Vec<i64>, inbox: bool) -> Vec<i64> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<i64> = threads.clone()
+    if !who.owner { return out }
+    for t in threads { for o in linked(mut s, who, t)? { if !out.contains(o) && (!inbox || s.is_above([o], 0)?) { out.push(o) } } }
+    out
+}
+
+/// Each conversation in these accounts once, where its newest message is. `before` is the last one of the page above.
+priv fn joined(mut s: store.Store, who: Caller, among: Vec<i64>, list: Vec<store.ThreadRow>, before: Option<i64>) -> Vec<store.ThreadRow> needs { std.sys.Fs } fails { store.Error } {
+    if among.len() < 2 { return list.clone() }
+    let out: Vec<store.ThreadRow> = []
+    let at: Map<i64, u64> = Map.new()
+    for t in list {
+        // What is put away in one account is a line of its own, so that it can be taken back.
+        let others: Vec<i64> = if t.snoozed is .Some(_) { [] } else { s.linked(t.newest.thread, among)? }
+        let into: Option<u64> = .None
+        for o in others { if at.get_cloned(o) is .Some(i) && into is .None { into = .Some(i) } }
+        if into is .Some(i) {
+            let _ = at.insert(t.newest.thread, i)
+            let known: Set<i64> = Set.new()
+            for id in out[i].here { let _ = known.insert(id) }
+            for id in t.here { if known.insert(id) { out[i].here.push(id) } }
+            out[i].here.sort_by { a, b => b.cmp(a) }
+            continue
+        }
+        if before is .Some(b) && others.len() > 0 && s.is_above(others, b)? { continue }
+        let _ = at.insert(t.newest.thread, out.len())
+        out.push(if others.len() > 0 { whole_row(mut s, who, t)? } else { t.clone() })
+    }
+    out
+}
+
+/// A line that counts all of its conversation, also what is in other accounts.
+priv fn whole_row(mut s: store.Store, who: Caller, t: store.ThreadRow) -> store.ThreadRow needs { std.sys.Fs } fails { store.Error } {
+    let row: store.ThreadRow = t.clone()
+    if linked(mut s, who, t.newest.thread)?.len() == 0 { return row }
+    let all: Vec<i64> = whole_talk(mut s, who, t.newest.thread, .None)?
+    row.count = all.len().to_i64()
+    row.unread = 0
+    for id in all { if !s.message(id)?.seen { row.unread += 1 } }
+    row
+}
+
+/// The messages of a conversation in all accounts that the caller sees, the oldest first. The same mail in two of them is there once.
+priv fn whole_talk(mut s: store.Store, who: Caller, thread: i64, near: Option<i64>) -> Vec<i64> needs { std.sys.Fs } fails { store.Error } {
+    let ids: Vec<i64> = s.thread(thread, near)?
+    let others: Vec<i64> = linked(mut s, who, thread)?
+    if others.len() == 0 { return ids }
+    for t in others { for id in s.thread(t)? { ids.push(id) } }
+    s.once(ids, near)?
+}
+
+// ---- what is coming
+
+/// The owner's day: what comes back, what leaves, and the messages with a time in them. `until` is when the day ends.
+priv fn today(mut s: store.Store, who: Caller, accounts: Vec<i64>, until: i64, zone: i64, limit: u64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    if until < now || until > now + 2 * 86_400 { fail .Invalid { why: "until is when the day ends" } }
+    if zone < -MOST_ZONE || zone > MOST_ZONE { fail .Invalid { why: "zone is in minutes, such as 60" } }
+    let _ = s.wake(now)?
+    let back: Vec<store.ThreadRow> = [t.clone() for t in s.snoozed(accounts, limit)? if t.snoozed is .Some(z) && z.why is .Asleep && z.until < until]
+    let leaves: Vec<store.Scheduled> = [x.clone() for x in s.scheduled(accounts)? if x.at < until]
+    let dated: Vec<Appointment> = []
+    let seen: Set<i64> = Set.new()
+    let begins: i64 = now - (now + zone * 60) % 86_400
+    // A clock on the wall can be a day from UTC, so more is read than is shown.
+    for d in s.dated(accounts, begins - 86_400, now + AHEAD + 86_400, MOST)? {
+        let at: i64 = if d.wall { d.seconds - zone * 60 } else { d.seconds }
+        if at < begins || at > now + AHEAD || dated.len() >= limit { continue }
+        let row: store.Row = s.message(d.message)?
+        if !seen.insert(row.thread) || s.is_settled(d.message)? { continue }
+        dated.push(Appointment { thread: store.ThreadRow { newest: row, count: s.thread(row.thread)?.len().to_i64(), unread: if row.seen { 0 } else { 1 }, here: [d.message] }, seconds: d.seconds, wall: d.wall })
+    }
+    .Today { back: dressed(mut s, who, back, now)?, leaves, dated }
+}
+
+// ---- what to do about it
+
+/// A new draft with what was in a message that did not get through, to those it did not get to. The owner corrects the address and sends it.
+priv fn send_again(mut s: store.Store, who: Caller, message: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let raw: Vec<u8> = s.raw(message)?
+    let m: core.Message = parsed(raw)?
+    let row: store.Row = s.message(message)?
+    let failed: Vec<core.Bounce> = s.undelivered(row.account, m)?
+    if failed.len() == 0 { fail .Invalid { why: "no server has said that this message did not get through" } }
+    let to: str = std.text.join([b.address.clone() for b in failed], ", ")
+    let what: store.Edit = store.Edit { from: .Some(goes_from(mut s, m, row.account)?), to: .Some(to), subject: .Some(m.subject.clone()), body: .Some(m.words(raw)) }
+    let files: Vec<store.NewFile> = [store.NewFile { name: f.name.clone(), data: m.file_bytes(raw, f) } for f in m.attachments(raw)]
+    .Saved { saved: s.new_draft_with(row.account, .New, .None, what, files, who.actor(), "send-again", now)? }
+}
+
+/// An answer to an invitation as a draft to its host, with the file that a calendar understands.
+priv fn answer_invitation(mut s: store.Store, who: Caller, message: i64, says: core.Rsvp, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let raw: Vec<u8> = s.raw(message)?
+    let m: core.Message = parsed(raw)?
+    let account: i64 = s.message(message)?.account
+    let .Some(e) = m.invitation(raw) else { fail .Invalid { why: "this message is not an invitation" } }
+    if !(e.purpose is .Asks) { fail .Invalid { why: "this message does not ask whether somebody comes" } }
+    if !core.is_one_address(e.host.address) { fail .Invalid { why: "the invitation does not say who to answer" } }
+    if !can_send(mut s, account)? { fail .Invalid { why: "this account only reads, so no answer can be sent from it" } }
+    let from: str = goes_from(mut s, m, account)?
+    let own: str = if from.len() > 0 { from.clone() } else { address_of(mut s, account)? }
+    // The host knows the owner by the address that was invited.
+    let known: core.Address = core.Address { name: if s.identity(account, from)? is .Some(i) { i.name.clone() } else { "" }, addr: own.clone() }
+    for g in e.guests { if core.same_person(g.address, own) { known.addr = g.address.clone() } }
+    let (mark, words): (str, str) = match says {
+        .Yes => ("Accepted", "Yes, I will be there."),
+        .Maybe => ("Tentative", "I may be there, and will let you know."),
+        .No => ("Declined", "I am sorry, I cannot be there."),
+        .Nothing => fail .Invalid { why: "say yes, maybe or no" },
+    }
+    let title: str = if e.title.len() > 0 { e.title.clone() } else { m.subject.clone() }
+    let to: str = core.Address { name: e.host.name.clone(), addr: e.host.address.clone() }.text()
+    let what: store.Edit = store.Edit { from: .Some(from), to: .Some(to), subject: .Some("$mark: $title"), body: .Some(words), quote: .Some(false) }
+    let file: store.NewFile = store.NewFile { name: "reply.ics", data: std.bytes.of_str(e.answer(known, says, now)) }
+    .Saved { saved: s.new_draft_with(account, .Reply, .Some(message), what, [file], who.actor(), "answer-invitation", now)? }
+}
+
+/// A file with one appointment, for whichever calendar the owner uses. Without a time it is the one that the message has.
+priv fn appointment(mut s: store.Store, message: i64, at: Option<i64>, minutes: Option<i64>, title: str, place: str, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let raw: Vec<u8> = s.raw(message)?
+    let m: core.Message = parsed(raw)?
+    let text: str = ""
+    if at is .Some(start) {
+        let long: i64 = minutes ?? USUAL_MINUTES
+        if long < 0 || long > MOST_MINUTES { fail .Invalid { why: "minutes is from 0 to $MOST_MINUTES" } }
+        if start < 0 || start > 9_999_999_999 { fail .Invalid { why: "at is in seconds since 1970" } }
+        if title.len() > MOST_TITLE || place.len() > MOST_TITLE { fail .Invalid { why: "the title and the place can each be at most $MOST_TITLE bytes" } }
+        let from: str = if m.from.len() > 0 { m.from[0].text() } else { "" }
+        text = core.Event {
+            purpose: .Tells, uid: "$message-$start@blood-mail.invalid", title: if title.trim().len() > 0 { core.clean_line(title).trim().clone() } else { m.subject.clone() }, place: core.clean_line(place).trim().clone(),
+            about: if from.len() > 0 { "From a message from $from" } else { "" }, start: core.Moment { seconds: start, wall: false }, end: .Some(core.Moment { seconds: start + long * 60, wall: false }),
+        }.file(now)
+    } else {
+        let .Some(e) = m.invitation(raw) else { fail .Invalid { why: "there is no appointment in this message, so say when it is" } }
+        text = e.file(now)
+    }
+    .File { file: File { name: "appointment.ics", kind: "text/calendar", size: text.len() }, bytes: std.bytes.of_str(text) }
+}
+
+// ---- what an agent is not given
+
+/// The codes in a message, also one that nobody can use any more.
+priv fn codes_in(mut s: store.Store, message: i64) -> Vec<str> needs { std.sys.Fs } fails { store.Error } {
+    let raw: Vec<u8> = s.raw(message)?
+    let m: core.Message = parsed(raw)?
+    core.codes_in(m.subject, m.text(raw))
+}
+
+priv fn has_digit(s: str) -> bool {
+    let b: [u8] = s
+    b.any({ x => x >= '0' && x <= '9' })
+}
+
+priv fn bare_row(mut s: store.Store, r: store.Row) -> store.Row needs { std.sys.Fs } fails { store.Error } {
+    let out: store.Row = r.clone()
+    if !has_digit(r.subject) && !has_digit(r.preview) { return out }
+    let codes: Vec<str> = codes_in(mut s, r.id)?
+    out.subject = core.hide_codes(r.subject, codes)
+    out.preview = core.hide_codes(r.preview, codes)
+    out
+}
+
+priv fn bare_threads(mut s: store.Store, list: Vec<store.ThreadRow>) -> Vec<store.ThreadRow> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<store.ThreadRow> = []
+    for t in list {
+        let newest: store.Row = bare_row(mut s, t.newest)?
+        // By subject, what stands over a line is the first letter of it.
+        let heading: str = if newest.subject == t.newest.subject { t.heading.clone() } else { "" }
+        out.push(store.ThreadRow { newest, heading, code: "", ..t.clone() })
+    }
+    out
+}
+
+/// Without the messages with a code that can still be used.
+priv fn without_live(mut s: store.Store, ids: Vec<i64>, now: i64) -> Vec<i64> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<i64> = []
+    for id in ids { if s.code_in(id, now)?.len() == 0 { out.push(id) } }
+    out
+}
+
+priv fn bare_mail(m: Mail) -> Mail {
+    let out: Mail = m.clone()
+    out.extra.code = ""
+    let codes: Vec<str> = core.codes_in(m.row.subject, m.text)
+    if codes.len() == 0 { return out }
+    out.row.subject = core.hide_codes(m.row.subject, codes)
+    out.row.preview = core.hide_codes(m.row.preview, codes)
+    out.text = core.hide_codes(m.text, codes)
+    // They say where in the text something is, and that is not so any more.
+    if out.text != m.text { out.shapes = [] }
+    out
+}
+
+priv fn bare_sheet(mut s: store.Store, x: Sheet) -> Sheet needs { std.sys.Fs } fails { store.Error } {
+    let out: Sheet = Sheet { draft: bare_draft(mut s, x.draft)?, ..x.clone() }
+    if x.quoted.len() > 0 && x.draft.about is .Some(m) { out.quoted = core.hide_codes(x.quoted, codes_in(mut s, m)?) }
+    out
+}
+
+/// A draft that passes a message on has its subject, and there can be a code in that.
+priv fn bare_draft(mut s: store.Store, d: store.Draft) -> store.Draft needs { std.sys.Fs } fails { store.Error } {
+    let .Some(m) = d.about else { return d.clone() }
+    let codes: Vec<str> = codes_in(mut s, m)?
+    store.Draft { subject: core.hide_codes(d.subject, codes), body: core.hide_codes(d.body, codes), ..d.clone() }
+}
+
+priv fn bare_scheduled(mut s: store.Store, list: Vec<store.Scheduled>) -> Vec<store.Scheduled> needs { std.sys.Fs } fails { store.Error } {
+    let out: Vec<store.Scheduled> = []
+    for x in list {
+        let subject: str = x.subject.clone()
+        if has_digit(subject) && s.draft(x.draft)?.about is .Some(m) { subject = core.hide_codes(subject, codes_in(mut s, m)?) }
+        out.push(store.Scheduled { subject, ..x.clone() })
+    }
+    out
+}
+
+/// A search for digits would say whether a code has them, one at a time. So a message with a code that can be used is not found by one.
+priv fn asks_digits(call: Call) -> bool { match call { .Search { query, .. } | .SearchNewest { query, .. } | .SearchThreads { query, .. } | .ListFiles { query, .. } => has_digit(query), _ => false } }
+
+/// What is refused an agent because of a code: to pass the message on, and to see how it was made.
+priv fn code_is_safe(mut s: store.Store, who: Caller, call: Call) needs { std.sys.Fs } fails { store.Error } {
+    if who.owner { return }
+    let about: Option<i64> = match call {
+        .GetHtml { message, .. } | .ForwardWhole { message, .. } | .WriteAgain { message, .. } | .Forward { message, .. } | .Reply { message, .. } | .MakeAppointment { message, .. } | .AnswerInvitation { message, .. } => .Some(message),
+        .SendDraft { draft, .. } | .SendLater { draft, .. } => s.draft(draft)?.about,
+        _ => .None,
+    }
+    if about is .Some(m) && codes_in(mut s, m)?.len() > 0 { fail .Invalid { why: HAS_CODE } }
+}
+
+/// The same as `out`, without codes to sign in with. The owner gets everything, and an agent goes through here.
+priv fn without_codes(mut s: store.Store, call: Call, out: Output, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let digits: bool = asks_digits(call)
+    match out {
+        .Threads { list } => .Threads { list: bare_threads(mut s, list)? },
+        .Arranged { list, counts } => .Arranged { list: bare_threads(mut s, list)?, counts: counts.clone() },
+        .Waiting { owe, owed } => .Waiting { owe: bare_threads(mut s, owe)?, owed: bare_threads(mut s, owed)? },
+        .Today { back, leaves, dated } => {
+            let list: Vec<Appointment> = []
+            for d in dated { list.push(Appointment { thread: bare_threads(mut s, [d.thread.clone()])?[0].clone(), ..d.clone() }) }
+            .Today { back: bare_threads(mut s, back)?, leaves: bare_scheduled(mut s, leaves)?, dated: list }
+        }
+        .Found { list, total, reach } => {
+            let hits: Vec<Hit> = []
+            for h in list {
+                if digits && s.code_in(h.thread.newest.id, now)?.len() > 0 { continue }
+                let why: Option<core.Excerpt> = h.why.clone()
+                if h.why is .Some(e) && has_digit("${e.before}${e.word}${e.after}") && codes_in(mut s, h.thread.newest.id)?.len() > 0 { why = .None }
+                hits.push(Hit { thread: bare_threads(mut s, [h.thread.clone()])?[0].clone(), why, binned: h.binned })
+            }
+            .Found { list: hits, total: if digits { .None } else { total }, reach: reach.clone() }
+        }
+        .Messages { list, total, reach } => {
+            let rows: Vec<store.Row> = []
+            for r in list { if !digits || s.code_in(r.id, now)?.len() == 0 { rows.push(bare_row(mut s, r)?) } }
+            .Messages { list: rows, total: if digits { .None } else { total }, reach: reach.clone() }
+        }
+        .Files { list, reach } => {
+            let files: Vec<store.FileRow> = []
+            for f in list { if !digits || s.code_in(f.message.id, now)?.len() == 0 { files.push(store.FileRow { message: bare_row(mut s, f.message)?, ..f.clone() }) } }
+            .Files { list: files, reach: reach.clone() }
+        }
+        .Mail { mail } => .Mail { mail: bare_mail(mail) },
+        .Thread { list, total } => .Thread { list: [bare_mail(m) for m in list], total },
+        .Markdown { text, threads, missing } => {
+            let ids: Vec<i64> = []
+            if call is .MessageMarkdown { message } { ids.push(message) }
+            for t in threads { for id in s.thread(t.thread)? { ids.push(id) } }
+            let codes: Vec<str> = []
+            for id in ids { for c in codes_in(mut s, id)? { if !codes.contains(c) { codes.push(c.clone()) } } }
+            .Markdown { text: core.hide_codes(text, codes), threads: [Written { subject: core.hide_codes(t.subject, codes), ..t.clone() } for t in threads], missing: missing.clone() }
+        }
+        .Tasks { list, undo } => {
+            let tasks: Vec<store.Task> = []
+            for t in list {
+                let codes: Vec<str> = []
+                if has_digit(t.heading) { for id in s.thread(t.thread)? { for c in codes_in(mut s, id)? { codes.push(c.clone()) } } }
+                tasks.push(store.Task { heading: core.hide_codes(t.heading, codes), ..t.clone() })
+            }
+            .Tasks { list: tasks, undo }
+        }
+        .Draft { sheet } => .Draft { sheet: bare_sheet(mut s, sheet)? },
+        .Request { request, sheet } => .Request { request: request.clone(), sheet: bare_sheet(mut s, sheet)? },
+        .Drafts { list } => {
+            let drafts: Vec<store.Draft> = []
+            for d in list { drafts.push(bare_draft(mut s, d)?) }
+            .Drafts { list: drafts }
+        }
+        .Scheduled { list } => .Scheduled { list: bare_scheduled(mut s, list)? },
+        _ => out.clone(),
+    }
+}
+
+// ---- as JSON
+
+/// What is not text from anybody.
+priv fn put_extra(mut w: std.json.Writer, e: Extra) {
+    if e.went.is_any() { w.field_str("went", e.went.name()) }
+    if e.own { w.field_bool("own", true) }
+    if e.watched != 0 { w.field_i64("watched", e.watched) }
+    if e.asks { w.field_bool("asks", true) }
+    if !(e.says is .Nothing) { w.field_str("says", e.says.name()) }
+}
+
+/// What is, for inside `from_message`.
+priv fn put_said(mut w: std.json.Writer, e: Extra) {
+    if e.code.len() > 0 { w.field_str("code", e.code) }
+    if e.failed.len() > 0 {
+        w.key("failed")
+        w.begin_array()
+        for b in e.failed {
+            w.begin_object()
+            w.field_str("address", b.address)
+            w.field_str("why", b.why.name())
+            w.field_bool("waits", b.waits)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if e.event is .Some(x) {
+        w.key("event")
+        w.begin_object()
+        w.field_str("purpose", purpose_name(x.purpose))
+        w.field_str("uid", x.uid)
+        w.field_i64("sequence", x.sequence)
+        w.field_str("title", x.title)
+        w.field_str("place", x.place)
+        w.field_str("about", x.about)
+        put_moment(mut w, "start", x.start)
+        if x.end is .Some(end) { put_moment(mut w, "end", end) }
+        w.field_bool("all_day", x.all_day)
+        w.field_str("repeats", x.repeats)
+        w.field_str("one_of", x.one_of)
+        w.field_str("zone", x.zone)
+        w.key("host")
+        put_guest(mut w, x.host)
+        w.key("guests")
+        w.begin_array()
+        for g in x.guests { put_guest(mut w, g) }
+        w.end_array()
+        w.end_object()
+    }
+}
+
+priv fn purpose_name(p: core.Purpose) -> str { match p { .Asks => "asks", .Cancels => "cancels", .Answers => "answers", .Tells => "tells" } }
+
+priv fn put_moment(mut w: std.json.Writer, name: str, m: core.Moment) {
+    w.key(name)
+    w.begin_object()
+    w.field_i64("seconds", m.seconds)
+    w.field_bool("wall", m.wall)
+    w.end_object()
+}
+
+priv fn put_guest(mut w: std.json.Writer, g: core.Guest) {
+    w.begin_object()
+    w.field_str("name", g.name)
+    w.field_str("address", g.address)
+    w.field_str("says", g.says.name())
+    w.end_object()
+}
+
+priv fn put_dated(mut w: std.json.Writer, list: Vec<Appointment>) {
+    w.key("dated")
+    w.begin_array()
+    for d in list {
+        w.begin_object()
+        w.field_i64("time", d.seconds)
+        w.field_bool("wall", d.wall)
+        put_threads(mut w, "threads", [d.thread.clone()])
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn dated_in(v: std.json.Value) -> Vec<Appointment> fails { Refusal } {
+    let out: Vec<Appointment> = []
+    for x in list_in(v, "dated")? {
+        let t: Vec<store.ThreadRow> = threads_in(x, "threads")?
+        if t.len() != 1 { fail broken() }
+        out.push(Appointment { thread: t[0].clone(), seconds: int_in(x, "time")?, wall: yes_in(x, "wall")? })
+    }
+    out
+}
+
+/// `from` is what is inside `from_message`.
+priv fn extra_in(v: std.json.Value, from: std.json.Value) -> Extra fails { Refusal } {
+    let out: Extra = Extra {
+        went: store.Went.from_name(word(v, "went") ?? ""), own: part(v, "own") is .Some(_), watched: if part(v, "watched") is .Some(_) { int_in(v, "watched")? } else { 0 },
+        asks: part(v, "asks") is .Some(_), says: core.Rsvp.from_name(word(v, "says") ?? "") ?? .Nothing, code: word(from, "code") ?? "",
+    }
+    if part(from, "failed") is .Some(_) { for x in list_in(from, "failed")? { out.failed.push(core.Bounce { address: str_in(x, "address")?, why: core.Failed.from_name(str_in(x, "why")?), waits: yes_in(x, "waits")?, about: "" }) } }
+    if part(from, "event") is .Some(x) {
+        let guests: Vec<core.Guest> = []
+        for g in list_in(x, "guests")? { guests.push(guest_in(g)?) }
+        let purpose: core.Purpose = match str_in(x, "purpose")? { "asks" => .Asks, "cancels" => .Cancels, "answers" => .Answers, "tells" => .Tells, _ => fail broken() }
+        out.event = .Some(core.Event {
+            purpose, uid: str_in(x, "uid")?, sequence: int_in(x, "sequence")?, title: str_in(x, "title")?, place: str_in(x, "place")?, about: str_in(x, "about")?, start: moment_in(get(x, "start")?)?,
+            end: if part(x, "end") is .Some(end) { .Some(moment_in(end)?) } else { .None }, all_day: yes_in(x, "all_day")?, repeats: str_in(x, "repeats")?, one_of: str_in(x, "one_of")?, zone: str_in(x, "zone")?,
+            host: guest_in(get(x, "host")?)?, guests,
+        })
+    }
+    out
+}
+
+priv fn moment_in(v: std.json.Value) -> core.Moment fails { Refusal } { core.Moment { seconds: int_in(v, "seconds")?, wall: yes_in(v, "wall")? } }
+priv fn guest_in(v: std.json.Value) -> core.Guest fails { Refusal } { core.Guest { name: str_in(v, "name")?, address: str_in(v, "address")?, says: core.Rsvp.from_name(str_in(v, "says")?) ?? .Nothing } }
