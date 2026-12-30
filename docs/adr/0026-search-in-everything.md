@@ -30,15 +30,15 @@ find Søren. To read all of that when the mail comes would make fetching slow, a
 ## Numbers
 
 30,000 generated messages with 52 MB in all, 2026-12-30, on a machine from GitHub with 4 cores, Linux, release build. `scripts/measure.sh` repeats it.
-Pieces were 4096 messages then.
+With pieces of 4096 messages, the longest time to put words in was 476 ms.
 
 | What | Typical (p50) | p95 | Worst |
 |---|---|---|---|
-| Search, every key press, the newest 8 threads with why | 8 ms | 34 ms | 47 ms |
-| Say what is missing, with 30,000 messages to fetch | 4 ms | 5 ms | 5 ms |
-| Put the words of 16 messages in the index | 5 ms | 29 ms | 476 ms |
+| Search, every key press, the newest 8 threads with why | 9 ms | 39 ms | 58 ms |
+| Say what is missing, with 30,000 messages to fetch | 5 ms | 5 ms | 5 ms |
+| Put the words of 16 messages in the index | 9 ms | 32 ms | 44 ms |
 
-To make it took 18 seconds without a rest. It is 56 MB, about as large as the text of the mail, and needed 14 MB of memory more than the
+To make it took 21 seconds without a rest. It is 65 MB, a little more than the text of the mail, and needed 14 MB of memory more than the
 store alone.
 
 ## Not chosen
