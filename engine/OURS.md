@@ -22,3 +22,4 @@ The first commit of this folder is the source as it was. Everything after that i
 - `Doc.leaves` gives what is in the page in the order it was written.
 - The names that Android has for its fonts. A family that it does not have, such as `Inter`, is passed over for the next in the list.
 - `Doc.nearest` and `TextRun.node` say where a piece of text comes from.
+- `Doc.paint_part` draws a part of a page with the same pixels as when all of it is drawn at once.
