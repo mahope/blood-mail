@@ -30,7 +30,7 @@ all of it stopped when the window was closed. Whoever closes a mail program in t
 
 A program without a window counts as one that nobody uses. But a version that is tried has to draw its window, or nobody knows that it can. So it is only
 put in place from there when nobody has touched the computer for 15 minutes. Then the window of the new version is seen for a moment, and is gone when it
-has worked. Nothing that can still be taken back is waiting then, or the new version waits. A version on trial that is closed before that never stays: it ends, as before.
+has worked. When the window was open, it stays open, also if Windows had started the program without one. Nothing that can still be taken back is waiting then, or the new version waits. A version on trial that is closed before that never stays: it ends, as before.
 
 ## Messages about new mail
 
@@ -40,6 +40,8 @@ has worked. Nothing that can still be taken back is waiting then, or the new ver
   told twice, also after a restart. A file that is lost or spoilt means "the first time", and then nothing is told.
 - Mail that comes together is one message. It is told two seconds after the last of it, and at the latest twelve seconds after the first.
 - Nothing is told while the window is in front. What comes in quiet hours is not told later either.
+- A message that was not sent as it should is told whatever is chosen about new mail, when there is no window. It is told without its recipient or subject,
+  and again when the program starts without a window, until the owner has clicked it away in the window. It also stands under the pointer on the icon.
 - The sender and subject can be left out. Each account can be left out too.
 - `Shell_NotifyIcon` shows it, without a sound, and Windows holds it back when the owner has asked for that. The newer kind of message needs a
   shortcut in the Start menu, which this program does not put there.
