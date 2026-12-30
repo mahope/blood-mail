@@ -248,6 +248,13 @@ nothing, and so does one whose server has no bin.
 With more than one account, the left side also has All sent, All archives and All spam: that folder of every account as one list. In All sent each
 line says who the mail went to. `list --together sent` gives the same.
 
+In the settings, under Accounts, each account can get a name and a colour of its own, another place among the others, and its mail can be left out of All inboxes.
+There you also make groups, such as Work, whose inboxes are one list. Mail that came to two of your accounts is one line in these lists. The menu of a folder keeps it at the top, where you can drag
+it to another place, gives it a colour, and says that it is the one for sent mail, the archive or spam when the server is wrong about that. Nothing of this is told to a server, so it works
+for an account that is read-only too. `mail arrange` does the same ([ADR 33](docs/adr/0033-arranged.md)).
+
+Recently opened has the mail that you read last. It is only on this device, and the settings can stop it and forget it.
+
 Under an account stands how many of its messages could not be fetched and are only on the server. What became of a message that you sent, when it did not go as it should, stays there
 until you click it away, also when the window has been closed for weeks.
 
