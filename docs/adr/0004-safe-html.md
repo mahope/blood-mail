@@ -139,7 +139,7 @@ shown on white. Any other can follow the theme. It errs towards white: a reply w
 
 A message with HTML is shown as HTML in the window, and `Shift T` shows its text. There is no browser in the app. `engine` lays out and draws HTML and CSS. It is
 made by others, in Blood, and the copy in this repository is what is built: `engine/OURS.md` says where it is from and what we changed. It can open no file and no
-connection, and runs nothing. It gets only what `safe.clean` has written, the pictures that came with the message or that the owner asked for, and the fonts of the
+connection, and runs nothing. It gets only what `safe.page` has written, the pictures that came with the message or that the owner asked for, and the fonts of the
 computer: when a message names another file as a font, nothing is read. A message without a font for its words is shown as text, because it would look empty.
 
 `drawn` asks the engine for a message in the dots of the screen, as a browser does, so that lines and letters stand on whole dots where there are 1.2 dots to a point too.
