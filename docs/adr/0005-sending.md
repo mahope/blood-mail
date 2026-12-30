@@ -13,8 +13,12 @@ loses some without a word. Both are worse than any other fault a mail client can
 **What the owner approved is what is sent.** The bytes of the message are made once, in the moment the owner sends the draft,
 and kept in the store. The draft goes away in the same step, so a message is a draft or on its way, never both.
 
-**It waits for ten seconds first**, and can be taken back. `undo` puts the draft back as it was. When the window is
-closed, what waits is sent at once, for at most 20 seconds. What does not get away is sent the next time.
+**It waits for ten seconds first**, and can be taken back. The owner can choose 5, 20 or 30 instead in the window. An agent cannot. `undo` puts the draft back as it was. **When the window is
+closed before that**, it asks: send it now, keep it as a draft, or do not close. It asks the store what is on its way, so a message from another window or from the command line
+is in the question too. It says how many seconds are left, and closes by itself when they are gone. Sent now, it has at most
+20 seconds. What does not get away is sent the next time. **When the system ends the program without asking**, nothing is hurried. When the program starts after the message was to leave, it is a
+draft again, and a notice says so: nobody would see it go days later. A message that had already been tried, or that the owner said could go, is still sent. What an agent sent is a draft again in the same way, and all of it is in the log.
+What was sent from the command line while no daemon ran leaves with the next daemon, and can be taken back for ten seconds from then.
 What an agent sent becomes a draft instead ([ADR 8](0008-agents.md)).
 
 **The message is put on the server as a draft, and then the server is asked to send that draft.** The first can be done over

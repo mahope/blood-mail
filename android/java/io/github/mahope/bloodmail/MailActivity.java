@@ -7,6 +7,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
@@ -14,6 +15,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.WindowInsetsController;
 import android.widget.Toast;
 import java.io.File;
@@ -26,7 +28,7 @@ import org.bloodlang.ui.BloodView;
 /** The one window. The library draws all of it. This only carries news in, and does what only Android can do. */
 public final class MailActivity extends Activity {
     private static final int PICKED = 1, PLACED = 2;
-    private static final String SAVES = "saves", REFUSED = "refused";
+    private static final String SAVES = "saves", REFUSED = "refused", SIZE = "size";
     private static final ExecutorService files = Executors.newSingleThreadExecutor();
 
     private final Handler clock = new Handler(Looper.getMainLooper());
@@ -38,6 +40,22 @@ public final class MailActivity extends Activity {
     private static boolean refused;
     /** Says that something had stopped while nobody saw it. */
     private AlertDialog past;
+    /** How large this window draws everything, in percent. */
+    private int zoom;
+
+    /** Everything the library draws follows the density. It cannot be changed in a window that is there, so another one is made. */
+    @Override protected void attachBaseContext(Context base) {
+        super.attachBaseContext(base);
+        zoom = size(base).getInt(SIZE, 100);
+        if (zoom == 100) return;
+        Configuration larger = new Configuration();
+        // 0 is that nothing is said about it, so the size of the text that the owner has asked Android for is still known.
+        larger.fontScale = 0;
+        larger.densityDpi = Math.round(base.getResources().getConfiguration().densityDpi * zoom / 100f);
+        applyOverrideConfiguration(larger);
+    }
+
+    private static SharedPreferences size(Context c) { return c.getSharedPreferences(SIZE, MODE_PRIVATE); }
 
     @Override protected void onCreate(Bundle kept) {
         super.onCreate(kept);
@@ -147,8 +165,22 @@ public final class MailActivity extends Activity {
             case Bridge.LOOK:
                 bars(data.equals("1"));
                 break;
+            case Bridge.VEIL:
+                if (data.equals("1")) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                break;
+            case Bridge.SIZE:
+                resize(Integer.parseInt(data));
+                break;
             default:
         }
+    }
+
+    /** The library decides it and keeps it with the store. It is kept here too, because a window needs it before the library is asked. */
+    private void resize(int percent) {
+        if (percent == zoom || isFinishing() || isDestroyed()) return;
+        size(this).edit().putInt(SIZE, percent).apply();
+        recreate();
     }
 
     /** The bars of the system have to be read on what the app draws, which can be dark when the system is not. */

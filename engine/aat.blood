@@ -1,0 +1,146 @@
+/// Apple's own substitution table, `morx`: its emoji sequences, flags and some system fonts rely on it.
+/// Used when a font has no `GSUB` table.
+namespace engine
+
+const GONE: u32 = 0xffff
+
+/// The class or value of a glyph in an Apple lookup table; NONE when absent.
+fn aat_lookup(d: [u8], at: u64, g: u64, n: u64) -> u64 {
+    let kind = r16(d, at)
+    if kind == 0 { return if g < n { r16(d, at + 2 + g * 2) } else { NONE } }
+    if kind == 8 { let a = r16(d, at + 2)
+        return if g >= a && g < a + r16(d, at + 4) { r16(d, at + 6 + (g - a) * 2) } else { NONE } }
+    if !(kind is 2 | 4 | 6) { return NONE }
+    let size = r16(d, at + 2)
+    let lo: u64 = 0
+    let hi = r16(d, at + 4)
+    while lo < hi { let m = (lo + hi) / 2
+        let u = at + 12 + m * size
+        let last = r16(d, u)
+        let first = if kind == 6 { last } else { r16(d, u + 2) }
+        if g > last { lo = m + 1 } else if g < first { hi = m }
+        else { return match kind { 2 => r16(d, u + 4), 6 => r16(d, u + 2), _ => r16(d, at + r16(d, u + 4) + (g - first) * 2) } } }
+    NONE }
+
+/// Follows the state machine of one subtable. `width`: bytes of an entry.
+struct Aat { at: u64, classes: u64, classn: u64, states: u64, entries: u64, width: u64, n: u64 }
+fn aat_machine(d: [u8], at: u64, width: u64, n: u64) -> Aat {
+    Aat { at, classes: at + r32(d, at + 4), classn: r32(d, at), states: at + r32(d, at + 8), entries: at + r32(d, at + 12), width, n } }
+fn Aat.entry(a: Aat, d: [u8], state: u64, g: u32, end: bool) -> u64 {
+    let c: u64 = if end { 0 } else if g == GONE { 2 } else { let k = aat_lookup(d, a.classes, g.to_u64(), a.n)
+        if k == NONE || k >= a.classn { 1 } else { k } }
+    a.entries + r16(d, a.states + (state * a.classn + c) * 2) * a.width }
+
+pub fn Face.morx_run(f: Face, mut b: Vec<GB>, rtl: bool) {
+    let d: [u8] = f.data
+    let p = f.morx + 8
+    for _ in 0..r32(d, f.morx + 4) {
+        let flags = r32(d, p)
+        let next = p + r32(d, p + 4)
+        let s = p + 16 + r32(d, p + 8) * 12
+        for _ in 0..r32(d, p + 12) {
+            if s + 12 > d.len() { break }
+            let len = r32(d, s)
+            let cov = r32(d, s + 4)
+            if (r32(d, s + 8) & flags) != 0 && ((cov & 0x80000000) == 0 || (cov & 0x20000000) != 0) {
+                // The run is walked in reading order unless the table asks for the other way.
+                let back = (cov & 0x10000000) == 0 && ((cov & 0x40000000) != 0) != rtl || (cov & 0x10000000) != 0 && (cov & 0x40000000) != 0
+                if back { b.reverse() }
+                match cov & 0xff { 1 => f.morx_context(mut b, s + 12), 2 => f.morx_ligature(mut b, s + 12)
+                    4 => { for i in 0..b.len() { let v = aat_lookup(d, s + 12, b[i].g.to_u64(), f.n)
+                            if v != NONE && b[i].g != GONE { b[i].g = v.to_u32() } } }
+                    5 => f.morx_insert(mut b, s + 12), _ => {} }
+                if back { b.reverse() }
+            }
+            if len < 12 { break }
+            s += len }
+        if next <= p { break }
+        p = next }
+    b.retain { q => q.g != GONE }
+}
+fn Face.morx_context(f: Face, mut b: Vec<GB>, at: u64) { let d: [u8] = f.data
+    let a = aat_machine(d, at, 8, f.n)
+    let subs = at + r32(d, at + 16)
+    let st: u64 = 0
+    let mark = NONE
+    let i: u64 = 0
+    let guard: u64 = 0
+    while guard < b.len() * 8 + 16 { guard += 1
+        let end = i >= b.len()
+        let e = a.entry(d, st, if end { 0 } else { b[i].g }, end)
+        if e + 8 > d.len() { return }
+        let fl = r16(d, e + 2)
+        for z in 0..2 { let k = r16(d, e + 4 + z * 2)
+            let q = if z == 0 { mark } else if end { b.len() - 1 } else { i }
+            if k == 0xffff || q == NONE || q >= b.len() || end && mark == NONE { continue }
+            let v = aat_lookup(d, subs + r32(d, subs + k * 4), b[q].g.to_u64(), f.n)
+            if v != NONE { b[q].g = v.to_u32() } }
+        if (fl & 0x8000) != 0 { mark = i }
+        st = r16(d, e)
+        if end { return }
+        if (fl & 0x4000) == 0 { i += 1 } }
+}
+fn Face.morx_ligature(f: Face, mut b: Vec<GB>, at: u64) { let d: [u8] = f.data
+    let a = aat_machine(d, at, 6, f.n)
+    let acts = at + r32(d, at + 16)
+    let comps = at + r32(d, at + 20)
+    let ligs = at + r32(d, at + 24)
+    let st: u64 = 0
+    let stack: Vec<u64> = []
+    let i: u64 = 0
+    let guard: u64 = 0
+    while guard < b.len() * 8 + 16 { guard += 1
+        let end = i >= b.len()
+        let e = a.entry(d, st, if end { 0 } else { b[i].g }, end)
+        if e + 6 > d.len() { return }
+        let fl = r16(d, e + 2)
+        if (fl & 0x8000) != 0 && !end { if stack.len() == 0 || stack[stack.len() - 1] != i { stack.push(i) } }
+        if (fl & 0x2000) != 0 && stack.len() > 0 {
+            let k = acts + r16(d, e + 4) * 4
+            let sum: u64 = 0
+            let used: Vec<u64> = []
+            while std.Vec.try_pop(mut stack) is .Some(q) {
+                let w = r32(d, k)
+                k += 4
+                let off = (w & 0x3fffffff).to_i64()
+                if off >= 0x20000000 { off -= 0x40000000 }
+                sum += r16(d, (comps.to_i64() + (off + b[q].g.to_i64()) * 2).to_u64())
+                used.push(q)
+                if (w & 0xc0000000) != 0 {
+                    b[q].g = r16(d, ligs + sum * 2).to_u32()
+                    for x in used { if x != q { b[x].g = GONE }
+                        if b[x].cl < b[q].cl { b[q].cl = b[x].cl } }
+                    sum = 0
+                    used = []
+                    if (w & 0x80000000) != 0 { stack.push(q); break } } } }
+        st = r16(d, e)
+        if end { return }
+        if (fl & 0x4000) == 0 { i += 1 } }
+}
+fn Face.morx_insert(f: Face, mut b: Vec<GB>, at: u64) { let d: [u8] = f.data
+    let a = aat_machine(d, at, 8, f.n)
+    let list = at + r32(d, at + 16)
+    let st: u64 = 0
+    let mark: u64 = 0
+    let i: u64 = 0
+    let guard: u64 = 0
+    while guard < 4096 { guard += 1
+        let end = i >= b.len()
+        let e = a.entry(d, st, if end { 0 } else { b[i].g }, end)
+        if e + 8 > d.len() || b.len() == 0 { return }
+        let fl = r16(d, e + 2)
+        for z in 0..2 { // The first round is for the current glyph, the second for the marked one.
+            let k = r16(d, e + 4 + z * 2)
+            let cnt = if z == 0 { (fl >> 5) & 31 } else { fl & 31 }
+            if k == 0xffff || cnt == 0 { continue }
+            let q = if z == 0 { umin(i, b.len() - 1) } else { umin(mark, b.len() - 1) }
+            let before = if z == 0 { (fl & 0x800) != 0 } else { (fl & 0x400) != 0 }
+            let c = b[q]
+            for r in 0..cnt { let to = q + r + (if before { 0 } else { 1 })
+                b.insert(to, GB { g: r16(d, list + (k + r) * 2).to_u32(), u: c.u, cl: c.cl }) catch { _ => {} } }
+            if q <= i && (fl & 0x4000) == 0 { i += cnt } }
+        if (fl & 0x8000) != 0 { mark = i }
+        st = r16(d, e)
+        if end { return }
+        if (fl & 0x4000) == 0 { i += 1 } }
+}

@@ -1,0 +1,184 @@
+/// What a tile is decoded with: its arithmetic coder, its chances, what lies above and to the left, and the picture itself.
+/// The decoding follows rav1d 1.1.0 (the Rust port of dav1d, BSD-2-Clause, see `LICENSE-DAV1D`).
+namespace avif
+
+/// What the blocks above (indexed from the frame's left) or to the left (within 128 pixels) leave to the next ones.
+struct Side {
+    split: Vec<u8> = [], skip: Vec<u8> = [], mode: Vec<u8> = [], uv_mode: Vec<u8> = [], tx_intra: Vec<u8> = [], tx: Vec<u8> = [],
+    pal: Vec<u8> = [], pal_uv: Vec<u8> = [], coef: [Vec<u8>; 3] = [[], [], []], colors: Vec<u16> = [],
+}
+
+fn Side.sized(n: u64) -> Side {
+    let z: Vec<u8> = Vec.filled(n, 0)
+    Side {
+        split: z.clone(), skip: z.clone(), mode: z.clone(), uv_mode: z.clone(), tx_intra: z.clone(), tx: z.clone(),
+        pal: z.clone(), pal_uv: z.clone(), coef: [z.clone(), z.clone(), z.clone()], colors: Vec.filled(n * 16, 0),
+    }
+}
+
+fn Side.clear(mut s: Side) {
+    for i in 0..s.skip.len() {
+        s.split[i] = 0; s.skip[i] = 0; s.mode[i] = 0; s.uv_mode[i] = 0; s.tx_intra[i] = 0; s.tx[i] = 4
+        s.pal[i] = 0; s.pal_uv[i] = 0; s.coef[0][i] = 0x40; s.coef[1][i] = 0x40; s.coef[2][i] = 0x40
+    }
+}
+
+/// How a restoration unit is filtered: 0 not, 2 Wiener, 3 self-guided.
+@derive(Copy)
+struct Unit { kind: i32 = 0, v: [i32; 3] = [3, -7, 15], h: [i32; 3] = [3, -7, 15], set: u64 = 0, w: [i32; 2] = [-32, 31] }
+
+struct Decoder {
+    s: Sequence = Sequence {}, f: Frame = Frame {}, planes: u64 = 3, ssx: i32 = 1, ssy: i32 = 1, top: i32 = 255,
+    // The coder.
+    data: Vec<u8> = [], pos: u64 = 0, dif: u64 = 0, rng: u32 = 0x8000, cnt: i32 = -15, learns: bool = true, ch: Vec<u16> = [],
+    // The frame, in units of 4 pixels; the maps of its blocks.
+    bw: i32 = 0, bh: i32 = 0, stride: u64 = 0,
+    seg: Vec<u8> = [], skip: Vec<u8> = [], level: Vec<u8> = [], txs: [Vec<u8>; 3] = [[], [], []],
+    size: Vec<u8> = [], move_x: Vec<i32> = [], move_y: Vec<i32> = [], cdef: Vec<i8> = [], cdef_w: u64 = 0,
+    units: [Vec<Unit>; 3] = [[], [], []], units_w: [i32; 3] = [1; 3], unit_ref: [Unit; 3] = [Unit {}; 3],
+    // The pixels.
+    px: [Vec<u16>; 3] = [[], [], []], pw: [u64; 3] = [0; 3],
+    // The tile and the superblock.
+    x0: i32 = 0, x1: i32 = 0, y0: i32 = 0, y1: i32 = 0, sx: i32 = 0, sy: i32 = 0, done: [Vec<bool>; 3] = [[], [], []],
+    side: [Side; 2] = [Side {}, Side {}],
+    q: i32 = 0, dq: [[[i32; 2]; 3]; 8] = [[[0; 2]; 3]; 8], seg_q: [i32; 8] = [0; 8], lf_delta: [i32; 4] = [0; 4], levels: [[i32; 4]; 8] = [[0; 4]; 8], qm: Vec<u8> = [],
+    // Room to work in.
+    cf: Vec<i32> = [], lv: Vec<u8> = [], tmp: Vec<i32> = [], edge: Vec<i32> = [], bent: Vec<i32> = [], ac: Vec<i32> = [],
+    picks: [Vec<u8>; 2] = [[], []], colors: [[u16; 8]; 3] = [[0; 8]; 3], order: [u8; 8] = [0; 8], types: Vec<u8> = [], split: [i32; 2] = [0; 2],
+}
+
+@overflow(wrap)
+fn Decoder.refill(mut t: Decoder) {
+    let c = 40 - t.cnt
+    while true {
+        if t.pos >= t.data.len() { t.dif = t.dif | ((1u64 << (c + 8).to_u64()) - 1); break }
+        t.dif = t.dif | ((t.data[t.pos] ^ 0xff).to_u64() << c.to_u64())
+        t.pos += 1
+        c -= 8
+        if c < 0 { break }
+    }
+    t.cnt = 40 - c
+}
+
+@overflow(wrap)
+priv fn Decoder.narrow(mut t: Decoder, dif: u64, rng: u32) {
+    let d: i32 = 0
+    let r = rng
+    while r < 0x8000 { r = r << 1; d += 1 }
+    let cnt = t.cnt
+    t.dif = dif << d.to_u64()
+    t.rng = r
+    t.cnt = cnt - d
+    if cnt >= 0 && cnt < d { t.refill() }
+}
+
+/// Reads one of `n + 1` values with the chances at `at`, which learn from it.
+@overflow(wrap)
+fn Decoder.symbol(mut t: Decoder, at: u64, n: u64) -> i32 {
+    let c = (t.dif >> 48).to_u32()
+    let r = t.rng >> 8
+    let u = t.rng
+    let v = u
+    let k: u64 = 0
+    while true {
+        u = v
+        v = ((r * (t.ch[at + k] >> 6).to_u32()) >> 1) + 4 * (n - k).to_u32()
+        if c >= v { break }
+        k += 1
+    }
+    let left = t.dif - (v.to_u64() << 48)
+    t.narrow(left, u - v)
+    if t.learns {
+        let count = t.ch[at + n]
+        let rate = 4 + (count >> 4) + (if n > 2 { 1u16 } else { 0u16 })
+        for i in 0..k { let p = t.ch[at + i]; t.ch[at + i] = p + ((32768 - p) >> rate) }
+        for i in k..n { let p = t.ch[at + i]; t.ch[at + i] = p - (p >> rate) }
+        if count < 32 { t.ch[at + n] = count + 1 }
+    }
+    k.to_i32()
+}
+
+@overflow(wrap)
+priv fn Decoder.split_at(mut t: Decoder, v: u32) -> bool {
+    let big = v.to_u64() << 48
+    let low = t.dif >= big
+    if low { let d = t.dif - big; let r = t.rng - v; t.narrow(d, r) } else { let d = t.dif; t.narrow(d, v) }
+    !low
+}
+
+/// A yes or a no of a given chance.
+@overflow(wrap)
+fn Decoder.odds(mut t: Decoder, p: u32) -> bool { let v = (((t.rng >> 8) * (p >> 6)) >> 1) + 4; t.split_at(v) }
+
+/// A yes or a no with a chance that learns.
+@overflow(wrap)
+fn Decoder.yes(mut t: Decoder, at: u64) -> bool {
+    let p = t.ch[at]
+    let y = t.odds(p.to_u32())
+    if t.learns {
+        let count = t.ch[at + 1]
+        let rate = 4 + (count >> 4)
+        t.ch[at] = if y { p + ((32768 - p) >> rate) } else { p - (p >> rate) }
+        if count < 32 { t.ch[at + 1] = count + 1 }
+    }
+    y
+}
+
+@overflow(wrap)
+fn Decoder.flip(mut t: Decoder) -> bool { let v = ((t.rng >> 8) << 7) + 4; t.split_at(v) }
+
+fn Decoder.bits(mut t: Decoder, n: i32) -> i32 { let v: i32 = 0; for _ in 0..n { v = (v << 1) | (if t.flip() { 1 } else { 0 }) }; v }
+
+fn Decoder.uniform(mut t: Decoder, n: i32) -> i32 {
+    let l = log2(n) + 1
+    let m = (1 << l) - n
+    let v = t.bits(l - 1)
+    if v < m { v } else { (v << 1) - m + t.bits(1) }
+}
+
+/// A value from 3 to 15, by steps of three.
+fn Decoder.high(mut t: Decoder, at: u64) -> i32 {
+    let v: i32 = 3
+    for _ in 0..4 { let k = t.symbol(at, 3); v += k; if k < 3 { break } }
+    v
+}
+
+@overflow(wrap)
+fn Decoder.golomb(mut t: Decoder) -> i32 {
+    let len: i32 = 0
+    while !t.flip() && len < 32 { len += 1 }
+    let v: i32 = 1
+    for _ in 0..len { v = (v << 1) + t.bits(1) }
+    v - 1
+}
+
+priv fn recenter(ref: i32, v: i32) -> i32 { if v > ref * 2 { v } else if (v & 1) == 0 { (v >> 1) + ref } else { ref - ((v + 1) >> 1) } }
+
+fn Decoder.near(mut t: Decoder, ref: i32, n: i32, bits: i32) -> i32 {
+    let k = bits
+    let a: i32 = 0
+    if t.flip() {
+        if t.flip() { k += t.bits(1) + 1 }
+        a = 1 << k
+    }
+    let v = t.bits(k) + a
+    if ref * 2 <= n { recenter(ref, v) } else { n - 1 - recenter(n - 1 - ref, v) }
+}
+
+fn log2(v: i32) -> i32 { let k: i32 = 0; while (v >> (k + 1)) > 0 { k += 1 }; k }
+
+/// Starts a tile: `data` is all of it.
+fn Decoder.start(mut t: Decoder, data: [u8]) {
+    t.data = data.to_vec()
+    t.pos = 0; t.dif = 0; t.rng = 0x8000; t.cnt = -15
+    t.refill()
+    t.learns = !t.f.fixed_chances
+    let set = (if t.f.q > 20 { 1u64 } else { 0u64 }) + (if t.f.q > 60 { 1u64 } else { 0u64 }) + (if t.f.q > 120 { 1u64 } else { 0u64 })
+    t.ch = Vec.with_capacity(CHANCES_LEN)
+    for i in 0..COEF_LEN { t.ch.push(COEF_CHANCES[set * COEF_LEN + i]) }
+    for v in MODE_CHANCES { t.ch.push(v) }
+    for v in MV_CHANCES { t.ch.push(v) }
+    t.unit_ref = [Unit {}; 3]
+    t.lf_delta = [0; 4]
+    t.side[0].clear()
+}

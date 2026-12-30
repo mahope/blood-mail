@@ -38,6 +38,10 @@ People are in full weight while unread. What machines send is quieter, and never
 
 - The newest message is open, older ones are one line each, and more than four of them are folded into "23 earlier".
 - **What is asked for is marked** in the message, with a tone and a line in the margin, while it is waiting. Only the words that ask.
+- **An answer goes to the message that is chosen**, and so do a copy and `U`. With more than one unfolded, the chosen one has a tone behind its first line, and
+  the row above the thread says "Reply to Ida". A click in a message chooses it, and so do unfolding it, Tab to its first line, and the arrows to the left and right.
+  Each message has its own Reply under it.
+- **A name that is another address is not shown** in the list or over the message. The address that it came from is.
 - What Reply leaves out is said: "Rasmus Fisher does not get this. Include Rasmus".
 - **What is typed while an answer is open goes to the answer**, wherever the last click was. Only keys with Ctrl, and Esc, do something else. Marking
   text in the message and copying it still works.
@@ -75,6 +79,12 @@ place of its own beside it, with its own ten seconds. **Undo belongs to the sent
 
 The line says that this is a search, and for what. "Close Esc" stands beside the words, also when something that was found is open. It goes back to the place,
 the line and the message that the search was begun from. What was found in the archive says so, and `E` puts it back.
+
+What can be done comes first, then folders, then what is offered, then mail. A folder that is found only by the name of its account comes after the mail,
+so `Enter` after "bo" opens a message, and not the inbox of the account "Boat shop".
+
+A name of more than one word is read as one person: "clara h", "from:clara h". The one who is taken stands in the place of all of it. After `from:` only those who
+have written are offered, and after `to:` only those the owner has written to.
 
 These words find something in the palette, or an honest sentence: delete, trash, spam, cc, mark, settings, account, bigger, help.
 

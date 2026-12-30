@@ -1,0 +1,616 @@
+/// SVG filters: each primitive works on a surface the size of the one being filtered.
+namespace engine
+
+/// What a primitive gives: pixels, whether they are linear, and its part of the page in user space.
+struct Fe { px: Vec<u8>, lin: bool = false, reg: (f64, f64, f64, f64), taint: bool = false }
+/// Where a filter is applied: map to the device, box of the element, size percentages refer to, size of the surface.
+@derive(Copy) struct Fc { m: Mat, bb: (f64, f64, f64, f64), vw: f64, vh: f64, x: i64, y: i64, w: u64, h: u64, obb: bool = false, reg: (f64, f64, f64, f64) = EMPTY }
+
+fn to_lin(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+fn from_lin(v: f64) -> f64 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 } }
+fn gamma_table(lin: bool) -> Vec<u8> { let t: Vec<u8> = []
+    for i in 0..256 { let v = i.to_f64() / 255.0
+        t.push(px8(if lin { to_lin(v) } else { from_lin(v) }).to_u8()) }
+    t }
+/// Passes colours, not alpha, through tables: one for each channel.
+fn through(mut px: Vec<u8>, r: [u8], g: [u8], b: [u8]) {
+    let i: u64 = 0
+    while i < px.len() { let a = px[i + 3].to_u32()
+        if a == 255 { px[i] = r[px[i].to_u64()]; px[i + 1] = g[px[i + 1].to_u64()]; px[i + 2] = b[px[i + 2].to_u64()] }
+        else if a > 0 { px[i] = mul255(r[bare(px[i], a)].to_u32(), a).to_u8()
+            px[i + 1] = mul255(g[bare(px[i + 1], a)].to_u32(), a).to_u8()
+            px[i + 2] = mul255(b[bare(px[i + 2], a)].to_u32(), a).to_u8() }
+        i += 4 } }
+fn bare(v: u8, a: u32) -> u64 { umin(((v.to_u32() * 255 + a / 2) / a).to_u64(), 255) }
+fn Fe.in_space(f: Fe, lin: bool) -> Vec<u8> { let o = f.px.clone()
+    if f.lin != lin { let t = gamma_table(lin)
+        through(mut o, t, t, t) }
+    o }
+
+/// The region of a filter, in user space.
+fn Page.fx_region(p: Page, k: u64, c: Fc) -> (f64, f64, f64, f64) {
+    let user = p.d.attr_or(k, "filterUnits", "") == "userSpaceOnUse"
+    let bw = c.bb.2 - c.bb.0
+    let bh = c.bb.3 - c.bb.1
+    if user { let x = p.svl(k, "x", c.vw, c.vw * -0.1)
+        let y = p.svl(k, "y", c.vh, c.vh * -0.1)
+        return (x, y, x + p.svl(k, "width", c.vw, c.vw * 1.2), y + p.svl(k, "height", c.vh, c.vh * 1.2)) }
+    let x = c.bb.0 + p.svl(k, "x", 1.0, -0.1) * bw
+    let y = c.bb.1 + p.svl(k, "y", 1.0, -0.1) * bh
+    (x, y, x + p.svl(k, "width", 1.0, 1.2) * bw, y + p.svl(k, "height", 1.0, 1.2) * bh)
+}
+fn Page.filter_node(p: Page, u: str) -> u64 { let k = p.by_id(hash_id(u))
+    if k != NONE && p.d.nodes[k].tag == "filter" && p.d.nodes[k].ns == .Svg { k } else { NONE } }
+/// Whether a filter fetches pixels from elsewhere in its region.
+fn Page.fetches(p: Page, s: u64) -> bool {
+    for f in p.x.st[s].filter { if f is .Url(u) { let k = p.filter_node(u)
+            if k != NONE { for n in p.d.nodes[k].kids { if p.d.nodes[n].tag is "feDisplacementMap" | "feOffset" | "feTile" | "feImage" { return true } } } } }
+    false }
+/// What the SVG filters of a style may paint, in user space, joined to `r`.
+fn Page.filter_room(p: Page, s: u64, c: Fc, mut r: (f64, f64, f64, f64)) {
+    for f in p.x.st[s].filter { if f is .Url(u) { let k = p.filter_node(u)
+            if k != NONE { join4(mut r, p.fx_region(k, c)) } } } }
+
+fn Fc.dev(c: Fc, r: (f64, f64, f64, f64)) -> (u64, u64, u64, u64) {
+    let q = c.m.box_(r.0, r.1, r.2 - r.0, r.3 - r.1)
+    let f = fn_px(q.0, c.x, c.w)
+    let g = fn_px(q.1, c.y, c.h)
+    (f, g, umax(fn_px(q.2, c.x, c.w), f), umax(fn_px(q.3, c.y, c.h), g)) }
+fn fn_px(v: f64, o: i64, n: u64) -> u64 { imax(imin(round(fclamp(v, -1.0e7, 1.0e7)).to_i64() - o, n.to_i64()), 0).to_u64() }
+fn Fc.crop(c: Fc, mut px: Vec<u8>, r: (f64, f64, f64, f64)) { let q = c.dev(r)
+    if q.0 == 0 && q.1 == 0 && q.2 == c.w && q.3 == c.h { return }
+    for y in 0..c.h { let row = y >= q.1 && y < q.3
+        for x in 0..c.w { if row && x >= q.0 && x < q.2 { continue }
+            let i = (y * c.w + x) * 4
+            px[i] = 0; px[i + 1] = 0; px[i + 2] = 0; px[i + 3] = 0 } } }
+fn Fc.blank(c: Fc) -> Vec<u8> { Vec.filled<u8>(c.w * c.h * 4, 0) }
+fn Fc.flood(c: Fc, q: Color) -> Vec<u8> { let o: Vec<u8> = []
+    let a = fclamp(q.a, 0.0, 1.0)
+    let v: [u8; 4] = [px8(q.r * a).to_u8(), px8(q.g * a).to_u8(), px8(q.b * a).to_u8(), px8(a).to_u8()]
+    for _ in 0..c.w * c.h { o.push(v[0]); o.push(v[1]); o.push(v[2]); o.push(v[3]) }
+    o }
+fn Fc.kx(c: Fc) -> f64 { sqrt(c.m.a * c.m.a + c.m.b * c.m.b) }
+fn Fc.ky(c: Fc) -> f64 { sqrt(c.m.c * c.m.c + c.m.d * c.m.d) }
+/// The surface moved by whole pixels.
+fn Fc.moved(c: Fc, px: Vec<u8>, dx: i64, dy: i64) -> Vec<u8> { let o = c.blank()
+    let w = c.w.to_i64()
+    let h = c.h.to_i64()
+    for y in imax(dy, 0)..imax(imin(h + dy, h), imax(dy, 0)) { for x in imax(dx, 0)..imax(imin(w + dx, w), imax(dx, 0)) { let i = ((y * w + x) * 4).to_u64()
+            let j = (((y - dy) * w + x - dx) * 4).to_u64()
+            o[i] = px[j]; o[i + 1] = px[j + 1]; o[i + 2] = px[j + 2]; o[i + 3] = px[j + 3] } }
+    o }
+
+/// A `data:` address of a file and the name after its `#`.
+fn cut_hash(u: str) -> (str, str) { let i = u.rfind("#") catch { _ => return (u.clone(), "") }
+    (u[..i].clone(), u[i..].clone()) }
+/// A filter kept in a `data:` file: it runs on that file's page, where its parts have their styles.
+fn Page.data_filter(mut p: Page, u: str, b: u64, mut c: Canvas, cx: Cx) {
+    let (file, id) = cut_hash(u)
+    let i = p.pic(file)
+    if i == NONE || p.pics[i].svg == NONE { return }
+    let d = p.pics[i].svg
+    let q = Page {}
+    std.mem.swap(mut q, mut p.docs[d])
+    std.mem.swap(mut q.f, mut p.f)
+    if !q.styled { q.x.run(mut q.f, q.d)
+        let _ = q.pic_wants()
+        q.styled = true }
+    let z = cx
+    q.fbox = p.fbox
+    q.fvw = p.fvw
+    q.fvh = p.fvh
+    if !p.fbox_on { let (x, y) = p.origin(b)
+        z.m = cx.m.shift(x, y)
+        q.fvw = p.t.b[b].w
+        q.fvh = p.t.b[b].h
+        q.fbox = (0.0, 0.0, q.fvw, q.fvh) }
+    q.fbox_on = true
+    q.fx_taint = p.fx_taint
+    q.svg_filter(id, b, mut c, z)
+    q.fbox_on = false
+    std.mem.swap(mut q.f, mut p.f)
+    std.mem.swap(mut q, mut p.docs[d])
+}
+fn Page.svg_filter(mut p: Page, id: str, b: u64, mut c: Canvas, cx: Cx) {
+    if id.starts_with("data:") { p.data_filter(id, b, mut c, cx); return }
+    let k = p.filter_node(id)
+    if k == NONE { return }
+    let .Some(src) = c.s.try_pop() else { return }
+    let f = Fc { m: cx.m, bb: p.fbox, vw: p.fvw, vh: p.fvh, x: src.x, y: src.y, w: src.w, h: src.h }
+    if !p.fbox_on { let (x, y) = p.origin(b)
+        f.m = cx.m.shift(x, y)
+        f.vw = p.t.b[b].w
+        f.vh = p.t.b[b].h
+        f.bb = (0.0, 0.0, f.vw, f.vh) }
+    f.obb = p.d.attr_or(k, "primitiveUnits", "") == "objectBoundingBox"
+    f.reg = p.fx_region(k, f)
+    let out = f.blank()
+    if f.reg.2 > f.reg.0 && f.reg.3 > f.reg.1 {
+        let done: Vec<Fe> = []
+        let names: Vec<(str, u64)> = []
+        f.crop(mut src.px, f.reg)
+        let alpha = src.px.clone()
+        let i: u64 = 0
+        while i < alpha.len() { alpha[i] = 0; alpha[i + 1] = 0; alpha[i + 2] = 0
+            i += 4 }
+        done.push(Fe { px: src.px.clone(), reg: f.reg, taint: p.fx_taint })
+        done.push(Fe { px: move alpha, reg: f.reg, taint: p.fx_taint })
+        for n in p.d.nodes[k].kids.clone() { if p.d.nodes[n].kind != .Element || !p.d.nodes[n].tag.starts_with("fe") { continue }
+            let last = if done.len() == 2 { 0 } else { done.len() - 1 }
+            let q = p.primitive(n, f, done, names, last, mut c, cx)
+            f.crop(mut q.px, q.reg)
+            f.crop(mut q.px, f.reg)
+            done.push(move q)
+            let r = p.d.attr_or(n, "result", "")
+            if r != "" { names.push((r, done.len() - 1)) } }
+        if done.len() > 2 { out = done[done.len() - 1].in_space(false) } }
+    src.px = move out
+    c.s.push(move src)
+}
+fn Page.fe_in(p: Page, n: u64, a: str, names: Vec<(str, u64)>, last: u64) -> u64 {
+    let v = trim_ws(p.d.attr_or(n, a, ""))
+    if v == "SourceGraphic" { return 0 }
+    if v == "SourceAlpha" { return 1 }
+    let r = last
+    for q in names { if q.0 == v { r = q.1 } }
+    r }
+fn Page.fe_nums(p: Page, n: u64, a: str) -> Vec<f64> { numbers(p.d.attr_or(n, a, "")) }
+fn Page.fe_num(p: Page, n: u64, a: str, def: f64) -> f64 { let v = p.fe_nums(n, a)
+    if v.len() > 0 { v[0] } else { def } }
+/// Two numbers, the second the same as the first when absent.
+fn Page.fe_pair(p: Page, n: u64, a: str) -> (f64, f64) { let v = p.fe_nums(n, a)
+    if v.len() == 0 { return (0.0, 0.0) }
+    (v[0], if v.len() > 1 { v[1] } else { v[0] }) }
+fn Page.fe_flood(p: Page, n: u64) -> Color { let s = p.sty(n)
+    if s == NONE { return Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+    let q = p.x.st[s].col(p.x.st[s].flood_c)
+    q.a *= p.x.st[s].flood_o
+    q }
+fn Color.lin(q: Color) -> Color { let r = q
+    r.r = to_lin(q.r); r.g = to_lin(q.g); r.b = to_lin(q.b)
+    r }
+
+fn Page.primitive(mut p: Page, n: u64, f: Fc, done: Vec<Fe>, names: Vec<(str, u64)>, last: u64, mut c: Canvas, cx: Cx) -> Fe {
+    let t = p.d.nodes[n].tag.clone()
+    let s = p.sty(n)
+    let lin = s == NONE || !p.x.st[s].i.fx_srgb
+    let bw = f.bb.2 - f.bb.0
+    let bh = f.bb.3 - f.bb.1
+    // Part of the page it works on.
+    let g = f.reg
+    if f.obb { let x = if p.d.has_attr(n, "x") { f.bb.0 + p.svl(n, "x", 1.0, 0.0) * bw } else { g.0 }
+        let y = if p.d.has_attr(n, "y") { f.bb.1 + p.svl(n, "y", 1.0, 0.0) * bh } else { g.1 }
+        g = (x, y, x + (if p.d.has_attr(n, "width") { p.svl(n, "width", 1.0, 0.0) * bw } else { g.2 - g.0 }), y + (if p.d.has_attr(n, "height") { p.svl(n, "height", 1.0, 0.0) * bh } else { g.3 - g.1 })) }
+    else { let x = p.svl(n, "x", f.vw, g.0)
+        let y = p.svl(n, "y", f.vh, g.1)
+        g = (x, y, x + p.svl(n, "width", f.vw, g.2 - g.0), y + p.svl(n, "height", f.vh, g.3 - g.1)) }
+    let ux = f.kx() * (if f.obb { bw } else { 1.0 })
+    let uy = f.ky() * (if f.obb { bh } else { 1.0 })
+    let a = p.fe_in(n, "in", names, last)
+    let o = Fe { px: [], lin, reg: g }
+    // Colours taken from `color` must not leak through a displacement.
+    if !(t is "feFlood" | "feTurbulence" | "feImage") { o.taint = done[a].taint }
+    if t is "feBlend" | "feComposite" | "feDisplacementMap" && done[p.fe_in(n, "in2", names, last)].taint { o.taint = true }
+    if t == "feMerge" { for q in p.d.nodes[n].kids { if done[p.fe_in(q, "in", names, last)].taint { o.taint = true } } }
+    if s != NONE && (t is "feFlood" | "feDropShadow" && (p.x.st[s].flood_c.cur || p.x.st[s].curs.any({ q => q.0 == "flood-color" })) || t is "feDiffuseLighting" | "feSpecularLighting" && p.x.st[s].light_c.cur) { o.taint = true }
+    match t {
+        "feFlood" => { o.lin = false
+            o.px = f.flood(p.fe_flood(n)) }
+        "feOffset" => { let dx = p.fe_num(n, "dx", 0.0) * (if f.obb { bw } else { 1.0 })
+            let dy = p.fe_num(n, "dy", 0.0) * (if f.obb { bh } else { 1.0 })
+            o.lin = done[a].lin
+            o.px = f.moved(done[a].px, round(f.m.a * dx + f.m.c * dy).to_i64(), round(f.m.b * dx + f.m.d * dy).to_i64()) }
+        "feGaussianBlur" => { o.px = done[a].in_space(lin)
+            let d = p.fe_pair(n, "stdDeviation")
+            blur_bytes(mut o.px, f.w, f.h, 4, fclamp(d.0 * ux, 0.0, 5000.0), fclamp(d.1 * uy, 0.0, 5000.0)) }
+        "feDropShadow" => { o.px = done[a].in_space(lin)
+            let d: (f64, f64) = if p.d.has_attr(n, "stdDeviation") { p.fe_pair(n, "stdDeviation") } else { (2.0, 2.0) }
+            let dx = p.fe_num(n, "dx", 2.0) * (if f.obb { bw } else { 1.0 })
+            let dy = p.fe_num(n, "dy", 2.0) * (if f.obb { bh } else { 1.0 })
+            let sh = f.moved(o.px, round(f.m.a * dx + f.m.c * dy).to_i64(), round(f.m.b * dx + f.m.d * dy).to_i64())
+            blur_bytes(mut sh, f.w, f.h, 4, fmax(d.0 * ux, 0.0), fmax(d.1 * uy, 0.0))
+            let q = p.fe_flood(n)
+            if lin { q = q.lin() }
+            let i: u64 = 0
+            while i < sh.len() { let v = sh[i + 3].to_f64() / 255.0 * q.a
+                sh[i] = px8(q.r * v).to_u8(); sh[i + 1] = px8(q.g * v).to_u8(); sh[i + 2] = px8(q.b * v).to_u8(); sh[i + 3] = px8(v).to_u8()
+                i += 4 }
+            lay_over(mut sh, o.px)
+            o.px = move sh }
+        "feColorMatrix" => { o.px = done[a].in_space(lin)
+            let m: [f64; 20] = [0.0; 20]
+            let v = p.fe_nums(n, "values")
+            let id = false
+            match p.d.attr_or(n, "type", "matrix") {
+                "saturate" => { let z = saturate_m(if v.len() == 1 { v[0] } else { 1.0 })
+                    for r in 0..3 { for j in 0..3 { m[r * 5 + j] = z[r * 4 + j] } }
+                    m[18] = 1.0 }
+                "hueRotate" => { let z = hue_m(if v.len() == 1 { v[0] } else { 0.0 })
+                    for r in 0..3 { for j in 0..3 { m[r * 5 + j] = z[r * 4 + j] } }
+                    m[18] = 1.0 }
+                "luminanceToAlpha" => { m[15] = 0.2125; m[16] = 0.7154; m[17] = 0.0721 }
+                _ => if v.len() == 20 { for i in 0..20 { m[i] = v[i] } } else { id = true }
+            }
+            if !id { matrix20(mut o.px, m) } }
+        "feComponentTransfer" => { o.px = done[a].in_space(lin)
+            let ts: Vec<Vec<u8>> = []
+            for w in ["feFuncR", "feFuncG", "feFuncB", "feFuncA"] { let z = NONE
+                for k in p.d.nodes[n].kids { if p.d.nodes[k].tag == w { z = k } }
+                ts.push(p.fe_func(z)) }
+            let i: u64 = 0
+            while i < o.px.len() { let al = o.px[i + 3].to_u32()
+                let v: [u32; 3] = [0; 3]
+                for j in 0..3 { v[j] = ts[j][if al == 0 { 0 } else { bare(o.px[i + j], al) }].to_u32() }
+                let na = ts[3][al.to_u64()]
+                for j in 0..3 { o.px[i + j] = mul255(v[j], na.to_u32()).to_u8() }
+                o.px[i + 3] = na
+                i += 4 } }
+        "feBlend" => { let e = p.fe_in(n, "in2", names, last)
+            let d = Surf { w: f.w, h: f.h, px: done[e].in_space(lin) }
+            let q = Surf { w: f.w, h: f.h, px: done[a].in_space(lin) }
+            let m = blend_id(p.d.attr_or(n, "mode", "normal"))
+            d.compose(q, 1.0, if m == 99 { 0 } else { m }, [], d.bounds())
+            o.px = move d.px }
+        "feComposite" => { let e = p.fe_in(n, "in2", names, last)
+            let x = done[a].in_space(lin)
+            let y = done[e].in_space(lin)
+            let k: [f64; 4] = [p.fe_num(n, "k1", 0.0), p.fe_num(n, "k2", 0.0), p.fe_num(n, "k3", 0.0), p.fe_num(n, "k4", 0.0)]
+            composite(mut x, y, p.d.attr_or(n, "operator", "over"), k)
+            o.px = move x }
+        "feMerge" => { o.px = f.blank()
+            for q in p.d.nodes[n].kids.clone() { if p.d.nodes[q].tag != "feMergeNode" { continue }
+                lay_over(mut o.px, done[p.fe_in(q, "in", names, last)].in_space(lin)) } }
+        "feMorphology" => { o.lin = done[a].lin
+            o.px = done[a].px.clone()
+            let r = p.fe_pair(n, "radius")
+            let big = p.d.attr_or(n, "operator", "erode") == "dilate"
+            if r.0 >= 0.0 && r.1 >= 0.0 { let x = umin(floor(r.0 * ux + 0.001).to_u64(), f.w)
+                let y = umin(floor(r.1 * uy + 0.001).to_u64(), f.h)
+                if x > 0 { morph(mut o.px, f.w, f.h, x, true, big) }
+                if y > 0 { morph(mut o.px, f.w, f.h, y, false, big) } } }
+        "feTile" => { o.lin = done[a].lin
+            o.px = f.blank()
+            let q = f.m.box_(done[a].reg.0, done[a].reg.1, done[a].reg.2 - done[a].reg.0, done[a].reg.3 - done[a].reg.1)
+            let x0 = round(q.0).to_i64() - f.x
+            let y0 = round(q.1).to_i64() - f.y
+            let tw = round(q.2).to_i64() - f.x - x0
+            let th = round(q.3).to_i64() - f.y - y0
+            if tw > 0 && th > 0 { for y in 0..f.h { let v = ((y.to_i64() - y0) % th + th) % th + y0
+                    if v < 0 || v >= f.h.to_i64() { continue }
+                    for x in 0..f.w { let u = ((x.to_i64() - x0) % tw + tw) % tw + x0
+                        if u < 0 || u >= f.w.to_i64() { continue }
+                        let i = (y * f.w + x) * 4
+                        let j = (v.to_u64() * f.w + u.to_u64()) * 4
+                        for z in 0..4 { o.px[i + z] = done[a].px[j + z] } } } } }
+        "feDisplacementMap" => { let e = p.fe_in(n, "in2", names, last)
+            let map = done[e].in_space(lin)
+            o.lin = done[a].lin
+            if done[e].taint { o.px = done[a].px.clone()
+                return o }
+            o.px = f.blank()
+            let sc = p.fe_num(n, "scale", 0.0)
+            let sel = [p.d.attr_or(n, "xChannelSelector", "A"), p.d.attr_or(n, "yChannelSelector", "A")]
+            let ch: [u64; 2] = [3; 2]
+            for i in 0..2 { ch[i] = match sel[i] { "R" => 0, "G" => 1, "B" => 2, _ => 3 } }
+            for y in 0..f.h { for x in 0..f.w { let i = (y * f.w + x) * 4
+                    let al = map[i + 3].to_u32()
+                    let v: [f64; 2] = [0.0; 2]
+                    for j in 0..2 { v[j] = (if ch[j] == 3 { al.to_f64() } else if al == 0 { 0.0 } else { bare(map[i + ch[j]], al).to_f64() }) / 255.0 - 0.5 }
+                    let u = floor(x.to_f64() + 0.5 + v[0] * sc * ux).to_i64()
+                    let w = floor(y.to_f64() + 0.5 + v[1] * sc * uy).to_i64()
+                    if u < 0 || w < 0 || u >= f.w.to_i64() || w >= f.h.to_i64() { continue }
+                    let j = (w.to_u64() * f.w + u.to_u64()) * 4
+                    for z in 0..4 { o.px[i + z] = done[a].px[j + z] } } } }
+        "feConvolveMatrix" => { o.px = done[a].in_space(lin)
+            p.convolve(n, f, g, mut o.px) }
+        "feTurbulence" => { o.px = f.blank()
+            p.turbulence(n, f, g, mut o.px) }
+        "feDiffuseLighting" | "feSpecularLighting" => { let z = p.lighting(n, f, g, done[a].px, t == "feSpecularLighting", lin)
+            o.px = move z }
+        "feImage" => { o.lin = false
+            let u = Surf.make(f.x, f.y, f.w, f.h)
+            c.s.push(move u)
+            let x = Sx { cx: Cx { m: f.m, r: Ir { x0: f.x, y0: f.y, x1: f.x + f.w.to_i64(), y1: f.y + f.h.to_i64() }, k: cx.k }, w: f.vw, h: f.vh, deep: 10, root: f.m }
+            let hr = href_of(p.d, n)
+            let e = if hr.starts_with("#") { p.by_id(hash_id(hr)) } else { NONE }
+            if e != NONE { if p.d.nodes[e].ns == .Svg && p.fx_deep < 4 { let on = p.fbox_on
+                    let fb = p.fbox
+                    p.fx_deep += 1
+                    x.cx.m = f.m.shift(g.0, g.1)
+                    p.sv_draw(e, x, mut c)
+                    p.fx_deep -= 1
+                    p.fbox_on = on
+                    p.fbox = fb } }
+            else { let i = p.pic(resolve_url(p.base, hr))
+                if i != NONE && s != NONE { p.fe_picture(n, i, s, g, x.cx, mut c) } }
+            if c.s.try_pop() is .Some(z) { o.px = move z.px } }
+        _ => { o.lin = done[a].lin
+            o.px = done[a].px.clone() }
+    }
+    o
+}
+fn Page.fe_picture(mut p: Page, n: u64, i: u64, s: u64, g: (f64, f64, f64, f64), cx: Cx, mut c: Canvas) {
+    let w = g.2 - g.0
+    let h = g.3 - g.1
+    let q = p.pics[i].ratio
+    let nw = p.pics[i].w
+    let nh = p.pics[i].h
+    if nw < 0.0 && nh < 0.0 { nw = if q > 0.0 { 100.0 * q } else { w }
+        nh = if q > 0.0 { 100.0 } else { h } }
+    else if nw < 0.0 { nw = if q > 0.0 { nh * q } else { w } }
+    else if nh < 0.0 { nh = if q > 0.0 { nw / q } else { h } }
+    if nw <= 0.0 || nh <= 0.0 || w <= 0.0 || h <= 0.0 { return }
+    let f = fit_box(p.d.attr_or(n, "preserveAspectRatio", ""), nw, nh, w, h)
+    let a = g.0 + f.2
+    let b = g.1 + f.3
+    p.pic_draw(i, s, a, b, nw * f.0, nh * f.1, fmax(a, g.0), fmax(b, g.1), fmin(a + nw * f.0, g.2), fmin(b + nh * f.1, g.3), mut c, cx)
+}
+fn lay_over(mut d: Vec<u8>, s: Vec<u8>) { let i: u64 = 0
+    while i < d.len() { let a = s[i + 3].to_u32()
+        if a > 0 { over(mut d, i, s[i].to_u32(), s[i + 1].to_u32(), s[i + 2].to_u32(), a) }
+        i += 4 } }
+fn matrix20(mut px: Vec<u8>, m: [f64; 20]) { let i: u64 = 0
+    while i < px.len() { let a = px[i + 3].to_f64() / 255.0
+        let v: [f64; 4] = [0.0, 0.0, 0.0, a]
+        if a > 0.0 { for j in 0..3 { v[j] = fmin(px[i + j].to_f64() / 255.0 / a, 1.0) } }
+        let o: [f64; 4] = [0.0; 4]
+        for r in 0..4 { o[r] = fclamp(m[r * 5] * v[0] + m[r * 5 + 1] * v[1] + m[r * 5 + 2] * v[2] + m[r * 5 + 3] * v[3] + m[r * 5 + 4], 0.0, 1.0) }
+        for r in 0..3 { px[i + r] = px8(o[r] * o[3]).to_u8() }
+        px[i + 3] = px8(o[3]).to_u8()
+        i += 4 } }
+fn Page.fe_func(p: Page, n: u64) -> Vec<u8> { let o: Vec<u8> = []
+    let t = if n == NONE { "identity" } else { p.d.attr_or(n, "type", "identity") }
+    let v: Vec<f64> = if n == NONE { [] } else { p.fe_nums(n, "tableValues") }
+    let q: [f64; 5] = [1.0, 0.0, 1.0, 1.0, 0.0]
+    if n != NONE { q = [p.fe_num(n, "slope", 1.0), p.fe_num(n, "intercept", 0.0), p.fe_num(n, "amplitude", 1.0), p.fe_num(n, "exponent", 1.0), p.fe_num(n, "offset", 0.0)] }
+    for i in 0..256 { let c = i.to_f64() / 255.0
+        let r = c
+        let k = v.len()
+        match t {
+            "table" => if k > 0 { let z = umin(floor(c * (k - 1).to_f64()).to_u64(), k - 1)
+                let e = umin(z + 1, k - 1)
+                r = v[z] + (c * (k - 1).to_f64() - z.to_f64()) * (v[e] - v[z]) }
+            "discrete" => if k > 0 { r = v[umin(floor(c * k.to_f64()).to_u64(), k - 1)] }
+            "linear" => r = q[0] * c + q[1]
+            "gamma" => r = q[2] * std.f64.pow(c, q[3]) + q[4]
+            _ => {}
+        }
+        o.push(px8(r).to_u8()) }
+    o }
+fn composite(mut x: Vec<u8>, y: Vec<u8>, op: str, k: [f64; 4]) {
+    let i: u64 = 0
+    let kind: u8 = match op { "in" => 1, "out" => 2, "atop" => 3, "xor" => 4, "lighter" => 5, "arithmetic" => 6, _ => 0 }
+    while i < x.len() { let sa = x[i + 3].to_u32()
+        let da = y[i + 3].to_u32()
+        if kind == 6 { let v: [f64; 4] = [0.0; 4]
+            for j in 0..4 { let a = x[i + j].to_f64() / 255.0
+                let b = y[i + j].to_f64() / 255.0
+                v[j] = fclamp(k[0] * a * b + k[1] * a + k[2] * b + k[3], 0.0, 1.0) }
+            for j in 0..3 { x[i + j] = px8(fmin(v[j], v[3])).to_u8() }
+            x[i + 3] = px8(v[3]).to_u8() }
+        else { let fa: u32 = match kind { 1 | 3 => da, 2 | 4 => 255 - da, _ => 255 }
+            let fb: u32 = match kind { 0 | 3 | 4 => 255 - sa, 5 => 255, _ => 0 }
+            for j in 0..4 { x[i + j] = umin((mul255(x[i + j].to_u32(), fa) + mul255(y[i + j].to_u32(), fb)).to_u64(), 255).to_u8() } }
+        i += 4 } }
+fn morph(mut px: Vec<u8>, w: u64, h: u64, r: u64, across: bool, big: bool) {
+    let len = if across { w } else { h }
+    let rows = if across { h } else { w }
+    let step = if across { 4u64 } else { w * 4 }
+    let lead = if across { w * 4 } else { 4u64 }
+    let line: Vec<u8> = Vec.filled<u8>(len, 0)
+    let q: Vec<u64> = Vec.filled<u64>(len + 1, 0)
+    for row in 0..rows { for c in 0..4 { let o = row * lead + c
+            for i in 0..len { line[i] = px[o + i * step] }
+            // Best value of a sliding window, kept in order in a queue.
+            let a: u64 = 0
+            let e: u64 = 0
+            let add: u64 = 0
+            for i in 0..len {
+                while add < len && add <= i + r { while e > a && (if big { line[q[e - 1]] <= line[add] } else { line[q[e - 1]] >= line[add] }) { e -= 1 }
+                    q[e] = add
+                    e += 1
+                    add += 1 }
+                while q[a] + r < i { a += 1 }
+                let v = line[q[a]]
+                if !big && (i < r || i + r >= len) { v = 0 }
+                px[o + i * step] = v } } }
+}
+fn Page.convolve(p: Page, n: u64, f: Fc, g: (f64, f64, f64, f64), mut px: Vec<u8>) {
+    let od: (f64, f64) = if p.d.has_attr(n, "order") { p.fe_pair(n, "order") } else { (3.0, 3.0) }
+    let ox = floor(od.0).to_i64()
+    let oy = floor(od.1).to_i64()
+    let k = p.fe_nums(n, "kernelMatrix")
+    if ox <= 0 || oy <= 0 || k.len().to_i64() != ox * oy || od.0 != ox.to_f64() || od.1 != oy.to_f64() { return }
+    let sum: f64 = 0.0
+    for v in k { sum += v }
+    let dv = p.fe_num(n, "divisor", 0.0)
+    if dv == 0.0 { dv = if sum == 0.0 { 1.0 } else { sum } }
+    let bias = p.fe_num(n, "bias", 0.0)
+    let tx = p.fe_num(n, "targetX", (ox / 2).to_f64()).to_i64()
+    let ty = p.fe_num(n, "targetY", (oy / 2).to_f64()).to_i64()
+    if tx < 0 || ty < 0 || tx >= ox || ty >= oy { return }
+    let em = p.d.attr_or(n, "edgeMode", "duplicate")
+    let keep = p.d.attr_or(n, "preserveAlpha", "false") == "true"
+    let q = f.dev(g)
+    let src = px.clone()
+    let w = q.2.to_i64() - q.0.to_i64()
+    let h = q.3.to_i64() - q.1.to_i64()
+    for y in 0..h { for x in 0..w { let v: [f64; 4] = [0.0; 4]
+            for j in 0..oy { for i in 0..ox { let sx = x - tx + i
+                    let sy = y - ty + j
+                    if sx < 0 || sy < 0 || sx >= w || sy >= h { if em == "none" { continue }
+                        if em == "wrap" { sx = (sx % w + w) % w; sy = (sy % h + h) % h } else { sx = imax(imin(sx, w - 1), 0); sy = imax(imin(sy, h - 1), 0) } }
+                    let z = ((sy.to_u64() + q.1) * f.w + sx.to_u64() + q.0) * 4
+                    let m = k[((oy - 1 - j) * ox + ox - 1 - i).to_u64()]
+                    let a = src[z + 3].to_f64()
+                    for e in 0..3 { v[e] += m * (if keep { if a > 0.0 { src[z + e].to_f64() / a } else { 0.0 } } else { src[z + e].to_f64() / 255.0 }) }
+                    v[3] += m * a / 255.0 } }
+            let i = ((y.to_u64() + q.1) * f.w + x.to_u64() + q.0) * 4
+            let al = if keep { src[i + 3].to_f64() / 255.0 } else { fclamp(v[3] / dv + bias, 0.0, 1.0) }
+            for e in 0..3 { let r = v[e] / dv + bias
+                px[i + e] = px8(if keep { fclamp(r, 0.0, 1.0) * al } else { fclamp(r, 0.0, al) }).to_u8() }
+            px[i + 3] = px8(al).to_u8() } }
+}
+
+// Noise ----------------------------------------------------------------------------
+
+fn next_rand(s: i64) -> i64 { let r = 16807 * (s % 127773) - 2836 * (s / 127773)
+    if r <= 0 { r + 2147483647 } else { r } }
+fn Page.turbulence(p: Page, n: u64, f: Fc, g: (f64, f64, f64, f64), mut px: Vec<u8>) {
+    let v = p.fe_nums(n, "baseFrequency")
+    let fx = if v.len() > 0 { v[0] } else { 0.0 }
+    let fy = if v.len() > 1 { v[1] } else { fx }
+    if fx < 0.0 || fy < 0.0 { fx = 0.0; fy = 0.0 }
+    let oct = umin(fmax(p.fe_num(n, "numOctaves", 1.0), 0.0).to_u64(), 20)
+    let fractal = p.d.attr_or(n, "type", "turbulence") == "fractalNoise"
+    let stitch = p.d.attr_or(n, "stitchTiles", "") == "stitch"
+    let seed = p.fe_num(n, "seed", 0.0).to_i64()
+    if seed <= 0 { seed = -(seed % 2147483646) + 1 }
+    if seed > 2147483646 { seed = 2147483646 }
+    // Lattice and gradients.
+    let lat: Vec<u64> = []
+    let gr: Vec<Vec<(f64, f64)>> = []
+    for _ in 0..4 { let c: Vec<(f64, f64)> = []
+        for _ in 0..256 { seed = next_rand(seed)
+            let a = (seed % 512).to_f64()
+            seed = next_rand(seed)
+            let b = (seed % 512).to_f64()
+            let x = (a - 256.0) / 256.0
+            let y = (b - 256.0) / 256.0
+            let l = sqrt(x * x + y * y)
+            c.push(if l > 0.0 { (x / l, y / l) } else { (0.0, 0.0) }) }
+        gr.push(move c) }
+    for i in 0..256 { lat.push(i) }
+    let i: u64 = 255
+    while i > 0 { seed = next_rand(seed)
+        let j = (seed % 256).to_u64()
+        let t = lat[i]
+        lat[i] = lat[j]
+        lat[j] = t
+        i -= 1 }
+    let tw = g.2 - g.0
+    let th = g.3 - g.1
+    if stitch { if fx > 0.0 { let a = floor(tw * fx) / tw
+            let b = ceil(tw * fx) / tw
+            fx = if a > 0.0 && fx / a < b / fx { a } else { b } }
+        if fy > 0.0 { let a = floor(th * fy) / th
+            let b = ceil(th * fy) / th
+            fy = if a > 0.0 && fy / a < b / fy { a } else { b } } }
+    let iw = round(tw * fx)
+    let ih = round(th * fy)
+    let back = f.m.inv()
+    let q = f.dev(g)
+    for y in q.1..q.3 { for x in q.0..q.2 {
+            let u = back.at(x.to_f64() + f.x.to_f64() + 0.5, y.to_f64() + f.y.to_f64() + 0.5)
+            let nx = (u.0 - (if stitch { g.0 } else { 0.0 })) * fx
+            let ny = (u.1 - (if stitch { g.1 } else { 0.0 })) * fy
+            let sum: [f64; 4] = [0.0; 4]
+            let amp: f64 = 1.0
+            let sw = iw
+            let sh = ih
+            for _ in 0..oct { let bx = floor(nx)
+                let by = floor(ny)
+                let rx = nx - bx
+                let ry = ny - by
+                let b1 = bx + 1.0
+                let y1 = by + 1.0
+                if stitch { if bx >= sw { bx -= sw }
+                    if b1 >= sw { b1 -= sw }
+                    if by >= sh { by -= sh }
+                    if y1 >= sh { y1 -= sh } }
+                let i0 = lat[wrap256(bx)].to_i64()
+                let i1 = lat[wrap256(b1)].to_i64()
+                let b00 = lat[wrap256((i0).to_f64() + by)]
+                let b10 = lat[wrap256((i1).to_f64() + by)]
+                let b01 = lat[wrap256((i0).to_f64() + y1)]
+                let b11 = lat[wrap256((i1).to_f64() + y1)]
+                let sx = rx * rx * (3.0 - 2.0 * rx)
+                let sy = ry * ry * (3.0 - 2.0 * ry)
+                for c in 0..4 { let a = gr[c][b00].0 * rx + gr[c][b00].1 * ry
+                    let b = gr[c][b10].0 * (rx - 1.0) + gr[c][b10].1 * ry
+                    let d = gr[c][b01].0 * rx + gr[c][b01].1 * (ry - 1.0)
+                    let e = gr[c][b11].0 * (rx - 1.0) + gr[c][b11].1 * (ry - 1.0)
+                    let s0 = a + sx * (b - a)
+                    let s1 = d + sx * (e - d)
+                    let r = s0 + sy * (s1 - s0)
+                    sum[c] += (if fractal { r } else { fabs(r) }) * amp }
+                nx *= 2.0
+                ny *= 2.0
+                sw *= 2.0
+                sh *= 2.0
+                amp /= 2.0 }
+            if fractal { for c in 0..4 { sum[c] = sum[c] * 0.5 + 0.5 } }
+            let i = (y * f.w + x) * 4
+            let a = fclamp(sum[3], 0.0, 1.0)
+            for c in 0..3 { px[i + c] = px8(fclamp(sum[c], 0.0, 1.0) * a).to_u8() }
+            px[i + 3] = px8(a).to_u8() } }
+}
+fn wrap256(v: f64) -> u64 { let i = v.to_i64() % 256
+    (if i < 0 { i + 256 } else { i }).to_u64() }
+
+// Lights ---------------------------------------------------------------------------
+
+fn Page.lighting(p: Page, n: u64, f: Fc, g: (f64, f64, f64, f64), src: Vec<u8>, spec: bool, lin: bool) -> Vec<u8> {
+    let o = f.blank()
+    let s = p.sty(n)
+    let col = if s == NONE { Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { p.x.st[s].col(p.x.st[s].light_c) }
+    if lin { col = col.lin() }
+    let l = NONE
+    for k in p.d.nodes[n].kids { if l == NONE && p.d.nodes[k].tag is "feDistantLight" | "fePointLight" | "feSpotLight" { l = k } }
+    if l == NONE { return o }
+    let kind = p.d.nodes[l].tag.clone()
+    let kk = if spec { p.fe_num(n, "specularConstant", 1.0) } else { p.fe_num(n, "diffuseConstant", 1.0) }
+    if kk < 0.0 { kk = 0.0 }
+    let ex = p.fe_num(n, "specularExponent", 1.0)
+    let z = f.m.scale_of()
+    let ss = p.fe_num(n, "surfaceScale", 1.0) * z
+    let rad = std.f64.PI / 180.0
+    let az = p.fe_num(l, "azimuth", 0.0) * rad
+    let el = p.fe_num(l, "elevation", 0.0) * rad
+    let dl: (f64, f64, f64) = (std.f64.cos(az) * std.f64.cos(el), std.f64.sin(az) * std.f64.cos(el), std.f64.sin(el))
+    let at = f.m.at(p.fe_num(l, "x", 0.0), p.fe_num(l, "y", 0.0))
+    let lz = p.fe_num(l, "z", 0.0) * z
+    let to = f.m.at(p.fe_num(l, "pointsAtX", 0.0), p.fe_num(l, "pointsAtY", 0.0))
+    let sd = unit3((to.0 - at.0, to.1 - at.1, p.fe_num(l, "pointsAtZ", 0.0) * z - lz))
+    let se = p.fe_num(l, "specularExponent", 1.0)
+    let cone = if p.d.has_attr(l, "limitingConeAngle") { std.f64.cos(fabs(p.fe_num(l, "limitingConeAngle", 0.0)) * rad) } else { -1.0 }
+    let q = f.dev(g)
+    let w = f.w
+    for y in q.1..q.3 { for x in q.0..q.2 { let i = (y * w + x) * 4
+            let xl = if x > q.0 { x - 1 } else { x }
+            let xr = if x + 1 < q.2 { x + 1 } else { x }
+            let yt = if y > q.1 { y - 1 } else { y }
+            let yb = if y + 1 < q.3 { y + 1 } else { y }
+            // Slopes from the alpha around, with fewer samples at the edges.
+            let gx: f64 = 0.0
+            let gy: f64 = 0.0
+            let wx: f64 = 0.0
+            let wy: f64 = 0.0
+            for r in yt..yb + 1 { let k = if r == y { 2.0 } else { 1.0 }
+                gx += k * (src[(r * w + xr) * 4 + 3].to_f64() - src[(r * w + xl) * 4 + 3].to_f64())
+                wx += k }
+            for r in xl..xr + 1 { let k = if r == x { 2.0 } else { 1.0 }
+                gy += k * (src[(yb * w + r) * 4 + 3].to_f64() - src[(yt * w + r) * 4 + 3].to_f64())
+                wy += k }
+            let nx = if xr > xl { -ss * gx / 255.0 / wx / (xr - xl).to_f64() } else { 0.0 }
+            let ny = if yb > yt { -ss * gy / 255.0 / wy / (yb - yt).to_f64() } else { 0.0 }
+            let nn = unit3((nx, ny, 1.0))
+            let ld = dl
+            let pw: f64 = 1.0
+            if kind != "feDistantLight" { ld = unit3((at.0 - (x.to_f64() + f.x.to_f64() + 0.5), at.1 - (y.to_f64() + f.y.to_f64() + 0.5), lz - ss * src[i + 3].to_f64() / 255.0))
+                if kind == "feSpotLight" { let d = -(ld.0 * sd.0 + ld.1 * sd.1 + ld.2 * sd.2)
+                    if d <= 0.0 || d < cone { pw = 0.0 } else { pw = std.f64.pow(d, se)
+                        if d < cone + 0.016 { pw *= (d - cone) / 0.016 } } } }
+            if spec { let h = unit3((ld.0, ld.1, ld.2 + 1.0))
+                let d = nn.0 * h.0 + nn.1 * h.1 + nn.2 * h.2
+                let v = if d > 0.0 { kk * std.f64.pow(d, ex) * pw } else { 0.0 }
+                let r = fclamp(col.r * v, 0.0, 1.0)
+                let e = fclamp(col.g * v, 0.0, 1.0)
+                let b = fclamp(col.b * v, 0.0, 1.0)
+                o[i] = px8(r).to_u8(); o[i + 1] = px8(e).to_u8(); o[i + 2] = px8(b).to_u8(); o[i + 3] = px8(fmax(r, fmax(e, b))).to_u8() }
+            else { let v = fmax(kk * (nn.0 * ld.0 + nn.1 * ld.1 + nn.2 * ld.2), 0.0) * pw
+                o[i] = px8(col.r * v).to_u8(); o[i + 1] = px8(col.g * v).to_u8(); o[i + 2] = px8(col.b * v).to_u8(); o[i + 3] = 255 } } }
+    o
+}
+fn unit3(v: (f64, f64, f64)) -> (f64, f64, f64) { let l = sqrt(v.0 * v.0 + v.1 * v.1 + v.2 * v.2)
+    if l <= 0.0 { (0.0, 0.0, 0.0) } else { (v.0 / l, v.1 / l, v.2 / l) } }
