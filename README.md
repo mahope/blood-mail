@@ -171,7 +171,8 @@ cp -r app/fonts build/fonts              # it looks for them beside itself
 build/mail-app                           # or build/mail-app STORE
 ```
 
-Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The keys:
+Without the copy, keys do not scroll a message. One line per message, all inboxes together or one at a time. The buttons beside an open message do not show
+their keys, but `Ctrl+K` does. The keys:
 
 | Key | Does |
 |---|---|
@@ -185,6 +186,9 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `X` | Mark the line, and move on |
 | `Shift+J` `Shift+K`, or `Shift` with the arrows or a click | Mark all lines on the way |
 | `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
+| Drag, two clicks, three clicks | In an open message: mark words, one word, a paragraph. `Shift` with a click or an arrow goes on from there |
+| `Ctrl+C`, `Ctrl+A` | In an open message: copy what is marked with its looks, or mark all of the message |
+| Right button, menu key, `Shift+F10` | What can be done with what is there: a message, words, a link, a picture, a file, a folder |
 | `E`, `Z` | Archive, undo |
 | `Del` or `#` | Delete: move to the bin |
 | `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
@@ -197,7 +201,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Ctrl+Shift+A` | While you write: tell me if nobody has answered in 3 days. Again for 7, 14 and not at all |
 | `D` | Drafts |
 | `P` | Open a file in the message |
-| `W`, `Shift+W` | Save a file, or all of them |
+| `W`, `Shift+W` | Save a file under a name that you choose, or all of them in a folder |
 | `N` | Copy the name of a file |
 | `Shift+P` | The files in all mail. There, `/` chooses which |
 | `U` | Mark as read or unread |
@@ -216,6 +220,11 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 `H` and `Ctrl+Shift+Enter` offer four times that fit the hour, and you can type another one, such as "fri 9". The line under what you type says how it was
 understood. A thread that has come back says why in its row: "Snoozed until now", or "Back with an answer". This is kept [on this computer only](#until-later).
 
+Unread mail from people is bold. What a list or a machine sent has only the mark of its account while it is unread.
+
+A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
+Without that it would be far down in the list, and nobody would see it.
+
 When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
@@ -226,6 +235,9 @@ Several changes right after each other are one line, and `Z` takes them back one
 Delete moves a thread to the bin of its account, here and on the server, and only what is in that account. Nothing is deleted forever by
 the program: the server empties its own bin when it wants to. Bin on the left shows what is there. An account that is read-only says so and changes
 nothing, and so does one whose server has no bin.
+
+Under an account stands how many of its messages could not be fetched and are only on the server. What became of a message that you sent, when it did not go as it should, stays there
+until you click it away, also when the window has been closed for weeks.
 
 A search shows each thread once, with the words around the one that was found, which is bold with a box behind it. The line above the list
 says that it is a search, for what, how many threads there are, and how to leave it.
@@ -264,7 +276,8 @@ take over what the server has, and change your name.
 
 From is the first line of a message. A click on it, or `Enter` when it has the focus, shows your addresses right under it: the five that you used last,
 and then all of them by account, each with its signature. Write a part of an address, a name or an account to find one. An account that is
-read-only is there and says so. An answer goes from the address that the message came to, also when that was a copy. A new message
+read-only is there and says so. When an answer is from one, that stands over the text at once, with a button for the address that you can answer from. The address
+is never changed without that. An answer goes from the address that the message came to, also when that was a copy. A new message
 goes from the account that is open, and otherwise from the address that you used last ([more](docs/adr/0019-who-it-is-from.md)).
 
 HTML mail is shown as it was made, with its colours, pictures and layout. The app draws it itself, without a browser: no script in it is
@@ -283,7 +296,7 @@ beside the time, and nothing in the line moves.
 
 The files of a message are listed under it with name, kind and size, and pictures also show small. A click opens one, and it is
 saved in your folder for downloads first, never over another file. A program, a script, a shortcut, a web page or a document that can have
-macros is only saved, and the window says why. When there are several, the keys ask which. [ADR 15](docs/adr/0015-files.md) says more.
+macros is only saved, and the window says why. When there are several, the keys ask which. On Windows a file can also be dragged to a folder or another program. [ADR 15](docs/adr/0015-files.md) says more.
 
 `Shift+P`, or Files on the left, lists the files in all mail, newest first, with who sent each and its subject. `/` narrows them by one kind,
 or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` with picture, document, sheet, archive or other, `larger:` and
@@ -461,7 +474,7 @@ at once, are sent when the server can be reached, and are taken back with an exp
 
 The app has a daemon in it. If one runs already for the same store, the app uses that, and if that one ends, the app goes
 on with its own. So `mail` works while the app is open, with the same answers, and there is no need to start a daemon
-for the app. A message that waits to be sent when the app is closed leaves at once, or is a draft again if an agent sent it. Changes that have not reached the
+for the app. If you close the app while a message can still be taken back, it asks whether to send it now, keep it as a draft, or not to close. What an agent sent is a draft again. Changes that have not reached the
 server are sent the next time.
 
 Without any daemon the commands use the store themselves, and `mail sync` does one round. It can give up: when the
@@ -618,14 +631,20 @@ code.
 
 This is new, and has only been used in tests. A server that you run yourself (the package `hub`) keeps your accounts, signatures and names the same on
 your devices. All of it is encrypted before it leaves a device, and the server has no key. **No mail and no password for mail travels.** A daemon has to run.
+**Nothing is shared, and no server is asked, before you make an account there and say which mail accounts to share.**
 
 ```sh
 build/mail devices create https://sync.example.com me@example.com --device Desk     # asks for a password and the invitation, and shows a code
 build/mail devices sign-in https://sync.example.com me@example.com --device Laptop  # on the next one: the password and the code
-build/mail devices                       # how it goes, and what it asks you
+build/mail devices share work home       # on the first one: these mail accounts, and no others. Or: share --all
+build/mail devices                       # how it goes, what is shared, and what it asks you
 build/mail devices answer 1 yes
 build/mail devices new-key --without Laptop
 ```
+
+`share` takes the whole choice each time, and `share none` ends all of it. What you leave out stays on every device that has it, and nothing is deleted. An account that you add
+later is not shared before you say so. If a device already has an account that another one shares, the two are joined, unless you have left it out on that device. The signatures and
+the name of an account go along with it, and so do all signatures that belong to no address, as soon as one account is shared.
 
 Write the code down. Nobody can give you another one, and it is needed with the password on each new device. A new device shows you which devices are there
 before it takes anything, and the others ask you about the new one. An account that comes from another device is read-only and has no password there, until
