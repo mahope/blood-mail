@@ -7,16 +7,21 @@
 # kept, and so is what other runs left, also when that alone is more. Then the last lines say so.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# A Mac has bash 3.2 and no `timeout`. Bash 4.3 brought `wait -n`; before that we look again after a moment.
+if ! command -v timeout >/dev/null; then timeout() { perl -e 'alarm shift; exec @ARGV or exit 127' "$@"; }; fi
+one_done() { if [ "${BASH_VERSINFO[0]}" -ge 5 ]; then wait -n || true; else sleep 0.3; fi; }
 filter=()
 if [ "${1:-}" = -k ]; then filter=(-k "$2"); shift 2; fi
 packages=("$@")
 lint=(); checks=()
 if [ ${#packages[@]} = 0 ]; then
-    packages=(core safe compose imap smtp store actions net jmap oauth sync own vault share hub update place keep daemon mcp terminal look editor app)
+    packages=(core spell safe bloodpdf pdf seal extract aside engine drawn compose imap smtp store actions net jmap oauth sync own vault share hub devices update place program keep movein daemon mcp terminal look sound desk tray editor app)
     checks=(check lint)
     # The app divides addresses by how wide the letters of its fonts are. A second, and it needs nothing but the fonts.
     if command -v python3 >/dev/null; then python3 scripts/letter-widths.py; else echo "note: without python3 the widths of the letters are not checked"; fi
-    lint=(core safe compose imap smtp gen store actions fake net jmap oauth sync own vault share hub update place keep daemon mcp terminal bench live program release look editor app phone)
+    # And every text in the window has its Danish.
+    if command -v python3 >/dev/null; then python3 scripts/texts.py; else echo "note: without python3 it is not checked that every text has its Danish"; fi
+    lint=(core spell safe pdf seal extract aside drawn compose imap smtp gen store actions fake net jmap oauth sync own vault share hub devices update place keep movein daemon mcp terminal bench live program release look sound desk tray editor app phone)
 fi
 # A test that hangs is stopped after this. It is much longer than any test takes, because the machine can be busy.
 export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-300000}
@@ -41,7 +46,8 @@ total() {
 # Takes a cache away, and leaves how large it was for scripts/mutants.sh, which then has to make it again. Two jobs can choose
 # the same one. Only one of them can move it, and that one measures it.
 drop() {
-    local away=build/db/$1.$BASHPID.away
+    local away
+    away=build/db/$1.$(sh -c 'echo $PPID').away
     if ! mv "build/db/$1" "$away" 2>/dev/null; then
         [ ! -d "build/db/$1" ] || echo "note: the cache of $1 could not be taken away"
         return 0
@@ -53,7 +59,7 @@ drop() {
 # The largest cache of those that have passed in this run. One that has a job now has no code yet.
 largest() {
     local name
-    for name in "${checks[@]}" "${packages[@]}"; do
+    for name in ${checks[@]+"${checks[@]}"} "${packages[@]}"; do
         if [ -d "build/db/$name" ] && [ "$(cat "build/db/$name.code" 2>/dev/null)" = 0 ]; then echo "$(size "build/db/$name") $name"; fi
     done | sort -n | tail -n 1 | cut -d " " -f 2
 }
@@ -88,12 +94,12 @@ job() {
     fi
 }
 
-for name in "${checks[@]}" "${packages[@]}"; do
-    while [ "$(jobs -rp | wc -l)" -ge "${BLOOD_JOBS:-4}" ]; do wait -n || true; done
+for name in ${checks[@]+"${checks[@]}"} "${packages[@]}"; do
+    while [ "$(jobs -rp | wc -l)" -ge "${BLOOD_JOBS:-4}" ]; do one_done; done
     case $name in
         check) job check check & ;;
         lint) job lint lint "${lint[@]}" & ;;
-        *) job "$name" test "$name" "${filter[@]}" & ;;
+        *) job "$name" test "$name" ${filter[@]+"${filter[@]}"} & ;;
     esac
 done
 wait
@@ -102,6 +108,6 @@ trim_all
 left=$(total)
 if [ "$left" -gt "${BLOOD_ALL_MB:-6000}" ]; then echo "note: build/db has $left MB, in what failed or what other runs left. Remove it when you have looked at it"; fi
 # A job that left no result did not run to its end.
-for name in "${checks[@]}" "${packages[@]}"; do
+for name in ${checks[@]+"${checks[@]}"} "${packages[@]}"; do
     [ "$(cat "build/db/$name.code" 2>/dev/null || echo missing)" = 0 ] || { echo "failed: $name"; exit 1; }
 done

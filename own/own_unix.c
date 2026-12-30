@@ -8,6 +8,10 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -35,6 +39,55 @@ int32_t mail_own_most_memory(uint64_t bytes) {
     if (most.rlim_cur > most.rlim_max) { most.rlim_cur = most.rlim_max; }
     return setrlimit(RLIMIT_DATA, &most) == 0 ? 1 : -1;
 }
+#elif defined(__APPLE__)
+#include <errno.h>
+#include <membership.h>
+#include <sys/acl.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/resource.h>
+
+/* A core file is the only dump of memory that macOS makes. The report of a crash has the registers and the calls, and not the memory. */
+int32_t mail_own_no_dumps(void) {
+    struct rlimit none = {0, 0};
+    return setrlimit(RLIMIT_CORE, &none) == 0 ? 1 : -1;
+}
+
+int32_t mail_own_has_no_dumps(void) {
+    struct rlimit now;
+    if (getrlimit(RLIMIT_CORE, &now) != 0) { return -1; }
+    return now.rlim_cur == 0 && now.rlim_max == 0;
+}
+
+int32_t mail_own_most_memory(uint64_t bytes) { (void)bytes; return 0; }
+
+/* The mode does not say everything here. A file with 0600 can have an access list that lets others in, also one that it took over
+   from its folder, and on a disk that ignores who owns what, everybody is the owner. 1 is that nobody else is let in that way, 0 is
+   that somebody is, and -1 is that the system did not say. What only keeps others out is no harm: each home folder has such a line. */
+static int32_t is_only_mine(int fd) {
+    struct statfs disk;
+    if (fstatfs(fd, &disk) != 0) { return -1; }
+    if (disk.f_flags & MNT_IGNORE_OWNERSHIP) { return 0; }
+    uuid_t me;
+    if (mbr_uid_to_uuid(geteuid(), me) != 0) { return -1; }
+    errno = 0;
+    acl_t list = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    /* A disk that knows no lists has none. */
+    if (list == NULL) { return errno == ENOENT || errno == ENOTSUP ? 1 : -1; }
+    int32_t out = 1;
+    acl_entry_t line;
+    for (int which = ACL_FIRST_ENTRY; out == 1 && acl_get_entry(list, which, &line) == 0; which = ACL_NEXT_ENTRY) {
+        acl_tag_t kind;
+        if (acl_get_tag_type(line, &kind) != 0) { out = -1; break; }
+        if (kind == ACL_EXTENDED_DENY) { continue; }
+        guid_t *who = acl_get_qualifier(line);
+        if (who == NULL) { out = -1; break; }
+        if (memcmp(who, me, sizeof(me)) != 0) { out = 0; }
+        acl_free(who);
+    }
+    acl_free(list);
+    return out;
+}
 #else
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
@@ -48,7 +101,12 @@ int32_t mail_own_check_handle(uint64_t handle) {
     struct stat st;
     if (fstat((int)handle, &st) != 0) { return -1; }
     if (st.st_uid != geteuid()) { return 2; }
-    return (st.st_mode & 077) == 0;
+    if ((st.st_mode & 077) != 0) { return 0; }
+#ifdef __APPLE__
+    return is_only_mine((int)handle);
+#else
+    return 1;
+#endif
 }
 
 int64_t mail_own_room(const uint8_t *path, size_t length) {
@@ -76,6 +134,37 @@ void mail_own_ignore_breaks(void) {
 
 /* On Linux only a service on D-Bus knows, and not every computer has it. */
 int32_t mail_own_costs(void) { return -1; }
+int64_t mail_own_package(uint8_t *out, size_t room) { (void)out; (void)room; return 0; }
+
+#ifdef __APPLE__
+int64_t mail_own_memory(int32_t whole) {
+    vm_statistics64_data_t v;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    vm_size_t page = 0;
+    uint64_t all = 0;
+    size_t size = sizeof(all);
+    if (whole) { return sysctlbyname("hw.memsize", &all, &size, NULL, 0) == 0 ? (int64_t)all : -1; }
+    mach_port_t host = mach_host_self();
+    int64_t out = -1;
+    if (host_page_size(host, &page) == KERN_SUCCESS && host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &n) == KERN_SUCCESS) {
+        out = (int64_t)(((uint64_t)v.free_count + v.inactive_count + v.purgeable_count) * page);
+    }
+    mach_port_deallocate(mach_task_self(), host);
+    return out;
+}
+#else
+int64_t mail_own_memory(int32_t whole) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[128];
+    long long kb = -1;
+    if (f == NULL) { return -1; }
+    while (fgets(line, sizeof(line), f) != NULL) {
+        if (sscanf(line, whole ? "MemTotal: %lld kB" : "MemAvailable: %lld kB", &kb) == 1) { break; }
+    }
+    fclose(f);
+    return kb < 0 ? -1 : (int64_t)kb * 1024;
+}
+#endif
 
 static mail_own_store asked;
 void mail_own_use_store(mail_own_store store) { asked = store; }
@@ -87,6 +176,12 @@ int32_t mail_own_keeps(const uint8_t *some, size_t length) {
     int64_t n = length > 0 && length <= 256 ? asked(2, some, length, closed, sizeof(closed)) : -1;
     return n > 0 && asked(3, closed, (size_t)n, again, sizeof(again)) == (int64_t)length && memcmp(some, again, length) == 0;
 }
+
+static mail_own_ask ask_there;
+static mail_own_take take_there;
+void mail_own_use_apart(mail_own_ask ask, mail_own_take take) { ask_there = ask; take_there = take; }
+uint64_t mail_own_ask_apart(const uint8_t *asked_for, size_t length, uint64_t patience_ms) { return ask_there ? ask_there(asked_for, length, patience_ms) : 0; }
+int32_t mail_own_take_apart(uint8_t *out, size_t room) { return take_there ? take_there(out, room) : 0; }
 
 #if defined(__linux__) && !defined(__ANDROID__)
 /* A disk can lie on others: a volume on an encrypted one is encrypted. All that it lies on have to be. */

@@ -1,0 +1,200 @@
+namespace bloodpdf
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn shown(o: Obj) -> str {
+    let b: Vec<u8> = []
+    write_obj(mut b, o)
+    std.text.from_utf8_lossy(b)
+}
+
+test "values parse and print" {
+    let src = "<</A 1/B[true null -2.5 (a\\(b\\)\\101) <414243> /N#20x 3 0 R]/C<</D .5>>>>"
+    let at: u64 = 0
+    let o = parse_value(src, mut at, true)?
+    assert shown(o) == "<</A 1/B [true null -2.5 (a\\(b\\)A) (ABC) /N#20x 3 0 R]/C <</D 0.5>>>>"
+}
+
+test "aes matches FIPS 197" {
+    let key: Vec<u8> = []
+    let pt: Vec<u8> = []
+    for i in 0..16u64 { key.push(i.to_u8()) }
+    for i in 0..16u64 { pt.push((i * 17).to_u8()) }
+    let zero: [u8; 16] = [0; 16]
+    let ct = aes_cbc_encrypt(key, zero, pt)
+    assert std.text.to_hex(ct) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+    assert aes_cbc_decrypt(key, zero, ct) == pt
+    for i in 16..32u64 { key.push(i.to_u8()) }
+    let c2 = aes_cbc_encrypt(key, zero, pt)
+    assert std.text.to_hex(c2) == "8ea2b7ca516745bfeafc49904b496089"
+    assert aes_cbc_decrypt(key, zero, c2) == pt
+}
+
+test "rc4 matches the classic vector" {
+    assert std.text.to_hex(rc4("Key", "Plaintext")) == "bbf316e8d940af0ad3"
+}
+
+priv fn noise(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let x: u64 = 7
+    for i in 0..n {
+        x = (x * 1103515245 + 12345) & 0x7FFF_FFFF
+        v.push(if i % 90 < 40 { (i / 50).to_u8() } else { (x >> 16).to_u8() })
+    }
+    v
+}
+
+test "every byte filter round-trips" {
+    for n in [0u64, 1, 2, 3, 4, 5, 127, 128, 129, 600, 9000, 60000] {
+        let d = noise(n)
+        assert ascii_hex_decode(ascii_hex_encode(d)) == d
+        assert ascii85_decode(ascii85_encode(d)) == d
+        assert run_length_decode(run_length_encode(d), 1 << 30)? == d
+        assert lzw_decode(lzw_encode(d, true), true, 1 << 30)? == d
+        assert lzw_decode(lzw_encode(d, false), false, 1 << 30)? == d
+        assert inflate(deflate(d), 1 << 30)? == d
+    }
+}
+
+test "damaged flate data keeps its good prefix" {
+    let d = noise(5000)
+    let z = deflate(d)
+    z.truncate(z.len() / 2)
+    let got = inflate(z, 1 << 30)?
+    assert got.len() > 500 && got.len() < 5000
+    for i in 0..got.len() { assert got[i] == d[i] }
+}
+
+test "png and tiff predictors" {
+    // Two rows of 3 bytes: Sub then Up.
+    let d: Vec<u8> = [1, 1, 1, 1, 2, 1, 1, 1]
+    assert unpredict(d, true, 1, 8, 3) == [1u8, 2, 3, 2, 3, 4]
+    let t: Vec<u8> = [1, 1, 1, 5, 1, 1]
+    assert unpredict(t, false, 1, 8, 3) == [1u8, 2, 3, 5, 6, 7]
+}
+
+test "text strings" {
+    for s in ["plain", "naïve €", "漢字 😀", ""] { assert decode_text(encode_text(s)) == s }
+    assert decode_text(b"\x80\x93") == "\u{2022}\u{FB01}"
+}
+
+test "dates" {
+    let d = parse_date("D:20240229143005-05'30'") ?? Date { year: 0 }
+    assert d == Date { year: 2024, month: 2, day: 29, hour: 14, minute: 30, second: 5, offset_min: -330 }
+    assert d.to_pdf() == "D:20240229143005-05'30'"
+    assert parse_date("nope") is .None
+}
+
+priv fn sample() -> Doc {
+    let d = Doc.new()
+    let info = Dict.new()
+    info.set("Title", text("Héllo"))
+    let i = d.add(.Dict(move info))
+    d.trailer.set("Info", i.obj())
+    let s = d.add(.Stream(Stream { dict: Dict.new(), data: noise(3000) }))
+    if d.root() is .Some(r) { d.set_at(r, "Extra", s.obj()) }
+    d
+}
+
+priv fn check_sample(d: Doc) fails { Error } {
+    if d.get(d.trailer, "Info") is .Dict(i) { assert (d.get_text(i, "Title") ?? "") == "Héllo" } else { assert false }
+    if d.get(d.catalog()?, "Extra") is .Stream(s) { assert d.decode(s)? == noise(3000) } else { assert false }
+}
+
+test "save and reopen, classic and compressed" {
+    let d = sample()
+    for packed in [false, true] {
+        let b = d.save(SaveOptions { object_streams: packed })?
+        let e = open(b)?
+        assert !e.repaired
+        check_sample(e)?
+    }
+}
+
+test "encryption round-trips with every cipher" {
+    let d = sample()
+    for c in [Cipher.Rc4, Cipher.Aes128, Cipher.Aes256] {
+        for packed in [false, true] {
+            for klen in [5u64, 16] {
+                let b = d.save(SaveOptions {
+                    object_streams: packed
+                    encrypt: .Some(EncryptOptions {
+                        user: "ü", owner: "boss", cipher: c, key_len: klen, permissions: Permissions { copy: false }
+                        entropy: noise(40)
+                    })
+                })?
+                let locked = try open(b)
+                assert locked is .Err(.WrongPassword)
+                let u = open_with(b, "ü")?
+                check_sample(u)?
+                assert !u.permissions().copy && u.permissions().print
+                let o = open_with(b, "boss")?
+                check_sample(o)?
+                assert o.permissions().copy
+                // An update keeps the encryption.
+                if o.root() is .Some(r) { o.set_at(r, "Lang", text("en")) }
+                let again = open_with(o.save_incremental()?, "ü")?
+                check_sample(again)?
+                assert (again.get_text(again.catalog()?, "Lang") ?? "") == "en"
+                o.remove_encryption()
+                check_sample(open(o.save(SaveOptions {})?)?)?
+            }
+        }
+    }
+}
+
+test "incremental save keeps the original bytes" {
+    for packed in [false, true] {
+        let b = sample().save(SaveOptions { object_streams: packed })?
+        let d = open(b)?
+        if d.root() is .Some(r) { d.set_at(r, "Lang", text("fr")) }
+        let c = d.save_incremental()?
+        assert c.view_of()[0..b.len()] == b.view_of()
+        let e = open(c)?
+        assert !e.repaired
+        assert (e.get_text(e.catalog()?, "Lang") ?? "") == "fr"
+        check_sample(e)?
+    }
+}
+
+test "a broken cross-reference is rebuilt" {
+    for packed in [false, true] {
+        let b = sample().save(SaveOptions { object_streams: packed })?
+        let junk = bytes("garbage first\n")
+        junk.push_bytes(b)
+        junk.truncate(junk.len() - 30)
+        let d = open(junk)?
+        assert d.repaired
+        check_sample(d)?
+    }
+}
+
+test "garbage is dropped" {
+    let d = sample()
+    let x = d.add(.Int(12345))
+    let e = open(d.save(SaveOptions {})?)?
+    assert e.at(x) is .Null
+}
+
+test "hostile input fails cleanly" {
+    assert (try open("")) is .Err(_)
+    assert (try open("%PDF-1.4 but nothing else at all")) is .Err(_)
+    let deep: Vec<u8> = []
+    for _ in 0..5000 { deep.push('[') }
+    let at: u64 = 0
+    assert (try parse_value(deep, mut at, true)) is .Err(.Limit(_))
+}
+
+test "numbers keep their precision" {
+    for (x, want) in [(0.00048828125f64, "0.00048828125"), (-0.7071067814675859, "-0.7071067815"), (452.54833977952586, "452.54834"), (1.0, "1"), (-0.000000000000001, "0"), (0.1, "0.1"), (99.999999999, "100"), (1234567.25, "1234567.25")] {
+        let b: Vec<u8> = []
+        write_num(mut b, x)
+        assert std.text.from_utf8_lossy(b) == want
+    }
+}
+
+test "a null entry is no entry" {
+    let at: u64 = 0
+    let o = parse_value(b"<< /A null /B 1 >>", mut at, false)?
+    if o is .Dict(d) { assert !d.has("A") && d.num_or("B", 0) == 1 } else { assert false }
+}
