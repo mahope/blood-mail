@@ -46,9 +46,9 @@ HEARS = '''def hears(pids):
 
 def newer():
     """While the store is changed the disk is looked at all the time, and the change is ended before it has too little room. And a program beside the
-    clock can be closed."""
+    clock can be closed. That one may first wait for mail that can still be taken back, and for a slow server."""
     line = "            least = min(least, shutil.disk_usage(STORE.parent).free)\n"
-    return same(change(text_of("swap.py"), (line, line + '            if least < KEEP_FREE: raise Stop("there is too little room")\n'), ("def idle():\n", HEARS + "def idle():\n"), ("        found = windows(apps)\n        for h in found", "        found = hears(apps) or windows(apps)\n        for h in found")), "same.py", "newer.py", says="Puts a version with a newer format")
+    return same(change(text_of("swap.py"), (line, line + '            if least < KEEP_FREE: raise Stop("there is too little room")\n'), ("CLOSING = 60  #", "CLOSING = 90  #"), ("def idle():\n", HEARS + "def idle():\n"), ("        found = windows(apps)\n        for h in found", "        found = hears(apps) or windows(apps)\n        for h in found")), "same.py", "newer.py", says="Puts a version with a newer format")
 
 
 def copy(version):

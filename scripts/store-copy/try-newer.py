@@ -576,6 +576,18 @@ def tray():
         close()
         time.sleep(4)
         ok("its window is closed, and it goes on", found and not seen_windows()[0] and ours() == 1, (len(found), ours()))
+    def started(*words):
+        """As Windows starts it, or its owner. It has to end by itself, and say that it went well."""
+        p = subprocess.Popen([str(h.program / "mail-app.exe"), str(h.store), *words], env=h.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(15)
+        what = "with no window" if words else "with a window"
+        ok(f"started {what}: it runs so", p.poll() is None and bool(seen_windows()[0]) != bool(words), (p.poll(), len(seen_windows()[0])))
+        code, out = h.do("close", change=[ALONE], show=True)
+        ok(f"started {what}: it ends when it is asked, and nothing is left", code == 0 and ours() == 0 and not h.wal(), out)
+        ok(f"started {what}: it says that it went well", p.poll() == 0, p.poll())
+        if p.poll() is None: p.kill()  # only what was started above
+    started("--tray")
+    started()
     beside_the_clock()
     code, out = h.end(h.start("same", "close", change=[ALONE]), False)
     ok("the helper from before cannot end it, and forces nothing", code == 2 and ours() == 1, out)
@@ -592,8 +604,12 @@ def tray():
     code, out = h.do("close", change=[ALONE])
     ok("one with an open window ends too", code == 0 and ours() == 0, out)
     if by_same:
+        h.window_beside = subprocess.Popen([str(h.program / "mail-app.exe"), str(h.store), "--tray"], env=h.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(15)
+        code, out = h.do("close", change=[ALONE])
+        ok("it ends beside the clock, right before the change", code == 0 and h.window_beside.poll() == 0, out)
         h.fresh()
-        code, out = h.go(installed=version)
+        code, out = h.go(installed=version, show=True)
         ok("the new format can come after it", code == 0 and h.stands() == "new", out)
         h.back("back to the one that stays", which="tray")
     beside_the_clock()
