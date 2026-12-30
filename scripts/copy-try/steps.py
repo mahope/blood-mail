@@ -117,7 +117,7 @@ check(said.startswith("Part 1 of") and last > 12, "marking goes on below what wa
 # A star from the menu of the list.
 click(200, 219, "right")
 shot("26-list-menu")
-click(200, 700)
+key("esc")
 key("k")
 time.sleep(1)
 shot("24-after")
