@@ -315,6 +315,16 @@ texts = hard()
 for name, text in texts.items():
     jobs.append(("much/stack", "s-" + name, text_job(name, text), BIG))
     jobs.append(("much/filter", "f-" + name, text_job(name, text), BIG, True))
+# Whole messages, as they are sent.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mails  # noqa: E402
+SMALL = {}
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pages.py")) as f:
+    exec("SMALL = {" + f.read().split("SMALL = {", 1)[1].split("\n}", 1)[0] + "\n}")
+for m in mails.MAILS:
+    jobs.append(("mail/filter", "f-mail-" + m[0], text_job("", m[2]), BIG, True))
+for k, v in SMALL.items():
+    jobs.append(("mail/filter", "f-small-" + k, text_job("", "<!DOCTYPE html>" + v), BIG, True))
 for i in range(COUNT * 5):
     text = broken_text(random.Random(i), PAGE % "")
     jobs.append(("page/stack", "s-page-%d" % i, text_job("", text), BIG))
