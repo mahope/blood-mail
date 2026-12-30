@@ -144,8 +144,10 @@ not encrypted. The files of the store, and the folder it makes for them, are clo
 store that an earlier version made on Linux keeps the files as they were, so its folder must be closed.
 
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
-order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `date:`, `before:`, `after:` and `account:`
-narrow it down. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
+order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `in:`, `date:`, `before:`, `after:` and `account:`
+narrow it down. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
+searched, also the bin and spam; `-in:bin -in:spam` leaves those out. When some mail is not on the computer yet, or could not be read, the
+search says how much. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
@@ -663,8 +665,10 @@ build/mail devices new-key --without Laptop
 ```
 
 `share` takes the whole choice each time, and `share none` ends all of it. What you leave out stays on every device that has it, and nothing is deleted. An account that you add
-later is not shared before you say so. If a device already has an account that another one shares, the two are joined, unless you have left it out on that device. The signatures and
-the name of an account go along with it, and so do all signatures that belong to no address, as soon as one account is shared.
+later is not shared before you say so. If a device already has an account that another one shares, the two are joined, unless you have left it out on that device.
+Each of them keeps what it has said about that account, and gets what only the other has said. After that a change is for both. When it takes the place of a signature that only one of them had, that one is kept beside it, as "Kept from this device". The signatures and
+the name of an account go along with it, and so do all signatures that belong to no address, as soon as one account is shared. While a device shares nothing, what you do to those there is not told to the others, and nothing changes
+them there. If you share again, a signature that you deleted in between comes back, and one that was changed is there twice. What you left out on a device is forgotten when you sign out there.
 
 Write the code down. Nobody can give you another one, and it is needed with the password on each new device. A new device shows you which devices are there
 before it takes anything, and the others ask you about the new one. An account that comes from another device is read-only and has no password there, until
@@ -830,6 +834,7 @@ Western character sets are decoded, and folders can be made, renamed and removed
 
 [MIT](LICENSE)
 
-It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed. The
+It uses only Blood's standard library and its packages in [package.lock](package.lock), which are MIT licensed, and some files of
+[libsodium](share/sodium/README.md), under the [ISC license](share/sodium/LICENSE). The
 typeface is Instrument Sans, under the [SIL Open Font License](app/fonts/OFL.txt). The test server, Stalwart, is a
 separate program under the AGPL. It is only downloaded and talked to by the tests: none of its code is here.
