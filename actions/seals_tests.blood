@@ -1,0 +1,167 @@
+namespace actions
+
+// The signatures and the encrypted messages are those of `seal`, put in whole messages as mail programs do.
+
+priv fn from_disk(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("seal/fixtures/$name")? }
+
+priv const TOP: str = "From: Ann <ann@example.com>\r\nTo: Me <me@example.com>\r\nSubject: Plan\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <s@example.com>\r\nMIME-Version: 1.0\r\n"
+
+/// A message with a signature beside what was signed.
+priv fn with_signature(top: str, part: [u8], kind: str, file: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("${top}Content-Type: multipart/signed; boundary=\"b\"\r\n\r\n--b\r\n")
+    out.push_bytes(part)
+    out.push_bytes(std.bytes.of_str("\r\n--b\r\nContent-Type: $kind\r\nContent-Transfer-Encoding: base64\r\n\r\n${std.enc.base64_str(file, .Standard)}\r\n--b--\r\n"))
+    out
+}
+
+/// A message that is one file.
+priv fn as_file(top: str, file: [u8]) -> Vec<u8> {
+    std.bytes.of_str("${top}Content-Type: application/pkcs7-mime; name=\"smime.p7m\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"smime.p7m\"\r\n\r\n${std.enc.base64_str(file, .Standard)}\r\n")
+}
+
+/// A message as OpenPGP encrypts it.
+priv fn as_sealed(top: str, file: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("${top}Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n--b\r\nContent-Type: application/octet-stream\r\n\r\n")
+    out.push_bytes(file)
+    out.push_bytes(b"\r\n--b--\r\n")
+    out
+}
+
+priv fn seal_in_message(raw: Vec<u8>) -> Option<Seal> {
+    let m: Option<core.Message> = try core.parse(raw)
+    let .Some(x) = move m else { return .None }
+    seal_of(x, raw, [], true)
+}
+
+priv fn seen_text(raw: Vec<u8>) -> str {
+    let m: Option<core.Message> = try core.parse(raw)
+    if m is .Some(x) { x.body(raw).text } else { "" }
+}
+
+/// The key of somebody as a part of the message, beside what was signed.
+priv fn with_key(raw: Vec<u8>, address: str, key: [u8]) -> Vec<u8> {
+    // The lines between the empty one and the sum at the end.
+    let body: str = str.from_utf8_lossy(key).replace("\r", "").replace("\n\n", "|").replace("\n=", "|").replace("\n", "")
+    let lines: Vec<str> = [x.clone() for x in body.split("|")]
+    let out: Vec<u8> = std.bytes.of_str("Autocrypt: addr=$address; keydata=${lines[1]}\r\n")
+    out.push_bytes(raw)
+    out
+}
+
+test "a signature says who signed, and whether that is who the message is from" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = from_disk("part.txt")?
+        let raw: Vec<u8> = with_signature(TOP, part, "application/pkcs7-signature", from_disk("rsa.p7s")?)
+        let .Some(s) = seal_in_message(raw) else { assert false; return }
+        assert s.state is .Fits && s.smime && s.whole && s.same && s.name == "Ann Berg" && s.address == "ann@example.com" && s.chain.len() > 1 && s.by == ""
+        assert s.text() == "Signed with a key that says ann@example.com (${short_key(s.key)}). Nobody that this device trusts vouches for it" && !s.is_good()
+        assert short_key("00112233445566778899") == "2233 4455 6677 8899" && short_key("0a1b2") == "0A1B 2"
+        let mail: Mail = Mail { row: old_row(), to: "", text: "", shapes: [], files: [], folders: [], labels: [], seal: .Some(s.clone()) }
+        assert mail.has_certificate() && mail.vouched(seal.Roots.none()).seal is .Some(Seal { by: "", .. })
+        let .Some(known) = mail.vouched(seal.Roots.from(.Der { certs: [from_disk("root.crt")?] })).seal.clone() else { assert false; return }
+        assert known.text() == "Signed by ann@example.com. Example Root vouches for that" && known.is_good()
+        // Bo signed what says that it is from Ann. That Bo's certificate is good must not make it look right.
+        let .Some(o) = seal_in_message(with_signature(TOP, part, "application/pkcs7-signature", from_disk("curve.p7s")?)) else { assert false; return }
+        o.by = "Example Root"
+        assert o.state is .Fits && !o.same && !o.is_good() && o.text() == "Signed by someone other than the sender. The key says bo@example.org"
+        // Two senders.
+        let .Some(t) = seal_in_message(with_signature(TOP.replace("From: Ann <ann@example.com>", "From: ann@example.com, bo@example.org"), part, "application/pkcs7-signature", from_disk("rsa.p7s")?)) else { assert false; return }
+        assert t.state is .Fits && !t.same
+        // Of two who signed, the one that the message is from.
+        let .Some(b) = seal_in_message(with_signature(TOP.replace("ann@example.com>", "bo@example.org>"), part, "application/pkcs7-signature", from_disk("two.p7s")?)) else { assert false; return }
+        assert b.state is .Fits && b.same && b.address == "bo@example.org"
+    }
+}
+
+test "a message that was changed, or that only has a signature in it, does not look signed" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = from_disk("part.txt")?
+        let other: Vec<u8> = std.bytes.of_str(str.from_utf8_lossy(part).replace("Friday", "Monday"))
+        let .Some(s) = seal_in_message(with_signature(TOP, other, "application/pkcs7-signature", from_disk("rsa.p7s")?)) else { assert false; return }
+        assert s.state is .Broken && s.text() == "The signature does not fit. The message or the signature was changed after it was signed"
+        let .Some(u) = seal_in_message(with_signature(TOP, part, "application/pkcs7-signature", std.bytes.of_str("nothing"))) else { assert false; return }
+        assert u.state is .Unreadable
+        let more: str = str.from_utf8_lossy(with_signature(TOP, part, "application/pkcs7-signature", from_disk("rsa.p7s")?)).replace("--b--", "--b\r\nContent-Type: text/plain\r\n\r\nPay to this account\r\n--b--")
+        let .Some(w) = seal_in_message(std.bytes.of_str(more)) else { assert false; return }
+        w.by = "Example Root"
+        assert w.state is .Fits && !w.whole && !w.is_good() && w.text().starts_with("Only a part of this message is signed")
+        assert seal_in_message(std.bytes.of_str("${TOP}\r\nSigned by ann@example.com\r\n")) is .None
+    }
+}
+
+test "a signature of OpenPGP needs a key, and one that came with the message is one that nobody vouches for" {
+    provide { std.sys.Host } {
+        let raw: Vec<u8> = with_signature(TOP, from_disk("part.txt")?, "application/pgp-signature", from_disk("ann.sig")?)
+        let .Some(s) = seal_in_message(raw) else { assert false; return }
+        assert s.state is .NoKey && !s.smime && s.key.len() > 0 && s.name == "" && s.text().starts_with("Signed with a key that is not here (")
+        let .Some(k) = seal_in_message(with_key(raw, "ann@example.com", from_disk("ann.asc")?)) else { assert false; return }
+        assert k.state is .Fits && k.same && k.address == "ann@example.com" && !k.is_good()
+        // It is only taken for the address that the message is from.
+        assert seal_in_message(with_key(raw, "bo@example.org", from_disk("ann.asc")?)) is .Some(Seal { state: .NoKey, .. })
+    }
+}
+
+test "a message that was put in a file to be signed is read as what it was, and its subject is the one outside" {
+    provide { std.sys.Host } {
+        let raw: Vec<u8> = as_file(TOP, from_disk("inside.p7m")?)
+        assert seal_in_message(raw) is .Some(Seal { state: .Fits, same: true, whole: true, .. })
+        assert !seen_text(raw).contains("Friday") && seen_text(unfolded(raw.clone())).contains("the meeting is on Friday at 10.")
+        let m: core.Message = core.parse(unfolded(raw.clone()))?
+        assert m.subject == "Plan" && m.from[0].addr == "ann@example.com" && m.attachments(unfolded(raw)).len() == 0
+        // Another subject and sender inside are not believed.
+        let r: Vec<u8> = std.bytes.of_str("$TOP\r\nx")
+        let n: core.Message = core.parse(core.parse(r)?.with_inside(r, "Subject: Other\r\nContent-Type: text/plain;\r\n charset=utf-8\r\nFrom: bo@example.org\r\n\r\nHello"))?
+        assert n.subject == "Plan" && n.from.len() == 1 && n.from[0].addr == "ann@example.com" && n.parts[0].charset == "utf-8"
+        // Everything else is as it came.
+        let plain: Vec<u8> = with_signature(TOP, from_disk("part.txt")?, "application/pkcs7-signature", from_disk("rsa.p7s")?)
+        assert unfolded(plain.clone()) == plain
+    }
+}
+
+test "an encrypted message opens with the owner's key, all of it or nothing" {
+    provide { std.sys.Host } {
+        let ann: seal.Held = seal.own_keys(from_disk("ann.p12")?, "correct-horse")?
+        let bo: seal.Held = seal.own_keys(from_disk("bo.p12")?, "correct-horse")?
+        for (name, guarded, signed) in [("cbc.p7m", false, false), ("gcm.p7m", true, false), ("signed-inside.p7m", false, true)] {
+            let raw: Vec<u8> = as_file(TOP, from_disk(name)?)
+            assert seal_in_message(raw) is .Some(Seal { state: .Encrypted, opened: false, .. }) && unfolded(raw.clone()) == raw
+            let (clear, s) = opened(raw, ann.keys, [])?
+            assert seen_text(clear).contains("the meeting is on Friday at 10.") && s.opened && s.guarded == guarded && (s.state is .Fits) == signed && (s.state is .Encrypted) == !signed
+            assert s.text().starts_with("This message was encrypted, and was opened with your key.") && s.text().ends_with("Nobody has signed it") == !signed
+            assert (try opened(raw, bo.keys, [])) is .Err(.NoKey)
+        }
+        let key: seal.Held = seal.own_keys(core.decode_base64(from_disk("ann.secret")?, core.MAX_KEY), "")?
+        let raw: Vec<u8> = as_sealed(TOP.replace("ann@example.com>", "bo@example.org>"), from_disk("signed.pgp")?)
+        let (clear, s) = opened(raw, key.keys, seal.keys_in(from_disk("bo.asc")?))?
+        assert seen_text(clear).contains("Friday") && s.opened && s.guarded && s.state is .Fits && s.same && s.address == "bo@example.org"
+        // Text beside it can be from somebody who wants to have what is inside.
+        let beside: Vec<u8> = std.bytes.of_str(str.from_utf8_lossy(raw).replace("--b--", "--b\r\nContent-Type: text/html\r\n\r\n<p>x\r\n--b--"))
+        assert (try opened(beside, key.keys, [])) is .Err(.NotEncrypted)
+        assert (try opened(std.bytes.of_str("$TOP\r\nHello"), key.keys, [])) is .Err(.NotEncrypted)
+    }
+}
+
+test "an agent gets nothing of what is inside an encrypted message, not even that there is a file" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let p: Place = set_up(mut s)?
+        let who: Caller = helper(mut s, p, [p.home], .Manage)?
+        assert (try run(mut s, who, .GetAttachment { message: p.message, number: INSIDE + 1 }, NOW)) is .Err(.NotFound(_))
+        assert (try run(mut s, who, .OpenSealed { message: p.message }, NOW)) is .Err(.NotAllowed { .. })
+    }
+}
+
+test "what is said about a signature is the same after it has been to another program" {
+    let s: Seal = Seal { state: .Fits, smime: true, whole: true, name: "Ann \"Berg\"", address: "ann@example.com", same: true, key: "00ff", at: .Some(5), by: "Example Root", chain: [[1u8]] }
+    for x in [s.clone(), Seal { state: .Encrypted, smime: false, whole: false }, Seal { opened: true, guarded: true, ..s }] {
+        let m: Mail = Mail { row: old_row(), to: "", text: "x", shapes: [], files: [], folders: [], labels: [], seal: .Some(x.clone()) }
+        let json: str = Output.Mail { mail: m }.whole_json()
+        let .Mail { mail: back } = Output.from_json(.Read, std.json.decode_value_bytes(json, 32)?)? else { assert false; return }
+        let .Some(b) = back.seal.clone() else { assert false; return }
+        assert b.text() == x.text() && b.state == x.state && b.smime == x.smime && b.whole == x.whole && b.name == x.name && b.key == x.key && b.at == x.at && b.guarded == x.guarded && b.chain.len() == 0
+        // Whoever made the key chose the name, so it stands where everything from a sender does.
+        let parts: Vec<str> = [p.clone() for p in json.split("\"signature\"")]
+        assert parts.len() == 2 && parts[0].contains("\"from_message\"") && parts[0].contains("\"signed_name\"") && !parts[1].contains("Berg")
+    }
+}
