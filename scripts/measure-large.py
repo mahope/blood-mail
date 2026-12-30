@@ -48,10 +48,10 @@ def asked(program, store, env, home):
             raise SystemExit("FAIL: it was not asked for everything")
         print(f"the daemon had at most {most_memory(d.pid)} MB of memory, and {before} MB when it began", flush=True)
         print(f"the second index: {size(store + '.search', store + '.search-wal')} MB", flush=True)
-        # It is made again when that happens, and then what is measured after it says little.
-        with contextlib.closing(sqlite3.connect(store)) as s:
-            for (outcome,) in s.execute("SELECT outcome FROM audit WHERE action = 'read-all-mail' ORDER BY id"):
-                print(f"the process with the index ended: {outcome}", flush=True)
+        return found
+    finally:
+        d.terminate()
+        d.wait(60)
         why = store + ".search-why"
         if os.path.exists(why):
             with open(why, encoding="utf-8", errors="replace") as f:
@@ -59,10 +59,10 @@ def asked(program, store, env, home):
                     print("noted: " + line.rstrip().replace(home, "HOME"), flush=True)
         else:
             print("noted: nothing", flush=True)
-        return found
-    finally:
-        d.terminate()
-        d.wait(60)
+        # It is made again when that happens, and then what is measured after it says little.
+        with contextlib.closing(sqlite3.connect(store)) as s:
+            for (outcome,) in s.execute("SELECT outcome FROM audit WHERE action = 'read-all-mail' ORDER BY id"):
+                print(f"the process with the index ended: {outcome}", flush=True)
 
 
 def main():
