@@ -1,0 +1,225 @@
+namespace actions
+
+// Lists the way the owner wants them, and changes to everything in such a list or in a search at once. Which messages that is, is found out where
+// it is done and not by whoever asks, so it is all of them, also those that nobody has scrolled to.
+
+/// All mail that a search finds, or that a list has. Without `query` it is the list of `folder`, or of the inboxes. With one it is what the
+/// search finds in that folder, in the inboxes with `inboxes`, or anywhere.
+@derive(Eq)
+pub struct Bunch {
+    pub query: Option<str> = .None
+    pub folder: Option<i64> = .None
+    pub inboxes: bool = false
+    /// Only in this account.
+    pub account: Option<i64> = .None
+    pub wish: store.Wish = store.Wish {}
+    /// Minutes ahead of UTC, for words such as today.
+    pub zone: i64 = 0
+}
+
+/// What is done to all of it.
+@derive(Copy, Eq, Show)
+pub enum Sweep { Archive, Bin, PutBack, Read, Unread, Flag, Unflag }
+
+pub fn Sweep.all() -> Vec<Sweep> { [.Archive, .Bin, .PutBack, .Read, .Unread, .Flag, .Unflag] }
+
+pub fn Sweep.name(w: Sweep) -> str { match w { .Archive => "archive", .Bin => "delete", .PutBack => "put-back", .Read => "read", .Unread => "unread", .Flag => "flag", .Unflag => "unflag" } }
+
+pub fn Sweep.from_name(name: str) -> Option<Sweep> {
+    for w in Sweep.all() { if w.name() == name { return .Some(w) } }
+    .None
+}
+
+priv fn Sweep.change(w: Sweep) -> store.Change {
+    match w { .Archive => .Archive, .Bin => .Bin, .PutBack => .PutBack, .Read => .Seen { on: true }, .Unread => .Seen { on: false }, .Flag => .Flagged { on: true }, .Unflag => .Flagged { on: false } }
+}
+
+/// The name of the same thing done to messages one by one, so that the log and what undoes it say the same.
+priv fn Sweep.action(w: Sweep) -> str { match w { .Archive => "archive", .Bin => "move-to-bin", .PutBack => "put-back", _ => "mark" } }
+
+/// What the words for something about a thread are kept as.
+pub fn fact_named(name: str) -> Option<str> { match name { "pin" => .Some(store.PIN.clone()), "mute" => .Some(store.MUTE.clone()), "follow" => .Some(store.FOLLOW.clone()), _ => .None } }
+
+priv fn scope_of(folder: Option<i64>, bin: bool, accounts: Vec<i64>) -> store.Scope { if folder is .Some(id) { .Folder { id } } else if bin { .Bins { accounts: accounts.clone() } } else { .Inboxes { accounts: accounts.clone() } } }
+
+priv fn arrange(mut s: store.Store, folder: Option<i64>, bin: bool, wish: store.Wish, before: Option<store.Spot>, limit: u64, accounts: Vec<i64>, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let _ = s.wake(now)?
+    let a: store.Arranged = s.arranged(scope_of(folder, bin, accounts), wish, before, std.num.min(limit, MOST), now)?
+    .Arranged { list: a.list.clone(), counts: a.counts.clone() }
+}
+
+/// The messages in it that this would change. Archiving takes a whole thread out of the inbox, as it does for a line of the list. Everything else is
+/// about what was found, and about nothing else in the same threads.
+priv fn swept(mut s: store.Store, b: Bunch, what: Sweep, accounts: Vec<i64>, now: i64) -> Vec<i64> needs { std.sys.Fs } fails { store.Error } {
+    let mine: Vec<i64> = if b.account is .Some(only) { [a for a in accounts if a == only] } else { accounts.clone() }
+    if mine.len() == 0 { fail .NotFound { what: "the account" } }
+    let found: Vec<i64> = if b.query is .Some(query) {
+        if query.trim().len() == 0 { fail .Invalid { why: "say what to look for" } }
+        let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, mine, now, b.zone)?
+        mine = within
+        s.search_every(q, mine)?
+    } else { s.all_arranged(scope_of(b.folder, false, mine), b.wish)? }
+    let inside: Option<store.Scope> = if b.query is .None { .None } else if b.folder is .Some(id) { .Some(.Folder { id }) } else if b.inboxes || what is .Archive { .Some(.Inboxes { accounts: mine }) } else { .None }
+    if inside is .Some(scope) { found = s.within(found, scope, what is .Archive)? }
+    s.to_change(found, what.change())?
+}
+
+priv fn sweep(mut s: store.Store, who: Caller, b: Bunch, what: Sweep, count: Option<u64>, accounts: Vec<i64>, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    let ids: Vec<i64> = swept(mut s, b, what, accounts, now)?
+    // The owner has said yes to a number.
+    if count is .Some(n) && n != ids.len() { fail .Stale { why: "it is ${ids.len()} messages by now, and not $n. Nothing was changed" } }
+    if ids.len() == 0 { return .Changed { undo: .None, missed: [] } }
+    changed(mut s, who, what.action(), ids, what.change(), true, now)?
+}
+
+// ---- as JSON
+
+/// All of it is written, so that an answer says what was asked for.
+priv fn put_wish(mut w: std.json.Writer, x: store.Wish) {
+    w.field_str("from", x.who.name())
+    w.field_bool("unread", x.unread)
+    w.field_bool("flagged", x.flagged)
+    w.field_bool("each", x.single)
+    w.field_bool("unread_first", x.unread_first)
+    w.field_bool("archived", x.archived)
+    w.field_str("sort", x.sort.name())
+    w.field_i64("hold", x.hold)
+}
+
+fn Given.wish(mut g: Given) -> store.Wish fails { Refusal } {
+    let out: store.Wish = store.Wish {}
+    if g.text("from")? is .Some(word) {
+        let who: Option<store.Who> = .None
+        for w in [store.Who.All, .People, .Other] { if w.name() == word { who = .Some(w) } }
+        out.who = who ?? fail strange("from must be all, people or other")
+    }
+    out.unread = g.yes("unread")? ?? false
+    out.flagged = g.yes("flagged")? ?? false
+    out.single = g.yes("each")? ?? false
+    out.unread_first = g.yes("unread_first")? ?? false
+    out.archived = g.yes("archived")? ?? false
+    out.hold = g.id("hold")? ?? 0
+    if g.text("sort")? is .Some(word) {
+        let sort: Option<store.Sort> = .None
+        for x in store.Sort.all() { if x.name() == word { sort = .Some(x) } }
+        out.sort = sort ?? fail strange("sort must be date, sender, subject, size or files")
+    }
+    out
+}
+
+priv fn put_spot(mut w: std.json.Writer, before: Option<store.Spot>) {
+    let .Some(b) = before else { return }
+    w.field_i64("before", b.id)
+    w.field_i64("part", b.part)
+    w.field_i64("place", b.place)
+    w.field_i64("rank", b.rank)
+}
+
+fn Given.spot(mut g: Given, before: Option<i64>) -> Option<store.Spot> fails { Refusal } {
+    let (part, place, rank): (i64, i64, i64) = (g.id("part")? ?? 0, g.id("place")? ?? 0, g.id("rank")? ?? 0)
+    if before is .Some(id) { .Some(store.Spot { id, part, place, rank }) } else { .None }
+}
+
+priv fn put_bunch(mut w: std.json.Writer, b: Bunch) {
+    if b.query is .Some(q) { w.field_str("query", q) }
+    w.field_opt("folder", b.folder)
+    w.field_bool("inboxes", b.inboxes)
+    w.field_opt("account", b.account)
+    if b.zone != 0 { w.field_i64("zone", b.zone) }
+    if b.query is .None { put_wish(mut w, b.wish) }
+}
+
+fn Given.bunch(mut g: Given) -> Bunch fails { Refusal } {
+    let query: Option<str> = g.text("query")?
+    Bunch { query, folder: g.id("folder")?, inboxes: g.yes("inboxes")? ?? false, account: g.id("account")?, zone: g.id("zone")? ?? 0, wish: g.wish()? }
+}
+
+fn Given.sweep(mut g: Given) -> Sweep fails { Refusal } { Sweep.from_name(g.need_text("what")?) ?? fail strange("what must be archive, delete, put-back, read, unread, flag or unflag") }
+
+fn Given.words(mut g: Given, name: str) -> Vec<str> fails { Refusal } {
+    let given: Option<std.json.Value> = g.take(name)
+    let .Some(.List { items }) = given else { fail strange("$name must be a list of texts") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Str { value } = items[i] else { fail strange("$name must be a list of texts") }
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn put_counts(mut w: std.json.Writer, c: store.Counts) {
+    w.key("counts")
+    w.begin_object()
+    w.field_i64("people", c.people)
+    w.field_i64("people_unread", c.people_unread)
+    w.field_i64("other", c.other)
+    w.field_i64("other_unread", c.other_unread)
+    w.field_i64("flagged", c.flagged)
+    w.field_i64("shown", c.shown)
+    w.key("folders")
+    w.begin_array()
+    for (folder, unread) in c.folders {
+        w.begin_object()
+        w.field_i64("folder", folder)
+        w.field_i64("people_unread", unread)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn counts_in(v: std.json.Value) -> store.Counts fails { Refusal } {
+    let c: std.json.Value = get(v, "counts")?
+    let folders: Vec<(i64, i64)> = []
+    for x in list_in(c, "folders")? { folders.push((int_in(x, "folder")?, int_in(x, "people_unread")?)) }
+    store.Counts { people: int_in(c, "people")?, people_unread: int_in(c, "people_unread")?, other: int_in(c, "other")?, other_unread: int_in(c, "other_unread")?, flagged: int_in(c, "flagged")?, shown: int_in(c, "shown")?, folders }
+}
+
+/// What a line has when its list was laid out. What is as usual is left out.
+priv fn put_line(mut w: std.json.Writer, t: store.ThreadRow) {
+    if t.part != 0 { w.field_i64("part", t.part) }
+    if t.rank != 0 { w.field_i64("rank", t.rank) }
+    if t.archived != 0 { w.field_i64("archived", t.archived) }
+    if t.facts.len() > 0 {
+        w.key("said")
+        w.begin_array()
+        for f in t.facts { w.str(f) }
+        w.end_array()
+    }
+    // It can be the name that somebody gave themselves.
+    if t.heading.len() > 0 {
+        w.key("heading")
+        w.begin_object()
+        w.key(STRANGER)
+        w.begin_object()
+        w.field_str("text", t.heading)
+        w.end_object()
+        w.end_object()
+    }
+}
+
+priv fn line_in(v: std.json.Value, mut t: store.ThreadRow) fails { Refusal } {
+    if part(v, "part") is .Some(_) { t.part = int_in(v, "part")? }
+    if part(v, "rank") is .Some(_) { t.rank = int_in(v, "rank")? }
+    if part(v, "archived") is .Some(_) { t.archived = int_in(v, "archived")? }
+    if part(v, "said") is .Some(_) { for x in list_in(v, "said")? { if x is .Str { value } { t.facts.push(value.clone()) } } }
+    if part(v, "heading") is .Some(h) { t.heading = str_in(get(h, STRANGER)?, "text")? }
+}
+
+priv fn put_known(mut w: std.json.Writer, list: Vec<store.Known>) {
+    w.key("senders")
+    w.begin_array()
+    for k in list {
+        w.begin_object()
+        w.field_str("address", k.address)
+        w.field_str("is", k.standing.name())
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn known_in(v: std.json.Value) -> Vec<store.Known> fails { Refusal } {
+    let out: Vec<store.Known> = []
+    for x in list_in(v, "senders")? { out.push(store.Known { address: str_in(x, "address")?, standing: store.Standing.from_name(str_in(x, "is")?) ?? fail broken() }) }
+    out
+}

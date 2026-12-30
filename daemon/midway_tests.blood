@@ -1,0 +1,294 @@
+namespace daemon
+
+// An account that is removed while its server is in the middle of an answer, beside another one that stays. The server says when it is there, and
+// goes on when it is told to, so nothing here depends on how fast anything is.
+
+/// An answer that a server keeps back.
+priv struct Gate {
+    /// The word that the answer has in it. Half of such an answer goes out at once.
+    word: str
+    /// Keeps back what comes of a message that it was asked to send, and has taken.
+    sending: bool
+    left: Vec<Vec<fake.Act>>
+    open: bool
+    /// How many of them went out after all.
+    given: u64
+}
+
+priv fn gate() -> std.sync.Mutex<Gate> { std.sync.Mutex.new(Gate { word: "", sending: false, left: [], open: false, given: 0 }) }
+
+priv const LEFT: str = "/left/"
+
+/// What the server does with an answer: gives it, or keeps it back.
+priv fn through(g: std.sync.Mutex<Gate>, q: fake.Request, said: Vec<fake.Act>) -> Vec<fake.Act> {
+    let all: Vec<u8> = []
+    for a in said { if a is .Send { bytes } { all.append_copy(bytes) } }
+    // The end of a message over SMTP is a line with a dot.
+    let sends: bool = q.body == "." || q.body.contains("EmailSubmission/set")
+    g.with { mut i =>
+        if i.open { return said.clone() }
+        let again: fake.Act = .Again { target: "$LEFT${i.left.len()}" }
+        if i.sending && sends {
+            i.left.push(said.clone())
+            return [.Wait { ms: 1 }, again]
+        }
+        if i.word.len() == 0 || !has(all, std.bytes.of_str(i.word)) { return said.clone() }
+        i.left.push([.Send { bytes: all[all.len() / 2..].to_vec() }])
+        [.Send { bytes: all[..all.len() / 2].to_vec() }, .Wait { ms: 1 }, again]
+    }
+}
+
+/// The rest of an answer that was kept back, or nothing when this is about something else.
+priv fn rest_of(g: std.sync.Mutex<Gate>, q: fake.Request) -> Option<Vec<fake.Act>> {
+    if !q.target.starts_with(LEFT) { return .None }
+    let n: u64 = std.num.parse_u64(q.target[LEFT.len()..]) ?? return .None
+    g.with { mut i =>
+        if !i.open { return .Some([.Wait { ms: 1 }, .Again { target: q.target.clone() }]) }
+        i.given += 1
+        .Some(i.left[n].clone())
+    }
+}
+
+/// Waits until the server has come that far. The limit is only for a program that never asks it.
+priv fn has_come(g: std.sync.Mutex<Gate>, ready: Gate -> bool) -> bool needs { std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + 60_000_000_000
+    while std.sys.Clock.now() < end {
+        if g.with({ mut i => ready(i) }) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn a_server() -> fake.Server needs { std.sys.Net } fails { actions.Refusal } {
+    let made: Option<fake.Server> = try fake.Server.open()
+    let .Some(s) = move made else { fail .Failed { why: "no server" } }
+    s
+}
+
+/// A mailbox that tells about news.
+priv fn a_box(seed: u64) -> std.sync.Mutex<fake.Box> {
+    let b: std.sync.Mutex<fake.Box> = fake.mail_box(seed)
+    fake.tell(b, true)
+    let _ = fake.make_place(b, "Drafts", "drafts")
+    let _ = fake.make_place(b, "Sent", "sent")
+    move b
+}
+
+/// Runs a daemon and two servers with a mailbox each, until `work` is done. What the first one says goes through the gate. With `lines_only` they
+/// speak IMAP, and each has one for sending. False too when `sent` is not how many messages each has sent when the daemon has ended.
+priv fn with_two(dir: str, by: Transport, lines_only: bool, g: std.sync.Mutex<Gate>, sent: (u64, u64), work: (mut Client, World, World, std.sync.Mutex<fake.Box>, std.sync.Mutex<fake.Box>) -> Result<bool, actions.Refusal>) -> bool needs { share.Sodium, own.Guard, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { actions.Refusal } {
+    let (stop_far, stop): (i32, i32) = wire(by) ?? fail .Failed { why: "no pair" }
+    let first: fake.Server = a_server()?
+    let second: fake.Server = a_server()?
+    let first_out: fake.Server = a_server()?
+    let second_out: fake.Server = a_server()?
+    // An answer that is kept back is not to be given up before the account is removed.
+    let limits: net.Limits = net.Limits { connect_ms: 20_000, total_ms: 120_000 }
+    let one: World = World { dir: dir.clone(), url: first.url(), limits }
+    let two: World = World { dir: dir.clone(), url: second.url(), limits }
+    if lines_only {
+        one.url = first.url().replace("http://", "imap://")
+        two.url = second.url().replace("http://", "imap://")
+        one.post = first_out.url().replace("http://", "smtp://")
+        two.post = second_out.url().replace("http://", "smtp://")
+    }
+    let b1: std.sync.Mutex<fake.Box> = a_box(1)
+    let b2: std.sync.Mutex<fake.Box> = a_box(2)
+    let config: Config = one.config()
+    config.stop = .Some(stop)
+    config.transport = by
+    let state: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let lines: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new<Vec<Line>>([])
+    let r: Result<bool, actions.Refusal> = .Ok(false)
+    let ended: Result<(), actions.Refusal> = .Ok(())
+    scope {
+        let tasks: Vec<std.tasks.Task<Vec<fake.Request>, std.tasks.NoError>> = []
+        tasks.push(fork { if lines_only { first.run_lines(over, { q => rest_of(g, q) ?? through(g, q, fake.speak(b1, q)) }) } else { first.run(over, { q => rest_of(g, q) ?? through(g, q, fake.reply(b1, one.url, q)) }) } })
+        tasks.push(fork { if lines_only { second.run_lines(over, { q => fake.speak(b2, q) }) } else { second.run(over, { q => fake.reply(b2, two.url, q) }) } })
+        tasks.push(fork { first_out.run_lines(over, { q => rest_of(g, q) ?? through(g, q, fake.deliver(b1, q)) }) })
+        tasks.push(fork { second_out.run_lines(over, { q => fake.deliver(b2, q) }) })
+        let t: std.tasks.Task<Result<bool, actions.Refusal>, std.tasks.NoError> = fork {
+            while state.load(.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let done: Result<bool, actions.Refusal> = guest(one, b1, lines, { mut c, _, _, _ => work(mut c, one, two, b1, b2) })
+            poke(stop_far)
+            done
+        }
+        ended = run_daemon(config, lines, state, 1)
+        state.store(2, .Release)
+        r = std.tasks.Task.join_ok(move t)
+        over.store(true, .Release)
+        for x in move tasks { let _ = std.tasks.Task.join_ok(move x) }
+    }
+    let gone: (u64, u64) = (fake.sent(b1).len(), fake.sent(b2).len())
+    let _ = std.sync.Mutex.into_inner(move b1)
+    let _ = std.sync.Mutex.into_inner(move b2)
+    for l in std.sync.Mutex.into_inner(move lines) { cut(l.fd) }
+    cut(stop_far)
+    cut(stop)
+    if ended is .Err(e) { dbg(e.text()) }
+    if r is .Err(e) { dbg(e.text()) }
+    ended?
+    if gone != sent { dbg("${gone.0} and ${gone.1} were sent") }
+    r? && gone == sent
+}
+
+/// An account that can read and send.
+priv fn joined(mut c: Client, w: World, name: str) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let a: i64 = add(mut c, w, name, false)?
+    if w.post.len() > 0 {
+        save(w, vault.Owner.for_sending(name, w.post, name), "battery staple")?
+        let _ = c.run(.SetSending { account: a, url: w.post.clone(), user: name.clone() })?
+    }
+    if !until(mut c, a, { h => h.synced > 0 })? { fail .Failed { why: "$name was not read" } }
+    a
+}
+
+/// The account that stays: with a message, a draft, and one that leaves much later.
+priv fn settled_in(mut c: Client, w: World, b: std.sync.Mutex<fake.Box>) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let _ = fake.add(b, about("second", "XWBRIXOT"), 3000, "f0")
+    let a: i64 = joined(mut c, w, "home")?
+    if !until(mut c, a, { h => h.messages == 1 })? { fail .Failed { why: "nothing came" } }
+    let _ = c.run(.WriteDraft { draft: .None, version: .None, what: store.Edit { account: .Some(a), to: .Some("bo@example.test"), subject: .Some("GNARFLEET") } })?
+    let _ = put_off(mut c, a, 7, in_seconds(7_200))?
+    a
+}
+
+/// Whether it has all of that still, gets mail that can be found, and sends.
+priv fn goes_on(mut c: Client, b: std.sync.Mutex<fake.Box>, a: i64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let mail: bool = finds(mut c, "XWBRIXOT")? == 1
+    let drafts: Vec<str> = if c.run(.ListDrafts { account: .None })? is .Drafts { list } { [d.subject.clone() for d in list] } else { [] }
+    let later: Vec<str> = if c.run(.ListScheduled { account: .None })? is .Scheduled { list } { [x.subject.clone() for x in list] } else { [] }
+    let _ = fake.add(b, about("third", "ZORBLUND"), 3001, "f0")
+    let reads: bool = until(mut c, a, { h => h.messages == 2 })? && finds(mut c, "ZORBLUND")? == 1
+    let _ = post_one(mut c, a, 8)?
+    let sends: bool = gone(mut c, a)? && fake.got(b) == ["bo@example.test"]
+    let good: bool = mail && drafts == ["GNARFLEET"] && later == ["mail 7"] && reads && sends
+    if !good { dbg("$mail ${drafts.len()} ${later.len()} $reads $sends") }
+    good
+}
+
+/// What the files have of the account that is removed, beside its mail.
+priv fn marks_of(w: World) -> Vec<str> { if w.post.len() > 0 { ["ovekrind", w.url.clone(), w.post.clone()] } else { ["ovekrind", w.url.clone()] } }
+
+/// How many of these words, and of what the files have beside them, are there, and how many passwords.
+priv fn traces(w: World, words: Vec<str>) -> u64 needs { std.sys.Fs } fails { actions.Refusal } {
+    let n: u64 = 0
+    for x in words { if is_left("${w.dir}/mail.db", x)? { n += 1 } }
+    for x in marks_of(w) { if is_left("${w.dir}/mail.db", x)? { n += 1 } }
+    for x in ["ovekrind", vault.Owner.for_sending("ovekrind", w.post, "ovekrind").name] { if w.config().vault.has(x) { n += 1 } }
+    n
+}
+
+/// All of them, while the account is there. So not finding any says something.
+priv fn most_traces(w: World, words: Vec<str>) -> u64 { words.len() + (if w.post.len() > 0 { 5u64 } else { 3 }) }
+
+test "an account that is removed while half of a message has come leaves nothing, and the other one goes on" {
+    for (by, lines_only) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let g: std.sync.Mutex<Gate> = gate()
+        let ok: Option<bool> = try with_two(dir, by, lines_only, g, (0, 1), { mut c, one, two, b1, b2 =>
+            try {
+                let words: Vec<str> = ["PLYMWIRT"]
+                let other: i64 = settled_in(mut c, two, b2)?
+                let _ = fake.add(b1, about("early", "PLYMWIRT"), 3000, "f0")
+                let a: i64 = joined(mut c, one, "ovekrind")?
+                let up: bool = until(mut c, a, { h => h.messages == 1 })? && traces(one, words)? == most_traces(one, words)
+                g.with { mut i => i.word = "QXJORVIK" }
+                let _ = fake.add(b1, about("late", "QXJORVIK"), 3001, "f0")
+                let midway: bool = has_come(g, { i => i.left.len() == 1 }) && health(mut c, a)?.messages == 1
+                // This is answered when the connection has ended.
+                let _ = c.run(.RemoveAccount { account: a })?
+                g.with { mut i => i.open = true }
+                // Over IMAP the server sees that nobody is there any more, and says no more.
+                let late: bool = lines_only || has_come(g, { i => i.given == 1 })
+                // The question that was cut off was not asked again.
+                let once: bool = g.with({ mut i => i.left.len() == 1 })
+                words.push("QXJORVIK")
+                let cleared: bool = is_cleared(mut c)? && traces(one, words)? == 0
+                let on: bool = goes_on(mut c, b2, other)?
+                // Nothing of it came back meanwhile, and its mail is still at its server.
+                let stays: bool = is_cleared(mut c)? && traces(one, words)? == 0 && fake.items(b1).len() == 2
+                if !(up && midway && late && once && cleared && on && stays) { dbg("$up $midway $late $once $cleared $on $stays") }
+                up && midway && late && once && cleared && on && stays
+            }
+        })
+        let _ = std.sync.Mutex.into_inner(move g)
+        assert ok == .Some(true)
+    } }
+}
+
+test "an account whose message the server took without saying so is removed only when it is read-only, and the message is sent once" {
+    for (by, lines_only) in ACCOUNTS { provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let g: std.sync.Mutex<Gate> = gate()
+        let ok: Option<bool> = try with_two(dir, by, lines_only, g, (1, 1), { mut c, one, two, b1, b2 =>
+            try {
+                let words: Vec<str> = ["VZALMEERE", "KWOMBERLO", "kim@example.test"]
+                let other: i64 = settled_in(mut c, two, b2)?
+                let a: i64 = joined(mut c, one, "ovekrind")?
+                g.with { mut i => i.sending = true }
+                let what: store.Edit = store.Edit { account: .Some(a), to: .Some("kim@example.test"), subject: .Some("VZALMEERE"), body: .Some("KWOMBERLO") }
+                let .Saved { saved } = c.run(.WriteDraft { draft: .None, version: .None, what })? else { fail actions.Refusal.Failed { why: "not saved" } }
+                let _ = c.run(.SendDraft { draft: saved.draft, version: .Some(saved.version), tell: false })?
+                let midway: bool = has_come(g, { i => i.left.len() == 1 }) && fake.sent(b1).len() == 1
+                // It is not known here whether it was sent, so the account stays until the owner has said that nothing more is to be.
+                let r: Result<actions.Output, actions.Refusal> = try c.run(.RemoveAccount { account: a })
+                let refused: bool = if r is .Err(e) { e.text().contains("not been sent from this account yet") } else { false }
+                let kept: bool = traces(one, words)? == most_traces(one, words)
+                let _ = c.run(.SetReadOnly { account: a, on: true })?
+                let _ = c.run(.RemoveAccount { account: a })?
+                g.with { mut i => i.open = true }
+                let late: bool = lines_only || has_come(g, { i => i.given == 1 })
+                let cleared: bool = is_cleared(mut c)? && traces(one, words)? == 0
+                let on: bool = goes_on(mut c, b2, other)?
+                let stays: bool = is_cleared(mut c)? && traces(one, words)? == 0 && fake.got(b1) == ["kim@example.test"]
+                if !(midway && refused && kept && late && cleared && on && stays) { dbg("$midway $refused $kept $late $cleared $on $stays") }
+                midway && refused && kept && late && cleared && on && stays
+            }
+        })
+        let _ = std.sync.Mutex.into_inner(move g)
+        assert ok == .Some(true)
+    } }
+}
+
+/// The answer is on the desk already, and the daemon hears that the account is to go before it looks there. A server cannot make that happen
+/// each time, so here nobody does the jobs, and the test says what came of them.
+test "what had come for an account that was just removed is not saved, also not for the next one with its number" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let w: World = World { dir: dir.clone(), url: "http://127.0.0.1:9" }
+        for name in ["work", "home"] { save(w, vault.Owner { name: name.clone(), url: w.url.clone(), user: name.clone() }, "correct horse")? }
+        let d: Daemon = Daemon.open(w.config())?
+        let Daemon { hall: h, listener } = move d
+        let board: std.sync.Mutex<Vec<Desk>> = std.sync.Mutex.new<Vec<Desk>>([])
+        let fine: Option<bool> = try {
+            let a: i64 = h.store.add_server("work", "alice@example.test", store.Login { url: w.url.clone(), user: "work" }, false)?
+            let first: Vec<Seat> = h.settle(board)?
+            let came: (sync.Done, sync.Told) = (.Folders { list: [store.RemoteFolder { remote: "f0", path: "QXJORVIK", role: "" }] }, sync.Told {})
+            board.with({ mut desks => desks[0].done = .Some(came.clone()) })
+            h.store.remove_account(a)?
+            let ending: Option<u64> = h.retire(board, a)
+            let b: i64 = h.store.add_server("home", "carol@example.test", store.Login { url: w.url.clone(), user: "home" }, false)?
+            let _ = h.collect(board)?
+            // The task of the first one has not ended yet.
+            let waits: bool = h.settle(board)?.len() == 0
+            let clean: bool = !h.store.folders(.None)?.view_of().any({ f => f.name == "QXJORVIK" })
+            board.with({ mut desks => desks[0].gone = true })
+            let _ = h.collect(board)?
+            let next: Vec<Seat> = h.settle(board)?
+            a == b && first.len() == 1 && ending == .Some(first[0].key) && waits && clean && next.len() == 1 && next[0].account == b && next[0].key != first[0].key
+        }
+        for s in h.seats { close_wires(s.wires) }
+        let _ = std.sync.Mutex.into_inner(move board)
+        let Hall { store: open, poll, peers, .. } = move h
+        for x in move peers { x.close() }
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Poll.close(mut poll) ?? ()
+        open.close()
+        assert fine == .Some(true)
+    }
+}
