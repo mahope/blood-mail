@@ -16,8 +16,8 @@ find Søren. To read all of that when the mail comes would make fetching slow, a
 - **The daemon fills it in the background**, the newest mail first, 16 messages or 2 MB at a time. It rests as long as it worked, and waits while
   less than 700 MB of memory or a tenth of it is to spare, whichever is less, or less than 10 GB on the disk. The store is only held while
   messages are taken out and words are put in.
-- **Files are read in a process of their own**, see `aside`. When no process can be started, the message is read again the next time that the
-  daemon starts.
+- **Files are read in a process of their own**, see `aside`. When no process can be started, three files are tried, and then no more until the
+  daemon starts again. What such messages have besides their files stays in the index, and a few at a time are tried again later.
 - **It is in pieces** of at most 2048 messages or 8 MB of text. Now and then the engine puts all of a table with words in order at once, and
   everybody waits meanwhile. In pieces that is never long.
 - **Words are put in for 10 milliseconds at a time**, and then whoever waits for the daemon comes first, also mail that is to be sent. A long
@@ -29,7 +29,14 @@ find Søren. To read all of that when the mail comes would make fetching slow, a
 - **Only the daemon has it open.** A search from the command line without a daemon says that long texts and files were not looked through.
 - **A search says what it did not look through**: mail that is not here, messages that are not read for the index yet, files that could not be
   read, and accounts that have stopped. It never says that there is nothing without that.
-- **Words that are written wrong** are read as the nearest one among the subjects and names. Only the owner gets that. An agent could
+- **One key press costs only so much**, because everybody waits for it. The words around what was found are looked for in the first 256 KB of a
+  message and in 1 MB for all that are on a page. After that a line only says that the message was found.
+- **What is deleted** is not found any more at once, but its words stay in the file for a while: until an eighth of a piece is gone, and then the
+  piece is made again. The engine cannot take single words out. Pages that are free now are not wiped, only used again.
+- **What a search does not see and does not say:** a last word of one or two letters is only looked for in the first 256 KB of a message, and
+  "soren moller" in quotes does not find "Søren Møller". Without quotes it does.
+- **Words that are written wrong** are read as the nearest one among the subjects and names. Only words that are in two messages of one piece
+  count, none from spam, and no more than 1500 of each length are compared. Only the owner gets that. An agent could
   otherwise learn words from accounts that it may not see.
 
 ## Numbers
