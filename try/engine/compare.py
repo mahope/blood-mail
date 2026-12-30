@@ -22,12 +22,12 @@ SCALE, DARK = float(os.environ.get("SCALE", 1)), os.environ.get("DARK") == "1"
 CHROME = os.environ.get("CHROME") or shutil.which("google-chrome") or shutil.which("chromium") or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 ASK = """<script>addEventListener('load',()=>{const a=[...document.querySelectorAll('*')].filter(e=>e.tagName!='SCRIPT'&&e.tagName!='HTML').map(e=>{const r=e.getBoundingClientRect();
 return [e.tagName.toLowerCase(),r.x+scrollX,r.y+scrollY,r.width,r.height,e.getClientRects().length]});const p=document.createElement('pre');p.id='boxes-of-chrome';
-p.textContent=JSON.stringify({high:Math.ceil(document.documentElement.getBoundingClientRect().bottom),wide:document.documentElement.scrollWidth,all:a});document.documentElement.replaceChildren(p)})</script>"""
+p.textContent=JSON.stringify({high:Math.ceil(document.documentElement.getBoundingClientRect().bottom),wide:document.documentElement.scrollWidth,room:innerWidth,all:a});document.documentElement.replaceChildren(p)})</script>"""
 
 
-def chrome(*args):
+def chrome(*args, wide=WIDE):
     return subprocess.run([CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", f"--force-device-scale-factor={SCALE}", f"--blink-settings=preferredColorScheme={0 if DARK else 1}",
-                           "--host-resolver-rules=MAP * ~NOTFOUND", f"--window-size={WIDE},{HIGH}", *args], capture_output=True, timeout=60)
+                           "--host-resolver-rules=MAP * ~NOTFOUND", f"--window-size={wide},{HIGH}", *args], capture_output=True, timeout=60)
 
 
 def from_chrome(pages, out):
@@ -36,9 +36,16 @@ def from_chrome(pages, out):
         chrome(f"--screenshot={out.resolve() / (page.stem + '.png')}", page.resolve().as_uri())
         asks = out / (page.stem + ".asks.html")
         asks.write_bytes(page.read_bytes() + ASK.encode())
-        said = chrome("--dump-dom", asks.resolve().as_uri()).stdout.decode("utf-8", "replace")
+        found, more = None, 0
+        # On Windows the window has a frame of its own in it, but not when a picture is taken.
+        for _ in range(2):
+            said = chrome("--dump-dom", asks.resolve().as_uri(), wide=WIDE + more).stdout.decode("utf-8", "replace")
+            found = re.search(r'<pre id="boxes-of-chrome">(.*?)</pre>', said, re.S)
+            short = WIDE - json.loads(html.unescape(found[1]))["room"] if found else 0
+            if not short:
+                break
+            more += short
         asks.unlink()
-        found = re.search(r'<pre id="boxes-of-chrome">(.*?)</pre>', said, re.S)
         (out / (page.stem + ".json")).write_text(html.unescape(found[1]) if found else "{}")
 
 
