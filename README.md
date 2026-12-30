@@ -223,6 +223,12 @@ their keys, but `Ctrl+K` does. The keys:
 `H` and `Ctrl+Shift+Enter` offer four times that fit the hour, and you can type another one, such as "fri 9". The line under what you type says how it was
 understood. A thread that has come back says why in its row: "Snoozed until now", or "Back with an answer". This is kept [on this computer only](#until-later).
 
+A click on the name in an open message, or "About who wrote this message" in `Ctrl+K`, says what your own mail has about them: when they last wrote, how
+many messages there are, who owes whom an answer, and the latest mail and files. Nothing is fetched for it.
+
+"Read this message one word at a time" in `Ctrl+K` shows the words one after another at the same place. `Space` stops and goes on, the arrows up and down
+change the pace, and those to the sides go ten words back or on.
+
 Unread mail from people is bold. What a list or a machine sent has only the mark of its account while it is unread.
 
 A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
