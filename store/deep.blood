@@ -9,13 +9,16 @@ namespace store
 // The words of a long message are put in a share at a time, so that nobody waits for all of them either.
 
 /// Goes up when a message is read in another way, so that all of them are read again.
-priv const DEEP_FORMAT: i64 = 2
+priv const DEEP_FORMAT: i64 = 3
 /// A piece is full with so many messages, or so many bytes of text.
 priv const PIECE_MESSAGES: i64 = 2048
 priv const PIECE_BYTES: i64 = 8_388_608
 priv const LONGEST_TERM: u64 = 30
 /// So many words of who a message is from and to, and what it is about, are remembered for those who write one wrong.
 priv const MOST_TERMS: u64 = 200
+/// So many of them for all the messages of one piece, and so many of each length are compared with a word that is written wrong.
+priv const MOST_IN_PIECE: u64 = 8000
+priv const MOST_COMPARED: i64 = 1500
 /// A message with more text than this is put in a share at a time.
 priv const SHARE: u64 = 65_536
 /// So much of the end of a share is in the next one too, for words that are looked for together.
@@ -24,6 +27,10 @@ priv const TWICE: u64 = 400
 priv const COMPARED: i64 = 20_000
 /// When more than this is gone from the store, a new index is made. That also takes the words of an account that was removed off the disk at once.
 priv const MANY_GONE: u64 = 2000
+/// When one in so many messages of a piece is gone, the piece is made again, so that the words of the others do not stay behind.
+priv const PART_GONE: i64 = 8
+/// So many messages at a time have their files tried once more.
+priv const TRIED_AGAIN: u64 = 16
 
 /// Everything that is looked through in a message. `body` and `files` can be long, and have the plain ways of their words already: see [[both_ways]].
 /// `missed` is how many of its files have words that could not be read, and `again` that they are to
@@ -33,11 +40,16 @@ pub struct Words { pub subject: str, pub sender: str, pub recipients: str, pub b
 /// What is put in the index at once: a whole message, or a share of a long one. What it is about and whom it is from and to are in the first.
 pub struct Share { pub id: i64, pub words: Words, pub first: bool, pub last: bool }
 
-priv struct Piece { id: i64, low: i64, high: i64, messages: i64, bytes: i64 }
+priv struct Piece { id: i64, low: i64, high: i64, messages: i64, bytes: i64, gone: i64, terms: i64 }
+
+/// A piece with shares, and between which messages those are.
+@derive(Copy)
+priv struct Split { piece: i64, low: i64, high: i64 }
 
 /// The index while it is open. `todo` has what is not in it, the newest last, and `taken` what somebody reads now, with its account. `shares` says which
-/// message a row below zero is a share of, `half` which message has only some of its shares yet, and `split` which pieces have any.
-priv linear struct Deep { db: bsqlite.Database, path: str, pieces: Vec<Piece>, todo: Vec<(i64, i64)>, missed: Map<i64, i64>, waits: Map<i64, i64>, taken: Map<i64, i64>, shares: Map<i64, i64>, split: Vec<i64>, half: i64 = 0 }
+/// message a row below zero is a share of, `half` which message has only some of its shares yet, `split` which pieces have any,
+/// and `again` what is in it without all of its files, because nobody could read them then.
+priv linear struct Deep { db: bsqlite.Database, path: str, pieces: Vec<Piece>, todo: Vec<(i64, i64)>, missed: Map<i64, i64>, waits: Map<i64, i64>, taken: Map<i64, i64>, shares: Map<i64, i64>, split: Vec<Split>, again: Vec<(i64, i64)>, half: i64 = 0 }
 
 /// What the store tells its index, when there is one: messages that came, with their accounts, and those that went.
 priv struct Told { on: bool = false, expected: bool = false, came: Vec<(i64, i64)> = [], went: Vec<i64> = [], all_new: bool = false }
@@ -104,7 +116,7 @@ priv fn open_deep(path: str) -> Deep needs { std.sys.Fs } fails { Error } {
     match move r {
         .Err(e) => fail from_engine(e),
         .Ok(db) => {
-            let d: Deep = Deep { db: move db, path: path.clone(), pieces: [], todo: [], missed: Map.new(), waits: Map.new(), taken: Map.new(), shares: Map.new(), split: [] }
+            let d: Deep = Deep { db: move db, path: path.clone(), pieces: [], todo: [], missed: Map.new(), waits: Map.new(), taken: Map.new(), shares: Map.new(), split: [], again: [] }
             let set: Result<(), Error> = try prepare_deep(mut d)
             if set is .Err(e) {
                 bsqlite.Database.close(taken_apart(move d))
@@ -123,17 +135,21 @@ priv fn prepare_deep(mut d: Deep) needs { std.sys.Fs } fails { Error } {
     if have == 0 {
         d.script("""
             BEGIN IMMEDIATE;
-            CREATE TABLE pieces(id INTEGER PRIMARY KEY, low INTEGER NOT NULL, high INTEGER NOT NULL, messages INTEGER NOT NULL, bytes INTEGER NOT NULL);
+            CREATE TABLE pieces(id INTEGER PRIMARY KEY, low INTEGER NOT NULL, high INTEGER NOT NULL, messages INTEGER NOT NULL, bytes INTEGER NOT NULL, gone INTEGER NOT NULL, terms INTEGER NOT NULL);
             CREATE TABLE done(id INTEGER PRIMARY KEY, account INTEGER NOT NULL, hash INTEGER NOT NULL, piece INTEGER NOT NULL, missed INTEGER NOT NULL);
             CREATE TABLE shares(id INTEGER PRIMARY KEY, message INTEGER NOT NULL, piece INTEGER NOT NULL);
             CREATE INDEX shares_message ON shares(message);
-            CREATE TABLE terms(id INTEGER PRIMARY KEY, word TEXT NOT NULL, long INTEGER NOT NULL, times INTEGER NOT NULL);
+            CREATE INDEX done_piece ON done(piece);
+            CREATE INDEX shares_piece ON shares(piece);
+            CREATE TABLE terms(id INTEGER PRIMARY KEY, piece INTEGER NOT NULL, word TEXT NOT NULL, long INTEGER NOT NULL, times INTEGER NOT NULL);
+            CREATE INDEX terms_piece ON terms(piece);
+            CREATE INDEX terms_long ON terms(long, times);
             PRAGMA user_version = $DEEP_FORMAT;
             COMMIT;
             """)?
     } else if have != DEEP_FORMAT { fail .Invalid { why: "another version made this index" } }
-    let p: bsqlite.RowSet = d.rows("SELECT id, low, high, messages, bytes FROM pieces ORDER BY id", [])?
-    d.pieces = [Piece { id: int(p, i, 0), low: int(p, i, 1), high: int(p, i, 2), messages: int(p, i, 3), bytes: int(p, i, 4) } for i in 0..p.len()]
+    let p: bsqlite.RowSet = d.rows("SELECT id, low, high, messages, bytes, gone, terms FROM pieces ORDER BY id", [])?
+    d.pieces = [Piece { id: int(p, i, 0), low: int(p, i, 1), high: int(p, i, 2), messages: int(p, i, 3), bytes: int(p, i, 4), gone: int(p, i, 5), terms: int(p, i, 6) } for i in 0..p.len()]
     // A message that was not finished is read again.
     let done: Set<i64> = Set.new()
     let whole: bsqlite.RowSet = d.rows("SELECT id FROM done WHERE piece = 0", [])?
@@ -150,7 +166,64 @@ priv fn prepare_deep(mut d: Deep) needs { std.sys.Fs } fails { Error } {
 
 priv fn Deep.has_share(mut d: Deep, row: i64, message: i64, piece: i64) {
     let _ = d.shares.insert(row, message)
-    if !d.split.contains(piece) { d.split.push(piece) }
+    for x in mut d.split { if x.piece == piece {
+        x.low = std.num.min(x.low, message)
+        x.high = std.num.max(x.high, message)
+        return
+    } }
+    d.split.push(Split { piece, low: message, high: message })
+}
+
+/// Notes that a row has gone from a piece.
+priv fn Deep.has_gone(mut d: Deep, piece: i64) needs { std.sys.Fs } fails { Error } {
+    for p in mut d.pieces { if p.id == piece { p.gone += 1 } }
+    d.run("UPDATE pieces SET gone = gone + 1 WHERE id = ?", [num(piece)])?
+}
+
+/// Takes out a piece of which much is gone, with all that it says, and has its messages read again. A search says meanwhile that they are not read.
+priv fn Deep.renew_piece(mut d: Deep) needs { std.sys.Fs } fails { Error } {
+    let at: Option<u64> = .None
+    // The last one is still being filled.
+    for i in 1..d.pieces.len() { if d.pieces[i - 1].gone > 0 && d.pieces[i - 1].gone * PART_GONE >= d.pieces[i - 1].messages { at = .Some(i - 1) } }
+    let .Some(i) = at else { return }
+    let id: i64 = d.pieces[i].id
+    d.script("BEGIN IMMEDIATE")?
+    let r: Result<(), Error> = try {
+        let long: bsqlite.RowSet = d.rows("SELECT DISTINCT message FROM shares WHERE piece = ?", [num(id)])?
+        let ids: Vec<i64> = [int(long, n, 0) for n in 0..long.len()]
+        let list: bsqlite.RowSet = d.rows("SELECT id, account, missed FROM done WHERE piece = ? ORDER BY id", [num(id)])?
+        for n in 0..list.len() {
+            d.wants(int(list, n, 0), int(list, n, 1))
+            add_to(mut d.missed, int(list, n, 1), 0 - int(list, n, 2))
+        }
+        for m in ids {
+            let was: bsqlite.RowSet = d.rows("SELECT account, missed FROM done WHERE id = ?", [num(m)])?
+            d.drop_shares(m)?
+            if was.len() == 0 { continue }
+            d.run("DELETE FROM done WHERE id = ?", [num(m)])?
+            d.wants(m, int(was, 0, 0))
+            add_to(mut d.missed, int(was, 0, 0), 0 - int(was, 0, 1))
+        }
+        for sql in ["DELETE FROM done WHERE piece = ?", "DELETE FROM terms WHERE piece = ?", "DELETE FROM pieces WHERE id = ?"] { d.run(sql, [num(id)])? }
+        d.script("DROP TABLE p$id")?
+    }
+    d.ends(r)?
+    d.pieces = [p.clone() for p in d.pieces if p.id != id]
+    d.split = [x for x in d.split if x.piece != id]
+}
+
+/// Has the files read again of some messages where nobody could do so before. They stay as they are until then.
+priv fn Deep.renew_files(mut d: Deep) needs { std.sys.Fs } fails { Error } {
+    let ids: Vec<i64> = []
+    while ids.len() < TRIED_AGAIN && d.again.len() > 0 {
+        let (id, account): (i64, i64) = d.again[d.again.len() - 1]
+        let _ = try d.again.pop()
+        // It can have gone since.
+        if d.rows("SELECT id FROM done WHERE id = ?", [num(id)])?.len() == 0 { continue }
+        ids.push(id)
+        d.wants(id, account)
+    }
+    d.take_out(ids)?
 }
 
 priv fn Deep.drop_shares(mut d: Deep, id: i64) needs { std.sys.Fs } fails { Error } {
@@ -158,6 +231,7 @@ priv fn Deep.drop_shares(mut d: Deep, id: i64) needs { std.sys.Fs } fails { Erro
     for i in 0..r.len() {
         d.run("DELETE FROM p${int(r, i, 1)} WHERE rowid = ?", [num(int(r, i, 0))])?
         d.run("DELETE FROM shares WHERE id = ?", [num(int(r, i, 0))])?
+        d.has_gone(int(r, i, 1))?
         let _ = d.shares.remove(int(r, i, 0))
     }
 }
@@ -194,7 +268,10 @@ priv fn compare(mut s: Store, mut d: Deep) -> bool needs { std.sys.Fs } fails { 
         while i < here.len() || j < there.len() {
             let a: i64 = if i < here.len() { int(here, i, 0) } else { std.i64.MAX }
             let b: i64 = if j < there.len() { int(there, j, 0) } else { std.i64.MAX }
-            let same: bool = a == b && int(here, i, 1) == int(there, j, 1) && int(here, i, 2) == int(there, j, 2)
+            // One more than the sum says that its files are to be tried once more.
+            let again: bool = a == b && int(here, i, 1) == int(there, j, 1) && int(here, i, 2) + 1 == int(there, j, 2)
+            if again { d.again.push((a, int(here, i, 1))) }
+            let same: bool = again || a == b && int(here, i, 1) == int(there, j, 1) && int(here, i, 2) == int(there, j, 2)
             // Those of a message that is taken out below are counted too, because that takes them off again.
             if b <= a && j < there.len() { add_to(mut d.missed, int(there, j, 1), int(there, j, 3)) }
             if !same {
@@ -226,7 +303,10 @@ priv fn Deep.take_out(mut d: Deep, ids: Vec<i64>) needs { std.sys.Fs } fails { E
         for id in ids {
             let was: bsqlite.RowSet = d.rows("SELECT account, piece, missed FROM done WHERE id = ?", [num(id)])?
             // It can have some shares before it is done.
-            if was.len() == 0 || int(was, 0, 1) == 0 { d.drop_shares(id)? } else { d.run("DELETE FROM p${int(was, 0, 1)} WHERE rowid = ?", [num(id)])? }
+            if was.len() == 0 || int(was, 0, 1) == 0 { d.drop_shares(id)? } else {
+                d.run("DELETE FROM p${int(was, 0, 1)} WHERE rowid = ?", [num(id)])?
+                d.has_gone(int(was, 0, 1))?
+            }
             if was.len() == 0 { continue }
             d.run("DELETE FROM done WHERE id = ?", [num(id)])?
             add_to(mut d.missed, int(was, 0, 0), 0 - int(was, 0, 2))
@@ -279,11 +359,15 @@ priv fn Store.settle_search(mut s: Store) needs { std.sys.Fs } {
     let told: Told = std.mem.replace(mut s.told, Told { on: true, expected: true })
     let _ = s.with_deep({ mut s, mut d => try {
         let gone: Vec<i64> = []
-        for id in told.went { if ints(mut s, "SELECT id FROM messages WHERE id = ?", [num(id)])?.len() == 0 { gone.push(id) } }
+        // One that went and came back is read again too, but it does not wait twice.
+        for id in told.went { if ints(mut s, "SELECT id FROM messages WHERE id = ?", [num(id)])?.len() == 0 || told.came.view_of().any({ c => c.0 == id }) { gone.push(id) } }
         d.take_out(gone)?
         if gone.len() > 0 {
             let out: Set<i64> = Set.new()
-            for id in gone { let _ = out.insert(id) }
+            for id in gone {
+                let _ = out.insert(id)
+                d.is_read(id)
+            }
             let left: Vec<(i64, i64)> = []
             for (id, a) in d.todo { if out.contains(id) { add_to(mut d.waits, a, -1) } else { left.push((id, a)) } }
             d.todo = left
@@ -299,6 +383,8 @@ pub fn Store.to_read(mut s: Store, most: u64, bytes: i64) -> Vec<i64> needs { st
     s.with_deep({ mut s, mut d => try {
         let out: Vec<i64> = []
         let size: i64 = 0
+        // When all else is done there is time for this.
+        if d.todo.len() == 0 && d.taken.len() == 0 { if d.again.len() > 0 { d.renew_files()? } else { d.renew_piece()? } }
         while out.len() < most && d.todo.len() > 0 {
             let (id, account): (i64, i64) = d.todo[d.todo.len() - 1]
             let row: Vec<i64> = ints(mut s, "SELECT size FROM messages WHERE id = ?", [num(id)])?
@@ -313,6 +399,15 @@ pub fn Store.to_read(mut s: Store, most: u64, bytes: i64) -> Vec<i64> needs { st
         }
         out
     } }) ?? []
+}
+
+/// No process can be started that reads files, so those that are to be tried once more are left as they are until the index is opened the next time.
+pub fn Store.leave_files(mut s: Store) needs { std.sys.Fs } {
+    let _ = s.with_deep({ mut s, mut d =>
+        let _ = s
+        d.again = []
+        .Ok(true)
+    })
 }
 
 /// Puts what was read in the index, all of it or nothing. What went meanwhile is left out.
@@ -388,8 +483,8 @@ priv fn Deep.piece_for(mut d: Deep, id: i64, size: i64) -> u64 needs { std.sys.F
     if last == 0 || d.pieces[last - 1].messages >= PIECE_MESSAGES || d.pieces[last - 1].bytes + size > PIECE_BYTES && d.pieces[last - 1].messages > 0 {
         let next: i64 = if last == 0 { 1 } else { d.pieces[last - 1].id + 1 }
         d.script("CREATE VIRTUAL TABLE p$next USING fts5(subject, sender, recipients, body, files, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');")?
-        d.run("INSERT INTO pieces(id, low, high, messages, bytes) VALUES(?, ?, ?, 0, 0)", [num(next), num(id), num(id)])?
-        d.pieces.push(Piece { id: next, low: id, high: id, messages: 0, bytes: 0 })
+        d.run("INSERT INTO pieces(id, low, high, messages, bytes, gone, terms) VALUES(?, ?, ?, 0, 0, 0, 0)", [num(next), num(id), num(id)])?
+        d.pieces.push(Piece { id: next, low: id, high: id, messages: 0, bytes: 0, gone: 0, terms: 0 })
         last += 1
     }
     last - 1
@@ -430,8 +525,13 @@ priv fn put_share(mut s: Store, mut d: Deep, x: Share) needs { std.sys.Fs } fail
     d.run("UPDATE pieces SET low = ?, high = ?, messages = ?, bytes = ? WHERE id = ?", [num(p.low), num(p.high), num(p.messages), num(p.bytes), num(p.id)])?
     d.pieces[n] = p.clone()
     if x.first {
-        let terms: Vec<str> = core.words_of("${w.subject} ${w.sender} ${w.recipients}")
-        for i in 0..std.num.min(terms.len(), MOST_TERMS) { d.counts(terms[i])? }
+        let spam: Vec<i64> = ints(mut s, "SELECT id FROM folders WHERE role = 'junk'", [])?
+        // Whoever sends spam decides what words there are in it.
+        if !s.folders_of(id)?.view_of().any({ f => spam.contains(f) }) {
+            let terms: Vec<str> = core.words_of("${w.subject} ${w.sender} ${w.recipients}")
+            let seen: Set<str> = Set.new()
+            for i in 0..std.num.min(terms.len(), MOST_TERMS) { if seen.insert(terms[i].clone()) { d.counts(n, terms[i])? } }
+        }
     }
     if !x.last { return }
     d.run("INSERT INTO done(id, account, hash, piece, missed) VALUES(?, ?, ?, ?, ?)", [num(id), num(account), num(if w.again { int(row, 0, 1) + 1 } else { int(row, 0, 1) }), num(if whole { p.id } else { 0 }), num(w.missed)])?
@@ -444,20 +544,39 @@ priv fn Deep.is_read(mut d: Deep, id: i64) { if d.taken.remove(id) is .Some(acco
 
 /// The words that somebody can have meant who writes one wrong. Those with a number in them, and the very long ones, are no words. One that is gone
 /// from the mail can still be here, so what is found with it is what counts.
-priv fn Deep.counts(mut d: Deep, word: str) needs { std.sys.Fs } fails { Error } {
+priv fn Deep.counts(mut d: Deep, at: u64, word: str) needs { std.sys.Fs } fails { Error } {
     let long: u64 = word.char_count()
     if long < core.LEAST_NEAR || long > LONGEST_TERM || "0123456789".split("").any({ n => n.len() > 0 && word.contains(n) }) { return }
-    let id: i64 = std.hash.xxh64(std.bytes.of_str(word), 0).to_i64()
+    let piece: i64 = d.pieces[at].id
+    let id: i64 = std.hash.xxh64(std.bytes.of_str(word), piece.to_u64()).to_i64()
     if d.rows("SELECT id FROM terms WHERE id = ?", [num(id)])?.len() > 0 { d.run("UPDATE terms SET times = times + 1 WHERE id = ?", [num(id)])? }
-    else { d.run("INSERT INTO terms(id, word, long, times) VALUES(?, ?, ?, 1)", [num(id), txt(word), num(long.to_i64())])? }
+    else if d.pieces[at].terms < MOST_IN_PIECE.to_i64() {
+        d.run("INSERT INTO terms(id, piece, word, long, times) VALUES(?, ?, ?, ?, 1)", [num(id), num(piece), txt(word), num(long.to_i64())])?
+        d.pieces[at].terms += 1
+        d.run("UPDATE pieces SET terms = terms + 1 WHERE id = ?", [num(piece)])?
+    }
 }
 
-/// The words of so many letters that the index knows, and how many times each was there.
+/// The words of so many letters that are in more than one message, and in how many. Of each length only those that are there most, because this is
+/// asked while somebody types.
 fn Store.terms_of(mut s: Store, least: i64, most: i64) -> Vec<(str, i64)> needs { std.sys.Fs } {
     s.with_deep({ mut s, mut d => try {
         let _ = s
-        let r: bsqlite.RowSet = d.rows("SELECT word, times FROM terms WHERE long >= ? AND long <= ?", [num(least), num(most)])?
-        [(text(r, i, 0), int(r, i, 1)) for i in 0..r.len()]
+        let out: Vec<(str, i64)> = []
+        for long in least..most + 1 {
+            let r: bsqlite.RowSet = d.rows("SELECT word, times FROM terms WHERE long = ? AND times > 1 ORDER BY times DESC LIMIT ?", [num(long), num(MOST_COMPARED)])?
+            for i in 0..r.len() { out.push((text(r, i, 0), int(r, i, 1))) }
+        }
+        out
+    } }) ?? []
+}
+
+/// Every word that the index has for words that are written wrong, for tests.
+fn Store.all_terms(mut s: Store) -> Vec<str> needs { std.sys.Fs } {
+    s.with_deep({ mut s, mut d => try {
+        let _ = s
+        let r: bsqlite.RowSet = d.rows("SELECT word FROM terms", [])?
+        [text(r, i, 0) for i in 0..r.len()]
     } }) ?? []
 }
 
@@ -531,7 +650,9 @@ fn Store.deep_ids(mut s: Store, terms: Vec<core.Term>, from: i64, to: i64) -> Ve
             let have: Option<Vec<i64>> = .None
             for t in way {
                 let here: Vec<i64> = []
-                for n in d.split.clone() {
+                for x in d.split.clone() {
+                    if x.high < from || x.low >= to { continue }
+                    let n: i64 = x.piece
                     let r: bsqlite.RowSet = d.rows("SELECT rowid FROM p$n WHERE rowid < 0 AND ${column_of(t, n)} MATCH ?", [phrase_of(t.words, t.prefix)])?
                     for i in 0..r.len() { if d.shares.get_cloned(int(r, i, 0)) is .Some(id) && id >= from && id < to { here.push(id) } }
                 }

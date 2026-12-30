@@ -76,7 +76,7 @@ test "the second index: the end of a long text and the words in files are found,
         assert s.open_search(INDEX)
         assert s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 3 } && s.reach(core.parse_query("x")?, [a])?.text() == "The files and long texts of 3 messages are not read yet"
         s.read_all({ m, raw => plain_files(m, raw) })?
-        assert s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 } && !s.reach(core.parse_query("x")?, [a])?.is_short() && !s.reach(core.parse_query("x")?, [a])?.is_all()
+        assert s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 } && s.reach(core.parse_query("x")?, [a])?.is_short() && !s.reach(core.parse_query("x")?, [a])?.is_all() && !(Reach { closed: 1 }).is_growing()
         assert found_by(mut s, "lighthouse")? == [long] && found_by(mut s, "keel plan")? == [file] && found_by(mut s, "keel sail")? == []
         // A word in a file is not a word in the subject, or in the name of a file.
         assert found_by(mut s, "subject:keel")? == [] && found_by(mut s, "file:keel")? == [] && found_by(mut s, "file:plan keel")? == [file]
@@ -117,7 +117,12 @@ test "the second index: it follows the mail that comes and goes, also while it i
         s.keep_words([(fourth, Words { subject: "", sender: "", recipients: "", body: "x", missed: 1, again: true })])
         assert s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 }
         s.close_search()
-        assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])? == Reach { to_read: 1 }
+        // It stays in it until its turn comes, and is left alone when nobody can read files now either.
+        assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 }
+        s.leave_files()
+        assert s.to_read(9, 9_000_000) == [] && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 1 }
+        s.close_search()
+        assert s.open_search(INDEX)
         s.read_all({ m, raw => plain_files(m, raw) })?
         assert found_by(mut s, "keel")? == [fourth] && s.reach(core.parse_query("x")?, [a])?.is_all()
         // With an account all of its words go, also those in the file.
@@ -249,5 +254,72 @@ test "the second index: no share is long, and nothing is left out between two" {
             to = (at ?? 0) + part.len()
         }
         assert to == text.len()
+    }
+}
+
+test "the second index: many messages whose files could not be tried do not have it made again" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let raws: Vec<Vec<u8>> = [mail("$i@example.test", "", "sail $i") for i in 0..2100]
+        let _ = s.add(inbox, raws, false, NOW)?
+        assert s.open_search(INDEX)
+        while true {
+            let ids: Vec<i64> = s.to_read(500, 9_000_000)
+            if ids.len() == 0 { break }
+            s.keep_words([(id, Words { subject: "", sender: "", recipients: "", body: "x", missed: 1, again: true }) for id in ids])
+        }
+        s.close_search()
+        assert s.open_search(INDEX) && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 2100 }
+        // Some of them at a time.
+        assert s.to_read(500, 9_000_000).len() == 16 && s.reach(core.parse_query("x")?, [a])? == Reach { closed: 2084, to_read: 16 }
+    }
+}
+
+test "the second index: when enough of a piece is gone, the words of what is gone leave it too" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        // Three of 4 MB fill one piece and begin the next.
+        let ids: Vec<i64> = []
+        for name in ["capstan", "bowsprit", "halyard"] { ids.push(fresh(s.add(inbox, [mail("$name@example.test", "Subject: $name $name", "$name ${"sail ".repeat(700_000)}")], false, NOW)?[0])) }
+        let again: i64 = fresh(s.add(inbox, [mail("e@example.test", "Subject: capstan", "short")], false, NOW)?[0])
+        assert s.open_search(INDEX)
+        s.read_all({ _, _ => ("", 0) })?
+        assert s.terms_of(7, 7).view_of().any({ t => t.0 == "capstan" && t.1 == 2 }) || s.terms_of(7, 7).len() == 0
+        for id in [ids[2], ids[1]] { forget(mut s, id)? }
+        s.read_all({ _, _ => ("", 0) })?
+        assert found_by(mut s, "capstan")? == [again, ids[0]] && found_by(mut s, "halyard")? == [] && s.reach(core.parse_query("x")?, [a])?.is_all()
+        // Nothing of it is among the words either.
+        let left: Vec<str> = s.all_terms()
+        assert !left.contains("halyard") && left.contains("capstan")
+    }
+}
+
+test "the second index: the words for one that is written wrong are in two messages, not in spam, and only so many" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let inbox: i64 = inbox_of(mut s, a)?
+        let junk: i64 = 0
+        for f in s.folders(.Some(a))? { if f.role == "junk" { junk = f.id } }
+        let letters: Vec<str> = "abcdefghijklmnopqrstuvwxyz".split("")
+        let words: Vec<str> = []
+        for x in letters { for y in letters { for z in letters { if x.len() + y.len() + z.len() == 3 && words.len() < 4000 { words.push("sail$x$y$z") } } } }
+        // Each in two messages, a hundred at a time.
+        let raws: Vec<Vec<u8>> = []
+        for n in 0..2 { for i in 0..40 { raws.push(mail("$n-$i@example.test", "Subject: ${std.text.join(words[i * 100..(i + 1) * 100], " ")}", "x")) } }
+        raws.push(mail("one@example.test", "Subject: lighthouse lighthouse", "x"))
+        let _ = s.add(inbox, raws, false, NOW)?
+        if junk != 0 { let _ = s.add(junk, [mail("$n@spam.test", "Subject: winnings", "x") for n in 0..3u64], false, NOW)? }
+        assert junk != 0 && s.open_search(INDEX)
+        s.read_all({ _, _ => ("", 0) })?
+        assert s.terms_of(7, 7).len() == 1500 && s.terms_of(5, 9).len() < 1600
+        assert s.terms_of(10, 10).len() == 0 && s.terms_of(8, 8).len() == 0
     }
 }
