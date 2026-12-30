@@ -1,0 +1,215 @@
+namespace extract
+
+// How the bytes in a PDF file are packed. Only what text is packed with is unpacked, so no picture is ever opened.
+
+/// One after the other.
+priv const MOST_FILTERS: u64 = 6
+
+/// What may be spent on bytes that turn out to be broken. Nobody is told how much was unpacked before that, so it is taken to be the most it can be.
+priv const MOST_BROKEN: u64 = 1_073_741_824
+/// The most that a byte unpacks to.
+priv const MOST_FOLD: u64 = 1032
+priv fn broken_cost(packed: u64, most: u64) -> u64 { std.num.min(packed * MOST_FOLD, most) + packed }
+
+/// What is in it, no more than `most`, or nothing when it cannot be unpacked. `filter` and `parms` are what the file says about these bytes.
+/// All that was unpacked on the way is added to `cost`, and what was broken to `broken`.
+priv fn unfiltered(move filter: Thing, move parms: Thing, raw: [u8], most: u64, mut cost: u64, mut broken: u64) -> Option<Vec<u8>> {
+    cost += raw.len()
+    let names: Vec<str> = match filter {
+        .Name(n) => [n],
+        .List(all) => [x.name() for x in all],
+        _ => [],
+    }
+    if names.len() > MOST_FILTERS { return .None }
+    let how: Vec<Thing> = match parms {
+        .List(all) => all,
+        .Dict(one) => [.Dict(one)],
+        _ => [],
+    }
+    let now: Vec<u8> = []
+    for i in 0..names.len() {
+        let from: [u8] = if i == 0 { raw } else { now }
+        let next: Vec<u8> = match names[i] {
+            "FlateDecode" | "Fl" => {
+                let .Some(all) = inflated(from, most) else {
+                    broken += broken_cost(from.len(), most)
+                    return .None
+                }
+                all
+            }
+            "LZWDecode" | "LZW" => from_lzw(from, most, if i < how.len() && taken(mut how[i], "EarlyChange") is .Num(n) && n == 0.0 { 0 } else { 1 }),
+            "ASCII85Decode" | "A85" => from_85(from, most),
+            "ASCIIHexDecode" | "AHx" => from_hex(from, most),
+            "RunLengthDecode" | "RL" => from_runs(from, most),
+            _ => return .None,
+        }
+        if i < how.len() && taken(mut how[i], "Predictor").count() >= 10 {
+            let (colors, bits, columns): (u64, u64, u64) = (taken(mut how[i], "Colors").count(), taken(mut how[i], "BitsPerComponent").count(), taken(mut how[i], "Columns").count())
+            next = from_rows(move next, std.num.clamp(colors, 1, 32), if bits == 0 { 8 } else { std.num.min(bits, 32) }, std.num.clamp(columns, 1, 1_000_000))
+        }
+        now = next
+        cost += now.len()
+    }
+    if names.len() == 0 { return .Some(raw[0..std.num.min(raw.len(), most)].to_vec()) }
+    .Some(now)
+}
+
+/// All of it, or as much as `most`. Nothing when it is broken on the way there. The sum at the end is not looked at.
+priv fn inflated(b: [u8], most: u64) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    while at < b.len() && at < 4 && (b[at] == 10 || b[at] == 13) { at += 1 }
+    let framed: bool = at + 2 <= b.len() && b[at] & 15 == 8 && (b[at].to_u64() * 256 + b[at + 1].to_u64()) % 31 == 0
+    let out: Vec<u8> = []
+    let r: Option<std.compress.deflate.InflatePrefix> = try std.compress.deflate.inflate_prefix_into(b[if framed { at + 2 } else { at }..], std.compress.deflate.Options { max_out: most, max_blocks: std.u64.MAX }, 32_768, mut out)
+    if r is .Some(_) { .Some(out) } else { .None }
+}
+
+priv fn from_hex(b: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    for x in b {
+        if x == '>' || out.len() >= most { break }
+        if hex_of(x) is .Some(n) {
+            if half is .Some(h) {
+                out.push(h * 16 + n)
+                half = .None
+            } else {
+                half = .Some(n)
+            }
+        }
+    }
+    if half is .Some(h) { out.push(h * 16) }
+    out
+}
+
+priv fn from_85(b: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (sum, n): (u64, u64) = (0, 0)
+    for i in 0..b.len() {
+        let x: u8 = b[i]
+        if out.len() + 4 > most { break }
+        // It can begin with "<~".
+        if i < 2 && (x == '<' && i + 1 < b.len() && b[i + 1] == '~' || x == '~' && i == 1) { continue }
+        if x == '~' { break }
+        if x == 'z' && n == 0 {
+            for _ in 0..4 { out.push(0u8) }
+            continue
+        }
+        if x < '!' || x > 'u' { continue }
+        sum = sum * 85 + (x - '!').to_u64()
+        n += 1
+        if n == 5 {
+            for shift in [24u64, 16, 8, 0] { out.push((sum >> shift & 255).to_u8()) }
+            sum = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..5 { sum = sum * 85 + 84 }
+        for i in 0..n - 1 { out.push((sum >> (24 - i * 8) & 255).to_u8()) }
+    }
+    out
+}
+
+priv fn from_runs(b: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() && out.len() < most {
+        let n: u64 = b[at].to_u64()
+        at += 1
+        if n == 128 { break }
+        if n < 128 {
+            let end: u64 = std.num.min(at + n + 1, b.len())
+            out.push_bytes(b[at..end])
+            at = end
+        } else if at < b.len() {
+            for _ in 0..257 - n { out.push(b[at]) }
+            at += 1
+        }
+    }
+    out.truncate(std.num.min(out.len(), most))
+    out
+}
+
+/// LZW with codes of 9 to 12 bits. Each code is an earlier piece of what was written and one byte more, so where it stands and how long it is are enough.
+priv fn from_lzw(b: [u8], most: u64, early: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pieces: Vec<(u64, u64)> = []
+    let (bits, have, width, at): (u64, u64, u64, u64) = (0, 0, 9, 0)
+    // Where the piece before this one stands.
+    let before: Option<(u64, u64)> = .None
+    while out.len() < most {
+        while have < width && at < b.len() {
+            bits = (bits << 8 | b[at].to_u64()) & 0xFF_FFFF
+            have += 8
+            at += 1
+        }
+        if have < width { break }
+        let code: u64 = bits >> (have - width) & ((1u64 << width) - 1)
+        have -= width
+        if code == 257 { break }
+        if code == 256 {
+            pieces.clear()
+            width = 9
+            before = .None
+            continue
+        }
+        let start: u64 = out.len()
+        if code < 256 {
+            out.push(code.to_u8())
+        } else if code - 258 < pieces.len() {
+            let (from, long): (u64, u64) = pieces[code - 258]
+            for i in 0..long { out.push(out[from + i]) }
+        } else {
+            // The one that is made just now: the last piece, and its first byte again.
+            let .Some((from, long)) = before else { break }
+            if code - 258 != pieces.len() { break }
+            for i in 0..long { out.push(out[from + i]) }
+            out.push(out[from])
+        }
+        // A new piece is the one before and the first byte of this, and they stand beside each other.
+        if before is .Some((from, long)) && pieces.len() < 3838 { pieces.push((from, long + 1)) }
+        before = .Some((start, out.len() - start))
+        let next: u64 = pieces.len() + 258 + early
+        // The one that reads is a piece behind the one that wrote.
+        width = if next + 1 > 2048 { 12 } else if next + 1 > 1024 { 11 } else if next + 1 > 512 { 10 } else { 9 }
+    }
+    out.truncate(std.num.min(out.len(), most))
+    out
+}
+
+/// The rows of PNG: each begins with how it was written, and most of them say how much they differ from the one above. What comes out is shorter, so
+/// it is written over what was read, and no large file is in the memory twice.
+priv fn from_rows(move b: Vec<u8>, colors: u64, bits: u64, columns: u64) -> Vec<u8> {
+    let step: u64 = std.num.max(colors * bits / 8, 1)
+    let row: u64 = (colors * bits * columns + 7) / 8
+    let (at, start): (u64, u64) = (0, 0)
+    while at < b.len() {
+        let how: u8 = b[at]
+        let long: u64 = std.num.min(row, b.len() - at - 1)
+        for i in 0..long {
+            let left: u64 = if i >= step { b[start + i - step].to_u64() } else { 0 }
+            let up: u64 = if start >= row { b[start + i - row].to_u64() } else { 0 }
+            let corner: u64 = if i >= step && start >= row { b[start + i - row - step].to_u64() } else { 0 }
+            let add: u64 = match how {
+                1 => left,
+                2 => up,
+                3 => (left + up) / 2,
+                4 => nearest(left, up, corner),
+                _ => 0,
+            }
+            b[start + i] = (b[at + 1 + i].to_u64() + add & 255).to_u8()
+        }
+        at += 1 + long
+        start += long
+    }
+    b.truncate(start)
+    b
+}
+
+priv fn nearest(left: u64, up: u64, corner: u64) -> u64 {
+    let p: i64 = left.to_i64() + up.to_i64() - corner.to_i64()
+    let far: (i64, i64, i64) = (off(p, left), off(p, up), off(p, corner))
+    if far.0 <= far.1 && far.0 <= far.2 { left } else if far.1 <= far.2 { up } else { corner }
+}
+priv fn off(p: i64, x: u64) -> i64 { std.num.max(p - x.to_i64(), x.to_i64() - p) }

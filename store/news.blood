@@ -1,0 +1,138 @@
+namespace store
+
+// What has come since somebody last asked: new messages in some accounts, and for an agent the owner's answers to what it asked to send. Whoever asks gets a
+// mark to go on from, and nothing is written down here about who has asked. See docs/adr/0008-agents.md.
+
+/// `after` is what to ask with the next time. `more` when there was not room for all of it.
+pub struct Newer { pub list: Vec<Row>, pub requests: Vec<Request>, pub after: str, pub more: bool }
+
+/// How far somebody has come: the last message in each account, the last answer, and when that was.
+priv struct Mark { came: Vec<(i64, i64)>, answer: i64, at: i64 }
+
+/// `3-1800000000_4-1800000007.0.1800000009`, or 0 first when there are no accounts.
+priv fn Mark.text(m: Mark) -> str {
+    let list: Vec<str> = ["${c.0}-${c.1}" for c in m.came]
+    "${if list.len() == 0 { "0" } else { std.text.join(list, "_") }}.${m.answer}.${m.at}"
+}
+
+/// For an account that somebody has got since, what came after the mark was made.
+priv fn Mark.place(m: Mark, account: i64) -> i64 {
+    for c in m.came { if c.0 == account { return c.1 } }
+    std.num.max(m.at - 1, 0)
+}
+
+priv fn mark_number(text: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(text)
+    if n is .Some(x) && x >= 0 { .Some(x) } else { .None }
+}
+
+priv fn read_mark(text: str) -> Option<Mark> {
+    if text.len() > LONGEST_MARK { return .None }
+    let parts: Vec<str> = [p.clone() for p in text.split(".")]
+    if parts.len() != 3 { return .None }
+    let .Some(answer) = mark_number(parts[1]) else { return .None }
+    let .Some(at) = mark_number(parts[2]) else { return .None }
+    let came: Vec<(i64, i64)> = []
+    if parts[0] != "0" {
+        for p in parts[0].split("_") {
+            let two: Vec<str> = [x.clone() for x in p.split("-")]
+            if two.len() != 2 { return .None }
+            let .Some(account) = mark_number(two[0]) else { return .None }
+            let .Some(last) = mark_number(two[1]) else { return .None }
+            came.push((account, last))
+        }
+    }
+    .Some(Mark { came, answer, at })
+}
+
+priv const LONGEST_MARK: u64 = 10_000
+
+/// So many are looked at in one go.
+priv const STRIDE: u64 = 500
+
+/// A message that came to its server so long before it came here is not news. An account that is read for the first time has years of them.
+priv const OLD: i64 = 172_800
+
+/// What is noted about a message that is news when it comes, for each account by itself, so that a number says nothing about other accounts. The id of a
+/// message cannot be used: it follows the date that the sender wrote, and mail comes late.
+priv fn came_kind(account: i64) -> str { "came $account" }
+
+/// All with as many digits, so that their order as text is that of the numbers.
+priv fn came_text(n: i64) -> str {
+    let out: str = "$n"
+    while out.len() < 19 { out = "0$out" }
+    out
+}
+
+priv fn last_came(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT value FROM message_facts WHERE kind = ? ORDER BY value DESC LIMIT 1", [txt(came_kind(account))])?
+    if r.len() == 0 { 0 } else { number_in(text(r, 0, 0)) }
+}
+
+/// A message has just been added. It came to its server at `at`, and `now` is the time here. The number is a time as well, so that the one of a
+/// message that is gone is not used again.
+priv fn note_came(mut s: Store, id: i64, account: i64, at: i64, now: i64) needs { std.sys.Fs } fails { Error } {
+    if at < now - OLD { return }
+    let n: i64 = std.num.max(last_came(mut s, account)? + 1, now)
+    note_in(mut s, id, came_kind(account), came_text(n))?
+}
+
+/// Whether somebody else has sent it here. What the owner has sent or thrown away is not news, and neither is what the server takes for spam.
+priv fn came_in(mut s: Store, message: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT f.role FROM placed p JOIN folders f ON f.id = p.folder WHERE p.message = ?", [num(message)])?
+    if r.len() == 0 { return false }
+    let others: Vec<str> = ["sent", "drafts", "trash", "junk"]
+    for i in 0..r.len() { if others.contains(text(r, i, 0)) { return false } }
+    true
+}
+
+/// What came to an account after `from`, as numbers and messages, and how far that is. At most `most`, and then there can be more.
+priv fn came_after(mut s: Store, account: i64, from: i64, most: u64) -> (Vec<(i64, i64)>, i64) needs { std.sys.Fs } fails { Error } {
+    let out: Vec<(i64, i64)> = []
+    let at: i64 = from
+    while true {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT value, message FROM message_facts WHERE kind = ? AND value > ? ORDER BY value LIMIT $STRIDE", [txt(came_kind(account)), txt(came_text(at))])?
+        for i in 0..r.len() {
+            let n: i64 = number_in(text(r, i, 0))
+            if came_in(mut s, int(r, i, 1))? {
+                if out.len() == most { return (out, at) }
+                out.push((n, int(r, i, 1)))
+            }
+            at = n
+        }
+        if r.len() < STRIDE { break }
+    }
+    (out, at)
+}
+
+/// What has come to these accounts after `after`, in the order it came, and how the owner answered `agent`. Without `after` it is only a mark to begin
+/// from, because everything before is nothing new.
+pub fn Store.newer(mut s: Store, accounts: Vec<i64>, agent: i64, after: str, limit: u64, now: i64) -> Newer needs { std.sys.Fs } fails { Error } {
+    let answers: Vec<Request> = if agent == 0 { [] } else { [r.clone() for r in s.requests_of(agent)? if r.number > 0 && accounts.contains(r.account)] }
+    let last: i64 = 0
+    for r in answers { last = std.num.max(last, r.number) }
+    if after.len() == 0 {
+        let came: Vec<(i64, i64)> = []
+        for a in accounts { came.push((a, last_came(mut s, a)?)) }
+        return Newer { list: [], requests: [], after: Mark { came, answer: last, at: now }.text(), more: false }
+    }
+    let from: Mark = read_mark(after) ?? fail .Invalid { why: "after is what an earlier answer gave. Leave it out to begin" }
+    // One more than there is room for in each account says whether there is more.
+    let found: Vec<(i64, i64, i64)> = []
+    let ends: Vec<(i64, i64)> = []
+    for a in accounts {
+        let (list, end): (Vec<(i64, i64)>, i64) = came_after(mut s, a, from.place(a), limit + 1)?
+        for (n, message) in list { found.push((n, a, message)) }
+        ends.push((a, end))
+    }
+    found.sort()
+    let more: bool = found.len() > limit
+    let list: Vec<Row> = []
+    for i in 0..std.num.min(found.len(), limit) { list.push(s.message(found[i].2)?) }
+    // An account goes on from just before the first one that there was no room for.
+    for i in list.len()..found.len() {
+        for e in mut ends { if e.0 == found[i].1 { e.1 = std.num.min(e.1, found[i].0 - 1) } }
+    }
+    let to: Mark = Mark { came: ends, answer: std.num.max(from.answer, last), at: if more { from.at } else { now } }
+    Newer { list, requests: [r.clone() for r in answers if r.number > from.answer], after: to.text(), more }
+}

@@ -1,0 +1,114 @@
+namespace extract
+
+// Many files are locked only against changes, and every reader opens them without asking. They are locked with a password that is empty, so that
+// is the one that is tried here, and no other ever is. A file that it does not open is `Locked`. Only the bytes that belong to objects are opened,
+// because no text that the search needs stands outside them.
+
+/// How the bytes of objects are locked.
+@derive(Copy, Eq)
+enum How { Not, Rc4, Aes, Aes256 }
+
+struct Lock { how: How = .Not, key: Vec<u8> = [] }
+
+/// What stands where a password is shorter than 32 bytes. Here it is all of it.
+priv const FILL: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08, 0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+]
+
+/// What is read of all that a file says about its lock, but for the filters, and how much of a string.
+priv const LOCK_WORDS: [str; 9] = ["Filter", "V", "R", "Length", "O", "U", "UE", "P", "EncryptMetadata"]
+priv const MOST_SAID: u64 = 1000
+
+priv fn bytes_in(mut t: Thing, name: str) -> Vec<u8> { if taken(mut t, name) is .Text(b) { b.clone() } else { [] } }
+
+/// Opens the file with an empty password, or says nothing when that does not open it. `id` is the first of the two names of the file,
+/// `filter` what is said to lock the bytes of objects, and `means` how that does it.
+priv fn unlocked(move t: Thing, filter: str, means: str, id: [u8]) -> Option<Lock> {
+    if taken(mut t, "Filter").name() != "Standard" { return .None }
+    let (version, revision): (u64, u64) = (taken(mut t, "V").count(), taken(mut t, "R").count())
+    // It is in bits, and some programs write it in bytes.
+    let said: u64 = taken(mut t, "Length").count()
+    let long: u64 = if said < 40 { said } else { said / 8 }
+    let how: How = .Rc4
+    if version == 4 || version == 5 {
+        how = match means {
+            "V2" => .Rc4,
+            "AESV2" => .Aes,
+            "AESV3" => .Aes256,
+            "None" | "" => if filter == "Identity" || filter == "" { .Not } else { return .None },
+            _ => return .None,
+        }
+    } else if version != 1 && version != 2 { return .None }
+    if (how == How.Aes256) != (version == 5) && how != How.Not { return .None }
+    let user: Vec<u8> = bytes_in(mut t, "U")
+    if version == 5 {
+        if (revision != 5 && revision != 6) || user.len() < 48 { return .None }
+        let key: Vec<u8> = bytes_in(mut t, "UE")
+        if key.len() < 32 || hash_of(user[32..40], revision) != user[0..32].to_vec() { return .None }
+        return .Some(Lock { how, key: aes_blocks(hash_of(user[40..48], revision), [0u8; 16], key[0..32], true) })
+    }
+    let owner: Vec<u8> = bytes_in(mut t, "O")
+    if revision < 2 || revision > 4 || owner.len() < 32 || user.len() < 16 { return .None }
+    let start: Vec<u8> = FILL.to_vec()
+    start.push_bytes(owner[0..32])
+    let rights: i64 = if taken(mut t, "P") is .Num(n) { n.to_i64() } else { 0 }
+    start.push_u32_le((rights & 0xFFFF_FFFF).to_u32())
+    start.push_bytes(id)
+    if revision >= 4 && taken(mut t, "EncryptMetadata") is .Word(w) && w == "false" { for _ in 0..4 { start.push(255u8) } }
+    // Files with the version 4 have 16 bytes and those with 1 have 5, also when they say something else. The password is the same for both sizes.
+    let first: u64 = if revision == 2 { 5 } else if version == 4 { 16 } else { std.num.clamp(long, 5, 16) }
+    for size in [first, if version == 1 { 5 } else { std.num.clamp(long, 5, 16) }] {
+        // With fewer the key of an object is too short for AES.
+        if how == How.Aes && size < 11 { continue }
+        let key: Vec<u8> = std.crypto.md5(start).to_vec()
+        if revision >= 3 { for _ in 0..50 { key = std.crypto.md5(key[0..size]).to_vec() } }
+        key.truncate(size)
+        if opens(key, revision, user, id) { return .Some(Lock { how, key }) }
+    }
+    .None
+}
+
+/// Whether this key is the one that the file was locked with.
+priv fn opens(key: Vec<u8>, revision: u64, user: Vec<u8>, id: [u8]) -> bool {
+    if revision == 2 { return user.len() >= 32 && rc4(key, FILL) == user[0..32].to_vec() }
+    let b: Vec<u8> = FILL.to_vec()
+    b.push_bytes(id)
+    let now: Vec<u8> = std.crypto.md5(b).to_vec()
+    for i in 0u64..20 {
+        let other: Vec<u8> = [x ^ i.to_u8() for x in key]
+        now = rc4(other, now)
+    }
+    now == user[0..16].to_vec()
+}
+
+/// What revision 5 and 6 make of an empty password and `salt`. It ends after 288 turns at the latest, because then no byte is large enough to go on.
+priv fn hash_of(salt: [u8], revision: u64) -> Vec<u8> {
+    let k: Vec<u8> = std.crypto.sha256(salt).to_vec()
+    if revision == 5 { return k }
+    let i: u64 = 0
+    let last: u64 = 255
+    while i < 64 || last + 32 > i {
+        let many: Vec<u8> = []
+        for _ in 0..64 { many.push_bytes(k) }
+        let e: Vec<u8> = aes_blocks(k[0..16], k[16..32], many, false)
+        let sum: u64 = 0
+        for x in e[0..16] { sum += x.to_u64() }
+        last = e[e.len() - 1].to_u64()
+        k = if sum % 3 == 0 { std.crypto.sha256(e).to_vec() } else if sum % 3 == 1 { std.crypto.sha384(e).to_vec() } else { std.crypto.sha512(e).to_vec() }
+        i += 1
+    }
+    k[0..32].to_vec()
+}
+
+/// The bytes that belong to the object with this number, as they were before the file was locked.
+fn Lock.opened(l: Lock, num: u64, again: u64, b: [u8]) -> Vec<u8> {
+    if l.how == How.Aes256 { return aes_opened(l.key, b) }
+    // Each object has a key of its own.
+    let own: Vec<u8> = l.key.clone()
+    for shift in [0u64, 8, 16] { own.push((num >> shift & 255).to_u8()) }
+    for shift in [0u64, 8] { own.push((again >> shift & 255).to_u8()) }
+    if l.how == How.Aes { own.push_str("sAlT") }
+    let key: Vec<u8> = std.crypto.md5(own).to_vec()
+    key.truncate(std.num.min(l.key.len() + 5, 16))
+    if l.how == How.Aes { aes_opened(key, b) } else { rc4(key, b) }
+}

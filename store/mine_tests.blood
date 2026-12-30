@@ -1,0 +1,389 @@
+namespace store
+
+priv fn made(name: str, place: i64, value: str, account: i64 = 0) -> Thing { Thing { name: name.clone(), kind: "note", account, place, value: value.clone() } }
+
+/// The things of a kind as "name=value", in their order.
+priv fn as_kept(mut s: Store, kind: str = "note") -> str needs { std.sys.Fs } fails { Error } { std.text.join(["${t.name}=${t.value}" for t in s.things(kind)?], " ") }
+
+priv fn kept(mut s: Store, list: Vec<Thing>, now: i64 = NOW) -> i64 needs { std.sys.Fs } fails { Error } { s.keep_things(list, "me", "keep", now)? ?? 0 }
+
+priv fn said(mut s: Store, threads: Vec<i64>, value: str, now: i64 = NOW) -> i64 needs { std.sys.Fs } fails { Error } { s.set_thread_facts(threads, "pin", value, "me", "pin", now)? ?? 0 }
+
+/// The owner writes in both threads, so they are one. Gives its number.
+priv fn joined(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let raw: Vec<u8> = std.bytes.of_str("From: me@example.com\r\nSubject: joins\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\nMessage-ID: <j>\r\nReferences: <a> <b>\r\n\r\nx\r\n")
+    let m: i64 = fresh(s.add(new_folder(mut s, account, "sent", "sent")?, [raw], true, NOW)?[0])
+    s.message(m)?.thread
+}
+
+priv fn every(mut s: Store) -> Vec<i64> needs { std.sys.Fs } fails { Error } { [a.id for a in s.accounts()?] }
+
+/// Everything in the tables of this step.
+/// Apart from when a message came, which is noted about every one that is new.
+priv fn mine_rows(mut s: Store) -> Vec<i64> needs { std.sys.Fs } fails { Error } { [ints(mut s, "SELECT count(*) FROM $t", [])?[0] for t in ["things", "thing_undos", "thread_facts", "thread_fact_undos", "message_facts WHERE kind NOT LIKE 'came %'"]] }
+
+test "things: kept in their order, changed by name, and only what is different is a change" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        assert kept(mut s, [made("x", 2, "one\ntwo; \"three\""), made("y", 1, "2", a), made("z", 1, "3")])? > 0
+        assert as_kept(mut s)? == "y=2 z=3 x=one\ntwo; \"three\"" && as_kept(mut s, "rule")? == ""
+        assert s.thing("y")? == .Some(Thing { changed: NOW, ..made("y", 1, "2", a) }) && s.thing("none")? is .None
+        // The same again is no change, whenever it is said.
+        assert kept(mut s, [made("y", 1, "2", a)], NOW + 5)? == 0 && s.thing("y")? is .Some(same) && same.changed == NOW
+        // What is changed stays where it was among those with the same place.
+        assert kept(mut s, [made("y", 1, "4", a)], NOW + 6)? > 0 && as_kept(mut s)?.starts_with("y=4 z=3 ")
+        assert s.thing("y")? is .Some(new) && new.changed == NOW + 6
+        assert s.drop_things(["none"], "me", "drop", NOW)? is .None
+        assert s.drop_things(["none", "x", "z"], "me", "drop", NOW)? is .Some(_) && as_kept(mut s)? == "y=4"
+    }
+}
+
+test "things: what cannot be kept changes nothing, also not what came before it" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let _ = kept(mut s, [made("x", 0, "1")])?
+        let long: str = "a".repeat(MOST_VALUE + 1)
+        for bad in [made("", 0, "1"), made("b".repeat(101), 0, "1"), made("b", 0, "1", 99), made("b", 0, long), Thing { kind: "", ..made("b", 0, "1") }, Thing { kind: "a\nb", ..made("b", 0, "1") }, Thing { kind: "rule", ..made("x", 0, "1") }] {
+            assert (try kept(mut s, [made("x", 0, "2"), bad.clone()])) is .Err(_)
+            assert as_kept(mut s)? == "x=1"
+        }
+        begin(mut s)?
+        for i in 1..MOST_THINGS { let _ = run(mut s, "INSERT INTO things(name, kind, account, place, value, changed) VALUES(?, 'note', 0, 0, '', 0)", [txt("n$i")])? }
+        finish(mut s, .Ok(()))?
+        assert (try kept(mut s, [made("more", 0, "1")])) is .Err(.Invalid(_)) && kept(mut s, [made("x", 0, "2")])? > 0
+        assert kept(mut s, [Thing { kind: "rule", ..made("more", 0, "1") }])? > 0
+    }
+}
+
+test "things: undo puts back what was made, changed and dropped, and never over something later" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let one: i64 = kept(mut s, [made("x", 1, "1\n\n1", a), made("y", 2, "2")])?
+        let u: Undoable = s.undoable(.None, "me")?
+        assert u.id == one && u.accounts == [a]
+        let two: i64 = kept(mut s, [made("x", 3, "5"), made("x", 4, "6")], NOW + 1)?
+        // It belonged to the account before, so whoever may not see that account cannot undo it.
+        assert s.undoable(.None, "me")?.accounts == [a]
+        assert (try s.undo(one)) is .Err(.Changed) && (try s.undo_some(one)) is .Err(.Changed) && as_kept(mut s)? == "y=2 x=6"
+        let three: i64 = s.drop_things(["x", "y"], "me", "drop", NOW + 2)? ?? 0
+        assert as_kept(mut s)? == ""
+        assert s.undo(three)? == [] && as_kept(mut s)? == "y=2 x=6"
+        assert s.undo(two)? == [] && s.thing("x")? == .Some(Thing { changed: NOW, ..made("x", 1, "1\n\n1", a) })
+        assert s.undo(one)? == [] && as_kept(mut s)? == ""
+        assert (try s.undo(one)) is .Err(.NotFound(_))
+        assert [d.messages for d in s.deeds("me", 0)?] == [2, 2, 2] && s.deeds("me", 0)?.view_of().all({ d => d.fate is .Undone })
+    }
+}
+
+test "what is said about a thread can be undone, and an account that is read-only has it too" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let one: i64 = said(mut s, [t[0], t[1], t[0]], "1;2")?
+        assert s.thread_fact(t[0], "pin")? == "1;2" && s.thread_fact(t[2], "pin")? == "" && s.thread_fact(t[0], "mute")? == ""
+        assert s.threads_marked("pin", every(mut s)?)?.len() == 2 && s.threads_marked("mute", every(mut s)?)?.len() == 0
+        assert s.undoable(.None, "me")?.accounts == [a] && [d.messages for d in s.deeds("me", 0)?] == [2]
+        assert said(mut s, [t[0]], "1;2", NOW + 1)? == 0 && said(mut s, [t[2]], "")? == 0
+        assert (try said(mut s, [t[2], 999], "3")) is .Err(.NotFound(_)) && s.thread_fact(t[2], "pin")? == ""
+        assert (try s.set_thread_facts([t[2]], "", "3", "me", "pin", NOW)) is .Err(.Invalid(_))
+        let two: i64 = said(mut s, [t[0]], "", NOW + 2)?
+        assert s.thread_fact(t[0], "pin")? == ""
+        assert (try s.undo(one)) is .Err(.Changed) && s.thread_fact(t[1], "pin")? == "1;2"
+        let (_, missed): (Vec<i64>, Vec<Missed>) = s.undo_some(one)?
+        assert [m.message for m in missed] == [t[0]] && s.thread_fact(t[1], "pin")? == ""
+        let _ = s.undo(two)?
+        assert s.thread_fact(t[0], "pin")? == "1;2"
+        let b: i64 = copied(mut s)?
+        s.set_read_only(b, true)?
+        let there: i64 = s.message(local_id(mut s, b, "m1")?)?.thread
+        let three: i64 = said(mut s, [there], "yes")?
+        assert s.thread_fact(there, "pin")? == "yes" && s.outbox_count(b)? == 0
+        let _ = s.undo(three)?
+        assert s.thread_fact(there, "pin")? == "" && s.outbox_count(b)? == 0
+    }
+}
+
+test "an agent that says too much about threads in a short time is stopped" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (_, t): (i64, Vec<i64>) = three_threads(mut s)?
+        script(mut s, "INSERT INTO agents(id, name, hash, state, why, made, mark) VALUES(1, 'helper', 'x', 'open', '', 0, 0); INSERT INTO undos(id, at, actor, action, done) VALUES(5, $NOW, '${actor_of("helper")}', 'keep', 0);")?
+        begin(mut s)?
+        for i in 0..MOST_CHANGES - 1 { let _ = run(mut s, "INSERT INTO thing_undos(undo, name, account, was, before, after) VALUES(5, ?, 0, 0, '', '')", [txt("$i")])? }
+        finish(mut s, .Ok(()))?
+        let who: str = actor_of("helper")
+        assert s.set_thread_facts([t[0]], "pin", "1", who, "pin", NOW, .Some(1))? is .Some(_)
+        assert (try s.set_thread_facts([t[1]], "pin", "1", who, "pin", NOW, .Some(1))) is .Err(.TooMany) && s.thread_fact(t[1], "pin")? == ""
+        assert (try s.keep_things([made("x", 0, "1")], who, "keep", NOW, .Some(1))) is .Err(.TooMany) && as_kept(mut s)? == ""
+    }
+}
+
+test "threads that turn out to be one have what was said about any of them, and the last of two" {
+    // What is said about "a" and "b", at which time, what is so afterwards, and what is so when the first or the second is undone.
+    for (a_says, a_at, b_says, b_at, after) in [("1", 5i64, "", 0i64, "1"), ("", 0, "2", 5, "2"), ("1", 5, "2", 6, "2"), ("1", 7, "2", 6, "1")] { provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let one: i64 = said(mut s, [t[0]], a_says, NOW - 10 + a_at)?
+        let two: i64 = said(mut s, [t[1]], b_says, NOW - 10 + b_at)?
+        let _ = said(mut s, [t[2]], "other")?
+        let _ = s.set_thread_facts([t[1]], "strange", "stays", "me", "x", NOW)?
+        let whole: i64 = joined(mut s, a)?
+        assert "$a_says $b_says ${s.thread_fact(whole, "pin")?}" == "$a_says $b_says $after" && s.thread_fact(whole, "strange")? == "stays"
+        assert s.threads_marked("pin", every(mut s)?)?.len() == 2 && s.thread_fact(t[2], "pin")? == "other"
+        let (won, lost): (i64, i64) = if after == a_says { (one, two) } else { (two, one) }
+        if lost > 0 { assert (try s.undo(lost)) is .Err(.Changed) }
+        let _ = s.undo(won)?
+        assert s.thread_fact(whole, "pin")? == "" && s.check()? == []
+    } }
+}
+
+test "one change to two threads that become one is undone once, to what one of them had" {
+    for first in [0u64, 1] { provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let _ = said(mut s, [t[1]], "before", NOW - 5)?
+        let both: i64 = said(mut s, [t[first], t[1 - first]], "now")?
+        let whole: i64 = joined(mut s, a)?
+        assert s.thread_fact(whole, "pin")? == "now"
+        let _ = s.undo(both)?
+        assert s.thread_fact(whole, "pin")? == "before"
+        assert ints(mut s, "SELECT count(*) FROM thread_fact_undos WHERE undo = ?", [num(both)])? == [1]
+    } }
+}
+
+test "what is known about a message is found by its value, newest first, and goes with the message" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        // The number of a thread is that of its first message.
+        s.note_messages([(t[0], "yes"), (t[1], "no"), (t[2], "yes"), (999, "yes")], "machine")?
+        s.note_message(t[0], "code", "123")?
+        assert s.messages_with("machine", "yes", every(mut s)?, .None, 9)? == [t[2], t[0]] && s.messages_with("machine", "yes", every(mut s)?, .None, 1)? == [t[2]]
+        assert s.messages_with("machine", "yes", every(mut s)?, .Some(t[2]), 9)? == [t[0]] && s.messages_with("code", "yes", every(mut s)?, .None, 9)? == []
+        s.note_message(t[2], "machine", "no")?
+        s.note_message(t[1], "machine", "")?
+        assert s.messages_with("machine", "no", every(mut s)?, .None, 9)? == [t[2]] && s.message_fact(t[1], "machine")? == "" && s.message_fact(t[0], "code")? == "123"
+        assert (try s.note_message(t[0], "", "x")) is .Err(.Invalid(_))
+        // Two messages in the thread: it goes with the last one.
+        let more: i64 = joined(mut s, a)?
+        let undo: i64 = said(mut s, [more, t[2]], "1")?
+        let ids: Vec<i64> = s.thread(more)?
+        for i in 0..ids.len() {
+            let id: i64 = ids[i]
+            assert s.thread_fact(more, "pin")? == "1"
+            begin(mut s)?
+            forget(mut s, id)?
+            finish(mut s, .Ok(()))?
+            assert s.message_fact(id, "machine")? == "" && s.message_fact(id, "code")? == "" && (s.thread_fact(more, "pin")? == "") == (i + 1 == ids.len())
+        }
+        let _ = s.undo(undo)?
+        assert s.thread_fact(t[2], "pin")? == "" && s.message_fact(t[2], "machine")? == "no" && mine_rows(mut s)? == [0, 0, 0, 1, 1]
+    }
+}
+
+test "nothing of these is left of an account that is removed, and all that is about others is" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let b: i64 = s.add_account("work", "work@example.com")?
+        let other: i64 = come(mut s, b, "inbox", "d", MADE, NOW)?
+        s.note_messages([(t[0], "yes"), (other, "yes")], "machine")?
+        let both: i64 = said(mut s, [t[0], other], "1")?
+        let own: i64 = said(mut s, [t[1]], "1")?
+        let things: i64 = kept(mut s, [made("x", 0, "a's", a), made("y", 1, "b's", b), made("z", 2, "all")])?
+        // It was the account's until now, and undo would give it back to that number.
+        let left: i64 = kept(mut s, [made("w", 3, "1", a)])?
+        let moved: i64 = kept(mut s, [made("w", 3, "1")], NOW + 1)?
+        s.remove_account(a)?
+        assert as_kept(mut s)? == "y=b's z=all w=1" && s.threads_marked("pin", every(mut s)?)?.keys() == [other] && s.messages_with("machine", "yes", every(mut s)?, .None, 9)? == [other]
+        assert mine_rows(mut s)? == [3, 2, 1, 1, 1]
+        for gone in [own, left, moved] { assert (try s.undo(gone)) is .Err(.NotFound(_)) }
+        let _ = s.undo(both)?
+        let _ = s.undo(things)?
+        assert as_kept(mut s)? == "w=1" && s.thread_fact(other, "pin")? == "" && s.check()? == []
+    }
+}
+
+test "a message is found in all accounts by its Message-ID" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let b: i64 = s.add_account("work", "work@example.com")?
+        let there: i64 = come(mut s, b, "inbox", "again", MADE, NOW, "a")?
+        assert s.threads_of_id("a", [a, b])? == [t[0], there] && s.threads_of_id("a", [b])? == [there] && s.threads_of_id("none", [a, b])? == []
+        // One that is only named is not there, and neither is one whose mail is gone.
+        let _ = come(mut s, b, "inbox", "answer", MADE, NOW, "never-seen")?
+        assert s.threads_of_id("never-seen", [b])?.len() == 1
+        begin(mut s)?
+        for id in s.thread(there)? { forget(mut s, id)? }
+        finish(mut s, .Ok(()))?
+        assert s.threads_of_id("a", [a, b])? == [t[0]]
+    }
+}
+
+test "a store in format 19, 20 or 21 gets these tables, and its mail and what it had stay as they were" {
+    provide { std.sys.Fs = std.sys.MemFs } {
+        for n in 19u64..22 {
+            let path: str = "/$n.db"
+            let (a, t): (i64, Vec<i64>) = (0, [])
+            {
+                let s: Store = opened(take_lock(path)?, try bsqlite.Database.open_rw_trusted(path), steps()[0..n].to_vec())?
+                defer s.close()
+                let was: (i64, Vec<i64>) = three_threads(mut s)?
+                a = was.0
+                t = was.1.clone()
+                let _ = away(mut s, [t[0]], NOW + 60)?
+                if n > 20 { script(mut s, "INSERT INTO device_shares(account, shared, password) VALUES($a, 1, 0)")? }
+            }
+            assert look_at(path) == .Format { number: n }
+            {
+                let s: Store = Store.open(path)?
+                defer s.close()
+                assert version(mut s)? == format().to_i64() && inbox_now(mut s, a)? == "c b" && s.check()? == [] && mine_rows(mut s)? == [0, 0, 0, 0, 0]
+                assert s.device_shares()?.len() == (if n > 20 { 1u64 } else { 0 })
+                assert s.threads_of_id("a", [a])? == [t[0]]
+                let _ = kept(mut s, [made("x", 0, "1", a)])?
+                let _ = said(mut s, [t[1]], "1")?
+                s.note_message(t[1], "machine", "yes")?
+                // What a later version has made, of a kind that this one has never heard of.
+                script(mut s, "INSERT INTO things(name, kind, account, place, value, changed) VALUES('n', 'later', 0, 0, 'not JSON', 1); INSERT INTO thread_facts(account, thread, kind, value, at) VALUES($a, ${t[1]}, 'later', '?', 1); INSERT INTO message_facts(account, message, kind, value) VALUES($a, ${t[1]}, 'later', '?');")?
+            }
+            let s: Store = Store.open(path)?
+            defer s.close()
+            assert as_kept(mut s)? == "x=1" && s.thread_fact(t[1], "pin")? == "1" && s.messages_with("machine", "yes", every(mut s)?, .None, 9)? == [t[1]]
+            assert as_kept(mut s, "later")? == "n=not JSON" && s.thread_fact(t[1], "later")? == "?" && s.message_fact(t[1], "later")? == "?"
+        }
+    }
+}
+
+priv fn type_in(mut s: Store, text: str, at: i64) -> i64 needs { std.sys.Fs } fails { Error } { s.keep_things([made("x", 0, text)], "me", "write", at, .None, true)? ?? 0 }
+
+test "a text that is written in small pieces is one change, and what could put old texts back goes after a month" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let made_it: i64 = type_in(mut s, "a", NOW)?
+        let one: i64 = type_in(mut s, "ab", NOW + 1)?
+        assert made_it > 0 && one > made_it && type_in(mut s, "abc", NOW + 2)? == one && type_in(mut s, "abcd", NOW + 250)? == one
+        assert ints(mut s, "SELECT count(*) FROM thing_undos", [])? == [2]
+        // Too long after it began, another word for it, and somebody else.
+        let later: i64 = type_in(mut s, "abcde", NOW + 1 + ONE_CHANGE)?
+        assert later > one
+        let other: i64 = s.keep_things([made("x", 0, "z")], "me", "rename", NOW + 302, .None, true)? ?? 0
+        let agents: i64 = s.keep_things([made("x", 0, "y")], actor_of("helper"), "write", NOW + 303, .None, true)? ?? 0
+        assert other > later && agents > other && s.keep_things([made("x", 0, "w")], actor_of("helper"), "write", NOW + 304, .None, true)? != .Some(agents)
+        for _ in 0..2u64 { let _ = s.undo(s.undoable(.None, actor_of("helper"))?.id)? }
+        let _ = s.undo(other)?
+        let _ = s.undo(later)?
+        assert as_kept(mut s)? == "x=abcd"
+        let _ = s.undo(one)?
+        assert as_kept(mut s)? == "x=a"
+        // It can be put back for a month.
+        let gone: i64 = s.drop_things(["x"], "me", "drop", NOW + 400)? ?? 0
+        let _ = kept(mut s, [made("y", 0, "1")], NOW + 400 + KEPT)?
+        assert s.undoable(.Some(gone), "me")?.id == gone && mine_rows(mut s)?[1] > 1
+        let _ = kept(mut s, [made("y", 0, "2")], NOW + 401 + KEPT)?
+        assert (try s.undoable(.Some(gone), "me")) is .Err(.NotFound(_)) && ints(mut s, "SELECT DISTINCT name FROM thing_undos", [])?.len() == 1 && mine_rows(mut s)?[1] == 2
+    }
+}
+
+test "what is said about a thread cannot be undone after a month, and stays" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (_, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let one: i64 = said(mut s, [t[0]], "1")?
+        let _ = said(mut s, [t[1]], "2", NOW + KEPT + 1)?
+        assert (try s.undo(one)) is .Err(.NotFound(_)) && s.thread_fact(t[0], "pin")? == "1" && mine_rows(mut s)?[3] == 1
+    }
+}
+
+test "two notes about threads that become one are both there, and a note outlives the mail" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let _ = kept(mut s, [made("n1", 0, "{\"about\":\"a\",\"text\":\"one\"}", a), made("n2", 0, "{\"about\":\"b\",\"text\":\"two\"}", a)])?
+        let _ = s.set_thread_facts([t[0]], "note:n1", "1", "me", "keep", NOW)?
+        let _ = s.set_thread_facts([t[1]], "note:n2", "1", "me", "keep", NOW)?
+        let whole: i64 = joined(mut s, a)?
+        assert s.thread_facts(whole)? == [("note:n1", "1"), ("note:n2", "1")] && s.thread_facts(t[2])? == []
+        begin(mut s)?
+        for id in s.thread(whole)? { forget(mut s, id)? }
+        finish(mut s, .Ok(()))?
+        assert s.thread_facts(whole)? == [] && s.things("note")?.len() == 2 && s.check()? == []
+    }
+}
+
+test "a change is only over when nothing of it is left in any table" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let both: i64 = s.change([t[0]], .Flagged { on: true }, "me", "mark", NOW)? ?? 0
+        // As a change that is about a message and a thread would be.
+        let _ = run(mut s, "INSERT INTO thread_fact_undos(undo, account, thread, kind, before, after) VALUES(?, ?, ?, 'pin', '', '')", [num(both), num(a), num(t[1])])?
+        assert !is_used_up(mut s, both)?
+        begin(mut s)?
+        drop_undo(mut s, both, t[0])?
+        finish(mut s, .Ok(()))?
+        assert s.undoable(.Some(both), "me")?.id == both
+        begin(mut s)?
+        forget(mut s, t[1])?
+        finish(mut s, .Ok(()))?
+        assert (try s.undoable(.Some(both), "me")) is .Err(.NotFound(_))
+    }
+}
+
+test "what belongs to nothing is found, and a value about a message is short" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        s.note_message(t[0], "code", "a".repeat(MOST_KNOWN))?
+        assert (try s.note_message(t[0], "code", "a".repeat(MOST_KNOWN + 1))) is .Err(.Invalid(_)) && s.check()? == []
+        script(mut s, "INSERT INTO things(name, kind, account, place, value, changed) VALUES('x', 'note', 99, 0, '', 0); INSERT INTO thread_facts(account, thread, kind, value, at) VALUES($a, 5, 'pin', '1', 0); INSERT INTO message_facts(account, message, kind, value) VALUES($a, 6, 'code', '1');")?
+        assert s.check()?.len() == 3
+    }
+}
+
+test "only what is asked about these accounts is given, however few are asked for" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, t): (i64, Vec<i64>) = three_threads(mut s)?
+        let b: i64 = s.add_account("work", "work@example.com")?
+        let newest: i64 = come(mut s, b, "inbox", "d", MADE, NOW)?
+        s.note_messages([(t[0], "yes"), (newest, "yes")], "machine")?
+        let _ = said(mut s, [t[0], newest], "1")?
+        assert s.messages_with("machine", "yes", [a], .None, 1)? == [t[0]] && s.messages_with("machine", "yes", [], .None, 9)? == []
+        assert s.threads_marked("pin", [a])?.keys() == [t[0]] && s.threads_marked("pin", [])?.len() == 0
+    }
+}
+
+test "an account that comes from another device has another number here, and nothing can be kept with a number that no account has" {
+    provide { std.sys.MemFs } {
+        let far: Store = Store.open("/far.db")?
+        defer far.close()
+        let there: i64 = far.add_server("work", "ida@example.test", Login { url: "https://mail.example.test", user: "ida" }, false)?
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let own: i64 = s.add_account("home", "me@example.com")?
+        let here: i64 = s.receive_account("work", "ida@example.test", Login { url: "https://mail.example.test", user: "ida" }, "", [], .None)?
+        // The number from there is another account here, so it says nothing.
+        assert here != there && own == there
+        assert (try kept(mut s, [made("x", 0, "1", here + 1)])) is .Err(.NotFound(_)) && mine_rows(mut s)? == [0, 0, 0, 0, 0]
+    }
+}
