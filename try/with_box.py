@@ -29,7 +29,7 @@ def new_store(messages=3):
         if f.is_file(): f.unlink()
     t.choose(stays="yes", stay_told="yes")
     if messages: control(f"new/{messages}/Old_mail")
-    r = subprocess.run([str(t.MAIL), "--store", str(t.STORE), "account", "add", "work", URL, "ann", "--address", "ann@example.test"], input="correct horse\n", capture_output=True, text=True, timeout=60)
+    r = subprocess.run([str(t.MAIL), "--store", str(t.STORE), "account", "add", "work", URL, "alice", "--address", "alice@example.test"], input="correct horse\n", capture_output=True, text=True, timeout=60)
     t.say("the account is added", r.returncode == 0, (r.stdout + r.stderr).strip()[:200])
 
 
@@ -63,17 +63,67 @@ def takes_its_time():
     t.quit(p)
 
 
-def quit_waits():
+def quit_asks():
+    """Quitting beside the clock asks as the window does, and without an answer nothing leaves before its time."""
     p = sends("Quitting")
+    on_its_way = time.monotonic()
     before = sent()
     t.close(p)
-    took = t.quit(p)
-    t.say("quitting beside the clock waits until it has left", took is not None and took > 3 and sent() == before + 1, f"{took} s, {sent() - before} sent")
+    time.sleep(1)
+    t.U.PostMessageW(t.windows(p.pid)[1][0], t.CLOSE, 0, 0)
+    t.say("quitting beside the clock opens the window to ask", t.opened(p, 5))
+    time.sleep(1)
+    t.picture("12-asks")
+    t.say("and nothing has left", sent() == before)
+    t.say("it leaves", t.until(lambda: sent() == before + 1, 20), f"{time.monotonic() - on_its_way:.1f} s after it was sent")
+    t.say("not before its time", time.monotonic() - on_its_way > 8)
+    t.say("and then the program ends", t.until(lambda: p.poll() is not None, 25), p.returncode)
     p = t.start()
     t.opened(p)
     time.sleep(12)
     t.say("and it is not sent again", sent() == before + 1, sent() - before)
     t.quit(p)
+
+
+def stays_a_draft():
+    p = sends("Keeping")
+    before = sent()
+    t.close(p)
+    t.U.PostMessageW(t.windows(p.pid)[1][0], t.CLOSE, 0, 0)
+    t.opened(p, 5)
+    time.sleep(0.7)
+    t.until(lambda: t.U.GetForegroundWindow() in t.windows(p.pid)[0], 3)
+    t.U.keybd_event(0x4B, 0, 0, 0)
+    t.U.keybd_event(0x4B, 0, 2, 0)
+    t.say("K keeps it as a draft and ends the program", t.until(lambda: p.poll() is not None, 8), p.returncode)
+    t.say("it is a draft", "Keeping" in drafts())
+    time.sleep(10)
+    t.say("and was not sent", sent() == before, sent() - before)
+
+
+def stopped():
+    """As when Windows ends: nobody is asked, and nothing is hurried."""
+    p = sends("Stopped")
+    before = sent()
+    t.close(p)
+    p.kill()
+    p.wait()
+    time.sleep(13)
+    t.say("a program that is stopped sends nothing", sent() == before, sent() - before)
+    p = t.start("--tray")
+    t.say("the next start sends it, also without a window", t.until(lambda: sent() == before + 1, 25))
+    time.sleep(6)
+    t.say("once", sent() == before + 1, sent() - before)
+    t.quit(p)
+
+
+def let_messages_come():
+    """A new computer holds messages back for the first hour. This asks it not to, as its owner can."""
+    import winreg
+    for path, name, value in ((r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings", "NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 0),
+                              (r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings", "NOC_GLOBAL_SETTING_TOASTS_ENABLED", 1),
+                              (r"Software\Microsoft\Windows\CurrentVersion\PushNotifications", "ToastEnabled", 1)):
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as k: winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, value)
 
 
 def told():
@@ -107,8 +157,10 @@ def new_mail():
     t.close(p)
     time.sleep(1)
     control("new/40/Many")
-    time.sleep(7)
+    time.sleep(3.5)
     t.picture("9-forty")
+    t.until(lambda: len(told().split("|")[3].split(",")) == 44, 30)
+    time.sleep(1)
     after = told()
     t.quit(p)
     p = t.start("--tray")
@@ -125,8 +177,9 @@ def new_mail():
 
 def main():
     if not t.HERE.exists(): t.HERE.mkdir(parents=True)
+    let_messages_come()
     new_store()
-    for part in (new_mail, takes_its_time, quit_waits):
+    for part in (new_mail, takes_its_time, quit_asks, stays_a_draft, stopped):
         print(f"== {part.__name__}", flush=True)
         try: part()
         except Exception as e: t.say(part.__name__, False, f"{type(e).__name__}: {e}")
