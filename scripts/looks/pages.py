@@ -14,7 +14,7 @@ SMALL = {
     "variables": "<style>:root{--c:oklch(.6 .2 30);--p:calc(4px * 3)}.a{color:var(--c);padding:var(--p,2px);border:1px solid color-mix(in srgb,var(--c) 40%,white)}</style><div class=a>variables</div>",
     "nesting": "<style>.a{color:#c00;& b{color:#090;&:hover{color:blue}}@media (width>=200px){font-size:22px}}</style><p class=a>one <b>two</b>",
     "layers": "<style>@layer a,b;@layer b{p{color:green}}@layer a{p{color:red}}@supports (display:grid){p{border-left:4px solid}}</style><p>layered",
-    "pseudo": "<style>li::marker{content:\"\\2713  \";color:#0a0}p::before{content:\"\\201C\" attr(title) '\\201D  ';font-weight:700}p::after{content:\"</p>\"}</style><p title='<b>said'>text<ul><li>one<li>two</ul>",
+    "pseudo": "<style>li::marker{content:\"\\2713  \";color:#0a0}p::before{content:\"\\201C\" '\\201D  ';font-weight:700}</style><p title='<b>said'>text<ul><li>one<li>two</ul>",
     "shapes": "<style>.a{width:200px;height:90px;background:conic-gradient(from 30deg,red,blue 40%,#0f08);clip-path:polygon(0 0,100% 20%,80% 100%);filter:drop-shadow(2px 2px 3px #0008) hue-rotate(20deg)}</style><div class=a></div>",
     "columns": "<div style='columns:3 90px;column-rule:1px dotted #888;text-align:justify;hyphens:auto' lang=en>%s</div>" % ("Several words that go on for a while and then stop. " * 9),
     "quirks": "<table width=300 border=1 cellspacing=0 cellpadding=6 align=right bgcolor=ffeecc><tr><td rowspan=2 nowrap>a a<td width=50%>b<tr><td valign=bottom height=60>c</table><font size=+2 color=#336699 face=georgia>text</font><center>middle</center>",
@@ -60,7 +60,8 @@ def one(job):
     return name, r.stderr.strip()[:80], said[0]
 
 
-jobs = [(m[0], m[2], {k: v for k, v in m[4].items()}) for m in mails.MAILS]
+# One of them says nothing about its letters, and is in UTF-8 when it gets here.
+jobs = [(m[0], m[2] if m[3] else "<meta charset=utf-8>" + m[2], {k: v for k, v in m[4].items()}) for m in mails.MAILS]
 photo = dict(next(m for m in mails.MAILS if m[0] == "07-pictures")[4])
 jobs += [("s-" + k, "<!DOCTYPE html><meta charset=utf-8>" * (k != "quirks") + v, photo if "cid:" in v else {}) for k, v in SMALL.items()]
 with ThreadPoolExecutor(3) as pool:
