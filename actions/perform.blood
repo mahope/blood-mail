@@ -10,6 +10,13 @@ priv const MOST_ZONE: i64 = 14 * 60
 
 /// Does the work. `accounts` are the ones the caller has access to, among those the call is about.
 fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+    code_is_safe(mut s, who, call)?
+    let out: Output = carry_out(mut s, who, call, accounts, undo, now)?
+    if who.owner { out } else { without_codes(mut s, call, out, now)? }
+}
+
+/// The same with everything, also what only the owner is given.
+priv fn carry_out(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
     match call {
         .ListAccounts => .Accounts { list: [a.clone() for a in s.accounts()? if accounts.contains(a.id)] },
         .ListFolders => .Folders { list: awake(mut s, [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)])? },
@@ -17,14 +24,30 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             let scope: store.Scope = if folder is .Some(f) { .Folder { id: f } } else { .Inboxes { accounts: accounts.clone() } }
             // Those whose time has come are there, also when no daemon has looked at the clock.
             let _ = s.wake(now)?
-            .Threads { list: s.threads(scope, before, std.num.min(limit, MOST))? }
+            let most: u64 = std.num.min(limit, MOST)
+            let all: Vec<store.ThreadRow> = s.threads(scope, before, most)?
+            let list: Vec<store.ThreadRow> = all.clone()
+            if scope is .Inboxes {
+                list = joined(mut s, who, all, before)?
+                // Whoever asks takes a short page for the last one.
+                let last: u64 = all.len()
+                while last == most && list.len() < most {
+                    let more: Vec<store.ThreadRow> = s.threads(scope, .Some(all[all.len() - 1].place()), most)?
+                    if more.len() == 0 { break }
+                    last = more.len()
+                    for t in more { all.push(t.clone()) }
+                    list = joined(mut s, who, all, before)?
+                }
+                list = [list[i].clone() for i in 0..std.num.min(list.len(), most)]
+            }
+            .Threads { list: dressed(mut s, who, list, now)? }
         }
-        .ListBin { before, limit } => .Threads { list: s.threads(.Bins { accounts: accounts.clone() }, before, std.num.min(limit, MOST))? },
-        .Read { message } => .Mail { mail: read(mut s, who, message)? },
+        .ListBin { before, limit } => .Threads { list: dressed(mut s, who, s.threads(.Bins { accounts: accounts.clone() }, before, std.num.min(limit, MOST))?, now)? },
+        .Read { message } => .Mail { mail: read(mut s, who, message, now)? },
         .ReadThread { thread, near } => {
-            let ids: Vec<i64> = s.thread(thread, near)?
+            let ids: Vec<i64> = whole_talk(mut s, who, thread, near)?
             let list: Vec<Mail> = []
-            for i in ids.len() - std.num.min(ids.len(), MOST_READ)..ids.len() { list.push(read(mut s, who, ids[i])?) }
+            for i in ids.len() - std.num.min(ids.len(), MOST_READ)..ids.len() { list.push(read(mut s, who, ids[i], now)?) }
             .Thread { list, total: ids.len() }
         }
         .Search { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), true, now)?,
@@ -60,7 +83,7 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         }
         .ListSnoozed { limit, .. } => {
             let _ = s.wake(now)?
-            .Threads { list: s.snoozed(accounts, std.num.min(limit, MOST))? }
+            .Threads { list: dressed(mut s, who, s.snoozed(accounts, std.num.min(limit, MOST))?, now)? }
         }
         .Snooze { threads, until } => .Changed { undo: s.snooze(threads, until, who.actor(), "snooze", now, who.agent)?, missed: [] },
         .Unsnooze { threads } => .Changed { undo: s.unsnooze(threads, who.actor(), "unsnooze", now, who.agent)?, missed: [] },
@@ -69,9 +92,17 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             // The owner can have answered from an account that the call is not about. An agent hears of no other account.
             let every: Vec<i64> = if who.owner { [a.id for a in s.accounts()?] } else { accounts.clone() }
             let w: store.Waits = s.unanswered(accounts, days, now, std.num.min(limit, MOST), every)?
-            .Waiting { owe: w.owe.clone(), owed: w.owed.clone() }
+            .Waiting { owe: dressed(mut s, who, w.owe, now)?, owed: w.owed.clone() }
         }
         .NeedsNoAnswer { threads, on } => .Changed { undo: s.settle(threads, on, who.actor(), "needs-no-answer", now, who.agent)?, missed: [] },
+        .ListToday { until, zone, limit, .. } => today(mut s, who, accounts, until, zone, std.num.min(limit, MOST), now)?,
+        .WatchSent { message, days } => {
+            s.watch_sent(message, days, now)?
+            .Mail { mail: read(mut s, who, message, now)? }
+        }
+        .SendAgain { message } => send_again(mut s, who, message, now)?,
+        .AnswerInvitation { message, says } => answer_invitation(mut s, who, message, says, now)?,
+        .MakeAppointment { message, at, minutes, title, place } => appointment(mut s, message, at, minutes, title, place, now)?,
         .Mark { messages, seen, flagged, whole, partly } => {
             // One call is one change to undo, so it sets one thing.
             let what: store.Change = match (seen, flagged) {
@@ -712,7 +743,7 @@ priv fn parsed(raw: Vec<u8>) -> core.Message fails { store.Error } {
     }
 }
 
-priv fn read(mut s: store.Store, who: Caller, id: i64) -> Mail needs { std.sys.Fs } fails { store.Error } {
+priv fn read(mut s: store.Store, who: Caller, id: i64, now: i64) -> Mail needs { std.sys.Fs } fails { store.Error } {
     let raw: Vec<u8> = s.raw(id)?
     let m: core.Message = parsed(raw)?
     let to: str = ""
@@ -732,6 +763,7 @@ priv fn read(mut s: store.Store, who: Caller, id: i64) -> Mail needs { std.sys.F
         files: files_of(m, raw),
         folders: s.folders_of(id)?,
         labels: s.labels(id)?,
+        extra: extra_of(mut s, who, m, raw, s.message(id)?, now)?,
     }
 }
 
@@ -772,7 +804,7 @@ priv fn by_thread(mut s: store.Store, query: str, accounts: Vec<i64>, before: Op
                 let raw: Vec<u8> = s.raw(t.newest.id)?
                 why = parsed(raw)?.excerpt(raw, q)
             }
-            list.push(Hit { thread: t.clone(), why, binned: s.is_binned(t.newest)? })
+            list.push(Hit { thread: dressed(mut s, Caller.owner(), [t.clone()], now)?[0].clone(), why, binned: s.is_binned(t.newest)? })
         }
     }
     .Found { list, total: if count { .Some(s.count_threads(q, within)?) } else { .None } }
