@@ -1,6 +1,5 @@
 #define COBJMACROS
-#include "tray.h"
-#include <windows.h>
+#include "tray_win.h"
 #include <initguid.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -30,7 +29,7 @@ static wchar_t class_name[128], title[64];
 
 /* What the icon says and tells. Written by one thread and read by the other. */
 static SRWLOCK lock = SRWLOCK_INIT;
-static wchar_t says[96], tell_title[64], tell_text[256];
+static wchar_t says[96], tell_title[64], tell_text[256], tell_toast[4096];
 
 /* Only the thread of the hidden window has these. */
 static BOOL has_icon, wants_icon;
@@ -41,11 +40,11 @@ static HWND counted;
 static int counted_as;
 static ULONGLONG counted_since;
 
-static int to_wide(const uint8_t *text, size_t length, wchar_t *out, int room) {
+int tray_wide(const uint8_t *text, size_t length, wchar_t *out, int room) {
     /* What does not fit is left out, and never half a letter. */
     if (length > (size_t)(room - 1) * 4) { length = (size_t)(room - 1) * 4; }
-    wchar_t all[1100];
-    int n = length == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)length, all, 1099);
+    wchar_t all[4100];
+    int n = length == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)length, all, 4099);
     if (n > room - 1) {
         n = room - 1;
         if (IS_HIGH_SURROGATE(all[n - 1])) { n--; }
@@ -81,7 +80,7 @@ void mail_tray_show(void) {
     SetForegroundWindow(h);
 }
 
-static void ask(LONG what) {
+void tray_ask(LONG what) {
     if (what & TRAY_OPEN) { mail_tray_show(); }
     if (what & TRAY_QUIT) { quits_since = GetTickCount64(); }
     InterlockedOr(&asks, what);
@@ -145,7 +144,7 @@ static void show_menu(int x, int y) {
     int what = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, x, y, hidden, NULL);
     PostMessageW(hidden, WM_NULL, 0, 0);
     DestroyMenu(m);
-    if (what != 0) { ask(what); }
+    if (what != 0) { tray_ask(what); }
 }
 
 /* A number in a circle, drawn eight times as large and made smaller, so that its edge is smooth. */
@@ -232,6 +231,14 @@ static void show_count(int n) {
 }
 
 static void tell(void) {
+    static wchar_t toast[4096];
+    AcquireSRWLockShared(&lock);
+    wcscpy(toast, tell_toast);
+    ReleaseSRWLockShared(&lock);
+    if (tray_show_toast(toast)) {
+        owes = FALSE;
+        return;
+    }
     /* Just after the owner has signed in the icon can still be missing. It is told when that is there. */
     owes = !has_icon && wants_icon;
     if (!has_icon) { return; }
@@ -258,15 +265,15 @@ static LRESULT CALLBACK hears(HWND h, UINT m, WPARAM w, LPARAM l) {
         case FROM_ICON:
             switch (LOWORD(l)) {
                 case NIN_SELECT:
-                case NIN_KEYSELECT: ask(TRAY_OPEN); break;
+                case NIN_KEYSELECT: tray_ask(TRAY_OPEN); break;
                 case WM_CONTEXTMENU: show_menu((short)LOWORD(w), (short)HIWORD(w)); break;
-                case NIN_BALLOONUSERCLICK: ask(TRAY_OPEN | TRAY_MAIL); break;
+                case NIN_BALLOONUSERCLICK: tray_ask(TRAY_OPEN | TRAY_MAIL); break;
             }
             return 0;
         case FROM_ANOTHER:
             /* The other one waits until this one is gone, and is the next. When this one goes on after all, it is heard then. */
             if (quits_since != 0 && GetTickCount64() - quits_since < ENDING) { return 0; }
-            ask(TRAY_OPEN);
+            tray_ask(TRAY_OPEN);
             return HEARD;
         case SHOW_COUNT: show_count((int)w); return 0;
         case SHOW_ICON: wants_icon = w != 0; show_icon(); return 0;
@@ -276,12 +283,12 @@ static LRESULT CALLBACK hears(HWND h, UINT m, WPARAM w, LPARAM l) {
             show_icon();
             return 0;
         /* An installer, or whoever ends programs in an orderly way. */
-        case WM_CLOSE: ask(TRAY_QUIT); return 0;
+        case WM_CLOSE: tray_ask(TRAY_QUIT); return 0;
         case WM_QUERYENDSESSION: return TRUE;
         case WM_ENDSESSION:
             /* When the computer is turned off, the program is stopped where it is. The store can take that, and what can still be taken back is not sent
                sooner because of it. An installer that wants the files is another matter. */
-            if (w && l & ENDSESSION_CLOSEAPP) { ask(TRAY_QUIT); }
+            if (w && l & ENDSESSION_CLOSEAPP) { tray_ask(TRAY_QUIT); }
             return 0;
         case END: DestroyWindow(h); return 0;
         case WM_DESTROY:
@@ -301,6 +308,8 @@ static DWORD WINAPI listen(LPVOID ready) {
     /* Not a window for messages alone: those do not hear that the taskbar is new, or that the session ends. */
     hidden = CreateWindowExW(WS_EX_TOOLWINDOW, class_name, title, WS_POPUP, 0, 0, 0, 0, NULL, NULL, c.hInstance, NULL);
     SetEvent((HANDLE)ready);
+    /* One that was stopped can have left messages that nobody hears about. */
+    tray_clear_toasts();
     if (hidden != NULL) {
         MSG m;
         while (GetMessageW(&m, NULL, 0, 0) > 0) {
@@ -308,6 +317,7 @@ static DWORD WINAPI listen(LPVOID ready) {
             DispatchMessageW(&m);
         }
     }
+    tray_clear_toasts();
     if (bar != NULL) { ITaskbarList3_Release(bar); }
     bar = NULL;
     counted = NULL;
@@ -329,15 +339,15 @@ static BOOL find(const wchar_t *name) {
 
 int32_t mail_tray_find(const uint8_t *name, size_t length) {
     wchar_t wide[128];
-    to_wide(name, length, wide, 128);
+    tray_wide(name, length, wide, 128);
     return find(wide) ? 1 : 0;
 }
 
 int32_t mail_tray_begin(const uint8_t *name, size_t length, const uint8_t *text, size_t text_length) {
     wchar_t local[140];
     if (hidden != NULL || taken != NULL) { return -1; }
-    to_wide(name, length, class_name, 128);
-    to_wide(text, text_length, title, 64);
+    tray_wide(name, length, class_name, 128);
+    tray_wide(text, text_length, title, 64);
     _snwprintf(local, 139, L"Local\\%ls", class_name);
     local[139] = 0;
     taken = CreateMutexW(NULL, FALSE, local);
@@ -385,7 +395,7 @@ void mail_tray_icon(int32_t on) { if (hidden != NULL) { PostMessageW(hidden, SHO
 
 void mail_tray_says(const uint8_t *text, size_t length) {
     AcquireSRWLockExclusive(&lock);
-    to_wide(text, length, says, 96);
+    tray_wide(text, length, says, 96);
     ReleaseSRWLockExclusive(&lock);
 }
 
@@ -404,12 +414,15 @@ int32_t mail_tray_wait(int32_t most) {
     return (int32_t)InterlockedExchange(&asks, 0);
 }
 
-void mail_tray_tell(const uint8_t *head, size_t head_length, const uint8_t *text, size_t length) {
+void mail_tray_tell(const uint8_t *head, size_t head_length, const uint8_t *text, size_t length, const uint8_t *toast, size_t toast_length) {
     if (hidden == NULL) { return; }
     AcquireSRWLockExclusive(&lock);
-    to_wide(head, head_length, tell_title, 64);
+    tray_wide(head, head_length, tell_title, 64);
     /* Without text Windows shows nothing. */
-    if (to_wide(text, length, tell_text, 256) == 0) { wcscpy(tell_text, L" "); }
+    if (tray_wide(text, length, tell_text, 256) == 0) { wcscpy(tell_text, L" "); }
+    /* One that is cut off could not be read. */
+    if (toast_length > 4000) { toast_length = 0; }
+    tray_wide(toast, toast_length, tell_toast, 4096);
     ReleaseSRWLockExclusive(&lock);
     PostMessageW(hidden, TELL, 0, 0);
 }
@@ -441,10 +454,10 @@ void mail_tray_rest(void) {
 
 int32_t mail_tray_at_start(const uint8_t *name, size_t length, const uint8_t *command, size_t command_length, int32_t ask_for) {
     wchar_t key[64], wants[1024], has[1024];
-    to_wide(name, length, key, 64);
+    tray_wide(name, length, key, 64);
     /* A command that is cut off would start something else. */
     if (command_length > 1000) { return -1; }
-    to_wide(command, command_length, wants, 1024);
+    tray_wide(command, command_length, wants, 1024);
     if (ask_for == 2) {
         LSTATUS r = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, key);
         if (r != ERROR_SUCCESS && r != ERROR_FILE_NOT_FOUND) { return -1; }

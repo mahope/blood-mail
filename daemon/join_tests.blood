@@ -1,5 +1,17 @@
 namespace daemon
 
+test "a server that is too old: whoever runs it is told which port, what to change and how to see that it works" {
+    let what: NewAccount = NewAccount { name: "x", url: "imaps://imap.example.com", user: "ida", address: "", read_only: false, send_url: "smtp://out.example.com:587", send_user: "ida" }
+    let one: str = (Failure { snag: .TooOld, why: "" }).to_whoever_runs_it(what)
+    assert one.contains("imap.example.com, port 993, for reading mail over IMAP") && one.contains("The server says that") && one.contains("-connect imap.example.com:993 -servername imap.example.com -tls1_3\n") && one.contains("TLS 1.2 can stay on")
+    let two: str = (Failure { snag: .HungUp, why: "", sending: true }).to_whoever_runs_it(what)
+    assert two.contains("out.example.com, port 587, for sending mail over SMTP") && two.contains("The usual reason") && !two.contains("The server says that") && two.contains("-tls1_3 -starttls smtp")
+    for snag in [Snag.Password, .NoAnswer, .NotTrusted, .Other] { assert (Failure { snag, why: "" }).to_whoever_runs_it(what) == "" }
+    // The problem of an account that is here names the server that it is about.
+    assert old_problem((net.Error.TooOld { host: "out.example.com" }).text(), what.url, what.send_url).contains("port 587")
+    assert old_problem((net.Error.Encryption { host: "imap.example.com" }).text(), what.url, what.send_url).contains("The usual reason") && old_problem("no answer", what.url, what.send_url) == ""
+}
+
 test "a new account: the servers of a provider we know, and a guess for everybody else" {
     let g: Servers = servers_for("Alice@GMAIL.com")
     let .Some(p) = oauth.known("google") else { assert false }
@@ -14,8 +26,8 @@ priv fn of(url: str, d: sync.Done) -> Option<Snag> {
 }
 
 /// What is asked of the daemon when an account is added, with a vault that can be written or not, and what comes of it.
-priv fn asked_for(writable: bool, refuses: str, mut said: str) -> Vec<str> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    let dir: str = "/tmp/join-test-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}"
+priv fn asked_for(writable: bool, refuses: str, mut said: str) -> Vec<str> needs { own.Guard, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let dir: str = "${temp_root()}/join-test-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}"
     std.sys.Fs.create_dir_mode(dir, 0o700)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     // A folder cannot be where a file is.
@@ -55,12 +67,25 @@ test "a new account: without a password that can be saved it is taken away again
     }
 }
 
+test "when the password for sending cannot be saved, the one for reading is not kept either" {
+    provide { own.Real, std.sys.Host } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        let v: vault.Vault = vault.Vault.at("/passwords", "/config/key")
+        let what: NewAccount = NewAccount { name: "a", url: "imaps://imap.example.org", user: "a", address: "a@example.org", read_only: false, send_url: "smtps://smtp.example.org", send_user: "a" }
+        let r: Result<(), actions.Refusal> = try what.keep(v, ["one", "\n"])
+        assert r is .Err(e) && e.text().contains("control character")
+        assert !v.has("a")
+        // With two that can be saved, it is.
+        what.keep(v, ["one", "two"])?
+        assert v.has("a")
+    } }
+}
+
 test "a wrong password: where only one for apps works, it says so, and its spaces are taken away only there" {
     assert of("imaps://imap.gmail.com:993", .Failed { e: .SignIn }) == .Some(.AppPassword)
     assert of("imaps://imap.example.org:993", .Failed { e: .SignIn }) == .Some(.Password)
     // The server for sending belongs to the same provider.
     assert wrong_password("smtps://smtp.gmail.com:465") is .AppPassword && wrong_password("smtps://smtp.example.org:465") is .Password
-    for (e, snag) in [(net.Error.Connect { host: "a" }, Snag.NoAnswer), (.TimedOut { reached: true }, .NoAnswer), (.Broken { reached: false }, .NoAnswer), (.Encryption { host: "a" }, .TooOld), (.Certificate { host: "a", fault: .Expired }, .NotTrusted), (.TooManyRedirects, .Other)] { assert of("imaps://imap.example.org:993", .Failed { e: .Net { e: e.clone() } }) == .Some(snag) }
+    for (e, snag) in [(net.Error.Connect { host: "a" }, Snag.NoAnswer), (.TimedOut { reached: true }, .NoAnswer), (.Broken { reached: false }, .NoAnswer), (.Encryption { host: "a" }, .NotEncrypted), (.TooOld { host: "a" }, .TooOld), (.HungUp { host: "a" }, .HungUp), (.Certificate { host: "a", fault: .Expired }, .NotTrusted), (.TooManyRedirects, .Other)] { assert of("imaps://imap.example.org:993", .Failed { e: .Net { e: e.clone() } }) == .Some(snag) }
     for (url, kept) in [("imaps://imap.gmail.com:993", "abcdefgh"), ("imaps://imap.example.org:993", "abcd efgh")] {
         let list: Vec<str> = ["abcd efgh", "abcd efgh"]
         fit_passwords(NewAccount { name: "a", url: url.clone(), user: "a", address: "a@example.org", read_only: true }, mut list)
@@ -129,8 +154,8 @@ fn Renewal.has(r: Renewal, part: str, first: str, second: str) -> bool { r.said.
 
 /// What comes of new passwords for an account that is `now` when they are to be kept, with a daemon that answers so. Gives also the two
 /// passwords that are there afterwards.
-priv fn renewed(now: Vec<actions.Health>, tried: Option<Failure>, says: Option<actions.Refusal>, passwords: Vec<str> = ["one", "two"]) -> Renewal needs { own.Guard, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, vault.Error } {
-    let dir: str = "/tmp/join-test-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}"
+priv fn renewed(now: Vec<actions.Health>, tried: Option<Failure>, says: Option<actions.Refusal>, passwords: Vec<str> = ["one", "two"]) -> Renewal needs { own.Guard, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, vault.Error } {
+    let dir: str = "${temp_root()}/join-test-${std.enc.hex_str(std.sys.Random.bytes(6) ?? [])}"
     std.sys.Fs.create_dir_mode(dir, 0o700)?
     defer { let _ = try std.sys.Fs.remove_tree(dir) }
     let v: vault.Vault = vault.Vault.at("$dir/passwords", "$dir/config/key")

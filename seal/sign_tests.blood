@@ -1,0 +1,274 @@
+namespace seal
+
+// Signatures that OpenSSL and GnuPG have made: `fixtures/make.sh` says how.
+
+fn file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("seal/fixtures/$name")? }
+
+/// The time that the certificates count from is when they were made, and this is after that.
+priv const THEN: i64 = 1_800_000_000
+
+priv fn trusted() -> Roots needs { std.sys.Fs } fails { std.sys.IoError } { Roots.from(.Der { certs: [file("root.crt")?] }) }
+
+/// What is said about the first who signed.
+priv fn first(name: str, part: [u8]) -> Signer needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let s: Signed = cms_signature(file(name)?, part)?
+    s.signers[0].clone()
+}
+
+test "seal: each way that S/MIME signs fits, and says who it was" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = file("part.txt")?
+        for (name, who, address) in [("rsa.p7s", "Ann Berg", "ann@example.com"), ("pss.p7s", "Ann Berg", "ann@example.com"), ("curve.p7s", "Bo Dahl", "bo@example.org"), ("named-by-key.p7s", "Bo Dahl", "bo@example.org"), ("bare.p7s", "Ann Berg", "ann@example.com")] {
+            let s: Signer = first(name, part)?
+            assert s.check == .Fits && s.name == who && s.addresses.contains(address)
+            assert trusted()?.vouches(s.chain, THEN) == .Some("Example Root")
+            assert (s.at is .Some(_)) == (name != "bare.p7s")
+        }
+        let two: Signed = cms_signature(file("two.p7s")?, part)?
+        assert two.signers.len() == 2 && two.signers[0].check == .Fits && two.signers[1].check == .Fits && two.signers[0].key != two.signers[1].key
+    }
+}
+
+test "seal: one byte that is changed in the message or in a signature does not fit" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = file("part.txt")?
+        for name in ["rsa.p7s", "pss.p7s", "curve.p7s", "bare.p7s"] {
+            let other: Vec<u8> = part.clone()
+            other[60] ^= 1
+            assert first(name, other)?.check == .Broken
+            // The signature is the last thing in the file.
+            let bad: Vec<u8> = file(name)?
+            bad[bad.len() - 9] ^= 1
+            assert cms_signature(bad, part)?.signers[0].check == .Broken
+        }
+    }
+}
+
+test "seal: what others can copy is weak, and a certificate for a site or none at all is no signature of a person" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = file("part.txt")?
+        assert first("sha1.p7s", part)?.check == .Weak
+        assert first("short.p7s", part)?.check == .Weak
+        assert first("website.p7s", part)?.check == .WrongKey
+        let s: Signer = first("no-certificate.p7s", part)?
+        assert s.check == .NoKey && s.name == "" && s.addresses.len() == 0
+    }
+}
+
+test "seal: a message inside its signature, in pieces and without lengths, is read and is the same" {
+    provide { std.sys.Host } {
+        let s: Signed = cms_signature(file("inside.p7m")?, [])?
+        assert s.signers.len() == 1 && s.signers[0].check == .Fits && s.content == file("part.txt")?
+        // With another text beside it nobody would know which of them was signed.
+        let r: Option<Signed> = try cms_signature(file("inside.p7m")?, s.content)
+        assert r is .None
+        let q: Option<Signed> = try cms_signature(file("rsa.p7s")?, [])
+        assert q is .None
+    }
+}
+
+test "seal: only who the device trusts vouches, at the right time, and not for one that made its own" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = file("part.txt")?
+        let s: Signer = first("self.p7s", part)?
+        assert s.check == .Fits && s.name == "Ann Berg" && trusted()?.vouches(s.chain, THEN) is .None
+        let good: Signer = first("rsa.p7s", part)?
+        assert Roots.none().vouches(good.chain, THEN) is .None
+        assert trusted()?.vouches(good.chain, 1_000_000_000) is .None && trusted()?.vouches(good.chain, 9_000_000_000) is .None
+        // Without the one between, the way to the root is not there.
+        assert trusted()?.vouches([good.chain[0].clone()], THEN) is .None
+        let no: Roots = Roots.from(.Der { certs: [file("root.crt")?], denied: [file("mid.crt")?] })
+        assert no.vouches(good.chain, THEN) is .None
+        // A certificate for signing cannot vouch for another one.
+        assert Roots.from(.Der { certs: [file("ann.crt")?] }).vouches(good.chain, THEN) is .None
+        let pem: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str("x\n-----BEGIN CERTIFICATE-----\n${std.enc.base64_str(file("root.crt")?, .Standard)}\n-----END CERTIFICATE-----\n"))
+        assert Roots.from(.Pem { bytes: pem }).vouches(good.chain, THEN) == .Some("Example Root")
+    }
+}
+
+test "seal: OpenPGP signatures of three kinds of keys fit, also by a key that belongs to another" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = file("part.txt")?
+        for (sig, key, who, address) in [("ann.sig", "ann.asc", "Ann Berg", "ann@example.com"), ("bo.sig", "bo.asc", "Bo Dahl", "bo@example.org"), ("cai.sig", "cai.asc", "Cai Lund", "cai@example.net"), ("text.sig", "ann.asc", "Ann Berg", "ann@example.com")] {
+            let keys: Vec<Key> = keys_in(file(key)?)
+            assert keys.len() == 1 && keys[0].addresses == [address.clone()]
+            let s: Vec<Signer> = pgp_signature(file(sig)?, part, keys)?
+            assert s.len() == 1 && s[0].check == .Fits && s[0].name == who && s[0].addresses == [address.clone()] && s[0].key == keys[0].print() && s[0].at is .Some(_)
+            let other: Vec<u8> = part.clone()
+            other[60] ^= 1
+            assert pgp_signature(file(sig)?, other, keys)?[0].check == .Broken
+        }
+    }
+}
+
+test "seal: OpenPGP without the key names the key, and SHA-1 proves nothing" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = file("part.txt")?
+        let ann: Vec<Key> = keys_in(file("ann.asc")?)
+        let s: Vec<Signer> = pgp_signature(file("bo.sig")?, part, ann)?
+        assert s[0].check == .NoKey && s[0].key.len() == 40 && s[0].name == ""
+        assert pgp_signature(file("sha1.sig")?, part, keys_in(file("bo.asc")?))?[0].check == .Weak
+    }
+}
+
+test "seal: nothing that a key says is believed without the signature of its owner" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = file("part.txt")?
+        let list: Vec<Packet> = packets(unarmored(file("bo.asc")?, "PUBLIC KEY BLOCK")[0])?
+        // The main key, a name, its signature, and two keys that belong to it with one each.
+        assert list.len() == 7 && list[1].tag == 13 && list[3].tag == 14
+        // Another name in place of the one that was signed.
+        let named: Vec<Packet> = [Packet { tag: list[i].tag, body: if i == 1 { std.bytes.of_str("Bo Dahl <boss@example.org>") } else { list[i].body.clone() } } for i in 0..list.len()]
+        assert keys_in(written(named)).len() == 0
+        // The keys that belong to it, without what binds them.
+        let loose: Vec<Packet> = [Packet { tag: list[i].tag, body: list[i].body.clone() } for i in [0u64, 1, 2, 3, 5]]
+        let keys: Vec<Key> = keys_in(written(loose))
+        assert keys.len() == 1 && keys[0].subs.len() == 0 && pgp_signature(file("bo.sig")?, part, keys)?[0].check == .NoKey
+        // The one that is for opening cannot sign, and the main one is only for other keys.
+        let whole: Vec<Key> = keys_in(file("bo.asc")?)
+        assert whole[0].subs.len() == 2 && whole[0].subs[0].signs && !whole[0].subs[0].opens && !whole[0].subs[1].signs && whole[0].subs[1].opens && !whole[0].main.signs
+    }
+}
+
+/// Packets with their lengths in front, all in the new form.
+priv fn written(list: Vec<Packet>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in list {
+        out.push_bytes([192u8 + p.tag, 255])
+        for i in 0..4u64 { out.push(((p.body.len() >> (8 * (3 - i))) & 255).to_u8()) }
+        out.push_bytes(p.body)
+    }
+    out
+}
+
+test "seal: every file that is cut or has a byte changed is read to an end" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = file("part.txt")?
+        let keys: Vec<Key> = keys_in(file("ann.asc")?)
+        for name in ["curve.p7s", "inside.p7m", "mid.crt"] {
+            let whole: Vec<u8> = file(name)?
+            for i in 0..whole.len() / 7 {
+                let cut: Option<Signed> = try cms_signature(whole[0..7 * i], part)
+                assert cut is .None
+            }
+        }
+        let marks: Vec<u8> = unarmored(file("ann.sig")?, "SIGNATURE")[0].clone()
+        for i in 0..marks.len() {
+            let cut: Option<Vec<Signer>> = try pgp_signature(marks[0..i], part, keys)
+            assert !(cut is .Some(l) && l[0].check == .Fits)
+            let bad: Vec<u8> = marks.clone()
+            bad[i] ^= 4
+            let other: Option<Vec<Signer>> = try pgp_signature(bad, part, keys)
+            // What the signature does not cover only helps to find the key.
+            assert !(other is .Some(l) && l[0].check == .Fits && l[0].key != keys[0].print())
+        }
+    }
+}
+
+test "seal: random bytes and random nests are refused and never stop it" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let b: Vec<u8> = [r.below(256).to_u8() for _ in 0..r.below(300)]
+    let a: Option<Signed> = try cms_signature(b, [])
+    assert a is .None
+    let k: Vec<Key> = keys_in(b)
+    let p: Option<Vec<Signer>> = try pgp_signature(b, b, k)
+    assert k.len() == 0 && !(p is .Some(l) && l.view_of().any({ s => s.check == .Fits }))
+    // Deep, with and without lengths.
+    let deep: Vec<u8> = []
+    for _ in 0..r.below(5000) { deep.push_bytes(if r.below(2) == 0 { [0x30u8, 0x80] } else { [0x24u8, 0x80] }) }
+    let d: Option<Vec<u8>> = try short_form(deep)
+    assert d is .None
+}
+
+/// The signature `name` with `certs` in place of the certificates that came with it.
+priv fn with_certificates(name: str, certs: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let b: Vec<u8> = short_form(file(name)?)?
+    let outer: Vec<Item> = inside(b, only(b)?, 0x30)?
+    let wrap: Vec<Item> = inside(b, outer[1], 0xa0)?
+    let f: Vec<Item> = inside(b, wrap[0], 0x30)?
+    let list: Vec<u8> = []
+    for i in 0..f.len() {
+        if i >= 3 && i + 1 < f.len() && f[i].tag == 0xa0 {
+            put_head(mut list, 0xa0, certs.len())
+            list.push_bytes(certs)
+        } else { list.push_bytes(b[f[i].whole..f[i].to]) }
+    }
+    let data: Vec<u8> = []
+    put_head(mut data, 0x30, list.len())
+    data.push_bytes(list)
+    let wrapped: Vec<u8> = []
+    put_head(mut wrapped, 0xa0, data.len())
+    wrapped.push_bytes(data)
+    let all: Vec<u8> = b[outer[0].whole..outer[0].to].to_vec()
+    all.push_bytes(wrapped)
+    let out: Vec<u8> = []
+    put_head(mut out, 0x30, all.len())
+    out.push_bytes(all)
+    out
+}
+
+test "seal: a certificate that is a list of nothing is nobody's, and stops nothing" {
+    provide { std.sys.Host } {
+        let part: Vec<u8> = file("part.txt")?
+        let empty: [[u8; 6]; 4] = [[0x30u8, 0, 0, 0, 0, 0], [0x30u8, 2, 0x30, 0, 0, 0], [0x30u8, 4, 0x30, 2, 0xa0, 0], [0x30u8, 4, 0x30, 0, 0x30, 0]]
+        let sizes: [u64; 4] = [2, 4, 6, 6]
+        for name in ["rsa.p7s", "named-by-key.p7s"] {
+            for i in 0..4u64 {
+                let only_that: Signed = cms_signature(with_certificates(name, empty[i][0..sizes[i]])?, part)?
+                assert only_that.signers[0].check == .NoKey
+            }
+        }
+        // With the real one after it, that one is found.
+        let real: Vec<u8> = [0x30u8, 0]
+        real.push_bytes(file("ann.crt")?)
+        assert cms_signature(with_certificates("rsa.p7s", real)?, part)?.signers[0].check == .Fits
+    }
+}
+
+/// Writes `x` again, and here and there leaves a value out, empties it or says it twice. The lengths stay right, so that it is still a tree.
+priv fn mangled(b: [u8], x: Item, mut r: std.rand.Rng, mut out: Vec<u8>) fails { Unreadable } {
+    if x.tag & 32 == 0 {
+        let n: u64 = if r.below(60) == 0 { 0 } else { x.to - x.from }
+        put_head(mut out, x.tag, n)
+        out.push_bytes(b[x.from..x.from + n])
+        return
+    }
+    let inner: Vec<u8> = []
+    for c in items(b, x.from, x.to)? {
+        match r.below(40) {
+            0 => {}
+            1 => put_head(mut inner, c.tag, 0),
+            2 => {
+                inner.push_bytes(b[c.whole..c.to])
+                inner.push_bytes(b[c.whole..c.to])
+            }
+            _ => mangled(b, c, mut r, mut inner)?,
+        }
+    }
+    put_head(mut out, x.tag, inner.len())
+    out.push_bytes(inner)
+}
+
+test "seal: trees that are right in form and wrong in what they hold are read to an end" (seed: u64) {
+    provide { std.sys.Host } {
+        let r: std.rand.Rng = std.rand.seeded(seed)
+        let part: Vec<u8> = file("part.txt")?
+        for name in ["rsa.p7s", "curve.p7s", "named-by-key.p7s"] {
+            let b: Vec<u8> = short_form(file(name)?)?
+            for _ in 0..60 {
+                let out: Vec<u8> = []
+                mangled(b, only(b)?, mut r, mut out)?
+                let got: Option<Signed> = try cms_signature(out, part)
+                if move got is .Some(s) { for one in s.signers { let _ = trusted()?.vouches(one.chain, THEN) } }
+            }
+        }
+    }
+}
+
+test "seal: an authority that may only make certificates for sites does not vouch for a person" {
+    provide { std.sys.Host } {
+        let roots: Roots = Roots.from(.Der { certs: [file("top.crt")?] })
+        assert roots.vouches([file("by-letters.crt")?, file("letters.crt")?], THEN) == .Some("Example Second Root")
+        assert roots.vouches([file("by-sites.crt")?, file("sites.crt")?], THEN) is .None
+    }
+}

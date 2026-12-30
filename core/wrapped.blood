@@ -1,0 +1,126 @@
+namespace core
+
+// Where a message is signed or encrypted. Only the places are found here; `seal` reads what is there. See docs/adr/0033-signed-and-encrypted.md.
+
+@derive(Copy, Eq, Show)
+pub enum Wrap {
+    /// "multipart/signed" with a signature of S/MIME, and of OpenPGP.
+    SignedCms, SignedPgp
+    /// One file of S/MIME. Only the file itself says whether it is signed or encrypted.
+    Cms
+    /// "multipart/encrypted" of OpenPGP.
+    SealedPgp
+}
+
+/// A part of a message that is signed or encrypted.
+@derive(Copy, Eq, Show)
+pub struct Wrapped {
+    pub wrap: Wrap
+    /// It is the whole message. When it is not, somebody can have put text beside what was signed, and nothing here shows which is which.
+    pub whole: bool
+    /// What was signed, with its own headers, in the raw message. Nothing when that is inside the file.
+    pub from: u64
+    pub to: u64
+    /// The part with the signature, or the one that is encrypted.
+    pub seal: u64
+}
+
+/// The first part that is signed or encrypted. What a message that is attached holds is not looked at.
+pub fn Message.wrapped(m: Message) -> Option<Wrapped> {
+    for i in 0..m.parts.len() {
+        let p: view Part = m.parts[i]
+        let whole: bool = i == 0 && !m.cut
+        if is_cms(p) { return .Some(Wrapped { wrap: .Cms, whole, from: 0, to: 0, seal: i }) }
+        if p.kind != "multipart/signed" && p.kind != "multipart/encrypted" { continue }
+        let kids: Vec<u64> = [n for n in i + 1..m.parts.len() if m.parts[n].parent == i]
+        if kids.len() < 2 { continue }
+        let first: view Part = m.parts[kids[0]]
+        let second: view Part = m.parts[kids[1]]
+        // A third part is outside the signature, and is shown all the same.
+        let alone: bool = whole && kids.len() == 2
+        let wrap: Option<Wrap> = if p.kind == "multipart/encrypted" {
+            if first.kind == "application/pgp-encrypted" { .Some(.SealedPgp) } else { .None }
+        } else {
+            match second.kind {
+                "application/pkcs7-signature" | "application/x-pkcs7-signature" => .Some(.SignedCms),
+                "application/pgp-signature" => .Some(.SignedPgp),
+                _ => .None,
+            }
+        }
+        if wrap is .Some(w) { return .Some(Wrapped { wrap: w, whole: alone, from: first.head, to: first.to, seal: kids[1] }) }
+    }
+    .None
+}
+
+/// Some programs give the file a kind that says nothing, and then its name says it.
+priv fn is_cms(p: Part) -> bool {
+    p.kind == "application/pkcs7-mime" || p.kind == "application/x-pkcs7-mime" || (p.kind == "application/octet-stream" && p.filename.lower() == "smime.p7m")
+}
+
+/// What was signed, with the ends of lines that it had when it was signed. A server can have changed those on the way.
+pub fn Wrapped.signed(w: Wrapped, raw: [u8]) -> Vec<u8> { with_crlf(raw[w.from..w.to]) }
+
+pub fn with_crlf(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(b.len() + b.len() / 40)
+    let at: u64 = 0
+    while at < b.len() {
+        let nl: u64 = b.find_byte(at, b.len(), '\n')
+        if nl == b.len() {
+            out.push_bytes(b[at..])
+            break
+        }
+        out.push_bytes(b[at..nl])
+        if nl == at || b[nl - 1] != '\r' { out.push('\r') }
+        out.push('\n')
+        at = nl + 1
+    }
+    out
+}
+
+/// Whether it is worth looking for a file that a whole message was put in. The fields that say so are at the start.
+pub fn may_be_in_a_file(raw: [u8]) -> bool {
+    let start: str = std.text.from_utf8_lossy(raw[0..std.num.min(raw.len(), LOOKED_AT)]).lower()
+    start.contains("pkcs7-mime") || start.contains("smime.p7m")
+}
+
+priv const LOOKED_AT: u64 = 65_536
+
+/// The message with `content` in place of its body. What was signed or encrypted is a part with fields of its own, and only those that say what kind
+/// of thing it is are taken from there: another subject or sender in it would be believed.
+pub fn Message.with_inside(m: Message, raw: [u8], content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(m.parts[0].from + content.len())
+    fields_of(raw[0..m.parts[0].from], false, mut out)
+    let none: Vec<Header> = []
+    let body: u64 = read_headers(content, 0, content.len(), mut none)
+    fields_of(content[0..body], true, mut out)
+    out.push_bytes(b"\r\n")
+    out.push_bytes(content[body..])
+    out
+}
+
+/// The fields that are about the content, or all the others.
+priv fn fields_of(head: [u8], about_content: bool, mut out: Vec<u8>) {
+    let at: u64 = 0
+    let taken: bool = false
+    while at < head.len() {
+        let end: u64 = std.num.min(head.find_byte(at, head.len(), '\n') + 1, head.len())
+        let line: [u8] = head[at..end]
+        at = end
+        if blank(line) { continue }
+        if line[0] != ' ' && line[0] != '\t' { taken = std.text.from_utf8_lossy(line[0..std.num.min(line.len(), 8)]).lower() == "content-" }
+        if taken != about_content { continue }
+        out.push_bytes(line)
+        if line[line.len() - 1] != '\n' { out.push_bytes(b"\r\n") }
+    }
+}
+
+/// The key of a sender that came in the field "Autocrypt", as bytes, when it is for `address`.
+pub fn Message.key_in_header(m: Message, address: str) -> Option<Vec<u8>> {
+    let p: Params = parse_params("x;${header_raw(m.headers, "autocrypt")}")
+    if param(p, "addr").lower() != address.lower() { return .None }
+    let b: Vec<u8> = decode_base64(param(p, "keydata"), MAX_KEY)
+    if b.len() == 0 { .None } else { .Some(b) }
+}
+
+/// The largest file of keys that is read.
+pub const MAX_KEY: u64 = 262_144

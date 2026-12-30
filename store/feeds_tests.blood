@@ -1,0 +1,111 @@
+namespace store
+
+priv const HARBOUR: str = "https://example.org/feed.xml"
+
+priv fn article(n: i64) -> core.Article { core.Article { id: "a$n", title: "Boat $n", link: "https://example.org/$n", html: "<p>Rope number $n</p>", at: .Some(NOW - 1000 + n) } }
+
+priv fn articles(from: i64, to: i64) -> core.Feed { core.Feed { title: "The harbour", articles: [article(n) for n in from..to] } }
+
+priv fn lines_in(mut s: Store, folder: i64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } { s.threads(.Folder { id: folder }, .None, 100)? }
+
+test "feeds: with no account at all an address gets a folder with its articles, each once, and only the newest are unread" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        assert s.feeds()?.len() == 0 && s.next_feed(NOW)? is .None && s.next_feed_at()? is .None && s.feed_account()? == 0
+        let (id, undo): (str, Option<i64>) = s.follow_feed("example.org/feed.xml", "me", "follow-feed", NOW)?
+        assert undo is .Some(_) && s.next_feed(NOW)? is .Some(f) && f.address == HARBOUR && f.called() == "example.org"
+        assert s.feed_came(id, HARBOUR, articles(0, 15), NOW)? == 15
+        let f: NewsFeed = s.feeds()?[0].clone()
+        assert f.name == "The harbour" && f.there == "" && f.asked == NOW && s.feed_account()? == s.accounts()?[0].id
+        let box: Vec<Folder> = [x.clone() for x in s.folders(.None)? if x.id == f.folder]
+        assert box.len() == 1 && box[0].name == "The harbour" && box[0].total == 15 && box[0].unread == FIRST_UNREAD.to_i64()
+        // The next time two are new, and one has another title.
+        let more: core.Feed = articles(5, 17)
+        more.articles[0].title = "Changed"
+        assert s.feed_came(id, HARBOUR, more, NOW + FEED_EVERY)? == 2 && lines_in(mut s, f.folder)?.len() == 17
+        assert s.feeds()?[0].folder == f.folder && s.feed_came(id, HARBOUR, articles(5, 17), NOW + 2 * FEED_EVERY)? == 0
+        // What was moved is not new.
+        let first: i64 = lines_in(mut s, f.folder)?[0].newest.id
+        let _ = s.change([first], .Archive, "me", "archive", NOW)?
+        assert s.feed_came(id, HARBOUR, articles(5, 17), NOW + 3 * FEED_EVERY)? == 0 && lines_in(mut s, f.folder)?.len() == 16
+        assert s.threads(.Inboxes { accounts: [s.feed_account()?] }, .None, 9)?.len() == 0
+    }
+}
+
+test "feeds: each is asked for once an hour, sooner when it went wrong, and the one that has waited longest comes first" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, _): (str, Option<i64>) = s.follow_feed(HARBOUR, "me", "follow-feed", NOW)?
+        let (b, _): (str, Option<i64>) = s.follow_feed("https://example.com/", "me", "follow-feed", NOW)?
+        let _ = s.feed_came(a, HARBOUR, articles(0, 1), NOW)?
+        assert s.next_feed(NOW)? is .Some(f) && f.id == b
+        s.feed_failed(b, "it does not answer", NOW + 5)?
+        assert s.next_feed(NOW + FEED_AGAIN)? is .None && s.next_feed_at()? == .Some(NOW + 5 + FEED_AGAIN)
+        assert s.next_feed(NOW + 5 + FEED_AGAIN)? is .Some(f) && f.id == b && f.problem == "it does not answer"
+        assert s.next_feed(NOW + FEED_EVERY + 5)? is .Some(f) && f.id == b
+        let _ = s.feed_came(b, "https://example.com/rss", articles(0, 1), NOW + FEED_EVERY)?
+        // It has the same title, so its folder is called something else, and it was found at another address.
+        assert [f.name.clone() for f in s.folders(.None)? if f.role.len() == 0] == ["The harbour", "The harbour 2"]
+        assert s.next_feed(NOW + FEED_EVERY)? is .Some(f) && f.id == a
+        for f in s.feeds()? { if f.id == b { assert f.at() == "https://example.com/rss" && f.address == "https://example.com/" && f.problem == "" } }
+        // Asking for it by hand does not wait, and is no change.
+        assert s.follow_feed("example.com", "me", "follow-feed", NOW + FEED_EVERY + 1)?.1 is .None && s.next_feed(NOW + FEED_EVERY + 1)? is .Some(f) && f.id == b
+        // A clock that was set back does not make it wait for days.
+        assert s.next_feed(NOW - 90_000)? is .Some(_)
+    }
+}
+
+test "feeds: one that is not followed any more keeps its articles and takes no more, and undoing it goes on where it was" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (id, _): (str, Option<i64>) = s.follow_feed(HARBOUR, "me", "follow-feed", NOW)?
+        let _ = s.feed_came(id, HARBOUR, articles(0, 3), NOW)?
+        let folder: i64 = s.feeds()?[0].folder
+        let undo: Option<i64> = s.unfollow_feed(id, "me", "unfollow-feed", NOW)?
+        assert s.feeds()?.len() == 0 && s.feed_came(id, HARBOUR, articles(0, 9), NOW)? == 0 && lines_in(mut s, folder)?.len() == 3
+        s.feed_failed(id, "gone", NOW)?
+        let _ = s.undo(undo ?? 0)?
+        assert s.feeds()?[0].folder == folder && s.feeds()?[0].problem == "" && s.feed_came(id, HARBOUR, articles(0, 4), NOW + 1)? == 1
+        // With the account goes all of it, and it can begin again.
+        let home: i64 = s.feed_account()?
+        s.remove_account(home)?
+        assert s.feeds()?.len() == 0 && s.feed_account()? == 0
+        let (again, _): (str, Option<i64>) = s.follow_feed(HARBOUR, "me", "follow-feed", NOW)?
+        assert again == id && s.feed_came(id, HARBOUR, articles(0, 3), NOW)? == 3
+    }
+}
+
+test "feeds: an account of the owner's own that is called Feeds is left alone, and what is no address is refused" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let own: i64 = s.add_account("Feeds", "me@example.com")?
+        for bad in ["", "hello", "ftp://example.org/x", "https://a b.example.org", "https://me@example.org/", "javascript:alert(1)"] {
+            let r: Result<(str, Option<i64>), Error> = try s.follow_feed(bad, "me", "follow-feed", NOW)
+            assert r is .Err(.Invalid)
+        }
+        let _ = s.follow_feed("feed://example.org/x", "me", "follow-feed", NOW)?
+        assert s.feeds()?[0].address == "https://example.org/x" && s.feed_account()? != own && [a.name.clone() for a in s.accounts()?] == ["Feeds", "Feeds 2"]
+    }
+}
+
+test "feeds: a feed that gives everything a new name each time fills its folder and no more" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (id, _): (str, Option<i64>) = s.follow_feed(HARBOUR, "me", "follow-feed", NOW)?
+        assert s.came(id, HARBOUR, articles(0, 8), 10, NOW)? == 8 && s.feeds()?[0].problem == ""
+        // Two of these fit.
+        assert s.came(id, HARBOUR, articles(100, 108), 10, NOW)? == 2
+        assert s.came(id, HARBOUR, articles(200, 208), 10, NOW)? == 0
+        let f: NewsFeed = s.feeds()?[0].clone()
+        assert f.problem.contains("full, with 10") && [x.total for x in s.folders(.None)? if x.id == f.folder] == [10]
+        // What is moved away makes room, and the real limit is a large one.
+        let first: i64 = lines_in(mut s, f.folder)?[0].newest.id
+        let _ = s.change([first], .Archive, "me", "archive", NOW)?
+        assert s.came(id, HARBOUR, articles(200, 208), 10, NOW)? == 1 && s.feed_came(id, HARBOUR, articles(300, 320), NOW)? == 20 && s.feeds()?[0].problem == ""
+    }
+}
