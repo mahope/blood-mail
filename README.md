@@ -187,6 +187,9 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `Ctrl` with a click, `Ctrl+A` | Mark one more, or everything that is loaded |
 | `E`, `Z` | Archive, undo |
 | `Del` or `#` | Delete: move to the bin |
+| `Shift+V` | Move to a folder. Write part of its name. Those used last come first |
+| `B` | Star, or take the star off the thread |
+| `!` | Mark as spam. In the folder for spam: not spam, so back where it was |
 | `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
 | `Y` | See who waits for an answer |
 | `I` | Say that the thread needs no answer. In the bin: put back where it was |
@@ -206,7 +209,7 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 | `G` | All inboxes |
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
 | `Ctrl+Shift+Y` | Send once more what can have arrived already, after the window has said so. Also while you write |
-| `B` | Take back what an agent is sending |
+| `B` | Take back what an agent is sending, as long as it can be |
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
 | `V` | Update now, when there is a new version |
@@ -216,9 +219,12 @@ Without the copy, keys do not scroll a message. One line per message, all inboxe
 `H` and `Ctrl+Shift+Enter` offer four times that fit the hour, and you can type another one, such as "fri 9". The line under what you type says how it was
 understood. A thread that has come back says why in its row: "Snoozed until now", or "Back with an answer". This is kept [on this computer only](#until-later).
 
-When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
+When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I`, `U`, `B`, `!` and `Shift+V` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
+
+Labels are in `Ctrl+K` and in the menu of the right button. One that is on all the lines is taken off, and a new name makes a label. Only what of a
+thread is in the list is moved: your answers stay in sent mail. An account that only reads keeps its mail where it is, and says so.
 
 After a change a line at the bottom says what was done, with a button for `Z`. It stays for ten seconds, and as long as the pointer is on it.
 Several changes right after each other are one line, and `Z` takes them back one by one. Later, "Undo" with what it undoes is near the top of `Ctrl+K`.
@@ -561,6 +567,7 @@ password it is `mail account sending 1 smtps://smtp.gmail.com`. What you signed 
 build/mail archive 1885266562394960                        # takes it out of the inbox, and nothing else
 build/mail label Travel 1885266562394960                   # puts a label on, and makes it if it is not there
 build/mail move 12 1885266562394960 --from 9               # puts on the label of folder 12 and takes off that of 9
+build/mail spam 1885266562394960                           # to the folder for spam. With --off, back where it was
 build/mail folder make 1 Travel/Norway
 build/mail folder rename 12 Trips                          # and those inside it
 build/mail folder remove 12                                # the mail stays. This cannot be undone
