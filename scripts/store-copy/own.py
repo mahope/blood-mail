@@ -11,7 +11,7 @@ LINK = pathlib.Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Progr
 NAME = "Blood Mail"
 ASK = f"Vil du gå tilbage til Blood Mail {FROM}?\n\nDine mails, kladder og indstillinger bliver, som de er. Blood Mail lukkes, og den gamle udgave åbnes. Det tager omkring et minut."
 DONE = f"Du har nu Blood Mail {FROM} igen.\n\nDine mails, kladder og indstillinger er, som de var."
-WAITS = "Der er en mail, som er ved at blive sendt. Intet er ændret.\n\nVent, til den er sendt, og prøv så igen."
+WAITS = "Der er en mail, som er ved at blive sendt. Intet er ændret.\n\nVent, til den er sendt, eller fortryd den, og prøv så igen."
 NOT_ME = f"Blood Mail {TO} er ikke den udgave, der bruges nu. Intet er ændret."
 NOT_NOW = "Det lykkedes ikke. Blood Mail er, som den var.\n\nSkriv til os, så hjælper vi."
 LOOK = "Det lykkedes ikke helt. Dine mails er der stadig.\n\nLad Blood Mail være lukket, og skriv til os, så hjælper vi."
@@ -31,9 +31,10 @@ def is_mine(j):
 
 
 def on_the_way():
-    """Mail that a server may have begun with. What only waits for a time that was chosen stays in the store, and the program from before sends it."""
+    """Mail that has not been sent yet, but may leave at any moment. What waits for a time that was chosen stays in the store, and the program from
+    before sends it. What has been sent, and only has to be tidied up, has no draft any more. Both programs do that in the same way."""
     c = reading(STORE)
-    try: return c.execute("SELECT count(*) FROM posts WHERE NOT (stage = 'waiting' AND draft <> 0 AND at > ? AND lost = 0 AND remote = '')", (time.time() + 600,)).fetchone()[0]
+    try: return c.execute("SELECT count(*) FROM posts WHERE draft <> 0 AND NOT (stage = 'waiting' AND at > ? AND lost = 0 AND remote = '')", (time.time() + 600,)).fetchone()[0]
     finally: c.close()
 
 
