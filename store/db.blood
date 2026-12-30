@@ -40,8 +40,23 @@ priv fn from_engine(e: bsqlite.Error) -> Error {
 
 /// One open store. Only one process may write to a file at a time.
 /// `held` is the number of the hold while the file is copied, and `holds` how many there have been: see `backup.blood`.
+/// `rest` is about what a removed account left, and `away` says that the file is not open: see `clean.blood`.
 /// `quiet` is whether nothing may be written, because the version is on trial, and `later` is what waits to be logged: see `trial.blood`.
-pub linear struct Store { priv db: bsqlite.Database, priv lock: std.os.Fd, priv held: Option<i64> = .None, priv holds: i64 = 0, priv quiet: bool = false, priv later: Vec<Entry> = [] }
+/// `told` is who messages were written to, as far as it has been read: see `sent_to.blood`.
+pub linear struct Store {
+    priv db: bsqlite.Database
+    priv lock: std.os.Fd
+    priv held: Option<i64> = .None
+    priv holds: i64 = 0
+    priv rest: Rest = Rest {}
+    priv away: bool = false
+    priv quiet: bool = false
+    priv later: Vec<Entry> = []
+    priv bursts: Vec<Burst> = []
+    priv told: Map<i64, (i64, str)> = Map.new()
+    /// How many steps have begun inside each other.
+    priv deep: i64 = 0
+}
 
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { db, lock, .. } = move s
@@ -100,20 +115,31 @@ priv fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
 priv fn num(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
 priv fn flag(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.bool(b) }
 
-priv fn begin(mut s: Store) needs { std.sys.Fs } fails { Error } { script(mut s, "BEGIN IMMEDIATE")? }
+/// One inside another is a part of it: it can be undone alone, and is kept only with the whole.
+priv fn begin(mut s: Store) needs { std.sys.Fs } fails { Error } {
+    script(mut s, if s.deep == 0 { "BEGIN IMMEDIATE" } else { "SAVEPOINT part_${s.deep}" })?
+    s.deep += 1
+}
+
+/// What follows is one step, until [[Store.end_step]]: a program that ends before that has done nothing of it.
+pub fn Store.begin_step(mut s: Store) needs { std.sys.Fs } fails { Error } { begin(mut s)? }
+
+/// Keeps all that was done since [[Store.begin_step]], or, when it went wrong, nothing of it.
+pub fn Store.end_step<T>(mut s: Store, move r: Result<T, Error>) -> T needs { std.sys.Fs } fails { Error } { finish(mut s, move r)? }
 
 /// Drops the work of a transaction that went wrong, and gives the failure to report. If this fails
 /// too, the work is still not saved: opening the file again drops it.
 priv fn roll_back(mut s: Store, why: Error) -> Error needs { std.sys.Fs } {
-    let r: Result<(), Error> = try script(mut s, "ROLLBACK")
+    let r: Result<(), Error> = try script(mut s, if s.deep == 0 { "ROLLBACK" } else { "ROLLBACK TO part_${s.deep}; RELEASE part_${s.deep}" })
     if r is .Ok(_) { why.clone() } else { .Database { why: "${why.text()}, and the store must be opened again" } }
 }
 
 /// Ends a transaction: keeps the work when it went well, and undoes all of it when it did not.
 priv fn finish<T>(mut s: Store, move r: Result<T, Error>) -> T needs { std.sys.Fs } fails { Error } {
+    s.deep -= 1
     match move r {
         .Ok(v) => {
-            let done: Result<(), Error> = try script(mut s, "COMMIT")
+            let done: Result<(), Error> = try script(mut s, if s.deep == 0 { "COMMIT" } else { "RELEASE part_${s.deep}" })
             if done is .Err(e) {
                 fail roll_back(mut s, e)
             }
