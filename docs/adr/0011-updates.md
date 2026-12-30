@@ -47,9 +47,9 @@ same key, and the other way round. Nothing in the JSON is read before the signat
 can be replaced: the spare signs a release that has a new key beside it. If a key is stolen, the thief can sign until every program has a
 version without it. No list of withdrawn keys is fetched, because whoever can hold back a release can hold that back too.
 
-**0.1.5 has a new key, and the spare signs it.** (0.1.4 was built with it and never published.) The tool that signed 0.1.0 to 0.1.3 was built on a computer that more people could reach, and it
+**0.1.4 has a new key, and the spare signed it.** The tool that signed 0.1.0 to 0.1.3 was built on a computer that more people could reach, and it
 read the key where it could also reach the network. Nothing says that the key was taken, and nothing can show that it was not. So the key was
-replaced. Those versions take 0.1.5 because they know the spare. Two things follow from how versions stand beside each other:
+replaced. Those versions take 0.1.4 because they know the spare. Two things follow from how versions stand beside each other:
 
 - *Going back.* When the version before came as an update, its description is signed with the old key, and it is looked at again before the owner goes back
   to it. The program does not know the old key any more. It knows the SHA-256 of the four descriptions that were published with it, and goes back to
@@ -225,7 +225,7 @@ owner has to have a way back that does not wait for us. `mail update back` still
   new in it. A kill before that is written down leaves the copy, and one after it is brought to an end by the next start.
 - When the system has closed the key for the passwords, versions before 0.1.4 cannot read them. Then it says to open the key first.
 
-The copy has everything that was in the store then, also mail and accounts that the owner has removed since, and takes as much room. It goes at the first start or the first day after
+The copy has everything that was in the store then, also mail and accounts that the owner has removed since ([ADR 26](0026-what-a-removed-account-leaves.md)), and takes as much room. It goes at the first start or the first day after
 the seven days, counted from when the new version had worked and not from when it was last looked at. Copies from before 0.1.3 are kept and removed in the same way, but cannot be gone back to: what waits in them
 has another form, and that has not been tried. A backup that the new version made cannot be read by the version before.
 
@@ -249,6 +249,7 @@ was not its own, and could not be opened. We cannot change those programs, so th
 3. `mail.db.next` is changed. Its log is emptied and removed, its format is looked at, and it is written to the disk.
 4. The store gets one more name, `mail.db.before`. That is a hard link, so it takes no room. A disk that cannot do that gets one more copy, and the room for it is asked for before anything is made. The name is noted.
 5. `mail.db.next` gets the name `mail.db`. That is one step of the system: the name is never without a store. What was the store has the name `mail.db.before` left.
+6. The changed store gets an empty log that is closed to others. The database would make one by itself at the first change, with the rights of the folder. An empty log is no part of any store, so it does no harm beside a copy that is put back.
 
 Wherever this stops, `mail.db` is the whole store from before or the whole changed one, and there is nothing of the new version in a log. When the program is ended, a store that is changed always has a noted copy too. A test stops it at every step, by ending
 the program and by a loss of power, and then does what the old programs do.
@@ -261,7 +262,7 @@ used, or the second copy by hand. The test has one disk, which does what it is t
 What is left of `mail.db.next` goes at the next start of a trial, before it is seen how much room there is, when a version is chosen, and when the program is used and no version is on trial. The
 versions until 0.1.3 do not know that name, so with those it can stay until the next update.
 
-**From then until the trial has ended nothing is written in the store**, so there is no log beside it that the copy could get. The store itself refuses to write,
+**From then until the trial has ended nothing is written in the store**, so there is nothing in the log beside it that the copy could get. The store itself refuses to write,
 whatever asks for it:
 
 - The access check and the lines in the audit log come before the action as always, but the lines are kept in memory. Right after the trial has ended, and before anything else is written, they are written in their order and with
@@ -273,7 +274,7 @@ whatever asks for it:
 - There is room for 1,000 lines. After that the owner cannot look at more until the trial has ended. It does not end by itself then, because a window that works
   has ended it long before.
 - "Sync now" and the start of a backup write in the store too, so they end the trial first, as a change does.
-- A thread that was put away comes back when the trial has ended. A request from an agent that is out of date is marked as that the next time it is opened.
+- A thread that was put away comes back when the trial has ended. What a removed account left is cleared away from then on ([ADR 26](0026-what-a-removed-account-leaves.md)). A request from an agent that is out of date is marked as that the next time it is opened.
 
 **A store that is a link to a file in another place is not used.** The changed file would take the place of the link, and the mail would move to another disk without a word. The engine does not open such a file either, but only says that
 it could not. So a version on trial says why and is not tried again, and one that is installed by hand says the same. A link to the whole folder works.
@@ -317,6 +318,9 @@ the store has a newer format than it: a version that changed the store itself wa
 
 SQLite locks 512 bytes at 1 GiB in the file, and never has anything in the page where they are. On Windows nobody can read bytes that are locked, so the
 copy leaves them out. Without that no store of more than 1 GiB could be copied there.
+
+The database has a second file beside a store, `-shm`, on Linux and macOS and never on Windows. An empty one that is there on Windows stops the first
+change of the store, as if another program were using it. So none is made there for the copy that is changed, and one that is left and cannot be removed is said.
 
 ## What this does not stop
 

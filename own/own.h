@@ -4,6 +4,10 @@
 
 /* Keeps the memory of this process out of core dumps: 1 is done, 0 is that this system is not handled, -1 is failed. */
 int32_t mail_own_no_dumps(void);
+/* From now on this process gets no more memory than this, or than it may have already when that is less: 1 is done, 0 is that this system is not handled, -1 is failed. */
+int32_t mail_own_most_memory(uint64_t bytes);
+/* Ends this process at once with 0, without waiting for anything in it. */
+void mail_own_leave(void);
 /* Whether it is so now: 1 or 0, and -1 is that this system does not say. */
 int32_t mail_own_has_no_dumps(void);
 
@@ -34,6 +38,9 @@ void mail_own_let_go(int64_t handle);
 void mail_own_ignore_breaks(void);
 /* Whether the connection is one that Windows calls metered: 1 or 0, and -1 is that the system does not say. */
 int32_t mail_own_costs(void);
+/* How many bytes of memory the computer has when `whole` is 1, and otherwise how many programs can get now without anything
+   else having to give way. -1 is that the system does not say. */
+int64_t mail_own_memory(int32_t whole);
 
 /* The key store of the system, which can close some bytes so that only this user on this computer, or only this app on this
    phone, opens them again. How long what is in `out` is, 0 is that the system has none, and -1 is that it did not work or
@@ -49,6 +56,14 @@ int32_t mail_own_keeps(const uint8_t *some, size_t length);
    and 1 to open, and 2 and 3 are the same two with a key that is only for asking whether it works. */
 typedef int64_t (*mail_own_store)(int32_t what, const uint8_t *in, size_t length, uint8_t *out, size_t room);
 void mail_own_use_store(mail_own_store store);
+
+/* On Android a process without rights is also on the side of Java. `ask` takes a question there and says how long the answer is, or 0 when none came in
+   so many thousandths of a second. The same thread then gets it with `take`, which says 1 when `out` was exactly that long. Nothing answers on the others. */
+typedef uint64_t (*mail_own_ask)(const uint8_t *asked, size_t length, uint64_t patience_ms);
+typedef int32_t (*mail_own_take)(uint8_t *out, size_t room);
+void mail_own_use_apart(mail_own_ask ask, mail_own_take take);
+uint64_t mail_own_ask_apart(const uint8_t *asked, size_t length, uint64_t patience_ms);
+int32_t mail_own_take_apart(uint8_t *out, size_t room);
 
 /* Whether the system says that the disk with a file or folder is encrypted: 1 or 0, and -1 is that it does not say. It only
    asks. */

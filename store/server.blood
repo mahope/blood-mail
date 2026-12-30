@@ -63,14 +63,38 @@ pub fn Store.can_be_called(mut s: Store, name: str) needs { std.sys.Fs } fails {
 /// Makes an account that is a copy of one on a server.
 pub fn Store.add_server(mut s: Store, name: str, address: str, at: Login, read_only: bool, provider: str = "") -> i64 needs { std.sys.Fs } fails { Error } {
     s.can_be_called(name)?
-    if provider.len() > 0 { is_ready(mut s, provider)? }
+    begin(mut s)?
+    let r: Result<i64, Error> = try put_server(mut s, name, address, at, read_only, provider)
+    finish(mut s, r)?
+}
+
+/// Makes an account that came from another device, with the addresses that it sends from and where it sends, or nothing of it. An address that is none, and
+/// a place to send through that is none, are left out.
+pub fn Store.receive_account(mut s: Store, name: str, address: str, at: Login, provider: str, senders: Vec<str>, outlet: Option<Login>) -> i64 needs { std.sys.Fs } fails { Error } {
+    s.can_be_called(name)?
     begin(mut s)?
     let r: Result<i64, Error> = try {
-        let id: i64 = new_account(mut s, name, address)?
-        let _ = run(mut s, "INSERT INTO servers(account, url, user, remote, read_only, state, listed, last, round, synced, problem, asked, provider) VALUES(?, ?, ?, '', ?, '', 0, '', 1, 0, '', 1, ?)", [num(id), txt(at.url), txt(at.user), flag(read_only), txt(provider)])?
+        let id: i64 = put_server(mut s, name, address, at, true, provider)?
+        for a in senders {
+            let one: Result<(), Error> = try s.set_sender(id, a, true)
+            if one is .Err(e) && !(e is .Invalid(_)) { fail e.clone() }
+        }
+        if outlet is .Some(o) {
+            let one: Result<(), Error> = try s.set_outlet(id, o)
+            if one is .Err(e) && !(e is .Invalid(_)) { fail e.clone() }
+        }
+        // In the same step, or it would look like one that the owner does not share.
+        s.set_device_share(DeviceShare { account: id, shared: true })?
         id
     }
     finish(mut s, r)?
+}
+
+priv fn put_server(mut s: Store, name: str, address: str, at: Login, read_only: bool, provider: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    if provider.len() > 0 { is_ready(mut s, provider)? }
+    let id: i64 = new_account(mut s, name, address)?
+    let _ = run(mut s, "INSERT INTO servers(account, url, user, remote, read_only, state, listed, last, round, synced, problem, asked, provider) VALUES(?, ?, ?, '', ?, '', 0, '', 1, 0, '', 1, ?)", [num(id), txt(at.url), txt(at.user), flag(read_only), txt(provider)])?
+    id
 }
 
 pub fn Store.set_read_only(mut s: Store, account: i64, on: bool) needs { std.sys.Fs } fails { Error } {
@@ -105,7 +129,8 @@ pub fn Store.set_synced(mut s: Store, account: i64, now: i64) needs { std.sys.Fs
     let _ = run(mut s, "UPDATE servers SET synced = ?, problem = '', asked = 0 WHERE account = ?", [num(now), num(account)])?
 }
 
-/// Takes an account and all its mail out of the store. The server keeps its own.
+/// Takes an account and all its mail out of the store. The server keeps its own, and is not told. What is left in the file is cleared away
+/// afterwards, with [[Store.index_again]] and [[Store.clear_file]].
 pub fn Store.remove_account(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
     if ints(mut s, "SELECT id FROM accounts WHERE id = ?", [num(account)])?.len() == 0 { fail .NotFound { what: "account $account" } }
     // An account that is read-only sends nothing, so what waited there is a draft again.
@@ -113,6 +138,7 @@ pub fn Store.remove_account(mut s: Store, account: i64) needs { std.sys.Fs } fai
     if waits > 0 && ints(mut s, "SELECT read_only FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) == .Some(0) {
         fail .Invalid { why: "${if waits == 1 { "a message has" } else { "$waits messages have" }} not been sent from this account yet. Wait for that, or make the account read-only first" }
     }
+    let rest: Rest = Rest { left: .Index, second: s.rest.second }
     begin(mut s)?
     let r: Result<(), Error> = try {
         for m in ints(mut s, "SELECT id FROM messages WHERE account = ?", [num(account)])? { forget(mut s, m)? }
@@ -122,24 +148,37 @@ pub fn Store.remove_account(mut s: Store, account: i64) needs { std.sys.Fs } fai
         for t in ["folder_links", "folders", "labels", "thread_links", "wanted", "skipped", "looks", "notices", "changes", "servers", "tallies", "posts", "identities", "people", "signatures", "signs", "sign_uses", "outlets", "senders", "agent_posts", "agent_people", "label_tasks", "snoozes", "snooze_undos", "letters", "letter_undos", "watches"] {
             let _ = run(mut s, "DELETE FROM $t WHERE account = ?", [num(account)])?
         }
+        s.told.all_new = s.told.on
         // The next account can get its number.
+        forget_mine(mut s, account)?
         forget_agents(mut s, account)?
         forget_drafts(mut s, account)?
+        leave_pieces(mut s, account)?
+        s.forget_told()
         let _ = run(mut s, "DELETE FROM accounts WHERE id = ?", [num(account)])?
+        // Together with the rest, so it is never forgotten.
+        write_rest(mut s, rest)?
     }
     finish(mut s, r)?
+    s.rest = rest
 }
 
 /// Takes one message out of every table.
 priv fn forget(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
     let old: State = state_of(mut s, id)?
     set_state(mut s, id, old, State { seen: old.seen, flagged: old.flagged, folders: [], labels: [] })?
+    let threads: Vec<i64> = ints(mut s, "SELECT thread FROM messages WHERE id = ?", [num(id)])?
     for a in ints(mut s, "SELECT account FROM messages WHERE id = ?", [num(id)])? { add_to_tally(mut s, "messages", a, -1)? }
-    for sql in ["DELETE FROM words WHERE rowid = ?", "DELETE FROM marks WHERE rowid = ?", "DELETE FROM raw WHERE id = ?", "DELETE FROM held WHERE message = ?", "DELETE FROM lost WHERE message = ?", "DELETE FROM copies WHERE message = ?", "DELETE FROM letters WHERE id = ?", "DELETE FROM messages WHERE id = ?"] {
+    for sql in ["DELETE FROM raw WHERE id = ?", "DELETE FROM held WHERE message = ?", "DELETE FROM lost WHERE message = ?", "DELETE FROM copies WHERE message = ?", "DELETE FROM letters WHERE id = ?", "DELETE FROM messages WHERE id = ?"] {
         let _ = run(mut s, sql, [num(id)])?
     }
+    unindex(mut s, id)?
     forget_about(mut s, id)?
     forget_files(mut s, id)?
+    for t in threads { forget_facts(mut s, id, t)? }
+    if s.told.on { s.told.went.push(id) }
+    // The number can be given to another message.
+    let _ = s.whom.remove(id)
     let _ = run(mut s, "DELETE FROM changes WHERE message = ?", [num(id)])?
     for u in ints(mut s, "SELECT undo FROM undo_items WHERE message = ?", [num(id)])? { drop_undo(mut s, u, id)? }
 }
@@ -147,7 +186,7 @@ priv fn forget(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
 /// Undoing a change skips a message that is gone, or where the change never came through.
 priv fn drop_undo(mut s: Store, undo: i64, message: i64) needs { std.sys.Fs } fails { Error } {
     let _ = run(mut s, "DELETE FROM undo_items WHERE undo = ? AND message = ?", [num(undo), num(message)])?
-    if ints(mut s, "SELECT message FROM undo_items WHERE undo = ? LIMIT 1", [num(undo)])?.len() == 0 {
+    if is_used_up(mut s, undo)? {
         let _ = run(mut s, "UPDATE undos SET done = 1 WHERE id = ?", [num(undo)])?
     }
 }
@@ -281,7 +320,8 @@ priv fn pending_into(mut s: Store, account: i64, folder: i64) -> bool needs { st
     false
 }
 
-/// A local folder that something is waiting to be moved to, and that the server does not have.
+/// A local folder that something is waiting to be moved to, and that the server does not have. One inside a folder that waits for something, such as
+/// another name, is made after that.
 pub fn Store.folder_to_make(mut s: Store, account: i64) -> Option<Folder> needs { std.sys.Fs } fails { Error } {
     let linked: Vec<i64> = ints(mut s, "SELECT folder FROM folder_links WHERE account = ?", [num(account)])?
     for id in tasks(mut s, account)? {
@@ -290,12 +330,12 @@ pub fn Store.folder_to_make(mut s: Store, account: i64) -> Option<Folder> needs 
             let _ = run(mut s, "DELETE FROM label_tasks WHERE folder = ?", [num(id)])?
             continue
         }
-        for f in s.folders(.Some(account))? { if f.id == id { return .Some(f.clone()) } }
+        for f in s.folders(.Some(account))? { if f.id == id && !parent_waits(mut s, account, f.name)? { return .Some(f.clone()) } }
     }
     for p in open_changes(mut s, account, 0)? {
         for id in p.wanted.folders {
             if (p.all != 0 && p.was.folders.contains(id)) || linked.contains(id) || p.was.folders == p.wanted.folders { continue }
-            for f in s.folders(.Some(account))? { if f.id == id { return .Some(f.clone()) } }
+            for f in s.folders(.Some(account))? { if f.id == id && !parent_waits(mut s, account, f.name)? { return .Some(f.clone()) } }
         }
     }
     .None
@@ -304,6 +344,8 @@ pub fn Store.folder_to_make(mut s: Store, account: i64) -> Option<Folder> needs 
 /// Notes that the server has made a folder, also one that is a label. False when it gave a folder that we know as another one.
 pub fn Store.folder_made(mut s: Store, account: i64, folder: i64, remote: str) -> bool needs { std.sys.Fs } fails { Error } {
     if links(mut s, account)?.contains(remote) { return false }
+    // It was removed here while it was made. It comes back as one that another program made, so that nobody has a folder that is not seen.
+    if ints(mut s, "SELECT id FROM folders WHERE id = ?", [num(folder)])?.len() == 0 { return true }
     let _ = run(mut s, "DELETE FROM folder_links WHERE folder = ?", [num(folder)])?
     let _ = run(mut s, "INSERT INTO folder_links(folder, account, remote) VALUES(?, ?, ?)", [num(folder), num(account), txt(remote)])?
     true
@@ -633,7 +675,7 @@ pub fn Store.knows_folders(mut s: Store, account: i64, list: Vec<Seen>) -> bool 
 
 /// A change that the server does not have for certain.
 /// `all` is the folder with every message in an account with labels, and otherwise 0.
-priv struct Open { id: i64, message: i64, undo: i64, sending: bool, was: State, wanted: State, base: str, touched: bool, all: i64 }
+struct Open { id: i64, message: i64, undo: i64, sending: bool, was: State, wanted: State, base: str, touched: bool, all: i64 }
 
 /// Those of one message, or of the whole account when `message` is 0. Oldest first.
 priv fn open_changes(mut s: Store, account: i64, message: i64) -> Vec<Open> needs { std.sys.Fs } fails { Error } {
@@ -659,11 +701,11 @@ priv fn open_changes(mut s: Store, account: i64, message: i64) -> Vec<Open> need
 }
 
 /// Whether a change only puts labels on and takes them off, and the message stays among all mail.
-priv fn Open.labels(c: Open) -> bool { c.all != 0 && c.was.folders.contains(c.all) && c.wanted.folders.contains(c.all) }
+fn Open.labels(c: Open) -> bool { c.all != 0 && c.was.folders.contains(c.all) && c.wanted.folders.contains(c.all) }
 
 /// What `on` becomes with a change. Moving says where the message ends, and the rest only says what
 /// is different. So do labels.
-priv fn Open.over(c: Open, on: State) -> State {
+fn Open.over(c: Open, on: State) -> State {
     let out: State = on.clone()
     if c.was.seen != c.wanted.seen { out.seen = c.wanted.seen }
     if c.was.flagged != c.wanted.flagged { out.flagged = c.wanted.flagged }
@@ -680,23 +722,34 @@ priv fn Open.over(c: Open, on: State) -> State {
     out
 }
 
-/// Takes the server's state, and shows it with the waiting changes on top.
+/// The server's state as it will be when what is open is done.
+priv fn with_changes(mut s: Store, account: i64, id: i64, base: State) -> State needs { std.sys.Fs } fails { Error } {
+    let out: State = base.clone()
+    for c in open_changes(mut s, account, id)? { out = c.over(out) }
+    out
+}
+
+/// The same for a message that is on a server.
+priv fn on_server_soon(mut s: Store, account: i64, id: i64) -> Option<State> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT base FROM held WHERE message = ?", [num(id)])?
+    if r.len() == 0 { return .None }
+    .Some(with_changes(mut s, account, id, parse_state(text(r, 0, 0))?)?)
+}
+
+/// Takes the server's state, and shows it with the waiting changes on top, and then what is only marked here.
 priv fn rebase(mut s: Store, account: i64, id: i64, base: State) needs { std.sys.Fs } fails { Error } {
     let _ = run(mut s, "UPDATE held SET base = ? WHERE message = ?", [txt(base.text()), num(id)])?
-    let new: State = base.clone()
-    for c in open_changes(mut s, account, id)? { new = c.over(new) }
+    let server: State = with_changes(mut s, account, id, base)?
+    let new: State = with_marks(mut s, account, id, server, true)?
     let old: State = state_of(mut s, id)?
     if old != new { set_state(mut s, id, old, new)? }
 }
 
-/// What a message would look like with only the server's state and the changes that are left, if it
+/// What a message would look like with only the server's state, the changes that are left and what is only marked here, if it
 /// is on a server.
 priv fn underneath(mut s: Store, account: i64, id: i64) -> Option<State> needs { std.sys.Fs } fails { Error } {
-    let r: bsqlite.RowSet = rows(mut s, "SELECT base FROM held WHERE message = ?", [num(id)])?
-    if r.len() == 0 { return .None }
-    let out: State = parse_state(text(r, 0, 0))?
-    for c in open_changes(mut s, account, id)? { out = c.over(out) }
-    .Some(out)
+    let .Some(server) = on_server_soon(mut s, account, id)? else { return .None }
+    .Some(with_marks(mut s, account, id, server, false)?)
 }
 
 priv fn base_of(mut s: Store, id: i64) -> State needs { std.sys.Fs } fails { Error } {
@@ -800,6 +853,8 @@ priv fn compared(mut s: Store, account: i64, message: i64) -> bool needs { std.s
 
 priv fn close_change(mut s: Store, c: Open, state: str) needs { std.sys.Fs } fails { Error } {
     let _ = run(mut s, "UPDATE changes SET state = ? WHERE id = ?", [txt(state), num(c.id)])?
+    // It was not made, so what was marked here before counts again.
+    if state != "sent" { uncover(mut s, s.message(c.message)?.account, c.message, c.undo)? }
 }
 
 // ---- changes for the server

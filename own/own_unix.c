@@ -8,6 +8,10 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -26,10 +30,22 @@ int32_t mail_own_has_no_dumps(void) {
     if (getrlimit(RLIMIT_CORE, &now) != 0) { return -1; }
     return now.rlim_cur == 0 && now.rlim_max == 0 && prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0;
 }
+
+int32_t mail_own_most_memory(uint64_t bytes) {
+    struct rlimit most;
+    if (getrlimit(RLIMIT_DATA, &most) != 0) { return -1; }
+    /* What the system allows already can be less, and nobody may ask for more than that. */
+    if (most.rlim_max > bytes) { most.rlim_max = bytes; }
+    if (most.rlim_cur > most.rlim_max) { most.rlim_cur = most.rlim_max; }
+    return setrlimit(RLIMIT_DATA, &most) == 0 ? 1 : -1;
+}
 #else
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
+int32_t mail_own_most_memory(uint64_t bytes) { (void)bytes; return 0; }
 #endif
+
+void mail_own_leave(void) { _exit(0); }
 
 /* Whoever owns a file can change its mode, so the owner counts first. */
 int32_t mail_own_check_handle(uint64_t handle) {
@@ -65,6 +81,36 @@ void mail_own_ignore_breaks(void) {
 /* On Linux only a service on D-Bus knows, and not every computer has it. */
 int32_t mail_own_costs(void) { return -1; }
 
+#ifdef __APPLE__
+int64_t mail_own_memory(int32_t whole) {
+    vm_statistics64_data_t v;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    vm_size_t page = 0;
+    uint64_t all = 0;
+    size_t size = sizeof(all);
+    if (whole) { return sysctlbyname("hw.memsize", &all, &size, NULL, 0) == 0 ? (int64_t)all : -1; }
+    mach_port_t host = mach_host_self();
+    int64_t out = -1;
+    if (host_page_size(host, &page) == KERN_SUCCESS && host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &n) == KERN_SUCCESS) {
+        out = (int64_t)(((uint64_t)v.free_count + v.inactive_count + v.purgeable_count) * page);
+    }
+    mach_port_deallocate(mach_task_self(), host);
+    return out;
+}
+#else
+int64_t mail_own_memory(int32_t whole) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    char line[128];
+    long long kb = -1;
+    if (f == NULL) { return -1; }
+    while (fgets(line, sizeof(line), f) != NULL) {
+        if (sscanf(line, whole ? "MemTotal: %lld kB" : "MemAvailable: %lld kB", &kb) == 1) { break; }
+    }
+    fclose(f);
+    return kb < 0 ? -1 : (int64_t)kb * 1024;
+}
+#endif
+
 static mail_own_store asked;
 void mail_own_use_store(mail_own_store store) { asked = store; }
 int64_t mail_own_wrap(const uint8_t *plain, size_t length, uint8_t *out, size_t room) { return asked ? asked(0, plain, length, out, room) : 0; }
@@ -75,6 +121,12 @@ int32_t mail_own_keeps(const uint8_t *some, size_t length) {
     int64_t n = length > 0 && length <= 256 ? asked(2, some, length, closed, sizeof(closed)) : -1;
     return n > 0 && asked(3, closed, (size_t)n, again, sizeof(again)) == (int64_t)length && memcmp(some, again, length) == 0;
 }
+
+static mail_own_ask ask_there;
+static mail_own_take take_there;
+void mail_own_use_apart(mail_own_ask ask, mail_own_take take) { ask_there = ask; take_there = take; }
+uint64_t mail_own_ask_apart(const uint8_t *asked_for, size_t length, uint64_t patience_ms) { return ask_there ? ask_there(asked_for, length, patience_ms) : 0; }
+int32_t mail_own_take_apart(uint8_t *out, size_t room) { return take_there ? take_there(out, room) : 0; }
 
 #if defined(__linux__) && !defined(__ANDROID__)
 /* A disk can lie on others: a volume on an encrypted one is encrypted. All that it lies on have to be. */

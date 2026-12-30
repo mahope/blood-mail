@@ -10,6 +10,20 @@
 
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
+void mail_own_leave(void) { TerminateProcess(GetCurrentProcess(), 0); }
+
+/* The job is kept open for as long as the process lives. It is inside the one that the window has made, which ends it with the window. */
+int32_t mail_own_most_memory(uint64_t bytes) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION most = {0};
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job == NULL) { return -1; }
+    most.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    most.BasicLimitInformation.ActiveProcessLimit = 1;
+    most.ProcessMemoryLimit = (SIZE_T)bytes;
+    if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &most, sizeof(most)) && AssignProcessToJobObject(job, GetCurrentProcess())) { return 1; }
+    CloseHandle(job);
+    return -1;
+}
 
 /* The three that are let in: this user, SYSTEM and Administrators. */
 typedef struct {
@@ -180,6 +194,15 @@ int32_t mail_own_costs(void) {
     return out;
 }
 
+int64_t mail_own_memory(int32_t whole) {
+    MEMORYSTATUSEX m = {0};
+    m.dwLength = sizeof(m);
+    if (!GlobalMemoryStatusEx(&m)) { return -1; }
+    if (whole) { return (int64_t)m.ullTotalPhys; }
+    /* When the page file is full too, no program gets what is free. */
+    return (int64_t)(m.ullAvailPhys < m.ullAvailPageFile ? m.ullAvailPhys : m.ullAvailPageFile);
+}
+
 void mail_own_use_store(mail_own_store store) { (void)store; }
 
 /* For this user, and never for the whole computer: then every user of it could open it. It never asks anyone anything. */
@@ -196,6 +219,8 @@ static int64_t through(int open, const uint8_t *in, size_t length, uint8_t *out,
     return n;
 }
 
+uint64_t mail_own_ask_apart(const uint8_t *asked, size_t length, uint64_t patience_ms) { (void)asked; (void)length; (void)patience_ms; return 0; }
+int32_t mail_own_take_apart(uint8_t *out, size_t room) { (void)out; (void)room; return 0; }
 int64_t mail_own_wrap(const uint8_t *plain, size_t length, uint8_t *out, size_t room) { return through(0, plain, length, out, room); }
 int64_t mail_own_unwrap(const uint8_t *closed, size_t length, uint8_t *out, size_t room) { return through(1, closed, length, out, room); }
 int32_t mail_own_keeps(const uint8_t *some, size_t length) {
