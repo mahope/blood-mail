@@ -150,12 +150,9 @@ their names, and the search says which it left out. When some mail is not on the
 the search says so. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
-Words with letters such as æ, ø and å are found without them too: `soren` and `soeren` find Søren. A word that no mail has is read as the nearest
-one that is there, and the window says so. `--best`, and "Best first" in the window, put what has the words in the subject or in names before
-what has them in the text.
-
-All of the text is searched. The end of long messages is in a second index, in `mail.db.search` beside the store. The daemon makes it in the
-background, and waits while there is little memory or less than 10 GB free on the disk. It can always be deleted: it is made again from the mail.
+A search looks through the subject, the names, the first 256 KB of the text, and the names of files. The rest of a longer text and the words in
+files are not searched yet. Words with letters such as æ, ø and å are found as they are written. On the command line, `--best` puts what has the
+words in the subject or in names before what has them in the text.
 
 What a search looks through, the start of each message in a list, and the list of files are written down when mail
 comes. Mail that is already here keeps what was written then, also when a new version reads mail better. A message that
@@ -202,6 +199,9 @@ their keys, but `Ctrl+K` does. The keys:
 | Right button, menu key, `Shift+F10` | What can be done with what is there: a message, words, a link, a picture, a file, a folder |
 | `E`, `Z` | Archive, undo |
 | `Del` or `#` | Delete: move to the bin |
+| `Shift+V` | Move to a folder. Write part of its name. Those used last come first |
+| `B` | Star, or take the star off the thread |
+| `!` | Mark as spam. In the folder for spam: not spam, so back where it was |
 | `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
 | `Y` | See who waits for an answer |
 | `I` | Say that the thread needs no answer. In the bin: put back where it was |
@@ -221,7 +221,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `G` | All inboxes |
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
 | `Ctrl+Shift+Y` | Send once more what can have arrived already, after the window has said so. Also while you write |
-| `B` | Take back what an agent is sending |
+| `B` | Take back what an agent is sending, as long as it can be |
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
 | `V` | Update now, when there is a new version |
@@ -236,9 +236,14 @@ Unread mail from people is bold. What a list or a machine sent has only the mark
 A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
 Without that it would be far down in the list, and nobody would see it. When many come at once, somebody has moved old mail to the account, and they stay where their dates put them.
 
-When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
+When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I`, `U`, `B`, `!` and `Shift+V` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
+
+When no folder has the name that you write for `Shift+V`, it makes one. The menu of the right button on a folder makes one in it, gives it another name, or deletes it when it is empty; `Ctrl+K` does the same for the folder that is open.
+Labels are in `Ctrl+K` and in the menu of the right button. One that is on all the lines is taken off, and a new name makes a label. Only what of a
+thread is in the list is moved: your answers stay in sent mail. An account that only reads keeps its mail where it is, and says so. A star
+on it is kept on this computer.
 
 After a change a line at the bottom says what was done, with a button for `Z`. It stays for ten seconds, and as long as the pointer is on it.
 Several changes right after each other are one line, and `Z` takes them back one by one. Later, "Undo" with what it undoes is near the top of `Ctrl+K`.
@@ -313,7 +318,7 @@ macros is only saved, and the window says why. When there are several, the keys 
 
 `Shift+P`, or Files on the left, lists the files in all mail, newest first, with who sent each and its subject. `/` narrows them by one kind,
 or by the words of a search: `from:`, `account:`, `after:`, and also `kind:` with picture, document, sheet, archive or other, `larger:` and
-`smaller:`. They work in every search. The words are looked for in the whole message, and the names of its files are a part of it. `Enter` goes to the
+`smaller:`. They work in every search. The words are looked for in the message, and the names of its files are a part of it, but not what is in the files. `Enter` goes to the
 message. Small pictures that belong to signatures and the layout are left out until you ask for them.
 
 `Ctrl+Shift+F` adds a file to what you write. On Windows and a Mac that is the system's own dialog, and `Ctrl+V` also takes files and
@@ -590,6 +595,7 @@ password it is `mail account sending 1 smtps://smtp.gmail.com`. What you signed 
 build/mail archive 1885266562394960                        # takes it out of the inbox, and nothing else
 build/mail label Travel 1885266562394960                   # puts a label on, and makes it if it is not there
 build/mail move 12 1885266562394960 --from 9               # puts on the label of folder 12 and takes off that of 9
+build/mail spam 1885266562394960                           # to the folder for spam. With --off, back where it was
 build/mail folder make 1 Travel/Norway
 build/mail folder rename 12 Trips                          # and those inside it
 build/mail folder remove 12                                # the mail stays. This cannot be undone
@@ -794,8 +800,8 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [spikes/html](spikes/html) | Can Windows' web view show hostile HTML mail without scripts or network traffic? |
 | [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
 
-Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, folders can be made, renamed and
-removed only where they are labels, as at Gmail, and mail in other
+Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, a folder that is not a label
+can be removed only when it is empty, and mail in other
 character sets that was fetched by an older version keeps the subject, the name and the search words that were noted then.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
