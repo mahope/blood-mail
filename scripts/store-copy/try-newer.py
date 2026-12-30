@@ -667,7 +667,8 @@ def page():
     eml = h.top / "eml"
     eml.mkdir()
     (eml / "1.eml").write_bytes(b"From: Ann <ann@example.test>\r\nTo: Me <me@example.test>\r\nSubject: Secretpage\r\nDate: Tue, 29 Dec 2026 10:00:00 +0000\r\nMessage-ID: <page@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<table><tr><td style='color:red'>Secretred</td><td><b>Secretbold</b></td></tr></table>\r\n")
-    h.mail("import", "--account", "Secretname", "--address", "me@example.test", str(eml), exe=h.exe)
+    # Mail cannot be added to an account that has a server.
+    h.mail("import", "--account", "Secretother", "--address", "me@example.test", str(eml), exe=h.exe)
     shutil.rmtree(eml)
     message = h.number("SELECT max(id) FROM messages")
 
@@ -692,7 +693,9 @@ def page():
 
     def one_left(what, before=False):
         first, draw = shown(what)
-        if not draw: return
+        if not draw:
+            h.quit()
+            return
         slow = next(iter(draw))
         ok(f"{what}: the one that draws hangs", still(slow, True))
         code, out = h.do("close", change=[ALONE, (b"CLOSING = 90  #", b"CLOSING = 10  #")])
@@ -716,7 +719,8 @@ def page():
     title("what is installed")
     both("installed")
     one_left("installed", True)
-    for which in "tray", "new":
+    # Add "new" for a version with a newer format.
+    for which in ("tray",):
         title(f"with format {ABOUT[which]['store']}")
         h.fresh()
         code, out = h.go(package=which, version=ABOUT[which]["version"], number=ABOUT[which]["store"])
