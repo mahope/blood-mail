@@ -23,9 +23,9 @@ PARTS = [
 ROWS = [("Item", "Quantity", "Price"), ("Mahogany hull", "1", "4200.00"), ("Mast, spruce", "2", "815.50"), ("Rigging wire", "120", "9.75"), ("Varnish", "6", "88.00")]
 split = lambda s: [w for w in re.split(r"[^\w]+", s.casefold()) if w]
 WANT = split(" ".join([TITLE] + PARTS + [c for r in ROWS for c in r]))
-HTML = "<!doctype html><html><head><meta charset='utf-8'><style>body{font-family:%s;font-size:11pt} td{padding:2pt 14pt}</style></head><body><h1>" + TITLE + "</h1>" + "".join(f"<p>{p}</p>" for p in PARTS) + "<table>" + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in ROWS) + "</table></body></html>"
-pathlib.Path("letter.html").write_text(HTML % "'DejaVu Sans',sans-serif", encoding="utf-8")
-pathlib.Path("serif.html").write_text((HTML % "'Liberation Serif',serif").replace("<body>", "<body style='text-align:justify;letter-spacing:.2px'>"), encoding="utf-8")
+HTML = "<!doctype html><html><head><meta charset='utf-8'><style>body{font-family:FAMILY;font-size:11pt} td{padding:2pt 14pt}</style></head><body><h1>" + TITLE + "</h1>" + "".join(f"<p>{p}</p>" for p in PARTS) + "<table>" + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in ROWS) + "</table></body></html>"
+pathlib.Path("letter.html").write_text(HTML.replace("FAMILY", "'DejaVu Sans',sans-serif"), encoding="utf-8")
+pathlib.Path("serif.html").write_text(HTML.replace("FAMILY", "'Liberation Serif',serif").replace("<body>", "<body style='text-align:justify;letter-spacing:.2px'>"), encoding="utf-8")
 made = []
 
 
