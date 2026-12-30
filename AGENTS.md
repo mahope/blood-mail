@@ -150,6 +150,8 @@ tests both in a few seconds, without building anything.
   an `Answer` or a call to the daemon, because those are copied. An account is tried with `NewAccount` in `daemon/join.blood` and in no other way.
 - A password is never in an argument, a message, the log or the database. Nor is the token of an agent: the database has its hash.
 - A released step in `store/schema.blood` is never edited. Add a new one.
+- The search index is called `words` and `marks`, or `words_b` and `marks_b` after an account was removed. Ask with `Store.words()` and `Store.marks()`, also in a new step of the schema. What is
+  left of a removed account is never said to be gone before `Store.clear_file` has ended ([ADR 26](docs/adr/0026-what-a-removed-account-leaves.md)).
 - Test data is invented: only `example.com`, `example.org` and `example.test`.
 - A version is put in place only by `daemon.renew`, and only when nobody has the store open. The copy of a store is never put back without looking at the
   store first ([ADR 11](docs/adr/0011-updates.md)).
