@@ -10,6 +10,16 @@
 
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
+int32_t mail_own_step_back(void) {
+    /* Not PROCESS_MODE_BACKGROUND_BEGIN: that also takes nearly all of its memory away. 33 is ProcessIoPriority, and 1 is low. */
+    typedef LONG (WINAPI *Set)(HANDLE, int, void *, ULONG);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    Set set = nt == NULL ? NULL : (Set)(void *)GetProcAddress(nt, "NtSetInformationProcess");
+    ULONG low = 1;
+    if (set != NULL) { set(GetCurrentProcess(), 33, &low, sizeof(low)); }
+    return SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) ? 1 : -1;
+}
+
 void mail_own_leave(void) { TerminateProcess(GetCurrentProcess(), 0); }
 
 /* The job is kept open for as long as the process lives. It is inside the one that the window has made, which ends it with the window. */

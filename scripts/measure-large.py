@@ -60,6 +60,11 @@ def main():
         began = time.monotonic()
         subprocess.run([BENCH, "fill-large", store, COUNT], check=True)
         print(f"the store: {size(store, store + '-wal')} MB, made in {time.monotonic() - began:.0f} s, {shutil.disk_usage(home).free // 1_000_000_000} GB free", flush=True)
+        ready = os.environ.get("MEASURE_INDEX")
+        if ready:
+            for end in ("", "-wal"):
+                if os.path.exists(ready + end):
+                    shutil.copyfile(ready + end, store + ".search" + end)
         found = asked(MAIL, store, env, home)
         if EARLIER:
             print("the program before the change, with the same index", flush=True)

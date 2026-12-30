@@ -1,97 +1,117 @@
 namespace daemon
 
-// Reads all of the mail for the second index of the store, so that a search finds what stands at the end of a long message and in files. It is work
-// that can wait: one task does it, a little at a time, rests as long as it works, and stops while there is little memory or little room on the
-// disk. The task never sees the store. The main loop hands it some messages, and puts what it read in the index.
+// The daemon's side of the second index, which has all of the text of the mail and of the files in it. A process of its own makes it and looks in it:
+// see seeker.blood. One task talks to that process, and the main loop hands the task what to say and takes in what came back. The main loop never waits
+// for either. It has the store, so it is the one that reads the mail, a little at a time.
 
-/// What the task is to read, and what it has read. `ready` is that it is time to open the index, `over` that the program is closing, and `vain`
-/// that no process can be started for the files.
-struct Bench { wanted: Vec<(i64, Vec<u8>)> = [], done: Vec<store.Share> = [], busy: bool = false, ready: bool = false, over: bool = false, vain: bool = false }
+/// What is between the main loop and the task. `out` is to be said, and `got` was heard. `up` counts how often a process has begun, and `down` how often
+/// one has gone.
+struct Bench { out: Vec<Vec<u8>> = [], got: Vec<Vec<u8>> = [], up: u64 = 0, down: u64 = 0, over: bool = false }
 
-/// Where the main loop is with it. `left` is what was read and is not in the index yet, the next of it last. `more` is that
-/// the last step had something to do, so there can be another. Nothing is done before `until`.
-struct Reading { wires: Wires, left: Vec<store.Share> = [], opened: bool = false, any: bool = false, more: bool = false, pause: u64 = 0, until: u64 = 0 }
+/// Where the main loop is with it. `up` is which process it talks to, or 0. `from` is the last message that was listed for it, or nothing when all are.
+/// `wants` are the messages it has asked for. `asked` are questions without an answer yet, and `late` that somebody got a search without them.
+struct Reading { wires: Wires, up: u64 = 0, from: Option<i64> = .None, news: u64 = 0, wants: Vec<i64> = [], asked: Vec<str> = [], late: bool = false, busy: bool = false, more: bool = false, pause: u64 = 0, until: u64 = 0 }
+
+/// A search that waits for the index.
+struct Awaited { id: i64, call: actions.Call, until: u64 }
 
 /// The window comes first when the program starts.
 priv const FIRST: u64 = 1_500_000_000
-/// So much is read at a time, unless one message is larger. Everybody else waits while it is taken out of the store.
-priv const MOST_AT_ONCE: u64 = 16
-priv const BYTES_AT_ONCE: i64 = 2_000_000
-/// The main loop puts words in the index for so long at a time. Then it looks whether anybody wants something, for as long again.
-priv const BITE: u64 = 10_000_000
+/// So long a search waits for the index. Then it is answered without, and whoever watches is told when there is more.
+const LOOK_NS: u64 = 200_000_000
+/// So many messages are listed at a time, and mail is read from the store for so long.
+priv const LISTED: u64 = 1000
+priv const READ_NS: u64 = 10_000_000
 /// When one step takes longer than this, the disk is slow or somebody else needs it. Then there is a pause, each twice as long as the one before.
 priv const SLOW: u64 = 200_000_000
 priv const MOST_PAUSE: u64 = 30_000_000_000
-/// After so many files in a row for which no process could be started, no more are tried until the program is started again.
-priv const MOST_IN_VAIN: u64 = 3
-/// No rest is longer than this, however long a message took.
-priv const MOST_REST: u64 = 2_000_000_000
-/// It goes on when there is more than this to spare.
-priv const LEAST_MEMORY: u64 = 700_000_000
-priv const LEAST_ROOM: u64 = 10_000_000_000
-/// How long until one that could not be used is opened again.
-priv const REOPENS: u64 = 600_000_000_000
-/// How long until it is looked again.
-priv const HELD_UP: u64 = 30_000_000_000
-/// Text from the files of one message.
-priv const MOST_FROM_FILES: u64 = 2_097_152
-priv const MOST_FILES: u64 = 50
+/// So often it is seen whether there is something to say, while the process works.
+priv const PEEK_NS: u64 = 10_000_000
+/// How long until another process is started when one has ended, twice as long each time.
+priv const AGAIN: u64 = 2_000_000_000
+priv const MOST_AGAIN: u64 = 600_000_000_000
+/// One that has worked for so long has not failed at once.
+priv const WORKED: u64 = 60_000_000_000
 
-/// Whether there is enough of both. A system that does not say is not asked for more than it has said.
-priv fn is_roomy(path: str) -> bool needs { own.Guard } {
-    if own.room(path) is .Some(n) && n < LEAST_ROOM { return false }
-    if own.memory() is .Some((spare, whole)) { spare >= least_memory(whole) } else { true }
+/// How the process is started, or nothing where there is none.
+fn seeker_of(reader: Option<aside.Aside>) -> Option<aside.Aside> {
+    if reader is .Some(a) && a.program.len() > 0 { .Some(aside.Aside { args: [SEEKING], ..a.clone() }) } else { .None }
 }
 
-/// How much memory has to be to spare. Some computers are always nearly full, and there it is a part of what they have.
-fn least_memory(whole: u64) -> u64 { std.num.min(LEAST_MEMORY, whole / 10) }
+// ---- the task
 
-/// Reads what it is given until the bell rings.
-fn read_for_index(bench: std.sync.Mutex<Bench>, stir: i32, bell: i32, tell: i32, path: str, reader: Option<aside.Aside>) needs { own.Guard, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
-    let kid: Option<std.sys.IoChild> = .None
-    read_on(bench, stir, bell, tell, path, reader, mut kid)
-    aside.let_go(move kid)
-}
-
-priv fn read_on(bench: std.sync.Mutex<Bench>, stir: i32, bell: i32, tell: i32, path: str, reader: Option<aside.Aside>, mut kid: Option<std.sys.IoChild>) needs { own.Guard, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+/// Has a process running until the bell rings.
+fn carry(bench: std.sync.Mutex<Bench>, stir: i32, bell: i32, tell: i32, seeker: aside.Aside) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     if !rests(bell, FIRST) { return }
-    let in_vain: u64 = 0
-    bench.with({ mut b => b.ready = true })
-    poke(tell)
+    let again: u64 = AGAIN
     while true {
-        let list: Vec<(i64, Vec<u8>)> = bench.with({ mut b => std.mem.replace(mut b.wanted, []) })
-        if list.len() == 0 {
-            // It would only hold on to its memory.
-            aside.let_go(std.mem.replace(mut kid, .None))
+        let began: u64 = std.sys.Clock.now()
+        let kid: Option<std.sys.IoChild> = seeker.begins({ || bench.with({ mut b => b.over }) })
+        if move kid is .Some(c) {
+            bench.with({ mut b =>
+                b.out = []
+                b.got = []
+                b.up += 1
+            })
+            poke(tell)
+            talk(mut c, bench, stir, bell, tell)
+            std.sys.IoChild.abort(move c)
+            bench.with({ mut b => b.down = b.up })
+            poke(tell)
+        }
+        if bench.with({ mut b => b.over }) { return }
+        again = if std.sys.Clock.now() - began > WORKED { AGAIN } else { std.num.min(again * 2, MOST_AGAIN) }
+        if !rests(bell, again) { return }
+    }
+}
+
+/// Says what there is to say and hears what comes back, until one of them has gone.
+priv fn talk(mut c: std.sys.IoChild, bench: std.sync.Mutex<Bench>, stir: i32, bell: i32, tell: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    let said: u64 = 0
+    let idle: bool = false
+    while true {
+        let list: Vec<Vec<u8>> = bench.with({ mut b => std.mem.replace(mut b.out, []) })
+        for one in list {
+            idle = false
+            said += 1
+            if !aside.hands_all(mut c, one, { || bench.with({ mut b => b.over }) }) { return }
+        }
+        if bench.with({ mut b => b.over }) { return }
+        if idle || said == 0 {
             let r: Option<net.Heard> = try net.pause(.Some(bell), .Some(stir), std.sys.Clock.now() + HOUR)
             drain(stir)
             if r is .None || r is .Some(.Stopped) { return }
             continue
         }
-        while !is_roomy(path) { if !rests(bell, HELD_UP) { return } }
-        let began: u64 = std.sys.Clock.now()
-        let done: Vec<store.Share> = []
-        for (id, raw) in list {
-            let w: store.Words = words_in(raw, { data, sort =>
-                if in_vain >= MOST_IN_VAIN { .Later } else {
-                    let got: FileWords = file_words(reader, mut kid, sort, data, { || bench.with({ mut b => b.over }) })
-                    in_vain = if got is .Later { in_vain + 1 } else { 0 }
-                    got
-                }
-            })
-            done.append_move(store.shares_of(id, w))
+        let r: Result<u64, std.sys.IoError> = try c.read_stdout_within(mut heard, PEEK_NS)
+        match r {
+            .Ok(n) => if n == 0 { return },
+            .Err(e) => if !(e.kind is .TimedOut) { return } else { continue },
         }
-        done.reverse()
-        // Half of it is worth nothing when the program closes.
-        if bench.with({ mut b => b.over }) { return }
-        let took: u64 = std.sys.Clock.now() - began
-        bench.with({ mut b =>
-            b.done = std.mem.replace(mut done, [])
-            if in_vain >= MOST_IN_VAIN { b.vain = true }
-        })
-        poke(tell)
-        if !rests(bell, std.num.min(took, MOST_REST)) { return }
+        let any: bool = false
+        while heard.len() >= 8 {
+            let n: u64 = Parcel { data: heard.view_of()[0..8].to_vec() }.length()
+            if n == 0 || n > MOST_HEARD { return }
+            if heard.len() < 8 + n { break }
+            let one: Vec<u8> = heard.view_of()[8..8 + n].to_vec()
+            heard.consume(8 + n)
+            // It has heard everything, and there is nothing to do.
+            if one[0] == 'S' && one.len() > 18 { idle = Parcel { data: one.clone(), at: 1 }.length() == said && one[18] == 1 }
+            bench.with({ mut b => b.got.push(one.clone()) })
+            any = true
+        }
+        if any { poke(tell) }
     }
+}
+
+/// What the process says at a time is never longer than this.
+priv const MOST_HEARD: u64 = 268_435_456
+
+/// The number that is next, without reading on.
+priv fn Parcel.length(p: Parcel) -> u64 {
+    let q: Parcel = p.clone()
+    q.count()
 }
 
 /// False when the bell rang.
@@ -100,48 +120,11 @@ priv fn rests(bell: i32, ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std
     !(r is .None || r is .Some(.Stopped))
 }
 
-/// What came of reading a file. `Later` is that no process could be started for it, and that says nothing about the file.
-enum FileWords { All { text: str }, Some { text: str }, None, Later }
-
-priv fn file_words(reader: Option<aside.Aside>, mut kid: Option<std.sys.IoChild>, sort: extract.Sort, data: [u8], gives_up: || -> bool) -> FileWords needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
-    let .Some(a) = reader else { return .None }
-    match a.reads(mut kid, sort, data, gives_up) {
-        .Read(f) => if f.cut || f.gaps { .Some { text: f.text.clone() } } else { .All { text: f.text.clone() } },
-        .Refused(_) | .Failed => .None,
-        .NotStarted => .Later,
-    }
-}
-
-/// All the words of a message. One that cannot be read has none, and is not tried again. `reads` reads one file.
-fn words_in(raw: Vec<u8>, reads: |[u8], extract.Sort| -> FileWords) -> store.Words {
-    let r: Result<core.Message, core.TooLarge> = try core.parse(raw)
-    let .Ok(m) = move r else { return store.Words { subject: "", sender: "", recipients: "", body: "" } }
-    let w: store.Words = store.words_of_message(m, raw)
-    if m.is_cut() { w.missed += 1 }
-    let n: u64 = 0
-    for f in m.attachments(raw) {
-        if !has_words(f.name, f.kind) { continue }
-        n += 1
-        let sort: Option<extract.Sort> = extract.sort_of(f.name, f.kind)
-        if n > MOST_FILES || w.files.len() >= MOST_FROM_FILES || sort is .None {
-            w.missed += 1
-            continue
-        }
-        let got: FileWords = if sort is .Some(x) { reads(m.parts[f.part].bytes(raw), x) } else { .None }
-        if got is .All { text } | .Some { text } { w.files.push("$text\n") }
-        if !(got is .All { .. }) { w.missed += 1 }
-        if got is .Later { w.again = true }
-    }
-    if w.files.len() > 0 { w.files = store.both_ways(w.files) }
-    w
-}
-
-/// Whether somebody would look for the words in a file like this.
-priv fn has_words(name: str, kind: str) -> bool { extract.sort_of(name, kind) is .Some(_) || core.file_kind(name, kind) is .Document | .Sheet }
+// ---- the main loop
 
 /// How long the main loop can wait when this is how long it would.
 fn Reading.patience(r: Reading, other: Option<u64>, now: u64) -> Option<u64> {
-    let own: u64 = if r.until > now { r.until - now } else if r.left.len() > 0 { BITE } else if r.more { 0 } else { return other }
+    let own: u64 = if r.until > now { r.until - now } else if r.more { 0 } else { return other }
     .Some(std.num.min(other ?? own, own))
 }
 
@@ -151,63 +134,141 @@ fn Reading.took(mut r: Reading, ns: u64, now: u64) {
     r.until = now + r.pause
 }
 
-/// Does one step, if it is time. What does nothing says nothing about the disk.
-fn Hall.mind_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+/// Hands something to the task.
+priv fn Reading.says(r: Reading, bench: std.sync.Mutex<Bench>, move b: Vec<u8>) needs { std.sys.Net } {
+    let one: Vec<u8> = sealed(move b)
+    bench.with({ mut x => x.out.push(std.mem.replace(mut one, [])) })
+    poke(r.wires.stir_far)
+}
+
+/// Takes in what came from the process, and does one step of what it needs, if it is time for that. Answers never wait.
+fn Hall.mind_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    // A version that is being tried leaves everything as it is.
+    if h.trial is .Some(_) { return }
+    let any: bool = h.hears_index(mut r, bench)
     let began: u64 = std.sys.Clock.now()
-    if began < r.until { return }
-    r.more = h.steps_on(mut r, bench)
-    if r.more {
+    r.more = any
+    if r.up == 0 || began < r.until { return }
+    let done: Result<bool, store.Error> = try h.feeds_index(mut r, bench)
+    // The store says it again to somebody who can do something about it.
+    if done == .Ok(true) {
+        r.more = true
         let now: u64 = std.sys.Clock.now()
         r.took(now - began, now)
     }
 }
 
-/// Opens the index when it is time, takes in what was read, and hands out the next. True when there was something to do.
-priv fn Hall.steps_on(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) -> bool needs { own.Guard, std.sys.Fs, std.sys.Net, std.sys.Clock } {
-    // A version that is being tried leaves everything as it is.
-    if h.trial is .Some(_) { return false }
-    if !r.opened {
-        if !bench.with({ mut b => b.ready }) { return false }
-        r.opened = true
-        let path: str = store.search_path(h.config.store)
-        for name in store.search_files(h.config.store) { if !(std.os.target() is .Windows && name.ends_with("-shm")) && !own.make_file(name) { return true } }
-        let _ = h.store.open_search(path)
+/// True when something came that a client can be waiting for.
+priv fn Hall.hears_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) -> bool needs { std.sys.Net } {
+    let (up, down, got): (u64, u64, Vec<Vec<u8>>) = bench.with({ mut b => (b.up, b.down, std.mem.replace(mut b.got, [])) })
+    if r.up > 0 && (down >= r.up || up > r.up) {
+        h.store.end_apart()
+        r = Reading { wires: r.wires, until: r.until, pause: r.pause }
+        h.changed()
         return true
     }
-    if r.left.len() == 0 { r.left = bench.with({ mut b => std.mem.replace(mut b.done, []) }) }
-    if r.left.len() > 0 {
-        let end: u64 = std.sys.Clock.now() + BITE
-        h.store.keep_shares(mut r.left, { => std.sys.Clock.now() >= end })
-        r.any = true
-        if r.left.len() == 0 && bench.with({ mut b =>
-            b.busy = false
-            b.vain
-        }) { h.store.leave_files() }
-        return true
-    }
-    let busy: bool = bench.with({ mut b => b.busy })
-    if busy { return false }
-    let next: Vec<(i64, Vec<u8>)> = []
-    for id in h.store.to_read(MOST_AT_ONCE, BYTES_AT_ONCE) {
-        let raw: Result<Vec<u8>, store.Error> = try h.store.raw(id)
-        // One that went meanwhile is not there, and the index hears of that by itself.
-        if move raw is .Ok(b) { next.push((id, move b)) }
-    }
-    if next.len() == 0 {
-        // A search that is on the screen can find more now.
-        if r.any { h.changed() }
-        r.any = false
-        // After something went wrong with it, it is opened again in a while.
-        if !h.store.has_search() {
-            r.opened = false
-            r.until = std.sys.Clock.now() + REOPENS
-        }
+    if r.up == 0 {
+        if up == down { return false }
+        r.up = up
+        r.from = .Some(-1)
+        h.store.begin_apart()
+        let b: Vec<u8> = frame('O')
+        put_text(mut b, store.search_path(h.config.store))
+        r.says(bench, move b)
         return false
     }
-    bench.with({ mut b =>
-        b.wanted = std.mem.replace(mut next, [])
-        b.busy = true
-    })
-    poke(r.wires.stir_far)
+    for one in got {
+        let kind: u8 = one[0]
+        let p: Parcel = Parcel { data: one.clone(), at: 1 }
+        match kind {
+            'W' => { for id in p.nums() { r.wants.push(id) } }
+            'S' => {
+                let (_, news): (u64, u64) = (p.count(), p.count())
+                if p.data.len() < p.at + 2 { continue }
+                let (open, idle): (bool, bool) = (p.data[p.at] == 1, p.data[p.at + 1] == 1)
+                p.at += 2
+                let list: Vec<(i64, i64, i64)> = []
+                for _ in 0..p.many(24) { list.push((p.num(), p.num(), p.num())) }
+                let was: bool = h.store.is_apart()
+                h.store.apart_is(open && r.from is .None, news == r.news && r.from is .None, list)
+                // A search that is on the screen can find more now.
+                if !was && open || idle && r.busy { h.changed() }
+                r.busy = !idle
+            }
+            'A' => {
+                let key: str = p.text()
+                let word: bool = p.at < p.data.len() && p.data[p.at] == 1
+                p.at += 1
+                h.store.knows(key, if word { .Word { word: p.text() } } else { .Ids { list: p.nums() } })
+                r.asked = [k.clone() for k in r.asked if k != key]
+                if r.late && r.asked.len() == 0 {
+                    r.late = false
+                    h.changed()
+                }
+            }
+            _ => {}
+        }
+    }
+    got.len() > 0
+}
+
+/// Lists the mail for a process that is new, tells it what has happened since, and reads some of what it wants. True when there was something to do.
+priv fn Hall.feeds_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { store.Error } {
+    if r.from is .Some(from) {
+        let list: Vec<store.Listed> = h.store.listed_after(from, LISTED)?
+        if list.len() > 0 {
+            r.from = .Some(list[list.len() - 1].id)
+            let b: Vec<u8> = frame('L')
+            put_listed(mut b, list)
+            r.says(bench, move b)
+            return true
+        }
+        r.from = .None
+        r.busy = true
+        r.says(bench, frame('E'))
+        return true
+    }
+    if h.store.news_apart()? is .Some(x) {
+        r.news += 1
+        let b: Vec<u8> = frame(if x.afresh { 'F' } else { 'N' })
+        b.push_u64_le(r.news)
+        if x.afresh {
+            r.from = .Some(-1)
+            r.wants = []
+        } else {
+            b.push_u64_le(x.gone.len())
+            for id in x.gone { put_num(mut b, id) }
+            put_listed(mut b, x.came)
+        }
+        r.says(bench, move b)
+        return true
+    }
+    if r.wants.len() == 0 { return false }
+    let end: u64 = std.sys.Clock.now() + READ_NS
+    while r.wants.len() > 0 {
+        let last: Option<i64> = try r.wants.pop()
+        let id: i64 = last ?? 0
+        let raw: Result<Vec<u8>, store.Error> = try h.store.raw(id)
+        let b: Vec<u8> = frame('R')
+        put_num(mut b, id)
+        put_num(mut b, if h.store.is_in_spam(id)? { 1 } else { 0 })
+        // One that went meanwhile has nothing.
+        if raw is .Ok(x) { b.push_bytes(x) }
+        r.says(bench, move b)
+        if std.sys.Clock.now() >= end { break }
+    }
     true
+}
+
+/// Asks the process what a search is sure to need, and what it was found to need. True when there is something to wait for.
+fn Hall.asks_index(mut h: Hall, mut r: Reading, bench: std.sync.Mutex<Bench>, keys: Vec<str>) -> bool needs { std.sys.Net } {
+    let unknown: Vec<str> = h.store.unknown_of(keys)
+    for key in unknown {
+        if r.asked.contains(key) { continue }
+        r.asked.push(key.clone())
+        let b: Vec<u8> = frame('Q')
+        put_text(mut b, key)
+        r.says(bench, move b)
+    }
+    unknown.len() > 0
 }

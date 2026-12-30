@@ -1,0 +1,394 @@
+namespace daemon
+
+// The process that makes the second index and looks in it. It is this same program with one word, as for the files in `aside`. It has the file of
+// the index and no other: the mail comes from the daemon on its standard input, a message at a time, and it never sees the store. So whatever the
+// engine does with the file, however long that takes, nobody else waits for it. It ends when the daemon does, at once and wherever it is, because
+// the other end of its input is gone then. See docs/adr/0031-search-process.md.
+//
+// A frame is its length in eight bytes, one letter that says what it is, and the rest. Numbers are eight bytes, the lowest first.
+//   to the process:  O where the index is, and how files are read. L messages that the store has. E there are no more of those.
+//                    N the number of this news, messages that are gone, and those that came. F the same number, and everything is forgotten.
+//                    R a message that was wanted, with its mail. Q a question.
+//   from it:         W messages that are wanted. S how it stands. A an answer.
+
+/// What the program is started with when it is to look through the mail.
+pub const SEEKING: str = "--search-mail"
+/// What the process can have in memory.
+pub const MOST_TO_SEEK: u64 = 1_073_741_824
+
+/// No frame is longer than this.
+priv const MOST_FRAME: u64 = core.MAX_MESSAGE + 1_000_000
+/// So much is read at a time, unless one message is larger.
+priv const MOST_AT_ONCE: u64 = 16
+priv const BYTES_AT_ONCE: i64 = 2_000_000
+/// Words are put in the index for so long at a time. Then it is seen whether somebody asks.
+priv const BITE: u64 = 20_000_000
+/// After so many files in a row for which no process could be started, no more are tried until the program is started again.
+priv const MOST_IN_VAIN: u64 = 3
+/// It goes on when there is more than this to spare.
+priv const LEAST_MEMORY: u64 = 700_000_000
+priv const LEAST_ROOM: u64 = 10_000_000_000
+/// How long until it is looked again.
+priv const HELD_UP: u64 = 30_000_000_000
+/// Text from the files of one message.
+priv const MOST_FROM_FILES: u64 = 2_097_152
+priv const MOST_FILES: u64 = 50
+
+// ---- frames
+
+fn frame(kind: u8) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_le(0)
+    b.push(kind)
+    b
+}
+
+/// Puts the length in front.
+fn sealed(move b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = move b
+    let n: u64 = out.len() - 8
+    for i in 0..8u64 { out[i] = (n >> (i * 8) & 0xff).to_u8() }
+    out
+}
+
+fn put_num(mut b: Vec<u8>, n: i64) { b.push_u64_le(n.to_u64()) }
+fn put_text(mut b: Vec<u8>, t: str) {
+    b.push_u64_le(t.len())
+    b.push_str(t)
+}
+
+fn put_listed(mut b: Vec<u8>, list: Vec<store.Listed>) {
+    b.push_u64_le(list.len())
+    for x in list { for n in [x.id, x.account, x.hash, x.size] { put_num(mut b, n) } }
+}
+
+/// Reads what is in a frame. What is not there is nothing, and `bad` afterwards.
+struct Parcel { data: Vec<u8>, at: u64 = 0, bad: bool = false }
+
+fn Parcel.count(mut p: Parcel) -> u64 {
+    if p.at + 8 > p.data.len() {
+        p.bad = true
+        return 0
+    }
+    let n: u64 = 0
+    for i in 0..8u64 { n = n | (p.data[p.at + i].to_u64() << (i * 8)) }
+    p.at += 8
+    n
+}
+
+fn Parcel.num(mut p: Parcel) -> i64 { p.count().to_i64() }
+
+/// How many of something follow, each at least this long.
+fn Parcel.many(mut p: Parcel, each: u64) -> u64 {
+    let n: u64 = p.count()
+    if n > (p.data.len() - p.at) / each {
+        p.bad = true
+        return 0
+    }
+    n
+}
+
+fn Parcel.text(mut p: Parcel) -> str {
+    let n: u64 = p.many(1)
+    let t: str = std.text.from_utf8_lossy(p.data[p.at..p.at + n])
+    p.at += n
+    t
+}
+
+fn Parcel.nums(mut p: Parcel) -> Vec<i64> {
+    let n: u64 = p.many(8)
+    let out: Vec<i64> = []
+    for _ in 0..n { out.push(p.num()) }
+    out
+}
+
+fn Parcel.listed(mut p: Parcel) -> Vec<store.Listed> {
+    let n: u64 = p.many(32)
+    let out: Vec<store.Listed> = []
+    for _ in 0..n { out.push(store.Listed { id: p.num(), account: p.num(), hash: p.num(), size: p.num() }) }
+    out
+}
+
+// ---- the words of a message
+
+/// Whether there is enough of both. A system that does not say is not asked for more than it has said.
+priv fn is_roomy(path: str) -> bool needs { own.Guard } {
+    if own.room(path) is .Some(n) && n < LEAST_ROOM { return false }
+    if own.memory() is .Some((spare, whole)) { spare >= least_memory(whole) } else { true }
+}
+
+/// How much memory has to be to spare. Some computers are always nearly full, and there it is a part of what they have.
+fn least_memory(whole: u64) -> u64 { std.num.min(LEAST_MEMORY, whole / 10) }
+
+/// What came of reading a file. `Later` is that no process could be started for it, and that says nothing about the file.
+enum FileWords { All { text: str }, Some { text: str }, None, Later }
+
+priv fn file_words(reader: aside.Aside, mut kid: Option<std.sys.IoChild>, sort: extract.Sort, data: [u8]) -> FileWords needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    match reader.reads(mut kid, sort, data, { => false }) {
+        .Read(f) => if f.cut || f.gaps { .Some { text: f.text.clone() } } else { .All { text: f.text.clone() } },
+        .Refused(_) | .Failed => .None,
+        .NotStarted => .Later,
+    }
+}
+
+/// All the words of a message. One that cannot be read has none, and is not tried again. `reads` reads one file.
+fn words_in(raw: Vec<u8>, reads: |[u8], extract.Sort| -> FileWords) -> store.Words {
+    let r: Result<core.Message, core.TooLarge> = try core.parse(raw)
+    let .Ok(m) = move r else { return store.Words { subject: "", sender: "", recipients: "", body: "" } }
+    let w: store.Words = store.words_of_message(m, raw)
+    if m.is_cut() { w.missed += 1 }
+    let n: u64 = 0
+    for f in m.attachments(raw) {
+        if !has_words(f.name, f.kind) { continue }
+        n += 1
+        let sort: Option<extract.Sort> = extract.sort_of(f.name, f.kind)
+        if n > MOST_FILES || w.files.len() >= MOST_FROM_FILES || sort is .None {
+            w.missed += 1
+            continue
+        }
+        let got: FileWords = if sort is .Some(x) { reads(m.parts[f.part].bytes(raw), x) } else { .None }
+        if got is .All { text } | .Some { text } { w.files.push("$text\n") }
+        if !(got is .All { .. }) { w.missed += 1 }
+        if got is .Later { w.again = true }
+    }
+    if w.files.len() > 0 { w.files = store.both_ways(w.files) }
+    w
+}
+
+/// Whether somebody would look for the words in a file like this.
+priv fn has_words(name: str, kind: str) -> bool { extract.sort_of(name, kind) is .Some(_) || core.file_kind(name, kind) is .Document | .Sheet }
+
+// ---- the process. One task hears what the daemon says, one reads the words of messages, and the first has the index.
+
+/// What the first task hears: a frame, or what was read in some messages, with whether files can still be read.
+priv enum Heard { Frame { data: Vec<u8> }, Words { list: Vec<store.Share>, vain: bool } }
+
+/// Reads exactly so much, or nothing when that is not there.
+priv fn from_daemon(n: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    while b.len() < n {
+        let got: Option<u64> = try std.sys.Stdio.read_in_max(mut b, std.num.min(n - b.len(), 1_048_576))
+        if (got ?? 0) == 0 { return .None }
+    }
+    .Some(b.view_of().to_vec())
+}
+
+/// Hears until the daemon has gone, and that is the end of the process.
+priv fn hear(inbox: std.sync.Channel<Heard>) needs { own.Guard, std.sys.Stdio } {
+    while true {
+        let .Some(head) = from_daemon(8) else { break }
+        let p: Parcel = Parcel { data: move head }
+        let n: u64 = p.count()
+        if n == 0 || n > MOST_FRAME { break }
+        let .Some(body) = from_daemon(n) else { break }
+        let _ = inbox.send(Heard.Frame { data: move body })
+    }
+    // The log of the engine is on the disk, so what was begun is taken back the next time.
+    own.leave()
+}
+
+/// Reads the words of what it is handed.
+priv fn read_words(pile: std.sync.Channel<(i64, Vec<u8>)>, inbox: std.sync.Channel<Heard>, reader: aside.Aside) needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let kid: Option<std.sys.IoChild> = .None
+    let in_vain: u64 = 0
+    while true {
+        let r: Result<(i64, Vec<u8>), std.sync.RecvTimeoutError> = pile.recv_timeout(HOUR)
+        match move r {
+            .Err(.Closed) => { break }
+            .Err(.Timeout) => {}
+            .Ok((id, raw)) => {
+                let w: store.Words = words_in(raw, { data, sort =>
+                    if in_vain >= MOST_IN_VAIN { .Later } else {
+                        let got: FileWords = file_words(reader, mut kid, sort, data)
+                        in_vain = if got is .Later { in_vain + 1 } else { 0 }
+                        got
+                    }
+                })
+                let _ = inbox.send(Heard.Words { list: store.shares_of(id, w), vain: in_vain >= MOST_IN_VAIN })
+                // It would only hold on to its memory.
+                if pile.len() == 0 { aside.let_go(std.mem.replace(mut kid, .None)) }
+            }
+        }
+    }
+    aside.let_go(move kid)
+}
+
+/// Where the first task is. `heard` is how many frames came, `news` the number of the newest news, and `reading` how many messages are being read.
+priv struct Seeker {
+    path: str = ""
+    listed: bool = false
+    open: bool = false
+    heard: u64 = 0
+    news: u64 = 0
+    reading: u64 = 0
+    left: Vec<store.Share> = []
+    questions: Vec<str> = []
+    /// Nothing is read before this.
+    until: u64 = 0
+    /// There was nothing to read the last time.
+    rests: bool = false
+    /// Something has changed since it said how it stands.
+    fresh: bool = false
+    over: bool = false
+}
+
+/// Runs until the daemon has gone. `reader` reads the files in the mail.
+pub fn seek_for_another(version: str, reader: aside.Aside) -> u8 needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = own.step_back()
+    let first: Option<()> = try std.sys.Stdio.write_out(aside.greeting(version))
+    if first is .None { return 1 }
+    let inbox: std.sync.Channel<Heard> = std.sync.Channel.unbounded<Heard>()
+    let pile: std.sync.Channel<(i64, Vec<u8>)> = std.sync.Channel.unbounded<(i64, Vec<u8>)>()
+    scope {
+        let a: std.tasks.Task<(), std.tasks.NoError> = fork { hear(inbox) }
+        let b: std.tasks.Task<(), std.tasks.NoError> = fork { read_words(pile, inbox, reader) }
+        seek(inbox, pile)
+        // Nobody can wake the one that listens, so this does not come back.
+        own.leave()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+    }
+    std.sync.Channel.close_drain(move inbox, { move _x => {} })
+    std.sync.Channel.close_drain(move pile, { move _x => {} })
+    0
+}
+
+/// Waits for where the index is, and has it until something goes wrong.
+priv fn seek(inbox: std.sync.Channel<Heard>, pile: std.sync.Channel<(i64, Vec<u8>)>) needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let r: Result<Heard, std.sync.RecvTimeoutError> = inbox.recv_timeout(HOUR)
+    let .Ok(.Frame { data }) = move r else { return }
+    let p: Parcel = Parcel { data: move data, at: 1 }
+    let path: str = p.text()
+    if p.bad || p.data[0] != 'O' { return }
+    let held: Result<store.Store, store.Error> = try store.Store.beside_index(path)
+    // Another process has the index still. The daemon starts this one again in a while.
+    let .Ok(s) = move held else { return }
+    let k: Seeker = Seeker { path, heard: 1 }
+    let _: Option<()> = try seek_on(mut s, mut k, inbox, pile)
+    s.close()
+}
+
+priv fn seek_on(mut s: store.Store, mut k: Seeker, inbox: std.sync.Channel<Heard>, pile: std.sync.Channel<(i64, Vec<u8>)>) needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { store.Error } {
+    while !k.over {
+        let now: u64 = std.sys.Clock.now()
+        // With something to do it only looks whether there is anything.
+        let wait: u64 = if k.left.len() > 0 { 0 } else if k.open && k.reading == 0 && !k.rests { if k.until > now { k.until - now } else { 0 } } else { HOUR }
+        let more: Result<Heard, std.sync.RecvTimeoutError> = inbox.recv_timeout(wait)
+        while move more is .Ok(h) {
+            k.takes(mut s, move h, pile)?
+            more = inbox.recv_timeout(0)
+        }
+        // Whoever asks comes first, and the newest question before the others.
+        while k.questions.len() > 0 {
+            let last: Option<str> = try k.questions.pop()
+            let key: str = last ?? ""
+            let b: Vec<u8> = frame('A')
+            put_text(mut b, key)
+            match s.answers(key) {
+                .Word { word } => {
+                    b.push(1u8)
+                    put_text(mut b, word)
+                }
+                .Ids { list } => {
+                    b.push(0u8)
+                    b.push_u64_le(list.len())
+                    for id in list { put_num(mut b, id) }
+                }
+            }
+            k.says(move b)
+        }
+        if k.left.len() > 0 {
+            let end: u64 = std.sys.Clock.now() + BITE
+            s.keep_shares(mut k.left, { => inbox.len() > 0 || std.sys.Clock.now() >= end })
+            k.fresh = k.fresh || k.left.len() == 0
+        }
+        if k.open && !s.has_search() { return }
+        if k.open && !k.rests && k.left.len() == 0 && k.reading == 0 && std.sys.Clock.now() >= k.until {
+            if !is_roomy(k.path) { k.until = std.sys.Clock.now() + HELD_UP } else {
+                let next: Vec<i64> = s.to_read(MOST_AT_ONCE, BYTES_AT_ONCE)
+                if next.len() > 0 {
+                    k.reading = next.len()
+                    let b: Vec<u8> = frame('W')
+                    b.push_u64_le(next.len())
+                    for id in next { put_num(mut b, id) }
+                    k.says(move b)
+                } else {
+                    k.rests = true
+                    k.fresh = true
+                }
+            }
+        }
+        if k.fresh { k.stands(mut s) }
+    }
+}
+
+priv fn Seeker.says(mut k: Seeker, move b: Vec<u8>) needs { std.sys.Stdio } {
+    let r: Option<()> = try std.sys.Stdio.write_out(sealed(move b))
+    if r is .None { k.over = true }
+}
+
+/// Says how it stands. The daemon can wait without looking when it has heard all of it and there is nothing to do.
+priv fn Seeker.stands(mut k: Seeker, mut s: store.Store) needs { std.sys.Fs, std.sys.Stdio } {
+    k.fresh = false
+    let b: Vec<u8> = frame('S')
+    b.push_u64_le(k.heard)
+    b.push_u64_le(k.news)
+    b.push(if k.open { 1u8 } else { 0u8 })
+    b.push(if k.reading == 0 && k.left.len() == 0 && k.rests { 1u8 } else { 0u8 })
+    let list: Vec<(i64, i64, i64)> = s.index_state()
+    b.push_u64_le(list.len())
+    for (account, waits, missed) in list { for n in [account, waits, missed] { put_num(mut b, n) } }
+    k.says(move b)
+}
+
+priv fn Seeker.takes(mut k: Seeker, mut s: store.Store, move h: Heard, pile: std.sync.Channel<(i64, Vec<u8>)>) needs { own.Guard, std.sys.Fs } fails { store.Error } {
+    match move h {
+        .Words { list, vain } => {
+            k.reading -= 1
+            k.rests = false
+            // The last of them is put in first.
+            let all: Vec<store.Share> = list.clone()
+            all.reverse()
+            all.append_move(std.mem.replace(mut k.left, []))
+            k.left = move all
+            if vain { s.leave_files() }
+        }
+        .Frame { data } => {
+            k.heard += 1
+            k.fresh = true
+            k.rests = k.rests && data[0] == 'Q'
+            let kind: u8 = data[0]
+            let p: Parcel = Parcel { data: move data, at: 1 }
+            match kind {
+                'L' => s.lists(p.listed())?,
+                'E' => {
+                    // The files are made by this one, so that they are closed to others from the start.
+                    for name in [k.path.clone(), "${k.path}-wal", "${k.path}-shm"] { if !(std.os.target() is .Windows && name.ends_with("-shm")) && !own.make_file(name) { fail .Invalid { why: "the index cannot be kept to this user" } } }
+                    if !s.open_search(k.path) { fail .Invalid { why: "the index cannot be used" } }
+                    k.open = true
+                }
+                'N' => {
+                    k.news = p.count()
+                    s.unlists(p.nums())?
+                    s.lists(p.listed())?
+                }
+                'F' => {
+                    k.news = p.count()
+                    s.forgets(k.path)?
+                    // What is still being read is of no use any more, and is not put in: nobody has listed it.
+                    k.open = false
+                    k.left = []
+                }
+                'R' => {
+                    let (id, spam): (i64, i64) = (p.num(), p.num())
+                    if spam != 0 { s.is_spam(id)? }
+                    // One that is gone has no words.
+                    if p.at >= p.data.len() { k.reading -= 1 } else { let _ = pile.send((id, p.data[p.at..].to_vec())) }
+                }
+                'Q' => k.questions.push(p.text()),
+                _ => { p.bad = true }
+            }
+            if p.bad { k.over = true }
+        }
+    }
+}

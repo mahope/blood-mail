@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -14,7 +15,7 @@
 #endif
 #ifdef __linux__
 #include <sys/prctl.h>
-#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 
 /* The limit stops a core file. It does not count when the system gives the dump to a program, as systemd does, and then
@@ -44,6 +45,14 @@ int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
 int32_t mail_own_most_memory(uint64_t bytes) { (void)bytes; return 0; }
 #endif
+
+int32_t mail_own_step_back(void) {
+#ifdef __linux__
+    /* The last class but one for the disk, and its last place: IOPRIO_CLASS_BE is 2, and 7 is the lowest in it. */
+    (void)syscall(SYS_ioprio_set, 1, 0, 2 << 13 | 7);
+#endif
+    return setpriority(PRIO_PROCESS, 0, 10) == 0 ? 1 : -1;
+}
 
 void mail_own_leave(void) { _exit(0); }
 

@@ -1,0 +1,250 @@
+namespace store
+
+// The second index in a process of its own. Only that process opens the file of the index, and only the daemon opens the store. So there are two
+// stores here. The one of the daemon has all of the mail, and only knows what the process has answered. The one of the process is in its memory, and
+// has nothing but the numbers, sums and sizes of the messages: that is what the index is compared with. See docs/adr/0031-search-process.md.
+//
+// A search never waits for the process. What it has not answered is noted, and the search is done again as a whole when the answer is there: words
+// that are left out, threads and pages are only right when everything is known at once.
+
+/// What the index knows about a message, apart from its words.
+pub struct Listed { pub id: i64, pub account: i64, pub hash: i64, pub size: i64 }
+
+/// What has happened in the store since the last time. With `afresh` all of it is to be listed again, and the index made again.
+pub struct IndexNews { pub afresh: bool, pub gone: Vec<i64>, pub came: Vec<Listed> }
+
+/// What the process answers: messages, newest first, or a word, which is empty when none is near.
+pub enum Reply { Ids { list: Vec<i64> }, Word { word: str } }
+
+/// One answer that is kept. It was `used` when a search has had it, and then it goes when the index knows more.
+priv struct Kept { seen: Reply, used: bool }
+
+/// What the daemon knows about the index. `on` is that a process has it, `open` that it can be asked, `missing` what the last search would have asked, and `gone` which
+/// messages went that the process has not heard of yet.
+priv struct Apart { on: bool = false, open: bool = false, kept: Map<str, Kept> = Map.new(), missing: Vec<str> = [], gone: Set<i64> = Set.new(), waits: Map<i64, i64> = Map.new(), missed: Map<i64, i64> = Map.new() }
+
+/// So many answers are kept.
+priv const MOST_KEPT: u64 = 200
+
+// ---- questions. Each is a line of text, and that is what it is called too.
+
+priv fn field_letter(f: core.Field) -> str { match f { .Any => "a", .From => "f", .To => "t", .Subject => "s", .File => "i" } }
+
+priv fn terms_text(kind: str, terms: Vec<core.Term>) -> str {
+    let out: str = kind.clone()
+    for t in terms { out.push("\n${field_letter(t.field)}${if t.prefix { "1" } else { "0" }}${std.text.join(t.words, " ")}") }
+    out
+}
+
+priv fn term_from(line: str) -> Option<core.Term> {
+    if line.len() < 3 { return .None }
+    let field: core.Field = match line[0..1] { "a" => .Any, "f" => .From, "t" => .To, "s" => .Subject, "i" => .File, _ => { return .None } }
+    let rest: str = line[2..].clone()
+    .Some(core.Term { field, words: rest.split(" "), prefix: line[1..2] == "1" })
+}
+
+/// The terms that are looked for in files, as [[Store.is_in_file]] does.
+priv fn in_files(q: core.Query) -> Vec<core.Term> { [t.clone() for t in q.terms if !t.out && t.field is .Any] }
+
+/// Everything that a search is sure to ask the index. What else it asks is found out when it is done.
+pub fn questions_of(q: core.Query, best: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let (sure, rest): (Vec<core.Term>, Vec<core.Term>) = parts_of(q)
+    if sure.len() > 0 { out.push(terms_text("with", sure)) }
+    for t in rest { if whole_words(t) is .Some(w) { out.push(terms_text("with", [w])) } }
+    if best && sure.len() == q.terms.len() && sure.view_of().all({ t => t.field is .Any }) {
+        for f in [core.Field.Subject, .From] { out.push(terms_text("with", [core.Term { field: f, ..t.clone() } for t in sure])) }
+    }
+    if in_files(q).len() > 0 { out.push(terms_text("inside", in_files(q))) }
+    out
+}
+
+// ---- the store of the daemon
+
+/// The index is with another process from now on, and is not open yet.
+pub fn Store.begin_apart(mut s: Store) {
+    s.told = Told { on: true, expected: true }
+    s.apart = Apart { on: true }
+}
+
+/// The process has gone. A search finds what the store itself has.
+pub fn Store.end_apart(mut s: Store) {
+    s.told = Told { expected: true }
+    s.apart = Apart {}
+}
+
+/// Whether the process can be asked.
+pub fn Store.is_apart(s: Store) -> bool { s.apart.open }
+
+/// The messages after `from`, oldest first, for the process to compare its index with.
+pub fn Store.listed_after(mut s: Store, from: i64, most: u64) -> Vec<Listed> needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, hash, size FROM messages WHERE id > ? ORDER BY id LIMIT ?", [num(from), num(most.to_i64())])?
+    [Listed { id: int(r, i, 0), account: int(r, i, 1), hash: int(r, i, 2), size: int(r, i, 3) } for i in 0..r.len()]
+}
+
+/// What the process has to hear, or nothing.
+pub fn Store.news_apart(mut s: Store) -> Option<IndexNews> needs { std.sys.Fs } fails { Error } {
+    if s.told.came.len() == 0 && s.told.went.len() == 0 && !s.told.all_new { return .None }
+    let told: Told = std.mem.replace(mut s.told, Told { on: true, expected: true })
+    if told.all_new || told.went.len() > MANY_GONE {
+        s.apart = Apart { on: true }
+        return .Some(IndexNews { afresh: true, gone: [], came: [] })
+    }
+    let came: Vec<Listed> = []
+    let gone: Vec<i64> = []
+    // A message that is said to have gone can be there after all, when the change was not kept, and one that came can be gone.
+    for id in told.went { if ints(mut s, "SELECT id FROM messages WHERE id = ?", [num(id)])?.len() == 0 || told.came.view_of().any({ c => c.0 == id }) { gone.push(id) } }
+    for (id, _) in told.came {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, hash, size FROM messages WHERE id = ?", [num(id)])?
+        if r.len() > 0 { came.push(Listed { id, account: int(r, 0, 1), hash: int(r, 0, 2), size: int(r, 0, 3) }) }
+    }
+    for id in gone { let _ = s.apart.gone.insert(id) }
+    for x in came { add_to(mut s.apart.waits, x.account, 1) }
+    .Some(IndexNews { afresh: false, gone, came })
+}
+
+/// What the process says about the index: whether it is open, and for each account how many messages are not in it and how many files could not be
+/// read. `all` is that it has heard everything that was said to it, so nothing that is gone can be in an answer after this one.
+pub fn Store.apart_is(mut s: Store, open: bool, all: bool, list: Vec<(i64, i64, i64)>) {
+    s.apart.open = open
+    if all {
+        s.apart.gone = Set.new()
+        s.apart.waits = Map.new()
+        s.apart.missed = Map.new()
+        for (account, waits, missed) in list {
+            let _ = s.apart.waits.insert(account, waits)
+            let _ = s.apart.missed.insert(account, missed)
+        }
+    }
+    // It can know more now. What nobody has had yet stays, or a search that waited for it would wait again and again.
+    for key in s.apart.kept.keys() { if s.apart.kept.get_cloned(key) is .Some(k) && k.used { let _ = s.apart.kept.remove(key) } }
+}
+
+/// Keeps an answer. What went meanwhile is taken out.
+pub fn Store.knows(mut s: Store, key: str, seen: Reply) {
+    if s.apart.kept.len() >= MOST_KEPT { s.apart.kept = Map.new() }
+    let _ = s.apart.kept.insert(key.clone(), Kept { seen: if seen is .Ids { list } { .Ids { list: s.still_there(list) } } else { seen.clone() }, used: false })
+}
+
+/// Those of these questions that have no answer yet.
+pub fn Store.unknown_of(s: Store, keys: Vec<str>) -> Vec<str> { if s.apart.open { [k.clone() for k in keys if !s.apart.kept.contains(k)] } else { [] } }
+
+/// What was asked since the last time and has no answer yet.
+pub fn Store.take_missing(mut s: Store) -> Vec<str> { std.mem.replace(mut s.apart.missing, []) }
+
+/// The answer to a question, or nothing, and then it is noted that it is missing.
+priv fn Store.seen(mut s: Store, key: str) -> Option<Reply> {
+    if !s.apart.open { return .None }
+    if s.apart.kept.get_cloned(key) is .Some(k) {
+        if !k.used { let _ = s.apart.kept.insert(key.clone(), Kept { seen: k.seen.clone(), used: true }) }
+        return .Some(k.seen.clone())
+    }
+    if !s.apart.missing.contains(key) { s.apart.missing.push(key.clone()) }
+    .None
+}
+
+/// Whether the last search would have found more with answers that are not here.
+fn Store.lacks_answers(s: Store) -> bool { s.apart.on && (!s.apart.open || s.apart.missing.len() > 0) }
+
+fn Store.has_apart(s: Store) -> bool { s.apart.on }
+
+fn Store.apart_ids(mut s: Store, terms: Vec<core.Term>, from: i64, to: i64) -> Vec<i64> {
+    let all: Vec<i64> = if s.seen(terms_text("with", terms)) is .Some(.Ids { list }) { list } else { [] }
+    s.still_there([id for id in all if id >= from && id < to])
+}
+
+/// Without those that have gone since the process was told.
+priv fn Store.still_there(s: Store, list: Vec<i64>) -> Vec<i64> {
+    let went: Vec<i64> = s.told.went.clone()
+    if went.len() == 0 && s.apart.gone.len() == 0 { return list.clone() }
+    [id for id in list if !s.apart.gone.contains(id) && !went.contains(id)]
+}
+
+fn Store.apart_unread(s: Store, accounts: Vec<i64>) -> (i64, i64) {
+    let (waits, missed): (i64, i64) = (0, 0)
+    for a in accounts {
+        waits += s.apart.waits.get_cloned(a) ?? 0
+        missed += s.apart.missed.get_cloned(a) ?? 0
+    }
+    (waits, missed)
+}
+
+fn Store.apart_in_file(mut s: Store, id: i64, q: core.Query) -> bool {
+    let terms: Vec<core.Term> = in_files(q)
+    if terms.len() == 0 { return false }
+    if s.seen(terms_text("inside", terms)) is .Some(.Ids { list }) { list.contains(id) } else { false }
+}
+
+fn Store.apart_word(mut s: Store, word: str) -> Option<str> { if s.seen("near\n$word") is .Some(.Word { word: w }) && w.len() > 0 { .Some(w) } else { .None } }
+
+// ---- the store of the process
+
+/// Holds the index at `path` for this process, which nobody else can use until it is closed or the process ends. Fails with `Busy` when another
+/// process has it. Nothing is opened yet.
+pub fn Store.beside_index(path: str) -> Store needs { std.sys.Fs } fails { Error } { opened(take_lock(path)?, try bsqlite.Database.open_memory_rw(), steps())? }
+
+/// Takes in messages that the store has.
+pub fn Store.lists(mut s: Store, list: Vec<Listed>) needs { std.sys.Fs } fails { Error } {
+    if list.len() == 0 { return }
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for x in list {
+            if ints(mut s, "SELECT id FROM accounts WHERE id = ?", [num(x.account)])?.len() == 0 { let _ = run(mut s, "INSERT INTO accounts(id, name, address) VALUES(?, ?, '')", [num(x.account), txt("${x.account}")])? }
+            if ints(mut s, "SELECT id FROM messages WHERE id = ?", [num(x.id)])?.len() > 0 { continue }
+            let _ = run(mut s, "INSERT INTO messages(id, account, thread, date, zone, seen, flagged, files, size, hash, sender, address, subject, preview) VALUES(?, ?, 0, 0, 0, 0, 0, 0, ?, ?, '', '', '', '')", [num(x.id), num(x.account), num(x.size), num(x.hash)])?
+            if s.told.on { s.told.came.push((x.id, x.account)) }
+        }
+    }
+    finish(mut s, r)?
+}
+
+/// Takes out messages that the store does not have any more. Those that came back are listed after this.
+pub fn Store.unlists(mut s: Store, ids: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    if ids.len() == 0 { return }
+    begin(mut s)?
+    let r: Result<(), Error> = try { for id in ids {
+        let _ = run(mut s, "DELETE FROM messages WHERE id = ?", [num(id)])?
+        if s.told.on { s.told.went.push(id) }
+    } }
+    finish(mut s, r)?
+}
+
+/// Notes that these are spam. Their words are not offered for one that is written wrong.
+pub fn Store.is_spam(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT id FROM folders WHERE id = 1", [])?.len() == 0 { let _ = run(mut s, "INSERT INTO folders(id, account, name, role, total, unread) VALUES(1, 0, 'spam', 'junk', 0, 0)", [])? }
+    if ints(mut s, "SELECT id FROM placed WHERE message = ?", [num(id)])?.len() == 0 { let _ = run(mut s, "INSERT INTO placed(folder, message) VALUES(1, ?)", [num(id)])? }
+}
+
+/// Forgets everything, on the disk too: an account was removed, and its words are not to stay.
+pub fn Store.forgets(mut s: Store, path: str) needs { std.sys.Fs } fails { Error } {
+    s.close_search()
+    clear_search(path)
+    for t in ["messages", "accounts", "placed"] { script(mut s, "DELETE FROM $t;")? }
+}
+
+/// For each account, how many messages are not in the index yet and how many files in them could not be read.
+pub fn Store.index_state(mut s: Store) -> Vec<(i64, i64, i64)> needs { std.sys.Fs } {
+    let accounts: Vec<i64> = ints(mut s, "SELECT id FROM accounts ORDER BY id", []) ?? []
+    let out: Vec<(i64, i64, i64)> = []
+    for a in accounts {
+        let (waits, missed): (i64, i64) = s.unread_words([a])
+        out.push((a, waits, missed))
+    }
+    out
+}
+
+/// Answers a question. One that is not understood has no answer.
+pub fn Store.answers(mut s: Store, key: str) -> Reply needs { std.sys.Fs } {
+    let lines: Vec<str> = key.split("\n")
+    if lines[0] == "near" && lines.len() == 2 { return .Word { word: s.near_word(lines[1]) ?? "" } }
+    let terms: Vec<core.Term> = []
+    for i in 1..lines.len() { if term_from(lines[i]) is .Some(t) { terms.push(t.clone()) } }
+    if terms.len() + 1 != lines.len() || terms.len() == 0 { return .Ids { list: [] } }
+    if lines[0] == "with" { return .Ids { list: s.deep_ids(terms, 0, std.i64.MAX) } }
+    if lines[0] == "inside" { .Ids { list: s.found_inside(terms) } } else { .Ids { list: [] } }
+}
+
+/// Whether a message is in the spam of its account.
+pub fn Store.is_in_spam(mut s: Store, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT f.id FROM placed p JOIN folders f ON f.id = p.folder WHERE p.message = ? AND f.role = 'junk'", [num(id)])?.len() > 0
+}
