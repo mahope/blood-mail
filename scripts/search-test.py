@@ -47,10 +47,9 @@ def pdf(words):
     return out + b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(at) + 1, start)
 
 
-TYPES = '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>'
 FILES = [
     ("plan.pdf", pdf("The lighthouse is painted in May"), "lighthouse"),
-    ("letter.docx", packed(word__document_xml='<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>R\u00f8dsp\u00e6tte for all of us</w:t></w:r></w:p></w:body></w:document>', _Content_Types__xml=TYPES), "roedspaette"),
+    ("letter.docx", packed(word__document_xml='<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>R\u00f8dsp\u00e6tte for all of us</w:t></w:r></w:p></w:body></w:document>'), "roedspaette"),
     ("prices.xlsx", packed(xl__sharedStrings_xml='<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Anchor chain</t></si></sst>', xl__workbook_xml='<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="One" sheetId="1" r:id="r1"/></sheets></workbook>', xl__worksheets__sheet1_xml='<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>'), "anchor"),
     ("notes.txt", "The keel is oak\n".encode(), "keel"),
 ]
