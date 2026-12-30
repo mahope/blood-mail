@@ -598,6 +598,8 @@ def tray():
         close()
         time.sleep(4)
         ok("its window is closed, and it goes on", found and not seen_windows()[0] and goes_on(), (len(found), drawers()))
+        time.sleep(30)
+        memory("at rest beside the clock")
     def started(*words):
         """As Windows starts it, or its owner. It has to end by itself, and say that it went well."""
         p = subprocess.Popen([str(h.program / "mail-app.exe"), str(h.store), *words], env=h.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -655,6 +657,17 @@ def drawers():
     return of(False), of(True)
 
 
+def memory(when):
+    """Says how much memory the program and the process that draws messages use. It is only said, and nothing is asked of it."""
+    first, draw = drawers()
+    for what, pids in (("the program", first), ("the one that draws", draw)):
+        for p in pids:
+            ask = f"$p = Get-Process -Id {p}; '' + $p.WorkingSet64 + ' ' + $p.PrivateMemorySize64 + ' ' + $p.PeakWorkingSet64"
+            n = subprocess.run(["powershell", "-NoProfile", "-Command", ask], capture_output=True, text=True).stdout.split()
+            said = "in memory {:.0f} MB, its own {:.0f} MB, at most {:.0f} MB".format(*(int(x) / 1e6 for x in n)) if len(n) == 3 else "not measured"
+            print(f"    MEMORY {when}, {what}: {said}", flush=True)
+
+
 def goes_on():
     """One program of ours runs. It can have one process that draws messages: from 0.1.9 that starts with the program and ends with it."""
     first, draw = drawers()
@@ -678,6 +691,7 @@ def page():
         h.window()
         first, draw = drawers()
         ok(f"{what}: the message is open, and is drawn by a process of its own", len(first) == 1 and len(draw) >= 1 and set(draw.values()) <= {*first, *draw}, (len(first), len(draw)))
+        memory(f"{what}, with a message in HTML open")
         return first, draw
 
     def both(what):
