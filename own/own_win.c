@@ -11,19 +11,6 @@
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
 
-/* The job is kept open for as long as the process lives. It is inside the one that the window has made, which ends it with the window. */
-int32_t mail_own_most_memory(uint64_t bytes) {
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION most = {0};
-    HANDLE job = CreateJobObjectW(NULL, NULL);
-    if (job == NULL) { return -1; }
-    most.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-    most.BasicLimitInformation.ActiveProcessLimit = 1;
-    most.ProcessMemoryLimit = (SIZE_T)bytes;
-    if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &most, sizeof(most)) && AssignProcessToJobObject(job, GetCurrentProcess())) { return 1; }
-    CloseHandle(job);
-    return -1;
-}
-
 /* The three that are let in: this user, SYSTEM and Administrators. */
 typedef struct {
     union { TOKEN_USER user; BYTE room[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } token;

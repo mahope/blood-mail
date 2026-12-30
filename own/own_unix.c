@@ -26,15 +26,9 @@ int32_t mail_own_has_no_dumps(void) {
     if (getrlimit(RLIMIT_CORE, &now) != 0) { return -1; }
     return now.rlim_cur == 0 && now.rlim_max == 0 && prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0;
 }
-
-int32_t mail_own_most_memory(uint64_t bytes) {
-    struct rlimit most = {bytes, bytes};
-    return setrlimit(RLIMIT_DATA, &most) == 0 ? 1 : -1;
-}
 #else
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
-int32_t mail_own_most_memory(uint64_t bytes) { (void)bytes; return 0; }
 #endif
 
 /* Whoever owns a file can change its mode, so the owner counts first. */

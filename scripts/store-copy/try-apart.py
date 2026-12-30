@@ -1,6 +1,6 @@
 # Tries in Windows that messages in HTML are placed by a process of their own, and that the window lives on when that one does not. For a machine that
 # is thrown away. Every line that begins with RED is a mistake, and then it ends with 1.
-#     python -I -X utf8 try-apart.py FOLDER ARCHIVE [worst]
+#     python -I -X utf8 try-apart.py FOLDER ARCHIVE [worst|heavy]
 import os, pathlib, struct, subprocess, sys, tarfile, time
 
 TOP, NEW = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
@@ -154,6 +154,102 @@ def placed(a):
         at += 15 + long
     return a[at] == 1, new
 
+
+def heavy():
+    """How much memory the window and the process that places take, with one picture in 500 rules for 1,000 paragraphs, and with a small mail."""
+    import base64, ctypes, threading
+    from ctypes import wintypes as w
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = k.OpenProcess.restype = k.CreateToolhelp32Snapshot.restype = w.HANDLE
+    k.CreateJobObjectW.argtypes = [ctypes.c_void_p, w.LPCWSTR]
+    k.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+    k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+    k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    k.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+    k.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.c_void_p, w.DWORD]
+    size_t = ctypes.c_size_t
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", w.DWORD), ("faults", w.DWORD)] + [(n, size_t) for n in ("peak_set", "set", "pp", "p", "pn", "n", "page", "peak_page")]
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", size_t), ("module", w.DWORD), ("threads", w.DWORD), ("parent", w.DWORD), ("base", ctypes.c_long), ("flags", w.DWORD), ("name", w.WCHAR * 260)]
+
+    class Limits(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("flags", w.DWORD), ("least", size_t), ("most", size_t), ("active", w.DWORD), ("affinity", size_t), ("priority", w.DWORD), ("schedule", w.DWORD), ("io", ctypes.c_uint64 * 6), ("process", size_t), ("job", size_t), ("peak_process", size_t), ("peak_job", size_t)]
+
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+
+    def limited(p):
+        """No process of it gets more than 4 GB, or the machine would stop."""
+        job = k.CreateJobObjectW(None, None)
+        most = Limits(flags=0x100, process=4 << 30)
+        ok("there is a limit", k.SetInformationJobObject(job, 9, ctypes.byref(most), ctypes.sizeof(most)) and k.AssignProcessToJobObject(job, int(p._handle)), ctypes.get_last_error())
+
+    def kids(parent):
+        snap, e, out = k.CreateToolhelp32Snapshot(2, 0), Entry(size=ctypes.sizeof(Entry)), []
+        more = k.Process32FirstW(snap, ctypes.byref(e))
+        while more:
+            if e.parent == parent and e.name == "mail-app.exe": out.append(e.pid)
+            more = k.Process32NextW(snap, ctypes.byref(e))
+        k.CloseHandle(snap)
+        return out
+
+    def peak(handle):
+        c = Counters(cb=ctypes.sizeof(Counters))
+        return (c.peak_page / 1e6, c.peak_set / 1e6) if k.K32GetProcessMemoryInfo(handle, ctypes.byref(c), c.cb) else (0, 0)
+
+    data = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(1_425_000)).decode()
+    mails = {"a small mail": "<p>Hello</p>", "the heavy mail": "<style>" + ",".join(["p"] * 500) + "{background-image:url(" + data + ")}</style>" + "<p>x</p>" * 1000}
+    found = {}
+    for n, (name, html) in enumerate(mails.items()):
+        folder, store = TOP / f"eml{n}", TOP / "home" / f"heavy{n}.db"
+        folder.mkdir()
+        (folder / "1.eml").write_bytes(b"From: Ann <ann@example.test>\r\nTo: Me <me@example.test>\r\nSubject: Spring\r\nDate: Mon, 28 Dec 2026 10:00:00 +0000\r\nMessage-ID: <n1@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" + base64.encodebytes(html.encode()).replace(b"\n", b"\r\n"))
+        r = subprocess.run([str(mail), "--store", str(store), "import", "--account", "home", "--address", "me@example.test", str(folder)], capture_output=True, text=True, env=env)
+        ok(f"{name}: it is brought in, {len(html) / 1e6:.2f} MB", r.returncode == 0, r.stdout + r.stderr)
+        p = subprocess.Popen([str(app), str(store)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**env, "MAIL_PLAY": "open"})
+        limited(p)
+        handles, most, began, free = {}, {}, time.monotonic(), None
+        while time.monotonic() - began < 30 and p.poll() is None:
+            for pid in kids(p.pid):
+                if pid not in handles: handles[pid] = k.OpenProcess(0x1000, False, pid)
+            for pid, h in handles.items(): most[pid] = max(most.get(pid, (0, 0)), peak(h))
+            most["window"] = max(most.get("window", (0, 0)), peak(int(p._handle)))
+            time.sleep(0.02)
+        ok(f"{name}: the window lives on", p.poll() is None, p.returncode)
+        ok(f"{name}: it was placed by a process of its own", len(handles) > 0)
+        a, b = most["window"], max((v for x, v in most.items() if x != "window"), default=(0, 0))
+        found[name] = a, b
+        print(f"      {name}: the window at most {a[0]:.0f} MB asked for and {a[1]:.0f} MB in use; the {len(handles)} that placed at most {b[0]:.0f} and {b[1]:.0f} MB", flush=True)
+        subprocess.run(["taskkill", "/F", "/PID", str(p.pid)], capture_output=True)
+        p.wait()
+        while ours(): time.sleep(0.5)
+    (sa, sb), (ha, hb) = found["a small mail"], found["the heavy mail"]
+    print(f"      the heavy mail takes {ha[0] - sa[0]:.0f} MB more in the window and {hb[0] - sb[0]:.0f} MB more in the process that places", flush=True)
+    clean = "<style>\n" + ",".join([".safe-mail p"] * 500) + "{background-image:url('" + data + "')}\n</style>" + '<div class="safe-mail" style="overflow:auto">' + "<p>x</p>" * 1000 + "</div>"
+    p = subprocess.Popen([str(app), "--place-messages"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    limited(p)
+    box, began, h = [], time.monotonic(), int(p._handle)
+    def run():
+        try:
+            p.stdin.write(job(version, 5, clean))
+            p.stdin.flush()
+            box.append(answer(p))
+        except (OSError, struct.error): box.append(None)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(60)
+    took, m = time.monotonic() - began, peak(h)
+    a = box[0] if box else b""
+    print(f"      asked directly: {len(clean) / 1e6:.2f} MB, {'no answer in 60 s' if not box else 'it stopped' if a is None else 'placed' if placed(a)[0] else 'as text'}, {took:.2f} s, at most {m[0]:.0f} MB asked for and {m[1]:.0f} MB in use", flush=True)
+    p.kill()
+
+
+if sys.argv[3:] == ["heavy"]:
+    heavy()
+    sys.exit(1 if red else 0)
 
 if sys.argv[3:] == ["worst"]:
     worst()
