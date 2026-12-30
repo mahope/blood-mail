@@ -52,6 +52,13 @@ def asked(program, store, env, home):
         with contextlib.closing(sqlite3.connect(store)) as s:
             for (outcome,) in s.execute("SELECT outcome FROM audit WHERE action = 'read-all-mail' ORDER BY id"):
                 print(f"the process with the index ended: {outcome}", flush=True)
+        why = store + ".search-why"
+        if os.path.exists(why):
+            with open(why, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    print("noted: " + line.rstrip().replace(home, "HOME"), flush=True)
+        else:
+            print("noted: nothing", flush=True)
         return found
     finally:
         d.terminate()
