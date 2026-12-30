@@ -1,0 +1,136 @@
+namespace store
+
+// What of an account is kept here: only the newest months, and not every folder. The server keeps everything. A message that is left there is noted
+// among those passed over with `LEFT`, so that it is not asked for again until the owner changes what is kept.
+
+/// Why a message is not here when the owner chose that. It is not one that could not be read.
+pub const LEFT: str = "left on the server, as you chose"
+/// The kind of the thing that says it, one for each account.
+priv const FETCH: str = "fetch"
+pub const MOST_MONTHS: u64 = 1200
+priv const MONTH: i64 = 2_629_800
+/// How many messages are taken away at a time.
+priv const AT_A_TIME: i64 = 500
+
+/// What a fetch is to leave on the server: what is in none but these folders, by their names there, and what came before this moment.
+@derive(Eq, Show)
+pub struct Holds { pub skip: Vec<str> = [], pub since: i64 = 0 }
+
+/// Whether a message stays on the server. One that the server says nothing about is fetched.
+pub fn Holds.leaves(c: Holds, folders: Vec<str>, at: i64) -> bool {
+    (at > 0 && at < c.since) || (folders.len() > 0 && folders.view_of().all({ f => c.skip.contains(f) }))
+}
+
+/// What the owner has chosen for an account. `months` is 0 when all of them are kept, and `skip` has the folders that are not fetched.
+@derive(Eq, Show)
+pub struct Fetching { pub account: i64, pub months: u64, pub skip: Vec<i64> }
+
+/// The name of the thing, or nothing, the months, and the folders by their names on the server.
+/// When a server got a message is noted under this, when the date in the message is this much earlier or more. The months that are kept are
+/// counted from then, as when it is chosen what is fetched.
+const RECEIVED: str = "received"
+const DATED_EARLIER: i64 = 86_400
+
+priv fn chosen(mut s: Store, account: i64) -> (str, u64, Vec<str>) needs { std.sys.Fs } fails { Error } {
+    for t in s.things(FETCH)? {
+        if t.account != account { continue }
+        let months: u64 = 0
+        let skip: Vec<str> = []
+        let v: Option<std.json.Value> = try std.json.decode_value_bytes(t.value, 4)
+        if v is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if keys[i] == "months" && values[i] is .Str { value } { months = std.num.min(number_in(value).to_u64(), MOST_MONTHS) }
+                if keys[i] == "skip" && values[i] is .List { items } { for k in 0..items.len() { if items[k] is .Str { value } { skip.push(value.clone()) } } }
+            }
+        }
+        return (t.name.clone(), months, skip)
+    }
+    ("", 0, [])
+}
+
+pub fn Store.scope(mut s: Store, account: i64, now: i64) -> Holds needs { std.sys.Fs } fails { Error } {
+    let (_, months, skip): (str, u64, Vec<str>) = chosen(mut s, account)?
+    Holds { skip, since: if months == 0 { 0 } else { now - months.to_i64() * MONTH } }
+}
+
+/// The accounts where something is not fetched.
+pub fn Store.fetching(mut s: Store) -> Vec<Fetching> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Fetching> = []
+    for t in s.things(FETCH)? {
+        let (_, months, skip): (str, u64, Vec<str>) = chosen(mut s, t.account)?
+        let linked: Map<str, i64> = links(mut s, t.account)?
+        let folders: Vec<i64> = [linked.get_cloned(r) ?? 0 for r in skip if linked.contains(r)]
+        folders.sort()
+        out.push(Fetching { account: t.account, months, skip: folders })
+    }
+    out
+}
+
+/// Keeps only the newest months of an account here, or all of it with 0.
+pub fn Store.keep_months(mut s: Store, account: i64, months: u64, now: i64) needs { std.sys.Fs } fails { Error } {
+    if s.server(account)? is .None { fail .NotFound { what: "a server for account $account" } }
+    if months > MOST_MONTHS { fail .Invalid { why: "at most $MOST_MONTHS months, or 0 for all" } }
+    let (name, had, skip): (str, u64, Vec<str>) = chosen(mut s, account)?
+    if months != had { choose(mut s, account, name, months, skip, now)? }
+}
+
+/// Fetches a folder, or leaves it on the server.
+pub fn Store.fetch_folder(mut s: Store, folder: i64, on: bool, now: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT k.account, k.remote, f.role FROM folder_links k JOIN folders f ON f.id = k.folder WHERE k.folder = ?", [num(folder)])?
+    if r.len() == 0 { fail .NotFound { what: "a folder on a server with the number $folder" } }
+    let (account, remote): (i64, str) = (int(r, 0, 0), text(r, 0, 1))
+    if !on && text(r, 0, 2) == "inbox" { fail .Invalid { why: "the inbox is always fetched" } }
+    let (name, months, skip): (str, u64, Vec<str>) = chosen(mut s, account)?
+    if skip.contains(remote) != on { return }
+    let now_left: Vec<str> = [x.clone() for x in skip if x != remote]
+    if !on { now_left.push(remote.clone()) }
+    choose(mut s, account, name, months, now_left, now)?
+}
+
+/// Writes what was chosen, takes away what is not to be here any more, and lists everything again for what is to come back.
+priv fn choose(mut s: Store, account: i64, name: str, months: u64, skip: Vec<str>, now: i64) needs { std.sys.Fs } fails { Error } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("months", "$months")
+    w.field("skip", skip)
+    w.end_object()
+    let t: Thing = Thing { name: if name.len() > 0 { name.clone() } else { s.new_key()? }, kind: FETCH.clone(), account, value: w.finish(), changed: now }
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        check_thing(mut s, t)?
+        if months == 0 && skip.len() == 0 { let _ = run(mut s, "DELETE FROM things WHERE name = ?", [txt(t.name)])? } else { put_thing(mut s, t)? }
+        let _ = run(mut s, "DELETE FROM skipped WHERE account = ? AND why = ?", [num(account), txt(LEFT)])?
+    }
+    finish(mut s, r)?
+    s.fetch_anew(account)?
+    while s.leave_on_server(account, now)? > 0 {}
+}
+
+/// Takes away the copies that are not to be here, at most some hundred at a time, and gives how many. The server is not told. A message that the
+/// owner has starred, said something about, put off or begun to answer stays, and so does one with a change that the server has not got.
+pub fn Store.leave_on_server(mut s: Store, account: i64, now: i64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let (name, months, skip): (str, u64, Vec<str>) = chosen(mut s, account)?
+    if name.len() == 0 { return 0 }
+    let before: i64 = if months == 0 { 0 } else { std.num.max(now - months.to_i64() * MONTH, 0i64) }
+    let linked: Map<str, i64> = links(mut s, account)?
+    let left: str = listed_ids([linked.get_cloned(r) ?? 0 for r in skip if linked.contains(r)])
+    // A date within a day of the cut says nothing certain about when it came.
+    let old: str = if before > 0 { "(m.date < ${before - DATED_EARLIER} AND m.id NOT IN (SELECT message FROM message_facts WHERE kind = '$RECEIVED' AND CAST(value AS INTEGER) >= $before))" } else { "0" }
+    let away: str = if left.len() > 0 { "(EXISTS (SELECT 1 FROM placed p WHERE p.message = m.id) AND NOT EXISTS (SELECT 1 FROM placed p WHERE p.message = m.id AND p.folder NOT IN ($left)))" } else { "0" }
+    let found: bsqlite.RowSet = rows(mut s, "SELECT m.id, h.remote FROM messages m JOIN held h ON h.message = m.id WHERE m.account = ? AND ($old OR $away) AND m.flagged = 0 AND m.thread NOT IN (SELECT thread FROM thread_facts) AND m.thread NOT IN (SELECT thread FROM snoozes) AND m.id NOT IN (SELECT message FROM changes WHERE state IN ('waiting', 'sending')) AND m.id NOT IN (SELECT about FROM drafts WHERE gone = 0) LIMIT ?", [num(account), num(AT_A_TIME)])?
+    if found.len() == 0 { return 0 }
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for i in 0..found.len() {
+            forget(mut s, int(found, i, 0))?
+            skip_as(mut s, account, text(found, i, 1), LEFT)?
+        }
+    }
+    finish(mut s, r)?
+    found.len()
+}
+
+/// How many messages of an account stay on the server because the owner chose so.
+pub fn Store.left_count(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT count(*) FROM skipped WHERE account = ? AND why = ?", [num(account), txt(LEFT)])?[0]
+}

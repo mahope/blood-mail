@@ -10,8 +10,11 @@ import java.nio.charset.StandardCharsets;
 /** The way to the library. The store and the network have a thread for as long as the process lives, also without a window. */
 final class Bridge {
     /** What the library asks for, and what it is told. The numbers are the same in `app/phone.blood`. */
-    static final int WAKE = 1, COPY = 2, BROWSE = 3, PICK = 4, OPEN = 5, TELL = 6, LOOK = 7, SAVE = 8, STOPPED = 9, SIZE = 10;
+    static final int WAKE = 1, COPY = 2, BROWSE = 3, PICK = 4, OPEN = 5, TELL = 6, LOOK = 7, SAVE = 8, STOPPED = 9, SIZE = 10, VEIL = 12;
     static final int SAYS_LOOK = 1, SAYS_CLOCK = 2, SAYS_NEWS = 3, SAYS_FILES = 4, SAYS_LEAVES = 5, SAYS_STOPPED = 6;
+
+    /** What was pressed on the home screen. The number is the same in `app/widget.blood`. */
+    static final int SAYS_PRESSED = 8;
 
     /** What stands in the notification, for `tidings`. The numbers are the same in `main.blood`. */
     static final int NONE_STANDS = 0, STANDS = 1, SEEN = 2;
@@ -25,6 +28,8 @@ final class Bridge {
     static MailActivity window;
     /** Files the owner picked, while no window can take them. Only the main thread uses it. */
     private static final StringBuilder picked = new StringBuilder();
+    /** What was pressed on the home screen last, while no window can take it. Only the main thread uses it. */
+    private static String pressed = "";
     /** The thread that has the store is gone, or the one that draws cannot go on. Nothing is saved any more. */
     static volatile boolean stopped;
 
@@ -35,6 +40,8 @@ final class Bridge {
     private static native boolean waitForNews();
     private static native void carry();
     private static native byte[] tidings(byte[] folder, byte[] kept, int how);
+    private static native byte[] widget(byte[] folder, int shows);
+    private static native long archive(byte[] folder, long message, long seal);
 
     static synchronized void start(Context c) {
         if (started) return;
@@ -78,6 +85,16 @@ final class Bridge {
         return said == null ? "" : new String(said, StandardCharsets.UTF_8);
     }
 
+    /** What the home screen shows, or nothing when that is not known. It can take some seconds, so never on the main thread. */
+    static String widget(Context c, int shows) {
+        if (stopped) return "";
+        byte[] said = widget(folder(c), shows);
+        return said == null ? "" : new String(said, StandardCharsets.UTF_8);
+    }
+
+    /** Archives what was shown there. Gives the number that undoes it, or 0 when nothing was done. Never on the main thread. */
+    static long archive(Context c, long message, long seal) { return stopped ? 0 : archive(folder(c), message, seal); }
+
     private static byte[] folder(Context c) { return c.getFilesDir().getPath().getBytes(StandardCharsets.UTF_8); }
 
     static void news() {
@@ -107,7 +124,16 @@ final class Bridge {
         hand();
     }
 
+    static void pressed(String text) {
+        pressed = text;
+        hand();
+    }
+
     static void hand() {
+        if (window != null && !pressed.isEmpty()) {
+            window.say(SAYS_PRESSED, pressed);
+            pressed = "";
+        }
         if (window == null || picked.length() == 0) return;
         window.say(SAYS_FILES, picked.toString());
         picked.setLength(0);

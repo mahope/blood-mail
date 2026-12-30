@@ -1,0 +1,141 @@
+namespace store
+
+/// A message with these files, each as base64 in lines of `long` letters.
+priv fn with_files(id: str, files: Vec<Vec<u8>>, long: u64, crlf: bool) -> Vec<u8> {
+    let out: str = "From: bo@example.test\r\nTo: me@example.com\r\nSubject: $id\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <$id@example.test>\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nHere it is, as we said on the phone yesterday afternoon.\r\n"
+    for i in 0..files.len() {
+        let coded: str = std.enc.base64_str(files[i], .Standard)
+        out = "$out--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=file$i.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        let at: u64 = 0
+        while at < coded.len() {
+            let to: u64 = std.num.min(at + long, coded.len())
+            out = "$out${coded[at..to]}${if crlf { "\r\n" } else { "\n" }}"
+            at = to
+        }
+    }
+    std.bytes.of_str("$out--x--\r\n")
+}
+
+/// Bytes that no packing makes fewer, as those of a picture or a PDF.
+priv fn noise(seed: u64, long: u64) -> Vec<u8> {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    [r.below(256).to_u8() for _ in 0..long]
+}
+
+priv fn number_of_rows(mut s: Store, table: str) -> i64 needs { std.sys.Fs } fails { Error } { ints(mut s, "SELECT count(*) FROM $table", [])?[0] }
+
+priv fn box_of(mut s: Store, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let a: i64 = s.add_account(name, "me@example.com")?
+    s.folders(.Some(a))?[0].id
+}
+
+priv fn add_one_to(mut s: Store, folder: i64, raw: Vec<u8>) -> i64 needs { std.sys.Fs } fails { Error } {
+    if s.add(folder, [raw.clone()], true, 1_800_000_000)?[0] is .Fresh { id } { id } else { 0 }
+}
+
+test "a message comes out byte for byte as it came in, and a file that several have is kept once" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let (a, b): (i64, i64) = (box_of(mut s, "a")?, box_of(mut s, "b")?)
+        let file: Vec<u8> = noise(1, 20_000)
+        let one: Vec<u8> = with_files("one", [file.clone(), noise(2, 5000)], 76, true)
+        let two: Vec<u8> = with_files("two", [file.clone()], 72, false)
+        let first: i64 = add_one_to(mut s, a, one.clone())?
+        let second: i64 = add_one_to(mut s, b, two.clone())?
+        assert s.raw(first)? == one && s.raw(second)? == two
+        assert number_of_rows(mut s, "raw")? == 0 && number_of_rows(mut s, "packed")? == 2 && number_of_rows(mut s, "pieces")? == 2
+        assert ints(mut s, "SELECT refs FROM pieces ORDER BY size DESC", [])? == [2, 1]
+        // The same message is known again.
+        assert s.add(a, [one.clone()], true, 1_800_000_000)? == [Added.Known { id: first }]
+        s.remove_account(s.message(first)?.account)?
+        assert s.raw(second)? == two && ints(mut s, "SELECT refs FROM pieces", [])? == [1]
+        s.remove_account(s.message(second)?.account)?
+        assert number_of_rows(mut s, "pieces")? == 0 && number_of_rows(mut s, "packed")? == 0
+    }
+}
+
+test "whatever the base64 looks like, the message comes out as it was" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed)
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = box_of(mut s, "a")?
+        let raw: Vec<u8> = with_files("odd", [noise(seed, 1500 + r.below(3000))], 1 + r.below(100), r.below(2) == 0)
+        // Some letters are changed, so that it is no longer what the program would write.
+        for _ in 0..r.below(4) { raw[r.below(raw.len())] = r.below(256).to_u8() }
+        let id: i64 = add_one_to(mut s, a, raw.clone())?
+        assert id == 0 || s.raw(id)? == raw
+    }
+}
+
+test "mail from before is read as it was, and packed a few messages at a time, to less than two thirds" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let folders: Vec<i64> = [box_of(mut s, "a")?, box_of(mut s, "b")?]
+        let file: Vec<u8> = noise(7, 60_000)
+        let all: Vec<(i64, Vec<u8>)> = []
+        for i in 0..20u64 {
+            // Every other one has a file of its own, and the rest the same one.
+            let raw: Vec<u8> = with_files("m$i", [if i % 2 == 0 { noise(100 + i, 60_000) } else { file.clone() }], 76, true)
+            let id: i64 = add_one_to(mut s, folders[i % 2], raw.clone())?
+            all.push((id, raw))
+        }
+        for (id, raw) in all {
+            drop_raw(mut s, id)?
+            let _ = run(mut s, "INSERT INTO raw(id, data) VALUES(?, ?)", [num(id), bsqlite.OwnedVal.blob(raw)])?
+        }
+        for (id, raw) in all { assert s.raw(id)? == raw }
+        let before: u64 = s.size_in_use()?
+        assert s.pack_some(7)? == 7 && number_of_rows(mut s, "raw")? == 13
+        while s.pack_some(7)? > 0 {}
+        let after: u64 = s.size_in_use()?
+        for (id, raw) in all { assert s.raw(id)? == raw }
+        assert number_of_rows(mut s, "raw")? == 0 && number_of_rows(mut s, "pieces")? == 11 && s.check()? == []
+        assert after * 3 < before * 2
+    }
+}
+
+test "a damaged message stays, can be removed, and keeps no other from being packed" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let folder: i64 = box_of(mut s, "a")?
+        let all: Vec<(i64, Vec<u8>)> = []
+        for i in 0..4u64 {
+            let raw: Vec<u8> = with_files("m$i", [noise(100 + i, 30_000)], 76, true)
+            all.push((add_one_to(mut s, folder, raw.clone())?, raw))
+        }
+        // The two oldest are as before, and the newest has lost its file or its list.
+        for i in 0..2u64 {
+            drop_raw(mut s, all[i].0)?
+            let _ = run(mut s, "INSERT INTO raw(id, data) VALUES(?, ?)", [num(all[i].0), bsqlite.OwnedVal.blob(all[i].1)])?
+        }
+        let _ = run(mut s, "DELETE FROM pieces WHERE id = (SELECT max(id) FROM pieces)", [])?
+        let _ = run(mut s, "UPDATE packed SET how = 1, data = ? WHERE id = ?", [bsqlite.OwnedVal.blob([255u8, 255, 255]), num(all[2].0)])?
+        for i in 2..4u64 {
+            let r: Result<Vec<u8>, Error> = try s.raw(all[i].0)
+            assert r is .Err(.Database { why }) && why.starts_with(UNREADABLE) && sound_raw(mut s, all[i].0)? is .None
+        }
+        assert s.pack_some(7)? == 2 && s.pack_some(7)? == 0 && number_of_rows(mut s, "raw")? == 0
+        for i in 0..2u64 { assert s.raw(all[i].0)? == all[i].1 }
+        for i in 2..4u64 { drop_raw(mut s, all[i].0)? }
+        assert number_of_rows(mut s, "packed")? == 2
+    }
+}
+
+test "not many more bytes are packed at a time than there is patience for" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let folder: i64 = box_of(mut s, "a")?
+        for i in 0..3u64 {
+            let raw: Vec<u8> = with_files("m$i", [noise(100 + i, 2_000_000)], 76, true)
+            let id: i64 = add_one_to(mut s, folder, raw.clone())?
+            drop_raw(mut s, id)?
+            let _ = run(mut s, "INSERT INTO raw(id, data) VALUES(?, ?)", [num(id), bsqlite.OwnedVal.blob(raw)])?
+        }
+        assert s.pack_some(20)? == 2 && s.pack_some(20)? == 1 && s.pack_some(20)? == 0
+    }
+}

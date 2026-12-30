@@ -1,0 +1,425 @@
+/// The PDF object model: values, dictionaries, streams and the `Doc` that owns them.
+///
+/// Every indirect object lives in `Doc.objs`, indexed by object number. Slot 0 is always
+/// `Obj.Null`, so a lookup that finds nothing can lend that slot instead of failing, which
+/// is how the PDF specification defines a missing value.
+namespace bloodpdf
+
+/// Everything that can go wrong in this library.
+@derive(Eq, Show)
+pub enum Error {
+    /// The bytes break PDF syntax at `at`.
+    Syntax { what: str, at: u64 }
+    /// The document is well-formed but its structure isn't usable.
+    Invalid(str)
+    /// A feature this library doesn't implement.
+    Unsupported(str)
+    /// The document is encrypted and the password doesn't open it.
+    WrongPassword
+    /// The document is encrypted to certificates, and no key was given that belongs to one of
+    /// them. Says which certificates those are, as far as the file tells.
+    NotRecipient(str)
+    /// A bound that protects against hostile files was hit.
+    Limit(str)
+}
+
+/// A PDF value.
+///
+/// A name is kept in canonical escaped form: a byte that isn't printable ASCII, and `#`
+/// itself, stay as `#XX`, so names round-trip byte for byte. See `name_from_bytes`.
+pub enum Obj {
+    Null
+    Bool(bool)
+    Int(i64)
+    Real(f64)
+    Str(Vec<u8>)
+    Name(str)
+    Arr(Vec<Obj>)
+    Dict(Dict)
+    Stream(Stream)
+    Ref(u32, u32)
+}
+
+/// A dictionary that keeps its entries in file order.
+pub struct Dict {
+    pub keys: Vec<str>
+    pub vals: Vec<Obj>
+}
+
+/// A stream: `data` is still encoded by the filters `dict` names, but never encrypted.
+pub struct Stream {
+    pub dict: Dict
+    pub data: Vec<u8>
+}
+
+/// A reference to an indirect object.
+@derive(Copy, Eq, Show, Hash)
+pub struct Id {
+    pub num: u32
+    pub gen: u32 = 0
+}
+
+/// A document held in memory.
+pub struct Doc {
+    /// Indirect objects by number. Slot 0 is `Null` and stays so.
+    pub objs: Vec<Obj>
+    pub gens: Vec<u32>
+    /// Objects changed since the file was read; `save_incremental` writes these.
+    pub dirty: Vec<bool>
+    pub trailer: Dict
+    pub version: (u8, u8)
+    /// The bytes the document was read from; empty for a new one.
+    pub original: Vec<u8>
+    /// Offset of the newest cross-reference section in `original`.
+    pub startxref: u64 = 0
+    /// The newest cross-reference section is a stream.
+    pub xref_is_stream: bool = false
+    /// The cross-reference data was damaged and got rebuilt by scanning.
+    pub repaired: bool = false
+    /// How the source file was encrypted.
+    pub crypt: Option<Crypt> = .None
+    /// Highest number of bytes one stream may decode to.
+    pub max_decode: u64 = 1_073_741_824
+}
+
+pub fn Id.obj(id: Id) -> Obj { .Ref(id.num, id.gen) }
+
+pub fn name(s: str) -> Obj { .Name(s.clone()) }
+pub fn int(n: i64) -> Obj { .Int(n) }
+pub fn real(x: f64) -> Obj { .Real(x) }
+
+/// A byte string holding `s` as PDF text: PDFDocEncoding when it's ASCII, else UTF-16BE.
+pub fn text(s: str) -> Obj { .Str(encode_text(s)) }
+
+pub fn reals(xs: [f64]) -> Obj {
+    let v: Vec<Obj> = []
+    for x in xs { v.push(.Real(x)) }
+    .Arr(v)
+}
+
+pub fn Obj.is_null(o: Obj) -> bool { o is .Null }
+pub fn Obj.is_name(o: Obj, s: str) -> bool { if o is .Name(n) { n == s } else { false } }
+
+pub fn Obj.as_int(o: Obj) -> Option<i64> {
+    match o {
+        .Int(n) => .Some(n)
+        .Real(x) => .Some(x.to_i64())
+        _ => .None
+    }
+}
+
+pub fn Obj.as_f64(o: Obj) -> Option<f64> {
+    match o {
+        .Int(n) => .Some(n.to_f64())
+        .Real(x) => .Some(x)
+        _ => .None
+    }
+}
+
+/// The name's text, or `""` when this isn't a name.
+pub fn Obj.name_str(o: Obj) -> view str { if o is .Name(s) { s } else { "" } }
+
+pub fn Obj.as_ref(o: Obj) -> Option<Id> {
+    if o is .Ref(n, g) { .Some(Id { num: n, gen: g }) } else { .None }
+}
+
+/// The dictionary of a dictionary or of a stream.
+pub fn Obj.dict(o: Obj) -> Option<view Dict> {
+    match o {
+        .Dict(d) => .Some(d)
+        .Stream(s) => .Some(s.dict)
+        _ => .None
+    }
+}
+
+pub fn Dict.new() -> Dict { Dict { keys: [], vals: [] } }
+
+/// A dictionary whose `/Type` is `kind`.
+pub fn Dict.typed(kind: str) -> Dict {
+    let d = Dict.new()
+    d.set("Type", name(kind))
+    d
+}
+
+pub fn Dict.len(d: Dict) -> u64 { d.keys.len() }
+
+pub fn Dict.index_of(d: Dict, key: str) -> Option<u64> {
+    for i in 0..d.keys.len() {
+        if d.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Dict.has(d: Dict, key: str) -> bool { d.index_of(key) is .Some(_) }
+
+/// The entry as written, without following references.
+pub fn Dict.get(d: Dict, key: str) -> Option<view Obj> {
+    for i in 0..d.keys.len() {
+        if d.keys[i] == key { return .Some(d.vals[i]) }
+    }
+    .None
+}
+
+/// A direct number entry, or `other`.
+pub fn Dict.num_or(d: Dict, key: str, other: i64) -> i64 {
+    match d.get(key) {
+        .Some(v) => v.as_int() ?? other
+        .None => other
+    }
+}
+
+/// An owned copy of the entry as written, or `Null`.
+pub fn Dict.take_copy(d: Dict, key: str) -> Obj {
+    match d.get(key) {
+        .Some(v) => v.to_owned()
+        .None => .Null
+    }
+}
+
+pub fn Dict.set(mut d: Dict, key: str, move v: Obj) {
+    if d.index_of(key) is .Some(i) {
+        d.vals[i] = move v
+        return
+    }
+    d.keys.push(key.clone())
+    d.vals.push(move v)
+}
+
+pub fn Dict.remove(mut d: Dict, key: str) {
+    if d.index_of(key) is .Some(i) {
+        let _ = d.keys.remove(i) ?? ""
+        let _ = d.vals.remove(i) ?? .Null
+    }
+}
+
+pub fn Doc.new() -> Doc {
+    let d = Doc {
+        objs: [.Null], gens: [65535], dirty: [false], trailer: Dict.new(), version: (1, 7), original: []
+    }
+    let pages = Dict.typed("Pages")
+    pages.set("Kids", .Arr([]))
+    pages.set("Count", .Int(0))
+    let pid = d.add(.Dict(move pages))
+    let cat = Dict.typed("Catalog")
+    cat.set("Pages", pid.obj())
+    let cid = d.add(.Dict(move cat))
+    d.trailer.set("Root", cid.obj())
+    d
+}
+
+/// Stores `o` as a new indirect object.
+pub fn Doc.add(mut d: Doc, move o: Obj) -> Id {
+    let n = d.objs.len()
+    d.objs.push(move o)
+    d.gens.push(0)
+    d.dirty.push(true)
+    Id { num: n.to_u32() }
+}
+
+/// Replaces an indirect object. A number past the end grows the table.
+pub fn Doc.put(mut d: Doc, id: Id, move o: Obj) {
+    let n = id.num.to_u64()
+    if n == 0 { return }
+    while d.objs.len() <= n {
+        d.objs.push(.Null)
+        d.gens.push(0)
+        d.dirty.push(false)
+    }
+    d.objs[n] = move o
+    d.gens[n] = id.gen
+    d.dirty[n] = true
+}
+
+pub fn Doc.delete(mut d: Doc, id: Id) { d.put(id, .Null) }
+
+/// The object behind `id`, or `Null`.
+pub fn Doc.at(d: Doc, id: Id) -> view Obj {
+    let n = id.num.to_u64()
+    if n < d.objs.len() { d.objs[n] } else { d.objs[0] }
+}
+
+/// Follows references until a direct value.
+pub fn Doc.resolve(d: Doc, o: Obj) -> view Obj {
+    let cur: view Obj = o
+    let hops: u64 = 0
+    while cur is .Ref(n, _) {
+        hops += 1
+        if hops > 32 || n.to_u64() >= d.objs.len() { return d.objs[0] }
+        cur = d.objs[n.to_u64()]
+    }
+    cur
+}
+
+/// The resolved entry of `m`, or `Null`.
+pub fn Doc.get(d: Doc, m: Dict, key: str) -> view Obj {
+    match m.get(key) {
+        .Some(v) => d.resolve(v)
+        .None => d.objs[0]
+    }
+}
+
+/// Like `get`, trying the short key inline images and some producers use.
+pub fn Doc.get2(d: Doc, m: Dict, key: str, short: str) -> view Obj {
+    let v = d.get(m, key)
+    if v is .Null { d.get(m, short) } else { v }
+}
+
+pub fn Doc.get_dict(d: Doc, m: Dict, key: str) -> Option<view Dict> { d.get(m, key).dict() }
+
+pub fn Doc.get_arr(d: Doc, m: Dict, key: str) -> Option<[Obj]> {
+    if d.get(m, key) is .Arr(xs) { .Some(xs.view_of()) } else { .None }
+}
+
+pub fn Doc.get_int(d: Doc, m: Dict, key: str, other: i64) -> i64 { d.get(m, key).as_int() ?? other }
+pub fn Doc.get_f64(d: Doc, m: Dict, key: str, other: f64) -> f64 { d.get(m, key).as_f64() ?? other }
+pub fn Doc.get_name(d: Doc, m: Dict, key: str) -> str { d.get(m, key).name_str().to_owned() }
+
+pub fn Doc.get_bool(d: Doc, m: Dict, key: str, other: bool) -> bool {
+    if d.get(m, key) is .Bool(b) { b } else { other }
+}
+
+/// A text string entry decoded to UTF-8, or `None` when it's absent.
+pub fn Doc.get_text(d: Doc, m: Dict, key: str) -> Option<str> {
+    if d.get(m, key) is .Str(s) { .Some(decode_text(s)) } else { .None }
+}
+
+/// The numbers in an array; anything else in it counts as 0.
+pub fn Doc.nums(d: Doc, o: Obj) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if d.resolve(o) is .Arr(xs) {
+        for x in xs { out.push(d.resolve(x).as_f64() ?? 0.0) }
+    }
+    out
+}
+
+pub fn Doc.get_nums(d: Doc, m: Dict, key: str) -> Vec<f64> {
+    match m.get(key) {
+        .Some(v) => d.nums(v)
+        .None => []
+    }
+}
+
+/// The dictionary of an indirect object, or an empty copy when it has none.
+pub fn Doc.dict_at(d: Doc, id: Id) -> Option<view Dict> { d.at(id).dict() }
+
+/// Sets one entry of the dictionary (or stream dictionary) stored at `id`.
+pub fn Doc.set_at(mut d: Doc, id: Id, key: str, move v: Obj) {
+    let n = id.num.to_u64()
+    if n == 0 || n >= d.objs.len() { return }
+    match move std.mem.replace(mut d.objs[n], .Null) {
+        .Dict(m) => {
+            m.set(key, move v)
+            d.objs[n] = .Dict(move m)
+        }
+        .Stream(s) => {
+            s.dict.set(key, move v)
+            d.objs[n] = .Stream(move s)
+        }
+        other => { d.objs[n] = move other }
+    }
+    d.dirty[n] = true
+}
+
+pub fn Doc.remove_at(mut d: Doc, id: Id, key: str) {
+    let n = id.num.to_u64()
+    if n == 0 || n >= d.objs.len() { return }
+    match move std.mem.replace(mut d.objs[n], .Null) {
+        .Dict(m) => {
+            m.remove(key)
+            d.objs[n] = .Dict(move m)
+        }
+        .Stream(s) => {
+            s.dict.remove(key)
+            d.objs[n] = .Stream(move s)
+        }
+        other => { d.objs[n] = move other }
+    }
+    d.dirty[n] = true
+}
+
+pub fn Doc.root(d: Doc) -> Option<Id> {
+    match d.trailer.get("Root") {
+        .Some(o) => o.as_ref()
+        .None => .None
+    }
+}
+
+/// The catalog dictionary.
+pub fn Doc.catalog(d: Doc) -> view Dict fails { Error } {
+    match d.get(d.trailer, "Root") {
+        .Dict(c) => c
+        _ => fail .Invalid("the document has no catalog")
+    }
+}
+
+/// Makes sure `owner[key]` is an indirect dictionary and returns its number.
+/// An absent value becomes `kind`; a direct one moves to a new object.
+pub fn Doc.own_dict(mut d: Doc, owner: Id, key: str, kind: str) -> Id {
+    let fresh: Obj = .Null
+    if d.dict_at(owner) is .Some(m) {
+        if m.get(key) is .Some(v) {
+            if v is .Ref(n, g) {
+                if d.resolve(v) is .Dict(_) { return Id { num: n, gen: g } }
+            }
+            if v is .Dict(_) { fresh = v.to_owned() }
+        }
+    }
+    if fresh is .Null { fresh = .Dict(if kind == "" { Dict.new() } else { Dict.typed(kind) }) }
+    let id = d.add(move fresh)
+    d.set_at(owner, key, id.obj())
+    id
+}
+
+/// Canonical name text for raw bytes, as stored in `Obj.Name`.
+pub fn name_from_bytes(raw: [u8]) -> str {
+    let s: str = ""
+    for b in raw {
+        if b > 32 && b < 127 && b != '#' { s.push_byte(b) } else {
+            s.push_byte('#')
+            s.push_byte(hex_digit(b >> 4))
+            s.push_byte(hex_digit(b & 15))
+        }
+    }
+    s
+}
+
+/// The raw bytes a canonical name stands for.
+pub fn name_bytes(n: str) -> Vec<u8> {
+    let b: [u8] = n
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '#' && i + 2 < b.len() {
+            out.push(hex_val(b[i + 1]) * 16 + hex_val(b[i + 2]))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn hex_digit(n: u8) -> u8 { if n < 10 { '0' + n } else { 'A' + (n - 10) } }
+
+/// The value of a hex digit; 0 for anything else.
+pub fn hex_val(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 0 }
+}
+
+pub fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// Bytes from hex digits.
+pub fn hex_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        out.push(hex_val(b[i]) * 16 + hex_val(b[i + 1]))
+        i += 2
+    }
+    out
+}
