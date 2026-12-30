@@ -73,6 +73,8 @@ def main():
             with open(f"{home}/{n}.eml", "wb") as f:
                 f.write(bytes(m))
         check("added 6" in mail("import", *[f"{home}/{n}.eml" for n in range(6)], "--address", "ida@example.com"), "mail is imported")
+        alone = json.loads(mail("search", "bowsprit", "--threads", "--json"))
+        check(not alone["threads"] and alone["missing"]["long_texts_and_files_left_out"], "without a daemon it says what it did not look through")
         d = subprocess.Popen([MAIL, "--store", store, "daemon"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             began, honest, said = time.monotonic(), True, {}
