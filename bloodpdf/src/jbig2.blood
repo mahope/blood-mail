@@ -1,0 +1,893 @@
+/// JBIG2 (ITU-T T.88): generic, refinement, symbol, text, pattern and halftone segments,
+/// arithmetic, Huffman and MMR coded.
+namespace bloodpdf
+
+// Huffman tables.
+
+/// `prefix length, range length, low value` per line, in code order. A range length of 32 is an
+/// upper range, 33 a lower range (counting down) and 34 the out-of-band mark.
+const JBIG2_TABLES: [str; 15] = [
+    "1 4 0 2 8 16 3 16 272 3 32 65808"
+    "1 0 0 2 0 1 3 0 2 4 3 3 5 6 11 6 32 75 6 34 0"
+    "8 8 -256 1 0 0 2 0 1 3 0 2 4 3 3 5 6 11 8 33 -257 7 32 75 6 34 0"
+    "1 0 1 2 0 2 3 0 3 4 3 4 5 6 12 5 32 76"
+    "7 8 -255 1 0 1 2 0 2 3 0 3 4 3 4 5 6 12 7 33 -256 6 32 76"
+    "5 10 -2048 4 9 -1024 4 8 -512 4 7 -256 5 6 -128 5 5 -64 4 5 -32 2 7 0 3 7 128 3 8 256 4 9 512 4 10 1024 6 33 -2049 6 32 2048"
+    "4 9 -1024 3 8 -512 4 7 -256 5 6 -128 5 5 -64 4 5 -32 4 5 0 5 5 32 5 6 64 4 7 128 3 8 256 3 9 512 3 10 1024 5 33 -1025 5 32 2048"
+    "8 3 -15 9 1 -7 8 1 -5 9 0 -3 7 0 -2 4 0 -1 2 1 0 5 0 2 6 0 3 3 4 4 6 1 20 4 4 22 4 5 38 5 6 70 5 7 134 6 7 262 7 8 390 6 10 646 9 33 -16 9 32 1670 2 34 0"
+    "8 4 -31 9 2 -15 8 2 -11 9 1 -7 7 1 -5 4 1 -3 3 1 -1 3 1 1 5 1 3 6 1 5 3 5 7 6 2 39 4 5 43 4 6 75 5 7 139 5 8 267 6 8 523 7 9 779 6 11 1291 9 33 -32 9 32 3339 2 34 0"
+    "7 4 -21 8 0 -5 7 0 -4 5 0 -3 2 2 -2 5 0 2 6 0 3 7 0 4 8 0 5 2 6 6 5 5 70 6 5 102 6 6 134 6 7 198 6 8 326 6 9 582 6 10 1094 7 11 2118 8 33 -22 8 32 4166 2 34 0"
+    "1 0 1 2 1 2 4 0 4 4 1 5 5 1 7 5 2 9 6 2 13 7 2 17 7 3 21 7 4 29 7 5 45 7 6 77 7 32 141"
+    "1 0 1 2 0 2 3 1 3 5 0 5 5 1 6 6 1 8 7 0 10 7 1 11 7 2 13 7 3 17 7 4 25 8 5 41 8 32 73"
+    "1 0 1 3 0 2 4 0 3 5 0 4 4 1 5 3 3 7 6 1 15 6 2 17 6 3 21 6 4 29 6 5 45 7 6 77 7 32 141"
+    "3 0 -2 3 0 -1 1 0 0 3 0 1 3 0 2"
+    "7 4 -24 6 2 -8 5 1 -4 4 0 -2 3 0 -1 1 0 0 3 0 1 4 0 2 5 1 3 6 2 5 7 4 9 7 33 -25 7 32 25"
+]
+
+priv struct JbLine { len: u32, range: u32, low: i64 }
+
+/// A prefix code: `length << 32 | code` to line.
+priv struct JbTable { lines: Vec<JbLine>, codes: Map<u64, u64> }
+
+priv fn JbTable.new(move lines: Vec<JbLine>) -> JbTable {
+    let codes: Map<u64, u64> = Map.new()
+    let code: u64 = 0
+    for len in 1..33u32 {
+        for i in 0..lines.len() {
+            if lines[i].len == len {
+                codes.insert((len.to_u64() << 32) | code, i)
+                code += 1
+            }
+        }
+        code = (code << 1) & 0xFFFF_FFFF
+    }
+    JbTable { lines, codes }
+}
+
+priv fn JbTable.standard(n: u64) -> JbTable {
+    let v: Vec<i64> = []
+    for w in JBIG2_TABLES[n - 1].split(" ") { v.push(std.num.parse_i64(w) ?? 0) }
+    let lines: Vec<JbLine> = []
+    let i: u64 = 0
+    while i + 2 < v.len() {
+        lines.push(JbLine { len: v[i].to_u32(), range: v[i + 1].to_u32(), low: v[i + 2] })
+        i += 3
+    }
+    JbTable.new(lines)
+}
+
+/// Bits read from the high end of each byte.
+priv struct JbBits { at: u64, end: u64 }
+
+priv fn JbBits.take(mut b: JbBits, d: [u8], n: u32) -> u32 {
+    let v: u64 = 0
+    for _ in 0..n {
+        let i = b.at / 8
+        v = (v << 1) | (if i < b.end { (d[i].to_u64() >> (7 - b.at % 8)) & 1 } else { 0 })
+        b.at += 1
+    }
+    (v & 0xFFFF_FFFF).to_u32()
+}
+
+priv fn JbBits.align(mut b: JbBits) { b.at = (b.at + 7) / 8 * 8 }
+
+/// The next line of a table.
+priv fn JbBits.line(mut b: JbBits, d: [u8], t: JbTable) -> u64 fails { Error } {
+    let code: u64 = 0
+    for len in 1..33u64 {
+        code = (code << 1) | b.take(d, 1).to_u64()
+        if t.codes.lookup((len << 32) | code) is .Some(i) { return i }
+    }
+    fail .Invalid("bad JBIG2 Huffman code")
+}
+
+/// `None` is out of band.
+priv fn JbBits.value(mut b: JbBits, d: [u8], t: JbTable) -> Option<i64> fails { Error } {
+    let l = t.lines[b.line(d, t)?]
+    if l.range == 34 { return .None }
+    if l.range == 33 { return .Some(l.low - b.take(d, 32).to_i64()) }
+    .Some(l.low + b.take(d, l.range).to_i64())
+}
+
+// Arithmetic integers.
+
+/// The coders of one segment. Text regions and dictionaries use the same set.
+priv struct Coder {
+    mq: Mq
+    /// One 512-entry set each for DH, DW, EX, AI, DT, FS, DS, IT, RI, RDW, RDH, RDX, RDY.
+    ints: Vec<Vec<u8>>
+    ids: Vec<u8>
+    generic: Vec<u8>
+    refine: Vec<u8>
+    huff: bool
+    bits: JbBits
+}
+
+const DH: u64 = 0
+const DW: u64 = 1
+const EX: u64 = 2
+const AI: u64 = 3
+const DT: u64 = 4
+const FS: u64 = 5
+const DS: u64 = 6
+const IT: u64 = 7
+const RI: u64 = 8
+const RDW: u64 = 9
+const RDH: u64 = 10
+const RDX: u64 = 11
+const RDY: u64 = 12
+
+priv fn Coder.new(d: [u8], from: u64, end: u64, huff: bool, id_len: u32) -> Coder {
+    let ints: Vec<Vec<u8>> = []
+    for _ in 0..13 { ints.push(Vec.filled(512, 0)) }
+    Coder {
+        mq: Mq.new(d, from, end), ints, ids: Vec.filled(1u64 << (id_len + 1), 0), generic: Vec.filled(65536, 0), refine: Vec.filled(8192, 0)
+        huff, bits: JbBits { at: from * 8, end }
+    }
+}
+
+priv fn Coder.int(mut c: Coder, d: [u8], which: u64) -> Option<i64> {
+    let prev: u64 = 1
+    let sign = c.int_bit(d, which, mut prev)
+    let n: u32 = 32
+    let base: i64 = 4436
+    for s in [(2u32, 0i64), (4u32, 4i64), (6u32, 20i64), (8u32, 84i64), (12u32, 340i64)] {
+        if c.int_bit(d, which, mut prev) == 0 {
+            n = s.0
+            base = s.1
+            break
+        }
+    }
+    let v: i64 = 0
+    for _ in 0..n { v = (v << 1) | c.int_bit(d, which, mut prev) }
+    v += base
+    if sign == 0 { return .Some(v) }
+    if v == 0 { .None } else { .Some(-v) }
+}
+
+priv fn Coder.int_bit(mut c: Coder, d: [u8], which: u64, mut prev: u64) -> i64 {
+    let b = c.mq.bit(d, mut c.ints[which], prev).to_u64()
+    prev = if prev < 256 { (prev << 1) | b } else { (((prev << 1) | b) & 511) | 256 }
+    b.to_i64()
+}
+
+priv fn Coder.id(mut c: Coder, d: [u8], len: u32) -> u64 {
+    let prev: u64 = 1
+    for _ in 0..len { prev = (prev << 1) | c.mq.bit(d, mut c.ids, prev).to_u64() }
+    prev - (1u64 << len)
+}
+
+// Generic regions.
+
+priv struct GenericSpec { template: u64, tpgd: bool, at: Vec<(i64, i64)>, w: u64, h: u64 }
+
+/// Neighbours by context bit, lowest first. The adaptive ones are at `GEN_AT`.
+priv fn generic_pixels(g: GenericSpec) -> Vec<(i64, i64)> {
+    let a: [(i64, i64); 4] = [(-1, 0); 4]
+    for i in 0..std.num.min(g.at.len(), 4) { a[i] = g.at[i] }
+    match g.template {
+        0 => [(-1, 0), (-2, 0), (-3, 0), (-4, 0), a[0], (2, -1), (1, -1), (0, -1), (-1, -1), (-2, -1), a[1], a[2], (1, -2), (0, -2), (-1, -2), a[3]]
+        1 => [(-1, 0), (-2, 0), (-3, 0), a[0], (2, -1), (1, -1), (0, -1), (-1, -1), (-2, -1), (2, -2), (1, -2), (0, -2), (-1, -2)]
+        2 => [(-1, 0), (-2, 0), a[0], (1, -1), (0, -1), (-1, -1), (-2, -1), (1, -2), (0, -2), (-1, -2)]
+        _ => [(-1, 0), (-2, 0), (-3, 0), (-4, 0), a[0], (1, -1), (0, -1), (-1, -1), (-2, -1), (-3, -1)]
+    }
+}
+
+priv fn read_generic(d: [u8], mut mq: Mq, mut cx: Vec<u8>, g: GenericSpec, skip: Option<Bitmap>) -> Bitmap fails { Error } {
+    if g.w == 0 || g.h == 0 { return Bitmap.new(g.w, g.h) }
+    check_size(g.w, g.h, 1)?
+    let b = Bitmap.new(g.w, g.h)
+    let px = generic_pixels(g)
+    // Bits whose pixel is one left of the next lower bit's are had by shifting.
+    let keep: u64 = 0
+    let fresh: Vec<(u64, i64, i64)> = []
+    for i in 0..px.len() {
+        if i > 0 && px[i].0 == px[i - 1].0 - 1 && px[i].1 == px[i - 1].1 { keep |= 1u64 << i } else { fresh.push((i, px[i].0, px[i].1)) }
+    }
+    let typical: u64 = match g.template { 0 => 0x9B25, 1 => 0x0795, 2 => 0x00E5, _ => 0x0195 }
+    let same = false
+    for y in 0..g.h {
+        if g.tpgd {
+            if mq.bit(d, mut cx, typical) == 1 { same = !same }
+            if same {
+                if y > 0 { for x in 0..g.w { b.px[y * g.w + x] = b.px[(y - 1) * g.w + x] } }
+                continue
+            }
+        }
+        let iy = y.to_i64()
+        let ctx: u64 = 0
+        for i in 0..px.len() { ctx |= b.at(px[i].0, iy + px[i].1).to_u64() << i }
+        for x in 0..g.w {
+            if x > 0 {
+                ctx = (ctx << 1) & keep
+                for f in fresh { ctx |= b.at(x.to_i64() + f.1, iy + f.2).to_u64() << f.0 }
+            }
+            if skip is .Some(s) { if s.px[y * g.w + x] != 0 { continue } }
+            b.px[y * g.w + x] = mq.bit(d, mut cx, ctx)
+        }
+    }
+    b
+}
+
+priv struct RefineSpec { template: u64, tpgr: bool, at: Vec<(i64, i64)>, w: u64, h: u64, dx: i64, dy: i64 }
+
+priv fn read_refined(d: [u8], mut mq: Mq, mut cx: Vec<u8>, g: RefineSpec, old: Bitmap) -> Bitmap fails { Error } {
+    if g.w == 0 || g.h == 0 { return Bitmap.new(g.w, g.h) }
+    check_size(g.w, g.h, 1)?
+    let b = Bitmap.new(g.w, g.h)
+    let a0: (i64, i64) = if g.at.len() > 0 { g.at[0] } else { (-1, -1) }
+    let a1: (i64, i64) = if g.at.len() > 1 { g.at[1] } else { (-1, -1) }
+    let (mine, theirs): (Vec<(i64, i64)>, Vec<(i64, i64)>) = if g.template == 0 {
+        ([(-1, 0), (1, -1), (0, -1), a0], [(1, 1), (0, 1), (-1, 1), (1, 0), (0, 0), (-1, 0), (1, -1), (0, -1), a1])
+    } else { ([(-1, 0), (1, -1), (0, -1), (-1, -1)], [(1, 1), (0, 1), (1, 0), (0, 0), (-1, 0), (0, -1)]) }
+    let same = false
+    for y in 0..g.h.to_i64() {
+        if g.tpgr { if mq.bit(d, mut cx, if g.template == 0 { 0x100 } else { 0x80 }) == 1 { same = !same } }
+        for x in 0..g.w.to_i64() {
+            let i = y.to_u64() * g.w + x.to_u64()
+            let (rx, ry) = (x - g.dx, y - g.dy)
+            if same {
+                let v = old.at(rx, ry)
+                let flat = true
+                for j in -1..2i64 { for k in -1..2i64 { if old.at(rx + k, ry + j) != v { flat = false } } }
+                if flat {
+                    b.px[i] = v
+                    continue
+                }
+            }
+            let ctx: u64 = 0
+            for k in 0..mine.len() { ctx |= b.at(x + mine[k].0, y + mine[k].1).to_u64() << k }
+            for k in 0..theirs.len() { ctx |= old.at(rx + theirs[k].0, ry + theirs[k].1).to_u64() << (k + 4) }
+            b.px[i] = mq.bit(d, mut cx, ctx)
+        }
+    }
+    b
+}
+
+/// Draws `s` on `b`: 0 or, 1 and, 2 xor, 3 xnor, 4 replace.
+priv fn combine(mut b: Bitmap, s: Bitmap, x0: i64, y0: i64, op: u64) {
+    for y in 0..s.h {
+        let ty = y0 + y.to_i64()
+        if ty < 0 || ty >= b.h.to_i64() { continue }
+        for x in 0..s.w {
+            let tx = x0 + x.to_i64()
+            if tx < 0 || tx >= b.w.to_i64() { continue }
+            let i = ty.to_u64() * b.w + tx.to_u64()
+            let v = s.px[y * s.w + x]
+            b.px[i] = match op {
+                0 => b.px[i] | v
+                1 => b.px[i] & v
+                2 => b.px[i] ^ v
+                3 => 1 - (b.px[i] ^ v)
+                _ => v
+            }
+        }
+    }
+}
+
+// Text regions.
+
+priv struct TextSpec {
+    refine: bool
+    log_strips: u32
+    corner: u64
+    transposed: bool
+    op: u64
+    fill: u8
+    offset: i64
+    r_template: u64
+    r_at: Vec<(i64, i64)>
+    w: u64
+    h: u64
+    count: u64
+    id_len: u32
+    /// Huffman tables for FS, DS, DT, RDW, RDH, RDX, RDY, RSIZE, then the symbol codes.
+    tables: Vec<JbTable>
+}
+
+priv fn read_text(d: [u8], mut c: Coder, t: TextSpec, syms: [Bitmap]) -> Bitmap fails { Error } {
+    check_size(t.w, t.h, 1)?
+    let b = Bitmap { w: t.w, h: t.h, px: Vec.filled(t.w * t.h, t.fill) }
+    let strips = 1i64 << t.log_strips.to_i64()
+    let bad = "bad JBIG2 text region"
+    let strip = -((if c.huff { c.bits.value(d, t.tables[2])? } else { c.int(d, DT) }) ?? 0) * strips
+    let first: i64 = 0
+    let n: u64 = 0
+    while n < t.count {
+        let .Some(dt) = (if c.huff { c.bits.value(d, t.tables[2])? } else { c.int(d, DT) }) else { fail .Invalid(bad.clone()) }
+        strip += dt * strips
+        let start = true
+        let s: i64 = 0
+        while true {
+            if start {
+                let .Some(v) = (if c.huff { c.bits.value(d, t.tables[0])? } else { c.int(d, FS) }) else { fail .Invalid(bad.clone()) }
+                first += v
+                s = first
+                start = false
+            } else {
+                let .Some(v) = (if c.huff { c.bits.value(d, t.tables[1])? } else { c.int(d, DS) }) else { break }
+                s += v + t.offset
+            }
+            if n >= t.count { break }
+            let cur: i64 = if t.log_strips == 0 { 0 } else if c.huff { c.bits.take(d, t.log_strips).to_i64() } else { c.int(d, IT) ?? 0 }
+            let ti = strip + cur
+            let id = if c.huff { c.bits.line(d, t.tables[8])? } else { c.id(d, t.id_len) }
+            if id >= syms.len() { fail .Invalid("JBIG2 symbol $id of ${syms.len()}") }
+            let ri = if !t.refine { false } else if c.huff { c.bits.take(d, 1) == 1 } else { (c.int(d, RI) ?? 0) != 0 }
+            let made: Option<Bitmap> = .None
+            if ri {
+                let v: [i64; 4] = [0; 4]
+                for k in 0..4 { v[k] = (if c.huff { c.bits.value(d, t.tables[3 + k])? } else { c.int(d, RDW + k) }) ?? 0 }
+                let w = syms[id].w.to_i64() + v[0]
+                let h = syms[id].h.to_i64() + v[1]
+                if w < 0 || h < 0 { fail .Invalid(bad.clone()) }
+                let g = RefineSpec { template: t.r_template, tpgr: false, at: t.r_at.clone(), w: w.to_u64(), h: h.to_u64(), dx: (v[0] >> 1) + v[2], dy: (v[1] >> 1) + v[3] }
+                if c.huff {
+                    let size = c.bits.value(d, t.tables[7])? ?? 0
+                    c.bits.align()
+                    let from = c.bits.at / 8
+                    let mq = Mq.new(d, from, c.bits.end)
+                    made = .Some(read_refined(d, mut mq, mut c.refine, g, syms[id])?)
+                    c.bits.at = (from + std.num.max(size, 0).to_u64()) * 8
+                } else { made = .Some(read_refined(d, mut c.mq, mut c.refine, g, syms[id])?) }
+            }
+            let (w, h): (i64, i64) = match made { .Some(m) => (m.w.to_i64(), m.h.to_i64()), .None => (syms[id].w.to_i64(), syms[id].h.to_i64()) }
+            // Corners: 0 bottom left, 1 top left, 2 bottom right, 3 top right.
+            let right = t.corner >= 2
+            let bottom = t.corner == 0 || t.corner == 2
+            if !t.transposed && right { s += w - 1 }
+            if t.transposed && bottom { s += h - 1 }
+            let (x, y) = if t.transposed { (ti, s) } else { (s, ti) }
+            if right { x -= w - 1 }
+            if bottom { y -= h - 1 }
+            if made is .Some(m) { combine(mut b, m, x, y, t.op) } else { combine(mut b, syms[id], x, y, t.op) }
+            if !t.transposed && !right { s += w - 1 }
+            if t.transposed && !bottom { s += h - 1 }
+            n += 1
+        }
+    }
+    b
+}
+
+priv fn log2_up(n: u64) -> u32 {
+    let k: u32 = 0
+    while (1u64 << k) < n { k += 1 }
+    k
+}
+
+// Segments.
+
+priv struct JbSegment { num: u32, kind: u64, refs: Vec<u32>, from: u64, end: u64 }
+
+priv enum JbResult { Symbols(Vec<Bitmap>), Patterns(Vec<Bitmap>), Table(JbTable), Region(Bitmap) }
+
+/// Coder statistics kept for a later dictionary.
+priv struct Kept { num: u32, generic: Vec<u8>, refine: Vec<u8> }
+
+priv struct Jbig2 { page: Bitmap, open_height: bool, fill: u8, done: Vec<(u32, JbResult)>, kept: Vec<Kept> }
+
+priv fn be16(d: [u8], i: u64) -> u64 { if i + 2 <= d.len() { (d[i].to_u64() << 8) | d[i + 1].to_u64() } else { 0 } }
+
+priv fn byte_at(d: [u8], i: u64) -> u64 { if i < d.len() { d[i].to_u64() } else { 0 } }
+
+priv fn signed8(v: u64) -> i64 { if v > 127 { v.to_i64() - 256 } else { v.to_i64() } }
+
+priv fn signed32(v: u64) -> i64 { if v > 0x7FFF_FFFF { v.to_i64() - 0x1_0000_0000 } else { v.to_i64() } }
+
+priv fn read_at_pixels(d: [u8], mut p: u64, n: u64) -> Vec<(i64, i64)> {
+    let v: Vec<(i64, i64)> = []
+    for _ in 0..n {
+        v.push((signed8(byte_at(d, p)), signed8(byte_at(d, p + 1))))
+        p += 2
+    }
+    v
+}
+
+priv fn read_segment(d: [u8], mut at: u64) -> Option<JbSegment> {
+    if at + 11 > d.len() { return .None }
+    let num = be32(d, at)
+    let flags = d[at + 4].to_u64()
+    let p = at + 5
+    let count = byte_at(d, p) >> 5
+    if count == 7 {
+        count = be32(d, p) & 0x1FFF_FFFF
+        p += 4 + (count + 8) / 8
+    } else { p += 1 }
+    if count > d.len() { return .None }
+    let refs: Vec<u32> = []
+    for _ in 0..count {
+        if num <= 256 {
+            refs.push(byte_at(d, p).to_u32())
+            p += 1
+        } else if num <= 65536 {
+            refs.push(be16(d, p).to_u32())
+            p += 2
+        } else {
+            refs.push(be32(d, p).to_u32())
+            p += 4
+        }
+    }
+    p += if flags & 64 != 0 { 4 } else { 1 }
+    let len = be32(d, p)
+    p += 4
+    if p > d.len() { return .None }
+    let kind = flags & 63
+    let end = std.num.min(p + len, d.len())
+    if len == 0xFFFF_FFFF {
+        // A generic region of unknown length: look for its end mark and row count.
+        let mmr = byte_at(d, p + 17) & 1 == 1
+        let i = p + 18
+        while i + 6 <= d.len() && !(if mmr { d[i] == 0 && d[i + 1] == 0 } else { d[i] == 0xFF && d[i + 1] == 0xAC }) { i += 1 }
+        end = std.num.min(i + 6, d.len())
+    }
+    at = end
+    .Some(JbSegment { num: num.to_u32(), kind, refs, from: p, end })
+}
+
+priv fn Jbig2.run(mut j: Jbig2, d: [u8], from: u64) fails { Error } {
+    let at = from
+    let first: Option<Error> = .None
+    while true {
+        let .Some(s) = read_segment(d, mut at) else { break }
+        if s.kind == 51 { break }
+        let r = try j.segment(d, s)
+        // One bad segment shouldn't lose the rest of the page.
+        if r is .Err(e) { if first is .None { first = .Some(e.clone()) } }
+    }
+    if j.page.w == 0 { if first is .Some(e) { fail e.clone() } }
+}
+
+priv fn Jbig2.segment(mut j: Jbig2, d: [u8], s: JbSegment) fails { Error } {
+    let p = s.from
+    let body = d[0..s.end]
+    match s.kind {
+        0 => {
+            let v = j.symbol_dict(body, s)?
+            j.done.push((s.num, .Symbols(v)))
+        }
+        4 | 6 | 7 => {
+            let b = j.text_region(body, s)?
+            j.place(body, s, b)
+        }
+        16 => {
+            let v = pattern_dict(body, p)?
+            j.done.push((s.num, .Patterns(v)))
+        }
+        20 | 22 | 23 => {
+            let b = j.halftone(body, s)?
+            j.place(body, s, b)
+        }
+        36 | 38 | 39 => {
+            let w = be32(d, p)
+            let h = be32(d, p + 4)
+            let f = byte_at(d, p + 17)
+            p += 18
+            if f & 1 == 1 {
+                let at = p * 8
+                j.place(body, s, fax_decode(FaxCodes.new(), body, mut at, FaxOptions { k: -1, cols: w, rows: h })?)
+            } else {
+                let t = (f >> 1) & 3
+                let px = read_at_pixels(body, mut p, if t == 0 { 4 } else { 1 })
+                let mq = Mq.new(body, p, s.end)
+                let cx: Vec<u8> = Vec.filled(65536, 0)
+                j.place(body, s, read_generic(body, mut mq, mut cx, GenericSpec { template: t, tpgd: f & 8 != 0, at: px, w, h }, .None)?)
+            }
+        }
+        40 | 42 | 43 => {
+            let w = be32(d, p)
+            let h = be32(d, p + 4)
+            let x = be32(d, p + 8).to_i64()
+            let y = be32(d, p + 12).to_i64()
+            let f = byte_at(d, p + 17)
+            p += 18
+            let px: Vec<(i64, i64)> = []
+            if f & 1 == 0 { px = read_at_pixels(body, mut p, 2) }
+            // Refines an earlier region, or what is already on the page.
+            let old: Option<Bitmap> = .None
+            for r in s.refs { for q in j.done { if q.0 == r { if q.1 is .Region(b) { old = .Some(b.clone()) } } } }
+            let base: Bitmap = match old {
+                .Some(b) => b.clone()
+                .None => {
+                    check_size(w, h, 1)?
+                    let b = Bitmap.new(w, h)
+                    combine(mut b, j.page, -x, -y, 4)
+                    b
+                }
+            }
+            let mq = Mq.new(body, p, s.end)
+            let cx: Vec<u8> = Vec.filled(8192, 0)
+            j.place(body, s, read_refined(body, mut mq, mut cx, RefineSpec { template: f & 1, tpgr: f & 2 != 0, at: px, w, h, dx: 0, dy: 0 }, base)?)
+        }
+        48 => {
+            let w = be32(d, p)
+            let h = be32(d, p + 4)
+            let f = byte_at(d, p + 16)
+            j.fill = ((f >> 2) & 1).to_u8()
+            j.open_height = h == 0xFFFF_FFFF
+            if j.open_height { h = be16(d, p + 17) & 0x7FFF }
+            if h == 0 { h = 1 }
+            check_size(w, h, 1)?
+            j.page = Bitmap { w, h, px: Vec.filled(w * h, j.fill) }
+        }
+        50 => { if j.open_height { j.grow(be32(d, p) + 1) } }
+        53 => {
+            let f = byte_at(d, p)
+            let low = signed32(be32(d, p + 1))
+            let high = signed32(be32(d, p + 5))
+            let b = JbBits { at: (p + 9) * 8, end: s.end }
+            let ps = ((f >> 1) & 7).to_u32() + 1
+            let rs = ((f >> 4) & 7).to_u32() + 1
+            let lines: Vec<JbLine> = []
+            let cur = low
+            while cur < high && lines.len() < 100_000 {
+                let len = b.take(body, ps)
+                let range = std.num.min(b.take(body, rs), 32)
+                lines.push(JbLine { len, range, low: cur })
+                cur += 1i64 << range.to_i64()
+            }
+            lines.push(JbLine { len: b.take(body, ps), range: 33, low: low - 1 })
+            lines.push(JbLine { len: b.take(body, ps), range: 32, low: high })
+            if f & 1 == 1 { lines.push(JbLine { len: b.take(body, ps), range: 34, low: 0 }) }
+            j.done.push((s.num, .Table(JbTable.new(lines))))
+        }
+        _ => {}
+    }
+}
+
+priv fn Jbig2.grow(mut j: Jbig2, h: u64) {
+    if h <= j.page.h || h > 100_000 || h * j.page.w > MAX_PIXELS { return }
+    while j.page.px.len() < h * j.page.w { j.page.px.push(j.fill) }
+    j.page.h = h
+}
+
+/// Puts a decoded region on the page, or keeps an intermediate one.
+priv fn Jbig2.place(mut j: Jbig2, d: [u8], s: JbSegment, move b: Bitmap) {
+    if s.kind == 4 || s.kind == 20 || s.kind == 36 || s.kind == 40 {
+        j.done.push((s.num, .Region(b)))
+        return
+    }
+    let x = be32(d, s.from + 8).to_i64()
+    let y = be32(d, s.from + 12).to_i64()
+    if j.open_height { j.grow(y.to_u64() + b.h) }
+    combine(mut j.page, b, x, y, byte_at(d, s.from + 16) & 7)
+}
+
+priv fn Jbig2.symbols(j: Jbig2, refs: [u32]) -> Vec<Bitmap> {
+    let out: Vec<Bitmap> = []
+    for r in refs { for q in j.done { if q.0 == r { if q.1 is .Symbols(v) { for b in v { out.push(b.clone()) } } } } }
+    out
+}
+
+/// A standard table, or the next custom one among the referred segments.
+priv fn Jbig2.table(j: Jbig2, refs: [u32], n: u64, mut custom: u64) -> JbTable fails { Error } {
+    if n > 0 { return JbTable.standard(n) }
+    let k: u64 = 0
+    for r in refs {
+        for q in j.done {
+            if q.0 == r {
+                if q.1 is .Table(t) {
+                    if k == custom {
+                        custom += 1
+                        return t.clone()
+                    }
+                    k += 1
+                }
+            }
+        }
+    }
+    fail .Invalid("JBIG2 custom table missing")
+}
+
+priv fn Jbig2.symbol_dict(mut j: Jbig2, d: [u8], s: JbSegment) -> Vec<Bitmap> fails { Error } {
+    let p = s.from
+    let f = be16(d, p)
+    p += 2
+    let huff = f & 1 == 1
+    let agg = f & 2 != 0
+    let template = (f >> 10) & 3
+    let r_template = (f >> 12) & 1
+    let at: Vec<(i64, i64)> = []
+    if !huff { at = read_at_pixels(d, mut p, if template == 0 { 4 } else { 1 }) }
+    let r_at: Vec<(i64, i64)> = []
+    if agg && r_template == 0 { r_at = read_at_pixels(d, mut p, 2) }
+    let exported = be32(d, p)
+    let fresh = be32(d, p + 4)
+    p += 8
+    let syms = j.symbols(s.refs)
+    let known = syms.len()
+    if fresh > 1_000_000 || exported > known + fresh { fail .Invalid("bad JBIG2 dictionary size") }
+    let id_len = log2_up(known + fresh)
+    if huff && id_len == 0 { id_len = 1 }
+    let c = Coder.new(d, p, s.end, huff, id_len)
+    if f & 256 != 0 && s.refs.len() > 0 {
+        for k in j.kept {
+            if k.num == s.refs[s.refs.len() - 1] {
+                c.generic = k.generic.clone()
+                c.refine = k.refine.clone()
+            }
+        }
+    }
+    let ts: Vec<JbTable> = []
+    let custom: u64 = 0
+    if huff {
+        ts.push(j.table(s.refs, match (f >> 2) & 3 { 0 => 4, 1 => 5, _ => 0 }, mut custom)?)
+        ts.push(j.table(s.refs, match (f >> 4) & 3 { 0 => 2, 1 => 3, _ => 0 }, mut custom)?)
+        ts.push(j.table(s.refs, if f & 64 == 0 { 1 } else { 0 }, mut custom)?)
+        ts.push(j.table(s.refs, if f & 128 == 0 { 1 } else { 0 }, mut custom)?)
+    }
+    // Aggregates are small text regions over the symbols so far.
+    let tables: Vec<JbTable> = []
+    if huff && agg {
+        for n in [6u64, 8, 11, 15, 15, 15, 15, 1] { tables.push(JbTable.standard(n)) }
+        let ids: Vec<JbLine> = []
+        for _ in 0..known + fresh { ids.push(JbLine { len: id_len, range: 0, low: 0 }) }
+        tables.push(JbTable.new(ids))
+    }
+    let ag = TextSpec {
+        refine: true, log_strips: 0, corner: 1, transposed: false, op: 0, fill: 0, offset: 0, r_template, r_at: r_at.clone()
+        w: 0, h: 0, count: 0, id_len, tables
+    }
+    let height: i64 = 0
+    while syms.len() < known + fresh {
+        let .Some(dh) = (if huff { c.bits.value(d, ts[0])? } else { c.int(d, DH) }) else { fail .Invalid("bad JBIG2 height class") }
+        height += dh
+        if height < 0 || height > 65535 { fail .Invalid("bad JBIG2 symbol height") }
+        let width: i64 = 0
+        let widths: Vec<u64> = []
+        let total: u64 = 0
+        while true {
+            let .Some(dw) = (if huff { c.bits.value(d, ts[1])? } else { c.int(d, DW) }) else { break }
+            if syms.len() + widths.len() >= known + fresh { fail .Invalid("too many JBIG2 symbols") }
+            width += dw
+            if width < 0 || width > 65535 { fail .Invalid("bad JBIG2 symbol width") }
+            let (w, h) = (width.to_u64(), height.to_u64())
+            if huff && !agg {
+                widths.push(w)
+                total += w
+                continue
+            }
+            if !agg {
+                syms.push(read_generic(d, mut c.mq, mut c.generic, GenericSpec { template, tpgd: false, at: at.clone(), w, h }, .None)?)
+                continue
+            }
+            let n = (if huff { c.bits.value(d, ts[3])? } else { c.int(d, AI) }) ?? 0
+            if n == 1 {
+                let id = if huff { c.bits.take(d, id_len).to_u64() } else { c.id(d, id_len) }
+                if id >= syms.len() { fail .Invalid("bad JBIG2 symbol reference") }
+                let dx = (if huff { c.bits.value(d, ag.tables[5])? } else { c.int(d, RDX) }) ?? 0
+                let dy = (if huff { c.bits.value(d, ag.tables[6])? } else { c.int(d, RDY) }) ?? 0
+                let g = RefineSpec { template: r_template, tpgr: false, at: r_at.clone(), w, h, dx, dy }
+                if huff {
+                    let size = c.bits.value(d, ag.tables[7])? ?? 0
+                    c.bits.align()
+                    let from = c.bits.at / 8
+                    let mq = Mq.new(d, from, s.end)
+                    let b = read_refined(d, mut mq, mut c.refine, g, syms[id])?
+                    c.bits.at = (from + std.num.max(size, 0).to_u64()) * 8
+                    syms.push(b)
+                } else {
+                    let b = read_refined(d, mut c.mq, mut c.refine, g, syms[id])?
+                    syms.push(b)
+                }
+            } else {
+                ag.w = w
+                ag.h = h
+                ag.count = std.num.clamp(n, 0, 100_000).to_u64()
+                let b = if w == 0 || h == 0 { Bitmap.new(w, h) } else { read_text(d, mut c, ag, syms)? }
+                syms.push(b)
+            }
+        }
+        if huff && !agg {
+            // The whole height class is one bitmap.
+            let h = height.to_u64()
+            let size = std.num.max(c.bits.value(d, ts[2])? ?? 0, 0).to_u64()
+            c.bits.align()
+            let from = c.bits.at / 8
+            let all: Bitmap = Bitmap.new(0, 0)
+            if total > 0 && h > 0 {
+                check_size(total, h, 1)?
+                if size == 0 {
+                    size = (total + 7) / 8 * h
+                    all = Bitmap.unpack(d[std.num.min(from, d.len())..std.num.min(from + size, d.len())], total, h, false)
+                } else {
+                    let q = from * 8
+                    all = fax_decode(FaxCodes.new(), d[0..std.num.min(from + size, d.len())], mut q, FaxOptions { k: -1, cols: total, rows: h })?
+                }
+            }
+            c.bits.at = (from + size) * 8
+            let x: u64 = 0
+            for w in widths {
+                let b = Bitmap.new(w, h)
+                if h > 0 { combine(mut b, all, -(x.to_i64()), 0, 4) }
+                syms.push(b)
+                x += w
+            }
+        }
+    }
+    let out: Vec<Bitmap> = []
+    let i: u64 = 0
+    let on = false
+    let zeros: u64 = 0
+    let one = if huff { JbTable.standard(1) } else { JbTable { lines: [], codes: Map.new() } }
+    while i < syms.len() {
+        let n = std.num.max((if huff { c.bits.value(d, one)? } else { c.int(d, EX) }) ?? 0, 0).to_u64()
+        zeros = if n == 0 { zeros + 1 } else { 0 }
+        if zeros > 4 { fail .Invalid("bad JBIG2 export flags") }
+        for k in i..std.num.min(i + n, syms.len()) { if on { out.push(syms[k].clone()) } }
+        i += n
+        on = !on
+    }
+    if f & 512 != 0 { j.kept.push(Kept { num: s.num, generic: c.generic.clone(), refine: c.refine.clone() }) }
+    out
+}
+
+priv fn Jbig2.text_region(j: Jbig2, d: [u8], s: JbSegment) -> Bitmap fails { Error } {
+    let p = s.from
+    let w = be32(d, p)
+    let h = be32(d, p + 4)
+    let f = be16(d, p + 17)
+    p += 19
+    let huff = f & 1 == 1
+    let refine = f & 2 != 0
+    let hf: u64 = 0
+    if huff {
+        hf = be16(d, p)
+        p += 2
+    }
+    let r_template = (f >> 15) & 1
+    let r_at: Vec<(i64, i64)> = []
+    if refine && r_template == 0 { r_at = read_at_pixels(d, mut p, 2) }
+    let count = be32(d, p)
+    p += 4
+    let syms = j.symbols(s.refs)
+    let id_len = log2_up(syms.len())
+    let c = Coder.new(d, p, s.end, huff, id_len)
+    let tables: Vec<JbTable> = []
+    if huff {
+        let custom: u64 = 0
+        tables.push(j.table(s.refs, match hf & 3 { 0 => 6, 1 => 7, _ => 0 }, mut custom)?)
+        tables.push(j.table(s.refs, match (hf >> 2) & 3 { 0 => 8, 1 => 9, 2 => 10, _ => 0 }, mut custom)?)
+        tables.push(j.table(s.refs, match (hf >> 4) & 3 { 0 => 11, 1 => 12, 2 => 13, _ => 0 }, mut custom)?)
+        for k in 0..4u64 { tables.push(j.table(s.refs, match (hf >> (6 + 2 * k)) & 3 { 0 => 14, 1 => 15, _ => 0 }, mut custom)?) }
+        tables.push(j.table(s.refs, if (hf >> 14) & 1 == 0 { 1 } else { 0 }, mut custom)?)
+        // The symbol codes are sent as run-length coded code lengths.
+        let runs: Vec<JbLine> = []
+        for _ in 0..35 { runs.push(JbLine { len: c.bits.take(d, 4), range: 0, low: 0 }) }
+        let rt = JbTable.new(runs)
+        let lens: Vec<JbLine> = []
+        while lens.len() < syms.len() {
+            let k = c.bits.line(d, rt)?
+            if k < 32 {
+                lens.push(JbLine { len: k.to_u32(), range: 0, low: 0 })
+                continue
+            }
+            let len: u32 = if k == 32 && lens.len() > 0 { lens[lens.len() - 1].len } else { 0 }
+            let n = if k == 32 { 3 + c.bits.take(d, 2) } else if k == 33 { 3 + c.bits.take(d, 3) } else { 11 + c.bits.take(d, 7) }
+            for _ in 0..n { if lens.len() < syms.len() { lens.push(JbLine { len, range: 0, low: 0 }) } }
+        }
+        c.bits.align()
+        tables.push(JbTable.new(lens))
+    }
+    let off = ((f >> 10) & 31).to_i64()
+    if off > 15 { off -= 32 }
+    read_text(d, mut c, TextSpec {
+        refine, log_strips: ((f >> 2) & 3).to_u32(), corner: (f >> 4) & 3, transposed: f & 64 != 0, op: (f >> 7) & 3, fill: ((f >> 9) & 1).to_u8()
+        offset: off, r_template, r_at, w, h, count, id_len, tables
+    }, syms)?
+}
+
+priv fn pattern_dict(d: [u8], from: u64) -> Vec<Bitmap> fails { Error } {
+    let f = byte_at(d, from)
+    let w = byte_at(d, from + 1)
+    let h = byte_at(d, from + 2)
+    let n = be32(d, from + 3) + 1
+    if w == 0 || h == 0 || n > 65536 { fail .Invalid("bad JBIG2 pattern dictionary") }
+    let p = from + 7
+    let all: Bitmap = Bitmap.new(0, 0)
+    if f & 1 == 1 {
+        let at = p * 8
+        all = fax_decode(FaxCodes.new(), d, mut at, FaxOptions { k: -1, cols: n * w, rows: h })?
+    } else {
+        let mq = Mq.new(d, p, d.len())
+        let cx: Vec<u8> = Vec.filled(65536, 0)
+        all = read_generic(d, mut mq, mut cx, GenericSpec { template: (f >> 1) & 3, tpgd: false, at: [(-(w.to_i64()), 0), (-3, -1), (2, -2), (-2, -2)], w: n * w, h }, .None)?
+    }
+    let out: Vec<Bitmap> = []
+    for i in 0..n {
+        let b = Bitmap.new(w, h)
+        combine(mut b, all, -((i * w).to_i64()), 0, 4)
+        out.push(b)
+    }
+    out
+}
+
+priv struct Grid { gx: i64, gy: i64, rx: i64, ry: i64 }
+
+priv fn Grid.at(g: Grid, m: i64, n: i64) -> (i64, i64) { ((g.gx + m * g.ry + n * g.rx) >> 8, (g.gy + m * g.rx - n * g.ry) >> 8) }
+
+priv fn Jbig2.halftone(j: Jbig2, d: [u8], s: JbSegment) -> Bitmap fails { Error } {
+    let p = s.from
+    let w = be32(d, p)
+    let h = be32(d, p + 4)
+    let f = byte_at(d, p + 17)
+    let gw = be32(d, p + 18)
+    let gh = be32(d, p + 22)
+    let gx = signed32(be32(d, p + 26))
+    let gy = signed32(be32(d, p + 30))
+    let rx = be16(d, p + 34).to_i64()
+    let ry = be16(d, p + 36).to_i64()
+    p += 38
+    check_size(w, h, 1)?
+    let b = Bitmap { w, h, px: Vec.filled(w * h, ((f >> 7) & 1).to_u8()) }
+    let pats: Vec<Bitmap> = []
+    for r in s.refs { for q in j.done { if q.0 == r { if q.1 is .Patterns(v) { pats = v.clone() } } } }
+    if pats.len() == 0 { fail .Invalid("JBIG2 halftone without patterns") }
+    if gw == 0 || gh == 0 { return b }
+    check_size(gw, gh, 1)?
+    let template = (f >> 1) & 3
+    let g = Grid { gx, gy, rx, ry }
+    let skip: Option<Bitmap> = .None
+    if f & 8 != 0 {
+        let k = Bitmap.new(gw, gh)
+        for m in 0..gh { for n in 0..gw {
+            let (x, y) = g.at(m.to_i64(), n.to_i64())
+            if x + pats[0].w.to_i64() <= 0 || x >= w.to_i64() || y + pats[0].h.to_i64() <= 0 || y >= h.to_i64() { k.px[m * gw + n] = 1 }
+        } }
+        skip = .Some(k)
+    }
+    // Grey values as Gray-coded bit planes, high plane first.
+    let gray: Vec<u32> = Vec.filled(gw * gh, 0)
+    let last: Vec<u8> = Vec.filled(gw * gh, 0)
+    let mq = Mq.new(d, p, s.end)
+    let cx: Vec<u8> = Vec.filled(65536, 0)
+    let at = p * 8
+    for _ in 0..log2_up(pats.len()) {
+        let plane: Bitmap = Bitmap.new(0, 0)
+        if f & 1 == 1 {
+            plane = fax_decode(FaxCodes.new(), d, mut at, FaxOptions { k: -1, cols: gw, rows: gh })?
+            if peek_bits(d, at, 24) == 0x001001 { at += 24 }
+            at = (at + 7) / 8 * 8
+        } else {
+            plane = read_generic(d, mut mq, mut cx, GenericSpec { template, tpgd: false, at: [(if template <= 1 { 3 } else { 2 }, -1), (-3, -1), (2, -2), (-2, -2)], w: gw, h: gh }, skip)?
+        }
+        for i in 0..gw * gh {
+            last[i] = last[i] ^ plane.px[i]
+            gray[i] = (gray[i] << 1) | last[i].to_u32()
+        }
+    }
+    for m in 0..gh {
+        for n in 0..gw {
+            let (x, y) = g.at(m.to_i64(), n.to_i64())
+            combine(mut b, pats[std.num.min(gray[m * gw + n].to_u64(), pats.len() - 1)], x, y, (f >> 4) & 7)
+        }
+    }
+    b
+}
+
+/// Decodes the segments of a PDF's JBIG2 stream, after its shared ones.
+pub fn decode_jbig2(d: [u8], globals: [u8]) -> Bitmap fails { Error } {
+    let j = Jbig2 { page: Bitmap.new(0, 0), open_height: false, fill: 0, done: [], kept: [] }
+    j.run(globals, 0) catch { _ => {} }
+    j.run(d, 0)?
+    if j.page.w == 0 { fail .Invalid("JBIG2 data without a page") }
+    j.page
+}
+
+/// Decodes the first page of a stand-alone JBIG2 file.
+pub fn decode_jbig2_file(d: [u8]) -> Bitmap fails { Error } {
+    if d.len() < 13 || d[1] != 'J' || d[2] != 'B' || d[3] != '2' { fail .Invalid("not a JBIG2 file") }
+    let from: u64 = if d[8] & 2 == 0 { 13 } else { 9 }
+    if d[8] & 1 == 0 { fail .Unsupported("JBIG2 file in random-access order") }
+    let j = Jbig2 { page: Bitmap.new(0, 0), open_height: false, fill: 0, done: [], kept: [] }
+    j.run(d, from)?
+    if j.page.w == 0 { fail .Invalid("JBIG2 data without a page") }
+    j.page
+}
+
+pub fn Doc.decode_jbig2_stream(d: Doc, data: [u8], p: Dict) -> Bitmap fails { Error } {
+    let globals: Vec<u8> = []
+    if d.get(p, "JBIG2Globals") is .Stream(s) { globals = d.decode(s)? }
+    // Some producers embed a whole file.
+    if data.len() > 13 && data[0] == 0x97 && data[1] == 'J' && data[2] == 'B' { return decode_jbig2_file(data)? }
+    decode_jbig2(data, globals)?
+}

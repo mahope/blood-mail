@@ -1,0 +1,181 @@
+/// PNG reading and writing, and PPM/PGM writing.
+namespace bloodpdf
+
+/// A decoded PNG. `idat` can go into a PDF as it is when `direct` is set.
+pub struct Png {
+    pub raster: Raster
+    pub bits: u64
+    pub color_type: u8
+    pub palette: Vec<u8>
+    pub idat: Vec<u8>
+    /// Not interlaced, no transparency: `idat` suits a Flate stream with predictor 15.
+    pub direct: bool
+    /// Pixels per inch, when the file says.
+    pub dpi: Option<(f64, f64)>
+}
+
+const PNG_MAGIC: [u8; 8] = [0x89, 'P', 'N', 'G', 13, 10, 26, 10]
+
+pub fn is_png(d: [u8]) -> bool { d.len() > 8 && std.bytes.find(d, 0, 8, std.text.from_utf8_lossy(PNG_MAGIC[1..8])) == 1 && d[0] == 0x89 }
+
+priv fn be32(d: [u8], i: u64) -> u64 { if i + 4 <= d.len() { u32_at(d, i) } else { 0 } }
+
+pub fn decode_png(d: [u8]) -> Png fails { Error } {
+    if d.len() < 33 || d[0] != 0x89 || d[1] != 'P' || d[2] != 'N' || d[3] != 'G' { fail .Invalid("not a PNG") }
+    let w = be32(d, 16)
+    let h = be32(d, 20)
+    let bits = d[24].to_u64()
+    let ct = d[25]
+    let lace = d[28] != 0
+    check_size(w, h, 4)?
+    let ch: u64 = match ct { 0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => fail .Invalid("bad PNG colour type") }
+    if !(bits == 8 || bits == 16 || ((ct == 0 || ct == 3) && (bits == 1 || bits == 2 || bits == 4))) || (ct == 3 && bits == 16) { fail .Invalid("bad PNG bit depth") }
+    let at: u64 = 8
+    let idat: Vec<u8> = []
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let dpi: Option<(f64, f64)> = .None
+    while at + 12 <= d.len() {
+        let n = be32(d, at)
+        let k = be32(d, at + 4)
+        let end = std.num.min(at + 8 + n, d.len())
+        let body = d[at + 8..end]
+        if k == 0x49444154 { idat.push_bytes(body) }
+        else if k == 0x504C5445 { palette = body.to_vec() }
+        else if k == 0x74524E53 { trns = body.to_vec() }
+        else if k == 0x70485973 && n >= 9 { if body[8] == 1 { dpi = .Some((be32(body, 0).to_f64() * 0.0254, be32(body, 4).to_f64() * 0.0254)) } }
+        else if k == 0x49454E44 { break }
+        at += 12 + n
+    }
+    let bpp = std.num.max(ch * bits / 8, 1)
+    let raw = inflate(idat, (w * ch * bits / 8 + 2) * h * 2 + 1000)?
+    // Unfiltered samples at 16 or fewer bits, by pass.
+    let n: u64 = if ct == 0 || ct == 4 { 1 } else { 3 }
+    let r = Raster.new(w, h, n)
+    let alpha = ct == 4 || ct == 6 || trns.len() > 0
+    if alpha { r.alpha = Vec.filled(w * h, 255) }
+    let pos: u64 = 0
+    let passes: Vec<(u64, u64, u64, u64)> = if lace { [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] } else { [(0, 0, 1, 1)] }
+    for p in passes {
+        let (x0, y0, dx, dy) = p
+        if x0 >= w || y0 >= h { continue }
+        let pw = (w - x0 + dx - 1) / dx
+        let ph = (h - y0 + dy - 1) / dy
+        let stride = (pw * ch * bits + 7) / 8
+        let prev: Vec<u8> = Vec.filled(stride, 0)
+        let row: Vec<u8> = Vec.filled(stride, 0)
+        for y in 0..ph {
+            if pos >= raw.len() { break }
+            let f = raw[pos]
+            pos += 1
+            for i in 0..stride {
+                let v: u32 = if pos + i < raw.len() { raw[pos + i].to_u32() } else { 0 }
+                let a: u32 = if i >= bpp { row[i - bpp].to_u32() } else { 0 }
+                let b = prev[i].to_u32()
+                let c: u32 = if i >= bpp { prev[i - bpp].to_u32() } else { 0 }
+                let add: u32 = match f { 1 => a, 2 => b, 3 => (a + b) / 2, 4 => paeth(a.to_u8(), b.to_u8(), c.to_u8()).to_u32(), _ => 0 }
+                row[i] = ((v + add) & 255).to_u8()
+            }
+            pos += stride
+            for x in 0..pw {
+                let to = (y0 + y * dy) * w + x0 + x * dx
+                let s: [u32; 4] = [0; 4]
+                for k in 0..ch {
+                    let i = x * ch + k
+                    s[k] = if bits == 8 { row[i].to_u32() } else if bits == 16 { (row[i * 2].to_u32() << 8) | row[i * 2 + 1].to_u32() }
+                        else { (row[i * bits / 8].to_u32() >> (8 - bits - (i * bits) % 8).to_u32()) & ((1u32 << bits.to_u32()) - 1) }
+                }
+                if ct == 3 {
+                    let e = s[0].to_u64()
+                    for k in 0..3 { if e * 3 + k < palette.len() { r.data[to * 3 + k] = palette[e * 3 + k] } }
+                    if e < trns.len() { r.alpha[to] = trns[e] }
+                    continue
+                }
+                let colors = if ct == 4 || ct == 6 { ch - 1 } else { ch }
+                for k in 0..colors { r.data[to * n + k] = png_byte(s[k], bits) }
+                if colors < ch { r.alpha[to] = png_byte(s[ch - 1], bits) }
+                else if trns.len() >= colors * 2 {
+                    let same = true
+                    for k in 0..colors { if ((trns[k * 2].to_u32() << 8) | trns[k * 2 + 1].to_u32()) != s[k] { same = false } }
+                    if same { r.alpha[to] = 0 }
+                }
+            }
+            std.mem.swap(mut prev, mut row)
+        }
+    }
+    Png { raster: r, bits, color_type: ct, palette, idat, direct: !lace && !alpha, dpi }
+}
+
+priv fn png_byte(v: u32, bits: u64) -> u8 {
+    match bits { 16 => (v >> 8).to_u8(), 8 => v.to_u8(), 4 => (v * 17).to_u8(), 2 => (v * 85).to_u8(), _ => (v * 255).to_u8() }
+}
+
+priv fn png_chunk(mut out: Vec<u8>, kind: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let c: Vec<u8> = []
+    c.push_str(kind)
+    c.push_bytes(body)
+    out.push_bytes(c)
+    out.push_u32_be(std.hash.crc32(c))
+}
+
+/// Writes grey, RGB (or CMYK, converted), with alpha if the image has it.
+pub fn encode_png(r: Raster, dpi: f64) -> Vec<u8> {
+    let out: Vec<u8> = PNG_MAGIC.to_vec()
+    let n: u64 = if r.n == 1 { 1 } else { 3 }
+    let a = r.alpha.len() == r.w * r.h
+    let head: Vec<u8> = []
+    head.push_u32_be(r.w.to_u32())
+    head.push_u32_be(r.h.to_u32())
+    head.push_bytes([8, if n == 1 { if a { 4 } else { 0 } } else { if a { 6 } else { 2 } }, 0, 0, 0])
+    png_chunk(mut out, "IHDR", head)
+    if dpi > 0.0 {
+        let ph: Vec<u8> = []
+        let v = std.f64.round(dpi / 0.0254).to_u32()
+        ph.push_u32_be(v)
+        ph.push_u32_be(v)
+        ph.push(1)
+        png_chunk(mut out, "pHYs", ph)
+    }
+    let ch = if a { n + 1 } else { n }
+    let raw: Vec<u8> = []
+    raw.reserve((r.w * ch + 1) * r.h)
+    let prev: Vec<u8> = Vec.filled(r.w * ch, 0)
+    let row: Vec<u8> = Vec.filled(r.w * ch, 0)
+    for y in 0..r.h {
+        for x in 0..r.w {
+            let i = y * r.w + x
+            if r.n == 4 {
+                let c = cmyk_to_rgb(r.data[i * 4].to_f64() / 255.0, r.data[i * 4 + 1].to_f64() / 255.0, r.data[i * 4 + 2].to_f64() / 255.0, r.data[i * 4 + 3].to_f64() / 255.0)
+                row[x * ch] = unit8(c.r)
+                row[x * ch + 1] = unit8(c.g)
+                row[x * ch + 2] = unit8(c.b)
+            } else { for k in 0..n { row[x * ch + k] = r.data[i * r.n + k] } }
+            if a { row[x * ch + n] = r.alpha[i] }
+        }
+        // Up suits flat page images.
+        raw.push(2)
+        for i in 0..row.len() { raw.push(row[i].wrapping_sub(prev[i])) }
+        std.mem.swap(mut prev, mut row)
+    }
+    png_chunk(mut out, "IDAT", deflate(raw))
+    png_chunk(mut out, "IEND", [])
+    out
+}
+
+/// Writes a binary PGM (grey) or PPM (colour).
+pub fn encode_pnm(r: Raster) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(if r.n == 1 { "P5" } else { "P6" })
+    out.push_str("\n${r.w} ${r.h}\n255\n")
+    if r.n != 4 { out.push_bytes(r.data) } else {
+        for i in 0..r.w * r.h {
+            let c = cmyk_to_rgb(r.data[i * 4].to_f64() / 255.0, r.data[i * 4 + 1].to_f64() / 255.0, r.data[i * 4 + 2].to_f64() / 255.0, r.data[i * 4 + 3].to_f64() / 255.0)
+            out.push_bytes([unit8(c.r), unit8(c.g), unit8(c.b)])
+        }
+    }
+    out
+}
+
+/// A component from 0 to 1 as a byte.
+pub fn unit8(v: f64) -> u8 { (fclamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8() }

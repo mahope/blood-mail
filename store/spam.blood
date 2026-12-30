@@ -1,0 +1,204 @@
+namespace store
+
+// Learns what is spam from the mail that is here, on this device alone. What is in a folder for spam, or was set aside as spam by the owner, is spam, and
+// what the owner has read and left in other folders is not. It hides nothing before it was measured and the owner has switched it on. How it counts
+// is in `core/spam.blood`, and why it is so in docs/adr/0030-rules.md.
+
+/// The name and the kind of the two things that this keeps: what the owner has chosen with what was measured, and what was learned.
+const FILTER: str = "spam-filter"
+const LEARNED: str = "spam-learned"
+/// Why a thread is set aside: the owner has said that it is spam, or this has.
+const SAID_SPAM: str = "spam"
+const TAKEN_FOR_SPAM: str = "learned"
+
+/// How much of the newest mail of each sort is learned from.
+priv const MOST_SPAM: u64 = 1_500
+priv const MOST_GOOD: u64 = 3_000
+/// So many are read at a time, so that others can use the store meanwhile.
+priv const LEARNT_AT_ONCE: u64 = 40
+/// One of so many is judged before it is learned from. That is how the mistakes are counted.
+priv const ONE_IN: i64 = 4
+/// With less than this nothing is known.
+pub const LEAST_SPAM: i64 = 40
+pub const LEAST_GOOD: i64 = 100
+
+/// What was measured, in numbers alone. `asked_spam` and `asked_good` are the messages that were judged before they were learned from.
+@derive(Copy, Eq, Show)
+pub struct SpamFilter {
+    pub on: bool = false
+    /// It is for what comes to its server from then on.
+    pub since: i64 = 0
+    /// When it was measured, or 0.
+    pub at: i64 = 0
+    pub spam: i64 = 0
+    pub good: i64 = 0
+    pub asked_spam: i64 = 0
+    /// How much of that spam it knew.
+    pub found: i64 = 0
+    pub asked_good: i64 = 0
+    /// How much of the other mail it took for spam.
+    pub wrong: i64 = 0
+}
+
+/// Why it cannot be switched on, or nothing.
+pub fn SpamFilter.why_not(f: SpamFilter) -> str {
+    if f.at == 0 { return "it has not learned anything yet" }
+    if f.spam < LEAST_SPAM || f.good < LEAST_GOOD { return "it needs $LEAST_SPAM messages that are spam and $LEAST_GOOD that are not, and has seen ${f.spam} and ${f.good}" }
+    if f.wrong * 200 > f.asked_good { return "it took ${f.wrong} of ${f.asked_good} messages for spam that are not" }
+    if f.found * 2 < f.asked_spam { return "it knew only ${f.found} of ${f.asked_spam} messages that are spam" }
+    ""
+}
+
+/// What is being learned now.
+priv struct Study { ids: Vec<(i64, bool)> = [], next: u64 = 0, learned: core.Learned, seen: SpamFilter = SpamFilter {} }
+
+priv fn no_study() -> Study { Study { learned: core.learned_from("") } }
+
+pub fn Store.spam_filter(mut s: Store) -> SpamFilter needs { std.sys.Fs } fails { Error } {
+    let .Some(t) = s.thing(FILTER)? else { return SpamFilter {} }
+    let v: Vec<(str, std.json.Value)> = in_value(t.value)
+    let n: Vec<i64> = [number_from(v, k) for k in ["since", "at", "spam", "good", "asked_spam", "found", "asked_good", "wrong"]]
+    SpamFilter { on: yes_of(v, "on"), since: n[0], at: n[1], spam: n[2], good: n[3], asked_spam: n[4], found: n[5], asked_good: n[6], wrong: n[7] }
+}
+
+fn SpamFilter.value(f: SpamFilter) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("on", f.on)
+    for (k, n) in [("since", f.since), ("at", f.at), ("spam", f.spam), ("good", f.good), ("asked_spam", f.asked_spam), ("found", f.found), ("asked_good", f.asked_good), ("wrong", f.wrong)] { w.field_i64(k, n) }
+    w.end_object()
+    w.finish()
+}
+
+/// Switches it on for what comes from now on, or off. It cannot be on while it makes too many mistakes.
+pub fn Store.switch_spam_filter(mut s: Store, on: bool, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let f: SpamFilter = s.spam_filter()?
+    if on && f.why_not().len() > 0 { fail .Invalid { why: f.why_not() } }
+    if f.on == on { return .None }
+    s.keep_things([Thing { name: FILTER.clone(), kind: FILTER.clone(), value: (SpamFilter { on, since: if on { now } else { f.since }, ..f }).value() }], actor, action, now)?
+}
+
+/// Learns from the next few messages. Gives how many were read and how many there are. When both are the same it has ended, and the next time it
+/// begins again.
+pub fn Store.study_spam(mut s: Store, now: i64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
+    if s.study.ids.len() == 0 {
+        s.study = no_study()
+        s.study.ids = to_learn_from(mut s)?
+    }
+    let all: u64 = s.study.ids.len()
+    let end: u64 = std.num.min(all, s.study.next + LEARNT_AT_ONCE)
+    while s.study.next < end {
+        let (id, spam): (i64, bool) = s.study.ids[s.study.next]
+        s.study.next += 1
+        // It can be gone by now.
+        let .Ok(marks) = try marks_in(mut s, id) else { continue }
+        if is_asked(id) {
+            let says: bool = s.study.learned.is_spam(marks)
+            if spam {
+                s.study.seen.asked_spam += 1
+                if says { s.study.seen.found += 1 }
+            } else {
+                s.study.seen.asked_good += 1
+                if says { s.study.seen.wrong += 1 }
+            }
+        }
+        s.study.learned.learn(marks, spam)
+    }
+    if end == all { end_study(mut s, now)? }
+    (end, all)
+}
+
+priv fn end_study(mut s: Store, now: i64) needs { std.sys.Fs } fails { Error } {
+    let old: SpamFilter = s.spam_filter()?
+    let new: SpamFilter = SpamFilter { on: old.on, since: old.since, at: now, spam: s.study.learned.spam, good: s.study.learned.good, ..s.study.seen }
+    // One that has become worse does not go on.
+    if new.why_not().len() > 0 { new.on = false }
+    let text: str = s.study.learned.kept()
+    s.study = no_study()
+    begin(mut s)?
+    // What it has learned is nothing to undo.
+    let r: Result<(), Error> = try {
+        put_thing(mut s, Thing { name: LEARNED.clone(), kind: LEARNED.clone(), value: text, changed: now })?
+        put_thing(mut s, Thing { name: FILTER.clone(), kind: FILTER.clone(), value: new.value(), changed: now })?
+    }
+    finish(mut s, r)?
+}
+
+priv fn is_asked(id: i64) -> bool { id % ONE_IN == 0 }
+
+/// The newest mail of each sort. Those that are judged come last, when it has learned from all the others.
+priv fn to_learn_from(mut s: Store) -> Vec<(i64, bool)> needs { std.sys.Fs } fails { Error } {
+    let accounts: Vec<i64> = [a.id for a in s.accounts()?]
+    let spam: Vec<i64> = in_folders(mut s, core.InFolder { name: "spam" }, accounts, 0, std.i64.MAX)?
+    let not_spam: Set<i64> = Set.new()
+    for role in ["trash", "sent", "drafts"] { for id in in_folders(mut s, core.InFolder { name: role.clone() }, accounts, 0, std.i64.MAX)? { let _ = not_spam.insert(id) } }
+    // It does not learn from itself.
+    for id in s.messages_with(TAKEN_FOR_SPAM, "yes", accounts, .None, MOST_SPAM + MOST_GOOD)? { let _ = not_spam.insert(id) }
+    for (t, why) in s.threads_marked(ASIDE, accounts)?.entries() {
+        for id in ints(mut s, "SELECT id FROM messages WHERE thread = ?", [num(t)])? { if why == SAID_SPAM { spam.push(id) } else { let _ = not_spam.insert(id) } }
+    }
+    spam.sort_by { a, b => b.cmp(a) }
+    spam.dedup()
+    spam = [id for id in spam if !not_spam.contains(id)]
+    for id in spam { let _ = not_spam.insert(id) }
+    spam.truncate(MOST_SPAM)
+    let good: Vec<i64> = [id for id in ints(mut s, "SELECT id FROM messages WHERE seen = 1 ORDER BY id DESC LIMIT ?", [num((MOST_GOOD + not_spam.len()).to_i64())])? if !not_spam.contains(id)]
+    good.truncate(MOST_GOOD)
+    let out: Vec<(i64, bool)> = []
+    for asked in [false, true] {
+        // Side by side, so that those that are judged are judged by one that has seen both.
+        for i in 0..std.num.max(spam.len(), good.len()) {
+            if i < spam.len() && is_asked(spam[i]) == asked { out.push((spam[i], true)) }
+            if i < good.len() && is_asked(good[i]) == asked { out.push((good[i], false)) }
+        }
+    }
+    out
+}
+
+priv fn marks_in(mut s: Store, id: i64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let raw: Vec<u8> = s.raw(id)?
+    let row: Row = s.message(id)?
+    let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+    let .Ok(m) = move parsed else { return [] }
+    core.marks_of(row.address, m.subject, m.digest(raw).search)
+}
+
+/// Whether the owner has written to this address, from any account. What they send is never taken for spam.
+priv fn is_known_to_owner(mut s: Store, address: str) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT id FROM people WHERE address = ? AND wrote > 0 LIMIT 1", [txt(address.lower())])?.len() > 0
+}
+
+/// Takes away those of the new messages that are spam, when the owner has switched it on. It is asked after the blocked addresses and the rules. Gives the change
+/// that it is a part of.
+priv fn sift_spam(mut s: Store, new: Vec<(i64, i64)>, undo: Option<i64>, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let f: SpamFilter = s.spam_filter()?
+    let some: Vec<i64> = [id for (id, at) in new if at >= f.since]
+    if !f.on || some.len() == 0 { return undo }
+    let .Some(t) = s.thing(LEARNED)? else { return undo }
+    let l: core.Learned = core.learned_from(t.value)
+    let number: Option<i64> = undo
+    for id in some {
+        if !is_message_in_inbox(mut s, id)? || s.message_fact(id, ASIDE)?.len() > 0 { continue }
+        let m: Row = s.message(id)?
+        if is_own(mut s, m.account, m.address)? || is_known_to_owner(mut s, m.address)? || is_answer_here(mut s, m)? { continue }
+        if !l.is_spam(marks_in(mut s, id)?) { continue }
+        note_in(mut s, id, TAKEN_FOR_SPAM, "yes")?
+        number = do_deed(mut s, [id], .Spam, TAKEN_FOR_SPAM, number, BY_RULES, "spam-filter", now)?
+    }
+    number
+}
+
+/// Whether it is in a thread that the owner has written in.
+priv fn is_answer_here(mut s: Store, m: Row) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT m.id FROM messages m JOIN placed p ON p.message = m.id JOIN folders f ON f.id = p.folder WHERE m.thread = ? AND f.role = 'sent' LIMIT 1", [num(m.thread)])?.len() > 0
+}
+
+/// The owner says that these are spam. They go to the folder for it, or are set aside here where the account only reads.
+pub fn Store.mark_spam(mut s: Store, messages: Vec<i64>, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    begin(mut s)?
+    let r: Result<Option<i64>, Error> = try {
+        for id in messages { let _ = s.message(id)? }
+        do_deed(mut s, messages, .Spam, SAID_SPAM, .None, actor, action, now)?
+    }
+    finish(mut s, r)?
+}
