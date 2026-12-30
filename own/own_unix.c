@@ -37,6 +37,8 @@ int32_t mail_own_has_no_dumps(void) { return -1; }
 int32_t mail_own_most_memory(uint64_t bytes) { (void)bytes; return 0; }
 #endif
 
+void mail_own_leave(void) { _exit(0); }
+
 /* Whoever owns a file can change its mode, so the owner counts first. */
 int32_t mail_own_check_handle(uint64_t handle) {
     struct stat st;

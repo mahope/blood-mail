@@ -134,6 +134,7 @@ fn exchange(mut s: State, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: d
         let secrets: Vec<str> = s.secrets_for(e.what)
         post.with_mutex({ mut p =>
             if e.what is .Join { p.unwanted = s.join.stopping }
+            s.hands_over(e, mut p)
             p.errand = .Some(e.clone())
             p.begun = false
             p.dropped = false
@@ -185,13 +186,27 @@ fn clerk(config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: 
         // It can have been asked for before this task was there.
         if p.seek is .Some(_) && go is .Some(g) { g.ring() }
     })
+    let marks: std.sync.Shared<std.sync.Mutex<Marks>> = Marks.shared(config.store)
+    let over: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     scope {
-        let t: std.tasks.Task<(), std.tasks.NoError> = fork { if go is .Some(g) && stop is .Some(x) { trier(config, post, inward, outward, g, x, here.apart) } }
-        daemon.attend(config, leave, { mut c => attend_to(mut c, config, here, leave, post, inward, outward, if stop is .Some(_) { go } else { .None }) }, { why => tell(post, outward, why) })
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if go is .Some(g) && stop is .Some(x) { trier(config, post, inward, outward, g, x, marks, here.apart) }
+            over.store(true, .Release)
+        }
+        daemon.attend(config, leave, { mut c => attend_to(mut c, config, here, leave, post, marks, inward, outward, if stop is .Some(_) { go } else { .None }) }, { why => tell(post, outward, why) })
         post.with_mutex({ mut p => p.closing = true })
         if stop is .Some(x) { x.ring() }
+        // The store is closed by now, so only what the owner chose is left to write.
+        if here.leaves && !is_over_within(over, LEAVE_NS) {
+            let _ = settle_look(post, config.store)
+            settle_trust(post, config.store)
+            marks.with_mutex({ mut m => m.ends() })
+            own.leave()
+        }
         std.tasks.Task.join_ok(move t)
     }
+    marks.with_mutex({ mut m => m.ends() })
+    std.sync.Shared.release_mutex(move marks)
     let _ = settle_look(post, config.store)
     settle_trust(post, config.store)
     post.with_mutex({ mut p =>
@@ -209,15 +224,13 @@ fn clerk(config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: 
 /// Asks servers about new accounts, one at a time, until the program closes. `stop` ends the question about one of them. It also writes
 /// down whether the owner wants it dark or light, because it is there without a daemon too. While a server
 /// is asked, that waits.
-priv fn trier(config: daemon.Config, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell, go: daemon.Bell, stop: daemon.Bell, apart: Apart = Apart {}) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
-    let marks: Marks = Marks.at(config.store)
-    defer marks.ends()
+priv fn trier(config: daemon.Config, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell, go: daemon.Bell, stop: daemon.Bell, marks: std.sync.Shared<std.sync.Mutex<Marks>>, apart: Apart = Apart {}) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let kid: Option<std.sys.IoChild> = .None
     defer let_go(move kid)
     while true {
         go.hush()
         if settle_look(post, config.store) { outward.ring() }
-        if settle_papers(post, mut marks, apart, mut kid) { outward.ring() }
+        if settle_papers(post, marks, apart, mut kid) { outward.ring() }
         settle_trust(post, config.store)
         let waits: Option<Tryout> = post.with_mutex({ mut p => if p.tryout is .Some(t) && (!t.done || p.unwanted) { std.mem.replace(mut p.tryout, .None) } else { .None } })
         if move waits is .Some(t) {
@@ -309,7 +322,7 @@ priv fn hand_over(e: Errand, what: daemon.NewAccount, account: i64, sends: bool,
 }
 
 /// Does errands over one connection, until it is lost.
-priv fn attend_to(mut c: daemon.Client, config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, inward: daemon.Bell, outward: daemon.Bell, go: Option<daemon.Bell>) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+priv fn attend_to(mut c: daemon.Client, config: daemon.Config, here: Here, leave: std.sync.Atomic<bool>, post: std.sync.Shared<std.sync.Mutex<Post>>, marks: std.sync.Shared<std.sync.Mutex<Marks>>, inward: daemon.Bell, outward: daemon.Bell, go: Option<daemon.Bell>) needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     post.with_mutex({ mut p => p.meets(c.differs(program.VERSION)) })
     // Nobody told about changes while there was no connection.
     let due: bool = true
@@ -356,7 +369,7 @@ priv fn attend_to(mut c: daemon.Client, config: daemon.Config, here: Here, leave
             }
             let ready: Result<Errand, keep.Trouble> = try before(e, here.home)
             let a: Answer = match ready {
-                .Ok(x) => if x.what is .Join { what, account, sends } { hand_over(x, what, account, sends, post, go, { call => try c.run(call) }) } else { fetch(x, today(), { call => try c.run(call) }) },
+                .Ok(x) => if x.what is .Join { what, account, sends } { hand_over(x, what, account, sends, post, go, { call => try c.run(call) }) } else { fetch(x, today(), { call => noted(x, marks, move (try c.run(call))) }) },
                 .Err(t) => Answer { errand: e.clone(), got: [], failed: .Some(.Invalid { why: t.why.clone() }) },
             }
             // An account that was not tried is not added either, so it is no question what became of it.

@@ -10,6 +10,7 @@
 
 int32_t mail_own_no_dumps(void) { return 0; }
 int32_t mail_own_has_no_dumps(void) { return -1; }
+void mail_own_leave(void) { TerminateProcess(GetCurrentProcess(), 0); }
 
 /* The job is kept open for as long as the process lives. It is inside the one that the window has made, which ends it with the window. */
 int32_t mail_own_most_memory(uint64_t bytes) {
