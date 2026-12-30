@@ -1,4 +1,4 @@
-# 26. A second index beside the store, for all of the text and the files
+# 30. A second index beside the store, for all of the text and the files
 
 Date: 2026-12-30. Status: accepted.
 
@@ -20,8 +20,11 @@ find Søren. To read all of that when the mail comes would make fetching slow, a
   daemon starts.
 - **It is in pieces** of at most 2048 messages or 8 MB of text. Now and then the engine puts all of a table with words in order at once, and
   everybody waits meanwhile. In pieces that is never long.
+- **Words are put in for 10 milliseconds at a time**, and then whoever waits for the daemon comes first, also mail that is to be sent. A long
+  message is cut into shares of 64 KB for that. It is searched as one, and counts as not read until its last share is there.
 - **A search looks in both**, so nothing is lost while the index is being made, and what is new is found at once. Words are looked for as they
   were typed, and in the plain ways to write them. The index has those plain ways beside the text.
+- **Only the daemon has it open.** A search from the command line without a daemon says that long texts and files were not looked through.
 - **A search says what it did not look through**: mail that is not here, messages that are not read for the index yet, files that could not be
   read, and accounts that have stopped. It never says that there is nothing without that.
 - **Words that are written wrong** are read as the nearest one among the subjects and names. Only the owner gets that. An agent could
@@ -34,11 +37,11 @@ With pieces of 4096 messages, the longest time to put words in was 476 ms.
 
 | What | Typical (p50) | p95 | Worst |
 |---|---|---|---|
-| Search, every key press, the newest 8 threads with why | 9 ms | 39 ms | 58 ms |
-| Say what is missing, with 30,000 messages to fetch | 5 ms | 5 ms | 5 ms |
-| Put the words of 16 messages in the index | 9 ms | 32 ms | 44 ms |
+| Search, every key press, the newest 8 threads with why | 6 ms | 26 ms | 39 ms |
+| Say what is missing, with 30,000 messages to fetch | 3 ms | 3 ms | 4 ms |
+| Put the words of 16 messages in the index | 5 ms | 23 ms | 29 ms |
 
-To make it took 21 seconds without a rest. It is 65 MB, a little more than the text of the mail, and needed 14 MB of memory more than the
+To make it took 14 seconds without a rest. It is 65 MB, a little more than the text of the mail, and needed 14 MB of memory more than the
 store alone.
 
 ## Not chosen
