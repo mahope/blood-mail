@@ -144,7 +144,8 @@ with open("\\\\.\\pipe\\" + sys.argv[1], "r+b", buffering=0) as f:
         out, err = p.communicate(secret + b"\n", timeout=ask["most"])
         try: account = json.loads(out).get("account") if p.returncode == 0 else None
         except (ValueError, AttributeError): account = None
-        said = err.decode("utf-8", "replace").lower()
+        # With --json the program says on standard output what went wrong. Only a fixed word of it goes on.
+        said = (out + err).decode("utf-8", "replace").lower()
         answer = {"code": p.returncode, "whole": json.loads(out) if ask["whole"] and p.returncode == 0 else None, "account": account if type(account) is int else None, "why": "" if p.returncode == 0 else next((b for a, b in WHY if a in said), "other")}
     except subprocess.TimeoutExpired:
         p.kill()  # only what was started above

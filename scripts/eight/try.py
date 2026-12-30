@@ -59,7 +59,7 @@ class Mail(socketserver.StreamRequestHandler):
                         continue
                     box = b
                 elif word == "LIST":
-                    self.say('* LIST (\\HasNoChildren) "/" INBOX\r\n* LIST (\\HasNoChildren \\Sent) "/" Sent\r\n')
+                    self.say('* LIST (\\HasNoChildren) "/" INBOX\r\n* LIST (\\HasNoChildren \\Sent) "/" Sent\r\n* LIST (\\HasNoChildren \\Trash) "/" Trash\r\n* LIST (\\HasNoChildren \\Archive) "/" Archive\r\n')
                 elif word in ("EXAMINE", "SELECT"):
                     self.open = box.mail if "INBOX" in rest.upper() else []
                     self.say(f"* {len(self.open)} EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen \\Flagged)\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT {len(self.open) + 1}] ok\r\n{tag} OK [READ-{'ONLY' if word == 'EXAMINE' else 'WRITE'}] ok\r\n")
@@ -288,7 +288,8 @@ ok("no password in any of them", not any(p in l for p in WORDS for l in lines))
 found = []
 for top in (HOME, pathlib.Path(os.environ["APPDATA"]), pathlib.Path(tempfile.gettempdir())):
     for f in top.rglob("*"):
-        if f == TOP / "items.json" or not f.is_file(): continue
+        # That one is the stand-in for Bitwarden itself.
+        if f.name == "items.json" or not f.is_file(): continue
         try: b = f.read_bytes()
         except OSError: continue
         if any(p.encode() in b or p.encode("utf-16-le") in b for p in WORDS[1:]): found.append(f.name)
