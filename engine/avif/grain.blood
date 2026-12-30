@@ -1,0 +1,177 @@
+/// The grain some pictures ask to be given back.
+/// Follows rav1d 1.1.0 (the Rust port of dav1d, BSD-2-Clause, see `LICENSE-DAV1D`).
+namespace avif
+
+/// The size of the sheet of grain the blocks are cut from.
+const SHEET_W: u64 = 82
+const SHEET_H: u64 = 73
+
+@overflow(wrap)
+fn roll(mut seed: u32, bits: u32) -> i32 {
+    let r = seed
+    let bit = (r ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) & 1
+    seed = (r >> 1) | (bit << 15)
+    ((seed >> (16 - bits)) & ((1u32 << bits) - 1)).to_i32()
+}
+
+@overflow(wrap)
+fn half_up(v: i32, shift: i32) -> i32 { (v + ((1 << shift) >> 1)) >> shift }
+
+/// A sheet of grain: the brightness' one when `luma` is empty.
+@overflow(wrap)
+fn make_sheet(g: Grain, luma: [i32], second: u64, ssx: u64, ssy: u64, depth: i32) -> Vec<i32> {
+    let color = luma.len() > 0
+    let seed = g.seed.to_u32()
+    if color { seed = seed ^ (if second == 1 { 0x49d8 } else { 0xb524 }) }
+    let w: u64 = if ssx == 1 { 44 } else { SHEET_W }
+    let h: u64 = if ssy == 1 { 38 } else { SHEET_H }
+    let out: Vec<i32> = Vec.filled(SHEET_W * SHEET_H, 0)
+    let shift = 12 - depth + g.scale
+    for y in 0..h { for x in 0..w { out[y * SHEET_W + x] = half_up(GAUSS[roll(mut seed, 11).to_u64()].to_i32(), shift) } }
+    let lag = g.lag.to_u64()
+    let most: i32 = (128 << (depth - 8)) - 1
+    for y in 3..h {
+        for x in 3..w - 3 {
+            let sum: i32 = 0
+            let k: u64 = 0
+            for dy in 0..lag + 1 {
+                for dx in 0..2 * lag + 1 {
+                    if dy == lag && dx == lag { break }
+                    let v = out[(y + dy - lag) * SHEET_W + x + dx - lag]
+                    sum += (if color { g.ar_uv[second][k] } else { g.ar_y[k] }) * v
+                    k += 1
+                }
+            }
+            if color {
+                let l: i32 = 0
+                let ly = ((y - 3) << ssy) + 3; let lx = ((x - 3) << ssx) + 3
+                for i in 0..ssy + 1 { for j in 0..ssx + 1 { l += luma[(ly + i) * SHEET_W + lx + j] } }
+                sum += half_up(l, (ssx + ssy).to_i32()) * g.ar_uv[second][k]
+            }
+            let at = y * SHEET_W + x
+            out[at] = clamp(out[at] + half_up(sum, g.ar_shift), -most - 1, most)
+        }
+    }
+    out
+}
+
+/// How strong the grain is for each brightness.
+@overflow(wrap)
+fn make_scale(points: [(i32, i32)], depth: i32) -> Vec<i32> {
+    let n: u64 = 1u64 << depth.to_u64()
+    let out: Vec<i32> = Vec.filled(n + 1, 0)
+    if points.len() == 0 { return out }
+    let up = depth - 8
+    for i in 0..(points[0].0 << up).to_u64() { out[i] = points[0].1 }
+    for i in 1..points.len() {
+        let bx = points[i - 1].0; let by = points[i - 1].1
+        let dx = points[i].0 - bx
+        let delta = (points[i].1 - by) * ((0x10000 + (dx >> 1)) / dx)
+        let d: i32 = 0x8000
+        for x in 0..dx { out[((bx + x) << up).to_u64()] = by + (d >> 16); d += delta }
+    }
+    let last = points[points.len() - 1]
+    for i in (last.0 << up).to_u64()..n + 1 { out[i] = last.1 }
+    if up > 0 {
+        let pad = 1u64 << up.to_u64()
+        let x = (points[0].0 << up).to_u64()
+        let end = (last.0 << up).to_u64()
+        while x < end {
+            let range = out[x + pad] - out[x]
+            let r = (pad >> 1).to_i32()
+            for k in 1..pad { r += range; out[x + k] = out[x] + (r >> up) }
+            x += pad
+        }
+    }
+    out
+}
+
+/// Gives the picture its grain.
+fn add_grain(mut raw: Raw, g: Grain) {
+    let depth = raw.seq.depth
+    let has: [bool; 3] = [g.y.len() > 0, g.u.len() > 0 || g.from_luma, g.v.len() > 0 || g.from_luma]
+    let none: Vec<i32> = []
+    let sheet = make_sheet(g, none, 0, 0, 0, depth)
+    let scale = make_scale(g.y, depth)
+    let plain = raw.px[0].clone()
+    if has[0] { grain_plane(mut raw.px[0], [], raw.row[0], 0, raw.w, raw.h, 0, 0, 0, sheet, scale, g, depth, false) }
+    if raw.seq.mono { return }
+    let ssx = raw.seq.ss_x; let ssy = raw.seq.ss_y
+    for p in 1u64..3 {
+        if !has[p] { continue }
+        let own = make_sheet(g, sheet, p - 1, ssx.to_u64(), ssy.to_u64(), depth)
+        let levels = if g.from_luma { scale.clone() } else { make_scale(if p == 1 { g.u } else { g.v }, depth) }
+        grain_plane(mut raw.px[p], plain, raw.row[p], raw.row[0], raw.w, raw.h, ssx, ssy, p, own, levels, g, depth, raw.seq.matrix == 0)
+    }
+}
+
+/// One plane, square of 32 by square of 32. `plain` is the brightness without grain.
+@overflow(wrap)
+fn grain_plane(mut px: Vec<u16>, plain: [u16], row: u64, plain_row: u64, full_w: i32, full_h: i32, ssx: i32, ssy: i32, p: u64, sheet: [i32], scale: [i32], g: Grain, depth: i32, names: bool) {
+    let up = depth - 8
+    let w = (full_w + ssx) >> ssx; let h = (full_h + ssy) >> ssy
+    let bw: i32 = 32 >> ssx; let bh: i32 = 32 >> ssy
+    let top = (1 << depth) - 1
+    let least: i32 = if g.clip { 16 << up } else { 0 }
+    let most: i32 = if !g.clip { top } else if p == 0 || names { 235 << up } else { 240 << up }
+    let high: i32 = (128 << up) - 1
+    let low = -high - 1
+    let mix: [i32; 4] = [27, 17, 17, 27]
+    let c: u64 = if p > 1 { 1 } else { 0 }
+    let line: i32 = 0
+    while line * bh < h {
+        let rows: u64 = if g.overlap && line > 0 { 2 } else { 1 }
+        let seeds: [u32; 2] = [0; 2]
+        for i in 0..rows {
+            let n = line - i.to_i32()
+            seeds[i] = (g.seed ^ (((n * 37 + 178) & 255) << 8) ^ ((n * 173 + 105) & 255)).to_u32()
+        }
+        // Where each square and its neighbours are cut in the sheet: here, above, to the left, above the left.
+        let cut: [i32; 4] = [0; 4]
+        let x0: i32 = 0
+        while x0 < w {
+            cut[2] = cut[0]; cut[3] = cut[1]
+            for i in 0..rows { cut[i] = roll(mut seeds[i], 8) }
+            let at: [u64; 4] = [0; 4]
+            for i in 0u64..4 {
+                let ox = 3 + (2 >> ssx) * (3 + (cut[i] >> 4)) + (if i >= 2 { bw } else { 0 })
+                let oy = 3 + (2 >> ssy) * (3 + (cut[i] & 15)) + (if (i & 1) == 1 { bh } else { 0 })
+                at[i] = oy.to_u64() * SHEET_W + ox.to_u64()
+            }
+            let lap_x: i32 = if g.overlap && x0 > 0 { 2 >> ssx } else { 0 }
+            let lap_y: i32 = if rows == 2 { 2 >> ssy } else { 0 }
+            for y in 0..std.num.min(bh, h - line * bh) {
+                for x in 0..std.num.min(bw, w - x0) {
+                    let o = y.to_u64() * SHEET_W + x.to_u64()
+                    let v = sheet[at[0] + o]
+                    let fx = (x * 2).to_u64(); let fy = (y * 2).to_u64()
+                    if x < lap_x {
+                        let old = sheet[at[2] + o]
+                        v = clamp(if ssx == 1 { half_up(old * 23 + v * 22, 5) } else { half_up(old * mix[fx] + v * mix[fx + 1], 5) }, low, high)
+                    }
+                    if y < lap_y {
+                        let above = sheet[at[1] + o]
+                        if x < lap_x {
+                            let old = sheet[at[3] + o]
+                            above = clamp(if ssx == 1 { half_up(old * 23 + above * 22, 5) } else { half_up(old * mix[fx] + above * mix[fx + 1], 5) }, low, high)
+                        }
+                        v = clamp(if ssy == 1 { half_up(above * 23 + v * 22, 5) } else { half_up(above * mix[fy] + v * mix[fy + 1], 5) }, low, high)
+                    }
+                    let place = (line * bh + y).to_u64() * row + (x0 + x).to_u64()
+                    let s = px[place].to_i32()
+                    let l = s
+                    if p > 0 {
+                        let lx = (x0 + x) << ssx
+                        let lo = ((line * bh + y) << ssy).to_u64() * plain_row
+                        l = plain[lo + lx.to_u64()].to_i32()
+                        if ssx == 1 { l = (l + plain[lo + std.num.min(lx + 1, full_w - 1).to_u64()].to_i32() + 1) >> 1 }
+                        if !g.from_luma { l = clamp(((l * g.luma_mult[c] + s * g.mult[c]) >> 6) + g.offset[c] * (1 << up), 0, top) }
+                    }
+                    px[place] = clamp(s + half_up(scale[l.to_u64()] * v, g.shift), least, most).to_u16()
+                }
+            }
+            x0 += bw
+        }
+        line += 1
+    }
+}

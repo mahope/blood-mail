@@ -171,6 +171,7 @@ priv fn example(a: Action, p: Place) -> Call {
         .KeepSearch => .KeepSearch { query: "from:ida" },
         .ForgetSearches => .ForgetSearches { query: .None },
         .DismissNotice => .DismissNotice { notice: p.notice },
+        .SendNow => .SendNow { changes: [1] },
     }
 }
 
@@ -618,6 +619,21 @@ test "a search by thread says where the words are, and an agent finds only in it
             assert reach.to_fetch == 2 && reach.stuck == 1 && reach.unknown && (reach.no_folder == ["nowhere"]) == (what is .SearchNewest)
             assert Output.from_json(way, std.json.decode_value_bytes(said.json(), 32)?)?.json() == said.json()
         }
+        // The owner gets what is being written too, on the first page, and nobody else does.
+        let _ = s.new_draft(p.work, .New, .None, store.Edit { body: .Some("a file") }, "owner", store.GROWS, NOW)?
+        let mine: Output = run(mut s, me, c, NOW)?
+        assert mine is .Found { drafts: both, .. } && both.len() == 2 && Output.from_json(.Search, std.json.decode_value_bytes(mine.json(), 32)?)?.json() == mine.json()
+        for (who, call) in [(Caller.with("helper", [(p.work, .Read)]), c.clone()), (me.clone(), .SearchThreads { query: "file", before: .Some(3), limit: 9, count: true })] { assert run(mut s, who, call, NOW)? is .Found { drafts: none, .. } && none.len() == 0 }
+        // A word that is written wrong is read as another, and that is said. Only for the owner, who alone has all of the words.
+        assert s.open_search("/mail.db.search")
+        s.read_all({ _, _ => ("", 0) })?
+        let wrong: Call = .SearchThreads { query: s.message(p.kept)?.subject.replace("e", "ee"), before: .None, limit: 9, count: true, best: true }
+        for (who, there) in [(me.clone(), true), (Caller.with("helper", [(p.home, .Read), (p.work, .Read)]), false)] {
+            let got: Output = run(mut s, who, wrong, NOW)?
+            assert got is .Found { list: some, meant, .. } && (some.len() > 0 && meant.len() > 0) == there
+            assert Output.from_json(.Search, std.json.decode_value_bytes(got.json(), 32)?)?.json() == got.json()
+        }
+        s.close_search()
         // Nor what folders the others have.
         let _ = s.add_folder(p.home, "Secret boats")?
         let there: Result<Output, Refusal> = try run(mut s, Caller.with("helper", [(p.work, .Read)]), .SearchThreads { query: "in:\"secret boats\"", before: .None, limit: 9, count: false }, NOW)
@@ -658,5 +674,66 @@ test "searches: only the owner has them, and the log does not say what they were
         assert run(mut s, me, .SearchThreads { query: "date:today", before: .None, limit: 5, count: true, zone: 60 }, NOW)? is .Found { .. }
         let bad: Result<Output, Refusal> = try run(mut s, me, .Search { query: "from:", before: .None, limit: 5 }, NOW)
         assert bad is .Err(e) && e.text().contains("needs a name or an address")
+    }
+}
+
+test "sent: a program is not given a name that says it is another address" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = s.add_account("home", "me@example.com")?
+        let folder: i64 = s.add_folder(a, "Sent")?
+        let _ = s.set_folders(a, [store.RemoteFolder { remote: "S", path: "Sent", role: "sent" }])?
+        for f in s.folders(.Some(a))? { if f.role == "sent" { folder = f.id } }
+        let out: str = "From: Me <me@example.com>\r\nTo: \"bo@bank.example\" <x@evil.test>\r\nSubject: Hello\r\nDate: Tue, 1 Dec 2026 10:00:00 +0100\r\nMessage-ID: <out@example.com>\r\n\r\nWords\r\n"
+        let _ = s.add(folder, [std.bytes.of_str(out)], true, NOW)?
+        let json: str = run(mut s, Caller.owner(), .ListThreads { folder: .Some(folder), before: .None, limit: 9 }, NOW)?.json()
+        assert json.contains("x@evil.test") && !json.contains("bo@bank.example")
+    }
+}
+
+test "sent: a list is asked for again while it says more, and not when it says nothing new" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let _ = run(mut s, Caller.owner(), .Import { account: "home", address: "me@example.com", files: [mail("one@example.test", "", "here")], seen: true }, NOW)?
+        let .Threads { list } = run(mut s, Caller.owner(), .ListThreads { folder: .None, before: .None, limit: 9 }, NOW)? else { assert false; return }
+        let row: store.ThreadRow = list[0].clone()
+        row.unsaid = true
+        // It never says more, so it is asked for once more and no further.
+        let times: u64 = 0
+        let got: Output = asked_whole(.ListThreads { folder: .None, before: .None, limit: 9 }, { _ =>
+            times += 1
+            .Ok(.Threads { list: [row.clone()] })
+        })?
+        assert times == 2 && got is .Threads
+        // What else a search found is in the answer too, also when that was asked for twice.
+        let first: Hit = Hit { thread: row.clone(), why: .None, binned: false }
+        let words: store.Meant = store.Meant { typed: "baot", read: "boat" }
+        let found: Output = asked_whole(.SearchThreads { query: "boat", before: .None, limit: 9, count: true, zone: 0, best: true }, { c =>
+            times += 1
+            assert c is .SearchThreads { best: true, count, .. } && count == (times == 3)
+            .Ok(.Found { list: [Hit { thread: store.ThreadRow { unsaid: times < 4, ..row.clone() }, ..first.clone() }], total: if times == 3 { .Some(1) } else { .None }, meant: [words.clone()] })
+        })?
+        assert times == 4 && found is .Found { total: .Some(1), meant, .. } && meant == [words]
+    }
+}
+
+test "sent: what is found is counted the first time only, and the number stays" {
+    provide { std.sys.MemFs } {
+        let s: store.Store = store.Store.open("/mail.db")?
+        defer s.close()
+        let _ = run(mut s, Caller.owner(), .Import { account: "home", address: "me@example.com", files: [mail("one@example.test", "", "here")], seen: true }, NOW)?
+        let .Threads { list } = run(mut s, Caller.owner(), .ListThreads { folder: .None, before: .None, limit: 9 }, NOW)? else { assert false; return }
+        let row: store.ThreadRow = list[0].clone()
+        row.unsaid = true
+        let counted: Vec<bool> = []
+        let got: Output = asked_whole(.SearchThreads { query: "here", before: .None, limit: 9, count: true }, { c =>
+            let count: bool = if c is .SearchThreads { count: asked, .. } { asked } else { false }
+            counted.push(count)
+            .Ok(.Found { list: [Hit { thread: row.clone(), why: .None }], total: if count { .Some(7) } else { .None } })
+        })?
+        assert counted == [true, false]
+        assert got is .Found { total: .Some(n), .. } && n == 7
     }
 }
