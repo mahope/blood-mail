@@ -193,8 +193,9 @@ Whoever shows the page gives it what the numbers stand for and nothing else, so 
 
 - Nothing is copied. A sheet is read as rules and declarations, and what is on our lists of properties, functions and signs is written again. A value is read
   for the property that it is written for, and is written whole or not at all. There are no comments in what is written. So whoever reads it finds the rules that we judged.
-- `var()`, `attr()` and properties of one's own (`--a`) are left out, because they bring something to a place where it was not judged. A declaration before
-  it that does without them counts again, as in a browser that does not know them. `@import` is left out too.
+- `attr()` and `@import` are left out, and so are most properties of a message's own (`--a`) with their `var()`, because they bring something to a place where
+  it was not judged. Only one that is a colour and nothing else is kept, and only where a colour can stand: then dark mode works as it was written. A declaration that is
+  left out does not hide the one before it. When the colour of the letters or of what is behind them is left out in a rule, both are, so that the words can still be read.
 - A font can only be on the net, in the message, or in the HTML. No string that looks like a file or another computer is kept as a name, and in names `/`,
   `\` and `:` become `_`: whoever lays out the page may look for a font by any of them, and on Windows that alone would tell another computer who the owner is.
 - Pictures on other computers are fetched only when the reader asks, and then all of them at once. If only those that are shown were fetched, `:hover` and
