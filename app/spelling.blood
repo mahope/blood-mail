@@ -1,0 +1,135 @@
+namespace app
+
+// Words that are spelled wrong in what the owner writes get a line under them. Danish and English are both accepted, without a
+// network. The menu of a word offers what was meant, and can add it to the owner's own words, which are kept on this device.
+
+/// More of the owner's words than this is not kept.
+priv const MOST_OWN: u64 = 5_000
+priv const MOST_OWN_BYTES: u64 = 65_536
+
+fn words_path(store: str) -> str { "$store.words" }
+
+fn words_from(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for line in text.lines() {
+        let w: str = line.trim().lower()
+        if w.len() > 0 && out.len() < MOST_OWN { out.insert(w) }
+    }
+    out
+}
+
+fn words_text(words: Set<str>) -> str { std.text.join(["$w\n" for w in words.items_view()], "") }
+
+fn kept_words(path: str) -> str needs { std.sys.Fs } {
+    let kept: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded_nofollow(path, MOST_OWN_BYTES)
+    if kept is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+}
+
+/// Looks at the draft again when its text is not what was looked at before.
+fn State.spell_look(mut s: State) {
+    if !s.writing || !s.choices.spelling {
+        if s.spelled.len() > 0 || s.sheet.body.underlined().len() > 0 {
+            s.sheet.body.underline([])
+            s.spelled = ""
+        }
+        return
+    }
+    let prose: str = s.sheet.body.prose()
+    if prose == s.spelled && s.sheet.key == s.spelled_key { return }
+    if s.speller is .None { s.speller = .Some(spell.Speller.new()) }
+    let found: Vec<(u64, u64)> = []
+    if s.speller is .Some(sp) { for w in sp.wrong_in(prose, s.own_words) { found.push((w.from, w.to)) } }
+    s.sheet.body.underline(move found)
+    s.spelled = prose
+    s.spelled_key = s.sheet.key
+}
+
+/// Looks again, also at a text that has been looked at.
+priv fn State.spell_anew(mut s: State) {
+    s.spelled = ""
+    s.spell_look()
+}
+
+/// The wrong word at a place of the text.
+fn State.wrong_at(s: State, place: u64) -> Option<(u64, u64)> {
+    for (from, to) in s.sheet.body.underlined() { if place >= from && place <= to { return .Some((from, to)) } }
+    .None
+}
+
+/// The next wrong word after the caret, or the first.
+fn State.next_wrong(s: State) -> Option<(u64, u64)> {
+    let caret: u64 = s.sheet.body.caret_at()
+    let all: Vec<(u64, u64)> = s.sheet.body.underlined()
+    for (from, to) in all { if to > caret { return .Some((from, to)) } }
+    if all.len() > 0 { .Some(all[0]) } else { .None }
+}
+
+/// What the menu of the text offers for the word that it is about.
+fn State.spelling_things(s: State) -> Vec<Thing> {
+    let .Some((from, to)) = s.spell_at else { return [] }
+    let word: str = s.sheet.body.between(from, to)
+    let out: Vec<Thing> = []
+    if word.len() == 0 { return out }
+    if s.speller is .Some(sp) {
+        for w in sp.suggest(word) { out.push(Thing { text: w.clone(), does: .Respell { from, to, word: w.clone() } }) }
+    }
+    out.push(Thing { text: s.fill("Add {} to my words", ["${short(word, 30)}"]), does: .Learn { word: word.clone() }, apart: out.len() > 0 })
+    out
+}
+
+fn State.respell(mut s: State, from: u64, to: u64, word: str) {
+    if !s.writing { return }
+    s.sheet.body.respell(from, to, word)
+    s.spell_at = .None
+}
+
+fn State.learn(mut s: State, word: str) {
+    let w: str = word.lower()
+    if w.len() == 0 || s.own_words.len() >= MOST_OWN { return s.say("No more words can be added") }
+    s.own_words.insert(w)
+    s.words_new = true
+    s.spell_at = .None
+    s.say(s.fill("Added {} to your words on this device", ["${short(word, 40)}"]))
+    s.spell_anew()
+}
+
+/// Goes to the next wrong word and opens its menu under it.
+fn State.spell_next(mut s: State) {
+    if !s.writing { return }
+    s.spell_look()
+    let .Some((from, to)) = s.next_wrong() else { return s.say("No words are spelled wrong") }
+    s.sheet.body.choose(from, to)
+    let at: ui.Rect = s.sheet.body.caret_box()
+    s.spell_at = .Some((from, to))
+    s.spell_menu(at.x, at.y + at.h)
+}
+
+/// The owner's words to the task that writes them down, and what was in the file the first time.
+fn State.trade_words(mut s: State, mut p: Post) -> bool needs { std.sys.Net } {
+    let kept: Option<str> = std.mem.replace(mut p.kept_words, .None)
+    let changed: bool = kept is .Some(_)
+    if kept is .Some(text) {
+        for w in words_from(text).items_view() { s.own_words.insert(w.clone()) }
+        s.spell_anew()
+    }
+    if s.words_new {
+        s.words_new = false
+        p.words = .Some(words_text(s.own_words))
+        if p.go is .Some(b) { b.ring() }
+    }
+    changed
+}
+
+fn recall_words(post: std.sync.Shared<std.sync.Mutex<Post>>, store: str) needs { std.sys.Fs } {
+    let text: str = kept_words(words_path(store))
+    post.with_mutex({ mut p => if p.words is .None { p.kept_words = .Some(text.clone()) } })
+}
+
+/// Writes down the words, if there are new ones. True when there was something.
+fn settle_words(post: std.sync.Shared<std.sync.Mutex<Post>>, store: str) -> bool needs { own.Guard, std.sys.Fs, std.sys.Random } {
+    let new: Option<str> = post.with_mutex({ mut p => std.mem.replace(mut p.words, .None) })
+    let .Some(text) = new else { return false }
+    let done = try vault.write_private(words_path(store), text)
+    if done is .Err(_) { post.with_mutex({ mut p => if p.words is .None { p.words = .Some(text.clone()) } }) }
+    done is .Ok(_)
+}

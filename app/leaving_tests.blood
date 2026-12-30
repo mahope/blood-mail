@@ -1,0 +1,146 @@
+namespace app
+
+priv const REQUEST: str = "List-Unsubscribe: <https://news.example.test/off?u=1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+
+/// An account with three messages in its inbox: two from Ida, who has a list that is left in this way, and one of them the newest.
+priv fn with_list(mut db: store.Store, way: str, read_only: bool = false) -> i64 needs { std.sys.Fs } fails { store.Error } {
+    let a: i64 = add_sorted(mut db, "far", read_only)?
+    let _ = db.listed(a, ["news"], NOW)?
+    db.receive(a, [.Mail { seen: store.Seen { remote: "news", folders: ["I"], seen: true, flagged: false, labels: [], rest: "" }, raw: mail("news", "${way}Subject: news", "Mon, 14", "zebra") }], NOW)?
+    a
+}
+
+/// What a daemon does with everything that waits, when the list has answered like this.
+priv fn list_said(mut s: State, mut db: store.Store, says: str) needs { std.sys.Clock, std.sys.Fs } {
+    while s.next() is .Some(e) {
+        let t: Today = today()
+        s.take(fetch(e, t, { c =>
+            if c is .GetUnsubscribe { message } { let _ = try db.note_message(message, store.LEFT_LIST, says) }
+            try actions.run(mut db, actions.Caller.owner(), c, t.seconds)
+        }))
+        send_all(mut s, [.Worked])
+    }
+}
+
+test "leaving: the question says who is told, staying comes first, and a yes is one request" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let _ = with_list(mut db, REQUEST)?
+        let s: State = started(mut db)
+        assert subjects(s).starts_with("news") && !fits(s, .LeaveList)
+        play_all(mut s, mut db, [.Open])
+        assert fits(s, .LeaveList) && s.letters[0].leaves && s.leaves_from() == s.letters[0].message
+        assert of(s, .Letter { message: s.letters[0].message }).contains("Leave this list")
+        play_all(mut s, mut db, [leave_msg(.Ask { message: 0 })])
+        assert s.listing is .Some(l) && l.what is .Leave && l.pick == 0 && l.all[0].text == "Stay on the list" && l.all[1].text == "Leave it, and tell" && l.all[1].name == "news.example.test" && l.all[0].group.contains("ida@example.test, which nobody has checked")
+        // Staying asks for nothing.
+        send_all(mut s, [.TakeChoice { at: .None }])
+        assert s.listing is .None && s.todo.len() == 0
+        play_all(mut s, mut db, [leave_msg(.Ask { message: 0 })])
+        send_all(mut s, [.TakeChoice { at: .Some(1) }])
+        let one: i64 = s.leaving_list
+        assert one != 0 && s.todo == [Do.Unlist { message: one, yes: true }] && s.note == "Asking news.example.test to take you off the list"
+        send_all(mut s, [leave_msg(.Yes { message: one })])
+        assert s.todo.len() == 1
+        list_said(mut s, mut db, "asked")
+        assert s.leaving_list == 0 && s.note == "Asked news.example.test to take you off the list. It can take some days"
+        // The rest from the same sender can go in one step.
+        assert s.listing is .Some(r) && r.what is .Rest && r.pick == 0 && r.all[0].text == "Leave it in the inbox" && r.all[1].text == "Archive all 4 threads"
+        play_all(mut s, mut db, [.TakeChoice { at: .Some(1) }])
+        assert subjects(s) == "" && s.note.starts_with("Archived 4 threads")
+        play_all(mut s, mut db, [.Undo])
+        assert s.items.len() == 4
+        // It is not asked for again.
+        play_all(mut s, mut db, [.Pick { at: 0 }, leave_msg(.Ask { message: 0 })])
+        assert s.listing is .Some(a) && a.all[1].closed.contains("asked already")
+        send_all(mut s, [.TakeChoice { at: .Some(1) }])
+        assert s.todo.len() == 0
+    }
+}
+
+test "leaving: a no is said, with who said it, and nothing is archived" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let _ = with_list(mut db, REQUEST)?
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Open, leave_msg(.Ask { message: 0 })])
+        send_all(mut s, [.TakeChoice { at: .Some(1) }])
+        list_said(mut s, mut db, "no it said no (500)")
+        assert s.note == "news.example.test did not take it: it said no (500)" && s.listing is .None && s.items.len() == 4
+        // Another yes is another try.
+        play_all(mut s, mut db, [leave_msg(.Ask { message: 0 })])
+        assert s.listing is .Some(l) && l.all[1].closed == ""
+    }
+}
+
+test "leaving: a list that wants a message gets a draft that the owner sends, and not from an account that only reads" {
+    for read_only in [false, true] {
+        provide { std.sys.MemFs, Zone } {
+            let db: store.Store = store.Store.open("/mail.db")?
+            defer db.close()
+            let _ = with_list(mut db, "List-Unsubscribe: <mailto:off@example.org?subject=stop&body=please>\r\n", read_only)?
+            let s: State = started(mut db)
+            play_all(mut s, mut db, [.Open, leave_msg(.Ask { message: 0 })])
+            assert s.listing is .Some(l) && l.all[1].text == "Leave it, and write to" && l.all[1].name == "off@example.org" && (l.all[1].closed.len() > 0) == read_only
+            play_all(mut s, mut db, [.TakeChoice { at: .Some(1) }])
+            if read_only {
+                assert !s.writing && s.note == "This list wants an email, and this account only reads" && db.drafts()?.len() == 0
+                continue
+            }
+            play_all(mut s, mut db, [.Save { rev: s.sheet.rev }])
+            let d: store.Draft = db.drafts()?[0].clone()
+            assert s.writing && s.sheet.to == "off@example.org" && s.sheet.subject == "stop" && s.sheet.body.value() == "please" && d.to == "off@example.org" && db.waiting(9)?.len() == 0
+        }
+    }
+}
+
+test "leaving: a page is opened in the browser after a yes, and what offers no way has no button" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let _ = with_list(mut db, "List-Unsubscribe: <https://news.example.test/off?u=1>\r\n")?
+        let s: State = started(mut db)
+        let w: ui.Scene<Msg> = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        let shell = ui.Window.headless(.Light)
+        let clock: u64 = 0
+        play_all(mut s, mut db, [.Open])
+        rest(mut w, mut s, mut shell, mut clock)
+        let first: i64 = s.letters[0].message
+        send_all(mut s, [leave_msg(.Ask { message: first })])
+        settle(mut s, mut db)
+        rest(mut w, mut s, mut shell, mut clock)
+        assert s.listing is .Some(l) && l.all[1].text == "Leave it in the browser, at" && s.browse == ""
+        // The keys are in the list.
+        hand(mut w, mut s, .Focus { id: list_field() })
+        press(mut w, mut s, .Down, ui.Mods {})
+        press(mut w, mut s, .Enter, ui.Mods {})
+        assert s.browse == "https://news.example.test/off?u=1" && s.listing is .None
+        s.browse = ""
+        play_all(mut s, mut db, [.Back, .Pick { at: 1 }])
+        assert s.open && s.leaves_from() == 0 && !fits(s, .LeaveList) && !of(s, .Letter { message: s.letters[0].message }).contains("Leave this list")
+        play_all(mut s, mut db, [leave_msg(.Ask { message: 0 })])
+        assert s.listing is .None && s.note == "This message does not say how to leave a list"
+    }
+}
+
+test "leaving: the lists that are never read are found from the palette, and one is chosen to leave" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = store.Store.open("/mail.db")?
+        defer db.close()
+        let a: i64 = with_list(mut db, REQUEST)?
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [leave_msg(.Unread)])
+        assert s.listing is .None && s.note == "Every newsletter of the last half year was opened at least once"
+        for n in 0..3 {
+            let _ = db.listed(a, ["w$n"], NOW)?
+            let raw: str = std.text.from_utf8_lossy(mail("w$n", "${REQUEST}Subject: week $n", "Tue, ${n + 1}", "zebra")).replace("Ida <ida@example.test>", "Weekly <weekly@example.test>")
+            db.receive(a, [.Mail { seen: store.Seen { remote: "w$n", folders: ["I"], seen: false, flagged: false, labels: [], rest: "" }, raw: std.bytes.of_str(raw) }], NOW)?
+        }
+        play_all(mut s, mut db, [.Palette, .Typed { text: "newsletters" }, .Run])
+        assert s.listing is .Some(l) && l.what is .Unread && l.all.len() == 1 && l.all[0].text == "Weekly" && l.all[0].name == "weekly@example.test" && l.all[0].more == "3 unread"
+        play_all(mut s, mut db, [.TakeChoice { at: .None }])
+        assert s.listing is .Some(q) && q.what is .Leave && q.all[1].name == "news.example.test"
+    }
+}
