@@ -60,8 +60,8 @@ def one(job):
     return name, r.stderr.strip()[:80], said[0]
 
 
-# One of them says nothing about its letters, and is in UTF-8 when it gets here.
-jobs = [(m[0], m[2] if m[3] else "<meta charset=utf-8>" + m[2], {k: v for k, v in m[4].items()}) for m in mails.MAILS]
+# One of them says nothing about its letters: they are read as in old mail, and are in UTF-8 when it gets here.
+jobs = [(m[0], m[2] if m[3] else "<meta charset=utf-8>" + m[2].encode("latin-1").decode("cp1252"), {k: v for k, v in m[4].items()}) for m in mails.MAILS]
 photo = dict(next(m for m in mails.MAILS if m[0] == "07-pictures")[4])
 jobs += [("s-" + k, "<!DOCTYPE html><meta charset=utf-8>" * (k != "quirks") + v, photo if "cid:" in v else {}) for k, v in SMALL.items()]
 with ThreadPoolExecutor(3) as pool:
