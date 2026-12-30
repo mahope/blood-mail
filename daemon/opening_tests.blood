@@ -1,0 +1,70 @@
+namespace daemon
+
+// The keys and the messages are those of `seal`: seal/fixtures/make.sh says how they were made.
+
+priv fn from_seal(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("seal/fixtures/$name")? }
+
+/// A store with one message that is encrypted to Ann, and its number.
+priv fn sealed_mail(dir: str, name: str) -> i64 needs { own.Guard, std.sys.Fs, std.sys.Clock } fails { store.Error, actions.Refusal, std.sys.IoError } {
+    let file: Vec<u8> = from_seal(name)?
+    let s: store.Store = open_ours("$dir/mail.db")?
+    defer s.close()
+    let raw: str = "From: Bo <bo@example.org>\r\nTo: ann@example.com\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\nMessage-ID: <e1@example.org>\r\nSubject: Plan\r\nMIME-Version: 1.0\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\nContent-Transfer-Encoding: base64\r\n\r\n${std.enc.base64_str(file, .Standard)}\r\n"
+    let _ = (try actions.run(mut s, actions.Caller.owner(), .Import { account: "home", address: "ann@example.com", files: [std.bytes.of_str(raw)], seen: true }, sync.wall_seconds()))?
+    s.threads(.Inboxes { accounts: [a.id for a in s.accounts()?] }, .None, 5)?[0].newest.id
+}
+
+test "the owner's keys are kept encrypted, once each, and can be taken away" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let v: vault.Vault = vault.Vault.at("$dir/passwords", "$dir/key")
+        assert opening_keys(v)?.len() == 0
+        let (ann, bo): (Vec<u8>, Vec<u8>) = (from_seal("ann.p12")?, from_seal("bo.p12")?)
+        assert (try keep_opening_key(v, ann, "wrong")) is .Err(.Invalid { why }) && why == "that is not the password of the file"
+        assert (try keep_opening_key(v, ann, "")) is .Err(.Invalid { why }) && why == "the file is locked with a password"
+        assert (try keep_opening_key(v, std.bytes.of_str("hello"), "")) is .Err(.Invalid(_)) && opening_keys(v)?.len() == 0
+        for _ in 0..2 { assert keep_opening_key(v, ann, "correct-horse")?.name == "Ann Berg" }
+        let _ = keep_opening_key(v, bo, "correct-horse")?
+        let list: Vec<seal.Held> = opening_keys(v)?
+        assert [h.name.clone() for h in list] == ["Ann Berg", "Bo Dahl"]
+        // Nothing of a key lies there to be read.
+        for e in std.sys.Fs.list("$dir/passwords")? {
+            let b: str = str.from_utf8_lossy(std.sys.Fs.read("$dir/passwords/${e.name}")?)
+            assert !b.contains("rsa:") && !b.contains(list[0].print)
+        }
+        assert (try drop_opening_key(v, "00000000")) is .Err(.NotFound(_)) && (try drop_opening_key(v, "")) is .Err(.NotFound(_)) && opening_keys(v)?.len() == 2
+        drop_opening_key(v, actions.short_key(list[0].print))?
+        assert [h.name.clone() for h in opening_keys(v)?] == ["Bo Dahl"]
+        drop_opening_key(v, list[1].print)?
+        assert opening_keys(v)?.len() == 0
+    }
+}
+
+test "the daemon opens an encrypted message for the owner, with a key that was added while it runs, and writes nothing of it down" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let m: i64 = sealed_mail(dir, "gcm.p7m")?
+        let key: Vec<u8> = from_seal("ann.p12")?
+        let v: vault.Vault = World { dir: dir.clone(), url: "" }.config().vault.clone()
+        let (r, _): (Result<bool, actions.Refusal>, Vec<str>) = with_pictures(dir, { q => answers(q) }, { mut c =>
+            try {
+                let before: bool = c.run(.Read { message: m })? is .Mail { mail } && mail.seal is .Some(s) && s.text() == "This message is encrypted" && !mail.text.contains("Friday")
+                let closed: bool = (try c.run(.OpenSealed { message: m })) is .Err(.Invalid { why }) && why.contains("no key of yours here")
+                let _ = keep_opening_key(v, key, "correct-horse")?
+                let open: bool = c.run(.OpenSealed { message: m })? is .Mail { mail } && mail.text.contains("the meeting is on Friday at 10.") && mail.seal is .Some(s) && s.opened && s.guarded && mail.row.subject == "Plan"
+                let no_file: bool = (try c.run(.GetAttachment { message: m, number: actions.INSIDE + 1 })) is .Err(.NotFound(_))
+                // Only that one answer has it.
+                let after: bool = c.run(.Read { message: m })? is .Mail { mail } && !mail.text.contains("Friday")
+                let found: bool = c.run(.Search { query: "Friday", before: .None, limit: 5 })? is .Messages { list, .. } && list.len() == 0
+                before && closed && open && no_file && after && found
+            }
+        })
+        assert r == .Ok(true)
+        for name in ["mail.db", "mail.db-wal"] {
+            let b: Option<Vec<u8>> = try std.sys.Fs.read("$dir/$name")
+            if b is .Some(x) { assert !str.from_utf8_lossy(x).contains("Friday") }
+        }
+    }
+}
