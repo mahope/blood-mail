@@ -151,7 +151,7 @@ the search says so. `date:` takes a day, a month, a year, words such as `yesterd
 leaves out what has it, and `or` between two finds either. Dates are in UTC here, and in your own time zone in the window.
 
 Words with letters such as æ, ø and å are found without them too: `soren` and `soeren` find Søren. A word that no mail has is read as the nearest
-one that is there, and the window says so. `--best`, and "Best first" in the window, put what has the words in the subject or in names before
+one that is there, and the window says so. On the command line, `--best` puts what has the words in the subject or in names before
 what has them in the text.
 
 All of the text is searched. The end of long messages is in a second index, in `mail.db.search` beside the store. The daemon makes it in the
