@@ -202,3 +202,7 @@ Every step reads forward only, and looking back goes no further than the 100 ope
 A message can still find a mistake in the code that places or draws it, and that ends the program. So its number is in a small file
 beside the store until it has been seen in the window. One that is there at the next start is shown as text, with a line that says why,
 until the owner asks for its HTML. See `app/mark.blood`.
+
+The window does not place messages itself either. A process of the same program does it, without a window, a store or files, and what it says is
+checked before it is used. When it stops, takes more than 8 seconds or says something wrong, the message is shown as text and the next one gets a
+new process. See `app/apart.blood`.
