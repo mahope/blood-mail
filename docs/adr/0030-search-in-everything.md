@@ -1,6 +1,7 @@
 # 30. A second index beside the store, for all of the text and the files
 
-Date: 2026-12-30. Status: accepted.
+Date: 2026-12-30. Status: accepted, and not switched on yet. `daemon.READS_ALL` is `false`, so no file is made and nothing is read for it. A search
+looks through what the store has, as in 0.1.8. The store is the same with and without it, so it can be switched on without a new format.
 
 ## Context
 

@@ -19,7 +19,7 @@ blood build cli --dev -o build/mail
 scripts/build-android.sh --try                    # the app for Android; needs an SDK with an NDK, and a JDK
 MAIL_UPDATE=1 blood test core -k snapshot         # rewrite the expected Markdown, then read the diff
 scripts/agent-test.py build/mail                  # an agent, a daemon and MCP over real pipes; a few seconds
-scripts/search-test.py build/mail                 # a daemon that makes the second index, and words in files; some seconds
+scripts/search-test.py build/mail                 # a daemon, and what it finds with the second index or without it; some seconds
 scripts/files-test.py build/mail                  # the process that reads attached files, and files that are made to stop it; some seconds
 scripts/apart-test.py build/mail-app              # the process that draws messages, and what happens when it wants too much memory.
                                                   # Build it with `blood build app --dev -o build/mail-app`; some seconds
@@ -115,6 +115,8 @@ tests both in a few seconds, without building anything.
   A picture for `cid:` is always a part of the same message ([ADR 4](docs/adr/0004-safe-html.md)).
 - Which signature a message has is the number in `Draft.sign`, or that of its address. `Store.signature_of` says it, and `actions.place_of` and `signature_place` say the
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
+- **The second index is not made yet**: `daemon.READS_ALL` is `false`, and only tests set `Config.reads_all`. Nothing in the window, the command line or
+  the documents may promise a search in files or in the end of long texts before it is `true`.
 - The second index, `mail.db.search`, is only a help: the store never needs it, and nothing in the store says that it is there. A search says what it
   did not look through, with `Store.reach`. See [ADR 30](docs/adr/0030-search-in-everything.md).
 - An attached file is read by `extract.read` only in the process of `aside`, never in the program itself, also not when no process can be started. Each byte that
