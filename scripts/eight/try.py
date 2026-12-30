@@ -324,9 +324,9 @@ def tasks(): return power("Get-ScheduledTask | ForEach-Object TaskName")[1].coun
 
 ASK = {"what": "add", "address": "nobody@example.com", "url": URL, "room": 1}
 had = len(status())
-WORD = "Xy7-invented-Word"
-code, out, err = power(f"New-LocalUser stranger -Password (ConvertTo-SecureString '{WORD}' -AsPlainText -Force) | Out-Null")
-ok("there is another user", code == 0, err)
+WORD = "Xy7-invented"
+r = subprocess.run(["net", "user", "stranger", WORD, "/add"], capture_output=True, stdin=subprocess.DEVNULL, timeout=60, creationflags=HIDDEN)
+ok("there is another user", r.returncode == 0, r.stderr)
 
 
 def stranger(path):
