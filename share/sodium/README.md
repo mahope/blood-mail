@@ -11,3 +11,6 @@ On 2026-12-30 both signatures of the file were found to be right:
 - Minisign, with the key `RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3`, which the project's documentation had until 2026-12-10. It was checked
   with OpenSSL, over the file and over the comment, and a changed file was refused. Newer documentation has a key for Minisign 2, which was not checked.
 - GnuPG, with the key `54A2 B889 2CC3 D6A5 97B9 2B6C 2106 27AA BA70 9FE1` from the documentation.
+
+They are built with `NDEBUG`, as the project's own builds for Windows are, and unlike those for other systems. Otherwise each `assert` puts the name of the folder that it was
+built in into the program. `share.c` looks at all sizes itself.
