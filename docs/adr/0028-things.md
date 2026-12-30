@@ -27,8 +27,8 @@ change with each of them. An older version cannot open a newer format, and the s
   there when their threads become one. The JSON of the thing has the Message-ID, so it can be tied to the mail again when that was gone. `thread_facts` gives all that is said about a thread.
 - **A value never has the number of an account in it.** `things.account` is the only place, because only that is looked after. On another device the same account has another number, so when things are shared
   one day, the account has to be named by its piece and given its number there.
-- **The owner's changes go through `actions.run`, and nothing else calls `keep_things`, `drop_things` or `set_thread_facts`.** So each is in the audit log. Going back to an older version looks there for what
-  was done since the copy, and a change that is not in it would be lost without a word. Facts about messages are the program's own and need no line.
+- **The owner's changes go through `actions.run`, and nothing else calls `keep_things`, `drop_things` or `set_thread_facts`.** So a change ends the trial of a new version before it is made, as every other change
+  does, and the copy from before is not put back over it by itself. It is in the audit log too. Facts about messages are the program's own and need no line.
 - **A value about a message has at most 1 KB**, because it is in the index too.
 - **No server is told.** So all of it works for an account that is read-only.
 - **Nothing of this is shared with other devices yet.** The names are made so that it can be later, and `devices` ([ADR 27](0027-devices-client.md)) does not read these tables.
