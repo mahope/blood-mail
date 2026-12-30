@@ -220,6 +220,14 @@ class Home:
         subprocess.Popen([str(self.program / "mail-app.exe")], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(15)
 
+    def quit(self):
+        """Closes the window as its owner does."""
+        subprocess.run(["taskkill", "/IM", "mail-app.exe"], capture_output=True)
+        for _ in range(120):
+            if ours() == 0 and not self.wal(): break
+            time.sleep(0.25)
+        ok("the window closes", ours() == 0 and not self.wal())
+
     def as_before(self, what):
         """The old program, the store byte for byte as the copy, and the passwords as they were."""
         names = sorted(p.name for p in self.program.iterdir())
@@ -393,6 +401,44 @@ def waiting():
     p.wait()
 
 
+def meanwhile():
+    title("the owner opens 0.1.3 while the files are read")
+    h = Home("meanwhile", SIZE)
+    # The trial waits after the step, until the window has been opened. It stays open, or is closed again.
+    for step, closes in ("in: unpacked", False), ("in: unpacked", True), ("in: begun", True):
+        h.copy()
+        had = h.number("SELECT count(*) FROM drafts WHERE gone = 0")
+        go, there = h.top / "go", h.top / "there"
+        for p in go, there: p.unlink(missing_ok=True)
+        p = h.start("swap.py", "in", str(NEW), NEW_SUM, VERSION, h.name, change=[(ENDS, f"    if step == {step!r}:\n        open({str(there)!r}, 'w').close()\n        while not os.path.exists({str(go)!r}): time.sleep(0.2)\n".encode())])
+        for _ in range(1200):
+            if there.exists() or p.poll() is not None: break
+            time.sleep(0.25)
+        ok(f"{step}: it waits there", there.exists() and p.poll() is None)
+        h.window()
+        h.mail("write", "--account", "1", "--subject", "Secretmeanwhile", "--body", "x")
+        if closes: h.quit()
+        go.write_bytes(b"")
+        code, out = h.end(p)
+        ok("it is not put in place", code == 2 and "nothing was changed" in out and ("the store has changed since" if closes else "the program runs") in out, out)
+        ok("a window that was open still runs", (ours() > 0) != closes)
+        if not closes: h.quit()
+        ok("the draft of that time is in the store", h.number("SELECT count(*) FROM drafts WHERE gone = 0") == had + 1)
+        ok("the store was never moved, and nothing is left half done", not list(h.store.parent.glob("mail.db.of-*")) and not (h.top / "blood-mail-swap" / "swap.json").exists() and not list(h.program.parent.glob("*new")))
+        ok("the old program is in its place", sum_of(h.old) == OLD_SUM and sum_of(h.program / "mail.exe") == OLD_SUM)
+
+    title("the owner uses 0.1.3 after a `back` that was cut off")
+    h.copy()
+    code, out = h.put(show=False)
+    ok("in place", code == 0, out)
+    code, out = h.swap("back", h.name, change=[(ENDS, b"    if step == 'back: the copy is in its place': os._exit(9)\n")], show=False)
+    ok("cut off", code == 9, (code, out))
+    h.mail("write", "--account", "1", "--subject", "Secretlater", "--body", "x")
+    had = h.number("SELECT count(*) FROM drafts WHERE gone = 0")
+    code, out = h.swap("back", h.name)
+    ok("that is not thrown away", code == 2 and "Nothing was changed" in out and h.number("SELECT count(*) FROM drafts WHERE gone = 0") == had, out)
+
+
 def large():
     h = Home("large", SIZE, bulk=40_000)
     title("a window opens on it")
@@ -455,7 +501,7 @@ with tarfile.open(NEW) as t: (TOP / "ask.exe").write_bytes(t.extractfile("mail.e
 about = json.loads(subprocess.run([str(TOP / "ask.exe"), "version", "--json"], capture_output=True, check=True).stdout)
 VERSION, FORMAT = about["version"], about["store"]
 print(f"from 0.1.3 with format 17 to {VERSION} with format {FORMAT}", flush=True)
-try: {"steps": steps, "waiting": waiting, "large": large}[WHAT]()
+try: {"steps": steps, "waiting": lambda: (waiting(), meanwhile()), "large": large}[WHAT]()
 finally:
     if ours(): print(f"      {ours()} of ours still run", flush=True)
 left = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout

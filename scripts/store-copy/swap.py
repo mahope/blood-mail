@@ -33,7 +33,8 @@ START = time.monotonic()
 VERSION = re.compile(r"\d{1,4}\.\d{1,4}\.\d{1,4}")
 # What the owner can have done without losing it when the store from before is put back: it only reads, or the server has it.
 KEPT_ELSEWHERE = {"archive", "label", "mark", "move", "move-to-bin", "put-back", "sync", "status", "search", "read", "check-update", "update-status", "agent-changes", "list-providers", "read-request", "copy-markdown", "find-people", "read-draft",
-                  "get-attachment", "get-html", "get-signature-picture", "read-thread", "read-time", "show-signature", "begin-backup", "end-backup", "fetch-signature-pictures", "try-account", "dismiss-notice"}
+                  "get-attachment", "get-html", "get-signature-picture", "read-thread", "read-time", "show-signature", "begin-backup", "end-backup", "fetch-signature-pictures", "try-account", "dismiss-notice", "suggest-search", "keep-search", "forget-searches",
+                  "fetch-message-pictures", "get-message-pictures"}
 
 
 class Stop(Exception): pass
@@ -531,8 +532,35 @@ def copy_of(name):
     return path
 
 
+def drop(new):
+    """Only what `unpack` made, by its whole name."""
+    for _ in range(10):
+        shutil.rmtree(new, ignore_errors=True)
+        if not new.exists(): break
+        time.sleep(1)
+
+
+def is_same(j):
+    s = STORE.stat() if STORE.exists() else None
+    return bool(s and not log() and (s.st_size, s.st_mtime_ns) == (j["size"], j["changed"]))
+
+
+def format_of(path):
+    """The number of the format, from the head of the file."""
+    with open(path, "rb") as f: return int.from_bytes(f.read(64)[60:], "big")
+
+
+def let_be(j):
+    """The program as it was, when the new one has not touched the store. Then the store is left alone, also when its owner has used it since the copy."""
+    old, new = names(j)
+    if old.exists(): move(old, PROGRAM)
+    drop(new)
+    NOTE.unlink(missing_ok=True)
+
+
 def restore(j):
     """Everything as it was before `in`. It can be begun again after any step of itself or of `in`."""
+    must_be_closed(also_log=False)
     old, new = names(j)
     copy = copy_of(j["copy"])
     if old.exists():
@@ -543,14 +571,8 @@ def restore(j):
         move(old, PROGRAM)
         note(j, "back: the old program is in its place")
     if used_program()[0] != j["old"]: raise Stop("the old program is not there")
-    if new.exists():
-        # Only what `unpack` made, by its whole name.
-        for _ in range(10):
-            shutil.rmtree(new, ignore_errors=True)
-            if not new.exists(): break
-            time.sleep(1)
-    s = STORE.stat() if STORE.exists() else None
-    same = s and not log() and (s.st_size, s.st_mtime_ns) == (j["size"], j["changed"]) or s and not log() and s.st_size == j["size"] and sum_of(STORE) == j["sum"]
+    drop(new)
+    same = is_same(j) or STORE.exists() and not log() and STORE.stat().st_size == j["size"] and sum_of(STORE) == j["sum"]
     say("the store has been changed", "no" if same else "yes, so the copy is put back")
     if not same:
         BACK.unlink(missing_ok=True)
@@ -566,6 +588,8 @@ def restore(j):
             os.fsync(b.fileno())
         if h.hexdigest() != j["sum"] or sum_of(BACK) != j["sum"]: raise Stop("the copy is not what it was")
         note(j, "back: the copy is beside the store")
+        # That took a while, and the old program could be opened meanwhile.
+        must_be_closed(also_log=False)
         aside = free_name(STORE.with_name(f"mail.db.of-{j['version']}"))
         # The log first: beside another store it would be read as a part of that one.
         for e in ("-wal", "-journal", "-shm"):
@@ -623,7 +647,9 @@ def install(archive, want, version, copy_name):
     j["before"] = look(STORE)
     show("in the store before", j["before"]["counts"])
     if j["before"]["counts"]["to send"]: raise Stop("something waits to be sent")
+    if j["before"]["counts"]["changes the server has not got"]: raise Stop("the server has not got all changes yet. Open the program, let it finish, and close it")
     old, new = names(j)
+    touched = False
     try:
         note(j, "in: begun")
         unpack(archive, want, new)
@@ -633,7 +659,11 @@ def install(archive, want, version, copy_name):
         must_be_closed()
         move(PROGRAM, old)
         note(j, "in: the old program is put aside")
+        # From here nobody can open the old one. What it did while the files were read is not in the copy.
+        must_be_closed()
+        if not is_same(j): raise Stop("the store has changed since the copy. Make a new copy")
         move(new, PROGRAM)
+        touched = True
         note(j, "in: the new program is in its place")
         change(PROGRAM / "mail.exe")
         note(j, "in: the store is changed")
@@ -649,8 +679,10 @@ def install(archive, want, version, copy_name):
         note(j, "done")
     except BaseException as e:
         say("it went wrong", str(e) if isinstance(e, Stop) else type(e).__name__)
-        restore(j)
-        is_back(j)
+        if touched:
+            restore(j)
+            is_back(j)
+        else: let_be(j)
         raise Stop("nothing was changed") from None
     say("in place", f"{version}, {since()}")
     return 0
@@ -665,7 +697,8 @@ def go_back(copy_name, anyway):
     if copy.stat().st_size != j["size"] or sum_of(copy) != j["sum"]: raise Stop("the copy is not what it was. Nothing was changed")
     say("the copy is what it was", f"yes, {since()}")
     say("where it was", j["step"])
-    if not j["step"].startswith("back") and STORE.exists() and not anyway:
+    # After a `back` that was cut off, a store with the old format can have been used by the old program.
+    if STORE.exists() and not anyway and (not j["step"].startswith("back") or format_of(STORE) == j["before"]["format"]):
         if log(): raise Stop("the store has a log, so it cannot be seen what was done since. Open and close the program once, or say `anyway`")
         done = what_was_done(j)
         if done:
