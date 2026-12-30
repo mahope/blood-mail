@@ -13,14 +13,14 @@ blood check || exit 1
 cp engine/decor.blood after
 cp "$1" engine/decor.blood
 echo "== before: this one has to be red"
-time blood test engine -k "blurred no wider"
+blood test engine -k "blurred no wider" > /dev/null; time blood test engine -k "blurred no wider"
 echo "it ended with $?"
 time blood test engine -k "a long shadow"
 echo "it ended with $?"
 mv after engine/decor.blood
 git diff --stat
 echo "== after"
-time blood test engine -k "blurred no wider" || bad=1
+blood test engine -k "blurred no wider" > /dev/null; time blood test engine -k "blurred no wider" || bad=1
 time blood test engine -k "a long shadow" || bad=1
 echo "== all of the engine"
 time blood test engine || bad=1
