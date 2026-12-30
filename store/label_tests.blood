@@ -252,18 +252,151 @@ test "a server that will not rename or remove a label is believed, and the owner
     }
 }
 
-test "folders are not taken for labels where they are not" {
+test "a folder that is not a label is removed only when nothing is in it, and never sent before what is in it" {
     provide { std.sys.MemFs } {
         let s: Store = Store.open("/mail.db")?
         defer s.close()
         let a: i64 = copied(mut s)?
         let projects: i64 = folder_called(mut s, a, "Projects")?
-        assert (try s.make_label(a, "New")) is .Err(.Invalid { .. }) && (try s.rename_label(projects, "New")) is .Err(.Invalid { .. }) && (try s.remove_label(projects)) is .Err(.Invalid { .. })
+        let inbox: i64 = folder_called(mut s, a, "Inbox")?
+        // Not one that the server keeps, and not one inside a folder that is not there.
+        assert (try s.rename_label(inbox, "New")) is .Err(.Invalid { .. }) && (try s.remove_label(inbox)) is .Err(.Invalid { .. }) && (try s.make_label(a, "None/New")) is .Err(.Invalid { .. }) && (try s.rename_label(projects, "None/New")) is .Err(.Invalid { .. })
+        let id: i64 = s.messages(.Folder { id: inbox }, .None, 9)?[0].id
+        let _ = s.change([id], .Move { folder: projects }, "owner", "move", NOW)?
+        assert (try s.remove_label(projects)) is .Err(.Invalid { .. })
+        let _ = s.change([id], .Move { folder: inbox }, "owner", "move", NOW)?
+        let inner: i64 = s.make_label(a, "Projects/New")?
+        assert (try s.remove_label(projects)) is .Err(.Invalid { .. })
+        s.remove_label(inner)?
+        assert folder_called(mut s, a, "Projects/New")? == 0 && s.folder_to_make(a)? is .None
+        // Both changes wait, and they are about this folder. The server gets them first, one after the other.
+        s.remove_label(projects)?
+        for _ in 0..2 {
+            assert s.label_to_change(a)? is .None
+            for o in s.send_next(a, 9)? { s.answered(a, [o.change], [], NOW)? }
+        }
+        assert s.label_to_change(a)? == .Some(.Remove { folder: projects, remote: "P" })
+        s.label_refused(a, projects, "no", NOW)?
+        // Its new place has to be there first.
+        let plans: i64 = s.make_label(a, "Plans")?
+        s.rename_label(projects, "Plans/Projects")?
+        assert s.label_to_change(a)? is .None && s.folder_to_make(a)? is .Some(f) && f.id == plans
+        assert s.folder_made(a, plans, "N")? && s.folder_to_make(a)? is .None && s.label_to_change(a)? == .Some(.Rename { folder: projects, remote: "P", name: "Plans/Projects" })
+        // A change that waits is about a message in it.
+        s.label_renamed(a, projects, "Plans/Projects", [])?
+        let _ = s.change([id], .Move { folder: projects }, "owner", "move", NOW)?
+        let out: Vec<Outgoing> = s.send_next(a, 9)?
+        assert out.len() == 1
         s.set_labels(a, true)?
+        s.remove_label(projects)?
+        assert s.label_to_change(a)? is .Some(_)
+        s.set_labels(a, false)?
+        assert s.label_to_change(a)? is .None
+        s.set_labels(a, true)?
+        s.label_refused(a, projects, "no", NOW)?
         s.set_read_only(a, true)?
         assert (try s.make_label(a, "New")) is .Err(.Invalid { .. }) && (try s.rename_label(projects, "New")) is .Err(.Invalid { .. }) && (try s.remove_label(projects)) is .Err(.Invalid { .. })
         let home: i64 = s.add_account("home", "me@example.com")?
-        assert (try s.make_label(home, "New")) is .Err(.Invalid { .. })
+        // One that is only here has nobody to ask.
+        let new: i64 = s.make_label(home, "New")?
+        s.rename_label(new, "Newer")?
+        assert folder_called(mut s, home, "Newer")? == new && s.folder_to_make(home)? is .None && s.label_to_change(home)? is .None
+        s.remove_label(new)?
+        assert folder_called(mut s, home, "Newer")? == 0 && (try s.make_label(99, "New")) is .Err(.NotFound { .. })
+    }
+}
+
+/// Has the server do everything that waits, and says what that was, in order.
+priv fn all_done(mut s: Store, a: i64) -> str needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for _ in 0..12 {
+        if s.folder_to_make(a)? is .Some(f) {
+            assert s.folder_made(a, f.id, "new ${f.name}")?
+            out.push("make ${f.name}")
+            continue
+        }
+        if s.label_to_change(a)? is .Some(what) {
+            match what {
+                .Remove { folder, remote } => {
+                    s.label_removed(a, folder)?
+                    out.push("remove $remote")
+                }
+                .Rename { folder, name, .. } => {
+                    s.label_renamed(a, folder, name, [])?
+                    out.push("rename $name")
+                }
+            }
+            continue
+        }
+        for o in s.send_next(a, 1)? {
+            s.answered(a, [o.change], [], NOW)?
+            out.push("move to ${names_of(o.folders)}")
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+test "mail that is moved to a folder while the server removes it is not lost: the folder is made again" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let projects: i64 = folder_called(mut s, a, "Projects")?
+        let id: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 9)?[0].id
+        s.remove_label(projects)?
+        assert s.label_to_change(a)? is .Some(.Remove { .. })
+        // The server is doing it, and the list still has the folder.
+        let undo: Option<i64> = s.change([id], .Move { folder: projects }, "owner", "move", NOW)?
+        s.label_removed(a, projects)?
+        assert where_is(mut s, id)? == "Projects" && s.check()? == []
+        assert all_done(mut s, a)? == "make Projects, move to new Projects" && where_is(mut s, id)? == "Projects" && s.outbox_count(a)? == 0
+        if undo is .Some(u) { let _ = s.undo(u)? }
+        assert where_is(mut s, id)? == "Inbox" && all_done(mut s, a)? == "move to I"
+    }
+}
+
+test "a folder that mail only passed through is made and removed again, so that the mail comes to where it was put last" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let projects: i64 = folder_called(mut s, a, "Projects")?
+        let id: i64 = s.messages(.Inboxes { accounts: [a] }, .None, 9)?[0].id
+        let new: i64 = s.make_label(a, "New")?
+        let _ = s.change([id], .Move { folder: new }, "owner", "move", NOW)?
+        let _ = s.change([id], .Move { folder: projects }, "owner", "move", NOW)?
+        s.remove_label(new)?
+        assert all_done(mut s, a)?.ends_with("move to P, remove new New") && where_is(mut s, id)? == "Projects" && folder_called(mut s, a, "New")? == 0
+        assert s.outbox_count(a)? == 0 && s.notices(9)?.len() == 0 && s.check()? == []
+    }
+}
+
+test "folders are changed at the server in an order that it can follow" {
+    provide { std.sys.MemFs } {
+        let s: Store = Store.open("/mail.db")?
+        defer s.close()
+        let a: i64 = copied(mut s)?
+        let projects: i64 = folder_called(mut s, a, "Projects")?
+        // The outer one has its new name before something is made in it.
+        s.rename_label(projects, "Work")?
+        let inner: i64 = s.make_label(a, "Work/New")?
+        assert all_done(mut s, a)? == "rename Work, make Work/New"
+        // The inner one is out of it before it is removed.
+        s.rename_label(inner, "New")?
+        s.remove_label(projects)?
+        assert all_done(mut s, a)? == "rename New, remove P"
+        // Removed while the server gives it another name.
+        s.rename_label(inner, "Newer")?
+        s.rename_label(inner, "Newest")?
+        s.remove_label(inner)?
+        s.label_renamed(a, inner, "Newer", [])?
+        assert all_done(mut s, a)? == "remove new Work/New" && s.folders(.Some(a))?.len() == 1
+        // Removed while the server makes it. It is there, and comes back as one that somebody else made.
+        let gone: i64 = s.make_label(a, "Gone")?
+        s.remove_label(gone)?
+        assert s.folder_made(a, gone, "G")?
+        let _ = s.set_folders(a, [remote_folder("I", "Inbox", "inbox"), remote_folder("G", "Gone", "")])?
+        assert folder_called(mut s, a, "Gone")? != 0
     }
 }
 
