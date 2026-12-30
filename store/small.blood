@@ -1,0 +1,218 @@
+namespace store
+
+// A small copy of what is only on this device: drafts, signatures, what waited to be sent, what the owner has made or said, and the settings. The
+// mail that a server has is not in it, because it comes again by itself. The copy is a store like any other, so to go back to it is to put it in
+// the place of the one that is lost. Nothing in it happens by itself. See docs/backup.md.
+
+/// What goes in as it is. A new table goes in one of these two lists, and a test asks for that.
+priv const TAKEN: [str; 32] = [
+    "accounts", "folders", "gone_folders", "labels", "servers", "folder_links", "outlets", "senders", "identities", "draft_count", "drafts", "draft_files", "posts", "agents", "grants", "updates", "providers", "signs", "sign_uses", "sign_pictures",
+    "sign_count", "searches", "snoozes", "watches", "devices", "device_pieces", "device_shares", "device_gone", "device_questions", "things", "thread_facts", "tallies",
+]
+/// What belongs to a message and is worked out again when that is fetched, what has been done and could be undone, and what only counts something.
+priv const LEFT_OUT: [str; 37] = [
+    "messages", "raw", "packed", "pieces", "placed", "labelled", "thread_links", "files", "letters", "message_facts", "words", "marks", "words_b", "marks_b", "people", "held", "wanted", "skipped", "lost", "copies", "looks", "changes", "label_tasks", "undos", "undo_items",
+    "draft_undos", "snooze_undos", "letter_undos", "thing_undos", "thread_fact_undos", "audit", "notices", "requests", "agent_posts", "agent_people", "remains", "signatures",
+]
+/// What a message brings with it when there is no server that has it, and what its row is found by.
+priv const OF_A_MESSAGE: [(str, str); 4] = [("messages", "id"), ("placed", "message"), ("labelled", "message"), ("letters", "id")]
+
+/// The mail of accounts without a server is only here too. When there is more of it than this, it is not in the copy, which would take too
+/// long and too much room each day.
+pub const MOST_LOCAL: i64 = 20_000_000
+
+priv const SMALL_WORDS: Waited = Waited {
+    sent: "this waited to be sent when the small copy that you have gone back to was made. It can have been sent since, and can have arrived. The safest is to ask somebody it is for before you send it again",
+    dropped: "changes that waited for the server when the small copy was made are not in it",
+    held: "you went back to a small copy, so what it may do is as it was then",
+    action: "small-copy",
+}
+
+/// What is in a small copy.
+@derive(Copy, Eq, Show)
+pub struct Small {
+    /// How many drafts, with those that waited to be sent.
+    pub drafts: i64
+    /// How many bytes of mail without a server were left out, because there is more than [[MOST_LOCAL]].
+    pub left: i64
+}
+
+/// One that is there: when it was made, the name of its file, and how large it is.
+@derive(Eq, Show)
+pub struct SmallCopy { pub at: i64, pub name: str, pub size: i64 }
+
+/// The small copies that there are, the newest first. `why` is why the last one could not be made, and `lacks` what is not in it.
+@derive(Eq, Show)
+pub struct SmallCopies { pub list: Vec<SmallCopy> = [], pub why: str = "", pub lacks: str = "" }
+
+/// Whoever makes them says what there is. It is not in the file, so a copy that somebody has removed is not said to be there.
+pub fn Store.set_small_copies(mut s: Store, x: SmallCopies) { s.small = x.clone() }
+pub fn Store.small_copies(s: Store) -> SmallCopies { s.small.clone() }
+
+/// Makes a small copy at `to`, where nothing is. `make` makes an empty file that only this user can read. When it fails, nothing is left there. This
+/// does not wait for anything, and changes nothing in the store.
+pub fn Store.small_copy(mut s: Store, to: str, make: |str| -> bool, now: i64) -> Small needs { std.sys.Fs } fails { Error } {
+    if std.sys.Fs.exists(to) ?? true { fail .Invalid { why: "there is something at $to already" } }
+    make_places(to, make)?
+    let r: Result<Small, Error> = try make_small(mut s, to, now)
+    let clean: Result<(), Error> = try clear_beside(to)
+    if r is .Err(_) || clean is .Err(_) { std.sys.Fs.remove(to) ?? () }
+    clean?
+    r?
+}
+
+/// Makes the file of a copy, and those of its log, which has what is private for a moment. When one cannot be made, only what `make` said that it
+/// made is taken away again: something else can have come to a name meanwhile, and that is not ours.
+priv fn make_places(to: str, make: |str| -> bool) needs { std.sys.Fs } fails { Error } {
+    let ends: Vec<str> = [""]
+    for end in beside_of(std.os.target()) { ends.push(end.clone()) }
+    let ours: Vec<str> = []
+    for end in ends {
+        let at: str = "$to$end"
+        if !make(at) {
+            for x in ours { std.sys.Fs.remove(x) ?? () }
+            fail .Database { why: "cannot make $at" }
+        }
+        ours.push(at.clone())
+    }
+}
+
+priv fn make_small(mut s: Store, to: str, now: i64) -> Small needs { std.sys.Fs } fails { Error } {
+    let t: Store = Store.open(to)?
+    let r: Result<Small, Error> = try {
+        begin(mut t)?
+        let done: Result<Small, Error> = try fill_small(mut s, mut t, now)
+        let made: Small = finish(mut t, done)?
+        if t.check()?.len() > 0 { fail Error.Database { why: "the small copy does not agree with itself" } }
+        t.empty_log(to)?
+        made
+    }
+    t.close()
+    let made: Small = r?
+    let safe: Option<()> = try sync_file(to)
+    if safe is .None { fail .Database { why: "cannot write $to to the disk" } }
+    made
+}
+
+/// Copies the rows of a table that this finds.
+priv fn take_rows(mut s: Store, mut t: Store, table: str, which: str = "", about: i64 = 0) needs { std.sys.Fs } fails { Error } {
+    // One at a time, because one can have a file of many MB in it.
+    let ids: Vec<i64> = if which.len() == 0 { ints(mut s, "SELECT rowid FROM $table ORDER BY rowid", [])? } else { ints(mut s, "SELECT rowid FROM $table WHERE $which = ?", [num(about)])? }
+    for id in ids {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT * FROM $table WHERE rowid = ?", [num(id)])?
+        let all: Vec<bsqlite.OwnedVal> = []
+        while r.cell(0, all.len()) is .Some(v) { all.push(v.to_owned()) }
+        let _ = run(mut t, "INSERT INTO $table VALUES(${std.text.join(["?" for _ in 0..all.len()], ", ")})", all)?
+    }
+}
+
+priv fn fill_small(mut s: Store, mut t: Store, now: i64) -> Small needs { std.sys.Fs } fails { Error } {
+    for table in TAKEN {
+        // Some have a row from the start.
+        let _ = run(mut t, "DELETE FROM $table", [])?
+        take_rows(mut s, mut t, table)?
+    }
+    let _ = run(mut t, "UPDATE folders SET total = 0, unread = 0", [])?
+    let _ = run(mut t, "UPDATE tallies SET messages = 0, wanted = 0", [])?
+    // As for a new account: everything is asked for again.
+    let _ = run(mut t, "UPDATE servers SET state = '', listed = 0, last = '', synced = 0, problem = '', asked = 1", [])?
+    name_threads(mut s, mut t)?
+    let left: i64 = take_local(mut s, mut t)?
+    let sends: Vec<(i64, str)> = [(v.account, v.user.clone()) for v in t.servers()?]
+    hold_all(mut t, now, sends, SMALL_WORDS)?
+    Small { drafts: ints(mut t, "SELECT count(*) FROM drafts WHERE gone = 0", [])?[0], left }
+}
+
+/// The number of a thread is that of the first message of it that came, and the next time they come in another order. So here it is that of the newest
+/// message, and [[adopt]] finds the thread when that has come.
+priv fn name_threads(mut s: Store, mut t: Store) needs { std.sys.Fs } fails { Error } {
+    for table in ["snoozes", "thread_facts"] {
+        for thread in ints(mut t, "SELECT DISTINCT thread FROM $table", [])? {
+            let newest: Option<i64> = ints(mut s, "SELECT id FROM messages WHERE thread = ? ORDER BY id DESC LIMIT 1", [num(thread)])?.get_cloned(0)
+            let _ = if newest is .Some(id) { run(mut t, "UPDATE $table SET thread = ? WHERE thread = ?", [num(id), num(thread)])? } else { run(mut t, "DELETE FROM $table WHERE thread = ?", [num(thread)])? }
+        }
+    }
+}
+
+/// Takes the mail of the accounts without a server, or gives how much of it there is when that is too much.
+priv fn take_local(mut s: Store, mut t: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    let accounts: Vec<i64> = ints(mut s, "SELECT id FROM accounts WHERE id NOT IN (SELECT account FROM servers)", [])?
+    let size: i64 = 0
+    for a in accounts { size += ints(mut s, "SELECT coalesce(sum(size), 0) FROM messages WHERE account = ?", [num(a)])?[0] }
+    if size > MOST_LOCAL {
+        for a in accounts { let _ = each(mut t, "DELETE FROM thread_facts WHERE id = ?", "SELECT id FROM thread_facts WHERE account = ?", [num(a)])? }
+        return size
+    }
+    for a in accounts {
+        // Here the threads stay as they are.
+        for thread in ints(mut s, "SELECT DISTINCT thread FROM thread_links WHERE account = ?", [num(a)])? {
+            let newest: Option<i64> = ints(mut s, "SELECT id FROM messages WHERE thread = ? ORDER BY id DESC LIMIT 1", [num(thread)])?.get_cloned(0)
+            if newest is .Some(id) && id != thread { for table in ["snoozes", "thread_facts"] { let _ = run(mut t, "UPDATE $table SET thread = ? WHERE thread = ?", [num(thread), num(id)])? } }
+        }
+        let links: bsqlite.RowSet = rows(mut s, "SELECT message_id, thread FROM thread_links WHERE account = ?", [num(a)])?
+        for i in 0..links.len() { let _ = run(mut t, "INSERT INTO thread_links(account, message_id, thread) VALUES(?, ?, ?)", [num(a), txt(text(links, i, 0)), num(int(links, i, 1))])? }
+        take_rows(mut s, mut t, "people", "account", a)?
+        take_rows(mut s, mut t, "files", "account", a)?
+        take_rows(mut s, mut t, "message_facts", "account", a)?
+        for id in ints(mut s, "SELECT id FROM messages WHERE account = ?", [num(a)])? {
+            for (table, by) in OF_A_MESSAGE { take_rows(mut s, mut t, table, by, id)? }
+            // The bytes can be packed, with files that several messages share, so they are read and written again.
+            if kept_raw(mut s, id)? is .Some(raw) { keep_raw(mut t, id, raw)? }
+            let r: bsqlite.RowSet = rows(mut t, "SELECT account, files, subject, sender, address, size FROM messages WHERE id = ?", [num(id)])?
+            let found: Searched = read_again(mut t, id, r)?
+            index(mut t, id, a, int(r, 0, 1) > 0, found)?
+            add_to_tally(mut t, "messages", a, 1)?
+        }
+        for f in ints(mut t, "SELECT id FROM folders WHERE account = ?", [num(a)])? {
+            let total: i64 = ints(mut t, "SELECT count(*) FROM placed WHERE folder = ?", [num(f)])?[0]
+            let unread: i64 = ints(mut t, "SELECT count(*) FROM placed p JOIN messages m ON m.id = p.message WHERE p.folder = ? AND m.seen = 0", [num(f)])?[0]
+            let _ = run(mut t, "UPDATE folders SET total = ?, unread = ? WHERE id = ?", [num(total), num(unread), num(f)])?
+        }
+    }
+    0
+}
+
+/// A message has come that something is known about as if it was a thread of its own, because it is from a small copy. It is about the thread that the
+/// message is in.
+priv fn adopt(mut s: Store, message: i64, thread: i64) needs { std.sys.Fs } fails { Error } {
+    if ints(mut s, "SELECT id FROM thread_facts WHERE thread = ? LIMIT 1", [num(message)])?.len() > 0 { join_facts(mut s, [thread, message])? }
+    if ints(mut s, "SELECT thread FROM snoozes WHERE thread = ?", [num(message)])?.len() == 0 { return }
+    let _ = if ints(mut s, "SELECT thread FROM snoozes WHERE thread = ?", [num(thread)])?.len() == 0 { run(mut s, "UPDATE snoozes SET thread = ? WHERE thread = ?", [num(thread), num(message)])? } else { run(mut s, "DELETE FROM snoozes WHERE thread = ?", [num(message)])? }
+}
+
+// ---- going back to one
+
+/// Puts the small copy at `from` in the place of the store at `path`. The store that was there is not deleted: it gets the name `aside`, with its log.
+/// Nobody may have it open. Wherever this is stopped, all of the mail is under one name or the other. Gives whether there was one.
+pub fn put_in_place(from: str, path: str, aside: str, make: |str| -> bool, name: |str, str| -> bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if is_link(path) { fail .Invalid { why: "$path $LINKED" } }
+    let lock: std.os.Fd = take_lock(path)?
+    let r: Result<bool, Error> = try put_locked(from, path, aside, make, name)
+    std.sys.Fs.close(move lock) ?? ()
+    r?
+}
+
+priv fn put_locked(from: str, path: str, aside: str, make: |str| -> bool, name: |str, str| -> bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if std.sys.Fs.exists(aside) ?? true { fail .Invalid { why: "there is something at $aside already" } }
+    let have: u64 = match look_at(from) {
+        .Format { number } if number <= format() => number,
+        .Format { number } => fail .Newer { version: number.to_i64() },
+        _ => fail .Invalid { why: "$from is not a copy that can be read" },
+    }
+    clear_beside(from)?
+    let next: str = "$path$NEXT"
+    let _ = copy_whole(from, next, have.to_i64(), make)?
+    let was: bool = std.sys.Fs.exists(path) ?? true
+    // The log first. Without its log the store is as it was a little earlier, but another store must never find it.
+    for end in ["-wal", "-journal", ""] {
+        if std.sys.Fs.exists("$path$end") ?? true { if !name("$path$end", "$aside$end") { fail .Database { why: "$path$end cannot have the name $aside$end" } } }
+    }
+    clear_shm(path)?
+    name_copy(next, path, std.os.target() is .Windows, name)?
+    was
+}
+
+priv fn clear_shm(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove("$path-shm") ?? ()
+    for end in ["-wal", "-journal", "-shm"] { if std.sys.Fs.exists("$path$end") ?? true { fail .Database { why: "cannot remove $path$end" } } }
+}

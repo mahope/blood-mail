@@ -1,0 +1,226 @@
+namespace terminal
+
+// Two devices of one owner, each with a daemon of its own, and the real server between them. All of it runs here, over connections on this computer, and
+// is used from the command line. The mail server does not exist, and is never asked, because no password for it is given.
+
+priv const OWNER: str = "ida@example.test"
+priv const PHRASE: str = "correct horse battery staple"
+priv const INVITED: str = "a long invitation for tests"
+
+/// Does one command on a device, with `typed` on standard input.
+priv fn on(at: Places, args: Vec<str>, typed: str = "") -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(std.bytes.of_str(typed))
+        let r: Result<Options, cli.Usage> = try cli.parse<Options>(args.clone())
+        match move r {
+            .Err(_) => "usage",
+            .Ok(o) => {
+                let a: Result<Said, actions.Refusal> = try answer(o, at, NOW)
+                match move a { .Ok(t) => "${if t.well { "" } else { "not well: " }}${t.text}", .Err(e) => "refused: ${e.text()}" }
+            }
+        }
+    }
+}
+
+/// The same until it says this. Gives what it said last when it never does.
+priv fn until_on(at: Places, args: Vec<str>, wanted: str, seconds: u64 = 30) -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } {
+    let end: u64 = std.sys.Clock.now() + seconds * 1_000_000_000
+    let last: str = ""
+    while std.sys.Clock.now() < end {
+        last = on(at, args)
+        if last.contains(wanted) { return last }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    "waited for \"$wanted\", and got: $last"
+}
+
+/// Asks the daemon of a device.
+priv fn ask_at(at: Places, call: actions.Call) -> actions.Output needs { own.Guard, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Unix } fails { actions.Refusal } {
+    let found: Option<daemon.Client> = daemon.Client.connect(at.store)?
+    let .Some(c) = move found else { fail .Failed { why: "no daemon" } }
+    let r: Result<actions.Output, actions.Refusal> = try c.run(call)
+    c.close()
+    r?
+}
+
+priv fn device_in(dir: str) -> Places { Places { store: "$dir/mail.db", key: "$dir/config/key" } }
+
+priv fn daemon_on(at: Places, leave: std.sync.Atomic<bool>, bell: daemon.Bell) needs { share.Sodium, own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let c: daemon.Config = daemon.Config { version: program.VERSION, store: at.store.clone(), vault: at.vault(), pace: sync.Pace {}, limits: net.Limits {}, transport: daemon.Transport.here() }
+    daemon.attend(c, leave, { mut mine => while !leave.load(.Acquire) { let _ = try mine.idle(bell, std.sys.Clock.now() + 1_000_000_000) } }, { _ => })
+}
+
+/// The server, until `over` is set. It says which port it has.
+priv fn server_in(dir: str, port: std.sync.Atomic<u32>, over: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let made: Option<hub.Hub> = try hub.Hub.open(dir)
+    let .Some(h) = move made else { return }
+    defer h.close()
+    let opened: Option<net.Door> = try net.Door.open(0, net.Manners {})
+    let .Some(door) = move opened else { return }
+    defer door.close()
+    port.store(door.port().to_u32(), .Release)
+    let _ = h.serve(mut door, over, { _ => }) ?? false
+}
+
+/// Goes the whole way. Gives what was wrong, or nothing.
+priv fn whole_way(a: Places, b: Places, port: std.sync.Atomic<u32>, mut code: str) -> str needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Tty, std.sys.Unix, std.tasks.Tasks } fails { actions.Refusal } {
+    let end: u64 = std.sys.Clock.now() + 10_000_000_000
+    for at in [a.clone(), b.clone()] { while (try ask_at(at, .ListAccounts)) is .Err(_) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(5)) } }
+    while port.load(.Acquire) == 0 && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(5)) }
+    let url: str = "http://127.0.0.1:${port.load(.Acquire)}"
+    let .Account { account } = ask_at(a, .AddAccount { name: "work", address: "me@example.com", url: "imaps://mail.example.test", user: "me", read_only: false })? else { return "no account" }
+    let _ = ask_at(a, .SetSignature { account, signature: "Best wishes, Ida" })?
+
+    // The desk makes the account.
+    let create: Vec<str> = ["devices", "create", url.clone(), OWNER, "--device", "Desk"]
+    let wrong: str = on(a, create, "$PHRASE\nanother one\n$INVITED\n")
+    if !wrong.contains("not the same") { return "two passwords: $wrong" }
+    let made: str = on(a, create, "$PHRASE\n$PHRASE\n$INVITED\n")
+    if !made.contains("the account is made") { return "create: $made" }
+    code = made.split("\n\n")[1].clone()
+    // Nothing is shared before that is said, and that is what it says.
+    if !made.contains("Nothing is shared before") || !on(a, ["devices"]).contains("only on this device: work") { return "nothing chosen: $made" }
+    for (line, why) in [("devices share", "share takes"), ("devices share home", "not found"), ("devices share work --all", "share takes"), ("devices code --all", "--all goes with")] { if !on(a, line.split(" ")).contains(why) { return line.clone() } }
+    let shared: str = on(a, ["devices", "share", "work"])
+    if !shared.contains("shared with your other devices: work") || !on(a, ["devices", "share", "none"]).contains("only on this device: work") || !on(a, ["devices", "share", "--all"]).contains("devices: work") { return "share: $shared" }
+
+    // The phone signs in, and is shown who is there before it gets or gives anything.
+    let joined: str = on(b, ["devices", "sign-in", "$url/", OWNER, "--device", "Phone"], "$PHRASE\n$code\n")
+    if !joined.contains("signed in to the account: Desk") || !(ask_at(b, .ListAccounts)? is .Accounts { list } && list.len() == 0) { return "sign-in: $joined" }
+    let yes: str = on(b, ["devices", "answer", "1", "yes"])
+    let there: str = until_on(b, ["devices"], "work has no password on this device")
+    if there.starts_with("waited") { return "answer: $yes $there" }
+    // It is there without a password, and only to be read. The desk has its own as before.
+    for (at, read_only) in [(a.clone(), false), (b.clone(), true)] { if !(ask_at(at, .Status { account: .None })? is .Status { list, .. } && list.len() == 1 && list[0].read_only == read_only && list[0].name == "work") { return "who may send" } }
+
+    // Nothing can be sent from it either, whichever way it is asked for.
+    let what: store.Edit = store.Edit { account: .Some(1), to: .Some("bo@example.test"), subject: .Some("Hello"), body: .Some("Hello") }
+    if ask_at(b, .WriteDraft { draft: .None, version: .None, what })? is .Saved { saved } {
+        let (draft, version): (i64, i64) = (saved.draft, saved.version)
+        let sent: Vec<Result<actions.Output, actions.Refusal>> = [try ask_at(b, .SendDraft { draft, version: .Some(version), tell: false }), try ask_at(b, .SendLater { draft, version: .Some(version), at: NOW + 90_000_000, tell: false })]
+        for r in sent { if !(r is .Err(e) && e.text().contains("read-only")) { return "it can send" } }
+    } else { return "no draft" }
+    // The desk hears of the phone the next time that it has something to say.
+    let _ = ask_at(a, .SetName { account, address: "", name: "Ida Sand" })?
+    let asked: str = until_on(a, ["devices"], "New: Phone")
+    if asked.starts_with("waited") || !asked.contains("devices answer 1 yes") { return "the list: $asked" }
+    let _ = on(a, ["devices", "answer", "1", "yes"])
+    let calm: str = until_on(a, ["--json", "devices"], "\"name\":\"Phone\"")
+    if !calm.contains("\"state\":\"on\"") || !calm.contains("\"questions\":0") { return "after the list: $calm" }
+    // Each time that the phone says something, it also hears what the desk has said by then.
+    let both: str = ""
+    for n in 0..6 {
+        let _ = ask_at(b, .SetSignature { account: 1, signature: "From the phone $n" })?
+        both = until_on(b, ["signature", "list"], "Ida Sand", 5)
+        if !both.starts_with("waited") { break }
+    }
+    if both.starts_with("waited") || !(ask_at(b, .ListSignatures { account: .Some(1) })? is .Signatures { list } && list[0].long.text.starts_with("From the phone")) { return "merged: $both" }
+
+    // The code is shown only when the password is right, and the password stays nowhere.
+    let no: str = on(a, ["devices", "code"], "not the password\n")
+    if !no.starts_with("refused") || no.contains(code) { return "wrong password: $no" }
+    if !((try a.vault().read(devices.owner_of(devices.PASSWORD, url, OWNER))) is .Err(.Missing(_))) { return "the password is still there" }
+    let shown: str = on(a, ["devices", "code"], "$PHRASE\n")
+    if !shown.contains(code) { return "code: $shown" }
+
+    // The phone is taken out. It keeps what it has, and hears of it when it asks.
+    let turned: str = on(a, ["devices", "new-key", "--without", "phone"], "$PHRASE\n")
+    if !turned.contains("a new key and a new code") || turned.contains(code) { return "new-key: $turned" }
+    let _ = ask_at(b, .SetName { account: 1, address: "", name: "Ida" })?
+    let out: str = until_on(b, ["devices"], "any more")
+    if out.starts_with("waited") || !(ask_at(b, .ListAccounts)? is .Accounts { list } && list.len() == 1) { return "taken out: $out" }
+    let left: str = on(b, ["devices", "sign-out"])
+    if !left.contains("signed out") || !on(b, ["devices"]).contains("not signed in to an account") { return "sign-out: $left" }
+    ""
+}
+
+test "two daemons and a server: an account, its signature, a new key and a device that is taken out, and no secret in any file" {
+    provide { share.Sodium, own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = "${temp_root()}/devices-test-${std.enc.hex_str(std.sys.Random.bytes(6)?)}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for name in ["desk", "phone", "hub"] { std.sys.Fs.create_dir_mode("$dir/$name", 0o700)? }
+        std.sys.Fs.write("$dir/hub/invitation", std.bytes.of_str(INVITED))?
+        let (a, b): (Places, Places) = (device_in("$dir/desk"), device_in("$dir/phone"))
+        let (.Some(first), .Some(second)) = (daemon.Bell.new(), daemon.Bell.new()) else { fail std.sys.io_of(1, "") }
+        let (leave, over): (std.sync.Atomic<bool>, std.sync.Atomic<bool>) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false))
+        let port: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+        let code: str = ""
+        let r: Result<str, actions.Refusal> = .Ok("")
+        scope {
+            let server: std.tasks.Task<(), std.tasks.NoError> = fork { server_in("$dir/hub", port, over) }
+            let desk: std.tasks.Task<(), std.tasks.NoError> = fork { daemon_on(a, leave, first) }
+            let phone: std.tasks.Task<(), std.tasks.NoError> = fork { daemon_on(b, leave, second) }
+            r = try whole_way(a, b, port, mut code)
+            leave.store(true, .Release)
+            first.ring()
+            second.ring()
+            over.store(true, .Release)
+            std.tasks.Task.join_ok(move desk)
+            std.tasks.Task.join_ok(move phone)
+            std.tasks.Task.join_ok(move server)
+        }
+        first.close()
+        second.close()
+        if r is .Ok(why) && why != "" { dbg(why.clone()) }
+        if r is .Err(e) { dbg(e.text()) }
+        assert r == .Ok("") && code.len() > 20
+        std.sys.Fs.remove("$dir/hub/invitation")?
+        assert spilled(dir, [PHRASE, code, INVITED])? == ""
+    }
+}
+
+test "what is asked of the devices is understood, or refused before anybody types a password" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs, own.Guard = own.InMemory } {
+        assert say(["devices"]).contains("not signed in to an account for several devices")
+        assert say(["--json", "devices"]).contains("\"state\":\"none\"")
+        for (line, why) in [
+            ("devices create https://sync.example.com ida --device Desk", "no daemon runs"),
+            ("devices code", "no daemon runs"),
+            ("devices create https://sync.example.com ida", "--device"),
+            ("devices create https://sync.example.com", "it is devices"),
+            ("devices answer x yes", "number of a question"),
+            ("devices answer 1 perhaps", "yes or no"),
+            ("devices answer 1 yes", "not found"),
+            ("devices sign-out", "not signed in"),
+            ("devices code --without Phone", "--without goes with"),
+            ("devices code --device Desk", "--device goes with"),
+            ("--token-file /token devices code", "only the owner"),
+            ("--token-file /token devices answer 1 yes", "only the owner"),
+        ] {
+            let said: str = say(line.split(" "))
+            if !said.contains(why) { dbg("$line: $said") }
+            assert said.starts_with("refused: ") && said.contains(why)
+        }
+    } }
+}
+
+test "the devices in words: a question with its answer, and a code that is new" {
+    let d: actions.Devices = actions.Devices { state: "asking", questions: 1, url: "https://sync.example.com", user: OWNER, device: "Desk", list: [actions.Device { name: "Desk", mark: "aa", here: true }, actions.Device { name: "Phone", mark: "bb", here: false }], asked: [actions.DeviceAsks { id: 7, kind: "list", words: "The list is another one", at: NOW }], new_code: true, problem: "too late" }
+    let text: str = devices_text(d)
+    for part in ["before you have answered", "Desk  (this device)", "\n  Phone\n", "The list is another one", "devices answer 7 yes", "devices code", "problem: too late"] { assert text.contains(part) }
+    // An agent is told nothing but this.
+    assert devices_text(actions.Devices { state: "on", questions: 2 }) == "on. 2 questions wait for the owner\n"
+    assert marks_of(d, ["phone"])? == ["bb"] && marks_of(d, ["bb"])? == ["bb"] && (try marks_of(d, ["Tablet"])) is .Err(.NotFound(_))
+}
+
+test "devices: the server that gets a password is named before it is written" {
+    let one: daemon.NewAccount = daemon.NewAccount { name: "work", url: "imaps://mail.example.test", user: "ida", address: "ida@example.test", read_only: true }
+    assert whose_passwords(one) == ["ida at mail.example.test"]
+    let two: Vec<str> = whose_passwords(daemon.NewAccount { send_url: "smtps://post.example.org", send_user: "ida.sand", ..one.clone() })
+    assert two.len() == 2 && two[0] == "ida at mail.example.test" && two[1].starts_with("sending as ida.sand at post.example.org (empty: ")
+}
+
+test "devices: after a no the owner is told what helps, which is not the same each time" {
+    let here: actions.Device = actions.Device { name: "Desk", mark: "aa", here: true }
+    let d: actions.Devices = actions.Devices { state: "refused", questions: 0, url: "https://sync.example.com", user: "ida@example.test", list: [here] }
+    assert devices_text(d).contains("devices new-key")
+    // One that took nothing yet has no key to make a new one from.
+    let alone: str = devices_text(actions.Devices { list: [], ..d.clone() })
+    assert alone.contains("To be asked again, sign in again") && !alone.contains("new-key")
+    // A list that nobody could read counts as one that got a no, and nobody was asked about that.
+    assert !devices_text(d).contains("you said no") && !alone.contains("you said no") && devices_text(d).contains("--without")
+    assert devices_text(actions.Devices { state: "asking", asked: [actions.DeviceAsks { id: 7, kind: "list", words: "Another list", at: NOW }], ..d.clone() }).contains("--without")
+    let key: str = devices_text(actions.Devices { state: "refused-key", ..d.clone() })
+    assert key.contains("with the new code") && !key.contains("devices new-key")
+}

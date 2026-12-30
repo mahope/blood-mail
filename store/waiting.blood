@@ -22,24 +22,56 @@ pub struct Waits { pub owe: Vec<ThreadRow>, pub owed: Vec<ThreadRow> }
 /// what is older only the address can tell.
 priv fn is_by_machine(mut s: Store, messages: Vec<i64>, address: str) -> bool needs { std.sys.Fs } fails { Error } {
     for id in messages { if ints(mut s, "SELECT id FROM letters WHERE id = ?", [num(id)])?.len() > 0 { return false } }
+    let known: bool = messages.len() > 0
+    for id in messages { if s.message_fact(id, BY_MACHINE)? != "yes" { known = false } }
+    if known { return true }
     if core.nobody_reads(address) { return true }
     for id in messages { if ints(mut s, "SELECT id FROM letters WHERE id < ? LIMIT 1", [num(id)])?.len() == 0 { return false } }
     true
 }
 
 /// Notes whose turn it is after a message that was just added. `now` is the time here, and not when the message came to its server.
-priv fn note_letter(mut s: Store, account: i64, thread: i64, id: i64, m: core.Message, now: i64) needs { std.sys.Fs } fails { Error } {
+priv fn note_letter(mut s: Store, account: i64, thread: i64, id: i64, m: core.Message, raw: Vec<u8>, now: i64) needs { std.sys.Fs } fails { Error } {
     // The first time that an account is fetched, nearly all of it is old.
-    if id <= (now - WAITED_FOR) * SLOT || core.is_sent_by_a_machine(m) { return }
+    if id <= (now - WAITED_FOR) * SLOT { return }
+    let .Some(turn) = turn_after(mut s, account, m, raw)? else { return }
+    let _ = run(mut s, "INSERT INTO letters(id, account, turn, done, whom, told) VALUES(?, ?, ?, 0, ?, 0)", [num(id), num(account), txt(turn), txt(if turn == "own" { whom(m) } else { "" })])?
+    if turn != "own" { stop_watching(mut s, thread)? }
+}
+
+/// What `letters` says about a message, or nothing when no person wrote it.
+priv fn turn_after(mut s: Store, account: i64, m: core.Message, raw: Vec<u8>) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if core.is_sent_by_a_machine(m) { return .None }
     let own: Vec<str> = [own_address(mut s, account)?]
     for a in s.senders(account)? { own.push(a.clone()) }
     let r: bsqlite.RowSet = rows(mut s, "SELECT address FROM identities WHERE account = ?", [num(account)])?
     for i in 0..r.len() { own.push(text(r, i, 0)) }
     let all: bsqlite.RowSet = rows(mut s, "SELECT address FROM accounts WHERE id <> ?", [num(account)])?
     let others: Vec<str> = [text(all, i, 0) for i in 0..all.len()]
-    let turn: str = match m.turn(own, others) { .Machine => return, .Own => "own", .Asks => "asks", .Others => "others" }
-    let _ = run(mut s, "INSERT INTO letters(id, account, turn, done, whom, told) VALUES(?, ?, ?, 0, ?, 0)", [num(id), num(account), txt(turn), txt(if turn == "own" { whom(m) } else { "" })])?
-    if turn != "own" { stop_watching(mut s, thread)? }
+    let turn: core.Turn = m.turn(own, others)
+    if turn is .Own { return .Some("own") }
+    if turn is .Machine || m.sign_of_machine(raw, is_known(mut s, account, m.from[0].addr)?) is .Some(_) { return .None }
+    // Whoever says thanks waits for nothing.
+    .Some(if turn is .Asks && !(m.is_answer() && core.only_thanks(m.text(raw))) { "asks" } else { "others" })
+}
+
+/// Whether the owner has written to this address from the account.
+priv fn is_known(mut s: Store, account: i64, address: str) -> bool needs { std.sys.Fs } fails { Error } {
+    ints(mut s, "SELECT id FROM people WHERE account = ? AND address = ? AND wrote > 0", [num(account), txt(address.lower())])?.len() > 0
+}
+
+/// The rules can be others than when the message came. What the owner has said about a thread stays as it is.
+priv fn note_turn_again(mut s: Store, id: i64, m: core.Message, raw: Vec<u8>) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT account, turn FROM letters WHERE id = ?", [num(id)])?
+    if r.len() == 0 { return false }
+    match turn_after(mut s, int(r, 0, 0), m, raw)? {
+        .None => { let _ = run(mut s, "DELETE FROM letters WHERE id = ?", [num(id)])? }
+        .Some(turn) => {
+            if turn == text(r, 0, 1) { return false }
+            let _ = run(mut s, "UPDATE letters SET turn = ? WHERE id = ?", [txt(turn), num(id)])?
+        }
+    }
+    true
 }
 
 /// It says so itself when it is not whole.
@@ -60,8 +92,9 @@ priv fn fill_letters(mut s: Store) needs { std.sys.Fs } fails { Error } {
     let now: i64 = newest / SLOT
     let r: bsqlite.RowSet = rows(mut s, "SELECT id, account, thread FROM messages WHERE id > ?", [num((now - WAITED_FOR) * SLOT)])?
     for i in 0..r.len() {
-        let parsed: Result<core.Message, core.TooLarge> = try core.parse(s.raw(int(r, i, 0))?)
-        if parsed is .Ok(m) { note_letter(mut s, int(r, i, 1), int(r, i, 2), int(r, i, 0), m, now)? }
+        let raw: Vec<u8> = s.raw(int(r, i, 0))?
+        let parsed: Result<core.Message, core.TooLarge> = try core.parse(raw)
+        if parsed is .Ok(m) { note_letter(mut s, int(r, i, 1), int(r, i, 2), int(r, i, 0), m, raw, now)? }
     }
 }
 
@@ -74,8 +107,10 @@ priv fn newer_in(mut s: Store, role: str, after: i64) -> Set<i64> needs { std.sy
     out
 }
 
-/// The threads in these accounts where somebody waits. Others have to have waited for `days`. At most `limit` in each list.
-pub fn Store.unanswered(mut s: Store, accounts: Vec<i64>, days: i64, now: i64, limit: u64) -> Waits needs { std.sys.Fs } fails { Error } {
+/// The threads in these accounts where somebody waits. Others have to have waited for `days`. At most `limit` in each list. `among` are the
+/// accounts that an answer can be sent from or come to, when they are more than these: whoever asks has to be allowed to know of them.
+pub fn Store.unanswered(mut s: Store, accounts: Vec<i64>, days: i64, now: i64, limit: u64, among: Vec<i64> = []) -> Waits needs { std.sys.Fs } fails { Error } {
+    let wide: Vec<i64> = if among.len() > 0 { among.clone() } else { accounts.clone() }
     let after: i64 = (now - WAITED_FOR) * SLOT
     let sent: Set<i64> = newer_in(mut s, "sent", after)?
     let trash: Set<i64> = newer_in(mut s, "trash", after)?
@@ -85,26 +120,59 @@ pub fn Store.unanswered(mut s: Store, accounts: Vec<i64>, days: i64, now: i64, l
     let rest: Set<i64> = Set.new()
     for t in ints(mut s, "SELECT m.thread FROM posts p JOIN drafts d ON d.id = p.draft JOIN messages m ON m.id = d.about WHERE d.kind = 'reply'", [])? { let _ = rest.insert(t) }
     for t in ints(mut s, "SELECT thread FROM snoozes WHERE why = 'asleep'", [])? { let _ = rest.insert(t) }
+    for t in all_aside(mut s)? { let _ = rest.insert(t) }
     let (owe, owed): (Vec<Turned>, Vec<Turned>) = ([], [])
-    let known: Set<i64> = Set.new()
-    let r: bsqlite.RowSet = rows(mut s, "SELECT l.id, l.turn, l.done, m.thread, m.account, l.whom, l.told FROM letters l JOIN messages m ON m.id = l.id WHERE l.id > ? ORDER BY l.id DESC", [num(after)])?
+    // The newest that a person wrote in each thread, and whether the owner has said that it needs no answer.
+    let known: Map<i64, Last> = Map.new()
+    let r: bsqlite.RowSet = rows(mut s, "SELECT l.id, l.turn, l.done, m.thread, m.account, l.whom, l.told, m.preview, m.subject FROM letters l JOIN messages m ON m.id = l.id WHERE l.id > ? ORDER BY l.id DESC", [num(after)])?
     for i in 0..r.len() {
         let (id, turn, thread): (i64, str, i64) = (int(r, i, 0), text(r, i, 1), int(r, i, 3))
-        if !accounts.contains(int(r, i, 4)) || known.contains(thread) || junk.contains(id) || drafts.contains(id) { continue }
+        if !wide.contains(int(r, i, 4)) || known.contains(thread) || junk.contains(id) || drafts.contains(id) { continue }
         // Anybody can say that they are the owner.
         if turn == "own" && !sent.contains(id) { continue }
-        let _ = known.insert(thread)
-        if int(r, i, 2) != 0 || rest.contains(thread) || trash.contains(id) { continue }
-        if turn == "asks" { owe.push(Turned { thread, id, whom: "" }) }
+        let _ = known.insert(thread, Last { id, own: turn == "own", done: int(r, i, 2) != 0 })
+        if !accounts.contains(int(r, i, 4)) || int(r, i, 2) != 0 || rest.contains(thread) || trash.contains(id) { continue }
+        if turn == "asks" { owe.push(Turned { thread, id, whom: "", asks: core.asks_for_something(text(r, i, 7)) || core.asks_for_something(text(r, i, 8)) }) }
         // One that the owner was told about is there, however few days that was.
-        if turn == "own" && (id / SLOT <= now - days * 86_400 || int(r, i, 6) != 0) { owed.push(Turned { thread, id, whom: text(r, i, 5) }) }
+        if turn == "own" && (id / SLOT <= now - days * 86_400 || int(r, i, 6) != 0) { owed.push(Turned { thread, id, whom: text(r, i, 5), asks: false }) }
+    }
+    if wide.len() > 1 {
+        owe = still_waiting(mut s, owe, wide, known)?
+        owed = still_waiting(mut s, owed, wide, known)?
     }
     owed.reverse()
+    // What asks for something is first. It is a guess, so the others are still there.
+    let first: Vec<Turned> = [x.clone() for x in owe if x.asks]
+    for x in owe { if !x.asks { first.push(x.clone()) } }
+    owe = first
     let folders: Vec<i64> = scope_folders(mut s, .Inboxes { accounts: accounts.clone() })?
     Waits { owe: waiting_rows(mut s, owe, folders, limit)?, owed: waiting_rows(mut s, owed, folders, limit)? }
 }
 
-priv struct Turned { thread: i64, id: i64, whom: str }
+priv struct Turned { thread: i64, id: i64, whom: str, asks: bool }
+
+@derive(Copy)
+priv struct Last { id: i64, own: bool, done: bool }
+
+/// Leaves out the threads that go on in another account: the owner has answered from there, or somebody has answered to there. The same message in two
+/// accounts is there once. What is said in the headers of the other thread is only believed as far as `known` goes, so nobody can answer for the owner.
+priv fn still_waiting(mut s: Store, list: Vec<Turned>, among: Vec<i64>, known: Map<i64, Last>) -> Vec<Turned> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Turned> = []
+    let shown: Set<i64> = Set.new()
+    for x in list {
+        let own: bool = known.get_view(x.thread) is .Some(me) && me.own
+        let over: bool = false
+        for t in elsewhere(mut s, x.thread, among)? {
+            if shown.contains(t) { over = true }
+            if known.get_view(t) is .Some(last) { if (last.own != own && last.id / SLOT > x.id / SLOT) || (last.done && last.id / SLOT >= x.id / SLOT) { over = true } }
+        }
+        // Also one that is left out: what is older in the same conversation is left out because of it.
+        let _ = shown.insert(x.thread)
+        if over { continue }
+        out.push(x.clone())
+    }
+    out
+}
 
 /// What is not in an inbox is not in `here`: a message that the owner sent stays where it is when its thread is archived.
 priv fn waiting_rows(mut s: Store, list: Vec<Turned>, folders: Vec<i64>, limit: u64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
@@ -117,6 +185,7 @@ priv fn waiting_rows(mut s: Store, list: Vec<Turned>, folders: Vec<i64>, limit: 
         t.to = x.whom.clone()
         out.push(t)
     }
+    say_labels(mut s, mut out)?
     out
 }
 
@@ -128,6 +197,7 @@ pub fn Store.settle(mut s: Store, threads: Vec<i64>, on: bool, actor: str, actio
         let undo: i64 = 0
         for t in each_once(threads) {
             let account: i64 = account_of_thread(mut s, t)?
+            hold_dated(mut s, t)?
             for id in ints(mut s, "SELECT l.id FROM letters l JOIN messages m ON m.id = l.id WHERE m.thread = ? AND l.done = ?", [num(t), flag(!on)])? {
                 if undo == 0 {
                     let _ = run(mut s, "INSERT INTO undos(at, actor, action, done) VALUES(?, ?, ?, 0)", [num(now), txt(actor), txt(action)])?
@@ -164,7 +234,8 @@ priv fn stop_watching(mut s: Store, thread: i64) needs { std.sys.Fs } fails { Er
 
 /// The thread that a message with this Message-ID is in, or 0.
 priv fn thread_with(mut s: Store, account: i64, key: str) -> i64 needs { std.sys.Fs } fails { Error } {
-    ints(mut s, "SELECT thread FROM thread_links WHERE account = ? AND message_id = ?", [num(account), txt(key)])?.get_cloned(0) ?? 0
+    for k in [key.clone(), "$ONLY_KNOWN$key"] { if ints(mut s, "SELECT thread FROM thread_links WHERE account = ? AND message_id = ?", [num(account), txt(k)])?.get_cloned(0) is .Some(t) { return t } }
+    0
 }
 
 /// Whether a person other than the owner has answered a message in a thread that was sent then, and it is not junk. What was written just before is

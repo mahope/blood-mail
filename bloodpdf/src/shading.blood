@@ -1,0 +1,300 @@
+/// Shadings (PDF 32000-1, 8.7.4.5), painted into a layer.
+namespace bloodpdf
+
+/// Colours along a shading's parameter: the function, sampled when it has one input.
+priv struct Ramp { look: Vec<Rgb>, lo: f64, hi: f64, cs: ColorSpace, f: Option<Function>, n: u64 }
+
+priv fn Ramp.new(d: Doc, m: Dict, res: Dict, lo: f64, hi: f64) -> Ramp fails { Error } {
+    let cs = d.color_space(m.take_copy("ColorSpace"), res)?
+    let f: Option<Function> = .None
+    if m.get("Function") is .Some(o) { f = .Some(d.function(o)?) }
+    let r = Ramp { look: [], lo, hi, cs, f, n: 0 }
+    r.n = if r.f is .Some(_) { 1 } else { r.cs.components() }
+    r
+}
+
+priv fn Ramp.sample(mut r: Ramp) {
+    let v: Vec<Rgb> = []
+    if r.f is .Some(f) { for i in 0..1024 { v.push(r.cs.to_rgb(f.eval([r.lo + (r.hi - r.lo) * i.to_f64() / 1023.0]))) } }
+    r.look = v
+}
+
+priv fn Ramp.at(r: Ramp, t: f64) -> Rgb {
+    if r.look.len() == 0 { return BLACK }
+    let k = if r.hi == r.lo { 0.0 } else { (t - r.lo) / (r.hi - r.lo) }
+    r.look[(fclamp(k, 0.0, 1.0) * 1023.0 + 0.5).to_u64()]
+}
+
+/// The colour of interpolated mesh values.
+priv fn Ramp.mesh(r: Ramp, v: [f64]) -> Rgb { if r.look.len() > 0 { r.at(nth(v, 0)) } else { r.cs.to_rgb(v) } }
+
+priv fn Layer.set(mut l: Layer, x: i64, y: i64, c: Rgb) {
+    if x < l.bx.x0 || y < l.bx.y0 || x >= l.bx.x1 || y >= l.bx.y1 { return }
+    let i = ((y - l.bx.y0).to_u64() * l.bx.width() + (x - l.bx.x0).to_u64()) * 4
+    l.px[i] = unit8(c.r)
+    l.px[i + 1] = unit8(c.g)
+    l.px[i + 2] = unit8(c.b)
+    l.px[i + 3] = 255
+}
+
+/// Paints the shading over `bx`. `m` maps its space to the device.
+fn Doc.paint_shading(d: Doc, o: Obj, res: Dict, m: Matrix, bx: Box2, background: bool) -> Layer fails { Error } {
+    let l = Layer.new(bx)
+    let r = d.resolve(o)
+    let .Some(sh) = r.dict() else { fail .Invalid("bad shading") }
+    let inv = m.invert() ?? Matrix {}
+    let kind = d.get_int(sh, "ShadingType", 0)
+    if background {
+        let bg = d.get_nums(sh, "Background")
+        if bg.len() > 0 {
+            let c = d.color_space(sh.take_copy("ColorSpace"), res)?.to_rgb(bg)
+            for y in bx.y0..bx.y1 { for x in bx.x0..bx.x1 { l.set(x, y, c) } }
+        }
+    }
+    let dom = d.get_nums(sh, "Domain")
+    if kind == 1 {
+        if dom.len() < 4 { dom = [0.0, 1.0, 0.0, 1.0] }
+        let g = Ramp.new(d, sh, res, 0.0, 1.0)?
+        let .Some(f) = g.f else { fail .Invalid("shading without a function") }
+        let k = Matrix.from_nums(d.get_nums(sh, "Matrix")).invert() ?? Matrix {}
+        let back = inv.then(k)
+        for y in bx.y0..bx.y1 {
+            for x in bx.x0..bx.x1 {
+                let (u, v) = back.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+                if u < dom[0] || u > dom[1] || v < dom[2] || v > dom[3] { continue }
+                l.set(x, y, g.cs.to_rgb(f.eval([u, v])))
+            }
+        }
+    } else if kind == 2 || kind == 3 {
+        if dom.len() < 2 { dom = [0.0, 1.0] }
+        let g = Ramp.new(d, sh, res, dom[0], dom[1])?
+        g.sample()
+        let c = d.get_nums(sh, "Coords")
+        if c.len() < (if kind == 2 { 4 } else { 6 }) { fail .Invalid("shading without coordinates") }
+        let (e0, e1) = (false, false)
+        if d.get_arr(sh, "Extend") is .Some(xs) { if xs.len() >= 2 {
+            e0 = d.resolve(xs[0]) is .Bool(true)
+            e1 = d.resolve(xs[1]) is .Bool(true)
+        } }
+        for y in bx.y0..bx.y1 {
+            for x in bx.x0..bx.x1 {
+                let (u, v) = inv.apply(x.to_f64() + 0.5, y.to_f64() + 0.5)
+                let t: Option<f64> = .None
+                if kind == 2 {
+                    let (dx, dy) = (c[2] - c[0], c[3] - c[1])
+                    let q = dx * dx + dy * dy
+                    let s = if q == 0.0 { 0.0 } else { ((u - c[0]) * dx + (v - c[1]) * dy) / q }
+                    if (s >= 0.0 || e0) && (s <= 1.0 || e1) { t = .Some(fclamp(s, 0.0, 1.0)) }
+                } else { t = radial_at(c, u, v, e0, e1) }
+                if t is .Some(s) { l.set(x, y, g.at(dom[0] + s * (dom[1] - dom[0]))) }
+            }
+        }
+    } else if kind >= 4 && kind <= 7 {
+        let .Stream(s) = r else { fail .Invalid("mesh shading without data") }
+        d.paint_mesh(mut l, s, res, m, kind)?
+    } else { fail .Invalid("bad shading type $kind") }
+    if Rect.from_nums(d.get_nums(sh, "BBox")) is .Some(b) {
+        let k = fill_polys(Path.of_rect(b).transform(m).flatten(0.1), false, bx)
+        l.cut(k)
+    }
+    l
+}
+
+/// The largest circle parameter whose circle passes through the point.
+priv fn radial_at(c: [f64], x: f64, y: f64, e0: bool, e1: bool) -> Option<f64> {
+    let (dx, dy, dr) = (c[3] - c[0], c[4] - c[1], c[5] - c[2])
+    let (px, py) = (x - c[0], y - c[1])
+    let a = dx * dx + dy * dy - dr * dr
+    let b = px * dx + py * dy + c[2] * dr
+    let q = px * px + py * py - c[2] * c[2]
+    let roots: [f64; 2] = [0.0, 0.0]
+    let n: u64 = 0
+    if fabs(a) < 1.0e-9 {
+        if fabs(b) < 1.0e-12 { return .None }
+        roots[0] = q / (2.0 * b)
+        n = 1
+    } else {
+        let k = b * b - a * q
+        if k < 0.0 { return .None }
+        let s = k.sqrt()
+        roots[0] = fmax((b + s) / a, (b - s) / a)
+        roots[1] = fmin((b + s) / a, (b - s) / a)
+        n = 2
+    }
+    for i in 0..n {
+        let s = roots[i]
+        if c[2] + s * dr < 0.0 { continue }
+        if (s < 0.0 && !e0) || (s > 1.0 && !e1) { continue }
+        return .Some(fclamp(s, 0.0, 1.0))
+    }
+    .None
+}
+
+priv struct Vertex { x: f64, y: f64, v: Vec<f64> }
+
+priv struct MeshBits { at: u64, coord: u64, comp: u64, flag: u64, dec: Vec<f64>, n: u64 }
+
+priv fn MeshBits.value(mut b: MeshBits, d: [u8], bits: u64, i: u64) -> f64 {
+    let v = bits_at(d, b.at, bits).to_f64()
+    b.at += bits
+    let top = if bits >= 32 { 4294967295.0 } else { ((1u64 << bits) - 1).to_f64() }
+    b.dec[i * 2] + v * (b.dec[i * 2 + 1] - b.dec[i * 2]) / top
+}
+
+priv fn MeshBits.point(mut b: MeshBits, d: [u8], m: Matrix) -> (f64, f64) {
+    let x = b.value(d, b.coord, 0)
+    let y = b.value(d, b.coord, 1)
+    m.apply(x, y)
+}
+
+priv fn MeshBits.color(mut b: MeshBits, d: [u8]) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for i in 0..b.n { v.push(b.value(d, b.comp, i + 2)) }
+    v
+}
+
+priv fn Doc.paint_mesh(d: Doc, mut l: Layer, s: Stream, res: Dict, m: Matrix, kind: i64) fails { Error } {
+    let sh: view Dict = s.dict
+    let dec = d.get_nums(sh, "Decode")
+    let (lo, hi): (f64, f64) = if dec.len() >= 6 { (dec[4], dec[5]) } else { (0.0, 1.0) }
+    let g = Ramp.new(d, sh, res, lo, hi)?
+    g.sample()
+    if dec.len() < 4 + g.n * 2 { fail .Invalid("mesh shading without a decode array") }
+    let data = d.decode(s)?
+    let b = MeshBits {
+        at: 0, coord: std.num.clamp(d.get_int(sh, "BitsPerCoordinate", 8), 1, 32).to_u64()
+        comp: std.num.clamp(d.get_int(sh, "BitsPerComponent", 8), 1, 16).to_u64(), flag: std.num.clamp(d.get_int(sh, "BitsPerFlag", 8), 0, 8).to_u64(), dec, n: g.n
+    }
+    let end = data.len() * 8
+    if kind == 4 {
+        let t: Vec<Vertex> = []
+        while b.at + b.flag + 2 * b.coord + b.n * b.comp <= end {
+            let f = bits_at(data, b.at, b.flag)
+            b.at += b.flag
+            let (x, y) = b.point(data, m)
+            let v = Vertex { x, y, v: b.color(data) }
+            b.at = (b.at + 7) / 8 * 8
+            let n = t.len()
+            if n >= 3 && f == 1 { t = [t[n - 2].clone(), t[n - 1].clone()] }
+            else if n >= 3 && f == 2 { t = [t[n - 3].clone(), t[n - 1].clone()] }
+            else if n >= 3 { t = [] }
+            t.push(v)
+            if t.len() == 3 { triangle(mut l, g, t[0], t[1], t[2]) }
+        }
+        return
+    }
+    if kind == 5 {
+        let per = std.num.max(d.get_int(sh, "VerticesPerRow", 2), 2).to_u64()
+        let before: Vec<Vertex> = []
+        let row: Vec<Vertex> = []
+        while b.at + 2 * b.coord + b.n * b.comp <= end {
+            let (x, y) = b.point(data, m)
+            row.push(Vertex { x, y, v: b.color(data) })
+            b.at = (b.at + 7) / 8 * 8
+            if row.len() == per {
+                for i in 1..before.len() {
+                    triangle(mut l, g, before[i - 1], before[i], row[i - 1])
+                    triangle(mut l, g, before[i], row[i], row[i - 1])
+                }
+                before = std.mem.replace(mut row, [])
+            }
+        }
+        return
+    }
+    // Patches: twelve boundary points and, in type 7, four inner ones.
+    let extra: u64 = if kind == 7 { 4 } else { 0 }
+    let p: Vec<(f64, f64)> = Vec.filled(16, (0.0, 0.0))
+    let c: Vec<Vec<f64>> = [[], [], [], []]
+    let first = true
+    while b.at + b.flag <= end {
+        let f = if first { 0 } else { bits_at(data, b.at, b.flag) & 3 }
+        b.at += b.flag
+        let known: u64 = if f == 0 { 0 } else { 4 }
+        if b.at + (12 + extra - known) * 2 * b.coord > end { break }
+        if f > 0 {
+            // One side of the last patch is the first side of this one.
+            let q = p.clone()
+            let k = c.clone()
+            for i in 0..4 { p[i] = q[(f * 3 + i) % 12] }
+            c[0] = k[f % 4].clone()
+            c[1] = k[(f + 1) % 4].clone()
+        }
+        for i in known..12 + extra { p[i] = b.point(data, m) }
+        for i in known / 2..4 { c[i] = b.color(data) }
+        b.at = (b.at + 7) / 8 * 8
+        first = false
+        if kind == 6 {
+            // Coons: the inner points follow from the boundary.
+            for i in 0..4u64 {
+                let z: Vec<(f64, f64)> = []
+                for k in 0..12u64 { z.push(p[(i * 3 + k) % 12]) }
+                let x = (-4.0 * z[0].0 + 6.0 * (z[1].0 + z[11].0) - 2.0 * (z[3].0 + z[9].0) + 3.0 * (z[8].0 + z[4].0) - z[6].0) / 9.0
+                let y = (-4.0 * z[0].1 + 6.0 * (z[1].1 + z[11].1) - 2.0 * (z[3].1 + z[9].1) + 3.0 * (z[8].1 + z[4].1) - z[6].1) / 9.0
+                p[12 + i] = (x, y)
+            }
+        }
+        patch(mut l, g, p, c)
+    }
+}
+
+/// Control points by row and column: the boundary runs round from the first corner.
+const PATCH_GRID: [u64; 16] = [0, 1, 2, 3, 11, 12, 13, 4, 10, 15, 14, 5, 9, 8, 7, 6]
+
+priv fn patch(mut l: Layer, g: Ramp, p: [(f64, f64)], c: [Vec<f64>]) {
+    let r = Rect { x0: 1.0e300, y0: 1.0e300, x1: -1.0e300, y1: -1.0e300 }
+    for q in p { r = r.join(Rect { x0: q.0, y0: q.1, x1: q.0, y1: q.1 }) }
+    if r.x1 < l.bx.x0.to_f64() || r.x0 > l.bx.x1.to_f64() || r.y1 < l.bx.y0.to_f64() || r.y0 > l.bx.y1.to_f64() { return }
+    let n = fclamp(fmax(r.width(), r.height()) / 4.0, 4.0, 40.0).to_u64()
+    let grid: Vec<Vertex> = []
+    for i in 0..n + 1 {
+        let u = i.to_f64() / n.to_f64()
+        let bu = bernstein(u)
+        for j in 0..n + 1 {
+            let v = j.to_f64() / n.to_f64()
+            let bv = bernstein(v)
+            let (x, y): (f64, f64) = (0.0, 0.0)
+            for a in 0..4 {
+                for b in 0..4 {
+                    let q = p[PATCH_GRID[a * 4 + b]]
+                    x += q.0 * bu[a] * bv[b]
+                    y += q.1 * bu[a] * bv[b]
+                }
+            }
+            let k: Vec<f64> = []
+            for e in 0..g.n { k.push((1.0 - u) * ((1.0 - v) * nth(c[0], e) + v * nth(c[1], e)) + u * ((1.0 - v) * nth(c[3], e) + v * nth(c[2], e))) }
+            grid.push(Vertex { x, y, v: k })
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let a = i * (n + 1) + j
+            triangle(mut l, g, grid[a], grid[a + 1], grid[a + n + 1])
+            triangle(mut l, g, grid[a + 1], grid[a + n + 2], grid[a + n + 1])
+        }
+    }
+}
+
+priv fn bernstein(t: f64) -> [f64; 4] {
+    let u = 1.0 - t
+    [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t]
+}
+
+/// Paints the pixels whose centres are inside, edges included.
+priv fn triangle(mut l: Layer, g: Ramp, a: Vertex, b: Vertex, c: Vertex) {
+    let det = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+    if det == 0.0 || !det.is_finite() { return }
+    let r = Rect { x0: fmin(a.x, fmin(b.x, c.x)), y0: fmin(a.y, fmin(b.y, c.y)), x1: fmax(a.x, fmax(b.x, c.x)), y1: fmax(a.y, fmax(b.y, c.y)) }
+    let bx = Box2.around(Rect { x0: r.x0 - 0.01, y0: r.y0 - 0.01, x1: r.x1 + 0.01, y1: r.y1 + 0.01 }).meet(l.bx)
+    let v: Vec<f64> = Vec.filled(g.n, 0.0)
+    for y in bx.y0..bx.y1 {
+        for x in bx.x0..bx.x1 {
+            let (px, py): (f64, f64) = (x.to_f64() + 0.5, y.to_f64() + 0.5)
+            let w1 = ((px - a.x) * (c.y - a.y) - (c.x - a.x) * (py - a.y)) / det
+            let w2 = ((b.x - a.x) * (py - a.y) - (px - a.x) * (b.y - a.y)) / det
+            let w0 = 1.0 - w1 - w2
+            if w0 < -1.0e-6 || w1 < -1.0e-6 || w2 < -1.0e-6 { continue }
+            for i in 0..g.n { v[i] = w0 * nth(a.v, i) + w1 * nth(b.v, i) + w2 * nth(c.v, i) }
+            l.set(x, y, g.mesh(v))
+        }
+    }
+}

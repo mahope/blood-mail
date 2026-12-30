@@ -1,0 +1,170 @@
+/// Joining documents: pages with their layers and links, and what belongs to the whole
+/// document, namely bookmarks, named destinations, page labels, attachments and structure.
+namespace bloodpdf
+
+/// Joins documents in order. Form fields and attachments that share a name get a number added.
+/// The first document's properties are kept.
+pub fn merge(move first: Doc, rest: [Doc]) -> Doc {
+    let d = move first
+    let marks = d.outline()
+    let labels = d.label_ranges()
+    let (more_marks, labelled) = (false, labels.len() > 0)
+    for s in rest { if s.label_ranges().len() > 0 { labelled = true } }
+    if labelled && labels.len() == 0 { labels.push(PageLabels { start: 0 }) }
+    for s in rest {
+        let at = d.page_count()
+        let from = d.objs.len()
+        let im = Importer.new()
+        let _ = d.import_with(s, s.pages(), mut im)
+        if s.is_tagged() { d.adopt_structure(s, mut im, from) } else { d.shift_structure_keys(from, .None) }
+        d.adopt_names(s, mut im)
+        for b in s.outline() {
+            let x = b.clone()
+            if b.action is .Some(.GoTo(t)) {
+                let to = t.clone()
+                to.page += at
+                x.action = .Some(.GoTo(to))
+            }
+            marks.push(x)
+            more_marks = true
+        }
+        if labelled {
+            let own = s.label_ranges()
+            if own.len() == 0 { labels.push(PageLabels { start: at, first: at + 1 }) }
+            for l in own {
+                let x = l.clone()
+                x.start += at
+                labels.push(x)
+            }
+        }
+        if s.version.0 * 10 + s.version.1 > d.version.0 * 10 + d.version.1 { d.version = s.version }
+    }
+    if more_marks { d.set_outline(marks) }
+    if labelled { d.set_page_labels(labels) }
+    d
+}
+
+/// Registers the layers that came along with imported pages.
+fn Doc.adopt_layers(mut d: Doc, src: Doc, im: Importer) {
+    let have: Set<u32> = Set.new()
+    let known = false
+    for l in src.layers() {
+        let to = im.done.lookup(l.id.num) ?? 0
+        if to == 0 { continue }
+        if !known {
+            for x in d.layers() { let _ = have.insert(x.id.num) }
+            known = true
+        }
+        if !have.contains(to) { d.register_layer(Id { num: to }, l.visible) }
+    }
+}
+
+/// Links by name would be looked up in the wrong document, so they become direct ones.
+fn Doc.relink(mut d: Doc, src: Doc, im: Importer, pages: [Id]) {
+    let old = src.pages()
+    for p in pages {
+        for a in d.annotations(p) {
+            if a.kind != "Link" { continue }
+            let .Some(m) = d.dict_at(a.id) else { continue }
+            let dest: Obj = d.get(m, "Dest").to_owned()
+            let act: Option<Dict> = .None
+            if d.get_dict(m, "A") is .Some(x) {
+                if d.get_name(x, "S") == "GoTo" {
+                    dest = d.get(x, "D").to_owned()
+                    act = .Some(x.to_owned())
+                }
+            }
+            if !(dest is .Str(_) | .Name(_)) { continue }
+            let .Some(t) = src.destination(dest) else { continue }
+            if t.page >= old.len() { continue }
+            let to = im.done.lookup(old[t.page].num) ?? 0
+            if to == 0 { continue }
+            let v = dest_array(.Ref(to, 0), t)
+            if act is .Some(x) {
+                let y = x.clone()
+                y.set("D", v)
+                d.set_at(a.id, "A", .Dict(y))
+            } else { d.set_at(a.id, "Dest", v) }
+        }
+    }
+}
+
+/// Named destinations and attachments of a document whose pages were all imported.
+priv fn Doc.adopt_names(mut d: Doc, src: Doc, mut im: Importer) {
+    for tree in ["Dests", "EmbeddedFiles"] {
+        let theirs = src.names(tree)
+        if theirs.len() == 0 { continue }
+        let all = d.names(tree)
+        let used: Set<str> = Set.new()
+        for e in all { let _ = used.insert(std.text.to_hex(e.0.clone())) }
+        for e in theirs {
+            let key = e.0.clone()
+            let n: u64 = 2
+            while used.contains(std.text.to_hex(key.clone())) {
+                key = e.0.clone()
+                if key.len() > 1 && key[0] == 0xFE && key[1] == 0xFF { push_utf16(mut key, " $n") } else { key.push_str(" $n") }
+                n += 1
+            }
+            let _ = used.insert(std.text.to_hex(key.clone()))
+            all.push((key, im.import(src, e.1, mut d)))
+        }
+        d.set_names(tree, all)
+    }
+}
+
+/// Moves the keys that lead from objects numbered `from` and up to the structure's parent
+/// tree, or removes them.
+fn Doc.shift_structure_keys(mut d: Doc, from: u64, by: Option<i64>) {
+    for n in from..d.objs.len() {
+        let id = Id { num: n.to_u32() }
+        for k in ["StructParents", "StructParent"] {
+            let old: Option<i64> = .None
+            if d.dict_at(id) is .Some(m) { if m.has(k) { old = .Some(d.get_int(m, k, 0)) } }
+            let .Some(v) = old else { continue }
+            if by is .Some(x) { d.set_at(id, k, .Int(v + x)) } else { d.remove_at(id, k) }
+        }
+    }
+}
+
+/// Appends another document's structure tree. Its pages are the objects numbered from `from`.
+priv fn Doc.adopt_structure(mut d: Doc, src: Doc, mut im: Importer, from: u64) {
+    let .Some(root) = d.root() else { return }
+    let .Dict(cat) = src.get(src.trailer, "Root") else { return }
+    let .Some(theirs) = src.get_dict(cat, "StructTreeRoot") else { return }
+    let tree = d.own_dict(root, "StructTreeRoot", "StructTreeRoot")
+    let mark = d.own_dict(root, "MarkInfo", "")
+    d.set_at(mark, "Marked", .Bool(true))
+    if cat.get("StructTreeRoot") is .Some(.Ref(n, _)) { im.done.insert(n, tree.num) }
+    let nums: Vec<Obj> = []
+    let next: i64 = 0
+    if d.dict_at(tree) is .Some(t) {
+        next = d.get_int(t, "ParentTreeNextKey", 0)
+        for e in d.tree_entries(t.take_copy("ParentTree"), "Nums") {
+            nums.push(e.0.clone())
+            nums.push(e.1.clone())
+            next = std.num.max(next, (e.0.as_int() ?? 0) + 1)
+        }
+    }
+    d.shift_structure_keys(from, .Some(next))
+    let kids: Vec<Obj> = if src.get(theirs, "K") is .Arr(xs) { xs.clone() } else { [theirs.take_copy("K")] }
+    for k in kids { if !(k is .Null) { d.append_at(tree, "K", im.import(src, k, mut d)) } }
+    let last = next
+    for e in src.tree_entries(theirs.take_copy("ParentTree"), "Nums") {
+        let key = (e.0.as_int() ?? 0) + next
+        nums.push(.Int(key))
+        nums.push(im.import(src, e.1, mut d))
+        last = std.num.max(last, key + 1)
+    }
+    let pt = Dict.new()
+    pt.set("Nums", .Arr(nums))
+    d.set_at(tree, "ParentTree", .Dict(move pt))
+    d.set_at(tree, "ParentTreeNextKey", .Int(last))
+    for part in ["RoleMap", "ClassMap"] {
+        let .Some(m) = src.get_dict(theirs, part) else { continue }
+        let to = d.own_dict(tree, part, "")
+        for k in m.keys {
+            let have = if d.dict_at(to) is .Some(x) { x.has(k) } else { false }
+            if !have { d.set_at(to, k.clone(), im.import(src, m.take_copy(k), mut d)) }
+        }
+    }
+}
