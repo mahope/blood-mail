@@ -76,7 +76,8 @@ an account that is used here: that is a question of its own.
 ADR 20 said that an agent can be given these. It cannot. The command reads the password, the code and the invitation from the terminal or a pipe and puts them in the vault; the action has none of them, and only says that they are there. They need a daemon that runs.
 
 **When two have the same:** the first time that an account or a signature here meets one from another device, what is here stays. After that each field that was changed goes to the others, and if two changed the same
-one, the last to reach the server counts. If two devices shared the same mail account at the same moment, the piece with the smaller name stays, and the other is removed from the server.
+one, the last to reach the server counts. A field that did not change there changes nothing here, also when it is another one than here. Of the addresses to send from, only what was put in or taken out is. A signature written at an address in other
+words than what all agreed on belongs to that device: it is not sent, and nothing from elsewhere writes over it or deletes it. What came and could not be done yet, such as using a signature that has not come, is noted on its row (`waits`) and is done later, and only that. If two devices shared the same mail account at the same moment, the piece with the smaller name stays, and the other is removed from the server.
 
 **What a hostile server can do:** say nothing, or say old things. An answer that does not get any further is not asked for again at once, and one that the store would not have is said as a problem and
 stops nothing else. The same piece twice in one reading, or one that comes in the wrong order, is not taken, and after 100 pages or 5000 pieces it is not listened to until later. When it
