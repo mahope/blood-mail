@@ -1,6 +1,6 @@
 # 4. HTML mail is written again from a list of what is allowed
 
-Date: 2026-12-23. Status: accepted. Changed 2026-12-28: pictures behind something, `calc()`, `flex` and gradients are kept in a message.
+Date: 2026-12-23. Status: accepted. Changed 2026-12-28: pictures behind something, `calc()`, `flex` and gradients are kept in a message. Changed 2026-12-30: the app shows a message as HTML, and can fetch its pictures.
 
 ## Context
 
@@ -134,6 +134,20 @@ nobody sees, but it is fetched if the reader asks for images.
 **Colours.** `has_own_colours` is true when the message sets any colour for text or background, or has a picture or a gradient behind something. Such a message must be
 shown on white. Any other can follow the theme. It errs towards white: a reply where a program has written
 `color:black` everywhere counts.
+
+## How the app shows it
+
+A message with HTML is shown as HTML in the window, and `Shift T` shows its text. There is no browser in the app: `safe.lay_out_page` works out where each word, line and
+picture stands, with the rules in its `style` element, and gives a list of marks with fixed limits. That is done outside the window, which measures the words and draws what
+can be seen. What cannot be placed is shown as text. A link opens in the browser of the system, and one that misleads is shown first, with where it goes.
+
+**Pictures on other computers** are fetched only when the owner says so, for one message with `Show pictures`, or for everything from a sender with `Always from`. That list
+is in a file beside the store, on this device only. The sender's address is what the message says, so somebody who writes with that name gets the same. The daemon does it, with
+the action `fetch-message-pictures`: only by `https`, without cookies or where they are asked from, never from an address in the local network, at most 60 pictures of 5 MiB and 24
+MiB together. All are asked for at once, so that a sender cannot see how far somebody has read. They are in memory only, and `get-message-pictures` gives them. No agent has either.
+
+**In the browser.** `Open in browser` writes the same HTML to one file beside the store that only this user can read, with a policy that allows no script and fetches nothing. It has the
+pictures that came with the message, and never those on other computers. The next one takes its place.
 
 ## How it is asked for
 
