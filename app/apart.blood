@@ -1,0 +1,322 @@
+namespace app
+
+// Messages in HTML are placed by a process of their own. A sender decides what is in them, so when one makes `safe.lay_out_page` stop, go on for
+// ever or use up the memory, that is the end of this process and not of the program: the message is shown as text, and the next one gets a new
+// process. It is this same program with one word, and it has no window, no store, no files and no network. See docs/adr/0004-safe-html.md.
+
+/// What the program is started with when it is to place messages.
+const PLACING: str = "--place-messages"
+
+/// How long one message can take, and how much there can be on the way there and on the way back.
+priv const PLACE_NS: u64 = 8_000_000_000
+priv const MOST_THERE: u64 = 134_217_728
+priv const MOST_BACK: u64 = 67_108_864
+/// So often it is seen whether the window is closing.
+priv const PEEK_NS: u64 = 50_000_000
+/// Nothing in a card is further away or larger than this, and no letter is higher.
+priv const FAR: f32 = 1_000_000.0
+priv const HIGH: f32 = 10_000.0
+
+// ---- the words between the two. Both ends are the same version, and still nothing that comes back is believed.
+
+priv struct Out { b: Vec<u8> }
+
+priv fn Out.num(mut o: Out, n: u64) { for i in 0..8 { o.b.push((n >> (i * 8) & 0xff).to_u8()) } }
+priv fn Out.real(mut o: Out, x: f32) { o.b.push_u32_le(std.f32.to_bits(x)) }
+priv fn Out.yes(mut o: Out, on: bool) { o.b.push(if on { 1u8 } else { 0u8 }) }
+priv fn Out.text(mut o: Out, s: str) {
+    o.num(s.len())
+    o.b.push_str(s)
+}
+priv fn Out.face(mut o: Out, f: safe.Face) {
+    o.real(f.size)
+    o.yes(f.bold)
+    o.yes(f.slanted)
+    o.yes(f.mono)
+}
+priv fn Out.paint(mut o: Out, p: safe.Paint) {
+    match p {
+        .Own => o.b.push(0u8),
+        .Link => o.b.push(1u8),
+        .Is { red, green, blue, clear } => {
+            o.b.push(2u8)
+            for n in [red, green, blue, clear] { o.b.push(n) }
+        }
+    }
+}
+
+priv struct Bad {}
+
+priv fn num_in(mut r: std.bytes.Reader) -> u64 fails { Bad } { r.u64_le() ?? fail Bad {} }
+/// How many come now, when each takes at least one byte.
+priv fn count_in(mut r: std.bytes.Reader, most: u64) -> u64 fails { Bad } {
+    let n: u64 = num_in(mut r)?
+    if n > most || n > r.remaining() { fail Bad {} }
+    n
+}
+priv fn real_in(mut r: std.bytes.Reader, most: f32) -> f32 fails { Bad } {
+    let x: f32 = std.f32.from_bits(r.u32_le() ?? fail Bad {})
+    if !(x >= 0.0 - most && x <= most) { fail Bad {} }
+    x
+}
+priv fn yes_in(mut r: std.bytes.Reader) -> bool fails { Bad } { r.bool() ?? fail Bad {} }
+priv fn text_in(mut r: std.bytes.Reader) -> str fails { Bad } {
+    let n: u64 = count_in(mut r, MOST_THERE)?
+    let b: [u8] = r.take(n) ?? fail Bad {}
+    let t: Option<str> = try std.text.from_utf8(b.to_vec())
+    t ?? fail Bad {}
+}
+priv fn face_in(mut r: std.bytes.Reader) -> safe.Face fails { Bad } { safe.Face { size: real_in(mut r, HIGH)?, bold: yes_in(mut r)?, slanted: yes_in(mut r)?, mono: yes_in(mut r)? } }
+priv fn byte_in(mut r: std.bytes.Reader) -> u8 fails { Bad } { r.u8() ?? fail Bad {} }
+priv fn paint_in(mut r: std.bytes.Reader) -> safe.Paint fails { Bad } {
+    match byte_in(mut r)? {
+        0 => .Own,
+        1 => .Link,
+        2 => .Is { red: byte_in(mut r)?, green: byte_in(mut r)?, blue: byte_in(mut r)?, clear: byte_in(mut r)? },
+        _ => fail Bad {},
+    }
+}
+
+fn Job.packed(j: Job) -> Vec<u8> {
+    let o: Out = Out { b: [] }
+    o.text(program.VERSION)
+    o.num(j.message.to_u64())
+    o.num(j.stamp)
+    o.text(j.html)
+    o.yes(j.own)
+    o.real(j.room)
+    o.yes(j.fold)
+    o.num(j.seen.len())
+    for s in j.seen {
+        o.text(s.address)
+        o.text(s.alt)
+        o.real(s.wide)
+        o.real(s.high)
+    }
+    let known: Vec<(str, f32)> = j.known.entries()
+    o.num(known.len())
+    for (k, w) in known {
+        o.text(k)
+        o.real(w)
+    }
+    o.b.clone()
+}
+
+fn job_in(b: [u8]) -> Job fails { Bad } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(b)
+    if text_in(mut r)? != program.VERSION { fail Bad {} }
+    let j: Job = Job { message: num_in(mut r)?.to_i64(), stamp: num_in(mut r)?, html: text_in(mut r)?, own: yes_in(mut r)?, room: real_in(mut r, FAR)?, seen: [], known: Map.new() }
+    j.fold = yes_in(mut r)?
+    for _ in 0..count_in(mut r, MOST_THERE)? { j.seen.push(safe.Seen { address: text_in(mut r)?, alt: text_in(mut r)?, wide: real_in(mut r, FAR)?, high: real_in(mut r, FAR)? }) }
+    for _ in 0..count_in(mut r, MOST_THERE)? {
+        let k: str = text_in(mut r)?
+        let _ = j.known.insert(k, real_in(mut r, FAR)?)
+    }
+    if r.remaining() > 0 { fail Bad {} }
+    j
+}
+
+fn Laid.packed(l: Laid) -> Vec<u8> {
+    let o: Out = Out { b: [] }
+    o.num(l.message.to_u64())
+    o.num(l.stamp)
+    o.num(l.wanted.len())
+    for (text, face) in l.wanted {
+        o.text(text)
+        o.face(face)
+    }
+    o.yes(l.card is .Some(_))
+    let .Some(c) = l.card else { return o.b.clone() }
+    for x in [c.width, c.height] { o.real(x) }
+    for on in [c.coloured, c.folded, c.ground is .Some(_)] { o.yes(on) }
+    if c.ground is .Some(p) { o.paint(p) }
+    o.num(c.links.len())
+    for x in c.links { o.text(x) }
+    o.num(c.marks.len())
+    for m in c.marks {
+        for x in [m.x, m.y, m.w, m.h] { o.real(x) }
+        o.paint(m.paint)
+        o.num(m.link)
+        match m.what {
+            .Ground { round } => {
+                o.b.push(0u8)
+                o.real(round)
+            }
+            .Words { text, face } => {
+                o.b.push(1u8)
+                o.text(text)
+                o.face(face)
+            }
+            .Picture { number, round } => {
+                o.b.push(2u8)
+                o.num(number)
+                o.real(round)
+            }
+            .Edge { round, wide } => {
+                o.b.push(3u8)
+                o.real(round)
+                o.real(wide)
+            }
+            .Behind { number, round, x, y, w, h } => {
+                o.b.push(4u8)
+                o.num(number)
+                for n in [round, x, y, w, h] { o.real(n) }
+            }
+        }
+    }
+    o.b.clone()
+}
+
+priv fn what_in(mut r: std.bytes.Reader, pictures: u64) -> safe.What fails { Bad } {
+    match byte_in(mut r)? {
+        0 => .Ground { round: real_in(mut r, FAR)? },
+        1 => .Words { text: text_in(mut r)?, face: face_in(mut r)? },
+        2 => .Picture { number: below(mut r, pictures)?, round: real_in(mut r, FAR)? },
+        3 => .Edge { round: real_in(mut r, FAR)?, wide: real_in(mut r, FAR)? },
+        4 => .Behind { number: below(mut r, pictures)?, round: real_in(mut r, FAR)?, x: real_in(mut r, FAR)?, y: real_in(mut r, FAR)?, w: real_in(mut r, FAR)?, h: real_in(mut r, FAR)? },
+        _ => fail Bad {},
+    }
+}
+priv fn below(mut r: std.bytes.Reader, end: u64) -> u64 fails { Bad } {
+    let n: u64 = num_in(mut r)?
+    if n >= end { fail Bad {} }
+    n
+}
+
+/// What came back about this one, or nothing when it is not an answer to that.
+fn laid_in(b: [u8], j: Job) -> Laid fails { Bad } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(b)
+    if num_in(mut r)? != j.message.to_u64() || num_in(mut r)? != j.stamp { fail Bad {} }
+    let l: Laid = Laid { message: j.message, stamp: j.stamp, card: .None, wanted: [] }
+    for _ in 0..count_in(mut r, MOST_BACK)? { l.wanted.push((text_in(mut r)?, face_in(mut r)?)) }
+    if yes_in(mut r)? {
+        let c: safe.Card = safe.Card { width: real_in(mut r, FAR)?, height: real_in(mut r, FAR)?, marks: [], coloured: yes_in(mut r)?, folded: yes_in(mut r)? }
+        if c.width < 0.0 || c.height < 0.0 { fail Bad {} }
+        if yes_in(mut r)? { c.ground = .Some(paint_in(mut r)?) }
+        for _ in 0..count_in(mut r, safe.MAX_PAGE_ELEMENTS)? { c.links.push(text_in(mut r)?) }
+        for _ in 0..count_in(mut r, safe.MAX_PAGE_MARKS)? {
+            let (x, y, w, h): (f32, f32, f32, f32) = (real_in(mut r, FAR)?, real_in(mut r, FAR)?, real_in(mut r, FAR)?, real_in(mut r, FAR)?)
+            if w < 0.0 || h < 0.0 { fail Bad {} }
+            let paint: safe.Paint = paint_in(mut r)?
+            let link: u64 = below(mut r, c.links.len() + 1)?
+            c.marks.push(safe.Mark { x, y, w, h, paint, what: what_in(mut r, j.seen.len())?, link })
+        }
+        l.card = .Some(c)
+    }
+    if r.remaining() > 0 { fail Bad {} }
+    l
+}
+
+// ---- the process
+
+/// Reads exactly so much, or nothing when that is not there.
+priv fn read_from_other(n: u64) -> Option<std.bytes.Bytes> needs { std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    while b.len() < n {
+        let got: Option<u64> = try std.sys.Stdio.read_in_max(mut b, std.num.min(n - b.len(), 65_536))
+        if (got ?? 0) == 0 { return .None }
+    }
+    .Some(b)
+}
+
+/// Places one message after the other, until the program that started this has gone.
+fn place_for_another() -> u8 needs { std.sys.Stdio } {
+    while true {
+        let .Some(head) = read_from_other(8) else { return 0 }
+        let r: std.bytes.Reader = std.bytes.Reader.new(head)
+        let n: u64 = r.u64_le() ?? 0
+        if n == 0 || n > MOST_THERE { return 1 }
+        let .Some(b) = read_from_other(n) else { return 1 }
+        let j: Option<Job> = try job_in(b)
+        let .Some(job) = j else { return 1 }
+        let sent: Option<()> = try std.sys.Stdio.write_out(framed(job.lay().packed()))
+        if sent is .None { return 1 }
+    }
+    0
+}
+
+priv fn framed(body: Vec<u8>) -> Vec<u8> {
+    let o: Out = Out { b: [] }
+    o.num(body.len())
+    o.b.push_bytes(body)
+    o.b.clone()
+}
+
+// ---- the program that asks it
+
+/// How the process is started. Nothing is placed without one.
+@derive(Eq)
+struct Apart {
+    program: str = ""
+    args: Vec<str> = [PLACING]
+    patience: u64 = PLACE_NS
+    /// In this process after all. Only for tests.
+    inside: bool = false
+}
+
+priv fn Apart.starts(a: Apart) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if a.program.len() == 0 { return .None }
+    let env: Option<Vec<str>> = .None
+    let c: std.sys.Command = std.sys.Command { program: a.program.clone(), args: a.args.clone(), cwd: "", env, stdout: .Capture, stderr: .Null, timeout_ns: 0, raw_win_args: .None }
+    try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false })
+}
+
+/// Hands one over and waits for what comes back. Nothing when it did not come, or was not what was asked for: then the process cannot be used any
+/// more. `gives_up` is asked meanwhile.
+priv fn asks_other(mut c: std.sys.IoChild, a: Apart, j: Job, gives_up: || -> bool) -> Option<Laid> needs { std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + a.patience
+    let all: Vec<u8> = framed(j.packed())
+    let at: u64 = 0
+    while at < all.len() {
+        if std.sys.Clock.now() >= end || gives_up() { return .None }
+        let r: Result<u64, std.sys.IoError> = try c.write_some(all[at..std.num.min(at + 65_536, all.len())])
+        match r {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return .None }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wants: u64 = 8
+    while got.len() < wants {
+        if std.sys.Clock.now() >= end || gives_up() { return .None }
+        let r: Result<u64, std.sys.IoError> = try c.read_stdout_within(mut got, PEEK_NS)
+        match r {
+            .Ok(n) => if n == 0 { return .None },
+            .Err(e) => if !(e.kind is .TimedOut) { return .None },
+        }
+        if got.len() > MOST_BACK + 8 { return .None }
+        if wants == 8 && got.len() >= 8 {
+            let r: std.bytes.Reader = std.bytes.Reader.new(got)
+            let n: u64 = r.u64_le() ?? 0
+            if n == 0 || n > MOST_BACK { return .None }
+            wants = 8 + n
+        }
+    }
+    if got.len() != wants { return .None }
+    let b: Vec<u8> = got.view_of().to_vec()
+    let l: Option<Laid> = try laid_in(b[8..], j)
+    l
+}
+
+/// Places one message in the process of `kid`, that is started when it is not there. A message that cannot be placed comes back without a card.
+fn Apart.lays(a: Apart, mut kid: Option<std.sys.IoChild>, j: Job, gives_up: || -> bool) -> Laid needs { std.sys.Clock, std.sys.Process } {
+    if a.inside { return j.lay() }
+    let had: Option<std.sys.IoChild> = std.mem.replace(mut kid, .None)
+    let now: Option<std.sys.IoChild> = match move had {
+        .Some(c) => .Some(move c),
+        .None => a.starts(),
+    }
+    if move now is .Some(c) {
+        if asks_other(mut c, a, j, gives_up) is .Some(l) {
+            let_go(std.mem.replace(mut kid, .Some(move c)))
+            return l
+        }
+        std.sys.IoChild.abort(move c)
+    }
+    Laid { message: j.message, stamp: j.stamp, card: .None, wanted: [] }
+}
+
+fn let_go(move kid: Option<std.sys.IoChild>) needs { std.sys.Process } { if move kid is .Some(c) { std.sys.IoChild.abort(move c) } }
