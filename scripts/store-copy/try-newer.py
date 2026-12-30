@@ -597,7 +597,7 @@ def tray():
         found, close = seen_windows()
         close()
         time.sleep(4)
-        ok("its window is closed, and it goes on", found and not seen_windows()[0] and ours() == 1, (len(found), ours()))
+        ok("its window is closed, and it goes on", found and not seen_windows()[0] and goes_on(), (len(found), drawers()))
     def started(*words):
         """As Windows starts it, or its owner. It has to end by itself, and say that it went well."""
         p = subprocess.Popen([str(h.program / "mail-app.exe"), str(h.store), *words], env=h.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -612,13 +612,13 @@ def tray():
     started()
     beside_the_clock()
     code, out = h.end(h.start("same", "close", change=[ALONE]), False)
-    ok("the helper from before cannot end it, and forces nothing", code == 2 and ours() == 1, out)
+    ok("the helper from before cannot end it, and forces nothing", code == 2 and goes_on(), out)
     code, out = h.do("see", show=True)
     ok("it is seen", code == 0 and line(out, "the window runs") == "yes" and line(out, "windows of ours") == "0", out)
     code, out = h.go()
     ok("nothing is put in place while it runs", code == 2 and "the program runs" in out, out)
     code, out = h.do("close", change=[USED])
-    ok("nothing is ended while somebody is there", code == 2 and ours() == 1, out)
+    ok("nothing is ended while somebody is there", code == 2 and goes_on(), out)
     code, out = h.do("close", change=[ALONE], show=True)
     ok("it ends when it is asked", code == 0 and ours() == 0 and not h.wal() and "1 and 1, all are there: yes" in out, out)
     code, out = h.do("open")
@@ -653,6 +653,12 @@ def drawers():
     lines = [l.split(" ", 2) for l in subprocess.run(["powershell", "-NoProfile", "-Command", ask], capture_output=True, text=True).stdout.splitlines() if l.strip()]
     of = lambda draws: {int(a): int(b) for a, b, c in lines if (" --" in c.replace("--tray", "")) == draws}
     return of(False), of(True)
+
+
+def goes_on():
+    """One program of ours runs. It can have one process that draws messages: from 0.1.9 that starts with the program and ends with it."""
+    first, draw = drawers()
+    return len(first) == 1 and len(draw) <= 1 and set(draw.values()) <= set(first) and ours() == len(first) + len(draw)
 
 
 def page():
