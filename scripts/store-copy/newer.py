@@ -1,7 +1,7 @@
 # Puts a version with a newer format of the store in place on Windows, and takes it back. This is not a program: join.py puts it after the functions
 # of swap.py and same.py, which it uses. What stood there can have come by swap.py, by same.py, or by hand.
 #
-#     python -I -X utf8 - see|count|close < JOINED               as swap.py does it. `close` also wants that nothing is on its way out
+#     python -I -X utf8 - see|count|close < JOINED               as swap.py does it, but a message that is planned for later may stay
 #     python -I -X utf8 - in FILE SHA256 VERSION FORMAT INSTALLED COPY < JOINED
 #     python -I -X utf8 - go-on < JOINED                         ends an `in` or a `back` that was cut off, the way it was going
 #     python -I -X utf8 - lost < JOINED                          what the owner has done that a `back` would lose. It changes nothing
@@ -18,12 +18,17 @@
 # that is there already, nothing is written in the store, neither forward nor back, and both programs can use it.
 # The rule for the way back: a store that still has the old format is never touched, because the old program can use it. One with the new format
 # is put aside, never removed, and the copy takes its place, but only when nothing was done that is nowhere else.
+# No message goes out twice. A change does not begin while one is on its way out, or leaves within the hour. One that is planned for later stays
+# planned. In the copy it waits as it did before the change, also when it has left since. So the old program makes a draft of each of them in what is
+# to be put back, before anything is moved, and how many is said.
 NEWER = WORK / "new-format.json"
 CHANGING = 20 * 60  # seconds that the new version may use for the store
 KEEP_FREE = 20 << 30  # bytes that are free at any time
 # What only reads or only asks a server, and has come since swap.py was made.
 KEPT_ELSEWHERE = KEPT_ELSEWHERE | {"devices"}
 QUIET = {"status"}  # what `in` itself makes the new program write in its log
+# Seconds that there have to be before a planned message leaves: when it is asked whether it can be closed, when it has been closed, and at `in`.
+BEFORE_CLOSING, WHEN_CLOSED, BEFORE_CHANGING = 60 * 60, 55 * 60, 30 * 60
 
 
 def names(j): return PROGRAMS / f"Blood Mail {j['old']} before format {j['format']}", PROGRAMS / f"Blood Mail format {j['format']} new"
@@ -78,18 +83,75 @@ def here_only(path):
     return {"rows": len(rows), "sum": hashlib.sha256("\n".join(rows).encode()).hexdigest()}
 
 
-def on_its_way(path):
-    c = reading(path)
-    try: return c.execute("SELECT count(*) FROM posts").fetchone()[0]
+def waits_in(path):
+    """What waits to leave: those that rest until a time that was chosen, as number, draft and time, and how many others there are. Nothing of the
+    first is on a server, and nobody has begun with it."""
+    c, rest, others = reading(path), [], 0
+    try:
+        for id, draft, stage, at, lost, remote in c.execute("SELECT id, draft, stage, at, lost, remote FROM posts ORDER BY id"):
+            if draft and at and stage == "waiting" and not lost and not remote: rest.append([id, draft, at])
+            else: others += 1
     finally: c.close()
+    return rest, others
 
 
-def none_waits_in(copy):
-    """Mail that waits in the copy would wait again when the copy is put back, also when it has been sent since, and then it goes out twice. So there
-    may be none, before the change and before the way back. It is counted in the copy itself. The owner cannot say `anyway` to this."""
-    n = on_its_way(copy)
-    say("mail that waits to be sent in the copy", n)
-    if n: raise Stop(f"{n} waits to be sent in the copy, and could be sent twice. Nothing was moved")
+def why_it_leaves(times, others, within):
+    """In words for its owner, or nothing when all there is can wait."""
+    if others: return f"{others} on the way out. Wait until it has left"
+    if times and min(times) <= time.time() + within: return f"a planned message leaves at {time.strftime('%H:%M', time.localtime(min(times)))}, and that is too soon. Wait until it has left, or choose a later time for it"
+
+
+def none_leaves(path, within):
+    rest, others = waits_in(path)
+    say("planned messages that stay planned", len(rest))
+    if why := why_it_leaves([x[2] for x in rest], others, within): raise Stop(why)
+    return rest
+
+
+asked_in_swap = asked
+
+
+def asked(path):
+    now = asked_in_swap(path)
+    try: r = subprocess.run([str(path), "--store", str(STORE), "scheduled", "--json"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError): raise Stop("the program does not answer") from None
+    if r.returncode: raise Stop("the program does not answer")
+    return {**now, "leaves": [x["leaves"] for x in json.loads(r.stdout)["scheduled"]]}
+
+
+def see(full=True):
+    """As in swap.py, but a message that is planned for later does not stop it, and it says why it is not ready."""
+    apps, mails, others = processes(PROGRAM)
+    say("the window runs", yes(apps) if apps else "no")
+    say("other programs of ours that run", f"{len(mails)}, and {others} with the same name from elsewhere")
+    if apps or mails:
+        version, path = used_program()
+        now = asked(path)
+        # What the server has not got yet is not counted by the program that runs. It is seen when it has been closed.
+        leaves = why_it_leaves(now["leaves"], now["counts"]["on the way"], BEFORE_CLOSING)
+    else:
+        version, _ = used_program()
+        if log(): raise Stop("the store has a log beside it, so nothing is counted")
+        now = look(STORE)
+        rest, going = waits_in(STORE)
+        leaves = why_it_leaves([x[2] for x in rest], going, BEFORE_CLOSING) or ("the server has not got all changes" if now["counts"]["changes the server has not got"] else None)
+    say("version", version)
+    show("in the store", now["counts"])
+    quiet = in_session("idle", 20)
+    say("minutes since the computer was used", int(quiet["idle"] // 60))
+    say("windows of ours", quiet["windows"])
+    # The window saves a draft 0.9 seconds after the last letter. That one could not be saved is only seen in the window.
+    say("a draft that is open had time to be saved", yes(quiet["idle"] >= 60))
+    why = [w for w in (leaves, "the computer is in use" if quiet["idle"] < IDLE else None, "a program with the same name runs from another folder" if others else None) if w]
+    say("ready to close", yes(not why))
+    if why: say("why not", "; ".join(why))
+    if full: links()
+    return not why, now, bool(apps), bool(mails)
+
+
+def say_new_drafts_from(j):
+    """What its owner has to hear after the way back."""
+    say("planned messages that are drafts now", j.get("drafts of planned", 0))
 
 
 def say_new_drafts(j):
@@ -123,7 +185,10 @@ def lost(j):
         if j["step"].startswith("in") and since_then <= QUIET: return {}
         out = what_was_done(j)
         if here_only(STORE) != j["here only"]: out["marks that are only here and not as before"] = 1
-        if on_its_way(STORE): out["mail that is on its way"] = on_its_way(STORE)
+        # What was planned before the change is in the copy too, and is a draft after the way back.
+        out.pop("mail to send", None)
+        rest, others = waits_in(STORE)
+        if n := others + sum(x not in j.get("planned", []) for x in rest): out["mail that is on its way"] = n
         return out
     except sqlite3.DatabaseError: raise Stop("the store cannot be read, so it cannot be seen what would be lost. Let the owner say `anyway`. Nothing was moved") from None
 
@@ -225,6 +290,52 @@ def go_forward(j):
 def room_to_change(size): return size * 2 + size // 5 + 67_108_864 + KEEP_FREE
 
 
+def drop_ready():
+    """Only what is made of the copy, by its whole names."""
+    for e in ("", "-wal", "-shm", "-journal", ".lock"): pathlib.Path(str(BACK) + e).unlink(missing_ok=True)
+
+
+def make_ready(j, copy, path):
+    """What is to take the place of the store: the copy, where every planned message is a draft. It lies beside the store under a name that no program
+    opens, so nothing can leave from it. The program from before makes the drafts itself, and it sends nothing when it is asked for that."""
+    drop_ready()
+    with open(BACK, "xb") as b, open(copy, "rb") as a:
+        # Nobody else can read it, and that before there is anything in it.
+        if tool("icacls.exe", str(BACK), "/inheritance:r", "/grant:r", f"*{sid()}:F") is None: raise Stop("the copy cannot be closed to others")
+        while d := a.read(PART): b.write(d)
+        b.flush()
+        os.fsync(b.fileno())
+    if sum_of(BACK) != j["sum"]: raise Stop("the copy is not what it was")
+    j["ready"], j["drafts of planned"] = j["sum"], 0
+    if sum(map(bool, waits_in(BACK))) == 0: return
+    rest, others = waits_in(BACK)
+    if others: raise Stop(f"{others} on the way out in the copy, and could be sent twice")
+
+    def ask(*words):
+        try: r = subprocess.run([str(path), "--store", str(BACK), *words], stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+        except (OSError, subprocess.SubprocessError): raise Stop("the program from before does not answer") from None
+        if r.returncode: raise Stop("the program from before could not make a draft of a planned message")
+        return r.stdout
+    for x in json.loads(ask("scheduled", "--json"))["scheduled"]: ask("undo", str(x["undo"]))
+    if any((p := pathlib.Path(str(BACK) + e)).exists() and p.stat().st_size for e in ("-wal", "-journal")): raise Stop("the program from before did not end well with the copy")
+    if waits_in(BACK) != ([], 0): raise Stop("a planned message still waits in the copy, and could be sent twice")
+    now, was = look(BACK), j["before"]
+    if any(now[k] != was[k] for k in ("format", "mail", "texts", "accounts", "servers")) or now["ids"] != sorted({*was["ids"], *(x[1] for x in rest)}) or not whole(BACK): raise Stop("the copy is not as it was, apart from the planned messages")
+    for e in ("-wal", "-shm", "-journal", ".lock"): pathlib.Path(str(BACK) + e).unlink(missing_ok=True)
+    j["ready"], j["drafts of planned"] = sum_of(BACK), len(rest)
+
+
+def index_aside(j):
+    """The second index of the new version, that belongs to the store that is put aside. The program from before has no use for it."""
+    there = [e for e in ("-wal", "-journal", "-shm", "") if STORE.with_name("mail.db.search" + e).exists()]
+    if not there: return
+    if "index aside" not in j:
+        j["index aside"] = free_name(STORE.with_name(f"mail.db.search.of-format-{j['format']}")).name
+        write(NEWER, j)
+    for e in there: move(STORE.with_name("mail.db.search" + e), free_name(STORE.with_name(j["index aside"] + e)))
+    say("files of the second index that were put aside", len(there))
+
+
 def go_backward(j, anyway=False, by_itself=False):
     """The program from before, and the store too when it has the new format. All of it can be done again after any step of itself or of `in`, and it is
     seen that it can be done before anything is moved."""
@@ -240,13 +351,23 @@ def go_backward(j, anyway=False, by_itself=False):
     if not keeps:
         say_new_drafts(j)
         if copy.stat().st_size != j["size"] or sum_of(copy) != j["sum"]: raise Stop("the copy is not what it was. Nothing was moved")
-        none_waits_in(copy)
         if not anyway: none_lost(j)
-        if not BACK.exists() and STORE.exists() and shutil.disk_usage(STORE.parent).free < j["size"] + KEEP_FREE: raise Stop("there is too little room to put the copy back. Nothing was moved")
+        if not BACK.exists() and shutil.disk_usage(STORE.parent).free < j["size"] + KEEP_FREE: raise Stop("there is too little room to put the copy back. Nothing was moved")
+    if here != "old" and not has(old, j["old files"]): raise Stop("the old program is not whole. Nothing was moved")
+    version, path = used_program(PROGRAM if here == "old" else old)
+    if version != j["old"] or told(path)["store"] != j["before"]["format"]: raise Stop("the old program is another version. Nothing was moved")
+    if not keeps:
+        was, there = j["step"], stamp() if STORE.exists() else None
+        mark_newer(j, "back: the copy is to be made ready")
+        try:
+            make_ready(j, copy, path)
+            must_be_closed(also_log=False)
+            if there != (stamp() if STORE.exists() else None): raise Stop("the program has been used meanwhile")
+        except (Stop, OSError, ValueError, sqlite3.Error) as e:
+            drop_ready()
+            mark_newer(j, was)
+            raise Stop(f"{e if isinstance(e, Stop) else type(e).__name__}. Nothing was moved") from None
     if here != "old":
-        if not has(old, j["old files"]): raise Stop("the old program is not whole. Nothing was moved")
-        version, path = used_program(old)
-        if version != j["old"] or told(path)["store"] != j["before"]["format"]: raise Stop("the old program is another version. Nothing was moved")
         if here:
             mark_newer(j, "back: the new program is to be put aside")
             move(PROGRAM, free_name(PROGRAMS / f"Blood Mail format {j['format']} put aside"))
@@ -257,15 +378,6 @@ def go_backward(j, anyway=False, by_itself=False):
     say("the store is left as it is", "yes, because the old program can use it" if keeps else "no, the copy takes its place")
     if not keeps:
         # The old program does not touch a store that is too new for it, so nothing happens when it is opened now.
-        mark_newer(j, "back: the copy is to be put beside the store")
-        BACK.unlink(missing_ok=True)
-        with open(BACK, "xb") as b, open(copy, "rb") as a:
-            # Nobody else can read it, and that before there is anything in it.
-            if tool("icacls.exe", str(BACK), "/inheritance:r", "/grant:r", f"*{sid()}:F") is None: raise Stop("the copy cannot be closed to others")
-            while d := a.read(PART): b.write(d)
-            b.flush()
-            os.fsync(b.fileno())
-        if sum_of(BACK) != j["sum"]: raise Stop("the copy is not what it was")
         must_be_closed(also_log=False)
         if "aside" not in j: j["aside"] = free_name(STORE.with_name(f"mail.db.of-format-{j['format']}")).name
         mark_newer(j, "back: the new store is to be put aside")
@@ -273,15 +385,19 @@ def go_backward(j, anyway=False, by_itself=False):
         # The log first: beside another store it would be read as a part of that one.
         for e in ("-wal", "-journal", "-shm", ""):
             if pathlib.Path(str(STORE) + e).exists(): move(pathlib.Path(str(STORE) + e), pathlib.Path(str(aside) + e))
+        index_aside(j)
         mark_newer(j, "back: the copy is to be put in the place of the store")
         move(BACK, STORE)
-    else: BACK.unlink(missing_ok=True)
+    else:
+        if j["format"] != j["before"]["format"]: index_aside(j)
+        drop_ready()
     # What the new version had half made. It removes them itself too, when it starts.
     for n in ("mail.db.next", "mail.db.next-wal", "mail.db.next-shm", "mail.db.next-journal", "mail.db.next.lock", "mail.db.original.new", "mail.db.original.sum"):
         if n not in j["beside"]: (STORE.parent / n).unlink(missing_ok=True)
     if store_format() != j["before"]["format"]: raise Stop("the store does not have the old format")
-    if not keeps and sum_of(STORE) != j["sum"]: raise Stop("the store is not as it was")
+    if not keeps and (sum_of(STORE) != j["ready"] or waits_in(STORE)[0]): raise Stop("the store is not as it was")
     mark_newer(j, "back: done")
+    say_new_drafts_from(j)
     say("in place", f"{j['old']} with format {j['before']['format']}, {since()}")
 
 
@@ -313,10 +429,9 @@ def install_newer(archive, want, version, number, installed, copy_name):
     j["sum"] = sum_of(copy)
     if sum_of(STORE) != j["sum"]: raise Stop("the store has changed since the copy. Make a new copy")
     say("the copy is the same as the store", f"yes, {since()}")
-    none_waits_in(copy)
+    j["planned"] = none_leaves(copy, BEFORE_CHANGING)
     j["before"] = look(STORE)
     show("in the store before", j["before"]["counts"])
-    if on_its_way(STORE): raise Stop("something waits to be sent, or is on its way")
     if j["before"]["counts"]["changes the server has not got"]: raise Stop("the server has not got all changes yet. Open the program, let it finish, and close it")
     j["all"], j["here only"] = all_of(STORE), here_only(STORE)
     say("everything in the store has been read", since())
@@ -366,6 +481,7 @@ def go_on_newer():
 def take_back_newer(word="", by_itself=False):
     j = begun_newer()
     if j["step"] == "back: done" and stands(j) == "old":
+        say_new_drafts_from(j)
         say("in place", f"{used_program()[0]}, since before")
         return 0
     others_are_at_rest()
@@ -379,6 +495,7 @@ def say_lost():
     must_be_closed(also_log=False)
     if store_format() != j["before"]["format"]: say_new_drafts(j)
     done = lost(j)
+    say("planned messages that would be drafts after it", len(j.get("planned", [])) if store_format() != j["before"]["format"] else 0)
     if done: show("only in the new version", done)
     say("`back` can be used without losing anything", "NO" if done else "yes")
     return 0
@@ -415,9 +532,32 @@ def open_newer():
 
 
 def close_newer():
-    code = close()
-    if code == 0 and on_its_way(STORE): raise Stop("something is on its way out. It is closed, and `open` opens it again")
-    return code
+    """As `close` in swap.py, but what is planned for later stays planned."""
+    if not any(processes(PROGRAM)[:2]):
+        must_be_closed()
+        if not LEFT.exists(): write(LEFT, {"window": False, "daemon": False})
+        say("closed", "it was closed already")
+        count()
+    else:
+        ready, was, window, daemon = see(False)
+        if not ready: raise Stop("it is in use, or something is about to be sent. Nothing was closed")
+        if window or not LEFT.exists(): write(LEFT, {"window": window, "daemon": daemon and not window})
+        r = in_session("close", CLOSING, idle=IDLE)
+        if r["used"]: raise Stop("somebody uses the computer now. Nothing was closed")
+        apps, mails, _ = processes(PROGRAM)
+        if apps: raise Stop("the window did not close in time. Nothing was forced")
+        if mails: raise Stop(f"{len(mails)} of our other programs still run. Nothing was forced" + (", because other programs use the same console" if r["shared"] else ""))
+        for _ in range(20):
+            if not log(): break
+            time.sleep(0.5)
+        must_be_closed()
+        now = look(STORE)
+        show("in the store after", now["counts"])
+        say("drafts before and after", f"{len(was['ids'])} and {len(now['ids'])}, all are there: {yes(set(was['ids']) <= set(now['ids']))}")
+        say("closed", since())
+    try: none_leaves(STORE, WHEN_CLOSED)
+    except Stop as e: raise Stop(f"{e}. It is closed, and `open` opens it again") from None
+    return 0
 
 
 def main():

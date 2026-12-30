@@ -1,7 +1,7 @@
 # Tries newer.py in Windows with four versions and invented mail: one that is installed, a small change with the same format of the store, one that
 # stays beside the clock when its window is closed, and one with a newer format. First the released 0.1.3 is changed to the installed one with swap.py, so everything that lies there is what lies on a real
 # computer after that. All stores are made anew each time. For a machine that is thrown away. Every line that begins with RED is a mistake.
-#     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|sent|page|level|large|breaks GIGABYTES
+#     python -I -X utf8 try-newer.py FOLDER OLD SMALL TRAY NEW cuts|used|refused|chain|tray|sent|planned|page|level|large|breaks GIGABYTES
 # With `-small` after cuts, used, page, level or large the small change is what is installed: it came by same.py, on top of what came by swap.py.
 import pathlib, sys
 
@@ -39,12 +39,12 @@ for n, b in JOINED.items(): print("SUM", n, hashlib.sha256(b).hexdigest(), flush
 SOURCE = JOINED["newer"].decode()
 STEPS = re.findall(r'mark_newer\(j, "([^"]+)"\)', SOURCE)
 FORWARD = ["in: the new program is to be unpacked", "in: the old program is to be put aside", "in: the new program is to be put in its place", "in: the store is to be changed", "in: the store is to be compared", "done"]
-BACKWARD = ["back: the new program is to be put aside", "back: the old program is to be put in its place", "back: the copy is to be put beside the store", "back: the new store is to be put aside", "back: the copy is to be put in the place of the store", "back: done"]
+BACKWARD = ["back: the copy is to be made ready", "back: the new program is to be put aside", "back: the old program is to be put in its place", "back: the new store is to be put aside", "back: the copy is to be put in the place of the store", "back: done"]
 assert sorted(STEPS) == sorted(FORWARD + BACKWARD)
 BEFORE = b"def mark_newer(j, step):\n    pass  # the trial ends it before this is noted\n"
 AFTER = b"    write(NEWER, j)\n    pass  # the trial ends it after this is noted\n"
 HALF = (b'            if f.read_bytes() != d: raise Stop("a file was not written well")\n', b"            if m is all[2]: os._exit(9)\n")
-HALF_COPY = (b"            while d := a.read(PART): b.write(d)\n", b"            b.write(a.read(PART))\n            os._exit(9)\n")
+HALF_COPY = (b"        while d := a.read(PART): b.write(d)\n", b"        b.write(a.read(PART))\n        os._exit(9)\n")
 COMPARED = b'    mark_newer(j, "in: the store is to be compared")\n'
 HARM = COMPARED + b"    c = sqlite3.connect(STORE)\n    c.execute(\"DELETE FROM changes WHERE state LIKE 'local%'\")\n    c.commit()\n    c.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n    c.close()\n"
 
@@ -480,23 +480,31 @@ def refused():
     n = str(json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"][0]["draft"])
     h.mail("send", n, exe=h.exe)
     code, out = h.do("see")
-    ok("a message that can still be taken back is seen", "on the way 1" in out and line(out, "ready to close") == "NO", out)
+    ok("a message that can still be taken back is seen", "on the way 1" in out and line(out, "ready to close") == "NO" and "1 on the way out. Wait until it has left" in line(out, "why not"), out)
     code, out = h.do("close", change=[ALONE])
     ok("nothing is closed", code == 2 and "Nothing was closed" in out and ours() > 0, out)
     h.mail("undo", exe=h.exe)
-    h.mail("send", n, "--at", time.strftime("%Y-%m-%d", time.localtime(time.time() + 30 * 86400)), exe=h.exe)
+    h.mail("send", n, "--at", "in 50 minutes", exe=h.exe)
     code, out = h.do("close", change=[ALONE])
-    ok("nor when it goes at a chosen time", code == 2 and "at a chosen time 1" in out and ours() > 0, out)
+    ok("nor when it leaves within the hour, and it says why and when", code == 2 and "at a chosen time 1" in out and re.search(r"a planned message leaves at \d\d:\d\d, and that is too soon", line(out, "why not")) and "Nothing was closed" in out and ours() > 0, out)
     h.quit()
+    code, out = h.do("close")
+    ok("nor when the program is closed already", code == 2 and "too soon" in out, out)
+    h.mail("undo", exe=h.exe)
+    h.mail("send", n, "--at", "in 20 minutes", exe=h.exe)
     h.fresh()
     code, out = h.go()
-    ok("and nothing is put in place", code == 2 and "1 waits to be sent in the copy" in out and h.stands() == "old", out)
+    ok("and nothing is put in place", code == 2 and "too soon" in out and h.stands() == "old" and h.number("SELECT count(*) FROM posts") == 1, out)
+    h.write("UPDATE posts SET at = 0")
+    h.fresh()
+    code, out = h.go()
+    ok("nor when one leaves at once", code == 2 and "1 on the way out" in out and h.stands() == "old", out)
     h.write("UPDATE posts SET draft = 0, stage = 'filing'")
     code, out = h.do("close")
-    ok("sent mail that the server has no copy of is seen too", code == 2 and "on its way out" in out, out)
+    ok("sent mail that the server has no copy of is seen too", code == 2 and "1 on the way out" in out, out)
     h.fresh()
     code, out = h.go()
-    ok("and stops it", code == 2 and "1 waits to be sent in the copy" in out and h.stands() == "old", out)
+    ok("and stops it", code == 2 and "1 on the way out" in out and h.stands() == "old", out)
 
 
 def chain():
@@ -534,38 +542,165 @@ def chain():
     h.is_well("directly", "new")
 
 
+def waiting(h): return h.number("SELECT count(*) FROM posts")
+
+
 def sent():
-    """No message may go out twice because the copy comes back."""
+    """A message that is planned for later stays planned when it goes forward, and is a draft after every way back. Without a server."""
     h = Computer("sent", SIZE)
-    title("a message gets a time right before the program is closed")
+    title("a message that leaves soon gets its time right before the program is closed")
     h.do("open")
     n = str(json.loads(h.mail("drafts", "--json", exe=h.exe).stdout)["drafts"][0]["draft"])
-    day = time.strftime("%Y-%m-%d", time.localtime(time.time() + 30 * 86400))
-    asks = b'    r = in_session("close", CLOSING, idle=IDLE)\n'
-    code, out = h.do("close", change=[ALONE, (asks, f"    subprocess.run([str(used_program()[1]), '--store', str(STORE), 'send', {n!r}, '--at', {day!r}], capture_output=True, stdin=subprocess.DEVNULL)\n".encode() + asks)])
-    ok("it was ready, and is stopped when it has been closed", code == 2 and "ready to close: yes" in out and "waits to be sent" in out and ours() == 0, out)
-    h.fresh()
-    code, out = h.go()
-    ok("the copy is counted, and nothing is put in place", code == 2 and "1 waits to be sent in the copy" in out and h.stands() == "old", out)
-    h.is_well("after that", "old")
+    asks = b'        r = in_session("close", CLOSING, idle=IDLE)\n'
+    code, out = h.do("close", change=[ALONE, (asks, f"        subprocess.run([str(used_program()[1]), '--store', str(STORE), 'send', {n!r}, '--at', 'in 10 minutes'], capture_output=True, stdin=subprocess.DEVNULL)\n".encode() + asks)])
+    ok("it was ready, and is stopped when it has been closed", code == 2 and "ready to close: yes" in out and "too soon" in out and "`open` opens it again" in out and ours() == 0, out)
     code, out = h.do("open")
     ok("the window opens again, with the message still planned", code == 0 and "at a chosen time 1" in out, out)
     h.quit()
+    h.mail("undo", exe=h.exe)
+    h.mail("send", n, "--at", "in 6 hours", exe=h.exe)
 
-    title("a message that waited has been sent since")
+    title("a message for later does not stop it")
+    h.do("open")
+    code, out = h.do("close", change=[ALONE])
+    ok("it closes, and says that one stays planned", code == 0 and line(out, "ready to close") == "yes" and line(out, "planned messages that stay planned") == "1", out)
     h.fresh()
-    # As if nobody had counted before the change.
-    blind = [(b"    say(\"the copy is the same as the store\", f\"yes, {since()}\")\n    none_waits_in(copy)\n", b""), (b'    if on_its_way(STORE): raise Stop("something waits to be sent, or is on its way")\n', b"")]
-    code, out = h.go(change=blind)
-    ok("in place, with a message that waits", code == 0 and h.number("SELECT count(*) FROM posts") == 1, out)
-    h.write("DELETE FROM posts")
+    code, out = h.go()
+    ok("in place, and it is still planned", code == 0 and waiting(h) == 1 and line(out, "planned messages that stay planned") == "1", out)
+    h.is_well("forward", "new")
+    code, out = h.do("lost")
+    ok("it is said that it would be a draft", code == 0 and line(out, "planned messages that would be drafts after it") == "1" and "without losing anything: yes" in out, out)
+
+    def is_draft(what, out, count="1"):
+        ok(f"{what}: the old one stands there with the old format, nothing waits, and the message is a draft", h.stands() == "old" and h.number("PRAGMA user_version") == F1 and waiting(h) == 0 and h.number(f"SELECT gone FROM drafts WHERE id = {n}") == 0 and h.number("PRAGMA quick_check(1)") == "ok", (h.stands(), waiting(h)))
+        ok(f"{what}: it says how many", line(out, "planned messages that are drafts now") == count, out)
+        ok(f"{what}: nothing is half done", not [q.name for q in h.store.parent.iterdir() if "putting-back" in q.name])
+        gone = differs(h.copies / h.last / "mail.db", h.store)
+        ok(f"{what}: all else is as it was", set(gone) <= {"posts", "drafts", "undos", "audit"}, gone)
+        for q in h.store.parent.glob("mail.db.*of-format-*"): q.unlink()
+
+    def plan():
+        h.mail("send", n, "--at", "in 6 hours", exe=h.exe)
+        h.fresh()
+
+    index = ["mail.db.search" + e for e in ("", "-wal", "-shm")]
+    for x in index: h.store.with_name(x).write_bytes(x.encode())
+    code, out = h.do("back")
+    ok("back", code == 0, out)
+    aside = {q.name: q.read_bytes().decode() for q in h.store.parent.glob("mail.db.search*")}
+    ok("the second index was put aside, all of it, and none of it is removed", aside == {x.replace("search", f"search.of-format-{F2}"): x for x in index}, aside)
+    is_draft("back", out)
+    code, out = h.do("back")
+    ok("once more says the same", code == 0 and line(out, "planned messages that are drafts now") == "1", out)
+
+    title("it goes wrong, and goes back by itself")
+    plan()
+    code, out = h.go(change=[(COMPARED, HARM)])
+    ok("it went back", code == 2 and "nothing was changed" in out, out)
+    is_draft("by itself", out)
+
+    title("the way back is cut off at each step")
+    for where, change in [("in the middle of the copy", HALF_COPY)] + [(f"{'before' if early else 'after'} it noted `{x}`", cut(x, early)) for x in BACKWARD for early in (True, False)]:
+        plan()
+        code, out = h.go()
+        ok("in place", code == 0 and waiting(h) == 1, out)
+        code, out = h.do("back", change=[change])
+        ok(f"cut off {where}", code == 9, (code, out))
+        # The program from before can send only from a store that has its format and stands in the place of the store.
+        can = h.store.exists() and h.number("PRAGMA user_version") == F1 and waiting(h)
+        ok("the program from before finds nothing that it could send", not can, can)
+        code, out = h.do("back")
+        ok("`back` ends it", code == 0, out)
+        is_draft(where, out)
+
+    title("the program from before cannot make a draft of it")
+    plan()
+    code, out = h.go()
     was = sum_of(h.store)
-    for words in (), ("anyway",):
-        code, out = h.do("back", *words)
-        ok(f"`back {' '.join(words)}` says how many, and moves nothing", code == 2 and "1 waits to be sent in the copy" in out and h.stands() == "new" and sum_of(h.store) == was, out)
-    ok("nothing waits, so nothing goes out twice", h.number("SELECT count(*) FROM posts") == 0)
-    code, out = h.do("back", "anyway", change=[(b"        none_waits_in(copy)\n        if not anyway", b"        if not anyway")])
-    ok("without the count it would wait once more, so the count is what stops it", code == 0 and h.number("SELECT count(*) FROM posts") == 1, out)
+    code, out = h.do("back", change=[(b"    for x in json.loads(ask(\"scheduled\", \"--json\"))[\"scheduled\"]: ask(\"undo\", str(x[\"undo\"]))\n", b"")])
+    ok("then nothing is moved", code == 2 and "could be sent twice. Nothing was moved" in out and h.stands() == "new" and sum_of(h.store) == was and not list(h.store.parent.glob("*putting-back*")), out)
+    code, out = h.do("open")
+    ok("and the new one can be opened, where it is still planned", code == 0 and "at a chosen time 1" in out, out)
+    h.do("close", change=[ALONE])
+
+
+class Postbox:
+    """An invented mail server on this computer, that says how many messages it has been given."""
+
+    def __init__(self):
+        self.sent = 0
+        self.process = subprocess.Popen([os.environ["POSTBOX"]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        self.url = self.process.stdout.readline().strip()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for x in self.process.stdout:
+            if x.startswith("sent "): self.sent = int(x.split()[1])
+
+    def wait(self, count, most):
+        end = time.monotonic() + most
+        while self.sent < count and time.monotonic() < end: time.sleep(0.5)
+        return self.sent
+
+
+def planned():
+    """With a server that counts. One message is planned for a time that comes while the new version is there, and one for much later."""
+    h, box = Computer("planned", SIZE), Postbox()
+    try:
+        r = subprocess.run([str(h.exe), "--store", str(h.store), "account", "add", "Secretwork", box.url, "me@example.test", "--address", "alice@example.test"], input=b"invented\n", capture_output=True, env=h.env, timeout=120)
+        ok("an account at the invented server", r.returncode == 0, r.stderr.decode("utf-8", "replace"))
+        account = str(h.number("SELECT max(id) FROM accounts"))
+        h.mail("sync", exe=h.exe, may_fail=True)
+        numbers = []
+        for subject, when in ("Secretsoon", "in 4 minutes"), ("Secretlater", "in 6 hours"):
+            h.mail("write", "--account", account, "--to", "bo@example.test", "--subject", subject, "--body", "Once", exe=h.exe)
+            numbers.append(h.number("SELECT max(id) FROM drafts"))
+            h.mail("send", str(numbers[-1]), "--at", when, exe=h.exe)
+        ok("before: two are planned, and the server has got nothing", waiting(h) == 2 and box.sent == 0, (waiting(h), box.sent))
+        code, out = h.do("close")
+        ok("it does not begin, because one leaves within the hour", code == 2 and "too soon" in out, out)
+        # Nobody waits an hour here, so less time is asked for.
+        less = (b"60 * 60, 55 * 60, 30 * 60", b"3, 2, 1")
+        h.write("UPDATE changes SET state = 'done' WHERE state IN ('waiting', 'sending')")
+        h.fresh()
+        code, out = h.go(change=[less], show=True)
+        ok("during: both are planned in the new format, and nothing was sent", code == 0 and waiting(h) == 2 and box.sent == 0, (waiting(h), box.sent, out))
+        (h.work / "left.json").write_text('{"window": true, "daemon": false}')
+        code, out = h.do("open")
+        ok("the new one opens", code == 0, out)
+        ok("after: the one whose time has come is sent once", box.wait(1, 420) == 1, box.sent)
+        time.sleep(20)
+        code, out = h.do("close", change=[ALONE])
+        ok("it closes, and the other one stays planned", code == 0 and line(out, "planned messages that stay planned") == "1" and box.sent == 1, (box.sent, out))
+        code, out = h.do("undo")
+        ok("a script does not take it back, because it has been used", code == 2 and "has been used since the copy. Nothing was moved" in out and h.stands() == "new", out)
+        code, out = h.do("lost", show=True)
+        keep = h.top.with_name("used")
+        shutil.copytree(h.top, keep)
+
+        def back(change=None):
+            code, out = h.do("back", change=change, show=True)
+            if code == 2 and "that would be lost" in out: code, out = h.do("back", "anyway", change=change, show=True)
+            return code, out
+        code, out = back()
+        ok("the way back: both are drafts, nothing waits, and nothing was sent", code == 0 and waiting(h) == 0 and line(out, "planned messages that are drafts now") == "2" and all(h.number(f"SELECT gone FROM drafts WHERE id = {x}") == 0 for x in numbers) and box.sent == 1, (waiting(h), box.sent, out))
+        (h.work / "left.json").write_text('{"window": true, "daemon": false}')
+        code, out = h.do("open")
+        ok("the one from before opens", code == 0 and line(out, "version") == HERE_IS, out)
+        ok("RESULT: it runs for 120 s, and the server has got the message once", box.wait(2, 120) == 1, box.sent)
+        h.do("close", change=[ALONE])
+
+        title("the same without the drafts, to see that they are what helps")
+        shutil.rmtree(h.top)
+        shutil.copytree(keep, h.top)
+        code, out = back([(b"    if sum(map(bool, waits_in(BACK))) == 0: return\n", b"    return\n"), (b' or waits_in(STORE)[0]', b"")])
+        ok("back, and both wait again", code == 0 and waiting(h) == 2, (waiting(h), out))
+        (h.work / "left.json").write_text('{"window": true, "daemon": false}')
+        h.do("open")
+        ok("RESULT: then the server gets the message twice", box.wait(2, 120) == 2, box.sent)
+        h.do("close", change=[ALONE])
+    finally:
+        box.process.kill()
 
 
 def seen_windows():
@@ -933,7 +1068,7 @@ def breaks():
         red += not good
 
 
-try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "page": page, "level": level, "large": large, "breaks": breaks}[WHAT]()
+try: {"cuts": cuts, "used": used, "refused": refused, "chain": chain, "tray": tray, "sent": sent, "planned": planned, "page": page, "level": level, "large": large, "breaks": breaks}[WHAT]()
 finally:
     if ours(): print(f"      {ours()} of ours still run", flush=True)
 left = subprocess.run(["schtasks", "/Query", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
