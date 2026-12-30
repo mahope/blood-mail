@@ -133,7 +133,7 @@ def from_the_command_line():
     """Sent while there is no window: the store knows of it, so quitting asks about that too."""
     p = t.start("--tray")
     t.until(lambda: t.mail("status")[0] == 0, 20)
-    code, text = t.mail("write", "--to", "bo@example.test", "--subject", "Typed", "--body", "Hello", "--json")
+    code, text = t.mail("write", "--account", "1", "--to", "bo@example.test", "--subject", "Typed", "--body", "Hello", "--json")
     t.say("it is written", code == 0, text[:200] if code else "")
     draft = next((d["id"] for d in all_of(json.loads(drafts())) if d.get("subject") == "Typed"), None)
     before = sent()
