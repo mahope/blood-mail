@@ -347,7 +347,7 @@ def change():
         no_change("Kopien af din post blev ikke færdig.")
 
     stage = "changing"
-    code, out = while_it("Sætter den nye udgave ind, cirka 3 minutter", lambda: swap("in", str(HERE / ARCHIVE), SUMS[ARCHIVE], NEW, copy), lambda r: r[0] == 0)
+    code, out = while_it("Sætter den nye udgave ind, cirka 5 minutter", lambda: swap("in", str(HERE / ARCHIVE), SUMS[ARCHIVE], NEW, copy), lambda r: r[0] == 0)
     if code or not line("in place", out).startswith(NEW): old_one("Den nye udgave kom ikke på plads.")
     code, out = while_it("Tæller din post efter", lambda: swap("count"), lambda r: r[0] == 0 and same(before, line("in the store", r[1])))
     if not same(before, line("in the store", out)): old_one("Tallene passede ikke, da jeg talte efter.")
@@ -393,7 +393,7 @@ def main():
         if at_least(v): already(see)
         say(f"\nDu har Blood Mail {v}. Jeg skifter den ud med {NEW} sådan her:\n")
     say("  1. Blood Mail lukker.\n  2. Jeg laver en ekstra kopi af al din post.\n  3. Den nye udgave bliver sat ind.\n  4. Blood Mail åbner igen, og jeg tæller efter, at alt er med.\n")
-    say("Det tager cirka 10 minutter. Går noget galt, sætter jeg den gamle tilbage.\n")
+    say("Det tager 10-15 minutter. Går noget galt, sætter jeg den gamle tilbage.\n")
     say("Er du ved at skrive en mail, så se først i Blood Mail, at der står \"Saved\".\nStår der \"Not saved\", så luk dette vindue, og skriv til {who}.\n".replace("{who}", who()))
     say("Tryk Enter for at begynde. Vil du vente, så luk bare vinduet.\n")
     key("\r")
