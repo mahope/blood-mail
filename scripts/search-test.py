@@ -145,6 +145,14 @@ def without():
         if EARLIER:
             check(daemon(EARLIER, 0.5) == before, "the earlier program goes on with the same store")
             no_index("after the way back")
+            # A command of this version can meet a daemon that was started before it was installed.
+            d = subprocess.Popen([EARLIER, "--store", store, "daemon"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            try:
+                d.stdout.readline()
+                check(answers(MAIL) == before, "it finds the same through a daemon of the earlier version, also when something is missing")
+            finally:
+                d.send_signal(signal.SIGTERM)
+                check(d.wait(20) == 0, "the daemon ends when it is asked to")
         if LATER:
             switched_on(mail, home, store, env, no_index)
 

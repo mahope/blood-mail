@@ -33,6 +33,7 @@ ls "$SEEN" | grep -c runs >> "$SEEN/at-once"
 sleep 0.3
 if grep -qs hangs code; then cohort.bin 1 6 & cohort.bin 2 & wait; fi
 if grep -qs building code; then sleep 30; fi
+if grep -qs between code; then cohort.bin 0 & one=$!; sleep 2.5; kill "$one"; sleep 30; fi
 du -sm "$ROOM" 2>/dev/null | cut -f1 >> "$SEEN/most" || true
 rm "$SEEN/$$.runs"
 # In a copy the code is broken, so there the test fails, as it should. It can also be stopped for the time it took, or not notice.
@@ -121,10 +122,24 @@ done
 # No name is better than a wrong one.
 if LISTED=other BLOOD_JOB_SECONDS=4 scripts/test.sh a > "$dir/out"; then fail "a job that was stopped was not reported"; fi
 grep -q '^  number 3, for [0-9:]*: $' "$dir/out" && ! grep -q 'the third' "$dir/out" || { cat "$dir/out"; fail "a test of another package was named"; }
+# And with -k the numbers are not always those of the list.
+if BLOOD_JOB_SECONDS=4 scripts/test.sh -k or a > "$dir/out"; then fail "a job that was stopped was not reported"; fi
+grep -q '^Just before that 2 tests ran. With -k nobody can say which.$' "$dir/out" && ! grep -q 'the third' "$dir/out" || { cat "$dir/out"; fail "a test was named with -k"; }
+# When it is stopped between two tests, the last one that ran is told.
+echo between > code
+if BLOOD_JOB_SECONDS=5 scripts/test.sh a > "$dir/out"; then fail "a job that was stopped was not reported"; fi
+grep -q '^  number 1, for [0-9:]*: a.the first (or so)$' "$dir/out" || { cat "$dir/out"; fail "what ran last was forgotten"; }
 echo building > code
 if BLOOD_JOB_SECONDS=4 scripts/test.sh a > "$dir/out"; then fail "a job that was stopped was not reported"; fi
 grep -q '^No test ran just before that' "$dir/out" || { cat "$dir/out"; fail "nobody says that no test ran"; }
 rm -rf code build/db
+# The time can be made shorter, and never longer.
+for bad in 1201 9999 12000 99999999999999999999 0 01200 -5 1200s "1200 " x; do
+    code=0; BLOOD_JOB_SECONDS=$bad scripts/test.sh a > "$dir/out" 2>&1 || code=$?
+    [ "$code" = 64 ] && grep -q '^BLOOD_JOB_SECONDS is a number from 1 to 1200' "$dir/out" && [ ! -e build/db/a ] || { cat "$dir/out"; fail "a job may take '$bad' seconds"; }
+done
+for good in 1200 ""; do BLOOD_JOB_SECONDS=$good scripts/test.sh a > "$dir/out" 2>&1 || { cat "$dir/out"; fail "'$good' is not longer"; }; done
+rm -rf build/db
 
 # Four copies of 8 MB are expected to need 112 each. With room for two, two run at once. With room for none, one does.
 mkdir -p build/db/small; head -c 8M /dev/zero > build/db/small/cache
