@@ -55,6 +55,56 @@ int32_t mail_desk_clip(const uint8_t *text, size_t length, const uint8_t *html, 
     return done;
 }
 
+/* The dots as the clipboard wants them: from the bottom, blue first, and on white, because most programs do not look at how solid they are. */
+static HGLOBAL bitmap_of(const uint8_t *dots, size_t length, uint32_t wide, uint32_t high) {
+    if (wide == 0 || high == 0 || wide > 65535 || high > 65535 || (uint64_t)wide * high * 4 != length || length > 0x20000000) return NULL;
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + length);
+    if (!g) return NULL;
+    uint8_t *to = GlobalLock(g);
+    if (!to) { GlobalFree(g); return NULL; }
+    BITMAPINFOHEADER head = {0};
+    head.biSize = sizeof(head);
+    head.biWidth = (LONG)wide;
+    head.biHeight = (LONG)high;
+    head.biPlanes = 1;
+    head.biBitCount = 32;
+    head.biCompression = BI_RGB;
+    head.biSizeImage = (DWORD)length;
+    memcpy(to, &head, sizeof(head));
+    to += sizeof(head);
+    for (uint32_t y = 0; y < high; y += 1) {
+        const uint8_t *from = dots + (size_t)(high - 1 - y) * wide * 4;
+        for (uint32_t x = 0; x < wide; x += 1, from += 4, to += 4) {
+            uint32_t solid = from[3], rest = 255 - solid;
+            to[0] = (uint8_t)((from[2] * solid + 255 * rest + 127) / 255);
+            to[1] = (uint8_t)((from[1] * solid + 255 * rest + 127) / 255);
+            to[2] = (uint8_t)((from[0] * solid + 255 * rest + 127) / 255);
+            to[3] = 255;
+        }
+    }
+    GlobalUnlock(g);
+    return g;
+}
+
+int32_t mail_desk_picture(const uint8_t *png, size_t length, const uint8_t *dots, size_t dots_length, uint32_t wide, uint32_t high) {
+    UINT kind = RegisterClipboardFormatW(L"PNG");
+    HGLOBAL file = kind != 0 && length > 0 ? byte_copy(png, length) : NULL;
+    HGLOBAL bitmap = bitmap_of(dots, dots_length, wide, high);
+    int32_t done = -1;
+    HWND owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    if ((file || bitmap) && owner && OpenClipboard(owner)) {
+        if (EmptyClipboard()) {
+            if (file && SetClipboardData(kind, file)) { file = NULL; done = 1; }
+            if (bitmap && SetClipboardData(CF_DIB, bitmap)) { bitmap = NULL; done = 1; }
+        }
+        CloseClipboard();
+    }
+    if (owner) DestroyWindow(owner);
+    if (file) GlobalFree(file);
+    if (bitmap) GlobalFree(bitmap);
+    return done;
+}
+
 int32_t mail_desk_held(void) {
     int key = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
     return (GetAsyncKeyState(key) & 0x8000) != 0 ? 1 : 0;

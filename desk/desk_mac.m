@@ -15,6 +15,17 @@ int32_t mail_desk_clip(const uint8_t *text, size_t length, const uint8_t *html, 
     }
 }
 
+/* `ui` does this on a Mac. */
+int32_t mail_desk_picture(const uint8_t *png, size_t length, const uint8_t *dots, size_t dots_length, uint32_t wide, uint32_t high) {
+    (void)png;
+    (void)length;
+    (void)dots;
+    (void)dots_length;
+    (void)wide;
+    (void)high;
+    return 0;
+}
+
 int32_t mail_desk_held(void) { return 0; }
 
 int32_t mail_desk_drag(const uint8_t *paths, size_t length) {

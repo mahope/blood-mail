@@ -6,6 +6,10 @@
    1 is done, 0 is that this system cannot, and -1 is that it did not work now, as when another program has the clipboard. */
 int32_t mail_desk_clip(const uint8_t *text, size_t length, const uint8_t *html, size_t html_length);
 
+/* Puts a picture on the clipboard: as PNG, and as dots for programs that do not read that. `dots` has red, green, blue and how solid it is for
+   each, from the top. The same answers. */
+int32_t mail_desk_picture(const uint8_t *png, size_t length, const uint8_t *dots, size_t dots_length, uint32_t wide, uint32_t high);
+
 /* Whether the left button of the mouse is down now. */
 int32_t mail_desk_held(void);
 
