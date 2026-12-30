@@ -24,10 +24,10 @@ def x(*a):
     return run("xdotool", *a, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
 
 
-def in_app(home, n, name, look):
-    env = dict(os.environ, MAIL_LOOK=look, MAIL_PLAY=" ".join(["down"] * n + ["open"]), HOME=home, XDG_CONFIG_HOME=f"{home}/c", XDG_STATE_HOME=f"{home}/t")
+def in_app(home, name, look):
+    env = dict(os.environ, MAIL_LOOK=look, MAIL_PLAY="open", HOME=home, XDG_CONFIG_HOME=f"{home}/c", XDG_STATE_HOME=f"{home}/t")
     with open(f"{OUT}/{name}-{look}.log", "w") as log:
-        p = subprocess.Popen([APP, f"{home}/mail.db"], env=env, stdout=log, stderr=log)
+        p = subprocess.Popen([APP, f"{home}/{name}.db"], env=env, stdout=log, stderr=log)
         win = ""
         for _ in range(120):
             win = x("search", "--onlyvisible", "--name", "Blood Mail").split("\n")[-1]
@@ -38,7 +38,7 @@ def in_app(home, n, name, look):
             x("windowmove", win, 0, 0)
             x("windowsize", win, *SIZE)
             x("mousemove", SIZE[0] - 6, SIZE[1] - 6)
-            time.sleep(5)
+            time.sleep(6)
             run("import", "-window", "root", "-crop", f"{SIZE[0]}x{SIZE[1]}+0+0", "+repage", f"{OUT}/{name}-app-{look}.png")
         else:
             print(name, "no window", p.poll())
@@ -55,18 +55,19 @@ def main():
     run(sys.executable, f"{HERE}/mails.py", work, check=True)
     home = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "looks-home")
     os.makedirs(home, mode=0o700)
-    os.makedirs(f"{home}/eml")
     names = sorted(f[:-4] for f in os.listdir(work) if f.endswith(".eml"))
-    for n in names:
-        shutil.copy(f"{work}/{n}.eml", f"{home}/eml/")
     env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=f"{home}/c", XDG_STATE_HOME=f"{home}/t")
-    run(MAIL, "--store", f"{home}/mail.db", "import", "--account", "home", "--address", "ida@example.com", f"{home}/eml", env=env, check=True)
+    # Each has a store of its own, so that opening it is one step.
+    for n in names:
+        os.makedirs(f"{home}/{n}")
+        shutil.copy(f"{work}/{n}.eml", f"{home}/{n}/")
+        run(MAIL, "--store", f"{home}/{n}.db", "import", "--account", "home", "--address", "ida@example.com", f"{home}/{n}", env=env, check=True)
     for n in names:
         run(CHROME, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars", "--host-resolver-rules=MAP * ~NOTFOUND", f"--window-size={ROOM},1900", f"--screenshot={OUT}/{n}-chrome.png", f"file://{work}/{n}.html", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for look in ("light", "dark"):
-        for i, n in enumerate(names):
+        for n in names:
             if look == "light" or n[:2] in ("03", "05", "10", "15"):
-                in_app(home, i, n, look)
+                in_app(home, n, look)
                 print(n, look, flush=True)
 
 
