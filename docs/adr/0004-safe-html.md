@@ -198,3 +198,7 @@ Every step reads forward only, and looking back goes no further than the 100 ope
 - A picture behind something that a rule hides at first and shows later can be fetched when it is shown. So the app must fetch all the images it was asked for at
   once, and not each when the view wants it. The step that shows HTML in the app must have a test of that.
 - Hidden text is not removed. It is in the text version too, and is a question for what an agent is shown.
+
+A message can still find a mistake in the code that places or draws it, and that ends the program. So its number is in a small file
+beside the store until it has been seen in the window. One that is there at the next start is shown as text, with a line that says why,
+until the owner asks for its HTML. See `app/mark.blood`.
