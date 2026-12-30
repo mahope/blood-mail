@@ -214,6 +214,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `B` | Take back what an agent is sending |
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
+| `Ctrl+F` | Find words in the open message and the rest of its thread. `Enter` goes to the next one, `Shift+Enter` to the one before. In a list it searches all mail |
 | `Ctrl` with `+`, `-` or `0` | Everything larger, smaller, or as large as the system has it |
 | `V` | Update now, when there is a new version |
 | `Ctrl+K` or `/` | Search, go to a folder, or find a command |
