@@ -143,8 +143,10 @@ not encrypted. The files of the store, and the folder it makes for them, are clo
 store that an earlier version made on Linux keeps the files as they were, so its folder must be closed.
 
 A search finds words by how they start. Put a word in quotes to find only that word, or several to find them in that
-order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `in:`, `date:`, `before:`, `after:` and `account:`
-narrow it down. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
+order. `from:`, `to:`, `subject:`, `file:`, `has:attachment`, `is:unread`, `is:read`, `is:starred`, `label:`, `in:`, `date:`, `before:`, `after:` and `account:`
+narrow it down. `label:` takes the whole name of a label, or its last part, with quotes around a name with spaces. The window shows the labels of a
+thread on its line, two of them and how many more, where the whole subject leaves room for them, and over the open mail those of the line, up
+to twenty, where pressing one searches for it. `in:` takes the name of a folder, or `inbox`, `archive`, `sent`, `drafts`, `bin` or `spam`. All accounts and folders are
 searched, also the bin and spam; `-in:bin -in:spam` leaves those out. Where the server does not say which folders those are, they are known by
 their names, and the search says which it left out. When some mail is not on the computer yet or could not be read, or an account has stopped,
 the search says so. `date:` takes a day, a month, a year, words such as `yesterday` and `last-7-days`, or `2026-01..2026-03`. A `-` before a word
@@ -199,6 +201,9 @@ their keys, but `Ctrl+K` does. The keys:
 | Right button, menu key, `Shift+F10` | What can be done with what is there: a message, words, a link, a picture, a file, a folder |
 | `E`, `Z` | Archive, undo |
 | `Del` or `#` | Delete: move to the bin |
+| `Shift+V` | Move to a folder. Write part of its name. Those used last come first |
+| `B` | Star, or take the star off the thread |
+| `!` | Mark as spam. In the folder for spam: not spam, so back where it was |
 | `H`, `Shift+H` | Snooze the thread, or see what is snoozed |
 | `Y` | See who waits for an answer |
 | `I` | Say that the thread needs no answer. In the bin: put back where it was |
@@ -218,7 +223,7 @@ their keys, but `Ctrl+K` does. The keys:
 | `G` | All inboxes |
 | `S` | See what an agent asks to send. Then `Ctrl+Enter` sends it, and `N` does not |
 | `Ctrl+Shift+Y` | Send once more what can have arrived already, after the window has said so. Also while you write |
-| `B` | Take back what an agent is sending |
+| `B` | Take back what an agent is sending, as long as it can be |
 | `Ctrl+Shift+H` | Stop all agents at once |
 | `T` | Light or dark |
 | `V` | Update now, when there is a new version |
@@ -233,9 +238,14 @@ Unread mail from people is bold. What a list or a machine sent has only the mark
 A message that comes now with an old date, because it was held up on the way or because a clock was wrong, is at the top too, with the date it has: "Dated 3 Dec 2019".
 Without that it would be far down in the list, and nobody would see it. When many come at once, somebody has moved old mail to the account, and they stay where their dates put them.
 
-When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I` and `U` are about all of them. That is one step for
+When lines are marked, a row under the list says how many, and `M`, `E`, `Del`, `H`, `I`, `U`, `B`, `!` and `Shift+V` are about all of them. That is one step for
 `Z`. When some could not be done, the others are, and you are told how many and why. `Esc` lets go of the marks. They follow
 the threads when new mail comes in, and are gone when you go somewhere else or search. On a Mac, `Cmd` does the same as `Ctrl`.
+
+When no folder has the name that you write for `Shift+V`, it makes one. The menu of the right button on a folder makes one in it, gives it another name, or deletes it when it is empty; `Ctrl+K` does the same for the folder that is open.
+Labels are in `Ctrl+K` and in the menu of the right button. One that is on all the lines is taken off, and a new name makes a label. Only what of a
+thread is in the list is moved: your answers stay in sent mail. An account that only reads keeps its mail where it is, and says so. A star
+on it is kept on this computer.
 
 After a change a line at the bottom says what was done, with a button for `Z`. It stays for ten seconds, and as long as the pointer is on it.
 Several changes right after each other are one line, and `Z` takes them back one by one. Later, "Undo" with what it undoes is near the top of `Ctrl+K`.
@@ -587,6 +597,7 @@ password it is `mail account sending 1 smtps://smtp.gmail.com`. What you signed 
 build/mail archive 1885266562394960                        # takes it out of the inbox, and nothing else
 build/mail label Travel 1885266562394960                   # puts a label on, and makes it if it is not there
 build/mail move 12 1885266562394960 --from 9               # puts on the label of folder 12 and takes off that of 9
+build/mail spam 1885266562394960                           # to the folder for spam. With --off, back where it was
 build/mail folder make 1 Travel/Norway
 build/mail folder rename 12 Trips                          # and those inside it
 build/mail folder remove 12                                # the mail stays. This cannot be undone
@@ -791,9 +802,11 @@ a daemon that runs for days, a power cut and macOS. More in [the decision about 
 | [spikes/html](spikes/html) | Can Windows' web view show hostile HTML mail without scripts or network traffic? |
 | [patches](patches) | Fixes to Blood that are reported upstream but not released yet |
 
-Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, folders can be made, renamed and
-removed only where they are labels, as at Gmail, and mail in other
-character sets that was fetched by an older version keeps the subject, the name and the search words that were noted then.
+Known limits: a message over the size limit in [core/limits.blood](core/limits.blood) is not added, a folder that is not a label
+can be removed only when it is empty, and mail in other
+character sets that was fetched by an older version keeps the subject, the name and the search words that were noted then. A window that
+talks to a program from version 0.1.9 or older, which still runs in the background, gets no labels from it, and a search with `label:` looks
+for those words in the mail instead. Quit the program and start it again, so that both are the same version.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to help, and [SECURITY.md](SECURITY.md) how to report a hole.
 [PRIVACY.md](PRIVACY.md) says what the program sends and to whom, which is not much.
