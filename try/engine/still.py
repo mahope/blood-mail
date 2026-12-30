@@ -10,8 +10,7 @@ assert t.count(at) == 1
 t = t.replace(at, at + "        while try_stands_still(w.asked) {}\n")
 t += """
 priv fn try_stands_still(asked: [u8]) -> bool {
-    let word: str = "trystandstill"
-    let w: [u8] = std.bytes.of_str(word)
+    let w: Vec<u8> = std.bytes.of_str("trystandstill")
     let i: u64 = 0
     while i + w.len() <= asked.len() {
         let n: u64 = 0
