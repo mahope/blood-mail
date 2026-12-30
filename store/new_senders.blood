@@ -1,0 +1,157 @@
+namespace store
+
+// Mail from somebody who has never written before, in a place of its own until the owner has said yes or no to who it is from. Off until the owner
+// asks for it. Nothing is moved and no server is told: the messages stay in the inbox there, and only the lists here leave them out. Who is new is
+// found out once, when a message comes, and is a fact about the message. See docs/adr/0028-things.md.
+
+/// Their places, after those of the marks. The program fills them, and nobody can put a thread there.
+pub const NEW_SENDERS: i64 = 10
+pub const KEPT_OUT: i64 = 11
+
+/// The fact that a message is from somebody new: the address, in small letters.
+pub const NEW_FROM: str = "new-from"
+/// The thing that says that new senders are kept apart.
+priv const APART: str = "new-senders"
+/// The thing with the answer about one address.
+priv const ANSWER: str = "let-in"
+
+/// A thread that is not in the inbox because of who it is from. `out` is that the owner said no.
+@derive(Copy, Eq)
+priv struct Held { thread: i64, account: i64, newest: i64, out: bool }
+
+priv fn answer_name(address: str) -> str { "let-in-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(address)))}" }
+
+/// One word out of the value of a thing, or nothing when it cannot be read, such as from a later version.
+priv fn word_of(value: str, key: str) -> str {
+    let read: Option<std.json.Value> = try std.json.decode_value_bytes(value, 2)
+    let .Some(.Object { keys, values }) = read else { return "" }
+    for i in 0..keys.len() { if keys[i] == key && values[i] is .Str { value: word } { return word.clone() } }
+    ""
+}
+
+pub fn Store.keeps_apart(mut s: Store) -> bool needs { std.sys.Fs } fails { Error } { apart_since(mut s)? is .Some(_) }
+
+/// Since when new senders are kept apart. Nobody who had mail here before that is new.
+priv fn apart_since(mut s: Store) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    if s.thing(APART)? is .Some(t) { .Some(number_in(word_of(t.value, "since"))) } else { .None }
+}
+
+/// Keeps new senders apart from now on, or no more. Then all of their mail is in the inbox. Gives the number to undo it with, or `.None` when nothing
+/// was different.
+pub fn Store.set_apart(mut s: Store, on: bool, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    if !on { return s.drop_things([APART.clone()], actor, action, now)? }
+    if s.keeps_apart()? { return .None }
+    // Those who were left without an answer the last time have been in the inbox since then.
+    let said: Map<str, bool> = answers(mut s)?
+    let old: bsqlite.RowSet = rows(mut s, "SELECT message, value FROM message_facts WHERE kind = ?", [txt(NEW_FROM)])?
+    s.note_messages([(int(old, i, 0), "") for i in 0..old.len() if said.get_cloned(text(old, i, 1)) is .None], NEW_FROM)?
+    s.keep_things([Thing { name: APART.clone(), kind: APART.clone(), value: thing_with([("since", "$now")]) }], actor, action, now)?
+}
+
+priv fn thing_with(words: Vec<(str, str)>) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    for (key, value) in words { w.field_str(key, value) }
+    w.end_object()
+    w.finish()
+}
+
+/// What the owner has said about each address: whether its mail is let in.
+priv fn answers(mut s: Store) -> Map<str, bool> needs { std.sys.Fs } fails { Error } {
+    let out: Map<str, bool> = Map.new()
+    for t in s.things(ANSWER)? {
+        let (address, is): (str, str) = (word_of(t.value, "address"), word_of(t.value, "in"))
+        if address.len() > 0 && (is == "yes" || is == "no") { let _ = out.insert(address, is == "yes") }
+    }
+    out
+}
+
+/// Lets everybody in who was new in these threads, or keeps their mail out of the inbox. It is about all that they have sent and will send.
+pub fn Store.let_in(mut s: Store, threads: Vec<i64>, yes: bool, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let list: Vec<str> = []
+    for t in threads {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT f.value FROM messages m JOIN message_facts f ON f.message = m.id WHERE m.thread = ? AND f.kind = ?", [num(t), txt(NEW_FROM)])?
+        for i in 0..r.len() { if !list.contains(text(r, i, 0)) { list.push(text(r, i, 0)) } }
+    }
+    if list.len() == 0 { fail .Invalid { why: "nobody in it is a new sender" } }
+    s.keep_things([Thing { name: answer_name(a), kind: ANSWER.clone(), value: thing_with([("address", a.clone()), ("in", if yes { "yes" } else { "no" })]) } for a in list], actor, action, now)?
+}
+
+/// A message is about to be noted as one from this address. When that is somebody new, it says so.
+priv fn note_new_sender(mut s: Store, account: i64, id: i64, from: str, date: i64, folders: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    let .Some(since) = apart_since(mut s)? else { return }
+    let address: str = from.lower()
+    if address.len() > LONGEST_ADDRESS || !core.is_one_address(address) { return }
+    let inbox: bool = false
+    for f in folders { if text(rows(mut s, "SELECT role FROM folders WHERE id = ?", [num(f)])?, 0, 0) == "inbox" { inbox = true } }
+    if !inbox || is_own(mut s, account, address)? { return }
+    let said: str = if s.thing(answer_name(address))? is .Some(t) { word_of(t.value, "in") } else { "" }
+    if said == "yes" { return }
+    // Old mail that is fetched for the first time says that its sender is not new.
+    if said != "no" && (date < since || is_known(mut s, address, id)?) { return }
+    note_in(mut s, id, NEW_FROM, address)?
+}
+
+/// Whether there was mail from this address before the message `but`, or to it. Not what is in spam or in the bin, and not what was from somebody new then.
+priv fn is_known(mut s: Store, address: str, but: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    if wrote_to(mut s, address)? { return true }
+    if rows(mut s, "SELECT message FROM message_facts WHERE kind = ? AND value = ? LIMIT 1", [txt(NEW_FROM), txt(address)])?.len() > 0 { return false }
+    ints(mut s, "SELECT m.id FROM messages m WHERE lower(m.address) = ? AND m.id <> ? AND NOT EXISTS (SELECT 1 FROM placed p JOIN folders f ON f.id = p.folder WHERE p.message = m.id AND f.role IN ('junk', 'trash')) LIMIT 1", [txt(address), num(but)])?.len() > 0
+}
+
+priv fn wrote_to(mut s: Store, address: str) -> bool needs { std.sys.Fs } fails { Error } {
+    for a in ints(mut s, "SELECT id FROM accounts", [])? { if ints(mut s, "SELECT wrote FROM people WHERE account = ? AND address = ? AND wrote > 0", [num(a), txt(address)])?.len() > 0 { return true } }
+    false
+}
+
+/// The threads that are kept out of the inbox, the newest first. One where somebody has written who is not new, or the owner, is never held.
+priv fn held(mut s: Store) -> Vec<Held> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Held> = []
+    if apart_since(mut s)? is .None { return out }
+    let said: Map<str, bool> = answers(mut s)?
+    let r: bsqlite.RowSet = rows(mut s, "SELECT f.message, f.value, m.thread, m.account FROM message_facts f JOIN messages m ON m.id = f.message WHERE f.kind = ? ORDER BY f.message DESC", [txt(NEW_FROM)])?
+    let wrote: Map<str, bool> = Map.new()
+    let mail: Set<i64> = Set.new()
+    let at: Map<i64, u64> = Map.new()
+    for i in 0..r.len() {
+        let (id, address, thread): (i64, str, i64) = (int(r, i, 0), text(r, i, 1), int(r, i, 2))
+        let is: Option<bool> = said.get_cloned(address)
+        if is == .Some(true) { continue }
+        if is is .None {
+            let knows: bool = wrote.get_cloned(address) ?? wrote_to(mut s, address)?
+            let _ = wrote.insert(address, knows)
+            if knows { continue }
+        }
+        let _ = mail.insert(id)
+        if at.get_cloned(thread) is .Some(k) { out[k].out = out[k].out && is is .Some(_) } else {
+            let _ = at.insert(thread, out.len())
+            out.push(Held { thread, account: int(r, i, 3), newest: id, out: is is .Some(_) })
+        }
+    }
+    let kept: Vec<Held> = []
+    for h in out {
+        let all: bool = true
+        for id in ints(mut s, "SELECT id FROM messages WHERE thread = ?", [num(h.thread)])? { if !mail.contains(id) { all = false } }
+        if all && ints(mut s, "SELECT m.id FROM messages m JOIN placed p ON p.message = m.id JOIN folders f ON f.id = p.folder WHERE m.thread = ? AND f.role = 'inbox' LIMIT 1", [num(h.thread)])?.len() > 0 { kept.push(h) }
+    }
+    kept
+}
+
+/// The threads in one of the two places, the one with the newest message first. `before` is as in [[Store.own_threads]].
+pub fn Store.held_threads(mut s: Store, place: i64, accounts: Vec<i64>, before: Option<i64>, limit: u64) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
+    let folders: Vec<i64> = scope_folders(mut s, .Inboxes { accounts: accounts.clone() })?
+    let out: Vec<ThreadRow> = []
+    for h in held(mut s)? {
+        if out.len() == limit { break }
+        if h.out != (place == KEPT_OUT) || !accounts.contains(h.account) || h.newest >= (before ?? std.i64.MAX) { continue }
+        if thread_row(mut s, h.thread, folders, .None)? is .Some(row) { out.push(row.clone()) }
+    }
+    out
+}
+
+/// How many threads there are in each of the two places.
+pub fn Store.held_counts(mut s: Store, accounts: Vec<i64>) -> (i64, i64) needs { std.sys.Fs } fails { Error } {
+    let (new, out): (i64, i64) = (0, 0)
+    for h in held(mut s)? { if accounts.contains(h.account) { if h.out { out += 1 } else { new += 1 } } }
+    (new, out)
+}

@@ -1,0 +1,223 @@
+namespace movein
+
+// The data files of Outlook (.pst), from Microsoft's open specification [MS-PST]. Only reading. The file is as hostile as mail: each
+// number is looked at before it is used, and there are limits on depth, count and size.
+
+/// Entries of the two indexes together.
+priv const MOST_ENTRIES: u64 = 3_000_000
+priv const MOST_LEVELS: u64 = 12
+/// Bytes of one value, such as a file in a message.
+pub const MOST_VALUE: u64 = 67_108_864
+priv const MOST_BLOCKS: u64 = 20_000
+priv const MOST_SUBNODES: u64 = 20_000
+
+/// One block in the file.
+@derive(Copy)
+priv struct Spot { at: u64, len: u64 }
+
+/// One entry of the node index.
+@derive(Copy)
+pub struct Node { pub id: u64, pub data: u64, pub sub: u64, pub parent: u64 }
+
+pub struct Pst {
+    pub wide: bool
+    crypt: u64
+    blocks: Map<u64, Spot>
+    pub nodes: Vec<Node>
+    index: Map<u64, u64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotPst {
+    /// It does not start as an Outlook data file does.
+    Other
+    /// A kind of data file that is not read: the newest .ost files.
+    Kind
+    Broken
+}
+
+/// Little-endian number, and 0 where the data ends before it.
+priv fn number(data: [u8], at: u64, size: u64) -> u64 {
+    if at > data.len() || data.len() - at < size { return 0 }
+    let n: u64 = 0
+    for i in 0..size { n = n * 256 + data[at + size - 1 - i].to_u64() }
+    n
+}
+
+priv fn read_exactly(fd: std.os.Fd, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let part: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: Vec<u8> = []
+    let done: u64 = 0
+    while done < len {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, at + done, len - done, mut part)
+        let .Ok(n) = got else { return .None }
+        if n == 0 { return .None }
+        out.append_copy(part.view_of().to_vec())
+        part = std.bytes.Bytes.new()
+        done += n
+    }
+    .Some(out)
+}
+
+/// Reads the header and both indexes.
+pub fn open_pst(fd: std.os.Fd) -> Pst needs { std.sys.Fs } fails { NotPst } {
+    let head: Vec<u8> = read_exactly(fd, 0, 516) ?? fail .Other
+    if head[0..4] != b"!BDN" { fail .Other }
+    let version: u64 = number(head, 10, 2)
+    if version != 14 && version != 15 && version < 23 { fail .Kind }
+    if version >= 36 { fail .Kind }
+    let wide: bool = version >= 23
+    let crypt: u64 = number(head, if wide { 513 } else { 461 }, 1)
+    if crypt > 2 { fail .Kind }
+    let p: Pst = Pst { wide, crypt, blocks: Map.new(), nodes: [], index: Map.new() }
+    let block_root: u64 = if wide { number(head, 240, 8) } else { number(head, 204, 4) }
+    let node_root: u64 = if wide { number(head, 224, 8) } else { number(head, 196, 4) }
+    let seen: Set<u64> = Set.new()
+    let count: u64 = 0
+    p.page(fd, block_root, 0x80, MOST_LEVELS, mut seen, mut count)?
+    p.page(fd, node_root, 0x81, MOST_LEVELS, mut seen, mut count)?
+    for i in 0..p.nodes.len() { let _ = p.index.insert(p.nodes[i].id, i) }
+    p
+}
+
+/// One page of an index, and those below it.
+priv fn Pst.page(mut p: Pst, fd: std.os.Fd, at: u64, kind: u64, levels: u64, mut seen: Set<u64>, mut count: u64) needs { std.sys.Fs } fails { NotPst } {
+    if levels == 0 || !seen.insert(at) { fail .Broken }
+    let page: Vec<u8> = read_exactly(fd, at, 512) ?? fail .Broken
+    let trailer: u64 = if p.wide { 496 } else { 500 }
+    if number(page, trailer, 1) != kind { fail .Broken }
+    let meta: u64 = if p.wide { 488 } else { 496 }
+    let entries: u64 = number(page, meta, 1)
+    let size: u64 = number(page, meta + 2, 1)
+    let level: u64 = number(page, meta + 3, 1)
+    let w: u64 = if p.wide { 8 } else { 4 }
+    let least: u64 = if level > 0 { 3 * w } else if kind == 0x80 { 2 * w + 4 } else { 3 * w + 4 }
+    if size < least || entries * size > meta { fail .Broken }
+    for i in 0..entries {
+        count += 1
+        if count > MOST_ENTRIES { fail .Broken }
+        let from: u64 = i * size
+        if level > 0 {
+            p.page(fd, number(page, from + 2 * w, w), kind, levels - 1, mut seen, mut count)?
+        } else if kind == 0x80 {
+            let id: u64 = number(page, from, w)
+            let _ = p.blocks.insert(id - id % 2, Spot { at: number(page, from + w, w), len: number(page, from + 2 * w, 2) })
+        } else {
+            let id: u64 = number(page, from, 4)
+            let data: u64 = number(page, from + w, w)
+            let sub: u64 = number(page, from + 2 * w, w)
+            p.nodes.push(Node { id, data, sub, parent: number(page, from + 3 * w, 4) })
+        }
+    }
+}
+
+pub fn Pst.node(p: Pst, id: u64) -> Option<Node> {
+    let i: u64 = p.index.get(id) ?? return .None
+    .Some(p.nodes[i])
+}
+
+/// The bytes of a block, readable.
+priv fn Pst.block(p: Pst, fd: std.os.Fd, id: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let spot: Spot = p.blocks.get(id - id % 2) ?? return .None
+    if spot.len == 0 || spot.len > 8192 { return .None }
+    let data: Vec<u8> = read_exactly(fd, spot.at, spot.len) ?? return .None
+    // Blocks that list other blocks are never scrambled.
+    if id / 2 % 2 == 0 { unscramble(mut data, p.crypt, id) }
+    .Some(data)
+}
+
+/// The data of a node: one block, or the blocks that a list of blocks names.
+pub fn Pst.data(p: Pst, fd: std.os.Fd, id: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let out: Vec<Vec<u8>> = []
+    let size: u64 = 0
+    p.collect(fd, id, 3, mut out, mut size)
+    out
+}
+
+priv fn Pst.collect(p: Pst, fd: std.os.Fd, id: u64, levels: u64, mut out: Vec<Vec<u8>>, mut size: u64) needs { std.sys.Fs } {
+    if id == 0 || levels == 0 || out.len() >= MOST_BLOCKS || size > MOST_VALUE { return }
+    let data: Vec<u8> = p.block(fd, id) ?? return
+    if id / 2 % 2 == 0 {
+        size += data.len()
+        out.push(data)
+        return
+    }
+    if number(data, 0, 1) != 1 { return }
+    let w: u64 = if p.wide { 8 } else { 4 }
+    let n: u64 = number(data, 2, 2)
+    for i in 0..std.num.min(n, data.len() / w) {
+        if 8 + (i + 1) * w > data.len() { break }
+        p.collect(fd, number(data, 8 + i * w, w), levels - 1, mut out, mut size)
+    }
+}
+
+/// The nodes that belong to a node, such as the files of a message.
+pub fn Pst.subnodes(p: Pst, fd: std.os.Fd, id: u64) -> Vec<Node> needs { std.sys.Fs } {
+    let out: Vec<Node> = []
+    p.list_subnodes(fd, id, 3, mut out)
+    out
+}
+
+priv fn Pst.list_subnodes(p: Pst, fd: std.os.Fd, id: u64, levels: u64, mut out: Vec<Node>) needs { std.sys.Fs } {
+    if id == 0 || levels == 0 || out.len() >= MOST_SUBNODES { return }
+    let data: Vec<u8> = p.block(fd, id) ?? return
+    if number(data, 0, 1) != 2 { return }
+    let level: u64 = number(data, 1, 1)
+    let n: u64 = number(data, 2, 2)
+    let w: u64 = if p.wide { 8 } else { 4 }
+    let start: u64 = if p.wide { 8 } else { 4 }
+    let size: u64 = if level > 0 { 2 * w } else { 3 * w }
+    for i in 0..n {
+        let at: u64 = start + i * size
+        if at + size > data.len() || out.len() >= MOST_SUBNODES { break }
+        if level > 0 {
+            p.list_subnodes(fd, number(data, at + w, w), levels - 1, mut out)
+        } else {
+            out.push(Node { id: number(data, at, 4), data: number(data, at + w, w), sub: number(data, at + 2 * w, w), parent: 0 })
+        }
+    }
+}
+
+priv fn unscramble(mut data: Vec<u8>, crypt: u64, id: u64) {
+    if crypt == 0 { return }
+    let back: Vec<u8> = [0u8 for _ in 0..256]
+    for i in 0..256 { back[SCRAMBLE[i].to_u64()] = i.to_u8() }
+    if crypt == 1 {
+        for b in mut data { b = back[b.to_u64()] }
+        return
+    }
+    let key: u64 = id % 4_294_967_296
+    // The two halves of the key, mixed bit by bit.
+    let w: u64 = ((key.to_u32()) ^ (key / 65_536).to_u32()).to_u64() % 65_536
+    for byte in mut data {
+        let low: u64 = w % 256
+        let high: u64 = w / 256
+        let b: u64 = SCRAMBLE[(byte.to_u64() + low) % 256].to_u64()
+        let c: u64 = MIX[(b + high) % 256].to_u64()
+        let d: u64 = back[(c + 256 - high) % 256].to_u64()
+        byte = ((d + 256 - low) % 256).to_u8()
+        w = (w + 1) % 65_536
+    }
+}
+
+priv const SCRAMBLE: [u8; 256] = [
+    65, 54, 19, 98, 168, 33, 110, 187, 244, 22, 204, 4, 127, 100, 232, 93, 30, 242, 203, 42, 116, 197, 94, 53, 210, 149, 71, 158, 150, 45, 154, 136,
+    76, 125, 132, 63, 219, 172, 49, 182, 72, 95, 246, 196, 216, 57, 139, 231, 35, 59, 56, 142, 200, 193, 223, 37, 177, 32, 165, 70, 96, 78, 156, 251,
+    170, 211, 86, 81, 69, 124, 85, 0, 7, 201, 43, 157, 133, 155, 9, 160, 143, 173, 179, 15, 99, 171, 137, 75, 215, 167, 21, 90, 113, 102, 66, 191,
+    38, 74, 107, 152, 250, 234, 119, 83, 178, 112, 5, 44, 253, 89, 58, 134, 126, 206, 6, 235, 130, 120, 87, 199, 141, 67, 175, 180, 28, 212, 91, 205,
+    226, 233, 39, 79, 195, 8, 114, 128, 207, 176, 239, 245, 40, 109, 190, 48, 77, 52, 146, 213, 14, 60, 34, 50, 229, 228, 249, 159, 194, 209, 10, 129,
+    18, 225, 238, 145, 131, 118, 227, 151, 230, 97, 138, 23, 121, 164, 183, 220, 144, 122, 92, 140, 2, 166, 202, 105, 222, 80, 26, 17, 147, 185, 82, 135,
+    88, 252, 237, 29, 55, 73, 27, 106, 224, 41, 51, 153, 189, 108, 217, 148, 243, 64, 84, 111, 240, 198, 115, 184, 214, 62, 101, 24, 68, 31, 221, 103,
+    16, 241, 12, 25, 236, 174, 3, 161, 20, 123, 169, 11, 255, 248, 163, 192, 162, 1, 247, 46, 188, 36, 104, 117, 13, 254, 186, 47, 181, 208, 218, 61,
+]
+
+priv const MIX: [u8; 256] = [
+    20, 83, 15, 86, 179, 200, 122, 156, 235, 101, 72, 23, 22, 21, 159, 2, 204, 84, 124, 131, 0, 13, 12, 11, 162, 98, 168, 118, 219, 217, 237, 199,
+    197, 164, 220, 172, 133, 116, 214, 208, 167, 155, 174, 154, 150, 113, 102, 195, 99, 153, 184, 221, 115, 146, 142, 132, 125, 165, 94, 209, 93, 147, 177, 87,
+    81, 80, 128, 137, 82, 148, 79, 78, 10, 107, 188, 141, 127, 110, 71, 70, 65, 64, 68, 1, 17, 203, 3, 63, 247, 244, 225, 169, 143, 60, 58, 249,
+    251, 240, 25, 48, 130, 9, 46, 201, 157, 160, 134, 73, 238, 111, 77, 109, 196, 45, 129, 52, 37, 135, 27, 136, 170, 252, 6, 161, 18, 56, 253, 76,
+    66, 114, 100, 19, 55, 36, 106, 117, 119, 67, 255, 230, 180, 75, 54, 92, 228, 216, 53, 61, 69, 185, 44, 236, 183, 49, 43, 41, 7, 104, 163, 14,
+    105, 123, 24, 158, 33, 57, 190, 40, 26, 91, 120, 245, 35, 202, 42, 176, 175, 62, 254, 4, 140, 231, 229, 152, 50, 149, 211, 246, 74, 232, 166, 234,
+    233, 243, 213, 47, 112, 32, 242, 31, 5, 103, 173, 85, 16, 206, 205, 227, 39, 59, 218, 186, 215, 194, 38, 212, 145, 29, 210, 28, 34, 51, 248, 250,
+    241, 90, 239, 207, 144, 182, 139, 181, 189, 192, 191, 8, 151, 30, 108, 226, 97, 224, 198, 193, 89, 171, 187, 88, 222, 95, 223, 96, 121, 126, 178, 138,
+]

@@ -3,82 +3,184 @@ namespace terminal
 /// How many messages are saved at a time, and how many bytes of them are in memory at once.
 priv const BATCH: u64 = 200
 priv const BATCH_BYTES: u64 = 8_388_608
-priv const DEEPEST: u64 = 20
 
 /// What `import` was told.
 struct Import { paths: Vec<str>, account: str, address: str, seen: bool }
 
-/// Adds files to an account. Each batch is saved before the next one is read.
+/// The messages that wait to be saved in one folder: those that are read, or those that are not.
+priv struct Waiting { mail: Vec<Vec<u8>>, size: u64 }
+
+/// What came of it.
+priv struct Brought {
+    account: i64
+    added: u64
+    known: u64
+    too_large: u64
+    unreadable: u64
+    /// Deleted in the other program.
+    deleted: u64
+    /// Appointments, contacts and other things that are no mail.
+    not_mail: u64
+    folder: str
+    read: Waiting
+    unread: Waiting
+}
+
+priv fn Brought.send(mut b: Brought, mut d: Door, what: Import, seen: bool, now: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let files: Vec<Vec<u8>> = []
+    if seen {
+        files = b.read.mail.clone()
+        b.read = Waiting { mail: [], size: 0 }
+    } else {
+        files = b.unread.mail.clone()
+        b.unread = Waiting { mail: [], size: 0 }
+    }
+    if files.len() == 0 { return }
+    let out: actions.Output = d.run(.Import { account: what.account.clone(), address: what.address.clone(), files, seen, folder: b.folder.clone() }, now)?
+    if out is .Imported { account: a, added: n, known: k, too_large: t } {
+        b.account = a
+        b.added += n
+        b.known += k
+        b.too_large += t
+    }
+}
+
+priv fn Brought.send_all(mut b: Brought, mut d: Door, what: Import, now: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    b.send(mut d, what, true, now)?
+    b.send(mut d, what, false, now)?
+}
+
+priv fn Brought.take(mut b: Brought, mut d: Door, what: Import, folder: str, move raw: Vec<u8>, seen: bool, now: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    if folder != b.folder {
+        b.send_all(mut d, what, now)?
+        b.folder = folder.clone()
+    }
+    let size: u64 = raw.len()
+    // A large message is a batch of its own, so the line to the daemon is never too long.
+    if seen {
+        if b.read.mail.len() > 0 && (b.read.mail.len() >= BATCH || b.read.size + size > BATCH_BYTES) { b.send(mut d, what, true, now)? }
+        b.read.size += size
+        b.read.mail.push(raw)
+    } else {
+        if b.unread.mail.len() > 0 && (b.unread.mail.len() >= BATCH || b.unread.size + size > BATCH_BYTES) { b.send(mut d, what, false, now)? }
+        b.unread.size += size
+        b.unread.mail.push(raw)
+    }
+}
+
+/// Adds mail from files to an account: single messages, mbox files, folders of Thunderbird and data files of Outlook. Each batch is
+/// saved before the next one is read.
 fn bring_in(mut d: Door, what: Import, json: bool, now: i64) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
-    let files: Vec<str> = []
-    for p in what.paths { find(p, 0, mut files)? }
-    if files.len() == 0 { fail .NotFound { what: "any .eml file" } }
-    let (added, known, too_large, unreadable, id) = (0u64, 0u64, 0u64, 0u64, 0i64)
-    let i: u64 = 0
-    while i < files.len() {
-        let batch: Vec<Vec<u8>> = []
-        let size: u64 = 0
-        while i < files.len() && batch.len() < BATCH && size < BATCH_BYTES {
-            let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(files[i])
-            if stat is .Some(st) && st.len > core.MAX_MESSAGE {
-                too_large += 1
-                i += 1
-                continue
+    let sources: Vec<movein.Source> = []
+    for p in what.paths {
+        let found: Result<(), movein.Missing> = try movein.sources(p, mut sources)
+        if found is .Err(why) {
+            match why {
+                .Nothing => { fail .NotFound { what: p.clone() } }
+                .Unreadable => { fail .Failed { why: "cannot read $p" } }
             }
-            // A large file is a batch of its own, so the line to the daemon is never too long.
-            if stat is .Some(st) && batch.len() > 0 && size + st.len > BATCH_BYTES { break }
-            let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(files[i], core.MAX_MESSAGE)
-            if raw is .Some(b) {
-                size += b.len()
-                batch.push(b.view_of().to_vec())
-            } else { unreadable += 1 }
-            i += 1
-        }
-        let out: actions.Output = d.run(.Import { account: what.account.clone(), address: what.address.clone(), files: batch, seen: what.seen }, now)?
-        if out is .Imported { account: a, added: n, known: k, too_large: t } {
-            id = a
-            added += n
-            known += k
-            too_large += t
         }
     }
+    if sources.len() == 0 { fail .NotFound { what: "any mail to move in" } }
+    let b: Brought = Brought { account: 0, added: 0, known: 0, too_large: 0, unreadable: 0, deleted: 0, not_mail: 0, folder: "", read: Waiting { mail: [], size: 0 }, unread: Waiting { mail: [], size: 0 } }
+    for source in sources {
+        match source.kind {
+            .Eml => bring_eml(mut b, mut d, what, source, now)?,
+            .Mbox => bring_mbox(mut b, mut d, what, source, now)?,
+            .Pst => bring_pst(mut b, mut d, what, source, now)?,
+        }
+    }
+    b.send_all(mut d, what, now)?
     if json {
         let w: std.json.Writer = std.json.Writer.new()
         w.begin_object()
-        w.field_i64("account", id)
-        w.field_u64("added", added)
-        w.field_u64("known", known)
-        w.field_u64("too_large", too_large)
-        w.field_u64("unreadable", unreadable)
+        w.field_i64("account", b.account)
+        w.field_u64("added", b.added)
+        w.field_u64("known", b.known)
+        w.field_u64("too_large", b.too_large)
+        w.field_u64("unreadable", b.unreadable)
+        w.field_u64("deleted", b.deleted)
+        w.field_u64("not_mail", b.not_mail)
         w.end_object()
         return "${w.finish()}\n"
     }
-    let line: str = "added $added"
-    if known > 0 { line.push(", already there $known") }
-    if too_large > 0 { line.push(", too large $too_large") }
-    if unreadable > 0 { line.push(", not readable $unreadable") }
+    let line: str = "added ${b.added}"
+    if b.known > 0 { line.push(", already there ${b.known}") }
+    if b.too_large > 0 { line.push(", too large ${b.too_large}") }
+    if b.unreadable > 0 { line.push(", not readable ${b.unreadable}") }
+    if b.deleted > 0 { line.push(", deleted in the other program ${b.deleted}") }
+    if b.not_mail > 0 { line.push(", not mail ${b.not_mail}") }
     "$line\n"
 }
 
-/// A file named on the command line, or every .eml file in a folder, in order of name. Links inside
-/// a folder are not followed.
-priv fn find(path: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { actions.Refusal } {
-    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-    let .Some(st) = move stat else { fail .NotFound { what: path.clone() } }
-    if !(st.kind is .Dir) {
-        out.push(path.clone())
+priv fn bring_eml(mut b: Brought, mut d: Door, what: Import, source: movein.Source, now: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(source.path)
+    if stat is .Some(st) && st.len > core.MAX_MESSAGE {
+        b.too_large += 1
         return
     }
-    if depth > DEEPEST { return }
-    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
-    let .Some(entries) = move listed else { fail .Failed { why: "cannot read $path" } }
-    let names: Vec<str> = []
-    let folders: Vec<str> = []
-    for e in entries {
-        if e.kind is .Dir { folders.push(e.name.clone()) } else if e.kind is .File && e.name.lower().ends_with(".eml") { names.push(e.name.clone()) }
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(source.path, core.MAX_MESSAGE)
+    if raw is .Some(bytes) { b.take(mut d, what, source.folder, bytes.view_of().to_vec(), what.seen, now)? } else { b.unreadable += 1 }
+}
+
+priv fn bring_mbox(mut b: Brought, mut d: Door, what: Import, source: movein.Source, now: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(source.path, .Read)
+    let .Ok(fd) = move opened else {
+        b.unreadable += 1
+        return
     }
-    names.sort()
-    folders.sort()
-    for n in names { out.push("$path/$n") }
-    for f in folders { find("$path/$f", depth + 1, mut out)? }
+    let r: Result<(), actions.Refusal> = try mbox_messages(mut b, mut d, what, source, fd, now)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+priv fn mbox_messages(mut b: Brought, mut d: Door, what: Import, source: movein.Source, fd: std.os.Fd, now: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let file: movein.MboxFile = movein.MboxFile.new()
+    while true {
+        let next: Result<Option<movein.Cut>, std.sys.IoError> = try file.next(fd)
+        let .Ok(got) = move next else {
+            b.unreadable += 1
+            return
+        }
+        let .Some(cut) = move got else { return }
+        match cut {
+            .TooLarge => { b.too_large += 1 }
+            .Mail { raw } => {
+                let marks: movein.Marks = movein.marks_of(raw)
+                if marks.deleted { b.deleted += 1 } else { b.take(mut d, what, source.folder, raw.clone(), marks.seen && what.seen, now)? }
+            }
+        }
+    }
+}
+
+priv fn bring_pst(mut b: Brought, mut d: Door, what: Import, source: movein.Source, now: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(source.path, .Read)
+    let .Ok(fd) = move opened else {
+        b.unreadable += 1
+        return
+    }
+    let r: Result<(), actions.Refusal> = try pst_messages(mut b, mut d, what, source, fd, now)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+priv fn pst_messages(mut b: Brought, mut d: Door, what: Import, source: movein.Source, fd: std.os.Fd, now: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { actions.Refusal } {
+    let opened: Result<movein.PstFile, movein.NotPst> = try movein.PstFile.open(fd)
+    let file: movein.PstFile = match move opened {
+        .Ok(f) => f,
+        .Err(why) => match why {
+            .Other => { fail .Invalid { why: "${source.path} is not a data file of Outlook" } }
+            .Kind => { fail .Invalid { why: "${source.path} is a kind of Outlook file that is not read. Export it from Outlook as .pst" } }
+            .Broken => { fail .Invalid { why: "${source.path} is damaged, so nothing could be read from it" } }
+        },
+    }
+    while true {
+        let .Some(item) = file.next(fd) else { return }
+        match item {
+            .TooLarge => { b.too_large += 1 }
+            .Unreadable => { b.unreadable += 1 }
+            .NotMail => { b.not_mail += 1 }
+            .Mail { folder, raw, seen } => { b.take(mut d, what, folder, raw.clone(), seen && what.seen, now)? }
+        }
+    }
 }

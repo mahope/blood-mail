@@ -1,0 +1,138 @@
+namespace sync
+
+// An account that only reads, against servers that count every request that could change something.
+
+/// Reads, flags, archives, or takes the last of it back.
+priv fn mark_here(mut s: store.Store, account: i64, mut r: std.rand.Rng, mut done: Vec<i64>) needs { std.sys.Fs } fails { store.Error } {
+    let ids: Vec<i64> = []
+    for f in s.folders(.Some(account))? { for m in s.messages(.Folder { id: f.id }, .None, 100)? { ids.push(m.id) } }
+    if ids.len() == 0 { return }
+    if done.len() > 0 && r.below(4) == 0 {
+        // It can have been changed since, there or here.
+        let _ = try s.undo(done[r.below(done.len())])
+        return
+    }
+    let some: Vec<i64> = [ids[r.below(ids.len())], ids[r.below(ids.len())]]
+    let what: store.Change = match r.below(3) { 0 => .Seen { on: r.below(3) > 0 }, 1 => .Flagged { on: r.below(3) > 0 }, _ => .Archive }
+    if s.change_some(some, what, "owner", "test", NOW)?.0 is .Some(u) { done.push(u) }
+}
+
+/// Does something that the server is told, with a message that is neither in the bin nor in spam there, and takes it back in one of the
+/// ways there are. The server hears of it or not in between. At the end its mail is as it was.
+priv fn there_and_back(mut s: store.Store, account: i64, url: str, b: std.sync.Mutex<fake.Box>, mut r: std.rand.Rng) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { store.Error } {
+    let away: Vec<str> = [fake.place_for(b, "trash"), fake.place_for(b, "junk")]
+    let ids: Vec<i64> = []
+    for f in s.folders(.Some(account))? {
+        for m in s.messages(.Folder { id: f.id }, .None, 100)? {
+            let raw: Vec<u8> = s.raw(m.id)?
+            for i in fake.items(b) { if i.raw == raw && !i.folders.view_of().any({ x => away.contains(x) }) && !ids.contains(m.id) { ids.push(m.id) } }
+        }
+    }
+    if ids.len() == 0 { return false }
+    let id: i64 = ids[r.below(ids.len())]
+    let row: store.Row = s.message(id)?
+    let names: Vec<i64> = [f.id for f in s.folders(.Some(account))? if f.role == "inbox" || f.role == "junk" || f.role.len() == 0]
+    // Not every server says which folder is its bin.
+    let bin: bool = s.folders(.Some(account))?.view_of().any({ f => f.role == "trash" })
+    let what: store.Change = match r.below(if bin { 6 } else { 3 }) { 0 => .Seen { on: !row.seen }, 1 => .Flagged { on: !row.flagged }, 2 => .Move { folder: names[r.below(names.len())] }, _ => .Bin }
+    let first: Option<i64> = s.change([id], what, "owner", "test", NOW)?
+    let _ = run(mut s, account, url, r.below(9))?
+    let way: u64 = if what is .Bin { r.below(3) } else { 0 }
+    if way > 0 {
+        let second: Option<i64> = s.change([id], .PutBack, "owner", "test", NOW)?
+        let _ = run(mut s, account, url, r.below(9))?
+        if way == 1 { return true }
+        if second is .Some(u) { let _ = s.undo(u)? }
+        let _ = run(mut s, account, url, r.below(9))?
+    }
+    if first is .Some(u) { let _ = s.undo(u)? }
+    let _ = run(mut s, account, url, r.below(9))?
+    true
+}
+
+test "whatever is marked in an account that only reads, its server is asked to change nothing, also when it may be changed later" (seed: u64) {
+    for way in [Way.Jmap, IMAPS[seed % 5], .Labels] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        let wrong: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+        let ran: bool = with_way(way, seed, { b, url =>
+            try {
+                let r: std.rand.Rng = std.rand.seeded(seed)
+                for n in 0..12 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                if way != .Labels { let _ = fake.make_place(b, "Trash", "trash") }
+                let a: i64 = 0
+                let done: Vec<i64> = []
+                {
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    a = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, true)?
+                }
+                fake.go_wrong(b, 15)
+                for round in 0..10 {
+                    // A program that starts, and stops at any moment.
+                    let s: store.Store = store.Store.open("/mail.db")?
+                    defer s.close()
+                    for _ in 0..r.below(4) { mark_here(mut s, a, mut r, mut done)? }
+                    let _ = run(mut s, a, url, r.below(12))?
+                    for _ in 0..r.below(3) { mark_here(mut s, a, mut r, mut done)? }
+                    for k in 0..r.below(3) { act_there(b, mut r, 100 + round * 10 + k) }
+                    if r.below(6) == 0 { fake.forget(b) }
+                    fake.answer_late(b, r.below(3))
+                }
+                fake.go_wrong(b, 0)
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let there: Vec<str> = theirs(b)
+                let idle: bool = run(mut s, a, url, 400)?
+                let quiet: bool = fake.writes(b) == 0 && s.outbox_count(a)? == 0
+                // The account is opened. Nothing that was marked before that goes, and undoing it is not told either.
+                let looks: Vec<str> = mine(mut s, a)?
+                s.set_read_only(a, false)?
+                let open: bool = run(mut s, a, url, 400)?
+                let same: bool = mine(mut s, a)? == looks
+                // What is done now is told, and when it is taken back, the server has what it had, and not what was marked here.
+                let real: bool = true
+                for _ in 0..4 { real = there_and_back(mut s, a, url, b, mut r)? && real }
+                let calm: bool = run(mut s, a, url, 400)?
+                let had: bool = !real || (theirs(b) == there && fake.writes(b) > 0)
+                let here: bool = mine(mut s, a)? == looks
+                let last: u64 = fake.writes(b)
+                for u in done { let _ = try s.undo(u) }
+                let still: bool = run(mut s, a, url, 400)?
+                let untouched: bool = theirs(b) == there && fake.writes(b) == last && s.outbox_count(a)? == 0 && s.notices(99)?.len() == 0
+                let list: Vec<str> = [what.clone() for (what, well) in [("idle", idle), ("quiet", quiet), ("open", open), ("same", same), ("calm", calm), ("had", had), ("here", here), ("still", still), ("untouched", untouched)] if !well]
+                for x in s.check()? { list.push(x.clone()) }
+                wrong.with { mut w => for x in list { w.push("$way $x") } }
+                true
+            }
+        })
+        assert std.sync.Mutex.into_inner(move wrong) == [] && ran
+    } } }
+}
+
+test "with every mark taken back, an account that only reads is as its server again" (seed: u64) {
+    for way in [Way.Jmap, IMAPS[seed % 5], .Labels] { provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } { provide { std.sys.MemFs } {
+        assert with_way(way, seed, { b, url =>
+            try {
+                let r: std.rand.Rng = std.rand.seeded(seed)
+                for n in 0..8 { let _ = fake.add(b, letter(n), 900 + n.to_i64(), "f0") }
+                let s: store.Store = store.Store.open("/mail.db")?
+                defer s.close()
+                let a: i64 = s.add_server("work", "alice@example.test", store.Login { url: url.clone(), user: "alice" }, true)?
+                let _ = run(mut s, a, url, 100)?
+                let ids: Vec<i64> = [m.id for m in s.messages(.Inboxes { accounts: [a] }, .None, 99)?]
+                let done: Vec<i64> = []
+                for _ in 0..12 {
+                    let what: store.Change = match r.below(3) { 0 => .Seen { on: r.below(3) > 0 }, 1 => .Flagged { on: r.below(3) > 0 }, _ => .Archive }
+                    if s.change([ids[r.below(ids.len())], ids[r.below(ids.len())]], what, "owner", "test", NOW)? is .Some(u) { done.push(u) }
+                }
+                let marked: bool = mine(mut s, a)? != theirs(b)
+                for i in 0..done.len() { let _ = s.undo(done[done.len() - 1 - i])? }
+                let back: bool = mine(mut s, a)? == theirs(b)
+                let _ = fake.add(b, letter(50), 990, "f0")
+                // Everything is read from the server again.
+                s.start_again(a, "")?
+                let idle: bool = run(mut s, a, url, 400)?
+                ids.len() == 8 && marked && back && idle && fake.writes(b) == 0 && s.check()?.len() == 0 && mine(mut s, a)? == theirs(b)
+            }
+        })
+    } } }
+}
