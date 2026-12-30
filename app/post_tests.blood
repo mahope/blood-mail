@@ -255,52 +255,139 @@ test "size and look: the window hears how it went with each choice, when nothing
     }
 }
 
+/// The connection breaks once, when a request with this in it is sent.
+priv layer Breaks(move broken: std.sync.Shared<std.sync.Mutex<bool>>, move at: str): std.sys.Net needs { std.sys.Net } {
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if at.len() > 0 && std.text.from_utf8_lossy(a).contains(at) && !broken.with_mutex({ mut x => std.mem.replace(mut x, true) }) { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    ..
+}
+
+/// What came of an errand that opens the message that was picked in a search, and goes on with the list.
+priv struct Picked { s: State, chosen: i64, firsts: Vec<Answer>, answer: Option<Answer>, broken: bool }
+
+/// Does that with a daemon. The connection breaks once at `at`, and `meanwhile` is what the owner does when the message is there.
+priv fn opened_hit(read: MarkRead, at: str, meanwhile: |mut State| -> ()) -> Picked needs { own.Guard, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, store.Error, actions.Refusal } {
+    let dir: str = new_place()?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let (.Some(inward), .Some(outward)) = (daemon.Bell.new(), daemon.Bell.new()) else { assert false }
+    let config: daemon.Config = daemon.Config { store: "$dir/mail.db", vault: vault.Vault.at("$dir/mail.db.passwords", "$dir/config/key"), pace: PACE, limits: net.Limits {}, transport: daemon.Transport.here() }
+    let (s, chosen, opens): (State, i64, Option<Errand>) = (State.new(), 0, .None)
+    {
+        let db: store.Store = store.Store.open(config.store)?
+        defer db.close()
+        let files: Vec<Vec<u8>> = [std.bytes.of_str("From: Ida <ida@example.test>\r\nTo: me@example.com\r\nSubject: S$i\r\nDate: Wed, 2 Dec 2026 10:00:${i + 10} +0000\r\nMessage-ID: <s$i@example.test>\r\n\r\nzebra\r\n") for i in 0..30]
+        let _ = actions.run(mut db, actions.Caller.owner(), .Import { account: "home", address: "me@example.com", files, seen: false }, NOW)?
+        s = started(mut db)
+        s.choices.mark_read = read
+        play_all(mut s, mut db, [.Palette, .Typed { text: "zebra" }])
+        chosen = s.hits[2].message
+        send_all(mut s, [.PickEntry { entry: .Hit { message: chosen } }])
+        opens = the_opening(mut s, mut db)
+    }
+    let .Some(e) = opens else { assert false }
+    let post: std.sync.Shared<std.sync.Mutex<Post>> = Post.new()
+    let broken: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    post.with_mutex({ mut p => p.errand = .Some(e.clone()) })
+    let (firsts, answer): (Vec<Answer>, Option<Answer>) = ([], .None)
+    scope {
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+            provide { std.sys.Net = Breaks(broken.share(), at.clone()) } { only_attends(config, dir, leave, post, inward, outward) }
+        }
+        let end: u64 = std.sys.Clock.now() + 20_000_000_000
+        while answer is .None && std.sys.Clock.now() < end {
+            outward.hush()
+            let (a, b): (Option<Answer>, Option<Answer>) = post.with_mutex({ mut p => (std.mem.replace(mut p.answer, .None), std.mem.replace(mut p.first, .None)) })
+            if b is .Some(x) {
+                s.take_first(x)
+                if firsts.len() == 0 { meanwhile(mut s) }
+                firsts.push(x.clone())
+            }
+            answer = a
+            if answer is .None { let _ = try net.pause(.Some(outward.fd()), .None, end) }
+        }
+        leave.store(true, .Release)
+        inward.ring()
+        std.tasks.Task.join_ok(move t)
+    }
+    inward.close()
+    outward.close()
+    let was: bool = broken.with_mutex({ mut x => x })
+    std.sync.Shared.release_mutex(move broken)
+    std.sync.Shared.release_mutex(move post)
+    Picked { s, chosen, firsts, answer, broken: was }
+}
+
 test "found: the message comes from the daemon before the rest of the list, and both come" {
     provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let dir: str = new_place()?
-        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let p: Picked = opened_hit(.Never, "", { mut _ => })?
+        assert p.firsts.len() == 1 && p.firsts[0].errand.what is .Open && p.firsts[0].failed is .None
+        assert p.s.letters.view_of().any({ l => l.message == p.chosen }) && p.s.awaits(.More) && p.s.items.len() < 30
+        // The message is not asked for once more with the list.
+        let .Some(b) = p.answer.clone() else { assert false }
+        assert b.errand.what is .More && !b.errand.opens && !b.got.view_of().any({ g => g is .Thread })
+        p.s.take(b)
+        assert p.s.items.len() == 30
+    }
+}
+
+test "found: when the connection is lost between the message and the list, only the list is asked for again" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: Picked = opened_hit(.Soon, "\"query\"", { mut s =>
+            // The owner folds it, and it has been read for long enough. The owner says that it is unread after that.
+            for l in mut s.letters { l.open = false }
+            if s.unmarked is .Some(u) { s.been_read(u.turn) }
+            s.todo = [d.clone() for d in s.todo if !(d is .ReadNow)]
+        })?
+        assert p.broken && p.firsts.len() == 1
+        assert p.s.letters.len() == 1 && !p.s.letters[0].open
+        // Nothing counts anew until it is read.
+        assert p.s.unmarked is .None && !p.s.todo.view_of().any({ d => d is .ReadNow })
+        let .Some(b) = p.answer.clone() else { assert false }
+        p.s.take(b)
+        assert b.errand.what is .More && p.s.items.len() == 30 && !p.s.letters[0].open && p.s.unmarked is .None
+    }
+}
+
+test "found: a message is shown also when the connection is lost while it is marked as read" {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p: Picked = opened_hit(.Now, "\"partly\"", { mut _ => })?
+        assert p.broken && p.firsts.len() == 1 && p.firsts[0].failed is .None
+        assert p.s.letters.view_of().any({ l => l.message == p.chosen })
+        let .Some(b) = p.answer.clone() else { assert false }
+        p.s.take(b)
+        assert p.s.items.len() == 30
+    }
+}
+
+test "found: a message and a list that come in the same turn are both taken in, the message first" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, Zone } {
         let (.Some(inward), .Some(outward)) = (daemon.Bell.new(), daemon.Bell.new()) else { assert false }
-        let config: daemon.Config = daemon.Config { store: "$dir/mail.db", vault: vault.Vault.at("$dir/mail.db.passwords", "$dir/config/key"), pace: PACE, limits: net.Limits {}, transport: .Socket }
-        let (s, chosen, opens): (State, i64, Option<Errand>) = (State.new(), 0, .None)
-        {
-            let db: store.Store = store.Store.open(config.store)?
-            defer db.close()
-            let files: Vec<Vec<u8>> = [std.bytes.of_str("From: Ida <ida@example.test>\r\nTo: me@example.com\r\nSubject: S$i\r\nDate: Wed, 2 Dec 2026 10:00:${i + 10} +0000\r\nMessage-ID: <s$i@example.test>\r\n\r\nzebra\r\n") for i in 0..30]
-            let _ = actions.run(mut db, actions.Caller.owner(), .Import { account: "home", address: "me@example.com", files, seen: true }, NOW)?
-            s = started(mut db)
-            play_all(mut s, mut db, [.Palette, .Typed { text: "zebra" }])
-            chosen = s.hits[2].message
-            send_all(mut s, [.PickEntry { entry: .Hit { message: chosen } }])
-            opens = the_opening(mut s, mut db)
-        }
-        let .Some(e) = opens else { assert false }
+        let db: store.Store = many(90)?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Palette, .Typed { text: "ida" }])
+        send_all(mut s, [.PickEntry { entry: .Hit { message: s.hits[1].message } }])
+        let .Some(e) = the_opening(mut s, mut db) else { assert false }
+        let t: Today = today()
+        let one: Answer = fetch(e.opening(), t, { c => try actions.run(mut db, actions.Caller.owner(), c, t.seconds) })
+        let rest: Answer = fetch(Errand { opens: false, ..e.clone() }, t, { c => try actions.run(mut db, actions.Caller.owner(), c, t.seconds) })
         let post: std.sync.Shared<std.sync.Mutex<Post>> = Post.new()
-        let leave: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
-        post.with_mutex({ mut p => p.errand = .Some(e.clone()) })
-        let (first, answer): (Option<Answer>, Option<Answer>) = (.None, .None)
-        scope {
-            let t: std.tasks.Task<(), std.tasks.NoError> = fork { only_attends(config, dir, leave, post, inward, outward) }
-            let end: u64 = std.sys.Clock.now() + 10_000_000_000
-            while answer is .None && std.sys.Clock.now() < end {
-                outward.hush()
-                let (a, b): (Option<Answer>, Option<Answer>) = post.with_mutex({ mut p => (std.mem.replace(mut p.answer, .None), std.mem.replace(mut p.first, .None)) })
-                if b is .Some(x) { first = .Some(x.clone()) }
-                answer = a
-                if answer is .None { let _ = try net.pause(.Some(outward.fd()), .None, end) }
-            }
-            leave.store(true, .Release)
-            inward.ring()
-            std.tasks.Task.join_ok(move t)
-        }
+        // The list could not be read, and that is what the window says in the end.
+        rest.got = []
+        rest.failed = .Some(.Failed { why: "the disk is full" })
+        post.with_mutex({ mut p =>
+            p.first = .Some(one.clone())
+            p.answer = .Some(rest.clone())
+        })
+        assert exchange(mut s, post, inward, outward)
+        assert s.letters.len() > 0 && s.letters[0].message == s.items[1].message && !s.awaits(.Open) && !s.awaits(.More)
+        assert s.failed.contains("the disk is full")
+        assert post.with_mutex({ mut p => p.first is .None && p.answer is .None })
         inward.close()
         outward.close()
         std.sync.Shared.release_mutex(move post)
-        assert e.opens && first is .Some(a) && a.errand.what is .Open && a.failed is .None
-        s.take_first(first ?? Answer { errand: e.clone(), got: [], failed: .None })
-        assert s.letters.view_of().any({ l => l.message == chosen }) && s.awaits(.More) && s.items.len() < 30
-        // The message is not asked for once more with the list.
-        assert answer is .Some(b) && b.errand.what is .More && !b.errand.opens && !b.got.view_of().any({ g => g is .Thread })
-        s.take(answer ?? Answer { errand: e.clone(), got: [], failed: .None })
-        assert s.items.len() == 30
-    }
+    } }
 }
