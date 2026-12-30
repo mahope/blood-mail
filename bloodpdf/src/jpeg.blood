@@ -1,0 +1,743 @@
+/// JPEG: a baseline, extended and progressive decoder and a baseline encoder.
+namespace bloodpdf
+
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+
+priv struct Component {
+    id: u8
+    h: u64
+    v: u64
+    tq: u64
+    /// Size in blocks, padded to whole MCUs.
+    bw: u64
+    bh: u64
+    /// Size in blocks of a scan that holds this component alone.
+    sw: u64
+    sh: u64
+    coef: Vec<i32>
+    pred: i32
+    dc: u64
+    ac: u64
+}
+
+/// A code table indexed by the next 16 bits: `length << 8 | symbol`, 0 if there is no such code.
+priv struct JpegCodes { look: Vec<u16> }
+
+priv fn JpegCodes.build(counts: [u8], syms: [u8]) -> JpegCodes {
+    let look: Vec<u16> = Vec.filled(65536, 0)
+    let code: u64 = 0
+    let k: u64 = 0
+    for len in 1..17u64 {
+        for _ in 0..counts[len - 1] {
+            if k >= syms.len() { break }
+            let sh = 16 - len
+            let from = code << sh.to_u32()
+            let e = (len.to_u16() << 8) | syms[k].to_u16()
+            for i in from..std.num.min(from + (1u64 << sh.to_u32()), 65536) { look[i] = e }
+            code += 1
+            k += 1
+        }
+        code <<= 1
+    }
+    JpegCodes { look }
+}
+
+priv struct Bits { at: u64, acc: u64, n: u32, ended: bool }
+
+priv fn Bits.fill(mut b: Bits, d: [u8]) {
+    while b.n <= 48 {
+        let v: u64 = 0
+        if !b.ended {
+            if b.at >= d.len() { b.ended = true } else if d[b.at] == 0xFF {
+                let k = b.at + 1
+                while k < d.len() && d[k] == 0xFF { k += 1 }
+                if k < d.len() && d[k] == 0 {
+                    v = 0xFF
+                    b.at = k + 1
+                } else { b.ended = true }
+            } else {
+                v = d[b.at].to_u64()
+                b.at += 1
+            }
+        }
+        b.acc = (b.acc << 8) | v
+        b.n += 8
+    }
+}
+
+priv fn Bits.take(mut b: Bits, d: [u8], n: u32) -> i32 {
+    if n == 0 { return 0 }
+    if b.n < n { b.fill(d) }
+    b.n -= n
+    ((b.acc >> b.n) & ((1u64 << n) - 1)).to_i32()
+}
+
+priv fn Bits.symbol(mut b: Bits, d: [u8], h: JpegCodes) -> u8 {
+    if b.n < 16 { b.fill(d) }
+    let e = h.look[(b.acc >> (b.n - 16)) & 0xFFFF]
+    if e == 0 {
+        // Damaged data: step over a bit.
+        b.n -= 1
+        return 0
+    }
+    b.n -= (e >> 8).to_u32()
+    (e & 255).to_u8()
+}
+
+/// Reads `n` bits as a JPEG signed difference.
+priv fn Bits.receive(mut b: Bits, d: [u8], n: u32) -> i32 {
+    if n == 0 { return 0 }
+    let v = b.take(d, n)
+    if v < (1i32 << (n - 1).to_i32()) { v - (1i32 << n.to_i32()) + 1 } else { v }
+}
+
+/// Decodes a JPEG. `transform` is the filter's `/ColorTransform`, or -1 when absent.
+/// Four-component data is CMYK as stored; the image's `/Decode` says if it is inverted.
+pub fn decode_jpeg(d: [u8], transform: i64) -> Raster fails { Error } {
+    let at: u64 = 0
+    while at + 1 < d.len() && !(d[at] == 0xFF && d[at + 1] == 0xD8) { at += 1 }
+    if at + 4 > d.len() { fail .Invalid("not a JPEG") }
+    at += 2
+    let qt: Vec<Vec<i32>> = [Vec.filled(64, 1), Vec.filled(64, 1), Vec.filled(64, 1), Vec.filled(64, 1)]
+    let hs: Vec<JpegCodes> = []
+    for _ in 0..8 { hs.push(JpegCodes { look: Vec.filled(65536, 0) }) }
+    let cs: Vec<Component> = []
+    let (w, h, mw, mh): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let (hmax, vmax): (u64, u64) = (1, 1)
+    let restart: u64 = 0
+    let adobe: i64 = -1
+    let jfif = false
+    let progressive = false
+    let scans: u64 = 0
+    while at + 3 < d.len() {
+        if d[at] != 0xFF {
+            at += 1
+            continue
+        }
+        let m = d[at + 1]
+        if m == 0xFF || m == 0 {
+            at += 1
+            continue
+        }
+        at += 2
+        if m >= 0xD0 && m <= 0xD8 || m == 1 { continue }
+        if m == 0xD9 { break }
+        let len = (d[at].to_u64() << 8) | d[at + 1].to_u64()
+        let end = std.num.min(at + std.num.max(len, 2), d.len())
+        let s = at + 2
+        if m == 0xDB {
+            let p = s
+            while p < end {
+                let wide = (d[p] >> 4) != 0
+                let t = (d[p] & 3).to_u64()
+                p += 1
+                for i in 0..64 {
+                    if p + (if wide { 1 } else { 0 }) >= end { break }
+                    let q: i32 = if wide { (d[p].to_i32() << 8) | d[p + 1].to_i32() } else { d[p].to_i32() }
+                    qt[t][ZIGZAG[i].to_u64()] = q
+                    p += if wide { 2 } else { 1 }
+                }
+            }
+        } else if m == 0xC4 {
+            let p = s
+            while p + 17 <= end {
+                let t = ((d[p] >> 4) & 1).to_u64() * 4 + (d[p] & 3).to_u64()
+                let count: u64 = 0
+                for i in 1..17 { count += d[p + i].to_u64() }
+                let stop = std.num.min(p + 17 + count, end)
+                hs[t] = JpegCodes.build(d[p + 1..p + 17], d[p + 17..stop])
+                p += 17 + count
+            }
+        } else if m == 0xDD {
+            if s + 2 <= end { restart = (d[s].to_u64() << 8) | d[s + 1].to_u64() }
+        } else if m == 0xE0 {
+            if end >= s + 4 { if d[s] == 'J' && d[s + 1] == 'F' && d[s + 2] == 'I' { jfif = true } }
+        } else if m == 0xEE {
+            if end >= s + 12 { if d[s] == 'A' && d[s + 1] == 'd' && d[s + 2] == 'o' { adobe = d[s + 11].to_i64() } }
+        } else if m >= 0xC0 && m <= 0xCF && m != 0xC8 && m != 0xCC {
+            if m > 0xC2 { fail .Unsupported("lossless, hierarchical or arithmetic-coded JPEG") }
+            if cs.len() > 0 { fail .Invalid("JPEG with two frames") }
+            if s + 6 > end { fail .Invalid("short JPEG frame header") }
+            if d[s] != 8 { fail .Unsupported("JPEG with ${d[s]} bits per sample") }
+            progressive = m == 0xC2
+            h = (d[s + 1].to_u64() << 8) | d[s + 2].to_u64()
+            w = (d[s + 3].to_u64() << 8) | d[s + 4].to_u64()
+            let n = d[s + 5].to_u64()
+            if n == 0 || n > 4 || s + 6 + 3 * n > end { fail .Invalid("bad JPEG frame header") }
+            if h == 0 { h = dnl_height(d, end) }
+            check_size(w, h, n)?
+            for i in 0..n {
+                let p = s + 6 + 3 * i
+                let ch = (d[p + 1] >> 4).to_u64()
+                let cv = (d[p + 1] & 15).to_u64()
+                if ch == 0 || cv == 0 || ch > 4 || cv > 4 { fail .Invalid("bad JPEG sampling factors") }
+                hmax = std.num.max(hmax, ch)
+                vmax = std.num.max(vmax, cv)
+                cs.push(Component { id: d[p], h: ch, v: cv, tq: (d[p + 2] & 3).to_u64(), bw: 0, bh: 0, sw: 0, sh: 0, coef: [], pred: 0, dc: 0, ac: 0 })
+            }
+            mw = (w + 8 * hmax - 1) / (8 * hmax)
+            mh = (h + 8 * vmax - 1) / (8 * vmax)
+            for i in 0..n {
+                cs[i].bw = mw * cs[i].h
+                cs[i].bh = mh * cs[i].v
+                cs[i].sw = ((w * cs[i].h + hmax - 1) / hmax + 7) / 8
+                cs[i].sh = ((h * cs[i].v + vmax - 1) / vmax + 7) / 8
+                cs[i].coef = Vec.filled(cs[i].bw * cs[i].bh * 64, 0)
+            }
+        } else if m == 0xDA {
+            if cs.len() == 0 { fail .Invalid("JPEG scan before its frame") }
+            if s >= end { break }
+            let n = d[s].to_u64()
+            if s + 1 + 2 * n + 3 > end { break }
+            let which: Vec<u64> = []
+            for i in 0..n {
+                let id = d[s + 1 + 2 * i]
+                let t = d[s + 2 + 2 * i]
+                for k in 0..cs.len() {
+                    if cs[k].id == id {
+                        cs[k].dc = ((t >> 4) & 3).to_u64()
+                        cs[k].ac = 4 + (t & 3).to_u64()
+                        which.push(k)
+                        break
+                    }
+                }
+            }
+            let p = s + 1 + 2 * n
+            let ss = d[p].to_u64()
+            let se = std.num.min(d[p + 1].to_u64(), 63)
+            let sc = Scan { ss, se, ah: (d[p + 2] >> 4).to_u32(), al: (d[p + 2] & 15).to_u32(), progressive, restart, mw, mh }
+            if sc.al > 13 { fail .Invalid("bad JPEG scan") }
+            scans += 1
+            if scans > 1000 { fail .Limit("too many JPEG scans") }
+            if which.len() > 0 { end = read_scan(d, end, sc, which, hs, mut cs) }
+        }
+        at = end
+    }
+    if cs.len() == 0 || scans == 0 { fail .Invalid("JPEG without image data") }
+    // Samples.
+    let n = cs.len()
+    let planes: Vec<Vec<u8>> = []
+    for c in cs { planes.push(upsample(c, qt[c.tq], w, h, hmax, vmax)) }
+    let out = Raster.new(w, h, n)
+    let convert = if n == 3 {
+        if adobe >= 0 { adobe != 0 } else if jfif { true } else if transform >= 0 { transform != 0 }
+        else { !(cs[0].id == 'R' && cs[1].id == 'G' && cs[2].id == 'B') }
+    } else if n == 4 { if adobe >= 0 { adobe == 2 } else { transform == 1 } } else { false }
+    for i in 0..w * h {
+        if convert {
+            let y = planes[0][i].to_i32()
+            let cb = planes[1][i].to_i32() - 128
+            let cr = planes[2][i].to_i32() - 128
+            let r = clamp8(y + ((91881 * cr + 32768) >> 16))
+            let g = clamp8(y + ((-22554 * cb - 46802 * cr + 32768) >> 16))
+            let b = clamp8(y + ((116130 * cb + 32768) >> 16))
+            if n == 4 {
+                out.data[i * 4] = 255 - r
+                out.data[i * 4 + 1] = 255 - g
+                out.data[i * 4 + 2] = 255 - b
+                out.data[i * 4 + 3] = planes[3][i]
+            } else {
+                out.data[i * 3] = r
+                out.data[i * 3 + 1] = g
+                out.data[i * 3 + 2] = b
+            }
+        } else { for k in 0..n { out.data[i * n + k] = planes[k][i] } }
+    }
+    out
+}
+
+/// Size and component count from the frame header, without decoding.
+pub fn jpeg_info(d: [u8]) -> Option<(u64, u64, u64)> {
+    let at: u64 = 2
+    while at + 9 < d.len() {
+        if d[at] != 0xFF {
+            at += 1
+            continue
+        }
+        let m = d[at + 1]
+        if m == 0xFF || m == 0 || (m >= 0xD0 && m <= 0xD8) || m == 1 {
+            at += if m == 0xFF { 1 } else { 2 }
+            continue
+        }
+        if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC {
+            return .Some(((d[at + 7].to_u64() << 8) | d[at + 8].to_u64(), (d[at + 5].to_u64() << 8) | d[at + 6].to_u64(), d[at + 9].to_u64()))
+        }
+        at += 2 + ((d[at + 2].to_u64() << 8) | d[at + 3].to_u64())
+    }
+    .None
+}
+
+/// Whether an Adobe marker says that four-component samples are stored inverted.
+pub fn jpeg_is_adobe(d: [u8]) -> bool {
+    let n = find_bytes(d, 0, "Adobe")
+    n + 12 < d.len() && n > 4 && d[n - 4] == 0xFF && d[n - 3] == 0xEE
+}
+
+priv fn clamp8(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
+
+/// The height given after the first scan when the frame header leaves it out.
+priv fn dnl_height(d: [u8], from: u64) -> u64 {
+    for i in from..std.num.max(d.len(), 6) - 6 {
+        if d[i] == 0xFF && d[i + 1] == 0xDC { return (d[i + 4].to_u64() << 8) | d[i + 5].to_u64() }
+    }
+    0
+}
+
+priv struct Scan { ss: u64, se: u64, ah: u32, al: u32, progressive: bool, restart: u64, mw: u64, mh: u64 }
+
+/// Decodes one scan; returns where the next marker is.
+priv fn read_scan(d: [u8], from: u64, sc: Scan, which: [u64], hs: [JpegCodes], mut cs: Vec<Component>) -> u64 {
+    let b = Bits { at: from, acc: 0, n: 0, ended: false }
+    let eob: u64 = 0
+    for k in which { cs[k].pred = 0 }
+    let alone = which.len() == 1
+    let (nx, ny): (u64, u64) = if alone { (cs[which[0]].sw, cs[which[0]].sh) } else { (sc.mw, sc.mh) }
+    let left = sc.restart
+    for my in 0..ny {
+        for mx in 0..nx {
+            if sc.restart > 0 {
+                if left == 0 {
+                    // Resynchronise at the restart marker.
+                    b.acc = 0
+                    b.n = 0
+                    b.ended = false
+                    while b.at + 1 < d.len() && !(d[b.at] == 0xFF && d[b.at + 1] != 0 && d[b.at + 1] != 0xFF) { b.at += 1 }
+                    if b.at + 1 >= d.len() { return d.len() }
+                    if d[b.at + 1] >= 0xD0 && d[b.at + 1] <= 0xD7 { b.at += 2 } else { return b.at }
+                    eob = 0
+                    for k in which { cs[k].pred = 0 }
+                    left = sc.restart
+                }
+                left -= 1
+            }
+            // Out of data: what is left keeps its zeros.
+            if b.ended && b.n < 8 && sc.restart == 0 { return b.at }
+            for k in which {
+                let (hh, vv): (u64, u64) = if alone { (1, 1) } else { (cs[k].h, cs[k].v) }
+                for v in 0..vv {
+                    for h in 0..hh {
+                        let at = ((my * vv + v) * cs[k].bw + mx * hh + h) * 64
+                        if sc.progressive { read_progressive(d, mut b, sc, hs, mut cs[k], at, mut eob) }
+                        else { read_block(d, mut b, hs, mut cs[k], at) }
+                    }
+                }
+            }
+        }
+    }
+    // Unread whole bytes don't matter: the next marker is searched for from here.
+    let at = b.at
+    while at + 1 < d.len() && !(d[at] == 0xFF && d[at + 1] != 0 && d[at + 1] != 0xFF && !(d[at + 1] >= 0xD0 && d[at + 1] <= 0xD7)) { at += 1 }
+    at
+}
+
+priv fn next_dc(d: [u8], mut b: Bits, hs: [JpegCodes], mut c: Component) -> i32 {
+    let t = std.num.min(b.symbol(d, hs[c.dc]).to_u32(), 16)
+    c.pred = std.num.clamp(c.pred + b.receive(d, t), -1_000_000, 1_000_000)
+    c.pred
+}
+
+priv fn read_block(d: [u8], mut b: Bits, hs: [JpegCodes], mut c: Component, at: u64) {
+    c.coef[at] = next_dc(d, mut b, hs, mut c)
+    let k: u64 = 1
+    while k < 64 {
+        let rs = b.symbol(d, hs[c.ac])
+        let s = (rs & 15).to_u32()
+        let r = (rs >> 4).to_u64()
+        if s == 0 {
+            if r < 15 { break }
+            k += 16
+            continue
+        }
+        k += r
+        let v = b.receive(d, s)
+        if k > 63 { break }
+        c.coef[at + ZIGZAG[k].to_u64()] = v
+        k += 1
+    }
+}
+
+priv fn read_progressive(d: [u8], mut b: Bits, sc: Scan, hs: [JpegCodes], mut c: Component, at: u64, mut eob: u64) {
+    let one: i32 = 1i32 << sc.al.to_i32()
+    if sc.ss == 0 {
+        if sc.ah == 0 { c.coef[at] = next_dc(d, mut b, hs, mut c) * one }
+        else if b.take(d, 1) == 1 { c.coef[at] = c.coef[at] | one }
+        return
+    }
+    if sc.ah == 0 {
+        if eob > 0 {
+            eob -= 1
+            return
+        }
+        let k = sc.ss
+        while k <= sc.se {
+            let rs = b.symbol(d, hs[c.ac])
+            let s = (rs & 15).to_u32()
+            let r = (rs >> 4).to_u64()
+            if s == 0 {
+                if r < 15 {
+                    eob = (1u64 << r.to_u32()) - 1 + b.take(d, r.to_u32()).to_u64()
+                    break
+                }
+                k += 16
+                continue
+            }
+            k += r
+            let v = b.receive(d, s)
+            if k > 63 { break }
+            c.coef[at + ZIGZAG[k].to_u64()] = v * one
+            k += 1
+        }
+        return
+    }
+    // Refinement of coefficients that are already partly known.
+    let k = sc.ss
+    if eob == 0 {
+        while k <= sc.se {
+            let rs = b.symbol(d, hs[c.ac])
+            let s = rs & 15
+            let r = (rs >> 4).to_u64()
+            let v: i32 = 0
+            if s == 0 {
+                if r < 15 {
+                    eob = (1u64 << r.to_u32()) + b.take(d, r.to_u32()).to_u64()
+                    break
+                }
+            } else { v = if b.take(d, 1) == 1 { one } else { -one } }
+            while k <= sc.se {
+                let z = at + ZIGZAG[k].to_u64()
+                if c.coef[z] != 0 { refine(d, mut b, mut c, z, one) } else {
+                    if r == 0 {
+                        if v != 0 { c.coef[z] = v }
+                        k += 1
+                        break
+                    }
+                    r -= 1
+                }
+                k += 1
+            }
+        }
+    }
+    if eob > 0 {
+        while k <= sc.se {
+            let z = at + ZIGZAG[k].to_u64()
+            if c.coef[z] != 0 { refine(d, mut b, mut c, z, one) }
+            k += 1
+        }
+        eob -= 1
+    }
+}
+
+priv fn refine(d: [u8], mut b: Bits, mut c: Component, z: u64, one: i32) {
+    if b.take(d, 1) == 1 {
+        let v = c.coef[z]
+        let mag = if v < 0 { -v } else { v }
+        if mag & one == 0 { c.coef[z] = if v > 0 { v + one } else { v - one } }
+    }
+}
+
+/// The accurate integer inverse DCT of the IJG library.
+priv fn idct(co: [i32], at: u64, q: [i32], mut out: Vec<u8>, to: u64, stride: u64) {
+    let ws: [i64; 64] = [0; 64]
+    for x in 0..8 {
+        let flat = true
+        for y in 1..8 { if co[at + y * 8 + x] != 0 { flat = false } }
+        if flat {
+            let v = (co[at + x].to_i64() * q[x].to_i64()) << 2
+            for y in 0..8 { ws[y * 8 + x] = v }
+            continue
+        }
+        let r: [i64; 8] = [0; 8]
+        for y in 0..8 { r[y] = co[at + y * 8 + x].to_i64() * q[y * 8 + x].to_i64() }
+        idct_1d(mut r, 11)
+        for y in 0..8 { ws[y * 8 + x] = r[y] }
+    }
+    for y in 0..8 {
+        let r: [i64; 8] = [0; 8]
+        for x in 0..8 { r[x] = ws[y * 8 + x] }
+        idct_1d(mut r, 18)
+        for x in 0..8 { out[to + y * stride + x] = std.num.clamp(r[x] + 128, 0, 255).to_u8() }
+    }
+}
+
+priv fn idct_1d(mut r: [i64; 8], shift: u32) {
+    let z1 = (r[2] + r[6]) * 4433
+    let t2 = z1 - r[6] * 15137
+    let t3 = z1 + r[2] * 6270
+    let t0 = (r[0] + r[4]) << 13
+    let t1 = (r[0] - r[4]) << 13
+    let a0 = t0 + t3
+    let a3 = t0 - t3
+    let a1 = t1 + t2
+    let a2 = t1 - t2
+    let (b0, b1, b2, b3) = (r[7], r[5], r[3], r[1])
+    let y1 = -(b0 + b3) * 7373
+    let y2 = -(b1 + b2) * 20995
+    let z5 = (b0 + b2 + b1 + b3) * 9633
+    let y3 = z5 - (b0 + b2) * 16069
+    let y4 = z5 - (b1 + b3) * 3196
+    let c0 = b0 * 2446 + y1 + y3
+    let c1 = b1 * 16819 + y2 + y4
+    let c2 = b2 * 25172 + y2 + y3
+    let c3 = b3 * 12299 + y1 + y4
+    let round = 1i64 << (shift - 1).to_i64()
+    r[0] = (a0 + c3 + round) >> shift.to_i64()
+    r[7] = (a0 - c3 + round) >> shift.to_i64()
+    r[1] = (a1 + c2 + round) >> shift.to_i64()
+    r[6] = (a1 - c2 + round) >> shift.to_i64()
+    r[2] = (a2 + c1 + round) >> shift.to_i64()
+    r[5] = (a2 - c1 + round) >> shift.to_i64()
+    r[3] = (a3 + c0 + round) >> shift.to_i64()
+    r[4] = (a3 - c0 + round) >> shift.to_i64()
+}
+
+/// Reconstructs a component at the image's full size.
+priv fn upsample(c: Component, q: [i32], w: u64, h: u64, hmax: u64, vmax: u64) -> Vec<u8> {
+    let stride = c.bw * 8
+    let px: Vec<u8> = Vec.filled(stride * c.bh * 8, 0)
+    for by in 0..c.bh { for bx in 0..c.bw { idct(c.coef, (by * c.bw + bx) * 64, q, mut px, by * 8 * stride + bx * 8, stride) } }
+    let out: Vec<u8> = Vec.filled(w * h, 0)
+    // The samples that are really part of the image.
+    let cw = (w * c.h + hmax - 1) / hmax
+    let ch = (h * c.v + vmax - 1) / vmax
+    if c.h == hmax && c.v == vmax {
+        for y in 0..h { for x in 0..w { out[y * w + x] = px[y * stride + x] } }
+    } else if c.h * 2 == hmax && (c.v == vmax || c.v * 2 == vmax) && cw > 2 {
+        // Triangle filter, as the IJG library does by default.
+        let two = c.v * 2 == vmax
+        for y in 0..h {
+            let cy = if two { y / 2 } else { y }
+            let ny = if !two { cy } else if y % 2 == 0 { std.num.max(cy, 1) - 1 } else { std.num.min(cy + 1, ch - 1) }
+            for x in 0..w {
+                let cx = x / 2
+                let nx = if x % 2 == 0 { std.num.max(cx, 1) - 1 } else { std.num.min(cx + 1, cw - 1) }
+                if two {
+                    let a = px[cy * stride + cx].to_u32() * 3 + px[ny * stride + cx].to_u32()
+                    let b = px[cy * stride + nx].to_u32() * 3 + px[ny * stride + nx].to_u32()
+                    out[y * w + x] = ((a * 3 + b + (if x % 2 == 0 { 8 } else { 7 })) >> 4).to_u8()
+                } else if nx == cx { out[y * w + x] = px[cy * stride + cx] }
+                else { out[y * w + x] = ((px[cy * stride + cx].to_u32() * 3 + px[cy * stride + nx].to_u32() + (if x % 2 == 0 { 1 } else { 2 })) >> 2).to_u8() }
+            }
+        }
+    } else {
+        for y in 0..h {
+            let row = (y * c.v / vmax) * stride
+            for x in 0..w { out[y * w + x] = px[row + x * c.h / hmax] }
+        }
+    }
+    out
+}
+
+// Encoder.
+
+const STD_LUMA: [u8; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99
+]
+const STD_CHROMA: [u8; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99
+]
+/// The example Huffman tables of the standard: 16 counts, then the symbols.
+const STD_HUFF: [str; 4] = [
+    "00010501010101010100000000000000000102030405060708090a0b"
+    "0002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+    "00030101010101010101010000000000000102030405060708090a0b"
+    "00020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+]
+
+priv struct BitSink { out: Vec<u8>, acc: u64, n: u32 }
+
+priv fn BitSink.put(mut b: BitSink, v: u32, n: u32) {
+    b.acc = (b.acc << n) | (v.to_u64() & ((1u64 << n) - 1))
+    b.n += n
+    while b.n >= 8 {
+        b.n -= 8
+        let c = ((b.acc >> b.n) & 255).to_u8()
+        b.out.push(c)
+        if c == 255 { b.out.push(0) }
+    }
+    b.acc = b.acc & 0xFFFF
+}
+
+/// Encodes 1 (grey), 3 (RGB) or 4 (CMYK) components at `quality` 1 to 100. RGB is stored as
+/// YCbCr with chroma at half size; CMYK is stored as it is, with an Adobe marker.
+pub fn encode_jpeg(r: Raster, quality: i64) -> Vec<u8> fails { Error } {
+    if r.w == 0 || r.h == 0 || r.w > 65535 || r.h > 65535 { fail .Invalid("image size not possible in a JPEG") }
+    if r.data.len() < r.w * r.h * r.n || (r.n != 1 && r.n != 3 && r.n != 4) { fail .Invalid("bad image data") }
+    let q = std.num.clamp(quality, 1, 100)
+    let scale = if q < 50 { 5000 / q } else { 200 - q * 2 }
+    let out: Vec<u8> = [0xFF, 0xD8]
+    if r.n == 4 {
+        out.push_bytes(hex_bytes("ffee000e"))
+        out.push_str("Adobe")
+        out.push_bytes(hex_bytes("00640000000000"))
+    } else { out.push_bytes(hex_bytes("ffe000104a46494600010100000100010000")) }
+    let qs: Vec<Vec<i32>> = []
+    for t in 0..2 {
+        let v: Vec<i32> = []
+        for i in 0..64 {
+            let b = if t == 0 { STD_LUMA[i].to_i64() } else { STD_CHROMA[i].to_i64() }
+            v.push(std.num.clamp((b * scale + 50) / 100, 1, 255).to_i32())
+        }
+        out.push_bytes(hex_bytes("ffdb0043"))
+        out.push(t.to_u8())
+        for i in 0..64 { out.push(v[ZIGZAG[i].to_u64()].to_u8()) }
+        qs.push(v)
+    }
+    let half = r.n == 3
+    out.push_bytes(hex_bytes("ffc0"))
+    out.push_u16_be((8 + 3 * r.n).to_u16())
+    out.push(8)
+    out.push_u16_be(r.h.to_u16())
+    out.push_u16_be(r.w.to_u16())
+    out.push(r.n.to_u8())
+    for c in 0..r.n {
+        out.push((c + 1).to_u8())
+        out.push(if half && c == 0 { 0x22 } else { 0x11 })
+        out.push(if r.n == 3 && c > 0 { 1 } else { 0 })
+    }
+    let codes: Vec<Vec<(u32, u32)>> = []
+    for t in 0..4 {
+        let b = hex_bytes(STD_HUFF[t])
+        out.push_bytes([0xFF, 0xC4])
+        out.push_u16_be((b.len() + 3).to_u16())
+        out.push([0x00u8, 0x10, 0x01, 0x11][t])
+        out.push_bytes(b)
+        let m: Vec<(u32, u32)> = Vec.filled(256, (0, 0))
+        let code: u32 = 0
+        let k: u64 = 16
+        for len in 0..16u64 {
+            for _ in 0..b[len] {
+                m[b[k].to_u64()] = (code, len.to_u32() + 1)
+                code += 1
+                k += 1
+            }
+            code <<= 1
+        }
+        codes.push(m)
+    }
+    out.push_bytes([0xFF, 0xDA])
+    out.push_u16_be((6 + 2 * r.n).to_u16())
+    out.push(r.n.to_u8())
+    for c in 0..r.n {
+        out.push((c + 1).to_u8())
+        out.push(if r.n == 3 && c > 0 { 0x11 } else { 0 })
+    }
+    out.push_bytes([0, 63, 0])
+    // Component planes.
+    let planes: Vec<Vec<f64>> = []
+    for c in 0..r.n {
+        let p: Vec<f64> = Vec.filled(r.w * r.h, 0.0)
+        for i in 0..r.w * r.h {
+            p[i] = if r.n == 3 {
+                let red = r.data[i * 3].to_f64()
+                let g = r.data[i * 3 + 1].to_f64()
+                let b = r.data[i * 3 + 2].to_f64()
+                if c == 0 { 0.299 * red + 0.587 * g + 0.114 * b - 128.0 }
+                else if c == 1 { -0.168736 * red - 0.331264 * g + 0.5 * b }
+                else { 0.5 * red - 0.418688 * g - 0.081312 * b }
+            } else { r.data[i * r.n + c].to_f64() - 128.0 }
+        }
+        planes.push(p)
+    }
+    let sink = BitSink { out: move out, acc: 0, n: 0 }
+    let pred: Vec<i32> = Vec.filled(r.n, 0)
+    let cosine: Vec<f64> = Vec.filled(64, 0.0)
+    for u in 0..8 {
+        for x in 0..8 {
+            let k = if u == 0 { 0.3535533905932738 } else { 0.5 }
+            cosine[u * 8 + x] = k * std.f64.cos((2 * x + 1).to_f64() * u.to_f64() * std.f64.PI / 16.0)
+        }
+    }
+    let step: u64 = if half { 16 } else { 8 }
+    let y: u64 = 0
+    while y < r.h {
+        let x: u64 = 0
+        while x < r.w {
+            for c in 0..r.n {
+                let t: u64 = if r.n == 3 && c > 0 { 1 } else { 0 }
+                let small = half && c > 0
+                let blocks: u64 = if half && c == 0 { 4 } else { 1 }
+                for k in 0..blocks {
+                    let px: [f64; 64] = [0.0; 64]
+                    for j in 0..8 {
+                        for i in 0..8 {
+                            if small {
+                                let s: f64 = 0.0
+                                for e in 0..4u64 { s += edge_sample(planes[c], r.w, r.h, x + i * 2 + e % 2, y + j * 2 + e / 2) }
+                                px[j * 8 + i] = s / 4.0
+                            } else { px[j * 8 + i] = edge_sample(planes[c], r.w, r.h, x + (k % 2) * 8 + i, y + (k / 2) * 8 + j) }
+                        }
+                    }
+                    write_block(mut sink, px, cosine, qs[t], mut pred[c], codes[t * 2], codes[t * 2 + 1])
+                }
+            }
+            x += step
+        }
+        y += step
+    }
+    sink.put(0x7F, 7)
+    let done = move sink.out
+    done.push_bytes([0xFF, 0xD9])
+    done
+}
+
+priv fn edge_sample(p: [f64], w: u64, h: u64, x: u64, y: u64) -> f64 { p[std.num.min(y, h - 1) * w + std.num.min(x, w - 1)] }
+
+priv fn write_block(mut sink: BitSink, px: [f64; 64], cosine: [f64], q: [i32], mut pred: i32, dc: [(u32, u32)], ac: [(u32, u32)]) {
+    let tmp: [f64; 64] = [0.0; 64]
+    for y in 0..8 {
+        for u in 0..8 {
+            let s: f64 = 0.0
+            for x in 0..8 { s += px[y * 8 + x] * cosine[u * 8 + x] }
+            tmp[y * 8 + u] = s
+        }
+    }
+    let co: [i32; 64] = [0; 64]
+    for u in 0..8 {
+        for v in 0..8 {
+            let s: f64 = 0.0
+            for y in 0..8 { s += tmp[y * 8 + u] * cosine[v * 8 + y] }
+            let k = v * 8 + u
+            co[k] = std.f64.round(s / q[k].to_f64()).to_i32()
+        }
+    }
+    let diff = co[0] - pred
+    pred = co[0]
+    let n = bit_length(diff)
+    sink.put(dc[n.to_u64()].0, dc[n.to_u64()].1)
+    if n > 0 { sink.put(magnitude(diff, n), n) }
+    let run: u32 = 0
+    for k in 1..64 {
+        let v = co[ZIGZAG[k].to_u64()]
+        if v == 0 {
+            run += 1
+            continue
+        }
+        while run > 15 {
+            sink.put(ac[0xF0].0, ac[0xF0].1)
+            run -= 16
+        }
+        let s = bit_length(v)
+        let e = ac[(run * 16 + s).to_u64()]
+        sink.put(e.0, e.1)
+        sink.put(magnitude(v, s), s)
+        run = 0
+    }
+    if run > 0 { sink.put(ac[0].0, ac[0].1) }
+}
+
+priv fn bit_length(v: i32) -> u32 {
+    let a = if v < 0 { -v } else { v }
+    let n: u32 = 0
+    while a > 0 {
+        n += 1
+        a >>= 1
+    }
+    n
+}
+
+priv fn magnitude(v: i32, n: u32) -> u32 { if v < 0 { (v + (1i32 << n.to_i32()) - 1).to_u32() } else { v.to_u32() } }

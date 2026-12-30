@@ -12,7 +12,12 @@ priv const MOST_ZONE: i64 = 14 * 60
 fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo: i64, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
     match call {
         .ListAccounts => .Accounts { list: [a.clone() for a in s.accounts()? if accounts.contains(a.id)] },
-        .ListFolders => .Folders { list: awake(mut s, [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)])? },
+        .ListFolders => {
+            let list: Vec<store.Folder> = [f.clone() for f in s.folders(.None)? if accounts.contains(f.account)]
+            // Not one in an account that an agent has lost its access to.
+            let lately: Vec<i64> = [id for id in s.moved_to_lately(who.actor())? if list.view_of().any({ f => f.id == id })]
+            .Folders { list: awake(mut s, list)?, labels: s.tags(accounts)?, lately }
+        }
         .ListThreads { folder, before, limit } => {
             let scope: store.Scope = if folder is .Some(f) { .Folder { id: f } } else { .Inboxes { accounts: accounts.clone() } }
             // Those whose time has come are there, also when no daemon has looked at the clock.
@@ -20,36 +25,50 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             .Threads { list: s.threads(scope, before, std.num.min(limit, MOST))? }
         }
         .ListBin { before, limit } => .Threads { list: s.threads(.Bins { accounts: accounts.clone() }, before, std.num.min(limit, MOST))? },
-        .Read { message } => .Mail { mail: read(mut s, who, message)? },
+        .Read { message } => .Mail { mail: read(mut s, who, message, true)? },
         .ReadThread { thread, near } => {
             let ids: Vec<i64> = s.thread(thread, near)?
             let list: Vec<Mail> = []
-            for i in ids.len() - std.num.min(ids.len(), MOST_READ)..ids.len() { list.push(read(mut s, who, ids[i])?) }
+            // The newest are looked at first, and shown last.
+            let looked: u64 = 0
+            for i in 0..std.num.min(ids.len(), MOST_READ) {
+                let mail: Mail = read(mut s, who, ids[ids.len() - 1 - i], looked < MOST_SEALS)?
+                if mail.seal is .Some(_) { looked += 1 }
+                list.push(mail)
+            }
+            list.reverse()
             .Thread { list, total: ids.len() }
         }
         .Search { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), true, now)?,
         .SearchNewest { query, before, limit } => search(mut s, query, accounts, before, std.num.min(limit, MOST), false, now)?,
-        .SearchThreads { query, before, limit, count, zone } => by_thread(mut s, query, accounts, before, std.num.min(limit, MOST), count, now, zone)?,
+        .SearchThreads { query, before, limit, count, zone, best } => by_thread(mut s, who, query, accounts, if best { .None } else { before }, std.num.min(limit, MOST), count, now, zone, best)?,
         .ListFiles { query, layout, before, limit, zone, .. } => {
             let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts, now, zone)?
-            .Files { list: s.find_files(q, within, layout, before, std.num.min(limit, MOST))?, reach: s.reach(q, within)? }
+            // With nothing but `file:` only names are looked at, and all of those are here.
+            let names: bool = q.terms.view_of().all({ t => t.field is .File })
+            let reach: store.Reach = s.reach(q, within)?
+            .Files { list: s.find_files(q, within, layout, before, std.num.min(limit, MOST))?, reach: if names { store.Reach { to_read: 0, closed: 0, shallow: false, ..reach } } else { reach } }
         }
         .FindPeople { query, limit, .. } => .People { list: s.people(accounts, query, std.num.min(limit, MOST))? },
-        .MessageMarkdown { message } => {
-            let raw: Vec<u8> = s.raw(message)?
-            .Markdown { text: parsed(raw)?.markdown(raw), threads: [], missing: [] }
+        .MessageMarkdown { message, quotes } => {
+            let raw: Vec<u8> = bytes_of_message(mut s, message)?
+            .Markdown { text: parsed(raw)?.markdown(raw, quotes), threads: [], missing: [] }
         }
         .ThreadMarkdown { thread } => one_thread(mut s, thread)?,
         .ThreadsMarkdown { threads } => together(mut s, who, threads)?,
         .GetAttachment { message, number } => {
-            let raw: Vec<u8> = s.raw(message)?
-            let m: core.Message = parsed(raw)?
-            let files: Vec<core.Attachment> = m.attachments(raw)
-            if number == 0 || number > files.len() { fail .NotFound { what: "attachment $number" } }
-            let f: core.Attachment = files[number - 1].clone()
-            .File { file: File { name: f.name.clone(), kind: f.kind.clone(), size: f.size }, bytes: m.parts[f.part].bytes(raw) }
+            // Whoever has the keys puts it in. An agent is told what it would be about any number that is too high.
+            if number > INSIDE && who.owns() { return .File { file: File { name: "", kind: "", size: 0 }, bytes: [] } }
+            let raw: Vec<u8> = bytes_of_message(mut s, message)?
+            let r: Result<Output, Refusal> = try file_in(parsed(raw)?, raw, number, 0)
+            match move r {
+                .Ok(o) => move o,
+                .Err(_) => fail .NotFound { what: "attachment $number" },
+            }
         }
-        .GetHtml { message, pictures } => .Page { page: page(mut s, message, pictures)? },
+        // The same: here it is still closed.
+        .OpenSealed { message } => .Mail { mail: read(mut s, who, message, true)? },
+        .GetHtml { message, pictures, marked } => .Page { page: page(mut s, message, pictures, marked)? },
         .ReadTime { words, zone } => {
             if zone < -MOST_ZONE || zone > MOST_ZONE { fail .Invalid { why: "zone is in minutes, such as 60" } }
             let r: Result<i64, core.BadTime> = try core.when(words, now, { _ => zone })
@@ -82,8 +101,9 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .Archive { messages, partly } => changed(mut s, who, "archive", messages, .Archive, partly, now)?,
         .MoveToBin { messages, partly } => changed(mut s, who, "move-to-bin", messages, .Bin, partly, now)?,
         .PutBack { messages, partly } => changed(mut s, who, "put-back", messages, .PutBack, partly, now)?,
-        .Move { messages, folder, from } => changed(mut s, who, "move", messages, .Move { folder, from }, false, now)?,
-        .Label { messages, label, on } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, false, now)?,
+        .Move { messages, folder, from, partly } => changed(mut s, who, "move", messages, .Move { folder, from }, partly, now)?,
+        .Label { messages, label, on, partly } => changed(mut s, who, "label", messages, .Label { name: label.clone(), on }, partly, now)?,
+        .MarkSpam { messages, on, partly } => changed(mut s, who, "mark-spam", messages, .Junk { on }, partly, now)?,
         .Undo { partly, .. } => {
             let (messages, missed): (Vec<i64>, Vec<store.Missed>) = if partly { s.undo_some(undo)? } else { (s.undo(undo)?, []) }
             .Undone { messages, draft: s.draft_changed(undo)?, missed }
@@ -112,9 +132,12 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             if !who.owner && what.account is .Some(to) && s.draft(d)?.about is .Some(about) && s.message(about)?.account != to {
                 fail .Invalid { why: "an answer stays in the account of the message it is about" }
             }
-            .Saved { saved: s.write_draft(d, version, what, who.actor(), store.GROWS, now)? }
+            .Saved { saved: s.write_draft(d, version, with_moved_copy(mut s, d, what)?, who.actor(), store.GROWS, now)? }
         }
-        .WriteDraft { draft: .None, what, .. } => .Saved { saved: s.new_draft(accounts[0], .New, .None, what, who.actor(), store.GROWS, now)? },
+        .WriteDraft { draft: .None, what, .. } => {
+            let whole: store.Edit = if what.cc is .None && what.bcc is .None { with_copy(mut s, accounts[0], what)? } else { what.clone() }
+            .Saved { saved: s.new_draft(accounts[0], .New, .None, whole, who.actor(), store.GROWS, now)? }
+        }
         .Attach { draft, version, files } => .Saved { saved: s.attach(draft, version, files, who.actor(), "attach", now)? },
         .Detach { draft, version, number } => {
             let have: Vec<Piece> = pieces(mut s, shown_to(mut s, who, s.draft(draft)?)?)?
@@ -127,21 +150,29 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             let from: str = goes_from(mut s, m, accounts[0])?
             let a: core.Answer = without_own(m.answer(if all { .All } else { .One }, if from.len() > 0 { from.clone() } else { own.clone() }), mine(mut s, who)?)
             let what: store.Edit = store.Edit { from: .Some(from), to: .Some(a.to), cc: .Some(a.cc), subject: .Some(a.subject), body: .Some(body.clone()) }
-            .Saved { saved: s.new_draft(accounts[0], .Reply, .Some(message), what, who.actor(), "reply", now)? }
+            .Saved { saved: s.new_draft(accounts[0], .Reply, .Some(message), with_copy(mut s, accounts[0], what)?, who.actor(), "reply", now)? }
         }
         .Forward { message, to, body } => {
             let m: core.Message = parsed(s.raw(message)?)?
             let from: str = goes_from(mut s, m, accounts[0])?
             let what: store.Edit = store.Edit { from: .Some(from), to: .Some(to.clone()), subject: .Some(m.answer(.Forward, "").subject), body: .Some(body.clone()) }
-            .Saved { saved: s.new_draft(accounts[0], .Forward, .Some(message), what, who.actor(), "forward", now)? }
+            .Saved { saved: s.new_draft(accounts[0], .Forward, .Some(message), with_copy(mut s, accounts[0], what)?, who.actor(), "forward", now)? }
         }
-        .DeleteDraft { draft, version } => .Saved { saved: s.delete_draft(draft, version, who.actor(), "delete-draft", now)? },
+        .DeleteDraft { draft, version } => {
+            let saved: store.Saved = s.delete_draft(draft, version, who.actor(), "delete-draft", now)?
+            if who.owner { tell_dropped(mut s, draft, now)? }
+            .Saved { saved }
+        }
         .SendDraft { draft, version, tell, wait, .. } => {
-            let r: Result<Output, store.Error> = try send(mut s, who, s.draft(draft)?, version, now, wait)
+            let (d, files): (store.Draft, Vec<store.DraftFile>) = (s.draft(draft)?, s.draft_files(draft)?)
+            let r: Result<Output, store.Error> = try send(mut s, who, d, version, now, wait)
+            if r is .Ok(_) && who.owner { tell_corrected(mut s, d, files, now)? }
             told(mut s, move r, draft, tell, now)?
         }
         .SendLater { draft, version, at, tell, .. } => {
-            let r: Result<Output, store.Error> = try send_later(mut s, who, s.draft(draft)?, version, at, now)
+            let (d, files): (store.Draft, Vec<store.DraftFile>) = (s.draft(draft)?, s.draft_files(draft)?)
+            let r: Result<Output, store.Error> = try send_later(mut s, who, d, version, at, now)
+            if r is .Ok(_) && who.owner { tell_corrected(mut s, d, files, now)? }
             told(mut s, move r, draft, tell, now)?
         }
         .ListScheduled => .Scheduled { list: s.scheduled(accounts)? },
@@ -227,15 +258,27 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         }
         .SuggestSearch { people, searches, limit } => {
             let every: Vec<i64> = [a.id for a in s.accounts()?]
-            .Suggested { people: s.suggested_people(every, people, std.num.min(limit, MOST))?, searches: s.searches(searches, std.num.min(limit, MOST))? }
+            .Suggested { people: s.suggested_people(every, people, std.num.min(limit, MOST))?, searches: s.searches(searches, std.num.min(limit, MOST))?, pinned: s.pinned_searches()? }
         }
-        .KeepSearch { query } => {
-            s.keep_search(query)?
+        .WriteAgain { message, account } => write_again(mut s, who, message, account, now)?,
+        .ForwardWhole { message, account, to, body } => forward_whole(mut s, who, message, account, to, body, now)?,
+        .ListCopies => .Copies { list: copies(mut s, who)? },
+        .SetCopy { copy } => set_copy(mut s, who, copy, now)?,
+        .ListTemplates => .Templates { list: templates(mut s)? },
+        .WriteTemplate { template } => write_template(mut s, who, template, now)?,
+        .DeleteTemplate { template } => delete_template(mut s, who, template, now)?,
+        .UseTemplate { draft, version, template } => use_template(mut s, who, draft, version, template, now)?,
+        .KeepSearch { query, pinned } => {
+            s.keep_search(query, pinned)?
             .Account { account: 0 }
         }
         .ForgetSearches { query } => {
             s.forget_searches(query)?
             .Account { account: 0 }
+        }
+        .SendNow { changes } => {
+            s.send_now(changes)?
+            .Status { list: [], notices: [], leaving: s.can_be_kept(now)?, requests: [] }
         }
         .DismissNotice { notice } => {
             s.dismiss(notice)?
@@ -260,16 +303,25 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             let (r, d): (store.Request, store.Draft) = asked_for(mut s, request)?
             .Request { request: r, sheet: looked_over(mut s, who, d)? }
         }
-        .AnswerRequest { request, yes: false, .. } => {
+        .CorrectRequest { request, seal: shown } => {
+            let (r, d): (store.Request, store.Draft) = asked_for(mut s, request)?
+            if shown != r.seal { fail .Stale { why: CHANGED } }
+            s.correct_request(request, as_asked(d, s.draft_files(d.id)?))?
+            .Requests { list: [store.Request { state: .Correcting, ..r }] }
+        }
+        .WaitNews { after, limit, .. } => .News { news: s.newer(accounts, who.agent ?? 0, after, limit, now)? },
+        .AnswerRequest { request, yes: false, why, .. } => {
             let _ = s.request_waiting(request)?
-            s.answer_request(request, false)?
+            if why.len() > store.MOST_REASON { fail .Invalid { why: "a reason is at most ${store.MOST_REASON} bytes" } }
+            s.answer_request(request, false, now, core.clean_text(why).trim().clone())?
             .Account { account: accounts[0] }
         }
-        .AnswerRequest { request, yes: true, seal: shown, .. } => {
+        .AnswerRequest { request, yes: true, seal: shown, why, .. } => {
+            if why.len() > 0 { fail .Invalid { why: "a reason goes with a no" } }
             let (r, d): (store.Request, store.Draft) = asked_for(mut s, request)?
             if shown != .Some(r.seal) { fail .Stale { why: CHANGED } }
             let out: Output = send(mut s, who, d, .Some(r.version), now)?
-            s.answer_request(request, true)?
+            s.answer_request(request, true, now)?
             out
         }
         .UpdateStatus => {
@@ -309,7 +361,7 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             s.set_updates(u)?
             .Renewal { about: renewal(u) }
         }
-        .ListAgents => .Agents { list: [a.clone() for a in s.agents()? if who.owner || who.agent == .Some(a.id)] },
+        .ListAgents => .Agents { list: [store.Agent { grants: [g.clone() for g in a.grants if g.lasts(now)], ..a.clone() } for a in s.agents()? if who.owner || who.agent == .Some(a.id)] },
         .AddAgent { agent, hash } => {
             let raw: Option<Vec<u8>> = try std.enc.hex_decode_vec(hash)
             let .Some(b) = raw else { fail .Invalid { why: "the hash is not hexadecimal" } }
@@ -341,16 +393,21 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
             }
             .Agents { list, held, busy }
         }
-        .AllowAgent { agent, account, level, send: sends } => {
+        .AllowAgent { agent, account, level, send: sends, until } => {
             let id: i64 = s.agent_called(agent)?.id
             if level is .Owner { fail .Invalid { why: "only you can be the owner. The most that an agent can have is ${Access.Manage.name()}" } }
             if sends && !level.allows(.Draft) { fail .Invalid { why: "to send, an agent needs at least ${Access.Draft.name()} access" } }
-            if level is .Nothing { s.deny(id, account, now)? } else { s.allow(id, account, level.name(), sends, now, level.allows(.Draft))? }
+            if level is .Nothing { s.deny(id, account, now)? } else { s.allow(id, account, level.name(), sends, now, level.allows(.Draft), until)? }
             .Agents { list: [s.agent_called(agent)?] }
         }
         .LimitAgent { agent, account, hour, day, recipients, new } => {
             let _ = s.set_limits(s.agent_called(agent)?.id, account, hour, day, recipients, new)?
             .Agents { list: [s.agent_called(agent)?] }
+        }
+        .EndAccess { account } => {
+            let .Some(id) = who.agent else { fail .Invalid { why: "only an agent can give its own access back. Take it away with allow-agent" } }
+            s.deny(id, account, now)?
+            .Agents { list: if s.agent(id)? is .Some(a) { [a.clone()] } else { [] } }
         }
         .SetPrivate { account, on } => {
             s.set_private(account, on, now)?
@@ -359,6 +416,39 @@ fn perform(mut s: store.Store, who: Caller, call: Call, accounts: Vec<i64>, undo
         .SetAgentsSend { account, on } => {
             s.set_agents_send(account, on, now)?
             .Account { account }
+        }
+        .Devices => .Devices { about: devices_now(mut s, who)? },
+        .MakeDevices { url, user, device } => {
+            make_devices(mut s, url, user, device, now)?
+            .Devices { about: devices_now(mut s, who)? }
+        }
+        .JoinDevices { url, user, device } => {
+            join_devices(mut s, url, user, device, now)?
+            .Devices { about: devices_now(mut s, who)? }
+        }
+        .AnswerDevices { question, yes } => {
+            s.answer_devices(question, yes)?
+            .Devices { about: devices_now(mut s, who)? }
+        }
+        .ChangeDevicesKey { without } => {
+            change_devices_key(mut s, without, now)?
+            .Devices { about: devices_now(mut s, who)? }
+        }
+        .CheckDevicesPassword => {
+            check_devices_password(mut s, now)?
+            .Devices { about: devices_now(mut s, who)? }
+        }
+        .SawDevicesCode { file } => {
+            saw_devices_code(mut s, file)?
+            .Devices { about: devices_now(mut s, who)? }
+        }
+        .ChooseShared { accounts, passwords } => {
+            choose_shared(mut s, accounts, passwords)?
+            .Devices { about: devices_now(mut s, who)? }
+        }
+        .LeaveDevices => {
+            leave_devices(mut s, now)?
+            .Devices { about: devices_now(mut s, who)? }
         }
         .AgentChanges { agent, since } => .Changes { list: s.deeds(store.actor_of(s.agent_called(agent)?.name), since)? },
         .UndoAgent { agent, since } => undo_all(mut s, store.actor_of(s.agent_called(agent)?.name), since)?,
@@ -468,7 +558,7 @@ priv fn sheet_of(mut s: store.Store, who: Caller, draft: store.Draft) -> Sheet n
     }
     let of_page: u64 = 0
     if out.draft.about is .Some(about) && (draft.quote || draft.kind is .Reply) {
-        let raw: Vec<u8> = s.raw(about)?
+        let raw: Vec<u8> = bytes_of_message(mut s, about)?
         let m: core.Message = parsed(raw)?
         if draft.quote {
             out.quoted = m.quoted(raw, if draft.kind is .Forward { .Forward } else { .One })
@@ -501,7 +591,7 @@ struct Piece { id: i64, file: File }
 priv fn pieces(mut s: store.Store, draft: store.Draft) -> Vec<Piece> needs { std.sys.Fs } fails { store.Error } {
     let out: Vec<Piece> = []
     if draft.kind is .Forward && draft.about is .Some(about) {
-        let raw: Vec<u8> = s.raw(about)?
+        let raw: Vec<u8> = bytes_of_message(mut s, about)?
         let without: Vec<i64> = s.left_behind(draft.id)?
         let list: Vec<File> = files_of(parsed(raw)?, raw)
         for i in 0..list.len() { if !without.contains(i.to_i64() + 1) { out.push(Piece { id: -1 - i.to_i64(), file: list[i].clone() }) } }
@@ -536,7 +626,7 @@ priv fn status(mut s: store.Store, who: Caller, accounts: Vec<i64>, now: i64) ->
     // That an agent was stopped is for the owner to know, and not for the others.
     let notices: Vec<store.Notice> = [n.clone() for n in s.notices(MOST)? if accounts.contains(n.account) && (who.owner || n.action != store.AGENT_PAUSED)]
     if !who.owner { return .Status { list, notices, leaving: [], requests: [] } }
-    .Status { list, notices, leaving: [l.clone() for l in s.on_the_way(now)? if accounts.contains(l.account)], requests: [r.clone() for r in s.requests()? if accounts.contains(r.account)] }
+    .Status { list, notices, leaving: [l.clone() for l in s.on_the_way(now)? if accounts.contains(l.account)], requests: [r.clone() for r in s.requests()? if accounts.contains(r.account)], remains: s.says_left() }
 }
 
 /// The first words about a notice. Why comes after it.
@@ -546,9 +636,9 @@ pub fn headline(n: store.Notice) -> str {
         "move" => "A message was not moved"
         "mark" => "A message was not marked"
         "label" => "A message was not labelled"
-        "make-label" => "A label was not made"
-        "rename-label" => "A label has its old name again"
-        "remove-label" => "A label was not removed"
+        "make-label" => "A folder or label was not made"
+        "rename-label" => "A folder or label has its old name again"
+        "remove-label" => "A folder or label was not removed"
         "send-draft" => "A message was not sent, and is under Drafts"
         "no-answer" => "Nobody has answered a message that you sent"
         "send-late" => "A message was too late to be sent, and is under Drafts"
@@ -607,12 +697,19 @@ priv fn one_thread(mut s: store.Store, thread: i64) -> Output needs { std.sys.Fs
     let w: core.ThreadWriter = core.ThreadWriter.new()
     let ids: Vec<i64> = s.thread(thread)?
     for id in ids {
-        let raw: Vec<u8> = s.raw(id)?
+        let raw: Vec<u8> = bytes_of_message(mut s, id)?
         w.add(parsed(raw)?, raw)
     }
     let (topic, _) = topic_of(mut s, ids)?
-    .Markdown { text: w.finish(), threads: [as_written(thread, topic, false)], missing: [] }
+    let absent: u64 = w.answers_absent()
+    .Markdown { text: w.finish(), threads: [as_written(thread, topic, false, absent)], missing: [] }
 }
+
+/// Whether the answer is only that thread, and not a document with a list at the top.
+priv fn is_one(there: u64, missing: u64) -> bool { there == 1 && missing == 0 }
+
+/// The level of the heading that each message has in such an answer. Nothing in a message has one as high.
+pub fn heads_in(threads: Vec<Written>, missing: Vec<i64>) -> u64 { if is_one(threads.len(), missing.len()) { 2 } else { 3 } }
 
 /// Several threads as one document, in the order they were asked for. Those that there is no room for are not read.
 fn together(mut s: store.Store, who: Caller, threads: Vec<i64>, limit: u64 = core.MAX_DOCUMENT, read: u64 = core.MAX_DOCUMENT_READ) -> Output needs { std.sys.Fs } fails { store.Error } {
@@ -622,27 +719,32 @@ fn together(mut s: store.Store, who: Caller, threads: Vec<i64>, limit: u64 = cor
         if !once.insert(t) { continue }
         if thread_account(mut s, who, t)? is .Some(_) { there.push(t) } else { missing.push(t) }
     }
-    if there.len() == 1 && missing.len() == 0 { return one_thread(mut s, there[0])? }
+    if is_one(there.len(), missing.len()) { return one_thread(mut s, there[0])? }
     let w: core.DocumentWriter = core.DocumentWriter.new(limit, read)
     let topics: Vec<core.Topic> = []
+    let absent: Vec<u64> = []
     for t in there {
         let ids: Vec<i64> = s.thread(t)?
         let (topic, size) = topic_of(mut s, ids)?
         if w.has_room(size) {
             w.start(topic)
             for id in ids {
-                let raw: Vec<u8> = s.raw(id)?
+                let raw: Vec<u8> = bytes_of_message(mut s, id)?
                 if !w.add(parsed(raw)?, raw) { break }
             }
+            absent.push(w.answers_absent())
             w.end()
-        } else { w.leave_out(topic) }
+        } else {
+            absent.push(0)
+            w.leave_out(topic)
+        }
         topics.push(topic)
     }
     let left_out: Vec<bool> = w.left_out()
-    .Markdown { text: w.finish(missing.len()), threads: [as_written(there[i], topics[i], left_out[i]) for i in 0..there.len()], missing }
+    .Markdown { text: w.finish(missing.len()), threads: [as_written(there[i], topics[i], left_out[i], if left_out[i] { 0 } else { absent[i] }) for i in 0..there.len()], missing }
 }
 
-priv fn as_written(thread: i64, t: core.Topic, left_out: bool) -> Written { Written { thread, subject: core.cut_at(t.subject, core.MAX_TOPIC), date: t.last.seconds, zone: t.last.zone, left_out } }
+priv fn as_written(thread: i64, t: core.Topic, left_out: bool, absent: u64 = 0) -> Written { Written { thread, subject: core.cut_at(t.subject, core.MAX_TOPIC), date: t.last.seconds, zone: t.last.zone, left_out, absent } }
 
 /// What a list says about a thread with these messages, the oldest first, and how many bytes they are together.
 priv fn topic_of(mut s: store.Store, ids: Vec<i64>) -> (core.Topic, u64) needs { std.sys.Fs } fails { store.Error } {
@@ -677,8 +779,15 @@ priv fn parsed(raw: Vec<u8>) -> core.Message fails { store.Error } {
     }
 }
 
-priv fn read(mut s: store.Store, who: Caller, id: i64) -> Mail needs { std.sys.Fs } fails { store.Error } {
-    let raw: Vec<u8> = s.raw(id)?
+/// `look`: whether the signature is looked at.
+priv fn read(mut s: store.Store, who: Caller, id: i64, look: bool) -> Mail needs { std.sys.Fs } fails { store.Error } {
+    let came: Vec<u8> = s.raw(id)?
+    let seal: Option<Seal> = seal_of(parsed(came)?, came, [], look)
+    shown_mail(mut s, who, id, unfolded(came), seal)?
+}
+
+/// The message `id` with what is in `raw`, which is another form of it.
+priv fn shown_mail(mut s: store.Store, who: Caller, id: i64, raw: Vec<u8>, seal: Option<Seal>) -> Mail needs { std.sys.Fs } fails { store.Error } {
     let m: core.Message = parsed(raw)?
     let to: str = ""
     for a in m.to {
@@ -697,6 +806,7 @@ priv fn read(mut s: store.Store, who: Caller, id: i64) -> Mail needs { std.sys.F
         files: files_of(m, raw),
         folders: s.folders_of(id)?,
         labels: s.labels(id)?,
+        seal: seal.clone(),
     }
 }
 
@@ -727,22 +837,45 @@ priv fn search(mut s: store.Store, query: str, accounts: Vec<i64>, before: Optio
 /// what every line has.
 priv const MOST_LOOKED_AT: i64 = 8_388_608
 
-priv fn by_thread(mut s: store.Store, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool, now: i64, zone: i64) -> Output needs { std.sys.Fs } fails { store.Error } {
+/// So many drafts are given with what was found.
+priv const MOST_DRAFTS: u64 = 20
+
+/// The words were found in a file, and only one can be named: when there are more, nobody says which. The message is not read for it, because it can
+/// be large, and this is asked for each line.
+priv fn in_a_file(mut s: store.Store, message: i64) -> core.Excerpt needs { std.sys.Fs } fails { store.Error } {
+    let names: Vec<str> = [name.clone() for (name, kind) in s.names_of_files(message)? if !(core.file_kind(name, kind) is .Picture)]
+    core.Excerpt { place: "inside", before: "", word: if names.len() == 1 { names[0].clone() } else { "one of ${names.len()} files" }, after: "" }
+}
+
+priv fn by_thread(mut s: store.Store, who: Caller, query: str, accounts: Vec<i64>, before: Option<i64>, limit: u64, count: bool, now: i64, zone: i64, best: bool) -> Output needs { std.sys.Fs } fails { store.Error } {
     let (q, within): (core.Query, Vec<i64>) = understood(mut s, query, accounts, now, zone)?
+    let found: Vec<store.ThreadRow> = if limit == 0 { [] } else if best { s.best_threads(q, within, limit, now)? } else { s.search_threads(q, within, before, limit)? }
+    // Another agent may not see what is being written, nor what words there are in the mail of others.
+    let drafts: Vec<store.Draft> = if who.owner && before is .None { s.find_drafts(q, within, MOST_DRAFTS)? } else { [] }
+    let meant: Vec<store.Meant> = []
+    if who.owner && q.terms.len() > 0 && found.len() + drafts.len() == 0 && s.search_newest(q, within, .None, 1)?.len() == 0 && s.put_right(q)? is .Some((right, words)) {
+        found = if limit == 0 { [] } else if best { s.best_threads(right, within, limit, now)? } else { s.search_threads(right, within, before, limit)? }
+        if found.len() > 0 || s.search_newest(right, within, .None, 1)?.len() > 0 {
+            q = right.clone()
+            meant = words.clone()
+        }
+    }
     let list: Vec<Hit> = []
     let left: i64 = MOST_LOOKED_AT
+    let text: u64 = core.MOST_OF_ALL
     if limit > 0 {
-        for t in s.search_threads(q, within, before, limit)? {
+        for t in found {
             let why: Option<core.Excerpt> = .None
             if q.terms.len() > 0 && t.newest.size <= left {
                 left -= t.newest.size
-                let raw: Vec<u8> = s.raw(t.newest.id)?
-                why = parsed(raw)?.excerpt(raw, q)
+                let raw: Vec<u8> = bytes_of_message(mut s, t.newest.id)?
+                why = parsed(raw)?.excerpt(raw, q, mut text)
             }
+            if why is .None && t.newest.files > 0 && s.is_in_file(t.newest.id, q) { why = .Some(in_a_file(mut s, t.newest.id)?) }
             list.push(Hit { thread: t.clone(), why, binned: s.is_binned(t.newest)? })
         }
     }
-    .Found { list, total: if count { .Some(s.count_threads(q, within)?) } else { .None }, reach: s.reach(q, within)? }
+    .Found { list, drafts, meant, total: if count { .Some(s.count_threads(q, within)?) } else { .None }, reach: s.reach(q, within)? }
 }
 
 priv fn bring_in(mut s: store.Store, account: str, address: str, files: Vec<Vec<u8>>, seen: bool, now: i64) -> Output needs { std.sys.Fs } fails { store.Error } {

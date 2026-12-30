@@ -1,0 +1,427 @@
+/// Writing documents: full rewrite (classic or compressed) and incremental update.
+namespace bloodpdf
+
+pub struct SaveOptions {
+    /// Pack objects into object streams and write a cross-reference stream (PDF 1.5).
+    pub object_streams: bool = false
+    /// Flate-compress streams that have no filter.
+    pub compress: bool = true
+    /// Leave out objects nothing refers to.
+    pub garbage: bool = true
+    /// Encrypt the output; `None` keeps the document's own encryption, if any.
+    pub encrypt: Option<EncryptOptions> = .None
+    /// Encrypt to certificates instead of with passwords; not together with `encrypt`.
+    pub encrypt_to: Option<CertEncryptOptions> = .None
+}
+
+/// Writes one object in PDF syntax.
+pub fn write_obj(mut out: Vec<u8>, o: Obj) {
+    match o {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .Real(x) => write_num(mut out, x)
+        .Str(s) => write_string(mut out, s)
+        .Name(n) => {
+            out.push('/')
+            write_name(mut out, n)
+        }
+        .Arr(xs) => {
+            out.push('[')
+            let i: u64 = 0
+            for x in xs {
+                if i > 0 { out.push(' ') }
+                write_obj(mut out, x)
+                i += 1
+            }
+            out.push(']')
+        }
+        .Dict(m) => write_dict(mut out, m)
+        .Stream(s) => {
+            write_dict(mut out, s.dict)
+            out.push_str("\nstream\n")
+            out.push_bytes(s.data)
+            out.push_str("\nendstream")
+        }
+        .Ref(n, g) => {
+            out.push_u64(n.to_u64())
+            out.push(' ')
+            out.push_u64(g.to_u64())
+            out.push_str(" R")
+        }
+    }
+}
+
+priv fn write_name(mut out: Vec<u8>, n: str) {
+    let b: [u8] = n
+    for c in b {
+        if is_delim(c) || is_space(c) {
+            out.push('#')
+            out.push(hex_digit(c >> 4))
+            out.push(hex_digit(c & 15))
+        } else { out.push(c) }
+    }
+}
+
+pub fn write_dict(mut out: Vec<u8>, m: Dict) {
+    out.push_str("<<")
+    for i in 0..m.len() {
+        out.push('/')
+        write_name(mut out, m.keys[i])
+        out.push(' ')
+        write_obj(mut out, m.vals[i])
+    }
+    out.push_str(">>")
+}
+
+/// A number with about 10 significant digits after rounding, never in exponent form.
+pub fn write_num(mut out: Vec<u8>, x: f64) {
+    if !x.is_finite() {
+        out.push('0')
+        return
+    }
+    let neg = x < 0.0
+    let a = if neg { -x } else { x }
+    if a >= 1.0e15 {
+        out.push_i64(x.to_i64())
+        return
+    }
+    let unit: u64 = if a < 0.01 { 100_000_000_000_000 } else if a < 1.0 { 10_000_000_000 } else if a < 100.0 { 100_000_000 } else { 1_000_000 }
+    let whole = std.f64.floor(a)
+    let frac = std.f64.round((a - whole) * unit.to_f64()).to_u64()
+    let w = whole.to_u64()
+    if frac >= unit {
+        w += 1
+        frac = 0
+    }
+    if neg && (w > 0 || frac > 0) { out.push('-') }
+    out.push_u64(w)
+    if frac > 0 {
+        out.push('.')
+        let div = unit / 10
+        while frac > 0 {
+            out.push((frac / div).to_u8() + '0')
+            frac %= div
+            div = std.num.max(div / 10, 1)
+        }
+    }
+}
+
+pub fn write_string(mut out: Vec<u8>, s: [u8]) {
+    let odd: u64 = 0
+    for c in s { if c < 32 || c > 126 { odd += 1 } }
+    if odd * 4 > s.len() {
+        out.push('<')
+        for c in s {
+            out.push(hex_digit(c >> 4))
+            out.push(hex_digit(c & 15))
+        }
+        out.push('>')
+        return
+    }
+    out.push('(')
+    for c in s {
+        if c == '(' || c == ')' || c == '\\' {
+            out.push('\\')
+            out.push(c)
+        } else if c < 32 || c > 126 {
+            out.push('\\')
+            out.push((c >> 6) + '0')
+            out.push(((c >> 3) & 7) + '0')
+            out.push((c & 7) + '0')
+        } else { out.push(c) }
+    }
+    out.push(')')
+}
+
+/// Marks everything reachable from the trailer.
+pub fn Doc.reachable(d: Doc) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(d.objs.len(), false)
+    let todo: Vec<u64> = []
+    for v in d.trailer.vals { note_refs(v, mut todo) }
+    while todo.len() > 0 {
+        let n = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if n == 0 || n >= seen.len() || seen[n] { continue }
+        seen[n] = true
+        note_refs(d.objs[n], mut todo)
+    }
+    seen
+}
+
+priv fn note_refs(o: Obj, mut out: Vec<u64>) {
+    match o {
+        .Ref(n, _) => out.push(n.to_u64())
+        .Arr(xs) => { for x in xs { note_refs(x, mut out) } }
+        .Dict(m) => { for x in m.vals { note_refs(x, mut out) } }
+        .Stream(s) => { for x in s.dict.vals { note_refs(x, mut out) } }
+        _ => {}
+    }
+}
+
+/// The object as it goes to disk: compressed when asked, `/Length` correct, encrypted.
+priv fn Doc.prepared(d: Doc, n: u64, compress: bool, crypt: Option<Crypt>, mut rng: Rng) -> Obj {
+    let o = d.objs[n].clone()
+    if o is .Stream(s) {
+        let st = s.clone()
+        let t: view str = match s.dict.get("Type") { .Some(x) => x.name_str(), .None => "" }
+        if compress && !s.dict.has("Filter") && !s.dict.has("F") && t != "Metadata" && s.data.len() > 32 {
+            st.data = deflate(s.data)
+            st.dict.set("Filter", name("FlateDecode"))
+            st.dict.remove("DecodeParms")
+        }
+        o = .Stream(move st)
+    }
+    if crypt is .Some(c) { o = c.apply(Id { num: n.to_u32(), gen: d.gens[n] }, move o, true, mut rng) }
+    if o is .Stream(s) {
+        let st = s.clone()
+        st.dict.set("Length", .Int(s.data.len().to_i64()))
+        o = .Stream(move st)
+    }
+    o
+}
+
+priv fn id_pair(d: Doc, salt: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let b: Vec<u8> = salt.to_vec()
+    b.push_u64_le(d.objs.len())
+    write_dict(mut b, d.trailer)
+    b.push_u64_le(d.original.len())
+    let h = std.crypto.md5(b)
+    let fresh: Vec<u8> = h.to_vec()
+    let first = fresh.clone()
+    if d.get_arr(d.trailer, "ID") is .Some(xs) {
+        if xs.len() > 0 { if d.resolve(xs[0]) is .Str(s) { first = s.clone() } }
+    }
+    (first, fresh)
+}
+
+/// Writes the whole document as a new file.
+pub fn Doc.save(d: Doc, o: SaveOptions) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let version = d.version
+    let salt: Vec<u8> = []
+    if o.encrypt is .Some(e) { salt = e.entropy.clone() }
+    if o.encrypt_to is .Some(e) {
+        if o.encrypt is .Some(_) { fail .Invalid("choose either passwords or certificates") }
+        salt = e.entropy.clone()
+    }
+    let (id0, id1) = id_pair(d, salt)
+    let crypt: Option<Crypt> = d.crypt.clone()
+    let rng = Rng.new(id1)
+    let how: Cipher = .None
+    if o.encrypt is .Some(_) || o.encrypt_to is .Some(_) {
+        // Attachments that couldn't be decrypted would end up encrypted twice.
+        if crypt is .Some(c) { if c.files_locked { fail .WrongPassword } }
+        if o.encrypt is .Some(e) {
+            rng = Rng.new(e.entropy)
+            crypt = .Some(make_crypt(e, id0, mut rng)?)
+            how = e.cipher
+        }
+        if o.encrypt_to is .Some(e) {
+            rng = Rng.new(e.entropy)
+            crypt = .Some(make_pubsec(e, mut rng)?)
+            how = e.cipher
+        }
+        let need: u8 = if how is .Aes256 { 7 } else if how is .Aes128 { 6 } else { 4 }
+        if version.0 == 1 && version.1 < need { version = (1, need) }
+    } else if crypt is .Some(c) { rng = Rng.new(fresh_seed(c, id1, d)) }
+    if o.object_streams && version.0 == 1 && version.1 < 5 { version = (1, 5) }
+    out.push_str("%PDF-${version.0}.${version.1}\n%")
+    for c in [0xE2u8, 0xE3, 0xCF, 0xD3, 10] { out.push(c) }
+
+    let keep = if o.garbage { d.reachable() } else { Vec.filled(d.objs.len(), true) }
+    let offs: Vec<u64> = Vec.filled(d.objs.len(), 0)
+    let packed: Vec<(u64, u64)> = Vec.filled(d.objs.len(), (0, 0))
+    let batch: Vec<u64> = []
+    for n in 1..std.num.max(d.objs.len(), 1) {
+        if !keep[n] || d.objs[n] is .Null { continue }
+        if o.object_streams && d.gens[n] == 0 && !(d.objs[n] is .Stream(_)) {
+            batch.push(n)
+            continue
+        }
+        offs[n] = out.len()
+        write_indirect(mut out, n, d.gens[n], d.prepared(n, o.compress, crypt, mut rng))
+    }
+    let next = d.objs.len()
+    let extra: Vec<u64> = []
+    let i: u64 = 0
+    while i < batch.len() {
+        let end = std.num.min(i + 200, batch.len())
+        let head: Vec<u8> = []
+        let body: Vec<u8> = []
+        for k in i..end {
+            let n = batch[k]
+            head.push_str("$n ${body.len()} ")
+            write_obj(mut body, d.objs[n])
+            body.push(10)
+            packed[n] = (next, k - i)
+        }
+        let m = Dict.typed("ObjStm")
+        m.set("N", .Int((end - i).to_i64()))
+        m.set("First", .Int(head.len().to_i64()))
+        m.set("Filter", name("FlateDecode"))
+        head.push_bytes(body)
+        let st: Obj = .Stream(Stream { dict: m, data: deflate(head) })
+        if crypt is .Some(c) { st = c.apply(Id { num: next.to_u32() }, move st, true, mut rng) }
+        extra.push(out.len())
+        write_indirect(mut out, next, 0, with_length(move st))
+        next += 1
+        i = end
+    }
+    let t = d.trailer.clone()
+    for k in ["Prev", "XRefStm", "Encrypt", "Size"] { t.remove(k) }
+    t.set("ID", .Arr([.Str(move id0), .Str(move id1)]))
+    if crypt is .Some(c) {
+        extra.push(out.len())
+        write_indirect(mut out, next, 0, .Dict(c.dict.clone()))
+        t.set("Encrypt", .Ref(next.to_u32(), 0))
+        next += 1
+    }
+    let start = out.len()
+    if o.object_streams {
+        let rows: Vec<u8> = []
+        push_row(mut rows, 0, 0, 65535)
+        for n in 1..std.num.max(d.objs.len(), 1) {
+            if offs[n] > 0 { push_row(mut rows, 1, offs[n], d.gens[n].to_u64()) }
+            else if packed[n].0 > 0 { push_row(mut rows, 2, packed[n].0, packed[n].1) }
+            else { push_row(mut rows, 0, 0, 65535) }
+        }
+        for e in extra { push_row(mut rows, 1, e, 0) }
+        push_row(mut rows, 1, start, 0)
+        t.set("Type", name("XRef"))
+        t.set("Size", .Int((next + 1).to_i64()))
+        t.set("W", .Arr([.Int(1), .Int(5), .Int(2)]))
+        t.set("Filter", name("FlateDecode"))
+        write_indirect(mut out, next, 0, with_length(.Stream(Stream { dict: t, data: deflate(rows) })))
+    } else {
+        out.push_str("xref\n0 $next\n0000000000 65535 f \n")
+        for n in 1..std.num.max(d.objs.len(), 1) {
+            if offs[n] > 0 { push_entry(mut out, offs[n], d.gens[n], 'n') } else { push_entry(mut out, 0, 65535, 'f') }
+        }
+        for e in extra { push_entry(mut out, e, 0, 'n') }
+        t.set("Size", .Int(next.to_i64()))
+        out.push_str("trailer\n")
+        write_dict(mut out, t)
+        out.push(10)
+    }
+    out.push_str("startxref\n$start\n%%EOF\n")
+    out
+}
+
+/// IVs for a document that keeps its key: hash the key with the content, so equal files stay equal
+/// and different ones don't share IVs.
+priv fn fresh_seed(c: Crypt, id: [u8], d: Doc) -> Vec<u8> {
+    let h = std.crypto.Sha256.new()
+    h.update(c.key)
+    h.update(id)
+    for i in 0..d.objs.len() {
+        if d.dirty[i] {
+            let b: Vec<u8> = []
+            write_obj(mut b, d.objs[i])
+            h.update(b)
+        }
+    }
+    let r = h.finish()
+    r.to_vec()
+}
+
+priv fn with_length(move o: Obj) -> Obj {
+    match move o {
+        .Stream(s) => {
+            s.dict.set("Length", .Int(s.data.len().to_i64()))
+            .Stream(s)
+        }
+        x => x
+    }
+}
+
+priv fn write_indirect(mut out: Vec<u8>, n: u64, gen: u32, o: Obj) {
+    out.push_u64(n)
+    out.push(' ')
+    out.push_u64(gen.to_u64())
+    out.push_str(" obj\n")
+    write_obj(mut out, o)
+    out.push_str("\nendobj\n")
+}
+
+priv fn push_row(mut out: Vec<u8>, kind: u8, a: u64, b: u64) {
+    out.push(kind)
+    for k in 0..5u64 { out.push((a >> (32 - 8 * k)).to_u8()) }
+    out.push_u16_be(b.to_u16())
+}
+
+priv fn push_entry(mut out: Vec<u8>, off: u64, gen: u32, kind: u8) {
+    let s: str = ""
+    pad_num(mut s, off, 10)
+    s.push(" ")
+    pad_num(mut s, gen.to_u64(), 5)
+    out.push_str(s)
+    out.push(' ')
+    out.push(kind)
+    out.push_str(" \n")
+}
+
+/// Appends only what changed since the file was opened. The original bytes stay as they
+/// were, so existing signatures remain valid.
+pub fn Doc.save_incremental(d: Doc) -> Vec<u8> fails { Error } {
+    if d.original.len() == 0 { fail .Invalid("a new document has nothing to update; use save") }
+    if d.repaired { fail .Invalid("the source file was damaged; use save to write a clean copy") }
+    let out = d.original.clone()
+    if out[out.len() - 1] != 10 { out.push(10) }
+    let crypt = d.crypt.clone()
+    let (id0, id1) = id_pair(d, "")
+    let seed = if crypt is .Some(c) { fresh_seed(c, id1, d) } else { id1.clone() }
+    let rng = Rng.new(seed)
+    let rows: Vec<(u64, u64, u32, bool)> = []
+    for n in 1..std.num.max(d.objs.len(), 1) {
+        if !d.dirty[n] { continue }
+        if d.objs[n] is .Null {
+            rows.push((n, 0, d.gens[n] + 1, false))
+            continue
+        }
+        rows.push((n, out.len(), d.gens[n], true))
+        write_indirect(mut out, n, d.gens[n], d.prepared(n, true, crypt, mut rng))
+    }
+    let t = d.trailer.clone()
+    t.remove("Encrypt")
+    t.set("ID", .Arr([.Str(move id0), .Str(move id1)]))
+    let size = d.objs.len()
+    if crypt is .Some(c) {
+        rows.push((size, out.len(), 0, true))
+        write_indirect(mut out, size, 0, .Dict(c.dict.clone()))
+        t.set("Encrypt", .Ref(size.to_u32(), 0))
+        size += 1
+    }
+    t.set("Prev", .Int(d.startxref.to_i64()))
+    let start = out.len()
+    if d.xref_is_stream {
+        rows.push((size, start, 0, true))
+        size += 1
+        let data: Vec<u8> = []
+        let index: Vec<Obj> = []
+        for r in rows {
+            push_row(mut data, if r.3 { 1 } else { 0 }, r.1, r.2.to_u64())
+            index.push(.Int(r.0.to_i64()))
+            index.push(.Int(1))
+        }
+        t.set("Type", name("XRef"))
+        t.set("Size", .Int(size.to_i64()))
+        t.set("W", .Arr([.Int(1), .Int(5), .Int(2)]))
+        t.set("Index", .Arr(index))
+        t.set("Filter", name("FlateDecode"))
+        write_indirect(mut out, size - 1, 0, with_length(.Stream(Stream { dict: t, data: deflate(data) })))
+    } else {
+        out.push_str("xref\n")
+        if rows.len() == 0 { out.push_str("0 0\n") }
+        for r in rows {
+            out.push_str("${r.0} 1\n")
+            push_entry(mut out, r.1, r.2, if r.3 { 'n' } else { 'f' })
+        }
+        t.set("Size", .Int(size.to_i64()))
+        out.push_str("trailer\n")
+        write_dict(mut out, t)
+        out.push(10)
+    }
+    out.push_str("startxref\n$start\n%%EOF\n")
+    out
+}
