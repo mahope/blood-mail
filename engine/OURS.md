@@ -18,3 +18,5 @@ The first commit of this folder is the source as it was. Everything after that i
 - `Doc.prefer_dark` says that the reader prefers dark, for `prefers-color-scheme`.
 - `Doc.dots` lays a page out for a screen with more than one dot to a pixel, with the rules that were there for `zoom`.
 - `Doc.nearest` and `TextRun.node` say where a piece of text comes from.
+- Numbers that are larger than anything that is drawn are made smaller before they become whole numbers, a blur is never wider than in Chromium, and
+  a name in a font that ends in the middle of a sign is read.
