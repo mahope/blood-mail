@@ -11,10 +11,11 @@ def back():
 def go(name, flags):
     f = top / name
     f.mkdir()
+    print(name, "parent", subprocess.run([S + "icacls.exe", str(top)], capture_output=True, text=True).stdout.replace(chr(10), " | "), flush=True)
     for call in (["whoami.exe", "/user", "/fo", "csv", "/nh"], ["icacls.exe", str(f), "/inheritance:r", "/grant:r", f"*{SID}:(OI)(CI)F"], ["icacls.exe", str(f)]):
         try: r = subprocess.run([S + call[0], *call[1:]], capture_output=True, stdin=subprocess.DEVNULL, timeout=30, creationflags=flags)
         except Exception as e: print(name, call[0], type(e).__name__, flush=True); continue
-        print(name, call[0], r.returncode, len(r.stdout), r.stdout.count(b":("), r.stderr[:200], flush=True)
+        print(name, call[0], r.returncode, len(r.stdout), r.stdout.count(b":("), r.stdout[-170:] if call[0] == "icacls.exe" else b"", flush=True)
 SID = subprocess.run([S + "whoami.exe", "/user", "/fo", "csv", "/nh"], capture_output=True).stdout.decode().strip().split('"')[3]
 go("plain", 0)
 go("hidden", 0x08000000)
