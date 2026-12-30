@@ -34,6 +34,8 @@ static wchar_t says[96], tell_title[64], tell_text[256];
 
 /* Only the thread of the hidden window has these. */
 static BOOL has_icon, wants_icon;
+/* Something is to be told as soon as there is an icon. */
+static BOOL owes;
 static ITaskbarList3 *bar;
 static HWND counted;
 static int counted_as;
@@ -104,12 +106,15 @@ static void describe(NOTIFYICONDATAW *d) {
     ReleaseSRWLockShared(&lock);
 }
 
+static void tell(void);
+
 static void show_icon(void) {
     NOTIFYICONDATAW d;
     describe(&d);
     if (!wants_icon) {
         if (has_icon) { Shell_NotifyIconW(NIM_DELETE, &d); }
         has_icon = FALSE;
+        owes = FALSE;
         return;
     }
     if (has_icon && Shell_NotifyIconW(NIM_MODIFY, &d)) { return; }
@@ -121,6 +126,7 @@ static void show_icon(void) {
     }
     d.uVersion = NOTIFYICON_VERSION_4;
     Shell_NotifyIconW(NIM_SETVERSION, &d);
+    if (owes) { tell(); }
 }
 
 static void show_menu(int x, int y) {
@@ -226,6 +232,8 @@ static void show_count(int n) {
 }
 
 static void tell(void) {
+    /* Just after the owner has signed in the icon can still be missing. It is told when that is there. */
+    owes = !has_icon && wants_icon;
     if (!has_icon) { return; }
     NOTIFYICONDATAW d;
     describe(&d);
