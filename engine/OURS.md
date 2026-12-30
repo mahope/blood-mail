@@ -1,0 +1,18 @@
+# Where this comes from
+
+This folder is Kalka Engine, an engine for HTML and CSS written in Blood by others, from
+<https://github.com/leyscore/kalka-engine-blood>, commit `322969d15b925710ff3be83d8fb5bfd85ef8f935`. It is under the [MIT license](LICENSE). What it
+builds on has licenses of its own: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), [licenses](licenses) and [avif/LICENSE-DAV1D](avif/LICENSE-DAV1D).
+
+It is a copy, so that what we read is what we build. `engine`, `avif` and `pictures` can open no files and no connections (`caps: []`): whoever calls
+gives the fonts and the pictures. Only `files`, which finds the fonts of a computer, reads files.
+
+## What we changed
+
+The first commit of this folder is the source as it was. Everything after that is ours:
+
+- Left out: `shot` and `bench`, the command lines. They open the files that a page points at.
+- A table does not hand on to what is in it that it was centred by `align` or `<center>`, as in browsers.
+- `-apple-system` is a name that Windows does not know, so the next one in the list is used.
+- `Doc.prefer_dark` says that the reader prefers dark, for `prefers-color-scheme`.
+- `Doc.nearest` and `TextRun.node` say where a piece of text comes from.

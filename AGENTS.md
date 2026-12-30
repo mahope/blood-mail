@@ -53,6 +53,8 @@ tests both in a few seconds, without building anything.
 | `compose` | Reads what the owner wrote, and makes the HTML, the text version, the Markdown that is stored and the lines on the screen from it. Writes the bytes of a message to send. Answers, forwards, and reads the lists of recipients | `core` |
 | `imap` | IMAP without a connection: bytes in, events and bytes out. Folders, messages, flags, changes, IDLE | `core` |
 | `smtp` | The same for SMTP: gives a message to a server, and says whether it was sent, not sent, or nobody knows | `core` |
+| `engine` | Lays out and draws HTML and CSS. Made by others: `engine/OURS.md` says where it is from and what we changed. Not linted | nothing outside itself |
+| `drawn` | A message drawn by the engine, in pieces, and where its words, links and pictures stand | `engine`, `safe` |
 | `gen` | Invented mail for tests and measurements | nothing outside itself |
 | `store` | The database: messages, search, changes, undo, queue, audit log. What is snoozed, sent later and waited for | files |
 | `actions` | The catalog: every action, its access check and its log entry | the store, `compose`, `safe` |
