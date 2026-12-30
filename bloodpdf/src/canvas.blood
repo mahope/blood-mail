@@ -1,0 +1,546 @@
+/// Drawing new content: a `Canvas` collects operators and the resources they use, and then
+/// becomes page content, a form, a tiling pattern or a soft mask.
+namespace bloodpdf
+
+pub enum Color {
+    Gray(f64)
+    Rgb(f64, f64, f64)
+    Cmyk(f64, f64, f64, f64)
+    /// A colour space object, such as one from `spot_color`, with component values.
+    In(Id, Vec<f64>)
+    /// A pattern, from `shading_pattern` or `Canvas.to_pattern`.
+    Pattern(Id)
+}
+
+pub enum Align { Left, Center, Right, Justify }
+
+pub struct Canvas {
+    pub out: Vec<u8>
+    /// Resource categories, ready for a `/Resources` entry.
+    pub resources: Dict
+    priv names: Map<str, str>
+    priv marks: i64 = 0
+}
+
+pub fn Canvas.new() -> Canvas { Canvas { out: [], resources: Dict.new(), names: Map.new() } }
+
+/// The resource name for an object, reusing one given earlier.
+pub fn Canvas.use_resource(mut c: Canvas, category: str, id: Id) -> str {
+    let key = "$category ${id.num}"
+    if c.names.lookup(key) is .Some(n) { return n }
+    let short: str = ""
+    short.push(match category {
+        "Font" => "F"
+        "XObject" => "X"
+        "ExtGState" => "G"
+        "Pattern" => "P"
+        "Shading" => "S"
+        "ColorSpace" => "C"
+        _ => "M"
+    })
+    // The object number keeps names apart when canvases are drawn on the same page.
+    let n = "b$short${id.num}"
+    let m = c.resources.take_copy(category)
+    let x = Dict.new()
+    match move m { .Dict(old) => x = old, _ => {} }
+    x.set(n, id.obj())
+    c.resources.set(category, .Dict(move x))
+    c.names.insert(key, n.clone())
+    n
+}
+
+/// Adds a resource held in the canvas itself, for content made without a document.
+pub fn Canvas.set_resource(mut c: Canvas, category: str, n: str, move o: Obj) {
+    let x = Dict.new()
+    match c.resources.take_copy(category) { .Dict(old) => x = old, _ => {} }
+    x.set(n, move o)
+    c.resources.set(category, .Dict(move x))
+}
+
+/// Uses `n` as the name of a font that the document may know by object or directly.
+fn Canvas.bind_font(mut c: Canvas, id: Id, n: str, move o: Obj) {
+    c.names.insert("Font ${id.num}", n.clone())
+    c.set_resource("Font", n, move o)
+}
+
+/// Appends operands and an operator.
+pub fn Canvas.op(mut c: Canvas, nums: [f64], op: str) {
+    for x in nums {
+        write_num(mut c.out, x)
+        c.out.push(' ')
+    }
+    c.out.push_str(op)
+    c.out.push(10)
+}
+
+pub fn Canvas.save(mut c: Canvas) { c.op([], "q") }
+pub fn Canvas.restore(mut c: Canvas) { c.op([], "Q") }
+pub fn Canvas.transform(mut c: Canvas, m: Matrix) { c.op(m.nums(), "cm") }
+
+priv fn Canvas.color(mut c: Canvas, v: Color, stroke: bool) {
+    match v {
+        .Gray(g) => c.op([g], if stroke { "G" } else { "g" })
+        .Rgb(r, g, b) => c.op([r, g, b], if stroke { "RG" } else { "rg" })
+        .Cmyk(a, m, y, k) => c.op([a, m, y, k], if stroke { "K" } else { "k" })
+        .In(id, xs) => {
+            let n = c.use_resource("ColorSpace", id)
+            c.op([], if stroke { "/$n CS" } else { "/$n cs" })
+            c.op(xs, if stroke { "SCN" } else { "scn" })
+        }
+        .Pattern(id) => {
+            let n = c.use_resource("Pattern", id)
+            c.op([], if stroke { "/Pattern CS /$n SCN" } else { "/Pattern cs /$n scn" })
+        }
+    }
+}
+
+pub fn Canvas.fill_color(mut c: Canvas, v: Color) { c.color(v, false) }
+pub fn Canvas.stroke_color(mut c: Canvas, v: Color) { c.color(v, true) }
+
+/// Width, cap, join, miter limit and dashes in one go.
+pub fn Canvas.line_style(mut c: Canvas, s: LineStyle) {
+    c.op([s.width], "w")
+    c.op([s.cap.to_f64()], "J")
+    c.op([s.join.to_f64()], "j")
+    c.op([s.miter], "M")
+    c.dash(s.dash, s.phase)
+}
+
+pub fn Canvas.line_width(mut c: Canvas, w: f64) { c.op([w], "w") }
+
+pub fn Canvas.dash(mut c: Canvas, pattern: [f64], phase: f64) {
+    write_obj(mut c.out, reals(pattern))
+    c.out.push(' ')
+    c.op([phase], "d")
+}
+
+/// Adds a path without painting it.
+pub fn Canvas.path(mut c: Canvas, p: Path) {
+    for s in p.segs {
+        match s {
+            .Move(x, y) => c.op([x, y], "m")
+            .Line(x, y) => c.op([x, y], "l")
+            .Cubic(a, b, e, f, x, y) => c.op([a, b, e, f, x, y], "c")
+            .Close => c.op([], "h")
+        }
+    }
+}
+
+pub fn Canvas.fill(mut c: Canvas, p: Path) {
+    c.path(p)
+    c.op([], "f")
+}
+
+pub fn Canvas.fill_even_odd(mut c: Canvas, p: Path) {
+    c.path(p)
+    c.op([], "f*")
+}
+
+pub fn Canvas.stroke(mut c: Canvas, p: Path) {
+    c.path(p)
+    c.op([], "S")
+}
+
+pub fn Canvas.fill_and_stroke(mut c: Canvas, p: Path) {
+    c.path(p)
+    c.op([], "B")
+}
+
+/// Limits what follows, up to `restore`, to the inside of a path.
+pub fn Canvas.clip(mut c: Canvas, p: Path, even_odd: bool) {
+    c.path(p)
+    c.op([], if even_odd { "W* n" } else { "W n" })
+}
+
+pub fn Canvas.fill_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) { c.op([x, y, w, h], "re f") }
+pub fn Canvas.stroke_rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) { c.op([x, y, w, h], "re S") }
+
+pub fn Canvas.line(mut c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64) {
+    c.op([x0, y0], "m")
+    c.op([x1, y1], "l S")
+}
+
+pub fn Canvas.font(mut c: Canvas, n: str, size: f64) {
+    write_obj(mut c.out, name(n))
+    c.out.push(' ')
+    c.op([size], "Tf")
+}
+
+/// One line of text with its baseline starting at `x`, `y`.
+pub fn Canvas.text(mut c: Canvas, mut f: OutFont, size: f64, x: f64, y: f64, s: str) {
+    c.text_at(mut f, size, Matrix.translate(x, y), s, 0)
+}
+
+/// Text under a matrix. `mode` is the render mode: 0 fill, 1 stroke, 2 both, 3 invisible, 7 clip.
+pub fn Canvas.text_at(mut c: Canvas, mut f: OutFont, size: f64, m: Matrix, s: str, mode: u64) {
+    let n = c.use_resource("Font", f.id)
+    c.op([], "BT")
+    c.font(n, size)
+    if mode != 0 { c.op([mode.to_f64()], "Tr") }
+    c.op(m.nums(), "Tm")
+    write_obj(mut c.out, .Arr(f.show(s)))
+    c.op([], " TJ")
+    if mode != 0 { c.op([], "0 Tr") }
+    c.op([], "ET")
+}
+
+/// Breaks text into lines no wider than `width`. Line feeds start a new line; a word that is
+/// too long by itself is broken between characters.
+pub fn wrap_text(f: OutFont, size: f64, width: f64, s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let gap = f.width(" ", size)
+    for para in s.split("\n") {
+        let line: str = ""
+        let used: f64 = 0.0
+        let first = true
+        for word in para.split(" ") {
+            let w = f.width(word, size)
+            if !first && used + gap + w <= width {
+                line.push(" ")
+                line.push(word)
+                used += gap + w
+                continue
+            }
+            if !first {
+                out.push(line.clone())
+                line = ""
+                used = 0.0
+            }
+            first = false
+            if w <= width {
+                line.push(word)
+                used = w
+                continue
+            }
+            for ch in word.chars() {
+                let one: str = ""
+                push_cp(mut one, ch)
+                let cw = f.width(one, size)
+                if used + cw > width && line != "" {
+                    out.push(line.clone())
+                    line = ""
+                    used = 0.0
+                }
+                line.push(one)
+                used += cw
+            }
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// Fills a box with wrapped text from the top. `leading` is the line distance as a multiple
+/// of `size`. Returns the text that didn't fit, one line per line.
+pub fn Canvas.text_box(mut c: Canvas, mut f: OutFont, size: f64, r: Rect, s: str, align: Align, leading: f64) -> str {
+    let y = r.y1 - f.ascent * size / 1000.0
+    let rest: str = ""
+    let lines: Vec<str> = []
+    // The last line of a paragraph is not justified.
+    let ends: Vec<bool> = []
+    for para in s.split("\n") {
+        let ls = wrap_text(f, size, r.width(), para)
+        for i in 0..ls.len() {
+            lines.push(ls[i].clone())
+            ends.push(i + 1 == ls.len())
+        }
+    }
+    for i in 0..lines.len() {
+        if y + f.descent * size / 1000.0 < r.y0 - 0.001 {
+            if rest != "" { rest.push(if ends[i - 1] { "\n" } else { " " }) }
+            rest.push(lines[i])
+            continue
+        }
+        let line = lines[i].clone()
+        let w = f.width(line, size)
+        let words = line.split(" ")
+        match align {
+            .Left => c.text(mut f, size, r.x0, y, line)
+            .Center => c.text(mut f, size, r.x0 + (r.width() - w) / 2.0, y, line)
+            .Right => c.text(mut f, size, r.x1 - w, y, line)
+            .Justify => {
+                if ends[i] || words.len() < 2 { c.text(mut f, size, r.x0, y, line) } else {
+                    c.spread(mut f, size, r.x0, y, line, (r.width() - w) / (words.len() - 1).to_f64())
+                }
+            }
+        }
+        y -= size * leading
+    }
+    rest
+}
+
+/// A line whose spaces are each `extra` wider. Word spacing (`Tw`) doesn't work for composite
+/// fonts, so this moves by hand inside `TJ`.
+priv fn Canvas.spread(mut c: Canvas, mut f: OutFont, size: f64, x: f64, y: f64, line: str, extra: f64) {
+    let parts: Vec<Obj> = []
+    let first = true
+    for w in line.split(" ") {
+        if !first {
+            for o in f.show(" ") { parts.push(o.clone()) }
+            parts.push(.Real(-extra * 1000.0 / size))
+        }
+        first = false
+        for o in f.show(w) { parts.push(o.clone()) }
+    }
+    let n = c.use_resource("Font", f.id)
+    c.op([], "BT")
+    c.font(n, size)
+    c.op([x, y], "Td")
+    write_obj(mut c.out, .Arr(parts))
+    c.op([], " TJ")
+    c.op([], "ET")
+}
+
+/// Draws an image or form so that it fills the given box. An image is one unit square; use
+/// `draw_form` for forms.
+pub fn Canvas.image(mut c: Canvas, id: Id, x: f64, y: f64, w: f64, h: f64) {
+    let n = c.use_resource("XObject", id)
+    c.save()
+    c.op([w, 0.0, 0.0, h, x, y], "cm")
+    c.op([], "/$n Do")
+    c.restore()
+}
+
+pub fn Canvas.draw_form(mut c: Canvas, id: Id, m: Matrix) {
+    let n = c.use_resource("XObject", id)
+    c.save()
+    c.transform(m)
+    c.op([], "/$n Do")
+    c.restore()
+}
+
+/// Paints a shading over the current clip.
+pub fn Canvas.shading(mut c: Canvas, id: Id) {
+    let n = c.use_resource("Shading", id)
+    c.op([], "/$n sh")
+}
+
+pub fn Canvas.state(mut c: Canvas, id: Id) {
+    let n = c.use_resource("ExtGState", id)
+    c.op([], "/$n gs")
+}
+
+/// Opens content that belongs to a layer; end it with `end_marked`.
+pub fn Canvas.begin_layer(mut c: Canvas, layer: Id) {
+    let n = c.use_resource("Properties", layer)
+    c.op([], "/OC /$n BDC")
+}
+
+/// Opens tagged content and returns its marked-content id, for a structure element.
+pub fn Canvas.begin_tagged(mut c: Canvas, tag: str) -> i64 {
+    let n = c.marks
+    c.marks += 1
+    write_obj(mut c.out, name(tag))
+    c.op([], " <</MCID $n>> BDC")
+    n
+}
+
+pub fn Canvas.begin_artifact(mut c: Canvas) { c.op([], "/Artifact BMC") }
+pub fn Canvas.end_marked(mut c: Canvas) { c.op([], "EMC") }
+
+// What a canvas turns into.
+
+/// Adds the drawing to a page, over or under what's there.
+pub fn Doc.draw(mut d: Doc, page: Id, c: Canvas, under: bool) {
+    let res = d.own_resources(page)
+    let all = Dict.new()
+    if d.dict_at(res) is .Some(m) { all = m.to_owned() }
+    for i in 0..c.resources.len() {
+        let cat = c.resources.keys[i].clone()
+        let into = Dict.new()
+        if d.get_dict(all, cat) is .Some(m) { into = m.to_owned() }
+        if c.resources.vals[i] is .Dict(add) { for k in 0..add.len() { into.set(add.keys[k], add.vals[k].clone()) } }
+        all.set(cat, .Dict(move into))
+    }
+    d.put(res, .Dict(move all))
+    let old = d.page_content(page)
+    if old.len() == 0 {
+        d.set_page_content(page, c.out)
+        return
+    }
+    let out: Vec<u8> = []
+    if under {
+        out.push_str("q\n")
+        out.push_bytes(c.out)
+        out.push_str("Q\n")
+    }
+    // The old content may leave its state changed or its saves open.
+    let depth: i64 = 0
+    let low: i64 = 0
+    for op in parse_content(old) {
+        if op.name == "q" { depth += 1 } else if op.name == "Q" {
+            depth -= 1
+            low = std.num.min(low, depth)
+        }
+    }
+    for _ in 0..1 - low { out.push_str("q\n") }
+    out.push_bytes(old)
+    for _ in 0..depth - low + 1 { out.push_str("\nQ") }
+    out.push(10)
+    if !under { out.push_bytes(c.out) }
+    d.set_page_content(page, out)
+}
+
+priv fn Canvas.stream(c: Canvas, move m: Dict) -> Obj {
+    let r = m
+    r.set("Resources", .Dict(c.resources.clone()))
+    .Stream(Stream { dict: r, data: c.out.clone() })
+}
+
+/// A form that can be drawn many times. `group` makes it a transparency group.
+pub fn Doc.add_form(mut d: Doc, c: Canvas, bbox: Rect, group: bool) -> Id {
+    let m = Dict.typed("XObject")
+    m.set("Subtype", name("Form"))
+    m.set("BBox", bbox.obj())
+    if group {
+        let g = Dict.typed("Group")
+        g.set("S", name("Transparency"))
+        g.set("CS", name("DeviceRGB"))
+        m.set("Group", .Dict(move g))
+    }
+    d.add(c.stream(move m))
+}
+
+/// A tile repeated every `dx`, `dy`, for `Color.Pattern`.
+pub fn Doc.add_tiling(mut d: Doc, c: Canvas, bbox: Rect, dx: f64, dy: f64, m: Matrix) -> Id {
+    let p = Dict.typed("Pattern")
+    p.set("PatternType", .Int(1))
+    p.set("PaintType", .Int(1))
+    p.set("TilingType", .Int(1))
+    p.set("BBox", bbox.obj())
+    p.set("XStep", .Real(dx))
+    p.set("YStep", .Real(dy))
+    p.set("Matrix", reals(m.nums()))
+    d.add(c.stream(move p))
+}
+
+/// Opacity for fills and strokes, and a blend mode name such as `Multiply`.
+pub fn Doc.add_opacity(mut d: Doc, fill: f64, stroke: f64, blend: str) -> Id {
+    let g = Dict.typed("ExtGState")
+    g.set("ca", .Real(fill))
+    g.set("CA", .Real(stroke))
+    if blend != "" { g.set("BM", name(blend)) }
+    d.add(.Dict(move g))
+}
+
+/// A graphics state whose soft mask is the lightness (or, with `alpha`, the opacity) of a form
+/// made with `group`.
+pub fn Doc.add_soft_mask(mut d: Doc, form: Id, alpha: bool) -> Id {
+    let s = Dict.typed("Mask")
+    s.set("S", name(if alpha { "Alpha" } else { "Luminosity" }))
+    s.set("G", form.obj())
+    let g = Dict.typed("ExtGState")
+    g.set("SMask", .Dict(move s))
+    d.add(.Dict(move g))
+}
+
+/// A named ink with its CMYK look; use as `Color.In(id, [tint])`.
+pub fn Doc.spot_color(mut d: Doc, ink: str, cmyk: [f64]) -> Id {
+    let f = Dict.new()
+    f.set("FunctionType", .Int(2))
+    f.set("Domain", reals([0.0, 1.0]))
+    f.set("C0", reals([0.0, 0.0, 0.0, 0.0]))
+    f.set("C1", reals(cmyk))
+    f.set("N", .Int(1))
+    d.add(.Arr([name("Separation"), name(ink), name("DeviceCMYK"), .Dict(move f)]))
+}
+
+/// A gradient between RGB `stops` of `(position 0..1, r, g, b)`.
+priv fn gradient_fn(stops: [(f64, f64, f64, f64)]) -> Obj fails { Error } {
+    if stops.len() < 2 { fail .Invalid("a gradient needs two colours") }
+    let parts: Vec<Obj> = []
+    let bounds: Vec<f64> = []
+    let encode: Vec<f64> = []
+    for i in 1..stops.len() {
+        let (p0, r0, g0, b0) = stops[i - 1]
+        let (p1, r1, g1, b1) = stops[i]
+        if p1 < p0 { fail .Invalid("gradient stops out of order") }
+        let f = Dict.new()
+        f.set("FunctionType", .Int(2))
+        f.set("Domain", reals([0.0, 1.0]))
+        f.set("C0", reals([r0, g0, b0]))
+        f.set("C1", reals([r1, g1, b1]))
+        f.set("N", .Int(1))
+        parts.push(.Dict(move f))
+        if i + 1 < stops.len() { bounds.push(p1) }
+        encode.push(0.0)
+        encode.push(1.0)
+    }
+    if parts.len() == 1 { return parts[0].clone() }
+    let s = Dict.new()
+    s.set("FunctionType", .Int(3))
+    s.set("Domain", reals([0.0, 1.0]))
+    s.set("Functions", .Arr(parts))
+    s.set("Bounds", reals(bounds))
+    s.set("Encode", reals(encode))
+    .Dict(move s)
+}
+
+/// A gradient along a line (`coords` x0 y0 x1 y1) or between circles (x0 y0 r0 x1 y1 r1).
+pub fn Doc.add_gradient(mut d: Doc, coords: [f64], stops: [(f64, f64, f64, f64)]) -> Id fails { Error } {
+    if coords.len() != 4 && coords.len() != 6 { fail .Invalid("gradient coordinates") }
+    let m = Dict.new()
+    m.set("ShadingType", .Int(if coords.len() == 4 { 2 } else { 3 }))
+    m.set("ColorSpace", name("DeviceRGB"))
+    m.set("Coords", reals(coords))
+    m.set("Function", gradient_fn(stops)?)
+    m.set("Extend", .Arr([.Bool(true), .Bool(true)]))
+    d.add(.Dict(move m))
+}
+
+/// A shading as a paint, for `Color.Pattern`.
+pub fn Doc.shading_pattern(mut d: Doc, shading: Id, m: Matrix) -> Id {
+    let p = Dict.typed("Pattern")
+    p.set("PatternType", .Int(2))
+    p.set("Shading", shading.obj())
+    p.set("Matrix", reals(m.nums()))
+    d.add(.Dict(move p))
+}
+
+// Images.
+
+priv fn image_dict(w: u64, h: u64, space: str, bits: i64) -> Dict {
+    let m = Dict.typed("XObject")
+    m.set("Subtype", name("Image"))
+    m.set("Width", .Int(w.to_i64()))
+    m.set("Height", .Int(h.to_i64()))
+    m.set("ColorSpace", name(space))
+    m.set("BitsPerComponent", .Int(bits))
+    m
+}
+
+/// Adds a JPEG (kept as it is) or PNG file.
+pub fn Doc.add_image(mut d: Doc, file: [u8]) -> Id fails { Error } {
+    if jpeg_info(file) is .Some(info) {
+        let (w, h, n) = info
+        let m = image_dict(w, h, if n == 1 { "DeviceGray" } else if n == 3 { "DeviceRGB" } else { "DeviceCMYK" }, 8)
+        m.set("Filter", name("DCTDecode"))
+        // Adobe CMYK files hold inverted ink values.
+        if n == 4 && jpeg_is_adobe(file) { m.set("Decode", reals([1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0])) }
+        return d.add(.Stream(Stream { dict: m, data: file.to_vec() }))
+    }
+    d.add_raster(decode_image(file)?)?
+}
+
+/// Adds pixels, losslessly compressed; an alpha channel becomes a soft mask.
+pub fn Doc.add_raster(mut d: Doc, r: Raster) -> Id fails { Error } {
+    if r.n != 1 && r.n != 3 && r.n != 4 { fail .Invalid("image with ${r.n} components") }
+    let m = image_dict(r.w, r.h, if r.n == 1 { "DeviceGray" } else if r.n == 3 { "DeviceRGB" } else { "DeviceCMYK" }, 8)
+    if r.alpha.len() > 0 {
+        let a = d.add(.Stream(Stream { dict: image_dict(r.w, r.h, "DeviceGray", 8), data: r.alpha.clone() }))
+        m.set("SMask", a.obj())
+    }
+    d.add(.Stream(Stream { dict: m, data: r.data.clone() }))
+}
+
+/// Adds a black and white image with CCITT Group 4 compression.
+pub fn Doc.add_bitmap(mut d: Doc, b: Bitmap) -> Id {
+    let m = image_dict(b.w, b.h, "DeviceGray", 1)
+    let p = Dict.new()
+    p.set("K", .Int(-1))
+    p.set("Columns", .Int(b.w.to_i64()))
+    p.set("Rows", .Int(b.h.to_i64()))
+    m.set("Filter", name("CCITTFaxDecode"))
+    m.set("DecodeParms", .Dict(move p))
+    d.add(.Stream(Stream { dict: m, data: fax_encode(b) }))
+}

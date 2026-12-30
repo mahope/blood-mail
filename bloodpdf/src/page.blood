@@ -1,0 +1,516 @@
+/// The page tree: listing, attributes, and adding, moving, removing and importing pages.
+namespace bloodpdf
+
+const MAX_PAGES: u64 = 2_000_000
+
+/// Every page in order.
+pub fn Doc.pages(d: Doc) -> Vec<Id> {
+    let out: Vec<Id> = []
+    let seen: Vec<bool> = Vec.filled(d.objs.len(), false)
+    if d.get(d.trailer, "Root") is .Dict(c) {
+        if c.get("Pages") is .Some(.Ref(n, g)) { walk_pages(d, Id { num: n, gen: g }, mut seen, mut out, 0) }
+    }
+    out
+}
+
+priv fn walk_pages(d: Doc, id: Id, mut seen: Vec<bool>, mut out: Vec<Id>, depth: u64) {
+    let n = id.num.to_u64()
+    if n >= seen.len() || depth > 256 || out.len() >= MAX_PAGES { return }
+    if seen[n] { return }
+    seen[n] = true
+    let .Dict(m) = d.at(id) else { return }
+    if d.get_arr(m, "Kids") is .Some(ks) {
+        for k in ks { if k is .Ref(a, b) { walk_pages(d, Id { num: a, gen: b }, mut seen, mut out, depth + 1) } }
+    } else { out.push(id) }
+}
+
+pub fn Doc.page_count(d: Doc) -> u64 { d.pages().len() }
+
+/// Page `i`, counting from 0.
+pub fn Doc.page(d: Doc, i: u64) -> Id fails { Error } {
+    let ps = d.pages()
+    if i >= ps.len() { fail .Invalid("page ${i + 1} of ${ps.len()}") }
+    ps[i]
+}
+
+/// A page attribute, following inheritance through `/Parent`.
+pub fn Doc.page_attr(d: Doc, page: Id, key: str) -> view Obj {
+    let cur = page
+    for _ in 0..64 {
+        let .Some(m) = d.dict_at(cur) else { break }
+        let v = d.get(m, key)
+        if !(v is .Null) { return v }
+        if m.get("Parent") is .Some(.Ref(n, g)) { cur = Id { num: n, gen: g } } else { break }
+    }
+    d.objs[0]
+}
+
+priv fn Doc.box_of(d: Doc, page: Id, key: str) -> Option<Rect> {
+    if d.page_attr(page, key) is .Arr(_) {
+        if Rect.from_nums(d.nums(d.page_attr(page, key))) is .Some(r) { if r.width() > 0.0 && r.height() > 0.0 { return .Some(r) } }
+    }
+    .None
+}
+
+/// The media box; US Letter when it's missing.
+pub fn Doc.media_box(d: Doc, page: Id) -> Rect { d.box_of(page, "MediaBox") ?? Rect.new(0.0, 0.0, 612.0, 792.0) }
+
+/// The crop box, limited to the media box. This is what viewers show.
+pub fn Doc.crop_box(d: Doc, page: Id) -> Rect {
+    let m = d.media_box(page)
+    let c = (d.box_of(page, "CropBox") ?? m).intersect(m)
+    if c.width() > 0.0 && c.height() > 0.0 { c } else { m }
+}
+
+/// `BleedBox`, `TrimBox` or `ArtBox`; each defaults to the crop box.
+pub fn Doc.page_box(d: Doc, page: Id, key: str) -> Rect { d.box_of(page, key) ?? d.crop_box(page) }
+
+/// Clockwise rotation: 0, 90, 180 or 270.
+pub fn Doc.rotation(d: Doc, page: Id) -> u64 {
+    let r = d.page_attr(page, "Rotate").as_int() ?? 0
+    (((r % 360 + 360) % 360) / 90 * 90).to_u64()
+}
+
+pub fn Doc.set_rotation(mut d: Doc, page: Id, degrees: u64) { d.set_at(page, "Rotate", .Int((degrees % 360).to_i64())) }
+pub fn Doc.set_box(mut d: Doc, page: Id, key: str, r: Rect) { d.set_at(page, key, r.obj()) }
+
+/// Width and height as shown, after rotation and `/UserUnit`.
+pub fn Doc.page_size(d: Doc, page: Id) -> (f64, f64) {
+    let b = d.crop_box(page)
+    let u = fmax(d.page_attr(page, "UserUnit").as_f64() ?? 1.0, 0.001)
+    if d.rotation(page) % 180 == 90 { (b.height() * u, b.width() * u) } else { (b.width() * u, b.height() * u) }
+}
+
+/// Maps default user space to the page as shown: origin at the lower left, upright, 1 unit = 1/72 inch.
+pub fn Doc.page_matrix(d: Doc, page: Id) -> Matrix {
+    let b = d.crop_box(page)
+    let u = fmax(d.page_attr(page, "UserUnit").as_f64() ?? 1.0, 0.001)
+    let m = Matrix.translate(-b.x0, -b.y0)
+    let w = b.width()
+    let h = b.height()
+    let r = d.rotation(page)
+    let k = if r == 90 { Matrix.new(0.0, -1.0, 1.0, 0.0, 0.0, w) }
+    else if r == 180 { Matrix.new(-1.0, 0.0, 0.0, -1.0, w, h) }
+    else if r == 270 { Matrix.new(0.0, 1.0, -1.0, 0.0, h, 0.0) }
+    else { Matrix {} }
+    m.then(k).then(Matrix.scale(u, u))
+}
+
+/// The page's content, all streams joined. A damaged stream is left out.
+pub fn Doc.page_content(d: Doc, page: Id) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let .Some(m) = d.dict_at(page) else { return out }
+    match d.get(m, "Contents") {
+        .Stream(s) => out = d.decode(s) catch { _ => [] }
+        .Arr(xs) => {
+            for x in xs {
+                if d.resolve(x) is .Stream(s) {
+                    let part: Vec<u8> = d.decode(s) catch { _ => [] }
+                    out.push_bytes(part)
+                    out.push(10)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Replaces the page's content.
+pub fn Doc.set_page_content(mut d: Doc, page: Id, data: [u8]) {
+    let id = d.add(.Stream(Stream { dict: Dict.new(), data: data.to_vec() }))
+    d.set_at(page, "Contents", id.obj())
+}
+
+/// The page's resources, inherited or not; empty when it has none.
+pub fn Doc.page_resources(d: Doc, page: Id) -> Dict {
+    if d.page_attr(page, "Resources").dict() is .Some(r) { r.to_owned() } else { Dict.new() }
+}
+
+/// Gives the page its own indirect resource dictionary, so a change doesn't reach other pages.
+pub fn Doc.own_resources(mut d: Doc, page: Id) -> Id {
+    let r = d.page_resources(page)
+    let id = d.add(.Dict(move r))
+    d.set_at(page, "Resources", id.obj())
+    id
+}
+
+/// Adds an entry to a resource category under an unused name starting with `prefix`.
+pub fn Doc.add_resource(mut d: Doc, res: Id, category: str, prefix: str, move v: Obj) -> str {
+    let m = Dict.new()
+    if d.dict_at(res) is .Some(r) { if d.get_dict(r, category) is .Some(c) { m = c.to_owned() } }
+    let i = m.len() + 1
+    while m.has("$prefix$i") { i += 1 }
+    let n = "$prefix$i"
+    m.set(n, move v)
+    d.set_at(res, category, .Dict(move m))
+    n
+}
+
+/// Appends a blank page.
+pub fn Doc.add_page(mut d: Doc, w: f64, h: f64) -> Id {
+    let m = Dict.typed("Page")
+    m.set("MediaBox", reals([0.0, 0.0, w, h]))
+    m.set("Resources", .Dict(Dict.new()))
+    let id = d.add(.Dict(move m))
+    let ps = d.pages()
+    ps.push(id)
+    d.set_pages(ps)
+    id
+}
+
+pub fn Doc.insert_page(mut d: Doc, at: u64, page: Id) {
+    let ps = d.pages()
+    let _ = try ps.insert(std.num.min(at, ps.len()), page)
+    d.set_pages(ps)
+}
+
+pub fn Doc.remove_page(mut d: Doc, at: u64) fails { Error } {
+    let ps = d.pages()
+    if at >= ps.len() { fail .Invalid("page ${at + 1} of ${ps.len()}") }
+    let _ = ps.remove(at) ?? Id { num: 0 }
+    d.set_pages(ps)
+}
+
+pub fn Doc.move_page(mut d: Doc, from: u64, to: u64) fails { Error } {
+    let ps = d.pages()
+    if from >= ps.len() || to >= ps.len() { fail .Invalid("page ${from + 1} or ${to + 1} of ${ps.len()}") }
+    let p = ps[from]
+    let _ = ps.remove(from) ?? p
+    let _ = try ps.insert(to, p)
+    d.set_pages(ps)
+}
+
+/// Makes the document consist of exactly these pages, in this order. Attributes a page
+/// inherited are copied to it, and the tree is rebuilt with at most 64 children per node.
+pub fn Doc.set_pages(mut d: Doc, pages: [Id]) {
+    let .Some(root) = d.root() else { return }
+    for p in pages {
+        for k in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+            let own = if d.dict_at(p) is .Some(m) { m.has(k) } else { true }
+            if !own {
+                let v = d.page_attr(p, k).clone()
+                if !(v is .Null) { d.set_at(p, k, v.to_owned()) }
+            }
+        }
+    }
+    let level: Vec<(Id, i64)> = []
+    for p in pages { level.push((p, 1)) }
+    while true {
+        let next: Vec<(Id, i64)> = []
+        let i: u64 = 0
+        while i < level.len() || next.len() == 0 {
+            let end = std.num.min(i + 64, level.len())
+            let kids: Vec<Obj> = []
+            let count: i64 = 0
+            for k in i..end {
+                kids.push(level[k].0.obj())
+                count += level[k].1
+            }
+            let m = Dict.typed("Pages")
+            m.set("Kids", .Arr(kids))
+            m.set("Count", .Int(count))
+            let id = d.add(.Dict(move m))
+            for k in i..end { d.set_at(level[k].0, "Parent", id.obj()) }
+            next.push((id, count))
+            i = end
+            if i >= level.len() { break }
+        }
+        level = move next
+        if level.len() == 1 { break }
+    }
+    d.set_at(root, "Pages", level[0].0.obj())
+}
+
+/// Copies objects between documents, each one once.
+pub struct Importer {
+    /// Old to new object numbers; 0 for objects that stay behind.
+    done: Map<u32, u32>
+}
+
+pub fn Importer.new() -> Importer { Importer { done: Map.new() } }
+
+/// Copies a value from `src`, bringing along every object it refers to.
+pub fn Importer.import(mut im: Importer, src: Doc, o: Obj, mut dst: Doc) -> Obj {
+    let todo: Vec<u32> = []
+    let out = im.shallow(src, o, mut dst, mut todo)
+    while todo.len() > 0 {
+        let n = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let to = im.done.lookup(n) ?? 0
+        let v = im.shallow(src, src.at(Id { num: n }), mut dst, mut todo)
+        dst.put(Id { num: to }, move v)
+    }
+    out
+}
+
+priv fn Importer.shallow(mut im: Importer, src: Doc, o: Obj, mut dst: Doc, mut todo: Vec<u32>) -> Obj {
+    match o {
+        .Ref(n, _) => {
+            if im.done.lookup(n) is .Some(t) { return if t == 0 { .Null } else { .Ref(t, 0) } }
+            if src.at(Id { num: n }) is .Null { return .Null }
+            let id = dst.add(.Null)
+            im.done.insert(n, id.num)
+            todo.push(n)
+            .Ref(id.num, 0)
+        }
+        .Arr(xs) => {
+            let v: Vec<Obj> = []
+            for x in xs { v.push(im.shallow(src, x, mut dst, mut todo)) }
+            .Arr(v)
+        }
+        .Dict(m) => .Dict(im.dict(src, m, mut dst, mut todo))
+        .Stream(s) => .Stream(Stream { dict: im.dict(src, s.dict, mut dst, mut todo), data: s.data.clone() })
+        _ => o.clone()
+    }
+}
+
+priv fn Importer.dict(mut im: Importer, src: Doc, m: Dict, mut dst: Doc, mut todo: Vec<u32>) -> Dict {
+    let r = Dict.new()
+    for i in 0..m.len() { r.set(m.keys[i], im.shallow(src, m.vals[i], mut dst, mut todo)) }
+    r
+}
+
+priv fn has_id(xs: [Id], id: Id) -> bool {
+    for x in xs { if x == id { return true } }
+    false
+}
+
+/// Copies pages from another document to the end of this one. Links to pages that don't
+/// come along lose their target instead of dragging the page in. Form fields whose widgets
+/// are on the copied pages are added to this document's form, and layers to its layers.
+pub fn Doc.import_pages(mut d: Doc, src: Doc, pages: [Id]) -> Vec<Id> {
+    let im = Importer.new()
+    let from = d.objs.len()
+    let out = d.import_with(src, pages, mut im)
+    // The structure tree stays behind, so the pages mustn't point into this document's.
+    d.shift_structure_keys(from, .None)
+    out
+}
+
+fn Doc.import_with(mut d: Doc, src: Doc, pages: [Id], mut im: Importer) -> Vec<Id> {
+    // Everything in the page tree that isn't selected maps to null.
+    for p in src.pages() { if !has_id(pages, p) { im.done.insert(p.num, 0) } }
+    for p in pages {
+        let cur = p
+        for _ in 0..64 {
+            let .Some(m) = src.dict_at(cur) else { break }
+            if m.get("Parent") is .Some(.Ref(n, g)) {
+                cur = Id { num: n, gen: g }
+                im.done.insert(n, 0)
+            } else { break }
+        }
+    }
+    if src.root() is .Some(r) { im.done.insert(r.num, 0) }
+    let out: Vec<Id> = []
+    for p in pages {
+        let twice = im.done.contains(p.num)
+        if twice {
+            // The same page again: a fresh copy of its dictionary, sharing the rest.
+            let to = Id { num: im.done.lookup(p.num) ?? 0 }
+            let v = d.at(to).clone()
+            out.push(d.add(v.to_owned()))
+            continue
+        }
+        let o = im.import(src, p.obj(), mut d)
+        let .Some(id) = o.as_ref() else { continue }
+        for k in ["Resources", "MediaBox", "CropBox", "Rotate"] {
+            let own = if src.dict_at(p) is .Some(m) { m.has(k) } else { true }
+            if !own {
+                let v = im.import(src, src.page_attr(p, k), mut d)
+                if !(v is .Null) { d.set_at(id, k, move v) }
+            }
+        }
+        out.push(id)
+    }
+    let all = d.pages()
+    for p in out { all.push(p) }
+    d.set_pages(all)
+    d.adopt_fields(src, mut im, pages)
+    d.adopt_layers(src, im)
+    d.relink(src, im, out)
+    out
+}
+
+priv fn Doc.adopt_fields(mut d: Doc, src: Doc, mut im: Importer, pages: [Id]) {
+    let .Dict(cat) = src.get(src.trailer, "Root") else { return }
+    let .Some(form) = src.get_dict(cat, "AcroForm") else { return }
+    let roots: Vec<Obj> = []
+    let taken: Vec<u32> = []
+    for p in pages {
+        let .Some(m) = src.dict_at(p) else { continue }
+        let .Some(xs) = src.get_arr(m, "Annots") else { continue }
+        for a in xs {
+            let .Ref(n, _) = a else { continue }
+            let cur = n
+            let is_field = false
+            for _ in 0..64 {
+                let .Some(w) = src.dict_at(Id { num: cur }) else { break }
+                if w.has("FT") || w.has("T") { is_field = true }
+                if w.get("Parent") is .Some(.Ref(q, _)) { cur = q } else { break }
+            }
+            if is_field && !taken.contains(cur) {
+                taken.push(cur)
+                roots.push(im.import(src, .Ref(cur, 0), mut d))
+            }
+        }
+    }
+    if roots.len() == 0 { return }
+    let .Some(root) = d.root() else { return }
+    let fresh = if d.dict_at(root) is .Some(c) { !c.has("AcroForm") } else { true }
+    let f = d.own_dict(root, "AcroForm", "")
+    if fresh {
+        for k in ["DR", "DA", "Q", "NeedAppearances"] {
+            if form.get(k) is .Some(v) {
+                let c = im.import(src, v, mut d)
+                d.set_at(f, k, move c)
+            }
+        }
+    }
+    let fields: Vec<Obj> = []
+    if d.dict_at(f) is .Some(m) { if d.get_arr(m, "Fields") is .Some(xs) { for x in xs { fields.push(x.clone()) } } }
+    for r in move roots {
+        d.rename_field(fields, r)
+        fields.push(move r)
+    }
+    d.set_at(f, "Fields", .Arr(fields))
+}
+
+/// Gives a top-level field another name when one of `others` has it already, since fields
+/// of the same name share one value.
+priv fn Doc.rename_field(mut d: Doc, others: [Obj], f: Obj) {
+    let used: Vec<str> = []
+    for o in others { if d.resolve(o).dict() is .Some(m) { used.push(d.get_text(m, "T") ?? "") } }
+    let .Some(id) = f.as_ref() else { return }
+    let own: str = if d.dict_at(id) is .Some(m) { d.get_text(m, "T") ?? "" } else { "" }
+    if own == "" { return }
+    let next = own.clone()
+    let n: u64 = 2
+    while used.contains(next) {
+        next = "${own}_$n"
+        n += 1
+    }
+    if next != own { d.set_at(id, "T", text(next)) }
+}
+
+/// A new document with the given pages (from 0).
+pub fn Doc.extract_pages(d: Doc, which: [u64]) -> Doc fails { Error } {
+    let all = d.pages()
+    let ids: Vec<Id> = []
+    for i in which {
+        if i >= all.len() { fail .Invalid("page ${i + 1} of ${all.len()}") }
+        ids.push(all[i])
+    }
+    let out = Doc.new()
+    out.version = d.version
+    let _ = out.import_pages(d, ids)
+    out
+}
+
+/// Splits into documents of `size` pages each.
+pub fn Doc.split(d: Doc, size: u64) -> Vec<Doc> fails { Error } {
+    let n = d.page_count()
+    let step = std.num.max(size, 1)
+    let out: Vec<Doc> = []
+    let i: u64 = 0
+    while i < n {
+        let v: Vec<u64> = []
+        for k in i..std.num.min(i + step, n) { v.push(k) }
+        out.push(d.extract_pages(v)?)
+        i += step
+    }
+    out
+}
+
+/// Parses a page list such as `1-3,7,9-` (from 1) into indexes (from 0).
+pub fn parse_page_list(s: str, count: u64) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    for part in s.split(",") {
+        let t = part.trim()
+        if t == "" { continue }
+        let b: [u8] = t
+        let dash = std.bytes.find_byte(b, 0, b.len(), '-')
+        let lo = if dash == 0 { 1 } else { std.num.parse_u64(t[0..dash]) ?? 0 }
+        let hi = if dash == b.len() { lo } else if dash + 1 == b.len() { count } else { std.num.parse_u64(t[dash + 1..]) ?? 0 }
+        if lo == 0 || hi == 0 || lo > count || hi > count { fail .Invalid("bad page range $t for $count pages") }
+        if lo <= hi { for i in lo..hi + 1 { out.push(i - 1) } } else {
+            let i = lo
+            while i >= hi {
+                out.push(i - 1)
+                i -= 1
+            }
+        }
+    }
+    out
+}
+
+/// Turns a page of another document into a form XObject here, for overlays and n-up sheets.
+/// Its coordinate space is the page as shown, with the origin at the lower left.
+pub fn Doc.import_page_as_form(mut d: Doc, src: Doc, page: Id) -> Id {
+    let im = Importer.new()
+    let m = Dict.typed("XObject")
+    m.set("Subtype", name("Form"))
+    m.set("BBox", src.crop_box(page).obj())
+    m.set("Matrix", reals(src.page_matrix(page).nums()))
+    let r: Obj = .Dict(src.page_resources(page))
+    m.set("Resources", im.import(src, r, mut d))
+    if src.dict_at(page) is .Some(pm) { if pm.get("Group") is .Some(g) { m.set("Group", im.import(src, g, mut d)) } }
+    d.add(.Stream(Stream { dict: m, data: src.page_content(page) }))
+}
+
+/// Draws a form XObject on a page, over or under what's there.
+pub fn Doc.stamp_form(mut d: Doc, page: Id, form: Id, m: Matrix, under: bool) {
+    let res = d.own_resources(page)
+    let n = d.add_resource(res, "XObject", "Fx", form.obj())
+    let draw: Vec<u8> = []
+    draw.push_str("q ")
+    for x in m.nums() {
+        write_num(mut draw, x)
+        draw.push(' ')
+    }
+    draw.push_str("cm /$n Do Q\n")
+    let old = d.page_content(page)
+    let out: Vec<u8> = []
+    if under { out.push_bytes(draw) }
+    out.push_str("q\n")
+    out.push_bytes(old)
+    out.push_str("\nQ\n")
+    if !under { out.push_bytes(draw) }
+    d.set_page_content(page, out)
+}
+
+/// Overlays each page of `top` on the matching page here; a shorter overlay repeats.
+pub fn Doc.overlay(mut d: Doc, top: Doc, under: bool) {
+    let tops = top.pages()
+    if tops.len() == 0 { return }
+    let forms: Vec<Id> = []
+    for t in tops { forms.push(d.import_page_as_form(top, t)) }
+    let i: u64 = 0
+    for p in d.pages() {
+        let b = d.crop_box(p)
+        d.stamp_form(p, forms[i % forms.len()], Matrix.translate(b.x0, b.y0), under)
+        i += 1
+    }
+}
+
+/// Puts `cols` × `rows` source pages on each `w` × `h` sheet of a new document.
+pub fn Doc.n_up(d: Doc, w: f64, h: f64, cols: u64, rows: u64) -> Doc {
+    let out = Doc.new()
+    let per = std.num.max(cols * rows, 1)
+    let i: u64 = 0
+    let sheet = Id { num: 0 }
+    for p in d.pages() {
+        if i % per == 0 { sheet = out.add_page(w, h) }
+        let k = i % per
+        let cw = w / cols.to_f64()
+        let ch = h / rows.to_f64()
+        let (pw, ph) = d.page_size(p)
+        let s = fmin(cw / pw, ch / ph)
+        let x = (k % cols).to_f64() * cw + (cw - pw * s) / 2.0
+        let y = h - ((k / cols).to_f64() + 1.0) * ch + (ch - ph * s) / 2.0
+        let f = out.import_page_as_form(d, p)
+        out.stamp_form(sheet, f, Matrix.new(s, 0.0, 0.0, s, x, y), false)
+        i += 1
+    }
+    out
+}
