@@ -186,14 +186,15 @@ test "mark: a message that was shown when the program stopped is text until the 
 }
 
 test "mark: it is in the file while it is placed and until it has been drawn, and what is left there is only numbers" {
-    provide { own.Real, std.sys.Host } {
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir: str = new_place()?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let store: str = "$dir/mail.db"
         let path: str = marks_path(store)
         let post: std.sync.Shared<std.sync.Mutex<Post>> = Post.new()
         defer std.sync.Shared.release_mutex(move post)
-        let marks: Marks = Marks.at(store)
+        let marks: std.sync.Shared<std.sync.Mutex<Marks>> = Marks.shared(store)
+        defer std.sync.Shared.release_mutex(move marks)
         let kid: Option<std.sys.IoChild> = .None
         defer let_go(move kid)
         let s: State = State.new()
@@ -201,31 +202,31 @@ test "mark: it is in the file while it is placed and until it has been drawn, an
         let two: Vec<i64> = [7, 9]
         for m in two { s.papers.push(Paper { message: m, html: "<p>Hello</p>", room: 600.0, due: true, known: Map.new() }) }
         post.with_mutex({ mut p => s.trade_papers(mut p) })
-        assert settle_papers(post, mut marks, Apart { inside: true }, mut kid) && kept_marks(path) == two
+        assert settle_papers(post, marks, Apart { inside: true }, mut kid) && kept_marks(path) == two
         // The words are measured, and it is placed again.
         for _ in 0..4 {
             post.with_mutex({ mut p => s.trade_papers(mut p) })
             let _ = s.measure_papers({ text, font => text.char_count().to_f32() * font.effective_pt() * 0.5 })
             post.with_mutex({ mut p => s.trade_papers(mut p) })
             if s.papers.view_of().all({ p => p.stands }) { break }
-            let _ = settle_papers(post, mut marks, Apart { inside: true }, mut kid)
+            let _ = settle_papers(post, marks, Apart { inside: true }, mut kid)
             assert kept_marks(path) == two
         }
         assert s.papers.view_of().all({ p => p.stands && p.card is .Some(_) })
         // A turn later they have been drawn.
         post.with_mutex({ mut p => s.trade_papers(mut p) })
-        let _ = settle_papers(post, mut marks, Apart { inside: true }, mut kid)
+        let _ = settle_papers(post, marks, Apart { inside: true }, mut kid)
         assert s.marked.len() == 0 && kept_marks(path).len() == 0 && !std.sys.Fs.exists(path)?
         // One that is closed before it was drawn is let go of too, and closing the window is not stopping.
-        marks.begins(7)
-        marks.begins(9)
+        marks.with_mutex({ mut m => m.begins(7) })
+        marks.with_mutex({ mut m => m.begins(9) })
         s.marked = [7, 9]
         s.papers[0].stands = false
         s.papers = [s.papers[0].clone()]
         post.with_mutex({ mut p => s.trade_papers(mut p) })
-        let _ = settle_papers(post, mut marks, Apart { inside: true }, mut kid)
+        let _ = settle_papers(post, marks, Apart { inside: true }, mut kid)
         assert kept_marks(path) == [7]
-        marks.ends()
+        marks.with_mutex({ mut m => m.ends() })
         assert kept_marks(path).len() == 0
         // What was there from before stays when the window is closed.
         std.sys.Fs.write(path, std.bytes.of_str("5\n"))?
@@ -244,4 +245,288 @@ test "mark: it is in the file while it is placed and until it has been drawn, an
         std.sys.Fs.write(path, std.bytes.of_str("1\n".repeat(5000)))?
         assert kept_marks(path).len() == 0
     }
+}
+
+/// A picture of so many dots, all alike.
+priv fn plain_picture(w: u32, h: u32) -> Vec<u8> {
+    let p: Option<Vec<u8>> = try image.png_encode(image.Image { w, h, pixels: [200u8 for _ in 0..w.to_u64() * h.to_u64() * 4] })
+    p ?? []
+}
+
+/// A store with one thread of so many unread messages, that each have this picture in their HTML.
+priv fn with_thread(count: u64, name: str, picture: Vec<u8>) -> store.Store needs { std.sys.Fs } fails { store.Error, actions.Refusal } {
+    let db: store.Store = store.Store.open("/mail.db")?
+    let coded: str = std.enc.base64_str(picture, .Standard)
+    let files: Vec<Vec<u8>> = []
+    for n in 0..count {
+        let about: str = if n == 0 { "" } else { "In-Reply-To: <t0@example.org>\r\nReferences: <t0@example.org>\r\n" }
+        files.push(std.bytes.of_str("From: Shop <news@example.org>\r\nTo: me@example.com\r\nDate: Tue, 1 Dec 2026 10:${10 + n}:00 +0000\r\nMessage-ID: <t$n@example.org>\r\n${about}Subject: Spring\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=x\r\n\r\n--x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Number $n</p><img src='cid:p@example.org' width=300 height=500>\r\n--x\r\nContent-Type: image/png\r\nContent-Disposition: inline; filename=$name\r\nContent-ID: <p@example.org>\r\nContent-Transfer-Encoding: base64\r\n\r\n$coded\r\n--x--\r\n"))
+    }
+    let r: Result<actions.Output, actions.Refusal> = try actions.run(mut db, actions.Caller.owner(), .Import { account: "home", address: "me@example.com", files, seen: false }, NOW)
+    if r is .Err(_) { db.close(); fail actions.Refusal.NotFound { what: "the test mail" } }
+    db
+}
+
+priv fn dots_shown(s: State) -> u64 {
+    let n: u64 = 0
+    for p in s.papers { for l in p.logos { n += l.small.dots_w * l.small.dots_h } }
+    n
+}
+
+test "paper: the pictures of all that is open share one room, and what is folded makes room for the others" {
+    provide { std.sys.MemFs, Zone } {
+        // Seven of these fit, and not eight. With this name none is shown among the files too.
+        let db: store.Store = with_thread(10, "p.exe", plain_picture(1360, 4000))?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Size { w: 1280.0, h: 800.0 }, .Open])
+        assert s.letters.len() == 10 && s.papers.len() == 10 && s.papers.view_of().all({ p => p.seen.len() == 1 && p.seen[0].high == 4000.0 })
+        let shown: Vec<bool> = [p.short == 0 for p in s.papers]
+        assert shown == [true, true, true, true, true, true, true, false, false, false]
+        assert dots_shown(s) == 7 * 5_440_000 && dots_shown(s) <= MOST_PAPER_DOTS
+        // The window has them on the card, where they still take up room.
+        let next: u32 = 1
+        let _ = s.hang_papers({ _ =>
+            next += 1
+            next
+        })
+        placed_all(mut s)
+        assert s.is_idle() && dots_shown(s) == 7 * 5_440_000 && s.papers.view_of().all({ p => p.stands })
+        // When nothing comes of asking again, it is not asked for over and over.
+        s.papers[8].had = 0
+        send_all(mut s, [.Worked])
+        let .Some(e) = s.next() else { assert false }
+        assert e.what == Do.Paper { message: s.papers[8].message } && e.dots == MOST_PAPER_DOTS - 7 * 5_440_000
+        s.take(Answer { errand: e, got: [], failed: .None })
+        send_all(mut s, [.Worked])
+        assert s.is_idle() && s.papers[8].short == 1
+        // One is folded. Its picture is let go of, and the first that waited has its own without being placed again.
+        let (gone, waited, stamp): (Paper, i64, u64) = (s.papers[2].clone(), s.papers[7].message, s.papers[7].stamp)
+        play_all(mut s, mut db, [.Unfold { at: 2, stay: false }])
+        assert s.papers.len() == 9 && s.released.contains(gone.logos[0].id)
+        assert s.paper(waited) is .Some(i) && s.papers[i].short == 0 && s.papers[i].stamp == stamp && s.papers[i].stands && s.papers[i].logos[0].small.dots.len() > 0
+        assert dots_shown(s) == 7 * 5_440_000 && s.is_idle() && s.papers.view_of().all({ p => p.short == 0 || p.had < 5_440_000 })
+        // It is opened again, and now it is the one that waits.
+        play_all(mut s, mut db, [.Unfold { at: 2, stay: false }])
+        assert s.paper(gone.message) is .Some(k) && s.papers[k].short == 1 && s.papers.len() == 10 && dots_shown(s) <= MOST_PAPER_DOTS && s.is_idle()
+        // Each time one is folded, the topmost of those that wait has its own, also when it has been asked for before.
+        for (fold, next) in [(0u64, 2u64), (1u64, 8u64), (3u64, 9u64)] {
+            assert s.paper(s.letters[next].message) is .Some(n) && s.papers[n].short == 1
+            play_all(mut s, mut db, [.Unfold { at: fold, stay: false }])
+            assert s.paper(s.letters[next].message) is .Some(n) && s.papers[n].short == 0 && dots_shown(s) == 7 * 5_440_000 && s.is_idle()
+        }
+        play_all(mut s, mut db, [.Back])
+        assert s.papers.len() == 0 && s.dots_for(0) == MOST_PAPER_DOTS
+    }
+}
+
+test "mark: the pictures of a message that the program stopped with are not looked at until the owner asks for its HTML" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = with_thread(1, "p.png", plain_picture(40, 30))?
+        defer db.close()
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.Size { w: 1280.0, h: 800.0 }, .Open])
+        let m: i64 = s.letters[0].message
+        assert dots_shown(s) == 1200 && s.papers[0].seen[0].wide == 40.0
+        let _ = with_disk(mut s, mut db, [.Back])
+        for html in [true, false] {
+            s.choices.html = html
+            s.risky = [m]
+            let _ = with_disk(mut s, mut db, [.Open])
+            assert s.has_html(m) && !s.is_paper(m) && dots_shown(s) == 0 && s.papers[0].seen[0].wide == 0.0 && s.pictures.len() == 0 && s.is_idle()
+            let _ = with_disk(mut s, mut db, [.Paper { it: .Turn { message: m } }])
+            assert s.is_paper(m) && s.risky.len() == 0 && s.pictures.len() == 1 && dots_shown(s) == 1200 && s.papers[0].seen[0].wide == 40.0 && s.is_idle()
+            let _ = with_disk(mut s, mut db, [.Back])
+        }
+    }
+}
+
+test "mark: a message is in the file before its pictures are decoded, and until it has been seen" {
+    provide { own.Real, std.sys.Host } {
+        let dir: str = new_place()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = marks_path("$dir/mail.db")
+        let marks: std.sync.Shared<std.sync.Mutex<Marks>> = Marks.shared("$dir/mail.db")
+        defer std.sync.Shared.release_mutex(move marks)
+        let post: std.sync.Shared<std.sync.Mutex<Post>> = Post.new()
+        defer std.sync.Shared.release_mutex(move post)
+        let s: State = State.new()
+        s.open = true
+        let page: actions.Page = actions.Page { message: 7, has_html: true, html: "<p>Hello</p><img src=\"cid:a\">", pictures: [actions.PagePicture { name: "a", kind: "image/png", number: 1, size: 3, bytes: [1u8, 2, 3] }] }
+        for what in [Do.Paper { message: 7 }, .FarPictures { message: 7, begin: false }, .Glance { message: 7, number: 1 }] {
+            s.todo = [what.clone()]
+            let .Some(e) = s.next() else { assert false }
+            // It was seen a moment ago, and nobody has said so in the file yet.
+            post.with_mutex({ mut p => p.seen = [7] })
+            post.with_mutex({ mut p => s.hands_over(e, mut p) })
+            take_seen(post, marks)
+            assert !e.wary && kept_marks(path).len() == 0
+            let _ = noted(e, marks, .Ok(.Page { page: page.clone() }))
+            assert kept_marks(path) == [7]
+            // While it is decoded, the window goes on.
+            post.with_mutex({ mut p => s.trade_papers(mut p) })
+            take_seen(post, marks)
+            assert kept_marks(path) == [7] && s.marked == [7]
+            // It is here and has no HTML to be placed, so there is no more to wait for.
+            s.doing = .None
+            post.with_mutex({ mut p => s.trade_papers(mut p) })
+            take_seen(post, marks)
+            assert kept_marks(path).len() == 0 && s.marked.len() == 0
+        }
+        // One that is in the file already, and is asked for again before it was taken out, stays there.
+        marks.with_mutex({ mut m => m.begins(7) })
+        s.todo = [.Paper { message: 7 }]
+        let .Some(again) = s.next() else { assert false }
+        post.with_mutex({ mut p => p.seen = [7] })
+        post.with_mutex({ mut p => s.hands_over(again, mut p) })
+        take_seen(post, marks)
+        assert kept_marks(path) == [7]
+        s.doing = .None
+        post.with_mutex({ mut p => s.trade_papers(mut p) })
+        take_seen(post, marks)
+        // Nothing is decoded in a message without pictures, nor in one that is only shown as text because of this.
+        s.risky = [7]
+        s.todo = [.Paper { message: 7 }]
+        let .Some(wary) = s.next() else { assert false }
+        let _ = noted(wary, marks, .Ok(.Page { page: page.clone() }))
+        assert wary.wary && kept_marks(path).len() == 0
+        post.with_mutex({ mut p => s.hands_over(wary, mut p) })
+        assert s.marked.len() == 0
+        s.doing = .None
+        s.risky = []
+        s.todo = [.Paper { message: 7 }]
+        let .Some(bare) = s.next() else { assert false }
+        let _ = noted(bare, marks, .Ok(.Page { page: actions.Page { html: "<p>Hello</p>", pictures: [], ..page.clone() } }))
+        assert kept_marks(path).len() == 0
+        // What is being placed when nobody waits for it any more stays in the file, and nothing else does.
+        marks.with_mutex({ mut m =>
+            m.begins(7)
+            m.begins(8)
+            m.placing = .Some(8)
+            m.ends()
+        })
+        assert kept_marks(path) == [8]
+    }
+}
+
+test "mark: a window that closes begins with no more messages, and none of those that waited is held to have stopped the program" {
+    if std.os.target() is .Windows { return }
+    provide { own.Real, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir: str = new_place()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path: str = marks_path("$dir/mail.db")
+        let marks: std.sync.Shared<std.sync.Mutex<Marks>> = Marks.shared("$dir/mail.db")
+        defer std.sync.Shared.release_mutex(move marks)
+        let post: std.sync.Shared<std.sync.Mutex<Post>> = Post.new()
+        defer std.sync.Shared.release_mutex(move post)
+        let kid: Option<std.sys.IoChild> = .None
+        defer let_go(move kid)
+        post.with_mutex({ mut p => for message in [7i64, 9] { p.jobs.push(Job { message, stamp: 1, html: "<p>Hello</p>", own: false, room: 600.0, seen: [], known: Map.new() }) } })
+        let held: Vec<i64> = [0]
+        scope {
+            let here: std.tasks.CancelToken = std.tasks.scope_token()
+            let t: std.tasks.Task<Vec<i64>, std.tasks.NoError> = fork {
+                for _ in 0..2000 { if !(std.sys.Fs.exists("$dir/began") ?? false) { let _ = here.wait_timeout(5_000_000) } }
+                // The first is in its process. This is what is left in the file when the program does not wait for that.
+                marks.with_mutex({ mut m => m.ends() })
+                let left: Vec<i64> = kept_marks(path)
+                post.with_mutex({ mut p => p.closing = true })
+                left
+            }
+            assert settle_papers(post, marks, Apart { program: "/bin/sh", args: ["-c", "echo x >> '$dir/began'; sleep 30"], patience: 60_000_000_000 }, mut kid)
+            held = std.tasks.Task.join_ok(move t)
+        }
+        assert held.len() == 0 && post.with_mutex({ mut p => p.jobs.len() == 1 && p.jobs[0].message == 9 })
+        assert std.sys.Fs.read_text("$dir/began")? == "x\n"
+        marks.with_mutex({ mut m => m.ends() })
+        assert kept_marks(path).len() == 0
+    }
+}
+
+test "paper: a picture that waits for room still has it later, when those on other computers could not be fetched meanwhile" {
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = with_thread(1, "p.exe", plain_picture(40, 30))?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Size { w: 1280.0, h: 800.0 }, .Open])
+        placed_all(mut s)
+        let m: i64 = s.letters[0].message
+        // There was no room for its own, and the owner asks for the others.
+        s.papers[0].logos[0].small = NO_DOTS
+        s.papers[0].short = 1
+        s.papers[0].had = 100
+        s.papers[0].remote = 1
+        send_all(mut s, [.Paper { it: .Show { message: m } }])
+        assert s.papers[0].waits
+        s.todo = [.FarPictures { message: m, begin: true }]
+        let .Some(e) = s.next() else { assert false }
+        s.take(Answer { errand: e, got: [], failed: .Some(.Failed { why: "the connection was lost" }) })
+        assert !s.papers[0].waits && s.papers[0].short == 1 && s.papers[0].had == 100
+        // Nor is one that failed itself given up, and it is asked for again only when there is more room.
+        send_all(mut s, [.Worked])
+        let .Some(again) = s.next() else { assert false }
+        assert again.what == Do.Paper { message: m }
+        s.take(Answer { errand: again, got: [], failed: .Some(.Failed { why: "the disk is full" }) })
+        send_all(mut s, [.Worked])
+        assert s.is_idle() && s.papers[0].short == 1 && s.has_html(m)
+        s.papers[0].had = 100
+        play_all(mut s, mut db, [.Worked])
+        assert s.papers[0].short == 0 && dots_shown(s) == 1200
+    }
+}
+
+test "paper: it is said which pictures wait for room and which can never be shown, and a message that is text takes no room" {
+    let one: Vec<u8> = plain_picture(1360, 4800)
+    let html: str = std.text.join(["<img src=\"cid:p$n\">" for n in 0..8], "")
+    let page: actions.Page = actions.Page { message: 7, has_html: true, html, pictures: [actions.PagePicture { name: "p$n", kind: "image/png", number: n + 1, size: one.len(), bytes: one.clone() } for n in 0..8] }
+    // Six of 6.5 million dots fit in 40 million.
+    let alone: Paper = paper_of(page)
+    assert alone.short == 0 && alone.never == 2 && alone.lacks() == ["2 pictures are not shown, because the pictures in this message are too large."]
+    let beside: Paper = paper_of(page, 7_000_000)
+    assert beside.short == 5 && beside.never == 2 && beside.lacks().len() == 2 && beside.lacks()[0].starts_with("5 pictures can be shown when other messages are folded.")
+    provide { std.sys.MemFs, Zone } {
+        let db: store.Store = with_thread(1, "p.exe", plain_picture(40, 30))?
+        defer db.close()
+        let s: State = started(mut db)
+        play_all(mut s, mut db, [.Size { w: 1280.0, h: 800.0 }, .Open])
+        placed_all(mut s)
+        let _ = s.hang_papers({ _ => 5u32 })
+        play_all(mut s, mut db, [.Paper { it: .Turn { message: 0 } }])
+        assert dots_shown(s) == 0 && s.released == [5u32] && s.papers[0].short == 1 && s.is_idle()
+        play_all(mut s, mut db, [.Paper { it: .Turn { message: 0 } }])
+        assert dots_shown(s) == 1200 && s.papers[0].short == 0 && s.papers[0].stands && s.is_idle()
+        s.papers[0].failed = true
+        play_all(mut s, mut db, [.Worked])
+        assert dots_shown(s) == 0 && s.is_idle()
+        s.choices.html = false
+        // Nothing is decoded for one that is to be text.
+        assert s.dots_for(999) == 0
+        play_all(mut s, mut db, [.Back, .Open])
+        assert s.has_html(s.letters[0].message) && dots_shown(s) == 0 && s.papers[0].seen[0].wide == 40.0 && s.is_idle()
+    }
+}
+
+test "mark: a message with new pictures has not been seen before the graphics card has them" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, Zone } {
+        let db: store.Store = with_thread(1, "p.png", plain_picture(40, 30))?
+        defer db.close()
+        let s: State = started(mut db)
+        let _ = with_disk(mut s, mut db, [.Size { w: 1280.0, h: 800.0 }, .Open])
+        placed_all(mut s)
+        let m: i64 = s.letters[0].message
+        let post: std.sync.Shared<std.sync.Mutex<Post>> = Post.new()
+        defer std.sync.Shared.release_mutex(move post)
+        s.marked = [m]
+        assert s.papers[0].stands && s.pictures.len() == 1
+        post.with_mutex({ mut p => s.trade_papers(mut p) })
+        assert s.marked == [m]
+        let _ = s.hang_papers({ _ => 5u32 })
+        post.with_mutex({ mut p => s.trade_papers(mut p) })
+        assert s.marked == [m]
+        // The small one among the files.
+        s.pictures[0].id = 6
+        s.pictures[0].small.dots = []
+        post.with_mutex({ mut p => s.trade_papers(mut p) })
+        assert s.marked.len() == 0 && post.with_mutex({ mut p => p.seen == [m] })
+    } }
 }

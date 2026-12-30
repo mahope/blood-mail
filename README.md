@@ -266,8 +266,9 @@ and then all of them by account, each with its signature. Write a part of an add
 read-only is there and says so. An answer goes from the address that the message came to, also when that was a copy. A new message
 goes from the account that is open, and otherwise from the address that you used last ([more](docs/adr/0019-who-it-is-from.md)).
 
-HTML mail is read in the same type as everything else. The app draws the headings, lists, code and tables with
-headings itself. Colours, pictures and side-by-side layout are left out. `mail read --html` gives the HTML that a message came with, made safe
+HTML mail is shown as it was made, with its colours, pictures and layout. The app draws it itself, without a browser: no script in it is
+ever run, and a picture on another computer is fetched only when you ask, unless you choose otherwise in the settings. A message that is
+too large or too odd to draw is shown as text, and in the settings you can have all mail as text. `mail read --html` gives the HTML that a message came with, made safe
 to show: without scripts, forms and trackers, and with an empty box for each picture on another computer. With `--json` it also has the links,
 where each of them goes, and which pictures came with the message ([more](docs/adr/0004-safe-html.md)).
 
