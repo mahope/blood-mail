@@ -204,7 +204,7 @@ BOXES[EIGHT[2]].cut = 3
 items = [{"name": f"Mail: {a} (test)", "login": {"password": p}, "notes": "never seen"} for a, p in zip(EIGHT, WORDS)]
 items += [dict(items[3]), {"name": f"Mail: {EIGHT[4]} (test) old", "login": {"password": "another"}}]
 (TOP / "items.json").write_text(json.dumps(items), "utf-8")
-(TOP / "bw.py").write_text(f"import json, sys\nopen({str(TOP / 'asked')!r}, 'a').write('x')\ns = sys.argv[sys.argv.index('--search') + 1].lower()\nsys.stdout.write(json.dumps([i for i in json.load(open({str(TOP / 'items.json')!r})) if s in i['name'].lower()]))\nsys.stderr.write('a secret mistake')\n")
+(TOP / "bw.py").write_text(f"import json, sys\nif sys.argv[1] == 'status':\n    print(json.dumps(dict(status='unlocked')))\n    sys.exit()\nopen({str(TOP / 'asked')!r}, 'a').write('x')\ns = sys.argv[sys.argv.index('--search') + 1].lower()\nsys.stdout.write(json.dumps([i for i in json.load(open({str(TOP / 'items.json')!r})) if s in i['name'].lower()]))\nsys.stderr.write('a secret mistake')\n")
 asked = lambda: len((TOP / "asked").read_text()) if (TOP / "asked").exists() else 0
 BASE = {"ssh": SSH, "python": f'"{sys.executable}"', "bw": [sys.executable, str(TOP / "bw.py")], "pause": 2, "wait": 240, "windows": [["2026-01-01T00:00", "2027-12-31T00:00", "2028-01-01T00:00"]]}
 
@@ -372,11 +372,12 @@ ok("then it stops, and nothing is left", b'"stop"' in out and not pipes() and no
 t0 = time.monotonic()
 p = other(lambda t: t.replace(MARK, "        if not made:"), ASK)
 out = p.communicate(timeout=120)[0]
-ok(f"when nobody comes the pipe closes ({time.monotonic() - t0:.0f} s)", b"does not answer" in out and time.monotonic() - t0 < 50 and not pipes() and not tasks(), out)
+ok(f"when nobody comes the pipe closes ({time.monotonic() - t0:.0f} s)", b"session does not answer" in out and 25 < time.monotonic() - t0 < 50 and not pipes() and not tasks(), out)
 # Ended by force between making the task and starting it: nothing of ours can remove it any more, but Windows does.
 p = other(lambda t: t.replace(MARK, "        os._exit(9)\n" + MARK).replace("LIFE = 360", "LIFE = 40"), ASK)
 p.wait(60)
-ok("after it is ended by force the task is there", tasks() == 1 and not pipes())
+there_now = (p.returncode, tasks(), pipes())
+ok("after it is ended by force the task is there", there_now == (9, 1, []), (there_now, p.stdout.read()))
 end = time.monotonic() + 400
 while tasks() and time.monotonic() < end: time.sleep(5)
 ok(f"and Windows removes it by itself ({time.monotonic() - end + 400:.0f} s)", not tasks())
