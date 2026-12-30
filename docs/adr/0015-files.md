@@ -24,6 +24,9 @@ saved too. That is a nuisance for some, and they can open the file from the fold
 moment is safe too. Half a file is taken away. On Windows it gets the mark `Zone.Identifier`, which says that it came from the internet and makes
 other programs careful.
 
+A file that is only opened is saved too, because another program has to find it. When the same file is there from the last time, byte for byte, that one
+is opened. The folder is the one that the system says, also when the owner has moved it to another drive.
+
 There is one exception, since 2026-12-30: the owner chose the name in the dialog of the system, which asks before a file is replaced. Then the new
 file is written beside the old one first, and takes its place when all of it is there. All files of a message go in one folder that is chosen once, and
 there nothing is written over.
@@ -63,9 +66,21 @@ On 2026-12-25, on a virtual machine with 6 cores that did nothing else, with 100
 
 A store from before reads its mail with files again, once: 1 to 3 seconds with 12,000 files, and 54 to 80 seconds with 300,000. They fill 44 MB with their indexes.
 
+## A message as a file
+
+The owner can save a message as it came, every byte of it, as an `.eml` file, and read its source in its place in the thread, as text only. Both
+only read, so they work in an account that is read-only. An agent has neither.
+
+An `.eml` file can be opened: from the palette, by dropping it on the window on Windows, after the name of the program, or when it came with
+another message. It is read by the same code as mail in the store (`actions/saved.blood`) and shown with the same safe view. Nothing of it goes in
+the store, and no picture is fetched for it. It has one number that no message in the store can have, and the file is read again for each thing
+that is asked, so a file that is changed or gone is seen as that. What needs an account cannot be done with it, and is not offered.
+
 ## What cannot be done with Blood 0.0.21
 
-- Dropping files on the window: `ui` does not tell the program about it on any system.
+- Dropping files on the window on macOS and Linux: `ui` does not tell the program about it on any system. On Windows we ask the system ourselves:
+  `desk` stands in front of the window's own handling of messages, and the window looks for what was dropped. It has not been tried on a
+  computer.
 - The system's dialog and pictures on the clipboard on Linux: `ui.desktop` has them only for Windows and macOS. There, and wherever
   they fail, the window asks for the path instead. That works everywhere, also with a path that was copied with quotes or as `file://`. What is saved goes in
   the folder for downloads there.

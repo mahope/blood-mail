@@ -23,7 +23,7 @@ fn regroup(mut s: State, before: Today, t: Today) -> bool needs { std.sys.Clock 
         if s.items[i].group == PUT_AWAY || s.items[i].group == LEAVES { continue }
         let zone: i64 = zone_at(s.items[i].date)
         s.items[i].group = group_of(s.items[i].date, zone, t)
-        s.items[i].when = short_when(s.items[i].date, zone, t)
+        s.items[i].when = short_when(s.items[i].date, zone, t, s.tongue())
     }
     s.refit()
     true
@@ -32,7 +32,7 @@ fn regroup(mut s: State, before: Today, t: Today) -> bool needs { std.sys.Clock 
 fn State.is_idle(s: State) -> bool { s.todo.len() == 0 && s.doing is .None }
 
 /// Whether this is asked for, and has not been answered.
-fn State.awaits(s: State, d: Do) -> bool { s.todo.contains(d) || (s.doing is .Some(now) && now == d) }
+fn State.awaits(s: State, d: Do) -> bool { s.todo.contains(d) || d is .Open && s.opens || (s.doing is .Some(now) && now == d) }
 
 /// The next thing to ask for, when nothing is being asked for now.
 fn State.next(mut s: State) -> Option<Errand> {
@@ -45,14 +45,29 @@ fn State.next(mut s: State) -> Option<Errand> {
     while at < s.todo.len() && s.todo[at] is .Open && s.todo[at + 1..s.todo.len()].any({ d => d is .Open }) { let _ = try s.todo.remove(at) }
     let taken: Option<Do> = try s.todo.remove(at)
     let .Some(what) = taken else { return .None }
+    // The rest of what was found is asked for together with the message, so that it does not wait until that has been drawn.
+    s.opens = false
+    if what is .Open && s.place is .Found {
+        for i in 0..s.todo.len() {
+            if !(s.todo[i] is .More | .List) { continue }
+            let rest: Option<Do> = try s.todo.remove(i)
+            what = rest ?? .More
+            s.opens = true
+            break
+        }
+    }
     s.doing = .Some(what.clone())
+    let what_archives: bool = what is .Send { key, at: 0, .. } && s.archives.contains(key)
+    let put_away: Option<i64> = if what is .Undo { change, .. } { s.archived_with(change) } else { .None }
     .Some(Errand {
+        opens: s.opens,
         wary: what.draws() is .Some(message) && s.risky.contains(message),
         sender: if what is .Paper { message, .. } { s.sender_of(message) } else { "" },
         told: if what is .Send { key, draft, .. } { s.told_about(key, draft) } else { [] },
-        nameless: if what is .Names { s.nameless() } else { [] }, what, visit: s.visit, place: s.place, query: s.query.clone(), short: s.place is .Found && s.reach.is_growing(), typed: s.typed.clone(), layout: s.layout, line: s.current(),
+        nameless: if what is .Names { s.nameless() } else { [] }, what, visit: s.visit, place: s.place, saved: s.saved.clone(), query: s.query.clone(), short: s.place is .Found && s.reach.is_growing(), typed: s.typed.clone(), layout: s.layout, line: s.current(),
         last: if s.items.len() > 0 { .Some(s.items[s.items.len() - 1].id()) } else { .None },
         above: s.above(), ending: s.ending, choices: s.choices,
+        archives: what_archives, along: put_away,
     })
 }
 
@@ -103,15 +118,16 @@ fn State.with_names(s: State, list: Vec<Item>) -> Vec<Item> {
 fn State.names_are(mut s: State, asked: Vec<i64>, list: Vec<(i64, str)>, here: bool) {
     let names: Map<i64, str> = Map.new()
     for (message, to) in list { let _ = names.insert(message, to.clone()) }
-    if here { put_names(mut s.items, asked, names) }
-    put_names(mut s.hits, asked, names)
+    let tongue: Tongue = s.tongue()
+    if here { put_names(mut s.items, asked, names, tongue) }
+    put_names(mut s.hits, asked, names, tongue)
 }
 
-priv fn put_names(mut lines: Vec<Item>, asked: Vec<i64>, names: Map<i64, str>) {
+priv fn put_names(mut lines: Vec<Item>, asked: Vec<i64>, names: Map<i64, str>, tongue: Tongue) {
     for it in mut lines {
         if !it.nameless || !asked.contains(it.message) || names.len() > 0 && names.get_cloned(it.message) is .None { continue }
         it.nameless = false
-        if names.get_cloned(it.message) is .Some(to) && to.len() > 0 { it.who = said_to(to) }
+        if names.get_cloned(it.message) is .Some(to) && to.len() > 0 { it.who = said_to(to, tongue) }
     }
 }
 
@@ -132,9 +148,16 @@ fn sentence(text: str) -> str {
 /// An answer that came long after its errand. What is being done now goes on.
 fn State.take_late(mut s: State, a: Answer) { s.take_what_came(a) }
 
+/// The message, while the rest of the same errand is still being done.
+fn State.take_first(mut s: State, a: Answer) {
+    s.opens = false
+    s.take_what_came(a)
+}
+
 /// Takes in the answer to what is being done.
 fn State.take(mut s: State, a: Answer) {
     s.doing = .None
+    s.opens = false
     s.take_what_came(a)
 }
 
@@ -160,6 +183,11 @@ priv fn State.take_what_came(mut s: State, a: Answer) {
                 s.follow_sheet()
                 if s.writing { s.follow_sign() }
             }
+            .Tags { labels, lately } => {
+                s.tags = labels.clone()
+                s.lately = lately.clone()
+            }
+            .Foldered => if what is .Folder { it } { s.foldered(it) }
             .Sheet { sheet } => {
                 match what {
                     .Answer { key, .. } => s.started_as(key, sheet),
@@ -182,11 +210,14 @@ priv fn State.take_what_came(mut s: State, a: Answer) {
                 if what is .Signing { key, .. } { s.saved(key, 0, saved) }
             }
             .Told => if what is .Signing { call, .. } {
-                let done: str = told_sign(call)
+                let done: str = told_sign(call, s.tongue())
                 if done.len() > 0 { s.say(done) }
             }
             .Shelved { sign, logos } => if what is .Shelve { key, what: asked } { s.shelved(key, asked, sign, logos) }
             .Tried { sign, logos } => if what is .TrySign { key, at, .. } { s.show_trial(key, at, sign, logos) }
+            .Source { source } => s.has_source(source)
+            .Link { link, subject } => s.has_link(link, subject)
+            .Mailed { path } => s.open_saved(path)
             .Paper { paper } => s.has_paper(paper.clone())
             .Whole { .. } => {}
             .Drawn { html, logos } => if what is .Draw { at, mark } { s.has_plate(at, mark, Plate.of(html, logos)) }
@@ -196,6 +227,7 @@ priv fn State.take_what_came(mut s: State, a: Answer) {
                 if undoing { s.list_again() } else { splice(mut s, what, before, s.with_names(list), full) }
                 s.ask_rest(what)
                 s.is_read(list)
+                s.saved_came()
             },
             .Thread { subject, letters, left_out } => if here && s.is_about(a.errand) {
                 let thread: i64 = if a.errand.line is .Some(it) { it.thread } else { 0 }
@@ -215,29 +247,30 @@ priv fn State.take_what_came(mut s: State, a: Answer) {
                 }
             }
             .Waits { list } => if what is .SendNow { send } { s.told_waits(list, send.len() > 0) }
-            .Unmarked { why } => if here && s.is_about(a.errand) { s.stays = unmarked(why) }
+            .Unmarked { why } => if here && s.is_about(a.errand) { s.stays = unmarked(why, s.tongue()) }
             .Changed { undo, missed } => {
                 numbered = true
                 number(mut s, undo, what.parts(missed))
                 if missed.len() == 0 && what is .Seen | .SeenMany { s.is_read(s.items.clone()) }
-                if undo is .Some(n) && !(what is .ArchiveMany | .SeenMany) { s.changed(n, "", "") }
+                if undo is .Some(n) && !(what is .ArchiveMany | .SeenMany | .Sort) { s.changed(n, "", "") }
                 if what is .Drop {
                     if s.place is .Drafts { s.list_again() }
                 }
-                if what is .Archive { way, .. } && undo is .None { s.say(way.already(false)) }
+                if what is .Archive { way, .. } && undo is .None { s.say(way.already(false, s.tongue())) }
                 if what is .Snooze { .. } {
-                    if undo is .None { s.say_for("It is snoozed until then already", 4000) }
+                    if undo is .None { s.say_for(s.tr("It is snoozed until then already"), 4000) }
                     if s.place is .Snoozed { s.list_again() }
                 }
-                if what is .Unsnooze && undo is .None { s.say("This is in the inbox already") }
-                if what is .NeedsNoAnswer && undo is .None { s.say("Nobody waits for an answer here") }
+                if what is .Sort { parts, how, .. } { s.sorted(parts, how, undo, missed) }
+                if what is .Unsnooze && undo is .None { s.say(s.tr("This is in the inbox already")) }
+                if what is .NeedsNoAnswer && undo is .None { s.say(s.tr("Nobody waits for an answer here")) }
                 if what is .ArchiveMany { parts, way } {
-                    let (done, why) = done_of(parts, missed)
-                    if undo is .Some(n) { s.changed(n, if missed.len() > 0 { "${way.done()} $done" } else { "" }, why) } else if missed.len() > 0 { s.say_for(not_done(parts, missed, way.verb()), 8000) } else { s.say(way.already(true)) }
+                    let (done, why) = done_of(parts, missed, s.tongue())
+                    if undo is .Some(n) { s.changed(n, if missed.len() > 0 { "${way.done(s.tongue())} $done" } else { "" }, why) } else if missed.len() > 0 { s.say_for(not_done(parts, missed, way.verb(s.tongue()), s.tongue()), 8000) } else { s.say(way.already(true, s.tongue())) }
                 }
                 if what is .SeenMany { parts, on, .. } {
-                    let (done, why) = done_of(parts, missed)
-                    if undo is .Some(n) { s.changed(n, if missed.len() > 0 { "Marked $done as ${if on { "read" } else { "unread" }}" } else { "" }, why) } else if missed.len() > 0 { s.say_for(not_done(parts, missed, if on { "marked as read" } else { "marked as unread" }), 8000) }
+                    let (done, why) = done_of(parts, missed, s.tongue())
+                    if undo is .Some(n) { s.changed(n, if missed.len() > 0 { s.fill("Marked {} as {}", ["$done", "${if on { s.tongue().or("read", "læst") } else { s.tongue().or("unread", "ulæst") }}"]) } else { "" }, why) } else if missed.len() > 0 { s.say_for(not_done(parts, missed, if on { s.tr("marked as read") } else { s.tr("marked as unread") }, s.tongue()), 8000) }
                 }
                 // Some of what was shown in advance did not happen.
                 if missed.len() > 0 { s.list_again() }
@@ -250,11 +283,17 @@ priv fn State.take_what_came(mut s: State, a: Answer) {
                 if what is .Send { key, .. } { s.closing = [x.clone() for x in s.closing if x.key != key] }
                 if s.place is .Drafts { s.list_again() }
             }
+            .Along { sent, thread, undo, why } => {
+                s.went_along(sent, thread, undo, why)
+                if here { s.list_again() }
+            }
+            .Begun { draft } => s.has_begun(draft)
             .Undone { draft, missed } => {
+                if a.errand.along is .Some(_) { s.list_again() }
                 if what is .Undo { sent: true, .. } && draft is .Some(d) && !s.writing { s.open_draft(d) }
                 if what is .Undo { parts, .. } && (parts.len() > 1 || missed.len() > 0) {
-                    let (done, why) = done_of(parts, missed)
-                    s.was_undone("Undone for $done$why")
+                    let (done, why) = done_of(parts, missed, s.tongue())
+                    s.was_undone(s.fill("Undone for {}{}", ["$done", "$why"]))
                 }
                 if missed.len() > 0 { s.list_again() }
             }
@@ -263,7 +302,7 @@ priv fn State.take_what_came(mut s: State, a: Answer) {
             .Parted { name } => if what is .Part { account, .. } { s.has_parted(account, name) }
             .Turned { name, reads } => if what is .Turn { account, .. } { s.has_turned(account, name, reads) }
             // The places come with it, and the page shows them.
-            .IsSet => if what is .Set { call: .Sync { account: .Some(id) }, .. } { s.say("Asked the server of ${shown_text(s.account_name(id))} for what is new") }
+            .IsSet => if what is .Set { call: .Sync { account: .Some(id) }, .. } { s.say(s.fill("Asked the server of {} for what is new", ["${shown_text(s.account_name(id))}"])) }
             .Said { text } => s.say_for(text, if text.len() > 60 { 8000 } else { 4000 })
             .Lifted { paths } => s.lifted = paths.clone()
             .ToClip { picture } => s.clip_picture = .Some(picture.clone())
@@ -292,15 +331,17 @@ priv fn State.take_what_came(mut s: State, a: Answer) {
                 s.hits_for = query.clone()
                 s.advice.why = why.clone()
                 s.advice.reach = reach.clone()
-                s.advice.drafts = if s.typed.len() == 0 { [] } else { drafts.clone() }
-                s.show_hits()
+                if !s.link_came() {
+                    s.advice.drafts = if s.typed.len() == 0 { [] } else { drafts.clone() }
+                    s.show_hits()
+                }
                 s.ask_rest(what)
             }
             .People { typed, list } => s.found_people(typed, list)
             .Health { list, notices } => {
                 health(mut s, list, notices)
                 // It can be marked from now on, and is when it is opened the next time.
-                if s.stays == ONLY_READS && !s.items.view_of().any({ it => it.thread == s.thread && list.view_of().any({ h => h.account == it.account && h.read_only }) }) { s.stays = "" }
+                if s.stays == s.tr(ONLY_READS) && !s.items.view_of().any({ it => it.thread == s.thread && list.view_of().any({ h => h.account == it.account && h.read_only }) }) { s.stays = "" }
             }
             .Agents { leaving, requests, now } => s.hear(leaving, requests, now)
             .Known { list } => s.agents = list.clone()
@@ -310,7 +351,7 @@ priv fn State.take_what_came(mut s: State, a: Answer) {
                 s.is_told(true)
                 s.renews(about)
             }
-            .Asked { accounts } => s.say(if accounts == 0 { "No account here has a server" } else if accounts == 1 { "Asking the server" } else { "Asking the servers" })
+            .Asked { accounts } => s.say(if accounts == 0 { s.tr("No account here has a server") } else if accounts == 1 { s.tr("Asking the server") } else { s.tr("Asking the servers") })
         }
     }
     if a.failed is .Some(e) { went_wrong(mut s, a, e, here, numbered) }
@@ -324,7 +365,7 @@ priv fn State.take_what_came(mut s: State, a: Answer) {
 const ONLY_READS: str = "It stays unread, because this account only reads."
 
 /// What is said over a thread that could be read, and not marked as read.
-priv fn unmarked(why: str) -> str { if why.ends_with("read-only") { ONLY_READS.clone() } else { "It could not be marked as read. ${sentence(why)}." } }
+priv fn unmarked(why: str, tongue: Tongue = .English) -> str { if why.ends_with("read-only") { tongue.tr(ONLY_READS) } else { tongue.fill("It could not be marked as read. {}.", ["${sentence(tongue.told(why))}"]) } }
 
 /// What is said over the open thread goes when a line says that it was read, here or in another program.
 fn State.is_read(mut s: State, list: Vec<Item>) {
@@ -375,31 +416,37 @@ priv fn went_wrong(mut s: State, a: Answer, e: actions.Refusal, here: bool, numb
         if a.got.len() > 0 { return s.look() }
         s.look()
         let lost: str = match join_kind(what) {
-            .Add => "The connection was lost, so it is not known whether the account was added. Look at your accounts before you try again.",
-            .Renew => "The connection was lost, so it is not known whether the new password is used. Write it again.",
-            .Send => "The connection was lost, so it is not known whether the account can send now. Look at it before you try again.",
+            .Add => s.tr("The connection was lost, so it is not known whether the account was added. Look at your accounts before you try again."),
+            .Renew => s.tr("The connection was lost, so it is not known whether the new password is used. Write it again."),
+            .Send => s.tr("The connection was lost, so it is not known whether the account can send now. Look at it before you try again."),
         }
-        return s.not_joined(if a.unsure { lost } else { "${sentence(e.text())}." }, join_kind(what))
+        return s.not_joined(if a.unsure { lost } else { "${sentence(s.from_others(e.text()))}." }, join_kind(what))
     }
     if what is .Turn { account, name, .. } {
         s.look()
         // It is done. Only the places could not be read afterwards.
         if a.got.len() > 0 { return }
-        return s.not_turned(account, if a.unsure { "The connection was lost, so it is not known what $name may do now. Look at it again" } else { "Nothing was changed for $name: ${e.text()}" })
+        return s.not_turned(account, if a.unsure { s.fill("The connection was lost, so it is not known what {} may do now. Look at it again", ["$name"]) } else { s.fill("Nothing was changed for {}: {}", ["$name", "${s.from_others(e.text())}"]) })
+    }
+    if what is .Start { .. } {
+        s.look()
+        // It is there. Only the places could not be read afterwards.
+        if a.got.len() > 0 { return }
+        return s.say_for(if a.unsure { s.tr("The connection was lost, so it is not known whether that was begun. If it was, it is under Drafts") } else { sentence(s.from_others(e.text())) }, 8000)
     }
     if what is .Shelve { key, what: asked } {
         // It is done. Only the places could not be read afterwards.
-        return if a.got.len() > 0 { s.look() } else { s.not_shelved(key, asked, a.unsure, sentence(e.text())) }
+        return if a.got.len() > 0 { s.look() } else { s.not_shelved(key, asked, a.unsure, sentence(s.from_others(e.text()))) }
     }
     if what is .Set { call, .. } {
         // It is done. Only the places could not be read afterwards.
-        return if a.got.len() > 0 { s.was_set(call, a.got) } else { s.not_set(call, a.unsure, e.text()) }
+        return if a.got.len() > 0 { s.was_set(call, a.got) } else { s.not_set(call, a.unsure, s.from_others(e.text())) }
     }
     if what is .Part { name, .. } {
         s.look()
         // It is gone. Only the places could not be read afterwards.
         if a.got.len() > 0 { return }
-        return s.say_for(if a.unsure { "The connection was lost, so it is not known whether $name was removed. Look at your accounts" } else { "$name was not removed: ${e.text()}" }, 8000)
+        return s.say_for(if a.unsure { s.fill("The connection was lost, so it is not known whether {} was removed. Look at your accounts", ["$name"]) } else { s.fill("{} was not removed: {}", ["$name", "${s.from_others(e.text())}"]) }, 8000)
     }
     if what is .Keep { key, draft, .. } {
         // It is saved. Only the list could not be read afterwards.
@@ -416,14 +463,14 @@ priv fn went_wrong(mut s: State, a: Answer, e: actions.Refusal, here: bool, numb
             s.ask_about_sign(.File)
             s.sheet.answer = p.clone()
         }
-        return s.say_for(sentence(e.text()), 8000)
+        return s.say_for(sentence(s.from_others(e.text())), 8000)
     }
     if what is .Signing { key, .. } {
         // It is done. Only the list could not be read afterwards.
         if a.got.len() > 0 { return s.look() }
-        let why: str = if a.unsure { "It is not known whether the signature was changed" } else { sentence(e.text()) }
+        let why: str = if a.unsure { s.tr("It is not known whether the signature was changed") } else { sentence(s.from_others(e.text())) }
         // What would be sent now has another signature than the owner asked for.
-        if s.awaits_send(key) && s.holds_back(key) { s.say_for("Not sent. $why", 8000) } else { s.say(why) }
+        if s.awaits_send(key) && s.holds_back(key) { s.say_for(s.fill("Not sent. {}", ["$why"]), 8000) } else { s.say(why) }
         return s.look()
     }
     if what is .Sign { key, at, .. } {
@@ -433,18 +480,18 @@ priv fn went_wrong(mut s: State, a: Answer, e: actions.Refusal, here: bool, numb
         let was: str = s.sign_there(at).text
         if s.sheet.sign_of == at { s.sheet.signed = was.clone() }
         for x in mut s.closing { if x.sign_of == at { x.signed = was.clone() } }
-        let why: str = if a.unsure { "It is not known whether the signature was saved" } else { "The signature is not saved. ${sentence(e.text())}" }
+        let why: str = if a.unsure { s.tr("It is not known whether the signature was saved") } else { s.fill("The signature is not saved. {}", ["${sentence(s.from_others(e.text()))}"]) }
         // What would be sent now has another signature than the owner saw. When a newer one waits, that one decides.
         let newer: bool = s.todo.view_of().any({ d => d is .Sign { key: k, at: other, .. } && k == key && other == at })
         let shown: bool = s.closing.view_of().any({ x => x.key == key && x.sign_of == at })
         if newer || !shown || !s.awaits_send(key) || !s.holds_back(key) { return s.say(why) }
-        s.say_for(if s.writing && s.sheet.key == key { "Not sent. $why" } else { "Not sent, but kept under Drafts. $why" }, 8000)
+        s.say_for(if s.writing && s.sheet.key == key { s.fill("Not sent. {}", ["$why"]) } else { s.fill("Not sent, but kept under Drafts. {}", ["$why"]) }, 8000)
         return s.look()
     }
     if what.changes_files() is .Some((key, draft)) {
         // It is done. Only the list could not be read afterwards.
         if a.got.view_of().any({ g => g is .Saved { .. } }) { return s.look() }
-        return s.files_failed(what, key, draft, a.unsure, sentence(e.text()))
+        return s.files_failed(what, key, draft, a.unsure, sentence(s.from_others(e.text())))
     }
     if what is .Send { key, .. } {
         // It is sent. Only the list could not be read afterwards.
@@ -453,7 +500,7 @@ priv fn went_wrong(mut s: State, a: Answer, e: actions.Refusal, here: bool, numb
         let opened: bool = s.not_sent(key)
         if a.unsure { s.hears_nobody(MAYBE_SENT) }
         // The draft goes away in the same moment as it is sent, so it is one or the other.
-        s.say_for(if a.unsure { "It is not known whether that was sent. If it is under Drafts, it was not" } else if opened { "Not sent. ${sentence(e.text())}" } else { "Not sent, but kept under Drafts. ${sentence(e.text())}" }, 8000)
+        s.say_for(if a.unsure { s.tr("It is not known whether that was sent. If it is under Drafts, it was not") } else if opened { s.fill("Not sent. {}", ["${sentence(s.from_others(e.text()))}"]) } else { s.fill("Not sent, but kept under Drafts. {}", ["${sentence(s.from_others(e.text()))}"]) }, 8000)
         s.look()
         return
     }
@@ -463,7 +510,7 @@ priv fn went_wrong(mut s: State, a: Answer, e: actions.Refusal, here: bool, numb
         s.not_started(key)
         if sent {
             if !s.holds_back(key) { return }
-            s.say_for("Not sent. ${sentence(e.text())}", 8000)
+            s.say_for(s.fill("Not sent. {}", ["${sentence(s.from_others(e.text()))}"]), 8000)
             s.look()
             return
         }
@@ -473,7 +520,7 @@ priv fn went_wrong(mut s: State, a: Answer, e: actions.Refusal, here: bool, numb
     if what is .Reread { .. } { return }
     if what is .See { request } && s.seeing == request { s.seeing = 0 }
     if what is .Refuse {
-        s.say(if a.unsure { "That may or may not have been done" } else { sentence(e.text()) })
+        s.say(if a.unsure { s.tr("That may or may not have been done") } else { sentence(s.from_others(e.text())) })
         return s.look()
     }
     // What was asked for can be different now, and is read again.
@@ -481,7 +528,7 @@ priv fn went_wrong(mut s: State, a: Answer, e: actions.Refusal, here: bool, numb
     // They were stopped. Only what came of it could not be read afterwards.
     let left: bool = !a.unsure && e is .NotFound | .Invalid && (what is .Undo { sent: true, .. } || (what is .Undo { change, .. } && s.going.view_of().any({ p => p.undo == change })))
     if what is .Undo { s.not_kept() }
-    if what is .SendNow { return s.not_asked(if a.unsure { "That may or may not have been done" } else { sentence(e.text()) }) }
+    if what is .SendNow { return s.not_asked(if a.unsure { s.tr("That may or may not have been done") } else { sentence(s.from_others(e.text())) }) }
     if what is .Halt && a.got.view_of().any({ g => g is .Halted { .. } }) { return }
     // It was only an offer.
     if what is .People { .. } | .Suggest | .KeepSearch { .. } { return }
@@ -492,18 +539,21 @@ priv fn went_wrong(mut s: State, a: Answer, e: actions.Refusal, here: bool, numb
     if what is .Open && a.got.view_of().any({ g => g is .Thread { .. } }) {
         // What came of marking it is known. Only what stands beside the list could not be read.
         if a.got.view_of().any({ g => g is .Read | .Unmarked { .. } }) { return s.look() }
-        if here && s.is_about(a.errand) { s.stays = unmarked(e.text()) }
+        if here && s.is_about(a.errand) { s.stays = unmarked(e.text(), s.tongue()) }
         return
     }
-    s.say(if a.unsure { "That may or may not have been done. The list is read again" } else if left { "It had just left, so it cannot be taken back" } else if what is .Archive | .ArchiveMany | .Seen | .Star | .SeenMany && e.text().ends_with("read-only") { "${sentence(e.text())}. Nothing was changed" } else { sentence(e.text()) })
+    s.say(if a.unsure { s.tr("That may or may not have been done. The list is read again") } else if left { s.tr("It had just left, so it cannot be taken back") } else if what is .Archive | .ArchiveMany | .Seen | .SeenMany | .Sort && e.text().ends_with("read-only") { s.fill("{}. Nothing was changed", ["${sentence(s.from_others(e.text()))}"]) } else { sentence(s.from_others(e.text())) })
     // What was shown in advance did not happen, so read the list again.
     if what.changes() {
-        if !(what is .Undo | .Halt) && !numbered { number(mut s, .None, []) }
+        // A folder that is made has no line and no number. What was asked for after it keeps its own.
+        if !(what is .Undo | .Halt | .Folder) && !numbered { number(mut s, .None, []) }
         s.list_again()
+        // A folder that is gone is not offered once more.
+        if what is .Sort && e is .NotFound { s.look() }
     }
     if what is .Find { s.hits_for = a.errand.typed.clone() }
     // These have nothing to show instead, so the reason stays.
-    if here && what is .List | .More | .Open { s.failed = "${sentence(e.text())}." }
+    if here && what is .List | .More | .Open { s.failed = "${sentence(s.from_others(e.text()))}." }
     if here && what is .Open && s.is_about(a.errand) {
         // Never one message on the screen while the keys are about another.
         s.letters = []
@@ -529,7 +579,7 @@ fn State.clipped(mut s: State, took: bool, now: u64) -> bool {
         let since: u64 = s.refused ?? now
         s.refused = .Some(since)
         if now < since + CLIPBOARD_NS { return false }
-        s.say("Could not reach the clipboard. Try again")
+        s.say(s.tr("Could not reach the clipboard. Try again"))
     }
     s.clip = ""
     s.clip_html = ""
@@ -574,13 +624,19 @@ priv fn State.now(s: State, it: Item) -> Option<Item> {
                 for p in parts { if p.thread == out.thread { out.here = [m for m in out.here if !p.messages.contains(m)] } }
                 if out.here.len() == 0 { return .None }
             },
+            .Sort { parts, how, away } => if parts.view_of().any({ p => p.thread == out.thread }) {
+                if away {
+                    for p in parts { if p.thread == out.thread { out.here = [m for m in out.here if !p.messages.contains(m)] } }
+                    if out.here.len() == 0 { return .None }
+                }
+                how.show_on(mut out)
+            },
             .Snooze { threads, .. } => if s.is_inbox() && threads.contains(out.thread) { return .None },
             .Unsnooze { threads } => if s.place is .Snoozed && threads.contains(out.thread) { return .None },
             .NeedsNoAnswer { threads } => if s.place is .Waiting && threads.contains(out.thread) { return .None },
             .SeenMany { parts, on, whole } => if parts.view_of().any({ p => p.thread == out.thread && (whole || p.messages.contains(out.message)) }) { out.unread = !on },
             .Drop { draft, .. } | .Send { draft, .. } => if draft != 0 && draft == 0 - out.thread { return .None },
             .Seen { messages, on, whole } => if whole == .Some(out.thread) || messages.contains(out.message) { out.unread = !on },
-            .Star { messages, on } => if messages.contains(out.message) { out.starred = on },
             _ => {}
         }
     }
