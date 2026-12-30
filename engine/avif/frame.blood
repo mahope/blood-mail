@@ -1,0 +1,124 @@
+/// Reads the pieces of an AV1 picture, one after the other, and decodes its frame.
+namespace avif
+
+/// A decoded frame: one to three planes of `depth` bits.
+pub struct Raw { pub w: i32 = 0, pub h: i32 = 0, pub px: [Vec<u16>; 3] = [[], [], []], pub row: [u64; 3] = [0; 3], pub seq: Sequence = Sequence {} }
+
+/// The room left after the right and bottom edges, for the blocks that go past them.
+const SPARE: i32 = 160
+
+fn new_decoder(s: Sequence, move f: Frame) -> Decoder {
+    let t = Decoder {}
+    t.s = s.clone()
+    t.f = f
+    t.planes = if s.mono { 1 } else { 3 }
+    t.ssx = s.ss_x; t.ssy = s.ss_y
+    t.top = (1 << s.depth) - 1
+    t.bw = ((t.f.w + 7) >> 3) << 1; t.bh = ((t.f.h + 7) >> 3) << 1
+    t.stride = (t.bw + 40).to_u64()
+    let n = t.stride * (t.bh + 40).to_u64()
+    let z: Vec<u8> = Vec.filled(n, 0)
+    t.seg = z.clone(); t.skip = z.clone(); t.level = Vec.filled(n * 4, 0)
+    for p in 0..t.planes {
+        t.txs[p] = z.clone()
+        let ssx = if p > 0 { t.ssx } else { 0 }; let ssy = if p > 0 { t.ssy } else { 0 }
+        t.pw[p] = (((t.bw * 4) >> ssx) + SPARE).to_u64()
+        t.px[p] = Vec.filled(t.pw[p] * (((t.bh * 4) >> ssy) + SPARE).to_u64(), 0)
+        t.done[p] = Vec.filled(34 * 34 * 2, false)
+        let log = t.f.lr_size[if p > 0 { 1 } else { 0 }]
+        let half = (1 << log) >> 1
+        t.units_w[p] = std.num.max((((t.f.full_w + ssx) >> ssx) + half) >> log, 1)
+        t.units[p] = Vec.filled((t.units_w[p] * std.num.max((((t.f.h + ssy) >> ssy) + half) >> log, 1)).to_u64(), Unit {})
+    }
+    if t.f.copies { t.size = z; t.move_x = Vec.filled(n, NO_MOVE); t.move_y = Vec.filled(n, NO_MOVE) }
+    t.cdef_w = ((t.bw + 15) >> 4).to_u64() + 2
+    t.cdef = Vec.filled(t.cdef_w * (((t.bh + 15) >> 4) + 2).to_u64(), -1)
+    t.side = [Side.sized((t.bw + 80).to_u64()), Side.sized(96)]
+    t.cf = Vec.filled(1024, 0); t.lv = Vec.filled(1300, 0); t.tmp = Vec.filled(4096, 0)
+    t.edge = Vec.filled(260, 0); t.bent = Vec.filled(260, 0); t.ac = Vec.filled(1024, 0)
+    t.picks = [Vec.filled(4096, 0), Vec.filled(4096, 0)]
+    t.types = Vec.filled(2048, 0)
+    for i in 0u64..8 { t.seg_q[i] = if t.f.segmented { clamp(t.f.q + t.f.segments[i].q, 0, 255) } else { t.f.q } }
+    if t.f.qm[0] != 15 || t.f.qm[1] != 15 || t.f.qm[2] != 15 { t.make_matrices() }
+    t
+}
+
+/// Decodes the tiles of a group that lies from `at` to `end`. Gives which tile comes next.
+fn Decoder.tile_group(mut t: Decoder, d: [u8], from: u64, end: u64, next: u64) -> u64 fails { Bad } {
+    let cols = t.f.cols.len() - 1
+    let all = cols * (t.f.rows.len() - 1)
+    let b = Bits { at: from * 8, end }
+    let first: u64 = 0
+    let last = all - 1
+    if all > 1 && b.yes(d) { first = b.take(d, t.f.tile_bits).to_u64(); last = b.take(d, t.f.tile_bits).to_u64() }
+    let at = (b.at + 7) >> 3
+    if first != next || last < first || last >= all { fail Bad { why: "tiles out of order" } }
+    let log: i32 = if t.s.sb128 { 5 } else { 4 }
+    for i in first..last + 1 {
+        let size = if at < end { end - at } else { 0 }
+        if i < last {
+            size = 1
+            if at + t.f.tile_bytes > end { fail Bad { why: "the picture is cut short" } }
+            for k in 0..t.f.tile_bytes { size += d[at + k].to_u64() << (k * 8) }
+            at += t.f.tile_bytes
+        }
+        if size == 0 || size > end - at { fail Bad { why: "the picture is cut short" } }
+        t.x0 = t.f.cols[i % cols] << log; t.x1 = std.num.min(t.f.cols[i % cols + 1] << log, t.bw)
+        t.y0 = t.f.rows[i / cols] << log; t.y1 = std.num.min(t.f.rows[i / cols + 1] << log, t.bh)
+        t.start(d[at..at + size])
+        t.tile()?
+        at += size
+    }
+    last + 1
+}
+
+/// Decodes the first frame shown among the pieces of `d`.
+pub fn decode_av1(d: [u8]) -> Raw fails { Bad } { decode_steps(d, 30)? }
+
+pub fn Raw.kind(r: Raw) -> i32 { if r.seq.mono { 0 } else if r.seq.ss_y == 1 { 1 } else if r.seq.ss_x == 1 { 2 } else { 3 } }
+
+/// The same with only some of the finishing filters: 2 edges, 4 directions, 8 restoration, 16 grain.
+pub fn decode_steps(d: [u8], steps: i32) -> Raw fails { Bad } {
+    let s = Sequence {}
+    let told = false
+    let t = Decoder {}
+    let begun = false
+    let next: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let head = d[at]
+        let kind = (head >> 3) & 15
+        at += 1
+        if (head & 0x80) != 0 { fail Bad { why: "not an AV1 picture" } }
+        let temporal: i32 = 0
+        let spatial: i32 = 0
+        if (head & 4) != 0 && at < d.len() { temporal = (d[at] >> 5).to_i32(); spatial = ((d[at] >> 3) & 3).to_i32(); at += 1 }
+        let size = d.len() - at
+        if (head & 2) != 0 {
+            size = 0
+            for k in 0u64..8 {
+                if at >= d.len() { fail Bad { why: "the picture is cut short" } }
+                let v = d[at]
+                at += 1
+                size = size | ((v & 0x7f).to_u64() << (k * 7))
+                if (v & 0x80) == 0 { break }
+            }
+        }
+        if size > d.len() - at { fail Bad { why: "the picture is cut short" } }
+        let end = at + size
+        if kind == 1 { if !told { s = read_sequence(d, at, end)?; told = true } }
+        else if (kind == 3 || kind == 6) && !begun {
+            if !told { fail Bad { why: "a picture without a description" } }
+            let b = Bits { at: at * 8, end }
+            let f = read_frame(d, mut b, s, temporal, spatial)?
+            t = new_decoder(s, move f)
+            begun = true
+            if kind == 6 { next = t.tile_group(d, (b.at + 7) >> 3, end, 0)? }
+        } else if kind == 4 && begun { next = t.tile_group(d, at, end, next)? }
+        at = end
+        if begun && next == (t.f.cols.len() - 1) * (t.f.rows.len() - 1) { break }
+    }
+    if !begun { fail Bad { why: "no picture inside" } }
+    if next != (t.f.cols.len() - 1) * (t.f.rows.len() - 1) { fail Bad { why: "the picture is cut short" } }
+    finish(move t, steps)
+}

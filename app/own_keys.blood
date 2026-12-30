@@ -1,0 +1,236 @@
+namespace app
+
+// The page with the owner's own keys for mail that was encrypted: which are here, adding one from a file, and removing one. As with an account the
+// password is only in [[Secret]] and [[Post]], and the keys never come to the window. See docs/adr/0033-signed-and-encrypted.md.
+
+enum KeysAct {
+    Open
+    /// Asks the system for the file, and the file that was chosen.
+    Browse
+    Path { text: str }
+    Secret { change: ui.FieldChange }
+    Copied
+    Add
+    /// Asks whether to remove this one, and does it.
+    Remove { print: str }
+    Gone { print: str }
+    Stay
+}
+
+/// What is asked of the vault.
+@derive(Eq)
+enum KeyJob {
+    List
+    Add { path: str }
+    Remove { print: str }
+}
+
+/// What is shown of a key. Nothing here is secret.
+@derive(Eq)
+struct OwnKey { print: str, name: str, addresses: str, smime: bool }
+
+struct KeysPage {
+    open: bool = false
+    list: Option<Vec<OwnKey>> = .None
+    path: str = ""
+    secret: Secret = Secret {}
+    /// On its way to the task that has the vault.
+    leaving: Vec<str> = []
+    browses: bool = false
+    /// The key that it asks about.
+    sure: str = ""
+    why: str = ""
+}
+
+fn State.in_keys(s: State) -> bool { s.own_keys.open && s.in_settings() }
+
+fn keys_id() -> ui.Id { ui.key("line").child("app").child("hold").child("panel").child("own") }
+
+priv fn of_keys(it: KeysAct) -> Msg { .OwnKeys { it: it.clone() } }
+
+fn State.is_keying(s: State) -> bool { s.todo.view_of().any({ d => d is .OwnKeys { .. } }) || s.doing is .Some(.OwnKeys { .. }) }
+
+fn State.keys_with(mut s: State, move it: KeysAct, mut cmds: ui.Cmds<Msg>) {
+    if it is .Open {
+        // On a phone no file is chosen here yet.
+        if s.touch { return }
+        s.set_with(.Open, mut cmds)
+        if !s.in_settings() { return }
+        s.own_keys.open = true
+        s.own_keys.why = ""
+        s.aim = .Some(keys_id().child("body").child("all").child("box").child("path"))
+        return s.key_job(.List)
+    }
+    if !s.in_keys() { return }
+    match move it {
+        .Browse => s.own_keys.browses = true
+        .Path { text } => if text.len() <= 4000 { s.own_keys.path = text }
+        .Secret { change } => s.own_keys.secret.take(move change)
+        .Copied => s.say("The password is not copied")
+        .Add => {
+            if s.is_keying() { return }
+            s.own_keys.why = if s.own_keys.path.trim().len() == 0 { "Choose the file with your key first." } else { "" }
+            if s.own_keys.why.len() > 0 { return }
+            s.own_keys.leaving = [s.own_keys.secret.give()]
+            s.key_job(.Add { path: s.own_keys.path.trim() })
+        }
+        .Remove { print } => s.own_keys.sure = print
+        .Gone { print } => if s.own_keys.sure == print { s.key_job(.Remove { print }) }
+        .Stay => s.own_keys.sure = ""
+        .Open => {}
+    }
+}
+
+priv fn State.key_job(mut s: State, what: KeyJob) { if !s.awaits(.OwnKeys { what: what.clone() }) { s.todo.push(.OwnKeys { what: what.clone() }) } }
+
+/// Esc: out of the question, and then back to the settings.
+fn State.back_from_keys(mut s: State) {
+    if s.own_keys.sure.len() > 0 { s.own_keys.sure = ""; return }
+    s.own_keys.open = false
+    s.leave_keys()
+    s.aim_at_find()
+}
+
+/// After everything that happens. A password does not stay in a page that nobody sees.
+fn State.follow_keys(mut s: State) {
+    if !s.own_keys.open || s.settings.open { return }
+    s.own_keys.open = false
+    s.leave_keys()
+}
+
+priv fn State.leave_keys(mut s: State) {
+    s.own_keys.secret.wipe()
+    s.own_keys.path = ""
+    s.own_keys.sure = ""
+    s.own_keys.why = ""
+}
+
+/// The vault has answered.
+fn State.has_keys(mut s: State, list: Vec<OwnKey>, what: KeyJob) {
+    s.own_keys.list = .Some(list.clone())
+    s.own_keys.sure = ""
+    s.own_keys.why = ""
+    match what {
+        .List => {}
+        .Add => {
+            s.own_keys.path = ""
+            s.say_for("The key is here now. The file is still where it was, and opens your mail for whoever has it and its password", 10_000)
+        }
+        .Remove => s.say("The key is removed")
+    }
+}
+
+fn State.no_keys(mut s: State, why: str) {
+    s.own_keys.why = "${sentence(why)}."
+    if s.own_keys.list is .None { s.own_keys.list = .Some([]) }
+    s.own_keys.sure = ""
+    s.say(s.own_keys.why)
+}
+
+/// Asks the system for the file.
+fn key_file_from(mut s: State) needs { ui.desktop.Host } {
+    s.own_keys.browses = false
+    let r: Result<Option<Vec<str>>, ui.desktop.Error> = try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("The file with your key"), allows_multiple: false })
+    match r {
+        .Ok(.Some(list)) if list.len() > 0 => {
+            s.own_keys.path = list[0].clone()
+            s.aim = .Some(keys_id().child("body").child("all").child("word").child("field"))
+        }
+        .Ok(_) => {}
+        .Err(_) => s.own_keys.why = "Files cannot be chosen from a list here. Write the whole path of the file instead."
+    }
+}
+
+/// Does what is asked, in the task beside the window. It is only the vault, so no daemon and no server hears of it.
+fn key_errand(e: Errand, what: KeyJob, v: vault.Vault, move words: Vec<str>) -> Answer needs { own.Guard, std.sys.Fs, std.sys.Random } {
+    let secrets: Vec<str> = move words
+    defer wipe_all(mut secrets)
+    let r: Result<Vec<OwnKey>, actions.Refusal> = try {
+        match what {
+            .List => {}
+            .Add { path } => add_key(v, path, if secrets.len() > 0 { secrets[0] } else { "" })?
+            .Remove { print } => daemon.drop_opening_key(v, print)?
+        }
+        shown_keys(v)?
+    }
+    match r {
+        .Ok(list) => Answer { errand: e.clone(), got: [.OwnKeys { list: list.clone() }], failed: .None },
+        .Err(why) => Answer { errand: e.clone(), got: [], failed: .Some(why.clone()) },
+    }
+}
+
+priv fn add_key(v: vault.Vault, path: str, password: str) needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let r: Result<Vec<u8>, keep.Trouble> = try keep.read(path, daemon.MOST_KEY_FILE)
+    if r is .Err(t) { fail .Invalid { why: t.why.clone() } }
+    let .Ok(file) = move r else { fail .Failed { why: "the file cannot be read" } }
+    defer file.zeroize()
+    let h: seal.Held = daemon.keep_opening_key(v, file, password)?
+    h.wipe()
+}
+
+priv fn shown_keys(v: vault.Vault) -> Vec<OwnKey> needs { own.Guard, std.sys.Fs, std.sys.Random } fails { actions.Refusal } {
+    let list: Vec<seal.Held> = daemon.opening_keys(v)?
+    defer daemon.wipe_keys(mut list)
+    [OwnKey { print: h.print.clone(), name: core.with_hidden_shown(core.clean_line(h.name)), addresses: core.with_hidden_shown(core.clean_line(std.text.join(h.addresses, ", "))), smime: h.smime } for h in list]
+}
+
+fn keys_page(s: State, mut v: ui.View<Msg>, k: Ink) {
+    let p: KeysPage = s.own_keys
+    let w: f32 = std.num.min(s.signs_width(), 620.0)
+    v.col("own", ui.Box { h: .Fill }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(52.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 36.0, top: 8.0, right: 24.0, bottom: 0.0 } }) { mut v =>
+            line(mut v, "title", "Keys for encrypted mail", 17.0, STRONG, k.ink)
+            v.describe_heading()
+            tool(mut v, "back", "Settings", "Esc", k, .Back)
+        }
+        wrong(s, mut v, s.shape_in(s.w), k)
+        v.scroll("body", ui.Box { h: .Fill }) { mut v =>
+            v.col("all", ui.Box { w: .Fixed(w + 48.0), gap: 10.0, pad: ui.Insets { left: 24.0, top: 8.0, right: 24.0, bottom: 28.0 } }) { mut v =>
+                para(mut v, "m", "Mail that was encrypted to you opens with your own key. It is kept encrypted on this device, and is used for nothing else.", 14.0, REGULAR, k.ink2)
+                if p.list is .Some(list) {
+                    if list.len() == 0 { para(mut v, "none", "There is no key here yet.", 14.0, REGULAR, k.ink2) }
+                    for i in 0..list.len() { key_card(s, mut v, i, list[i], w, k) }
+                } else { para(mut v, "none", "Looking for your keys", 14.0, REGULAR, k.ink3) }
+                line(mut v, "new", "Add a key", 15.0, STRONG, k.ink)
+                v.describe_heading()
+                para(mut v, "how", "It is a file that ends with .p12 or .pfx, or one that a program for OpenPGP has exported with your secret key.", 14.0, REGULAR, k.ink2)
+                if p.why.len() > 0 { para(mut v, "why", p.why, 13.5, STRONG, k.ink) }
+                button(mut v, "browse", "Choose a file", false, 36.0, k, of_keys(.Browse))
+                pdf_field(mut v, k) { mut v =>
+                    let spec: ui.FieldSpec = field_look(mut v, p.path.len() == 0, 36.0, k)
+                    v.field("path", "The whole path of the file", p.path, spec, { move text => of_keys(.Path { text }) })
+                    v.on_key(.Enter, ui.Mods {}, of_keys(.Add))
+                }
+                let edge: ui.StyleId = v.style(ui.Style { bg: .Some(k.raise), border: .Some(k.ink3), border_w: 1.0, radius: 8.0, clip_children: true })
+                v.row("word", ui.Box { h: .Fixed(38.0), align: .Center, style: edge }) { mut v =>
+                    let spec: ui.FieldSpec = field_look(mut v, p.secret.is_empty(), 36.0, k)
+                    v.text_field("field", "The password of the file, if it has one", p.secret.shown, spec, { move change => of_keys(.Secret { change }) })
+                    v.on_key(.Enter, ui.Mods {}, of_keys(.Add))
+                    for c in ["c", "x"] { for mods in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] { v.on_key(char(c), mods, of_keys(.Copied)) } }
+                }
+                button(mut v, "add", if s.is_keying() { "Wait" } else { "Add the key" }, true, 36.0, k, of_keys(.Add))
+                para(mut v, "kept", "The password is used once and not kept.", 13.0, REGULAR, k.ink3)
+            }
+        }
+    }
+}
+
+priv fn key_card(s: State, mut v: ui.View<Msg>, i: u64, one: OwnKey, w: f32, k: Ink) {
+    let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.raise), border: .Some(k.edge), border_w: 1.0, radius: 10.0, squircle: true, clip_children: true, pad: ui.Insets { left: SIGN_PAD, top: 8.0, right: SIGN_PAD, bottom: 12.0 } })
+    let name: str = if one.name.len() > 0 { one.name.clone() } else { one.addresses.clone() }
+    v.col_at("one", i, ui.Box { w: .Fixed(w), gap: 4.0, style: st }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(34.0), gap: 4.0, align: .Center }) { mut v =>
+            line(mut v, "t", called(name, 44), 14.5, STRONG, k.ink)
+            v.describe_heading()
+            if s.own_keys.sure != one.print { worded(mut v, "remove", "Remove", "Remove the key of $name", k, of_keys(.Remove { print: one.print.clone() })) }
+        }
+        line(mut v, "for", short(one.addresses, 90), 13.5, REGULAR, k.ink2)
+        line(mut v, "way", "${if one.smime { "S/MIME" } else { "OpenPGP" }}, ${actions.short_key(one.print)}", 12.5, REGULAR, k.ink3)
+        if s.own_keys.sure != one.print { return }
+        para(mut v, "sure", "Mail that was encrypted to this key cannot be opened here without it. Have you still got the file?", 13.5, REGULAR, k.ink)
+        v.row("ways", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            worded(mut v, "gone", "Remove it", "Remove the key of $name for good", k, of_keys(.Gone { print: one.print.clone() }))
+            worded(mut v, "stay", "Keep it", "Keep the key of $name", k, of_keys(.Stay))
+        }
+    }
+}

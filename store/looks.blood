@@ -1,0 +1,416 @@
+namespace store
+
+// How the owner has arranged accounts and folders: what an account is called, its colour and its place, which folders stand at the top, what a folder is
+// for when the server is wrong about it, and groups of accounts. All of it is kept as things and is only on this device. No server hears of it, so it
+// works for an account that is read-only. See docs/adr/0033-arranged.md.
+
+/// The kinds of things.
+const ACCOUNT_LOOK: str = "account"
+const FOLDER_LOOK: str = "folder"
+const INBOX_GROUP: str = "inbox-group"
+
+/// The colours by name, so that each theme can have its own of them.
+pub const COLOURS: [str; 8] = ["blue", "orange", "green", "purple", "yellow", "pink", "teal", "grey"]
+/// The sounds that new mail can have. The system knows what each is.
+pub const SOUNDS: [str; 5] = ["none", "mail", "soft", "bell", "alarm"]
+
+/// What is empty or 0 is as it was before anything was chosen.
+@derive(Eq, Show)
+pub struct AccountLook {
+    pub account: i64
+    pub name: str = ""
+    pub colour: str = ""
+    /// Its place among the accounts, from 1.
+    pub place: i64 = 0
+    /// Its mail is not in the list of all inboxes.
+    pub apart: bool = false
+    pub sound: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FolderLook {
+    pub folder: i64
+    pub account: i64
+    pub colour: str = ""
+    /// Its place among those at the top, from 1, or 0 when it is not there.
+    pub pinned: i64 = 0
+    /// "sent", "archive" or "junk" when the owner has said so.
+    pub role: str = ""
+    /// What it was for before that, and which folder was for this, to put it back.
+    pub given: str = ""
+    pub instead: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct InboxGroup { pub id: str, pub name: str, pub accounts: Vec<i64> }
+
+@derive(Eq, Show)
+pub struct Arranged { pub accounts: Vec<AccountLook> = [], pub folders: Vec<FolderLook> = [], pub groups: Vec<InboxGroup> = [] }
+
+/// A name that the owner gives is not longer than this.
+pub const LONGEST_CALLED: u64 = 80
+/// So many groups there can be.
+pub const MOST_GROUPS: u64 = 20
+
+// ---- as they are kept
+
+priv fn fields_of(value: str) -> Vec<(str, std.json.Value)> {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes(value, 4)
+    let .Some(.Object { keys, values }) = v else { return [] }
+    [(keys[i].clone(), values[i].clone()) for i in 0..keys.len()]
+}
+
+priv fn word_in(all: Vec<(str, std.json.Value)>, name: str) -> str {
+    for (k, v) in all { if k == name && v is .Str { value } { return value.clone() } }
+    ""
+}
+
+priv fn whole_in(all: Vec<(str, std.json.Value)>, name: str) -> i64 {
+    for (k, v) in all { if k == name && v is .Number { value } { return number_in(value.text) } }
+    0
+}
+
+priv fn wholes_in(all: Vec<(str, std.json.Value)>, name: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for (k, v) in all { if k == name && v is .List { items } { for i in 0..items.len() { if items[i] is .Number { value } { out.push(number_in(value.text)) } } } }
+    out
+}
+
+/// Of these words, or nothing.
+priv fn among(all: [str], word: str) -> str {
+    for w in all { if w == word { return word.clone() } }
+    ""
+}
+
+priv fn AccountLook.value(a: AccountLook) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", a.name)
+    w.field_str("colour", a.colour)
+    w.field_i64("apart", if a.apart { 1 } else { 0 })
+    w.field_str("sound", a.sound)
+    w.end_object()
+    w.finish()
+}
+
+priv fn FolderLook.value(f: FolderLook) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("folder", f.folder)
+    w.field_str("colour", f.colour)
+    w.field_str("role", f.role)
+    w.field_str("given", f.given)
+    w.field_i64("instead", f.instead)
+    w.end_object()
+    w.finish()
+}
+
+priv fn account_look_in(t: Thing) -> AccountLook {
+    let all: Vec<(str, std.json.Value)> = fields_of(t.value)
+    AccountLook { account: t.account, name: word_in(all, "name"), colour: among(COLOURS, word_in(all, "colour")), place: t.place, apart: whole_in(all, "apart") == 1, sound: among(SOUNDS, word_in(all, "sound")) }
+}
+
+priv fn folder_look_in(t: Thing) -> FolderLook {
+    let all: Vec<(str, std.json.Value)> = fields_of(t.value)
+    FolderLook { folder: whole_in(all, "folder"), account: t.account, colour: among(COLOURS, word_in(all, "colour")), pinned: t.place, role: among(["sent", "archive", "junk"], word_in(all, "role")), given: word_in(all, "given"), instead: whole_in(all, "instead") }
+}
+
+/// A name for a thing that is always the same for the same account or folder. What is about one goes with it, so a number that is used again begins anew.
+priv fn name_for(kind: str, id: i64) -> str { "$kind-$id" }
+
+/// The list with one more at a place in it, or at its end.
+priv fn with_at(list: Vec<i64>, at: i64, id: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..list.len() {
+        if i.to_i64() == at { out.push(id) }
+        out.push(list[i])
+    }
+    if at >= list.len().to_i64() { out.push(id) }
+    out
+}
+
+/// All that is arranged. What is about a folder or an account that is gone is not there.
+pub fn Store.arranged(mut s: Store) -> Arranged needs { std.sys.Fs } fails { Error } {
+    let there: Map<i64, i64> = Map.new()
+    for f in s.folders(.None)? { let _ = there.insert(f.id, f.account) }
+    let accounts: Vec<i64> = ints(mut s, "SELECT id FROM accounts", [])?
+    Arranged {
+        accounts: [account_look_in(t) for t in s.things(ACCOUNT_LOOK)?],
+        folders: [f.clone() for f in s.folder_looks()? if there.get_cloned(f.folder) == .Some(f.account)],
+        groups: [InboxGroup { id: t.name.clone(), name: word_in(fields_of(t.value), "name"), accounts: [a for a in wholes_in(fields_of(t.value), "accounts") if accounts.contains(a)] } for t in s.things(INBOX_GROUP)?],
+    }
+}
+
+priv fn Store.folder_looks(mut s: Store) -> Vec<FolderLook> needs { std.sys.Fs } fails { Error } { [folder_look_in(t) for t in s.things(FOLDER_LOOK)?] }
+
+/// The accounts whose mail is in the list of all inboxes, or in this group.
+pub fn Store.shown_accounts(mut s: Store, accounts: Vec<i64>, group: str) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let a: Arranged = s.arranged()?
+    if group.len() > 0 {
+        for g in a.groups { if g.id == group { return [x for x in accounts if g.accounts.contains(x)] } }
+        fail .NotFound { what: "that group" }
+    }
+    [x for x in accounts if !a.accounts.view_of().any({ l => l.account == x && l.apart })]
+}
+
+/// The same accounts, those that can be changed at their server first, and otherwise in the order that the owner gave them. Mail that came to two of
+/// them is shown in the one that comes first here, because more can be done with it there.
+pub fn Store.shown_first(mut s: Store, accounts: Vec<i64>) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let only_read: Vec<i64> = ints(mut s, "SELECT account FROM servers WHERE read_only <> 0", [])?
+    let looks: Vec<AccountLook> = s.arranged()?.accounts
+    let all: Vec<i64> = [a.id for a in in_order(s.accounts()?, looks) if accounts.contains(a.id)]
+    let out: Vec<i64> = [a for a in all if !only_read.contains(a)]
+    for a in all { if only_read.contains(a) { out.push(a) } }
+    out
+}
+
+// ---- changing it
+
+priv fn called_well(name: str) -> str fails { Error } {
+    let out: str = core.clean_line(name).trim().clone()
+    if out.len() > LONGEST_CALLED { fail .Invalid { why: "a name is at most $LONGEST_CALLED letters" } }
+    out
+}
+
+/// Arranges an account. Gives the number to undo it with, or `.None` when nothing was different.
+pub fn Store.arrange_account(mut s: Store, look: AccountLook, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    if look.colour.len() > 0 && among(COLOURS, look.colour).len() == 0 { fail .Invalid { why: "the colours are ${std.text.join([c.clone() for c in COLOURS], ", ")}" } }
+    if look.sound.len() > 0 && among(SOUNDS, look.sound).len() == 0 { fail .Invalid { why: "the sounds are ${std.text.join([c.clone() for c in SOUNDS], ", ")}" } }
+    let all: Vec<Account> = s.accounts()?
+    let at: i64 = -1
+    for i in 0..all.len() { if all[i].id == look.account { at = i.to_i64() } }
+    if at < 0 { fail .NotFound { what: "account ${look.account}" } }
+    let new: AccountLook = AccountLook { name: called_well(look.name)?, place: 0, ..look.clone() }
+    let list: Vec<AccountLook> = s.arranged()?.accounts
+    let had: AccountLook = AccountLook { account: look.account }
+    for l in list { if l.account == look.account { had = l.clone() } }
+    // Two accounts with one name could not be told apart.
+    let called: str = new.name.lower()
+    if called.len() > 0 { for a in all { if a.id != look.account && (a.name.lower() == called || list.view_of().any({ l => l.account == a.id && l.name.lower() == called })) { fail .Invalid { why: "another account is called that" } } } }
+    let out: Vec<Thing> = []
+    let places: Vec<i64> = [a.id for a in in_order(all, list)]
+    if look.place > 0 && look.place != had.place {
+        places = with_at([x for x in places if x != look.account], look.place - 1, look.account)
+        // All of them get a number, so that a new account is after them.
+        for i in 0..places.len() {
+            let one: AccountLook = AccountLook { account: places[i] }
+            for l in list { if l.account == places[i] { one = l.clone() } }
+            if places[i] == look.account { one = new.clone() }
+            out.push(Thing { name: name_for(ACCOUNT_LOOK, places[i]), kind: ACCOUNT_LOOK, account: places[i], place: i.to_i64() + 1, value: one.value() })
+        }
+    } else { out.push(Thing { name: name_for(ACCOUNT_LOOK, look.account), kind: ACCOUNT_LOOK, account: look.account, place: had.place, value: new.value() }) }
+    s.keep_things(out, actor, action, now)?
+}
+
+/// Accounts in the order that the owner has given them. Those without a place are last, in the order they were added.
+pub fn in_order(all: Vec<Account>, looks: Vec<AccountLook>) -> Vec<Account> {
+    let out: Vec<(i64, Account)> = []
+    for a in all {
+        let at: i64 = std.i64.MAX
+        for l in looks { if l.account == a.id && l.place > 0 { at = l.place } }
+        out.push((at, a.clone()))
+    }
+    out.sort_by { a, b => if a.0 == b.0 { a.1.id.cmp(b.1.id) } else { a.0.cmp(b.0) } }
+    [a.clone() for (_, a) in out]
+}
+
+/// Arranges a folder: its colour, its place among those at the top, and what it is for.
+pub fn Store.arrange_folder(mut s: Store, look: FolderLook, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    if look.colour.len() > 0 && among(COLOURS, look.colour).len() == 0 { fail .Invalid { why: "the colours are ${std.text.join([c.clone() for c in COLOURS], ", ")}" } }
+    let folders: Vec<Folder> = s.folders(.None)?
+    let .Some(f) = [f.clone() for f in folders if f.id == look.folder].get_cloned(0) else { fail .NotFound { what: "folder ${look.folder}" } }
+    let list: Vec<FolderLook> = s.arranged()?.folders
+    let had: FolderLook = FolderLook { folder: f.id, account: f.account }
+    for l in list { if l.folder == f.id { had = l.clone() } }
+    let new: FolderLook = FolderLook { account: f.account, role: had.role.clone(), given: had.given.clone(), instead: had.instead, ..look.clone() }
+    let out: Vec<Thing> = []
+    let chosen: Vec<FolderLook> = s.chosen_roles()?
+    if look.role != had.role {
+        if look.role.len() > 0 {
+            if among(["sent", "archive", "junk"], look.role).len() == 0 { fail .Invalid { why: "a folder can be for sent, archive or junk" } }
+            if s.has_labels(f.account)? { fail .Invalid { why: "the server says itself which folders these are" } }
+            if f.role == "inbox" || f.role == "trash" || f.role == "drafts" { fail .Invalid { why: "that folder is for something else" } }
+        }
+        new.role = look.role.clone()
+        new.given = if look.role.len() == 0 { "" } else if had.role.len() > 0 { had.given.clone() } else { f.role.clone() }
+        new.instead = 0
+        for x in folders { if look.role.len() > 0 && x.account == f.account && x.role == look.role && x.id != f.id { new.instead = x.id } }
+        // Only one folder of an account is for it.
+        for l in list {
+            if l.folder == f.id || l.account != f.account || look.role.len() == 0 || l.role != look.role { continue }
+            // What the server said is what it goes back to, and not another choice.
+            new.instead = l.instead
+            out.push(folder_thing(FolderLook { role: "", given: "", instead: 0, ..l.clone() }))
+        }
+    }
+    let pins: Vec<i64> = [l.folder for l in pinned(list)]
+    if look.pinned != had.pinned {
+        pins = [x for x in pins if x != f.id]
+        if look.pinned > 0 { pins = with_at(pins, look.pinned - 1, f.id) }
+        for i in 0..pins.len() {
+            if pins[i] == f.id { continue }
+            for l in list { if l.folder == pins[i] && l.pinned != i.to_i64() + 1 { put_look(mut out, folder_thing(FolderLook { pinned: i.to_i64() + 1, ..l.clone() })) } }
+        }
+    }
+    new.pinned = 0
+    for i in 0..pins.len() { if pins[i] == f.id { new.pinned = i.to_i64() + 1 } }
+    out.push(folder_thing(new))
+    let undo: Option<i64> = s.keep_things(out, actor, action, now)?
+    s.settle_roles(chosen)?
+    undo
+}
+
+/// One that is changed twice at once is changed by both.
+priv fn put_look(mut out: Vec<Thing>, t: Thing) {
+    for i in 0..out.len() {
+        if out[i].name != t.name { continue }
+        out[i].place = t.place
+        return
+    }
+    out.push(t.clone())
+}
+
+/// Those at the top, in their order.
+pub fn pinned(list: Vec<FolderLook>) -> Vec<FolderLook> {
+    let out: Vec<FolderLook> = [l.clone() for l in list if l.pinned > 0]
+    out.sort_by { a, b => if a.pinned == b.pinned { a.folder.cmp(b.folder) } else { a.pinned.cmp(b.pinned) } }
+    out
+}
+
+priv fn folder_thing(l: FolderLook) -> Thing { Thing { name: name_for(FOLDER_LOOK, l.folder), kind: FOLDER_LOOK, account: l.account, place: l.pinned, value: l.value() } }
+
+/// Makes a group of accounts, or changes the one with this name. Without accounts it is taken away. `id` is passed in for a new one.
+pub fn Store.keep_group(mut s: Store, group: InboxGroup, actor: str, action: str, now: i64) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let all: Vec<Thing> = s.things(INBOX_GROUP)?
+    let old: Option<Thing> = .None
+    for t in all { if t.name == group.id { old = .Some(t.clone()) } }
+    if group.accounts.len() == 0 {
+        if old is .None { fail .NotFound { what: "that group" } }
+        return s.drop_things([group.id.clone()], actor, action, now)?
+    }
+    let name: str = called_well(group.name)?
+    if name.len() == 0 { fail .Invalid { why: "a group needs a name" } }
+    if all.view_of().any({ t => t.name != group.id && word_in(fields_of(t.value), "name").lower() == name.lower() }) { fail .Invalid { why: "another group is called that" } }
+    if old is .None && all.len() >= MOST_GROUPS { fail .Invalid { why: "there can be $MOST_GROUPS groups" } }
+    let there: Vec<i64> = ints(mut s, "SELECT id FROM accounts", [])?
+    let accounts: Vec<i64> = each_once(group.accounts)
+    for a in accounts { if !there.contains(a) { fail .NotFound { what: "account $a" } } }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.field("accounts", accounts)
+    w.end_object()
+    let place: i64 = if old is .Some(t) { t.place } else { all.len().to_i64() + 1 }
+    s.keep_things([Thing { name: group.id.clone(), kind: INBOX_GROUP, account: 0, place, value: w.finish() }], actor, action, now)?
+}
+
+// ---- what a folder is for
+
+/// The folders that the owner has said what are for.
+pub fn Store.chosen_roles(mut s: Store) -> Vec<FolderLook> needs { std.sys.Fs } fails { Error } { [f.clone() for f in s.folder_looks()? if f.role.len() > 0] }
+
+/// What is chosen now is so for the folders too. `before` is what was chosen before a change, and what is not any more goes back to what the
+/// server said. If that has changed since, it comes the next time that the server is asked for its folders.
+pub fn Store.settle_roles(mut s: Store, before: Vec<FolderLook>) needs { std.sys.Fs } fails { Error } {
+    let now: Vec<FolderLook> = s.chosen_roles()?
+    if now == before { return }
+    begin(mut s)?
+    let r: Result<(), Error> = try {
+        for b in before {
+            if now.view_of().any({ n => n.folder == b.folder && n.role == b.role }) { continue }
+            give_role(mut s, b.folder, b.given)?
+            if b.instead != 0 && ints(mut s, "SELECT id FROM folders WHERE id = ? AND account = ?", [num(b.instead), num(b.account)])?.len() > 0 { give_role(mut s, b.instead, b.role)? }
+        }
+        for n in now {
+            let _ = each(mut s, "UPDATE folders SET role = '' WHERE id = ?", "SELECT id FROM folders WHERE account = ? AND role = ? AND id <> ?", [num(n.account), txt(n.role), num(n.folder)])?
+            give_role(mut s, n.folder, n.role)?
+            if n.role == "sent" && !before.view_of().any({ b => b.folder == n.folder && b.role == n.role }) { note_sent_in(mut s, n.account, n.folder)? }
+        }
+    }
+    finish(mut s, r)?
+}
+
+priv fn give_role(mut s: Store, folder: i64, role: str) needs { std.sys.Fs } fails { Error } { let _ = run(mut s, "UPDATE folders SET role = ? WHERE id = ?", [txt(role), num(folder)])? }
+
+/// How many of the newest are read again when a folder turns out to be what the owner has sent.
+priv const MOST_SENT_READ: i64 = 1_000
+
+/// Whoever the mail in this folder went to is somebody that the owner has written to.
+priv fn note_sent_in(mut s: Store, account: i64, folder: i64) needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT m.id, m.date FROM placed p JOIN messages m ON m.id = p.message WHERE p.folder = ? ORDER BY p.message DESC LIMIT ?", [num(folder), num(MOST_SENT_READ)])?
+    for i in 0..r.len() {
+        let parsed: Result<core.Message, core.TooLarge> = try core.parse(s.raw(int(r, i, 0))?)
+        if parsed is .Ok(m) { note_written_to(mut s, account, m, int(r, i, 1))? }
+    }
+}
+
+/// The folders as the server has them, with what the owner has said. It goes before what the server says, and before any guess.
+priv fn with_chosen(mut s: Store, account: i64, list: Vec<RemoteFolder>) -> Vec<RemoteFolder> needs { std.sys.Fs } fails { Error } {
+    // In a copy from before an update there is nothing to choose with.
+    if version(mut s)? < MINE_STEP { return list.clone() }
+    let out: Vec<RemoteFolder> = list.clone()
+    let known: Map<str, i64> = links(mut s, account)?
+    for l in s.chosen_roles()? {
+        if l.account != account { continue }
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if known.get_cloned(out[i].remote) == .Some(l.folder) { at = .Some(i) } }
+        let .Some(here) = at else { continue }
+        for i in 0..out.len() { if out[i].role == l.role { out[i].role = "" } }
+        out[here].role = l.role.clone()
+    }
+    out
+}
+
+// ---- the same message in two accounts
+
+/// The threads without those that are only here because the same mail came to two of these accounts. It is shown in the first of them, in the
+/// order of `accounts`, where it still is in the inbox or was read. Mail that only looks the same, and what the first one took for spam, stays.
+pub fn Store.each_mail_once(mut s: Store, list: Vec<ThreadRow>, accounts: Vec<i64>) -> Vec<ThreadRow> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<ThreadRow> = []
+    for t in list { if t.here.len() == 0 || t.here.len() > MOST_COMPARED || !is_twin(mut s, t, accounts)? { out.push(t.clone()) } }
+    out
+}
+
+/// A thread with more messages than this in the inbox is always shown.
+priv const MOST_COMPARED: u64 = 10
+
+priv fn is_twin(mut s: Store, t: ThreadRow, accounts: Vec<i64>) -> bool needs { std.sys.Fs } fails { Error } {
+    let first: Vec<i64> = []
+    for a in accounts {
+        if a == t.newest.account { break }
+        first.push(a)
+    }
+    if first.len() == 0 { return false }
+    for id in t.here {
+        let r: bsqlite.RowSet = rows(mut s, "SELECT date, address, subject FROM messages WHERE id = ?", [num(id)])?
+        // The number of a message begins with its date, so the others with this date are beside it.
+        let from: i64 = id - id % SLOT
+        let own: Option<str> = .None
+        let found: bool = false
+        for other in ints(mut s, "SELECT id FROM messages WHERE id >= ? AND id < ? AND id <> ? AND date = ? AND address = ? AND subject = ? AND account IN (${listed_ids(first)}) LIMIT 20", [num(from), num(from + SLOT), num(id), num(int(r, 0, 0)), txt(text(r, 0, 1)), txt(text(r, 0, 2))])? {
+            if found { break }
+            if own is .None { own = .Some(id_of_mail(mut s, id)?) }
+            if own is .Some(x) && (x.len() == 0 || id_of_mail(mut s, other)? != x) { continue }
+            found = is_seen_there(mut s, other)?
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn id_of_mail(mut s: Store, id: i64) -> str needs { std.sys.Fs } fails { Error } {
+    let parsed: Result<core.Message, core.TooLarge> = try core.parse(s.raw(id)?)
+    if parsed is .Ok(m) { m.message_id.clone() } else { "" }
+}
+
+/// It is in the inbox, or the owner has read it somewhere that is not for what was sent or for spam.
+priv fn is_seen_there(mut s: Store, id: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let r: bsqlite.RowSet = rows(mut s, "SELECT f.role, m.seen FROM placed p JOIN folders f ON f.id = p.folder JOIN messages m ON m.id = p.message WHERE p.message = ?", [num(id)])?
+    let any: bool = false
+    for i in 0..r.len() {
+        let role: str = text(r, i, 0)
+        if role == "sent" || role == "drafts" || role == "junk" { return false }
+        if role == "inbox" || int(r, i, 1) != 0 { any = true }
+    }
+    any
+}
