@@ -1,0 +1,108 @@
+/* The clipboard and dragging on Windows. Everything here is called by the thread that has the window. */
+#include "desk.h"
+
+#include <windows.h>
+#include <ole2.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The same as UTF-16 with a zero at the end, in memory from GlobalAlloc. Nothing when it did not work. */
+static HGLOBAL wide_copy(const uint8_t *text, size_t length) {
+    if (length > 0x3fffffff) return NULL;
+    int n = length == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)length, NULL, 0);
+    if (length != 0 && n <= 0) return NULL;
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + 1) * sizeof(wchar_t));
+    if (!g) return NULL;
+    wchar_t *to = GlobalLock(g);
+    if (!to) { GlobalFree(g); return NULL; }
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)length, to, n);
+    to[n] = 0;
+    GlobalUnlock(g);
+    return g;
+}
+
+static HGLOBAL byte_copy(const uint8_t *bytes, size_t length) {
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, length + 1);
+    if (!g) return NULL;
+    uint8_t *to = GlobalLock(g);
+    if (!to) { GlobalFree(g); return NULL; }
+    memcpy(to, bytes, length);
+    to[length] = 0;
+    GlobalUnlock(g);
+    return g;
+}
+
+int32_t mail_desk_clip(const uint8_t *text, size_t length, const uint8_t *html, size_t html_length) {
+    UINT kind = RegisterClipboardFormatW(L"HTML Format");
+    HGLOBAL plain = wide_copy(text, length);
+    HGLOBAL rich = kind != 0 && html_length > 0 ? byte_copy(html, html_length) : NULL;
+    int32_t done = -1;
+    /* Without an owner nothing can be put there after it was emptied. */
+    HWND owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    if (plain && owner && OpenClipboard(owner)) {
+        if (EmptyClipboard()) {
+            /* What was taken belongs to the system. */
+            if (SetClipboardData(CF_UNICODETEXT, plain)) { plain = NULL; done = 1; }
+            if (done == 1 && rich && SetClipboardData(kind, rich)) rich = NULL;
+        }
+        CloseClipboard();
+    }
+    if (owner) DestroyWindow(owner);
+    if (plain) GlobalFree(plain);
+    if (rich) GlobalFree(rich);
+    return done;
+}
+
+int32_t mail_desk_held(void) {
+    int key = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    return (GetAsyncKeyState(key) & 0x8000) != 0 ? 1 : 0;
+}
+
+/* The most files that are dragged at once. */
+#define MOST 512
+
+int32_t mail_desk_drag(const uint8_t *paths, size_t length) {
+    if (length == 0 || length > 1u << 20) return -1;
+    HRESULT ole = OleInitialize(NULL);
+    if (FAILED(ole)) return -1;
+    PIDLIST_ABSOLUTE all[MOST];
+    PCUITEMID_CHILD names[MOST];
+    PIDLIST_ABSOLUTE folder = NULL;
+    UINT n = 0;
+    int32_t out = -1;
+    size_t from = 0;
+    while (from < length && n < MOST) {
+        size_t to = from;
+        while (to < length && paths[to] != 0) to += 1;
+        HGLOBAL g = wide_copy(paths + from, to - from);
+        wchar_t *path = g ? GlobalLock(g) : NULL;
+        PIDLIST_ABSOLUTE id = NULL;
+        if (path) {
+            for (wchar_t *c = path; *c; c += 1) if (*c == L'/') *c = L'\\';
+            id = ILCreateFromPathW(path);
+            GlobalUnlock(g);
+        }
+        if (g) GlobalFree(g);
+        if (!id) break;
+        all[n] = id;
+        names[n] = ILFindLastID(id);
+        n += 1;
+        from = to + 1;
+    }
+    /* All of them, or none. They are in the same folder. */
+    if (n > 0 && from >= length && (folder = ILClone(all[0])) != NULL && ILRemoveLastID(folder)) {
+        IDataObject *data = NULL;
+        if (SUCCEEDED(SHCreateDataObject(folder, n, names, NULL, &IID_IDataObject, (void **)&data)) && data) {
+            DWORD effect = DROPEFFECT_NONE;
+            HRESULT hr = SHDoDragDrop(NULL, data, NULL, DROPEFFECT_COPY, &effect);
+            out = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE ? 1 : FAILED(hr) ? -1 : 0;
+            data->lpVtbl->Release(data);
+        }
+    }
+    if (folder) ILFree(folder);
+    for (UINT i = 0; i < n; i += 1) ILFree(all[i]);
+    OleUninitialize();
+    return out;
+}
