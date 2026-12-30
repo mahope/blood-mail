@@ -63,14 +63,38 @@ pub fn Store.can_be_called(mut s: Store, name: str) needs { std.sys.Fs } fails {
 /// Makes an account that is a copy of one on a server.
 pub fn Store.add_server(mut s: Store, name: str, address: str, at: Login, read_only: bool, provider: str = "") -> i64 needs { std.sys.Fs } fails { Error } {
     s.can_be_called(name)?
-    if provider.len() > 0 { is_ready(mut s, provider)? }
+    begin(mut s)?
+    let r: Result<i64, Error> = try put_server(mut s, name, address, at, read_only, provider)
+    finish(mut s, r)?
+}
+
+/// Makes an account that came from another device, with the addresses that it sends from and where it sends, or nothing of it. An address that is none, and
+/// a place to send through that is none, are left out.
+pub fn Store.receive_account(mut s: Store, name: str, address: str, at: Login, provider: str, senders: Vec<str>, outlet: Option<Login>) -> i64 needs { std.sys.Fs } fails { Error } {
+    s.can_be_called(name)?
     begin(mut s)?
     let r: Result<i64, Error> = try {
-        let id: i64 = new_account(mut s, name, address)?
-        let _ = run(mut s, "INSERT INTO servers(account, url, user, remote, read_only, state, listed, last, round, synced, problem, asked, provider) VALUES(?, ?, ?, '', ?, '', 0, '', 1, 0, '', 1, ?)", [num(id), txt(at.url), txt(at.user), flag(read_only), txt(provider)])?
+        let id: i64 = put_server(mut s, name, address, at, true, provider)?
+        for a in senders {
+            let one: Result<(), Error> = try s.set_sender(id, a, true)
+            if one is .Err(e) && !(e is .Invalid(_)) { fail e.clone() }
+        }
+        if outlet is .Some(o) {
+            let one: Result<(), Error> = try s.set_outlet(id, o)
+            if one is .Err(e) && !(e is .Invalid(_)) { fail e.clone() }
+        }
+        // In the same step, or it would look like one that the owner does not share.
+        s.set_device_share(DeviceShare { account: id, shared: true })?
         id
     }
     finish(mut s, r)?
+}
+
+priv fn put_server(mut s: Store, name: str, address: str, at: Login, read_only: bool, provider: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    if provider.len() > 0 { is_ready(mut s, provider)? }
+    let id: i64 = new_account(mut s, name, address)?
+    let _ = run(mut s, "INSERT INTO servers(account, url, user, remote, read_only, state, listed, last, round, synced, problem, asked, provider) VALUES(?, ?, ?, '', ?, '', 0, '', 1, 0, '', 1, ?)", [num(id), txt(at.url), txt(at.user), flag(read_only), txt(provider)])?
+    id
 }
 
 pub fn Store.set_read_only(mut s: Store, account: i64, on: bool) needs { std.sys.Fs } fails { Error } {
@@ -103,9 +127,12 @@ pub fn Store.ask(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error 
 /// Notes that the copy is the same as the server now.
 pub fn Store.set_synced(mut s: Store, account: i64, now: i64) needs { std.sys.Fs } fails { Error } {
     let _ = run(mut s, "UPDATE servers SET synced = ?, problem = '', asked = 0 WHERE account = ?", [num(now), num(account)])?
+    // What has grown too old since the last time.
+    let _ = s.leave_on_server(account, now)?
 }
 
-/// Takes an account and all its mail out of the store. The server keeps its own.
+/// Takes an account and all its mail out of the store. The server keeps its own, and is not told. What is left in the file is cleared away
+/// afterwards, with [[Store.index_again]] and [[Store.clear_file]].
 pub fn Store.remove_account(mut s: Store, account: i64) needs { std.sys.Fs } fails { Error } {
     if ints(mut s, "SELECT id FROM accounts WHERE id = ?", [num(account)])?.len() == 0 { fail .NotFound { what: "account $account" } }
     // An account that is read-only sends nothing, so what waited there is a draft again.
@@ -113,6 +140,7 @@ pub fn Store.remove_account(mut s: Store, account: i64) needs { std.sys.Fs } fai
     if waits > 0 && ints(mut s, "SELECT read_only FROM servers WHERE account = ?", [num(account)])?.get_cloned(0) == .Some(0) {
         fail .Invalid { why: "${if waits == 1 { "a message has" } else { "$waits messages have" }} not been sent from this account yet. Wait for that, or make the account read-only first" }
     }
+    let rest: Rest = Rest { left: .Index, second: s.rest.second }
     begin(mut s)?
     let r: Result<(), Error> = try {
         for m in ints(mut s, "SELECT id FROM messages WHERE account = ?", [num(account)])? { forget(mut s, m)? }
@@ -123,23 +151,31 @@ pub fn Store.remove_account(mut s: Store, account: i64) needs { std.sys.Fs } fai
             let _ = run(mut s, "DELETE FROM $t WHERE account = ?", [num(account)])?
         }
         // The next account can get its number.
+        forget_mine(mut s, account)?
         forget_agents(mut s, account)?
         forget_drafts(mut s, account)?
+        leave_pieces(mut s, account)?
         let _ = run(mut s, "DELETE FROM accounts WHERE id = ?", [num(account)])?
+        // Together with the rest, so it is never forgotten.
+        write_rest(mut s, rest)?
     }
     finish(mut s, r)?
+    s.rest = rest
 }
 
 /// Takes one message out of every table.
 priv fn forget(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
     let old: State = state_of(mut s, id)?
     set_state(mut s, id, old, State { seen: old.seen, flagged: old.flagged, folders: [], labels: [] })?
+    let threads: Vec<i64> = ints(mut s, "SELECT thread FROM messages WHERE id = ?", [num(id)])?
     for a in ints(mut s, "SELECT account FROM messages WHERE id = ?", [num(id)])? { add_to_tally(mut s, "messages", a, -1)? }
-    for sql in ["DELETE FROM words WHERE rowid = ?", "DELETE FROM marks WHERE rowid = ?", "DELETE FROM raw WHERE id = ?", "DELETE FROM held WHERE message = ?", "DELETE FROM lost WHERE message = ?", "DELETE FROM copies WHERE message = ?", "DELETE FROM letters WHERE id = ?", "DELETE FROM messages WHERE id = ?"] {
+    for sql in ["DELETE FROM raw WHERE id = ?", "DELETE FROM held WHERE message = ?", "DELETE FROM lost WHERE message = ?", "DELETE FROM copies WHERE message = ?", "DELETE FROM letters WHERE id = ?", "DELETE FROM messages WHERE id = ?"] {
         let _ = run(mut s, sql, [num(id)])?
     }
+    unindex(mut s, id)?
     forget_about(mut s, id)?
     forget_files(mut s, id)?
+    for t in threads { forget_facts(mut s, id, t)? }
     let _ = run(mut s, "DELETE FROM changes WHERE message = ?", [num(id)])?
     for u in ints(mut s, "SELECT undo FROM undo_items WHERE message = ?", [num(id)])? { drop_undo(mut s, u, id)? }
 }
@@ -147,7 +183,7 @@ priv fn forget(mut s: Store, id: i64) needs { std.sys.Fs } fails { Error } {
 /// Undoing a change skips a message that is gone, or where the change never came through.
 priv fn drop_undo(mut s: Store, undo: i64, message: i64) needs { std.sys.Fs } fails { Error } {
     let _ = run(mut s, "DELETE FROM undo_items WHERE undo = ? AND message = ?", [num(undo), num(message)])?
-    if ints(mut s, "SELECT message FROM undo_items WHERE undo = ? LIMIT 1", [num(undo)])?.len() == 0 {
+    if is_used_up(mut s, undo)? {
         let _ = run(mut s, "UPDATE undos SET done = 1 WHERE id = ?", [num(undo)])?
     }
 }
@@ -339,6 +375,8 @@ pub enum Fetched {
     Skipped { remote: str, why: str }
     /// It is large, and the others come first.
     Later { remote: str }
+    /// The owner keeps such a message on the server only. See scope.blood.
+    Left { remote: str }
 }
 
 pub fn Fetched.remote(f: Fetched) -> str {
@@ -348,6 +386,7 @@ pub fn Fetched.remote(f: Fetched) -> str {
         .Gone { remote } => remote.clone(),
         .Skipped { remote, .. } => remote.clone(),
         .Later { remote } => remote.clone(),
+        .Left { remote } => remote.clone(),
     }
 }
 
@@ -415,7 +454,8 @@ pub fn Store.wanted(mut s: Store, account: i64, limit: u64) -> Vec<Wanted> needs
     let out: Vec<Wanted> = []
     for i in 0..r.len() {
         let remote: str = text(r, i, 0)
-        out.push(Wanted { remote: remote.clone(), known: held_id(mut s, account, remote)? != 0 })
+        let id: i64 = held_id(mut s, account, remote)?
+        out.push(Wanted { remote: remote.clone(), known: id != 0 && !is_asked_back(mut s, id)? })
     }
     out
 }
@@ -426,7 +466,7 @@ pub fn Store.wanted_count(mut s: Store, account: i64) -> i64 needs { std.sys.Fs 
 
 /// How many messages are on the server and not here, because they cannot be read.
 pub fn Store.skipped_count(mut s: Store, account: i64) -> i64 needs { std.sys.Fs } fails { Error } {
-    ints(mut s, "SELECT count(*) FROM skipped WHERE account = ?", [num(account)])?[0]
+    ints(mut s, "SELECT count(*) FROM skipped WHERE account = ? AND why <> ?", [num(account), txt(LEFT)])?[0]
 }
 
 /// Saves what was fetched, all of it or nothing.
@@ -446,11 +486,13 @@ priv fn receive_all(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) nee
             .Mail { seen, raw } => {
                 let base: State = local(mut s, account, linked, seen)?
                 if id != 0 {
+                    if is_asked_back(mut s, id)? { whole_again(mut s, id, account, raw)? }
                     note_rest(mut s, id, linked, seen)?
                     rebase(mut s, account, id, base)?
                     note_read(mut s, account, id)?
                 } else {
                     let new: Option<i64> = save_message(mut s, account, raw, std.hash.xxh64(raw, 0).to_i64(), base, if seen.at > 0 { std.num.min(seen.at, now) } else { now }, seen.thread, .Some(now))?
+                    let _ = run(mut s, "DELETE FROM skipped WHERE account = ? AND remote = ?", [num(account), txt(remote)])?
                     if new is .Some(n) {
                         let _ = run(mut s, "INSERT INTO held(message, account, remote, round, base, rest, print) VALUES(?, ?, ?, ?, ?, ?, ?)", [num(n), num(account), txt(remote), num(round), txt(base.text()), txt(rest_of(linked, seen)), txt(seen.print)])?
                         note_read(mut s, account, n)?
@@ -466,6 +508,7 @@ priv fn receive_all(mut s: Store, account: i64, got: Vec<Fetched>, now: i64) nee
             .Gone => if id != 0 { vanish(mut s, account, id, now)? } else { look_again(mut s, account, remote)? },
             .Skipped { why, .. } => if id == 0 { skip(mut s, account, remote, why)? },
             .Later => {}
+            .Left => if id == 0 { skip(mut s, account, remote, LEFT)? },
         }
         unwant(mut s, account, remote)?
         if f is .Later { .. } { let _ = want(mut s, account, remote, false)? }
@@ -573,7 +616,7 @@ pub fn Store.put_last(mut s: Store, account: i64, remote: str) needs { std.sys.F
 pub fn Store.retry_skipped(mut s: Store, account: i64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
     begin(mut s)?
     let r: Result<Vec<str>, Error> = try {
-        let found: bsqlite.RowSet = rows(mut s, "SELECT id, remote FROM skipped WHERE account = ? AND why <> ?", [num(account), txt(TOO_LARGE)])?
+        let found: bsqlite.RowSet = rows(mut s, "SELECT id, remote FROM skipped WHERE account = ? AND why <> ? AND why <> ?", [num(account), txt(TOO_LARGE), txt(LEFT)])?
         let out: Vec<str> = []
         for i in 0..found.len() {
             let _ = run(mut s, "DELETE FROM skipped WHERE id = ?", [num(int(found, i, 0))])?
@@ -587,6 +630,8 @@ pub fn Store.retry_skipped(mut s: Store, account: i64) -> Vec<str> needs { std.s
 
 /// Why a message is not copied, when that will not change.
 pub const TOO_LARGE: str = "it is too large"
+
+priv fn skip_as(mut s: Store, account: i64, remote: str, why: str) needs { std.sys.Fs } fails { Error } { skip(mut s, account, remote, why)? }
 
 priv fn skip(mut s: Store, account: i64, remote: str, why: str) needs { std.sys.Fs } fails { Error } {
     if ints(mut s, "SELECT id FROM skipped WHERE account = ? AND remote = ?", [num(account), txt(remote)])?.len() > 0 { return }
