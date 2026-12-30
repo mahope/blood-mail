@@ -1,0 +1,286 @@
+namespace extract
+
+// The things a PDF file is made of: numbers, names, strings, lists and dictionaries. The pages are written in the same words.
+
+/// How deep lists and dictionaries can be in each other.
+priv const DEEPEST: u64 = 40
+/// How many things one read gives at most.
+priv const MOST_THINGS: u64 = 1_000_000
+
+enum Thing {
+    None
+    Num(f64)
+    Name(str)
+    Text(Vec<u8>)
+    List(Vec<Thing>)
+    Dict(Vec<(str, Thing)>)
+    /// Another object, by its number.
+    Ref(u64)
+    /// Any other word, such as what a page does.
+    Word(str)
+    CloseList
+    CloseDict
+    End
+}
+
+/// Where it reads, and how much it may still do. Each byte that is looked at costs something, so no file takes longer than its size and this allow.
+struct Cursor { at: u64 = 0, work: u64, things: u64 = MOST_THINGS }
+
+priv fn spend(mut c: Cursor, n: u64) { c.work -= std.num.min(c.work, n) }
+priv fn goes_to(mut c: Cursor, at: u64) {
+    c.at = at
+    c.things = MOST_THINGS
+}
+
+priv fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 0 }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_edge(c: u8) -> bool { is_space(c) || c == '/' || c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '%' }
+priv fn hex_of(c: u8) -> Option<u8> {
+    if is_digit(c) { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Past white space and comments.
+priv fn skip_space(b: [u8], mut c: Cursor) {
+    let from: u64 = c.at
+    while c.at < b.len() {
+        if b[c.at] == '%' {
+            while c.at < b.len() && b[c.at] != 10 && b[c.at] != 13 { c.at += 1 }
+        } else if is_space(b[c.at]) {
+            c.at += 1
+        } else {
+            break
+        }
+    }
+    spend(mut c, c.at - from)
+}
+
+/// The next thing. What makes no sense is left out, and reading goes on behind it.
+priv fn thing_in(b: [u8], mut c: Cursor, depth: u64) -> Thing {
+    skip_space(b, mut c)
+    if c.at >= b.len() || c.work == 0 || c.things == 0 { return .End }
+    c.things -= 1
+    spend(mut c, 8)
+    let first: u8 = b[c.at]
+    let next: u8 = if c.at + 1 < b.len() { b[c.at + 1] } else { 0 }
+    if first == '/' { return .Name(name_in(b, mut c)) }
+    if first == '(' { return .Text(string_in(b, mut c)) }
+    if first == '<' && next == '<' {
+        c.at += 2
+        return if depth >= DEEPEST { .None } else { dict_in(b, mut c, depth + 1) }
+    }
+    if first == '<' { return .Text(hex_in(b, mut c)) }
+    if first == '>' && next == '>' {
+        c.at += 2
+        return .CloseDict
+    }
+    if first == '[' {
+        c.at += 1
+        return if depth >= DEEPEST { .None } else { list_in(b, mut c, depth + 1) }
+    }
+    if first == ']' {
+        c.at += 1
+        return .CloseList
+    }
+    if is_digit(first) || ((first == '-' || first == '+' || first == '.') && (is_digit(next) || next == '.' || next == '-')) { return number_in(b, mut c) }
+    if is_edge(first) {
+        c.at += 1
+        return .None
+    }
+    let from: u64 = c.at
+    while c.at < b.len() && !is_edge(b[c.at]) { c.at += 1 }
+    spend(mut c, c.at - from)
+    let end: u64 = std.num.min(c.at, from + 64)
+    let word: str = std.text.from_utf8_lossy(b[from..end])
+    if word == "null" { .None } else { .Word(word) }
+}
+
+priv fn dict_in(b: [u8], mut c: Cursor, depth: u64) -> Thing {
+    let out: Vec<(str, Thing)> = []
+    while true {
+        match thing_in(b, mut c, depth) {
+            .Name(key) => match thing_in(b, mut c, depth) {
+                .CloseDict | .End => return .Dict(out),
+                value => out.push((key, value)),
+            },
+            .CloseDict | .End => return .Dict(out),
+            // The end of the object came first.
+            .Word(w) => if w == "endobj" || w == "stream" {
+                c.at -= w.len()
+                return .Dict(out)
+            },
+            _ => {}
+        }
+    }
+    .Dict(out)
+}
+
+priv fn list_in(b: [u8], mut c: Cursor, depth: u64) -> Thing {
+    let out: Vec<Thing> = []
+    while true {
+        match thing_in(b, mut c, depth) {
+            .CloseList | .End => return .List(out),
+            .Word(w) => if w == "endobj" {
+                c.at -= 6
+                return .List(out)
+            },
+            x => out.push(x),
+        }
+    }
+    .List(out)
+}
+
+/// A name without its stroke. "#20" in it is a byte.
+priv fn name_in(b: [u8], mut c: Cursor) -> str {
+    let from: u64 = c.at + 1
+    c.at = from
+    let odd: bool = false
+    while c.at < b.len() && !is_edge(b[c.at]) {
+        if b[c.at] == '#' { odd = true }
+        c.at += 1
+    }
+    spend(mut c, c.at - from)
+    let end: u64 = std.num.min(c.at, from + 200)
+    if !odd { return std.text.from_utf8_lossy(b[from..end]) }
+    let out: Vec<u8> = []
+    let at: u64 = from
+    while at < end {
+        if b[at] == '#' && at + 2 < end && hex_of(b[at + 1]) is .Some(x) && hex_of(b[at + 2]) is .Some(y) {
+            out.push(x * 16 + y)
+            at += 3
+        } else {
+            out.push(b[at])
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn string_in(b: [u8], mut c: Cursor) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from: u64 = c.at
+    let open: u64 = 1
+    c.at += 1
+    while c.at < b.len() && out.len() < c.work {
+        let x: u8 = b[c.at]
+        c.at += 1
+        if x == '(' { open += 1 }
+        if x == ')' {
+            open -= 1
+            if open == 0 { break }
+        }
+        if x != '\\' {
+            out.push(x)
+            continue
+        }
+        if c.at >= b.len() { break }
+        let e: u8 = b[c.at]
+        c.at += 1
+        if e >= '0' && e <= '7' {
+            let n: u64 = (e - '0').to_u64()
+            for _ in 0..2 {
+                if c.at < b.len() && b[c.at] >= '0' && b[c.at] <= '7' {
+                    n = n * 8 + (b[c.at] - '0').to_u64()
+                    c.at += 1
+                }
+            }
+            out.push((n & 255).to_u8())
+        } else if e == 13 {
+            // The string goes on in the next line.
+            if c.at < b.len() && b[c.at] == 10 { c.at += 1 }
+        } else if e != 10 {
+            out.push(match e { 'n' => 10, 'r' => 13, 't' => 9, 'b' => 8, 'f' => 12, _ => e })
+        }
+    }
+    spend(mut c, c.at - from)
+    out
+}
+
+priv fn hex_in(b: [u8], mut c: Cursor) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from: u64 = c.at
+    let half: Option<u8> = .None
+    c.at += 1
+    while c.at < b.len() && b[c.at] != '>' {
+        if hex_of(b[c.at]) is .Some(x) {
+            if half is .Some(h) {
+                out.push(h * 16 + x)
+                half = .None
+            } else {
+                half = .Some(x)
+            }
+        }
+        c.at += 1
+    }
+    if half is .Some(h) { out.push(h * 16) }
+    c.at = std.num.min(c.at + 1, b.len())
+    spend(mut c, c.at - from)
+    out
+}
+
+/// A number, or another object when it is written "12 0 R".
+priv fn number_in(b: [u8], mut c: Cursor) -> Thing {
+    let from: u64 = c.at
+    let minus: bool = false
+    let whole: bool = true
+    let n: f64 = 0.0
+    let part: f64 = 1.0
+    while c.at < b.len() {
+        let x: u8 = b[c.at]
+        if is_digit(x) {
+            if whole { n = n * 10.0 + (x - '0').to_f64() } else {
+                part = part / 10.0
+                n = n + (x - '0').to_f64() * part
+            }
+        } else if x == '-' && c.at == from {
+            minus = true
+        } else if x == '.' {
+            whole = false
+        } else if x != '-' && x != '+' {
+            break
+        }
+        c.at += 1
+    }
+    spend(mut c, c.at - from)
+    if !(n < 1.0e15) { n = 1.0e15 }
+    if whole && !minus && other_ends(b, c.at) is .Some(end) {
+        c.at = end
+        return .Ref(n.to_u64())
+    }
+    .Num(if minus { 0.0 - n } else { n })
+}
+
+/// Behind " 0 R", when that stands here.
+priv fn other_ends(b: [u8], from: u64) -> Option<u64> {
+    let at: u64 = from
+    while at < b.len() && at < from + 4 && is_space(b[at]) { at += 1 }
+    let start: u64 = at
+    while at < b.len() && at < start + 5 && is_digit(b[at]) { at += 1 }
+    if start == from || at == start { return .None }
+    let behind: u64 = at
+    while at < b.len() && at < behind + 4 && is_space(b[at]) { at += 1 }
+    if at == behind || at >= b.len() || b[at] != 'R' || (at + 1 < b.len() && !is_edge(b[at + 1])) { return .None }
+    .Some(at + 1)
+}
+
+/// What stands under this name in a dictionary. It is taken out, so that nothing large is written twice.
+priv fn taken(mut t: Thing, key: str) -> Thing {
+    if !(t is .Dict(_)) { return .None }
+    let .Dict(rows) = std.mem.replace(mut t, .None) else { return .None }
+    let out: Thing = .None
+    for i in 0..rows.len() {
+        if rows[i].0 == key {
+            out = std.mem.replace(mut rows[i].1, .None)
+            break
+        }
+    }
+    t = .Dict(rows)
+    out
+}
+
+fn Thing.name(t: Thing) -> str { if t is .Name(s) { s.clone() } else { "" } }
+fn Thing.num(t: Thing) -> f64 { if t is .Num(n) { n } else { 0.0 } }
+/// A number of something. What is less than nothing is nothing.
+fn Thing.count(t: Thing) -> u64 { if t is .Num(n) && n > 0.0 { n.to_u64() } else { 0 } }
