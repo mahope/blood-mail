@@ -128,6 +128,12 @@ priv fn Desk.piece_came(mut d: Desk, mut s: store.Store, k: Keys, v: std.json.Va
 priv fn Desk.was_removed(mut d: Desk, mut s: store.Store, p: store.DevicePiece, now: i64) needs { std.sys.Fs } fails { store.Error } {
     if p.apart { return s.set_device_piece(p)? }
     if !p.removed && p.kind == ACCOUNT && local_of(mut s, p)? is .Some(l) { return s.ask_about_piece(store.DevicePiece { removed: true, apart: true, ..p.clone() }, removed_elsewhere(p, l, now))? }
+    if !p.removed && p.kind == SHELVED && shelved_id(p) != 0 {
+        // An address that had it has what was written for it, or that of its account, as where it was deleted.
+        let r: Result<(), store.Error> = try s.delete_sign(shelved_id(p))
+        if r is .Err(e) && !(e is .NotFound(_)) { fail e.clone() }
+        return s.set_device_piece(store.DevicePiece { removed: true, account: 0, address: "", here: "", ..p.clone() })?
+    }
     s.set_device_piece(store.DevicePiece { removed: true, account: 0, ..p.clone() })?
 }
 
@@ -150,6 +156,7 @@ priv fn Desk.place(mut d: Desk, mut s: store.Store, p: store.DevicePiece, f: Fie
         match kind {
             "account" => d.place_account(mut s, p, f, now)?,
             "signing" => place_signing(mut s, p, f)?,
+            "signature" => place_shelved(mut s, p, f)?,
             _ => s.set_device_piece(p)?,
         }
     }
@@ -162,7 +169,7 @@ fn note(mut s: store.Store, p: store.DevicePiece, r: Result<(), store.Error>) ne
     if !(e is .Invalid(_) || e is .NotFound(_)) { fail e.clone() }
     let row: store.DevicePiece = s.device_piece(p.name)? ?? p.clone()
     let kind: str = read(p.base).get("kind")
-    if row.kind == "" && (kind == ACCOUNT || kind == SIGNING) { row.kind = kind }
+    if row.kind == "" && (kind == ACCOUNT || kind == SIGNING || kind == SHELVED) { row.kind = kind }
     s.set_device_piece(store.DevicePiece { number: p.number, sum: p.sum.clone(), base: p.base.clone(), unread: p.unread, unread_at: p.unread_at, trouble: "something from another device could not be put in place here: ${e.text()}", ..row.clone() })?
 }
 
@@ -258,6 +265,22 @@ priv fn place_signing(mut s: store.Store, p: store.DevicePiece, f: Fields) needs
     s.set_device_piece(row)?
 }
 
+/// A signature that was written at no address.
+priv fn place_shelved(mut s: store.Store, p: store.DevicePiece, f: Fields) needs { std.sys.Fs } fails { store.Error } {
+    let row: store.DevicePiece = store.DevicePiece { kind: SHELVED, ..p.clone() }
+    let id: i64 = shelved_id(row)
+    if id == 0 {
+        let made: i64 = put_shelved(mut s, 0, f, s.device_pieces()?)?
+        return s.set_device_piece(store.DevicePiece { account: ON_SHELF, address: "#$made", here: shelved_now(mut s, made)?.json(), ..row })?
+    }
+    // It was deleted here, and the others are told next.
+    let (then, before): (Fields, Fields) = (read(row.here), shelved_now(mut s, id)?)
+    if before == Fields.none() { return s.set_device_piece(row)? }
+    let _ = put_shelved(mut s, id, on_top(f, then, before), [])?
+    row.here = left_as(shelved_now(mut s, id)?, then, before).json()
+    s.set_device_piece(row)?
+}
+
 /// Every piece came once more. What did not, and was not named by a change of the key, is a question to the owner when it is an account.
 fn Desk.all_came(mut d: Desk, mut s: store.Store, seq: i64, now: i64) needs { std.sys.Fs } fails { store.Error } {
     let rows: Vec<store.DevicePiece> = [p.clone() for p in s.device_pieces()? if p.is_sent()]
@@ -296,13 +319,16 @@ fn Desk.unplaced(mut d: Desk, mut s: store.Store, now: i64) -> str needs { std.s
     for l in d.late { if first == "" { first = l.why.clone() } }
     for p in s.device_pieces()? {
         // Of an account that was removed here nothing is left to read.
-        if p.removed || p.account < 0 { continue }
+        if p.removed || p.account == -1 { continue }
         let why: str = p.trouble.clone()
         let known: Option<Fields> = Fields.read(p.base)
         if p.number > 0 && why == "" && known is .None { why = "there is something from another device that this version of the program cannot read" }
-        if p.number > 0 && p.kind == ACCOUNT && p.account == 0 && p.unread == 0 && known is .Some(f) {
+        if p.number > 0 && (p.kind == ACCOUNT || p.kind == SHELVED) && p.account == 0 && p.unread == 0 && known is .Some(f) {
             d.place(mut s, store.DevicePiece { trouble: "", ..p.clone() }, f, now)?
             why = (s.device_piece(p.name)? ?? p.clone()).trouble.clone()
+        }
+        if why == "" && not_chosen(mut s, p, s.device_pieces()?, false)? {
+            why = "another device uses a signature for ${if p.address == "" { "an account" } else { p.address.clone() }} that is not shared with this one, so what is used here stays as it is"
         }
         if first == "" { first = why }
     }
@@ -313,14 +339,20 @@ fn Desk.unplaced(mut d: Desk, mut s: store.Store, now: i64) -> str needs { std.s
 fn Desk.outgoing(mut d: Desk, mut s: store.Store) -> Option<Outgoing> needs { std.sys.Fs, std.sys.Random } fails { store.Error } {
     // What waited for its account, or for an address of it.
     for p in s.device_pieces()? { if p.number > 0 && !p.removed && p.account == 0 && p.kind == SIGNING && p.trouble == "" && Fields.read(p.base) is .Some(f) { note(mut s, p, try place_signing(mut s, p, f))? } }
+    // What an address uses can come after the address.
+    for p in s.device_pieces()? { if p.trouble == "" && not_chosen(mut s, p, s.device_pieces()?, true)? && Fields.read(p.base) is .Some(f) { note(mut s, p, try place_signing(mut s, p, f))? } }
     let here: Vec<Local> = accounts_here(mut s)?
+    let shelf: Vec<Local> = shelf_here(mut s)?
     for p in s.device_pieces()? {
         if p.removed { continue }
         let of: str = if p.kind == DOUBLE { if read(p.base).get("kind") == SIGNING { SIGNING } else { ACCOUNT } } else { p.kind.clone() }
-        let gone: bool = p.kind == DOUBLE || (p.account != 0 && (p.kind == ACCOUNT || p.kind == SIGNING) && !here.view_of().any({ l => l.account == p.account && (p.kind == SIGNING || p.here == "" || same_account(l.now, read(p.here))) }))
+        let gone: bool = p.kind == DOUBLE || (p.account != 0 && (p.kind == ACCOUNT || p.kind == SIGNING) && !here.view_of().any({ l => l.account == p.account && (p.kind == SIGNING || p.here == "" || same_account(l.now, read(p.here))) })) || (p.kind == SHELVED && p.account == ON_SHELF && !shelf.view_of().any({ l => l.address == p.address }))
         if !gone { continue }
         if !p.is_sent() { s.drop_device_piece(p.name)? } else { return .Some(Outgoing { content: removed_mark(of).json(), piece: store.DevicePiece { kind: of, removed: true, account: 0, address: "", here: "", ..p.clone() } }) }
     }
+    // All of these go before what uses them, and none before an account is shared.
+    let first: Vec<store.DevicePiece> = s.device_pieces()?
+    if first.view_of().any({ p => p.kind == ACCOUNT && p.account > 0 && !p.removed && p.is_sent() }) { for l in shelf { if changed(mut s, l, first)? is .Some(o) { return .Some(o.clone()) } } }
     let rows: Vec<store.DevicePiece> = s.device_pieces()?
     for l in here {
         if rows.view_of().any({ p => p.apart && p.account == l.account }) { continue }
