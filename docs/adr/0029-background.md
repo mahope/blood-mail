@@ -42,7 +42,7 @@ has worked. When the window was open, it stays open, also if Windows had started
 - Mail that comes together is one message. It is told two seconds after the last of it, and at the latest twelve seconds after the first.
 - Nothing is told while the window is in front. What comes in quiet hours is not told later either.
 - A message that was not sent as it should is told whatever is chosen about new mail, when there is no window. It is told without its recipient or subject,
-  and again when the program starts without a window, until the owner has clicked it away in the window. It also stands under the pointer on the icon.
+  and again when the program starts without a window, until the owner has clicked it away in the window. When the answer of the store was lost, it says that it is not known, and to look in Sent first. It also stands under the pointer on the icon.
 - The sender and subject can be left out. Each account can be left out too.
 - `Shell_NotifyIcon` shows it, without a sound, and Windows holds it back when the owner has asked for that. The newer kind of message needs a
   shortcut in the Start menu, which this program does not put there.
