@@ -167,7 +167,19 @@ def hostile():
         rows = b"".join(struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, 0, 0, 0, 0, 0, 0, 60_000, 0, 0, 0, 0, 0, 0) + b"\xff" * 60_000 for _ in range(1000))
         return rows + struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1000, 1000, len(rows), 0, 0)
 
+    # Names of 200 bytes that are no letters, in things that are read again and again and kept.
+    long_name = b"/" + b"\xff" * 200
+    kept = (b"3 0 obj << /Type /Page /Contents 5 0 R /Resources << /Font << /F1 4 0 R >> >> /Differences [" + long_name * 95_000 + b"] /Z [" + long_name * 95_000 + b"] >> endobj "
+            b"4 0 obj << /Subtype /Type1 /FontDescriptor 3 0 R /Encoding 3 0 R >> endobj ")
+    rows = b"\2" + b" " * 60
+    # What each of these must say, and not only that it ends.
+    must = {"a million objects packed together": "read, cut", "a lock behind 600,000 objects": "locked"}
+
     for name, sort, data in [
+        ("a lock behind 600,000 objects", "pdf", pdf(b"", b"1 0 obj 1 endobj " * 600_000) + b" trailer << /Root 1 0 R /Encrypt 9 0 R >>"),
+        ("pages and fonts with long names", "pdf", pdf(b"BT /F1 9 Tf (a) Tj ET", kept)),
+        ("rows in rows in 60 MB", "pdf", pdf(b"", stream(5, b"/DecodeParms << /Predictor 12 /Columns 60 >>", rows * 1_000_000))),
+        ("a sheet whose name is 60 MB", "sheet", packed([("xl/workbook.xml", b'<sheet name="' + b"\xff" * 60_000_000 + b'"/>')])),
         ("a lock whose fields all lead to more fields", "pdf", folds),
         ("a locked file with a name of 60 MB", "pdf", head + b"9 0 obj << /Filter /Standard /V 2 /R 3 /O 7 0 R /U 7 0 R /P 1 >> endobj 7 0 obj (" + b"x" * 60_000_000 + b") endobj trailer << /Root 1 0 R /Encrypt 9 0 R /ID [7 0 R 7 0 R] >>"),
         ("large lists before a drawing that draws itself", "pdf", pdf(b"/X Do", stream(8, b"/Subtype /Form", lists * 5 + b" /X Do"))),
@@ -175,7 +187,7 @@ def hostile():
         ("a table of letters where each is a long text", "pdf", letters(spans, b"BT /F1 9 Tf <0041> Tj ET")),
         ("190,000 names for a drawing that draws itself", "pdf", pdf(b"/X Do", names)),
         ("a million objects packed together", "pdf", pdf(b"", stream(9, b"/Type /ObjStm /N 1000000 /First %d" % len(objects), objects))),
-        ("60 MB of numbers that are no letters", "pdf", letters(b"1 beginbfrange <0000> <FFFF> <E000> endbfrange", b"BT /F1 9 Tf (" + b"AB" * 30_000_000 + b") Tj ET")),
+        ("60 MB of numbers that are no letters", "pdf", letters(b"1 beginbfrange <0000> <FFFF> <E000> endbfrange", b"BT /F1 9 Tf " + (b"(" + b"AB" * 30_000 + b") Tj ") * 1000 + b"ET")),
         ("an archive with 1000 names of 60 KB", "word", long_names()),
         ("60 MB that are no letters in one piece", "word", packed([("word/document.xml", b"<w:t>" + b"\xff" * 60_000_000 + b"</w:t>")])),
         ("a locked page of 50 MB, 1000 times (RC4)", "pdf", locked("rc4-128.pdf", b"x" * 50_000_000, 1000)),
@@ -205,6 +217,7 @@ def hostile():
     ]:
         r = Reader()
         how, text, took, most = r.read(sort, data)
+        check(how == must.get(name, how), f"{name}: {how}")
         # Its own limits end it, long before the system does.
         check(how not in ("hung", "ended") and took < 15 and most <= 300_000_000, f"{name}: {how}, {took:.1f} s, {most >> 20} MiB")
         r.close()
