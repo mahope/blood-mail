@@ -222,6 +222,33 @@ for name, html in (("for-ever", "<div style='display:flex;flex-direction:column'
     print(f"      {name}: shown as {'HTML' if share(im, (255, 0, 255))[1] > 500 else 'text'}")
     ok(f"{name}: it closes", w.close())
 
+# A page that takes for ever. The rule looks for a `b` before nine paragraphs, and there is none, so every choice of nine among them all is tried.
+# After the time that a message has, what draws is stopped and the text is shown. Meanwhile the window answers.
+hang = "<style>b~p~p~p~p~p~p~p~p~p{color:red}</style><p style='background:#ff00ff'>Before</p>" + "<p>The text of it</p>" * 400
+began = time.monotonic()
+w = Open(store("hangs", f"<body>{hang}</body>"))
+drew = set()
+slow, words, frames = 0.0, None, 0
+while time.monotonic() - began < 40:
+    drew |= set(kids(w.p.pid))
+    a = time.monotonic()
+    answered = ctypes.c_size_t()
+    if not user.SendMessageTimeoutW(w.w, 0, 0, 0, 2, 2000, ctypes.byref(answered)): slow = 9.0
+    slow, frames = max(slow, time.monotonic() - a), frames + 1
+    im = w.shot()
+    if words is None and len(im.crop((690, 200, 1450, 300)).getcolors(1 << 24) or []) > 5:
+        words = time.monotonic() - began
+        w.shot("hangs-first")
+    if words is not None and time.monotonic() - began > words + 5: break
+im = w.still("hangs-0")
+left = set(kids(w.p.pid)) & drew
+print(f"      hangs: words after {words and round(words, 1)} s, asked {frames} times, slowest answer {slow:.2f} s, drew {len(drew)}, still there {len(left)}")
+ok("hangs: the text is shown and not the page", words is not None and share(im, (255, 0, 255))[1] < 500)
+ok("hangs: something had begun to draw it", len(drew) > 0)
+ok("hangs: what drew it is stopped", not left, left)
+ok("hangs: the window answers all the time", slow < 1.0, slow)
+ok("hangs: it closes", w.close())
+
 # The scale of Windows itself, set as its settings do it. Steps are counted from what Windows recommends.
 class Ask(ctypes.Structure): _fields_ = [("type", ctypes.c_int32), ("size", ctypes.c_uint32), ("low", ctypes.c_uint32), ("high", ctypes.c_int32), ("id", ctypes.c_uint32), ("a", ctypes.c_int32), ("b", ctypes.c_int32), ("c", ctypes.c_int32)]
 
