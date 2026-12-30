@@ -108,6 +108,8 @@ tests both in a few seconds, without building anything.
   A picture for `cid:` is always a part of the same message ([ADR 4](docs/adr/0004-safe-html.md)).
 - Which signature a message has is the number in `Draft.sign`, or that of its address. `Store.signature_of` says it, and `actions.place_of` and `signature_place` say the
   same in the window. Another From sets it back, in the store. Only the owner chooses ([ADR 19](docs/adr/0019-who-it-is-from.md)).
+- The second index, `mail.db.search`, is only a help: the store never needs it, and nothing in the store says that it is there. A search says what it
+  did not look through, with `Store.reach`. See [ADR 26](docs/adr/0026-search-in-everything.md).
 - An attached file is read by `extract.read` only in the process of `aside`, never in the program itself, also not when no process can be started. Each byte that
   is looked at or unpacked there is counted, so a new kind of file needs no clock to end. Run `scripts/files-test.py build/mail` after changing either.
 - No picture in a message is ever fetched. What shows something never fetches, and never waits for it.
